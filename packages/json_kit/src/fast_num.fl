@@ -1829,6 +1829,13 @@ pub unsafe fn parse_json_number_dom(pos: usize, end: usize) -> !DeserializeErr T
                     return (true, fv.to_bits(), fp);
                 },
             };
+            if ip < end {
+                let after = builtin.mem.raw_read<u8>(ip);
+                if after == 46u8 or after == 101u8 or after == 69u8 {
+                    let (fv, fp) = parse_f64_slow(pos, end)!;
+                    return (true, fv.to_bits(), fp);
+                }
+            }
             return (false, iv'bitvec.as(u64), ip);
         }
     }

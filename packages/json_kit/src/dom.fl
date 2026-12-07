@@ -1,9 +1,16 @@
 use builtin.fmt.{ByteWriter, Display}
 use builtin.text.FromStr;
 use errors.JsonErr;
-use fast_num.{parse_f64_raw, parse_i64_raw, str_raw_addr}
+use fast_num.{
+    parse_f64_raw,
+    parse_i64_raw,
+    parse_json_number_dom,
+    str_raw_addr,
+    write_f64_raw,
+    write_i64_raw,
+}
 use parser.{number_has_float_syntax, unescape_json_to_string}
-use scanner.{JsonScanner, JsonToken}
+use scanner.decode_hex4_digit;
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 use simd;
 use std.prelude.*;
@@ -11,22 +18,34 @@ use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_
 use writer.{
     JsonRawSink,
     find_byte_fast,
+    sink_ensure_spare,
+    sink_is_raw,
+    sink_set_cur,
     sink_write_byte,
     sink_write_escaped_bytes,
     sink_write_f64,
     sink_write_i64,
     sink_write_word_u64,
+    swar_escape_mask,
+    write_quoted_escaped_unchecked,
 }
 
 {-
-    Arena-backed RFC 8259 JSON DOM (`JsonDoc<.A, .allocator>`), RFC 6901 JSON
-    Pointer evaluator, canonical/pretty emitter, and Tier 2 `Serialize<.json>`
-    implementation.
+    Compact 16-byte Arena-backed RFC 8259 JSON DOM (`JsonDoc<.A, .allocator>`),
+    SIMD-preallocated direct raw-pointer parser, RFC 6901 JSON Pointer
+    evaluator, register-threaded compact/pretty emitter, and Tier 2
+    `Serialize<.json>` / `Deserialize<.json>` implementations.
 
-    All strings live in a single contiguous UTF-8 `String` slab parameterized by
-    the document's runtime-dependent allocator, yielding O(1) zero-copy
-    `&self.buffer() str` access without `unsafe` and avoiding per-node heap
-    fragmentation or recursive Drop stack overflows.
+    Storage layout:
+    - `CompactNode`: 16 bytes (`payload: u64`, `aux: u32`, `tag: u32`)
+    - `CompactEntry`: 12 bytes (`key_start: u32`, `key_len: u32`, `value_idx: u32`)
+    - `array_items`: 4 bytes/element (`Vec<u32>`)
+    - `string_slab`: contiguous UTF-8 `String` slab (1 byte/char)
+
+    `parse_json` performs a single AVX-512/AVX2 `simd.bytes.count_json_structure`
+    pre-pass to preallocate all four buffers to tight upper bounds once (zero
+    geometric reallocations and zero Arena scratch leakage), parsing directly
+    over raw input pointers with reusable `DefaultAllocator` scratch frames.
 -}
 
 pub struct JsonNodeId {
@@ -99,12 +118,118 @@ pub enum JsonNode {
 
 derive Clone, Copy for JsonNode;
 
-const HEX_LOWER: str = "0123456789abcdef";
+-- Compact internal 16-byte DOM node representation
+const TAG_NULL: u32 = 0u32;
+const TAG_BOOL: u32 = 1u32;
+const TAG_INT: u32 = 2u32;
+const TAG_FLOAT: u32 = 3u32;
+const TAG_STRING: u32 = 4u32;
+const TAG_ARRAY: u32 = 5u32;
+const TAG_OBJECT: u32 = 6u32;
 
-fn hex_nibble_lower(n: u8) -> u8 {
-    HEX_LOWER.byte(n'bitvec[0..4].as(u8).as(u64)) match {
-        b? => b,
-        null => 48u8,
+struct CompactNode {
+    payload: u64,
+    aux: u32,
+    tag: u32,
+}
+
+derive Clone, Copy for CompactNode;
+
+impl CompactNode {
+    pure fn null_node() -> Self {
+        CompactNode { payload: 0u64, aux: 0u32, tag: TAG_NULL }
+    }
+
+    pure fn bool_node(v: bool) -> Self {
+        CompactNode { payload: if v { 1u64 } else { 0u64 }, aux: 0u32, tag: TAG_BOOL }
+    }
+
+    pure fn int_node(v: i64) -> Self {
+        CompactNode { payload: v'bitvec.as(u64), aux: 0u32, tag: TAG_INT }
+    }
+
+    pure fn float_node(bits: u64) -> Self {
+        CompactNode { payload: bits, aux: 0u32, tag: TAG_FLOAT }
+    }
+
+    pure fn string_node(start: usize, len: usize) -> Self {
+        CompactNode {
+            payload: start.as(u64),
+            aux: len.as(u64)'bitvec[0..32].as(u32),
+            tag: TAG_STRING,
+        }
+    }
+
+    pure fn array_node(start: usize, count: usize) -> Self {
+        CompactNode {
+            payload: start.as(u64),
+            aux: count.as(u64)'bitvec[0..32].as(u32),
+            tag: TAG_ARRAY,
+        }
+    }
+
+    pure fn object_node(start: usize, count: usize) -> Self {
+        CompactNode {
+            payload: start.as(u64),
+            aux: count.as(u64)'bitvec[0..32].as(u32),
+            tag: TAG_OBJECT,
+        }
+    }
+
+    pure fn from_json_node(node: JsonNode) -> Self {
+        node match {
+            .null_val => CompactNode.null_node(),
+            .bool_val(v) => CompactNode.bool_node(v),
+            .int_val(v) => CompactNode.int_node(v),
+            .float_val(f) => CompactNode.float_node(f.to_bits()),
+            .string_val(sp) => CompactNode.string_node(sp.start(), sp.len()),
+            .array_val(s, c) => CompactNode.array_node(s, c),
+            .object_val(s, c) => CompactNode.object_node(s, c),
+        }
+    }
+
+    pure fn to_json_node(self) -> JsonNode {
+        if self.tag == TAG_NULL {
+            JsonNode.null_val
+        } else if self.tag == TAG_BOOL {
+            JsonNode.bool_val(self.payload != 0u64)
+        } else if self.tag == TAG_INT {
+            JsonNode.int_val(self.payload'bitvec.as(i64))
+        } else if self.tag == TAG_FLOAT {
+            JsonNode.float_val(f64.from_bits(self.payload))
+        } else if self.tag == TAG_STRING {
+            JsonNode.string_val(JsonSpan.new(self.payload.as(usize), self.aux.as(usize)))
+        } else if self.tag == TAG_ARRAY {
+            JsonNode.array_val(self.payload.as(usize), self.aux.as(usize))
+        } else {
+            JsonNode.object_val(self.payload.as(usize), self.aux.as(usize))
+        }
+    }
+}
+
+-- Compact internal 12-byte object entry representation
+struct CompactEntry {
+    key_start: u32,
+    key_len: u32,
+    value_idx: u32,
+}
+
+derive Clone, Copy for CompactEntry;
+
+impl CompactEntry {
+    pure fn new(key_start: u32, key_len: u32, value_idx: u32) -> Self {
+        CompactEntry {
+            key_start: key_start,
+            key_len: key_len,
+            value_idx: value_idx,
+        }
+    }
+
+    pure fn to_json_entry(self) -> JsonEntry {
+        JsonEntry.new(
+            JsonSpan.new(self.key_start.as(usize), self.key_len.as(usize)),
+            JsonNodeId.new(self.value_idx.as(usize)),
+        )
     }
 }
 
@@ -203,16 +328,285 @@ fn parse_rfc6901_array_index(segment: str) -> ?usize {
     acc
 }
 
+-- ============================================================================
+-- Non-generic register-threaded compact DOM serializer (`dom_ser`)
+-- ============================================================================
+
+unsafe fn raw_sink_ensure_p(sink: *JsonRawSink, p_ref: *usize, need: usize) -> bool {
+    let cur = p_ref.*;
+    if sink.end.*.wrapping_sub(cur) >= need {
+        return true;
+    }
+    sink.cur.* = cur;
+    let grown = sink.grow_and_get(need);
+    if grown == 0usize {
+        return false;
+    }
+    p_ref.* = grown;
+    true
+}
+
+unsafe fn emit_compact_leaf_inline(
+    node: CompactNode,
+    slab_base: usize,
+    sink: *JsonRawSink,
+    p_ref: *usize,
+) -> !SerializeErr u8 {
+    let tag = node.tag;
+    if tag == TAG_INT {
+        if not raw_sink_ensure_p(sink, p_ref, 24usize) {
+            return 0u8;
+        }
+        let p = p_ref.*;
+        p_ref.* = p.wrapping_add(write_i64_raw(p, node.payload'bitvec.as(i64)));
+        return 1u8;
+    }
+    if tag == TAG_FLOAT {
+        let f = f64.from_bits(node.payload);
+        if not builtin.math.isfinite(f) {
+            return error SerializeErr.InvalidValue;
+        }
+        if not raw_sink_ensure_p(sink, p_ref, 32usize) {
+            return 0u8;
+        }
+        let p = p_ref.*;
+        p_ref.* = p.wrapping_add(write_f64_raw(p, f));
+        return 1u8;
+    }
+    if tag == TAG_STRING {
+        let s_start = node.payload.as(usize);
+        let s_len = node.aux.as(usize);
+        let need = s_len.wrapping_mul(6usize).wrapping_add(66usize);
+        if not raw_sink_ensure_p(sink, p_ref, need) {
+            return 0u8;
+        }
+        let p = p_ref.*;
+        p_ref.* = p.wrapping_add(write_quoted_escaped_unchecked(p, slab_base.wrapping_add(s_start), s_len));
+        return 1u8;
+    }
+    if tag == TAG_BOOL {
+        if not raw_sink_ensure_p(sink, p_ref, 8usize) {
+            return 0u8;
+        }
+        let p = p_ref.*;
+        if node.payload != 0u64 {
+            builtin.mem.raw_write_unaligned<u32>(p, 0x65757274u32);
+            p_ref.* = p.wrapping_add(4usize);
+        } else {
+            builtin.mem.raw_write_unaligned<u64>(p, 0x65736C6166u64);
+            p_ref.* = p.wrapping_add(5usize);
+        }
+        return 1u8;
+    }
+    if tag == TAG_NULL {
+        if not raw_sink_ensure_p(sink, p_ref, 8usize) {
+            return 0u8;
+        }
+        let p = p_ref.*;
+        builtin.mem.raw_write_unaligned<u32>(p, 0x6C6C756Eu32);
+        p_ref.* = p.wrapping_add(4usize);
+        return 1u8;
+    }
+    2u8
+}
+
+unsafe fn emit_compact_raw_node(
+    nodes_base: usize,
+    nodes_len: usize,
+    entries_base: usize,
+    items_base: usize,
+    slab_base: usize,
+    slab_end: usize,
+    node_idx: usize,
+    sink: *JsonRawSink,
+    p_ref: *usize,
+    depth: usize,
+) -> !SerializeErr bool {
+    if depth > 256usize {
+        return error SerializeErr.DepthLimitExceeded;
+    }
+    if node_idx >= nodes_len {
+        return error SerializeErr.InvalidValue;
+    }
+    let node = builtin.mem.raw_read<CompactNode>(nodes_base.wrapping_add(node_idx.wrapping_shl(4u32)));
+    let leaf_rc = emit_compact_leaf_inline(node, slab_base, sink, p_ref)!;
+    if leaf_rc != 2u8 {
+        return leaf_rc == 1u8;
+    }
+
+    let tag = node.tag;
+    if tag == TAG_ARRAY {
+        let start = node.payload.as(usize);
+        let count = node.aux.as(usize);
+        if count == 0usize {
+            if not raw_sink_ensure_p(sink, p_ref, 2usize) {
+                return false;
+            }
+            let p = p_ref.*;
+            builtin.mem.raw_write_unaligned<u16>(p, 0x5D5Bu16);
+            p_ref.* = p.wrapping_add(2usize);
+            return true;
+        }
+        if not raw_sink_ensure_p(sink, p_ref, 2usize) {
+            return false;
+        }
+        builtin.mem.raw_write<u8>(p_ref.*, 91u8);
+        p_ref.* = p_ref.*.wrapping_add(1usize);
+        let next_depth = depth.wrapping_add(1usize);
+        var i: usize = 0usize;
+        while i < count {
+            if i > 0usize {
+                if not raw_sink_ensure_p(sink, p_ref, 1usize) {
+                    return false;
+                }
+                builtin.mem.raw_write<u8>(p_ref.*, 44u8);
+                p_ref.* = p_ref.*.wrapping_add(1usize);
+            }
+            let child_idx = builtin.mem.raw_read<u32>(
+                items_base.wrapping_add(start.wrapping_add(i).wrapping_shl(2u32))
+            ).as(usize);
+            if child_idx >= nodes_len {
+                return error SerializeErr.InvalidValue;
+            }
+            let child_node = builtin.mem.raw_read<CompactNode>(nodes_base.wrapping_add(child_idx.wrapping_shl(4u32)));
+            let rc = emit_compact_leaf_inline(child_node, slab_base, sink, p_ref)!;
+            if rc == 0u8 {
+                return false;
+            }
+            if rc == 2u8 {
+                let ok = emit_compact_raw_node(
+                    nodes_base,
+                    nodes_len,
+                    entries_base,
+                    items_base,
+                    slab_base,
+                    slab_end,
+                    child_idx,
+                    sink,
+                    p_ref,
+                    next_depth,
+                )!;
+                if not ok {
+                    return false;
+                }
+            }
+            i = i.wrapping_add(1usize);
+        }
+        if not raw_sink_ensure_p(sink, p_ref, 1usize) {
+            return false;
+        }
+        builtin.mem.raw_write<u8>(p_ref.*, 93u8);
+        p_ref.* = p_ref.*.wrapping_add(1usize);
+        return true;
+    }
+
+    -- TAG_OBJECT
+    let start = node.payload.as(usize);
+    let count = node.aux.as(usize);
+    if count == 0usize {
+        if not raw_sink_ensure_p(sink, p_ref, 2usize) {
+            return false;
+        }
+        let p = p_ref.*;
+        builtin.mem.raw_write_unaligned<u16>(p, 0x7D7Bu16);
+        p_ref.* = p.wrapping_add(2usize);
+        return true;
+    }
+    if not raw_sink_ensure_p(sink, p_ref, 2usize) {
+        return false;
+    }
+    builtin.mem.raw_write<u8>(p_ref.*, 123u8);
+    p_ref.* = p_ref.*.wrapping_add(1usize);
+    let next_depth = depth.wrapping_add(1usize);
+    var i: usize = 0usize;
+    while i < count {
+        let entry = builtin.mem.raw_read<CompactEntry>(
+            entries_base.wrapping_add(start.wrapping_add(i).wrapping_mul(12usize))
+        );
+        let k_len = entry.key_len.as(usize);
+        let k_src = slab_base.wrapping_add(entry.key_start.as(usize));
+        let need = k_len.wrapping_mul(6usize).wrapping_add(72usize);
+        if not raw_sink_ensure_p(sink, p_ref, need) {
+            return false;
+        }
+        var p = p_ref.*;
+        if i > 0usize {
+            builtin.mem.raw_write<u8>(p, 44u8);
+            p = p.wrapping_add(1usize);
+        }
+        var key_fast = false;
+        if k_len <= 8usize and slab_end.wrapping_sub(k_src) >= 8usize {
+            let w = builtin.mem.raw_read_unaligned<u64>(k_src);
+            let lane_mask = if k_len == 8usize {
+                0xFFFFFFFFFFFFFFFFu64
+            } else {
+                1u64.wrapping_shl(k_len.wrapping_shl(3u32).as(u64)'bitvec[0..32].as(u32)).wrapping_sub(1u64)
+            };
+            if builtin.math.bit_and(swar_escape_mask(w), lane_mask) == 0u64 {
+                builtin.mem.raw_write<u8>(p, 34u8);
+                builtin.mem.raw_write_unaligned<u64>(p.wrapping_add(1usize), w);
+                builtin.mem.raw_write_unaligned<u16>(p.wrapping_add(1usize).wrapping_add(k_len), 0x3A22u16);
+                p = p.wrapping_add(k_len).wrapping_add(3usize);
+                key_fast = true;
+            }
+        }
+        if not key_fast {
+            p = p.wrapping_add(write_quoted_escaped_unchecked(p, k_src, k_len));
+            builtin.mem.raw_write<u8>(p, 58u8);
+            p = p.wrapping_add(1usize);
+        }
+        p_ref.* = p;
+
+        let val_idx = entry.value_idx.as(usize);
+        if val_idx >= nodes_len {
+            return error SerializeErr.InvalidValue;
+        }
+        let val_node = builtin.mem.raw_read<CompactNode>(nodes_base.wrapping_add(val_idx.wrapping_shl(4u32)));
+        let rc = emit_compact_leaf_inline(val_node, slab_base, sink, p_ref)!;
+        if rc == 0u8 {
+            return false;
+        }
+        if rc == 2u8 {
+            let ok = emit_compact_raw_node(
+                nodes_base,
+                nodes_len,
+                entries_base,
+                items_base,
+                slab_base,
+                slab_end,
+                val_idx,
+                sink,
+                p_ref,
+                next_depth,
+            )!;
+            if not ok {
+                return false;
+            }
+        }
+        i = i.wrapping_add(1usize);
+    }
+    if not raw_sink_ensure_p(sink, p_ref, 1usize) {
+        return false;
+    }
+    builtin.mem.raw_write<u8>(p_ref.*, 125u8);
+    p_ref.* = p_ref.*.wrapping_add(1usize);
+    true
+}
+
+-- ============================================================================
+-- Public `JsonDoc` API backed by compact 16B/12B/4B arrays
+-- ============================================================================
+
 pub struct JsonDoc
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    nodes: Vec<JsonNode, .A = A, .allocator = allocator>,
+    nodes: Vec<CompactNode, .A = A, .allocator = allocator>,
     string_slab: String<.A = A, .allocator = allocator>,
-    array_items: Vec<JsonNodeId, .A = A, .allocator = allocator>,
-    object_entries: Vec<JsonEntry, .A = A, .allocator = allocator>,
+    array_items: Vec<u32, .A = A, .allocator = allocator>,
+    object_entries: Vec<CompactEntry, .A = A, .allocator = allocator>,
     root: JsonNodeId,
 }
 
@@ -228,17 +622,17 @@ where
 
     pub fn new_empty() -> Self {
         JsonDoc<.A = A, .allocator = alloc> {
-            nodes: Vec<JsonNode, .A = A, .allocator = alloc>.new(),
+            nodes: Vec<CompactNode, .A = A, .allocator = alloc>.new(),
             string_slab: String<.A = A, .allocator = alloc>.new(),
-            array_items: Vec<JsonNodeId, .A = A, .allocator = alloc>.new(),
-            object_entries: Vec<JsonEntry, .A = A, .allocator = alloc>.new(),
+            array_items: Vec<u32, .A = A, .allocator = alloc>.new(),
+            object_entries: Vec<CompactEntry, .A = A, .allocator = alloc>.new(),
             root: JsonNodeId.new(0usize),
         }
     }
 
     pub fn push_node(*self, node: JsonNode) -> !AllocErr JsonNodeId {
         let id = JsonNodeId.new(self.nodes.len());
-        self.nodes.push(node)!;
+        self.nodes.push(CompactNode.from_json_node(node))!;
         id
     }
 
@@ -255,7 +649,7 @@ where
         var i: usize = 0usize;
         while i < count {
             let item = items.get(i) match { v? => v, null => break };
-            self.array_items.push(item)!;
+            self.array_items.push(item.index().as(u64)'bitvec[0..32].as(u32))!;
             i = i.wrapping_add(1usize);
         }
         (start, count)
@@ -267,7 +661,11 @@ where
         var i: usize = 0usize;
         while i < count {
             let entry = entries.get(i) match { v? => v, null => break };
-            self.object_entries.push(entry)!;
+            self.object_entries.push(CompactEntry.new(
+                entry.key().start().as(u64)'bitvec[0..32].as(u32),
+                entry.key().len().as(u64)'bitvec[0..32].as(u32),
+                entry.value().index().as(u64)'bitvec[0..32].as(u32),
+            ))!;
             i = i.wrapping_add(1usize);
         }
         (start, count)
@@ -286,128 +684,137 @@ where
     }
 
     pub fn node(*self, id: JsonNodeId) -> ?JsonNode {
-        self.nodes.get(id.index())
+        self.nodes.get(id.index()) match {
+            cn? => cn.to_json_node(),
+            null => null,
+        }
     }
 
     pub fn span_str(*self, span: JsonSpan) -> &self.string_slab.buffer() ?str {
-        let start = span.start().as(u64);
-        let end = span.start().wrapping_add(span.len()).as(u64);
-        self.string_slab.as_str().slice(start, end)
+        let total = self.string_slab.len();
+        let start = span.start();
+        let len = span.len();
+        if start > total or len > total.wrapping_sub(start) {
+            return null;
+        }
+        if len == 0usize {
+            return "";
+        }
+        let addr = self.string_slab.as_bytes_addr().wrapping_add(start);
+        unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr<u8>(addr), addr, len) }
     }
 
     pub fn is_null(*self, id: JsonNodeId) -> bool {
-        self.node(id) match {
-            found? => found matches JsonNode.null_val,
+        self.nodes.get(id.index()) match {
+            cn? => cn.tag == TAG_NULL,
             null => false,
         }
     }
 
     pub fn as_bool(*self, id: JsonNodeId) -> ?bool {
-        self.node(id) match {
-            found? => found match {
-                .bool_val(v) => v,
-                _ => null,
-            },
+        self.nodes.get(id.index()) match {
+            cn? => if cn.tag == TAG_BOOL { cn.payload != 0u64 } else { null },
             null => null,
         }
     }
 
     pub fn as_i64(*self, id: JsonNodeId) -> ?i64 {
-        self.node(id) match {
-            found? => found match {
-                .int_val(v) => v,
-                _ => null,
-            },
+        self.nodes.get(id.index()) match {
+            cn? => if cn.tag == TAG_INT { cn.payload'bitvec.as(i64) } else { null },
             null => null,
         }
     }
 
     pub fn as_f64(*self, id: JsonNodeId) -> ?f64 {
-        self.node(id) match {
-            found? => found match {
-                .float_val(v) => v,
-                .int_val(i) => {
-                    let bits = i'bitvec.as(u64);
-                    let hi = bits'bitvec[32..64].as(i32);
-                    let lo = bits'bitvec[0..32].as(u32);
+        self.nodes.get(id.index()) match {
+            cn? => {
+                if cn.tag == TAG_FLOAT {
+                    f64.from_bits(cn.payload)
+                } else if cn.tag == TAG_INT {
+                    let hi = cn.payload'bitvec[32..64].as(i32);
+                    let lo = cn.payload'bitvec[0..32].as(u32);
                     hi.as(f64) * 4294967296.0 + lo.as(f64)
-                },
-                _ => null,
+                } else {
+                    null
+                }
             },
             null => null,
         }
     }
 
     pub fn as_str(*self, id: JsonNodeId) -> &self.string_slab.buffer() ?str {
-        let slab = self.string_slab.as_str();
-        let span = self.nodes.get(id.index()) match {
-            found? => found match {
-                .string_val(sp) => sp,
-                _ => return null,
-            },
+        let cn = self.nodes.get(id.index()) match {
+            found? => found,
             null => return null,
         };
-        let start = span.start().as(u64);
-        let end = span.start().wrapping_add(span.len()).as(u64);
-        slab.slice(start, end)
+        if cn.tag != TAG_STRING {
+            return null;
+        }
+        let total = self.string_slab.len();
+        let start = cn.payload.as(usize);
+        let len = cn.aux.as(usize);
+        if start > total or len > total.wrapping_sub(start) {
+            return null;
+        }
+        if len == 0usize {
+            return "";
+        }
+        let addr = self.string_slab.as_bytes_addr().wrapping_add(start);
+        unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr<u8>(addr), addr, len) }
     }
 
     pub fn array_len(*self, id: JsonNodeId) -> ?usize {
-        self.node(id) match {
-            found? => found match {
-                .array_val(_, count) => count,
-                _ => null,
-            },
+        self.nodes.get(id.index()) match {
+            cn? => if cn.tag == TAG_ARRAY { cn.aux.as(usize) } else { null },
             null => null,
         }
     }
 
     pub fn get_index(*self, id: JsonNodeId, index: usize) -> ?JsonNodeId {
-        let (start, count) = self.node(id) match {
-            found? => found match {
-                .array_val(s, c) => (s, c),
-                _ => return null,
-            },
+        let cn = self.nodes.get(id.index()) match {
+            found? => found,
             null => return null,
         };
-        if index >= count {
+        if cn.tag != TAG_ARRAY or index >= cn.aux.as(usize) {
             return null;
         }
-        self.array_items.get(start.wrapping_add(index))
+        self.array_items.get(cn.payload.as(usize).wrapping_add(index)) match {
+            v? => JsonNodeId.new(v.as(usize)),
+            null => null,
+        }
     }
 
     pub fn object_len(*self, id: JsonNodeId) -> ?usize {
-        self.node(id) match {
-            found? => found match {
-                .object_val(_, count) => count,
-                _ => null,
-            },
+        self.nodes.get(id.index()) match {
+            cn? => if cn.tag == TAG_OBJECT { cn.aux.as(usize) } else { null },
             null => null,
         }
     }
 
     pub fn object_entry_at(*self, id: JsonNodeId, index: usize) -> ?JsonEntry {
-        let (start, count) = self.node(id) match {
-            found? => found match {
-                .object_val(s, c) => (s, c),
-                _ => return null,
-            },
+        let cn = self.nodes.get(id.index()) match {
+            found? => found,
             null => return null,
         };
-        if index >= count {
+        if cn.tag != TAG_OBJECT or index >= cn.aux.as(usize) {
             return null;
         }
-        self.object_entries.get(start.wrapping_add(index))
+        self.object_entries.get(cn.payload.as(usize).wrapping_add(index)) match {
+            e? => e.to_json_entry(),
+            null => null,
+        }
     }
 
     pub fn get_field(*self, id: JsonNodeId, key: str) -> ?JsonNodeId {
-        let (start, count) = self.node(id) match {
-            found? => found match {
-                .object_val(s, c) => (s, c),
-                _ => return null,
-            },
+        let cn = self.nodes.get(id.index()) match {
+            found? => found,
             null => return null,
         };
+        if cn.tag != TAG_OBJECT {
+            return null;
+        }
+        let start = cn.payload.as(usize);
+        let count = cn.aux.as(usize);
         -- Reverse search so the last occurrence wins for duplicate keys.
         var rem = count;
         while rem > 0usize {
@@ -416,12 +823,12 @@ where
                 e? => e,
                 null => continue,
             };
-            let entry_key = self.span_str(entry.key()) match {
+            let entry_key = self.span_str(JsonSpan.new(entry.key_start.as(usize), entry.key_len.as(usize))) match {
                 s? => s,
                 null => continue,
             };
             if entry_key == key {
-                return entry.value();
+                return JsonNodeId.new(entry.value_idx.as(usize));
             }
         }
         null
@@ -463,9 +870,11 @@ where
             let _ = rfc6901_segment_matches(seg, "")!;
 
             if found_path {
-                self.node(current) match {
-                    node? => node match {
-                        .object_val(start, count) => {
+                self.nodes.get(current.index()) match {
+                    cn? => {
+                        if cn.tag == TAG_OBJECT {
+                            let start = cn.payload.as(usize);
+                            let count = cn.aux.as(usize);
                             var hit: ?JsonNodeId = null;
                             var rem = count;
                             while rem > 0usize {
@@ -474,13 +883,15 @@ where
                                     e? => e,
                                     null => continue,
                                 };
-                                let k = self.span_str(entry.key()) match {
+                                let k = self.span_str(
+                                    JsonSpan.new(entry.key_start.as(usize), entry.key_len.as(usize))
+                                ) match {
                                     s? => s,
                                     null => continue,
                                 };
                                 let seg_eq = rfc6901_segment_matches(seg, k)!;
                                 if seg_eq {
-                                    hit = entry.value();
+                                    hit = JsonNodeId.new(entry.value_idx.as(usize));
                                     break;
                                 }
                             }
@@ -488,13 +899,14 @@ where
                                 next_id? => { current = next_id; },
                                 null => { found_path = false; },
                             }
-                        },
-                        .array_val(start, count) => {
+                        } else if cn.tag == TAG_ARRAY {
+                            let start = cn.payload.as(usize);
+                            let count = cn.aux.as(usize);
                             parse_rfc6901_array_index(seg) match {
                                 idx? => {
                                     if idx < count {
                                         self.array_items.get(start.wrapping_add(idx)) match {
-                                            next_id? => { current = next_id; },
+                                            next_idx? => { current = JsonNodeId.new(next_idx.as(usize)); },
                                             null => { found_path = false; },
                                         }
                                     } else {
@@ -503,8 +915,9 @@ where
                                 },
                                 null => { found_path = false; },
                             }
-                        },
-                        _ => { found_path = false; },
+                        } else {
+                            found_path = false;
+                        }
                     },
                     null => { found_path = false; },
                 }
@@ -533,99 +946,102 @@ where
         if depth > 256usize {
             return error SerializeErr.DepthLimitExceeded;
         }
-        let node = self.node(id) match {
+        let cn = self.nodes.get(id.index()) match {
             n? => n,
             null => return error SerializeErr.InvalidValue,
         };
-        node match {
-            .null_val => sink_write_word_u64(out, 0x6C6C756Eu64, 4usize),
-            .bool_val(b) => {
-                if b {
-                    sink_write_word_u64(out, 0x65757274u64, 4usize)!;
-                } else {
-                    sink_write_word_u64(out, 0x65736C6166u64, 5usize)!;
+        if cn.tag == TAG_NULL {
+            sink_write_word_u64(out, 0x6C6C756Eu64, 4usize)!;
+        } else if cn.tag == TAG_BOOL {
+            if cn.payload != 0u64 {
+                sink_write_word_u64(out, 0x65757274u64, 4usize)!;
+            } else {
+                sink_write_word_u64(out, 0x65736C6166u64, 5usize)!;
+            }
+        } else if cn.tag == TAG_INT {
+            sink_write_i64(out, cn.payload'bitvec.as(i64))!;
+        } else if cn.tag == TAG_FLOAT {
+            let f = f64.from_bits(cn.payload);
+            return error SerializeErr.InvalidValue while not builtin.math.isfinite(f);
+            sink_write_f64(out, f)!;
+        } else if cn.tag == TAG_STRING {
+            let s = self.span_str(JsonSpan.new(cn.payload.as(usize), cn.aux.as(usize))) match {
+                v? => v,
+                null => return error SerializeErr.InvalidValue,
+            };
+            write_escaped_json_str(s, out)!;
+        } else if cn.tag == TAG_ARRAY {
+            let start = cn.payload.as(usize);
+            let count = cn.aux.as(usize);
+            if count == 0usize {
+                sink_write_word_u64(out, 0x5D5Bu64, 2usize)!;
+                return;
+            }
+            sink_write_byte(out, 91u8)!;
+            let next_depth = depth.wrapping_add(1usize);
+            var i: usize = 0usize;
+            while i < count {
+                if i > 0usize {
+                    sink_write_byte(out, 44u8)!;
                 }
-            },
-            .int_val(v) => sink_write_i64(out, v),
-            .float_val(f) => {
-                return error SerializeErr.InvalidValue while not builtin.math.isfinite(f);
-                sink_write_f64(out, f)!;
-            },
-            .string_val(sp) => {
-                let s = self.span_str(sp) match {
-                    v? => v,
+                if pretty {
+                    sink_write_byte(out, 10u8)!;
+                    write_spaces(out, next_depth.saturating_mul(indent))!;
+                }
+                let child = self.array_items.get(start.wrapping_add(i)) match {
+                    c? => JsonNodeId.new(c.as(usize)),
                     null => return error SerializeErr.InvalidValue,
                 };
-                write_escaped_json_str(s, out)
-            },
-            .array_val(start, count) => {
-                if count == 0usize {
-                    sink_write_word_u64(out, 0x5D5Bu64, 2usize)!;
-                    return;
-                }
-                sink_write_byte(out, 91u8)!;
-                let next_depth = depth.wrapping_add(1usize);
-                var i: usize = 0usize;
-                while i < count {
-                    if i > 0usize {
-                        sink_write_byte(out, 44u8)!;
-                    }
-                    if pretty {
-                        sink_write_byte(out, 10u8)!;
-                        write_spaces(out, next_depth.saturating_mul(indent))!;
-                    }
-                    let child = self.array_items.get(start.wrapping_add(i)) match {
-                        c? => c,
-                        null => return error SerializeErr.InvalidValue,
-                    };
-                    self.emit_node_impl(child, out, pretty, indent, next_depth)!;
-                    i = i.wrapping_add(1usize);
+                self.emit_node_impl(child, out, pretty, indent, next_depth)!;
+                i = i.wrapping_add(1usize);
+            }
+            if pretty {
+                sink_write_byte(out, 10u8)!;
+                write_spaces(out, depth.saturating_mul(indent))!;
+            }
+            sink_write_byte(out, 93u8)!;
+        } else {
+            let start = cn.payload.as(usize);
+            let count = cn.aux.as(usize);
+            if count == 0usize {
+                sink_write_word_u64(out, 0x7D7Bu64, 2usize)!;
+                return;
+            }
+            sink_write_byte(out, 123u8)!;
+            let next_depth = depth.wrapping_add(1usize);
+            var i: usize = 0usize;
+            while i < count {
+                if i > 0usize {
+                    sink_write_byte(out, 44u8)!;
                 }
                 if pretty {
                     sink_write_byte(out, 10u8)!;
-                    write_spaces(out, depth.saturating_mul(indent))!;
+                    write_spaces(out, next_depth.saturating_mul(indent))!;
                 }
-                sink_write_byte(out, 93u8)!;
-            },
-            .object_val(start, count) => {
-                if count == 0usize {
-                    sink_write_word_u64(out, 0x7D7Bu64, 2usize)!;
-                    return;
-                }
-                sink_write_byte(out, 123u8)!;
-                let next_depth = depth.wrapping_add(1usize);
-                var i: usize = 0usize;
-                while i < count {
-                    if i > 0usize {
-                        sink_write_byte(out, 44u8)!;
-                    }
-                    if pretty {
-                        sink_write_byte(out, 10u8)!;
-                        write_spaces(out, next_depth.saturating_mul(indent))!;
-                    }
-                    let entry = self.object_entries.get(start.wrapping_add(i)) match {
-                        e? => e,
-                        null => return error SerializeErr.InvalidValue,
-                    };
-                    let key_str = self.span_str(entry.key()) match {
-                        k? => k,
-                        null => return error SerializeErr.InvalidValue,
-                    };
-                    write_escaped_json_str(key_str, out)!;
-                    if pretty {
-                        sink_write_word_u64(out, 0x203Au64, 2usize)!;
-                    } else {
-                        sink_write_byte(out, 58u8)!;
-                    }
-                    self.emit_node_impl(entry.value(), out, pretty, indent, next_depth)!;
-                    i = i.wrapping_add(1usize);
-                }
+                let entry = self.object_entries.get(start.wrapping_add(i)) match {
+                    e? => e,
+                    null => return error SerializeErr.InvalidValue,
+                };
+                let key_str = self.span_str(
+                    JsonSpan.new(entry.key_start.as(usize), entry.key_len.as(usize))
+                ) match {
+                    k? => k,
+                    null => return error SerializeErr.InvalidValue,
+                };
+                write_escaped_json_str(key_str, out)!;
                 if pretty {
-                    sink_write_byte(out, 10u8)!;
-                    write_spaces(out, depth.saturating_mul(indent))!;
+                    sink_write_word_u64(out, 0x203Au64, 2usize)!;
+                } else {
+                    sink_write_byte(out, 58u8)!;
                 }
-                sink_write_byte(out, 125u8)!;
-            },
+                self.emit_node_impl(JsonNodeId.new(entry.value_idx.as(usize)), out, pretty, indent, next_depth)!;
+                i = i.wrapping_add(1usize);
+            }
+            if pretty {
+                sink_write_byte(out, 10u8)!;
+                write_spaces(out, depth.saturating_mul(indent))!;
+            }
+            sink_write_byte(out, 125u8)!;
         }
     }
 
@@ -638,6 +1054,35 @@ where
     where
         W :- ByteWriter,
     {
+        if not pretty and sink_is_raw<W>() {
+            let est = self.string_slab.len()
+                .wrapping_mul(2usize)
+                .wrapping_add(self.nodes.len().wrapping_mul(8usize))
+                .wrapping_add(64usize);
+            var p = sink_ensure_spare(out, est)!;
+            let sink = unsafe { builtin.mem.ptr_cast<W, JsonRawSink>(out) };
+            let slab_addr = str_raw_addr(self.string_slab.as_str());
+            let ok = unsafe {
+                emit_compact_raw_node(
+                    self.nodes.as_addr(),
+                    self.nodes.len(),
+                    self.object_entries.as_addr(),
+                    self.array_items.as_addr(),
+                    slab_addr,
+                    slab_addr.wrapping_add(self.string_slab.len()),
+                    self.root.*.index(),
+                    sink,
+                    p.ref,
+                    0usize,
+                )
+            }!;
+            if not ok {
+                out.write_byte(0u8)!;
+                return;
+            }
+            unsafe { sink_set_cur(out, p); }
+            return;
+        }
         self.emit_node_impl(self.root.*, out, pretty, indent, 0usize)
     }
 
@@ -646,7 +1091,10 @@ where
         pretty: bool,
         indent: usize,
     ) -> ![AllocErr, SerializeErr] String<.A = A, .allocator = alloc> {
-        let est = self.string_slab.len().wrapping_mul(2usize).wrapping_add(256usize);
+        let est = self.string_slab.len()
+            .wrapping_mul(2usize)
+            .wrapping_add(self.nodes.len().wrapping_mul(8usize))
+            .wrapping_add(256usize);
         var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(est)!;
         var sink = JsonRawSink.for_vec<A, alloc>(buf.ref);
         if sink.ref.is_supported() {
@@ -689,154 +1137,614 @@ where
     }
 }
 
-fn unescape_into_doc(
-    raw: str,
-    doc: *JsonDoc<.A = A, .allocator = alloc>,
-) -> ![AllocErr, JsonErr] JsonSpan
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    let raw_len = raw.len();
-    let bs_pos = unsafe { find_byte_fast(str_raw_addr(raw), raw_len, 92u8) };
-    if bs_pos >= raw_len {
-        return doc.push_string_slice(raw)!;
+-- ============================================================================
+-- Direct Raw-Pointer SIMD-Preallocated DOM Parser
+-- ============================================================================
+
+unsafe fn skip_ws_dom(pos: usize, end: usize) -> usize {
+    var p = pos;
+    while p < end {
+        let b = builtin.mem.raw_read<u8>(p);
+        if b > 32u8 {
+            return p;
+        }
+        if b != 32u8 and b != 10u8 and b != 13u8 and b != 9u8 {
+            return p;
+        }
+        p = p.wrapping_add(1usize);
     }
-    let decoded = unescape_json_to_string<A, alloc>(raw)!;
-    doc.push_string_slice(decoded.ref.as_str())!
+    p
 }
 
-fn parse_number_node(raw: str) -> !JsonErr JsonNode {
-    let base = str_raw_addr(raw);
-    let end = base.wrapping_add(raw.len());
-    unsafe { parse_i64_raw(base, end) } match {
-        pair! => {
-            let (v, p) = pair;
-            if p == end {
-                return JsonNode.int_val(v);
-            }
-        },
-        error _ => {},
+unsafe fn parse_hex4_dom(p: usize, end: usize) -> !JsonErr u32 {
+    if end.wrapping_sub(p) < 4usize {
+        return error JsonErr.InvalidEscape;
     }
-    let (f, p) = unsafe { parse_f64_raw(base, end) } match {
-        pair! => pair,
-        error _ => return error JsonErr.InvalidNumber,
+    let d0 = decode_hex4_digit(builtin.mem.raw_read<u8>(p)) match {
+        v? => v,
+        null => return error JsonErr.InvalidEscape,
     };
-    if p != end or not builtin.math.isfinite(f) {
-        return error JsonErr.InvalidNumber;
-    }
-    JsonNode.float_val(f)
+    let d1 = decode_hex4_digit(builtin.mem.raw_read<u8>(p.wrapping_add(1usize))) match {
+        v? => v,
+        null => return error JsonErr.InvalidEscape,
+    };
+    let d2 = decode_hex4_digit(builtin.mem.raw_read<u8>(p.wrapping_add(2usize))) match {
+        v? => v,
+        null => return error JsonErr.InvalidEscape,
+    };
+    let d3 = decode_hex4_digit(builtin.mem.raw_read<u8>(p.wrapping_add(3usize))) match {
+        v? => v,
+        null => return error JsonErr.InvalidEscape,
+    };
+    d0.wrapping_shl(12u32)
+        .wrapping_add(d1.wrapping_shl(8u32))
+        .wrapping_add(d2.wrapping_shl(4u32))
+        .wrapping_add(d3)
 }
 
-fn parse_value_from_token(
-    first_tok: JsonToken,
-    scanner: *JsonScanner,
-    doc: *JsonDoc<.A = A, .allocator = alloc>,
+struct DomCursors {
+    nodes_base: usize,
+    nodes_len: usize,
+    nodes_cap: usize,
+    entries_base: usize,
+    entries_len: usize,
+    entries_cap: usize,
+    items_base: usize,
+    items_len: usize,
+    items_cap: usize,
+    slab_base: usize,
+    slab_len: usize,
+    slab_cap: usize,
+    overflowed: bool,
+}
+
+fn push_node_fast(cur: *DomCursors, node: CompactNode) -> u32 {
+    let idx = cur.nodes_len.*;
+    if idx >= cur.nodes_cap.* {
+        cur.overflowed.* = true;
+        return 0u32;
+    }
+    unsafe {
+        builtin.mem.raw_write<CompactNode>(cur.nodes_base.*.wrapping_add(idx.wrapping_shl(4u32)), node);
+    }
+    cur.nodes_len.* = idx.wrapping_add(1usize);
+    idx.as(u64)'bitvec[0..32].as(u32)
+}
+
+unsafe fn push_utf8_cp_dom(cur: *DomCursors, cp: u32) {
+    if cur.slab_cap.*.wrapping_sub(cur.slab_len.*) < 4usize {
+        cur.overflowed.* = true;
+        return;
+    }
+    let dst = cur.slab_base.*.wrapping_add(cur.slab_len.*);
+    if cp <= 127u32 {
+        builtin.mem.raw_write<u8>(dst, cp'bitvec[0..7].as(u8));
+        cur.slab_len.* = cur.slab_len.*.wrapping_add(1usize);
+    } else if cp <= 2047u32 {
+        builtin.mem.raw_write<u8>(dst, 192u8.wrapping_add(cp'bitvec[6..11].as(u8)));
+        builtin.mem.raw_write<u8>(dst.wrapping_add(1usize), 128u8.wrapping_add(cp'bitvec[0..6].as(u8)));
+        cur.slab_len.* = cur.slab_len.*.wrapping_add(2usize);
+    } else if cp <= 65535u32 {
+        builtin.mem.raw_write<u8>(dst, 224u8.wrapping_add(cp'bitvec[12..16].as(u8)));
+        builtin.mem.raw_write<u8>(dst.wrapping_add(1usize), 128u8.wrapping_add(cp'bitvec[6..12].as(u8)));
+        builtin.mem.raw_write<u8>(dst.wrapping_add(2usize), 128u8.wrapping_add(cp'bitvec[0..6].as(u8)));
+        cur.slab_len.* = cur.slab_len.*.wrapping_add(3usize);
+    } else {
+        builtin.mem.raw_write<u8>(dst, 240u8.wrapping_add(cp'bitvec[18..21].as(u8)));
+        builtin.mem.raw_write<u8>(dst.wrapping_add(1usize), 128u8.wrapping_add(cp'bitvec[12..18].as(u8)));
+        builtin.mem.raw_write<u8>(dst.wrapping_add(2usize), 128u8.wrapping_add(cp'bitvec[6..12].as(u8)));
+        builtin.mem.raw_write<u8>(dst.wrapping_add(3usize), 128u8.wrapping_add(cp'bitvec[0..6].as(u8)));
+        cur.slab_len.* = cur.slab_len.*.wrapping_add(4usize);
+    }
+}
+
+fn parse_string_slow_dom(
+    p_ref: *usize,
+    end: usize,
+    cur: *DomCursors,
+) -> !JsonErr Tuple<u32, u32> {
+    var p = p_ref.*;
+    let slab_start = cur.slab_len.*;
+    while p < end {
+        let rem = end.wrapping_sub(p);
+        let clean = unsafe { simd.bytes.find_json_escape(p, rem) };
+        if clean > 0usize {
+            if cur.slab_cap.*.wrapping_sub(cur.slab_len.*) < clean {
+                cur.overflowed.* = true;
+                return (0u32, 0u32);
+            }
+            unsafe {
+                builtin.mem.copy_bytes_nonoverlapping(
+                    cur.slab_base.*.wrapping_add(cur.slab_len.*),
+                    p,
+                    clean,
+                );
+            }
+            cur.slab_len.* = cur.slab_len.*.wrapping_add(clean);
+            p = p.wrapping_add(clean);
+        }
+        if p >= end {
+            return error JsonErr.UnexpectedEof;
+        }
+        let b = unsafe { builtin.mem.raw_read<u8>(p) };
+        if b == 34u8 {
+            p_ref.* = p.wrapping_add(1usize);
+            let out_len = cur.slab_len.*.wrapping_sub(slab_start);
+            return (
+                slab_start.as(u64)'bitvec[0..32].as(u32),
+                out_len.as(u64)'bitvec[0..32].as(u32),
+            );
+        }
+        if b < 32u8 {
+            return error JsonErr.ControlCharInString;
+        }
+        -- b == '\\'
+        p = p.wrapping_add(1usize);
+        if p >= end {
+            return error JsonErr.InvalidEscape;
+        }
+        let esc = unsafe { builtin.mem.raw_read<u8>(p) };
+        p = p.wrapping_add(1usize);
+        if esc == 34u8 or esc == 92u8 or esc == 47u8 {
+            if cur.slab_cap.*.wrapping_sub(cur.slab_len.*) < 1usize {
+                cur.overflowed.* = true;
+                return (0u32, 0u32);
+            }
+            unsafe {
+                builtin.mem.raw_write<u8>(cur.slab_base.*.wrapping_add(cur.slab_len.*), esc);
+            }
+            cur.slab_len.* = cur.slab_len.*.wrapping_add(1usize);
+        } else if esc == 98u8 or esc == 102u8 or esc == 110u8 or esc == 114u8 or esc == 116u8 {
+            let decoded: u8 = if esc == 98u8 {
+                8u8
+            } else if esc == 102u8 {
+                12u8
+            } else if esc == 110u8 {
+                10u8
+            } else if esc == 114u8 {
+                13u8
+            } else {
+                9u8
+            };
+            if cur.slab_cap.*.wrapping_sub(cur.slab_len.*) < 1usize {
+                cur.overflowed.* = true;
+                return (0u32, 0u32);
+            }
+            unsafe {
+                builtin.mem.raw_write<u8>(cur.slab_base.*.wrapping_add(cur.slab_len.*), decoded);
+            }
+            cur.slab_len.* = cur.slab_len.*.wrapping_add(1usize);
+        } else if esc == 117u8 {
+            let u1 = unsafe { parse_hex4_dom(p, end) }!;
+            p = p.wrapping_add(4usize);
+            if u1 >= 0xDC00u32 and u1 <= 0xDFFFu32 {
+                return error JsonErr.InvalidSurrogate;
+            }
+            if u1 >= 0xD800u32 and u1 <= 0xDBFFu32 {
+                if end.wrapping_sub(p) < 6usize
+                    or unsafe { builtin.mem.raw_read<u8>(p) } != 92u8
+                    or unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(1usize)) } != 117u8
+                {
+                    return error JsonErr.InvalidSurrogate;
+                }
+                p = p.wrapping_add(2usize);
+                let u2 = unsafe { parse_hex4_dom(p, end) }!;
+                p = p.wrapping_add(4usize);
+                if u2 < 0xDC00u32 or u2 > 0xDFFFu32 {
+                    return error JsonErr.InvalidSurrogate;
+                }
+                let cp = 0x10000u32
+                    .wrapping_add(u1.wrapping_sub(0xD800u32).wrapping_shl(10u32))
+                    .wrapping_add(u2.wrapping_sub(0xDC00u32));
+                unsafe { push_utf8_cp_dom(cur, cp); }
+                if cur.overflowed.* {
+                    return (0u32, 0u32);
+                }
+            } else {
+                unsafe { push_utf8_cp_dom(cur, u1); }
+                if cur.overflowed.* {
+                    return (0u32, 0u32);
+                }
+            }
+        } else {
+            return error JsonErr.InvalidEscape;
+        }
+    }
+    error JsonErr.UnexpectedEof
+}
+
+{-
+    Fast AVX-512/AVX2 64-byte single-shot JSON string scanner & copy directly
+    into `string_slab`. `p_ref.*` points to the first byte AFTER the opening `"`.
+    Returns packed `u64`: high 32 bits = `start`, low 32 bits = `len` (zero `sret`).
+-}
+fn parse_string_dom(
+    p_ref: *usize,
+    end: usize,
+    cur: *DomCursors,
+) -> !JsonErr u64 {
+    let p = p_ref.*;
+    let slab_len = cur.slab_len.*;
+    if end.wrapping_sub(p) >= 64usize and cur.slab_cap.*.wrapping_sub(slab_len) >= 64usize {
+        let m = unsafe { simd.bytes.find_json_escape_mask_64(p) };
+        if m != 0u64 {
+            let idx = m.trailing_zeros().as(usize);
+            let hit = unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(idx)) };
+            if hit == 34u8 {
+                let dst = cur.slab_base.*.wrapping_add(slab_len);
+                unsafe {
+                    if idx <= 8usize {
+                        builtin.mem.raw_write_unaligned<u64>(dst, builtin.mem.raw_read_unaligned<u64>(p));
+                    } else if idx <= 16usize {
+                        builtin.mem.raw_write_unaligned<u64>(dst, builtin.mem.raw_read_unaligned<u64>(p));
+                        builtin.mem.raw_write_unaligned<u64>(
+                            dst.wrapping_add(8usize),
+                            builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(8usize)),
+                        );
+                    } else if idx <= 32usize {
+                        builtin.mem.raw_write_unaligned<u64>(dst, builtin.mem.raw_read_unaligned<u64>(p));
+                        builtin.mem.raw_write_unaligned<u64>(
+                            dst.wrapping_add(8usize),
+                            builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(8usize)),
+                        );
+                        builtin.mem.raw_write_unaligned<u64>(
+                            dst.wrapping_add(16usize),
+                            builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(16usize)),
+                        );
+                        builtin.mem.raw_write_unaligned<u64>(
+                            dst.wrapping_add(24usize),
+                            builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(24usize)),
+                        );
+                    } else {
+                        builtin.mem.copy_bytes_nonoverlapping(dst, p, idx);
+                    }
+                }
+                cur.slab_len.* = slab_len.wrapping_add(idx);
+                p_ref.* = p.wrapping_add(idx).wrapping_add(1usize);
+                return builtin.math.bit_or(slab_len.as(u64).wrapping_shl(32u32), idx.as(u64));
+            }
+            if hit < 32u8 {
+                return error JsonErr.ControlCharInString;
+            }
+        }
+    }
+    let (s_start, s_len) = parse_string_slow_dom(p_ref, end, cur)!;
+    builtin.math.bit_or(s_start.as(u64).wrapping_shl(32u32), s_len.as(u64))
+}
+
+{-
+    Non-recursive leaf value parser (numbers via 32-bit SWAR fast paths,
+    strings via AVX-512 single-shot copy, bool/null via 4-byte SWAR).
+    Returns `null` only for container openers (`{` or `[`).
+-}
+fn parse_dom_leaf(
+    b: u8,
+    p_in: usize,
+    end: usize,
+    cur: *DomCursors,
+    p_ref: *usize,
+) -> !JsonErr ?u32 {
+    -- Number value (`-` or `0`..`9`): single-pass SWAR int/float parser
+    if b == 45u8 or b.wrapping_sub(48u8) <= 9u8 {
+        let (is_float, bits, next_p) = unsafe { parse_json_number_dom(p_in, end) } match {
+            ok! => ok,
+            error _ => return error JsonErr.InvalidNumber,
+        };
+        p_ref.* = next_p;
+        let tag = if is_float { TAG_FLOAT } else { TAG_INT };
+        return push_node_fast(cur, CompactNode { payload: bits, aux: 0u32, tag: tag });
+    }
+
+    -- String value
+    if b == 34u8 {
+        p_ref.* = p_in.wrapping_add(1usize);
+        let packed = parse_string_dom(p_ref, end, cur)!;
+        if cur.overflowed.* {
+            return 0u32;
+        }
+        let s_start = packed.wrapping_shr(32u32);
+        let s_len = packed'bitvec[0..32].as(u32);
+        return push_node_fast(cur, CompactNode { payload: s_start, aux: s_len, tag: TAG_STRING });
+    }
+
+    -- Container opener: defer to `parse_value_dom`
+    if b == 123u8 or b == 91u8 {
+        return null;
+    }
+
+    -- `true`
+    if b == 116u8 {
+        if end.wrapping_sub(p_in) >= 4usize and unsafe { builtin.mem.raw_read_unaligned<u32>(p_in) } == 0x65757274u32 {
+            p_ref.* = p_in.wrapping_add(4usize);
+            return push_node_fast(cur, CompactNode { payload: 1u64, aux: 0u32, tag: TAG_BOOL });
+        }
+        return error JsonErr.UnexpectedToken;
+    }
+
+    -- `false`
+    if b == 102u8 {
+        if end.wrapping_sub(p_in) >= 5usize
+            and unsafe { builtin.mem.raw_read_unaligned<u32>(p_in) } == 0x736C6166u32
+            and unsafe { builtin.mem.raw_read<u8>(p_in.wrapping_add(4usize)) } == 101u8
+        {
+            p_ref.* = p_in.wrapping_add(5usize);
+            return push_node_fast(cur, CompactNode { payload: 0u64, aux: 0u32, tag: TAG_BOOL });
+        }
+        return error JsonErr.UnexpectedToken;
+    }
+
+    -- `null`
+    if b == 110u8 {
+        if end.wrapping_sub(p_in) >= 4usize and unsafe { builtin.mem.raw_read_unaligned<u32>(p_in) } == 0x6C6C756Eu32 {
+            p_ref.* = p_in.wrapping_add(4usize);
+            return push_node_fast(cur, CompactNode { payload: 0u64, aux: 0u32, tag: TAG_NULL });
+        }
+        return error JsonErr.UnexpectedToken;
+    }
+
+    error JsonErr.UnexpectedToken
+}
+
+fn parse_value_dom(
+    p_ref: *usize,
+    end: usize,
+    cur: *DomCursors,
+    tmp_items: *Vec<u32>,
+    tmp_entries: *Vec<CompactEntry>,
     depth: usize,
     max_depth: usize,
-) -> ![AllocErr, JsonErr] JsonNodeId
+) -> ![AllocErr, JsonErr] u32 {
+    var p = p_ref.*;
+    if p < end and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+        p = unsafe { skip_ws_dom(p, end) };
+    }
+    if p >= end {
+        return error JsonErr.UnexpectedEof;
+    }
+    let b = unsafe { builtin.mem.raw_read<u8>(p) };
+
+    -- Fast non-recursive leaf dispatch
+    parse_dom_leaf(b, p, end, cur, p_ref)! match {
+        leaf_id? => return leaf_id,
+        null => {},
+    }
+
+    -- Object `{ ... }`
+    if b == 123u8 {
+        if depth >= max_depth {
+            return error JsonErr.DepthLimitExceeded;
+        }
+        p = p.wrapping_add(1usize);
+        if p < end and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            p = unsafe { skip_ws_dom(p, end) };
+        }
+        if p >= end {
+            return error JsonErr.UnexpectedEof;
+        }
+        if unsafe { builtin.mem.raw_read<u8>(p) } == 125u8 {
+            p_ref.* = p.wrapping_add(1usize);
+            return push_node_fast(cur, CompactNode.object_node(cur.entries_len.*, 0usize));
+        }
+        let next_depth = depth.wrapping_add(1usize);
+        let frame_base = tmp_entries.len();
+        while true {
+            if p >= end {
+                return error JsonErr.UnexpectedEof;
+            }
+            if unsafe { builtin.mem.raw_read<u8>(p) } != 34u8 {
+                return error JsonErr.UnexpectedToken;
+            }
+            p_ref.* = p.wrapping_add(1usize);
+            let k_packed = parse_string_dom(p_ref, end, cur)!;
+            if cur.overflowed.* {
+                return 0u32;
+            }
+            let k_start = k_packed.wrapping_shr(32u32)'bitvec[0..32].as(u32);
+            let k_len = k_packed'bitvec[0..32].as(u32);
+            p = p_ref.*;
+            if p < end and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+                p = unsafe { skip_ws_dom(p, end) };
+            }
+            if p >= end {
+                return error JsonErr.UnexpectedEof;
+            }
+            if unsafe { builtin.mem.raw_read<u8>(p) } != 58u8 {
+                return error JsonErr.UnexpectedToken;
+            }
+            p = p.wrapping_add(1usize);
+            if p < end and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+                p = unsafe { skip_ws_dom(p, end) };
+            }
+            if p >= end {
+                return error JsonErr.UnexpectedEof;
+            }
+            let vb = unsafe { builtin.mem.raw_read<u8>(p) };
+            let val_idx = parse_dom_leaf(vb, p, end, cur, p_ref)! match {
+                lid? => lid,
+                null => {
+                    p_ref.* = p;
+                    parse_value_dom(p_ref, end, cur, tmp_items, tmp_entries, next_depth, max_depth)!
+                },
+            };
+            if cur.overflowed.* {
+                return 0u32;
+            }
+            tmp_entries.push(CompactEntry.new(k_start, k_len, val_idx))!;
+            p = p_ref.*;
+            if p < end and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+                p = unsafe { skip_ws_dom(p, end) };
+            }
+            if p >= end {
+                return error JsonErr.UnexpectedEof;
+            }
+            let sep = unsafe { builtin.mem.raw_read<u8>(p) };
+            if sep == 44u8 {
+                p = p.wrapping_add(1usize);
+                if p < end and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+                    p = unsafe { skip_ws_dom(p, end) };
+                }
+            } else if sep == 125u8 {
+                p_ref.* = p.wrapping_add(1usize);
+                break;
+            } else {
+                return error JsonErr.UnexpectedToken;
+            }
+        }
+        let count = tmp_entries.len().wrapping_sub(frame_base);
+        let dst_start = cur.entries_len.*;
+        if cur.entries_cap.*.wrapping_sub(dst_start) < count {
+            cur.overflowed.* = true;
+            return 0u32;
+        }
+        unsafe {
+            builtin.mem.copy_bytes_nonoverlapping(
+                cur.entries_base.*.wrapping_add(dst_start.wrapping_mul(12usize)),
+                tmp_entries.as_addr().wrapping_add(frame_base.wrapping_mul(12usize)),
+                count.wrapping_mul(12usize),
+            );
+            tmp_entries.set_len(frame_base);
+        }
+        cur.entries_len.* = dst_start.wrapping_add(count);
+        return push_node_fast(cur, CompactNode.object_node(dst_start, count));
+    }
+
+    -- Array `[ ... ]`
+    if depth >= max_depth {
+        return error JsonErr.DepthLimitExceeded;
+    }
+    p = p.wrapping_add(1usize);
+    if p < end and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+        p = unsafe { skip_ws_dom(p, end) };
+    }
+    if p >= end {
+        return error JsonErr.UnexpectedEof;
+    }
+    if unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+        p_ref.* = p.wrapping_add(1usize);
+        return push_node_fast(cur, CompactNode.array_node(cur.items_len.*, 0usize));
+    }
+    let next_depth = depth.wrapping_add(1usize);
+    let frame_base = tmp_items.len();
+    while true {
+        let eb = unsafe { builtin.mem.raw_read<u8>(p) };
+        let elem_idx = parse_dom_leaf(eb, p, end, cur, p_ref)! match {
+            lid? => lid,
+            null => {
+                p_ref.* = p;
+                parse_value_dom(p_ref, end, cur, tmp_items, tmp_entries, next_depth, max_depth)!
+            },
+        };
+        if cur.overflowed.* {
+            return 0u32;
+        }
+        tmp_items.push(elem_idx)!;
+        p = p_ref.*;
+        if p < end and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            p = unsafe { skip_ws_dom(p, end) };
+        }
+        if p >= end {
+            return error JsonErr.UnexpectedEof;
+        }
+        let sep = unsafe { builtin.mem.raw_read<u8>(p) };
+        if sep == 44u8 {
+            p = p.wrapping_add(1usize);
+            if p < end and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+                p = unsafe { skip_ws_dom(p, end) };
+            }
+            if p >= end or unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+                return error JsonErr.UnexpectedToken;
+            }
+        } else if sep == 93u8 {
+            p_ref.* = p.wrapping_add(1usize);
+            break;
+        } else {
+            return error JsonErr.UnexpectedToken;
+        }
+    }
+    let count = tmp_items.len().wrapping_sub(frame_base);
+    let dst_start = cur.items_len.*;
+    if cur.items_cap.*.wrapping_sub(dst_start) < count {
+        cur.overflowed.* = true;
+        return 0u32;
+    }
+    unsafe {
+        builtin.mem.copy_bytes_nonoverlapping(
+            cur.items_base.*.wrapping_add(dst_start.wrapping_shl(2u32)),
+            tmp_items.as_addr().wrapping_add(frame_base.wrapping_shl(2u32)),
+            count.wrapping_shl(2u32),
+        );
+        tmp_items.set_len(frame_base);
+    }
+    cur.items_len.* = dst_start.wrapping_add(count);
+    push_node_fast(cur, CompactNode.array_node(dst_start, count))
+}
+
+fn parse_json_with_caps(
+    base: usize,
+    end: usize,
+    max_depth: usize,
+    cap_nodes: usize,
+    cap_entries: usize,
+    cap_items: usize,
+    cap_slab: usize,
+) -> ![AllocErr, JsonErr] ?JsonDoc<.A = A, .allocator = allocator>
 where
-    A: Type,
+    .A: Type = DefaultAllocator,
     requires A :- Allocator,
-    quote alloc: lift *A,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
-    first_tok match {
-        .null_lit => doc.push_node(JsonNode.null_val),
-        .bool_lit(b) => doc.push_node(JsonNode.bool_val(b)),
-        .number_raw(raw) => {
-            let num = parse_number_node(raw)!;
-            doc.push_node(num)
-        },
-        .string_raw(raw) => {
-            let sp = unescape_into_doc(raw, doc)!;
-            doc.push_node(JsonNode.string_val(sp))
-        },
-        .lbracket => {
-            if depth >= max_depth {
-                return error JsonErr.DepthLimitExceeded;
-            }
-            let next_depth = depth.wrapping_add(1usize);
-            var items = Vec<JsonNodeId, .A = A, .allocator = alloc>.new();
+    var nodes = Vec<CompactNode, .A = A, .allocator = allocator>.with_capacity(cap_nodes)!;
+    var entries = Vec<CompactEntry, .A = A, .allocator = allocator>.with_capacity(cap_entries)!;
+    var items = Vec<u32, .A = A, .allocator = allocator>.with_capacity(cap_items)!;
+    var slab = Vec<u8, .A = A, .allocator = allocator>.with_capacity(cap_slab)!;
 
-            let tok = scanner.next_token()!;
-            if tok matches JsonToken.rbracket {
-                let (start, count) = doc.push_array_items(items.ref.as_slice())!;
-                return doc.push_node(JsonNode.array_val(start, count));
-            }
+    -- Reusable DefaultAllocator scratch stacks (freed on return, zero Arena leak)
+    var tmp_items = Vec<u32>.with_capacity(if cap_items < 256usize { cap_items } else { 256usize })!;
+    var tmp_entries = Vec<CompactEntry>.with_capacity(if cap_entries < 64usize { cap_entries } else { 64usize })!;
 
-            let first_elem = parse_value_from_token(tok, scanner, doc, next_depth, max_depth)!;
-            items.ref.push(first_elem)!;
+    var cur = DomCursors {
+        nodes_base: nodes.ref.as_addr(),
+        nodes_len: 0usize,
+        nodes_cap: nodes.ref.capacity(),
+        entries_base: entries.ref.as_addr(),
+        entries_len: 0usize,
+        entries_cap: entries.ref.capacity(),
+        items_base: items.ref.as_addr(),
+        items_len: 0usize,
+        items_cap: items.ref.capacity(),
+        slab_base: slab.ref.as_addr(),
+        slab_len: 0usize,
+        slab_cap: slab.ref.capacity(),
+        overflowed: false,
+    };
 
-            while true {
-                let sep = scanner.next_token()!;
-                sep match {
-                    .rbracket => break,
-                    .comma => {
-                        let elem_tok = scanner.next_token()!;
-                        if (elem_tok matches JsonToken.rbracket) or (elem_tok matches JsonToken.eof) {
-                            return error JsonErr.UnexpectedToken;
-                        }
-                        let elem = parse_value_from_token(elem_tok, scanner, doc, next_depth, max_depth)!;
-                        items.ref.push(elem)!;
-                    },
-                    .eof => return error JsonErr.UnexpectedEof,
-                    _ => return error JsonErr.UnexpectedToken,
-                }
-            }
+    var p = base;
+    let root_idx = parse_value_dom(p.ref, end, cur.ref, tmp_items.ref, tmp_entries.ref, 0usize, max_depth)!;
+    if cur.overflowed {
+        return null;
+    }
 
-            let (start, count) = doc.push_array_items(items.ref.as_slice())!;
-            doc.push_node(JsonNode.array_val(start, count))
-        },
-        .lbrace => {
-            if depth >= max_depth {
-                return error JsonErr.DepthLimitExceeded;
-            }
-            let next_depth = depth.wrapping_add(1usize);
-            var entries = Vec<JsonEntry, .A = A, .allocator = alloc>.new();
+    if p < end and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+        p = unsafe { skip_ws_dom(p, end) };
+    }
+    if p < end {
+        return error JsonErr.TrailingCharacters;
+    }
 
-            let tok = scanner.next_token()!;
-            if tok matches JsonToken.rbrace {
-                let (start, count) = doc.push_object_entries(entries.ref.as_slice())!;
-                return doc.push_node(JsonNode.object_val(start, count));
-            }
+    unsafe {
+        nodes.ref.set_len(cur.nodes_len);
+        entries.ref.set_len(cur.entries_len);
+        items.ref.set_len(cur.items_len);
+        slab.ref.set_len(cur.slab_len);
+    }
+    let string_slab = unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(slab) };
 
-            var key_tok = tok;
-            while true {
-                let raw_key = key_tok match {
-                    .string_raw(s) => s,
-                    .eof => return error JsonErr.UnexpectedEof,
-                    _ => return error JsonErr.UnexpectedToken,
-                };
-                let key_span = unescape_into_doc(raw_key, doc)!;
-
-                let colon_tok = scanner.next_token()!;
-                colon_tok match {
-                    .colon => {},
-                    .eof => return error JsonErr.UnexpectedEof,
-                    _ => return error JsonErr.UnexpectedToken,
-                }
-
-                let val_tok = scanner.next_token()!;
-                let val_id = parse_value_from_token(val_tok, scanner, doc, next_depth, max_depth)!;
-                entries.ref.push(JsonEntry.new(key_span, val_id))!;
-
-                let sep = scanner.next_token()!;
-                sep match {
-                    .rbrace => break,
-                    .comma => {
-                        key_tok = scanner.next_token()!;
-                    },
-                    .eof => return error JsonErr.UnexpectedEof,
-                    _ => return error JsonErr.UnexpectedToken,
-                }
-            }
-
-            let (start, count) = doc.push_object_entries(entries.ref.as_slice())!;
-            doc.push_node(JsonNode.object_val(start, count))
-        },
-        .eof => error JsonErr.UnexpectedEof,
-        _ => error JsonErr.UnexpectedToken,
+    JsonDoc<.A = A, .allocator = allocator> {
+        nodes: nodes,
+        string_slab: string_slab,
+        array_items: items,
+        object_entries: entries,
+        root: JsonNodeId.new(root_idx.as(usize)),
     }
 }
 
@@ -849,17 +1757,41 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    var scanner = JsonScanner.new(input);
-    var doc = JsonDoc<.A = A, .allocator = allocator>.new_empty();
+    let base = str_raw_addr(input);
+    let len = input.len();
+    let end = base.wrapping_add(len);
 
-    let first_tok = scanner.ref.next_token()!;
-    let root_id = parse_value_from_token(first_tok, scanner.ref, doc.ref, 0usize, max_depth)!;
-    doc.ref.set_root(root_id);
+    -- Single SIMD pre-pass (~35 GB/s on AVX-512) gives tight mathematical upper
+    -- bounds so all four DOM buffers allocate once with zero reallocations.
+    let (max_nodes, max_entries, max_items, max_str) =
+        unsafe { simd.bytes.count_json_structure(base, len) };
+    let slab_cap_init = if max_str > 0usize { max_str.wrapping_add(64usize) } else { 0usize };
 
-    let trailing = scanner.ref.next_token()!;
-    trailing match {
-        .eof => doc,
-        _ => error JsonErr.TrailingCharacters,
+    parse_json_with_caps<.A = A, .allocator = allocator>(
+        base,
+        end,
+        max_depth,
+        max_nodes,
+        max_entries,
+        max_items,
+        slab_cap_init,
+    )! match {
+        doc? => doc,
+        null => {
+            -- Rare malformed-input retry with provably un-overflowable bounds.
+            parse_json_with_caps<.A = A, .allocator = allocator>(
+                base,
+                end,
+                max_depth,
+                len.wrapping_add(1usize),
+                len,
+                len,
+                len.wrapping_add(64usize),
+            )! match {
+                doc2? => doc2,
+                null => error JsonErr.UnexpectedToken,
+            }
+        },
     }
 }
 
@@ -889,11 +1821,11 @@ impl Deserialize<.json> for JsonDoc {
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
+        if not unsafe { simd.bytes.validate_utf8(input.as_addr(), input.len()) } {
+            return error DeserializeErr.InvalidUtf8;
+        }
         var bytes = input;
-        let text = builtin.text.from_utf8(bytes.ref) match {
-            s! => s,
-            error _ => return error DeserializeErr.InvalidUtf8,
-        };
+        let text = unsafe { builtin.text.from_utf8_unchecked(bytes.ref) };
         parse_json(text) match {
             doc! => doc,
             error e => error e.to_deserialize_err(),

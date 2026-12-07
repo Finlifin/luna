@@ -315,45 +315,6 @@ pub pure comptime fn struct_can_swar_fast(
 -- Unchecked raw-buffer scalar writer for fixed-budget struct fast path
 -- ============================================================================
 
-pub unsafe fn write_fixed_scalar_unchecked(dst: usize, ptr: *T) -> !SerializeErr usize where T {
-    inline when {
-        Type.predicates.eq(T, f64) => {
-            let v = ptr.*;
-            if not builtin.math.isfinite(v) {
-                return error SerializeErr.InvalidValue;
-            }
-            write_f64_raw(dst, v)
-        },
-        Type.predicates.eq(T, f32) => {
-            let v = ptr.*.as(f64);
-            if not builtin.math.isfinite(v) {
-                return error SerializeErr.InvalidValue;
-            }
-            write_f64_raw(dst, v)
-        },
-        Type.predicates.eq(T, u64) => write_u64_raw(dst, ptr.*),
-        Type.predicates.eq(T, i64) => write_i64_raw(dst, ptr.*),
-        Type.predicates.eq(T, usize) => write_u64_raw(dst, ptr.*.as(u64)),
-        Type.predicates.eq(T, isize) => write_i64_raw(dst, ptr.*.as(i64)),
-        Type.predicates.eq(T, u32) => write_u32_raw(dst, ptr.*),
-        Type.predicates.eq(T, i32) => write_i32_raw(dst, ptr.*),
-        Type.predicates.eq(T, u16) => write_u32_raw(dst, ptr.*.as(u32)),
-        Type.predicates.eq(T, i16) => write_i32_raw(dst, ptr.*.as(i32)),
-        Type.predicates.eq(T, u8) => write_u32_raw(dst, ptr.*.as(u32)),
-        Type.predicates.eq(T, i8) => write_i32_raw(dst, ptr.*.as(i32)),
-        Type.predicates.eq(T, bool) => {
-            if ptr.* {
-                builtin.mem.raw_write_unaligned<u32>(dst, 0x65757274u32);
-                4usize
-            } else {
-                builtin.mem.raw_write_unaligned<u64>(dst, 0x65736C6166u64);
-                5usize
-            }
-        },
-        else => 0usize,
-    }
-}
-
 pub fn try_encode_fixed_scalar(
     fp: *T,
     p_ref: *usize,
@@ -443,45 +404,9 @@ where
     }
 }
 
-pub fn write_fixed_scalar_to_writer(
-    writer: *W,
-    ptr: *T,
-) -> ![SerializeErr, W.as(ByteWriter).Err] void
-where
-    T,
-    W :- ByteWriter,
-{
-    var scratch = Array<u8, 32>.from_repeat(0u8);
-    let addr = unsafe { builtin.mem.ptr_addr(scratch.ref) };
-    let n = unsafe { write_fixed_scalar_unchecked<T>(addr, ptr) }!;
-    unsafe { writer.write_raw_bytes(addr, n)!; }
-}
-
 -- ============================================================================
 -- Comptime-baked key & string framing writers
 -- ============================================================================
-
-pub fn write_baked_words2(
-    writer: *W,
-    w0: u64,
-    w1: u64,
-    total_len: usize,
-) -> ![SerializeErr, W.as(ByteWriter).Err] void
-where
-    W :- ByteWriter,
-{
-    let dst = sink_ensure_spare(writer, 16usize)!;
-    if dst != 0usize {
-        unsafe {
-            builtin.mem.raw_write_unaligned<u64>(dst, w0);
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(8usize), w1);
-            sink_advance(writer, total_len);
-        }
-        return;
-    }
-    sink_write_word_u64(writer, w0, 8usize)!;
-    sink_write_word_u64(writer, w1, total_len.wrapping_sub(8usize))!;
-}
 
 pub fn write_json_field_key(
     writer: *W,
@@ -582,115 +507,6 @@ pub fn fast_finish_opt(res: ![FastMissErr, DeserializeErr] FastAcc<T>) -> !Deser
     acc.val
 }
 
-pub fn decode_field_raw(
-    reader: *JsonRawReader,
-    depth: usize,
-    max_depth: usize,
-) -> !DeserializeErr T
-where
-    T: Type,
-    requires T :- JsonDecode,
-{
-    T.decode_json_raw(reader, depth, max_depth)
-}
-
-pub fn default_field_val() -> T
-where
-    T: Type,
-    requires T :- Default,
-{
-    T.default()
-}
-
-pub fn reader_match_key1(
-    reader: *JsonRawReader,
-    need_comma: bool,
-    word0: u64,
-    mask0: u64,
-    total_len: usize,
-) -> bool {
-    let e = reader.end_addr();
-    var p = reader.position();
-    if need_comma {
-        if p >= e {
-            return false;
-        }
-        let b = unsafe { builtin.mem.raw_read<u8>(p) };
-        if b != 44u8 {
-            if b > 32u8 {
-                return false;
-            }
-            reader.skip_ws();
-            p = reader.position();
-            if p >= e or unsafe { builtin.mem.raw_read<u8>(p) } != 44u8 {
-                return false;
-            }
-        }
-        p = p.wrapping_add(1usize);
-        reader.set_position(p);
-    }
-    if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
-        reader.skip_ws();
-        p = reader.position();
-    }
-    if e.wrapping_sub(p) < 8usize {
-        return false;
-    }
-    let a0 = unsafe { builtin.mem.raw_read_unaligned<u64>(p) };
-    if builtin.math.bit_and(a0, mask0) != word0 {
-        return false;
-    }
-    reader.set_position(p.wrapping_add(total_len));
-    true
-}
-
-pub fn reader_match_key2(
-    reader: *JsonRawReader,
-    need_comma: bool,
-    word0: u64,
-    word1: u64,
-    mask1: u64,
-    total_len: usize,
-) -> bool {
-    let e = reader.end_addr();
-    var p = reader.position();
-    if need_comma {
-        if p >= e {
-            return false;
-        }
-        let b = unsafe { builtin.mem.raw_read<u8>(p) };
-        if b != 44u8 {
-            if b > 32u8 {
-                return false;
-            }
-            reader.skip_ws();
-            p = reader.position();
-            if p >= e or unsafe { builtin.mem.raw_read<u8>(p) } != 44u8 {
-                return false;
-            }
-        }
-        p = p.wrapping_add(1usize);
-        reader.set_position(p);
-    }
-    if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
-        reader.skip_ws();
-        p = reader.position();
-    }
-    if e.wrapping_sub(p) < 16usize {
-        return false;
-    }
-    let a0 = unsafe { builtin.mem.raw_read_unaligned<u64>(p) };
-    if a0 != word0 {
-        return false;
-    }
-    let a1 = unsafe { builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(8usize)) };
-    if builtin.math.bit_and(a1, mask1) != word1 {
-        return false;
-    }
-    reader.set_position(p.wrapping_add(total_len));
-    true
-}
-
 pub fn reader_match_swar_key(
     reader: *JsonRawReader,
     need_comma: bool,
@@ -751,149 +567,8 @@ pub fn reader_match_swar_key(
     true
 }
 
-pub fn match_prefix_key1_exact(reader: *JsonRawReader, word0: u64) -> bool {
-    let p = reader.position();
-    if reader.end_addr().wrapping_sub(p) < 8usize
-        or unsafe { builtin.mem.raw_read_unaligned<u64>(p) } != word0
-    {
-        return false;
-    }
-    reader.set_position(p.wrapping_add(8usize));
-    true
-}
-
-pub fn match_prefix_key1(reader: *JsonRawReader, word0: u64, mask0: u64, total_len: usize) -> bool {
-    let p = reader.position();
-    if reader.end_addr().wrapping_sub(p) < 8usize
-        or builtin.math.bit_and(unsafe { builtin.mem.raw_read_unaligned<u64>(p) }, mask0) != word0
-    {
-        return false;
-    }
-    reader.set_position(p.wrapping_add(total_len));
-    true
-}
-
-pub fn match_prefix_key2(
-    reader: *JsonRawReader,
-    word0: u64,
-    word1: u64,
-    mask1: u64,
-    total_len: usize,
-) -> bool {
-    let p = reader.position();
-    if reader.end_addr().wrapping_sub(p) < 16usize
-        or unsafe { builtin.mem.raw_read_unaligned<u64>(p) } != word0
-        or builtin.math.bit_and(unsafe { builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(8usize)) }, mask1) != word1
-    {
-        return false;
-    }
-    reader.set_position(p.wrapping_add(total_len));
-    true
-}
-
-pub fn match_prefix_key3(
-    reader: *JsonRawReader,
-    word0: u64,
-    word1: u64,
-    word2: u64,
-    mask2: u64,
-    total_len: usize,
-) -> bool {
-    let p = reader.position();
-    if reader.end_addr().wrapping_sub(p) < 24usize
-        or unsafe { builtin.mem.raw_read_unaligned<u64>(p) } != word0
-        or unsafe { builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(8usize)) } != word1
-        or builtin.math.bit_and(unsafe { builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(16usize)) }, mask2) != word2
-    {
-        return false;
-    }
-    reader.set_position(p.wrapping_add(total_len));
-    true
-}
-
 pub fn wrap_fast_acc(v: T) -> ![FastMissErr, DeserializeErr] FastAcc<T> where T {
     FastAcc<T> { val: v }
-}
-
-pub fn fast_step_p1_exact(
-    prev: ![FastMissErr, DeserializeErr] FastAcc<PrevTuple>,
-    reader: *JsonRawReader,
-    word0: u64,
-    depth: usize,
-    max_depth: usize,
-) -> ![FastMissErr, DeserializeErr] FastAcc<meta.structs.TupleAppend(PrevTuple, FieldType)>
-where
-    FieldType: Type,
-    requires FieldType :- JsonDecode,
-    PrevTuple: Type,
-{
-    let prev_acc = prev!;
-    return error FastMissErr.Miss while not match_prefix_key1_exact(reader, word0);
-    let val = FieldType.decode_json_raw(reader, depth, max_depth)!;
-    wrap_fast_acc(meta.structs.tuple_append(prev_acc.val, val))
-}
-
-pub fn fast_step_p1(
-    prev: ![FastMissErr, DeserializeErr] FastAcc<PrevTuple>,
-    reader: *JsonRawReader,
-    word0: u64,
-    mask0: u64,
-    total_len: usize,
-    depth: usize,
-    max_depth: usize,
-) -> ![FastMissErr, DeserializeErr] FastAcc<meta.structs.TupleAppend(PrevTuple, FieldType)>
-where
-    FieldType: Type,
-    requires FieldType :- JsonDecode,
-    PrevTuple: Type,
-{
-    let prev_acc = prev!;
-    return error FastMissErr.Miss while not match_prefix_key1(reader, word0, mask0, total_len);
-    let val = FieldType.decode_json_raw(reader, depth, max_depth)!;
-    wrap_fast_acc(meta.structs.tuple_append(prev_acc.val, val))
-}
-
-pub fn fast_step_p2(
-    prev: ![FastMissErr, DeserializeErr] FastAcc<PrevTuple>,
-    reader: *JsonRawReader,
-    word0: u64,
-    word1: u64,
-    mask1: u64,
-    total_len: usize,
-    depth: usize,
-    max_depth: usize,
-) -> ![FastMissErr, DeserializeErr] FastAcc<meta.structs.TupleAppend(PrevTuple, FieldType)>
-where
-    FieldType: Type,
-    requires FieldType :- JsonDecode,
-    PrevTuple: Type,
-{
-    let prev_acc = prev!;
-    return error FastMissErr.Miss while not match_prefix_key2(reader, word0, word1, mask1, total_len);
-    let val = FieldType.decode_json_raw(reader, depth, max_depth)!;
-    wrap_fast_acc(meta.structs.tuple_append(prev_acc.val, val))
-}
-
-pub fn fast_step_p3(
-    prev: ![FastMissErr, DeserializeErr] FastAcc<PrevTuple>,
-    reader: *JsonRawReader,
-    word0: u64,
-    word1: u64,
-    word2: u64,
-    mask2: u64,
-    total_len: usize,
-    depth: usize,
-    max_depth: usize,
-) -> ![FastMissErr, DeserializeErr] FastAcc<meta.structs.TupleAppend(PrevTuple, FieldType)>
-where
-    FieldType: Type,
-    requires FieldType :- JsonDecode,
-    PrevTuple: Type,
-{
-    let prev_acc = prev!;
-    return error FastMissErr.Miss while not match_prefix_key3(reader, word0, word1, word2, mask2, total_len);
-    let val = FieldType.decode_json_raw(reader, depth, max_depth)!;
-    wrap_fast_acc(meta.structs.tuple_append(prev_acc.val, val))
 }
 
 pub fn fast_field_step(
@@ -1254,28 +929,6 @@ where
         v? => v,
         null => T.default_when_missing(),
     }
-}
-
-pub fn field_try_decode_inline(p: usize, e: usize, out: *T) -> usize
-where
-    T: Type,
-    requires T :- JsonDecode,
-{
-    T.try_decode_inline(p, e, unsafe { builtin.mem.ptr_addr<T>(out) })
-}
-
-pub fn field_decode_into(
-    reader: *JsonRawReader,
-    out: *T,
-    depth: usize,
-    max_depth: usize,
-) -> !DeserializeErr void
-where
-    T: Type,
-    requires T :- JsonDecode,
-{
-    let val = T.decode_json_raw(reader, depth, max_depth)!;
-    unsafe { builtin.mem.write<T>(out, val); }
 }
 
 pub fn match_prefix_p1_exact(p: *usize, e: usize, word0: u64) -> bool {
@@ -1838,10 +1491,9 @@ pub derive fn without_allocation for Serialize<.json> {
                                 if sink_is_raw<W>() {
                                     let is_fixed = try_encode_fixed_scalar(fp, p.ref)!;
                                     if not is_fixed {
-                                        const rem_budget: usize = struct_max_fixed_budget_from(field_names, field_attrs, i + 1);
                                         unsafe { sink_set_cur(writer, p); }
                                         fp.encode_json(writer)!;
-                                        p = sink_ensure_spare(writer, rem_budget)!;
+                                        p = sink_ensure_spare(writer, upfront_budget)!;
                                     }
                                 } else {
                                     fp.encode_json(writer)!;

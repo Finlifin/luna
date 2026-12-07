@@ -487,6 +487,21 @@ pub unsafe fn write_quoted_escaped_short_unchecked(dst: usize, src: usize, len: 
             dp = dp.wrapping_add(idx).wrapping_add(esc_n);
         }
     }
+    if s_end.wrapping_sub(sp) >= 4usize {
+        let w4 = builtin.mem.raw_read_unaligned<u32>(sp);
+        builtin.mem.raw_write_unaligned<u32>(dp, w4);
+        let m4 = builtin.math.bit_and(swar_escape_mask(w4.as(u64)), 0x80808080u64);
+        if m4 == 0u64 {
+            sp = sp.wrapping_add(4usize);
+            dp = dp.wrapping_add(4usize);
+        } else {
+            let idx = m4.trailing_zeros().as(usize).wrapping_shr(3u32);
+            let b = builtin.mem.raw_read<u8>(sp.wrapping_add(idx));
+            let esc_n = write_single_escape_raw(dp.wrapping_add(idx), b);
+            sp = sp.wrapping_add(idx).wrapping_add(1usize);
+            dp = dp.wrapping_add(idx).wrapping_add(esc_n);
+        }
+    }
     while sp < s_end {
         let b = builtin.mem.raw_read<u8>(sp);
         if b >= 32u8 and b != 34u8 and b != 92u8 {
