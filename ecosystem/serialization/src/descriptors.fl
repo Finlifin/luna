@@ -39,8 +39,31 @@ impl AsCell for SchemaField {
     }
 }
 
-impl SchemaField {
-    pub pure fn new(wire_name: str, required: bool, type_name: str) -> &(wire_name, type_name) Self {
+pub trait SchemaFieldOps {
+    spec fn wire_name_view(self) -> MemoryView {
+        empty_view()
+    }
+
+    spec fn type_name_view(self) -> MemoryView {
+        empty_view()
+    }
+
+    pure fn new(wire_name: str, required: bool, type_name: str) -> &(wire_name, type_name) Self;
+    pure fn wire_name(self) -> &Self.as(SchemaFieldOps).wire_name_view(self) str;
+    pure fn is_required(self) -> bool;
+    pure fn type_name(self) -> &Self.as(SchemaFieldOps).type_name_view(self) str;
+}
+
+impl SchemaFieldOps for SchemaField {
+    spec fn wire_name_view(self) -> MemoryView {
+        self
+    }
+
+    spec fn type_name_view(self) -> MemoryView {
+        self
+    }
+
+    pure fn new(wire_name: str, required: bool, type_name: str) -> &(wire_name, type_name) Self {
         SchemaField {
             wire_name: wire_name,
             required: required,
@@ -48,15 +71,44 @@ impl SchemaField {
         }
     }
 
-    pub pure fn wire_name(self) -> &self str {
+    pure fn wire_name(self) -> str {
         self.wire_name
     }
 
-    pub pure fn is_required(self) -> bool {
+    pure fn is_required(self) -> bool {
         self.required
     }
 
-    pub pure fn type_name(self) -> &self str {
+    pure fn type_name(self) -> str {
+        self.type_name
+    }
+}
+
+pub pure comptime trait ComptimeSchemaFieldOps {
+    pure comptime fn new(wire_name: str, required: bool, type_name: str) -> Self;
+    pure comptime fn wire_name(self) -> str;
+    pure comptime fn is_required(self) -> bool;
+    pure comptime fn type_name(self) -> str;
+}
+
+comptime impl ComptimeSchemaFieldOps for SchemaField {
+    pure comptime fn new(wire_name: str, required: bool, type_name: str) -> Self {
+        SchemaField {
+            wire_name: wire_name,
+            required: required,
+            type_name: type_name,
+        }
+    }
+
+    pure comptime fn wire_name(self) -> str {
+        self.wire_name
+    }
+
+    pure comptime fn is_required(self) -> bool {
+        self.required
+    }
+
+    pure comptime fn type_name(self) -> str {
         self.type_name
     }
 }

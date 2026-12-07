@@ -5,7 +5,14 @@
     metadata attributes.
 -}
 pub use comptime_traits.{ComptimeDeserialize, ComptimeSerialize}
-pub use descriptors.{SchemaDescriptor, SchemaField, SchemaKind, StreamStep}
+pub use descriptors.{
+    ComptimeSchemaFieldOps,
+    SchemaDescriptor,
+    SchemaField,
+    SchemaFieldOps,
+    SchemaKind,
+    StreamStep,
+}
 pub use errors.{DeserializeErr, SchemaErr, SerializeErr}
 pub use traits.{Deserialize, Schema, Serialize, StreamingSerialize, ZeroCopyDeserialize}
 
