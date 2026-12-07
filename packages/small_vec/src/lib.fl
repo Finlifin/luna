@@ -1,0 +1,355 @@
+{-
+    `lang.flurry.packages.small_vec` — Stack-first small-buffer-optimized
+    vector (`SmallVec<T, N>`) with overlapping inline/heap storage,
+    runtime-dependent allocator support, and zero-`AllocErr` default delivery.
+-}
+
+pub use small_vec.SmallVec;
+pub use traits.SmallVecIter;
+
+use std.mem.{AllocErr, ArenaAllocator, FixedBufferAllocator, Layout, RawBlock};
+use std.prelude.*;
+
+fn expect(cond: bool) {
+    assumes cond;
+}
+
+fn fail() -> NoReturn {
+    builtin.control.runtime_abort()
+}
+
+struct ZeroSized {}
+
+struct DropCounter {
+    id: u64,
+    counter_addr: usize,
+}
+
+impl Drop for DropCounter {
+    fn drop(*self) {
+        let addr = self.counter_addr.*;
+        if addr != 0usize {
+            let cur = unsafe { builtin.mem.raw_read<usize>(addr) };
+            unsafe {
+                builtin.mem.raw_write<usize>(addr, cur + 1usize);
+            }
+        }
+    }
+}
+
+test small_vec_compact_layout_and_inline_ops {
+    -- Verify inline stack capacity without heap spill
+    expect(SmallVec<u8, 16>.inline_capacity() == 16usize);
+    expect(SmallVec<u64, 4>.inline_capacity() == 4usize);
+
+    var sv = SmallVec<i64, 4>.new();
+    expect(sv.ref.is_empty());
+    expect(not sv.ref.is_spilled());
+    expect(sv.ref.capacity() == 4usize);
+    expect(SmallVec<i64, 4>.inline_capacity() == 4usize);
+
+    sv.ref.push(10i64);
+    sv.ref.push(20i64);
+    sv.ref.push(30i64);
+    sv.ref.push(40i64);
+    expect(sv.ref.len() == 4usize);
+    expect(not sv.ref.is_spilled());
+    expect(sv.ref.get(0usize) matches 10i64?);
+    expect(sv.ref.get(3usize) matches 40i64?);
+    expect(sv.ref.get(4usize) matches null);
+    expect(sv.ref.first() matches 10i64?);
+    expect(sv.ref.last() matches 40i64?);
+
+    let sl = sv.ref.as_slice();
+    expect(sl.len() == 4usize);
+    expect(sl.get(1usize) matches 20i64?);
+    expect(sl.get(2usize) matches 30i64?);
+
+    expect(sv.ref.set(1usize, 25i64));
+    expect(not sv.ref.set(9usize, 99i64));
+    expect(sv.ref.get(1usize) matches 25i64?);
+
+    expect(sv.ref.pop() matches 40i64?);
+    expect(sv.ref.len() == 3usize);
+    expect(not sv.ref.is_spilled());
+
+    -- Clone + Eq on inline SmallVec
+    let cloned = sv.as(Clone).clone();
+    expect(not cloned.ref.is_spilled());
+    expect(sv.ref.eq(cloned.ref));
+}
+
+test small_vec_spill_grow_and_shrink_back_inline {
+    var sv = SmallVec<u64, 4>.new();
+    var i: u64 = 0u64;
+    while i < 4u64 {
+        sv.ref.push(i * 10u64);
+        i = i + 1u64;
+    }
+    expect(not sv.ref.is_spilled());
+
+    -- 5th push triggers seamless spill to heap
+    sv.ref.push(40u64);
+    expect(sv.ref.is_spilled());
+    expect(sv.ref.len() == 5usize);
+    expect(sv.ref.capacity() >= 5usize);
+
+    var j: u64 = 5u64;
+    while j < 64u64 {
+        sv.ref.push(j * 10u64);
+        j = j + 1u64;
+    }
+    expect(sv.ref.len() == 64usize);
+    var k: usize = 0usize;
+    while k < 64usize {
+        let expected = (k'bitvec.as(u64)) * 10u64;
+        expect(sv.ref.get(k) matches expected?);
+        k = k + 1usize;
+    }
+
+    -- Clone + Eq on spilled SmallVec
+    let cloned = sv.as(Clone).clone();
+    expect(cloned.ref.is_spilled());
+    expect(sv.ref.eq(cloned.ref));
+
+    -- Truncate back to <= N and shrink_to_fit re-inlines!
+    sv.ref.truncate(3usize);
+    expect(sv.ref.len() == 3usize);
+    expect(sv.ref.is_spilled());
+    sv.ref.shrink_to_fit();
+    expect(not sv.ref.is_spilled());
+    expect(sv.ref.capacity() == 4usize);
+    expect(sv.ref.get(0usize) matches 0u64?);
+    expect(sv.ref.get(1usize) matches 10u64?);
+    expect(sv.ref.get(2usize) matches 20u64?);
+}
+
+test small_vec_non_copy_strings_and_drop_safety {
+    var dropped: usize = 0usize;
+    let counter_addr = unsafe { builtin.mem.ptr_addr<usize>(dropped.ref) };
+
+    -- Inline drop test (no spill)
+    do {
+        var inline_sv = SmallVec<DropCounter, 4>.new();
+        inline_sv.ref.push(DropCounter { id: 1u64, counter_addr: counter_addr });
+        inline_sv.ref.push(DropCounter { id: 2u64, counter_addr: counter_addr });
+        inline_sv.ref.push(DropCounter { id: 3u64, counter_addr: counter_addr });
+        expect(not inline_sv.ref.is_spilled());
+        expect(dropped == 0usize);
+    };
+    expect(dropped == 3usize);
+
+    -- Spill + truncate + pop + drop test
+    dropped = 0usize;
+    do {
+        var spilled_sv = SmallVec<DropCounter, 2>.new();
+        spilled_sv.ref.push(DropCounter { id: 1u64, counter_addr: counter_addr });
+        spilled_sv.ref.push(DropCounter { id: 2u64, counter_addr: counter_addr });
+        spilled_sv.ref.push(DropCounter { id: 3u64, counter_addr: counter_addr });
+        spilled_sv.ref.push(DropCounter { id: 4u64, counter_addr: counter_addr });
+        expect(spilled_sv.ref.is_spilled());
+        spilled_sv.ref.truncate(2usize);
+        expect(dropped == 2usize);
+        let popped = spilled_sv.ref.pop();
+        expect(popped matches _?);
+        expect(dropped == 3usize);
+    };
+    expect(dropped == 4usize);
+
+    -- Non-Copy String elements across inline -> spill -> eq -> shrink_to_fit
+    var words = SmallVec<String, 2>.new();
+    words.ref.push(String.from_str("alpha")! { _ => fail() });
+    words.ref.push(String.from_str("beta")! { _ => fail() });
+    expect(not words.ref.is_spilled());
+
+    words.ref.push(String.from_str("gamma")! { _ => fail() });
+    expect(words.ref.is_spilled());
+    expect(words.ref.len() == 3usize);
+
+    var words2 = SmallVec<String, 2>.new();
+    words2.ref.push(String.from_str("alpha")! { _ => fail() });
+    words2.ref.push(String.from_str("beta")! { _ => fail() });
+    words2.ref.push(String.from_str("gamma")! { _ => fail() });
+    expect(words.ref.eq(words2.ref));
+
+    let first_ok = words.ref.with_ref(0usize, |s| s.equals_str("alpha")) match {
+        v? => v,
+        null => false,
+    };
+    expect(first_ok);
+
+    let third = words.ref.pop() match {
+        s? => s,
+        null => fail(),
+    };
+    expect(third.ref.equals_str("gamma"));
+    words.ref.shrink_to_fit();
+    expect(not words.ref.is_spilled());
+    expect(words.ref.len() == 2usize);
+}
+
+test small_vec_zst_and_insert_remove_extend {
+    -- ZST never allocates or spills
+    var zsts = SmallVec<ZeroSized, 2>.new();
+    var z: usize = 0usize;
+    while z < 10usize {
+        zsts.ref.push(ZeroSized {});
+        z = z + 1usize;
+    }
+    expect(zsts.ref.len() == 10usize);
+    expect(not zsts.ref.is_spilled());
+    expect(zsts.ref.pop() matches _?);
+    expect(zsts.ref.len() == 9usize);
+
+    -- insert, remove, swap_remove, reverse, extend_from_slice
+    var v = SmallVec<u32, 3>.new();
+    v.ref.push(1u32);
+    v.ref.push(3u32);
+    expect(v.ref.insert(1usize, 2u32));
+    expect(not v.ref.is_spilled());
+    expect(v.ref.insert(3usize, 4u32));
+    expect(v.ref.is_spilled());
+    expect(v.ref.len() == 4usize);
+
+    expect(v.ref.remove(1usize) matches 2u32?);
+    expect(v.ref.get(0usize) matches 1u32?);
+    expect(v.ref.get(1usize) matches 3u32?);
+    expect(v.ref.get(2usize) matches 4u32?);
+
+    v.ref.reverse();
+    expect(v.ref.get(0usize) matches 4u32?);
+    expect(v.ref.get(1usize) matches 3u32?);
+    expect(v.ref.get(2usize) matches 1u32?);
+
+    var extra = SmallVec<u32, 4>.new();
+    extra.ref.push(10u32);
+    extra.ref.push(20u32);
+    v.ref.extend_from_slice(extra.ref.as_slice());
+    expect(v.ref.len() == 5usize);
+    expect(v.ref.get(3usize) matches 10u32?);
+    expect(v.ref.get(4usize) matches 20u32?);
+}
+
+test small_vec_arena_allocator_and_fixed_buffer_oom {
+    -- ArenaAllocator: inline pushes do 0 bytes of arena allocation; spill allocates in arena!
+    var arena = ArenaAllocator.new();
+    var av = SmallVec<u64, 4, .A = ArenaAllocator, .allocator = arena.ref>.new();
+    av.ref.push(1u64)! { _ => fail() };
+    av.ref.push(2u64)! { _ => fail() };
+    av.ref.push(3u64)! { _ => fail() };
+    av.ref.push(4u64)! { _ => fail() };
+    expect(not av.ref.is_spilled());
+    expect(arena.ref.total_allocated() == 0usize);
+
+    -- 5th push spills into ArenaAllocator
+    av.ref.push(5u64)! { _ => fail() };
+    expect(av.ref.is_spilled());
+    expect(arena.ref.total_allocated() > 0usize);
+    expect(av.ref.get(0usize) matches 1u64?);
+    expect(av.ref.get(4usize) matches 5u64?);
+
+    -- FixedBufferAllocator OOM test (returns AllocErr.OutOfMemory on spill)
+    var backing: Array<u8, 16> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    let raw_layout = Layout.new(16u64, 8u64) match { l? => l, null => fail() };
+    let block = RawBlock.from_raw_parts(unsafe { builtin.mem.ptr_addr<Array<u8, 16>>(backing.ref) }, raw_layout);
+    var fixed = FixedBufferAllocator.from_raw_block(block);
+    var fv = SmallVec<u64, 2, .A = FixedBufferAllocator, .allocator = fixed.ref>.new();
+    fv.ref.push(11u64)! { _ => fail() };
+    fv.ref.push(22u64)! { _ => fail() };
+    expect(not fv.ref.is_spilled());
+    -- 3rd push needs >= 4 * 8 = 32 bytes > 16 bytes -> OutOfMemory, vector stays intact!
+    let oom_res = fv.ref.push(33u64);
+    expect(oom_res.contains_err(AllocErr.OutOfMemory));
+    expect(not fv.ref.is_spilled());
+    expect(fv.ref.len() == 2usize);
+    expect(fv.ref.get(0usize) matches 11u64?);
+    expect(fv.ref.get(1usize) matches 22u64?);
+}
+
+test small_vec_into_iter_and_into_vec {
+    var sv = SmallVec<u64, 2>.new();
+    sv.ref.push(100u64);
+    sv.ref.push(200u64);
+    sv.ref.push(300u64);
+    expect(sv.ref.is_spilled());
+
+    let vec = sv.into_vec();
+    expect(vec.ref.len() == 3usize);
+    expect(vec.ref.get(0usize) matches 100u64?);
+    expect(vec.ref.get(1usize) matches 200u64?);
+    expect(vec.ref.get(2usize) matches 300u64?);
+
+    var sv2 = SmallVec<u64, 4>.new();
+    sv2.ref.push(1u64);
+    sv2.ref.push(2u64);
+    sv2.ref.push(3u64);
+    var sum: u64 = 0u64;
+    for x in sv2 {
+        sum = sum + x;
+    }
+    expect(sum == 6u64);
+
+    -- Early-break iterator Drop safety (both inline and spilled)
+    var dropped: usize = 0usize;
+    let counter_addr = unsafe { builtin.mem.ptr_addr<usize>(dropped.ref) };
+    do {
+        var it_inline = SmallVec<DropCounter, 4>.new();
+        it_inline.ref.push(DropCounter { id: 1u64, counter_addr: counter_addr });
+        it_inline.ref.push(DropCounter { id: 2u64, counter_addr: counter_addr });
+        it_inline.ref.push(DropCounter { id: 3u64, counter_addr: counter_addr });
+        for item in it_inline {
+            if item.id == 1u64 {
+                break;
+            }
+        }
+    };
+    expect(dropped == 3usize);
+
+    dropped = 0usize;
+    do {
+        var it_spilled = SmallVec<DropCounter, 1>.new();
+        it_spilled.ref.push(DropCounter { id: 1u64, counter_addr: counter_addr });
+        it_spilled.ref.push(DropCounter { id: 2u64, counter_addr: counter_addr });
+        it_spilled.ref.push(DropCounter { id: 3u64, counter_addr: counter_addr });
+        expect(it_spilled.ref.is_spilled());
+        for item in it_spilled {
+            if item.id == 1u64 {
+                break;
+            }
+        }
+    };
+    expect(dropped == 3usize);
+}
+
+test small_vec_with_capacity_zero_inline_and_mut_ops {
+    -- with_capacity <= N stays inline; > N starts spilled
+    var a = SmallVec<i32, 4>.with_capacity(3usize);
+    expect(not a.ref.is_spilled());
+    expect(a.ref.capacity() == 4usize);
+
+    var b = SmallVec<i32, 4>.with_capacity(10usize);
+    expect(b.ref.is_spilled());
+    expect(b.ref.capacity() == 10usize);
+
+    -- N == 0 edge case: empty is inline with cap 0, first push spills
+    var z = SmallVec<u64, 0>.new();
+    expect(not z.ref.is_spilled());
+    expect(z.ref.capacity() == 0usize);
+    z.ref.push(42u64);
+    expect(z.ref.is_spilled());
+    expect(z.ref.get(0usize) matches 42u64?);
+
+    -- swap, replace, swap_remove, Index / IndexMut
+    var v = SmallVec<i64, 4>.new();
+    v.ref.push(10i64);
+    v.ref.push(20i64);
+    v.ref.push(30i64);
+    expect(v.ref.swap(0usize, 2usize));
+    expect(v.ref.get(0usize) matches 30i64?);
+    expect(v.ref.get(2usize) matches 10i64?);
+    expect(v.ref.replace(1usize, 99i64) matches 20i64?);
+    expect(v.ref.swap_remove(0usize) matches 30i64?);
+    expect(v.ref.len() == 2usize);
+    expect(v.ref.get(0usize) matches 10i64?);
+    expect(v.ref.get(1usize) matches 99i64?);
+}

@@ -1,0 +1,19 @@
+{-
+    Package manifest for `lang.flurry.packages.thin_vec`.
+    Single-pointer-width (8-byte) growable vector (`ThinVec<T>`) with contiguous
+    inline `{len, cap}` header, shared static zero-alloc empty sentinel,
+    runtime-dependent allocator support, and zero-`AllocErr` default delivery.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "thin_vec",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Single-pointer-width (8-byte) ThinVec<T> with contiguous {len, cap} header, static zero-alloc empty sentinel, and runtime-dependent allocator support.",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
+}

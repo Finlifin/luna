@@ -1,0 +1,396 @@
+use layout.{compute_growth_cap, retire_value};
+use meta;
+use std.collections.Slice;
+use std.mem.{
+    AllocErr,
+    Allocator,
+    DecideAllocErr,
+    DefaultAllocator,
+    RawBlock,
+    deliver_alloc,
+};
+use tuple_schema.{SoaTupleCopy, SoaTupleRecord, TupleCol};
+
+{-
+    Purpose-built Tuple Struct-of-Arrays vector
+    `SoaTupleVec<Tuple<...Ts>, ARITY, .A, quote .allocator>` and its ergonomic
+    variadic comptime type constructor `SoaTuple<...Ts>()`.
+
+    Kept strictly separate from `SoaVec<T>` (struct SoA):
+    - Stores every tuple slot in its own contiguous aligned column inside a
+      single heap block (constant 24-byte header).
+    - Parameterizes `SoaTupleRecord<ARITY>` and `TupleCol<ARITY, IDX>` by
+      tuple arity so every arity/index pair resolves with zero ambiguity.
+    - Provides clean positional index-based column access (`col<0>()`,
+      `col_ptr<1>(row)`, `col_get<0>(row)`, `col_set<1>(row, val)`) with
+      full `Drop` safety for non-Copy tuple elements.
+-}
+pub struct SoaTupleVec
+where
+    Tup: Type,
+    ARITY: usize,
+    requires Type.predicates.is_tuple(Tup),
+    requires Tup :- SoaTupleRecord<ARITY>,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    raw_addr: usize,
+    raw_len: usize,
+    raw_cap: usize,
+}
+
+{-
+    Ergonomic variadic type constructor for tuple SoA vectors:
+        `typealias PosSoa = SoaTuple<f32, f32, u64>();`
+-}
+pub comptime fn SoaTuple() -> Type
+where
+    ...Ts: meta.List<Type>,
+{
+    SoaTupleVec<Tuple<.Es = Ts>, meta.to_usize(Ts.length()), .A = DefaultAllocator, .allocator = DefaultAllocator.default>
+}
+
+fn dealloc_tuple_block(alloc: *A, addr: usize, cap: usize)
+where
+    Tup: Type,
+    ARITY: usize,
+    requires Tup :- SoaTupleRecord<ARITY>,
+    A: Type,
+    requires A :- Allocator,
+{
+    if addr == 0usize or cap == 0usize or Tup.as(SoaTupleRecord<ARITY>).tuple_is_all_zst() {
+        return;
+    }
+    let layout = Tup.as(SoaTupleRecord<ARITY>).tuple_block_layout(cap) match {
+        v? => v,
+        null => return,
+    };
+    unsafe {
+        alloc.deallocate(RawBlock.from_raw_parts(addr, layout));
+    }
+}
+
+impl Drop for SoaTupleVec<Tup, ARITY, .A = A, .allocator = alloc>
+where
+    Tup: Type,
+    ARITY: usize,
+    requires Type.predicates.is_tuple(Tup),
+    requires Tup :- SoaTupleRecord<ARITY>,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn drop(*self) {
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        let addr = self.raw_addr.*;
+        self.raw_len.* = 0usize;
+        self.raw_cap.* = 0usize;
+        self.raw_addr.* = 0usize;
+        Tup.as(SoaTupleRecord<ARITY>).tuple_drop_columns(addr, cap, 0usize, len);
+        dealloc_tuple_block<Tup, ARITY, A>(alloc, addr, cap);
+    }
+}
+
+impl SoaTupleVec<Tup, ARITY, .A = A, .allocator = alloc>
+where
+    Tup: Type,
+    ARITY: usize,
+    requires Type.predicates.is_tuple(Tup),
+    requires Tup :- SoaTupleRecord<ARITY>,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        SoaTupleVec<Tup, ARITY, .A = A, .allocator = alloc> {
+            raw_addr: 0usize,
+            raw_len: 0usize,
+            raw_cap: 0usize,
+        }
+    }
+
+    pub pure fn arity() -> usize {
+        ARITY
+    }
+
+    fn with_capacity_raw(capacity: usize) -> !AllocErr Self {
+        if capacity == 0usize or Tup.as(SoaTupleRecord<ARITY>).tuple_is_all_zst() {
+            return Self.new();
+        }
+        let layout = Tup.as(SoaTupleRecord<ARITY>).tuple_block_layout(capacity) match {
+            v? => v,
+            null => return error AllocErr.InvalidLayout,
+        };
+        let block = alloc.allocate(layout)!;
+        SoaTupleVec<Tup, ARITY, .A = A, .allocator = alloc> {
+            raw_addr: block.address(),
+            raw_len: 0usize,
+            raw_cap: capacity,
+        }
+    }
+
+    pub fn with_capacity(capacity: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.with_capacity_raw(capacity))
+    }
+
+    pub fn len(*self) -> usize {
+        self.raw_len.*
+    }
+
+    pub fn is_empty(*self) -> bool {
+        self.raw_len.* == 0usize
+    }
+
+    pub fn capacity(*self) -> usize {
+        if Tup.as(SoaTupleRecord<ARITY>).tuple_is_all_zst() {
+            return builtin.mem.usize_max();
+        }
+        self.raw_cap.*
+    }
+
+    fn reallocate_columns_raw(*self, new_cap: usize) -> !AllocErr void {
+        if Tup.as(SoaTupleRecord<ARITY>).tuple_is_all_zst() {
+            return;
+        }
+        let old_addr = self.raw_addr.*;
+        let old_cap = self.raw_cap.*;
+        let len = self.raw_len.*;
+        if new_cap == 0usize {
+            dealloc_tuple_block<Tup, ARITY, A>(alloc, old_addr, old_cap);
+            self.raw_addr.* = 0usize;
+            self.raw_cap.* = 0usize;
+            return;
+        }
+        let new_layout = Tup.as(SoaTupleRecord<ARITY>).tuple_block_layout(new_cap) match {
+            v? => v,
+            null => return error AllocErr.InvalidLayout,
+        };
+        let new_block = alloc.allocate(new_layout)!;
+        let new_addr = new_block.address();
+        Tup.as(SoaTupleRecord<ARITY>).tuple_copy_columns(new_addr, new_cap, old_addr, old_cap, len);
+        dealloc_tuple_block<Tup, ARITY, A>(alloc, old_addr, old_cap);
+        self.raw_addr.* = new_addr;
+        self.raw_cap.* = new_cap;
+    }
+
+    fn reserve_raw(*self, additional: usize) -> !AllocErr void {
+        let len = self.raw_len.*;
+        let required = builtin.mem.checked_add_usize(len, additional) match {
+            v? => v,
+            null => return error AllocErr.InvalidLayout,
+        };
+        if Tup.as(SoaTupleRecord<ARITY>).tuple_is_all_zst() or required <= self.raw_cap.* {
+            return;
+        }
+        let target = compute_growth_cap(self.raw_cap.*, required);
+        self.reallocate_columns_raw(target)
+    }
+
+    pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void {
+        deliver_alloc<alloc>(self.reserve_raw(additional))
+    }
+
+    fn shrink_to_fit_raw(*self) -> !AllocErr void {
+        if Tup.as(SoaTupleRecord<ARITY>).tuple_is_all_zst() {
+            return;
+        }
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if cap <= len {
+            return;
+        }
+        self.reallocate_columns_raw(len)
+    }
+
+    pub fn shrink_to_fit(*self) -> !DecideAllocErr(alloc) void {
+        deliver_alloc<alloc>(self.shrink_to_fit_raw())
+    }
+
+    pub fn push_raw(*self, value: Tup) -> !AllocErr void {
+        let len = self.raw_len.*;
+        let next_len = builtin.mem.checked_add_usize(len, 1usize) match {
+            v? => v,
+            null => {
+                retire_value(value);
+                return error AllocErr.InvalidLayout;
+            },
+        };
+        if not Tup.as(SoaTupleRecord<ARITY>).tuple_is_all_zst() and len >= self.raw_cap.* {
+            let target = compute_growth_cap(self.raw_cap.*, next_len);
+            self.reallocate_columns_raw(target) match {
+                _! => {},
+                error e => {
+                    retire_value(value);
+                    return error e;
+                },
+            };
+        }
+        Tup.as(SoaTupleRecord<ARITY>).tuple_scatter_row(self.raw_addr.*, self.raw_cap.*, len, value);
+        self.raw_len.* = next_len;
+    }
+
+    pub fn push(*self, value: Tup) -> !DecideAllocErr(alloc) void {
+        deliver_alloc<alloc>(self.push_raw(value))
+    }
+
+    pub fn pop(*self) -> ?Tup {
+        let len = self.raw_len.*;
+        if len == 0usize {
+            return null;
+        }
+        let last = len - 1usize;
+        self.raw_len.* = last;
+        Tup.as(SoaTupleRecord<ARITY>).tuple_gather_row(self.raw_addr.*, self.raw_cap.*, last)
+    }
+
+    pub fn set(*self, index: usize, value: Tup) -> bool {
+        if index >= self.raw_len.* {
+            retire_value(value);
+            return false;
+        }
+        let addr = self.raw_addr.*;
+        let cap = self.raw_cap.*;
+        let old = Tup.as(SoaTupleRecord<ARITY>).tuple_gather_row(addr, cap, index);
+        retire_value(old);
+        Tup.as(SoaTupleRecord<ARITY>).tuple_scatter_row(addr, cap, index, value);
+        true
+    }
+
+    pub fn swap_remove(*self, index: usize) -> ?Tup {
+        let len = self.raw_len.*;
+        if index >= len {
+            return null;
+        }
+        let last = len - 1usize;
+        let addr = self.raw_addr.*;
+        let cap = self.raw_cap.*;
+        let removed = Tup.as(SoaTupleRecord<ARITY>).tuple_gather_row(addr, cap, index);
+        if index != last {
+            Tup.as(SoaTupleRecord<ARITY>).tuple_move_row(addr, cap, index, last);
+        }
+        self.raw_len.* = last;
+        removed
+    }
+
+    pub fn swap(*self, a: usize, b: usize) -> bool {
+        let len = self.raw_len.*;
+        if a >= len or b >= len {
+            return false;
+        }
+        Tup.as(SoaTupleRecord<ARITY>).tuple_swap_rows(self.raw_addr.*, self.raw_cap.*, a, b);
+        true
+    }
+
+    pub fn truncate(*self, new_len: usize) {
+        let len = self.raw_len.*;
+        if new_len >= len {
+            return;
+        }
+        let addr = self.raw_addr.*;
+        let cap = self.raw_cap.*;
+        self.raw_len.* = new_len;
+        Tup.as(SoaTupleRecord<ARITY>).tuple_drop_columns(addr, cap, new_len, len);
+    }
+
+    pub fn clear(*self) {
+        let len = self.raw_len.*;
+        if len == 0usize {
+            return;
+        }
+        let addr = self.raw_addr.*;
+        let cap = self.raw_cap.*;
+        self.raw_len.* = 0usize;
+        Tup.as(SoaTupleRecord<ARITY>).tuple_drop_columns(addr, cap, 0usize, len);
+    }
+
+    pub fn col_addr(*self) -> usize
+    where
+        IDX: usize,
+        requires Tup :- TupleCol<ARITY, IDX>,
+    {
+        Tup.as(TupleCol<ARITY, IDX>).tuple_col_addr(self.raw_addr.*, self.raw_cap.*)
+    }
+
+    pub fn col(*self) -> &self Slice<Tup.as(TupleCol<ARITY, IDX>).Elem>
+    where
+        IDX: usize,
+        requires Tup :- TupleCol<ARITY, IDX>,
+    {
+        Tup.as(TupleCol<ARITY, IDX>).tuple_col_slice(self.raw_addr.*, self.raw_cap.*, self.raw_len.*)
+    }
+
+    pub fn col_ptr(*self, index: usize) -> &self ?*Tup.as(TupleCol<ARITY, IDX>).Elem
+    where
+        IDX: usize,
+        requires Tup :- TupleCol<ARITY, IDX>,
+    {
+        if index >= self.raw_len.* {
+            return null;
+        }
+        let ptr = Tup.as(TupleCol<ARITY, IDX>).tuple_col_ptr(self.raw_addr.*, self.raw_cap.*, index);
+        ptr
+    }
+
+    pub fn col_get(*self, index: usize) -> ?Tup.as(TupleCol<ARITY, IDX>).Elem
+    where
+        IDX: usize,
+        requires Tup :- TupleCol<ARITY, IDX>,
+        requires Tup.as(TupleCol<ARITY, IDX>).Elem :- Copy,
+    {
+        if index >= self.raw_len.* {
+            return null;
+        }
+        let val = Tup.as(TupleCol<ARITY, IDX>).tuple_col_read(self.raw_addr.*, self.raw_cap.*, index);
+        val
+    }
+
+    pub fn col_set(
+        *self,
+        index: usize,
+        value: Tup.as(TupleCol<ARITY, IDX>).Elem,
+    ) -> bool
+    where
+        IDX: usize,
+        requires Tup :- TupleCol<ARITY, IDX>,
+    {
+        if index >= self.raw_len.* {
+            retire_value(value);
+            return false;
+        }
+        Tup.as(TupleCol<ARITY, IDX>).tuple_col_set(self.raw_addr.*, self.raw_cap.*, index, value);
+        true
+    }
+}
+
+impl SoaTupleVec<Tup, ARITY, .A = A, .allocator = alloc>
+where
+    Tup: Type,
+    ARITY: usize,
+    requires Type.predicates.is_tuple(Tup),
+    requires Tup :- SoaTupleRecord<ARITY>,
+    requires Tup :- SoaTupleCopy<ARITY>,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn get(*self, index: usize) -> ?Tup {
+        if index >= self.raw_len.* {
+            return null;
+        }
+        Tup.as(SoaTupleRecord<ARITY>).tuple_gather_row(self.raw_addr.*, self.raw_cap.*, index)
+    }
+
+    pub fn first(*self) -> ?Tup {
+        self.get(0usize)
+    }
+
+    pub fn last(*self) -> ?Tup {
+        let len = self.raw_len.*;
+        if len == 0usize {
+            return null;
+        }
+        self.get(len - 1usize)
+    }
+}

@@ -1,0 +1,258 @@
+use builtin.emit_item;
+use builtin.fmt.{ByteWriter, Debug};
+use builtin.mem.MaybeUninit;
+use small_vec.SmallVec;
+use std.mem.{Allocator, DefaultAllocator, Id};
+use storage.{dealloc_heap_buffer, drop_range, slot_address};
+
+{-
+    Standard protocol implementations (`Clone`, `Eq`, `Hash`, `Debug`, `Index`,
+    `IndexMut`, `IntoIterator` / `SmallVecIter`) for `SmallVec<T, N>`.
+-}
+
+impl:small_vec_clone Clone for SmallVec<T, N, .A = A, .allocator = alloc>
+where
+    T :- Clone,
+    N: usize,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires Id<alloc> == Id<DefaultAllocator.default>,
+{
+    fn clone(*self) -> Self {
+        self.try_clone()
+    }
+}
+
+impl:small_vec_eq Eq for SmallVec<T, N, .A = A, .allocator = alloc>
+where
+    T :- Eq,
+    N: usize,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn eq(*self, other: *Self) -> bool {
+        let len = self.len();
+        if len != other.len() {
+            return false;
+        }
+        if len == 0usize {
+            return true;
+        }
+        let base_a = self.as_addr();
+        let base_b = other.as_addr();
+        if base_a == base_b {
+            return true;
+        }
+        var i: usize = 0usize;
+        while i < len {
+            let slot_a = slot_address<T>(base_a, i);
+            let slot_b = slot_address<T>(base_b, i);
+            var left = unsafe { builtin.mem.raw_read<T>(slot_a) };
+            var right = unsafe { builtin.mem.raw_read<T>(slot_b) };
+            let same = left.ref.eq(right.ref);
+            unsafe {
+                builtin.mem.raw_write<T>(slot_a, left);
+                builtin.mem.raw_write<T>(slot_b, right);
+            }
+            if not same {
+                return false;
+            }
+            i = i + 1usize;
+        }
+        true
+    }
+}
+
+impl:small_vec_hash Hash for SmallVec<T, N, .A = A, .allocator = alloc>
+where
+    T :- Hash,
+    N: usize,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
+        let len = self.len();
+        state.write_length_prefix(len);
+        if len == 0usize {
+            return;
+        }
+        let base = self.as_addr();
+        var i: usize = 0usize;
+        while i < len {
+            let slot = slot_address<T>(base, i);
+            var item = unsafe { builtin.mem.raw_read<T>(slot) };
+            item.ref.hash(state);
+            unsafe {
+                builtin.mem.raw_write<T>(slot, item);
+            }
+            i = i + 1usize;
+        }
+    }
+}
+
+impl:small_vec_debug Debug for SmallVec<T, N, .A = A, .allocator = alloc>
+where
+    T :- Debug,
+    N: usize,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_byte(91u8)!;
+        var first = true;
+        self.try_for_each_ref(|elem| {
+            if not first {
+                output.write_byte(44u8)!;
+                output.write_byte(32u8)!;
+            }
+            first = false;
+            elem.write_debug(output)
+        })!;
+        output.write_byte(93u8)
+    }
+}
+
+impl:small_vec_index Index<usize> for SmallVec<T, N, .A = A, .allocator = alloc>
+where
+    T,
+    N: usize,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Output: Type = T;
+
+    fn index(*self, idx: usize) -> *T {
+        let len = self.len();
+        assumes idx < len;
+        unsafe { builtin.mem.raw_ptr<T>(slot_address<T>(self.as_addr(), idx)) }
+    }
+}
+
+impl:small_vec_index_mut IndexMut<usize> for SmallVec<T, N, .A = A, .allocator = alloc>
+where
+    T,
+    N: usize,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn index_mut(*self, idx: usize) -> *T {
+        let len = self.len();
+        assumes idx < len;
+        unsafe { builtin.mem.raw_ptr<T>(slot_address<T>(self.as_addr(), idx)) }
+    }
+}
+
+pub struct SmallVecIter
+where
+    T,
+    N: usize,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    head: usize,
+    raw_len: usize,
+    raw_cap: usize,
+    heap_addr: usize,
+    inline_buf: MaybeUninit<Array<T, N>>,
+}
+
+impl Drop for SmallVecIter<T, N, .A = A, .allocator = alloc>
+where
+    T,
+    N: usize,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn drop(*self) {
+        let head = self.head.*;
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        let heap = self.heap_addr.*;
+        self.head.* = len;
+        self.raw_len.* = 0usize;
+        self.raw_cap.* = N;
+        self.heap_addr.* = 0usize;
+        if heap != 0usize {
+            drop_range<T>(heap, head, len);
+            dealloc_heap_buffer<T, A>(alloc, heap, cap);
+            return;
+        }
+        let base = if builtin.mem.size_of<T>() == 0usize {
+            builtin.mem.align_of<T>()
+        } else {
+            unsafe { builtin.mem.ptr_addr<MaybeUninit<Array<T, N>>>(self.inline_buf) }
+        };
+        drop_range<T>(base, head, len);
+    }
+}
+
+impl Iterator for SmallVecIter<T, N, .A = A, .allocator = alloc>
+where
+    T,
+    N: usize,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Item: Type = T;
+
+    inline fn iterate(self) -> #emit_item<T> void {
+        var iter = self;
+        let len = iter.raw_len;
+        let heap = iter.heap_addr;
+        while iter.head < len {
+            let idx = iter.head;
+            iter.head = idx + 1usize;
+            let base = if builtin.mem.size_of<T>() == 0usize {
+                builtin.mem.align_of<T>()
+            } else if heap != 0usize {
+                heap
+            } else {
+                unsafe { builtin.mem.ptr_addr<MaybeUninit<Array<T, N>>>(iter.inline_buf.ref) }
+            };
+            let elem = unsafe { builtin.mem.raw_read<T>(slot_address<T>(base, idx)) };
+            emit_item<T>(elem)#;
+        }
+    }
+}
+
+impl:small_vec_into_iter IntoIterator for SmallVec<T, N, .A = A, .allocator = alloc>
+where
+    T,
+    N: usize,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Iter: Type = SmallVecIter<T, N, .A = A, .allocator = alloc>;
+
+    fn into_iter(self) -> SmallVecIter<T, N, .A = A, .allocator = alloc> {
+        var this = self;
+        let len = this.raw_len;
+        let cap = this.raw_cap;
+        let heap = this.heap_addr;
+        let buf = unsafe {
+            builtin.mem.raw_read<MaybeUninit<Array<T, N>>>(
+                builtin.mem.ptr_addr<MaybeUninit<Array<T, N>>>(this.inline_buf.ref),
+            )
+        };
+        this.raw_len = 0usize;
+        this.raw_cap = N;
+        this.heap_addr = 0usize;
+        SmallVecIter<T, N, .A = A, .allocator = alloc> {
+            head: 0usize,
+            raw_len: len,
+            raw_cap: cap,
+            heap_addr: heap,
+            inline_buf: buf,
+        }
+    }
+}

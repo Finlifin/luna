@@ -1,0 +1,392 @@
+use layout.{col_slot_addr, compute_growth_cap, retire_value};
+use meta;
+use record.SoaRecord;
+use std.collections.Slice;
+use std.mem.{
+    AllocErr,
+    Allocator,
+    DecideAllocErr,
+    DefaultAllocator,
+    RawBlock,
+    deliver_alloc,
+};
+
+{-
+    Purpose-built Struct-of-Arrays vector `SoaVec<T, .A, quote .allocator>` for
+    `struct` types implementing `SoaRecord` (`derive SoaRecord for MyStruct;`).
+
+    Stores every field of `T` in its own contiguous, properly aligned column
+    array inside a single heap block (constant 24-byte header).
+-}
+pub struct SoaVec
+where
+    T,
+    requires Type.predicates.is_struct(T),
+    requires T :- SoaRecord,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    raw_addr: usize,
+    raw_len: usize,
+    raw_cap: usize,
+}
+
+fn dealloc_soa_block(alloc: *A, addr: usize, cap: usize)
+where
+    T,
+    requires T :- SoaRecord,
+    A: Type,
+    requires A :- Allocator,
+{
+    if addr == 0usize or cap == 0usize or T.soa_is_all_zst() {
+        return;
+    }
+    let layout = T.soa_block_layout(cap) match {
+        v? => v,
+        null => return,
+    };
+    unsafe {
+        alloc.deallocate(RawBlock.from_raw_parts(addr, layout));
+    }
+}
+
+impl Drop for SoaVec<T, .A = A, .allocator = alloc>
+where
+    T,
+    requires Type.predicates.is_struct(T),
+    requires T :- SoaRecord,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn drop(*self) {
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        let addr = self.raw_addr.*;
+        self.raw_len.* = 0usize;
+        self.raw_cap.* = 0usize;
+        self.raw_addr.* = 0usize;
+        T.soa_drop_columns(addr, cap, 0usize, len);
+        dealloc_soa_block<T, A>(alloc, addr, cap);
+    }
+}
+
+impl SoaVec<T, .A = A, .allocator = alloc>
+where
+    T,
+    requires Type.predicates.is_struct(T),
+    requires T :- SoaRecord,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        SoaVec<T, .A = A, .allocator = alloc> {
+            raw_addr: 0usize,
+            raw_len: 0usize,
+            raw_cap: 0usize,
+        }
+    }
+
+    pub fn field_count() -> usize {
+        T.soa_field_count()
+    }
+
+    fn with_capacity_raw(capacity: usize) -> !AllocErr Self {
+        if capacity == 0usize or T.soa_is_all_zst() {
+            return Self.new();
+        }
+        let layout = T.soa_block_layout(capacity) match {
+            v? => v,
+            null => return error AllocErr.InvalidLayout,
+        };
+        let block = alloc.allocate(layout)!;
+        SoaVec<T, .A = A, .allocator = alloc> {
+            raw_addr: block.address(),
+            raw_len: 0usize,
+            raw_cap: capacity,
+        }
+    }
+
+    pub fn with_capacity(capacity: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.with_capacity_raw(capacity))
+    }
+
+    pub fn len(*self) -> usize {
+        self.raw_len.*
+    }
+
+    pub fn is_empty(*self) -> bool {
+        self.raw_len.* == 0usize
+    }
+
+    pub fn capacity(*self) -> usize {
+        if T.soa_is_all_zst() {
+            return builtin.mem.usize_max();
+        }
+        self.raw_cap.*
+    }
+
+    fn reallocate_columns_raw(*self, new_cap: usize) -> !AllocErr void {
+        if T.soa_is_all_zst() {
+            return;
+        }
+        let old_addr = self.raw_addr.*;
+        let old_cap = self.raw_cap.*;
+        let len = self.raw_len.*;
+        if new_cap == 0usize {
+            dealloc_soa_block<T, A>(alloc, old_addr, old_cap);
+            self.raw_addr.* = 0usize;
+            self.raw_cap.* = 0usize;
+            return;
+        }
+        let new_layout = T.soa_block_layout(new_cap) match {
+            v? => v,
+            null => return error AllocErr.InvalidLayout,
+        };
+        let new_block = alloc.allocate(new_layout)!;
+        let new_addr = new_block.address();
+        T.soa_copy_columns(new_addr, new_cap, old_addr, old_cap, len);
+        dealloc_soa_block<T, A>(alloc, old_addr, old_cap);
+        self.raw_addr.* = new_addr;
+        self.raw_cap.* = new_cap;
+    }
+
+    fn reserve_raw(*self, additional: usize) -> !AllocErr void {
+        let len = self.raw_len.*;
+        let required = builtin.mem.checked_add_usize(len, additional) match {
+            v? => v,
+            null => return error AllocErr.InvalidLayout,
+        };
+        if T.soa_is_all_zst() or required <= self.raw_cap.* {
+            return;
+        }
+        let target = compute_growth_cap(self.raw_cap.*, required);
+        self.reallocate_columns_raw(target)
+    }
+
+    pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void {
+        deliver_alloc<alloc>(self.reserve_raw(additional))
+    }
+
+    fn shrink_to_fit_raw(*self) -> !AllocErr void {
+        if T.soa_is_all_zst() {
+            return;
+        }
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if cap <= len {
+            return;
+        }
+        self.reallocate_columns_raw(len)
+    }
+
+    pub fn shrink_to_fit(*self) -> !DecideAllocErr(alloc) void {
+        deliver_alloc<alloc>(self.shrink_to_fit_raw())
+    }
+
+    pub fn push_raw(*self, value: T) -> !AllocErr void {
+        let len = self.raw_len.*;
+        let next_len = builtin.mem.checked_add_usize(len, 1usize) match {
+            v? => v,
+            null => {
+                retire_value(value);
+                return error AllocErr.InvalidLayout;
+            },
+        };
+        if not T.soa_is_all_zst() and len >= self.raw_cap.* {
+            let target = compute_growth_cap(self.raw_cap.*, next_len);
+            self.reallocate_columns_raw(target) match {
+                _! => {},
+                error e => {
+                    retire_value(value);
+                    return error e;
+                },
+            };
+        }
+        T.soa_scatter_row(self.raw_addr.*, self.raw_cap.*, len, value);
+        self.raw_len.* = next_len;
+    }
+
+    pub fn push(*self, value: T) -> !DecideAllocErr(alloc) void {
+        deliver_alloc<alloc>(self.push_raw(value))
+    }
+
+    pub fn pop(*self) -> ?T {
+        let len = self.raw_len.*;
+        if len == 0usize {
+            return null;
+        }
+        let last = len - 1usize;
+        self.raw_len.* = last;
+        T.soa_gather_row(self.raw_addr.*, self.raw_cap.*, last)
+    }
+
+    pub fn set(*self, index: usize, value: T) -> bool {
+        if index >= self.raw_len.* {
+            retire_value(value);
+            return false;
+        }
+        let addr = self.raw_addr.*;
+        let cap = self.raw_cap.*;
+        let old = T.soa_gather_row(addr, cap, index);
+        retire_value(old);
+        T.soa_scatter_row(addr, cap, index, value);
+        true
+    }
+
+    pub fn swap_remove(*self, index: usize) -> ?T {
+        let len = self.raw_len.*;
+        if index >= len {
+            return null;
+        }
+        let last = len - 1usize;
+        let addr = self.raw_addr.*;
+        let cap = self.raw_cap.*;
+        let removed = T.soa_gather_row(addr, cap, index);
+        if index != last {
+            T.soa_move_row(addr, cap, index, last);
+        }
+        self.raw_len.* = last;
+        removed
+    }
+
+    pub fn swap(*self, a: usize, b: usize) -> bool {
+        let len = self.raw_len.*;
+        if a >= len or b >= len {
+            return false;
+        }
+        T.soa_swap_rows(self.raw_addr.*, self.raw_cap.*, a, b);
+        true
+    }
+
+    pub fn truncate(*self, new_len: usize) {
+        let len = self.raw_len.*;
+        if new_len >= len {
+            return;
+        }
+        let addr = self.raw_addr.*;
+        let cap = self.raw_cap.*;
+        self.raw_len.* = new_len;
+        T.soa_drop_columns(addr, cap, new_len, len);
+    }
+
+    pub fn clear(*self) {
+        let len = self.raw_len.*;
+        if len == 0usize {
+            return;
+        }
+        let addr = self.raw_addr.*;
+        let cap = self.raw_cap.*;
+        self.raw_len.* = 0usize;
+        T.soa_drop_columns(addr, cap, 0usize, len);
+    }
+
+    fn col_base_for(*self, name: str) -> usize where F {
+        if builtin.mem.size_of<F>() == 0usize {
+            return builtin.mem.align_of<F>();
+        }
+        let off = T.soa_col_offset_by_name(self.raw_cap.*, name);
+        builtin.math.wrapping_add<usize>(self.raw_addr.*, off)
+    }
+
+    pub fn col_addr(*self, comptime field: Symbol) -> usize
+    where
+        requires Type.predicates.has_field(T, field),
+    {
+        self.col_base_for<meta.structs.FieldType(T, field)>(field'tag_name)
+    }
+
+    fn make_col_slice(*self, name: str) -> &self Slice<F> where F {
+        let addr = self.col_base_for<F>(name);
+        let len = self.raw_len.*;
+        unsafe { Slice<F>.from_raw_parts(addr, len) }
+    }
+
+    pub fn col(*self, comptime field: Symbol) -> &self Slice<meta.structs.FieldType(T, field)>
+    where
+        requires Type.predicates.has_field(T, field),
+    {
+        self.make_col_slice<meta.structs.FieldType(T, field)>(field'tag_name)
+    }
+
+    pub fn col_ptr(*self, comptime field: Symbol, index: usize) -> &self ?*meta.structs.FieldType(T, field)
+    where
+        requires Type.predicates.has_field(T, field),
+    {
+        if index >= self.raw_len.* {
+            return null;
+        }
+        let base = self.col_base_for<meta.structs.FieldType(T, field)>(field'tag_name);
+        let slot = col_slot_addr<meta.structs.FieldType(T, field)>(base, index);
+        let ptr = unsafe { builtin.mem.raw_ptr<meta.structs.FieldType(T, field)>(slot) };
+        ptr
+    }
+
+    pub fn col_set(
+        *self,
+        comptime field: Symbol,
+        index: usize,
+        value: meta.structs.FieldType(T, field),
+    ) -> bool
+    where
+        requires Type.predicates.has_field(T, field),
+    {
+        if index >= self.raw_len.* {
+            retire_value(value);
+            return false;
+        }
+        let base = self.col_base_for<meta.structs.FieldType(T, field)>(field'tag_name);
+        let slot = col_slot_addr<meta.structs.FieldType(T, field)>(base, index);
+        let old = unsafe { builtin.mem.raw_read<meta.structs.FieldType(T, field)>(slot) };
+        unsafe {
+            builtin.mem.raw_write<meta.structs.FieldType(T, field)>(slot, value);
+        }
+        retire_value(old);
+        true
+    }
+
+    pub fn col_get(*self, comptime field: Symbol, index: usize) -> ?meta.structs.FieldType(T, field)
+    where
+        requires Type.predicates.has_field(T, field),
+        requires meta.structs.FieldType(T, field) :- Copy,
+    {
+        if index >= self.raw_len.* {
+            return null;
+        }
+        let base = self.col_base_for<meta.structs.FieldType(T, field)>(field'tag_name);
+        let slot = col_slot_addr<meta.structs.FieldType(T, field)>(base, index);
+        let val = unsafe { builtin.mem.raw_read<meta.structs.FieldType(T, field)>(slot) };
+        val
+    }
+}
+
+impl SoaVec<T, .A = A, .allocator = alloc>
+where
+    T :- Copy,
+    requires Type.predicates.is_struct(T),
+    requires T :- SoaRecord,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn get(*self, index: usize) -> ?T {
+        if index >= self.raw_len.* {
+            return null;
+        }
+        T.soa_gather_row(self.raw_addr.*, self.raw_cap.*, index)
+    }
+
+    pub fn first(*self) -> ?T {
+        self.get(0usize)
+    }
+
+    pub fn last(*self) -> ?T {
+        let len = self.raw_len.*;
+        if len == 0usize {
+            return null;
+        }
+        self.get(len - 1usize)
+    }
+}

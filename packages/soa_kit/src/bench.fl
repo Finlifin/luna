@@ -1,0 +1,142 @@
+use record.{SoaRecord, by_fields};
+use soa_struct.SoaVec;
+use std.collections.Vec;
+use std.time.Instant;
+
+{-
+    Cache-locality microbenchmark comparing Array-of-Structs (`Vec<HotColdRow>`)
+    against Struct-of-Arrays (`SoaVec<HotColdRow>`) on a hot-column reduction
+    over `x` and `vx` while 64 bytes of cold metadata sit untouched.
+-}
+
+pub struct HotColdRow {
+    x: f64,
+    vx: f64,
+    cold0: u64,
+    cold1: u64,
+    cold2: u64,
+    cold3: u64,
+    cold4: u64,
+    cold5: u64,
+    cold6: u64,
+    cold7: u64,
+}
+
+derive Clone, Copy, SoaRecord for HotColdRow;
+
+pub struct LocalityBenchResult {
+    aos_nanos: u128,
+    soa_nanos: u128,
+    aos_sum: f64,
+    soa_sum: f64,
+    aos_stride: usize,
+    soa_stride: usize,
+}
+
+derive Clone, Copy for LocalityBenchResult;
+
+impl LocalityBenchResult {
+    pub pure fn aos_nanos(self) -> u128 {
+        self.aos_nanos
+    }
+
+    pub pure fn soa_nanos(self) -> u128 {
+        self.soa_nanos
+    }
+
+    pub pure fn aos_sum(self) -> f64 {
+        self.aos_sum
+    }
+
+    pub pure fn soa_sum(self) -> f64 {
+        self.soa_sum
+    }
+
+    pub pure fn aos_stride(self) -> usize {
+        self.aos_stride
+    }
+
+    pub pure fn soa_stride(self) -> usize {
+        self.soa_stride
+    }
+}
+
+pub fn benchmark_aos_vs_soa(count: usize, iters: usize) -> LocalityBenchResult {
+    var aos = Vec<HotColdRow>.with_capacity(count)! { _ => builtin.control.runtime_abort() };
+    var soa = SoaVec<HotColdRow>.with_capacity(count);
+
+    var i: usize = 0usize;
+    var cur_x: f64 = 0.0;
+    while i < count {
+        let row = HotColdRow {
+            x: cur_x,
+            vx: 1.5,
+            cold0: i'bitvec.as(u64),
+            cold1: 1u64,
+            cold2: 2u64,
+            cold3: 3u64,
+            cold4: 4u64,
+            cold5: 5u64,
+            cold6: 6u64,
+            cold7: 7u64,
+        };
+        aos.ref.push(row)! { _ => builtin.control.runtime_abort() };
+        soa.ref.push(row);
+        cur_x = cur_x + 0.25;
+        if cur_x >= 256.0 {
+            cur_x = 0.0;
+        }
+        i = i + 1usize;
+    }
+
+    -- AoS hot-field reduction: every step strides across 80 bytes (16B hot + 64B cold)
+    let t_aos = Instant.now();
+    var aos_sum: f64 = 0.0;
+    var iter: usize = 0usize;
+    while iter < iters {
+        let base = aos.ref.as_addr();
+        let stride = builtin.mem.size_of<HotColdRow>();
+        var idx: usize = 0usize;
+        while idx < count {
+            let row_addr = builtin.math.wrapping_add<usize>(
+                base,
+                builtin.math.wrapping_mul<usize>(idx, stride),
+            );
+            let row = unsafe { builtin.mem.raw_read<HotColdRow>(row_addr) };
+            aos_sum = aos_sum + row.x + row.vx;
+            idx = idx + 1usize;
+        }
+        iter = iter + 1usize;
+    }
+    let aos_ns = t_aos.elapsed().as_nanos();
+
+    -- SoA hot-column reduction: dense 8-byte stride over contiguous `x` and `vx` slices!
+    let t_soa = Instant.now();
+    var soa_sum: f64 = 0.0;
+    let xs = soa.ref.col(.x);
+    let vxs = soa.ref.col(.vx);
+    let x_base = xs.as_addr();
+    let vx_base = vxs.as_addr();
+    iter = 0usize;
+    while iter < iters {
+        var idx: usize = 0usize;
+        while idx < count {
+            let off = builtin.math.wrapping_mul<usize>(idx, 8usize);
+            let x = unsafe { builtin.mem.raw_read<f64>(builtin.math.wrapping_add<usize>(x_base, off)) };
+            let vx = unsafe { builtin.mem.raw_read<f64>(builtin.math.wrapping_add<usize>(vx_base, off)) };
+            soa_sum = soa_sum + x + vx;
+            idx = idx + 1usize;
+        }
+        iter = iter + 1usize;
+    }
+    let soa_ns = t_soa.elapsed().as_nanos();
+
+    LocalityBenchResult {
+        aos_nanos: aos_ns,
+        soa_nanos: soa_ns,
+        aos_sum: aos_sum,
+        soa_sum: soa_sum,
+        aos_stride: builtin.mem.size_of<HotColdRow>(),
+        soa_stride: builtin.mem.size_of<f64>(),
+    }
+}
