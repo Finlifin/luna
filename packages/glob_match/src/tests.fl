@@ -228,3 +228,46 @@ test glob_custom_arena_allocator {
     check(norm.ref.as_str() == "/x/z");
     check(arena.ref.total_allocated() > 0);
 }
+
+test glob_fast_paths_simd_and_long_patterns {
+    -- Exact literal fast path
+    let g_exact = must_glob("packages/glob_match/src/glob.fl");
+    check(g_exact.ref.is_match("packages/glob_match/src/glob.fl"));
+    check(not g_exact.ref.is_match("packages/glob_match/src/glob.rs"));
+
+    -- Prefix + single star (SIMD slash scan over >64-byte tail)
+    let g_pstar = must_glob("prefix_*");
+    check(g_pstar.ref.is_match("prefix_0123456789012345678901234567890123456789012345678901234567890123456789"));
+    check(not g_pstar.ref.is_match("prefix_012345678901234567890123456789012345678901234567890123456789/sub"));
+
+    -- Star + suffix (SIMD slash scan over >64-byte head)
+    let g_ssuf = must_glob("*.fl");
+    check(g_ssuf.ref.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.fl"));
+    check(not g_ssuf.ref.is_match("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.fl"));
+
+    -- Globstar + exact tail (`**/Cargo.toml`)
+    let g_tail = must_glob("**/Cargo.toml");
+    check(g_tail.ref.is_match("Cargo.toml"));
+    check(g_tail.ref.is_match("a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/Cargo.toml"));
+    check(not g_tail.ref.is_match("a/b/MyCargo.toml"));
+    check(not g_tail.ref.is_match("Cargo.toml.bak"));
+
+    -- Globstar + star + suffix (`**/*.fl`)
+    let g_gs_suf = must_glob("**/*.fl");
+    check(g_gs_suf.ref.is_match(".fl"));
+    check(g_gs_suf.ref.is_match("deep/nested/dir/0123456789012345678901234567890123456789/main.fl"));
+    check(not g_gs_suf.ref.is_match("deep/nested/dir/main.flx"));
+
+    -- Pattern with >= 64 tokens (exercises general Vec DP fallback)
+    let long_pat = "a0123456789b0123456789c0123456789d0123456789e0123456789f0123456789g*.fl";
+    let g_long = must_glob(long_pat);
+    check(g_long.ref.is_match("a0123456789b0123456789c0123456789d0123456789e0123456789f0123456789g_ok.fl"));
+    check(not g_long.ref.is_match("a0123456789b0123456789c0123456789d0123456789e0123456789f0123456789g/bad.fl"));
+
+    -- Trailing escape error without braces
+    let bad_esc = Glob.compile("abc\\");
+    check(bad_esc match {
+        error .TrailingEscape => true,
+        _ => false,
+    });
+}

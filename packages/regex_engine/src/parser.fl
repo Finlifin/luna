@@ -1,0 +1,478 @@
+use charset.{CharClass, read_byte_raw, str_raw_addr};
+use errors.RegexErr;
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.prelude.*;
+
+pub const MAX_QUANTIFIER: usize = 1024;
+
+pub enum AstNode {
+    empty,
+    lit(u8),
+    any(bool),
+    class_ref(usize),
+    anchor_start,
+    anchor_end,
+    word_boundary(bool),
+    concat(usize, usize),
+    alt(usize, usize),
+    group(usize, ?usize),
+    repeat(usize, usize, ?usize, bool),
+}
+
+derive Copy for AstNode;
+
+impl Clone for AstNode {
+    fn clone(*self) -> Self {
+        self.*
+    }
+}
+
+pub struct ParsedAst
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    root: usize,
+    num_groups: usize,
+    nodes: Vec<AstNode, .A = A, .allocator = allocator>,
+    children: Vec<usize, .A = A, .allocator = allocator>,
+    classes: Vec<CharClass, .A = A, .allocator = allocator>,
+}
+
+pure fn decode_escape_literal(esc: u8) -> u8 {
+    esc match {
+        110 => 10u8,
+        114 => 13u8,
+        116 => 9u8,
+        48 => 0u8,
+        _ => esc,
+    }
+}
+
+pure fn decode_shorthand_class(esc: u8) -> ?CharClass {
+    esc match {
+        100 => CharClass.digits(),
+        68 => CharClass.non_digits(),
+        119 => CharClass.word_chars(),
+        87 => CharClass.non_word_chars(),
+        115 => CharClass.whitespace(),
+        83 => CharClass.non_whitespace(),
+        _ => null,
+    }
+}
+
+struct ParserState
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    addr: usize,
+    pos: usize,
+    len: usize,
+    dot_matches_newline: bool,
+    next_group: usize,
+    nodes: Vec<AstNode, .A = A, .allocator = allocator>,
+    children: Vec<usize, .A = A, .allocator = allocator>,
+    classes: Vec<CharClass, .A = A, .allocator = allocator>,
+}
+
+impl ParserState<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new(pattern: str, dot_matches_newline: bool) -> Self {
+        ParserState<.A = A, .allocator = alloc> {
+            addr: str_raw_addr(pattern),
+            pos: 0,
+            len: pattern.len(),
+            dot_matches_newline: dot_matches_newline,
+            next_group: 1,
+            nodes: Vec<AstNode, .A = A, .allocator = alloc>.new(),
+            children: Vec<usize, .A = A, .allocator = alloc>.new(),
+            classes: Vec<CharClass, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    fn peek(*self) -> ?u8 {
+        let p = self.pos.*;
+        if p >= self.len.* {
+            return null;
+        }
+        unsafe { read_byte_raw(self.addr.*, p) }
+    }
+
+    fn peek_at(*self, offset: usize) -> ?u8 {
+        let p = self.pos.* + offset;
+        if p >= self.len.* {
+            return null;
+        }
+        unsafe { read_byte_raw(self.addr.*, p) }
+    }
+
+    fn peek_or(*self, offset: usize, fallback: u8) -> u8 {
+        let p = self.pos.* + offset;
+        if p >= self.len.* {
+            return fallback;
+        }
+        unsafe { read_byte_raw(self.addr.*, p) }
+    }
+
+    fn bump(*self) -> ?u8 {
+        let p = self.pos.*;
+        if p >= self.len.* {
+            return null;
+        }
+        self.pos.* = p + 1;
+        unsafe { read_byte_raw(self.addr.*, p) }
+    }
+
+    fn add_node(*self, node: AstNode) -> !AllocErr usize {
+        let id = self.nodes.len();
+        self.nodes.push(node)!;
+        id
+    }
+
+    fn add_class(*self, cls: CharClass) -> !AllocErr usize {
+        let id = self.classes.len();
+        self.classes.push(cls)!;
+        id
+    }
+
+    fn push_children(*self, items: *Vec<usize, .A = A, .allocator = alloc>) -> !AllocErr usize {
+        let start_idx = self.children.len();
+        let cnt = items.len();
+        var i: usize = 0;
+        while i < cnt {
+            let child_id = items.get(i) match {
+                v? => v,
+                null => break,
+            };
+            self.children.push(child_id)!;
+            i = i + 1;
+        }
+        start_idx
+    }
+
+    fn parse_alternation(*self) -> ![AllocErr, RegexErr] usize {
+        var branches = Vec<usize, .A = A, .allocator = alloc>.new();
+        let first = self.parse_concat()!;
+        branches.ref.push(first)!;
+        while self.peek_or(0, 0u8) == 124 and self.pos.* < self.len.* {
+            let _ = self.bump();
+            let next_branch = self.parse_concat()!;
+            branches.ref.push(next_branch)!;
+        }
+        let cnt = branches.ref.len();
+        if cnt == 1 {
+            return first;
+        }
+        let start_idx = self.push_children(branches.ref)!;
+        self.add_node(AstNode.alt(start_idx, cnt))!
+    }
+
+    fn parse_concat(*self) -> ![AllocErr, RegexErr] usize {
+        var items = Vec<usize, .A = A, .allocator = alloc>.new();
+        while self.pos.* < self.len.* {
+            let b = self.peek_or(0, 0u8);
+            if b == 124 or b == 41 {
+                break;
+            }
+            let item = self.parse_quantified()!;
+            items.ref.push(item)!;
+        }
+        let cnt = items.ref.len();
+        if cnt == 0 {
+            return self.add_node(AstNode.empty)!;
+        }
+        if cnt == 1 {
+            return items.ref.get(0) match {
+                v? => v,
+                null => self.add_node(AstNode.empty)!,
+            };
+        }
+        let start_idx = self.push_children(items.ref)!;
+        self.add_node(AstNode.concat(start_idx, cnt))!
+    }
+
+    fn consume_greedy_flag(*self) -> bool {
+        if self.pos.* < self.len.* and self.peek_or(0, 0u8) == 63 {
+            let _ = self.bump();
+            return false;
+        }
+        true
+    }
+
+    fn parse_quantified(*self) -> ![AllocErr, RegexErr] usize {
+        var cur = self.parse_atom()!;
+        while self.pos.* < self.len.* {
+            let b = self.peek_or(0, 0u8);
+            if b == 42 {
+                let _ = self.bump();
+                let greedy = self.consume_greedy_flag();
+                cur = self.add_node(AstNode.repeat(cur, 0, null, greedy))!;
+            } else if b == 43 {
+                let _ = self.bump();
+                let greedy = self.consume_greedy_flag();
+                cur = self.add_node(AstNode.repeat(cur, 1, null, greedy))!;
+            } else if b == 63 {
+                let _ = self.bump();
+                let greedy = self.consume_greedy_flag();
+                cur = self.add_node(AstNode.repeat(cur, 0, 1, greedy))!;
+            } else if b == 123 {
+                let (min_c, max_c) = self.parse_brace_quantifier()!;
+                let greedy = self.consume_greedy_flag();
+                cur = self.add_node(AstNode.repeat(cur, min_c, max_c, greedy))!;
+            } else {
+                break;
+            }
+        }
+        cur
+    }
+
+    fn parse_quant_uint(*self) -> !RegexErr usize {
+        var acc: usize = 0;
+        var saw_digit = false;
+        while self.pos.* < self.len.* {
+            let b = self.peek_or(0, 0u8);
+            if b < 48 or b > 57 {
+                break;
+            }
+            let _ = self.bump();
+            saw_digit = true;
+            if acc > MAX_QUANTIFIER {
+                return error RegexErr.QuantifierTooLarge;
+            }
+            acc = acc * 10 + (b - 48).as(usize);
+            if acc > MAX_QUANTIFIER {
+                return error RegexErr.QuantifierTooLarge;
+            }
+        }
+        if not saw_digit {
+            return error RegexErr.InvalidQuantifier;
+        }
+        acc
+    }
+
+    fn parse_brace_quantifier(*self) -> !RegexErr Tuple<usize, ?usize> {
+        let _ = self.bump();
+        let min_c = self.parse_quant_uint()!;
+        let next = self.peek() match {
+            v? => v,
+            null => return error RegexErr.InvalidQuantifier,
+        };
+        if next == 125 {
+            let _ = self.bump();
+            return (min_c, min_c);
+        }
+        if next != 44 {
+            return error RegexErr.InvalidQuantifier;
+        }
+        let _ = self.bump();
+        let after_comma = self.peek() match {
+            v? => v,
+            null => return error RegexErr.InvalidQuantifier,
+        };
+        if after_comma == 125 {
+            let _ = self.bump();
+            return (min_c, null);
+        }
+        let max_c = self.parse_quant_uint()!;
+        let close = self.peek() match {
+            v? => v,
+            null => return error RegexErr.InvalidQuantifier,
+        };
+        if close != 125 {
+            return error RegexErr.InvalidQuantifier;
+        }
+        let _ = self.bump();
+        if max_c < min_c {
+            return error RegexErr.QuantifierRangeReversed;
+        }
+        (min_c, max_c)
+    }
+
+    fn parse_group(*self) -> ![AllocErr, RegexErr] usize {
+        let is_non_capturing = self.peek_or(0, 0u8) == 63 and self.peek_or(1, 0u8) == 58;
+        if is_non_capturing {
+            let _ = self.bump();
+            let _ = self.bump();
+        }
+        let group_id: ?usize = if is_non_capturing {
+            null
+        } else {
+            let g = self.next_group.*;
+            self.next_group.* = g + 1;
+            g
+        };
+        let body = self.parse_alternation()!;
+        let close = self.bump() match {
+            v? => v,
+            null => return error RegexErr.UnclosedGroup,
+        };
+        if close != 41 {
+            return error RegexErr.UnclosedGroup;
+        }
+        self.add_node(AstNode.group(body, group_id))!
+    }
+
+    fn parse_atom(*self) -> ![AllocErr, RegexErr] usize {
+        let b = self.bump() match {
+            v? => v,
+            null => return error RegexErr.UnexpectedEnd,
+        };
+        if b == 42 or b == 43 or b == 63 or b == 123 {
+            return error RegexErr.NothingToRepeat;
+        }
+        if b == 41 {
+            return error RegexErr.UnmatchedRightParen;
+        }
+        if b == 46 {
+            return self.add_node(AstNode.any(self.dot_matches_newline.*))!;
+        }
+        if b == 94 {
+            return self.add_node(AstNode.anchor_start)!;
+        }
+        if b == 36 {
+            return self.add_node(AstNode.anchor_end)!;
+        }
+        if b == 40 {
+            return self.parse_group()!;
+        }
+        if b == 91 {
+            return self.parse_char_class()!;
+        }
+        if b == 92 {
+            return self.parse_escape_atom()!;
+        }
+        self.add_node(AstNode.lit(b))!
+    }
+
+    fn parse_escape_atom(*self) -> ![AllocErr, RegexErr] usize {
+        let esc = self.bump() match {
+            v? => v,
+            null => return error RegexErr.InvalidEscape,
+        };
+        decode_shorthand_class(esc) match {
+            cls? => {
+                let cid = self.add_class(cls)!;
+                return self.add_node(AstNode.class_ref(cid))!;
+            },
+            null => {},
+        };
+        if esc == 98 {
+            return self.add_node(AstNode.word_boundary(true))!;
+        }
+        if esc == 66 {
+            return self.add_node(AstNode.word_boundary(false))!;
+        }
+        self.add_node(AstNode.lit(decode_escape_literal(esc)))!
+    }
+
+    fn parse_class_escape(*self) -> !RegexErr Tuple<bool, CharClass, u8> {
+        let esc = self.bump() match {
+            v? => v,
+            null => return error RegexErr.InvalidEscape,
+        };
+        decode_shorthand_class(esc) match {
+            cls? => return (true, cls, 0u8),
+            null => {},
+        };
+        (false, CharClass.empty(), decode_escape_literal(esc))
+    }
+
+    fn parse_class_range_hi(*self, lo: u8) -> !RegexErr u8 {
+        let _ = self.bump();
+        let hi_raw = self.bump() match {
+            v? => v,
+            null => return error RegexErr.UnclosedCharClass,
+        };
+        let hi_byte = if hi_raw == 92 {
+            let (hi_is_c, _, hi_lb) = self.parse_class_escape()!;
+            if hi_is_c {
+                return error RegexErr.InvalidCharRange;
+            }
+            hi_lb
+        } else {
+            hi_raw
+        };
+        if hi_byte < lo {
+            return error RegexErr.InvalidCharRange;
+        }
+        hi_byte
+    }
+
+    fn parse_char_class(*self) -> ![AllocErr, RegexErr] usize {
+        var negated = false;
+        if self.pos.* < self.len.* and self.peek_or(0, 0u8) == 94 {
+            let _ = self.bump();
+            negated = true;
+        }
+        var cls = CharClass.empty();
+        var first = true;
+        var closed = false;
+        while self.pos.* < self.len.* {
+            let b = self.bump() match {
+                v? => v,
+                null => break,
+            };
+            if b == 93 and not first {
+                closed = true;
+                break;
+            }
+            first = false;
+            var item_byte = b;
+            if b == 92 {
+                let (is_c, cc, lb) = self.parse_class_escape()!;
+                if is_c {
+                    cls = cls.union_with(cc);
+                    continue;
+                }
+                item_byte = lb;
+            }
+            let has_range = self.pos.* + 1 < self.len.*
+                and self.peek_or(0, 0u8) == 45
+                and self.peek_or(1, 93u8) != 93;
+            if has_range {
+                let hi_byte = self.parse_class_range_hi(item_byte)!;
+                cls = cls.set_range(item_byte, hi_byte);
+            } else {
+                cls = cls.set_byte(item_byte);
+            }
+        }
+        if not closed {
+            return error RegexErr.UnclosedCharClass;
+        }
+        if negated {
+            cls = cls.invert();
+        }
+        let cid = self.add_class(cls)!;
+        self.add_node(AstNode.class_ref(cid))!
+    }
+}
+
+pub fn parse_pattern(
+    pattern: str,
+    dot_matches_newline: bool,
+) -> ![AllocErr, RegexErr] ParsedAst<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var parser = ParserState<.A = A, .allocator = allocator>.new(pattern, dot_matches_newline);
+    let root = parser.ref.parse_alternation()!;
+    if parser.pos < parser.len {
+        return error RegexErr.UnmatchedRightParen;
+    }
+    ParsedAst<.A = A, .allocator = allocator> {
+        root: root,
+        num_groups: parser.next_group,
+        nodes: parser.nodes,
+        children: parser.children,
+        classes: parser.classes,
+    }
+}

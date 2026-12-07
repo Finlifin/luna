@@ -1,12 +1,17 @@
+use brace;
+use byte_class;
 use errors;
 use gitignore;
 use glob;
+use glob_compile;
 use path;
 use tests;
 
+pub use brace.{MAX_BRACE_EXPANSIONS, expand_braces};
+pub use byte_class.ByteClass;
 pub use errors.GlobErr;
 pub use gitignore.{RuleMatch, RuleSet};
-pub use glob.{ByteClass, Glob, MAX_BRACE_EXPANSIONS, expand_braces};
+pub use glob.Glob;
 pub use path.{
     path_extension,
     path_file_name,

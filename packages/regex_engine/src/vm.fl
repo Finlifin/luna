@@ -1,110 +1,15 @@
+use charset.{
+    CharClass,
+    bytes_eq_raw,
+    find_literal_simd,
+    is_word_byte,
+    read_byte_raw,
+    slice_u8_addr,
+    str_raw_addr,
+};
+use compiler.Inst;
+use std.mem.{AllocErr, Allocator};
 use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
-use charset.{CharClass, is_word_byte};
-use compiler.{CompiledProgram, Inst, compile_program};
-use errors.RegexErr;
-
-pub struct MatchSpan {
-    start: usize,
-    end: usize,
-}
-
-derive Copy, Clone, Eq, Debug for MatchSpan;
-
-impl MatchSpan {
-    pub pure fn new(start: usize, end: usize) -> Self {
-        MatchSpan {
-            start: start,
-            end: end,
-        }
-    }
-
-    pub pure fn start(self) -> usize {
-        self.start
-    }
-
-    pub pure fn end(self) -> usize {
-        self.end
-    }
-
-    pub pure fn len(self) -> usize {
-        if self.end >= self.start {
-            self.end - self.start
-        } else {
-            0usize
-        }
-    }
-
-    pub pure fn is_empty(self) -> bool {
-        self.start >= self.end
-    }
-
-    pub pure fn as_str(self, text: str) -> &text str {
-        text.slice(self.start.as(u64), self.end.as(u64)) match {
-            s? => s,
-            null => "",
-        }
-    }
-}
-
-pub struct Captures
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
-{
-    slots: Vec<i64, .A = A, .allocator = allocator>,
-}
-
-impl Captures<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    pub fn group_count(*self) -> usize {
-        self.slots.len() / 2
-    }
-
-    pub fn span(*self, index: usize) -> ?MatchSpan {
-        let s_idx = index * 2;
-        let e_idx = s_idx + 1;
-        if e_idx >= self.slots.len() {
-            return null;
-        }
-        let s = self.slots.get(s_idx) match {
-            v? => v,
-            null => return null,
-        }
-        let e = self.slots.get(e_idx) match {
-            v? => v,
-            null => return null,
-        }
-        if s < 0 or e < 0 or e < s {
-            return null;
-        }
-        MatchSpan.new(s'bitvec.as(usize), e'bitvec.as(usize))
-    }
-
-    pub fn get_str(*self, index: usize, text: str) -> &text ?str {
-        self.span(index) match {
-            sp? => text.slice(sp.start().as(u64), sp.end().as(u64)),
-            null => null,
-        }
-    }
-
-    pub fn full_span(*self) -> MatchSpan {
-        self.span(0) match {
-            sp? => sp,
-            null => MatchSpan.new(0, 0),
-        }
-    }
-
-    pub fn full_str(*self, text: str) -> &text str {
-        let sp = self.full_span();
-        sp.as_str(text)
-    }
-}
 
 struct Thread {
     pc: usize,
@@ -120,29 +25,149 @@ enum ClosureWork {
 
 derive Copy, Clone, Eq for ClosureWork;
 
-fn is_word_boundary(text: str, pos: usize, text_len: usize) -> bool {
+fn is_word_boundary_raw(text_addr: usize, pos: usize, text_len: usize) -> bool {
     let before_word = if pos > 0 {
-        text.byte((pos - 1).as(u64)) match {
-            b? => is_word_byte(b),
-            null => false,
-        }
+        is_word_byte(unsafe { read_byte_raw(text_addr, pos - 1) })
     } else {
         false
-    }
+    };
     let after_word = if pos < text_len {
-        text.byte(pos.as(u64)) match {
-            b? => is_word_byte(b),
-            null => false,
-        }
+        is_word_byte(unsafe { read_byte_raw(text_addr, pos) })
     } else {
         false
-    }
+    };
     before_word != after_word
+}
+
+fn reset_slots(slots: *Vec<i64, .A = A, .allocator = alloc>, num_slots: usize)
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var k: usize = 0;
+    while k < num_slots {
+        let _ = slots.set(k, -1i64);
+        k = k + 1;
+    }
+}
+
+fn copy_pool_to_slots(
+    pool: *Vec<i64, .A = A, .allocator = alloc>,
+    slot_base: usize,
+    dst: *Vec<i64, .A = A, .allocator = alloc>,
+    num_slots: usize,
+)
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var k: usize = 0;
+    while k < num_slots {
+        let sv = pool.get(slot_base + k) match {
+            v? => v,
+            null => -1i64,
+        };
+        let _ = dst.set(k, sv);
+        k = k + 1;
+    }
+}
+
+fn push_thread_slots(
+    cur_slots: *Vec<i64, .A = A, .allocator = alloc>,
+    num_slots: usize,
+    pc: usize,
+    target_threads: *Vec<Thread, .A = A, .allocator = alloc>,
+    target_pool: *Vec<i64, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let base = target_pool.len();
+    var k: usize = 0;
+    while k < num_slots {
+        let sv = cur_slots.get(k) match {
+            v? => v,
+            null => -1i64,
+        };
+        target_pool.push(sv)!;
+        k = k + 1;
+    }
+    target_threads.push(Thread {
+        pc: pc,
+        slot_base: base,
+    })!;
+}
+
+fn expand_epsilon_inst(
+    inst: Inst,
+    pc: usize,
+    text_addr: usize,
+    text_len: usize,
+    sp: usize,
+    sp_i64: i64,
+    num_slots: usize,
+    cur_slots: *Vec<i64, .A = A, .allocator = alloc>,
+    work_stack: *Vec<ClosureWork, .A = A, .allocator = alloc>,
+    target_threads: *Vec<Thread, .A = A, .allocator = alloc>,
+    target_pool: *Vec<i64, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    inst match {
+        .jump(target) => {
+            work_stack.push(ClosureWork.visit(target))!;
+        },
+        .split(first, second) => {
+            work_stack.push(ClosureWork.visit(second))!;
+            work_stack.push(ClosureWork.visit(first))!;
+        },
+        .save(slot_idx) => {
+            if slot_idx < num_slots {
+                let old_val = cur_slots.get(slot_idx) match {
+                    v? => v,
+                    null => -1i64,
+                };
+                let _ = cur_slots.set(slot_idx, sp_i64);
+                work_stack.push(ClosureWork.restore(slot_idx, old_val))!;
+            }
+            work_stack.push(ClosureWork.visit(pc + 1))!;
+        },
+        .assert_start => {
+            if sp == 0 {
+                work_stack.push(ClosureWork.visit(pc + 1))!;
+            }
+        },
+        .assert_end => {
+            if sp == text_len {
+                work_stack.push(ClosureWork.visit(pc + 1))!;
+            }
+        },
+        .assert_word_boundary => {
+            if is_word_boundary_raw(text_addr, sp, text_len) {
+                work_stack.push(ClosureWork.visit(pc + 1))!;
+            }
+        },
+        .assert_non_word_boundary => {
+            if not is_word_boundary_raw(text_addr, sp, text_len) {
+                work_stack.push(ClosureWork.visit(pc + 1))!;
+            }
+        },
+        _ => {
+            push_thread_slots(cur_slots, num_slots, pc, target_threads, target_pool)!;
+        },
+    }
 }
 
 fn add_thread(
     insts: Slice<Inst>,
-    text: str,
+    text_addr: usize,
     text_len: usize,
     sp: usize,
     start_pc: usize,
@@ -168,323 +193,255 @@ where
         let item = work_stack.pop() match {
             w? => w,
             null => break,
-        }
-        item match {
+        };
+        let pc = item match {
             .restore(slot_idx, old_val) => {
                 let _ = cur_slots.set(slot_idx, old_val);
+                continue;
             },
-            .visit(pc) => {
-                if pc >= inst_len {
-                    continue;
-                }
-                let prev_gen = visited_gen.get(pc) match {
-                    g? => g,
-                    null => 0u64,
-                }
-                if prev_gen == gen {
-                    continue;
-                }
-                let _ = visited_gen.set(pc, gen);
-
-                let inst = insts.get(pc) match {
-                    ins? => ins,
-                    null => continue,
-                }
-                inst match {
-                    .jump(target) => {
-                        work_stack.push(ClosureWork.visit(target))!;
-                    },
-                    .split(first, second) => {
-                        work_stack.push(ClosureWork.visit(second))!;
-                        work_stack.push(ClosureWork.visit(first))!;
-                    },
-                    .save(slot_idx) => {
-                        if slot_idx < num_slots {
-                            let old_val = cur_slots.get(slot_idx) match {
-                                v? => v,
-                                null => -1i64,
-                            }
-                            let _ = cur_slots.set(slot_idx, sp_i64);
-                            work_stack.push(ClosureWork.restore(slot_idx, old_val))!;
-                        }
-                        work_stack.push(ClosureWork.visit(pc + 1))!;
-                    },
-                    .assert_start => {
-                        if sp == 0 {
-                            work_stack.push(ClosureWork.visit(pc + 1))!;
-                        }
-                    },
-                    .assert_end => {
-                        if sp == text_len {
-                            work_stack.push(ClosureWork.visit(pc + 1))!;
-                        }
-                    },
-                    .assert_word_boundary => {
-                        if is_word_boundary(text, sp, text_len) {
-                            work_stack.push(ClosureWork.visit(pc + 1))!;
-                        }
-                    },
-                    .assert_non_word_boundary => {
-                        if not is_word_boundary(text, sp, text_len) {
-                            work_stack.push(ClosureWork.visit(pc + 1))!;
-                        }
-                    },
-                    _ => {
-                        let base = target_pool.len();
-                        var k: usize = 0;
-                        while k < num_slots {
-                            let sv = cur_slots.get(k) match {
-                                v? => v,
-                                null => -1i64,
-                            }
-                            target_pool.push(sv)!;
-                            k = k + 1;
-                        }
-                        target_threads.push(Thread {
-                            pc: pc,
-                            slot_base: base,
-                        })!;
-                    },
-                }
-            },
+            .visit(p) => p,
+        };
+        if pc >= inst_len {
+            continue;
         }
+        let prev_gen = visited_gen.get(pc) match {
+            g? => g,
+            null => 0u64,
+        };
+        if prev_gen == gen {
+            continue;
+        }
+        let _ = visited_gen.set(pc, gen);
+
+        let inst = insts.get(pc) match {
+            ins? => ins,
+            null => continue,
+        };
+        expand_epsilon_inst(
+            inst,
+            pc,
+            text_addr,
+            text_len,
+            sp,
+            sp_i64,
+            num_slots,
+            cur_slots,
+            work_stack,
+            target_threads,
+            target_pool,
+        )!;
     }
 }
 
-pub struct Regex
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
-{
-    insts: Vec<Inst, .A = A, .allocator = allocator>,
-    classes: Vec<CharClass, .A = A, .allocator = allocator>,
-    num_groups: usize,
+fn inst_matches_byte(inst: Inst, classes: Slice<CharClass>, curr_byte: ?u8) -> bool {
+    let b = curr_byte match {
+        v? => v,
+        null => return false,
+    };
+    inst match {
+        .byte(expected) => b == expected,
+        .any_byte(dot_nl) => dot_nl or b != 10,
+        .char_class(cid) => classes.get(cid) match {
+            c? => c.contains(b),
+            null => false,
+        },
+        _ => false,
+    }
 }
 
-impl Regex<.A = A, .allocator = alloc>
+pure fn inst_is_matched(inst: Inst) -> bool {
+    inst match {
+        .matched => true,
+        _ => false,
+    }
+}
+
+fn can_start_at(
+    text_addr: usize,
+    text_len: usize,
+    pos: usize,
+    prefix_addr: usize,
+    prefix_len: usize,
+) -> bool {
+    if prefix_len == 0 {
+        return true;
+    }
+    if pos > text_len or text_len - pos < prefix_len {
+        return false;
+    }
+    unsafe { bytes_eq_raw(text_addr.wrapping_add(pos), prefix_addr, prefix_len) }
+}
+
+pub fn pike_search_raw(
+    inst_slice: Slice<Inst>,
+    class_slice: Slice<CharClass>,
+    is_anchored_start: bool,
+    prefix_slice: Slice<u8>,
+    text: str,
+    start_pos: usize,
+    num_slots: usize,
+) -> !AllocErr ?Vec<i64, .A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn compile(
-        pattern: str,
-        .dot_matches_newline: bool = false,
-    ) -> !DecideAllocErr(alloc) !RegexErr Self {
-        inline if Id<alloc> == Id<DefaultAllocator.default> {
-            let prog = (compile_program<.A = A, .allocator = alloc>(
-                pattern,
-                dot_matches_newline,
-            )! {
-                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
-            })!;
-            Regex<.A = A, .allocator = alloc> {
-                insts: prog.insts,
-                classes: prog.classes,
-                num_groups: prog.num_groups,
-            }
-        } else {
-            let prog = compile_program<.A = A, .allocator = alloc>(
-                pattern,
-                dot_matches_newline,
-            )!;
-            Regex<.A = A, .allocator = alloc> {
-                insts: prog.insts,
-                classes: prog.classes,
-                num_groups: prog.num_groups,
-            }
-        }
+    let text_len = text.len();
+    if start_pos > text_len {
+        return null;
     }
+    let text_addr = str_raw_addr(text);
+    let prefix_len = prefix_slice.len();
+    let prefix_addr = slice_u8_addr(prefix_slice);
 
-    pub fn inst_count(*self) -> usize {
-        self.insts.len()
-    }
-
-    pub fn group_count(*self) -> usize {
-        self.num_groups.*
-    }
-
-    fn pike_search_raw(
-        *self,
-        text: str,
-        start_pos: usize,
-        num_slots: usize,
-    ) -> !AllocErr ?Vec<i64, .A = A, .allocator = alloc> {
-        let text_len = text.len();
-        if start_pos > text_len {
+    -- Zero-allocation fast prefilter before allocating PikeVM state buffers.
+    var sp = start_pos;
+    if is_anchored_start {
+        if start_pos > 0 {
             return null;
         }
-        let inst_slice = self.insts.as_slice();
-        let class_slice = self.classes.as_slice();
-        let inst_len = inst_slice.len();
-
-        var visited_gen = Vec<u64, .A = A, .allocator = alloc>.with_capacity(inst_len)!;
-        var vi: usize = 0;
-        while vi < inst_len {
-            visited_gen.ref.push(0u64)!;
-            vi = vi + 1;
+        if not can_start_at(text_addr, text_len, 0, prefix_addr, prefix_len) {
+            return null;
         }
+    } else if prefix_len > 0 {
+        sp = find_literal_simd(text_addr, text_len, start_pos, prefix_addr, prefix_len) match {
+            pos? => pos,
+            null => return null,
+        };
+    }
 
-        var cur_slots = Vec<i64, .A = A, .allocator = alloc>.with_capacity(num_slots)!;
-        var best_slots = Vec<i64, .A = A, .allocator = alloc>.with_capacity(num_slots)!;
-        var si: usize = 0;
-        while si < num_slots {
-            cur_slots.ref.push(-1i64)!;
-            best_slots.ref.push(-1i64)!;
-            si = si + 1;
-        }
+    let inst_len = inst_slice.len();
+    var visited_gen = Vec<u64, .A = A, .allocator = alloc>.with_capacity(inst_len)!;
+    var vi: usize = 0;
+    while vi < inst_len {
+        visited_gen.ref.push(0u64)!;
+        vi = vi + 1;
+    }
 
-        var curr_threads = Vec<Thread, .A = A, .allocator = alloc>.new();
-        var next_threads = Vec<Thread, .A = A, .allocator = alloc>.new();
-        var curr_pool = Vec<i64, .A = A, .allocator = alloc>.new();
-        var next_pool = Vec<i64, .A = A, .allocator = alloc>.new();
-        var work_stack = Vec<ClosureWork, .A = A, .allocator = alloc>.new();
+    var cur_slots = Vec<i64, .A = A, .allocator = alloc>.with_capacity(num_slots)!;
+    var best_slots = Vec<i64, .A = A, .allocator = alloc>.with_capacity(num_slots)!;
+    var si: usize = 0;
+    while si < num_slots {
+        cur_slots.ref.push(-1i64)!;
+        best_slots.ref.push(-1i64)!;
+        si = si + 1;
+    }
 
-        var gen: u64 = 1;
-        add_thread(
-            inst_slice,
-            text,
-            text_len,
-            start_pos,
-            0,
-            num_slots,
-            cur_slots.ref,
-            visited_gen.ref,
-            gen,
-            work_stack.ref,
-            curr_threads.ref,
-            curr_pool.ref,
-        )!;
+    var curr_threads = Vec<Thread, .A = A, .allocator = alloc>.new();
+    var next_threads = Vec<Thread, .A = A, .allocator = alloc>.new();
+    var curr_pool = Vec<i64, .A = A, .allocator = alloc>.new();
+    var next_pool = Vec<i64, .A = A, .allocator = alloc>.new();
+    var work_stack = Vec<ClosureWork, .A = A, .allocator = alloc>.new();
 
-        var has_match = false;
-        var sp = start_pos;
+    var gen: u64 = 1;
+    add_thread(
+        inst_slice,
+        text_addr,
+        text_len,
+        sp,
+        0,
+        num_slots,
+        cur_slots.ref,
+        visited_gen.ref,
+        gen,
+        work_stack.ref,
+        curr_threads.ref,
+        curr_pool.ref,
+    )!;
 
-        while sp <= text_len {
-            gen = gen + 1;
-            next_threads.ref.clear();
-            next_pool.ref.clear();
+    var has_match = false;
+    while sp <= text_len {
+        gen = gen + 1;
+        next_threads.ref.clear();
+        next_pool.ref.clear();
 
-            let curr_byte: ?u8 = if sp < text_len {
-                text.byte(sp.as(u64))
-            } else {
-                null
+        let curr_byte: ?u8 = if sp < text_len {
+            unsafe { read_byte_raw(text_addr, sp) }
+        } else {
+            null
+        };
+
+        let tcount = curr_threads.ref.len();
+        var ti: usize = 0;
+        while ti < tcount {
+            let th = curr_threads.ref.get(ti) match {
+                t? => t,
+                null => break,
+            };
+            let inst = inst_slice.get(th.pc) match {
+                ins? => ins,
+                null => {
+                    ti = ti + 1;
+                    continue;
+                },
+            };
+            if inst_is_matched(inst) {
+                has_match = true;
+                copy_pool_to_slots(curr_pool.ref, th.slot_base, best_slots.ref, num_slots);
+                if num_slots == 0 {
+                    return best_slots;
+                }
+                break;
             }
-
-            let tcount = curr_threads.ref.len();
-            var ti: usize = 0;
-            while ti < tcount {
-                let th = curr_threads.ref.get(ti) match {
-                    t? => t,
-                    null => break,
-                }
-                let inst = inst_slice.get(th.pc) match {
-                    ins? => ins,
-                    null => {
-                        ti = ti + 1;
-                        continue;
-                    },
-                }
-
-                var is_accept = false;
-                var consumed_ok = false;
-
-                inst match {
-                    .matched => {
-                        is_accept = true;
-                    },
-                    .byte(expected) => {
-                        curr_byte match {
-                            b? => {
-                                if b == expected {
-                                    consumed_ok = true;
-                                }
-                            },
-                            null => {},
-                        }
-                    },
-                    .any_byte(dot_nl) => {
-                        curr_byte match {
-                            b? => {
-                                if dot_nl or b != 10 {
-                                    consumed_ok = true;
-                                }
-                            },
-                            null => {},
-                        }
-                    },
-                    .char_class(cid) => {
-                        curr_byte match {
-                            b? => {
-                                let cls = class_slice.get(cid) match {
-                                    c? => c,
-                                    null => CharClass.empty(),
-                                }
-                                if cls.contains(b) {
-                                    consumed_ok = true;
-                                }
-                            },
-                            null => {},
-                        }
-                    },
-                    _ => {},
-                }
-
-                if is_accept {
-                    has_match = true;
-                    var k: usize = 0;
-                    while k < num_slots {
-                        let sv = curr_pool.ref.get(th.slot_base + k) match {
-                            v? => v,
-                            null => -1i64,
-                        }
-                        let _ = best_slots.ref.set(k, sv);
-                        k = k + 1;
-                    }
-                    -- Remaining threads in curr_threads have strictly lower priority
-                    break;
-                }
-
-                if consumed_ok {
-                    var k: usize = 0;
-                    while k < num_slots {
-                        let sv = curr_pool.ref.get(th.slot_base + k) match {
-                            v? => v,
-                            null => -1i64,
-                        }
-                        let _ = cur_slots.ref.set(k, sv);
-                        k = k + 1;
-                    }
-                    add_thread(
-                        inst_slice,
-                        text,
-                        text_len,
-                        sp + 1,
-                        th.pc + 1,
-                        num_slots,
-                        cur_slots.ref,
-                        visited_gen.ref,
-                        gen,
-                        work_stack.ref,
-                        next_threads.ref,
-                        next_pool.ref,
-                    )!;
-                }
-
-                ti = ti + 1;
-            }
-
-            if sp < text_len and not has_match {
-                -- Reset cur_slots to -1 for fresh unanchored start at sp + 1
-                var k: usize = 0;
-                while k < num_slots {
-                    let _ = cur_slots.ref.set(k, -1i64);
-                    k = k + 1;
-                }
+            if inst_matches_byte(inst, class_slice, curr_byte) {
+                copy_pool_to_slots(curr_pool.ref, th.slot_base, cur_slots.ref, num_slots);
                 add_thread(
                     inst_slice,
-                    text,
+                    text_addr,
+                    text_len,
+                    sp + 1,
+                    th.pc + 1,
+                    num_slots,
+                    cur_slots.ref,
+                    visited_gen.ref,
+                    gen,
+                    work_stack.ref,
+                    next_threads.ref,
+                    next_pool.ref,
+                )!;
+            }
+            ti = ti + 1;
+        }
+
+        -- SIMD prefix jump when no NFA threads remain alive and no match yet.
+        if sp < text_len and not has_match and not is_anchored_start {
+            if next_threads.ref.is_empty() and prefix_len > 0 {
+                let next_cand = find_literal_simd(
+                    text_addr,
+                    text_len,
+                    sp + 1,
+                    prefix_addr,
+                    prefix_len,
+                );
+                sp = next_cand match {
+                    pos? => pos,
+                    null => break,
+                };
+                curr_threads.ref.clear();
+                curr_pool.ref.clear();
+                gen = gen + 1;
+                reset_slots(cur_slots.ref, num_slots);
+                add_thread(
+                    inst_slice,
+                    text_addr,
+                    text_len,
+                    sp,
+                    0,
+                    num_slots,
+                    cur_slots.ref,
+                    visited_gen.ref,
+                    gen,
+                    work_stack.ref,
+                    curr_threads.ref,
+                    curr_pool.ref,
+                )!;
+                continue;
+            }
+            if can_start_at(text_addr, text_len, sp + 1, prefix_addr, prefix_len) {
+                reset_slots(cur_slots.ref, num_slots);
+                add_thread(
+                    inst_slice,
+                    text_addr,
                     text_len,
                     sp + 1,
                     0,
@@ -497,339 +454,28 @@ where
                     next_pool.ref,
                 )!;
             }
-
-            -- Swap curr and next thread lists
-            let tmp_threads = curr_threads;
-            curr_threads = next_threads;
-            next_threads = tmp_threads;
-
-            let tmp_pool = curr_pool;
-            curr_pool = next_pool;
-            next_pool = tmp_pool;
-
-            if has_match and curr_threads.ref.is_empty() {
-                break;
-            }
-            if sp == text_len {
-                break;
-            }
-            sp = sp + 1;
         }
 
-        if has_match {
-            best_slots
-        } else {
-            null
+        let tmp_threads = curr_threads;
+        curr_threads = next_threads;
+        next_threads = tmp_threads;
+
+        let tmp_pool = curr_pool;
+        curr_pool = next_pool;
+        next_pool = tmp_pool;
+
+        if curr_threads.ref.is_empty() and (has_match or is_anchored_start) {
+            break;
         }
-    }
-
-    pub fn is_match(*self, text: str) -> !DecideAllocErr(alloc) bool {
-        deliver_alloc<alloc>(self.is_match_raw(text))
-    }
-
-    fn is_match_raw(*self, text: str) -> !AllocErr bool {
-        self.pike_search_raw(text, 0, 0)! match {
-            _? => true,
-            null => false,
+        if sp == text_len {
+            break;
         }
+        sp = sp + 1;
     }
 
-    fn find_at_raw(*self, text: str, start: usize) -> !AllocErr ?MatchSpan {
-        let slots_opt = self.pike_search_raw(text, start, 2)!;
-        slots_opt match {
-            slots? => {
-                let s = slots.ref.get(0) match {
-                    v? => v,
-                    null => return null,
-                }
-                let e = slots.ref.get(1) match {
-                    v? => v,
-                    null => return null,
-                }
-                if s < 0 or e < 0 or e < s {
-                    return null;
-                }
-                MatchSpan.new(s'bitvec.as(usize), e'bitvec.as(usize))
-            },
-            null => null,
-        }
-    }
-
-    pub fn find_at(*self, text: str, start: usize) -> !DecideAllocErr(alloc) ?MatchSpan {
-        deliver_alloc<alloc>(self.find_at_raw(text, start))
-    }
-
-    pub fn find(*self, text: str) -> !DecideAllocErr(alloc) ?MatchSpan {
-        self.find_at(text, 0)
-    }
-
-    pub fn find_str(*self, text: str) -> &text !DecideAllocErr(alloc) ?str {
-        inline if Id<alloc> == Id<DefaultAllocator.default> {
-            let sp_opt = deliver_alloc<alloc>(self.find_at_raw(text, 0));
-            sp_opt match {
-                sp? => text.slice(sp.start().as(u64), sp.end().as(u64)),
-                null => null,
-            }
-        } else {
-            let sp_opt = self.find_at_raw(text, 0)!;
-            sp_opt match {
-                sp? => text.slice(sp.start().as(u64), sp.end().as(u64)),
-                null => null,
-            }
-        }
-    }
-
-    fn captures_at_raw(
-        *self,
-        text: str,
-        start: usize,
-    ) -> !AllocErr ?Captures<.A = A, .allocator = alloc> {
-        let num_slots = self.num_groups.* * 2;
-        let slots_opt = self.pike_search_raw(text, start, num_slots)!;
-        slots_opt match {
-            slots? => Captures<.A = A, .allocator = alloc> { slots: slots },
-            null => null,
-        }
-    }
-
-    pub fn captures_at(
-        *self,
-        text: str,
-        start: usize,
-    ) -> !DecideAllocErr(alloc) ?Captures<.A = A, .allocator = alloc> {
-        deliver_alloc<alloc>(self.captures_at_raw(text, start))
-    }
-
-    pub fn captures(
-        *self,
-        text: str,
-    ) -> !DecideAllocErr(alloc) ?Captures<.A = A, .allocator = alloc> {
-        self.captures_at(text, 0)
-    }
-
-    fn find_all_raw(*self, text: str) -> !AllocErr Vec<MatchSpan, .A = A, .allocator = alloc> {
-        var out = Vec<MatchSpan, .A = A, .allocator = alloc>.new();
-        let text_len = text.len();
-        var pos: usize = 0;
-        while pos <= text_len {
-            let found = self.find_at_raw(text, pos)!;
-            found match {
-                sp? => {
-                    out.ref.push(sp)!;
-                    if sp.end() > pos {
-                        pos = sp.end();
-                    } else if sp.end() == text_len {
-                        break;
-                    } else {
-                        pos = sp.end() + 1;
-                    }
-                },
-                null => break,
-            }
-        }
-        out
-    }
-
-    pub fn find_all(
-        *self,
-        text: str,
-    ) -> !DecideAllocErr(alloc) Vec<MatchSpan, .A = A, .allocator = alloc> {
-        deliver_alloc<alloc>(self.find_all_raw(text))
-    }
-
-    fn append_expanded_replacement(
-        out: *String<.A = A, .allocator = alloc>,
-        text: str,
-        caps: *Captures<.A = A, .allocator = alloc>,
-        replacement: str,
-        expand_captures: bool,
-    ) -> !AllocErr void {
-        if not expand_captures {
-            out.push_str(replacement)!;
-            return;
-        }
-        let rlen = replacement.len();
-        var i: usize = 0;
-        var chunk_start: usize = 0;
-        while i < rlen {
-            let b = replacement.byte(i.as(u64)) match {
-                v? => v,
-                null => break,
-            }
-            if b == 36 and i + 1 < rlen {
-                let next = replacement.byte((i + 1).as(u64)) match {
-                    v? => v,
-                    null => 0u8,
-                }
-                if next == 36 {
-                    -- '$$' -> literal '$'
-                    if i > chunk_start {
-                        let pre = replacement.slice(chunk_start.as(u64), i.as(u64)) match {
-                            s? => s,
-                            null => "",
-                        }
-                        out.push_str(pre)!;
-                    }
-                    out.push_str("$")!;
-                    i = i + 2;
-                    chunk_start = i;
-                    continue;
-                }
-                if next >= 48 and next <= 57 {
-                    if i > chunk_start {
-                        let pre = replacement.slice(chunk_start.as(u64), i.as(u64)) match {
-                            s? => s,
-                            null => "",
-                        }
-                        out.push_str(pre)!;
-                    }
-                    let gidx = (next - 48).as(usize);
-                    caps.get_str(gidx, text) match {
-                        captured? => out.push_str(captured)!,
-                        null => {},
-                    }
-                    i = i + 2;
-                    chunk_start = i;
-                    continue;
-                }
-            }
-            i = i + 1;
-        }
-        if chunk_start < rlen {
-            let tail = replacement.slice(chunk_start.as(u64), rlen.as(u64)) match {
-                s? => s,
-                null => "",
-            }
-            out.push_str(tail)!;
-        }
-    }
-
-    fn replace_all_raw(
-        *self,
-        text: str,
-        replacement: str,
-        expand_captures: bool,
-    ) -> !AllocErr String<.A = A, .allocator = alloc> {
-        var out = String<.A = A, .allocator = alloc>.new();
-        let text_len = text.len();
-        var search_pos: usize = 0;
-        var last_emitted: usize = 0;
-        while search_pos <= text_len {
-            let caps_opt = self.captures_at_raw(text, search_pos)!;
-            caps_opt match {
-                caps? => {
-                    let sp = caps.ref.full_span();
-                    if sp.start() > last_emitted {
-                        let prefix = text.slice(last_emitted.as(u64), sp.start().as(u64)) match {
-                            s? => s,
-                            null => "",
-                        }
-                        out.ref.push_str(prefix)!;
-                    }
-                    Self.append_expanded_replacement(
-                        out.ref,
-                        text,
-                        caps.ref,
-                        replacement,
-                        expand_captures,
-                    )!;
-                    if sp.end() > search_pos {
-                        last_emitted = sp.end();
-                        search_pos = sp.end();
-                    } else if sp.end() == text_len {
-                        last_emitted = text_len;
-                        break;
-                    } else {
-                        -- Empty match: advance 1 byte and emit that byte
-                        let step_end = sp.end() + 1;
-                        let one = text.slice(sp.end().as(u64), step_end.as(u64)) match {
-                            s? => s,
-                            null => "",
-                        }
-                        out.ref.push_str(one)!;
-                        last_emitted = step_end;
-                        search_pos = step_end;
-                    }
-                },
-                null => break,
-            }
-        }
-        if last_emitted < text_len {
-            let tail = text.slice(last_emitted.as(u64), text_len.as(u64)) match {
-                s? => s,
-                null => "",
-            }
-            out.ref.push_str(tail)!;
-        }
-        out
-    }
-
-    pub fn replace_all(
-        *self,
-        text: str,
-        replacement: str,
-        .expand_captures: bool = true,
-    ) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc> {
-        deliver_alloc<alloc>(self.replace_all_raw(text, replacement, expand_captures))
-    }
-
-    fn split_spans_raw(*self, text: str) -> !AllocErr Vec<MatchSpan, .A = A, .allocator = alloc> {
-        var out = Vec<MatchSpan, .A = A, .allocator = alloc>.new();
-        let text_len = text.len();
-        var search_pos: usize = 0;
-        var seg_start: usize = 0;
-        while search_pos <= text_len {
-            let found = self.find_at_raw(text, search_pos)!;
-            found match {
-                sp? => {
-                    out.ref.push(MatchSpan.new(seg_start, sp.start()))!;
-                    seg_start = sp.end();
-                    if sp.end() > search_pos {
-                        search_pos = sp.end();
-                    } else if sp.end() == text_len {
-                        break;
-                    } else {
-                        search_pos = sp.end() + 1;
-                    }
-                },
-                null => break,
-            }
-        }
-        out.ref.push(MatchSpan.new(seg_start, text_len))!;
-        out
-    }
-
-    pub fn split_spans(
-        *self,
-        text: str,
-    ) -> !DecideAllocErr(alloc) Vec<MatchSpan, .A = A, .allocator = alloc> {
-        deliver_alloc<alloc>(self.split_spans_raw(text))
-    }
-
-    fn split_raw(
-        *self,
-        text: str,
-    ) -> !AllocErr Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
-        let spans = self.split_spans_raw(text)!;
-        let cnt = spans.ref.len();
-        var out = Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.with_capacity(cnt)!;
-        var i: usize = 0;
-        while i < cnt {
-            let sp = spans.ref.get(i) match {
-                s? => s,
-                null => break,
-            }
-            let part = String<.A = A, .allocator = alloc>.from_str(sp.as_str(text))!;
-            out.ref.push(part)!;
-            i = i + 1;
-        }
-        out
-    }
-
-    pub fn split(
-        *self,
-        text: str,
-    ) -> !DecideAllocErr(alloc) Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
-        deliver_alloc<alloc>(self.split_raw(text))
+    if has_match {
+        best_slots
+    } else {
+        null
     }
 }
