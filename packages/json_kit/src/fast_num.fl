@@ -435,10 +435,13 @@ pure fn u64_to_f64_53(mant: u64) -> f64 {
 -- Jeaiii / 2-Digit LUT Direct Raw-Pointer Integer Formatting
 -- ============================================================================
 
-unsafe fn write_2digits_u32(dst: usize, val: u32) {
+unsafe fn digits_100_u16_at(idx: u32) -> u16 {
     let lut = builtin.mem.ptr_addr<u16>(DIGITS_100_U16.as_ptr());
-    let pair = builtin.mem.raw_read<u16>(lut.wrapping_add(val.as(usize).wrapping_shl(1u32)));
-    builtin.mem.raw_write_unaligned<u16>(dst, pair);
+    builtin.mem.raw_read<u16>(lut.wrapping_add(idx.as(usize).wrapping_shl(1u32)))
+}
+
+unsafe fn write_2digits_u32(dst: usize, val: u32) {
+    builtin.mem.raw_write_unaligned<u16>(dst, digits_100_u16_at(val));
 }
 
 unsafe fn write_4digits_fixed(dst: usize, val: u32) {
@@ -730,67 +733,12 @@ unsafe fn schubfach_to_dec(bits: u64) -> Tuple<u64, i32> {
     }
 }
 
-pure fn rotr64(x: u64, k: u32) -> u64 {
-    builtin.math.bit_or(x.wrapping_shr(k), x.wrapping_shl(64u32.wrapping_sub(k)))
-}
-
 {-
-    Formats a finite `f64` directly into `dst` (caller ensures >= 32 bytes writable).
-    Uses Schubfach shortest round-trip + modular-inverse trailing-zero removal +
-    branchless SWAR decimal placement + 2-digit u16 LUT. Returns bytes written.
+    Cold fallback for `write_f64_raw` handling 9..17 significant digits and
+    scientific notation (`dec_pos > 16` or `dec_pos <= -4`).
 -}
-pub unsafe fn write_f64_raw(dst: usize, v: f64) -> usize {
-    let bits = v.to_bits();
-    let sign = builtin.math.bit_and(bits, 0x8000000000000000u64);
-    let abs_bits = builtin.math.bit_and(bits, 0x7FFFFFFFFFFFFFFFu64);
-    var p = dst;
-    if sign != 0u64 {
-        builtin.mem.raw_write<u8>(p, 45u8);
-        p = p.wrapping_add(1usize);
-    }
-    if abs_bits == 0u64 {
-        builtin.mem.raw_write_unaligned<u16>(p, 0x2E30u16);
-        builtin.mem.raw_write<u8>(p.wrapping_add(2usize), 48u8);
-        return p.wrapping_add(3usize).wrapping_sub(dst);
-    }
-
-    let (raw_sig, raw_exp) = schubfach_to_dec(abs_bits);
-    var sig = raw_sig;
-    var exp10 = raw_exp;
-
-    -- Zero-division modular-inverse trailing-zero removal (`rotr(sig * inv5^k, k) <= floor((2^64-1)/10^k)`):
-    -- Each step is 1 imul + 1 ror + 1 cmp (replaces 5 serial 64-bit divisions).
-    if sig >= 10u64 {
-        let q1_check = rotr64(sig.wrapping_mul(0xCCCCCCCCCCCCCCCDu64), 1u32);
-        if q1_check <= 1844674407370955161u64 {
-            let q8 = rotr64(sig.wrapping_mul(0xC767074B22E90E21u64), 8u32);
-            if q8 <= 184467440737u64 {
-                sig = q8;
-                exp10 = exp10.wrapping_add(8i32);
-                let q8b = rotr64(sig.wrapping_mul(0xC767074B22E90E21u64), 8u32);
-                if q8b <= 184467440737u64 {
-                    sig = q8b;
-                    exp10 = exp10.wrapping_add(8i32);
-                }
-            }
-            let q4 = rotr64(sig.wrapping_mul(0xD288CE703AFB7E91u64), 4u32);
-            if q4 <= 1844674407370955u64 {
-                sig = q4;
-                exp10 = exp10.wrapping_add(4i32);
-            }
-            let q2 = rotr64(sig.wrapping_mul(0x8F5C28F5C28F5C29u64), 2u32);
-            if q2 <= 184467440737095516u64 {
-                sig = q2;
-                exp10 = exp10.wrapping_add(2i32);
-            }
-            let q1 = rotr64(sig.wrapping_mul(0xCCCCCCCCCCCCCCCDu64), 1u32);
-            if q1 <= 1844674407370955161u64 {
-                sig = q1;
-                exp10 = exp10.wrapping_add(1i32);
-            }
-        }
-    }
-
+unsafe fn write_f64_slow(dst: usize, p_in: usize, sig: u64, exp10: i32) -> usize {
+    var p = p_in;
     let ndigits = if sig <= 999999999u64 {
         write_u32_raw(p.wrapping_add(1usize), sig'bitvec[0..32].as(u32))
     } else {
@@ -802,12 +750,7 @@ pub unsafe fn write_f64_raw(dst: usize, v: f64) -> usize {
     if dec_pos > 0i32 and dec_pos <= 16i32 {
         let dp = dec_pos'bitvec.as(u32).as(usize);
         if dp >= ndigits {
-            if ndigits <= 8usize {
-                let w = builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(1usize));
-                builtin.mem.raw_write_unaligned<u64>(p, w);
-            } else {
-                builtin.mem.copy_bytes(p, p.wrapping_add(1usize), ndigits);
-            }
+            builtin.mem.copy_bytes(p, p.wrapping_add(1usize), ndigits);
             p = p.wrapping_add(ndigits);
             var zeros = dp.wrapping_sub(ndigits);
             while zeros > 0usize {
@@ -818,33 +761,11 @@ pub unsafe fn write_f64_raw(dst: usize, v: f64) -> usize {
             builtin.mem.raw_write_unaligned<u16>(p, 0x302Eu16);
             return p.wrapping_add(2usize).wrapping_sub(dst);
         }
-        -- Branchless single-u64 decimal point insertion for <= 7-digit mantissas
-        -- (covers 100% of typical geo/price/metric floats in 1 unaligned store!).
-        if ndigits <= 7usize {
-            let w = builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(1usize));
-            let sh = dp.wrapping_shl(3u32).as(u64)'bitvec[0..32].as(u32);
-            let lo_mask = 1u64.wrapping_shl(sh).wrapping_sub(1u64);
-            let hi_mask = builtin.math.bit_xor(lo_mask, 0xFFFFFFFFFFFFFFFFu64);
-            let merged = builtin.math.bit_or(
-                builtin.math.bit_and(w, lo_mask),
-                builtin.math.bit_or(
-                    46u64.wrapping_shl(sh),
-                    builtin.math.bit_and(w, hi_mask).wrapping_shl(8u32),
-                ),
-            );
-            builtin.mem.raw_write_unaligned<u64>(p, merged);
-            return p.wrapping_add(ndigits).wrapping_add(1usize).wrapping_sub(dst);
-        }
-        if dp <= 8usize {
-            let w = builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(1usize));
-            builtin.mem.raw_write_unaligned<u64>(p, w);
-        } else {
-            var k: usize = 0usize;
-            while k < dp {
-                let b = builtin.mem.raw_read<u8>(p.wrapping_add(k).wrapping_add(1usize));
-                builtin.mem.raw_write<u8>(p.wrapping_add(k), b);
-                k = k.wrapping_add(1usize);
-            }
+        var k: usize = 0usize;
+        while k < dp {
+            let b = builtin.mem.raw_read<u8>(p.wrapping_add(k).wrapping_add(1usize));
+            builtin.mem.raw_write<u8>(p.wrapping_add(k), b);
+            k = k.wrapping_add(1usize);
         }
         builtin.mem.raw_write<u8>(p.wrapping_add(dp), 46u8);
         return p.wrapping_add(ndigits).wrapping_add(1usize).wrapping_sub(dst);
@@ -852,22 +773,16 @@ pub unsafe fn write_f64_raw(dst: usize, v: f64) -> usize {
 
     if dec_pos <= 0i32 and dec_pos > -4i32 {
         let lead_zeros = 0i32.wrapping_sub(dec_pos)'bitvec.as(u32).as(usize);
-        if ndigits <= 8usize {
-            let w = builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(1usize));
-            builtin.mem.raw_write_unaligned<u64>(p, 0x3030303030302E30u64);
-            builtin.mem.raw_write_unaligned<u64>(p.wrapping_add(2usize).wrapping_add(lead_zeros), w);
-        } else {
-            builtin.mem.copy_bytes(
-                p.wrapping_add(2usize).wrapping_add(lead_zeros),
-                p.wrapping_add(1usize),
-                ndigits,
-            );
-            builtin.mem.raw_write_unaligned<u16>(p, 0x2E30u16);
-            var z: usize = 0usize;
-            while z < lead_zeros {
-                builtin.mem.raw_write<u8>(p.wrapping_add(2usize).wrapping_add(z), 48u8);
-                z = z.wrapping_add(1usize);
-            }
+        builtin.mem.copy_bytes(
+            p.wrapping_add(2usize).wrapping_add(lead_zeros),
+            p.wrapping_add(1usize),
+            ndigits,
+        );
+        builtin.mem.raw_write_unaligned<u16>(p, 0x2E30u16);
+        var z: usize = 0usize;
+        while z < lead_zeros {
+            builtin.mem.raw_write<u8>(p.wrapping_add(2usize).wrapping_add(z), 48u8);
+            z = z.wrapping_add(1usize);
         }
         return p.wrapping_add(2usize).wrapping_add(lead_zeros).wrapping_add(ndigits).wrapping_sub(dst);
     }
@@ -891,6 +806,182 @@ pub unsafe fn write_f64_raw(dst: usize, v: f64) -> usize {
         cur = cur.wrapping_add(write_u32_raw(cur, sci_exp'bitvec.as(u32)));
     }
     cur.wrapping_sub(dst)
+}
+
+unsafe fn write_f64_schubfach(dst: usize, p_in: usize, abs_bits: u64) -> usize {
+    var p = p_in;
+    let (raw_sig, raw_exp) = schubfach_to_dec(abs_bits);
+    var sig = raw_sig;
+    var exp10 = raw_exp;
+
+    -- Hardware `rorx` trailing-zero stripping: check 8 zeros first (hits 100% of
+    -- 1..8 digit floats on the very first step, shrinking 16-digit mantissa to u32).
+    if sig >= 10u64 {
+        let q8 = sig.wrapping_mul(0xC767074B22E90E21u64).rotate_right(8u32);
+        if q8 <= 184467440737u64 {
+            sig = q8;
+            exp10 = exp10.wrapping_add(8i32);
+            let q8b = sig.wrapping_mul(0xC767074B22E90E21u64).rotate_right(8u32);
+            if q8b <= 184467440737u64 {
+                sig = q8b;
+                exp10 = exp10.wrapping_add(8i32);
+            }
+        }
+        let q1_chk = sig.wrapping_mul(0xCCCCCCCCCCCCCCCDu64).rotate_right(1u32);
+        if q1_chk <= 1844674407370955161u64 {
+            let q4 = sig.wrapping_mul(0xD288CE703AFB7E91u64).rotate_right(4u32);
+            if q4 <= 1844674407370955u64 {
+                sig = q4;
+                exp10 = exp10.wrapping_add(4i32);
+            }
+            let q2 = sig.wrapping_mul(0x8F5C28F5C28F5C29u64).rotate_right(2u32);
+            if q2 <= 184467440737095516u64 {
+                sig = q2;
+                exp10 = exp10.wrapping_add(2i32);
+            }
+            let q1 = sig.wrapping_mul(0xCCCCCCCCCCCCCCCDu64).rotate_right(1u32);
+            if q1 <= 1844674407370955161u64 {
+                sig = q1;
+                exp10 = exp10.wrapping_add(1i32);
+            }
+        }
+    }
+
+    -- Register-only 1..8 digit formatting (zero `write_u32_raw` call, zero STLF stall!)
+    if sig <= 99999999u64 {
+        let v32 = sig'bitvec[0..32].as(u32);
+        let hi4 = v32.as(u64).wrapping_mul(0xD1B71759u64).wrapping_shr(45u32)'bitvec[0..32].as(u32);
+        let lo4 = v32.wrapping_sub(hi4.wrapping_mul(10000u32));
+        let p0 = hi4.wrapping_mul(5243u32).wrapping_shr(19u32);
+        let p1 = hi4.wrapping_sub(p0.wrapping_mul(100u32));
+        let p2 = lo4.wrapping_mul(5243u32).wrapping_shr(19u32);
+        let p3 = lo4.wrapping_sub(p2.wrapping_mul(100u32));
+        let raw8 = builtin.math.bit_or(
+            builtin.math.bit_or(
+                digits_100_u16_at(p0).as(u64),
+                digits_100_u16_at(p1).as(u64).wrapping_shl(16u32),
+            ),
+            builtin.math.bit_or(
+                digits_100_u16_at(p2).as(u64).wrapping_shl(32u32),
+                digits_100_u16_at(p3).as(u64).wrapping_shl(48u32),
+            ),
+        );
+        let diff = builtin.math.bit_xor(raw8, 0x3030303030303030u64);
+        let lz_bytes = diff.trailing_zeros().wrapping_shr(3u32);
+        let w = raw8.wrapping_shr(lz_bytes.wrapping_shl(3u32));
+        let ndigits = 8usize.wrapping_sub(lz_bytes.as(usize));
+        let ndigits_i32 = ndigits.as(u64)'bitvec[0..32].as(i32);
+        let dec_pos = exp10.wrapping_add(ndigits_i32);
+
+        if dec_pos > 0i32 and dec_pos <= 16i32 {
+            let dp = dec_pos'bitvec.as(u32).as(usize);
+            if dp < ndigits {
+                let sh = dp.wrapping_shl(3u32).as(u64)'bitvec[0..32].as(u32);
+                let lo_mask = 1u64.wrapping_shl(sh).wrapping_sub(1u64);
+                let hi_mask = builtin.math.bit_xor(lo_mask, 0xFFFFFFFFFFFFFFFFu64);
+                let merged = builtin.math.bit_or(
+                    builtin.math.bit_and(w, lo_mask),
+                    builtin.math.bit_or(
+                        46u64.wrapping_shl(sh),
+                        builtin.math.bit_and(w, hi_mask).wrapping_shl(8u32),
+                    ),
+                );
+                builtin.mem.raw_write_unaligned<u64>(p, merged);
+                if ndigits == 8usize {
+                    builtin.mem.raw_write<u8>(p.wrapping_add(8usize), w.wrapping_shr(56u32)'bitvec[0..8].as(u8));
+                }
+                return p.wrapping_add(ndigits).wrapping_add(1usize).wrapping_sub(dst);
+            }
+            let padded0 = if ndigits < 8usize {
+                let nsh = ndigits.wrapping_shl(3u32).as(u64)'bitvec[0..32].as(u32);
+                builtin.math.bit_or(w, 0x3030303030303030u64.wrapping_shl(nsh))
+            } else {
+                w
+            };
+            builtin.mem.raw_write_unaligned<u64>(p, padded0);
+            if dp > 8usize {
+                builtin.mem.raw_write_unaligned<u64>(p.wrapping_add(8usize), 0x3030303030303030u64);
+            }
+            builtin.mem.raw_write_unaligned<u16>(p.wrapping_add(dp), 0x302Eu16);
+            return p.wrapping_add(dp).wrapping_add(2usize).wrapping_sub(dst);
+        }
+
+        if dec_pos <= 0i32 and dec_pos > -4i32 {
+            let lead_zeros = 0i32.wrapping_sub(dec_pos)'bitvec.as(u32).as(usize);
+            builtin.mem.raw_write_unaligned<u64>(p, 0x3030303030302E30u64);
+            builtin.mem.raw_write_unaligned<u64>(p.wrapping_add(2usize).wrapping_add(lead_zeros), w);
+            return p.wrapping_add(2usize).wrapping_add(lead_zeros).wrapping_add(ndigits).wrapping_sub(dst);
+        }
+    }
+
+    write_f64_slow(dst, p, sig, exp10)
+}
+
+{-
+    Formats a finite `f64` directly into `dst` (caller ensures >= 32 bytes writable).
+    Uses an exact IEEE-754 verified 1..4 decimal fixed-point fast path for
+    `1e-4 <= |v| < 1e4` (proven shortest round-trip since `ULP(|v|) <= 2^-39 << 1e-4`
+    and both `n < 1e8` and `1e4` are exact in `f64`), falling back to full
+    Schubfach shortest round-trip for all other finite floats. Returns bytes written.
+-}
+pub unsafe fn write_f64_raw(dst: usize, v: f64) -> usize {
+    let bits = v.to_bits();
+    let sign = builtin.math.bit_and(bits, 0x8000000000000000u64);
+    let abs_bits = builtin.math.bit_and(bits, 0x7FFFFFFFFFFFFFFFu64);
+    var p = dst;
+    if sign != 0u64 {
+        builtin.mem.raw_write<u8>(p, 45u8);
+        p = p.wrapping_add(1usize);
+    }
+    if abs_bits == 0u64 {
+        builtin.mem.raw_write_unaligned<u16>(p, 0x2E30u16);
+        builtin.mem.raw_write<u8>(p.wrapping_add(2usize), 48u8);
+        return p.wrapping_add(3usize).wrapping_sub(dst);
+    }
+
+    if abs_bits >= 0x3F1A36E2EB1C432Du64 and abs_bits < 0x40C3880000000000u64 {
+        let abs_v = f64.from_bits(abs_bits);
+        let rounded = abs_v * 10000.0 + 6755399441055744.0;
+        let n_f64 = rounded - 6755399441055744.0;
+        let n = rounded.to_bits()'bitvec[0..32].as(u32);
+        if n > 0u32 and n < 100000000u32 and (n_f64 / 10000.0) == abs_v {
+            let int_part = n.as(u64).wrapping_mul(0xD1B71759u64).wrapping_shr(45u32)'bitvec[0..32].as(u32);
+            let frac_part = n.wrapping_sub(int_part.wrapping_mul(10000u32));
+            if int_part == 0u32 {
+                builtin.mem.raw_write_unaligned<u16>(p, 0x2E30u16);
+                p = p.wrapping_add(2usize);
+            } else {
+                let ih = int_part.wrapping_mul(5243u32).wrapping_shr(19u32);
+                let il = int_part.wrapping_sub(ih.wrapping_mul(100u32));
+                let int4 = builtin.math.bit_or(
+                    digits_100_u16_at(ih).as(u32),
+                    digits_100_u16_at(il).as(u32).wrapping_shl(16u32),
+                );
+                let lead_bytes = builtin.math.bit_xor(int4, 0x30303030u32).trailing_zeros().wrapping_shr(3u32);
+                let int_len = 4usize.wrapping_sub(lead_bytes.as(usize));
+                builtin.mem.raw_write_unaligned<u32>(p, int4.wrapping_shr(lead_bytes.wrapping_shl(3u32)));
+                p = p.wrapping_add(int_len);
+                builtin.mem.raw_write<u8>(p, 46u8);
+                p = p.wrapping_add(1usize);
+            }
+            if frac_part == 0u32 {
+                builtin.mem.raw_write<u8>(p, 48u8);
+                return p.wrapping_add(1usize).wrapping_sub(dst);
+            }
+            let fh = frac_part.wrapping_mul(5243u32).wrapping_shr(19u32);
+            let fl = frac_part.wrapping_sub(fh.wrapping_mul(100u32));
+            let frac4 = builtin.math.bit_or(
+                digits_100_u16_at(fh).as(u32),
+                digits_100_u16_at(fl).as(u32).wrapping_shl(16u32),
+            );
+            let trail_bytes = builtin.math.bit_xor(frac4, 0x30303030u32).leading_zeros().wrapping_shr(3u32);
+            let frac_len = 4usize.wrapping_sub(trail_bytes.as(usize));
+            builtin.mem.raw_write_unaligned<u32>(p, frac4);
+            return p.wrapping_add(frac_len).wrapping_sub(dst);
+        }
+    }
+
+    write_f64_schubfach(dst, p, abs_bits)
 }
 
 -- ============================================================================

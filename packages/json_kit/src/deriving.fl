@@ -1838,9 +1838,10 @@ pub derive fn without_allocation for Serialize<.json> {
                                 if sink_is_raw<W>() {
                                     let is_fixed = try_encode_fixed_scalar(fp, p.ref)!;
                                     if not is_fixed {
+                                        const rem_budget: usize = struct_max_fixed_budget_from(field_names, field_attrs, i + 1);
                                         unsafe { sink_set_cur(writer, p); }
                                         fp.encode_json(writer)!;
-                                        p = sink_ensure_spare(writer, upfront_budget)!;
+                                        p = sink_ensure_spare(writer, rem_budget)!;
                                     }
                                 } else {
                                     fp.encode_json(writer)!;

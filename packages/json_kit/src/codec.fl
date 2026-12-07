@@ -27,6 +27,7 @@ use writer.{
     JsonRawSink,
     sink_advance,
     sink_ensure_spare,
+    sink_is_raw,
     sink_write_byte,
     sink_write_escaped_bytes,
     sink_write_f64,
@@ -605,14 +606,25 @@ where
         if fast_done {
             return;
         }
+        let stride = elem_stride_for<T>();
+        if sink_is_raw<W>() and len >= 4usize and len <= 16777216usize {
+            let est_per = if stride <= 16usize {
+                32usize
+            } else if stride <= 32usize {
+                48usize
+            } else {
+                let dbl = stride.wrapping_mul(2usize);
+                if dbl > 256usize { 256usize } else { dbl }
+            };
+            let _ = sink_ensure_spare(out, len.wrapping_mul(est_per).wrapping_add(16usize))!;
+        }
         sink_write_byte(out, 91u8)!;
         let base = self.as_addr();
-        let stride = elem_stride_for<T>();
-        var i: usize = 0usize;
+        let first_ptr = unsafe { builtin.mem.raw_ptr<T>(base) };
+        first_ptr.encode_json(out)!;
+        var i: usize = 1usize;
         while i < len {
-            if i > 0usize {
-                sink_write_byte(out, 44u8)!;
-            }
+            sink_write_byte(out, 44u8)!;
             let elem_ptr = unsafe { builtin.mem.raw_ptr<T>(base.wrapping_add(i.wrapping_mul(stride))) };
             elem_ptr.encode_json(out)!;
             i = i.wrapping_add(1usize);
