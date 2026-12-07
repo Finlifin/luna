@@ -2,122 +2,173 @@ use std.prelude.*;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
 use errors.CryptoHashErr;
 
+static HEX_LOWER_DIGITS: Array<u8, 16> = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+];
+
+static HEX_DEC_LUT: Array<u8, 256> = [
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+      0u8,   1u8,   2u8,   3u8,   4u8,   5u8,   6u8,   7u8,   8u8,   9u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8,  10u8,  11u8,  12u8,  13u8,  14u8,  15u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8,  10u8,  11u8,  12u8,  13u8,  14u8,  15u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+];
+
 pub pure fn and32(a: u32, b: u32) -> u32 {
-    (a'bitvec and b'bitvec).as(u32)
+    builtin.math.bit_and(a, b)
 }
 
 pub pure fn or32(a: u32, b: u32) -> u32 {
-    (a'bitvec or b'bitvec).as(u32)
+    builtin.math.bit_or(a, b)
 }
 
 pub pure fn not32(a: u32) -> u32 {
-    (not a'bitvec).as(u32)
+    builtin.math.bit_xor(a, 0xFFFFFFFFu32)
 }
 
 pub pure fn xor32(a: u32, b: u32) -> u32 {
-    ((a'bitvec and not b'bitvec) or (not a'bitvec and b'bitvec)).as(u32)
+    builtin.math.bit_xor(a, b)
 }
 
 pub pure fn and64(a: u64, b: u64) -> u64 {
-    (a'bitvec and b'bitvec).as(u64)
+    builtin.math.bit_and(a, b)
 }
 
 pub pure fn or64(a: u64, b: u64) -> u64 {
-    (a'bitvec or b'bitvec).as(u64)
+    builtin.math.bit_or(a, b)
 }
 
 pub pure fn not64(a: u64) -> u64 {
-    (not a'bitvec).as(u64)
+    builtin.math.bit_xor(a, 0xFFFFFFFFFFFFFFFFu64)
 }
 
 pub pure fn xor64(a: u64, b: u64) -> u64 {
-    ((a'bitvec and not b'bitvec) or (not a'bitvec and b'bitvec)).as(u64)
+    builtin.math.bit_xor(a, b)
 }
 
 pub pure fn xor8(a: u8, b: u8) -> u8 {
-    ((a'bitvec and not b'bitvec) or (not a'bitvec and b'bitvec)).as(u8)
+    builtin.math.bit_xor(a, b)
 }
 
 pub pure fn or8(a: u8, b: u8) -> u8 {
-    (a'bitvec or b'bitvec).as(u8)
+    builtin.math.bit_or(a, b)
 }
 
 pub fn usize_to_u64(n: usize) -> u64 {
-    u64.as(TryFrom<usize>).try_from(n) ! { _ => 0 }
+    u64.as(TryFrom<usize>).try_from(n) ! { _ => 0u64 }
+}
+
+pub fn str_as_bytes(text: str) -> &text Slice<u8> {
+    let len = text.len();
+    return Slice<u8>.empty() while len == 0usize;
+    var local_s = text;
+    unsafe {
+        let addr = builtin.mem.raw_read<usize>(builtin.mem.ptr_addr(local_s.ref));
+        Slice<u8>.from_raw_parts(addr, len)
+    }
+}
+
+pub unsafe fn load_u32_be_raw(addr: usize) -> u32 {
+    u32.from_be(builtin.mem.raw_read_unaligned<u32>(addr))
+}
+
+pub unsafe fn load_u32_le_raw(addr: usize) -> u32 {
+    u32.from_le(builtin.mem.raw_read_unaligned<u32>(addr))
+}
+
+pub unsafe fn load_u64_be_raw(addr: usize) -> u64 {
+    u64.from_be(builtin.mem.raw_read_unaligned<u64>(addr))
+}
+
+pub unsafe fn store_u32_be_raw(addr: usize, val: u32) {
+    builtin.mem.raw_write_unaligned<u32>(addr, val.to_be());
+}
+
+pub unsafe fn store_u32_le_raw(addr: usize, val: u32) {
+    builtin.mem.raw_write_unaligned<u32>(addr, val.to_le());
+}
+
+pub unsafe fn store_u64_be_raw(addr: usize, val: u64) {
+    builtin.mem.raw_write_unaligned<u64>(addr, val.to_be());
 }
 
 pub fn load_u32_be(data: Slice<u8>, off: usize) -> u32 {
-    let b0 = data.get(off) match { v? => v.as(u32), null => 0 };
-    let b1 = data.get(off + 1) match { v? => v.as(u32), null => 0 };
-    let b2 = data.get(off + 2) match { v? => v.as(u32), null => 0 };
-    let b3 = data.get(off + 3) match { v? => v.as(u32), null => 0 };
-    or32(
-        or32(b0.wrapping_shl(24), b1.wrapping_shl(16)),
-        or32(b2.wrapping_shl(8), b3),
-    )
+    let len = data.len();
+    return 0u32 while off > len or len - off < 4usize;
+    unsafe { load_u32_be_raw(data.ref.as_addr().wrapping_add(off)) }
 }
 
 pub fn load_u32_le(data: Slice<u8>, off: usize) -> u32 {
-    let b0 = data.get(off) match { v? => v.as(u32), null => 0 };
-    let b1 = data.get(off + 1) match { v? => v.as(u32), null => 0 };
-    let b2 = data.get(off + 2) match { v? => v.as(u32), null => 0 };
-    let b3 = data.get(off + 3) match { v? => v.as(u32), null => 0 };
-    or32(
-        or32(b0, b1.wrapping_shl(8)),
-        or32(b2.wrapping_shl(16), b3.wrapping_shl(24)),
-    )
+    let len = data.len();
+    return 0u32 while off > len or len - off < 4usize;
+    unsafe { load_u32_le_raw(data.ref.as_addr().wrapping_add(off)) }
 }
 
 pub fn load_u64_be(data: Slice<u8>, off: usize) -> u64 {
-    let hi = load_u32_be(data, off).as(u64);
-    let lo = load_u32_be(data, off + 4).as(u64);
-    or64(hi.wrapping_shl(32), lo)
+    let len = data.len();
+    return 0u64 while off > len or len - off < 8usize;
+    unsafe { load_u64_be_raw(data.ref.as_addr().wrapping_add(off)) }
 }
 
 pub fn write_u32_be_to_array(dst: Slice<u8>, off: usize, val: u32) {
-    let b = val'bitvec;
-    dst.ref.get_ref(off) match { p? => p.* = b[24..32].as(u8), null => {} };
-    dst.ref.get_ref(off + 1) match { p? => p.* = b[16..24].as(u8), null => {} };
-    dst.ref.get_ref(off + 2) match { p? => p.* = b[8..16].as(u8), null => {} };
-    dst.ref.get_ref(off + 3) match { p? => p.* = b[0..8].as(u8), null => {} };
+    let len = dst.len();
+    return while off > len or len - off < 4usize;
+    unsafe { store_u32_be_raw(dst.ref.as_addr().wrapping_add(off), val) };
 }
 
 pub fn write_u32_le_to_slice(dst: Slice<u8>, off: usize, val: u32) {
-    let b = val'bitvec;
-    dst.ref.get_ref(off) match { p? => p.* = b[0..8].as(u8), null => {} };
-    dst.ref.get_ref(off + 1) match { p? => p.* = b[8..16].as(u8), null => {} };
-    dst.ref.get_ref(off + 2) match { p? => p.* = b[16..24].as(u8), null => {} };
-    dst.ref.get_ref(off + 3) match { p? => p.* = b[24..32].as(u8), null => {} };
+    let len = dst.len();
+    return while off > len or len - off < 4usize;
+    unsafe { store_u32_le_raw(dst.ref.as_addr().wrapping_add(off), val) };
 }
 
 pub fn write_u64_be_to_slice(dst: Slice<u8>, off: usize, val: u64) {
-    let b = val'bitvec;
-    dst.ref.get_ref(off) match { p? => p.* = b[56..64].as(u8), null => {} };
-    dst.ref.get_ref(off + 1) match { p? => p.* = b[48..56].as(u8), null => {} };
-    dst.ref.get_ref(off + 2) match { p? => p.* = b[40..48].as(u8), null => {} };
-    dst.ref.get_ref(off + 3) match { p? => p.* = b[32..40].as(u8), null => {} };
-    dst.ref.get_ref(off + 4) match { p? => p.* = b[24..32].as(u8), null => {} };
-    dst.ref.get_ref(off + 5) match { p? => p.* = b[16..24].as(u8), null => {} };
-    dst.ref.get_ref(off + 6) match { p? => p.* = b[8..16].as(u8), null => {} };
-    dst.ref.get_ref(off + 7) match { p? => p.* = b[0..8].as(u8), null => {} };
+    let len = dst.len();
+    return while off > len or len - off < 8usize;
+    unsafe { store_u64_be_raw(dst.ref.as_addr().wrapping_add(off), val) };
 }
 
 {- Constant-time byte-slice equality without secret-dependent early exit. -}
 pub fn ct_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
     let la = a.len();
-    let lb = b.len();
-    if la != lb {
-        return false;
+    return false while la != b.len();
+    return true while la == 0usize;
+
+    var pa = a.ref.as_addr();
+    var pb = b.ref.as_addr();
+    let end_a = pa.wrapping_add(la);
+    var diff64: u64 = 0u64;
+    var diff8: u8 = 0u8;
+
+    unsafe {
+        while pa.wrapping_add(8usize) <= end_a {
+            let wa = builtin.mem.raw_read_unaligned<u64>(pa);
+            let wb = builtin.mem.raw_read_unaligned<u64>(pb);
+            diff64 = or64(diff64, xor64(wa, wb));
+            pa = pa.wrapping_add(8usize);
+            pb = pb.wrapping_add(8usize);
+        }
+        while pa < end_a {
+            let ba = builtin.mem.raw_read<u8>(pa);
+            let bb = builtin.mem.raw_read<u8>(pb);
+            diff8 = or8(diff8, xor8(ba, bb));
+            pa = pa.wrapping_add(1usize);
+            pb = pb.wrapping_add(1usize);
+        }
     }
-    var diff: u8 = 0;
-    var i: usize = 0;
-    while i < la {
-        let ba = a.get(i) match { v? => v, null => 0 };
-        let bb = b.get(i) match { v? => v, null => 0 };
-        diff = or8(diff, xor8(ba, bb));
-        i = i + 1;
-    }
-    diff == 0
+    diff64 == 0u64 and diff8 == 0u8
 }
 
 pub fn ct_eq_array(a: *Array<u8, N>, b: *Array<u8, N>) -> bool
@@ -127,24 +178,12 @@ where
     ct_eq(a.as_slice(), b.as_slice())
 }
 
-pure fn nibble_to_hex(n: u8) -> u8 {
-    if n < 10 {
-        48u8.wrapping_add(n)
-    } else {
-        87u8.wrapping_add(n)
-    }
+fn hex_lower_lut_addr() -> usize {
+    unsafe { builtin.mem.ptr_addr<u8>(HEX_LOWER_DIGITS.as_ptr()) }
 }
 
-pure fn hex_to_nibble(ch: u8) -> ?u8 {
-    if ch >= 48 and ch <= 57 {
-        ch - 48
-    } else if ch >= 97 and ch <= 102 {
-        ch - 87
-    } else if ch >= 65 and ch <= 70 {
-        ch - 55
-    } else {
-        null
-    }
+fn hex_dec_lut_addr() -> usize {
+    unsafe { builtin.mem.ptr_addr<u8>(HEX_DEC_LUT.as_ptr()) }
 }
 
 fn to_hex_inner(
@@ -156,19 +195,27 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     let len = bytes.len();
-    var raw = Vec<u8, .A = A, .allocator = allocator>.with_capacity(len.wrapping_mul(2))!;
-    var i: usize = 0;
-    while i < len {
-        let b = bytes.get(i) match { v? => v, null => 0 };
-        let hi = b'bitvec[4..8].as(u8);
-        let lo = b'bitvec[0..4].as(u8);
-        raw.ref.push(nibble_to_hex(hi))!;
-        raw.ref.push(nibble_to_hex(lo))!;
-        i = i + 1;
+    let out_len = len.wrapping_mul(2usize);
+    var raw = Vec<u8, .A = A, .allocator = allocator>.with_capacity(out_len)!;
+    if len > 0usize {
+        var src = bytes.ref.as_addr();
+        let src_end = src.wrapping_add(len);
+        var dst = raw.ref.as_addr();
+        let lut = hex_lower_lut_addr();
+        unsafe {
+            while src < src_end {
+                let b = builtin.mem.raw_read<u8>(src);
+                let hi = builtin.mem.raw_read<u8>(lut.wrapping_add(b.wrapping_shr(4u32).as(usize)));
+                let lo = builtin.mem.raw_read<u8>(lut.wrapping_add(builtin.math.bit_and(b, 0x0Fu8).as(usize)));
+                builtin.mem.raw_write<u8>(dst, hi);
+                builtin.mem.raw_write<u8>(dst.wrapping_add(1usize), lo);
+                src = src.wrapping_add(1usize);
+                dst = dst.wrapping_add(2usize);
+            }
+            raw.ref.set_len(out_len);
+        }
     }
-    String<.A = A, .allocator = allocator>.from_utf8(raw) ! {
-        _ => return error AllocErr.InvalidLayout,
-    }
+    unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(raw) }
 }
 
 pub fn to_hex(
@@ -190,29 +237,31 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let n = hex.byte_length();
-    if n % 2 != 0 {
+    let bytes = str_as_bytes(hex);
+    let n = bytes.len();
+    if builtin.math.bit_and(n, 1usize) != 0usize {
         return error CryptoHashErr.InvalidHexLength;
     }
-    let out_len = usize.as(TryFrom<u64>).try_from(n / 2) ! {
-        _ => return error CryptoHashErr.InvalidHexLength,
-    };
+    let out_len = n.wrapping_shr(1u32);
     var out = Vec<u8, .A = A, .allocator = allocator>.with_capacity(out_len)!;
-    var i: u64 = 0;
-    while i < n {
-        let c0 = hex.byte(i) match { v? => v, null => return error CryptoHashErr.InvalidHexChar };
-        let c1 = hex.byte(i + 1) match { v? => v, null => return error CryptoHashErr.InvalidHexChar };
-        let hi = hex_to_nibble(c0) match {
-            v? => v,
-            null => return error CryptoHashErr.InvalidHexChar,
-        };
-        let lo = hex_to_nibble(c1) match {
-            v? => v,
-            null => return error CryptoHashErr.InvalidHexChar,
-        };
-        let byte = or8(hi.wrapping_shl(4), lo);
-        out.ref.push(byte)!;
-        i = i + 2;
+    return out while out_len == 0usize;
+
+    var src = bytes.ref.as_addr();
+    let src_end = src.wrapping_add(n);
+    var dst = out.ref.as_addr();
+    let lut = hex_dec_lut_addr();
+    unsafe {
+        while src < src_end {
+            let hi = builtin.mem.raw_read<u8>(lut.wrapping_add(builtin.mem.raw_read<u8>(src).as(usize)));
+            let lo = builtin.mem.raw_read<u8>(lut.wrapping_add(builtin.mem.raw_read<u8>(src.wrapping_add(1usize)).as(usize)));
+            if or8(hi, lo) >= 16u8 {
+                return error CryptoHashErr.InvalidHexChar;
+            }
+            builtin.mem.raw_write<u8>(dst, or8(hi.wrapping_shl(4u32), lo));
+            src = src.wrapping_add(2usize);
+            dst = dst.wrapping_add(1usize);
+        }
+        out.ref.set_len(out_len);
     }
     out
 }

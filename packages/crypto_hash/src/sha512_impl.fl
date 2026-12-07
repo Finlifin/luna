@@ -1,30 +1,39 @@
 use std.prelude.*;
 use util.{
     and64,
-    load_u64_be,
+    load_u64_be_raw,
     not64,
+    store_u64_be_raw,
+    str_as_bytes,
     usize_to_u64,
-    write_u64_be_to_slice,
     xor64,
 };
 
 pub const SHA512_BLOCK_SIZE: usize = 128;
 pub const SHA512_DIGEST_SIZE: usize = 64;
 
-fn sha512_k_table() -> Array<Array<u64, 8>, 10> {
-    [
-        [0x428A2F98D728AE22, 0x7137449123EF65CD, 0xB5C0FBCFEC4D3B2F, 0xE9B5DBA58189DBBC, 0x3956C25BF348B538, 0x59F111F1B605D019, 0x923F82A4AF194F9B, 0xAB1C5ED5DA6D8118],
-        [0xD807AA98A3030242, 0x12835B0145706FBE, 0x243185BE4EE4B28C, 0x550C7DC3D5FFB4E2, 0x72BE5D74F27B896F, 0x80DEB1FE3B1696B1, 0x9BDC06A725C71235, 0xC19BF174CF692694],
-        [0xE49B69C19EF14AD2, 0xEFBE4786384F25E3, 0x0FC19DC68B8CD5B5, 0x240CA1CC77AC9C65, 0x2DE92C6F592B0275, 0x4A7484AA6EA6E483, 0x5CB0A9DCBD41FBD4, 0x76F988DA831153B5],
-        [0x983E5152EE66DFAB, 0xA831C66D2DB43210, 0xB00327C898FB213F, 0xBF597FC7BEEF0EE4, 0xC6E00BF33DA88FC2, 0xD5A79147930AA725, 0x06CA6351E003826F, 0x142929670A0E6E70],
-        [0x27B70A8546D22FFC, 0x2E1B21385C26C926, 0x4D2C6DFC5AC42AED, 0x53380D139D95B3DF, 0x650A73548BAF63DE, 0x766A0ABB3C77B2A8, 0x81C2C92E47EDAEE6, 0x92722C851482353B],
-        [0xA2BFE8A14CF10364, 0xA81A664BBC423001, 0xC24B8B70D0F89791, 0xC76C51A30654BE30, 0xD192E819D6EF5218, 0xD69906245565A910, 0xF40E35855771202A, 0x106AA07032BBD1B8],
-        [0x19A4C116B8D2D0C8, 0x1E376C085141AB53, 0x2748774CDF8EEB99, 0x34B0BCB5E19B48A8, 0x391C0CB3C5C95A63, 0x4ED8AA4AE3418ACB, 0x5B9CCA4F7763E373, 0x682E6FF3D6B2B8A3],
-        [0x748F82EE5DEFB2FC, 0x78A5636F43172F60, 0x84C87814A1F0AB72, 0x8CC702081A6439EC, 0x90BEFFFA23631E28, 0xA4506CEBDE82BDE9, 0xBEF9A3F7B2C67915, 0xC67178F2E372532B],
-        [0xCA273ECEEA26619C, 0xD186B8C721C0C207, 0xEADA7DD6CDE0EB1E, 0xF57D4F7FEE6ED178, 0x06F067AA72176FBA, 0x0A637DC5A2C898A6, 0x113F9804BEF90DAE, 0x1B710B35131C471B],
-        [0x28DB77F523047D84, 0x32CAAB7B40C72493, 0x3C9EBE0A15C9BEBC, 0x431D67C49C100D4C, 0x4CC5D4BECB3E42B6, 0x597F299CFC657E2A, 0x5FCB6FAB3AD6FAEC, 0x6C44198C4A475817],
-    ]
-}
+static SHA512_K: Array<u64, 80> = [
+    0x428A2F98D728AE22u64, 0x7137449123EF65CDu64, 0xB5C0FBCFEC4D3B2Fu64, 0xE9B5DBA58189DBBCu64,
+    0x3956C25BF348B538u64, 0x59F111F1B605D019u64, 0x923F82A4AF194F9Bu64, 0xAB1C5ED5DA6D8118u64,
+    0xD807AA98A3030242u64, 0x12835B0145706FBEu64, 0x243185BE4EE4B28Cu64, 0x550C7DC3D5FFB4E2u64,
+    0x72BE5D74F27B896Fu64, 0x80DEB1FE3B1696B1u64, 0x9BDC06A725C71235u64, 0xC19BF174CF692694u64,
+    0xE49B69C19EF14AD2u64, 0xEFBE4786384F25E3u64, 0x0FC19DC68B8CD5B5u64, 0x240CA1CC77AC9C65u64,
+    0x2DE92C6F592B0275u64, 0x4A7484AA6EA6E483u64, 0x5CB0A9DCBD41FBD4u64, 0x76F988DA831153B5u64,
+    0x983E5152EE66DFABu64, 0xA831C66D2DB43210u64, 0xB00327C898FB213Fu64, 0xBF597FC7BEEF0EE4u64,
+    0xC6E00BF33DA88FC2u64, 0xD5A79147930AA725u64, 0x06CA6351E003826Fu64, 0x142929670A0E6E70u64,
+    0x27B70A8546D22FFCu64, 0x2E1B21385C26C926u64, 0x4D2C6DFC5AC42AEDu64, 0x53380D139D95B3DFu64,
+    0x650A73548BAF63DEu64, 0x766A0ABB3C77B2A8u64, 0x81C2C92E47EDAEE6u64, 0x92722C851482353Bu64,
+    0xA2BFE8A14CF10364u64, 0xA81A664BBC423001u64, 0xC24B8B70D0F89791u64, 0xC76C51A30654BE30u64,
+    0xD192E819D6EF5218u64, 0xD69906245565A910u64, 0xF40E35855771202Au64, 0x106AA07032BBD1B8u64,
+    0x19A4C116B8D2D0C8u64, 0x1E376C085141AB53u64, 0x2748774CDF8EEB99u64, 0x34B0BCB5E19B48A8u64,
+    0x391C0CB3C5C95A63u64, 0x4ED8AA4AE3418ACBu64, 0x5B9CCA4F7763E373u64, 0x682E6FF3D6B2B8A3u64,
+    0x748F82EE5DEFB2FCu64, 0x78A5636F43172F60u64, 0x84C87814A1F0AB72u64, 0x8CC702081A6439ECu64,
+    0x90BEFFFA23631E28u64, 0xA4506CEBDE82BDE9u64, 0xBEF9A3F7B2C67915u64, 0xC67178F2E372532Bu64,
+    0xCA273ECEEA26619Cu64, 0xD186B8C721C0C207u64, 0xEADA7DD6CDE0EB1Eu64, 0xF57D4F7FEE6ED178u64,
+    0x06F067AA72176FBAu64, 0x0A637DC5A2C898A6u64, 0x113F9804BEF90DAEu64, 0x1B710B35131C471Bu64,
+    0x28DB77F523047D84u64, 0x32CAAB7B40C72493u64, 0x3C9EBE0A15C9BEBCu64, 0x431D67C49C100D4Cu64,
+    0x4CC5D4BECB3E42B6u64, 0x597F299CFC657E2Au64, 0x5FCB6FAB3AD6FAECu64, 0x6C44198C4A475817u64,
+];
 
 pure fn ch64(x: u64, y: u64, z: u64) -> u64 {
     xor64(and64(x, y), and64(not64(x), z))
@@ -35,19 +44,43 @@ pure fn maj64(x: u64, y: u64, z: u64) -> u64 {
 }
 
 pure fn big_sigma0_64(x: u64) -> u64 {
-    xor64(xor64(x.rotate_right(28), x.rotate_right(34)), x.rotate_right(39))
+    xor64(xor64(x.rotate_right(28u32), x.rotate_right(34u32)), x.rotate_right(39u32))
 }
 
 pure fn big_sigma1_64(x: u64) -> u64 {
-    xor64(xor64(x.rotate_right(14), x.rotate_right(18)), x.rotate_right(41))
+    xor64(xor64(x.rotate_right(14u32), x.rotate_right(18u32)), x.rotate_right(41u32))
 }
 
 pure fn small_sigma0_64(x: u64) -> u64 {
-    xor64(xor64(x.rotate_right(1), x.rotate_right(8)), x.wrapping_shr(7))
+    xor64(xor64(x.rotate_right(1u32), x.rotate_right(8u32)), x.wrapping_shr(7u32))
 }
 
 pure fn small_sigma1_64(x: u64) -> u64 {
-    xor64(xor64(x.rotate_right(19), x.rotate_right(61)), x.wrapping_shr(6))
+    xor64(xor64(x.rotate_right(19u32), x.rotate_right(61u32)), x.wrapping_shr(6u32))
+}
+
+pure fn sha512_step(
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    g: u64,
+    h: u64,
+    kw: u64,
+) -> Tuple<u64, u64> {
+    let t1 = h.wrapping_add(big_sigma1_64(e)).wrapping_add(ch64(e, f, g)).wrapping_add(kw);
+    let t2 = big_sigma0_64(a).wrapping_add(maj64(a, b, c));
+    (d.wrapping_add(t1), t1.wrapping_add(t2))
+}
+
+unsafe fn word_at_u64(base: usize, idx: usize) -> u64 {
+    builtin.mem.raw_read<u64>(base.wrapping_add(idx.wrapping_shl(3u32)))
+}
+
+unsafe fn set_word_u64(base: usize, idx: usize, val: u64) {
+    builtin.mem.raw_write<u64>(base.wrapping_add(idx.wrapping_shl(3u32)), val);
 }
 
 pub struct Sha512 {
@@ -64,54 +97,57 @@ impl Sha512 {
     pub fn new() -> Self {
         Sha512 {
             state: [
-                0x6A09E667F3BCC908,
-                0xBB67AE8584CAA73B,
-                0x3C6EF372FE94F82B,
-                0xA54FF53A5F1D36F1,
-                0x510E527FADE682D1,
-                0x9B05688C2B3E6C1F,
-                0x1F83D9ABFB41BD6B,
-                0x5BE0CD19137E2179,
+                0x6A09E667F3BCC908u64,
+                0xBB67AE8584CAA73Bu64,
+                0x3C6EF372FE94F82Bu64,
+                0xA54FF53A5F1D36F1u64,
+                0x510E527FADE682D1u64,
+                0x9B05688C2B3E6C1Fu64,
+                0x1F83D9ABFB41BD6Bu64,
+                0x5BE0CD19137E2179u64,
             ],
-            buffer: Array<u8, 128>.from_repeat(0),
-            buf_len: 0,
-            total_lo: 0,
-            total_hi: 0,
+            buffer: Array<u8, 128>.from_repeat(0u8),
+            buf_len: 0usize,
+            total_lo: 0u64,
+            total_hi: 0u64,
         }
     }
 
     pub fn reset(*self) {
-        self.state[0].* = 0x6A09E667F3BCC908;
-        self.state[1].* = 0xBB67AE8584CAA73B;
-        self.state[2].* = 0x3C6EF372FE94F82B;
-        self.state[3].* = 0xA54FF53A5F1D36F1;
-        self.state[4].* = 0x510E527FADE682D1;
-        self.state[5].* = 0x9B05688C2B3E6C1F;
-        self.state[6].* = 0x1F83D9ABFB41BD6B;
-        self.state[7].* = 0x5BE0CD19137E2179;
-        self.buf_len.* = 0;
-        self.total_lo.* = 0;
-        self.total_hi.* = 0;
+        self.state[0].* = 0x6A09E667F3BCC908u64;
+        self.state[1].* = 0xBB67AE8584CAA73Bu64;
+        self.state[2].* = 0x3C6EF372FE94F82Bu64;
+        self.state[3].* = 0xA54FF53A5F1D36F1u64;
+        self.state[4].* = 0x510E527FADE682D1u64;
+        self.state[5].* = 0x9B05688C2B3E6C1Fu64;
+        self.state[6].* = 0x1F83D9ABFB41BD6Bu64;
+        self.state[7].* = 0x5BE0CD19137E2179u64;
+        self.buf_len.* = 0usize;
+        self.total_lo.* = 0u64;
+        self.total_hi.* = 0u64;
     }
 
-    fn compress_block(*self, block: Slice<u8>, offset: usize) {
-        var w = Array<u64, 80>.from_repeat(0);
-        var i: usize = 0;
-        while i < 16 {
-            w[i].* = load_u64_be(block, offset + i * 8);
-            i = i + 1;
+    unsafe fn compress_block_raw(*self, block_addr: usize) {
+        var w = Array<u64, 80>.from_repeat(0u64);
+        let w_base = builtin.mem.ptr_addr<u64>(w.as_mut_ptr());
+        let k_base = builtin.mem.ptr_addr<u64>(SHA512_K.as_ptr());
+
+        var i: usize = 0usize;
+        while i < 16usize {
+            set_word_u64(w_base, i, load_u64_be_raw(block_addr.wrapping_add(i.wrapping_shl(3u32))));
+            i = i.wrapping_add(1usize);
         }
-        while i < 80 {
-            let s0 = small_sigma0_64(w[i - 15].*);
-            let s1 = small_sigma1_64(w[i - 2].*);
-            w[i].* = w[i - 16].*
+        while i < 80usize {
+            let s0 = small_sigma0_64(word_at_u64(w_base, i.wrapping_sub(15usize)));
+            let s1 = small_sigma1_64(word_at_u64(w_base, i.wrapping_sub(2usize)));
+            let v = word_at_u64(w_base, i.wrapping_sub(16usize))
                 .wrapping_add(s0)
-                .wrapping_add(w[i - 7].*)
+                .wrapping_add(word_at_u64(w_base, i.wrapping_sub(7usize)))
                 .wrapping_add(s1);
-            i = i + 1;
+            set_word_u64(w_base, i, v);
+            i = i.wrapping_add(1usize);
         }
 
-        let k = sha512_k_table();
         var a = self.state[0].*;
         var b = self.state[1].*;
         var c = self.state[2].*;
@@ -121,26 +157,25 @@ impl Sha512 {
         var g = self.state[6].*;
         var h = self.state[7].*;
 
-        var r: usize = 0;
-        while r < 80 {
-            let row = r / 8;
-            let col = r % 8;
-            let kr = k[row][col].*;
-            let t1 = h
-                .wrapping_add(big_sigma1_64(e))
-                .wrapping_add(ch64(e, f, g))
-                .wrapping_add(kr)
-                .wrapping_add(w[r].*);
-            let t2 = big_sigma0_64(a).wrapping_add(maj64(a, b, c));
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-            r = r + 1;
+        var r: usize = 0usize;
+        while r < 80usize {
+            let (d0, h0) = sha512_step(a, b, c, d, e, f, g, h, word_at_u64(k_base, r).wrapping_add(word_at_u64(w_base, r)));
+            d = d0; h = h0;
+            let (c1, g1) = sha512_step(h, a, b, c, d, e, f, g, word_at_u64(k_base, r + 1usize).wrapping_add(word_at_u64(w_base, r + 1usize)));
+            c = c1; g = g1;
+            let (b2, f2) = sha512_step(g, h, a, b, c, d, e, f, word_at_u64(k_base, r + 2usize).wrapping_add(word_at_u64(w_base, r + 2usize)));
+            b = b2; f = f2;
+            let (a3, e3) = sha512_step(f, g, h, a, b, c, d, e, word_at_u64(k_base, r + 3usize).wrapping_add(word_at_u64(w_base, r + 3usize)));
+            a = a3; e = e3;
+            let (h4, d4) = sha512_step(e, f, g, h, a, b, c, d, word_at_u64(k_base, r + 4usize).wrapping_add(word_at_u64(w_base, r + 4usize)));
+            h = h4; d = d4;
+            let (g5, c5) = sha512_step(d, e, f, g, h, a, b, c, word_at_u64(k_base, r + 5usize).wrapping_add(word_at_u64(w_base, r + 5usize)));
+            g = g5; c = c5;
+            let (f6, b6) = sha512_step(c, d, e, f, g, h, a, b, word_at_u64(k_base, r + 6usize).wrapping_add(word_at_u64(w_base, r + 6usize)));
+            f = f6; b = b6;
+            let (e7, a7) = sha512_step(b, c, d, e, f, g, h, a, word_at_u64(k_base, r + 7usize).wrapping_add(word_at_u64(w_base, r + 7usize)));
+            e = e7; a = a7;
+            r = r.wrapping_add(8usize);
         }
 
         self.state[0].* = self.state[0].*.wrapping_add(a);
@@ -155,115 +190,87 @@ impl Sha512 {
 
     pub fn update(*self, data: Slice<u8>) {
         let len = data.len();
-        if len == 0 {
-            return;
-        }
-        let add_bytes = usize_to_u64(len);
-        let (new_lo, carry) = self.total_lo.*.carrying_add(add_bytes, false);
+        return while len == 0usize;
+
+        let (new_lo, carry) = self.total_lo.*.carrying_add(usize_to_u64(len), false);
         self.total_lo.* = new_lo;
         if carry {
-            self.total_hi.* = self.total_hi.*.wrapping_add(1);
+            self.total_hi.* = self.total_hi.*.wrapping_add(1u64);
         }
 
-        var pos: usize = 0;
-        if self.buf_len.* > 0 {
-            let need = 128 - self.buf_len.*;
-            if len < need {
-                var i: usize = 0;
-                while i < len {
-                    let b = data.get(i) match { v? => v, null => 0 };
-                    self.buffer[self.buf_len.* + i].* = b;
-                    i = i + 1;
+        let base = data.ref.as_addr();
+        var cur = base;
+        let end = base.wrapping_add(len);
+
+        let bl = self.buf_len.*;
+        if bl > 0usize {
+            let need = 128usize - bl;
+            unsafe {
+                let buf_addr = builtin.mem.ptr_addr<u8>(self.buffer.as_mut_ptr());
+                if len < need {
+                    builtin.mem.copy_bytes_nonoverlapping(buf_addr.wrapping_add(bl), base, len);
+                    self.buf_len.* = bl + len;
+                    return;
                 }
-                self.buf_len.* = self.buf_len.* + len;
-                return;
+                builtin.mem.copy_bytes_nonoverlapping(buf_addr.wrapping_add(bl), base, need);
+                self.compress_block_raw(buf_addr);
             }
-            var i: usize = 0;
-            while i < need {
-                let b = data.get(i) match { v? => v, null => 0 };
-                self.buffer[self.buf_len.* + i].* = b;
-                i = i + 1;
-            }
-            let bs = self.buffer.as_slice();
-            self.compress_block(bs, 0);
-            self.buf_len.* = 0;
-            pos = need;
+            self.buf_len.* = 0usize;
+            cur = base.wrapping_add(need);
         }
 
-        while pos + 128 <= len {
-            self.compress_block(data, pos);
-            pos = pos + 128;
+        unsafe {
+            while cur.wrapping_add(128usize) <= end {
+                self.compress_block_raw(cur);
+                cur = cur.wrapping_add(128usize);
+            }
         }
 
-        if pos < len {
-            let rem = len - pos;
-            var i: usize = 0;
-            while i < rem {
-                let b = data.get(pos + i) match { v? => v, null => 0 };
-                self.buffer[i].* = b;
-                i = i + 1;
+        let rem = end.wrapping_sub(cur);
+        if rem > 0usize {
+            unsafe {
+                let buf_addr = builtin.mem.ptr_addr<u8>(self.buffer.as_mut_ptr());
+                builtin.mem.copy_bytes_nonoverlapping(buf_addr, cur, rem);
             }
             self.buf_len.* = rem;
         }
     }
 
     pub fn update_str(*self, text: str) {
-        let len = text.byte_length();
-        var i: u64 = 0;
-        var chunk = Array<u8, 128>.from_repeat(0);
-        var c_len: usize = 0;
-        while i < len {
-            let b = text.byte(i) match { v? => v, null => 0 };
-            chunk[c_len].* = b;
-            c_len = c_len + 1;
-            if c_len == 128 {
-                self.update(chunk.as_slice());
-                c_len = 0;
-            }
-            i = i + 1;
-        }
-        if c_len > 0 {
-            let cs = chunk.as_slice();
-            cs.ref.slice(0, c_len) match {
-                s? => self.update(s),
-                null => {},
-            }
-        }
+        self.update(str_as_bytes(text));
     }
 
     pub fn finalize(*self) -> Array<u8, 64> {
         var copy = self.*;
-        let bit_lo = copy.total_lo.wrapping_shl(3);
-        let bit_hi = copy.total_hi.wrapping_shl(3).wrapping_add(copy.total_lo.wrapping_shr(61));
+        let bit_lo = copy.total_lo.wrapping_shl(3u32);
+        let bit_hi = copy.total_hi.wrapping_shl(3u32).wrapping_add(copy.total_lo.wrapping_shr(61u32));
         let bl = copy.buf_len;
-        if bl < 128 {
-            copy.buffer[bl].* = 0x80;
-        }
-        var pos = bl + 1;
-        if pos > 112 {
-            while pos < 128 {
-                copy.buffer[pos].* = 0;
-                pos = pos + 1;
+        unsafe {
+            let buf_addr = builtin.mem.ptr_addr<u8>(copy.buffer.as_mut_ptr());
+            builtin.mem.raw_write<u8>(buf_addr.wrapping_add(bl), 0x80u8);
+            var pos = bl.wrapping_add(1usize);
+            if pos > 112usize {
+                builtin.mem.set_bytes(buf_addr.wrapping_add(pos), 0u8, 128usize - pos);
+                copy.ref.compress_block_raw(buf_addr);
+                pos = 0usize;
             }
-            let bs = copy.buffer.as_slice();
-            copy.ref.compress_block(bs, 0);
-            pos = 0;
+            builtin.mem.set_bytes(buf_addr.wrapping_add(pos), 0u8, 112usize - pos);
+            store_u64_be_raw(buf_addr.wrapping_add(112usize), bit_hi);
+            store_u64_be_raw(buf_addr.wrapping_add(120usize), bit_lo);
+            copy.ref.compress_block_raw(buf_addr);
         }
-        while pos < 112 {
-            copy.buffer[pos].* = 0;
-            pos = pos + 1;
-        }
-        write_u64_be_to_slice(copy.buffer.as_slice(), 112, bit_hi);
-        write_u64_be_to_slice(copy.buffer.as_slice(), 120, bit_lo);
-        let final_bs = copy.buffer.as_slice();
-        copy.ref.compress_block(final_bs, 0);
 
-        var out = Array<u8, 64>.from_repeat(0);
-        let out_slice = out.as_slice();
-        var i: usize = 0;
-        while i < 8 {
-            write_u64_be_to_slice(out_slice, i * 8, copy.state[i].*);
-            i = i + 1;
+        var out = Array<u8, 64>.from_repeat(0u8);
+        unsafe {
+            let out_addr = builtin.mem.ptr_addr<u8>(out.as_mut_ptr());
+            store_u64_be_raw(out_addr, copy.state[0].*);
+            store_u64_be_raw(out_addr.wrapping_add(8usize), copy.state[1].*);
+            store_u64_be_raw(out_addr.wrapping_add(16usize), copy.state[2].*);
+            store_u64_be_raw(out_addr.wrapping_add(24usize), copy.state[3].*);
+            store_u64_be_raw(out_addr.wrapping_add(32usize), copy.state[4].*);
+            store_u64_be_raw(out_addr.wrapping_add(40usize), copy.state[5].*);
+            store_u64_be_raw(out_addr.wrapping_add(48usize), copy.state[6].*);
+            store_u64_be_raw(out_addr.wrapping_add(56usize), copy.state[7].*);
         }
         out
     }
@@ -276,7 +283,5 @@ pub fn sha512(data: Slice<u8>) -> Array<u8, 64> {
 }
 
 pub fn sha512_str(text: str) -> Array<u8, 64> {
-    var h = Sha512.new();
-    h.ref.update_str(text);
-    h.ref.finalize()
+    sha512(str_as_bytes(text))
 }

@@ -1,58 +1,71 @@
 use std.prelude.*;
 
 pub pure fn bit_and32(a: u32, b: u32) -> u32 {
-    (a'bitvec and b'bitvec).as(u32)
+    builtin.math.bit_and(a, b)
 }
 
 pub pure fn bit_or32(a: u32, b: u32) -> u32 {
-    (a'bitvec or b'bitvec).as(u32)
+    builtin.math.bit_or(a, b)
 }
 
 pub pure fn bit_not32(a: u32) -> u32 {
-    (not a'bitvec).as(u32)
+    builtin.math.bit_xor(a, 0xFFFFFFFFu32)
 }
 
 pub pure fn bit_xor32(a: u32, b: u32) -> u32 {
-    ((a'bitvec and not b'bitvec) or (not a'bitvec and b'bitvec)).as(u32)
+    builtin.math.bit_xor(a, b)
 }
 
 pub pure fn bit_and64(a: u64, b: u64) -> u64 {
-    (a'bitvec and b'bitvec).as(u64)
+    builtin.math.bit_and(a, b)
 }
 
 pub pure fn bit_or64(a: u64, b: u64) -> u64 {
-    (a'bitvec or b'bitvec).as(u64)
+    builtin.math.bit_or(a, b)
 }
 
 pub pure fn bit_not64(a: u64) -> u64 {
-    (not a'bitvec).as(u64)
+    builtin.math.bit_xor(a, 0xFFFFFFFFFFFFFFFFu64)
 }
 
 pub pure fn bit_xor64(a: u64, b: u64) -> u64 {
-    ((a'bitvec and not b'bitvec) or (not a'bitvec and b'bitvec)).as(u64)
+    builtin.math.bit_xor(a, b)
 }
 
 pub fn usize_to_u64(n: usize) -> u64 {
-    u64.as(TryFrom<usize>).try_from(n) ! { _ => 0 }
+    u64.as(TryFrom<usize>).try_from(n) ! { _ => 0u64 }
 }
 
 pub fn usize_to_u32_trunc(n: usize) -> u32 {
     usize_to_u64(n)'bitvec[0..32].as(u32)
 }
 
+pub fn str_as_bytes(text: str) -> &text Slice<u8> {
+    let len = text.len();
+    return Slice<u8>.empty() while len == 0usize;
+    var local_s = text;
+    unsafe {
+        let addr = builtin.mem.raw_read<usize>(builtin.mem.ptr_addr(local_s.ref));
+        Slice<u8>.from_raw_parts(addr, len)
+    }
+}
+
+pub unsafe fn read_u32_le_raw(addr: usize) -> u32 {
+    u32.from_le(builtin.mem.raw_read_unaligned<u32>(addr))
+}
+
+pub unsafe fn read_u64_le_raw(addr: usize) -> u64 {
+    u64.from_le(builtin.mem.raw_read_unaligned<u64>(addr))
+}
+
 pub fn read_u32_le_slice(data: Slice<u8>, offset: usize) -> u32 {
-    let b0 = data.get(offset) match { v? => v.as(u32), null => 0 };
-    let b1 = data.get(offset + 1) match { v? => v.as(u32), null => 0 };
-    let b2 = data.get(offset + 2) match { v? => v.as(u32), null => 0 };
-    let b3 = data.get(offset + 3) match { v? => v.as(u32), null => 0 };
-    bit_or32(
-        bit_or32(b0, b1.wrapping_shl(8)),
-        bit_or32(b2.wrapping_shl(16), b3.wrapping_shl(24)),
-    )
+    let len = data.len();
+    return 0u32 while offset > len or len - offset < 4usize;
+    unsafe { read_u32_le_raw(data.ref.as_addr().wrapping_add(offset)) }
 }
 
 pub fn read_u64_le_slice(data: Slice<u8>, offset: usize) -> u64 {
-    let lo = read_u32_le_slice(data, offset).as(u64);
-    let hi = read_u32_le_slice(data, offset + 4).as(u64);
-    bit_or64(lo, hi.wrapping_shl(32))
+    let len = data.len();
+    return 0u64 while offset > len or len - offset < 8usize;
+    unsafe { read_u64_le_raw(data.ref.as_addr().wrapping_add(offset)) }
 }

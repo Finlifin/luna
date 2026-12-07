@@ -5,134 +5,187 @@ pub const CHACHA20_BLOCK_LEN: usize = 64;
 pub const CHACHA20_NONCE_LEN: usize = 12;
 pub const HCHACHA20_NONCE_LEN: usize = 16;
 
-const SIGMA_0: u32 = 0x61707865;
-const SIGMA_1: u32 = 0x3320646E;
-const SIGMA_2: u32 = 0x79622D32;
-const SIGMA_3: u32 = 0x6B206574;
+const SIGMA_0: u32 = 0x61707865u32;
+const SIGMA_1: u32 = 0x3320646Eu32;
+const SIGMA_2: u32 = 0x79622D32u32;
+const SIGMA_3: u32 = 0x6B206574u32;
 
 pure fn xor32(a: u32, b: u32) -> u32 {
-    ((a'bitvec and not b'bitvec) or (not a'bitvec and b'bitvec)).as(u32)
+    builtin.math.bit_xor(a, b)
 }
 
-pure fn or32(a: u32, b: u32) -> u32 {
-    (a'bitvec or b'bitvec).as(u32)
+pure fn xor64(a: u64, b: u64) -> u64 {
+    builtin.math.bit_xor(a, b)
 }
 
 pure fn xor8(a: u8, b: u8) -> u8 {
-    ((a'bitvec and not b'bitvec) or (not a'bitvec and b'bitvec)).as(u8)
+    builtin.math.bit_xor(a, b)
 }
 
-fn load_u32_le(data: Slice<u8>, off: usize) -> u32 {
-    let b0 = data.get(off) match { v? => v.as(u32), null => 0 };
-    let b1 = data.get(off + 1) match { v? => v.as(u32), null => 0 };
-    let b2 = data.get(off + 2) match { v? => v.as(u32), null => 0 };
-    let b3 = data.get(off + 3) match { v? => v.as(u32), null => 0 };
-    or32(
-        or32(b0, b1.wrapping_shl(8)),
-        or32(b2.wrapping_shl(16), b3.wrapping_shl(24)),
-    )
+unsafe fn load_u32_le_raw(addr: usize) -> u32 {
+    u32.from_le(builtin.mem.raw_read_unaligned<u32>(addr))
 }
 
-fn store_u32_le(dst: Slice<u8>, off: usize, val: u32) {
-    let b = val'bitvec;
-    dst.ref.get_ref(off) match { p? => p.* = b[0..8].as(u8), null => {} };
-    dst.ref.get_ref(off + 1) match { p? => p.* = b[8..16].as(u8), null => {} };
-    dst.ref.get_ref(off + 2) match { p? => p.* = b[16..24].as(u8), null => {} };
-    dst.ref.get_ref(off + 3) match { p? => p.* = b[24..32].as(u8), null => {} };
+unsafe fn store_u32_le_raw(addr: usize, val: u32) {
+    builtin.mem.raw_write_unaligned<u32>(addr, val.to_le());
 }
 
-fn quarter_round(s: *Array<u32, 16>, a: usize, b: usize, c: usize, d: usize) {
-    s[a].* = s[a].*.wrapping_add(s[b].*);
-    s[d].* = xor32(s[d].*, s[a].*).rotate_left(16);
-    s[c].* = s[c].*.wrapping_add(s[d].*);
-    s[b].* = xor32(s[b].*, s[c].*).rotate_left(12);
-    s[a].* = s[a].*.wrapping_add(s[b].*);
-    s[d].* = xor32(s[d].*, s[a].*).rotate_left(8);
-    s[c].* = s[c].*.wrapping_add(s[d].*);
-    s[b].* = xor32(s[b].*, s[c].*).rotate_left(7);
+fn qr(a: *u32, b: *u32, c: *u32, d: *u32) {
+    let a1 = a.*.wrapping_add(b.*);
+    let d1 = xor32(d.*, a1).rotate_left(16u32);
+    let c1 = c.*.wrapping_add(d1);
+    let b1 = xor32(b.*, c1).rotate_left(12u32);
+    let a2 = a1.wrapping_add(b1);
+    let d2 = xor32(d1, a2).rotate_left(8u32);
+    let c2 = c1.wrapping_add(d2);
+    let b2 = xor32(b1, c2).rotate_left(7u32);
+    a.* = a2;
+    b.* = b2;
+    c.* = c2;
+    d.* = d2;
 }
 
-fn chacha20_double_round(s: *Array<u32, 16>) {
-    quarter_round(s, 0, 4, 8, 12);
-    quarter_round(s, 1, 5, 9, 13);
-    quarter_round(s, 2, 6, 10, 14);
-    quarter_round(s, 3, 7, 11, 15);
-    quarter_round(s, 0, 5, 10, 15);
-    quarter_round(s, 1, 6, 11, 12);
-    quarter_round(s, 2, 7, 8, 13);
-    quarter_round(s, 3, 4, 9, 14);
-}
-
-{- RFC 8439 §2.3 ChaCha20 block function producing 64 keystream bytes. -}
-pub fn chacha20_block(key: Slice<u8>, counter: u32, nonce: Array<u8, 12>) -> Array<u8, 64> {
-    var init = Array<u32, 16>.from_repeat(0);
-    init[0].* = SIGMA_0;
-    init[1].* = SIGMA_1;
-    init[2].* = SIGMA_2;
-    init[3].* = SIGMA_3;
-    var i: usize = 0;
-    while i < 8 {
-        init[4 + i].* = load_u32_le(key, i * 4);
-        i = i + 1;
+unsafe fn xor_bytes_raw(dst: usize, src: usize, len: usize) {
+    var off: usize = 0usize;
+    while off.wrapping_add(8usize) <= len {
+        let a = builtin.mem.raw_read_unaligned<u64>(dst.wrapping_add(off));
+        let b = builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(off));
+        builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(off), xor64(a, b));
+        off = off.wrapping_add(8usize);
     }
-    init[12].* = counter;
-    let ns = nonce.as_slice();
-    init[13].* = load_u32_le(ns, 0);
-    init[14].* = load_u32_le(ns, 4);
-    init[15].* = load_u32_le(ns, 8);
+    while off < len {
+        let a = builtin.mem.raw_read<u8>(dst.wrapping_add(off));
+        let b = builtin.mem.raw_read<u8>(src.wrapping_add(off));
+        builtin.mem.raw_write<u8>(dst.wrapping_add(off), xor8(a, b));
+        off = off.wrapping_add(1usize);
+    }
+}
 
-    var working = init;
-    var r: usize = 0;
-    while r < 10 {
-        chacha20_double_round(working.ref);
-        r = r + 1;
+unsafe fn xor_u32_pair_raw(dst: usize, w0: u32, w1: u32) {
+    let ks_lo = w0.as(u64);
+    let ks_hi = w1.as(u64).wrapping_shl(32u32);
+    let ks = builtin.math.bit_or(ks_lo, ks_hi).to_le();
+    let cur = builtin.mem.raw_read_unaligned<u64>(dst);
+    builtin.mem.raw_write_unaligned<u64>(dst, xor64(cur, ks));
+}
+
+fn chacha20_block_words(
+    k0: u32, k1: u32, k2: u32, k3: u32,
+    k4: u32, k5: u32, k6: u32, k7: u32,
+    counter: u32,
+    n0: u32, n1: u32, n2: u32,
+) -> Array<u32, 16> {
+    var x0 = SIGMA_0; var x1 = SIGMA_1; var x2 = SIGMA_2; var x3 = SIGMA_3;
+    var x4 = k0; var x5 = k1; var x6 = k2; var x7 = k3;
+    var x8 = k4; var x9 = k5; var x10 = k6; var x11 = k7;
+    var x12 = counter; var x13 = n0; var x14 = n1; var x15 = n2;
+
+    var r: usize = 0usize;
+    while r < 10usize {
+        qr(x0.ref, x4.ref, x8.ref, x12.ref);
+        qr(x1.ref, x5.ref, x9.ref, x13.ref);
+        qr(x2.ref, x6.ref, x10.ref, x14.ref);
+        qr(x3.ref, x7.ref, x11.ref, x15.ref);
+        qr(x0.ref, x5.ref, x10.ref, x15.ref);
+        qr(x1.ref, x6.ref, x11.ref, x12.ref);
+        qr(x2.ref, x7.ref, x8.ref, x13.ref);
+        qr(x3.ref, x4.ref, x9.ref, x14.ref);
+        r = r.wrapping_add(1usize);
     }
 
-    var out = Array<u8, 64>.from_repeat(0);
-    let out_s = out.as_slice();
-    var w: usize = 0;
-    while w < 16 {
-        let word = working[w].*.wrapping_add(init[w].*);
-        store_u32_le(out_s, w * 4, word);
-        w = w + 1;
+    [
+        x0.wrapping_add(SIGMA_0), x1.wrapping_add(SIGMA_1),
+        x2.wrapping_add(SIGMA_2), x3.wrapping_add(SIGMA_3),
+        x4.wrapping_add(k0), x5.wrapping_add(k1), x6.wrapping_add(k2), x7.wrapping_add(k3),
+        x8.wrapping_add(k4), x9.wrapping_add(k5), x10.wrapping_add(k6), x11.wrapping_add(k7),
+        x12.wrapping_add(counter), x13.wrapping_add(n0), x14.wrapping_add(n1), x15.wrapping_add(n2),
+    ]
+}
+
+fn words_to_block_bytes(w: Array<u32, 16>) -> Array<u8, 64> {
+    var out = Array<u8, 64>.from_repeat(0u8);
+    unsafe {
+        let dst = builtin.mem.ptr_addr<u8>(out.as_mut_ptr());
+        var i: usize = 0usize;
+        while i < 16usize {
+            store_u32_le_raw(dst.wrapping_add(i.wrapping_shl(2u32)), w[i].*);
+            i = i.wrapping_add(1usize);
+        }
     }
     out
 }
 
+{- RFC 8439 §2.3 ChaCha20 block function producing 64 keystream bytes. -}
+pub fn chacha20_block(key: Slice<u8>, counter: u32, nonce: Array<u8, 12>) -> Array<u8, 64> {
+    let k_addr = key.ref.as_addr();
+    let w = unsafe {
+        let n_addr = builtin.mem.ptr_addr<u8>(nonce.as_ptr());
+        chacha20_block_words(
+            load_u32_le_raw(k_addr),
+            load_u32_le_raw(k_addr.wrapping_add(4usize)),
+            load_u32_le_raw(k_addr.wrapping_add(8usize)),
+            load_u32_le_raw(k_addr.wrapping_add(12usize)),
+            load_u32_le_raw(k_addr.wrapping_add(16usize)),
+            load_u32_le_raw(k_addr.wrapping_add(20usize)),
+            load_u32_le_raw(k_addr.wrapping_add(24usize)),
+            load_u32_le_raw(k_addr.wrapping_add(28usize)),
+            counter,
+            load_u32_le_raw(n_addr),
+            load_u32_le_raw(n_addr.wrapping_add(4usize)),
+            load_u32_le_raw(n_addr.wrapping_add(8usize)),
+        )
+    };
+    words_to_block_bytes(w)
+}
+
 {- draft-irtf-cfrg-xchacha §2.2 HChaCha20 subkey derivation. -}
 pub fn hchacha20(key: Slice<u8>, nonce16: Array<u8, 16>) -> Array<u8, 32> {
-    var state = Array<u32, 16>.from_repeat(0);
-    state[0].* = SIGMA_0;
-    state[1].* = SIGMA_1;
-    state[2].* = SIGMA_2;
-    state[3].* = SIGMA_3;
-    var i: usize = 0;
-    while i < 8 {
-        state[4 + i].* = load_u32_le(key, i * 4);
-        i = i + 1;
+    let k_addr = key.ref.as_addr();
+    var x0 = SIGMA_0; var x1 = SIGMA_1; var x2 = SIGMA_2; var x3 = SIGMA_3;
+    var x4: u32 = 0u32; var x5: u32 = 0u32; var x6: u32 = 0u32; var x7: u32 = 0u32;
+    var x8: u32 = 0u32; var x9: u32 = 0u32; var x10: u32 = 0u32; var x11: u32 = 0u32;
+    var x12: u32 = 0u32; var x13: u32 = 0u32; var x14: u32 = 0u32; var x15: u32 = 0u32;
+    unsafe {
+        let n_addr = builtin.mem.ptr_addr<u8>(nonce16.as_ptr());
+        x4 = load_u32_le_raw(k_addr);
+        x5 = load_u32_le_raw(k_addr.wrapping_add(4usize));
+        x6 = load_u32_le_raw(k_addr.wrapping_add(8usize));
+        x7 = load_u32_le_raw(k_addr.wrapping_add(12usize));
+        x8 = load_u32_le_raw(k_addr.wrapping_add(16usize));
+        x9 = load_u32_le_raw(k_addr.wrapping_add(20usize));
+        x10 = load_u32_le_raw(k_addr.wrapping_add(24usize));
+        x11 = load_u32_le_raw(k_addr.wrapping_add(28usize));
+        x12 = load_u32_le_raw(n_addr);
+        x13 = load_u32_le_raw(n_addr.wrapping_add(4usize));
+        x14 = load_u32_le_raw(n_addr.wrapping_add(8usize));
+        x15 = load_u32_le_raw(n_addr.wrapping_add(12usize));
     }
-    let ns = nonce16.as_slice();
-    state[12].* = load_u32_le(ns, 0);
-    state[13].* = load_u32_le(ns, 4);
-    state[14].* = load_u32_le(ns, 8);
-    state[15].* = load_u32_le(ns, 12);
 
-    var r: usize = 0;
-    while r < 10 {
-        chacha20_double_round(state.ref);
-        r = r + 1;
+    var r: usize = 0usize;
+    while r < 10usize {
+        qr(x0.ref, x4.ref, x8.ref, x12.ref);
+        qr(x1.ref, x5.ref, x9.ref, x13.ref);
+        qr(x2.ref, x6.ref, x10.ref, x14.ref);
+        qr(x3.ref, x7.ref, x11.ref, x15.ref);
+        qr(x0.ref, x5.ref, x10.ref, x15.ref);
+        qr(x1.ref, x6.ref, x11.ref, x12.ref);
+        qr(x2.ref, x7.ref, x8.ref, x13.ref);
+        qr(x3.ref, x4.ref, x9.ref, x14.ref);
+        r = r.wrapping_add(1usize);
     }
 
-    var out = Array<u8, 32>.from_repeat(0);
-    let out_s = out.as_slice();
-    store_u32_le(out_s, 0, state[0].*);
-    store_u32_le(out_s, 4, state[1].*);
-    store_u32_le(out_s, 8, state[2].*);
-    store_u32_le(out_s, 12, state[3].*);
-    store_u32_le(out_s, 16, state[12].*);
-    store_u32_le(out_s, 20, state[13].*);
-    store_u32_le(out_s, 24, state[14].*);
-    store_u32_le(out_s, 28, state[15].*);
+    var out = Array<u8, 32>.from_repeat(0u8);
+    unsafe {
+        let dst = builtin.mem.ptr_addr<u8>(out.as_mut_ptr());
+        store_u32_le_raw(dst, x0);
+        store_u32_le_raw(dst.wrapping_add(4usize), x1);
+        store_u32_le_raw(dst.wrapping_add(8usize), x2);
+        store_u32_le_raw(dst.wrapping_add(12usize), x3);
+        store_u32_le_raw(dst.wrapping_add(16usize), x12);
+        store_u32_le_raw(dst.wrapping_add(20usize), x13);
+        store_u32_le_raw(dst.wrapping_add(24usize), x14);
+        store_u32_le_raw(dst.wrapping_add(28usize), x15);
+    }
     out
 }
 
@@ -144,24 +197,57 @@ pub fn chacha20_apply_keystream(
     buffer: Slice<u8>,
 ) {
     let total = buffer.len();
-    var pos: usize = 0;
+    return while total == 0usize;
+
+    let k_addr = key.ref.as_addr();
+    var k0: u32 = 0u32; var k1: u32 = 0u32; var k2: u32 = 0u32; var k3: u32 = 0u32;
+    var k4: u32 = 0u32; var k5: u32 = 0u32; var k6: u32 = 0u32; var k7: u32 = 0u32;
+    var n0: u32 = 0u32; var n1: u32 = 0u32; var n2: u32 = 0u32;
+    unsafe {
+        let n_addr = builtin.mem.ptr_addr<u8>(nonce.as_ptr());
+        k0 = load_u32_le_raw(k_addr);
+        k1 = load_u32_le_raw(k_addr.wrapping_add(4usize));
+        k2 = load_u32_le_raw(k_addr.wrapping_add(8usize));
+        k3 = load_u32_le_raw(k_addr.wrapping_add(12usize));
+        k4 = load_u32_le_raw(k_addr.wrapping_add(16usize));
+        k5 = load_u32_le_raw(k_addr.wrapping_add(20usize));
+        k6 = load_u32_le_raw(k_addr.wrapping_add(24usize));
+        k7 = load_u32_le_raw(k_addr.wrapping_add(28usize));
+        n0 = load_u32_le_raw(n_addr);
+        n1 = load_u32_le_raw(n_addr.wrapping_add(4usize));
+        n2 = load_u32_le_raw(n_addr.wrapping_add(8usize));
+    }
+
+    var cur = buffer.ref.as_addr();
+    let end = cur.wrapping_add(total);
     var counter = initial_counter;
-    while pos < total {
-        var block = chacha20_block(key, counter, nonce);
-        let rem = total - pos;
-        let take = if rem < 64 { rem } else { 64 };
-        var i: usize = 0;
-        while i < take {
-            let ks = block[i].*;
-            buffer.ref.get_ref(pos + i) match {
-                p? => p.* = xor8(p.*, ks),
-                null => {},
-            };
-            i = i + 1;
+
+    -- Full 64-byte blocks: XOR 8 u64 lanes directly in registers
+    while cur.wrapping_add(64usize) <= end {
+        let w = chacha20_block_words(k0, k1, k2, k3, k4, k5, k6, k7, counter, n0, n1, n2);
+        unsafe {
+            xor_u32_pair_raw(cur, w[0].*, w[1].*);
+            xor_u32_pair_raw(cur.wrapping_add(8usize), w[2].*, w[3].*);
+            xor_u32_pair_raw(cur.wrapping_add(16usize), w[4].*, w[5].*);
+            xor_u32_pair_raw(cur.wrapping_add(24usize), w[6].*, w[7].*);
+            xor_u32_pair_raw(cur.wrapping_add(32usize), w[8].*, w[9].*);
+            xor_u32_pair_raw(cur.wrapping_add(40usize), w[10].*, w[11].*);
+            xor_u32_pair_raw(cur.wrapping_add(48usize), w[12].*, w[13].*);
+            xor_u32_pair_raw(cur.wrapping_add(56usize), w[14].*, w[15].*);
+        }
+        cur = cur.wrapping_add(64usize);
+        counter = counter.wrapping_add(1u32);
+    }
+
+    let rem = end.wrapping_sub(cur);
+    if rem > 0usize {
+        var block = words_to_block_bytes(
+            chacha20_block_words(k0, k1, k2, k3, k4, k5, k6, k7, counter, n0, n1, n2),
+        );
+        unsafe {
+            xor_bytes_raw(cur, builtin.mem.ptr_addr<u8>(block.as_ptr()), rem);
         }
         zeroize_array(block.ref);
-        pos = pos + take;
-        counter = counter.wrapping_add(1);
     }
 }
 
@@ -179,32 +265,30 @@ impl ChaCha20 {
             key: key,
             nonce: nonce,
             counter: initial_counter,
-            block_buf: Array<u8, 64>.from_repeat(0),
-            block_pos: 64,
+            block_buf: Array<u8, 64>.from_repeat(0u8),
+            block_pos: 64usize,
         }
     }
 
     pub fn apply_keystream(*self, buffer: Slice<u8>) {
         let total = buffer.len();
-        var written: usize = 0;
+        return while total == 0usize;
+
+        let dst_base = buffer.ref.as_addr();
+        var written: usize = 0usize;
         while written < total {
-            if self.block_pos.* >= 64 {
+            if self.block_pos.* >= 64usize {
                 self.block_buf.* = chacha20_block(self.key.as_bytes(), self.counter.*, self.nonce.*);
-                self.counter.* = self.counter.*.wrapping_add(1);
-                self.block_pos.* = 0;
+                self.counter.* = self.counter.*.wrapping_add(1u32);
+                self.block_pos.* = 0usize;
             }
             let pos = self.block_pos.*;
-            let avail = 64 - pos;
+            let avail = 64usize - pos;
             let rem = total - written;
             let take = if avail < rem { avail } else { rem };
-            var i: usize = 0;
-            while i < take {
-                let ks = self.block_buf[pos + i].*;
-                buffer.ref.get_ref(written + i) match {
-                    p? => p.* = xor8(p.*, ks),
-                    null => {},
-                };
-                i = i + 1;
+            unsafe {
+                let ks_src = builtin.mem.ptr_addr<u8>(self.block_buf.as_ptr()).wrapping_add(pos);
+                xor_bytes_raw(dst_base.wrapping_add(written), ks_src, take);
             }
             self.block_pos.* = pos + take;
             written = written + take;

@@ -1,25 +1,22 @@
 use std.prelude.*;
-use bits.{bit_xor32, read_u32_le_slice, usize_to_u32_trunc};
+use bits.{bit_xor32, read_u32_le_raw, str_as_bytes, usize_to_u32_trunc};
 
 const C1: u32 = 0xCC9E2D51;
 const C2: u32 = 0x1B873593;
 const MIX_N: u32 = 0xE6546B64;
 
 pure fn mix_k1(k: u32) -> u32 {
-    k.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2)
+    k.wrapping_mul(C1).rotate_left(15u32).wrapping_mul(C2)
 }
 
 pure fn mix_block(h: u32, k: u32) -> u32 {
-    let x = bit_xor32(h, mix_k1(k));
-    x.rotate_left(13).wrapping_mul(5).wrapping_add(MIX_N)
+    bit_xor32(h, mix_k1(k)).rotate_left(13u32).wrapping_mul(5u32).wrapping_add(MIX_N)
 }
 
 pure fn fmix32(hash: u32) -> u32 {
-    var h = bit_xor32(hash, hash.wrapping_shr(16));
-    h = h.wrapping_mul(0x85EBCA6B);
-    h = bit_xor32(h, h.wrapping_shr(13));
-    h = h.wrapping_mul(0xC2B2AE35);
-    bit_xor32(h, h.wrapping_shr(16))
+    var h = bit_xor32(hash, hash.wrapping_shr(16u32)).wrapping_mul(0x85EBCA6Bu32);
+    h = bit_xor32(h, h.wrapping_shr(13u32)).wrapping_mul(0xC2B2AE35u32);
+    bit_xor32(h, h.wrapping_shr(16u32))
 }
 
 pub struct Murmur3_32 {
@@ -49,94 +46,69 @@ impl Murmur3_32 {
 
     pub fn update(*self, data: Slice<u8>) {
         let len = data.len();
-        if len == 0 {
-            return;
-        }
+        return while len == 0usize;
+
         self.total_len.* = self.total_len.*.wrapping_add(usize_to_u32_trunc(len));
-        var p: usize = 0;
+        let base = data.ref.as_addr();
+        var pos: usize = 0usize;
+        var h1 = self.h1.*;
 
-        if self.tail_len.* > 0 {
-            let need = 4 - self.tail_len.*;
-            if len < need {
-                var i: usize = 0;
-                while i < len {
-                    let b = data.get(i) match { v? => v, null => 0 };
-                    self.tail[self.tail_len.* + i].* = b;
-                    i = i + 1;
+        let tlen = self.tail_len.*;
+        if tlen > 0usize {
+            let need = 4usize - tlen;
+            unsafe {
+                let tail_dst = builtin.mem.ptr_addr<u8>(self.tail.as_mut_ptr()).wrapping_add(tlen);
+                if len < need {
+                    builtin.mem.copy_bytes_nonoverlapping(tail_dst, base, len);
+                    self.tail_len.* = tlen + len;
+                    return;
                 }
-                self.tail_len.* = self.tail_len.* + len;
-                return;
+                builtin.mem.copy_bytes_nonoverlapping(tail_dst, base, need);
+                let block = read_u32_le_raw(builtin.mem.ptr_addr<u8>(self.tail.as_ptr()));
+                h1 = mix_block(h1, block);
             }
-            var i: usize = 0;
-            while i < need {
-                let b = data.get(i) match { v? => v, null => 0 };
-                self.tail[self.tail_len.* + i].* = b;
-                i = i + 1;
-            }
-            let block = u32.from_le_bytes(self.tail.*);
-            self.h1.* = mix_block(self.h1.*, block);
-            self.tail_len.* = 0;
-            p = need;
+            self.tail_len.* = 0usize;
+            pos = need;
         }
 
-        while p + 4 <= len {
-            let block = read_u32_le_slice(data, p);
-            self.h1.* = mix_block(self.h1.*, block);
-            p = p + 4;
+        var cur = base.wrapping_add(pos);
+        let end = base.wrapping_add(len);
+        unsafe {
+            while cur.wrapping_add(4usize) <= end {
+                h1 = mix_block(h1, read_u32_le_raw(cur));
+                cur = cur.wrapping_add(4usize);
+            }
         }
+        self.h1.* = h1;
 
-        if p < len {
-            let rem = len - p;
-            var i: usize = 0;
-            while i < rem {
-                let b = data.get(p + i) match { v? => v, null => 0 };
-                self.tail[i].* = b;
-                i = i + 1;
+        let rem = end.wrapping_sub(cur);
+        if rem > 0usize {
+            unsafe {
+                let tail_dst = builtin.mem.ptr_addr<u8>(self.tail.as_mut_ptr());
+                builtin.mem.copy_bytes_nonoverlapping(tail_dst, cur, rem);
             }
             self.tail_len.* = rem;
         }
     }
 
     pub fn update_str(*self, text: str) {
-        let len = text.byte_length();
-        var i: u64 = 0;
-        var chunk = Array<u8, 64>.from_repeat(0);
-        var c_len: usize = 0;
-        while i < len {
-            let b = text.byte(i) match { v? => v, null => 0 };
-            chunk[c_len].* = b;
-            c_len = c_len + 1;
-            if c_len == 64 {
-                self.update(chunk.as_slice());
-                c_len = 0;
-            }
-            i = i + 1;
-        }
-        if c_len > 0 {
-            let chunk_slice = chunk.as_slice();
-            chunk_slice.ref.slice(0, c_len) match {
-                s? => self.update(s),
-                null => {},
-            }
-        }
+        self.update(str_as_bytes(text));
     }
 
     pub fn finalize(*self) -> u32 {
         var h = self.h1.*;
         let tlen = self.tail_len.*;
-        if tlen > 0 {
-            var k1: u32 = 0;
-            if tlen >= 3 {
-                k1 = bit_xor32(k1, self.tail[2].*.as(u32).wrapping_shl(16));
+        if tlen > 0usize {
+            var k1: u32 = self.tail[0].*.as(u32);
+            if tlen >= 2usize {
+                k1 = bit_xor32(k1, self.tail[1].*.as(u32).wrapping_shl(8u32));
             }
-            if tlen >= 2 {
-                k1 = bit_xor32(k1, self.tail[1].*.as(u32).wrapping_shl(8));
+            if tlen >= 3usize {
+                k1 = bit_xor32(k1, self.tail[2].*.as(u32).wrapping_shl(16u32));
             }
-            k1 = bit_xor32(k1, self.tail[0].*.as(u32));
             h = bit_xor32(h, mix_k1(k1));
         }
-        h = bit_xor32(h, self.total_len.*);
-        fmix32(h)
+        fmix32(bit_xor32(h, self.total_len.*))
     }
 }
 
@@ -147,7 +119,5 @@ pub fn murmur3_32(data: Slice<u8>, .seed: u32 = 0) -> u32 {
 }
 
 pub fn murmur3_32_str(text: str, .seed: u32 = 0) -> u32 {
-    var h = Murmur3_32.new(.seed = seed);
-    h.ref.update_str(text);
-    h.ref.finalize()
+    murmur3_32(str_as_bytes(text), .seed = seed)
 }

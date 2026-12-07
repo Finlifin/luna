@@ -1,5 +1,6 @@
 use std.prelude.*;
-use bits.{bit_and32, bit_not32, bit_xor32};
+use bits.{bit_and32, bit_not32, bit_xor32, read_u64_le_raw, str_as_bytes};
+use crc32_tables.{CRC32C_SLICE8, CRC32_IEEE_SLICE8};
 
 pub const CRC32_IEEE_POLY: u32 = 0xEDB88320;
 pub const CRC32C_POLY: u32 = 0x82F63B78;
@@ -33,49 +34,62 @@ pub pure comptime fn comptime_crc32_table(poly: u32) -> meta.List<u32> {
 pub const CRC32_IEEE_COMPTIME_TABLE: meta.List<u32> = comptime_crc32_table(CRC32_IEEE_POLY);
 pub const CRC32C_COMPTIME_TABLE: meta.List<u32> = comptime_crc32_table(CRC32C_POLY);
 
-pure comptime fn table_at(table: meta.List<u32>, index: Integer) -> u32 {
-    table[index]
+unsafe fn lut_u32(table_base: usize, idx: usize) -> u32 {
+    builtin.mem.raw_read<u32>(table_base.wrapping_add(idx.wrapping_shl(2u32)))
 }
 
-fn build_row16(comptime table: meta.List<u32>, comptime base: Integer) -> Array<u32, 16> {
-    const E0: u32 = table_at(table, base + 0);
-    const E1: u32 = table_at(table, base + 1);
-    const E2: u32 = table_at(table, base + 2);
-    const E3: u32 = table_at(table, base + 3);
-    const E4: u32 = table_at(table, base + 4);
-    const E5: u32 = table_at(table, base + 5);
-    const E6: u32 = table_at(table, base + 6);
-    const E7: u32 = table_at(table, base + 7);
-    const E8: u32 = table_at(table, base + 8);
-    const E9: u32 = table_at(table, base + 9);
-    const E10: u32 = table_at(table, base + 10);
-    const E11: u32 = table_at(table, base + 11);
-    const E12: u32 = table_at(table, base + 12);
-    const E13: u32 = table_at(table, base + 13);
-    const E14: u32 = table_at(table, base + 14);
-    const E15: u32 = table_at(table, base + 15);
-    [E0, E1, E2, E3, E4, E5, E6, E7, E8, E9, E10, E11, E12, E13, E14, E15]
+fn ieee_table_addr() -> usize {
+    unsafe { builtin.mem.ptr_addr<u32>(CRC32_IEEE_SLICE8.as_ptr()) }
 }
 
-fn build_runtime_table(comptime table: meta.List<u32>) -> Array<Array<u32, 16>, 16> {
-    [
-        build_row16(table, 0),
-        build_row16(table, 16),
-        build_row16(table, 32),
-        build_row16(table, 48),
-        build_row16(table, 64),
-        build_row16(table, 80),
-        build_row16(table, 96),
-        build_row16(table, 112),
-        build_row16(table, 128),
-        build_row16(table, 144),
-        build_row16(table, 160),
-        build_row16(table, 176),
-        build_row16(table, 192),
-        build_row16(table, 208),
-        build_row16(table, 224),
-        build_row16(table, 240),
-    ]
+fn crc32c_table_addr() -> usize {
+    unsafe { builtin.mem.ptr_addr<u32>(CRC32C_SLICE8.as_ptr()) }
+}
+
+fn slice8_table_addr(variant: Crc32Variant) -> usize {
+    variant match {
+        .ieee => ieee_table_addr(),
+        .castagnoli => crc32c_table_addr(),
+    }
+}
+
+unsafe fn crc32_update_slice8(initial: u32, base: usize, len: usize, table_base: usize) -> u32 {
+    var crc = initial;
+    var cur = base;
+    let end = base.wrapping_add(len);
+
+    while cur.wrapping_add(8usize) <= end {
+        let word = read_u64_le_raw(cur);
+        let lo = bit_xor32(word'bitvec[0..32].as(u32), crc);
+        let hi = word.wrapping_shr(32u32)'bitvec[0..32].as(u32);
+
+        let a = bit_xor32(
+            lut_u32(table_base, 1792usize.wrapping_add(bit_and32(lo, 0xFFu32).as(usize))),
+            lut_u32(table_base, 1536usize.wrapping_add(bit_and32(lo.wrapping_shr(8u32), 0xFFu32).as(usize))),
+        );
+        let b = bit_xor32(
+            lut_u32(table_base, 1280usize.wrapping_add(bit_and32(lo.wrapping_shr(16u32), 0xFFu32).as(usize))),
+            lut_u32(table_base, 1024usize.wrapping_add(lo.wrapping_shr(24u32).as(usize))),
+        );
+        let c = bit_xor32(
+            lut_u32(table_base, 768usize.wrapping_add(bit_and32(hi, 0xFFu32).as(usize))),
+            lut_u32(table_base, 512usize.wrapping_add(bit_and32(hi.wrapping_shr(8u32), 0xFFu32).as(usize))),
+        );
+        let d = bit_xor32(
+            lut_u32(table_base, 256usize.wrapping_add(bit_and32(hi.wrapping_shr(16u32), 0xFFu32).as(usize))),
+            lut_u32(table_base, hi.wrapping_shr(24u32).as(usize)),
+        );
+        crc = bit_xor32(bit_xor32(a, b), bit_xor32(c, d));
+        cur = cur.wrapping_add(8usize);
+    }
+
+    while cur < end {
+        let byte = builtin.mem.raw_read<u8>(cur).as(u32);
+        let idx = bit_and32(bit_xor32(crc, byte), 0xFFu32).as(usize);
+        crc = bit_xor32(lut_u32(table_base, idx), crc.wrapping_shr(8u32));
+        cur = cur.wrapping_add(1usize);
+    }
+    crc
 }
 
 pub enum Crc32Variant {
@@ -88,37 +102,25 @@ derive Clone, Copy, Eq, Debug for Crc32Variant;
 pub struct Crc32 {
     state: u32,
     variant: Crc32Variant,
-    table: Array<Array<u32, 16>, 16>,
 }
 
 derive Clone, Copy, Eq, Debug for Crc32;
 
 impl Crc32 {
-    pub fn ieee() -> Self {
-        Crc32 {
-            state: 0xFFFFFFFF,
-            variant: .ieee,
-            table: build_runtime_table(CRC32_IEEE_COMPTIME_TABLE),
-        }
+    pub pure fn ieee() -> Self {
+        Crc32 { state: 0xFFFFFFFFu32, variant: .ieee }
     }
 
-    pub fn castagnoli() -> Self {
-        Crc32 {
-            state: 0xFFFFFFFF,
-            variant: .castagnoli,
-            table: build_runtime_table(CRC32C_COMPTIME_TABLE),
-        }
+    pub pure fn castagnoli() -> Self {
+        Crc32 { state: 0xFFFFFFFFu32, variant: .castagnoli }
     }
 
-    pub fn new(variant: Crc32Variant) -> Self {
-        variant match {
-            .ieee => Crc32.ieee(),
-            .castagnoli => Crc32.castagnoli(),
-        }
+    pub pure fn new(variant: Crc32Variant) -> Self {
+        Crc32 { state: 0xFFFFFFFFu32, variant: variant }
     }
 
     pub fn reset(*self) {
-        self.state.* = 0xFFFFFFFF;
+        self.state.* = 0xFFFFFFFFu32;
     }
 
     pub fn variant(*self) -> Crc32Variant {
@@ -126,45 +128,27 @@ impl Crc32 {
     }
 
     pub fn table_entry(*self, idx: u8) -> u32 {
-        let hi = idx'bitvec[4..8].as(usize);
-        let lo = idx'bitvec[0..4].as(usize);
-        self.table[hi][lo].*
+        let table_base = slice8_table_addr(self.variant.*);
+        unsafe { lut_u32(table_base, idx.as(usize)) }
     }
 
     pub fn update_byte(*self, byte: u8) {
-        let idx = bit_and32(bit_xor32(self.state.*, byte.as(u32)), 0xFF);
+        let idx = bit_and32(bit_xor32(self.state.*, byte.as(u32)), 0xFFu32);
         let entry = self.table_entry(idx'bitvec[0..8].as(u8));
-        self.state.* = bit_xor32(entry, self.state.*.wrapping_shr(8));
+        self.state.* = bit_xor32(entry, self.state.*.wrapping_shr(8u32));
     }
 
     pub fn update(*self, data: Slice<u8>) {
         let len = data.len();
-        var i: usize = 0;
-        var crc = self.state.*;
-        while i < len {
-            let b = data.get(i) match { v? => v.as(u32), null => 0 };
-            let idx = bit_and32(bit_xor32(crc, b), 0xFF);
-            let hi = idx'bitvec[4..8].as(usize);
-            let lo = idx'bitvec[0..4].as(usize);
-            crc = bit_xor32(self.table[hi][lo].*, crc.wrapping_shr(8));
-            i = i + 1;
-        }
-        self.state.* = crc;
+        return while len == 0usize;
+        let table_base = slice8_table_addr(self.variant.*);
+        self.state.* = unsafe {
+            crc32_update_slice8(self.state.*, data.ref.as_addr(), len, table_base)
+        };
     }
 
     pub fn update_str(*self, text: str) {
-        let len = text.byte_length();
-        var i: u64 = 0;
-        var crc = self.state.*;
-        while i < len {
-            let b = text.byte(i) match { v? => v.as(u32), null => 0 };
-            let idx = bit_and32(bit_xor32(crc, b), 0xFF);
-            let hi = idx'bitvec[4..8].as(usize);
-            let lo = idx'bitvec[0..4].as(usize);
-            crc = bit_xor32(self.table[hi][lo].*, crc.wrapping_shr(8));
-            i = i + 1;
-        }
-        self.state.* = crc;
+        self.update(str_as_bytes(text));
     }
 
     pub fn finalize(*self) -> u32 {
@@ -179,9 +163,7 @@ pub fn crc32_ieee(data: Slice<u8>) -> u32 {
 }
 
 pub fn crc32_ieee_str(text: str) -> u32 {
-    var c = Crc32.ieee();
-    c.ref.update_str(text);
-    c.ref.finalize()
+    crc32_ieee(str_as_bytes(text))
 }
 
 pub fn crc32c(data: Slice<u8>) -> u32 {
@@ -191,7 +173,5 @@ pub fn crc32c(data: Slice<u8>) -> u32 {
 }
 
 pub fn crc32c_str(text: str) -> u32 {
-    var c = Crc32.castagnoli();
-    c.ref.update_str(text);
-    c.ref.finalize()
+    crc32c(str_as_bytes(text))
 }

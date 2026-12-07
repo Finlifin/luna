@@ -1,5 +1,5 @@
 use std.prelude.*;
-use bits.bit_xor64;
+use bits.{bit_xor64, str_as_bytes};
 
 pub const FNV64_OFFSET_BASIS: u64 = 0xCBF29CE484222325;
 pub const FNV64_PRIME: u64 = 0x00000100000001B3;
@@ -20,32 +20,38 @@ impl Fnv1a64 {
     }
 
     pub fn update_byte(*self, byte: u8) {
-        let mixed = bit_xor64(self.state.*, byte.as(u64));
-        self.state.* = mixed.wrapping_mul(FNV64_PRIME);
+        self.state.* = bit_xor64(self.state.*, byte.as(u64)).wrapping_mul(FNV64_PRIME);
     }
 
     pub fn update(*self, data: Slice<u8>) {
         let len = data.len();
-        var i: usize = 0;
+        return while len == 0usize;
+
+        var cur = data.ref.as_addr();
+        let end = cur.wrapping_add(len);
         var h = self.state.*;
-        while i < len {
-            let b = data.get(i) match { v? => v.as(u64), null => 0 };
-            h = bit_xor64(h, b).wrapping_mul(FNV64_PRIME);
-            i = i + 1;
+        unsafe {
+            while cur.wrapping_add(4usize) <= end {
+                let w = u32.from_le(builtin.mem.raw_read_unaligned<u32>(cur));
+                h = bit_xor64(h, builtin.math.bit_and(w, 0xFFu32).as(u64)).wrapping_mul(FNV64_PRIME);
+                h = bit_xor64(h, builtin.math.bit_and(w.wrapping_shr(8u32), 0xFFu32).as(u64))
+                    .wrapping_mul(FNV64_PRIME);
+                h = bit_xor64(h, builtin.math.bit_and(w.wrapping_shr(16u32), 0xFFu32).as(u64))
+                    .wrapping_mul(FNV64_PRIME);
+                h = bit_xor64(h, w.wrapping_shr(24u32).as(u64)).wrapping_mul(FNV64_PRIME);
+                cur = cur.wrapping_add(4usize);
+            }
+            while cur < end {
+                let b = builtin.mem.raw_read<u8>(cur).as(u64);
+                h = bit_xor64(h, b).wrapping_mul(FNV64_PRIME);
+                cur = cur.wrapping_add(1usize);
+            }
         }
         self.state.* = h;
     }
 
     pub fn update_str(*self, text: str) {
-        let len = text.byte_length();
-        var i: u64 = 0;
-        var h = self.state.*;
-        while i < len {
-            let b = text.byte(i) match { v? => v.as(u64), null => 0 };
-            h = bit_xor64(h, b).wrapping_mul(FNV64_PRIME);
-            i = i + 1;
-        }
-        self.state.* = h;
+        self.update(str_as_bytes(text));
     }
 
     pub fn finalize(*self) -> u64 {
@@ -80,7 +86,5 @@ pub fn fnv1a_64(data: Slice<u8>) -> u64 {
 }
 
 pub fn fnv1a_64_str(text: str) -> u64 {
-    var h = Fnv1a64.new();
-    h.ref.update_str(text);
-    h.ref.finalize()
+    fnv1a_64(str_as_bytes(text))
 }

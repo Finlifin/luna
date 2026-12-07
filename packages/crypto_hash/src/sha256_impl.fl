@@ -1,29 +1,36 @@
 use std.prelude.*;
 use util.{
     and32,
-    load_u32_be,
+    load_u32_be_raw,
     not32,
+    store_u32_be_raw,
+    store_u64_be_raw,
+    str_as_bytes,
     usize_to_u64,
-    write_u32_be_to_array,
-    write_u64_be_to_slice,
     xor32,
 };
 
 pub const SHA256_BLOCK_SIZE: usize = 64;
 pub const SHA256_DIGEST_SIZE: usize = 32;
 
-fn sha256_k_table() -> Array<Array<u32, 8>, 8> {
-    [
-        [0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5, 0x3956C25B, 0x59F111F1, 0x923F82A4, 0xAB1C5ED5],
-        [0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3, 0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174],
-        [0xE49B69C1, 0xEFBE4786, 0x0FC19DC6, 0x240CA1CC, 0x2DE92C6F, 0x4A7484AA, 0x5CB0A9DC, 0x76F988DA],
-        [0x983E5152, 0xA831C66D, 0xB00327C8, 0xBF597FC7, 0xC6E00BF3, 0xD5A79147, 0x06CA6351, 0x14292967],
-        [0x27B70A85, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13, 0x650A7354, 0x766A0ABB, 0x81C2C92E, 0x92722C85],
-        [0xA2BFE8A1, 0xA81A664B, 0xC24B8B70, 0xC76C51A3, 0xD192E819, 0xD6990624, 0xF40E3585, 0x106AA070],
-        [0x19A4C116, 0x1E376C08, 0x2748774C, 0x34B0BCB5, 0x391C0CB3, 0x4ED8AA4A, 0x5B9CCA4F, 0x682E6FF3],
-        [0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208, 0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2],
-    ]
-}
+static SHA256_K: Array<u32, 64> = [
+    0x428A2F98u32, 0x71374491u32, 0xB5C0FBCFu32, 0xE9B5DBA5u32,
+    0x3956C25Bu32, 0x59F111F1u32, 0x923F82A4u32, 0xAB1C5ED5u32,
+    0xD807AA98u32, 0x12835B01u32, 0x243185BEu32, 0x550C7DC3u32,
+    0x72BE5D74u32, 0x80DEB1FEu32, 0x9BDC06A7u32, 0xC19BF174u32,
+    0xE49B69C1u32, 0xEFBE4786u32, 0x0FC19DC6u32, 0x240CA1CCu32,
+    0x2DE92C6Fu32, 0x4A7484AAu32, 0x5CB0A9DCu32, 0x76F988DAu32,
+    0x983E5152u32, 0xA831C66Du32, 0xB00327C8u32, 0xBF597FC7u32,
+    0xC6E00BF3u32, 0xD5A79147u32, 0x06CA6351u32, 0x14292967u32,
+    0x27B70A85u32, 0x2E1B2138u32, 0x4D2C6DFCu32, 0x53380D13u32,
+    0x650A7354u32, 0x766A0ABBu32, 0x81C2C92Eu32, 0x92722C85u32,
+    0xA2BFE8A1u32, 0xA81A664Bu32, 0xC24B8B70u32, 0xC76C51A3u32,
+    0xD192E819u32, 0xD6990624u32, 0xF40E3585u32, 0x106AA070u32,
+    0x19A4C116u32, 0x1E376C08u32, 0x2748774Cu32, 0x34B0BCB5u32,
+    0x391C0CB3u32, 0x4ED8AA4Au32, 0x5B9CCA4Fu32, 0x682E6FF3u32,
+    0x748F82EEu32, 0x78A5636Fu32, 0x84C87814u32, 0x8CC70208u32,
+    0x90BEFFFAu32, 0xA4506CEBu32, 0xBEF9A3F7u32, 0xC67178F2u32,
+];
 
 pure fn ch32(x: u32, y: u32, z: u32) -> u32 {
     xor32(and32(x, y), and32(not32(x), z))
@@ -34,19 +41,43 @@ pure fn maj32(x: u32, y: u32, z: u32) -> u32 {
 }
 
 pure fn big_sigma0_32(x: u32) -> u32 {
-    xor32(xor32(x.rotate_right(2), x.rotate_right(13)), x.rotate_right(22))
+    xor32(xor32(x.rotate_right(2u32), x.rotate_right(13u32)), x.rotate_right(22u32))
 }
 
 pure fn big_sigma1_32(x: u32) -> u32 {
-    xor32(xor32(x.rotate_right(6), x.rotate_right(11)), x.rotate_right(25))
+    xor32(xor32(x.rotate_right(6u32), x.rotate_right(11u32)), x.rotate_right(25u32))
 }
 
 pure fn small_sigma0_32(x: u32) -> u32 {
-    xor32(xor32(x.rotate_right(7), x.rotate_right(18)), x.wrapping_shr(3))
+    xor32(xor32(x.rotate_right(7u32), x.rotate_right(18u32)), x.wrapping_shr(3u32))
 }
 
 pure fn small_sigma1_32(x: u32) -> u32 {
-    xor32(xor32(x.rotate_right(17), x.rotate_right(19)), x.wrapping_shr(10))
+    xor32(xor32(x.rotate_right(17u32), x.rotate_right(19u32)), x.wrapping_shr(10u32))
+}
+
+pure fn sha256_step(
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    e: u32,
+    f: u32,
+    g: u32,
+    h: u32,
+    kw: u32,
+) -> Tuple<u32, u32> {
+    let t1 = h.wrapping_add(big_sigma1_32(e)).wrapping_add(ch32(e, f, g)).wrapping_add(kw);
+    let t2 = big_sigma0_32(a).wrapping_add(maj32(a, b, c));
+    (d.wrapping_add(t1), t1.wrapping_add(t2))
+}
+
+unsafe fn word_at_u32(base: usize, idx: usize) -> u32 {
+    builtin.mem.raw_read<u32>(base.wrapping_add(idx.wrapping_shl(2u32)))
+}
+
+unsafe fn set_word_u32(base: usize, idx: usize, val: u32) {
+    builtin.mem.raw_write<u32>(base.wrapping_add(idx.wrapping_shl(2u32)), val);
 }
 
 pub struct Sha256 {
@@ -62,52 +93,55 @@ impl Sha256 {
     pub fn new() -> Self {
         Sha256 {
             state: [
-                0x6A09E667,
-                0xBB67AE85,
-                0x3C6EF372,
-                0xA54FF53A,
-                0x510E527F,
-                0x9B05688C,
-                0x1F83D9AB,
-                0x5BE0CD19,
+                0x6A09E667u32,
+                0xBB67AE85u32,
+                0x3C6EF372u32,
+                0xA54FF53Au32,
+                0x510E527Fu32,
+                0x9B05688Cu32,
+                0x1F83D9ABu32,
+                0x5BE0CD19u32,
             ],
-            buffer: Array<u8, 64>.from_repeat(0),
-            buf_len: 0,
-            total_bytes: 0,
+            buffer: Array<u8, 64>.from_repeat(0u8),
+            buf_len: 0usize,
+            total_bytes: 0u64,
         }
     }
 
     pub fn reset(*self) {
-        self.state[0].* = 0x6A09E667;
-        self.state[1].* = 0xBB67AE85;
-        self.state[2].* = 0x3C6EF372;
-        self.state[3].* = 0xA54FF53A;
-        self.state[4].* = 0x510E527F;
-        self.state[5].* = 0x9B05688C;
-        self.state[6].* = 0x1F83D9AB;
-        self.state[7].* = 0x5BE0CD19;
-        self.buf_len.* = 0;
-        self.total_bytes.* = 0;
+        self.state[0].* = 0x6A09E667u32;
+        self.state[1].* = 0xBB67AE85u32;
+        self.state[2].* = 0x3C6EF372u32;
+        self.state[3].* = 0xA54FF53Au32;
+        self.state[4].* = 0x510E527Fu32;
+        self.state[5].* = 0x9B05688Cu32;
+        self.state[6].* = 0x1F83D9ABu32;
+        self.state[7].* = 0x5BE0CD19u32;
+        self.buf_len.* = 0usize;
+        self.total_bytes.* = 0u64;
     }
 
-    fn compress_block(*self, block: Slice<u8>, offset: usize) {
-        var w = Array<u32, 64>.from_repeat(0);
-        var i: usize = 0;
-        while i < 16 {
-            w[i].* = load_u32_be(block, offset + i * 4);
-            i = i + 1;
+    unsafe fn compress_block_raw(*self, block_addr: usize) {
+        var w = Array<u32, 64>.from_repeat(0u32);
+        let w_base = builtin.mem.ptr_addr<u32>(w.as_mut_ptr());
+        let k_base = builtin.mem.ptr_addr<u32>(SHA256_K.as_ptr());
+
+        var i: usize = 0usize;
+        while i < 16usize {
+            set_word_u32(w_base, i, load_u32_be_raw(block_addr.wrapping_add(i.wrapping_shl(2u32))));
+            i = i.wrapping_add(1usize);
         }
-        while i < 64 {
-            let s0 = small_sigma0_32(w[i - 15].*);
-            let s1 = small_sigma1_32(w[i - 2].*);
-            w[i].* = w[i - 16].*
+        while i < 64usize {
+            let s0 = small_sigma0_32(word_at_u32(w_base, i.wrapping_sub(15usize)));
+            let s1 = small_sigma1_32(word_at_u32(w_base, i.wrapping_sub(2usize)));
+            let v = word_at_u32(w_base, i.wrapping_sub(16usize))
                 .wrapping_add(s0)
-                .wrapping_add(w[i - 7].*)
+                .wrapping_add(word_at_u32(w_base, i.wrapping_sub(7usize)))
                 .wrapping_add(s1);
-            i = i + 1;
+            set_word_u32(w_base, i, v);
+            i = i.wrapping_add(1usize);
         }
 
-        let k = sha256_k_table();
         var a = self.state[0].*;
         var b = self.state[1].*;
         var c = self.state[2].*;
@@ -117,26 +151,25 @@ impl Sha256 {
         var g = self.state[6].*;
         var h = self.state[7].*;
 
-        var r: usize = 0;
-        while r < 64 {
-            let row = r / 8;
-            let col = r % 8;
-            let kr = k[row][col].*;
-            let t1 = h
-                .wrapping_add(big_sigma1_32(e))
-                .wrapping_add(ch32(e, f, g))
-                .wrapping_add(kr)
-                .wrapping_add(w[r].*);
-            let t2 = big_sigma0_32(a).wrapping_add(maj32(a, b, c));
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-            r = r + 1;
+        var r: usize = 0usize;
+        while r < 64usize {
+            let (d0, h0) = sha256_step(a, b, c, d, e, f, g, h, word_at_u32(k_base, r).wrapping_add(word_at_u32(w_base, r)));
+            d = d0; h = h0;
+            let (c1, g1) = sha256_step(h, a, b, c, d, e, f, g, word_at_u32(k_base, r + 1usize).wrapping_add(word_at_u32(w_base, r + 1usize)));
+            c = c1; g = g1;
+            let (b2, f2) = sha256_step(g, h, a, b, c, d, e, f, word_at_u32(k_base, r + 2usize).wrapping_add(word_at_u32(w_base, r + 2usize)));
+            b = b2; f = f2;
+            let (a3, e3) = sha256_step(f, g, h, a, b, c, d, e, word_at_u32(k_base, r + 3usize).wrapping_add(word_at_u32(w_base, r + 3usize)));
+            a = a3; e = e3;
+            let (h4, d4) = sha256_step(e, f, g, h, a, b, c, d, word_at_u32(k_base, r + 4usize).wrapping_add(word_at_u32(w_base, r + 4usize)));
+            h = h4; d = d4;
+            let (g5, c5) = sha256_step(d, e, f, g, h, a, b, c, word_at_u32(k_base, r + 5usize).wrapping_add(word_at_u32(w_base, r + 5usize)));
+            g = g5; c = c5;
+            let (f6, b6) = sha256_step(c, d, e, f, g, h, a, b, word_at_u32(k_base, r + 6usize).wrapping_add(word_at_u32(w_base, r + 6usize)));
+            f = f6; b = b6;
+            let (e7, a7) = sha256_step(b, c, d, e, f, g, h, a, word_at_u32(k_base, r + 7usize).wrapping_add(word_at_u32(w_base, r + 7usize)));
+            e = e7; a = a7;
+            r = r.wrapping_add(8usize);
         }
 
         self.state[0].* = self.state[0].*.wrapping_add(a);
@@ -151,106 +184,80 @@ impl Sha256 {
 
     pub fn update(*self, data: Slice<u8>) {
         let len = data.len();
-        if len == 0 {
-            return;
-        }
+        return while len == 0usize;
+
         self.total_bytes.* = self.total_bytes.*.wrapping_add(usize_to_u64(len));
-        var pos: usize = 0;
+        let base = data.ref.as_addr();
+        var cur = base;
+        let end = base.wrapping_add(len);
 
-        if self.buf_len.* > 0 {
-            let need = 64 - self.buf_len.*;
-            if len < need {
-                var i: usize = 0;
-                while i < len {
-                    let b = data.get(i) match { v? => v, null => 0 };
-                    self.buffer[self.buf_len.* + i].* = b;
-                    i = i + 1;
+        let bl = self.buf_len.*;
+        if bl > 0usize {
+            let need = 64usize - bl;
+            unsafe {
+                let buf_addr = builtin.mem.ptr_addr<u8>(self.buffer.as_mut_ptr());
+                if len < need {
+                    builtin.mem.copy_bytes_nonoverlapping(buf_addr.wrapping_add(bl), base, len);
+                    self.buf_len.* = bl + len;
+                    return;
                 }
-                self.buf_len.* = self.buf_len.* + len;
-                return;
+                builtin.mem.copy_bytes_nonoverlapping(buf_addr.wrapping_add(bl), base, need);
+                self.compress_block_raw(buf_addr);
             }
-            var i: usize = 0;
-            while i < need {
-                let b = data.get(i) match { v? => v, null => 0 };
-                self.buffer[self.buf_len.* + i].* = b;
-                i = i + 1;
-            }
-            let buf_slice = self.buffer.as_slice();
-            self.compress_block(buf_slice, 0);
-            self.buf_len.* = 0;
-            pos = need;
+            self.buf_len.* = 0usize;
+            cur = base.wrapping_add(need);
         }
 
-        while pos + 64 <= len {
-            self.compress_block(data, pos);
-            pos = pos + 64;
+        unsafe {
+            while cur.wrapping_add(64usize) <= end {
+                self.compress_block_raw(cur);
+                cur = cur.wrapping_add(64usize);
+            }
         }
 
-        if pos < len {
-            let rem = len - pos;
-            var i: usize = 0;
-            while i < rem {
-                let b = data.get(pos + i) match { v? => v, null => 0 };
-                self.buffer[i].* = b;
-                i = i + 1;
+        let rem = end.wrapping_sub(cur);
+        if rem > 0usize {
+            unsafe {
+                let buf_addr = builtin.mem.ptr_addr<u8>(self.buffer.as_mut_ptr());
+                builtin.mem.copy_bytes_nonoverlapping(buf_addr, cur, rem);
             }
             self.buf_len.* = rem;
         }
     }
 
     pub fn update_str(*self, text: str) {
-        let len = text.byte_length();
-        var i: u64 = 0;
-        var chunk = Array<u8, 64>.from_repeat(0);
-        var c_len: usize = 0;
-        while i < len {
-            let b = text.byte(i) match { v? => v, null => 0 };
-            chunk[c_len].* = b;
-            c_len = c_len + 1;
-            if c_len == 64 {
-                self.update(chunk.as_slice());
-                c_len = 0;
-            }
-            i = i + 1;
-        }
-        if c_len > 0 {
-            let cs = chunk.as_slice();
-            cs.ref.slice(0, c_len) match {
-                s? => self.update(s),
-                null => {},
-            }
-        }
+        self.update(str_as_bytes(text));
     }
 
     pub fn finalize(*self) -> Array<u8, 32> {
         var copy = self.*;
-        let bit_len = copy.total_bytes.wrapping_mul(8);
+        let bit_len = copy.total_bytes.wrapping_mul(8u64);
         let bl = copy.buf_len;
-        copy.buffer[bl].* = 0x80;
-        var pos = bl + 1;
-        if pos > 56 {
-            while pos < 64 {
-                copy.buffer[pos].* = 0;
-                pos = pos + 1;
+        unsafe {
+            let buf_addr = builtin.mem.ptr_addr<u8>(copy.buffer.as_mut_ptr());
+            builtin.mem.raw_write<u8>(buf_addr.wrapping_add(bl), 0x80u8);
+            var pos = bl.wrapping_add(1usize);
+            if pos > 56usize {
+                builtin.mem.set_bytes(buf_addr.wrapping_add(pos), 0u8, 64usize - pos);
+                copy.ref.compress_block_raw(buf_addr);
+                pos = 0usize;
             }
-            let bs = copy.buffer.as_slice();
-            copy.ref.compress_block(bs, 0);
-            pos = 0;
+            builtin.mem.set_bytes(buf_addr.wrapping_add(pos), 0u8, 56usize - pos);
+            store_u64_be_raw(buf_addr.wrapping_add(56usize), bit_len);
+            copy.ref.compress_block_raw(buf_addr);
         }
-        while pos < 56 {
-            copy.buffer[pos].* = 0;
-            pos = pos + 1;
-        }
-        write_u64_be_to_slice(copy.buffer.as_slice(), 56, bit_len);
-        let final_bs = copy.buffer.as_slice();
-        copy.ref.compress_block(final_bs, 0);
 
-        var out = Array<u8, 32>.from_repeat(0);
-        let out_slice = out.as_slice();
-        var i: usize = 0;
-        while i < 8 {
-            write_u32_be_to_array(out_slice, i * 4, copy.state[i].*);
-            i = i + 1;
+        var out = Array<u8, 32>.from_repeat(0u8);
+        unsafe {
+            let out_addr = builtin.mem.ptr_addr<u8>(out.as_mut_ptr());
+            store_u32_be_raw(out_addr, copy.state[0].*);
+            store_u32_be_raw(out_addr.wrapping_add(4usize), copy.state[1].*);
+            store_u32_be_raw(out_addr.wrapping_add(8usize), copy.state[2].*);
+            store_u32_be_raw(out_addr.wrapping_add(12usize), copy.state[3].*);
+            store_u32_be_raw(out_addr.wrapping_add(16usize), copy.state[4].*);
+            store_u32_be_raw(out_addr.wrapping_add(20usize), copy.state[5].*);
+            store_u32_be_raw(out_addr.wrapping_add(24usize), copy.state[6].*);
+            store_u32_be_raw(out_addr.wrapping_add(28usize), copy.state[7].*);
         }
         out
     }
@@ -263,7 +270,5 @@ pub fn sha256(data: Slice<u8>) -> Array<u8, 32> {
 }
 
 pub fn sha256_str(text: str) -> Array<u8, 32> {
-    var h = Sha256.new();
-    h.ref.update_str(text);
-    h.ref.finalize()
+    sha256(str_as_bytes(text))
 }

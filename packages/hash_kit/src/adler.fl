@@ -1,5 +1,5 @@
 use std.prelude.*;
-use bits.bit_or32;
+use bits.{bit_or32, str_as_bytes};
 
 pub const ADLER32_MOD: u32 = 65521;
 const ADLER_NMAX: usize = 5552;
@@ -30,55 +30,75 @@ impl Adler32 {
 
     pub fn update(*self, data: Slice<u8>) {
         let len = data.len();
+        return while len == 0usize;
+
+        var cur = data.ref.as_addr();
+        let end = cur.wrapping_add(len);
         var s1 = self.s1.*;
         var s2 = self.s2.*;
-        var i: usize = 0;
-        while i < len {
-            var rem = len - i;
-            if rem > ADLER_NMAX {
-                rem = ADLER_NMAX;
+
+        unsafe {
+            while cur < end {
+                let rem = end.wrapping_sub(cur);
+                let chunk = if rem > ADLER_NMAX { ADLER_NMAX } else { rem };
+                let block_end = cur.wrapping_add(chunk);
+
+                while cur.wrapping_add(16usize) <= block_end {
+                    let b0 = builtin.mem.raw_read<u8>(cur).as(u32);
+                    let b1 = builtin.mem.raw_read<u8>(cur.wrapping_add(1usize)).as(u32);
+                    let b2 = builtin.mem.raw_read<u8>(cur.wrapping_add(2usize)).as(u32);
+                    let b3 = builtin.mem.raw_read<u8>(cur.wrapping_add(3usize)).as(u32);
+                    let b4 = builtin.mem.raw_read<u8>(cur.wrapping_add(4usize)).as(u32);
+                    let b5 = builtin.mem.raw_read<u8>(cur.wrapping_add(5usize)).as(u32);
+                    let b6 = builtin.mem.raw_read<u8>(cur.wrapping_add(6usize)).as(u32);
+                    let b7 = builtin.mem.raw_read<u8>(cur.wrapping_add(7usize)).as(u32);
+                    s1 = s1.wrapping_add(b0); s2 = s2.wrapping_add(s1);
+                    s1 = s1.wrapping_add(b1); s2 = s2.wrapping_add(s1);
+                    s1 = s1.wrapping_add(b2); s2 = s2.wrapping_add(s1);
+                    s1 = s1.wrapping_add(b3); s2 = s2.wrapping_add(s1);
+                    s1 = s1.wrapping_add(b4); s2 = s2.wrapping_add(s1);
+                    s1 = s1.wrapping_add(b5); s2 = s2.wrapping_add(s1);
+                    s1 = s1.wrapping_add(b6); s2 = s2.wrapping_add(s1);
+                    s1 = s1.wrapping_add(b7); s2 = s2.wrapping_add(s1);
+
+                    let b8 = builtin.mem.raw_read<u8>(cur.wrapping_add(8usize)).as(u32);
+                    let b9 = builtin.mem.raw_read<u8>(cur.wrapping_add(9usize)).as(u32);
+                    let b10 = builtin.mem.raw_read<u8>(cur.wrapping_add(10usize)).as(u32);
+                    let b11 = builtin.mem.raw_read<u8>(cur.wrapping_add(11usize)).as(u32);
+                    let b12 = builtin.mem.raw_read<u8>(cur.wrapping_add(12usize)).as(u32);
+                    let b13 = builtin.mem.raw_read<u8>(cur.wrapping_add(13usize)).as(u32);
+                    let b14 = builtin.mem.raw_read<u8>(cur.wrapping_add(14usize)).as(u32);
+                    let b15 = builtin.mem.raw_read<u8>(cur.wrapping_add(15usize)).as(u32);
+                    s1 = s1.wrapping_add(b8); s2 = s2.wrapping_add(s1);
+                    s1 = s1.wrapping_add(b9); s2 = s2.wrapping_add(s1);
+                    s1 = s1.wrapping_add(b10); s2 = s2.wrapping_add(s1);
+                    s1 = s1.wrapping_add(b11); s2 = s2.wrapping_add(s1);
+                    s1 = s1.wrapping_add(b12); s2 = s2.wrapping_add(s1);
+                    s1 = s1.wrapping_add(b13); s2 = s2.wrapping_add(s1);
+                    s1 = s1.wrapping_add(b14); s2 = s2.wrapping_add(s1);
+                    s1 = s1.wrapping_add(b15); s2 = s2.wrapping_add(s1);
+                    cur = cur.wrapping_add(16usize);
+                }
+
+                while cur < block_end {
+                    s1 = s1.wrapping_add(builtin.mem.raw_read<u8>(cur).as(u32));
+                    s2 = s2.wrapping_add(s1);
+                    cur = cur.wrapping_add(1usize);
+                }
+                s1 = s1 % 65521;
+                s2 = s2 % 65521;
             }
-            let block_end = i + rem;
-            while i < block_end {
-                let b = data.get(i) match { v? => v.as(u32), null => 0 };
-                s1 = s1.wrapping_add(b);
-                s2 = s2.wrapping_add(s1);
-                i = i + 1;
-            }
-            s1 = s1 % 65521;
-            s2 = s2 % 65521;
         }
         self.s1.* = s1;
         self.s2.* = s2;
     }
 
     pub fn update_str(*self, text: str) {
-        let len = text.byte_length();
-        var s1 = self.s1.*;
-        var s2 = self.s2.*;
-        var i: u64 = 0;
-        let nmax: u64 = 5552;
-        while i < len {
-            var rem = len - i;
-            if rem > nmax {
-                rem = nmax;
-            }
-            let block_end = i + rem;
-            while i < block_end {
-                let b = text.byte(i) match { v? => v.as(u32), null => 0 };
-                s1 = s1.wrapping_add(b);
-                s2 = s2.wrapping_add(s1);
-                i = i + 1;
-            }
-            s1 = s1 % 65521;
-            s2 = s2 % 65521;
-        }
-        self.s1.* = s1;
-        self.s2.* = s2;
+        self.update(str_as_bytes(text));
     }
 
     pub fn finalize(*self) -> u32 {
-        bit_or32(self.s2.*.wrapping_shl(16), self.s1.*)
+        bit_or32(self.s2.*.wrapping_shl(16u32), self.s1.*)
     }
 }
 
@@ -95,7 +115,5 @@ pub fn adler32(data: Slice<u8>) -> u32 {
 }
 
 pub fn adler32_str(text: str) -> u32 {
-    var a = Adler32.new();
-    a.ref.update_str(text);
-    a.ref.finalize()
+    adler32(str_as_bytes(text))
 }
