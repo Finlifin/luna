@@ -1,5 +1,82 @@
 //! Ownership boundaries for source checking attempts. A probe may inspect a
-//! generated expression's type, but must not commit its construction effects.
+//! generated expression's type, but must not commit its construction effects,
+//! warnings, match plans, safety predicates, pending const addresses, local
+//! type views, or transient modal flags.
+//!
+//! # 262-Field `Checker` Ownership & Rollback Taxonomy (ACT-P0-12)
+//!
+//! Every field of [`Checker`] falls into one of seven ownership layers:
+//!
+//! 1. **Immutable world & configuration** (never rolled back):
+//!    `package`, `package_identities`, `package_metadata`, `source_declarations`,
+//!    `protocols`, `target`, `effect_parents`, `comptime_fn_local_owners`,
+//!    `lexical_source_protocols`, `verified_upstream_packages`,
+//!    `cached_upstream_bodies`, `incremental_jobs`, `declaration_paths`,
+//!    `short_name_counts`, `clause_param_names`.
+//! 2. **Monotonic declaration publication & fuel** (intentionally persistent
+//!    across expression probes; fuel is never refunded):
+//!    `declared_theory`, `definition_identities`, `delivered_types`, `signatures`,
+//!    `open_functions`, `open_trait_forwarders`, `closed_const_regions`,
+//!    `structs`, `enums`, `enum_sources`, `newtypes`, `alias_contracts`, `statics`,
+//!    `checked_traits`, `checked_implementations`, `base_required_traits`,
+//!    `cached_normal_forms`, `observed_associated_types`, `implementation_*`,
+//!    `associated_*`, `complementary_associated`, `named_implementations`,
+//!    `mounted_named_impls`, `tracked_build_keys`, `trait_parameter_types`,
+//!    `parameter_domain_owners`, `nominal_input_prefixes`, `inherent_index`,
+//!    `type_parameters`, `normal_parameters`, `normal_input_prefixes`,
+//!    `lexical_input_*`, `callable_type_inputs`, `signature_domains`,
+//!    `requirements`, `result_guarantees`, `program_*`, `contract_boundaries`,
+//!    `safety_contracts.{levels,decreases}`, `spec_functions`,
+//!    `checked_runtime_functions`, `capabilities`, `defaults`, `refinements`,
+//!    `definition_refinements` (except `behavior_values`), `interface_signatures`,
+//!    `self_types`, `self_containers`, `trait_memberships`, `interfaces_ready`,
+//!    `member_phases`, `packed_structs*`, `bit_packed_validation_ready`,
+//!    `validated_bit_packed_instances`, `volatile_storage`, `layout_alignments`,
+//!    `pattern_stable_cases`, `intrinsic_enums`, `direct_passing_effects`,
+//!    `inherited_pure_methods`, `quote_fn_*`, `checked_pattern_functions`,
+//!    `pattern_fn_arm_targets`, `internal_return_empty_replacements`,
+//!    `definition_attributes`, `member_attributes`, `attribute_demands`,
+//!    `pattern_generators`, `code_generators`, `data_consumers`,
+//!    `template_code_values`, `code_method_*`, `code_packet_nominals`,
+//!    `computed_scalar_packets`, `completed_aliases`, `checked_alias_definitions`,
+//!    `abstract_alias_types`, `alias_scopes`, `constants`, `default_uses`,
+//!    `contract_uses`, `member_sources`, `next_runtime_id`, `runtime_domains`,
+//!    `global_runtime_*`, `reflection_spans`, `expansion_sources`,
+//!    `flow_verified_required_functions`, `checked_required_functions`,
+//!    `required_steps`, `lexical_dependency_steps`, `alias_expression_budget`,
+//!    `optional_branch_probe_budget`, `next_temporary_binding`.
+//! 3. **Candidate-private lexical scope** ([`LexicalCheckpoint`], rolled back on
+//!    `Probe`, `RetainCode`, or error):
+//!    `locals`, `code_values`, `pattern_codes`, `aliases`, `control`, `captures`,
+//!    `immutable`, `context`, `field_defaults`, `input_facts`,
+//!    `open_staged_locals`, `open_member_locals`, `open_pending_callables`,
+//!    `local_write_versions`, `pending_type_uses`, `local_type_views`,
+//!    `any_result_code_locals`, `open_loop_transfers`,
+//!    `unselected_prior_negations`, `pending_spread_inputs`.
+//! 4. **Retained NIR & side-table artifacts** ([`RetainedCheckpoint`], rolled
+//!    back on `Probe` or error; retained on `RetainCode` + `Ok` and `Commit` + `Ok`):
+//!    `checking_constructor_operands`, `operand_scope`,
+//!    `abstract_code_dependencies`, `local_runtime_origins`,
+//!    `local_runtime_deliveries`, `pending_refinements`,
+//!    `pending_contract_projections`, `signature_type_uses`,
+//!    `pending_default_stability`, `pending_predicate_stability`, `match_plans`,
+//!    `safety_contracts.{predicate_roles,predicate_labels}`,
+//!    `pending_const_addresses*`, `{list,range,bitvec,case}_pattern_infos`,
+//!    `generated_functions`, `quote_holes`, `pattern_quote_pending`.
+//! 5. **Speculative diagnostics** ([`DiagnosticCheckpoint`], rolled back on
+//!    `Probe` or error):
+//!    `warnings`, `warned_unreachable_match_arms`, `warned_bit_packed_instances`.
+//! 6. **Generator / staged storage** ([`StorageCheckpoint`], rolled back on
+//!    `Probe` or error):
+//!    `ordinary_behavior_inputs`, `definition_refinements.behavior_values`,
+//!    `generator_data`, `generator_schema_invalidated`, `generator_cells`, VM
+//!    owned graph checkpoint.
+//! 7. **Transient checking modal cursors** ([`CheckingModeSnapshot`] /
+//!    [`CheckingFlags`], `numeric_defaults` always restored; full modal frame
+//!    restored on `Probe`, `RetainCode`, or error so early `?` returns cannot
+//!    leak modal state across expressions).
+//!    Active cycle-detection `active_*`/`observing_*` sets remain scoped to
+//!    their owning declaration guards.
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16,6 +93,216 @@ impl std::fmt::Display for Disposition {
             Self::Probe => "(checking-disposition probe)",
             Self::RetainCode => "(checking-disposition retain-code)",
         })
+    }
+}
+
+/// Zero-allocation `Copy` modal flags snapshot extracted from [`Checker`].
+/// Serves as the Phase-1 modular state grouping for transient checking modes
+/// (`ACT-P0-12`) without disrupting concurrent edits to `program.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CheckingFlags {
+    pub(super) numeric_defaults: bool,
+    pub(super) allow_packed_pointer_projection: bool,
+    pub(super) unsafe_depth: usize,
+    pub(super) in_spec_context: usize,
+    pub(super) in_program_predicate: usize,
+    pub(super) in_required_comptime: bool,
+    pub(super) in_staged_input: bool,
+    pub(super) observing_type: bool,
+    pub(super) probing_optional_branch: bool,
+    pub(super) optional_target_probe: Option<hir::HirId>,
+    pub(super) checking_open_behavior: bool,
+    pub(super) in_unreachable_open_code: bool,
+    pub(super) checking_default_behavior: bool,
+    pub(super) describing_open_spread: bool,
+    pub(super) describing_open_call: bool,
+    pub(super) checking_method_contract: bool,
+    pub(super) checking_contract: bool,
+    pub(super) checking_code_generator: bool,
+    pub(super) in_code_body: bool,
+    pub(super) in_unselected_inline: bool,
+    pub(super) in_unresolved_inline_branch: bool,
+    pub(super) dependent_result_instantiation: bool,
+    pub(super) dependent_signature_instantiation: bool,
+    pub(super) preserve_effect_value: bool,
+    pub(super) signature_owner: Option<OwnerId>,
+    pub(super) comptime_callee_result: Option<hir::HirId>,
+    pub(super) inline_selection: Option<(hir::HirId, usize)>,
+    pub(super) required_entry_call: Option<(hir::HirId, Span)>,
+    pub(super) executable_refinement_owner: Option<OwnerId>,
+    pub(super) pending_initializer: Option<(OwnerId, bool)>,
+    pub(super) refinement_subjects_len: usize,
+}
+
+impl CheckingFlags {
+    pub(super) fn capture(checker: &Checker<'_, '_>) -> Self {
+        Self {
+            numeric_defaults: checker.numeric_defaults,
+            allow_packed_pointer_projection: checker.allow_packed_pointer_projection,
+            unsafe_depth: checker.unsafe_depth,
+            in_spec_context: checker.in_spec_context,
+            in_program_predicate: checker.in_program_predicate,
+            in_required_comptime: checker.in_required_comptime,
+            in_staged_input: checker.in_staged_input,
+            observing_type: checker.observing_type,
+            probing_optional_branch: checker.probing_optional_branch,
+            optional_target_probe: checker.optional_target_probe,
+            checking_open_behavior: checker.checking_open_behavior,
+            in_unreachable_open_code: checker.in_unreachable_open_code,
+            checking_default_behavior: checker.checking_default_behavior,
+            describing_open_spread: checker.describing_open_spread,
+            describing_open_call: checker.describing_open_call,
+            checking_method_contract: checker.checking_method_contract,
+            checking_contract: checker.checking_contract,
+            checking_code_generator: checker.checking_code_generator,
+            in_code_body: checker.in_code_body,
+            in_unselected_inline: checker.in_unselected_inline,
+            in_unresolved_inline_branch: checker.in_unresolved_inline_branch,
+            dependent_result_instantiation: checker.dependent_result_instantiation,
+            dependent_signature_instantiation: checker.dependent_signature_instantiation,
+            preserve_effect_value: checker.preserve_effect_value,
+            signature_owner: checker.signature_owner,
+            comptime_callee_result: checker.comptime_callee_result,
+            inline_selection: checker.inline_selection,
+            required_entry_call: checker.required_entry_call,
+            executable_refinement_owner: checker.executable_refinement_owner,
+            pending_initializer: checker.pending_initializer,
+            refinement_subjects_len: checker.refinement_subjects.len(),
+        }
+    }
+
+    pub(super) fn restore(self, checker: &mut Checker<'_, '_>) {
+        checker.numeric_defaults = self.numeric_defaults;
+        checker.allow_packed_pointer_projection = self.allow_packed_pointer_projection;
+        checker.unsafe_depth = self.unsafe_depth;
+        checker.in_spec_context = self.in_spec_context;
+        checker.in_program_predicate = self.in_program_predicate;
+        checker.in_required_comptime = self.in_required_comptime;
+        checker.in_staged_input = self.in_staged_input;
+        checker.observing_type = self.observing_type;
+        checker.probing_optional_branch = self.probing_optional_branch;
+        checker.optional_target_probe = self.optional_target_probe;
+        checker.checking_open_behavior = self.checking_open_behavior;
+        checker.in_unreachable_open_code = self.in_unreachable_open_code;
+        checker.checking_default_behavior = self.checking_default_behavior;
+        checker.describing_open_spread = self.describing_open_spread;
+        checker.describing_open_call = self.describing_open_call;
+        checker.checking_method_contract = self.checking_method_contract;
+        checker.checking_contract = self.checking_contract;
+        checker.checking_code_generator = self.checking_code_generator;
+        checker.in_code_body = self.in_code_body;
+        checker.in_unselected_inline = self.in_unselected_inline;
+        checker.in_unresolved_inline_branch = self.in_unresolved_inline_branch;
+        checker.dependent_result_instantiation = self.dependent_result_instantiation;
+        checker.dependent_signature_instantiation = self.dependent_signature_instantiation;
+        checker.preserve_effect_value = self.preserve_effect_value;
+        checker.signature_owner = self.signature_owner;
+        checker.comptime_callee_result = self.comptime_callee_result;
+        checker.inline_selection = self.inline_selection;
+        checker.required_entry_call = self.required_entry_call;
+        checker.executable_refinement_owner = self.executable_refinement_owner;
+        checker.pending_initializer = self.pending_initializer;
+        checker
+            .refinement_subjects
+            .truncate(self.refinement_subjects_len);
+    }
+}
+
+/// Complete transient modal state snapshot (copyable flags + scoped cursors).
+/// Restored on `Probe`, `RetainCode`, or error so early `?` exits cannot leak
+/// unsafe/spec/effect/inline/predicate modes across expressions.
+struct CheckingModeSnapshot {
+    flags: CheckingFlags,
+    effect_environment: Option<Vec<nir::effects::Operation>>,
+    effect_resume_result: Option<Term>,
+    structural_result_context: Option<(hir::HirId, crate::calls::InputContext)>,
+    inline_match_input: Option<(hir::HirId, n::Expr, Term)>,
+    old_scope: Option<OldScope>,
+    tactic_frame: Option<(n::SourceRange, Vec<hir::HirId>, bool)>,
+}
+
+impl CheckingModeSnapshot {
+    fn capture(checker: &Checker<'_, '_>) -> Self {
+        Self {
+            flags: CheckingFlags::capture(checker),
+            effect_environment: checker.effect_environment.clone(),
+            effect_resume_result: checker.effect_resume_result.clone(),
+            structural_result_context: checker.structural_result_context.clone(),
+            inline_match_input: checker.inline_match_input.clone(),
+            old_scope: checker.old_scope.as_ref().map(|old| OldScope {
+                owner: old.owner,
+                active: old.active,
+                bindings: old.bindings.clone(),
+            }),
+            tactic_frame: checker.tactic_frame.clone(),
+        }
+    }
+
+    fn restore(self, checker: &mut Checker<'_, '_>) {
+        self.flags.restore(checker);
+        checker.effect_environment = self.effect_environment;
+        checker.effect_resume_result = self.effect_resume_result;
+        checker.structural_result_context = self.structural_result_context;
+        checker.inline_match_input = self.inline_match_input;
+        checker.old_scope = self.old_scope;
+        checker.tactic_frame = self.tactic_frame;
+    }
+}
+
+/// Speculative diagnostic state rolled back on `Probe` or error so rejected
+/// candidates neither emit ghost warnings nor suppress warnings on the winning
+/// branch.
+struct DiagnosticCheckpoint {
+    warnings_len: usize,
+    warned_unreachable_match_arms: BTreeSet<(Option<DeclarationId>, n::SourceRange)>,
+    warned_bit_packed_instances: std::collections::HashSet<(DeclarationId, Vec<Term>)>,
+}
+
+impl DiagnosticCheckpoint {
+    fn capture(checker: &Checker<'_, '_>) -> Self {
+        Self {
+            warnings_len: checker.warnings.len(),
+            warned_unreachable_match_arms: checker.warned_unreachable_match_arms.clone(),
+            warned_bit_packed_instances: checker.warned_bit_packed_instances.clone(),
+        }
+    }
+
+    fn restore(self, checker: &mut Checker<'_, '_>) {
+        checker.warnings.truncate(self.warnings_len);
+        checker.warned_unreachable_match_arms = self.warned_unreachable_match_arms;
+        checker.warned_bit_packed_instances = self.warned_bit_packed_instances;
+    }
+}
+
+impl std::fmt::Display for DiagnosticCheckpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "(checking-diagnostics (warnings {}) (warned-unreachable {}) (warned-bit-packed {}))",
+            self.warnings_len,
+            self.warned_unreachable_match_arms.len(),
+            self.warned_bit_packed_instances.len(),
+        )
+    }
+}
+
+/// Roll back any `pending_const_addresses` appended after `saved_len`, keeping
+/// `pending_const_address_ids` and `pending_const_address_expectations`
+/// synchronized with zero allocation when nothing was appended.
+fn rollback_pending_const_addresses(
+    addresses: &mut Vec<PendingConstAddress>,
+    address_ids: &mut std::collections::HashMap<(DeclarationId, Term), nir::RuntimeId>,
+    expectations: &mut Vec<(nir::RuntimeId, Term, Span)>,
+    saved_addresses_len: usize,
+    saved_expectations_len: usize,
+) {
+    expectations.truncate(saved_expectations_len);
+    if addresses.len() > saved_addresses_len {
+        let removed_ids: BTreeSet<nir::RuntimeId> = addresses
+            .drain(saved_addresses_len..)
+            .map(|entry| entry.id)
+            .collect();
+        address_ids.retain(|_, id| !removed_ids.contains(id));
     }
 }
 
@@ -146,6 +433,11 @@ struct LexicalCheckpoint {
     open_member_locals: BTreeSet<n::LocalId>,
     open_pending_callables: BTreeMap<n::LocalId, (usize, Option<Term>)>,
     local_write_versions: BTreeMap<n::LocalId, u64>,
+    local_type_views: LocalBindings<Vec<Term>>,
+    any_result_code_locals: BTreeSet<n::LocalId>,
+    open_loop_transfers: BTreeMap<n::LocalId, open_functions::LoopTransfers>,
+    unselected_prior_negations_len: usize,
+    pending_spread_input_keys: BTreeSet<n::LocalId>,
     pending_len: Option<usize>,
 }
 
@@ -166,6 +458,11 @@ impl LexicalCheckpoint {
             open_member_locals: checker.open_member_locals.clone(),
             open_pending_callables: checker.open_pending_callables.clone(),
             local_write_versions: checker.local_write_versions.clone(),
+            local_type_views: checker.local_type_views.clone(),
+            any_result_code_locals: checker.any_result_code_locals.clone(),
+            open_loop_transfers: checker.open_loop_transfers.clone(),
+            unselected_prior_negations_len: checker.unselected_prior_negations.len(),
+            pending_spread_input_keys: checker.pending_spread_inputs.keys().copied().collect(),
             pending_len: checker.pending_type_uses.as_ref().map(Vec::len),
         }
     }
@@ -188,12 +485,24 @@ impl LexicalCheckpoint {
         checker.open_member_locals = self.open_member_locals;
         checker.open_pending_callables = self.open_pending_callables;
         checker.local_write_versions = self.local_write_versions;
+        checker.local_type_views = self.local_type_views;
+        checker.any_result_code_locals = self.any_result_code_locals;
+        checker.open_loop_transfers = self.open_loop_transfers;
+        checker
+            .unselected_prior_negations
+            .truncate(self.unselected_prior_negations_len);
+        if checker.pending_spread_inputs.len() > self.pending_spread_input_keys.len() {
+            checker
+                .pending_spread_inputs
+                .retain(|k, _| self.pending_spread_input_keys.contains(k));
+        }
     }
 }
 
 /// Compiler state tied to retained elaborated NIR code (`Disposition::RetainCode`)
 /// rather than lexical scope: rolled back only on `Probe` or error so quoted
 /// blocks keep their synthetic dependency table, runtime origins/deliveries,
+/// match plans, safety predicates, pending const addresses, pattern info tables,
 /// and type-use stability obligations.
 struct RetainedCheckpoint {
     checking_constructor_operands: Option<(OwnerId, SourceBindings<()>)>,
@@ -206,6 +515,15 @@ struct RetainedCheckpoint {
     signature_type_uses_len: usize,
     pending_default_stability_len: usize,
     pending_predicate_stability_len: usize,
+    match_plans: n::MatchPlans,
+    safety_predicate_roles: BTreeMap<n::SourceRange, n::PredicateRole>,
+    safety_predicate_labels: BTreeMap<n::SourceRange, String>,
+    pending_const_addresses_len: usize,
+    pending_const_address_expectations_len: usize,
+    list_pattern_infos: BTreeMap<n::LocalId, crate::automata::ListPatternInfo>,
+    range_pattern_infos: BTreeMap<n::LocalId, crate::automata::RangePatternInfo>,
+    bitvec_pattern_infos: BTreeMap<n::LocalId, crate::automata::BitVecPatternInfo>,
+    case_pattern_infos: BTreeMap<n::LocalId, crate::automata::CasePatternInfo>,
 }
 
 impl RetainedCheckpoint {
@@ -221,6 +539,17 @@ impl RetainedCheckpoint {
             signature_type_uses_len: checker.signature_type_uses.len(),
             pending_default_stability_len: checker.pending_default_stability.len(),
             pending_predicate_stability_len: checker.pending_predicate_stability.len(),
+            match_plans: checker.match_plans.clone(),
+            safety_predicate_roles: checker.safety_contracts.predicate_roles.clone(),
+            safety_predicate_labels: checker.safety_contracts.predicate_labels.clone(),
+            pending_const_addresses_len: checker.pending_const_addresses.len(),
+            pending_const_address_expectations_len: checker
+                .pending_const_address_expectations
+                .len(),
+            list_pattern_infos: checker.list_pattern_infos.clone(),
+            range_pattern_infos: checker.range_pattern_infos.clone(),
+            bitvec_pattern_infos: checker.bitvec_pattern_infos.clone(),
+            case_pattern_infos: checker.case_pattern_infos.clone(),
         }
     }
 
@@ -245,6 +574,20 @@ impl RetainedCheckpoint {
         checker.abstract_code_dependencies = self.abstract_code_dependencies;
         checker.local_runtime_origins = self.local_runtime_origins;
         checker.local_runtime_deliveries = self.local_runtime_deliveries;
+        checker.match_plans = self.match_plans;
+        checker.safety_contracts.predicate_roles = self.safety_predicate_roles;
+        checker.safety_contracts.predicate_labels = self.safety_predicate_labels;
+        rollback_pending_const_addresses(
+            &mut checker.pending_const_addresses,
+            &mut checker.pending_const_address_ids,
+            &mut checker.pending_const_address_expectations,
+            self.pending_const_addresses_len,
+            self.pending_const_address_expectations_len,
+        );
+        checker.list_pattern_infos = self.list_pattern_infos;
+        checker.range_pattern_infos = self.range_pattern_infos;
+        checker.bitvec_pattern_infos = self.bitvec_pattern_infos;
+        checker.case_pattern_infos = self.case_pattern_infos;
     }
 }
 
@@ -257,6 +600,8 @@ pub(super) struct Attempt {
     disposition: Disposition,
     lexical: LexicalCheckpoint,
     retained: RetainedCheckpoint,
+    diagnostics: DiagnosticCheckpoint,
+    mode: CheckingModeSnapshot,
     storage: StorageCheckpoint,
     generated_functions: generated_functions::Checkpoint,
     quote_holes: BTreeSet<n::LocalId>,
@@ -276,12 +621,16 @@ impl Attempt {
         let storage = StorageCheckpoint::capture(checker, span)?;
         let lexical = LexicalCheckpoint::capture(checker);
         let retained = RetainedCheckpoint::capture(checker);
+        let diagnostics = DiagnosticCheckpoint::capture(checker);
+        let mode = CheckingModeSnapshot::capture(checker);
         let generated_functions = checker.generated_functions.checkpoint();
         Ok(Self {
             span,
             disposition,
             lexical,
             retained,
+            diagnostics,
+            mode,
             storage,
             generated_functions,
             quote_holes: checker.quote_holes.clone(),
@@ -311,12 +660,14 @@ impl Attempt {
         checker: &mut Checker<'_, '_>,
         result: Result<T, Error>,
     ) -> Result<T, Error> {
-        checker.numeric_defaults = self.defaults;
         if self.disposition != Disposition::Commit || result.is_err() {
             self.lexical.restore(checker);
+            self.mode.restore(checker);
         }
+        checker.numeric_defaults = self.defaults;
         if self.disposition == Disposition::Probe || result.is_err() {
             self.retained.restore(checker);
+            self.diagnostics.restore(checker);
             checker.pattern_quote_pending = self.pattern_pending;
             checker.quote_holes = self.quote_holes;
             checker
@@ -378,7 +729,11 @@ impl std::fmt::Display for LexicalCheckpoint {
         for (binding, version) in &self.local_write_versions {
             write!(f, " (binding {binding} {version})")?;
         }
-        f.write_str(") (pending-type-uses")?;
+        write!(
+            f,
+            ") (local-type-views {}) (pending-type-uses",
+            self.local_type_views.len()
+        )?;
         if let Some(len) = self.pending_len {
             write!(f, " {len}")?;
         }
@@ -406,7 +761,7 @@ impl std::fmt::Display for RetainedCheckpoint {
         }
         write!(
             f,
-            ") (local-runtime-origins {}) (local-runtime-deliveries {}) (pending-refinements {}) (pending-contract-projections {}) (signature-type-uses {}) (pending-default-stability {}) (pending-predicate-stability {}))",
+            ") (local-runtime-origins {}) (local-runtime-deliveries {}) (pending-refinements {}) (pending-contract-projections {}) (signature-type-uses {}) (pending-default-stability {}) (pending-predicate-stability {}) (match-plans {}) (safety-predicates {} {}) (pending-const-addresses {} {}))",
             self.local_runtime_origins.ids.len(),
             self.local_runtime_deliveries.len(),
             self.pending_refinements_len,
@@ -414,6 +769,11 @@ impl std::fmt::Display for RetainedCheckpoint {
             self.signature_type_uses_len,
             self.pending_default_stability_len,
             self.pending_predicate_stability_len,
+            self.match_plans.len(),
+            self.safety_predicate_roles.len(),
+            self.safety_predicate_labels.len(),
+            self.pending_const_addresses_len,
+            self.pending_const_address_expectations_len,
         )
     }
 }
@@ -436,8 +796,12 @@ impl std::fmt::Display for Attempt {
         }
         write!(
             f,
-            ") {} {} {} {})",
-            self.generated_functions, self.lexical, self.retained, self.storage
+            ") {} {} {} {} {})",
+            self.generated_functions,
+            self.lexical,
+            self.retained,
+            self.diagnostics,
+            self.storage
         )
     }
 }
@@ -461,6 +825,42 @@ impl Checker<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn empty_flags() -> CheckingFlags {
+        CheckingFlags {
+            numeric_defaults: false,
+            allow_packed_pointer_projection: false,
+            unsafe_depth: 0,
+            in_spec_context: 0,
+            in_program_predicate: 0,
+            in_required_comptime: false,
+            in_staged_input: false,
+            observing_type: false,
+            probing_optional_branch: false,
+            optional_target_probe: None,
+            checking_open_behavior: false,
+            in_unreachable_open_code: false,
+            checking_default_behavior: false,
+            describing_open_spread: false,
+            describing_open_call: false,
+            checking_method_contract: false,
+            checking_contract: false,
+            checking_code_generator: false,
+            in_code_body: false,
+            in_unselected_inline: false,
+            in_unresolved_inline_branch: false,
+            dependent_result_instantiation: false,
+            dependent_signature_instantiation: false,
+            preserve_effect_value: false,
+            signature_owner: None,
+            comptime_callee_result: None,
+            inline_selection: None,
+            required_entry_call: None,
+            executable_refinement_owner: None,
+            pending_initializer: None,
+            refinement_subjects_len: 0,
+        }
+    }
 
     #[test]
     fn owned_attempt_dump_separates_lexical_observations_and_storage() {
@@ -493,6 +893,11 @@ mod tests {
             open_member_locals: BTreeSet::new(),
             open_pending_callables: BTreeMap::new(),
             local_write_versions: BTreeMap::new(),
+            local_type_views: LocalBindings::default(),
+            any_result_code_locals: BTreeSet::new(),
+            open_loop_transfers: BTreeMap::new(),
+            unselected_prior_negations_len: 0,
+            pending_spread_input_keys: BTreeSet::new(),
             pending_len: Some(7),
         };
         let retained = RetainedCheckpoint {
@@ -506,12 +911,35 @@ mod tests {
             signature_type_uses_len: 0,
             pending_default_stability_len: 0,
             pending_predicate_stability_len: 0,
+            match_plans: n::MatchPlans::default(),
+            safety_predicate_roles: BTreeMap::new(),
+            safety_predicate_labels: BTreeMap::new(),
+            pending_const_addresses_len: 0,
+            pending_const_address_expectations_len: 0,
+            list_pattern_infos: BTreeMap::new(),
+            range_pattern_infos: BTreeMap::new(),
+            bitvec_pattern_infos: BTreeMap::new(),
+            case_pattern_infos: BTreeMap::new(),
         };
         let attempt = Attempt {
             span: Span::default(),
             disposition: Disposition::RetainCode,
             lexical,
             retained,
+            diagnostics: DiagnosticCheckpoint {
+                warnings_len: 0,
+                warned_unreachable_match_arms: BTreeSet::new(),
+                warned_bit_packed_instances: std::collections::HashSet::new(),
+            },
+            mode: CheckingModeSnapshot {
+                flags: empty_flags(),
+                effect_environment: None,
+                effect_resume_result: None,
+                structural_result_context: None,
+                inline_match_input: None,
+                old_scope: None,
+                tactic_frame: None,
+            },
             storage: StorageCheckpoint {
                 behavior_inputs: LocalBindings::default(),
                 behavior_values: LocalBindings::default(),
@@ -538,6 +966,7 @@ mod tests {
             "(pending-type-uses 7)",
             "(checking-lexical ",
             "(checking-retained ",
+            "(checking-diagnostics ",
             "(checking-storage ",
             "(schema-invalidated true)",
             "parent\\\"\\n",
@@ -545,5 +974,84 @@ mod tests {
             assert!(dump.contains(expected), "missing {expected}: {dump}");
         }
         assert!(!dump.contains('\n'), "{dump}");
+    }
+
+    #[test]
+    fn rollback_pending_const_addresses_removes_only_speculative_tail_and_ids() {
+        let decl_keep = DeclarationId {
+            package: 1,
+            local: 1,
+        };
+        let decl_drop = DeclarationId {
+            package: 1,
+            local: 2,
+        };
+        let id_keep = nir::RuntimeId {
+            instance: 0,
+            local: 10,
+        };
+        let id_drop = nir::RuntimeId {
+            instance: 0,
+            local: 11,
+        };
+        let dummy_expr = n::Expr {
+            ty: p(P::Bool),
+            kind: K::Literal(n::Literal::Bool(true)),
+            source: n::SourceRange { start: 0, end: 0 },
+        };
+
+        let mut addresses = vec![
+            PendingConstAddress {
+                id: id_keep,
+                declaration: decl_keep,
+                ref_span: Span::default(),
+                inner_hir_id: hir::HirId::make_owner(OwnerId::INVALID),
+                inner_span: Span::default(),
+                const_expr: dummy_expr.clone(),
+            },
+            PendingConstAddress {
+                id: id_drop,
+                declaration: decl_drop,
+                ref_span: Span::default(),
+                inner_hir_id: hir::HirId::make_owner(OwnerId::INVALID),
+                inner_span: Span::default(),
+                const_expr: dummy_expr,
+            },
+        ];
+        let mut address_ids = std::collections::HashMap::from([
+            ((decl_keep, p(P::Bool)), id_keep),
+            ((decl_drop, p(P::Bool)), id_drop),
+        ]);
+        let mut expectations = vec![
+            (id_keep, p(P::Bool), Span::default()),
+            (id_drop, p(P::Bool), Span::default()),
+        ];
+
+        rollback_pending_const_addresses(&mut addresses, &mut address_ids, &mut expectations, 1, 1);
+        assert_eq!(addresses.len(), 1);
+        assert_eq!(addresses[0].id, id_keep);
+        assert_eq!(expectations.len(), 1);
+        assert_eq!(expectations[0].0, id_keep);
+        assert!(address_ids.contains_key(&(decl_keep, p(P::Bool))));
+        assert!(!address_ids.contains_key(&(decl_drop, p(P::Bool))));
+    }
+
+    #[test]
+    fn checking_flags_is_copy_and_preserves_every_modal_field() {
+        let mut flags = empty_flags();
+        flags.unsafe_depth = 2;
+        flags.in_spec_context = 1;
+        flags.in_program_predicate = 3;
+        flags.allow_packed_pointer_projection = true;
+        flags.observing_type = true;
+        flags.probing_optional_branch = true;
+        let copy = flags;
+        assert_eq!(flags, copy);
+        assert_eq!(copy.unsafe_depth, 2);
+        assert_eq!(copy.in_spec_context, 1);
+        assert_eq!(copy.in_program_predicate, 3);
+        assert!(copy.allow_packed_pointer_projection);
+        assert!(copy.observing_type);
+        assert!(copy.probing_optional_branch);
     }
 }
