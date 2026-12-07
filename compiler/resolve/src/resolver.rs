@@ -430,14 +430,22 @@ impl<'a> Resolver<'a> {
             PathAnchor::Super(levels) => {
                 let mut sid = requester;
                 for _ in 0..levels {
-                    sid = self
-                        .scope_tree()
-                        .get(sid)
-                        .and_then(|s| s.parent)
-                        .ok_or_else(|| ResolveError::ModuleNotFound {
+                    let scope = self.scope_tree().get(sid).ok_or_else(|| {
+                        ResolveError::ModuleNotFound {
                             message: "super scope is unavailable".into(),
                             span,
-                        })?;
+                        }
+                    })?;
+                    if matches!(scope.kind, ScopeKind::Package | ScopeKind::Root) {
+                        return Err(ResolveError::ModuleNotFound {
+                            message: "super path escapes package root".into(),
+                            span,
+                        });
+                    }
+                    sid = scope.parent.ok_or_else(|| ResolveError::ModuleNotFound {
+                        message: "super scope is unavailable".into(),
+                        span,
+                    })?;
                 }
                 if self
                     .scope_tree()

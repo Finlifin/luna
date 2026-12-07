@@ -341,3 +341,48 @@ fn effect_enum_operations_inherit_enclosing_visibility_across_packages() {
         "package-private effect enum operation must remain accessible within its package: {same_pkg_hidden_op:?}"
     );
 }
+
+#[test]
+fn super_path_cannot_escape_package_root_in_imports_or_resolver() {
+    let map = SourceMap::new(FilePathMapping::empty());
+    let diagnostics = diagnostic::DiagnosticContext::new(&map);
+    let mut secret = package(&map, "secret", "pub fn leak() -> i32 { 7 }");
+    // Attempt to escape `app` package root via `..secret.leak` (PathAnchor::Super(1))
+    // without declaring a dependency edge from `app` to `secret`.
+    let mut app = package(&map, "app", "use ..secret.leak;\nfn main() -> i32 { 0 }");
+    let result = build_package_set(
+        &map,
+        &diagnostics,
+        &mut [(1, &mut app), (2, &mut secret)],
+        &[],
+    )
+    .unwrap();
+    assert!(
+        result.tree.errors.iter().any(|err| matches!(
+            err,
+            resolve::error::ResolveError::ModuleNotFound { message, .. }
+                if message.contains("escapes package root")
+        )),
+        "expected super path escaping package root to fail with fatal error, got: {:?}",
+        result.tree.errors
+    );
+
+    // Direct Resolver::resolve_anchored_path with PathAnchor::Super(1) from package root
+    // must also be rejected instead of stepping into ScopeKind::Root.
+    let resolver = resolve::resolver::Resolver::new(&result.tree);
+    let app_scope = result.package_scopes[&1];
+    let direct = resolver.resolve_anchored_path(
+        symbol::PathAnchor::Super(1),
+        &[Symbol::intern("secret"), Symbol::intern("leak")],
+        app_scope,
+        rustc_span::DUMMY_SP,
+    );
+    assert!(
+        matches!(
+            direct,
+            Err(resolve::error::ResolveError::ModuleNotFound { ref message, .. })
+                if message.contains("escapes package root")
+        ),
+        "expected Resolver to block Super(1) escaping package root, got: {direct:?}"
+    );
+}
