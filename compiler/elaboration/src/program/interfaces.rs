@@ -2914,8 +2914,20 @@ impl Checker<'_, '_> {
     // expression representation, which carries value/provenance bindings.
     pub(super) fn is_static_method_subject(&self, value: &Expr<'_>) -> bool {
         self.is_type_head(value)
-            || matches!(&value.kind,H::ResolvedFnParam(_,id)
-            if self.input_facts.type_identity(&local(*id)).is_some())
+            || matches!(
+                &value.kind,
+                H::ResolvedFnParam(_, id) if self.input_facts.type_identity(&local(*id)).is_some()
+            )
+            || matches!(
+                &value.kind,
+                H::ResolvedLocal(_, id)
+                    if self.input_facts.type_identity(&local(*id)).is_some()
+                        || self
+                            .generator_data
+                            .get(&local(*id))
+                            .and_then(Option::as_ref)
+                            .is_some_and(|expr| expr.ty == p(P::Type))
+            )
     }
 
     pub(in crate::program) fn is_computed_method_subject(value: &Expr<'_>) -> bool {

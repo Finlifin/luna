@@ -50,3 +50,15 @@ pub pure comptime fn make(a: str, b: str, flag: bool) -> Object {
     assert!(dump.contains("(Object"), "{dump}");
     assert!(dump.contains("(Property"), "{dump}");
 }
+
+#[test]
+fn empty_braces_in_statement_or_tail_position_parse_as_object_not_block() {
+    let source = r#"
+pub pure comptime fn empty_obj() -> Object {
+    {}
+}
+"#;
+    let dump = parse_file_sexpr(source);
+    assert!(dump.contains("(Object"), "{dump}");
+    assert_eq!(dump.matches("(Block").count(), 1, "{dump}");
+}

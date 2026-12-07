@@ -152,6 +152,33 @@ impl ImplementationHead {
         }
     }
 
+    fn refute_interface_arguments(
+        &self,
+        interface_arguments: &[Term],
+        context: &Context,
+        budget: &mut Budget,
+    ) -> Option<Proof> {
+        for (template, actual) in self.interface_arguments.iter().zip(interface_arguments) {
+            if template.sort() != Sort::Type || actual.sort() != Sort::Type {
+                continue;
+            }
+            if !context.distinct_outer_types(template, actual) {
+                continue;
+            }
+            if let Some(candidate) =
+                self.freshen_term_for_refutation(template, actual, context, budget)
+            {
+                if let Outcome::Entailed(proof) = context.prove_metered(
+                    Formula::equal(candidate, actual.clone()).negate(),
+                    budget,
+                ) {
+                    return Some(proof);
+                }
+            }
+        }
+        None
+    }
+
     fn refute_subject_against_shape(
         &self,
         subject: &Term,
@@ -166,7 +193,7 @@ impl ImplementationHead {
             && eligible_shape(context, &self.subject);
         if outer_disjoint || symbolic_alternatives {
             if let Some(candidate_subject) =
-                self.freshen_subject_for_refutation(subject, context, budget)
+                self.freshen_term_for_refutation(&self.subject, subject, context, budget)
             {
                 if let Outcome::Entailed(proof) = context.prove_metered(
                     Formula::equal(candidate_subject, subject.clone()).negate(),
@@ -338,34 +365,35 @@ impl ImplementationHead {
         Some((candidate_subject, formulas))
     }
 
-    fn freshen_subject_for_refutation(
+    fn freshen_term_for_refutation(
         &self,
-        subject: &Term,
+        head_term: &Term,
+        actual: &Term,
         context: &Context,
         budget: &mut Budget,
     ) -> Option<Term> {
         if self.type_parameters.is_empty() {
-            return Some(self.subject.clone());
+            return Some(head_term.clone());
         }
         let mut used = BTreeSet::new();
         let mut work = Vec::with_capacity(1 + context.assumptions().len());
-        work.push(FormulaOrTerm::Term(subject));
+        work.push(FormulaOrTerm::Term(actual));
         for formula in context.assumptions() {
             work.push(FormulaOrTerm::Formula(formula));
         }
         collect_used_rigids(&mut work, &mut used, budget)?;
         if !self.type_parameters.iter().any(|id| used.contains(id)) {
-            return Some(self.subject.clone());
+            return Some(head_term.clone());
         }
         used.extend(self.type_parameters.iter().copied());
-        let mut subject_terms = vec![&self.subject];
-        while let Some(term) = subject_terms.pop() {
+        let mut head_terms = vec![head_term];
+        while let Some(term) = head_terms.pop() {
             budget.steps = budget.steps.checked_sub(1)?;
             if let Term::Rigid { declaration, .. } = term {
                 used.insert(*declaration);
             }
             term.visit_children(|child| {
-                subject_terms.push(child);
+                head_terms.push(child);
                 Ok::<_, std::convert::Infallible>(())
             })
             .unwrap_or_else(|never| match never {});
@@ -391,7 +419,7 @@ impl ImplementationHead {
             }
         }
         nir::type_computations::instantiate_parameters_bounded(
-            &self.subject,
+            head_term,
             &parameters,
             &replacements,
             &[][..],
@@ -1507,6 +1535,11 @@ impl ImplementationHead {
             context,
             head_budget,
         ) {
+            return Err(TypeAssessment::Excluded(proof));
+        }
+        if let Some(proof) =
+            self.refute_interface_arguments(interface_arguments, context, head_budget)
+        {
             return Err(TypeAssessment::Excluded(proof));
         }
         let parameters = self

@@ -143,7 +143,13 @@ pub(super) fn same_ambient(
 ) -> Result<bool, UnknownReason> {
     let requested = requested(inputs, budget)?;
     for model in [first, second] {
-        for value in model.types.values().chain(model.bound_types.values()) {
+        for value in model
+            .types
+            .values()
+            .chain(model.bound_types.values())
+            .chain(model.runtimes.values())
+            .chain(model.bound_runtimes.values())
+        {
             if !within_input_limits(
                 Input::Term(value),
                 budget.max_depth.min(128),
@@ -200,6 +206,8 @@ pub(super) fn same_ambient(
         }
     }
     Ok(first.bound_types == second.bound_types
+        && first.runtimes == second.runtimes
+        && first.bound_runtimes == second.bound_runtimes
         && first.integers == second.integers
         && first
             .types

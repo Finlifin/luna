@@ -12066,13 +12066,27 @@ impl Checker<'_, '_> {
                 // Recursive control-flow wrappers must not retain the large
                 // general dispatcher frame for each nested source expression.
                 H::Block(block) | H::UnsafeBlock(block) => {
+                    let is_unsafe = matches!(expr.kind, H::UnsafeBlock(_));
+                    if !is_unsafe
+                        && block.stmts.is_empty()
+                        && block.expr.is_none()
+                        && expected == Some(&p(P::Object))
+                    {
+                        return Ok(n::Expr {
+                            source: source(expr.span),
+                            ty: p(P::Object),
+                            kind: K::Object {
+                                names: Vec::new(),
+                                fields: Vec::new(),
+                            },
+                        });
+                    }
                     // A block used as a callee delivers its tail in that position;
                     // statements and their arguments remain ordinary expressions.
                     let saved = self.comptime_callee_result;
                     if saved == Some(expr.hir_id) {
                         self.comptime_callee_result = block.expr.map(|tail| tail.hir_id);
                     }
-                    let is_unsafe = matches!(expr.kind, H::UnsafeBlock(_));
                     if is_unsafe && self.in_program_predicate > 0 {
                         return Err(error(
                             expr.span,

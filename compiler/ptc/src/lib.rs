@@ -511,6 +511,14 @@ impl TypeBinder {
             sort: Sort::Type,
         }
     }
+
+    fn runtime_term(self) -> Term {
+        Term::Bound {
+            depth: self.depth,
+            index: self.index,
+            sort: Sort::Runtime,
+        }
+    }
 }
 
 impl fmt::Display for TypeBinder {
@@ -530,10 +538,24 @@ pub struct Witness {
     pub constructors: ConstructorContracts,
     pub types: BTreeMap<DeclarationId, Term>,
     pub bound_types: BTreeMap<TypeBinder, Term>,
+    pub runtimes: BTreeMap<DeclarationId, Term>,
+    pub bound_runtimes: BTreeMap<TypeBinder, Term>,
     pub integers: BTreeMap<DeclarationId, i128>,
     pub synthetic_nominals: BTreeMap<DeclarationId, nir::NominalKind>,
     pub assumptions: Vec<Formula>,
     pub goal: Formula,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ModelEnv<'a> {
+    pub(crate) types: &'a BTreeMap<DeclarationId, Term>,
+    pub(crate) bound_types: &'a BTreeMap<TypeBinder, Term>,
+    pub(crate) runtimes: &'a BTreeMap<DeclarationId, Term>,
+    pub(crate) bound_runtimes: &'a BTreeMap<TypeBinder, Term>,
+    pub(crate) applications: &'a model_applications::Applications,
+    pub(crate) integers: &'a BTreeMap<DeclarationId, i128>,
+    pub(crate) synthetic_nominals: &'a BTreeMap<DeclarationId, nir::NominalKind>,
+    pub(crate) theory: &'a DeclarationTheory,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -947,9 +969,26 @@ impl Context {
                 .check_scope(&self.scope)
                 .map_err(|_| ProofError::Invalid)?;
         }
+        for binder in witness.bound_runtimes.keys() {
+            *fuel = fuel.checked_sub(1).ok_or(ProofError::BudgetExhausted)?;
+            binder
+                .runtime_term()
+                .check_scope(&self.scope)
+                .map_err(|_| ProofError::Invalid)?;
+        }
         for ty in witness.types.values().chain(witness.bound_types.values()) {
             visit_input_terms(Input::Term(ty), limit, fuel, admit_nominal)?;
             if !closed_type(ty, &self.theory.constructors.nominal_constructors) {
+                return Err(ProofError::Invalid);
+            }
+        }
+        for rt in witness
+            .runtimes
+            .values()
+            .chain(witness.bound_runtimes.values())
+        {
+            visit_input_terms(Input::Term(rt), limit, fuel, |_| Ok(()))?;
+            if rt.sort() != Sort::Runtime || !model_applications::fixed_argument(rt) {
                 return Err(ProofError::Invalid);
             }
         }
@@ -992,21 +1031,21 @@ impl Context {
             )
             .map_err(|_| ProofError::Invalid)?;
         }
+        let env = ModelEnv {
+            types: &witness.types,
+            bound_types: &witness.bound_types,
+            runtimes: &witness.runtimes,
+            bound_runtimes: &witness.bound_runtimes,
+            applications: &applications,
+            integers: &witness.integers,
+            synthetic_nominals: &witness.synthetic_nominals,
+            theory: &self.theory,
+        };
         let evaluation_fuel = std::cell::Cell::new(*fuel);
         let result = (|| {
             if atoms.iter().any(|atom| {
                 !matches!(atom, Atom::Trait(_) | Atom::PredicateCall(_))
-                    && model_atom(
-                        atom,
-                        &witness.types,
-                        &witness.bound_types,
-                        &applications,
-                        &evaluation_fuel,
-                        &witness.integers,
-                        &witness.synthetic_nominals,
-                        &self.theory,
-                    )
-                    .is_none()
+                    && model_atom(atom, &env, &evaluation_fuel).is_none()
             }) {
                 return Err(if evaluation_fuel.get() == 0 {
                     ProofError::BudgetExhausted
@@ -1014,18 +1053,7 @@ impl Context {
                     ProofError::Invalid
                 });
             }
-            let evaluate = |formula| {
-                evaluate_model(
-                    formula,
-                    &witness.types,
-                    &witness.bound_types,
-                    &applications,
-                    &evaluation_fuel,
-                    &witness.integers,
-                    &witness.synthetic_nominals,
-                    &self.theory,
-                )
-            };
+            let evaluate = |formula| evaluate_model(formula, &env, &evaluation_fuel);
             if unfolded_assumptions
                 .iter()
                 .all(|fact| evaluate(fact) == Some(true))
@@ -1391,6 +1419,8 @@ impl Context {
                 constructors: self.theory.constructors.clone(),
                 types: model.types,
                 bound_types: model.bound_types,
+                runtimes: model.runtimes,
+                bound_runtimes: model.bound_runtimes,
                 integers: model.integers,
                 synthetic_nominals: model.synthetic_nominals,
                 assumptions: (*self.assumptions).clone(),
@@ -2795,6 +2825,8 @@ struct Model {
     applications: Vec<TypeApplication>,
     types: BTreeMap<DeclarationId, Term>,
     bound_types: BTreeMap<TypeBinder, Term>,
+    runtimes: BTreeMap<DeclarationId, Term>,
+    bound_runtimes: BTreeMap<TypeBinder, Term>,
     integers: BTreeMap<DeclarationId, i128>,
     synthetic_nominals: BTreeMap<DeclarationId, nir::NominalKind>,
 }
@@ -2997,6 +3029,12 @@ impl Search<'_> {
                 let (ta, tb) = (&self.terms.nodes[a], &self.terms.nodes[b]);
                 if classes.root(a) == classes.root(b) {
                     if self.context.distinct_outer_types(ta, tb) {
+                        return Ok(None);
+                    }
+                    if ta.sort() == Sort::Runtime
+                        && tb.sort() == Sort::Runtime
+                        && value_indices::distinct(ta, tb, &mut self.steps)?
+                    {
                         return Ok(None);
                     }
                     if self.error_result_distinct(a, b, &classes, assignment)? {
@@ -3555,56 +3593,36 @@ fn evaluate_kind_with_heads(
 
 fn evaluate_model(
     formula: &Formula,
-    types: &BTreeMap<DeclarationId, Term>,
-    bound_types: &BTreeMap<TypeBinder, Term>,
-    applications: &model_applications::Applications,
+    env: &ModelEnv<'_>,
     fuel: &std::cell::Cell<usize>,
-    integers: &BTreeMap<DeclarationId, i128>,
-    synthetic_nominals: &BTreeMap<DeclarationId, nir::NominalKind>,
-    theory: &DeclarationTheory,
 ) -> Option<bool> {
-    evaluate(formula, &|atom| {
-        model_atom(
-            atom,
-            types,
-            bound_types,
-            applications,
-            fuel,
-            integers,
-            synthetic_nominals,
-            theory,
-        )
-    })
+    evaluate(formula, &|atom| model_atom(atom, env, fuel))
 }
 
 fn model_atom(
     atom: &Atom,
-    types: &BTreeMap<DeclarationId, Term>,
-    bound_types: &BTreeMap<TypeBinder, Term>,
-    applications: &model_applications::Applications,
+    env: &ModelEnv<'_>,
     fuel: &std::cell::Cell<usize>,
-    integers: &BTreeMap<DeclarationId, i128>,
-    synthetic_nominals: &BTreeMap<DeclarationId, nir::NominalKind>,
-    theory: &DeclarationTheory,
 ) -> Option<bool> {
+    let theory = env.theory;
     let nominal = &theory.constructors.nominal_constructors;
     let tuple_heads = &theory.constructors.tuple_heads;
     match atom {
         // An abstract SAT assignment is not implementation-world or opaque-predicate evidence.
         Atom::Trait(_) | Atom::PredicateCall(_) => None,
-        Atom::IntLe(atom) => atom.evaluate(integers),
-        Atom::IntCongruent(atom) => atom.evaluate(integers),
+        Atom::IntLe(atom) => atom.evaluate(env.integers),
+        Atom::IntCongruent(atom) => atom.evaluate(env.integers),
         Atom::InUniverse(query) => {
             if let Some(direct) = universe::evaluate_term(&query.ty, query.universe, theory) {
                 return Some(direct);
             }
-            let ty = substitute_types(&query.ty, types, bound_types, applications, fuel, theory)?;
+            let ty = substitute_types(&query.ty, env, fuel)?;
             if let Term::Nominal {
                 declaration,
                 arguments,
             } = &ty
                 && arguments.is_empty()
-                && synthetic_nominals.contains_key(declaration)
+                && env.synthetic_nominals.contains_key(declaration)
             {
                 return Some(matches!(
                     query.universe,
@@ -3617,14 +3635,14 @@ fn model_atom(
             if let Some(direct) = qualifier::evaluate_term(&query.ty, query.qualifier) {
                 return Some(direct);
             }
-            let ty = substitute_types(&query.ty, types, bound_types, applications, fuel, theory)?;
+            let ty = substitute_types(&query.ty, env, fuel)?;
             qualifier::evaluate_term(&ty, query.qualifier)
         }
         Atom::HasSlot(query) => {
             if let Some(direct) = slot::evaluate_term(theory, &query.ty, &query.slot) {
                 return Some(direct);
             }
-            let ty = substitute_types(&query.ty, types, bound_types, applications, fuel, theory)?;
+            let ty = substitute_types(&query.ty, env, fuel)?;
             slot::evaluate_term(theory, &ty, &query.slot)
         }
         Atom::Matches(query) => {
@@ -3634,32 +3652,18 @@ fn model_atom(
                 return Some(direct);
             }
             let subject = if query.domain == MatchDomain::Type {
-                substitute_types(
-                    &query.subject,
-                    types,
-                    bound_types,
-                    applications,
-                    fuel,
-                    theory,
-                )?
+                substitute_types(&query.subject, env, fuel)?
             } else {
                 model_applications::copy(&query.subject, fuel)?
             };
-            let pattern = matches::substitute_pattern(
-                &query.pattern,
-                types,
-                bound_types,
-                applications,
-                fuel,
-                theory,
-            )?;
+            let pattern = matches::substitute_pattern(&query.pattern, env, fuel)?;
             matches::eval_model(query.domain, &subject, &pattern, theory, fuel)
         }
         Atom::Compatible(query) => {
             let (left, right) = if query.domain == CompatibilityDomain::Type {
                 (
-                    substitute_types(&query.left, types, bound_types, applications, fuel, theory)?,
-                    substitute_types(&query.right, types, bound_types, applications, fuel, theory)?,
+                    substitute_types(&query.left, env, fuel)?,
+                    substitute_types(&query.right, env, fuel)?,
                 )
             } else {
                 (
@@ -3670,8 +3674,8 @@ fn model_atom(
             compatible::eval_model(query.domain, &left, &right, theory, fuel)
         }
         Atom::Subtype(query) => {
-            let sub = substitute_types(&query.sub, types, bound_types, applications, fuel, theory)?;
-            let sup = substitute_types(&query.sup, types, bound_types, applications, fuel, theory)?;
+            let sub = substitute_types(&query.sub, env, fuel)?;
+            let sup = substitute_types(&query.sup, env, fuel)?;
             subtype::eval_model(&sub, &sup, theory, fuel)
         }
         Atom::BvUnsignedLe(query) => {
@@ -3683,7 +3687,7 @@ fn model_atom(
                 declaration,
                 sort: Sort::Type,
             } => {
-                let ty = types.get(declaration)?;
+                let ty = env.types.get(declaration)?;
                 head_shape::evaluate_term(ty, query.head)
             }
             Term::Bound {
@@ -3691,7 +3695,7 @@ fn model_atom(
                 index,
                 sort: Sort::Type,
             } => {
-                let ty = bound_types.get(&TypeBinder {
+                let ty = env.bound_types.get(&TypeBinder {
                     depth: *depth,
                     index: *index,
                 })?;
@@ -3700,7 +3704,7 @@ fn model_atom(
             other => head_shape::evaluate_term(other, query.head),
         },
         Atom::HasField(query) => {
-            let ty = substitute_types(&query.ty, types, bound_types, applications, fuel, theory)?;
+            let ty = substitute_types(&query.ty, env, fuel)?;
             if let Term::Symbol(name) = &query.field {
                 has_field::has_field_known(theory, &ty, name.as_ref())
             } else {
@@ -3708,13 +3712,13 @@ fn model_atom(
             }
         }
         Atom::RowContains(query) => {
-            let row = substitute_types(&query.row, types, bound_types, applications, fuel, theory)?;
+            let row = substitute_types(&query.row, env, fuel)?;
             if !closed_type(&row, nominal) {
                 return None;
             }
             let label = match &query.label {
                 RowLabel::Error(ty) => {
-                    let ty = substitute_types(ty, types, bound_types, applications, fuel, theory)?;
+                    let ty = substitute_types(ty, env, fuel)?;
                     if !closed_type(&ty, nominal) {
                         return None;
                     }
@@ -3726,14 +3730,7 @@ fn model_atom(
                         if model_applications::fixed_argument(arg) {
                             args.push(arg.clone());
                         } else {
-                            let s = substitute_types(
-                                arg,
-                                types,
-                                bound_types,
-                                applications,
-                                fuel,
-                                theory,
-                            )?;
+                            let s = substitute_types(arg, env, fuel)?;
                             if !closed_type(&s, nominal) {
                                 return None;
                             }
@@ -3749,20 +3746,16 @@ fn model_atom(
             rows::eval_model_row_contains(query, &row, &label, fuel)
         }
         Atom::RowSubset(query) => {
-            let left =
-                substitute_types(&query.left, types, bound_types, applications, fuel, theory)?;
-            let right =
-                substitute_types(&query.right, types, bound_types, applications, fuel, theory)?;
+            let left = substitute_types(&query.left, env, fuel)?;
+            let right = substitute_types(&query.right, env, fuel)?;
             if !closed_type(&left, nominal) || !closed_type(&right, nominal) {
                 return None;
             }
             rows::eval_model_row_subset(&left, &right, fuel)
         }
         Atom::RowDisjoint(query) => {
-            let left =
-                substitute_types(&query.left, types, bound_types, applications, fuel, theory)?;
-            let right =
-                substitute_types(&query.right, types, bound_types, applications, fuel, theory)?;
+            let left = substitute_types(&query.left, env, fuel)?;
+            let right = substitute_types(&query.right, env, fuel)?;
             if !closed_type(&left, nominal) || !closed_type(&right, nominal) {
                 return None;
             }
@@ -3780,26 +3773,26 @@ fn model_atom(
                     &query.ty,
                     nominal,
                     tuple_heads,
-                    synthetic_nominals,
+                    env.synthetic_nominals,
                 )
             } else {
                 evaluate_kind_with_synthetic(
                     query.kind,
-                    &substitute_types(&query.ty, types, bound_types, applications, fuel, theory)?,
+                    &substitute_types(&query.ty, env, fuel)?,
                     nominal,
                     tuple_heads,
-                    synthetic_nominals,
+                    env.synthetic_nominals,
                 )
             }
         }
         Atom::NotSized(query) => {
-            let ty = substitute_types(&query.ty, types, bound_types, applications, fuel, theory)?;
+            let ty = substitute_types(&query.ty, env, fuel)?;
             if let Term::Nominal {
                 declaration,
                 arguments,
             } = &ty
                 && arguments.is_empty()
-                && synthetic_nominals.contains_key(declaration)
+                && env.synthetic_nominals.contains_key(declaration)
             {
                 return Some(false);
             }
@@ -3810,8 +3803,8 @@ fn model_atom(
             }
         }
         Atom::TypeEqual(atom) => {
-            let a = substitute_types(&atom.0, types, bound_types, applications, fuel, theory)?;
-            let b = substitute_types(&atom.1, types, bound_types, applications, fuel, theory)?;
+            let a = substitute_types(&atom.0, env, fuel)?;
+            let b = substitute_types(&atom.1, env, fuel)?;
             if !closed_type(&a, nominal) || !closed_type(&b, nominal) {
                 return None;
             }
@@ -3858,6 +3851,7 @@ fn reify(
     classes: &Classes,
     representatives: &BTreeMap<usize, usize>,
     free: &mut BTreeMap<usize, Term>,
+    free_runtimes: &mut BTreeMap<usize, Term>,
     active: &mut BTreeSet<usize>,
     nominal: &NominalConstructors,
     fuel: &mut usize,
@@ -3895,11 +3889,33 @@ fn reify(
                 classes,
                 representatives,
                 free,
+                free_runtimes,
                 active,
                 nominal,
                 fuel,
             )
         })
+    } else if terms.nodes[id].sort() == Sort::Runtime {
+        if !free_runtimes.contains_key(&root) {
+            let mut local = 0u32;
+            loop {
+                *fuel = fuel.checked_sub(1)?;
+                let candidate = Term::Runtime(nir::RuntimeId {
+                    instance: u64::MAX,
+                    local,
+                });
+                let used = terms.ids.contains_key(&candidate)
+                    || free_runtimes.values().any(|value| value == &candidate);
+                if !used {
+                    free_runtimes.insert(root, candidate);
+                    break;
+                }
+                local = local.checked_add(1)?;
+            }
+        }
+        let value = &free_runtimes[&root];
+        nir::type_computations::charge_term(value, fuel).ok()?;
+        Some(value.clone())
     } else {
         if !free.contains_key(&root) {
             let mut candidate_index = 0;
@@ -3935,6 +3951,10 @@ fn rebuild(
     match term {
         Term::Primitive(p) => Some(Term::Primitive(*p)),
         term if model_applications::fixed_argument(term) => Some(term.clone()),
+        Term::RuntimeField { base, index } => Some(Term::RuntimeField {
+            base: Box::new(child(base)?),
+            index: *index,
+        }),
         Term::FunctionValue {
             declaration,
             arguments,
@@ -4063,12 +4083,10 @@ fn rebuild(
 
 fn substitute_types(
     term: &Term,
-    types: &BTreeMap<DeclarationId, Term>,
-    bound_types: &BTreeMap<TypeBinder, Term>,
-    applications: &model_applications::Applications,
+    env: &ModelEnv<'_>,
     fuel: &std::cell::Cell<usize>,
-    theory: &DeclarationTheory,
 ) -> Option<Term> {
+    let theory = env.theory;
     let nominal = &theory.constructors.nominal_constructors;
     let Some(remaining) = fuel.get().checked_sub(1) else {
         fuel.set(0);
@@ -4083,7 +4101,7 @@ fn substitute_types(
         sort: Sort::Type,
     } = term
     {
-        return model_applications::copy(types.get(declaration)?, fuel);
+        return model_applications::copy(env.types.get(declaration)?, fuel);
     }
     if let Term::Bound {
         depth,
@@ -4092,7 +4110,28 @@ fn substitute_types(
     } = term
     {
         return model_applications::copy(
-            bound_types.get(&TypeBinder {
+            env.bound_types.get(&TypeBinder {
+                depth: *depth,
+                index: *index,
+            })?,
+            fuel,
+        );
+    }
+    if let Term::Rigid {
+        declaration,
+        sort: Sort::Runtime,
+    } = term
+    {
+        return model_applications::copy(env.runtimes.get(declaration)?, fuel);
+    }
+    if let Term::Bound {
+        depth,
+        index,
+        sort: Sort::Runtime,
+    } = term
+    {
+        return model_applications::copy(
+            env.bound_runtimes.get(&TypeBinder {
                 depth: *depth,
                 index: *index,
             })?,
@@ -4100,8 +4139,8 @@ fn substitute_types(
         );
     }
     if let Term::FieldType { subject, field } = term {
-        let subject = substitute_types(subject, types, bound_types, applications, fuel, theory)?;
-        let field = substitute_types(field, types, bound_types, applications, fuel, theory)?;
+        let subject = substitute_types(subject, env, fuel)?;
+        let field = substitute_types(field, env, fuel)?;
         let Term::Symbol(name) = &field else {
             return None;
         };
@@ -4110,8 +4149,8 @@ fn substitute_types(
         return Some(resolved);
     }
     if let Term::TupleAppend { tuple, element } = term {
-        let tuple = substitute_types(tuple, types, bound_types, applications, fuel, theory)?;
-        let element = substitute_types(element, types, bound_types, applications, fuel, theory)?;
+        let tuple = substitute_types(tuple, env, fuel)?;
+        let element = substitute_types(element, env, fuel)?;
         let resolved = match tuple {
             Term::Primitive(Primitive::Void) | Term::Unit => Term::Tuple(vec![element]),
             Term::Tuple(mut items) => {
@@ -4149,10 +4188,10 @@ fn substitute_types(
     {
         let arguments = arguments
             .iter()
-            .map(|arg| substitute_types(arg, types, bound_types, applications, fuel, theory))
+            .map(|arg| substitute_types(arg, env, fuel))
             .collect::<Option<Vec<_>>>()?;
         // Child substitution charged each ground argument before hashing it.
-        return model_applications::copy(applications.get(&(*head, arguments))?, fuel);
+        return model_applications::copy(env.applications.get(&(*head, arguments))?, fuel);
     }
     if let Term::Computation { effects, .. } = term {
         let Some(remaining) = fuel.get().checked_sub(effects.len()) else {
@@ -4162,7 +4201,7 @@ fn substitute_types(
         fuel.set(remaining);
     }
     let value = rebuild(term, nominal, &mut |child| {
-        substitute_types(child, types, bound_types, applications, fuel, theory)
+        substitute_types(child, env, fuel)
     })?;
     model_applications::charge(&value, fuel)?;
     Some(value)
@@ -4295,6 +4334,12 @@ impl fmt::Display for Outcome {
                 }
                 for (binder, ty) in &witness.bound_types {
                     write!(f, " (type {binder} {ty})")?;
+                }
+                for (id, rt) in &witness.runtimes {
+                    write!(f, " (runtime {id} {rt})")?;
+                }
+                for (binder, rt) in &witness.bound_runtimes {
+                    write!(f, " (runtime {binder} {rt})")?;
                 }
                 for (id, value) in &witness.integers {
                     write!(f, " (integer {id} {value})")?;
@@ -4862,6 +4907,80 @@ mod tuple_classification_tests {
         let lift_ptr = Term::Lift(Box::new(Term::Pointer(Box::new(boolean.clone()))));
         let raw_ptr = Term::Pointer(Box::new(boolean));
         assert!(distinct_outer_type_heads(&lift_ptr, &raw_ptr));
+    }
+
+    #[test]
+    fn open_runtime_equality_assumptions_validate_witnesses_and_structural_view() {
+        let id_head = DeclarationId {
+            package: 83,
+            local: 1,
+        };
+        let alloc_decl = DeclarationId {
+            package: 83,
+            local: 2,
+        };
+        let t_decl = DeclarationId {
+            package: 83,
+            local: 3,
+        };
+        let alloc_param = Term::Rigid {
+            declaration: alloc_decl,
+            sort: Sort::Runtime,
+        };
+        let default_rt = Term::Runtime(nir::RuntimeId {
+            instance: 9,
+            local: 1,
+        });
+        let id_alloc = Term::Nominal {
+            declaration: id_head,
+            arguments: vec![alloc_param],
+        };
+        let id_default = Term::Nominal {
+            declaration: id_head,
+            arguments: vec![default_rt.clone()],
+        };
+        let t_param = Term::Rigid {
+            declaration: t_decl,
+            sort: Sort::Type,
+        };
+
+        // Positive branch: Id<allocator> == Id<DefaultAllocator.default>
+        let mut eq_ctx = Context::default();
+        eq_ctx.admit_nominal_constructor(id_head);
+        eq_ctx.assume(Formula::equal(id_alloc.clone(), id_default.clone()));
+        let Outcome::NotEntailed(witness) = eq_ctx.prove(
+            Formula::equal(t_param.clone(), id_alloc.clone()),
+            Budget::default(),
+        ) else {
+            panic!("unrelated type equality under open runtime equation must produce witness");
+        };
+        assert_eq!(witness.runtimes.get(&alloc_decl), Some(&default_rt));
+        eq_ctx.verify_witness(&witness, Budget::default()).unwrap();
+        assert!(matches!(
+            eq_ctx.structural_view(&t_param, Budget::default()),
+            Ok(None)
+        ));
+
+        // Negative branch: Id<allocator> != Id<DefaultAllocator.default>
+        let mut neq_ctx = Context::default();
+        neq_ctx.admit_nominal_constructor(id_head);
+        neq_ctx.assume(Formula::equal(id_alloc.clone(), id_default).negate());
+        let Outcome::NotEntailed(witness) = neq_ctx.prove(
+            Formula::equal(t_param.clone(), id_alloc),
+            Budget::default(),
+        ) else {
+            panic!("unrelated type equality under open runtime disequation must produce witness");
+        };
+        assert_ne!(witness.runtimes.get(&alloc_decl), Some(&default_rt));
+        assert!(matches!(
+            witness.runtimes.get(&alloc_decl),
+            Some(Term::Runtime(_))
+        ));
+        neq_ctx.verify_witness(&witness, Budget::default()).unwrap();
+        assert!(matches!(
+            neq_ctx.structural_view(&t_param, Budget::default()),
+            Ok(None)
+        ));
     }
 
     #[test]

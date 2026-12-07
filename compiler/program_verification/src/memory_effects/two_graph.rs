@@ -1106,6 +1106,10 @@ pub struct ExprValue {
     pub views: Vec<ViewRecord>,
     /// Reachability dependencies carried by this value in $G_D$.
     pub deps: Vec<DepEdge>,
+    /// Separated error-channel `(views, deps)` when an `!E T` value was built
+    /// from distinct `Success` / `Failure` / `Embed` conversions. `None` means
+    /// error-channel views/deps are conservatively approximated by `(views, deps)`.
+    pub error_channel: Option<(Vec<ViewRecord>, Vec<DepEdge>)>,
     /// Exact integer snapshot term if this expression is a trackable integer.
     pub int_term: Option<IndexTerm>,
     /// Source local if this expression directly named a local binding.
@@ -3460,6 +3464,7 @@ impl<'a> Analyzer<'a> {
                 Ok(ExprValue {
                     views: vec![view],
                     deps: vec![],
+                    error_channel: None,
                     int_term: None,
                     source_local: None,
                     source_holder: None,
@@ -3484,6 +3489,7 @@ impl<'a> Analyzer<'a> {
                     return Ok(ExprValue {
                         views: Vec::new(),
                         deps: Vec::new(),
+                        error_channel: None,
                         int_term,
                         source_local: Some(*id),
                         source_holder: None,
@@ -3496,6 +3502,7 @@ impl<'a> Analyzer<'a> {
                 Ok(ExprValue {
                     views,
                     deps,
+                    error_channel: None,
                     int_term,
                     source_local: Some(*id),
                     source_holder: Some(holder),
@@ -4354,8 +4361,24 @@ impl<'a> Analyzer<'a> {
                     ..Default::default()
                 })
             }
+            K::ErrorConvert {
+                value: inner,
+                conversion,
+            } => {
+                let mut v = self.eval_expr(state, inner, limits, depth + 1)?;
+                match conversion {
+                    nir::error_results::Conversion::Success => {
+                        v.error_channel = Some((Vec::new(), Vec::new()));
+                    }
+                    nir::error_results::Conversion::Failure => {
+                        v.error_channel = Some((v.views.clone(), v.deps.clone()));
+                    }
+                    nir::error_results::Conversion::Embed
+                    | nir::error_results::Conversion::Product => {}
+                }
+                Ok(v)
+            }
             K::OptionalPresent(inner)
-            | K::ErrorConvert { value: inner, .. }
             | K::NewtypeConvert(inner)
             | K::UnsafeScope(inner)
             | K::Snapshot(inner) => self.eval_expr(state, inner, limits, depth + 1),
@@ -5375,8 +5398,62 @@ impl<'a> Analyzer<'a> {
                 }
                 Ok(())
             }
-            Pattern::OptionalPresent(inner) | Pattern::ErrorResult { inner, .. } => {
-                self.bind_pattern(state, inner, scrutinee, scrutinee_ty, site, true)
+            Pattern::OptionalPresent(inner) => {
+                let payload_ty = match scrutinee_ty {
+                    Term::Optional(inner_ty) => inner_ty.as_ref(),
+                    _ => scrutinee_ty,
+                };
+                let may_alias = matches!(
+                    payload_ty,
+                    Term::Rigid { .. }
+                        | Term::Bound { .. }
+                        | Term::AssociatedType { .. }
+                        | Term::NormalForm { .. }
+                        | Term::Hole { .. }
+                ) || self.is_pointer_or_view_type(payload_ty);
+                if may_alias {
+                    self.bind_pattern(state, inner, scrutinee, payload_ty, site, true)
+                } else {
+                    let cleared = ExprValue {
+                        source_local: scrutinee.source_local,
+                        ..Default::default()
+                    };
+                    self.bind_pattern(state, inner, &cleared, payload_ty, site, true)
+                }
+            }
+            Pattern::ErrorResult { label, inner } => {
+                let payload_ty = match (label, scrutinee_ty) {
+                    (Some(err_ty), _) => err_ty,
+                    (None, Term::ErrorResult { result, .. }) => result.as_ref(),
+                    _ => scrutinee_ty,
+                };
+                let may_alias = matches!(
+                    payload_ty,
+                    Term::Rigid { .. }
+                        | Term::Bound { .. }
+                        | Term::AssociatedType { .. }
+                        | Term::NormalForm { .. }
+                        | Term::Hole { .. }
+                ) || self.is_pointer_or_view_type(payload_ty);
+                if !may_alias {
+                    let cleared = ExprValue {
+                        source_local: scrutinee.source_local,
+                        ..Default::default()
+                    };
+                    self.bind_pattern(state, inner, &cleared, payload_ty, site, true)
+                } else if label.is_some()
+                    && let Some((err_views, err_deps)) = &scrutinee.error_channel
+                {
+                    let err_val = ExprValue {
+                        views: err_views.clone(),
+                        deps: err_deps.clone(),
+                        source_local: scrutinee.source_local,
+                        ..Default::default()
+                    };
+                    self.bind_pattern(state, inner, &err_val, payload_ty, site, true)
+                } else {
+                    self.bind_pattern(state, inner, scrutinee, payload_ty, site, true)
+                }
             }
             Pattern::Tuple(fields)
             | Pattern::Record { fields, .. }
@@ -5670,6 +5747,19 @@ fn merge_expr_values(
     if right_terminated && !left_terminated {
         return left;
     }
+    let error_channel = match (left.error_channel, right.error_channel) {
+        (None, None) => None,
+        (left_err, right_err) => {
+            let (mut ev, ed) = left_err.unwrap_or_else(|| (left.views.clone(), left.deps.clone()));
+            let (rv, rd) = right_err.unwrap_or_else(|| (right.views.clone(), right.deps.clone()));
+            for v in rv {
+                if !ev.contains(&v) {
+                    ev.push(v);
+                }
+            }
+            Some((ev, dedup_edges(ed.into_iter().chain(rd).collect())))
+        }
+    };
     let mut views = left.views;
     for v in right.views {
         if !views.contains(&v) {
@@ -5685,6 +5775,7 @@ fn merge_expr_values(
     ExprValue {
         views,
         deps,
+        error_channel,
         int_term,
         source_local: if left.source_local == right.source_local {
             left.source_local

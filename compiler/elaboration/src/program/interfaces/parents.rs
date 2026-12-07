@@ -621,7 +621,16 @@ impl Checker<'_, '_> {
                 ) {
                     Outcome::Entailed(_) => true,
                     Outcome::NotEntailed(_) => continue,
-                    Outcome::Unknown { .. } => false,
+                    Outcome::Unknown { .. } => {
+                        match self.context.prove(
+                            Formula::equal(capability.subject.clone(), subject.clone()).negate(),
+                            Budget::default(),
+                        ) {
+                            Outcome::Entailed(_) => continue,
+                            Outcome::IllFormed(message) => return Err(error(span, message)),
+                            Outcome::NotEntailed(_) | Outcome::Unknown { .. } => false,
+                        }
+                    }
                     Outcome::IllFormed(message) => return Err(error(span, message)),
                 }
             };

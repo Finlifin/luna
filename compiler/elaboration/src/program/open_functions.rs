@@ -1641,7 +1641,7 @@ impl Checker<'_, '_> {
                         }
                     }
                 }
-                H::ErrorQualifiedType(errors, result) => {
+                H::ErrorQualifiedType(errors, result) | H::HandlerApplication(errors, result) => {
                     pending.push(errors);
                     pending.push(result);
                 }
@@ -2001,16 +2001,66 @@ impl Checker<'_, '_> {
                         H::NFApplication(head, _) => head,
                         _ => callee,
                     };
-                    if has_clauses
-                        && let H::Projection(receiver, method_ident) = head.kind
-                        && let H::Cast(_, trait_expr) = receiver.kind
-                        && let Some(trait_owner) = this.trait_ref_owner(trait_expr)
-                    {
-                        trait_method_callers
-                            .entry((trait_owner, method_ident.name.as_str().to_owned()))
-                            .or_default()
-                            .insert(owner);
-                        return Ok(false);
+                    if has_clauses && let H::Projection(receiver, method_ident) = head.kind {
+                        if let H::Cast(_, trait_expr) = receiver.kind
+                            && let Some(trait_owner) = this.trait_ref_owner(trait_expr)
+                        {
+                            trait_method_callers
+                                .entry((trait_owner, method_ident.name.as_str().to_owned()))
+                                .or_default()
+                                .insert(owner);
+                            return Ok(false);
+                        }
+                        let mut candidate_traits: BTreeSet<OwnerId> = BTreeSet::new();
+                        for cap_owner in std::iter::once(owner)
+                            .chain(this.self_containers.get(&owner).copied())
+                        {
+                            if let Some(caps) = this.capabilities.get(&cap_owner) {
+                                for cap in caps {
+                                    if let Some(trait_owner) =
+                                        this.source_declarations.owner(cap.interface)
+                                    {
+                                        candidate_traits.insert(trait_owner);
+                                    }
+                                }
+                            }
+                        }
+                        for site_id in [head.hir_id, callee.hir_id] {
+                            if let Some(plan) = this.package.trait_sources.get(&site_id) {
+                                for entry in &plan.names {
+                                    if let Ok(Some(def_id)) = &entry.fallback
+                                        && let Some(trait_owner) =
+                                            this.package.definition_owner(*def_id)
+                                    {
+                                        candidate_traits.insert(trait_owner);
+                                    }
+                                    if let Some(traits) = &entry.ambiguous_traits {
+                                        for def_id in traits {
+                                            if let Some(trait_owner) =
+                                                this.package.definition_owner(*def_id)
+                                            {
+                                                candidate_traits.insert(trait_owner);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for trait_owner in candidate_traits {
+                            if let Some(ItemKind::Trait(trait_def)) =
+                                this.package.item(trait_owner).map(|item| &item.kind)
+                                && trait_def.items.iter().any(|&member| {
+                                    this.package
+                                        .item(member)
+                                        .is_some_and(|item| item.ident.name == method_ident.name)
+                                })
+                            {
+                                trait_method_callers
+                                    .entry((trait_owner, method_ident.name.as_str().to_owned()))
+                                    .or_default()
+                                    .insert(owner);
+                            }
+                        }
                     }
                     let H::ResolvedDef { def_id, .. } = head.kind else {
                         return Ok(false);
@@ -4052,6 +4102,21 @@ impl Checker<'_, '_> {
                     }
                 }
                 return Ok(result);
+            }
+            H::HandlerApplication(value, handler) => {
+                let value_desc =
+                    self.describe_open_expression(value, locals, returns, None, depth + 1)?;
+                let handler_desc =
+                    self.describe_open_expression(handler, locals, returns, None, depth + 1)?;
+                if matches!(value_desc, D::Known(_)) && matches!(handler_desc, D::Known(_)) {
+                    let known = self.describe_known_region(expr, expected)?;
+                    if matches!(known, D::Unknown) {
+                        self.open_definition_needs_instance = true;
+                    }
+                    return Ok(known);
+                }
+                self.open_definition_needs_instance = true;
+                D::Unknown
             }
             H::Semi(inner) => {
                 let ty = self.describe_open_expression(inner, locals, returns, None, depth + 1)?;

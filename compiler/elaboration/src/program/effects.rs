@@ -707,10 +707,12 @@ impl Checker<'_, '_> {
         let handler_local = self.spread_binding(handler.span)?;
         let mut handled_arms = Vec::new();
         let mut residual = Vec::new();
+        let mut adapted_errors = Vec::new();
         for err_ty in &errors {
-            let instance = n::InterfaceInstance {
+            let mut arm_return = handler_return.clone();
+            let mut instance = n::InterfaceInstance {
                 declaration: protocol,
-                arguments: vec![err_ty.clone(), handler_return.clone()],
+                arguments: vec![err_ty.clone(), arm_return.clone()],
             };
             let has_symbolic = match self.symbolic_interface_evidence(&handler_ty, &instance) {
                 Ok(found) => found,
@@ -752,8 +754,32 @@ impl Checker<'_, '_> {
                     resolution.selection,
                     crate::implementation::Selection::NoApplicableCandidate
                 ) {
-                    residual.push(err_ty.clone());
-                    continue;
+                    if let Some(adapted_return) = self.discover_handle_error_adaptor_return(
+                        protocol,
+                        &handler_ty,
+                        err_ty,
+                        &handler_return,
+                        expr.span,
+                    )? {
+                        if let Term::ErrorResult {
+                            errors: new_errs, ..
+                        } = &adapted_return
+                        {
+                            for new_err in new_errs {
+                                if !adapted_errors.contains(new_err) {
+                                    adapted_errors.push(new_err.clone());
+                                }
+                            }
+                        }
+                        arm_return = adapted_return;
+                        instance = n::InterfaceInstance {
+                            declaration: protocol,
+                            arguments: vec![err_ty.clone(), arm_return.clone()],
+                        };
+                    } else {
+                        residual.push(err_ty.clone());
+                        continue;
+                    }
                 }
             }
             let callee = self
@@ -770,12 +796,13 @@ impl Checker<'_, '_> {
                     )
                 })?;
             let err_binding = self.spread_binding(expr.span)?;
-            let receiver_source = self.error_generated_source(handler.span)?;
+            let receiver_addr_source = self.error_generated_source(handler.span)?;
+            let receiver_local_source = self.error_generated_source(handler.span)?;
             let receiver = n::Expr {
-                source: receiver_source,
+                source: receiver_addr_source,
                 ty: Term::Pointer(Box::new(handler_ty.clone())),
                 kind: K::AddressOf(Box::new(n::Expr {
-                    source: receiver_source,
+                    source: receiver_local_source,
                     ty: handler_ty.clone(),
                     kind: K::Local(handler_local),
                 })),
@@ -785,14 +812,15 @@ impl Checker<'_, '_> {
                 ty: err_ty.clone(),
                 kind: K::Local(err_binding),
             };
-            let call = self.finish_call(
+            let mut call = self.finish_call(
                 expr,
                 callee,
                 &[],
                 vec![receiver, err_arg],
-                Some(&handler_return),
+                Some(&arm_return),
                 partial,
             )?;
+            call.source = self.error_generated_source(expr.span)?;
             handled_arms.push((err_ty.clone(), err_binding, call));
         }
         if handled_arms.is_empty() {
@@ -801,10 +829,16 @@ impl Checker<'_, '_> {
                 "handler does not implement HandleError for any error in target result",
             ));
         }
-        let target = if residual.is_empty() {
+        let mut combined_errors = residual.clone();
+        for err in adapted_errors {
+            if !combined_errors.contains(&err) {
+                combined_errors.push(err);
+            }
+        }
+        let target = if combined_errors.is_empty() {
             handler_return.clone()
         } else {
-            Term::error_result(residual.clone(), handler_return.clone())
+            Term::error_result(combined_errors, handler_return.clone())
         };
         if let Some(expected) = expected {
             self.require_expression(&target, expected, expr.span)?;
@@ -818,7 +852,10 @@ impl Checker<'_, '_> {
                 } else {
                     nir::error_results::Conversion::Success
                 };
-                this.convert_error_value(node, &target, conversion, expr.span)
+                let mut converted =
+                    this.convert_error_value(node, &target, conversion, expr.span)?;
+                converted.source = this.error_generated_source(expr.span)?;
+                Ok(converted)
             } else {
                 this.require(&node.ty, &target, expr.span)?;
                 Ok(node)
@@ -861,12 +898,13 @@ impl Checker<'_, '_> {
                 ty: label.clone(),
                 kind: K::Local(rem_binding),
             };
-            let body = self.convert_error_value(
+            let mut body = self.convert_error_value(
                 rem_value,
                 &target,
                 nir::error_results::Conversion::Failure,
                 expr.span,
             )?;
+            body.source = self.error_generated_source(expr.span)?;
             arms.push(n::MatchArm {
                 pattern: n::Pattern::ErrorResult {
                     label: Some(label),
@@ -880,7 +918,7 @@ impl Checker<'_, '_> {
             });
         }
         let matched = n::Expr {
-            source: source(expr.span),
+            source: self.error_generated_source(expr.span)?,
             ty: target.clone(),
             kind: K::Match {
                 value: Box::new(input),
@@ -892,7 +930,7 @@ impl Checker<'_, '_> {
             ty: target,
             kind: K::Block {
                 statements: vec![n::Expr {
-                    source: source(handler.span),
+                    source: self.error_generated_source(handler.span)?,
                     ty: p(P::Void),
                     kind: K::Let {
                         binding: handler_local,
@@ -902,5 +940,175 @@ impl Checker<'_, '_> {
                 result: Some(Box::new(matched)),
             },
         })
+    }
+
+    fn discover_handle_error_adaptor_return(
+        &mut self,
+        protocol: DeclarationId,
+        handler_ty: &Term,
+        err_ty: &Term,
+        success: &Term,
+        span: Span,
+    ) -> Result<Option<Term>, Error> {
+        fn match_rigid_pattern(
+            params: &BTreeSet<DeclarationId>,
+            pattern: &Term,
+            actual: &Term,
+            bindings: &mut BTreeMap<DeclarationId, Term>,
+            depth: usize,
+        ) -> bool {
+            if depth >= 32 {
+                return false;
+            }
+            if let Term::Rigid { declaration, .. } = pattern
+                && params.contains(declaration)
+            {
+                return match bindings.get(declaration) {
+                    Some(existing) => existing == actual,
+                    None => {
+                        bindings.insert(*declaration, actual.clone());
+                        true
+                    }
+                };
+            }
+            match (pattern, actual) {
+                (
+                    Term::Nominal {
+                        declaration: p_id,
+                        arguments: p_args,
+                    },
+                    Term::Nominal {
+                        declaration: a_id,
+                        arguments: a_args,
+                    },
+                ) => {
+                    p_id == a_id
+                        && p_args.len() == a_args.len()
+                        && p_args.iter().zip(a_args).all(|(p, a)| {
+                            match_rigid_pattern(params, p, a, bindings, depth + 1)
+                        })
+                }
+                (
+                    Term::NormalForm {
+                        head: p_id,
+                        sort: p_sort,
+                        arguments: p_args,
+                    },
+                    Term::NormalForm {
+                        head: a_id,
+                        sort: a_sort,
+                        arguments: a_args,
+                    },
+                ) => {
+                    p_id == a_id
+                        && p_sort == a_sort
+                        && p_args.len() == a_args.len()
+                        && p_args.iter().zip(a_args).all(|(p, a)| {
+                            match_rigid_pattern(params, p, a, bindings, depth + 1)
+                        })
+                }
+                (Term::Pointer(p), Term::Pointer(a))
+                | (Term::Optional(p), Term::Optional(a))
+                | (Term::Lift(p), Term::Lift(a)) => {
+                    match_rigid_pattern(params, p, a, bindings, depth + 1)
+                }
+                (Term::Tuple(p_items), Term::Tuple(a_items)) => {
+                    p_items.len() == a_items.len()
+                        && p_items.iter().zip(a_items).all(|(p, a)| {
+                            match_rigid_pattern(params, p, a, bindings, depth + 1)
+                        })
+                }
+                _ => pattern == actual,
+            }
+        }
+
+        let mut budget = crate::ptc::Budget {
+            steps: usize::try_from(self.required_steps)
+                .unwrap_or(usize::MAX)
+                .min(100_000),
+            ..crate::ptc::Budget::default()
+        };
+        let query_args = [
+            err_ty.clone(),
+            Term::Hole {
+                index: 0,
+                sort: Sort::Type,
+            },
+        ];
+        let candidates = self
+            .implementation_index
+            .candidates_metered(Some(protocol), &query_args, handler_ty, &mut budget)
+            .map_err(|failure| {
+                error(
+                    span,
+                    format!("`HandleError` adaptor lookup failed: {failure:?}"),
+                )
+                .with_code(codes::EFFECT)
+            })?;
+        let mut matched_returns = Vec::new();
+        for candidate in candidates.declarations() {
+            let Some(&position) = self.implementation_positions.get(&candidate) else {
+                continue;
+            };
+            let imp = self.checked_implementations[position].clone();
+            if imp.interface != Some(protocol) || imp.interface_arguments.len() != 2 {
+                continue;
+            }
+            let e_pat = &imp.interface_arguments[0];
+            let r_pat = &imp.interface_arguments[1];
+            let Term::ErrorResult {
+                result: inner_pat, ..
+            } = r_pat
+            else {
+                continue;
+            };
+            let params: BTreeSet<DeclarationId> = imp.type_parameters.iter().copied().collect();
+            let mut bindings = BTreeMap::new();
+            if !match_rigid_pattern(&params, &imp.subject, handler_ty, &mut bindings, 0)
+                || !match_rigid_pattern(&params, e_pat, err_ty, &mut bindings, 0)
+                || !match_rigid_pattern(&params, inner_pat, success, &mut bindings, 0)
+            {
+                continue;
+            }
+            let Some(args) = imp
+                .type_parameters
+                .iter()
+                .map(|param| bindings.get(param).cloned())
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let adapted_return =
+                self.instantiate_input_types(r_pat, &imp.type_parameters, &args, span)?;
+            let instance = n::InterfaceInstance {
+                declaration: protocol,
+                arguments: vec![err_ty.clone(), adapted_return.clone()],
+            };
+            let resolution = self
+                .resolve_trait_capability(&instance, handler_ty, crate::ptc::Budget::default())
+                .map_err(|e| {
+                    error(
+                        span,
+                        format!("`HandleError` capability query failed: {e}"),
+                    )
+                    .with_code(codes::EFFECT)
+                })?;
+            if matches!(
+                resolution.selection,
+                crate::implementation::Selection::Selected(_)
+            ) && !matched_returns.contains(&adapted_return)
+            {
+                matched_returns.push(adapted_return);
+            }
+        }
+        match matched_returns.len() {
+            0 => Ok(None),
+            1 => Ok(matched_returns.into_iter().next()),
+            _ => Err(error(
+                span,
+                "ambiguous `HandleError` adaptor implementations for target result",
+            )
+            .with_code(codes::EFFECT)),
+        }
     }
 }

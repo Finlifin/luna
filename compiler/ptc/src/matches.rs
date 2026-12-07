@@ -106,11 +106,8 @@ pub(crate) fn pattern_contains_head(pattern: &MatchPattern) -> bool {
 
 pub(crate) fn substitute_pattern(
     pattern: &MatchPattern,
-    types: &BTreeMap<DeclarationId, Term>,
-    bound_types: &BTreeMap<TypeBinder, Term>,
-    applications: &model_applications::Applications,
+    env: &ModelEnv<'_>,
     fuel: &std::cell::Cell<usize>,
-    theory: &DeclarationTheory,
 ) -> Option<MatchPattern> {
     let next = fuel.get().checked_sub(1)?;
     fuel.set(next);
@@ -119,7 +116,7 @@ pub(crate) fn substitute_pattern(
         MatchPattern::Head(decl) => Some(MatchPattern::Head(*decl)),
         MatchPattern::Exact(term) => {
             let sub = if term.sort() == Sort::Type {
-                substitute_types(term, types, bound_types, applications, fuel, theory)?
+                substitute_types(term, env, fuel)?
             } else {
                 model_applications::copy(term, fuel)?
             };
@@ -128,13 +125,13 @@ pub(crate) fn substitute_pattern(
         MatchPattern::Tuple(items) => Some(MatchPattern::Tuple(
             items
                 .iter()
-                .map(|p| substitute_pattern(p, types, bound_types, applications, fuel, theory))
+                .map(|p| substitute_pattern(p, env, fuel))
                 .collect::<Option<Vec<_>>>()?,
         )),
         MatchPattern::Or(items) => Some(MatchPattern::Or(
             items
                 .iter()
-                .map(|p| substitute_pattern(p, types, bound_types, applications, fuel, theory))
+                .map(|p| substitute_pattern(p, env, fuel))
                 .collect::<Option<Vec<_>>>()?,
         )),
     }

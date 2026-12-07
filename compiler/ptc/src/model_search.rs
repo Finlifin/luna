@@ -30,17 +30,22 @@ impl Search<'_> {
             if !matches!(
                 term,
                 Term::Rigid {
-                    sort: Sort::Type,
+                    sort: Sort::Type | Sort::Runtime,
                     ..
                 } | Term::Bound {
-                    sort: Sort::Type,
+                    sort: Sort::Type | Sort::Runtime,
                     ..
                 } | Term::FieldType { .. }
                     | Term::VariantFieldType { .. }
                     | Term::TupleAppend { .. }
             ) && !model_applications::admitted(term, self.context)
             {
-                representatives.entry(classes.root(id)).or_insert(id);
+                let root = classes.root(id);
+                if matches!(term, Term::Runtime(_)) {
+                    representatives.insert(root, id);
+                } else {
+                    representatives.entry(root).or_insert(id);
+                }
             }
         }
         let mut mentioned_nominals = BTreeSet::new();
@@ -354,14 +359,17 @@ impl Search<'_> {
         let classes = &theory.classes;
         let mut types = BTreeMap::new();
         let mut bound_types = BTreeMap::new();
+        let mut runtimes = BTreeMap::new();
+        let mut bound_runtimes = BTreeMap::new();
+        let mut free_runtimes = BTreeMap::new();
         for term in &self.terms.nodes {
             if matches!(
                 term,
                 Term::Rigid {
-                    sort: Sort::Type,
+                    sort: Sort::Type | Sort::Runtime,
                     ..
                 } | Term::Bound {
-                    sort: Sort::Type,
+                    sort: Sort::Type | Sort::Runtime,
                     ..
                 }
             ) {
@@ -372,16 +380,53 @@ impl Search<'_> {
                     classes,
                     representatives,
                     &mut free,
+                    &mut free_runtimes,
                     &mut BTreeSet::new(),
                     &self.context.theory.constructors.nominal_constructors,
                     &mut self.steps,
                 )?;
                 match term {
-                    Term::Rigid { declaration, .. } => {
+                    Term::Rigid {
+                        declaration,
+                        sort: Sort::Type,
+                    } => {
                         types.insert(*declaration, value);
                     }
-                    Term::Bound { depth, index, .. } => {
+                    Term::Bound {
+                        depth,
+                        index,
+                        sort: Sort::Type,
+                    } => {
                         bound_types.insert(
+                            TypeBinder {
+                                depth: *depth,
+                                index: *index,
+                            },
+                            value,
+                        );
+                    }
+                    Term::Rigid {
+                        declaration,
+                        sort: Sort::Runtime,
+                    } => {
+                        if value.sort() != Sort::Runtime
+                            || !model_applications::fixed_argument(&value)
+                        {
+                            return None;
+                        }
+                        runtimes.insert(*declaration, value);
+                    }
+                    Term::Bound {
+                        depth,
+                        index,
+                        sort: Sort::Runtime,
+                    } => {
+                        if value.sort() != Sort::Runtime
+                            || !model_applications::fixed_argument(&value)
+                        {
+                            return None;
+                        }
+                        bound_runtimes.insert(
                             TypeBinder {
                                 depth: *depth,
                                 index: *index,
@@ -419,6 +464,7 @@ impl Search<'_> {
                     classes,
                     representatives,
                     &mut free,
+                    &mut free_runtimes,
                     &mut BTreeSet::new(),
                     &self.context.theory.constructors.nominal_constructors,
                     &mut self.steps,
@@ -430,6 +476,7 @@ impl Search<'_> {
                 classes,
                 representatives,
                 &mut free,
+                &mut free_runtimes,
                 &mut BTreeSet::new(),
                 &self.context.theory.constructors.nominal_constructors,
                 &mut self.steps,
@@ -486,20 +533,21 @@ impl Search<'_> {
         // a purported concrete model (opaque calls still require evidence).
         // `Atom::Trait` may stay `None` only when 3-valued formula evaluation
         // still decides every assumption true and the goal false.
+        let env = ModelEnv {
+            types: &types,
+            bound_types: &bound_types,
+            runtimes: &runtimes,
+            bound_runtimes: &bound_runtimes,
+            applications: &application_index,
+            integers: &theory.integers,
+            synthetic_nominals: &synthetic_nominals,
+            theory: &self.context.theory,
+        };
         let mut atom_values = Vec::with_capacity(self.atoms.len());
         let mut has_trait_none = false;
         let evaluation_fuel = std::cell::Cell::new(self.steps);
         for atom in self.atoms {
-            let value = model_atom(
-                atom,
-                &types,
-                &bound_types,
-                &application_index,
-                &evaluation_fuel,
-                &theory.integers,
-                &synthetic_nominals,
-                &self.context.theory,
-            );
+            let value = model_atom(atom, &env, &evaluation_fuel);
             self.steps = evaluation_fuel.get();
             match value {
                 Some(b) => atom_values.push(Some(b)),
@@ -540,6 +588,8 @@ impl Search<'_> {
             applications,
             types,
             bound_types,
+            runtimes,
+            bound_runtimes,
             integers: theory.integers.clone(),
             synthetic_nominals,
         })
