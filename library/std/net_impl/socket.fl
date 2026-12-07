@@ -2,6 +2,7 @@ use collections_impl.slice.Slice;
 use collections_impl.vec.Vec;
 use io_impl.errors.IoErr;
 use io_impl.reader.Reader;
+use io_impl.vectored.{IoSlice, IoSliceMut, read_vectored_fd, write_all_vectored_fd, write_vectored_fd};
 use io_impl.writer.Write;
 use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator}
 use net_impl.addr.{IpAddr, Ipv4Addr, NetErr, Shutdown, SocketAddr, ToSocketAddrs}
@@ -426,6 +427,21 @@ impl TcpStream {
             return;
         }
         unsafe { self.as(Write).write_all_raw(buf.as_addr(), len) }
+    }
+
+    pub fn write_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr usize {
+        let fd = raw_fd_to_i32(self.raw_handle.*)!;
+        unsafe { write_vectored_fd(fd, bufs) }
+    }
+
+    pub fn write_all_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr void {
+        let fd = raw_fd_to_i32(self.raw_handle.*)!;
+        unsafe { write_all_vectored_fd(fd, bufs) }
+    }
+
+    pub fn read_vectored(*self, bufs: Slice<IoSliceMut>) -> !IoErr usize {
+        let fd = raw_fd_to_i32(self.raw_handle.*)!;
+        unsafe { read_vectored_fd(fd, bufs) }
     }
 
     pub fn set_nodelay(*self, nodelay: bool) -> !NetErr void {
@@ -921,6 +937,21 @@ impl UnixStream {
             return;
         }
         unsafe { self.as(Write).write_all_raw(buf.as_addr(), len) }
+    }
+
+    pub fn write_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr usize {
+        let fd = raw_fd_to_i32(self.raw_handle.*)!;
+        unsafe { write_vectored_fd(fd, bufs) }
+    }
+
+    pub fn write_all_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr void {
+        let fd = raw_fd_to_i32(self.raw_handle.*)!;
+        unsafe { write_all_vectored_fd(fd, bufs) }
+    }
+
+    pub fn read_vectored(*self, bufs: Slice<IoSliceMut>) -> !IoErr usize {
+        let fd = raw_fd_to_i32(self.raw_handle.*)!;
+        unsafe { read_vectored_fd(fd, bufs) }
     }
 }
 

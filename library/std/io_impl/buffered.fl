@@ -1,9 +1,16 @@
 use builtin.fmt.ByteWriter;
+use collections_impl.slice.Slice;
 use collections_impl.vec.Vec;
 use io_impl.reader.Reader;
+use io_impl.scan.find_byte_fast;
 use io_impl.writer.Write;
 use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator}
 use string_impl.string.{String, Utf8Err}
+
+unsafe fn str_data_addr(text: str) -> usize {
+    var local = text;
+    builtin.mem.raw_read<usize>(builtin.mem.ptr_addr<str>(local.ref))
+}
 
 {-
     Buffered byte reader wrapping any R :- Reader using a runtime-dependent
@@ -106,27 +113,63 @@ where
         self.pos.* = pos + step;
     }
 
-    pub fn peek_byte(*self) -> !R.as(Reader).Err ?u8 {
-        let avail = self.refill()!;
-        if avail == 0 {
-            return null;
-        }
-        self.buf.get(self.pos.*)
+    pub spec fn buffer(*self) -> MemoryView {
+        self.buf.buffer()
     }
 
-    pub fn read_byte(*self) -> !R.as(Reader).Err ?u8 {
-        let avail = self.refill()!;
-        if avail == 0 {
-            return null;
-        }
+    {- Zero-copy slice view of currently buffered unread bytes without I/O. -}
+    pub fn peek_slice(*self) -> &self.buffer() Slice<u8> {
         let pos = self.pos.*;
         let filled = self.buf.len();
         if pos >= filled {
+            return Slice<u8>.empty();
+        }
+        let start_addr = builtin.math.wrapping_add<usize>(self.buf.as_addr(), pos);
+        unsafe { Slice<u8>.from_raw_parts(start_addr, filled - pos) }
+    }
+
+    {- Refill if empty and return a zero-copy borrowed slice of available bytes. -}
+    pub fn fill_buf(*self) -> &self.buffer() !R.as(Reader).Err Slice<u8> {
+        let avail = self.refill()!;
+        if avail == 0 {
+            return Slice<u8>.empty();
+        }
+        self.peek_slice()
+    }
+
+    pub fn peek_byte(*self) -> !R.as(Reader).Err ?u8 {
+        let pos = self.pos.*;
+        let filled = self.buf.len();
+        if pos < filled {
+            return unsafe {
+                builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(self.buf.as_addr(), pos))
+            };
+        }
+        let avail = self.refill()!;
+        if avail == 0 {
             return null;
         }
-        let byte = self.buf.get(pos);
-        self.pos.* = pos + 1;
-        byte
+        unsafe { builtin.mem.raw_read<u8>(self.buf.as_addr()) }
+    }
+
+    pub fn read_byte(*self) -> !R.as(Reader).Err ?u8 {
+        -- Hot path: single comparison + raw byte load (avoids refill call on 99.98% of bytes)
+        let pos = self.pos.*;
+        let filled = self.buf.len();
+        if pos < filled {
+            let b = unsafe {
+                builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(self.buf.as_addr(), pos))
+            };
+            self.pos.* = pos + 1;
+            return b;
+        }
+        let avail = self.refill()!;
+        if avail == 0 {
+            return null;
+        }
+        let b = unsafe { builtin.mem.raw_read<u8>(self.buf.as_addr()) };
+        self.pos.* = 1;
+        b
     }
 
     pub fn read_until(
@@ -147,45 +190,33 @@ where
             }
             let start = self.pos.*;
             let filled = self.buf.len();
-            var end = start;
-            var found = false;
-            while end < filled {
-                let byte = self.buf.get(end) match {
-                    v? => v,
-                    null => break,
-                }
-                end = end + 1;
-                if byte == delim {
-                    found = true;
-                    break;
-                }
+            if start >= filled {
+                return total;
             }
-            let chunk_len: usize = if end > start { end - start } else { 0 }
+            let rem = filled - start;
+            let src = builtin.math.wrapping_add<usize>(self.buf.as_addr(), start);
+            -- SOTA SIMD (AVX-512BW / AVX2 / SSE2) + SWAR delimiter scan
+            let rel = unsafe { find_byte_fast(src, rem, delim) };
+            let found = rel < rem;
+            let chunk_len: usize = if found { rel + 1 } else { rem };
             let next_total = builtin.mem.checked_add_usize(total, chunk_len) match {
                 v? => v,
                 null => return error AllocErr.InvalidLayout,
-            }
+            };
             if chunk_len > 0 {
                 out.reserve(chunk_len)!;
                 let old_len = out.len();
                 let next_out_len = builtin.mem.checked_add_usize(old_len, chunk_len) match {
                     v? => v,
                     null => return error AllocErr.InvalidLayout,
-                }
-                let dst = builtin.mem.checked_add_usize(out.as_addr(), old_len) match {
-                    addr? => addr,
-                    null => return error AllocErr.InvalidLayout,
-                }
-                let src = builtin.mem.checked_add_usize(self.buf.as_addr(), start) match {
-                    addr? => addr,
-                    null => return error AllocErr.InvalidLayout,
-                }
+                };
+                let dst = builtin.math.wrapping_add<usize>(out.as_addr(), old_len);
                 unsafe {
                     builtin.mem.copy_bytes_nonoverlapping(dst, src, chunk_len);
                     out.set_len(next_out_len);
                 }
             }
-            self.pos.* = end;
+            self.pos.* = start + chunk_len;
             total = next_total;
             if found {
                 return total;
@@ -276,18 +307,22 @@ where
     }
 
     fn read_byte(*self) -> !R.as(Reader).Err ?u8 {
+        let pos = self.pos.*;
+        let filled = self.buf.len();
+        if pos < filled {
+            let b = unsafe {
+                builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(self.buf.as_addr(), pos))
+            };
+            self.pos.* = pos + 1;
+            return b;
+        }
         let avail = self.refill()!;
         if avail == 0 {
             return null;
         }
-        let pos = self.pos.*;
-        let filled = self.buf.len();
-        if pos >= filled {
-            return null;
-        }
-        let byte = self.buf.get(pos);
-        self.pos.* = pos + 1;
-        byte
+        let b = unsafe { builtin.mem.raw_read<u8>(self.buf.as_addr()) };
+        self.pos.* = 1;
+        b
     }
 }
 
@@ -406,6 +441,16 @@ where
         }
         unsafe {
             self.as(Write).write_all_raw(bytes.as_addr(), len)
+        }
+    }
+
+    pub fn write_slice(*self, data: Slice<u8>) -> !W.as(Write).Err void {
+        let len = data.len();
+        if len == 0 {
+            return;
+        }
+        unsafe {
+            self.as(Write).write_all_raw(data.as_addr(), len)
         }
     }
 
@@ -533,15 +578,17 @@ where
     }
 
     fn write_str(*self, text: str) -> !W.as(Write).Err void {
-        let len = builtin.compiler.str_byte_length(text);
-        var index: u64 = 0;
-        while index < len {
-            let byte = builtin.compiler.str_byte(text, index) match {
-                found? => found,
-                null => break,
-            }
-            self.buffer_byte(byte)!;
-            index = index + 1;
+        let len_u64 = builtin.compiler.str_byte_length(text);
+        if len_u64 == 0 {
+            return;
+        }
+        let len = builtin.compiler.try_u64_to_usize(len_u64) match {
+            v? => v,
+            null => builtin.control.runtime_abort(),
+        };
+        let src = unsafe { str_data_addr(text) };
+        unsafe {
+            self.as(Write).write_all_raw(src, len)
         }
     }
 }

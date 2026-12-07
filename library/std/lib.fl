@@ -147,7 +147,7 @@ use fmt_impl.arguments;
 use fmt_impl.parse;
 use fs_impl.{file, metadata as fs_metadata};
 use hash_impl.sip;
-use io_impl.{buffered, errors, reader, writer}
+use io_impl.{buffered, errors, reader, scan as io_scan, vectored as io_vectored, writer}
 use mem_impl.{allocator, arena, boxed, layout, page, pool, scratch, slab}
 use net_impl.{addr as net_addr, socket as net_socket}
 use path_impl.path as path_mod;
@@ -378,6 +378,7 @@ pub mod os {
             getpid,
             read_byte,
             read_raw,
+            readv,
             stderr,
             stdin,
             stdout,
@@ -385,6 +386,7 @@ pub mod os {
             write_byte,
             write_raw,
             write_str,
+            writev,
         };
     }
 }
@@ -393,6 +395,8 @@ pub mod io {
     pub use buffered.{BufReader, BufWriter}
     pub use builtin.fmt.ByteWriter;
     pub use errors.IoErr;
+    pub use io_scan.{find_byte_fast, find_newline_fast};
+    pub use io_vectored.{IoSlice, IoSliceMut, read_vectored_fd, write_all_vectored_fd, write_vectored_fd};
     pub use reader.{Cursor, Reader, Stdin, stdin}
     pub use unix_impl.read_byte;
     pub use writer.{Write, Writer, stderr, stdout, write_all, write_all_raw, write_all_str}

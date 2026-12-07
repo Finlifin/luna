@@ -3,6 +3,7 @@ use collections_impl.slice.Slice;
 use collections_impl.vec.Vec;
 use io_impl.errors.{IoErr, check}
 use io_impl.reader.Reader;
+use io_impl.vectored.{IoSlice, IoSliceMut, read_vectored_fd, write_all_vectored_fd, write_vectored_fd};
 use io_impl.writer.Write;
 use mem_impl.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
 use std.os.{linux, unix}
@@ -127,6 +128,18 @@ impl File {
 
     pub fn read_byte(*self) -> !IoErr ?u8 {
         unix.read_byte(self.descriptor.*)
+    }
+
+    pub fn write_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr usize {
+        unsafe { write_vectored_fd(self.descriptor.*, bufs) }
+    }
+
+    pub fn write_all_vectored(*self, bufs: Slice<IoSlice>) -> !IoErr void {
+        unsafe { write_all_vectored_fd(self.descriptor.*, bufs) }
+    }
+
+    pub fn read_vectored(*self, bufs: Slice<IoSliceMut>) -> !IoErr usize {
+        unsafe { read_vectored_fd(self.descriptor.*, bufs) }
     }
 
     pub fn close(*self) -> !IoErr void {

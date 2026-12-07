@@ -1,0 +1,126 @@
+use asm_impl.x86.X86;
+
+{-
+    High-throughput byte and newline scanning for `std.io` (`BufReader.read_until`,
+    `BufReader.read_line`, and general byte-stream scanning):
+    - AVX-512BW 64 bytes/iter when available on x86-64
+    - AVX2 32 bytes/iter when available on x86-64
+    - SSE2 16 bytes/iter baseline on x86-64
+    - Portable 8-byte SWAR fallback for short tails & non-x86-64 targets
+-}
+
+const SWAR_LO: u64 = 72340172838076673;      -- 0x0101_0101_0101_0101
+const SWAR_HI: u64 = 9259542123273814144;    -- 0x8080_8080_8080_8080
+
+pure fn ctz_u32_usize(mask: u32) -> usize {
+    let tz = builtin.math.trailing_zeros<u32>(mask);
+    builtin.compiler.try_u64_to_usize(tz.as(u64)) match {
+        v? => v,
+        null => 0,
+    }
+}
+
+pure fn ctz_u64_usize(mask: u64) -> usize {
+    let tz = builtin.math.trailing_zeros<u64>(mask);
+    builtin.compiler.try_u64_to_usize(tz) match {
+        v? => v,
+        null => 0,
+    }
+}
+
+pure fn splat_u64_byte(b: u8) -> u64 {
+    builtin.math.wrapping_mul<u64>(b.as(u64), SWAR_LO)
+}
+
+{-
+    Scan `[base, base + len)` for the first occurrence of `needle`.
+    Returns the byte offset `0..len` if found, or `len` if absent.
+-}
+pub unsafe fn find_byte_fast(base: usize, len: usize, needle: u8) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    var pos: usize = 0;
+
+    inline if build.target.is_arch(.x86_64) and build.target.has_feature(.avx512bw) {
+        if len >= 64 {
+            let vneedle = X86.avx512.splat_epi8'intrinsic(needle).as(Array<u8, 64>);
+            while pos + 64 <= len {
+                let chunk = X86.avx512.loadu_512'intrinsic(
+                    builtin.math.wrapping_add<usize>(base, pos),
+                ).as(Array<u8, 64>);
+                let mask = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, vneedle).as(u64);
+                if mask != 0 {
+                    return pos + ctz_u64_usize(mask);
+                }
+                pos = pos + 64;
+            }
+        }
+    }
+
+    inline if build.target.is_arch(.x86_64) and build.target.has_feature(.avx2) {
+        if pos + 32 <= len {
+            let vneedle = X86.avx2.splat_epi8'intrinsic(needle).as(Array<u8, 32>);
+            while pos + 32 <= len {
+                let chunk = X86.avx2.loadu_256'intrinsic(
+                    builtin.math.wrapping_add<usize>(base, pos),
+                ).as(Array<u8, 32>);
+                let eq = X86.avx2.vpcmpeqb'intrinsic(chunk, vneedle).as(Array<u8, 32>);
+                let mask = X86.avx2.vpmovmskb'intrinsic(eq).as(u32);
+                if mask != 0 {
+                    return pos + ctz_u32_usize(mask);
+                }
+                pos = pos + 32;
+            }
+        }
+    }
+
+    inline if build.target.is_arch(.x86_64) and build.target.has_feature(.sse2) {
+        if pos + 16 <= len {
+            let vneedle = X86.sse2.splat_epi8'intrinsic(needle).as(Array<u8, 16>);
+            while pos + 16 <= len {
+                let chunk = X86.sse2.loadu_128'intrinsic(
+                    builtin.math.wrapping_add<usize>(base, pos),
+                ).as(Array<u8, 16>);
+                let eq = X86.sse2.pcmpeqb'intrinsic(chunk, vneedle).as(Array<u8, 16>);
+                let mask = X86.sse2.pmovmskb'intrinsic(eq).as(u32);
+                if mask != 0 {
+                    return pos + ctz_u32_usize(mask);
+                }
+                pos = pos + 16;
+            }
+        }
+    }
+
+    -- Portable 8-byte SWAR loop
+    if pos + 8 <= len {
+        let pattern = splat_u64_byte(needle);
+        while pos + 8 <= len {
+            let word = builtin.mem.raw_read_unaligned<u64>(
+                builtin.math.wrapping_add<usize>(base, pos),
+            );
+            let x = builtin.math.bit_xor<u64>(word, pattern);
+            let sub = builtin.math.wrapping_sub<u64>(x, SWAR_LO);
+            let inv = builtin.math.bit_xor<u64>(x, 18446744073709551615u64);
+            let hit = builtin.math.bit_and<u64>(builtin.math.bit_and<u64>(sub, inv), SWAR_HI);
+            if hit != 0 {
+                let bit = ctz_u64_usize(hit);
+                return pos + builtin.math.wrapping_shr<usize>(bit, 3);
+            }
+            pos = pos + 8;
+        }
+    }
+
+    -- Scalar tail (< 8 bytes)
+    while pos < len {
+        if builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(base, pos)) == needle {
+            return pos;
+        }
+        pos = pos + 1;
+    }
+    len
+}
+
+pub unsafe fn find_newline_fast(base: usize, len: usize) -> usize {
+    find_byte_fast(base, len, 10u8)
+}
