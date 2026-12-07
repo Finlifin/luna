@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const DEFAULT_MACRO_CALL_FUEL: u64 = 20_000_000;
+const DEFAULT_MACRO_CALL_FUEL: u64 = 200_000_000;
 
 /// Locate a package's companion `scripts/` directory if the entry file is `main.fl` or `lib.fl`.
 pub(crate) fn find_package_scripts_dir(package_entry: &Path) -> Option<PathBuf> {
