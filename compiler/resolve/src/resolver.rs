@@ -259,6 +259,17 @@ impl<'a> Resolver<'a> {
                     self.record_negative_export_deps(&missed_globs, name);
                     return Ok(Resolution::from_binding(binding));
                 }
+                if scope.kind == crate::scope::ScopeKind::TraitBody
+                    && let Some(resolved) = self.resolve_inherited_trait_member(
+                        scope.id,
+                        name,
+                        scope_id,
+                        span,
+                    )?
+                {
+                    self.record_negative_export_deps(&missed_globs, name);
+                    return Ok(resolved);
+                }
                 for &(source, _) in &scope.items.glob_entries {
                     if !self.source_exports_accessible(source, name, scope.id) {
                         missed_globs.push((scope.id, source));
@@ -308,6 +319,17 @@ impl<'a> Resolver<'a> {
                     self.check_access(binding, scope_id, span)?;
                     self.record_negative_export_deps(&missed_globs, name);
                     return Ok(Resolution::from_binding(binding));
+                }
+                if scope.kind == crate::scope::ScopeKind::TraitBody
+                    && let Some(resolved) = self.resolve_inherited_trait_member(
+                        scope.id,
+                        name,
+                        scope_id,
+                        span,
+                    )?
+                {
+                    self.record_negative_export_deps(&missed_globs, name);
+                    return Ok(resolved);
                 }
                 for &(source, _) in &scope.items.glob_entries {
                     if !self.source_exports_accessible(source, name, scope.id) {
@@ -566,6 +588,123 @@ impl<'a> Resolver<'a> {
             .find_map(|&(arm_site, def_id, body_scope)| {
                 (arm_site == site).then_some((def_id, body_scope))
             })
+    }
+
+    /// Resolve a name inherited from a trait's supertrait chain (`trait Sub :- Super`).
+    /// Only direct members of ancestor traits are imported; ambiguous members
+    /// across distinct supertraits are rejected, while diamond inheritance of
+    /// the same member definition resolves uniquely.
+    fn resolve_inherited_trait_member(
+        &self,
+        trait_scope_id: ScopeId,
+        name: Symbol,
+        requester: ScopeId,
+        span: rustc_span::Span,
+    ) -> ResolveResult<Option<Resolution>> {
+        use crate::binding::BindingKind;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let Some(root_scope) = self.scope_tree().get(trait_scope_id) else {
+            return Ok(None);
+        };
+        let Some(root_parents) = root_scope.trait_parent_paths.as_ref() else {
+            return Ok(None);
+        };
+        if root_parents.is_empty() {
+            return Ok(None);
+        }
+
+        let resolve_parent_path =
+            |from_scope_id: ScopeId, path: &[(Symbol, rustc_span::Span)]| -> Option<DefId> {
+                let (head, _) = path.first()?;
+                let from_scope = self.scope_tree().get(from_scope_id)?;
+                let search_start = from_scope.parent.unwrap_or(from_scope_id);
+                let mut binding = None;
+                for ancestor in self.scope_tree().ancestors(search_start) {
+                    if ancestor.items.ambiguous_glob(*head) {
+                        return None;
+                    }
+                    if let Some(found) = self.lookup_in_scope(*head, ancestor.id) {
+                        binding = Some(found);
+                        break;
+                    }
+                }
+                let BindingKind::Definition(mut parent, _) = binding?.kind else {
+                    return None;
+                };
+                for (segment, at) in path.iter().skip(1) {
+                    let BindingKind::Definition(next, _) = self
+                        .resolve_member(parent, *segment, from_scope_id, *at)
+                        .ok()?
+                        .kind
+                    else {
+                        return None;
+                    };
+                    parent = next;
+                }
+                Some(parent)
+            };
+
+        let mut seen = BTreeSet::new();
+        seen.insert(root_scope.owner_def);
+        let mut pending = Vec::new();
+        for path in root_parents {
+            if let Some(parent_def) = resolve_parent_path(trait_scope_id, path) {
+                pending.push(parent_def);
+            }
+        }
+
+        let mut found: BTreeMap<DefId, (Option<Symbol>, Resolution)> = BTreeMap::new();
+        while let Some(container) = pending.pop() {
+            if !seen.insert(container) {
+                continue;
+            }
+            if seen.len() > 4096 {
+                return Ok(None);
+            }
+            let Some(scope_id) = self.find_scope_for_def(container) else {
+                continue;
+            };
+            let Some(scope) = self.scope_tree().get(scope_id) else {
+                continue;
+            };
+            if scope.kind != crate::scope::ScopeKind::TraitBody {
+                continue;
+            }
+            if scope.items.get_direct(name).is_some() {
+                let resolution = self.resolve_member(container, name, requester, span)?;
+                if let BindingKind::Definition(member_def, _) = resolution.kind {
+                    found.entry(member_def).or_insert((scope.name, resolution));
+                }
+                continue;
+            }
+            if let Some(parent_paths) = scope.trait_parent_paths.as_ref() {
+                for path in parent_paths {
+                    if let Some(parent_def) = resolve_parent_path(scope_id, path) {
+                        pending.push(parent_def);
+                    }
+                }
+            }
+        }
+
+        match found.len() {
+            0 => Ok(None),
+            1 => Ok(found.into_values().next().map(|(_, res)| res)),
+            _ => {
+                let candidates = found
+                    .into_values()
+                    .map(|(trait_name, _)| match trait_name {
+                        Some(t) => format!("{t}.{name}"),
+                        None => name.to_string(),
+                    })
+                    .collect();
+                Err(ResolveError::AmbiguousImport {
+                    name: name.to_string(),
+                    candidates,
+                    span,
+                })
+            }
+        }
     }
 
     /// Locate a unique trait member for early pattern-output names. This does

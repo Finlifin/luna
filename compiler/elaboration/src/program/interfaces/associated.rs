@@ -1167,7 +1167,7 @@ impl Checker<'_, '_> {
         }) else {
             return Ok(None);
         };
-        let arguments: Vec<_> = self.type_parameters[&parent]
+        let mut arguments: Vec<_> = self.type_parameters[&parent]
             .iter()
             .map(|parameter| Term::Rigid {
                 declaration: *parameter,
@@ -1178,7 +1178,7 @@ impl Checker<'_, '_> {
             })
             .collect();
         let parent_decl = declaration(self.package, &self.package_identities, parent);
-        let interface_instance = n::InterfaceInstance {
+        let mut interface_instance = n::InterfaceInstance {
             declaration: parent_decl,
             arguments: arguments.clone(),
         };
@@ -1188,10 +1188,24 @@ impl Checker<'_, '_> {
             .cloned()
         {
             Some(current) => {
-                if current == subject
-                    || self
-                        .symbolic_interface_evidence(&current, &interface_instance)
-                        .map_err(|failure| error(span, failure.to_string()))?
+                if current == subject {
+                    current
+                } else if let Term::Rigid {
+                    declaration: current_trait_decl,
+                    sort: Sort::Type,
+                } = &current
+                    && let Some(inherited) = self.inherited_trait_parent_instance(
+                        *current_trait_decl,
+                        parent_decl,
+                        span,
+                    )?
+                {
+                    arguments = inherited.arguments.clone();
+                    interface_instance = inherited;
+                    current
+                } else if self
+                    .symbolic_interface_evidence(&current, &interface_instance)
+                    .map_err(|failure| error(span, failure.to_string()))?
                 {
                     current
                 } else {
@@ -1218,7 +1232,13 @@ impl Checker<'_, '_> {
         }
         let contract = self.associated_contract(owner, false);
         self.active_associated_signatures.remove(&owner);
-        let ty = contract?.ty;
+        let mut ty = contract?.ty;
+        if target_subject != subject && !self.type_parameters[&parent].is_empty() {
+            let parent_params = self.type_parameters[&parent].clone();
+            if parent_params.len() == arguments.len() {
+                ty = self.instantiate_input_types(&ty, &parent_params, &arguments, span)?;
+            }
+        }
         if ty != p(P::Type) {
             return Ok(Some(n::Expr {
                 ty,
@@ -1242,6 +1262,104 @@ impl Checker<'_, '_> {
                 subject: Box::new(target_subject),
             }),
         }))
+    }
+
+    fn inherited_trait_parent_instance(
+        &mut self,
+        child_decl: DeclarationId,
+        target_decl: DeclarationId,
+        span: Span,
+    ) -> Result<Option<n::InterfaceInstance>, Error> {
+        let Some(child_owner) = self.source_declarations.owner(child_decl) else {
+            return Ok(None);
+        };
+        if !matches!(
+            self.package.item(child_owner).map(|item| &item.kind),
+            Some(ItemKind::Trait(_))
+        ) {
+            return Ok(None);
+        }
+        let initial_args: Vec<_> = self
+            .type_parameters
+            .get(&child_owner)
+            .into_iter()
+            .flatten()
+            .map(|parameter| Term::Rigid {
+                declaration: *parameter,
+                sort: self
+                    .trait_input_domain(*parameter)
+                    .as_ref()
+                    .map_or(Sort::Type, Sort::of_comptime_domain),
+            })
+            .collect();
+        let mut pending = vec![(child_decl, initial_args)];
+        let mut seen = BTreeSet::new();
+        while let Some((cur_decl, cur_args)) = pending.pop() {
+            if !seen.insert(cur_decl) {
+                continue;
+            }
+            if seen.len() > 1024 {
+                return Err(error(span, "trait supertrait search budget exhausted"));
+            }
+            let (cur_params, raw_parents): (Vec<DeclarationId>, Vec<n::InterfaceInstance>) =
+                if let Some(contract) = self.checked_traits.by_id(cur_decl) {
+                    (
+                        contract.type_parameters.clone(),
+                        contract
+                            .parents
+                            .iter()
+                            .map(|p| n::InterfaceInstance {
+                                declaration: p.declaration,
+                                arguments: p.arguments.clone(),
+                            })
+                            .collect(),
+                    )
+                } else if let Some(cur_owner) = self.source_declarations.owner(cur_decl)
+                    && let Some(ItemKind::Trait(def)) =
+                        self.package.item(cur_owner).map(|item| &item.kind)
+                {
+                    let super_traits = def.super_traits;
+                    let params = self
+                        .type_parameters
+                        .get(&cur_owner)
+                        .cloned()
+                        .unwrap_or_default();
+                    let parents = if let Some(super_expr) = super_traits {
+                        let saved_owner = self.signature_owner;
+                        let def_ctx = self.definition_context(cur_owner);
+                        let saved_context = std::mem::replace(&mut self.context, def_ctx);
+                        self.signature_owner = Some(cur_owner);
+                        let res = self.parent_interfaces(super_expr);
+                        self.signature_owner = saved_owner;
+                        self.context = saved_context;
+                        res?
+                    } else {
+                        Vec::new()
+                    };
+                    (params, parents)
+                } else {
+                    continue;
+                };
+            for parent in raw_parents {
+                let substituted_args = if !cur_params.is_empty() && cur_params.len() == cur_args.len() {
+                    parent
+                        .arguments
+                        .iter()
+                        .map(|arg| self.instantiate_input_types(arg, &cur_params, &cur_args, span))
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    parent.arguments
+                };
+                if parent.declaration == target_decl {
+                    return Ok(Some(n::InterfaceInstance {
+                        declaration: parent.declaration,
+                        arguments: substituted_args,
+                    }));
+                }
+                pending.push((parent.declaration, substituted_args));
+            }
+        }
+        Ok(None)
     }
 }
 
