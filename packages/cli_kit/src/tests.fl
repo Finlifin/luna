@@ -10,7 +10,7 @@ fn assert_true(cond: bool) {
     assumes cond;
 }
 
-fn decode_gnu_arg(raw: str) -> ![CliErr, AllocErr] T
+fn decode_gnu_arg(raw: str) -> !CliErr T
 where
     T: Type,
     requires T :- ArgValue<.gnu>,

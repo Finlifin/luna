@@ -1,6 +1,6 @@
 use std.prelude.*;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator};
 use std.string.String;
 use cli.{ArgDescriptor, ArgValue, CliErr};
 use args.{ok_alloc, str_raw_addr, string_eq_bytes};
@@ -545,7 +545,7 @@ pub newtype CliU64 = u64;
 pub newtype CliBool = bool;
 
 impl ArgValue<.gnu> for CliI64 {
-    fn parse_arg_value(raw: str) -> ![CliErr, AllocErr] Self
+    fn parse_arg_value(raw: str) -> !DecideAllocErr(allocator) !CliErr Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -557,7 +557,7 @@ impl ArgValue<.gnu> for CliI64 {
 }
 
 impl ArgValue<.gnu> for CliU64 {
-    fn parse_arg_value(raw: str) -> ![CliErr, AllocErr] Self
+    fn parse_arg_value(raw: str) -> !DecideAllocErr(allocator) !CliErr Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -569,7 +569,7 @@ impl ArgValue<.gnu> for CliU64 {
 }
 
 impl ArgValue<.gnu> for CliBool {
-    fn parse_arg_value(raw: str) -> ![CliErr, AllocErr] Self
+    fn parse_arg_value(raw: str) -> !DecideAllocErr(allocator) !CliErr Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,

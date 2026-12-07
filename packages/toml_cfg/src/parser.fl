@@ -614,7 +614,7 @@ where
 }
 
 impl:toml_config_load ConfigLoad<.toml> for TomlDoc {
-    fn load_config(bytes: Slice<u8>) -> ![ConfigErr, AllocErr] Self
+    fn load_config(bytes: Slice<u8>) -> !DecideAllocErr(allocator) !ConfigErr Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
