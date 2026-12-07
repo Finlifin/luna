@@ -14,5 +14,10 @@ pub const PACKAGE = {
             version: "^0.1.0",
             path: "../../ecosystem/numerics",
         },
+        simd: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../simd",
+        },
     },
 }

@@ -1,22 +1,21 @@
-use std.prelude.*;
-use builtin.math;
-use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator};
-use numerics.NumericErr;
-use complex.Complex;
-
 {-
-    Iterative Radix-2 Cooley-Tukey Fast Fourier Transform (FFT & IFFT) powered
-    by hardware `builtin.math.{sin, cos, sqrt}` intrinsics, plus descriptive
-    statistics (`mean`, `variance`, `std_dev`, `median`).
+    Iterative Radix-2 Cooley-Tukey Fast Fourier Transform (FFT & IFFT) and
+    SIMD-accelerated descriptive statistics (`mean`, `variance`, `std_dev`, `median`).
 -}
+use builtin.math;
+use complex.Complex;
+use numerics.NumericErr;
+use simd_kernels.{sum_f64_raw, sum_sq_diff_f64_raw}
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
 
 pub const PI: f64 = 3.14159265358979323846f64;
 pub const TAU: f64 = 6.28318530717958647692f64;
 
 pure fn usize_to_f64(v: usize) -> f64 {
     let v64: u64 = v.as(u64);
-    let hi: u32 = v64.wrapping_shr(32)'bitvec[0..32].as(u32);
+    let hi: u32 = v64.wrapping_shr(32u32)'bitvec[0..32].as(u32);
     let lo: u32 = v64'bitvec[0..32].as(u32);
     hi.as(f64) * 4294967296.0f64 + lo.as(f64)
 }
@@ -31,16 +30,11 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     let n = input.len();
-    if n == 0usize or (not n.is_power_of_two()) {
+    if n == 0usize or not n.is_power_of_two() {
         return error NumericErr.DimensionMismatch;
     }
     var buf = Vec<Complex, .A = A, .allocator = allocator>.with_capacity(n)!;
-    var ci: usize = 0usize;
-    while ci < n {
-        let v = input.get(ci) match { x? => x, null => Complex.zero() };
-        buf.ref.push(v)!;
-        ci = ci + 1usize;
-    }
+    buf.ref.extend_from_slice(input)!;
     if n == 1usize {
         return buf;
     }
@@ -49,23 +43,23 @@ where
     var j: usize = 0usize;
     var i: usize = 1usize;
     while i < n {
-        var bit = n / 2;
+        var bit = n.wrapping_shr(1u32);
         while j >= bit and bit > 0usize {
-            j = j - bit;
-            bit = bit / 2;
+            j = j.wrapping_sub(bit);
+            bit = bit.wrapping_shr(1u32);
         }
-        j = j + bit;
+        j = j.wrapping_add(bit);
         if i < j {
             let _ = buf.ref.swap(i, j);
         }
-        i = i + 1usize;
+        i = i.wrapping_add(1usize);
     }
 
     -- Iterative Cooley-Tukey butterfly stages
     let sign: f64 = if inverse { 1.0f64 } else { -1.0f64 };
     var len: usize = 2usize;
     while len <= n {
-        let half = len / 2;
+        let half = len.wrapping_shr(1u32);
         let angle = sign * TAU / usize_to_f64(len);
         let w_len = Complex.new(math.cos(angle), math.sin(angle));
 
@@ -74,17 +68,17 @@ where
             var w = Complex.one();
             var k: usize = 0usize;
             while k < half {
-                let u = buf.ref.get(start + k) match { x? => x, null => Complex.zero() };
-                let t = buf.ref.get(start + k + half) match { x? => x, null => Complex.zero() };
+                let u = buf.ref.get(start.wrapping_add(k)) match { x? => x, null => Complex.zero() };
+                let t = buf.ref.get(start.wrapping_add(k).wrapping_add(half)) match { x? => x, null => Complex.zero() };
                 let wt = w.mul(t);
-                let _ = buf.ref.set(start + k, u.add(wt));
-                let _ = buf.ref.set(start + k + half, u.sub(wt));
+                let _ = buf.ref.set(start.wrapping_add(k), u.add(wt));
+                let _ = buf.ref.set(start.wrapping_add(k).wrapping_add(half), u.sub(wt));
                 w = w.mul(w_len);
-                k = k + 1usize;
+                k = k.wrapping_add(1usize);
             }
-            start = start + len;
+            start = start.wrapping_add(len);
         }
-        len = len * 2usize;
+        len = len.wrapping_shl(1u32);
     }
 
     if inverse {
@@ -93,7 +87,7 @@ where
         while si < n {
             let v = buf.ref.get(si) match { x? => x, null => Complex.zero() };
             let _ = buf.ref.set(si, v.scale(inv_n));
-            si = si + 1usize;
+            si = si.wrapping_add(1usize);
         }
     }
     buf
@@ -135,7 +129,7 @@ where
     while i < n {
         let s = samples.get(i) match { v? => v, null => 0.0f64 };
         cbuf.ref.push(Complex.from_real(s))!;
-        i = i + 1usize;
+        i = i.wrapping_add(1usize);
     }
     fft<.A = A, .allocator = allocator>(cbuf.ref.as_slice())
 }
@@ -154,27 +148,19 @@ where
     while i < n {
         let c = bins.get(i) match { v? => v, null => Complex.zero() };
         mags.ref.push(c.abs())!;
-        i = i + 1usize;
+        i = i.wrapping_add(1usize);
     }
     mags
 }
 
-{-
-    Descriptive statistics over `Slice<f64>`.
--}
+-- SIMD-accelerated descriptive statistics over `Slice<f64>`.
 pub fn mean(data: Slice<f64>) -> !NumericErr f64 {
     let n = data.len();
     if n == 0usize {
         return error NumericErr.DomainError;
     }
-    var sum = 0.0f64;
-    var i: usize = 0usize;
-    while i < n {
-        let v = data.get(i) match { x? => x, null => 0.0f64 };
-        sum = sum + v;
-        i = i + 1usize;
-    }
-    sum / usize_to_f64(n)
+    var sd = data;
+    unsafe { sum_f64_raw(sd.ref.as_addr(), n) / usize_to_f64(n) }
 }
 
 pub fn variance(data: Slice<f64>, .sample: bool = false) -> !NumericErr f64 {
@@ -183,21 +169,14 @@ pub fn variance(data: Slice<f64>, .sample: bool = false) -> !NumericErr f64 {
         return error NumericErr.DomainError;
     }
     let mu = mean(data)!;
-    var acc = 0.0f64;
-    var i: usize = 0usize;
-    while i < n {
-        let v = data.get(i) match { x? => x, null => 0.0f64 };
-        let d = v - mu;
-        acc = acc + d * d;
-        i = i + 1usize;
-    }
-    let denom = if sample { usize_to_f64(n - 1usize) } else { usize_to_f64(n) };
+    var sd = data;
+    let acc = unsafe { sum_sq_diff_f64_raw(sd.ref.as_addr(), mu, n) };
+    let denom = if sample { usize_to_f64(n.wrapping_sub(1usize)) } else { usize_to_f64(n) };
     acc / denom
 }
 
 pub fn std_dev(data: Slice<f64>, .sample: bool = false) -> !NumericErr f64 {
-    let v = variance(data, .sample = sample)!;
-    math.sqrt(v)
+    math.sqrt(variance(data, .sample = sample)!)
 }
 
 pub fn median(
@@ -220,31 +199,28 @@ where
             return error NumericErr.DomainError;
         }
         sorted.ref.push(v)!;
-        i = i + 1usize;
+        i = i.wrapping_add(1usize);
     }
-    -- Insertion sort for exact deterministic median (O(n log n) or O(n^2) for stats arrays)
     var k: usize = 1usize;
     while k < n {
         let key = sorted.ref.get(k) match { x? => x, null => 0.0f64 };
         var j = k;
         while j > 0usize {
-            let prev = sorted.ref.get(j - 1usize) match { x? => x, null => 0.0f64 };
-            if prev > key {
-                let _ = sorted.ref.set(j, prev);
-                j = j - 1usize;
-            } else {
+            let prev = sorted.ref.get(j.wrapping_sub(1usize)) match { x? => x, null => 0.0f64 };
+            if prev <= key {
                 break;
             }
+            let _ = sorted.ref.set(j, prev);
+            j = j.wrapping_sub(1usize);
         }
         let _ = sorted.ref.set(j, key);
-        k = k + 1usize;
+        k = k.wrapping_add(1usize);
     }
-    let mid = n / 2;
-    if (n % 2) == 1usize {
-        sorted.ref.get(mid) match { x? => x, null => 0.0f64 }
-    } else {
-        let a = sorted.ref.get(mid - 1usize) match { x? => x, null => 0.0f64 };
-        let b = sorted.ref.get(mid) match { x? => x, null => 0.0f64 };
-        (a + b) * 0.5f64
+    let mid = n.wrapping_shr(1u32);
+    if (n'bitvec and 1usize'bitvec).as(usize) == 1usize {
+        return sorted.ref.get(mid) match { x? => x, null => 0.0f64 };
     }
+    let a = sorted.ref.get(mid.wrapping_sub(1usize)) match { x? => x, null => 0.0f64 };
+    let b = sorted.ref.get(mid) match { x? => x, null => 0.0f64 };
+    (a + b) * 0.5f64
 }

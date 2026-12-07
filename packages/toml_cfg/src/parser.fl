@@ -1,0 +1,631 @@
+{-
+    SIMD-accelerated TOML v1.0 recursive-descent parser with zero-temp-alloc
+    span keys, fast clean-string slicing, and Tier 2 `ConfigLoad<.toml>`.
+-}
+use builtin.mem as raw_mem;
+use config.{ConfigErr, ConfigLoad}
+use dom.TomlDoc;
+use errors.TomlErr;
+use lexer.{
+    is_toml_ws,
+    parse_basic_string_into,
+    parse_multiline_literal_into,
+    parse_toml_decimal_int,
+    parse_toml_float,
+    parse_toml_prefixed_int,
+    scan_clean_basic_string,
+    scan_clean_literal_string,
+}
+use scan_simd.{find_byte_from, is_bare_key_lut, str_raw_addr}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
+use std.prelude.*;
+use types.{TomlNode, TomlNodeId, TomlSpan, TomlTableData}
+
+struct TomlCursor {
+    input: str,
+    base: usize,
+    pos: usize,
+    len: usize,
+}
+
+impl AsCell for TomlCursor {
+    spec fn as_cell(self) -> MemoryView {
+        self.input
+    }
+}
+
+impl TomlCursor {
+    fn new(input: str) -> &input Self {
+        TomlCursor {
+            input: input,
+            base: str_raw_addr(input),
+            pos: 0usize,
+            len: input.len(),
+        }
+    }
+
+    fn peek(*self) -> ?u8 {
+        let p = self.pos.*;
+        if p >= self.len.* { null } else { unsafe { raw_mem.raw_read<u8>(self.base.*.wrapping_add(p)) } }
+    }
+
+    fn peek_at(*self, offset: usize) -> ?u8 {
+        let p = self.pos.*.wrapping_add(offset);
+        if p >= self.len.* { null } else { unsafe { raw_mem.raw_read<u8>(self.base.*.wrapping_add(p)) } }
+    }
+
+    fn advance(*self, n: usize) {
+        self.pos.* = self.pos.*.wrapping_add(n);
+    }
+
+    fn skip_hws(*self) {
+        let base = self.base.*;
+        let len = self.len.*;
+        var p = self.pos.*;
+        while p < len and is_toml_ws(unsafe { raw_mem.raw_read<u8>(base.wrapping_add(p)) }) {
+            p = p.wrapping_add(1usize);
+        }
+        self.pos.* = p;
+    }
+
+    fn skip_comment(*self) {
+        if self.peek() matches 35u8? {
+            self.pos.* = unsafe { find_byte_from(self.base.*, self.pos.*, self.len.*, 10u8) };
+        }
+    }
+
+    fn skip_ws_and_comments(*self) {
+        while self.pos.* < self.len.* {
+            self.skip_hws();
+            let b = self.peek() match { v? => v, null => break };
+            if b == 35u8 {
+                self.skip_comment();
+            } else if b == 10u8 or b == 13u8 {
+                self.advance(1usize);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn expect_line_end(*self) -> !TomlErr void {
+        self.skip_hws();
+        self.skip_comment();
+        let b = self.peek() match { v? => v, null => return };
+        if b == 10u8 {
+            self.advance(1usize);
+            return;
+        }
+        if b == 13u8 {
+            self.advance(1usize);
+            if self.peek() matches 10u8? {
+                self.advance(1usize);
+            }
+            return;
+        }
+        error TomlErr.SyntaxError
+    }
+}
+
+-- Parses a string literal (basic/literal, single/multiline) directly into `doc.string_slab`
+-- without temporary `String` allocations on the clean single-line fast path.
+fn parse_string_to_span(
+    cur: *TomlCursor,
+    doc: *TomlDoc<.A = A, .allocator = alloc>,
+    quote_byte: u8,
+    allow_multiline: bool,
+) -> ![AllocErr, TomlErr] TomlSpan
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let p1 = cur.peek_at(1usize) match { v? => v == quote_byte, null => false };
+    let p2 = cur.peek_at(2usize) match { v? => v == quote_byte, null => false };
+    let is_ml = allow_multiline and p1 and p2;
+    let start = cur.pos.*.wrapping_add(if is_ml { 3usize } else { 1usize });
+    let base = cur.base.*;
+    let len = cur.len.*;
+
+    if not is_ml {
+        if quote_byte == 39u8 {
+            let (end_c, next_p) = scan_clean_literal_string(base, start, len)!;
+            cur.pos.* = next_p;
+            let raw = cur.input.*.slice(start.as(u64), end_c.as(u64)) match {
+                s? => s,
+                null => return error TomlErr.InvalidString,
+            };
+            return doc.push_string_slice(raw)!;
+        }
+        -- Fast path for single-line basic string with zero escapes
+        scan_clean_basic_string(base, start, len) match {
+            pair? => {
+                let (end_c, next_p) = pair;
+                cur.pos.* = next_p;
+                let raw = cur.input.*.slice(start.as(u64), end_c.as(u64)) match {
+                    s? => s,
+                    null => return error TomlErr.InvalidString,
+                };
+                return doc.push_string_slice(raw)!;
+            },
+            null => {},
+        }
+    }
+
+    -- Slow path: escaped or multiline string into temporary byte buffer -> push directly into slab
+    var buf = Vec<u8, .A = A, .allocator = alloc>.new();
+    let next_p = if quote_byte == 34u8 {
+        parse_basic_string_into<A, alloc>(base, start, len, is_ml, buf.ref)!
+    } else {
+        parse_multiline_literal_into<A, alloc>(base, start, len, buf.ref)!
+    };
+    cur.pos.* = next_p;
+    doc.push_utf8_bytes(buf.ref.as_slice())
+}
+
+fn parse_key_segment_span(
+    cur: *TomlCursor,
+    doc: *TomlDoc<.A = A, .allocator = alloc>,
+) -> ![AllocErr, TomlErr] TomlSpan
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    cur.skip_hws();
+    let b = cur.peek() match { v? => v, null => return error TomlErr.InvalidKey };
+    if b == 34u8 or b == 39u8 {
+        return parse_string_to_span(cur, doc, b, false);
+    }
+    let start = cur.pos.*;
+    let base = cur.base.*;
+    let len = cur.len.*;
+    var p = start;
+    while p < len and is_bare_key_lut(unsafe { raw_mem.raw_read<u8>(base.wrapping_add(p)) }) {
+        p = p.wrapping_add(1usize);
+    }
+    if p == start {
+        return error TomlErr.InvalidKey;
+    }
+    let slice = cur.input.*.slice(start.as(u64), p.as(u64)) match {
+        s? => s,
+        null => return error TomlErr.InvalidKey,
+    };
+    cur.pos.* = p;
+    doc.push_string_slice(slice)!
+}
+
+fn parse_dotted_key(
+    cur: *TomlCursor,
+    doc: *TomlDoc<.A = A, .allocator = alloc>,
+) -> ![AllocErr, TomlErr] Vec<TomlSpan, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var spans = Vec<TomlSpan, .A = A, .allocator = alloc>.new();
+    while true {
+        let sp = parse_key_segment_span(cur, doc)!;
+        spans.ref.push(sp)!;
+        cur.skip_hws();
+        if cur.peek() matches 46u8? {
+            cur.advance(1usize);
+        } else {
+            break;
+        }
+    }
+    spans
+}
+
+fn descend_existing_node(
+    doc: *TomlDoc<.A = A, .allocator = alloc>,
+    next_id: TomlNodeId,
+) -> !TomlErr TomlNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = doc.node(next_id) match { v? => v, null => return error TomlErr.TypeConflict };
+    n match {
+        .table_val(tid) => {
+            let td = doc.table_data_at(tid) match { t? => t, null => return error TomlErr.TypeConflict };
+            if td.is_inline() {
+                return error TomlErr.TypeConflict;
+            }
+            next_id
+        },
+        .array_val(aid) => {
+            let ad = doc.array_data_at(aid) match { a? => a, null => return error TomlErr.TypeConflict };
+            if not ad.is_array_of_tables() {
+                return error TomlErr.TypeConflict;
+            }
+            doc.array_last(next_id) match { last? => last, null => error TomlErr.TypeConflict }
+        },
+        _ => error TomlErr.TypeConflict,
+    }
+}
+
+fn descend_or_create_table(
+    doc: *TomlDoc<.A = A, .allocator = alloc>,
+    start_table: TomlNodeId,
+    keys: Slice<TomlSpan>,
+    count: usize,
+) -> ![AllocErr, TomlErr] TomlNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var cur = start_table;
+    var i: usize = 0usize;
+    while i < count {
+        let sp = keys.get(i) match { s? => s, null => return error TomlErr.InvalidKey };
+        cur = doc.table_get_span(cur, sp) match {
+            next_id? => descend_existing_node(doc, next_id)!,
+            null => {
+                let new_tbl = doc.alloc_table(false, false)!;
+                doc.table_insert_span(cur, sp, new_tbl, false)!;
+                new_tbl
+            },
+        };
+        i = i.wrapping_add(1usize);
+    }
+    cur
+}
+
+pure fn is_bare_value_delim(b: u8) -> bool {
+    b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8
+        or b == 35u8 or b == 44u8 or b == 93u8 or b == 125u8
+}
+
+fn has_float_marker(raw: str) -> bool {
+    let base = str_raw_addr(raw);
+    let len = raw.len();
+    var i: usize = 0usize;
+    while i < len {
+        let b = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(i)) };
+        if b == 46u8 or b == 101u8 or b == 69u8 {
+            return true;
+        }
+        i = i.wrapping_add(1usize);
+    }
+    false
+}
+
+fn parse_bare_scalar(
+    cur: *TomlCursor,
+    doc: *TomlDoc<.A = A, .allocator = alloc>,
+) -> ![AllocErr, TomlErr] TomlNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let start = cur.pos.*;
+    let base = cur.base.*;
+    let len = cur.len.*;
+    var p = start;
+    while p < len and not is_bare_value_delim(unsafe { raw_mem.raw_read<u8>(base.wrapping_add(p)) }) {
+        p = p.wrapping_add(1usize);
+    }
+    if p == start {
+        return error TomlErr.SyntaxError;
+    }
+    let raw = cur.input.*.slice(start.as(u64), p.as(u64)) match {
+        s? => s,
+        null => return error TomlErr.SyntaxError,
+    };
+    cur.pos.* = p;
+
+    if raw == "true" { return doc.push_node(TomlNode.bool_val(true)); }
+    if raw == "false" { return doc.push_node(TomlNode.bool_val(false)); }
+    if raw == "inf" or raw == "+inf" or raw == "-inf" or raw == "nan" or raw == "+nan" or raw == "-nan" {
+        return doc.push_node(TomlNode.float_val(parse_toml_float<A, alloc>(raw)!));
+    }
+
+    let rlen = raw.len();
+    if rlen >= 2usize and unsafe { raw_mem.raw_read<u8>(base.wrapping_add(start)) } == 48u8 {
+        let c1 = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(start.wrapping_add(1usize))) };
+        if c1 == 120u8 { return doc.push_node(TomlNode.int_val(parse_toml_prefixed_int(raw, 16u64)!)); }
+        if c1 == 111u8 { return doc.push_node(TomlNode.int_val(parse_toml_prefixed_int(raw, 8u64)!)); }
+        if c1 == 98u8 { return doc.push_node(TomlNode.int_val(parse_toml_prefixed_int(raw, 2u64)!)); }
+    }
+    if has_float_marker(raw) {
+        return doc.push_node(TomlNode.float_val(parse_toml_float<A, alloc>(raw)!));
+    }
+    doc.push_node(TomlNode.int_val(parse_toml_decimal_int(raw)!))
+}
+
+fn parse_array_value(
+    cur: *TomlCursor,
+    doc: *TomlDoc<.A = A, .allocator = alloc>,
+    depth: usize,
+) -> ![AllocErr, TomlErr] TomlNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    cur.advance(1usize);
+    let arr_id = doc.alloc_array(false)!;
+    while true {
+        cur.skip_ws_and_comments();
+        if cur.peek() matches 93u8? {
+            cur.advance(1usize);
+            return arr_id;
+        }
+        let item = parse_toml_value(cur, doc, depth.wrapping_add(1usize))!;
+        doc.array_push(arr_id, item)!;
+        cur.skip_ws_and_comments();
+        let sep = cur.peek() match { v? => v, null => return error TomlErr.UnexpectedEof };
+        if sep == 44u8 {
+            cur.advance(1usize);
+        } else if sep == 93u8 {
+            cur.advance(1usize);
+            return arr_id;
+        } else {
+            return error TomlErr.SyntaxError;
+        }
+    }
+    arr_id
+}
+
+fn parse_inline_table(
+    cur: *TomlCursor,
+    doc: *TomlDoc<.A = A, .allocator = alloc>,
+    depth: usize,
+) -> ![AllocErr, TomlErr] TomlNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    cur.advance(1usize);
+    let tbl_id = doc.alloc_table(true, true)!;
+    cur.skip_hws();
+    if cur.peek() matches 125u8? {
+        cur.advance(1usize);
+        return tbl_id;
+    }
+    while true {
+        let keys = parse_dotted_key(cur, doc)!;
+        cur.skip_hws();
+        if not (cur.peek() matches 61u8?) {
+            return error TomlErr.SyntaxError;
+        }
+        cur.advance(1usize);
+        let val = parse_toml_value(cur, doc, depth.wrapping_add(1usize))!;
+        let klen = keys.ref.len();
+        let target = descend_or_create_table(doc, tbl_id, keys.ref.as_slice(), klen.wrapping_sub(1usize))!;
+        let last_sp = keys.ref.get(klen.wrapping_sub(1usize)) match {
+            s? => s,
+            null => return error TomlErr.InvalidKey,
+        };
+        doc.table_insert_span(target, last_sp, val, false)!;
+
+        cur.skip_hws();
+        let sep = cur.peek() match { v? => v, null => return error TomlErr.UnexpectedEof };
+        if sep == 44u8 {
+            cur.advance(1usize);
+        } else if sep == 125u8 {
+            cur.advance(1usize);
+            return tbl_id;
+        } else {
+            return error TomlErr.SyntaxError;
+        }
+    }
+    tbl_id
+}
+
+fn parse_toml_value(
+    cur: *TomlCursor,
+    doc: *TomlDoc<.A = A, .allocator = alloc>,
+    depth: usize,
+) -> ![AllocErr, TomlErr] TomlNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if depth > 64usize {
+        return error TomlErr.DepthLimitExceeded;
+    }
+    cur.skip_hws();
+    let b = cur.peek() match { v? => v, null => return error TomlErr.UnexpectedEof };
+    if b == 34u8 or b == 39u8 {
+        let sp = parse_string_to_span(cur, doc, b, true)!;
+        return doc.push_node(TomlNode.string_val(sp));
+    }
+    if b == 91u8 {
+        return parse_array_value(cur, doc, depth);
+    }
+    if b == 123u8 {
+        return parse_inline_table(cur, doc, depth);
+    }
+    parse_bare_scalar(cur, doc)
+}
+
+fn open_aot_section(
+    doc: *TomlDoc<.A = A, .allocator = alloc>,
+    parent: TomlNodeId,
+    last_sp: TomlSpan,
+) -> ![AllocErr, TomlErr] TomlNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let arr_id = doc.table_get_span(parent, last_sp) match {
+        id? => {
+            let n = doc.node(id) match { v? => v, null => return error TomlErr.TypeConflict };
+            let aid = n match { .array_val(a) => a, _ => return error TomlErr.TypeConflict };
+            let ad = doc.array_data_at(aid) match { a? => a, null => return error TomlErr.TypeConflict };
+            if not ad.is_array_of_tables() {
+                return error TomlErr.TypeConflict;
+            }
+            id
+        },
+        null => {
+            let created = doc.alloc_array(true)!;
+            doc.table_insert_span(parent, last_sp, created, false)!;
+            created
+        },
+    };
+    let elem_tbl = doc.alloc_table(false, true)!;
+    doc.array_push(arr_id, elem_tbl)!;
+    elem_tbl
+}
+
+fn open_table_section(
+    doc: *TomlDoc<.A = A, .allocator = alloc>,
+    parent: TomlNodeId,
+    last_sp: TomlSpan,
+) -> ![AllocErr, TomlErr] TomlNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    doc.table_get_span(parent, last_sp) match {
+        id? => {
+            let n = doc.node(id) match { v? => v, null => return error TomlErr.TypeConflict };
+            let tid = n match { .table_val(t) => t, _ => return error TomlErr.TypeConflict };
+            let td = doc.table_data_at(tid) match { t? => t, null => return error TomlErr.TypeConflict };
+            if td.is_inline() or td.defined_explicitly() {
+                return error TomlErr.DuplicateKey;
+            }
+            doc.set_table_data(tid, TomlTableData.new(td.head(), td.tail(), td.count(), false, true));
+            id
+        },
+        null => {
+            let new_tbl = doc.alloc_table(false, true)!;
+            doc.table_insert_span(parent, last_sp, new_tbl, false)!;
+            new_tbl
+        },
+    }
+}
+
+fn parse_section_header(
+    cur: *TomlCursor,
+    doc: *TomlDoc<.A = A, .allocator = alloc>,
+) -> ![AllocErr, TomlErr] TomlNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let is_aot = cur.peek_at(1usize) matches 91u8?;
+    cur.advance(if is_aot { 2usize } else { 1usize });
+    let keys = parse_dotted_key(cur, doc)!;
+    cur.skip_hws();
+    if not (cur.peek() matches 93u8?) {
+        return error TomlErr.SyntaxError;
+    }
+    cur.advance(1usize);
+    if is_aot {
+        if not (cur.peek() matches 93u8?) {
+            return error TomlErr.SyntaxError;
+        }
+        cur.advance(1usize);
+    }
+    cur.expect_line_end()!;
+
+    let klen = keys.ref.len();
+    let parent = descend_or_create_table(
+        doc,
+        doc.root_id(),
+        keys.ref.as_slice(),
+        klen.wrapping_sub(1usize),
+    )!;
+    let last_sp = keys.ref.get(klen.wrapping_sub(1usize)) match {
+        s? => s,
+        null => return error TomlErr.InvalidKey,
+    };
+    if is_aot {
+        open_aot_section(doc, parent, last_sp)
+    } else {
+        open_table_section(doc, parent, last_sp)
+    }
+}
+
+pub fn parse_toml_alloc(
+    input: str,
+) -> ![AllocErr, TomlErr] TomlDoc<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var out_doc = TomlDoc<.A = A, .allocator = allocator>.new_with_hint(input.len())!;
+    var cur = TomlCursor.new(input);
+    var current_table = out_doc.ref.root_id();
+
+    while true {
+        cur.ref.skip_ws_and_comments();
+        let b = cur.ref.peek() match { v? => v, null => break };
+        if b == 91u8 {
+            current_table = parse_section_header(cur.ref, out_doc.ref)!;
+            continue;
+        }
+        let keys = parse_dotted_key(cur.ref, out_doc.ref)!;
+        cur.ref.skip_hws();
+        if not (cur.ref.peek() matches 61u8?) {
+            return error TomlErr.SyntaxError;
+        }
+        cur.ref.advance(1usize);
+        let val = parse_toml_value(cur.ref, out_doc.ref, 0usize)!;
+        cur.ref.expect_line_end()!;
+
+        let klen = keys.ref.len();
+        let target = descend_or_create_table(
+            out_doc.ref,
+            current_table,
+            keys.ref.as_slice(),
+            klen.wrapping_sub(1usize),
+        )!;
+        let last_sp = keys.ref.get(klen.wrapping_sub(1usize)) match {
+            s? => s,
+            null => return error TomlErr.InvalidKey,
+        };
+        out_doc.ref.table_insert_span(target, last_sp, val, false)!;
+    }
+
+    out_doc
+}
+
+pub fn parse_toml(
+    input: str,
+) -> !DecideAllocErr(allocator) !TomlErr TomlDoc<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        parse_toml_alloc<.A = A, .allocator = allocator>(input)! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+    } else {
+        parse_toml_alloc<.A = A, .allocator = allocator>(input)
+    }
+}
+
+impl:toml_config_load ConfigLoad<.toml> for TomlDoc {
+    fn load_config(bytes: Slice<u8>) -> ![ConfigErr, AllocErr] Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        var tmp = bytes;
+        let text = builtin.text.from_utf8(tmp.ref)! {
+            _ => return error ConfigErr.ParseFailed,
+        };
+        parse_toml(text)! {
+            e => error e.to_config_err(),
+        }
+    }
+}

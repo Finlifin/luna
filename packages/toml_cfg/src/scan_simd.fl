@@ -1,0 +1,185 @@
+{-
+    SIMD/SWAR byte scanners and 256-byte LUTs for TOML v1.0 lexing and parsing.
+-}
+use builtin.math;
+use builtin.mem as raw_mem;
+use simd;
+use std.asm.X86;
+use std.prelude.*;
+
+pub fn str_raw_addr(text: str) -> usize {
+    if text.byte_length() == 0u64 {
+        return 0usize;
+    }
+    var local_s = text;
+    unsafe { raw_mem.raw_read<usize>(raw_mem.ptr_addr(local_s.ref)) }
+}
+
+pub unsafe fn find_byte_from(base: usize, start: usize, len: usize, needle: u8) -> usize {
+    if start >= len {
+        return len;
+    }
+    let rel = simd.bytes.find_byte(base.wrapping_add(start), len.wrapping_sub(start), needle);
+    start.wrapping_add(rel)
+}
+
+-- Scans `base[start..len]` for TOML basic-string stops: `"` (0x22), `\` (0x5C), or `< 0x20`.
+-- Reuses `simd.bytes.find_json_escape` (AVX-512BW / AVX2 / SSE2 + scalar fallback), which
+-- matches the exact same `{< 0x20, '"', '\\'}` byte class!
+pub unsafe fn find_basic_str_stop(base: usize, start: usize, len: usize) -> usize {
+    if start >= len {
+        return len;
+    }
+    let rel = simd.bytes.find_json_escape(base.wrapping_add(start), len.wrapping_sub(start));
+    start.wrapping_add(rel)
+}
+
+pure fn swar_eq_mask(word: u64, byte: u8) -> u64 {
+    let spread = byte.as(u64).wrapping_mul(0x0101_0101_0101_0101u64);
+    let x = math.bit_xor(word, spread);
+    let lo = x.wrapping_sub(0x0101_0101_0101_0101u64);
+    let inv = math.bit_xor(x, 0xFFFF_FFFF_FFFF_FFFFu64);
+    math.bit_and(math.bit_and(lo, inv), 0x8080_8080_8080_8080u64)
+}
+
+fn tz64_usize(m: u64) -> usize {
+    inline if simd.x86.has_bmi1() {
+        unsafe { X86.bmi1.tzcnt64'intrinsic(m).as(u64)'bitvec[0..32].as(u32).as(usize) }
+    } else {
+        m.trailing_zeros().as(usize)
+    }
+}
+
+-- Scans `base[start..len]` for literal-string stop bytes: `'` (39), `\n` (10), `\r` (13).
+pub unsafe fn find_literal_str_stop(base: usize, start: usize, len: usize) -> usize {
+    var i = start;
+
+    inline if simd.x86.has_avx512bw() {
+        if i.wrapping_add(64usize) <= len {
+            let v_sq = X86.avx512.splat_epi8'intrinsic(39u8).as(Array<u8, 64>);
+            let v_lf = X86.avx512.splat_epi8'intrinsic(10u8).as(Array<u8, 64>);
+            let v_cr = X86.avx512.splat_epi8'intrinsic(13u8).as(Array<u8, 64>);
+            while i.wrapping_add(64usize) <= len {
+                let chunk = X86.avx512.loadu_512'intrinsic(base.wrapping_add(i)).as(Array<u8, 64>);
+                let m0 = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_sq).as(u64);
+                let m1 = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_lf).as(u64);
+                let m2 = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_cr).as(u64);
+                let m = math.bit_or(math.bit_or(m0, m1), m2);
+                if m != 0u64 {
+                    return i.wrapping_add(tz64_usize(m));
+                }
+                i = i.wrapping_add(64usize);
+            }
+        }
+    }
+
+    inline if simd.x86.has_avx2() {
+        if i.wrapping_add(32usize) <= len {
+            let v_sq = X86.avx2.splat_epi8'intrinsic(39u8).as(Array<u8, 32>);
+            let v_lf = X86.avx2.splat_epi8'intrinsic(10u8).as(Array<u8, 32>);
+            let v_cr = X86.avx2.splat_epi8'intrinsic(13u8).as(Array<u8, 32>);
+            while i.wrapping_add(32usize) <= len {
+                let chunk = X86.avx2.loadu_256'intrinsic(base.wrapping_add(i)).as(Array<u8, 32>);
+                let e0 = X86.avx2.vpcmpeqb'intrinsic(chunk, v_sq).as(Array<u8, 32>);
+                let e1 = X86.avx2.vpcmpeqb'intrinsic(chunk, v_lf).as(Array<u8, 32>);
+                let e2 = X86.avx2.vpcmpeqb'intrinsic(chunk, v_cr).as(Array<u8, 32>);
+                let hit = X86.avx2.vpor'intrinsic(X86.avx2.vpor'intrinsic(e0, e1).as(Array<u8, 32>), e2).as(Array<u8, 32>);
+                let m = X86.avx2.vpmovmskb'intrinsic(hit).as(u32);
+                if m != 0u32 {
+                    return i.wrapping_add(m.trailing_zeros().as(usize));
+                }
+                i = i.wrapping_add(32usize);
+            }
+        }
+    }
+
+    while i.wrapping_add(8usize) <= len {
+        let w = raw_mem.raw_read_unaligned<u64>(base.wrapping_add(i));
+        let m = math.bit_or(
+            math.bit_or(swar_eq_mask(w, 39u8), swar_eq_mask(w, 10u8)),
+            swar_eq_mask(w, 13u8),
+        );
+        if m != 0u64 {
+            return i.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32));
+        }
+        i = i.wrapping_add(8usize);
+    }
+
+    while i < len {
+        let b = raw_mem.raw_read<u8>(base.wrapping_add(i));
+        if b == 39u8 or b == 10u8 or b == 13u8 {
+            return i;
+        }
+        i = i.wrapping_add(1usize);
+    }
+    len
+}
+
+-- 256-byte bare-key LUT (`A-Z`, `a-z`, `0-9`, `_`, `-`).
+static BARE_KEY_LUT: Array<u8, 256> = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+];
+
+-- 256-byte hex value LUT (0..15 or 255).
+static HEX_LUT: Array<u8, 256> = [
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+      0u8,   1u8,   2u8,   3u8,   4u8,   5u8,   6u8,   7u8,   8u8,   9u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8,  10u8,  11u8,  12u8,  13u8,  14u8,  15u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8,  10u8,  11u8,  12u8,  13u8,  14u8,  15u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+];
+
+pub fn is_bare_key_lut(b: u8) -> bool {
+    let lut = unsafe { raw_mem.ptr_addr(BARE_KEY_LUT.ref) };
+    unsafe { raw_mem.raw_read<u8>(lut.wrapping_add(b.as(usize))) != 0u8 }
+}
+
+pub fn hex_val_lut(b: u8) -> u8 {
+    let lut = unsafe { raw_mem.ptr_addr(HEX_LUT.ref) };
+    unsafe { raw_mem.raw_read<u8>(lut.wrapping_add(b.as(usize))) }
+}
+
+pub unsafe fn bytes_equal_raw(a: usize, b: usize, len: usize) -> bool {
+    var i: usize = 0usize;
+    while i.wrapping_add(8usize) <= len {
+        if raw_mem.raw_read_unaligned<u64>(a.wrapping_add(i))
+            != raw_mem.raw_read_unaligned<u64>(b.wrapping_add(i))
+        {
+            return false;
+        }
+        i = i.wrapping_add(8usize);
+    }
+    while i < len {
+        if raw_mem.raw_read<u8>(a.wrapping_add(i)) != raw_mem.raw_read<u8>(b.wrapping_add(i)) {
+            return false;
+        }
+        i = i.wrapping_add(1usize);
+    }
+    true
+}
