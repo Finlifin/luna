@@ -1,0 +1,221 @@
+{-
+    SIMD & SWAR byte scanning kernels for RFC 4180 CSV/TSV parsing and quoting.
+    Dispatches at compile time across AVX-512BW (64B) / AVX2 (32B) / SSE2 (16B)
+    with an 8-byte SWAR + scalar tail fallback.
+-}
+use builtin.math;
+use builtin.mem as raw_mem;
+use simd;
+use std.asm.X86;
+use std.prelude.*;
+
+pub fn str_raw_addr(text: str) -> usize {
+    if text.byte_length() == 0u64 {
+        return 0usize;
+    }
+    var local_s = text;
+    unsafe { raw_mem.raw_read<usize>(raw_mem.ptr_addr(local_s.ref)) }
+}
+
+pure fn swar_eq_mask(word: u64, byte: u8) -> u64 {
+    let spread = byte.as(u64).wrapping_mul(0x0101_0101_0101_0101u64);
+    let x = math.bit_xor(word, spread);
+    let lo = x.wrapping_sub(0x0101_0101_0101_0101u64);
+    let inv = math.bit_xor(x, 0xFFFF_FFFF_FFFF_FFFFu64);
+    math.bit_and(math.bit_and(lo, inv), 0x8080_8080_8080_8080u64)
+}
+
+fn tz64_usize(m: u64) -> usize {
+    inline if simd.x86.has_bmi1() {
+        unsafe { X86.bmi1.tzcnt64'intrinsic(m).as(u64)'bitvec[0..32].as(u32).as(usize) }
+    } else {
+        m.trailing_zeros().as(usize)
+    }
+}
+
+-- Scans `base[start..len]` for any of `{delim, quote, '\n' (10), '\r' (13)}`.
+-- Returns offset relative to `base`, or `len` if none found.
+pub unsafe fn find_csv_special(
+    base: usize,
+    start: usize,
+    len: usize,
+    delim: u8,
+    qch: u8,
+) -> usize {
+    var i = start;
+
+    inline if simd.x86.has_avx512bw() {
+        if i.wrapping_add(64usize) <= len {
+            let v_d = X86.avx512.splat_epi8'intrinsic(delim).as(Array<u8, 64>);
+            let v_q = X86.avx512.splat_epi8'intrinsic(qch).as(Array<u8, 64>);
+            let v_lf = X86.avx512.splat_epi8'intrinsic(10u8).as(Array<u8, 64>);
+            let v_cr = X86.avx512.splat_epi8'intrinsic(13u8).as(Array<u8, 64>);
+            while i.wrapping_add(64usize) <= len {
+                let chunk = X86.avx512.loadu_512'intrinsic(base.wrapping_add(i)).as(Array<u8, 64>);
+                let m0 = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_d).as(u64);
+                let m1 = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_q).as(u64);
+                let m2 = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_lf).as(u64);
+                let m3 = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_cr).as(u64);
+                let m = math.bit_or(math.bit_or(m0, m1), math.bit_or(m2, m3));
+                if m != 0u64 {
+                    return i.wrapping_add(tz64_usize(m));
+                }
+                i = i.wrapping_add(64usize);
+            }
+        }
+    }
+
+    inline if simd.x86.has_avx2() {
+        if i.wrapping_add(32usize) <= len {
+            let v_d = X86.avx2.splat_epi8'intrinsic(delim).as(Array<u8, 32>);
+            let v_q = X86.avx2.splat_epi8'intrinsic(qch).as(Array<u8, 32>);
+            let v_lf = X86.avx2.splat_epi8'intrinsic(10u8).as(Array<u8, 32>);
+            let v_cr = X86.avx2.splat_epi8'intrinsic(13u8).as(Array<u8, 32>);
+            while i.wrapping_add(32usize) <= len {
+                let chunk = X86.avx2.loadu_256'intrinsic(base.wrapping_add(i)).as(Array<u8, 32>);
+                let e0 = X86.avx2.vpcmpeqb'intrinsic(chunk, v_d).as(Array<u8, 32>);
+                let e1 = X86.avx2.vpcmpeqb'intrinsic(chunk, v_q).as(Array<u8, 32>);
+                let e2 = X86.avx2.vpcmpeqb'intrinsic(chunk, v_lf).as(Array<u8, 32>);
+                let e3 = X86.avx2.vpcmpeqb'intrinsic(chunk, v_cr).as(Array<u8, 32>);
+                let hit0 = X86.avx2.vpor'intrinsic(e0, e1).as(Array<u8, 32>);
+                let hit1 = X86.avx2.vpor'intrinsic(e2, e3).as(Array<u8, 32>);
+                let hit = X86.avx2.vpor'intrinsic(hit0, hit1).as(Array<u8, 32>);
+                let m = X86.avx2.vpmovmskb'intrinsic(hit).as(u32);
+                if m != 0u32 {
+                    return i.wrapping_add(m.trailing_zeros().as(usize));
+                }
+                i = i.wrapping_add(32usize);
+            }
+        }
+    }
+
+    inline if simd.x86.has_sse2() {
+        if i.wrapping_add(16usize) <= len {
+            let v_d = X86.sse2.splat_epi8'intrinsic(delim).as(Array<u8, 16>);
+            let v_q = X86.sse2.splat_epi8'intrinsic(qch).as(Array<u8, 16>);
+            let v_lf = X86.sse2.splat_epi8'intrinsic(10u8).as(Array<u8, 16>);
+            let v_cr = X86.sse2.splat_epi8'intrinsic(13u8).as(Array<u8, 16>);
+            while i.wrapping_add(16usize) <= len {
+                let chunk = X86.sse2.loadu_128'intrinsic(base.wrapping_add(i)).as(Array<u8, 16>);
+                let e0 = X86.sse2.pcmpeqb'intrinsic(chunk, v_d).as(Array<u8, 16>);
+                let e1 = X86.sse2.pcmpeqb'intrinsic(chunk, v_q).as(Array<u8, 16>);
+                let e2 = X86.sse2.pcmpeqb'intrinsic(chunk, v_lf).as(Array<u8, 16>);
+                let e3 = X86.sse2.pcmpeqb'intrinsic(chunk, v_cr).as(Array<u8, 16>);
+                let hit0 = X86.sse2.por'intrinsic(e0, e1).as(Array<u8, 16>);
+                let hit1 = X86.sse2.por'intrinsic(e2, e3).as(Array<u8, 16>);
+                let hit = X86.sse2.por'intrinsic(hit0, hit1).as(Array<u8, 16>);
+                let m = X86.sse2.pmovmskb'intrinsic(hit).as(u32);
+                if m != 0u32 {
+                    return i.wrapping_add(m.trailing_zeros().as(usize));
+                }
+                i = i.wrapping_add(16usize);
+            }
+        }
+    }
+
+    while i.wrapping_add(8usize) <= len {
+        let w = raw_mem.raw_read_unaligned<u64>(base.wrapping_add(i));
+        let m = math.bit_or(
+            math.bit_or(swar_eq_mask(w, delim), swar_eq_mask(w, qch)),
+            math.bit_or(swar_eq_mask(w, 10u8), swar_eq_mask(w, 13u8)),
+        );
+        if m != 0u64 {
+            return i.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32));
+        }
+        i = i.wrapping_add(8usize);
+    }
+
+    while i < len {
+        let b = raw_mem.raw_read<u8>(base.wrapping_add(i));
+        if b == delim or b == qch or b == 10u8 or b == 13u8 {
+            return i;
+        }
+        i = i.wrapping_add(1usize);
+    }
+    len
+}
+
+-- Scans `base[start..len]` for either `qch` or `'\n' (10)` inside quoted fields.
+pub unsafe fn find_quote_or_lf(base: usize, start: usize, len: usize, qch: u8) -> usize {
+    var i = start;
+
+    inline if simd.x86.has_avx512bw() {
+        if i.wrapping_add(64usize) <= len {
+            let v_q = X86.avx512.splat_epi8'intrinsic(qch).as(Array<u8, 64>);
+            let v_lf = X86.avx512.splat_epi8'intrinsic(10u8).as(Array<u8, 64>);
+            while i.wrapping_add(64usize) <= len {
+                let chunk = X86.avx512.loadu_512'intrinsic(base.wrapping_add(i)).as(Array<u8, 64>);
+                let m0 = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_q).as(u64);
+                let m1 = X86.avx512.vpcmpeqb_mask'intrinsic(chunk, v_lf).as(u64);
+                let m = math.bit_or(m0, m1);
+                if m != 0u64 {
+                    return i.wrapping_add(tz64_usize(m));
+                }
+                i = i.wrapping_add(64usize);
+            }
+        }
+    }
+
+    inline if simd.x86.has_avx2() {
+        if i.wrapping_add(32usize) <= len {
+            let v_q = X86.avx2.splat_epi8'intrinsic(qch).as(Array<u8, 32>);
+            let v_lf = X86.avx2.splat_epi8'intrinsic(10u8).as(Array<u8, 32>);
+            while i.wrapping_add(32usize) <= len {
+                let chunk = X86.avx2.loadu_256'intrinsic(base.wrapping_add(i)).as(Array<u8, 32>);
+                let e0 = X86.avx2.vpcmpeqb'intrinsic(chunk, v_q).as(Array<u8, 32>);
+                let e1 = X86.avx2.vpcmpeqb'intrinsic(chunk, v_lf).as(Array<u8, 32>);
+                let hit = X86.avx2.vpor'intrinsic(e0, e1).as(Array<u8, 32>);
+                let m = X86.avx2.vpmovmskb'intrinsic(hit).as(u32);
+                if m != 0u32 {
+                    return i.wrapping_add(m.trailing_zeros().as(usize));
+                }
+                i = i.wrapping_add(32usize);
+            }
+        }
+    }
+
+    inline if simd.x86.has_sse2() {
+        if i.wrapping_add(16usize) <= len {
+            let v_q = X86.sse2.splat_epi8'intrinsic(qch).as(Array<u8, 16>);
+            let v_lf = X86.sse2.splat_epi8'intrinsic(10u8).as(Array<u8, 16>);
+            while i.wrapping_add(16usize) <= len {
+                let chunk = X86.sse2.loadu_128'intrinsic(base.wrapping_add(i)).as(Array<u8, 16>);
+                let e0 = X86.sse2.pcmpeqb'intrinsic(chunk, v_q).as(Array<u8, 16>);
+                let e1 = X86.sse2.pcmpeqb'intrinsic(chunk, v_lf).as(Array<u8, 16>);
+                let hit = X86.sse2.por'intrinsic(e0, e1).as(Array<u8, 16>);
+                let m = X86.sse2.pmovmskb'intrinsic(hit).as(u32);
+                if m != 0u32 {
+                    return i.wrapping_add(m.trailing_zeros().as(usize));
+                }
+                i = i.wrapping_add(16usize);
+            }
+        }
+    }
+
+    while i.wrapping_add(8usize) <= len {
+        let w = raw_mem.raw_read_unaligned<u64>(base.wrapping_add(i));
+        let m = math.bit_or(swar_eq_mask(w, qch), swar_eq_mask(w, 10u8));
+        if m != 0u64 {
+            return i.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32));
+        }
+        i = i.wrapping_add(8usize);
+    }
+
+    while i < len {
+        let b = raw_mem.raw_read<u8>(base.wrapping_add(i));
+        if b == qch or b == 10u8 {
+            return i;
+        }
+        i = i.wrapping_add(1usize);
+    }
+    len
+}
+
+-- Scans `base[start..len]` for `needle` using `simd.bytes.find_byte`.
+pub unsafe fn find_byte_from(base: usize, start: usize, len: usize, needle: u8) -> usize {
+    if start >= len {
+        return len;
+    }
+    let rel = simd.bytes.find_byte(base.wrapping_add(start), len.wrapping_sub(start), needle);
+    start.wrapping_add(rel)
+}

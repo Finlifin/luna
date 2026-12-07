@@ -1,0 +1,520 @@
+{-
+    HTTP/1.1 core types (`Method`, `HttpVersion`, `StatusCode`), zero-copy
+    views (`HeaderView`, `HeadersView`, `RequestView`, `ResponseView`),
+    owned `HeaderList`, and LUT-accelerated RFC 9110 field validators.
+-}
+use builtin.mem as raw_mem;
+use scan_simd.{is_tchar_lut, str_raw_addr}
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+use std.string.String;
+use wire.WireErr;
+
+pub enum Method {
+    get,
+    head,
+    post,
+    put,
+    delete,
+    connect,
+    options,
+    trace,
+    patch,
+}
+
+derive Copy, Clone, Eq, Debug for Method;
+
+impl Method {
+    pub fn from_str(raw: str) -> !WireErr Self {
+        -- Fast length-first dispatch avoids unnecessary string scans
+        let n = raw.len();
+        if n == 3usize {
+            if raw == "GET" { return Method.get; }
+            if raw == "PUT" { return Method.put; }
+            return error WireErr.ProtocolViolation;
+        }
+        if n == 4usize {
+            if raw == "POST" { return Method.post; }
+            if raw == "HEAD" { return Method.head; }
+            return error WireErr.ProtocolViolation;
+        }
+        if n == 5usize {
+            if raw == "PATCH" { return Method.patch; }
+            if raw == "TRACE" { return Method.trace; }
+            return error WireErr.ProtocolViolation;
+        }
+        if n == 6usize and raw == "DELETE" { return Method.delete; }
+        if n == 7usize {
+            if raw == "OPTIONS" { return Method.options; }
+            if raw == "CONNECT" { return Method.connect; }
+        }
+        error WireErr.ProtocolViolation
+    }
+
+    pub pure fn as_str(self) -> str {
+        self match {
+            .get => "GET",
+            .head => "HEAD",
+            .post => "POST",
+            .put => "PUT",
+            .delete => "DELETE",
+            .connect => "CONNECT",
+            .options => "OPTIONS",
+            .trace => "TRACE",
+            .patch => "PATCH",
+        }
+    }
+}
+
+pub enum HttpVersion {
+    http10,
+    http11,
+}
+
+derive Copy, Clone, Eq, Debug for HttpVersion;
+
+impl HttpVersion {
+    pub fn from_str(raw: str) -> !WireErr Self {
+        if raw == "HTTP/1.1" {
+            return HttpVersion.http11;
+        }
+        if raw == "HTTP/1.0" {
+            return HttpVersion.http10;
+        }
+        error WireErr.ProtocolViolation
+    }
+
+    pub pure fn as_str(self) -> str {
+        self match {
+            .http10 => "HTTP/1.0",
+            .http11 => "HTTP/1.1",
+        }
+    }
+}
+
+pub struct StatusCode {
+    code: u16,
+}
+
+derive Copy, Clone, Eq, Debug for StatusCode;
+
+impl StatusCode {
+    pub pure fn new(code: u16) -> !WireErr Self {
+        if code < 100u16 or code > 599u16 {
+            return error WireErr.ProtocolViolation;
+        }
+        StatusCode { code: code }
+    }
+
+    pub pure fn as_u16(self) -> u16 {
+        self.code
+    }
+
+    pub pure fn is_informational(self) -> bool {
+        self.code >= 100u16 and self.code < 200u16
+    }
+
+    pub pure fn is_success(self) -> bool {
+        self.code >= 200u16 and self.code < 300u16
+    }
+
+    pub pure fn is_redirection(self) -> bool {
+        self.code >= 300u16 and self.code < 400u16
+    }
+
+    pub pure fn is_client_error(self) -> bool {
+        self.code >= 400u16 and self.code < 500u16
+    }
+
+    pub pure fn is_server_error(self) -> bool {
+        self.code >= 500u16 and self.code < 600u16
+    }
+
+    pub pure fn canonical_reason(self) -> str {
+        let c = self.code;
+        if c == 200u16 { return "OK"; }
+        if c == 201u16 { return "Created"; }
+        if c == 204u16 { return "No Content"; }
+        if c == 301u16 { return "Moved Permanently"; }
+        if c == 302u16 { return "Found"; }
+        if c == 304u16 { return "Not Modified"; }
+        if c == 400u16 { return "Bad Request"; }
+        if c == 401u16 { return "Unauthorized"; }
+        if c == 403u16 { return "Forbidden"; }
+        if c == 404u16 { return "Not Found"; }
+        if c == 405u16 { return "Method Not Allowed"; }
+        if c == 413u16 { return "Payload Too Large"; }
+        if c == 500u16 { return "Internal Server Error"; }
+        if c == 502u16 { return "Bad Gateway"; }
+        if c == 503u16 { return "Service Unavailable"; }
+        ""
+    }
+}
+
+pub struct HeaderView {
+    name: str,
+    value: str,
+}
+
+impl AsCell for HeaderView {
+    spec fn as_cell(self) -> MemoryView {
+        union_view(self.name, self.value)
+    }
+}
+
+derive Copy, Clone, Eq, Debug for HeaderView;
+
+impl HeaderView {
+    pub pure fn new(name: str, value: str) -> &(name, value) Self {
+        HeaderView { name: name, value: value }
+    }
+
+    pub pure fn name(self) -> &self str {
+        self.name
+    }
+
+    pub pure fn value(self) -> &self str {
+        self.value
+    }
+}
+
+pub struct HeaderSpan {
+    name_start: u64,
+    name_end: u64,
+    value_start: u64,
+    value_end: u64,
+}
+
+derive Copy, Clone, Eq, Debug for HeaderSpan;
+
+impl HeaderSpan {
+    pub pure fn new(name_start: u64, name_end: u64, value_start: u64, value_end: u64) -> Self {
+        HeaderSpan {
+            name_start: name_start,
+            name_end: name_end,
+            value_start: value_start,
+            value_end: value_end,
+        }
+    }
+
+    pub pure fn name_start(self) -> u64 { self.name_start }
+    pub pure fn name_end(self) -> u64 { self.name_end }
+    pub pure fn value_start(self) -> u64 { self.value_start }
+    pub pure fn value_end(self) -> u64 { self.value_end }
+}
+
+-- RFC 9110 §5.6.2 token character (`tchar`) check.
+pub pure fn is_tchar(b: u8) -> bool {
+    if b.wrapping_sub(65u8) <= 25u8 or b.wrapping_sub(97u8) <= 25u8 or b.wrapping_sub(48u8) <= 9u8 {
+        return true;
+    }
+    b == 33u8 or b == 35u8 or b == 36u8 or b == 37u8 or b == 38u8 or b == 39u8 or b == 42u8
+        or b == 43u8 or b == 45u8 or b == 46u8 or b == 94u8 or b == 95u8 or b == 96u8
+        or b == 124u8 or b == 126u8
+}
+
+pub unsafe fn validate_header_name_raw(base: usize, start: usize, end: usize) -> !WireErr void {
+    if start >= end {
+        return error WireErr.ProtocolViolation;
+    }
+    var i = start;
+    while i < end {
+        let b = raw_mem.raw_read<u8>(base.wrapping_add(i));
+        if not is_tchar_lut(b) {
+            return error WireErr.ProtocolViolation;
+        }
+        i = i.wrapping_add(1usize);
+    }
+}
+
+pub fn validate_header_name(name: str) -> !WireErr void {
+    let len = name.len();
+    unsafe { validate_header_name_raw(str_raw_addr(name), 0usize, len) }
+}
+
+-- Validates HTTP header value against CRLF injection, NUL, DEL, and CTLs (except HTAB).
+pub unsafe fn validate_header_value_raw(base: usize, start: usize, end: usize) -> !WireErr void {
+    var i = start;
+    while i < end {
+        let b = raw_mem.raw_read<u8>(base.wrapping_add(i));
+        if b == 127u8 or (b < 32u8 and b != 9u8) {
+            return error WireErr.ProtocolViolation;
+        }
+        i = i.wrapping_add(1usize);
+    }
+}
+
+pub fn validate_header_value(value: str) -> !WireErr void {
+    let len = value.len();
+    unsafe { validate_header_value_raw(str_raw_addr(value), 0usize, len) }
+}
+
+pub unsafe fn validate_request_target_raw(base: usize, start: usize, end: usize) -> !WireErr void {
+    if start >= end {
+        return error WireErr.ProtocolViolation;
+    }
+    var i = start;
+    while i < end {
+        let b = raw_mem.raw_read<u8>(base.wrapping_add(i));
+        if b <= 32u8 or b >= 127u8 {
+            return error WireErr.ProtocolViolation;
+        }
+        i = i.wrapping_add(1usize);
+    }
+}
+
+pub fn validate_request_target(target: str) -> !WireErr void {
+    let len = target.len();
+    unsafe { validate_request_target_raw(str_raw_addr(target), 0usize, len) }
+}
+
+pub struct HeadersView
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    spans: Vec<HeaderSpan, .A = A, .allocator = allocator>,
+}
+
+impl HeadersView<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn from_spans(spans: Vec<HeaderSpan, .A = A, .allocator = alloc>) -> Self {
+        HeadersView<.A = A, .allocator = alloc> { spans: spans }
+    }
+
+    pub fn len(*self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn is_empty(*self) -> bool {
+        self.spans.is_empty()
+    }
+
+    pub fn get_at(*self, raw: str, index: usize) -> &raw ?HeaderView {
+        let span = self.spans.get(index) match { s? => s, null => return null };
+        let name = raw.slice(span.name_start, span.name_end) match { s? => s, null => return null };
+        let value = raw.slice(span.value_start, span.value_end) match { s? => s, null => return null };
+        HeaderView { name: name, value: value }
+    }
+
+    -- Case-insensitive header lookup (RFC 9110 §5.1).
+    pub fn get(*self, raw: str, target_name: str) -> &raw ?str {
+        let n = self.spans.len();
+        let target_len = target_name.byte_length();
+        var i: usize = 0usize;
+        while i < n {
+            let span = self.spans.get(i) match { s? => s, null => break };
+            if span.name_end.wrapping_sub(span.name_start) == target_len {
+                let name = raw.slice(span.name_start, span.name_end) match { s? => s, null => "" };
+                if name.eq_ignore_ascii_case(target_name) {
+                    return raw.slice(span.value_start, span.value_end);
+                }
+            }
+            i = i.wrapping_add(1usize);
+        }
+        null
+    }
+
+    pub fn contains(*self, raw: str, target_name: str) -> bool {
+        self.get(raw, target_name) match { _? => true, null => false }
+    }
+
+    pub fn count_name(*self, raw: str, target_name: str) -> usize {
+        let n = self.spans.len();
+        let target_len = target_name.byte_length();
+        var count: usize = 0usize;
+        var i: usize = 0usize;
+        while i < n {
+            let span = self.spans.get(i) match { s? => s, null => break };
+            if span.name_end.wrapping_sub(span.name_start) == target_len {
+                let name = raw.slice(span.name_start, span.name_end) match { s? => s, null => "" };
+                if name.eq_ignore_ascii_case(target_name) {
+                    count = count.wrapping_add(1usize);
+                }
+            }
+            i = i.wrapping_add(1usize);
+        }
+        count
+    }
+}
+
+pub struct HeaderList
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    storage: String<.A = A, .allocator = allocator>,
+    spans: Vec<HeaderSpan, .A = A, .allocator = allocator>,
+}
+
+impl HeaderList<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        HeaderList<.A = A, .allocator = alloc> {
+            storage: String<.A = A, .allocator = alloc>.new(),
+            spans: Vec<HeaderSpan, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn len(*self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn is_empty(*self) -> bool {
+        self.spans.is_empty()
+    }
+
+    pub fn append(*self, name: str, value: str) -> !AllocErr void {
+        let ns: u64 = self.storage.len().as(u64);
+        self.storage.push_str(name)!;
+        let ne: u64 = self.storage.len().as(u64);
+        self.storage.push_str(value)!;
+        let ve: u64 = self.storage.len().as(u64);
+        self.spans.push(HeaderSpan.new(ns, ne, ne, ve))
+    }
+
+    pub fn storage_str(*self) -> &self.storage.buffer() str {
+        self.storage.as_str()
+    }
+
+    pub fn span_at(*self, index: usize) -> ?HeaderSpan {
+        self.spans.get(index)
+    }
+}
+
+pub struct RequestView
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    method: Method,
+    target_start: u64,
+    target_end: u64,
+    version: HttpVersion,
+    headers: HeadersView<.A = A, .allocator = allocator>,
+    body_offset: usize,
+}
+
+impl RequestView<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(
+        method: Method,
+        target_start: u64,
+        target_end: u64,
+        version: HttpVersion,
+        headers: HeadersView<.A = A, .allocator = alloc>,
+        body_offset: usize,
+    ) -> Self {
+        RequestView<.A = A, .allocator = alloc> {
+            method: method,
+            target_start: target_start,
+            target_end: target_end,
+            version: version,
+            headers: headers,
+            body_offset: body_offset,
+        }
+    }
+
+    pub fn method(*self) -> Method {
+        self.method.*
+    }
+
+    pub fn target(*self, raw: str) -> &raw str {
+        raw.slice(self.target_start.*, self.target_end.*) match { s? => s, null => "" }
+    }
+
+    pub fn version(*self) -> HttpVersion {
+        self.version.*
+    }
+
+    pub fn headers(*self) -> &self *HeadersView<.A = A, .allocator = alloc> {
+        self.headers
+    }
+
+    pub fn body_offset(*self) -> usize {
+        self.body_offset.*
+    }
+
+    pub fn body(*self, raw: str) -> &raw str {
+        raw.slice(self.body_offset.*.as(u64), raw.byte_length()) match { s? => s, null => "" }
+    }
+}
+
+pub struct ResponseView
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    version: HttpVersion,
+    status: StatusCode,
+    reason_start: u64,
+    reason_end: u64,
+    headers: HeadersView<.A = A, .allocator = allocator>,
+    body_offset: usize,
+}
+
+impl ResponseView<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(
+        version: HttpVersion,
+        status: StatusCode,
+        reason_start: u64,
+        reason_end: u64,
+        headers: HeadersView<.A = A, .allocator = alloc>,
+        body_offset: usize,
+    ) -> Self {
+        ResponseView<.A = A, .allocator = alloc> {
+            version: version,
+            status: status,
+            reason_start: reason_start,
+            reason_end: reason_end,
+            headers: headers,
+            body_offset: body_offset,
+        }
+    }
+
+    pub fn version(*self) -> HttpVersion {
+        self.version.*
+    }
+
+    pub fn status(*self) -> StatusCode {
+        self.status.*
+    }
+
+    pub fn reason(*self, raw: str) -> &raw str {
+        raw.slice(self.reason_start.*, self.reason_end.*) match { s? => s, null => "" }
+    }
+
+    pub fn headers(*self) -> &self *HeadersView<.A = A, .allocator = alloc> {
+        self.headers
+    }
+
+    pub fn body_offset(*self) -> usize {
+        self.body_offset.*
+    }
+
+    pub fn body(*self, raw: str) -> &raw str {
+        raw.slice(self.body_offset.*.as(u64), raw.byte_length()) match { s? => s, null => "" }
+    }
+}

@@ -358,3 +358,25 @@ test chunked_streaming_codec_extensions_trailers_and_roundtrip {
     };
     assert_true(crlf_err);
 }
+
+test http1_simd_wide_headers_and_long_percent_codec {
+    -- Wide HTTP/1.1 request exercising >64B SIMD CRLF/colon scanning & LUT validation
+    let raw = "GET /v2/resources/0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ/items?filter=active&sort=desc&cursor=0123456789abcdef HTTP/1.1\r\nHost: edge-gateway-01.production.internal.flurry.dev\r\nX-Wide-Header: value_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_tail\r\n\r\npayload";
+    let req = parse_request(raw)! {
+        _ => { assumes false; return; },
+    };
+    assert_true(req.ref.method() == Method.get);
+    assert_true(req.ref.headers().len() == 2usize);
+    let wide_ok = req.ref.headers().get(raw, "x-wide-header") match {
+        v? => v == "value_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_tail",
+        null => false,
+    };
+    assert_true(wide_ok);
+    assert_true(req.ref.body(raw) == "payload");
+
+    -- Long percent encode/decode exercising bulk-run copying across >64B clean runs
+    let long_plain = "prefix_0123456789_abcdefghijklmnopqrstuvwxyz_ABCDEFGHIJKLMNOPQRSTUVWXYZ_space here_0123456789_end";
+    let enc = percent_encode(long_plain)! { _ => { assumes false; return; } };
+    let dec = percent_decode(enc.ref.as_str())! { _ => { assumes false; return; } };
+    assert_true(dec.ref.equals_str(long_plain));
+}

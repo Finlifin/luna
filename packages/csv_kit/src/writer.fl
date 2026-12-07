@@ -1,0 +1,86 @@
+{-
+    Minimal-quoting RFC 4180 CSV/TSV writer with SIMD quoting checks and
+    chunked bulk string emission.
+-}
+use builtin.fmt.ByteWriter;
+use scan_simd.{find_byte_from, find_csv_special, str_raw_addr}
+use std.prelude.*;
+
+pub fn field_needs_quoting(text: str, delimiter: u8, quote_char: u8) -> bool {
+    let len = text.len();
+    if len == 0usize {
+        return false;
+    }
+    let base = str_raw_addr(text);
+    unsafe { find_csv_special(base, 0usize, len, delimiter, quote_char) < len }
+}
+
+pub struct CsvWriter {
+    delimiter: u8,
+    quote_char: u8,
+    crlf: bool,
+    at_row_start: bool,
+}
+
+derive Clone, Copy, Eq, Debug for CsvWriter;
+
+impl CsvWriter {
+    pub pure fn new(
+        .delimiter: u8 = 44u8,
+        .quote_char: u8 = 34u8,
+        .crlf: bool = false,
+    ) -> Self {
+        CsvWriter {
+            delimiter: delimiter,
+            quote_char: quote_char,
+            crlf: crlf,
+            at_row_start: true,
+        }
+    }
+
+    pub fn write_field(*self, text: str, out: *W) -> !W.as(ByteWriter).Err void
+    where
+        W :- ByteWriter,
+    {
+        if not self.at_row_start.* {
+            out.write_byte(self.delimiter.*)!;
+        }
+        self.at_row_start.* = false;
+
+        let delim = self.delimiter.*;
+        let q = self.quote_char.*;
+        if not field_needs_quoting(text, delim, q) {
+            return out.write_str(text);
+        }
+
+        out.write_byte(q)!;
+        let len = text.len();
+        let base = str_raw_addr(text);
+        var pos: usize = 0usize;
+        while pos < len {
+            let hit = unsafe { find_byte_from(base, pos, len, q) };
+            if hit > pos {
+                let run = text.slice(pos.as(u64), hit.as(u64)) match { s? => s, null => "" };
+                out.write_str(run)!;
+            }
+            if hit >= len {
+                break;
+            }
+            out.write_byte(q)!;
+            out.write_byte(q)!;
+            pos = hit.wrapping_add(1usize);
+        }
+        out.write_byte(q)
+    }
+
+    pub fn end_record(*self, out: *W) -> !W.as(ByteWriter).Err void
+    where
+        W :- ByteWriter,
+    {
+        if self.crlf.* {
+            out.write_byte(13u8)!;
+        }
+        out.write_byte(10u8)!;
+        self.at_row_start.* = true;
+    }
+}
