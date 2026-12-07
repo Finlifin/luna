@@ -48,12 +48,15 @@ pub pure comptime fn str_needs_json_escape(s: str) -> bool {
 }
 
 pub pure comptime fn comptime_u64_to_usize(n: u64) -> usize {
+    var rem: u64 = n;
     var out: usize = 0;
-    var i: u64 = 0;
-    while i < n {
-        out = out + 1;
-        i = i + 1;
-    }
+    while rem >= 64 { out = out + 64; rem = rem - 64; }
+    if rem >= 32 { out = out + 32; rem = rem - 32; }
+    if rem >= 16 { out = out + 16; rem = rem - 16; }
+    if rem >= 8 { out = out + 8; rem = rem - 8; }
+    if rem >= 4 { out = out + 4; rem = rem - 4; }
+    if rem >= 2 { out = out + 2; rem = rem - 2; }
+    if rem >= 1 { out = out + 1; }
     out
 }
 
@@ -69,6 +72,12 @@ pub pure comptime fn baked_key_len(wire_key: str, prefix_char: u8) -> u64 {
 pub pure comptime fn baked_key_word_count(total_len: u64) -> Integer {
     if total_len == 0 {
         0
+    } else if total_len <= 8 {
+        1
+    } else if total_len <= 16 {
+        2
+    } else if total_len <= 24 {
+        3
     } else {
         let chunks = (total_len + 7) / 8;
         var out: Integer = 0;
@@ -133,14 +142,27 @@ pure comptime fn u8_to_u64_ct(b: u8) -> u64 {
     out
 }
 
+pure comptime fn word_start_u64(word_idx: Integer) -> u64 {
+    if word_idx == 0 {
+        0
+    } else if word_idx == 1 {
+        8
+    } else if word_idx == 2 {
+        16
+    } else {
+        var start: u64 = 0;
+        var w: Integer = 0;
+        while w < word_idx {
+            start = start + 8;
+            w = w + 1;
+        }
+        start
+    }
+}
+
 pub pure comptime fn pack_baked_key_word(wire_key: str, prefix_char: u8, word_idx: Integer) -> u64 {
     let total = baked_key_len(wire_key, prefix_char);
-    var start: u64 = 0;
-    var w: Integer = 0;
-    while w < word_idx {
-        start = start + 8;
-        w = w + 1;
-    }
+    let start = word_start_u64(word_idx);
     var acc: u64 = 0;
     var mul: u64 = 1;
     var i: u64 = 0;
@@ -159,30 +181,28 @@ pub pure comptime fn pack_baked_key_word(wire_key: str, prefix_char: u8, word_id
 }
 
 pub pure comptime fn pack_baked_key_mask(total_len: u64, word_idx: Integer) -> u64 {
-    var start: u64 = 0;
-    var w: Integer = 0;
-    while w < word_idx {
-        start = start + 8;
-        w = w + 1;
-    }
+    let start = word_start_u64(word_idx);
     if start >= total_len {
         return 0;
     }
     let rem = total_len - start;
     if rem >= 8 {
-        return 18446744073709551615;
+        0xFFFFFFFFFFFFFFFFu64
+    } else if rem == 7 {
+        0x00FFFFFFFFFFFFFFu64
+    } else if rem == 6 {
+        0x0000FFFFFFFFFFFFu64
+    } else if rem == 5 {
+        0x000000FFFFFFFFFFu64
+    } else if rem == 4 {
+        0x00000000FFFFFFFFu64
+    } else if rem == 3 {
+        0x0000000000FFFFFFu64
+    } else if rem == 2 {
+        0x000000000000FFFFu64
+    } else {
+        0x00000000000000FFu64
     }
-    var mask: u64 = 0;
-    var mul: u64 = 1;
-    var i: u64 = 0;
-    while i < rem {
-        mask = mask + 255 * mul;
-        if i < 7 {
-            mul = mul * 256;
-        }
-        i = i + 1;
-    }
-    mask
 }
 
 pub pure comptime fn pack_baked_key_chunk_len(total_len: u64, word_idx: Integer) -> usize {
@@ -405,15 +425,53 @@ unsafe fn write_quoted_escaped_simd_long(dst: usize, src: usize, len: usize) -> 
 }
 
 {-
-    Writes `"` + escaped `src[0..len]` + `"` directly into `dst` using pure
-    8-byte SWAR speculative store-then-check (zero AVX-512 code bloat, ideal for
-    short strings < 64B). Caller MUST ensure `dst` has `len * 6 + 16` spare bytes.
+    Writes `"` + escaped `src[0..len]` + `"` directly into `dst` using hybrid
+    AVX2 32B / SSE2 16B / 8B SWAR speculative store-then-check.
+    Caller MUST ensure `dst` has `len * 6 + 16` spare bytes.
 -}
 pub unsafe fn write_quoted_escaped_short_unchecked(dst: usize, src: usize, len: usize) -> usize {
     builtin.mem.raw_write<u8>(dst, 34u8);
     var sp = src;
     let s_end = src.wrapping_add(len);
     var dp = dst.wrapping_add(1usize);
+    while s_end.wrapping_sub(sp) >= 32usize {
+        let w0 = builtin.mem.raw_read_unaligned<u64>(sp);
+        let w1 = builtin.mem.raw_read_unaligned<u64>(sp.wrapping_add(8usize));
+        let w2 = builtin.mem.raw_read_unaligned<u64>(sp.wrapping_add(16usize));
+        let w3 = builtin.mem.raw_read_unaligned<u64>(sp.wrapping_add(24usize));
+        builtin.mem.raw_write_unaligned<u64>(dp, w0);
+        builtin.mem.raw_write_unaligned<u64>(dp.wrapping_add(8usize), w1);
+        builtin.mem.raw_write_unaligned<u64>(dp.wrapping_add(16usize), w2);
+        builtin.mem.raw_write_unaligned<u64>(dp.wrapping_add(24usize), w3);
+        let m32 = simd.bytes.find_json_escape_mask_32(sp);
+        if m32 == 0u32 {
+            sp = sp.wrapping_add(32usize);
+            dp = dp.wrapping_add(32usize);
+        } else {
+            let idx = m32.trailing_zeros().as(usize);
+            let b = builtin.mem.raw_read<u8>(sp.wrapping_add(idx));
+            let esc_n = write_single_escape_raw(dp.wrapping_add(idx), b);
+            sp = sp.wrapping_add(idx).wrapping_add(1usize);
+            dp = dp.wrapping_add(idx).wrapping_add(esc_n);
+        }
+    }
+    while s_end.wrapping_sub(sp) >= 16usize {
+        let w0 = builtin.mem.raw_read_unaligned<u64>(sp);
+        let w1 = builtin.mem.raw_read_unaligned<u64>(sp.wrapping_add(8usize));
+        builtin.mem.raw_write_unaligned<u64>(dp, w0);
+        builtin.mem.raw_write_unaligned<u64>(dp.wrapping_add(8usize), w1);
+        let m16 = simd.bytes.find_json_escape_mask_16(sp);
+        if m16 == 0u32 {
+            sp = sp.wrapping_add(16usize);
+            dp = dp.wrapping_add(16usize);
+        } else {
+            let idx = m16.trailing_zeros().as(usize);
+            let b = builtin.mem.raw_read<u8>(sp.wrapping_add(idx));
+            let esc_n = write_single_escape_raw(dp.wrapping_add(idx), b);
+            sp = sp.wrapping_add(idx).wrapping_add(1usize);
+            dp = dp.wrapping_add(idx).wrapping_add(esc_n);
+        }
+    }
     while s_end.wrapping_sub(sp) >= 8usize {
         let w = builtin.mem.raw_read_unaligned<u64>(sp);
         builtin.mem.raw_write_unaligned<u64>(dp, w);
@@ -423,6 +481,21 @@ pub unsafe fn write_quoted_escaped_short_unchecked(dst: usize, src: usize, len: 
             dp = dp.wrapping_add(8usize);
         } else {
             let idx = m.trailing_zeros().as(usize).wrapping_shr(3u32);
+            let b = builtin.mem.raw_read<u8>(sp.wrapping_add(idx));
+            let esc_n = write_single_escape_raw(dp.wrapping_add(idx), b);
+            sp = sp.wrapping_add(idx).wrapping_add(1usize);
+            dp = dp.wrapping_add(idx).wrapping_add(esc_n);
+        }
+    }
+    if s_end.wrapping_sub(sp) >= 4usize {
+        let w4 = builtin.mem.raw_read_unaligned<u32>(sp);
+        builtin.mem.raw_write_unaligned<u32>(dp, w4);
+        let m4 = builtin.math.bit_and(swar_escape_mask(w4.as(u64)), 0x80808080u64);
+        if m4 == 0u64 {
+            sp = sp.wrapping_add(4usize);
+            dp = dp.wrapping_add(4usize);
+        } else {
+            let idx = m4.trailing_zeros().as(usize).wrapping_shr(3u32);
             let b = builtin.mem.raw_read<u8>(sp.wrapping_add(idx));
             let esc_n = write_single_escape_raw(dp.wrapping_add(idx), b);
             sp = sp.wrapping_add(idx).wrapping_add(1usize);
@@ -769,6 +842,22 @@ where
     0usize
 }
 
+fn sink_grow_and_check(out: *W, additional: usize) -> !W.as(ByteWriter).Err usize
+where
+    W :- ByteWriter,
+{
+    inline if Type.predicates.eq(W, JsonRawSink) {
+        let s = unsafe { builtin.mem.ptr_cast<W, JsonRawSink>(out) };
+        let dst = s.grow_and_get(additional);
+        if dst == 0usize {
+            return sink_report_oom(out);
+        }
+        return dst;
+    } else {
+        return 0usize;
+    }
+}
+
 pub fn sink_ensure_spare(out: *W, additional: usize) -> !W.as(ByteWriter).Err usize
 where
     W :- ByteWriter,
@@ -779,11 +868,7 @@ where
         if s.end.*.wrapping_sub(cur) >= additional {
             return cur;
         }
-        let dst = s.grow_and_get(additional);
-        if dst == 0usize {
-            return sink_report_oom(out);
-        }
-        return dst;
+        return sink_grow_and_check(out, additional);
     } else {
         return 0usize;
     }
