@@ -1530,6 +1530,7 @@ fn compile_packages_core(
 
     // Discover sources and read all package files in parallel before registering
     // them deterministically in SourceMap.
+    let _t_source_io = crate::timings::phase("source_discover_read");
     let parallel_reads = parallel_map_ordered(packages, jobs, |package| -> Result<_, String> {
         let directory = package
             .entry
@@ -1657,6 +1658,7 @@ fn compile_packages_core(
     }
 
     let selector_tag = encode_selectors_tag(&selectors);
+    drop(_t_source_io);
 
     // Stage 1 full-closure verified check certificate lookup (`luna check`).
     // When every package, file, directory, config file, target, build mode,
@@ -2524,6 +2526,7 @@ fn compile_packages_core(
             }
         }
         if !parse_work.is_empty() {
+            let _t_parse = crate::timings::phase("lex_parse_parallel");
             let parsed_asts = parallel_map_ordered(&parse_work, jobs, |item| -> Result<_, ()> {
                 let local_sm = rustc_span::source_map::SourceMap::new(
                     rustc_span::source_map::FilePathMapping::empty(),
@@ -2739,6 +2742,7 @@ fn compile_packages_core(
 
     let mut references: Vec<_> = inputs.iter_mut().map(|(id, vfs)| (*id, vfs)).collect();
     let mut upstream_def_count = None;
+    let _t_resolve = crate::timings::phase("resolve");
     let resolved = if let Some(upstream_key) = early_upstream_key
         && !any_upstream_used_macros
     {
@@ -2803,6 +2807,7 @@ fn compile_packages_core(
             crate::diagnostic_render::failure_summary(&instance.diag_ctx, "package resolution")
         })?
     };
+    drop(_t_resolve);
     for error in &resolved.tree.errors {
         error.emit(&instance.diag_ctx, rustc_span::BytePos(0));
     }
@@ -2951,9 +2956,11 @@ fn compile_packages_core(
     ast_lowering::set_providers(&mut instance.db.providers);
     let module_tree_arc = Arc::clone(&input.module_tree);
     instance.set_hir_input(Arc::new(input));
+    let _t_hir = crate::timings::phase("hir_lowering");
     let hir = instance
         .enter(|compiler| compiler.try_hir_package())
         .map_err(|err| format!("HIR lowering query failed: {err}"))?;
+    drop(_t_hir);
     if let Some(err) = upstream_derive_error
         .lock()
         .expect("upstream_derive_error lock")
@@ -3340,6 +3347,7 @@ fn compile_packages_core(
     let check_only_reachable_upstream = check_only_reachable_upstream
         && record_upstream_packages.is_empty()
         && cached_upstream_bodies.is_some();
+    let _t_elab = crate::timings::phase("elaboration");
     let (mut nir, recorded_bodies, warnings, prepared_catalog) =
         elaboration::program::elaborate_packages_incremental_with_catalog(
             package,
@@ -3366,6 +3374,7 @@ fn compile_packages_core(
                 &[],
             )
         })?;
+    drop(_t_elab);
     crate::frontend::emit_elaboration_warnings(&instance.diag_ctx, &warnings);
     if reordered_packages {
         reorder_nir_by_package_rank(&mut nir, caller_packages);
@@ -3465,6 +3474,7 @@ fn compile_packages_core(
         ));
     }
     if let Some(primary_identity) = check_primary_identity {
+        let _t_res_verif = crate::timings::phase("resource_verification");
         crate::frontend::check_nir_package_owned_with_catalog(
             nir,
             &protocols,
@@ -3473,6 +3483,7 @@ fn compile_packages_core(
             driver_catalog,
             single_shot,
         )?;
+        drop(_t_res_verif);
         if let Some((check_key, cert)) = verified_check_publish
             && warnings.is_empty()
             && !instance.diag_ctx.has_warnings()
