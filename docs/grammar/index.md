@@ -7,7 +7,7 @@ Flurry 的表面语法借鉴了 Rust，但在路径、后缀链、类型表达�
 - 路径与类型方法如何写成投影
 - 为什么普通表达式偏后缀、类型表达式偏前缀
 - take view（`'`）、注释、中缀空白、谓词与位运算的约定
-- 推荐的命名风格
+- 推荐的命名风格与惯用代码风格（Code Style）
 
 ## 路径与类型
 
@@ -158,3 +158,119 @@ not ready or (a and b)
 | 错误枚举变体 | `PascalCase` |
 
 标识符由一个或两个单词构成时，建议写出完整单词，不使用缩写；已经约定俗成、接近独立词语的形式可以保留，例如 `vec`。例如，类型名使用 `StructDefinition`，而不是 `StructDef`。
+
+---
+
+## 代码风格（Code Style）
+
+本节汇总编写惯用 Flurry 代码的推荐写法，涵盖错误处理、控制流、块与对象字面量、API 参数设计及方法调用。
+
+### 1. 错误处理：优先 `! { ... }` 与可复用 `.use(handler)`
+
+仅需在错误分支做转换或提前返回、正常路径直接取值时，优先使用错误消除后缀 `! { ... }`，不要手写冗长的 `match { v! => v, error e => ... }`：
+
+```flurry
+-- 推荐
+var scanner = JsonScanner.from_bytes(bytes.ref)! {
+    _ as e => return error e.to_deserialize_err(),
+};
+
+-- 避免
+var scanner = JsonScanner.from_bytes(bytes.ref) match {
+    sc! => sc,
+    error e => return error e.to_deserialize_err(),
+};
+```
+
+当多处调用需要复用同一套错误转换或处理策略时，应进一步抽象为实现 `HandleError` 的可复用 handler（按 handler 命名规范使用 `snake_case`），通过 `.use(handler)!` 链式适配：
+
+```flurry
+const json_err_to_deserialize_err: JsonErrToDeserializeErrAdaptor = JsonErrToDeserializeErrAdaptor {};
+
+var scanner = JsonScanner.from_bytes(bytes.ref).use(json_err_to_deserialize_err)!;
+```
+
+### 2. 守卫返回与精简控制流
+
+前置检查、错误守卫与条件提前返回优先使用守卫返回 `return expr while cond;`，不要用只包含一条 `return` 的 `if` 块包裹，也不要为了 `if` 引入只使用一次的临时变量：
+
+```flurry
+-- 推荐
+return error DeserializeErr.DepthLimitExceeded while 0usize >= max_depth;
+return true while prev!;
+return false while not key_matches(scanner, raw_k, field_key)!;
+
+-- 避免
+if 0usize >= max_depth {
+    return error DeserializeErr.DepthLimitExceeded;
+}
+let already = prev!;
+if already {
+    return true;
+}
+```
+
+- 条件分支嵌套过深时，善用 `inline when`、`inline if ... is ... do` 并拆分为职责清晰的小函数以压平缩进。
+- 在 `if` 条件末尾直接使用错误传播 `!` 时，用括号划定条件边界（例如 `if (check()!) { ... }`），避免 `! {` 被解析为错误消除块。
+
+### 3. 善用 `?T` 与 `!E T` 的工具方法
+
+对可选类型与错误限定类型做默认值回退或结果检查时，优先使用标准库提供的工具方法（如 `.unwrap_or(...)`、`.contains(...)`、`.contains_err(...)`），不要在每处使用点重复展开 `match` 或 `matches error ...`：
+
+```flurry
+-- 推荐
+let skip = obj.get(.serialization_skip, bool).unwrap_or(false);
+expect(parse_json("01").contains_err(JsonErr.InvalidNumber));
+
+-- 避免
+let skip = obj.get(.serialization_skip, bool) match {
+    b? => b,
+    null => false,
+};
+expect(parse_json("01") matches error JsonErr.InvalidNumber);
+```
+
+### 4. `{}` 是空 `Object`，显式块统一用 `do { ... }` / `comptime { ... }`
+
+Flurry 不设计裸 `{ ... }` 块语句；独立出现的 `{}` 始终是空 `meta.Object` 字面量，不需要为了避开块解析而额外定义空对象常量：
+
+```flurry
+-- 推荐
+let attr_obj = attrs.get(idx).unwrap_or({});
+
+-- 避免
+const EMPTY_ATTR_OBJECT: meta.Object = {};
+let attr_obj = attrs.get(idx).unwrap_or(EMPTY_ATTR_OBJECT);
+```
+
+需要显式语句块或局部作用域时，统一使用 `do { ... }`；需要编译期求值块时使用 `comptime { ... }`（在运行时函数体中，`do { ... }` 仍按运行时语义执行）。
+
+### 5. 参数设计：调用方必传的类型应作普通位置参数
+
+设计泛型或元编程 API 时，若调用方总是需要显式传入某个类型参数（无法也无意从其他参数推导），应将其声明为普通位置编译期参数，而不是塞进子句参数 `<T>` 中。例如 `meta.Object.get` 的签名为 `get(self, key: Symbol, comptime T: Type) -> ?T`：
+
+```flurry
+-- 推荐
+obj.get(.serialization_skip, bool).unwrap_or(false)
+
+-- 避免（必传类型不应占用子句参数）
+obj.get<bool>(.serialization_skip)
+```
+
+子句参数（`where` / `<...>`）留给可由上下文推导、带默认值或按名称可选覆盖的类型与约束参数。
+
+### 6. 直接调用方法，避免冗余 `.as(Trait)`
+
+在类型或值接收者上调用已知 trait 方法时，应直接写点调用，让编译器通过类型系统与 PTC 自行解析目标实现，不要手写 normalization 后的 `.as(Trait)` 形态：
+
+```flurry
+-- 推荐
+let val = FieldType.decode_json(scanner, depth, max_depth)!;
+slot.value.replace(value);
+
+-- 避免
+let val = FieldType.as(JsonDecode).decode_json(scanner, depth, max_depth)!;
+slot.value.as(OptionalOps<T>).replace(value);
+```
+
+仅在确实需要显式消歧多个同名 trait、为带参 trait 指定参数（如 `x.as(Serialize<.json>).serialize()`），或投影关联类型（如 `W.as(ByteWriter).Err`）时使用 `.as(...)`。
