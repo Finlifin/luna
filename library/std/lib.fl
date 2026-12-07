@@ -146,7 +146,7 @@ use env_impl.env as env_mod;
 use fmt_impl.arguments;
 use fmt_impl.parse;
 use fs_impl.{file, metadata as fs_metadata};
-use hash_impl.sip;
+use hash_impl.{rapid as hash_rapid, sip};
 use io_impl.{buffered, errors, reader, scan as io_scan, vectored as io_vectored, writer}
 use mem_impl.{allocator, arena, boxed, layout, page, pool, scratch, slab}
 use net_impl.{addr as net_addr, socket as net_socket}
@@ -537,7 +537,7 @@ pub mod mem {
 }
 
 pub mod collections {
-    pub use hash_map.{HashMap, HashMapIter}
+    pub use hash_map.{Entry, HashMap, HashMapIter, OccupiedEntry, VacantEntry}
     pub use hash_set.{HashSet, HashSetIter}
     pub use slice.{Slice, SliceBounds};
     pub use vec.{Vec, VecIter}
@@ -545,6 +545,18 @@ pub mod collections {
 }
 
 pub mod hash {
+    pub use hash_rapid.{
+        FastBuildHasher,
+        FastHasher,
+        RapidBuildHasher,
+        RapidHasher,
+        WyBuildHasher,
+        WyHasher,
+        rapid_hash_bytes,
+        rapid_hash_slice,
+        rapid_hash_str,
+        rapid_mix,
+    };
     pub use sip.{DefaultHasher, RandomState}
 }
 
