@@ -1,0 +1,1050 @@
+use asm_impl.x86.X86;
+use mem_impl.allocator.{AllocErr, Allocator, RawBlock, ReallocErr}
+use mem_impl.layout.Layout;
+use mem_impl.page;
+use sync_impl.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64}
+
+{-
+    MimAllocator — mimalloc/rpmalloc-inspired segregated slab allocator built
+    directly on `PageAllocator` (`mmap`/`munmap`/`mremap`) with zero libc.
+
+    Architecture:
+    - 2 MiB naturally aligned segments (`seg = addr & ~(2 MiB - 1)` in O(1),
+      zero hash table or tree lookup on `deallocate`/`reallocate`).
+    - Each segment contains 31 usable 64 KiB object pages (slices 1..31) plus
+      slice 0 for `SegmentHeader` + 32 cache-line-aligned `PageMeta` entries
+      (< 4 KiB touched, zero per-object metadata overhead).
+    - 40 compact logarithmic size classes (16 B .. 32 KiB, 4 sub-bins per
+      doubling, <= 12.5% internal fragmentation) with O(1) `ctlz` bin mapping
+      and reverse size computation (no lookup tables).
+    - Dual fast-path allocation: intrusive free-list head pop first, then linear
+      bump pointer inside fresh 64 KiB pages.
+    - O(1) lock-free in-place `reallocate` when staying in the same size class,
+      and `mremap(MREMAP_MAYMOVE)` for huge (> 32 KiB) allocations.
+    - Per-bin cache-line-padded TTAS atomic spinlocks with `X86.pause` backoff
+      and acyclic lock order (`bin_lock -> segment_pool_lock`).
+-}
+
+const SEGMENT_SIZE: usize = 2097152;       -- 2 MiB
+const SEGMENT_MASK: usize = 2097151;       -- 2 MiB - 1
+const SLAB_PAGE_SIZE: usize = 65536;       -- 64 KiB
+const SLAB_PAGE_SHIFT: u32 = 16;
+const PAGES_PER_SEGMENT: u32 = 31;
+const ALL_DATA_PAGES_MASK: u32 = 4294967294; -- 0xFFFF_FFFE (bits 1..31)
+const SEGMENT_MAGIC: u32 = 1296649521;     -- "MIM1"
+
+const NUM_BINS: usize = 40;
+const MAX_SMALL_SIZE: usize = 32768;       -- 32 KiB
+const BIN_STRIDE: usize = 64;              -- 1 cache line per bin
+const SEG_POOL_OFFSET: usize = 2560;       -- 40 * 64
+const LARGE_CACHE_OFFSET: usize = 2624;    -- 2560 + 64 (inside same 4 KiB GlobalHeap page)
+const LARGE_CACHE_ENTRIES_OFFSET: usize = 2656; -- 2624 + 32
+const LARGE_CACHE_ENTRY_STRIDE: usize = 24;
+const MAX_LARGE_CACHE_ENTRIES: usize = 32; -- 32 * 24 = 768 B (ends at 3424 <= 4096)
+const MAX_LARGE_CACHE_BLOCK: usize = 4194304; -- 4 MiB max single cached large block
+const MAX_LARGE_CACHE_BYTES: usize = 16777216; -- 16 MiB total cached large-block RSS cap
+const PAGE_META_BASE_OFFSET: usize = 64;   -- after SegmentHeader
+const PAGE_META_STRIDE: usize = 64;        -- 1 cache line per PageMeta
+const MAX_CACHED_EMPTY_SEGS: usize = 2;
+
+-- Atomic ordering tags matching `builtin.atomics`:
+-- 0 = relaxed, 1 = acquire, 2 = release
+const ORD_RELAXED: u8 = 0;
+const ORD_ACQUIRE: u8 = 1;
+const ORD_RELEASE: u8 = 2;
+
+static mim_heap_addr: AtomicU64 = static_atomic_u64(0);
+static mim_heap_init_lock: AtomicU64 = static_atomic_u64(0);
+
+struct BinState {
+    lock: u64,
+    active_head: usize,
+}
+
+struct SegmentPool {
+    lock: u64,
+    partial_head: usize,
+    empty_head: usize,
+    empty_count: usize,
+}
+
+struct LargeCacheHeader {
+    lock: u64,
+    total_cached_bytes: usize,
+    count: usize,
+    _reserved: usize,
+}
+
+struct LargeCacheEntry {
+    addr: usize,
+    mapped_bytes: usize,
+    _pad: usize,
+}
+
+struct SegmentHeader {
+    next_seg: usize,
+    prev_seg: usize,
+    free_page_mask: u32,
+    used_pages: u32,
+    in_partial_list: u32,
+    magic: u32,
+}
+
+struct PageMeta {
+    free_list: usize,
+    bump_ptr: usize,
+    bump_end: usize,
+    next_page: usize,
+    prev_page: usize,
+    block_size: u32,
+    used_count: u32,
+    capacity: u32,
+    bin_idx: u16,
+    in_bin_list: u16,
+    page_idx: u32,
+    _reserved: u32,
+}
+
+pure fn usize_to_u64_raw(v: usize) -> u64 {
+    builtin.compiler.usize_representation(v)'bitvec[0..64].as(u64)
+}
+
+pure fn u64_to_usize_raw(v: u64) -> usize {
+    builtin.compiler.try_u64_to_usize(v) match {
+        val? => val,
+        null => 0,
+    }
+}
+
+pure fn u32_to_usize_raw(v: u32) -> usize {
+    u64_to_usize_raw(v.as(u64))
+}
+
+pure fn usize_to_u32_raw(v: usize) -> u32 {
+    builtin.compiler.usize_representation(v)'bitvec[0..32].as(u32)
+}
+
+pure fn usize_to_u16_raw(v: usize) -> u16 {
+    builtin.compiler.usize_representation(v)'bitvec[0..16].as(u16)
+}
+
+pure fn u16_to_usize_raw(v: u16) -> usize {
+    u64_to_usize_raw(v.as(u64))
+}
+
+-- ── O(1) Size-Class Mapping (40 bins: 16 B .. 32 KiB) ────────────────────────
+
+pub pure fn size_to_bin(size: usize) -> usize {
+    if size <= 128 {
+        let n: usize = if size == 0 { 0 } else { size - 1 };
+        return builtin.math.wrapping_shr<usize>(n, 4);
+    }
+    let n = usize_to_u64_raw(size - 1);
+    let lz = builtin.math.leading_zeros<u64>(n);
+    let e = 63 - lz; -- 7 .. 14
+    let shift = (e - 2)'bitvec[0..32].as(u32);
+    let sub = builtin.math.bit_and<u64>(builtin.math.wrapping_shr<u64>(n, shift), 3);
+    let group = e - 7;
+    u64_to_usize_raw(8 + group * 4 + sub)
+}
+
+pub pure fn bin_to_size(bin: usize) -> usize {
+    if bin < 8 {
+        return builtin.math.wrapping_shl<usize>(bin + 1, 4);
+    }
+    let rel = bin - 8;
+    let group = builtin.math.wrapping_shr<usize>(rel, 2);
+    let sub = builtin.math.bit_and<usize>(rel, 3);
+    let shift = usize_to_u32_raw(group + 5);
+    builtin.math.wrapping_shl<usize>(5 + sub, shift)
+}
+
+pure fn next_pow2_usize(value: usize) -> usize {
+    if value <= 1 {
+        return 1;
+    }
+    let n = usize_to_u64_raw(value - 1);
+    let lz = builtin.math.leading_zeros<u64>(n);
+    let shift = (64 - lz)'bitvec[0..32].as(u32);
+    u64_to_usize_raw(builtin.math.wrapping_shl<u64>(1, shift))
+}
+
+{-
+    Deterministic O(1) mapping from `(size, align)` to slab bin `0..39`, or
+    `null` if the request exceeds the slab domain and belongs to `PageAllocator`.
+    Guarantees `bin_to_size(bin) % align == 0` whenever a bin is returned.
+-}
+pub pure fn layout_to_bin(size: usize, align: usize) -> ?usize {
+    if size == 0 or size > MAX_SMALL_SIZE or align > MAX_SMALL_SIZE {
+        return null;
+    }
+    if align <= 16 {
+        return size_to_bin(size);
+    }
+    let eff = if size > align { size } else { align };
+    let b = size_to_bin(eff);
+    let bs = bin_to_size(b);
+    if builtin.math.bit_and<usize>(bs, align - 1) == 0 {
+        return b;
+    }
+    size_to_bin(next_pow2_usize(eff))
+}
+
+-- ── Lightweight Atomic TTAS Spinlock ─────────────────────────────────────────
+
+unsafe fn cpu_pause() {
+    inline if build.target.is_arch(.x86_64) {
+        X86.pause'intrinsic();
+    }
+}
+
+unsafe fn spin_lock_addr(lock_addr: usize) {
+    let ptr = builtin.mem.raw_ptr<u64>(lock_addr);
+    var expected: u64 = 0;
+    if builtin.atomics.atomic_cmpxchg<u64>(ptr, expected.ref, 1, ORD_ACQUIRE, ORD_RELAXED) {
+        return;
+    }
+    while true {
+        while builtin.atomics.atomic_load<u64>(ptr, ORD_RELAXED) != 0 {
+            cpu_pause();
+        }
+        expected = 0;
+        if builtin.atomics.atomic_cmpxchg_weak<u64>(ptr, expected.ref, 1, ORD_ACQUIRE, ORD_RELAXED) {
+            return;
+        }
+    }
+}
+
+unsafe fn spin_unlock_addr(lock_addr: usize) {
+    let ptr = builtin.mem.raw_ptr<u64>(lock_addr);
+    builtin.atomics.atomic_store<u64>(ptr, 0, ORD_RELEASE);
+}
+
+fn ensure_global_heap() -> !AllocErr usize {
+    let existing = mim_heap_addr.load(AtomicOrdering.acquire);
+    if existing != 0 {
+        return u64_to_usize_raw(existing);
+    }
+    let init_lock_addr = unsafe { builtin.mem.ptr_addr<u64>(mim_heap_init_lock.get_mut()) };
+    unsafe { spin_lock_addr(init_lock_addr); }
+    let rechecked = mim_heap_addr.load(AtomicOrdering.acquire);
+    if rechecked != 0 {
+        unsafe { spin_unlock_addr(init_lock_addr); }
+        return u64_to_usize_raw(rechecked);
+    }
+    let mapped = unsafe { page.map_pages(page.OS_PAGE_SIZE) } match {
+        addr! => addr,
+        error err => {
+            unsafe { spin_unlock_addr(init_lock_addr); }
+            return error err;
+        },
+    };
+    -- Kernel anonymous mmap returns zeroed bytes, so all locks and heads start at 0.
+    inline if not build.target.is_arch(.x86_64) {
+        unsafe { builtin.mem.set_bytes(mapped, 0, page.OS_PAGE_SIZE); }
+    }
+    mim_heap_addr.store(usize_to_u64_raw(mapped), AtomicOrdering.release);
+    unsafe { spin_unlock_addr(init_lock_addr); }
+    mapped
+}
+
+-- ── Segment & Page Address Math ──────────────────────────────────────────────
+
+pure fn segment_of(addr: usize) -> usize {
+    let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), SEGMENT_MASK);
+    builtin.math.bit_and<usize>(addr, inv_mask)
+}
+
+pure fn page_index_of(addr: usize, seg_addr: usize) -> usize {
+    builtin.math.wrapping_shr<usize>(addr - seg_addr, SLAB_PAGE_SHIFT)
+}
+
+pure fn page_meta_addr_of(seg_addr: usize, page_idx: usize) -> usize {
+    builtin.math.wrapping_add<usize>(
+        seg_addr,
+        PAGE_META_BASE_OFFSET + page_idx * PAGE_META_STRIDE,
+    )
+}
+
+pure fn page_data_addr_of(seg_addr: usize, page_idx: usize) -> usize {
+    builtin.math.wrapping_add<usize>(
+        seg_addr,
+        builtin.math.wrapping_shl<usize>(page_idx, SLAB_PAGE_SHIFT),
+    )
+}
+
+-- ── Bin Doubly-Linked Page List Helpers (caller holds bin lock) ──────────────
+
+unsafe fn bin_link_page(bin_ptr: *BinState, meta_addr: usize) {
+    let pm = builtin.mem.raw_ptr<PageMeta>(meta_addr);
+    let old_head = bin_ptr.active_head.*;
+    pm.prev_page.* = 0;
+    pm.next_page.* = old_head;
+    pm.in_bin_list.* = 1;
+    if old_head != 0 {
+        let old_pm = builtin.mem.raw_ptr<PageMeta>(old_head);
+        old_pm.prev_page.* = meta_addr;
+    }
+    bin_ptr.active_head.* = meta_addr;
+}
+
+unsafe fn bin_unlink_page(bin_ptr: *BinState, meta_addr: usize) {
+    let pm = builtin.mem.raw_ptr<PageMeta>(meta_addr);
+    let prev = pm.prev_page.*;
+    let next = pm.next_page.*;
+    if prev != 0 {
+        let prev_pm = builtin.mem.raw_ptr<PageMeta>(prev);
+        prev_pm.next_page.* = next;
+    } else if bin_ptr.active_head.* == meta_addr {
+        bin_ptr.active_head.* = next;
+    }
+    if next != 0 {
+        let next_pm = builtin.mem.raw_ptr<PageMeta>(next);
+        next_pm.prev_page.* = prev;
+    }
+    pm.prev_page.* = 0;
+    pm.next_page.* = 0;
+    pm.in_bin_list.* = 0;
+}
+
+-- ── SegmentPool Management (caller must NOT hold SegmentPool lock) ───────────
+
+unsafe fn seg_pool_unlink_partial(pool: *SegmentPool, seg_addr: usize) {
+    let hdr = builtin.mem.raw_ptr<SegmentHeader>(seg_addr);
+    let prev = hdr.prev_seg.*;
+    let next = hdr.next_seg.*;
+    if prev != 0 {
+        let prev_hdr = builtin.mem.raw_ptr<SegmentHeader>(prev);
+        prev_hdr.next_seg.* = next;
+    } else if pool.partial_head.* == seg_addr {
+        pool.partial_head.* = next;
+    }
+    if next != 0 {
+        let next_hdr = builtin.mem.raw_ptr<SegmentHeader>(next);
+        next_hdr.prev_seg.* = prev;
+    }
+    hdr.prev_seg.* = 0;
+    hdr.next_seg.* = 0;
+    hdr.in_partial_list.* = 0;
+}
+
+unsafe fn seg_pool_link_partial(pool: *SegmentPool, seg_addr: usize) {
+    let hdr = builtin.mem.raw_ptr<SegmentHeader>(seg_addr);
+    let old_head = pool.partial_head.*;
+    hdr.prev_seg.* = 0;
+    hdr.next_seg.* = old_head;
+    hdr.in_partial_list.* = 1;
+    if old_head != 0 {
+        let old_hdr = builtin.mem.raw_ptr<SegmentHeader>(old_head);
+        old_hdr.prev_seg.* = seg_addr;
+    }
+    pool.partial_head.* = seg_addr;
+}
+
+-- Acquire one fresh 64 KiB page `(seg_addr, page_idx)` from SegmentPool.
+unsafe fn acquire_slab_page(heap_addr: usize) -> !AllocErr Tuple<usize, usize> {
+    let pool_addr = builtin.math.wrapping_add<usize>(heap_addr, SEG_POOL_OFFSET);
+    spin_lock_addr(pool_addr);
+    let pool = builtin.mem.raw_ptr<SegmentPool>(pool_addr);
+
+    var seg_addr = pool.partial_head.*;
+    if seg_addr == 0 {
+        let cached = pool.empty_head.*;
+        if cached != 0 {
+            let cached_hdr = builtin.mem.raw_ptr<SegmentHeader>(cached);
+            pool.empty_head.* = cached_hdr.next_seg.*;
+            if pool.empty_count.* > 0 {
+                pool.empty_count.* = pool.empty_count.* - 1;
+            }
+            cached_hdr.free_page_mask.* = ALL_DATA_PAGES_MASK;
+            cached_hdr.used_pages.* = 0;
+            cached_hdr.magic.* = SEGMENT_MAGIC;
+            seg_pool_link_partial(pool, cached);
+            seg_addr = cached;
+        } else {
+            -- Release SegmentPool lock during OS mmap syscall so other bins are not blocked.
+            spin_unlock_addr(pool_addr);
+            let fresh_seg = page.map_aligned_region(SEGMENT_SIZE, SEGMENT_SIZE)!;
+            let fresh_hdr = builtin.mem.raw_ptr<SegmentHeader>(fresh_seg);
+            fresh_hdr.next_seg.* = 0;
+            fresh_hdr.prev_seg.* = 0;
+            fresh_hdr.free_page_mask.* = ALL_DATA_PAGES_MASK;
+            fresh_hdr.used_pages.* = 1;
+            fresh_hdr.in_partial_list.* = 0;
+            fresh_hdr.magic.* = SEGMENT_MAGIC;
+            -- Carve page 1 immediately (clear bit 1 from ALL_DATA_PAGES_MASK).
+            fresh_hdr.free_page_mask.* = builtin.math.bit_xor<u32>(ALL_DATA_PAGES_MASK, 2);
+            spin_lock_addr(pool_addr);
+            seg_pool_link_partial(pool, fresh_seg);
+            spin_unlock_addr(pool_addr);
+            return (fresh_seg, 1);
+        }
+    }
+
+    let hdr = builtin.mem.raw_ptr<SegmentHeader>(seg_addr);
+    let mask = hdr.free_page_mask.*;
+    let idx_u32 = builtin.math.trailing_zeros<u32>(mask);
+    let bit = builtin.math.wrapping_shl<u32>(1, idx_u32);
+    let new_mask = builtin.math.bit_xor<u32>(mask, bit);
+    hdr.free_page_mask.* = new_mask;
+    hdr.used_pages.* = hdr.used_pages.* + 1;
+    if new_mask == 0 {
+        seg_pool_unlink_partial(pool, seg_addr);
+    }
+    spin_unlock_addr(pool_addr);
+    (seg_addr, u32_to_usize_raw(idx_u32))
+}
+
+-- Return an empty 64 KiB page to SegmentPool (caller must NOT hold bin lock).
+unsafe fn release_slab_page(heap_addr: usize, seg_addr: usize, page_idx: usize) {
+    let pool_addr = builtin.math.wrapping_add<usize>(heap_addr, SEG_POOL_OFFSET);
+    spin_lock_addr(pool_addr);
+    let pool = builtin.mem.raw_ptr<SegmentPool>(pool_addr);
+    let hdr = builtin.mem.raw_ptr<SegmentHeader>(seg_addr);
+
+    let idx_u32 = usize_to_u32_raw(page_idx);
+    let bit = builtin.math.wrapping_shl<u32>(1, idx_u32);
+    hdr.free_page_mask.* = builtin.math.bit_or<u32>(hdr.free_page_mask.*, bit);
+    let new_used = if hdr.used_pages.* > 0 { hdr.used_pages.* - 1 } else { 0 };
+    hdr.used_pages.* = new_used;
+
+    var unmap_seg: usize = 0;
+    if new_used == 0 {
+        if hdr.in_partial_list.* != 0 {
+            seg_pool_unlink_partial(pool, seg_addr);
+        }
+        if pool.empty_count.* < MAX_CACHED_EMPTY_SEGS {
+            hdr.next_seg.* = pool.empty_head.*;
+            hdr.prev_seg.* = 0;
+            pool.empty_head.* = seg_addr;
+            pool.empty_count.* = pool.empty_count.* + 1;
+        } else {
+            unmap_seg = seg_addr;
+        }
+    } else if hdr.in_partial_list.* == 0 {
+        seg_pool_link_partial(pool, seg_addr);
+    }
+    spin_unlock_addr(pool_addr);
+
+    if unmap_seg != 0 {
+        page.unmap_pages(unmap_seg, SEGMENT_SIZE);
+    }
+}
+
+-- ── Large-Block Reuse Cache (32 KiB .. 4 MiB, Coalescing + Splitting) ────────
+
+pure fn large_entry_addr(heap_addr: usize, idx: usize) -> usize {
+    builtin.math.wrapping_add<usize>(
+        heap_addr,
+        LARGE_CACHE_ENTRIES_OFFSET + idx * LARGE_CACHE_ENTRY_STRIDE,
+    )
+}
+
+unsafe fn large_cache_remove_at(heap_addr: usize, hdr: *LargeCacheHeader, idx: usize) {
+    let last = hdr.count.* - 1;
+    if idx != last {
+        let dst = builtin.mem.raw_ptr<LargeCacheEntry>(large_entry_addr(heap_addr, idx));
+        let src = builtin.mem.raw_ptr<LargeCacheEntry>(large_entry_addr(heap_addr, last));
+        dst.addr.* = src.addr.*;
+        dst.mapped_bytes.* = src.mapped_bytes.*;
+    }
+    hdr.count.* = last;
+}
+
+-- Pop a warm page-aligned block of exact size `needed_mapped` aligned to `align`,
+-- preferring exact match and falling back to splitting the smallest larger entry.
+unsafe fn large_cache_pop(heap_addr: usize, needed_mapped: usize, align: usize) -> ?usize {
+    if needed_mapped == 0 or needed_mapped > MAX_LARGE_CACHE_BLOCK {
+        return null;
+    }
+    let cache_addr = builtin.math.wrapping_add<usize>(heap_addr, LARGE_CACHE_OFFSET);
+    spin_lock_addr(cache_addr);
+    let hdr = builtin.mem.raw_ptr<LargeCacheHeader>(cache_addr);
+    let count = hdr.count.*;
+    let align_mask = align - 1;
+
+    var best_split_idx: usize = MAX_LARGE_CACHE_ENTRIES;
+    var best_split_size: usize = MAX_LARGE_CACHE_BLOCK + 1;
+    var i: usize = 0;
+    while i < count {
+        let entry = builtin.mem.raw_ptr<LargeCacheEntry>(large_entry_addr(heap_addr, i));
+        let e_addr = entry.addr.*;
+        let e_bytes = entry.mapped_bytes.*;
+        if builtin.math.bit_and<usize>(e_addr, align_mask) == 0 {
+            if e_bytes == needed_mapped {
+                large_cache_remove_at(heap_addr, hdr, i);
+                if hdr.total_cached_bytes.* >= needed_mapped {
+                    hdr.total_cached_bytes.* = hdr.total_cached_bytes.* - needed_mapped;
+                }
+                spin_unlock_addr(cache_addr);
+                return e_addr;
+            }
+            if e_bytes > needed_mapped and e_bytes < best_split_size {
+                best_split_idx = i;
+                best_split_size = e_bytes;
+            }
+        }
+        i = i + 1;
+    }
+
+    if best_split_idx < count {
+        let entry = builtin.mem.raw_ptr<LargeCacheEntry>(large_entry_addr(heap_addr, best_split_idx));
+        let e_addr = entry.addr.*;
+        entry.addr.* = builtin.math.wrapping_add<usize>(e_addr, needed_mapped);
+        entry.mapped_bytes.* = entry.mapped_bytes.* - needed_mapped;
+        if hdr.total_cached_bytes.* >= needed_mapped {
+            hdr.total_cached_bytes.* = hdr.total_cached_bytes.* - needed_mapped;
+        }
+        spin_unlock_addr(cache_addr);
+        return e_addr;
+    }
+
+    spin_unlock_addr(cache_addr);
+    null
+}
+
+-- Push a freed large page-aligned region into LargeCache, coalescing with
+-- adjacent cached regions and evicting/unmapping if over cap.
+unsafe fn large_cache_push(heap_addr: usize, addr: usize, mapped_bytes: usize) {
+    if addr == 0 or mapped_bytes == 0 {
+        return;
+    }
+    if mapped_bytes > MAX_LARGE_CACHE_BLOCK {
+        page.unmap_pages(addr, mapped_bytes);
+        return;
+    }
+    let cache_addr = builtin.math.wrapping_add<usize>(heap_addr, LARGE_CACHE_OFFSET);
+    spin_lock_addr(cache_addr);
+    let hdr = builtin.mem.raw_ptr<LargeCacheHeader>(cache_addr);
+
+    var cur_addr = addr;
+    var cur_bytes = mapped_bytes;
+    var added_bytes = mapped_bytes;
+
+    -- Coalesce with any immediately adjacent left/right cached regions (within cap).
+    var merged = true;
+    while merged {
+        merged = false;
+        let count = hdr.count.*;
+        var i: usize = 0;
+        while i < count {
+            let entry = builtin.mem.raw_ptr<LargeCacheEntry>(large_entry_addr(heap_addr, i));
+            let e_addr = entry.addr.*;
+            let e_bytes = entry.mapped_bytes.*;
+            if builtin.math.wrapping_add<usize>(e_addr, e_bytes) == cur_addr
+                and e_bytes + cur_bytes <= MAX_LARGE_CACHE_BLOCK
+            {
+                cur_addr = e_addr;
+                cur_bytes = e_bytes + cur_bytes;
+                large_cache_remove_at(heap_addr, hdr, i);
+                merged = true;
+                break;
+            }
+            if builtin.math.wrapping_add<usize>(cur_addr, cur_bytes) == e_addr
+                and cur_bytes + e_bytes <= MAX_LARGE_CACHE_BLOCK
+            {
+                cur_bytes = cur_bytes + e_bytes;
+                large_cache_remove_at(heap_addr, hdr, i);
+                merged = true;
+                break;
+            }
+            i = i + 1;
+        }
+    }
+
+    var evict_addr: usize = 0;
+    var evict_bytes: usize = 0;
+    -- If adding this block would exceed RSS or slot cap, evict oldest slot (index 0)
+    -- or unmap the new block if it wouldn't fit even after one eviction.
+    if hdr.count.* >= MAX_LARGE_CACHE_ENTRIES
+        or hdr.total_cached_bytes.* + added_bytes > MAX_LARGE_CACHE_BYTES
+    {
+        if hdr.count.* > 0 {
+            let oldest = builtin.mem.raw_ptr<LargeCacheEntry>(large_entry_addr(heap_addr, 0));
+            let o_addr = oldest.addr.*;
+            let o_bytes = oldest.mapped_bytes.*;
+            if hdr.total_cached_bytes.* - o_bytes + added_bytes <= MAX_LARGE_CACHE_BYTES {
+                evict_addr = o_addr;
+                evict_bytes = o_bytes;
+                large_cache_remove_at(heap_addr, hdr, 0);
+                hdr.total_cached_bytes.* = hdr.total_cached_bytes.* - o_bytes;
+            } else {
+                -- Still over RSS cap: unmap the incoming block directly outside lock.
+                -- Note: if we merged neighbors out of the cache, restore net total first.
+                let removed_from_cache = cur_bytes - added_bytes;
+                if hdr.total_cached_bytes.* >= removed_from_cache {
+                    hdr.total_cached_bytes.* = hdr.total_cached_bytes.* - removed_from_cache;
+                }
+                spin_unlock_addr(cache_addr);
+                page.unmap_pages(cur_addr, cur_bytes);
+                return;
+            }
+        } else {
+            spin_unlock_addr(cache_addr);
+            page.unmap_pages(cur_addr, cur_bytes);
+            return;
+        }
+    }
+
+    let slot_idx = hdr.count.*;
+    let dst = builtin.mem.raw_ptr<LargeCacheEntry>(large_entry_addr(heap_addr, slot_idx));
+    dst.addr.* = cur_addr;
+    dst.mapped_bytes.* = cur_bytes;
+    hdr.count.* = slot_idx + 1;
+    hdr.total_cached_bytes.* = hdr.total_cached_bytes.* + added_bytes;
+    spin_unlock_addr(cache_addr);
+
+    if evict_addr != 0 {
+        page.unmap_pages(evict_addr, evict_bytes);
+    }
+}
+
+-- Try to extend `[addr, addr + old_mapped)` in-place to `new_mapped` by claiming
+-- an immediately adjacent suffix `[addr + old_mapped, ...)` from LargeCache.
+unsafe fn large_cache_try_extend_in_place(
+    heap_addr: usize,
+    addr: usize,
+    old_mapped: usize,
+    new_mapped: usize,
+) -> bool {
+    if new_mapped <= old_mapped {
+        return false;
+    }
+    let delta = new_mapped - old_mapped;
+    let expected_next = builtin.math.wrapping_add<usize>(addr, old_mapped);
+    let cache_addr = builtin.math.wrapping_add<usize>(heap_addr, LARGE_CACHE_OFFSET);
+    spin_lock_addr(cache_addr);
+    let hdr = builtin.mem.raw_ptr<LargeCacheHeader>(cache_addr);
+    let count = hdr.count.*;
+
+    var i: usize = 0;
+    while i < count {
+        let entry = builtin.mem.raw_ptr<LargeCacheEntry>(large_entry_addr(heap_addr, i));
+        if entry.addr.* == expected_next and entry.mapped_bytes.* >= delta {
+            if entry.mapped_bytes.* == delta {
+                large_cache_remove_at(heap_addr, hdr, i);
+            } else {
+                entry.addr.* = builtin.math.wrapping_add<usize>(expected_next, delta);
+                entry.mapped_bytes.* = entry.mapped_bytes.* - delta;
+            }
+            if hdr.total_cached_bytes.* >= delta {
+                hdr.total_cached_bytes.* = hdr.total_cached_bytes.* - delta;
+            }
+            spin_unlock_addr(cache_addr);
+            return true;
+        }
+        i = i + 1;
+    }
+
+    spin_unlock_addr(cache_addr);
+    false
+}
+
+fn mim_large_allocate(layout: Layout, size: usize, align: usize, zero_needed: bool) -> !AllocErr RawBlock {
+    let mapped = page.align_up_page(size) match {
+        v? => v,
+        null => return error AllocErr.InvalidLayout,
+    };
+    let heap_addr = ensure_global_heap()!;
+    unsafe {
+        large_cache_pop(heap_addr, mapped, align) match {
+            cached_addr? => {
+                if zero_needed and size > 0 {
+                    builtin.mem.set_bytes(cached_addr, 0, size);
+                }
+                return RawBlock.from_raw_parts(cached_addr, layout);
+            },
+            null => {},
+        }
+    }
+    let fresh = page.page_allocate(layout)!;
+    -- Note: kernel anonymous mmap on x86-64 is already zero-filled; on non-x86-64 zero explicitly.
+    inline if not build.target.is_arch(.x86_64) {
+        if zero_needed and size > 0 {
+            unsafe { builtin.mem.set_bytes(fresh.address(), 0, size); }
+        }
+    }
+    fresh
+}
+
+unsafe fn mim_large_deallocate(block: RawBlock, size: usize) {
+    let addr = block.address();
+    if size == 0 or addr == 0 {
+        return;
+    }
+    let mapped = page.align_up_page(size) match {
+        v? => v,
+        null => return,
+    };
+    let heap_u64 = mim_heap_addr.load(AtomicOrdering.acquire);
+    if heap_u64 == 0 {
+        page.unmap_pages(addr, mapped);
+        return;
+    }
+    large_cache_push(u64_to_usize_raw(heap_u64), addr, mapped);
+}
+
+unsafe fn mim_large_reallocate(
+    block: RawBlock,
+    new_layout: Layout,
+    old_size: usize,
+    new_size: usize,
+    new_align: usize,
+) -> !ReallocErr RawBlock {
+    let old_mapped = page.align_up_page(old_size) match {
+        v? => v,
+        null => return error ReallocErr.InvalidLayout,
+    };
+    let new_mapped = page.align_up_page(new_size) match {
+        v? => v,
+        null => return error ReallocErr.InvalidLayout,
+    };
+    let addr = block.address();
+    let aligned = builtin.math.bit_and<usize>(addr, new_align - 1) == 0;
+    if old_mapped == new_mapped and aligned {
+        return RawBlock.from_raw_parts(addr, new_layout);
+    }
+    let heap_u64 = mim_heap_addr.load(AtomicOrdering.acquire);
+    if heap_u64 != 0 {
+        let heap_addr = u64_to_usize_raw(heap_u64);
+        if aligned and new_mapped < old_mapped {
+            -- In-place shrink: return freed tail pages to LargeCache (zero syscall, zero copy!)
+            let tail_addr = builtin.math.wrapping_add<usize>(addr, new_mapped);
+            large_cache_push(heap_addr, tail_addr, old_mapped - new_mapped);
+            return RawBlock.from_raw_parts(addr, new_layout);
+        }
+        if aligned and new_mapped > old_mapped {
+            -- Fast path A: in-place extension into adjacent cached pages (zero syscall, zero copy!)
+            if large_cache_try_extend_in_place(heap_addr, addr, old_mapped, new_mapped) {
+                return RawBlock.from_raw_parts(addr, new_layout);
+            }
+        }
+        -- Fast path B: pop warm cached block of target size (zero syscall, zero page fault!)
+        large_cache_pop(heap_addr, new_mapped, new_align) match {
+            fresh_addr? => {
+                let copy_count = if old_size < new_size { old_size } else { new_size };
+                if copy_count > 0 {
+                    builtin.mem.copy_bytes_nonoverlapping(fresh_addr, addr, copy_count);
+                }
+                large_cache_push(heap_addr, addr, old_mapped);
+                return RawBlock.from_raw_parts(fresh_addr, new_layout);
+            },
+            null => {},
+        }
+    }
+    -- Fallback: OS mremap(MREMAP_MAYMOVE)
+    page.page_reallocate(block, new_layout)
+}
+
+-- ── Core MimAllocator Operations ─────────────────────────────────────────────
+
+fn mim_layout_parts(layout: Layout) -> ?Tuple<usize, usize> {
+    let size = layout.byte_size_usize() match {
+        v? => v,
+        null => return null,
+    };
+    let align = layout.byte_alignment_usize() match {
+        v? => v,
+        null => return null,
+    };
+    if align == 0 or builtin.math.bit_and<usize>(align, align - 1) != 0 {
+        return null;
+    }
+    (size, align)
+}
+
+unsafe fn alloc_from_new_page(
+    heap_addr: usize,
+    bin_ptr: *BinState,
+    bin: usize,
+) -> !AllocErr usize {
+    let (seg_addr, page_idx) = acquire_slab_page(heap_addr)!;
+    let block_size = bin_to_size(bin);
+    if block_size == 0 {
+        return error AllocErr.InvalidLayout;
+    }
+    let capacity = SLAB_PAGE_SIZE / block_size;
+    let page_start = page_data_addr_of(seg_addr, page_idx);
+    let meta_addr = page_meta_addr_of(seg_addr, page_idx);
+    let pm = builtin.mem.raw_ptr<PageMeta>(meta_addr);
+
+    pm.free_list.* = 0;
+    pm.bump_ptr.* = builtin.math.wrapping_add<usize>(page_start, block_size);
+    pm.bump_end.* = builtin.math.wrapping_add<usize>(page_start, capacity * block_size);
+    pm.next_page.* = 0;
+    pm.prev_page.* = 0;
+    pm.block_size.* = usize_to_u32_raw(block_size);
+    pm.used_count.* = 1;
+    pm.capacity.* = usize_to_u32_raw(capacity);
+    pm.bin_idx.* = usize_to_u16_raw(bin);
+    pm.in_bin_list.* = 0;
+    pm.page_idx.* = usize_to_u32_raw(page_idx);
+    pm._reserved.* = 0;
+
+    if capacity > 1 {
+        bin_link_page(bin_ptr, meta_addr);
+    }
+    page_start
+}
+
+pub fn mim_allocate(layout: Layout) -> !AllocErr RawBlock {
+    let (size, align) = mim_layout_parts(layout) match {
+        parts? => parts,
+        null => return error AllocErr.InvalidLayout,
+    };
+    if size == 0 {
+        return RawBlock.dangling(layout) match {
+            empty? => empty,
+            null => error AllocErr.InvalidLayout,
+        };
+    }
+    let bin = layout_to_bin(size, align) match {
+        b? => b,
+        null => return mim_large_allocate(layout, size, align, false),
+    };
+    let heap_addr = ensure_global_heap()!;
+    let bin_addr = builtin.math.wrapping_add<usize>(heap_addr, bin * BIN_STRIDE);
+
+    unsafe {
+        spin_lock_addr(bin_addr);
+        let bin_ptr = builtin.mem.raw_ptr<BinState>(bin_addr);
+        let meta_addr = bin_ptr.active_head.*;
+
+        if meta_addr != 0 {
+            let pm = builtin.mem.raw_ptr<PageMeta>(meta_addr);
+            -- Fast path A: intrusive free-list pop (2 loads + 1 store)
+            let free_head = pm.free_list.*;
+            if free_head != 0 {
+                let next_free = builtin.mem.raw_read<usize>(free_head);
+                pm.free_list.* = next_free;
+                pm.used_count.* = pm.used_count.* + 1;
+                if next_free == 0 and pm.bump_ptr.* >= pm.bump_end.* {
+                    bin_unlink_page(bin_ptr, meta_addr);
+                }
+                spin_unlock_addr(bin_addr);
+                return RawBlock.from_raw_parts(free_head, layout);
+            }
+            -- Fast path B: linear bump pointer inside active 64 KiB page
+            let bump = pm.bump_ptr.*;
+            let end = pm.bump_end.*;
+            if bump < end {
+                let step = u32_to_usize_raw(pm.block_size.*);
+                let next_bump = builtin.math.wrapping_add<usize>(bump, step);
+                pm.bump_ptr.* = next_bump;
+                pm.used_count.* = pm.used_count.* + 1;
+                if next_bump >= end and pm.free_list.* == 0 {
+                    bin_unlink_page(bin_ptr, meta_addr);
+                }
+                spin_unlock_addr(bin_addr);
+                return RawBlock.from_raw_parts(bump, layout);
+            }
+            -- Defensive: detach exhausted page if encountered
+            bin_unlink_page(bin_ptr, meta_addr);
+        }
+
+        -- Slow path: carve fresh 64 KiB page for this size class
+        let fresh_addr = alloc_from_new_page(heap_addr, bin_ptr, bin) match {
+            addr! => addr,
+            error err => {
+                spin_unlock_addr(bin_addr);
+                return error err;
+            },
+        };
+        spin_unlock_addr(bin_addr);
+        RawBlock.from_raw_parts(fresh_addr, layout)
+    }
+}
+
+pub fn mim_allocate_zeroed(layout: Layout) -> !AllocErr RawBlock {
+    let (size, align) = mim_layout_parts(layout) match {
+        parts? => parts,
+        null => return error AllocErr.InvalidLayout,
+    };
+    if size == 0 {
+        return RawBlock.dangling(layout) match {
+            empty? => empty,
+            null => error AllocErr.InvalidLayout,
+        };
+    }
+    layout_to_bin(size, align) match {
+        _? => {
+            let block = mim_allocate(layout)!;
+            unsafe { builtin.mem.set_bytes(block.address(), 0, size); }
+            block
+        },
+        null => mim_large_allocate(layout, size, align, true),
+    }
+}
+
+pub unsafe fn mim_deallocate(block: RawBlock) {
+    let (size, align) = mim_layout_parts(block.layout()) match {
+        parts? => parts,
+        null => return,
+    };
+    let addr = block.address();
+    if size == 0 or addr == 0 {
+        return;
+    }
+    let _ = layout_to_bin(size, align) match {
+        _? => {},
+        null => {
+            mim_large_deallocate(block, size);
+            return;
+        },
+    };
+
+    let heap_u64 = mim_heap_addr.load(AtomicOrdering.acquire);
+    if heap_u64 == 0 {
+        return;
+    }
+    let heap_addr = u64_to_usize_raw(heap_u64);
+
+    -- O(1) segment & page metadata lookup via 2 MiB bitmask
+    let seg_addr = segment_of(addr);
+    let page_idx = page_index_of(addr, seg_addr);
+    let meta_addr = page_meta_addr_of(seg_addr, page_idx);
+    let pm = builtin.mem.raw_ptr<PageMeta>(meta_addr);
+    let bin = u16_to_usize_raw(pm.bin_idx.*);
+    let bin_addr = builtin.math.wrapping_add<usize>(heap_addr, bin * BIN_STRIDE);
+
+    spin_lock_addr(bin_addr);
+    let bin_ptr = builtin.mem.raw_ptr<BinState>(bin_addr);
+
+    -- Push onto intrusive page free-list
+    let old_free = pm.free_list.*;
+    builtin.mem.raw_write<usize>(addr, old_free);
+    pm.free_list.* = addr;
+    let new_used = if pm.used_count.* > 0 { pm.used_count.* - 1 } else { 0 };
+    pm.used_count.* = new_used;
+
+    if new_used == 0 {
+        if pm.in_bin_list.* != 0 and (pm.prev_page.* != 0 or pm.next_page.* != 0) {
+            -- Another page already serves this bin: recycle this empty 64 KiB page
+            bin_unlink_page(bin_ptr, meta_addr);
+            spin_unlock_addr(bin_addr);
+            release_slab_page(heap_addr, seg_addr, page_idx);
+            return;
+        }
+        -- Sole page in bin: reset to fresh bump state for optimal spatial locality
+        let page_start = page_data_addr_of(seg_addr, page_idx);
+        pm.free_list.* = 0;
+        pm.bump_ptr.* = page_start;
+        if pm.in_bin_list.* == 0 {
+            bin_link_page(bin_ptr, meta_addr);
+        }
+    } else if pm.in_bin_list.* == 0 {
+        -- Transition full -> partial: relink to bin active list
+        bin_link_page(bin_ptr, meta_addr);
+    }
+
+    spin_unlock_addr(bin_addr);
+}
+
+pub unsafe fn mim_reallocate(block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
+    let (new_size, new_align) = mim_layout_parts(new_layout) match {
+        parts? => parts,
+        null => return error ReallocErr.InvalidLayout,
+    };
+    let (old_size, old_align) = mim_layout_parts(block.layout()) match {
+        parts? => parts,
+        null => return error ReallocErr.InvalidLayout,
+    };
+    if new_size == 0 {
+        mim_deallocate(block);
+        return RawBlock.dangling(new_layout) match {
+            empty? => empty,
+            null => error ReallocErr.InvalidLayout,
+        };
+    }
+    if old_size == 0 {
+        return mim_allocate(new_layout) match {
+            fresh! => fresh,
+            error reason =>
+                reason match {
+                    .OutOfMemory => error ReallocErr.OutOfMemory,
+                    .InvalidLayout => error ReallocErr.InvalidLayout,
+                },
+        };
+    }
+
+    let old_bin_opt = layout_to_bin(old_size, old_align);
+    let new_bin_opt = layout_to_bin(new_size, new_align);
+
+    -- Fast path 1: Same slab size class -> O(1) lock-free, zero-copy in-place!
+    old_bin_opt match {
+        old_bin? => {
+            new_bin_opt match {
+                new_bin? => {
+                    if old_bin == new_bin
+                        and builtin.math.bit_and<usize>(block.address(), new_align - 1) == 0
+                    {
+                        return RawBlock.from_raw_parts(block.address(), new_layout);
+                    }
+                },
+                null => {},
+            }
+        },
+        null => {
+            -- Fast path 2: Huge -> Huge -> LargeCache in-place/warm reuse or mremap!
+            new_bin_opt match {
+                _? => {},
+                null => return mim_large_reallocate(block, new_layout, old_size, new_size, new_align),
+            }
+        },
+    }
+
+    -- Cross-bin / slab <-> huge path: allocate, copy, free
+    let fresh = mim_allocate(new_layout) match {
+        allocated! => allocated,
+        error reason =>
+            return reason match {
+                .OutOfMemory => error ReallocErr.OutOfMemory,
+                .InvalidLayout => error ReallocErr.InvalidLayout,
+            },
+    };
+    let copy_count = if old_size < new_size { old_size } else { new_size };
+    if copy_count > 0 {
+        builtin
+            .mem
+            .copy_bytes_nonoverlapping(fresh.address(), block.address(), copy_count);
+    }
+    mim_deallocate(block);
+    fresh
+}
+
+pub struct MimAllocator {
+    const GLOBAL: MimAllocator = MimAllocator {};
+    pub const default: *MimAllocator = GLOBAL.ref;
+}
+
+derive Clone, Copy for MimAllocator;
+
+impl Splice for MimAllocator {
+    assoc RuntimeTarget: Type = MimAllocator;
+
+    fn splice(comptime data: MimAllocator) -> MimAllocator {
+        MimAllocator {}
+    }
+}
+
+impl Allocator for MimAllocator {
+    spec fn alloc_state_view(*self) -> MemoryView {
+        empty_view()
+    }
+
+    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
+        mim_allocate(layout)
+    }
+
+    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
+        mim_allocate_zeroed(layout)
+    }
+
+    unsafe fn deallocate(*self, block: RawBlock) {
+        mim_deallocate(block);
+    }
+
+    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
+        mim_reallocate(block, new_layout)
+    }
+}

@@ -2,7 +2,13 @@
     Linux host operations. Signed results use -errno on failure; read_byte
     uses 256 for EOF. These calls borrow text only until the call returns.
     Raw descriptors do not carry ownership. Prefer std.fs.File for ownership.
+
+    On x86-64 targets, syscalls invoke the kernel directly through
+    `std.asm.X86.syscall0..syscall6` with zero libc dependency. Non-x86-64
+    targets retain the `target.System` host-intrinsic fallback.
 -}
+use asm_impl.x86.X86;
+
 pub mod target {
     ^attrs.compilation.intrinsic_enum
     pub enum System {
@@ -20,37 +26,485 @@ pub mod target {
     }
 }
 
-pub fn write(fd: i32, offset: u64) -> i64 where text: str {
-    unsafe { target.System.write'intrinsic(fd, text, offset).as(i64) }
+-- Linux x86-64 syscall numbers
+pub const SYS_READ: u64 = 0;
+pub const SYS_WRITE: u64 = 1;
+pub const SYS_OPEN: u64 = 2;
+pub const SYS_CLOSE: u64 = 3;
+pub const SYS_MMAP: u64 = 9;
+pub const SYS_MUNMAP: u64 = 11;
+pub const SYS_SCHED_YIELD: u64 = 24;
+pub const SYS_MREMAP: u64 = 25;
+pub const SYS_MADVISE: u64 = 28;
+pub const SYS_GETPID: u64 = 39;
+pub const SYS_UNLINK: u64 = 87;
+pub const SYS_GETTID: u64 = 186;
+pub const SYS_FUTEX: u64 = 202;
+pub const SYS_CLOCK_GETTIME: u64 = 228;
+pub const SYS_EXIT_GROUP: u64 = 231;
+pub const SYS_OPENAT: u64 = 257;
+pub const SYS_UNLINKAT: u64 = 263;
+
+-- File open / descriptor flags (preserved existing names + new constants)
+pub const read_only: i32 = 0;
+pub const write_only: i32 = 1;
+pub const read_write: i32 = 2;
+pub const create: i32 = 64;
+pub const truncate: i32 = 512;
+pub const append: i32 = 1024;
+pub const close_on_exec: i32 = 524288;
+pub const interrupted: i64 = -4;
+
+pub const AT_FDCWD: i32 = -100;
+pub const AT_REMOVEDIR: i32 = 512;
+
+-- Memory protection flags
+pub const PROT_NONE: i32 = 0;
+pub const PROT_READ: i32 = 1;
+pub const PROT_WRITE: i32 = 2;
+pub const PROT_EXEC: i32 = 4;
+
+-- mmap flags
+pub const MAP_SHARED: i32 = 1;
+pub const MAP_PRIVATE: i32 = 2;
+pub const MAP_FIXED: i32 = 16;
+pub const MAP_ANONYMOUS: i32 = 32;
+pub const MAP_POPULATE: i32 = 32768;
+pub const MAP_HUGETLB: i32 = 262144;
+
+-- mremap flags
+pub const MREMAP_MAYMOVE: i32 = 1;
+pub const MREMAP_FIXED: i32 = 2;
+
+-- madvise advice values
+pub const MADV_NORMAL: i32 = 0;
+pub const MADV_WILLNEED: i32 = 3;
+pub const MADV_DONTNEED: i32 = 4;
+pub const MADV_FREE: i32 = 8;
+pub const MADV_HUGEPAGE: i32 = 14;
+pub const MADV_NOHUGEPAGE: i32 = 15;
+
+-- clock_gettime clock IDs
+pub const CLOCK_REALTIME: i32 = 0;
+pub const CLOCK_MONOTONIC: i32 = 1;
+pub const CLOCK_MONOTONIC_COARSE: i32 = 6;
+
+-- futex operations
+pub const FUTEX_WAIT: i32 = 0;
+pub const FUTEX_WAKE: i32 = 1;
+pub const FUTEX_PRIVATE_FLAG: i32 = 128;
+pub const FUTEX_WAIT_PRIVATE: i32 = 128;
+pub const FUTEX_WAKE_PRIVATE: i32 = 129;
+
+-- Linux MAX_RW_COUNT (INT_MAX & PAGE_MASK = 0x7ffff000)
+const MAX_RW_COUNT: u64 = 2147479552;
+const PATH_MAX_BYTES: usize = 4096;
+const ENOSYS_ERR: i64 = -38;
+const ENAMETOOLONG_ERR: i64 = -36;
+const EINVAL_ERR: i64 = -22;
+const EFAULT_ERR: i64 = -14;
+
+pub struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+derive Clone, Copy, Eq for Timespec;
+
+impl Timespec {
+    pub pure fn zero() -> Self {
+        Timespec { tv_sec: 0, tv_nsec: 0 }
+    }
+
+    pub pure fn new(secs: i64, nanos: i64) -> Self {
+        Timespec { tv_sec: secs, tv_nsec: nanos }
+    }
+
+    pub pure fn secs(self) -> i64 {
+        self.tv_sec
+    }
+
+    pub pure fn nanos(self) -> i64 {
+        self.tv_nsec
+    }
+}
+
+pub pure fn is_syscall_err(result: i64) -> bool {
+    result < 0 and result >= -4095
+}
+
+pure fn i32_arg(v: i32) -> u64 {
+    v.as(i64)'bitvec.as(u64)
+}
+
+pure fn u32_arg(v: u32) -> u64 {
+    v.as(u64)
+}
+
+pure fn usize_arg(v: usize) -> u64 {
+    builtin.compiler.usize_representation(v)'bitvec[0..64].as(u64)
+}
+
+unsafe fn str_data_addr(text: str) -> usize {
+    var local = text;
+    builtin.mem.raw_read<usize>(builtin.mem.ptr_addr<str>(local.ref))
+}
+
+-- ── Raw Memory Management Syscalls ───────────────────────────────────────────
+
+pub unsafe fn mmap(
+    addr: usize,
+    length: usize,
+    prot: i32,
+    flags: i32,
+    fd: i32,
+    offset: i64,
+) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        X86
+            .syscall6'intrinsic(
+                SYS_MMAP,
+                usize_arg(addr),
+                usize_arg(length),
+                i32_arg(prot),
+                i32_arg(flags),
+                i32_arg(fd),
+                offset'bitvec.as(u64),
+            )
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn munmap(addr: usize, length: usize) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        X86
+            .syscall2'intrinsic(SYS_MUNMAP, usize_arg(addr), usize_arg(length))
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn mremap(
+    old_addr: usize,
+    old_size: usize,
+    new_size: usize,
+    flags: i32,
+    new_addr: usize,
+) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        X86
+            .syscall5'intrinsic(
+                SYS_MREMAP,
+                usize_arg(old_addr),
+                usize_arg(old_size),
+                usize_arg(new_size),
+                i32_arg(flags),
+                usize_arg(new_addr),
+            )
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn madvise(addr: usize, length: usize, advice: i32) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        X86
+            .syscall3'intrinsic(
+                SYS_MADVISE,
+                usize_arg(addr),
+                usize_arg(length),
+                i32_arg(advice),
+            )
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+-- ── Raw I/O & Filesystem Syscalls ────────────────────────────────────────────
+
+pub unsafe fn write_raw(fd: i32, addr: usize, len: u64) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        if len == 0 {
+            return 0;
+        }
+        if addr == 0 {
+            return EFAULT_ERR;
+        }
+        let count = if len > MAX_RW_COUNT { MAX_RW_COUNT } else { len };
+        X86
+            .syscall3'intrinsic(SYS_WRITE, i32_arg(fd), usize_arg(addr), count)
+            .as(i64)
+    } else {
+        target.System.write_raw'intrinsic(fd, addr, len).as(i64)
+    }
+}
+
+pub unsafe fn read_raw(fd: i32, addr: usize, len: u64) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        if len == 0 {
+            return 0;
+        }
+        if addr == 0 {
+            return EFAULT_ERR;
+        }
+        let count = if len > MAX_RW_COUNT { MAX_RW_COUNT } else { len };
+        X86
+            .syscall3'intrinsic(SYS_READ, i32_arg(fd), usize_arg(addr), count)
+            .as(i64)
+    } else {
+        target.System.read_raw'intrinsic(fd, addr, len).as(i64)
+    }
 }
 
 pub fn write_str(fd: i32, text: str, offset: u64) -> i64 {
-    unsafe { target.System.write'intrinsic(fd, text, offset).as(i64) }
+    inline if build.target.is_arch(.x86_64) {
+        let len = builtin.compiler.str_byte_length(text);
+        if offset > len {
+            return EINVAL_ERR;
+        }
+        let remaining = len - offset;
+        if remaining == 0 {
+            return 0;
+        }
+        let count = if remaining > MAX_RW_COUNT {
+            MAX_RW_COUNT
+        } else {
+            remaining
+        };
+        let off_usize = builtin.compiler.try_u64_to_usize(offset) match {
+            v? => v,
+            null => return EINVAL_ERR,
+        };
+        let base = unsafe { str_data_addr(text) };
+        let start = builtin.math.wrapping_add<usize>(base, off_usize);
+        unsafe {
+            X86
+                .syscall3'intrinsic(SYS_WRITE, i32_arg(fd), usize_arg(start), count)
+                .as(i64)
+        }
+    } else {
+        unsafe { target.System.write'intrinsic(fd, text, offset).as(i64) }
+    }
+}
+
+pub fn write(fd: i32, offset: u64) -> i64 where text: str {
+    write_str(fd, text, offset)
 }
 
 pub fn write_byte(fd: i32, byte: u8) -> i64 {
-    unsafe { target.System.write_byte'intrinsic(fd, byte).as(i64) }
+    inline if build.target.is_arch(.x86_64) {
+        var slot: u8 = byte;
+        let addr = unsafe { builtin.mem.ptr_addr<u8>(slot.ref) };
+        unsafe {
+            X86
+                .syscall3'intrinsic(SYS_WRITE, i32_arg(fd), usize_arg(addr), 1u64)
+                .as(i64)
+        }
+    } else {
+        unsafe { target.System.write_byte'intrinsic(fd, byte).as(i64) }
+    }
 }
 
 pub fn read_byte(fd: i32) -> i64 {
-    unsafe { target.System.read_byte'intrinsic(fd).as(i64) }
+    inline if build.target.is_arch(.x86_64) {
+        var slot: u8 = 0;
+        let addr = unsafe { builtin.mem.ptr_addr<u8>(slot.ref) };
+        let res = unsafe {
+            X86
+                .syscall3'intrinsic(SYS_READ, i32_arg(fd), usize_arg(addr), 1u64)
+                .as(i64)
+        };
+        if res < 0 {
+            return res;
+        }
+        if res == 0 {
+            return 256;
+        }
+        slot'bitvec.as(u64)'bitvec.as(i64)
+    } else {
+        unsafe { target.System.read_byte'intrinsic(fd).as(i64) }
+    }
+}
+
+pub unsafe fn openat(dirfd: i32, path_cstr: usize, flags: i32, mode: u32) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        X86
+            .syscall4'intrinsic(
+                SYS_OPENAT,
+                i32_arg(dirfd),
+                usize_arg(path_cstr),
+                i32_arg(flags),
+                u32_arg(mode),
+            )
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn unlinkat(dirfd: i32, path_cstr: usize, flags: i32) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        X86
+            .syscall3'intrinsic(
+                SYS_UNLINKAT,
+                i32_arg(dirfd),
+                usize_arg(path_cstr),
+                i32_arg(flags),
+            )
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+fn path_syscall(path: str, flags: i32, mode: u32, remove: bool) -> i64 {
+    let len_u64 = builtin.compiler.str_byte_length(path);
+    let len = builtin.compiler.try_u64_to_usize(len_u64) match {
+        v? => v,
+        null => return ENAMETOOLONG_ERR,
+    };
+    if len >= PATH_MAX_BYTES {
+        return ENAMETOOLONG_ERR;
+    }
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
+    let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+    if len > 0 {
+        let src_addr = unsafe { str_data_addr(path) };
+        var i: usize = 0;
+        while i < len {
+            let b = unsafe { builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(src_addr, i)) };
+            if b == 0 {
+                return EINVAL_ERR;
+            }
+            unsafe {
+                builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(buf_addr, i), b);
+            }
+            i = i + 1;
+        }
+    }
+    unsafe {
+        builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(buf_addr, len), 0);
+    }
+    if remove {
+        unsafe { unlinkat(AT_FDCWD, buf_addr, 0) }
+    } else {
+        unsafe { openat(AT_FDCWD, buf_addr, flags, mode) }
+    }
+}
+
+pub fn open_str(path: str, flags: i32, mode: u32) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        path_syscall(path, flags, mode, false)
+    } else {
+        unsafe { target.System.open'intrinsic(path, flags, mode).as(i64) }
+    }
 }
 
 pub fn open(flags: i32, mode: u32) -> i64 where path: str {
-    unsafe { target.System.open'intrinsic(path, flags, mode).as(i64) }
+    open_str(path, flags, mode)
 }
 
 pub fn close(fd: i32) -> i64 {
-    unsafe { target.System.close'intrinsic(fd).as(i64) }
+    inline if build.target.is_arch(.x86_64) {
+        let res = unsafe { X86.syscall1'intrinsic(SYS_CLOSE, i32_arg(fd)).as(i64) };
+        if res < 0 {
+            res
+        } else {
+            0
+        }
+    } else {
+        unsafe { target.System.close'intrinsic(fd).as(i64) }
+    }
+}
+
+pub fn unlink_str(path: str) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        path_syscall(path, 0, 0, true)
+    } else {
+        unsafe { target.System.unlink'intrinsic(path).as(i64) }
+    }
 }
 
 pub fn unlink() -> i64 where path: str {
-    unsafe { target.System.unlink'intrinsic(path).as(i64) }
+    unlink_str(path)
 }
 
+-- ── Process, Time, and Synchronization Syscalls ──────────────────────────────
+
 pub fn getpid() -> i64 {
-    unsafe { target.System.getpid'intrinsic().as(i64) }
+    inline if build.target.is_arch(.x86_64) {
+        unsafe { X86.syscall0'intrinsic(SYS_GETPID).as(i64) }
+    } else {
+        unsafe { target.System.getpid'intrinsic().as(i64) }
+    }
 }
+
+pub fn gettid() -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        unsafe { X86.syscall0'intrinsic(SYS_GETTID).as(i64) }
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn clock_gettime(clock_id: i32, ts: *Timespec) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        let ts_addr = builtin.mem.ptr_addr<Timespec>(ts);
+        X86
+            .syscall2'intrinsic(SYS_CLOCK_GETTIME, i32_arg(clock_id), usize_arg(ts_addr))
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub unsafe fn futex(
+    uaddr: usize,
+    op: i32,
+    val: u32,
+    timeout_addr: usize,
+    uaddr2: usize,
+    val3: u32,
+) -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        X86
+            .syscall6'intrinsic(
+                SYS_FUTEX,
+                usize_arg(uaddr),
+                i32_arg(op),
+                u32_arg(val),
+                usize_arg(timeout_addr),
+                usize_arg(uaddr2),
+                u32_arg(val3),
+            )
+            .as(i64)
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub fn sched_yield() -> i64 {
+    inline if build.target.is_arch(.x86_64) {
+        unsafe { X86.syscall0'intrinsic(SYS_SCHED_YIELD).as(i64) }
+    } else {
+        ENOSYS_ERR
+    }
+}
+
+pub fn exit_group(code: i32) {
+    inline if build.target.is_arch(.x86_64) {
+        let _ = unsafe { X86.syscall1'intrinsic(SYS_EXIT_GROUP, i32_arg(code)).as(i64) };
+    } else {
+        builtin.control.runtime_abort();
+    }
+}
+
+-- ── Legacy Allocation Intrinsic Shims (non-x86-64 fallback) ──────────────────
 
 pub unsafe fn alloc(size: u64, align: u64) -> usize
 where
@@ -65,20 +519,3 @@ where
 {
     target.System.dealloc'intrinsic(addr, size, align)
 }
-
-pub unsafe fn write_raw(fd: i32, addr: usize, len: u64) -> i64 {
-    target.System.write_raw'intrinsic(fd, addr, len).as(i64)
-}
-
-pub unsafe fn read_raw(fd: i32, addr: usize, len: u64) -> i64 {
-    target.System.read_raw'intrinsic(fd, addr, len).as(i64)
-}
-
-pub const read_only: i32 = 0;
-pub const write_only: i32 = 1;
-pub const read_write: i32 = 2;
-pub const create: i32 = 64;
-pub const truncate: i32 = 512;
-pub const append: i32 = 1024;
-pub const close_on_exec: i32 = 524288;
-pub const interrupted: i64 = -4;

@@ -140,13 +140,14 @@ pub use builtin.{
     usize,
     void,
 };
+use asm_impl.x86 as asm_x86;
 use collections_impl.{hash_map, hash_set, slice, vec, vec_deque}
 use fmt_impl.arguments;
 use fmt_impl.parse;
 use fs_impl.file;
 use hash_impl.sip;
 use io_impl.{buffered, errors, reader, writer}
-use mem_impl.{allocator, arena, boxed, layout}
+use mem_impl.{allocator, arena, boxed, layout, page, pool, scratch, slab}
 use net_impl.{addr as net_addr, socket as net_socket}
 use platform.{linux as linux_impl, unix as unix_impl}
 use process_impl.process as process_mod;
@@ -155,25 +156,87 @@ use string_impl.string as string_mod;
 use sync_impl.{atomics as sync_atomics, channel as sync_channel_impl, locks as sync_locks, marker as sync_marker, thread as sync_thread}
 use time_impl.{duration, errors as time_errors, instant as time_instant, system_time as time_system};
 
+pub mod asm {
+    pub use asm_x86.X86;
+}
+
 pub mod os {
     pub mod linux {
         pub use linux_impl.{
+            AT_FDCWD,
+            AT_REMOVEDIR,
+            CLOCK_MONOTONIC,
+            CLOCK_MONOTONIC_COARSE,
+            CLOCK_REALTIME,
+            FUTEX_PRIVATE_FLAG,
+            FUTEX_WAIT,
+            FUTEX_WAIT_PRIVATE,
+            FUTEX_WAKE,
+            FUTEX_WAKE_PRIVATE,
+            MADV_DONTNEED,
+            MADV_FREE,
+            MADV_HUGEPAGE,
+            MADV_NOHUGEPAGE,
+            MADV_NORMAL,
+            MADV_WILLNEED,
+            MAP_ANONYMOUS,
+            MAP_FIXED,
+            MAP_HUGETLB,
+            MAP_POPULATE,
+            MAP_PRIVATE,
+            MAP_SHARED,
+            MREMAP_FIXED,
+            MREMAP_MAYMOVE,
+            PROT_EXEC,
+            PROT_NONE,
+            PROT_READ,
+            PROT_WRITE,
+            SYS_CLOCK_GETTIME,
+            SYS_CLOSE,
+            SYS_EXIT_GROUP,
+            SYS_FUTEX,
+            SYS_GETPID,
+            SYS_GETTID,
+            SYS_MADVISE,
+            SYS_MMAP,
+            SYS_MREMAP,
+            SYS_MUNMAP,
+            SYS_OPEN,
+            SYS_OPENAT,
+            SYS_READ,
+            SYS_SCHED_YIELD,
+            SYS_UNLINK,
+            SYS_UNLINKAT,
+            SYS_WRITE,
+            Timespec,
             alloc,
             append,
+            clock_gettime,
             close,
             close_on_exec,
             create,
             dealloc,
+            exit_group,
+            futex,
             getpid,
+            gettid,
             interrupted,
+            is_syscall_err,
+            madvise,
+            mmap,
+            mremap,
+            munmap,
             open,
+            openat,
             read_byte,
             read_only,
             read_raw,
             read_write,
+            sched_yield,
             target,
             truncate,
             unlink,
+            unlinkat,
             write,
             write_byte,
             write_only,
@@ -257,8 +320,23 @@ pub mod mem {
         deliver_alloc,
         is_default_allocator,
     };
-    pub use arena.{ArenaAllocator, FixedBufferAllocator}
+    pub use arena.{ArenaAllocator, ArenaMark, FixedBufferAllocator, FixedBufferMark}
     pub use boxed.Box;
+    pub use page.{
+        OS_PAGE_SIZE,
+        PageAllocator,
+        advise_dontneed,
+        advise_free,
+        advise_hugepage,
+        align_up_page,
+        map_aligned_region,
+        map_pages,
+        page_size,
+        unmap_pages,
+    };
+    pub use pool.PoolAllocator;
+    pub use scratch.{ScratchAllocator, ScratchMark};
+    pub use slab.MimAllocator;
     pub use builtin_mem.{
         Align,
         ManuallyDrop,

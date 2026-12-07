@@ -1,12 +1,17 @@
 use builtin.fmt.Debug;
 use mem_impl.layout.Layout;
+use mem_impl.slab;
 use std.os.linux;
 
 {-
     Allocator errors, raw memory block metadata, Allocator protocol, and the
-    OS-backed SystemAllocator. RawBlock holds an address and Layout without
-    implicit drop so owned wrappers like Box<T> and Vec<T> manage lifetimes
-    and initialization explicitly.
+    default OS-backed SystemAllocator.
+
+    On x86-64, SystemAllocator delegates directly to `MimAllocator` (2 MiB
+    aligned segregated slab segments + `PageAllocator` `mmap`/`mremap`) with
+    zero libc dependency. Non-x86-64 targets retain the legacy `linux.alloc`
+    fallback. RawBlock holds an address and Layout without implicit drop so
+    owned wrappers like Box<T> and Vec<T> manage lifetimes explicitly.
 -}
 pub enum AllocErr {
     OutOfMemory,
@@ -79,7 +84,8 @@ pub trait Allocator {
             modify(Self.as(Allocator).alloc_state_view(self))
                 and read(.heap)
                 and write(.heap)
-                and kill(.heap);
+                and kill(.heap)
+                and system();
 
     fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock
     where
@@ -87,7 +93,8 @@ pub trait Allocator {
             modify(Self.as(Allocator).alloc_state_view(self))
                 and read(.heap)
                 and write(.heap)
-                and kill(.heap);
+                and kill(.heap)
+                and system();
 
     unsafe fn deallocate(*self, block: RawBlock)
     where
@@ -95,7 +102,8 @@ pub trait Allocator {
             modify(Self.as(Allocator).alloc_state_view(self))
                 and read(.heap)
                 and write(.heap)
-                and kill(.heap);
+                and kill(.heap)
+                and system();
 
     unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock
     where
@@ -103,7 +111,8 @@ pub trait Allocator {
             modify(Self.as(Allocator).alloc_state_view(self))
                 and read(.heap)
                 and write(.heap)
-                and kill(.heap);
+                and kill(.heap)
+                and system();
 }
 
 pub struct SystemAllocator {
@@ -169,7 +178,7 @@ fn valid_usize_layout(layout: Layout) -> bool {
     }
 }
 
-fn system_allocate(layout: Layout) -> !AllocErr RawBlock {
+fn fallback_allocate(layout: Layout) -> !AllocErr RawBlock {
     if not valid_usize_layout(layout) {
         return error AllocErr.InvalidLayout;
     }
@@ -189,7 +198,7 @@ fn system_allocate(layout: Layout) -> !AllocErr RawBlock {
     }
 }
 
-fn system_deallocate(block: RawBlock) {
+fn fallback_deallocate(block: RawBlock) {
     let size = block.layout().byte_size();
     if size == 0 or block.address() == 0 {
         return;
@@ -199,79 +208,99 @@ fn system_deallocate(block: RawBlock) {
     }
 }
 
+unsafe fn fallback_reallocate(block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
+    if not valid_usize_layout(new_layout) {
+        return error ReallocErr.InvalidLayout;
+    }
+    let new_size = new_layout.byte_size_usize() match {
+        bytes? => bytes,
+        null => return error ReallocErr.InvalidLayout,
+    };
+    let old_size = block.layout().byte_size_usize() match {
+        bytes? => bytes,
+        null => return error ReallocErr.InvalidLayout,
+    };
+    if new_size == 0 {
+        fallback_deallocate(block);
+        return RawBlock.dangling(new_layout) match {
+            empty? => empty,
+            null => error ReallocErr.InvalidLayout,
+        };
+    }
+    fallback_allocate(new_layout) match {
+        new_block! => {
+            let copy_count = if old_size < new_size {
+                old_size
+            } else {
+                new_size
+            };
+            if copy_count > 0 {
+                builtin
+                    .mem
+                    .copy_bytes_nonoverlapping(
+                        new_block.address(),
+                        block.address(),
+                        copy_count,
+                    );
+            }
+            fallback_deallocate(block);
+            new_block
+        },
+        error reason =>
+            reason match {
+                .OutOfMemory => error ReallocErr.OutOfMemory,
+                .InvalidLayout => error ReallocErr.InvalidLayout,
+            },
+    }
+}
+
 impl Allocator for SystemAllocator {
     spec fn alloc_state_view(*self) -> MemoryView {
         empty_view()
     }
 
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
-        system_allocate(layout)
+        inline if build.target.is_arch(.x86_64) {
+            slab.mim_allocate(layout)
+        } else {
+            fallback_allocate(layout)
+        }
     }
 
     fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
-        let block = system_allocate(layout)!;
-        let size = layout.byte_size_usize() match {
-            bytes? => bytes,
-            null => {
-                system_deallocate(block);
-                return error AllocErr.InvalidLayout;
-            },
-        }
-        if size > 0 {
-            unsafe {
-                builtin.mem.set_bytes(block.address(), 0, size);
+        inline if build.target.is_arch(.x86_64) {
+            slab.mim_allocate_zeroed(layout)
+        } else {
+            let block = fallback_allocate(layout)!;
+            let size = layout.byte_size_usize() match {
+                bytes? => bytes,
+                null => {
+                    fallback_deallocate(block);
+                    return error AllocErr.InvalidLayout;
+                },
+            };
+            if size > 0 {
+                unsafe {
+                    builtin.mem.set_bytes(block.address(), 0, size);
+                }
             }
+            block
         }
-        block
     }
 
     unsafe fn deallocate(*self, block: RawBlock) {
-        system_deallocate(block);
+        inline if build.target.is_arch(.x86_64) {
+            slab.mim_deallocate(block);
+        } else {
+            fallback_deallocate(block);
+        }
     }
 
     unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
-        if not valid_usize_layout(new_layout) {
-            return error ReallocErr.InvalidLayout;
-        }
-        let new_size = new_layout.byte_size_usize() match {
-            bytes? => bytes,
-            null => return error ReallocErr.InvalidLayout,
-        }
-        let old_size = block.layout().byte_size_usize() match {
-            bytes? => bytes,
-            null => return error ReallocErr.InvalidLayout,
-        }
-        if new_size == 0 {
-            system_deallocate(block);
-            return RawBlock.dangling(new_layout) match {
-                empty? => empty,
-                null => error ReallocErr.InvalidLayout,
-            }
-        }
-        system_allocate(new_layout) match {
-            new_block! => {
-                let copy_count = if old_size < new_size {
-                    old_size
-                } else {
-                    new_size
-                }
-                if copy_count > 0 {
-                    builtin
-                        .mem
-                        .copy_bytes_nonoverlapping(
-                            new_block.address(),
-                            block.address(),
-                            copy_count,
-                        );
-                }
-                system_deallocate(block);
-                new_block
-            },
-            error reason =>
-                reason match {
-                    .OutOfMemory => error ReallocErr.OutOfMemory,
-                    .InvalidLayout => error ReallocErr.InvalidLayout,
-                },
+        inline if build.target.is_arch(.x86_64) {
+            slab.mim_reallocate(block, new_layout)
+        } else {
+            fallback_reallocate(block, new_layout)
         }
     }
 }

@@ -1,0 +1,337 @@
+use mem_impl.allocator.{AllocErr, Allocator, RawBlock, ReallocErr}
+use mem_impl.layout.Layout;
+use std.os.linux;
+
+{-
+    Direct OS page allocator (`PageAllocator`) backed by Linux `mmap`, `munmap`,
+    `mremap`, and `madvise` syscalls with zero libc dependency on x86-64.
+
+    Supports arbitrary power-of-two alignments (including 2 MiB aligned segments
+    via over-map + prefix/suffix `munmap` trim) and O(1) kernel virtual-memory
+    remapping on `reallocate` via `mremap(MREMAP_MAYMOVE)`.
+-}
+
+pub const OS_PAGE_SIZE: usize = 4096;
+const OS_PAGE_MASK: usize = 4095;
+
+pub pure fn page_size() -> usize {
+    OS_PAGE_SIZE
+}
+
+pub pure fn align_up_page(size: usize) -> ?usize {
+    if size == 0 {
+        return 0;
+    }
+    builtin.mem.align_up_usize(size, OS_PAGE_SIZE)
+}
+
+pure fn is_aligned_usize(addr: usize, align: usize) -> bool {
+    if align == 0 {
+        return false;
+    }
+    builtin.math.bit_and<usize>(addr, align - 1) == 0
+}
+
+pure fn i64_to_usize_raw(v: i64) -> usize {
+    builtin.compiler.try_u64_to_usize(v'bitvec.as(u64)) match {
+        val? => val,
+        null => 0,
+    }
+}
+
+pub unsafe fn map_pages(bytes: usize) -> !AllocErr usize {
+    if bytes == 0 {
+        return error AllocErr.InvalidLayout;
+    }
+    inline if build.target.is_arch(.x86_64) {
+        let prot = linux.PROT_READ + linux.PROT_WRITE;
+        let flags = linux.MAP_PRIVATE + linux.MAP_ANONYMOUS;
+        let res = linux.mmap(0, bytes, prot, flags, -1, 0);
+        if linux.is_syscall_err(res) {
+            return error AllocErr.OutOfMemory;
+        }
+        let addr = i64_to_usize_raw(res);
+        if addr == 0 {
+            return error AllocErr.OutOfMemory;
+        }
+        addr
+    } else {
+        let bytes_u64 = builtin.compiler.try_usize_to_u64(bytes) match {
+            v? => v,
+            null => return error AllocErr.InvalidLayout,
+        };
+        let addr = linux.alloc(bytes_u64, 4096);
+        if addr == 0 {
+            return error AllocErr.OutOfMemory;
+        }
+        addr
+    }
+}
+
+pub unsafe fn unmap_pages(addr: usize, bytes: usize) {
+    if addr == 0 or bytes == 0 {
+        return;
+    }
+    inline if build.target.is_arch(.x86_64) {
+        let _ = linux.munmap(addr, bytes);
+    } else {
+        let bytes_u64 = builtin.compiler.try_usize_to_u64(bytes) match {
+            v? => v,
+            null => return,
+        };
+        linux.dealloc(addr, bytes_u64, 4096);
+    }
+}
+
+{-
+    Map a virtual region of `bytes` (must be a non-zero multiple of OS_PAGE_SIZE)
+    aligned to `align` (must be a power of two). When `align > OS_PAGE_SIZE`,
+    over-maps by `align - OS_PAGE_SIZE` and trims both ends with `munmap` so
+    the returned region has exact alignment and zero wasted virtual address space.
+-}
+pub unsafe fn map_aligned_region(bytes: usize, align: usize) -> !AllocErr usize {
+    if bytes == 0 or align == 0 or builtin.math.bit_and<usize>(align, align - 1) != 0 {
+        return error AllocErr.InvalidLayout;
+    }
+    let aligned_bytes = align_up_page(bytes) match {
+        v? => v,
+        null => return error AllocErr.InvalidLayout,
+    };
+    inline if build.target.is_arch(.x86_64) {
+        if align <= OS_PAGE_SIZE {
+            return map_pages(aligned_bytes);
+        }
+        let extra = align - OS_PAGE_SIZE;
+        let total = builtin.mem.checked_add_usize(aligned_bytes, extra) match {
+            v? => v,
+            null => return error AllocErr.OutOfMemory,
+        };
+        let raw = map_pages(total)!;
+        let aligned = builtin.mem.align_up_usize(raw, align) match {
+            v? => v,
+            null => {
+                unmap_pages(raw, total);
+                return error AllocErr.OutOfMemory;
+            },
+        };
+        let prefix = aligned - raw;
+        if prefix > 0 {
+            unmap_pages(raw, prefix);
+        }
+        let tail_start = builtin.math.wrapping_add<usize>(aligned, aligned_bytes);
+        let raw_end = builtin.math.wrapping_add<usize>(raw, total);
+        if raw_end > tail_start {
+            unmap_pages(tail_start, raw_end - tail_start);
+        }
+        aligned
+    } else {
+        let bytes_u64 = builtin.compiler.try_usize_to_u64(aligned_bytes) match {
+            v? => v,
+            null => return error AllocErr.InvalidLayout,
+        };
+        let eff_align = if align < OS_PAGE_SIZE { OS_PAGE_SIZE } else { align };
+        let align_u64 = builtin.compiler.try_usize_to_u64(eff_align) match {
+            v? => v,
+            null => return error AllocErr.InvalidLayout,
+        };
+        let addr = linux.alloc(bytes_u64, align_u64);
+        if addr == 0 {
+            return error AllocErr.OutOfMemory;
+        }
+        addr
+    }
+}
+
+pub unsafe fn advise_dontneed(addr: usize, bytes: usize) {
+    if addr == 0 or bytes == 0 {
+        return;
+    }
+    inline if build.target.is_arch(.x86_64) {
+        let _ = linux.madvise(addr, bytes, linux.MADV_DONTNEED);
+    }
+}
+
+pub unsafe fn advise_free(addr: usize, bytes: usize) {
+    if addr == 0 or bytes == 0 {
+        return;
+    }
+    inline if build.target.is_arch(.x86_64) {
+        let _ = linux.madvise(addr, bytes, linux.MADV_FREE);
+    }
+}
+
+pub unsafe fn advise_hugepage(addr: usize, bytes: usize) {
+    if addr == 0 or bytes == 0 {
+        return;
+    }
+    inline if build.target.is_arch(.x86_64) {
+        let _ = linux.madvise(addr, bytes, linux.MADV_HUGEPAGE);
+    }
+}
+
+pub struct PageAllocator {
+    const GLOBAL: PageAllocator = PageAllocator {};
+    pub const default: *PageAllocator = GLOBAL.ref;
+}
+
+derive Clone, Copy for PageAllocator;
+
+impl Splice for PageAllocator {
+    assoc RuntimeTarget: Type = PageAllocator;
+
+    fn splice(comptime data: PageAllocator) -> PageAllocator {
+        PageAllocator {}
+    }
+}
+
+fn page_layout_parts(layout: Layout) -> ?Tuple<usize, usize> {
+    let size = layout.byte_size_usize() match {
+        v? => v,
+        null => return null,
+    };
+    let align = layout.byte_alignment_usize() match {
+        v? => v,
+        null => return null,
+    };
+    if align == 0 or builtin.math.bit_and<usize>(align, align - 1) != 0 {
+        return null;
+    }
+    (size, align)
+}
+
+pub fn page_allocate(layout: Layout) -> !AllocErr RawBlock {
+    let (size, align) = page_layout_parts(layout) match {
+        parts? => parts,
+        null => return error AllocErr.InvalidLayout,
+    };
+    if size == 0 {
+        return RawBlock.dangling(layout) match {
+            empty? => empty,
+            null => error AllocErr.InvalidLayout,
+        };
+    }
+    let mapped = align_up_page(size) match {
+        v? => v,
+        null => return error AllocErr.InvalidLayout,
+    };
+    let addr = unsafe { map_aligned_region(mapped, align) }!;
+    RawBlock.from_raw_parts(addr, layout)
+}
+
+pub unsafe fn page_deallocate(block: RawBlock) {
+    let (size, _) = page_layout_parts(block.layout()) match {
+        parts? => parts,
+        null => return,
+    };
+    let addr = block.address();
+    if size == 0 or addr == 0 {
+        return;
+    }
+    let mapped = align_up_page(size) match {
+        v? => v,
+        null => return,
+    };
+    unmap_pages(addr, mapped);
+}
+
+pub unsafe fn page_reallocate(block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
+    let (new_size, new_align) = page_layout_parts(new_layout) match {
+        parts? => parts,
+        null => return error ReallocErr.InvalidLayout,
+    };
+    let (old_size, _) = page_layout_parts(block.layout()) match {
+        parts? => parts,
+        null => return error ReallocErr.InvalidLayout,
+    };
+    if new_size == 0 {
+        page_deallocate(block);
+        return RawBlock.dangling(new_layout) match {
+            empty? => empty,
+            null => error ReallocErr.InvalidLayout,
+        };
+    }
+    if old_size == 0 {
+        return page_allocate(new_layout) match {
+            fresh! => fresh,
+            error reason =>
+                reason match {
+                    .OutOfMemory => error ReallocErr.OutOfMemory,
+                    .InvalidLayout => error ReallocErr.InvalidLayout,
+                },
+        };
+    }
+    let old_mapped = align_up_page(old_size) match {
+        v? => v,
+        null => return error ReallocErr.InvalidLayout,
+    };
+    let new_mapped = align_up_page(new_size) match {
+        v? => v,
+        null => return error ReallocErr.InvalidLayout,
+    };
+    let old_addr = block.address();
+    if old_mapped == new_mapped and is_aligned_usize(old_addr, new_align) {
+        return RawBlock.from_raw_parts(old_addr, new_layout);
+    }
+    inline if build.target.is_arch(.x86_64) {
+        if new_align <= OS_PAGE_SIZE {
+            let res = linux.mremap(old_addr, old_mapped, new_mapped, linux.MREMAP_MAYMOVE, 0);
+            if not linux.is_syscall_err(res) {
+                let new_addr = i64_to_usize_raw(res);
+                if new_addr != 0 {
+                    return RawBlock.from_raw_parts(new_addr, new_layout);
+                }
+            }
+        }
+    }
+    let fresh = page_allocate(new_layout) match {
+        allocated! => allocated,
+        error reason =>
+            return reason match {
+                .OutOfMemory => error ReallocErr.OutOfMemory,
+                .InvalidLayout => error ReallocErr.InvalidLayout,
+            },
+    };
+    let copy_count = if old_size < new_size { old_size } else { new_size };
+    if copy_count > 0 {
+        builtin
+            .mem
+            .copy_bytes_nonoverlapping(fresh.address(), old_addr, copy_count);
+    }
+    unmap_pages(old_addr, old_mapped);
+    fresh
+}
+
+impl Allocator for PageAllocator {
+    spec fn alloc_state_view(*self) -> MemoryView {
+        empty_view()
+    }
+
+    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
+        page_allocate(layout)
+    }
+
+    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
+        let block = page_allocate(layout)!;
+        inline if not build.target.is_arch(.x86_64) {
+            let size = layout.byte_size_usize() match {
+                bytes? => bytes,
+                null => {
+                    unsafe { page_deallocate(block); }
+                    return error AllocErr.InvalidLayout;
+                },
+            };
+            if size > 0 {
+                unsafe { builtin.mem.set_bytes(block.address(), 0, size); }
+            }
+        }
+        block
+    }
+
+    unsafe fn deallocate(*self, block: RawBlock) {
+        page_deallocate(block);
+    }
+
+    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
+        page_reallocate(block, new_layout)
+    }
+}

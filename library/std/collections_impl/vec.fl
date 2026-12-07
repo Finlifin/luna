@@ -26,6 +26,20 @@ where
 
 fn retire_value(value: T) where T {}
 
+pure fn elem_stride_fast() -> usize where T {
+    let size = Type.size_of(T);
+    if size == 0 {
+        return 0;
+    }
+    if size == 1 {
+        return 1;
+    }
+    let align = Type.align_of(T);
+    let mask = align - 1;
+    let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
+    builtin.math.bit_and<usize>(builtin.math.wrapping_add<usize>(size, mask), inv_mask)
+}
+
 fn elem_stride() -> ?usize where T {
     let size = Type.size_of(T);
     if size == 0 {
@@ -35,22 +49,23 @@ fn elem_stride() -> ?usize where T {
     builtin.mem.align_up_usize(size, align)
 }
 
-fn slot_address(base: usize, index: usize) -> usize where T {
-    let stride = elem_stride<T>() match {
-        value? => value,
-        null => return Type.align_of(T),
-    }
-    if stride == 0 {
+pure fn slot_address(base: usize, index: usize) -> usize where T {
+    let size = Type.size_of(T);
+    if size == 0 {
         return Type.align_of(T);
     }
-    let offset = builtin.mem.checked_mul_usize(index, stride) match {
-        value? => value,
-        null => return 0,
+    if size == 1 {
+        return builtin.math.wrapping_add<usize>(base, index);
     }
-    builtin.mem.checked_add_usize(base, offset) match {
-        addr? => addr,
-        null => 0,
-    }
+    builtin.math.wrapping_add<usize>(
+        base,
+        builtin.math.wrapping_mul<usize>(index, elem_stride_fast<T>()),
+    )
+}
+
+unsafe fn str_data_addr(text: str) -> usize {
+    var local = text;
+    builtin.mem.raw_read<usize>(builtin.mem.ptr_addr<str>(local.ref))
 }
 
 fn buffer_layout(cap: usize) -> ?Layout where T {
@@ -217,6 +232,29 @@ where
         self.raw_len.* = new_len;
     }
 
+    pub fn spare_capacity_addr(*self) -> usize {
+        slot_address<T>(self.as_addr(), self.raw_len.*)
+    }
+
+    pub fn spare_capacity_len(*self) -> usize {
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if cap >= len {
+            cap - len
+        } else {
+            0
+        }
+    }
+
+    pub fn ensure_spare(*self, additional: usize) -> !AllocErr void {
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if len <= cap and additional <= cap - len {
+            return;
+        }
+        self.reserve_slow(len, cap, additional)
+    }
+
     pub fn reserve(*self, additional: usize) -> !AllocErr void
     where
         outcomes
@@ -227,7 +265,8 @@ where
                     and read(.heap)
                     and write(.heap)
                     and kill(self.buffer())
-                    and kill(.heap),
+                    and kill(.heap)
+                    and system(),
     {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
@@ -252,7 +291,7 @@ where
         if required <= cap {
             return;
         }
-        let min_cap: usize = if Type.size_of(T) == 1 { 8 } else { 4 }
+        let min_cap: usize = if Type.size_of(T) == 1 { 32 } else { 4 }
         let doubled = if cap == 0 {
             min_cap
         } else {
@@ -340,19 +379,35 @@ where
                     and read(.heap)
                     and write(.heap)
                     and kill(self.buffer())
-                    and kill(.heap),
+                    and kill(.heap)
+                    and system(),
     {
         let len = self.raw_len.*;
-        let next_len = builtin.mem.checked_add_usize(len, 1) match {
-            v? => v,
-            null => return error AllocErr.InvalidLayout,
+        let cap = self.raw_cap.*;
+        if Type.size_of(T) == 0 {
+            let next_len = builtin.mem.checked_add_usize(len, 1) match {
+                v? => v,
+                null => return error AllocErr.InvalidLayout,
+            };
+            let _ = Layout.of<T>() match {
+                found? => found,
+                null => return error AllocErr.InvalidLayout,
+            };
+            unsafe {
+                let dst = self.slot_ptr(len);
+                builtin.mem.write<T>(dst, value);
+            }
+            self.raw_len.* = next_len;
+        } else {
+            if len >= cap {
+                self.reserve_slow(len, cap, 1)!;
+            }
+            unsafe {
+                let dst = self.slot_ptr(len);
+                builtin.mem.write<T>(dst, value);
+            }
+            self.raw_len.* = builtin.math.wrapping_add<usize>(len, 1);
         }
-        self.reserve(1)!;
-        unsafe {
-            let dst = self.slot_ptr(len);
-            builtin.mem.write<T>(dst, value);
-        }
-        self.raw_len.* = next_len;
     }
 
     pub fn pop(*self) -> ?T {
@@ -676,6 +731,97 @@ where
         }
         self.get(len - 1)
     }
+
+    pub fn extend_from_slice(*self, src: Slice<T>) -> !AllocErr void {
+        let count = src.len();
+        if count == 0 {
+            return;
+        }
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if len > cap or count > cap - len {
+            self.reserve_slow(len, cap, count)!;
+        }
+        if Type.size_of(T) != 0 {
+            let stride = elem_stride_fast<T>();
+            let bytes = builtin.math.wrapping_mul<usize>(count, stride);
+            let dst = slot_address<T>(self.raw_addr.*, len);
+            unsafe {
+                builtin.mem.copy_bytes_nonoverlapping(dst, src.as_addr(), bytes);
+            }
+        }
+        self.raw_len.* = builtin.math.wrapping_add<usize>(len, count);
+    }
+}
+
+impl Vec<u8, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub unsafe fn extend_from_raw(*self, src_addr: usize, count: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        if count == 0 {
+            return;
+        }
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if len > cap or count > cap - len {
+            self.reserve_slow(len, cap, count)!;
+        }
+        let dst = builtin.math.wrapping_add<usize>(self.raw_addr.*, len);
+        builtin.mem.copy_bytes_nonoverlapping(dst, src_addr, count);
+        self.raw_len.* = builtin.math.wrapping_add<usize>(len, count);
+    }
+
+    pub unsafe fn push_bytes_raw(*self, addr: usize, count: usize) -> !AllocErr void {
+        self.extend_from_raw(addr, count)
+    }
+
+    pub fn extend_from_str(*self, text: str) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(text)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let len_u64 = builtin.compiler.str_byte_length(text);
+        if len_u64 == 0 {
+            return;
+        }
+        let count = builtin.compiler.try_u64_to_usize(len_u64) match {
+            v? => v,
+            null => return error AllocErr.InvalidLayout,
+        };
+        inline if build.target.is_64_bit() {
+            let src_addr = unsafe { str_data_addr(text) };
+            unsafe { self.extend_from_raw(src_addr, count) }
+        } else {
+            self.ensure_spare(count)!;
+            var index: u64 = 0;
+            while index < len_u64 {
+                let byte = builtin.compiler.str_byte(text, index) match {
+                    found? => found,
+                    null => break,
+                };
+                self.push(byte)!;
+                index = index + 1;
+            }
+        }
+    }
 }
 
 impl Vec<T, .A = A, .allocator = alloc>
@@ -895,39 +1041,11 @@ where
     }
 
     unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !AllocErr void {
-        if len == 0 {
-            return;
-        }
-        let cur_len = self.len();
-        let new_len = builtin.mem.checked_add_usize(cur_len, len) match {
-            value? => value,
-            null => return error AllocErr.InvalidLayout,
-        }
-        self.reserve(len)!;
-        let dst = builtin.mem.checked_add_usize(self.as_addr(), cur_len) match {
-            value? => value,
-            null => return error AllocErr.InvalidLayout,
-        }
-        builtin.mem.copy_bytes_nonoverlapping(dst, src, len);
-        self.set_len(new_len);
+        self.extend_from_raw(src, len)
     }
 
     fn write_str(*self, text: str) -> !AllocErr void {
-        let len = builtin.compiler.str_byte_length(text);
-        let len_usize = builtin.compiler.try_u64_to_usize(len) match {
-            value? => value,
-            null => return error AllocErr.InvalidLayout,
-        }
-        self.reserve(len_usize)!;
-        var index: u64 = 0;
-        while index < len {
-            let byte = builtin.compiler.str_byte(text, index) match {
-                found? => found,
-                null => break,
-            }
-            self.push(byte)!;
-            index = index + 1;
-        }
+        self.extend_from_str(text)
     }
 }
 
