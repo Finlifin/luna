@@ -26,13 +26,7 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SourcePackage {
-    pub resolution_id: u32,
-    pub identity: u64,
-    pub name: String,
-    pub entry: PathBuf,
-}
+pub use pkg_manifest::SourcePackage;
 
 /// Conventional root source file kind for a `package.fl` package layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

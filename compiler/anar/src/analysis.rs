@@ -1,15 +1,17 @@
 //! Live workspace analyzer, in-memory buffer overlays, multi-package HIR lowering,
 //! and LSP query providers for `luna lsp`.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ast::Ast;
 use diagnostic::{DiagnosticContext, FlurryError, Level};
 use hir::{HirArena, Package};
 use lex::{TokenKind, lex};
 use parse::parser::Parser;
+use pkg_manifest::manifest::{self, ResolveOptions, ResolvedGraph};
 use rustc_span::source_map::{FilePathMapping, SourceMap};
 use rustc_span::{BytePos, FileName, RealFileName};
 use symbol::DefId;
@@ -134,6 +136,26 @@ impl DocumentState {
     }
 }
 
+/// Cached resolved & pre-indexed sysroot (`builtin`, `meta`, `build`, `attrs`,
+/// `verification`, `std`) shared across edits so hot keystrokes never rescan
+/// or re-lower the 78k LOC sysroot.
+struct CachedSysroot {
+    sysroot_dir: PathBuf,
+    base: resolve::PackageSetBase,
+    providers: Vec<(u32, String)>,
+    builtin_id: Option<u32>,
+    preludes: Vec<u32>,
+    index: Arc<SymbolIndex>,
+    parse_diags: Vec<(PathBuf, LspDiagnostic)>,
+}
+
+/// Cached `package.fl` dependency graph keyed by manifest text so source edits
+/// inside a package do not re-parse `package.fl` on every keystroke.
+struct CachedManifestGraph {
+    manifest_text: String,
+    result: Result<ResolvedGraph, String>,
+}
+
 /// Cached analysis result for one package root.
 #[derive(Clone)]
 pub struct PackageSnapshot {
@@ -151,6 +173,14 @@ pub struct WorkspaceAnalyzer {
     snapshots: BTreeMap<PathBuf, PackageSnapshot>,
     /// Last-known-good per-file symbols & occurrences when a buffer temporarily fails to parse.
     last_good_index: BTreeMap<PathBuf, SymbolIndex>,
+    /// Frozen sysroot `PackageSetBase` + read-only `Arc<SymbolIndex>` reused across edits.
+    sysroot_cache: Option<CachedSysroot>,
+    /// Number of full sysroot builds performed by this analyzer (exposed for tests/telemetry).
+    sysroot_builds: usize,
+    /// Number of hot sysroot cache hits served by this analyzer.
+    sysroot_cache_hits: usize,
+    /// Cached `package.fl` dependency graphs keyed by package root.
+    manifest_cache: BTreeMap<PathBuf, CachedManifestGraph>,
     /// Emit compiler ariadne reports to stderr? Disabled during LSP stdio operation to keep logs quiet.
     pub quiet_diagnostics: bool,
     /// Suppress name-resolution diagnostics (`E4000..=E4999`) while keeping syntax/HIR diagnostics.
@@ -171,9 +201,21 @@ impl WorkspaceAnalyzer {
             open_docs: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             last_good_index: BTreeMap::new(),
+            sysroot_cache: None,
+            sysroot_builds: 0,
+            sysroot_cache_hits: 0,
+            manifest_cache: BTreeMap::new(),
             quiet_diagnostics: true,
             ignore_name_resolution_errors: false,
         }
+    }
+
+    pub fn sysroot_build_count(&self) -> usize {
+        self.sysroot_builds
+    }
+
+    pub fn sysroot_cache_hit_count(&self) -> usize {
+        self.sysroot_cache_hits
     }
 
     pub fn set_ignore_name_resolution_errors(&mut self, ignore: bool) {
@@ -199,6 +241,7 @@ impl WorkspaceAnalyzer {
         let normalized = sysroot.map(|p| normalize_path(&p));
         if self.sysroot_override != normalized {
             self.sysroot_override = normalized;
+            self.sysroot_cache = None;
             self.snapshots.clear();
         }
     }
@@ -313,7 +356,19 @@ impl WorkspaceAnalyzer {
 
     pub fn invalidate_file_package(&mut self, file: &Path) {
         let norm = normalize_path(file);
+        if self
+            .sysroot_cache
+            .as_ref()
+            .is_some_and(|c| norm.starts_with(&c.sysroot_dir))
+        {
+            self.sysroot_cache = None;
+        }
         let pkg_root = self.find_package_root(&norm);
+        if norm.file_name().is_some_and(|n| n == "package.fl" || n == "umbrella.fl") {
+            self.manifest_cache.clear();
+        } else {
+            self.manifest_cache.remove(&pkg_root);
+        }
         self.snapshots.remove(&pkg_root);
     }
 
@@ -323,6 +378,7 @@ impl WorkspaceAnalyzer {
 
     pub fn invalidate_all(&mut self) {
         self.snapshots.clear();
+        self.manifest_cache.clear();
         let open_paths: Vec<PathBuf> = self.open_docs.keys().cloned().collect();
         for p in open_paths {
             self.reanalyze_for_file(&p);
@@ -502,15 +558,226 @@ impl WorkspaceAnalyzer {
         None
     }
 
-    /// Run lexing, parsing, multi-package early resolution, HIR lowering, and symbol indexing!
-    fn analyze_package(&mut self, pkg_root: &Path, active_file: Option<&Path>) -> PackageSnapshot {
+    /// Build or return the cached resolved + indexed sysroot (`PackageSetBase` + `Arc<SymbolIndex>`).
+    ///
+    /// Runs ONCE per `sysroot_dir` and is reused across every subsequent edit,
+    /// eliminating per-keystroke rescanning/lowering of the 78k LOC sysroot.
+    fn ensure_cached_sysroot(&mut self, sysroot_dir: &Path) -> Option<&CachedSysroot> {
+        let norm_sr = normalize_path(sysroot_dir);
+        if self
+            .sysroot_cache
+            .as_ref()
+            .is_some_and(|c| c.sysroot_dir == norm_sr)
+        {
+            self.sysroot_cache_hits += 1;
+            return self.sysroot_cache.as_ref();
+        }
+
         let source_map = SourceMap::new(FilePathMapping::empty());
-        let diag_ctx = if self.quiet_diagnostics {
-            DiagnosticContext::new_silent(&source_map)
-        } else {
-            DiagnosticContext::new(&source_map)
+        let diag_ctx = DiagnosticContext::new_silent(&source_map);
+
+        let mut sr_packages: Vec<(u32, String, Vfs)> = Vec::new();
+        let mut providers: Vec<(u32, String)> = Vec::new();
+        let mut builtin_id: Option<u32> = None;
+        let mut preludes: Vec<u32> = Vec::new();
+        let mut parse_diags: Vec<(PathBuf, LspDiagnostic)> = Vec::new();
+
+        let mut next_id = 1u32;
+        for &(sr_name, is_prelude) in SYSROOT_PACKAGES {
+            let sr_root = normalize_path(&norm_sr.join(sr_name));
+            if !sr_root.join("lib.fl").is_file() {
+                continue;
+            }
+            let (sr_vfs, _, sr_diags) =
+                self.load_package_vfs(sr_name, &sr_root, None, &[], &source_map);
+            for (sr_file, diags) in sr_diags {
+                for mut d in diags {
+                    d.message = format!(
+                        "[sysroot `{sr_name}`: {}] {}",
+                        sr_file.display(),
+                        d.message
+                    );
+                    parse_diags.push((sr_file.clone(), d));
+                }
+            }
+            let id = next_id;
+            next_id += 1;
+            if sr_name == "builtin" {
+                builtin_id = Some(id);
+            }
+            if is_prelude {
+                preludes.push(id);
+            }
+            providers.push((id, sr_name.to_owned()));
+            sr_packages.push((id, sr_name.to_owned(), sr_vfs));
+        }
+
+        if sr_packages.is_empty() {
+            return None;
+        }
+
+        let mut sr_deps: Vec<resolve::DependencyEdge> = Vec::new();
+        for (req_id, _, _) in &sr_packages {
+            for (prov_id, prov_name) in &providers {
+                if req_id != prov_id {
+                    sr_deps.push(resolve::DependencyEdge {
+                        requester: *req_id,
+                        alias: prov_name.clone(),
+                        provider: *prov_id,
+                    });
+                }
+            }
+        }
+
+        let source_end_pos = source_map.files().last().map_or(0u32, |sf| sf.end_pos.0);
+
+        let base = {
+            let mut refs: Vec<(u32, &mut Vfs)> = sr_packages
+                .iter_mut()
+                .map(|(id, _, vfs)| (*id, vfs))
+                .collect();
+            resolve::build_package_set_base(
+                &source_map,
+                &diag_ctx,
+                &mut refs,
+                &sr_deps,
+                builtin_id,
+                &preludes,
+                source_end_pos,
+            )
+            .ok()?
         };
 
+        // Lower sysroot packages ONCE into HIR and build the shared read-only `SymbolIndex`.
+        let arena = HirArena::new();
+        let mut lowered_hir: Vec<(u32, String, Package<'_>)> =
+            Vec::with_capacity(sr_packages.len());
+        let mut vfs_combined_files: Vec<(u32, vfs::FileId, PathBuf)> = Vec::new();
+        let silent_diag = DiagnosticContext::new_silent(&source_map);
+
+        for (pkg_id, name, vfs) in &sr_packages {
+            let offset = base.file_offsets.get(pkg_id).copied().unwrap_or(0);
+            let mut hir_pkg = Package::new();
+            let mut ordered_files: Vec<vfs::FileId> = vfs.files().map(|(fid, _)| fid).collect();
+            if let Some(sel) = vfs.selected_root
+                && let Some(pos) = ordered_files.iter().position(|&f| f == sel)
+            {
+                ordered_files.remove(pos);
+                ordered_files.insert(0, sel);
+            }
+            let mut first_root = None;
+            for local_fid in ordered_files {
+                let entry = vfs.file(local_fid);
+                let full_path = normalize_path(&vfs.root.join(&entry.rel_path));
+                let combined_fid = vfs::FileId::from_raw(local_fid.raw() + offset);
+                vfs_combined_files.push((*pkg_id, combined_fid, full_path));
+                let Some(ast) = vfs.get_ast(local_fid) else {
+                    continue;
+                };
+                let Some(&file_scope) = base.tree.file_scopes.get(&combined_fid) else {
+                    continue;
+                };
+                let mut resolver = resolve::Resolver::new(&base.tree);
+                ast_lowering::lower_to_hir(
+                    ast,
+                    combined_fid,
+                    &arena,
+                    &source_map,
+                    &silent_diag,
+                    &mut hir_pkg,
+                    &mut resolver,
+                    file_scope,
+                );
+                if first_root.is_none() && hir_pkg.root_mod != hir::OwnerId::INVALID {
+                    first_root = Some(hir_pkg.root_mod);
+                }
+            }
+            if let Some(root) = first_root {
+                hir_pkg.root_mod = root;
+            }
+            lowered_hir.push((*pkg_id, name.clone(), hir_pkg));
+        }
+
+        let inputs: Vec<LoweredPackageInput<'_, '_>> = lowered_hir
+            .iter()
+            .map(|(pkg_id, name, hir_pkg)| LoweredPackageInput {
+                pkg_id: *pkg_id,
+                is_user_pkg: false,
+                pkg_name: name.as_str(),
+                hir_pkg,
+            })
+            .collect();
+        let sr_index =
+            IndexBuilder::new(&source_map, &base.tree).build(&inputs, &vfs_combined_files);
+
+        self.sysroot_builds += 1;
+        self.sysroot_cache = Some(CachedSysroot {
+            sysroot_dir: norm_sr,
+            base,
+            providers,
+            builtin_id,
+            preludes,
+            index: Arc::new(sr_index),
+            parse_diags,
+        });
+        self.sysroot_cache.as_ref()
+    }
+
+    /// Resolve a `package.fl` manifest dependency graph (cached by manifest text)
+    /// using the shared `pkg_manifest::manifest` resolver.
+    fn resolve_manifest_graph_cached(
+        &mut self,
+        pkg_root: &Path,
+    ) -> Option<Result<ResolvedGraph, String>> {
+        let manifest_path = pkg_root.join("package.fl");
+        let manifest_text = if let Some(doc) = self.open_docs.get(&manifest_path) {
+            doc.text.clone()
+        } else if let Ok(disk) = fs::read_to_string(&manifest_path) {
+            disk
+        } else {
+            return None;
+        };
+
+        // Ignore minimal non-canonical dummy `package.fl` files that do not declare `PACKAGE` or `UMBRELLA`.
+        if !manifest_text.contains("PACKAGE") && !manifest_text.contains("UMBRELLA") {
+            return None;
+        }
+
+        if let Some(cached) = self.manifest_cache.get(pkg_root)
+            && cached.manifest_text == manifest_text
+        {
+            return Some(cached.result.clone());
+        }
+
+        let parsed = match manifest::parse_manifest_str(&manifest_path, &manifest_text) {
+            Ok(manifest::LoadedManifest::VirtualUmbrella { .. }) => return None,
+            Ok(manifest::LoadedManifest::Package(_)) => {
+                let umbrella = manifest::discover_umbrella(pkg_root).ok().flatten();
+                manifest::resolve_graph_for_manifest(
+                    &manifest_path,
+                    &ResolveOptions {
+                        include_dev_dependencies: true,
+                        ..ResolveOptions::default()
+                    },
+                    umbrella.as_ref(),
+                )
+            }
+            Err(err) => Err(err),
+        };
+
+        self.manifest_cache.insert(
+            pkg_root.to_path_buf(),
+            CachedManifestGraph {
+                manifest_text,
+                result: parsed.clone(),
+            },
+        );
+        Some(parsed)
+    }
+
+    /// Run macro expansion, lexing, parsing, incremental multi-package resolution
+    /// (reusing the cached 78k LOC sysroot base), HIR lowering, and layered symbol indexing!
+    fn analyze_package(&mut self, pkg_root: &Path, active_file: Option<&Path>) -> PackageSnapshot {
         let is_standalone_file =
             !pkg_root.is_dir() && pkg_root.extension().is_some_and(|e| e == "fl");
         let sysroot_search_dir = if is_standalone_file {
@@ -531,8 +798,37 @@ impl WorkspaceAnalyzer {
             }
         }
 
+        // Resolve `package.fl` manifest graph via shared `pkg_manifest::manifest`.
+        let mut manifest_graph: Option<ResolvedGraph> = None;
+        let mut manifest_diags: BTreeMap<PathBuf, Vec<LspDiagnostic>> = BTreeMap::new();
+        if !is_standalone_file && user_sysroot_role.is_none() {
+            if let Some(res) = self.resolve_manifest_graph_cached(pkg_root) {
+                match res {
+                    Ok(graph) => manifest_graph = Some(graph),
+                    Err(err) => {
+                        push_unique_diag(
+                            &mut manifest_diags,
+                            pkg_root.join("package.fl"),
+                            LspDiagnostic {
+                                range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+                                severity: lsp_severity::ERROR,
+                                code: Some(String::from("E4100")),
+                                message: format!("package.fl manifest error: {err}"),
+                                related: Vec::new(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
         let pkg_name = user_sysroot_role
             .map(|(n, _)| n.to_owned())
+            .or_else(|| {
+                manifest_graph
+                    .as_ref()
+                    .map(|g| sanitize_ident(&g.primary_node().manifest.name))
+            })
             .or_else(|| {
                 let raw = if is_standalone_file {
                     pkg_root.file_stem()
@@ -547,7 +843,38 @@ impl WorkspaceAnalyzer {
             })
             .unwrap_or_else(|| String::from("app"));
 
-        // Collect exclusions (do not pull nested `library/` or nested subpackages with their own `lib.fl` into root!).
+        // Determine if we can use the zero-rescan cached sysroot fast path!
+        let has_open_sysroot_doc = sysroot_dir
+            .as_ref()
+            .is_some_and(|sr| self.open_docs.keys().any(|p| p.starts_with(sr)));
+        let can_use_cached_sysroot =
+            user_sysroot_role.is_none() && sysroot_dir.is_some() && !has_open_sysroot_doc;
+
+        // Warm or hit the cached sysroot BEFORE building the lightweight downstream SourceMap.
+        let cached_sysroot_parts = if can_use_cached_sysroot {
+            let sr = sysroot_dir.as_ref().unwrap().clone();
+            self.ensure_cached_sysroot(&sr).map(|c| {
+                (
+                    c.base.clone(),
+                    c.providers.clone(),
+                    c.builtin_id,
+                    c.preludes.clone(),
+                    Arc::clone(&c.index),
+                    c.parse_diags.clone(),
+                )
+            })
+        } else {
+            None
+        };
+
+        let source_map = SourceMap::new(FilePathMapping::empty());
+        let diag_ctx = if self.quiet_diagnostics {
+            DiagnosticContext::new_silent(&source_map)
+        } else {
+            DiagnosticContext::new(&source_map)
+        };
+
+        // Collect exclusions (do not pull nested `library/` into root).
         let mut exclusions: Vec<PathBuf> = Vec::new();
         if let Some(ref sr) = sysroot_dir
             && sr.starts_with(pkg_root)
@@ -556,14 +883,40 @@ impl WorkspaceAnalyzer {
             exclusions.push(sr.clone());
         }
 
-        let (mut user_vfs, user_clean_files, mut raw_parse_diags) =
-            self.load_package_vfs(&pkg_name, pkg_root, active_file, &exclusions, &source_map);
+        // For canonical `package.fl` layouts (e.g. `entry: "src/lib.fl"`), anchor VFS at
+        // `entry.parent()` when the active file lives inside it so `use sibling_mod;` matches `luna`!
+        let user_vfs_root = manifest_graph
+            .as_ref()
+            .and_then(|g| g.primary_node().selected_entry.parent().map(normalize_path))
+            .filter(|entry_dir| {
+                entry_dir.is_dir()
+                    && active_file.is_none_or(|act| act.starts_with(entry_dir))
+            })
+            .unwrap_or_else(|| pkg_root.to_path_buf());
+
+        let (user_vfs, user_clean_files, mut raw_parse_diags) = self.load_package_vfs(
+            &pkg_name,
+            &user_vfs_root,
+            active_file,
+            &exclusions,
+            &source_map,
+        );
+        for (mf_file, diags) in manifest_diags {
+            for d in diags {
+                push_unique_diag(&mut raw_parse_diags, mf_file.clone(), d);
+            }
+        }
 
         let anchor_file = active_file
             .filter(|p| p.starts_with(pkg_root))
             .map(Path::to_path_buf)
             .or_else(|| {
-                ["lib.fl", "main.fl", "package.fl"]
+                manifest_graph
+                    .as_ref()
+                    .map(|g| normalize_path(&g.primary_node().selected_entry))
+            })
+            .or_else(|| {
+                ["lib.fl", "main.fl", "src/lib.fl", "src/main.fl", "package.fl"]
                     .iter()
                     .map(|m| normalize_path(&pkg_root.join(m)))
                     .find(|p| p.is_file() || self.open_docs.contains_key(p))
@@ -576,68 +929,70 @@ impl WorkspaceAnalyzer {
             })
             .unwrap_or_else(|| normalize_path(&pkg_root.join("lib.fl")));
 
-        // Build package list: `0` = user package, `1..=N` = sysroot packages.
-        let mut packages: Vec<(u32, bool, String, Vfs)> = Vec::new();
-        packages.push((0, true, pkg_name.clone(), user_vfs));
+        // Build downstream package list: `0` = user package, `100..` = local `package.fl` dependencies.
+        let mut downstream_packages: Vec<(u32, bool, String, Vfs)> = Vec::new();
+        downstream_packages.push((0, true, pkg_name.clone(), user_vfs));
 
-        let mut builtin_id: Option<u32> = if user_sysroot_role.map(|(n, _)| n) == Some("builtin") {
-            Some(0)
-        } else {
-            None
-        };
-        let mut preludes: Vec<u32> = Vec::new();
-        if let Some((_, true)) = user_sysroot_role {
-            preludes.push(0);
-        }
-
-        if let Some(ref sr) = sysroot_dir {
-            let mut next_id = 1u32;
-            for &(sr_name, is_prelude) in SYSROOT_PACKAGES {
-                let sr_root = normalize_path(&sr.join(sr_name));
-                if sr_root == pkg_root || !sr_root.join("lib.fl").is_file() {
+        let mut manifest_dep_edges: Vec<resolve::DependencyEdge> = Vec::new();
+        if let Some(ref graph) = manifest_graph {
+            let mut res_to_pkg_id: HashMap<u32, u32> = HashMap::new();
+            res_to_pkg_id.insert(graph.primary, 0);
+            let mut next_dep_id = 100u32;
+            for node in &graph.nodes {
+                if node.resolution_id == graph.primary {
                     continue;
                 }
-                let (sr_vfs, _, sr_diags) =
-                    self.load_package_vfs(sr_name, &sr_root, None, &[], &source_map);
-                for (sr_file, diags) in sr_diags {
-                    for d in diags {
-                        let mut surfaced = d;
-                        surfaced.message = format!(
-                            "[sysroot `{sr_name}`: {}] {}",
-                            sr_file.display(),
-                            surfaced.message
-                        );
-                        push_unique_diag(&mut raw_parse_diags, anchor_file.clone(), surfaced);
-                    }
+                let dep_pkg_id = next_dep_id;
+                next_dep_id += 1;
+                res_to_pkg_id.insert(node.resolution_id, dep_pkg_id);
+                let dep_vfs_root = node
+                    .selected_entry
+                    .parent()
+                    .map(normalize_path)
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| normalize_path(&node.manifest.root_dir));
+                let dep_name = sanitize_ident(&node.manifest.name);
+                let (dep_vfs, _, _) =
+                    self.load_package_vfs(&dep_name, &dep_vfs_root, None, &[], &source_map);
+                downstream_packages.push((dep_pkg_id, false, dep_name, dep_vfs));
+            }
+            for &(req_res, ref alias, prov_res) in &graph.dependencies {
+                if let (Some(&req_id), Some(&prov_id)) =
+                    (res_to_pkg_id.get(&req_res), res_to_pkg_id.get(&prov_res))
+                    && req_id != prov_id
+                {
+                    manifest_dep_edges.push(resolve::DependencyEdge {
+                        requester: req_id,
+                        alias: alias.clone(),
+                        provider: prov_id,
+                    });
                 }
-                let id = next_id;
-                next_id += 1;
-                if sr_name == "builtin" {
-                    builtin_id = Some(id);
-                }
-                if is_prelude {
-                    preludes.push(id);
-                }
-                packages.push((id, false, sr_name.to_owned(), sr_vfs));
             }
         }
 
-        // Build cross-package dependency edges connecting packages to sysroot providers.
-        let sysroot_providers: Vec<(u32, String)> = packages
-            .iter()
-            .filter_map(|(id, is_user, name, _)| {
-                if !*is_user || user_sysroot_role.is_some() {
-                    Some((*id, name.clone()))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        // Fast path: extend cached 78k LOC sysroot `PackageSetBase` with ONLY downstream packages!
+        let (
+            packages_to_lower,
+            module_tree,
+            file_offsets,
+            base_index,
+            base_errors_len,
+        ) = if let Some((
+            sr_base,
+            sr_providers,
+            sr_builtin_id,
+            sr_preludes,
+            sr_index,
+            sr_parse_diags,
+        )) = cached_sysroot_parts
+        {
+            for (_, d) in sr_parse_diags {
+                push_unique_diag(&mut raw_parse_diags, anchor_file.clone(), d);
+            }
 
-        let mut dependencies: Vec<resolve::DependencyEdge> = Vec::new();
-        for (req_id, _, _, _) in &packages {
-            for (prov_id, prov_name) in &sysroot_providers {
-                if req_id != prov_id {
+            let mut dependencies = manifest_dep_edges;
+            for (req_id, _, _, _) in &downstream_packages {
+                for (prov_id, prov_name) in &sr_providers {
                     dependencies.push(resolve::DependencyEdge {
                         requester: *req_id,
                         alias: prov_name.clone(),
@@ -645,71 +1000,203 @@ impl WorkspaceAnalyzer {
                     });
                 }
             }
-        }
 
-        let resolved_res = {
-            let mut refs: Vec<(u32, &mut Vfs)> = packages
-                .iter_mut()
-                .map(|(id, _, _, vfs)| (*id, vfs))
-                .collect();
-            resolve::build_package_set_with_preludes(
-                &source_map,
-                &diag_ctx,
-                &mut refs,
-                &dependencies,
-                builtin_id,
-                &preludes,
-            )
-        };
+            let base_err_len = sr_base.tree.errors.len();
+            let resolved_res = {
+                let mut refs: Vec<(u32, &mut Vfs)> = downstream_packages
+                    .iter_mut()
+                    .map(|(id, _, _, vfs)| (*id, vfs))
+                    .collect();
+                resolve::extend_package_set_with_downstream(
+                    sr_base,
+                    &source_map,
+                    &diag_ctx,
+                    &mut refs,
+                    &dependencies,
+                    sr_builtin_id,
+                    &sr_preludes,
+                )
+            };
 
-        let (module_tree, file_offsets) = match resolved_res {
-            Ok(pkg_set) => (pkg_set.tree, pkg_set.file_offsets),
-            Err(err) => {
-                // Surface the package-graph resolution error directly instead of silently dropping it,
-                // while still resolving the user package standalone so navigation remains alive.
-                let (err_file, err_range) = if let Some((fpath, (lo, hi))) =
-                    span_to_file_offsets(&source_map, err.span())
-                    && let Some((text, line_idx)) = self.file_text(&fpath)
-                {
-                    (fpath, line_idx.span_to_range(&text, lo, hi))
-                } else {
+            match resolved_res {
+                Ok(pkg_set) => (
+                    downstream_packages,
+                    pkg_set.tree,
+                    pkg_set.file_offsets,
+                    Some(sr_index),
+                    base_err_len,
+                ),
+                Err(err) => {
+                    let (err_file, err_range) = if let Some((fpath, (lo, hi))) =
+                        span_to_file_offsets(&source_map, err.span())
+                        && let Some((text, line_idx)) = self.file_text(&fpath)
+                    {
+                        (fpath, line_idx.span_to_range(&text, lo, hi))
+                    } else {
+                        (
+                            anchor_file.clone(),
+                            LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+                        )
+                    };
+                    push_unique_diag(
+                        &mut raw_parse_diags,
+                        err_file,
+                        LspDiagnostic {
+                            range: err_range,
+                            severity: lsp_severity::ERROR,
+                            code: Some(format!("E{:04}", err.error_code())),
+                            message: err.message(),
+                            related: Vec::new(),
+                        },
+                    );
+                    let mut fallback_vfs = downstream_packages.remove(0).3;
+                    let tree = resolve::build_module_tree(&source_map, &diag_ctx, &mut fallback_vfs);
+                    let mut fo = HashMap::new();
+                    fo.insert(0u32, 0u32);
                     (
-                        anchor_file.clone(),
-                        LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+                        vec![(0, true, pkg_name.clone(), fallback_vfs)],
+                        tree,
+                        fo,
+                        Some(sr_index),
+                        0,
                     )
+                }
+            }
+        } else {
+            // Fallback full-graph path (when editing inside sysroot itself or without a sysroot).
+            let mut packages = downstream_packages;
+            let mut builtin_id: Option<u32> =
+                if user_sysroot_role.map(|(n, _)| n) == Some("builtin") {
+                    Some(0)
+                } else {
+                    None
                 };
-                push_unique_diag(
-                    &mut raw_parse_diags,
-                    err_file,
-                    LspDiagnostic {
-                        range: err_range,
-                        severity: lsp_severity::ERROR,
-                        code: Some(format!("E{:04}", err.error_code())),
-                        message: err.message(),
-                        related: Vec::new(),
-                    },
-                );
-                user_vfs = packages.remove(0).3;
-                let tree = resolve::build_module_tree(&source_map, &diag_ctx, &mut user_vfs);
-                packages.clear();
-                packages.push((0, true, pkg_name.clone(), user_vfs));
-                let mut fo = std::collections::HashMap::new();
-                fo.insert(0u32, 0u32);
-                (tree, fo)
+            let mut preludes: Vec<u32> = Vec::new();
+            if let Some((_, true)) = user_sysroot_role {
+                preludes.push(0);
+            }
+
+            if let Some(ref sr) = sysroot_dir {
+                let mut next_id = 1u32;
+                for &(sr_name, is_prelude) in SYSROOT_PACKAGES {
+                    let sr_root = normalize_path(&sr.join(sr_name));
+                    if sr_root == pkg_root || !sr_root.join("lib.fl").is_file() {
+                        continue;
+                    }
+                    let (sr_vfs, _, sr_diags) =
+                        self.load_package_vfs(sr_name, &sr_root, None, &[], &source_map);
+                    for (sr_file, diags) in sr_diags {
+                        for d in diags {
+                            let mut surfaced = d;
+                            surfaced.message = format!(
+                                "[sysroot `{sr_name}`: {}] {}",
+                                sr_file.display(),
+                                surfaced.message
+                            );
+                            push_unique_diag(&mut raw_parse_diags, anchor_file.clone(), surfaced);
+                        }
+                    }
+                    let id = next_id;
+                    next_id += 1;
+                    if sr_name == "builtin" {
+                        builtin_id = Some(id);
+                    }
+                    if is_prelude {
+                        preludes.push(id);
+                    }
+                    packages.push((id, false, sr_name.to_owned(), sr_vfs));
+                }
+            }
+
+            let sysroot_providers: Vec<(u32, String)> = packages
+                .iter()
+                .filter_map(|(id, is_user, name, _)| {
+                    if (*id < 100 && !*is_user) || user_sysroot_role.is_some() {
+                        Some((*id, name.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            let mut dependencies = manifest_dep_edges;
+            for (req_id, _, _, _) in &packages {
+                for (prov_id, prov_name) in &sysroot_providers {
+                    if req_id != prov_id {
+                        dependencies.push(resolve::DependencyEdge {
+                            requester: *req_id,
+                            alias: prov_name.clone(),
+                            provider: *prov_id,
+                        });
+                    }
+                }
+            }
+
+            let resolved_res = {
+                let mut refs: Vec<(u32, &mut Vfs)> = packages
+                    .iter_mut()
+                    .map(|(id, _, _, vfs)| (*id, vfs))
+                    .collect();
+                resolve::build_package_set_with_preludes(
+                    &source_map,
+                    &diag_ctx,
+                    &mut refs,
+                    &dependencies,
+                    builtin_id,
+                    &preludes,
+                )
+            };
+
+            match resolved_res {
+                Ok(pkg_set) => (packages, pkg_set.tree, pkg_set.file_offsets, None, 0),
+                Err(err) => {
+                    let (err_file, err_range) = if let Some((fpath, (lo, hi))) =
+                        span_to_file_offsets(&source_map, err.span())
+                        && let Some((text, line_idx)) = self.file_text(&fpath)
+                    {
+                        (fpath, line_idx.span_to_range(&text, lo, hi))
+                    } else {
+                        (
+                            anchor_file.clone(),
+                            LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+                        )
+                    };
+                    push_unique_diag(
+                        &mut raw_parse_diags,
+                        err_file,
+                        LspDiagnostic {
+                            range: err_range,
+                            severity: lsp_severity::ERROR,
+                            code: Some(format!("E{:04}", err.error_code())),
+                            message: err.message(),
+                            related: Vec::new(),
+                        },
+                    );
+                    let mut fallback_vfs = packages.remove(0).3;
+                    let tree = resolve::build_module_tree(&source_map, &diag_ctx, &mut fallback_vfs);
+                    let mut fo = HashMap::new();
+                    fo.insert(0u32, 0u32);
+                    (
+                        vec![(0, true, pkg_name.clone(), fallback_vfs)],
+                        tree,
+                        fo,
+                        None,
+                        0,
+                    )
+                }
             }
         };
 
-        // Lower all parsed ASTs across user + sysroot packages into HIR!
+        // Lower ONLY the uncached packages (user + local deps; sysroot already indexed in `base_index`)!
         let arena = HirArena::new();
         let mut lowered_hir: Vec<(u32, bool, String, Package<'_>)> =
-            Vec::with_capacity(packages.len());
+            Vec::with_capacity(packages_to_lower.len());
         let mut vfs_combined_files: Vec<(u32, vfs::FileId, PathBuf)> = Vec::new();
 
-        for (pkg_id, is_user, name, vfs) in &packages {
+        for (pkg_id, is_user, name, vfs) in &packages_to_lower {
             let offset = file_offsets.get(pkg_id).copied().unwrap_or(0);
             let mut hir_pkg = Package::new();
 
-            // Lower primary entry file first (if present) so `hir_pkg.root_mod` is anchored consistently.
             let mut ordered_files: Vec<vfs::FileId> = vfs.files().map(|(fid, _)| fid).collect();
             if let Some(sel) = vfs.selected_root
                 && let Some(pos) = ordered_files.iter().position(|&f| f == sel)
@@ -732,8 +1219,6 @@ impl WorkspaceAnalyzer {
                     continue;
                 };
 
-                // For sysroot packages, use a throwaway DiagnosticContext if we only care about user diagnostics,
-                // or share `diag_ctx` for user package!
                 let sysroot_silent_diag = DiagnosticContext::new_silent(&source_map);
                 let target_diag = if *is_user {
                     &diag_ctx
@@ -761,7 +1246,7 @@ impl WorkspaceAnalyzer {
             lowered_hir.push((*pkg_id, *is_user, name.clone(), hir_pkg));
         }
 
-        // Build unified `SymbolIndex`!
+        // Build layered `SymbolIndex` with zero-clone `Arc<SymbolIndex>` sysroot base!
         let inputs: Vec<LoweredPackageInput<'_, '_>> = lowered_hir
             .iter()
             .map(|(pkg_id, is_user, name, hir_pkg)| LoweredPackageInput {
@@ -771,11 +1256,11 @@ impl WorkspaceAnalyzer {
                 hir_pkg,
             })
             .collect();
-        let mut index =
-            IndexBuilder::new(&source_map, &module_tree).build(&inputs, &vfs_combined_files);
+        let mut index = IndexBuilder::new_with_base(&source_map, &module_tree, base_index)
+            .build(&inputs, &vfs_combined_files);
 
         // Update or merge `last_good_index` per file so broken buffers retain navigation!
-        if let Some((_, _, _, user_vfs_ref)) = packages.first() {
+        if let Some((_, _, _, user_vfs_ref)) = packages_to_lower.first() {
             for (_, entry) in user_vfs_ref.files() {
                 let fpath = normalize_path(&user_vfs_ref.root.join(&entry.rel_path));
                 if user_clean_files.contains(&fpath) {
@@ -787,10 +1272,10 @@ impl WorkspaceAnalyzer {
         }
 
         // Collect & deduplicate diagnostics from:
-        // 1) `raw_parse_diags` (captured silently without ANSI stderr spam!)
-        // 2) `module_tree.errors`
+        // 1) `raw_parse_diags` (manifest + macro + lex + parse errors)
+        // 2) newly emitted `module_tree.errors[base_errors_len..]`
         // 3) `diag_ctx.diagnostics()` (emitted by `ast_lowering` / `Resolver`)
-        for r_err in &module_tree.errors {
+        for r_err in module_tree.errors.iter().skip(base_errors_len) {
             if let Some((fpath, (lo, hi))) = span_to_file_offsets(&source_map, r_err.span()) {
                 // Only report secondary resolution diagnostics on files that parsed cleanly
                 // (so a syntax-broken file keeps its own parse diagnostics without cascading noise).
@@ -1000,10 +1485,40 @@ impl WorkspaceAnalyzer {
                 vfs.selected_root = Some(fid);
             }
 
-            // Lex & parse without letting a single broken file abort `VfsScanner::scan_package`!
+            // Run macro expansion (`define` template macros + `@builtin.*` construction macros)
+            // before parsing, surfacing macro errors cleanly while falling back to raw lexing
+            // so syntax navigation in the rest of the file stays alive!
             let line_idx = LineIndex::new(&content);
-            let (tokens, symbols, lex_errors) = lex(&content, sf.start_pos);
-            let mut file_ok = lex_errors.is_empty();
+            let mut macro_budget = macro_expander::MacroBudget::default();
+            let (tokens, symbols, parse_start_pos, lex_errors, macro_ok) =
+                match macro_expander::expand_source_file(source_map, &sf, &mut macro_budget) {
+                    Ok((expanded, lex_errors)) => (
+                        expanded.tokens,
+                        expanded.symbols,
+                        expanded.start_pos,
+                        lex_errors,
+                        true,
+                    ),
+                    Err(macro_err) => {
+                        let (lo, hi) = span_to_file_offsets(source_map, macro_err.span)
+                            .map(|(_, s)| s)
+                            .unwrap_or((0, 0));
+                        push_unique_diag(
+                            &mut parse_diags,
+                            abs.clone(),
+                            LspDiagnostic {
+                                range: line_idx.span_to_range(&content, lo, hi),
+                                severity: lsp_severity::ERROR,
+                                code: Some(format!("E{:04}", macro_err.error_code())),
+                                message: macro_err.message,
+                                related: Vec::new(),
+                            },
+                        );
+                        let (raw_tokens, raw_symbols, raw_lex_errors) = lex(&content, sf.start_pos);
+                        (raw_tokens, raw_symbols, sf.start_pos, raw_lex_errors, false)
+                    }
+                };
+            let mut file_ok = macro_ok && lex_errors.is_empty();
 
             let parse_diag_ctx = if self.quiet_diagnostics {
                 DiagnosticContext::new_silent(source_map)
@@ -1014,7 +1529,7 @@ impl WorkspaceAnalyzer {
                 lerr.emit(&parse_diag_ctx, sf.start_pos);
             }
 
-            let mut parser = Parser::new(source_map, tokens, symbols, sf.start_pos);
+            let mut parser = Parser::new(source_map, tokens, symbols, parse_start_pos);
             let parsed = parser.parse(&parse_diag_ctx);
             if !parsed {
                 file_ok = false;
@@ -1231,19 +1746,20 @@ impl WorkspaceAnalyzer {
                 }
             }
         }
-        if let Some((word, _)) = word_at(&text, offset)
-            && let Some(defs) = snap.index.defs_by_name.get(&word)
-        {
-            let mut locs = Vec::new();
-            for &d in defs {
-                if let Some(sym) = snap.index.symbol(SymbolKey::Def(d))
-                    && let Some(loc) = self.symbol_location_json(sym)
-                {
-                    locs.push(loc);
-                    break;
+        if let Some((word, _)) = word_at(&text, offset) {
+            let defs = snap.index.defs_named(&word);
+            if !defs.is_empty() {
+                let mut locs = Vec::new();
+                for d in defs {
+                    if let Some(sym) = snap.index.symbol(SymbolKey::Def(d))
+                        && let Some(loc) = self.symbol_location_json(sym)
+                    {
+                        locs.push(loc);
+                        break;
+                    }
                 }
+                return locs;
             }
-            return locs;
         }
         Vec::new()
     }
@@ -1328,8 +1844,8 @@ impl WorkspaceAnalyzer {
 
         // Hovering built-in primitives or keywords (`Type`, `NoReturn`, `void`, `Any`, `Self`, etc.)!
         let (word, (lo, hi)) = word_at(&text, offset)?;
-        if let Some(defs) = snap.index.defs_by_name.get(&word)
-            && let Some(&d) = defs.first()
+        let defs = snap.index.defs_named(&word);
+        if let Some(&d) = defs.first()
             && let Some(sym) = snap.index.symbol(SymbolKey::Def(d))
         {
             return Some(build_hover_json(
@@ -1487,7 +2003,7 @@ impl WorkspaceAnalyzer {
         }
 
         // 4b. File-visible definitions (current module, ancestor modules, `use` imports, preludes).
-        if let Some(vis_list) = snap.index.file_visible_defs.get(&norm) {
+        if let Some(vis_list) = snap.index.visible_defs_for(&norm) {
             for (vname, key) in vis_list {
                 if vname.starts_with(partial)
                     && seen.insert(vname.clone())
@@ -1581,10 +2097,8 @@ impl WorkspaceAnalyzer {
         // Only fall back to lexical local scanning when HIR didn't already resolve `first`.
         if candidate_defs.is_empty() {
             let lex_locals = lexical_local_types_before(src, cursor_offset);
-            if let Some(ty_name) = lex_locals.get(first)
-                && let Some(defs) = snap.index.defs_by_name.get(ty_name)
-            {
-                for &d in defs {
+            if let Some(ty_name) = lex_locals.get(first) {
+                for d in snap.index.defs_named(ty_name) {
                     if !candidate_defs.contains(&d) {
                         candidate_defs.push(d);
                     }
@@ -1593,11 +2107,9 @@ impl WorkspaceAnalyzer {
         }
 
         // Check direct module / nominal type name (`Point`, `std`, `builtin`, `meta`, etc.).
-        if let Some(defs) = snap.index.defs_by_name.get(first) {
-            for &d in defs {
-                if !candidate_defs.contains(&d) {
-                    candidate_defs.push(d);
-                }
+        for d in snap.index.defs_named(first) {
+            if !candidate_defs.contains(&d) {
+                candidate_defs.push(d);
             }
         }
 
@@ -1665,10 +2177,11 @@ impl WorkspaceAnalyzer {
                     .lookup_dot_members(&snap, &norm, &text, callee_span.0, recv.trim())
                     .into_iter()
                     .find(|s| s.name == method.trim());
-            } else if let Some(defs) = snap.index.defs_by_name.get(callee_text) {
+            } else {
+                let defs = snap.index.defs_named(callee_text);
                 target_sym = defs
-                    .iter()
-                    .filter_map(|&d| snap.index.symbol(SymbolKey::Def(d)))
+                    .into_iter()
+                    .filter_map(|d| snap.index.symbol(SymbolKey::Def(d)))
                     .find(|s| !s.params.is_empty() || s.detail.contains("fn "))
                     .cloned();
             }
@@ -1723,7 +2236,7 @@ impl WorkspaceAnalyzer {
         let snap = self.ensure_snapshot(&norm).clone();
 
         if (snap.parsed_cleanly.contains(&norm) || self.last_good_index.contains_key(&norm))
-            && let Some(roots) = snap.index.file_roots.get(&norm)
+            && let Some(roots) = snap.index.file_roots_for(&norm)
             && !roots.is_empty()
         {
             return roots
@@ -1768,7 +2281,7 @@ impl WorkspaceAnalyzer {
 
         let snaps: Vec<PackageSnapshot> = self.snapshots.values().cloned().collect();
         for snap in snaps {
-            for sym in snap.index.symbols.values() {
+            for sym in snap.index.all_symbols() {
                 if matches!(sym.key, SymbolKey::Local { .. }) {
                     continue;
                 }

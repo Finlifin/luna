@@ -15,7 +15,9 @@ diagnostic = { path = "../diagnostic" }
 fmt = { path = "../fmt" }
 hir = { path = "../hir" }
 lex = { path = "../lex" }
+macro_expander = { path = "../macro_expander" }
 parse = { path = "../parse" }
+pkg_manifest = { workspace = true }
 resolve = { path = "../resolve" }
 rustc_data_structures = { workspace = true }
 rustc_span = { workspace = true }

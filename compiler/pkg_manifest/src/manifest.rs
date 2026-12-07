@@ -14,12 +14,12 @@
 //!   with full cycle paths (`a -> b -> c -> a`), and computes deterministic
 //!   topological build/test order (dependencies before consumers).
 
-use crate::packages::SourcePackage;
-use crate::pkg::semver::{Version, VersionReq};
-use interface::{CompilerConfig, CompilerInstance, Session};
+use crate::SourcePackage;
+use crate::semver::{Version, VersionReq};
+use diagnostic::DiagnosticContext;
 use parse::ast::{Ast, NodeIndex, NodeKind};
 use parse::parser::Parser;
-use rustc_span::source_map::SourceMap;
+use rustc_span::source_map::{FilePathMapping, SourceMap};
 use rustc_span::{FileName, RealFileName};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -699,24 +699,23 @@ fn node_byte_range(ast: &Ast, source_map: &SourceMap, node: NodeIndex) -> Option
 }
 
 fn parse_manifest_ast(manifest_path: &Path, text: &str) -> Result<(Ast, SourceMap), String> {
-    let cwd = std::env::current_dir()
-        .map_err(|err| format!("cannot determine current directory: {err}"))?;
-    let sess = Session::new(CompilerConfig::new("package_manifest", cwd));
-    let source_file = sess.source_map.new_source_file(
+    let source_map = SourceMap::new(FilePathMapping::empty());
+    let source_file = source_map.new_source_file(
         FileName::Real(RealFileName::LocalPath(manifest_path.to_path_buf())),
         text.to_owned(),
     );
-    let instance = CompilerInstance::new(&sess);
+    let diag_ctx = DiagnosticContext::new_silent(&source_map);
     let mut macro_budget = macro_expander::MacroBudget::default();
     let (expanded, lex_errors) =
-        macro_expander::expand_source_file(&sess.source_map, &source_file, &mut macro_budget)
-            .map_err(|err| {
+        macro_expander::expand_source_file(&source_map, &source_file, &mut macro_budget).map_err(
+            |err| {
                 format!(
                     "failed to lex package manifest '{}': {}",
                     manifest_path.display(),
                     err.message
                 )
-            })?;
+            },
+        )?;
     if !lex_errors.is_empty() {
         return Err(format!(
             "lexical error in package manifest '{}'",
@@ -724,21 +723,21 @@ fn parse_manifest_ast(manifest_path: &Path, text: &str) -> Result<(Ast, SourceMa
         ));
     }
     let mut parser = Parser::new(
-        &sess.source_map,
+        &source_map,
         expanded.tokens,
         expanded.symbols,
         expanded.start_pos,
     );
-    parser.parse(&instance.diag_ctx);
-    if instance.diag_ctx.has_errors() {
+    parser.parse(&diag_ctx);
+    if diag_ctx.has_errors() {
         return Err(format!(
             "syntax error in package manifest '{}'",
             manifest_path.display()
         ));
     }
     let ast = parser.finalize();
-    drop(instance);
-    Ok((ast, sess.source_map))
+    drop(diag_ctx);
+    Ok((ast, source_map))
 }
 
 fn decode_package_object(
@@ -2295,7 +2294,7 @@ fn register_package_recursive(
 /// is a package root (`<pkg_root>/src/lib.fl` or `<pkg_root>/src/main.fl`) alongside
 /// a `package.fl` manifest, so separate binary targets under `src/bin/` are never
 /// conflated with submodules of `src/lib.fl` or `src/main.fl`.
-pub(crate) fn package_bin_dir_exclusion(package_entry: &Path) -> Option<PathBuf> {
+pub fn package_bin_dir_exclusion(package_entry: &Path) -> Option<PathBuf> {
     let fname = package_entry.file_name()?.to_str()?;
     if !matches!(fname, "lib.fl" | "main.fl") {
         return None;
