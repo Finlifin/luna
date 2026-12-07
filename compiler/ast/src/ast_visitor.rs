@@ -1,10 +1,61 @@
 use super::{Ast, NodeIndex, NodeKind, NodeType, fn_mod_flags_to_string};
 use rustc_span::SourceMap;
+use std::cell::Cell;
+
+/// Maximum AST visitor recursion depth before bailing out cleanly instead of overflowing the stack.
+pub const MAX_AST_VISITOR_DEPTH: usize = 512;
+
+thread_local! {
+    static AST_VISITOR_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct AstVisitorDepthGuard;
+
+impl AstVisitorDepthGuard {
+    fn enter() -> Option<Self> {
+        AST_VISITOR_DEPTH.with(|depth| {
+            let current = depth.get();
+            if current >= MAX_AST_VISITOR_DEPTH {
+                return None;
+            }
+            depth.set(current + 1);
+            Some(Self)
+        })
+    }
+}
+
+impl Drop for AstVisitorDepthGuard {
+    fn drop(&mut self) {
+        AST_VISITOR_DEPTH.with(|depth| {
+            depth.set(depth.get().saturating_sub(1));
+        });
+    }
+}
 
 /// AST visitor trait，用于遍历 AST 并对每个节点执行操作
 pub trait AstVisitor {
     /// 访问者的返回类型
-    type Output;
+    type Output: Default;
+
+    /// 访问无效或缺失节点时的回退结果
+    fn visit_invalid_node(
+        &mut self,
+        _ast: &Ast,
+        _node_index: NodeIndex,
+        _source_map: &SourceMap,
+    ) -> Self::Output {
+        Self::Output::default()
+    }
+
+    /// 超过最大遍历深度时的回退结果
+    fn visit_depth_exceeded(
+        &mut self,
+        _ast: &Ast,
+        _node_index: NodeIndex,
+        _source_map: &SourceMap,
+    ) -> Self::Output {
+        Self::Output::default()
+    }
 
     /// 访问一个节点
     fn visit_node(
@@ -279,9 +330,11 @@ pub trait AstVisitor {
         source_map: &SourceMap,
     ) -> Self::Output {
         if node_index == 0 {
-            // 处理无效节点的默认行为需要由具体实现决定
-            panic!("Cannot visit invalid node");
+            return self.visit_invalid_node(ast, node_index, source_map);
         }
+        let Some(_depth_guard) = AstVisitorDepthGuard::enter() else {
+            return self.visit_depth_exceeded(ast, node_index, source_map);
+        };
 
         if let Some(kind) = ast.get_node_kind(node_index) {
             match kind.node_type() {
@@ -590,7 +643,7 @@ pub trait AstVisitor {
                 }
             }
         } else {
-            panic!("Invalid node index: {}", node_index)
+            self.visit_invalid_node(ast, node_index, source_map)
         }
     }
 }
@@ -611,6 +664,24 @@ pub struct SExpressionVisitor;
 impl AstVisitor for SExpressionVisitor {
     type Output = String;
 
+    fn visit_invalid_node(
+        &mut self,
+        _ast: &Ast,
+        _node_index: NodeIndex,
+        _source_map: &SourceMap,
+    ) -> Self::Output {
+        "(<invalid node>)".to_string()
+    }
+
+    fn visit_depth_exceeded(
+        &mut self,
+        _ast: &Ast,
+        _node_index: NodeIndex,
+        _source_map: &SourceMap,
+    ) -> Self::Output {
+        "(<depth limit exceeded>)".to_string()
+    }
+
     fn visit_node(
         &mut self,
         ast: &Ast,
@@ -618,7 +689,7 @@ impl AstVisitor for SExpressionVisitor {
         source_map: &SourceMap,
     ) -> Self::Output {
         if node_index == 0 {
-            return "(<invalid node>)".to_string();
+            return self.visit_invalid_node(ast, node_index, source_map);
         }
         self.default_visit_node(ast, node_index, source_map)
     }
@@ -1557,3 +1628,53 @@ mod tests {
 //     // ... 其他方法的实现
 // }
 // ```
+
+#[cfg(test)]
+mod depth_and_invalid_tests {
+    use super::*;
+    use crate::{Child, NodeBuilder};
+    use rustc_span::source_map::FilePathMapping;
+    use rustc_span::{BytePos, Span};
+
+    #[test]
+    fn visitor_handles_invalid_and_oob_node_indices_without_panicking() {
+        let ast = Ast::new(BytePos(0));
+        let source_map = SourceMap::new(FilePathMapping::empty());
+        let mut sexp = SExpressionVisitor;
+        assert_eq!(visit_ast(&mut sexp, &ast, 0, &source_map), "(<invalid node>)");
+        assert_eq!(
+            visit_ast(&mut sexp, &ast, 9999, &source_map),
+            "(<invalid node>)"
+        );
+
+        let mut counter = NodeCountVisitor::new();
+        visit_ast(&mut counter, &ast, 0, &source_map);
+        visit_ast(&mut counter, &ast, 9999, &source_map);
+        assert_eq!(counter.get_count(), 1);
+    }
+
+    #[test]
+    fn visitor_stops_cleanly_at_max_depth() {
+        let mut ast = Ast::new(BytePos(0));
+        let span = Span::default();
+        let mut current = ast.add_node(NodeBuilder {
+            kind: NodeKind::Int,
+            span,
+            children: vec![],
+        });
+        for _ in 0..(MAX_AST_VISITOR_DEPTH + 64) {
+            current = ast.add_node(NodeBuilder {
+                kind: NodeKind::Negative,
+                span,
+                children: vec![Child::Single(current)],
+            });
+        }
+        let source_map = SourceMap::new(FilePathMapping::empty());
+        let mut sexp = SExpressionVisitor;
+        let rendered = visit_ast(&mut sexp, &ast, current, &source_map);
+        assert!(
+            rendered.contains("(<depth limit exceeded>)"),
+            "expected depth-limit marker in rendered output"
+        );
+    }
+}

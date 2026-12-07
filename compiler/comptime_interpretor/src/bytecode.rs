@@ -874,6 +874,30 @@ impl<'a> Interpreter<'a> {
             && self.effect_state.environment.is_empty()
     }
 
+    /// Returns `true` if `expr` contains a comptime algebraic-effect node in its
+    /// current execution scope. Effect operations require the tree evaluator's
+    /// continuation/handler machinery, so bodies containing them route directly
+    /// to the tree evaluator instead of failing bytecode compilation.
+    fn expr_contains_effect(expr: &Expr) -> bool {
+        let mut fuel = 65_536usize;
+        let mut found = false;
+        let _ = nir::visit::expression_in_scope(expr, &mut fuel, |node, _| {
+            if matches!(
+                node.kind,
+                nir::program::ExprKind::EffectRequest { .. }
+                    | nir::program::ExprKind::EffectHandle { .. }
+                    | nir::program::ExprKind::EffectRun { .. }
+                    | nir::program::ExprKind::EffectComputation { .. }
+                    | nir::program::ExprKind::EffectResume(_)
+            ) {
+                found = true;
+                return Err(String::new());
+            }
+            Ok(())
+        });
+        found
+    }
+
     pub(super) fn invocation_code(
         &mut self,
         body: &Expr,
@@ -887,12 +911,18 @@ impl<'a> Interpreter<'a> {
             if let Some(program) = self.bytecode_cache.named(id) {
                 return Ok(Some(program));
             }
+            if Self::expr_contains_effect(body) {
+                return Ok(None);
+            }
             // The invocation boundary supplies either immutable package code
             // or a validated input-independent prepared body of that declaration.
             let program = Arc::new(self.compile_body(body)?);
             self.bytecode_cache.insert(id, program.clone());
             Ok(Some(program))
         } else {
+            if Self::expr_contains_effect(body) {
+                return Ok(None);
+            }
             Ok(Some(Arc::new(self.compile_body(body)?)))
         }
     }
@@ -906,6 +936,9 @@ impl<'a> Interpreter<'a> {
         }
         if let Some(program) = self.borrowed_code_cache.entries.get(&BorrowedBody(body)) {
             return Ok(Some(program.clone()));
+        }
+        if Self::expr_contains_effect(body) {
+            return Ok(None);
         }
         // Failures preserve their source and never select another evaluator.
         // Only successfully compiled immutable code is eligible for reuse.
@@ -923,6 +956,9 @@ impl<'a> Interpreter<'a> {
         }
         if let Some(program) = self.bytecode_cache.owned(body) {
             return Ok(Some(program));
+        }
+        if Self::expr_contains_effect(body) {
+            return Ok(None);
         }
         let program = Arc::new(self.compile_body(body)?);
         self.bytecode_cache.insert_owned(body, program.clone());
@@ -1010,7 +1046,7 @@ impl<'a> Interpreter<'a> {
         &mut self,
         body: &Expr,
     ) -> Result<Option<Arc<Program>>, Error> {
-        if !self.bytecode_invocation_available() {
+        if !self.bytecode_invocation_available() || Self::expr_contains_effect(body) {
             return Ok(None);
         }
         self.compile_bytecode(|session, fuel| session.compile_lexical_expression(body, fuel))

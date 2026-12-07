@@ -739,7 +739,41 @@ impl ScopedWorkerPool {
             func();
         }
 
-        let (state_lock, work_cvar, done_cvar) = &*self.shared;
+        struct ActiveJobGuard<'a> {
+            shared: &'a (Mutex<PoolState>, Condvar, Condvar),
+            completed: bool,
+        }
+
+        impl<'a> ActiveJobGuard<'a> {
+            fn finish_and_take_panic(&mut self) -> Option<Box<dyn std::any::Any + Send>> {
+                self.completed = true;
+                let (state_lock, _, done_cvar) = self.shared;
+                let mut guard = state_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                while guard
+                    .active
+                    .as_ref()
+                    .is_some_and(|job| job.remaining_helpers > 0)
+                {
+                    guard = done_cvar
+                        .wait(guard)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                guard.active = None;
+                guard.panic.take()
+            }
+        }
+
+        impl Drop for ActiveJobGuard<'_> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let _ = self.finish_and_take_panic();
+                }
+            }
+        }
+
+        let (state_lock, work_cvar, _done_cvar) = &*self.shared;
         {
             let mut guard = state_lock.lock().expect("worker pool state poisoned");
             guard.generation = guard.generation.wrapping_add(1).max(1);
@@ -755,23 +789,15 @@ impl ScopedWorkerPool {
             });
             work_cvar.notify_all();
         }
+        // RAII guard ensures helper threads finish before stack-borrowed `f: &F`
+        // can ever be invalidated, even if an unexpected unwind occurs.
+        let mut active_guard = ActiveJobGuard {
+            shared: &self.shared,
+            completed: false,
+        };
 
         let caller_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-
-        let worker_panic = {
-            let mut guard = state_lock.lock().expect("worker pool state poisoned");
-            while guard
-                .active
-                .as_ref()
-                .is_some_and(|job| job.remaining_helpers > 0)
-            {
-                guard = done_cvar
-                    .wait(guard)
-                    .expect("worker pool done_cvar poisoned");
-            }
-            guard.active = None;
-            guard.panic.take()
-        };
+        let worker_panic = active_guard.finish_and_take_panic();
 
         if let Err(payload) = caller_result {
             std::panic::resume_unwind(payload);
@@ -4238,5 +4264,28 @@ mod tests {
         let mut extended = base.clone();
         extended.push(0);
         assert_ne!(fast_payload_checksum(&extended), baseline);
+    }
+
+    #[test]
+    fn scoped_worker_pool_recovers_cleanly_after_panic_unwind() {
+        let counter = AtomicUsize::new(0);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let work = || {
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    panic!("intentional unwind test");
+                }
+            };
+            run_in_scoped_pool(2, &work);
+        }));
+        assert!(outcome.is_err(), "expected panic to propagate");
+
+        // Subsequent pool use must succeed without deadlock or lingering active job.
+        let sum = AtomicUsize::new(0);
+        let follow_up = || {
+            sum.fetch_add(1, Ordering::SeqCst);
+        };
+        run_in_scoped_pool(2, &follow_up);
+        assert_eq!(sum.load(Ordering::SeqCst), 2);
     }
 }

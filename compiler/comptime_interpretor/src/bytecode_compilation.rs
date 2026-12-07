@@ -75,7 +75,7 @@ fn unsupported_and_invalid_compilation_probes_keep_their_work_charges() {
     assert_eq!(vm.bytecode_invocations(), 0);
     // Rejected lowering is an error, not a request to select another engine.
     let unsupported = Arc::new(Expr {
-        kind: K::EffectResume(Box::new(body())),
+        kind: K::ReadPointer(Box::new(body())),
         ..body()
     });
     for _ in 0..2 {
@@ -88,6 +88,19 @@ fn unsupported_and_invalid_compilation_probes_keep_their_work_charges() {
     }
     assert_eq!(vm.bytecode_compilations(), 4);
     assert_eq!(vm.bytecode_invocations(), 0);
+    // Comptime effect expressions cleanly route to the tree evaluator instead of
+    // failing bytecode compilation with Unsupported.
+    let effect_body = Arc::new(Expr {
+        kind: K::EffectComputation {
+            effects: vec![],
+            body: Box::new(body()),
+        },
+        ..body()
+    });
+    assert!(vm.owned_invocation_code(&effect_body).unwrap().is_none());
+    assert!(vm.invocation_code(&effect_body, None).unwrap().is_none());
+    assert!(vm.borrowed_invocation_code(&effect_body).unwrap().is_none());
+    assert_eq!(vm.bytecode_compilations(), 4);
     let valid = Arc::new(body());
     let code = vm.owned_invocation_code(&valid).unwrap().unwrap();
     assert!(matches!(

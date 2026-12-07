@@ -8,6 +8,9 @@ use std::collections::{HashMap, HashSet};
 pub type Cursor = usize;
 pub type Symbols = HashMap<usize, Symbol>;
 
+/// Maximum syntax nesting depth permitted during recursive-descent parsing.
+pub const MAX_PARSE_DEPTH: usize = 512;
+
 pub struct Parser<'a> {
     pub(crate) source_map: &'a SourceMap,
     /// Token stream (comment tokens filtered out, with a sentinel start token at index 0).
@@ -207,6 +210,13 @@ impl<'a> Parser<'a> {
         &mut self,
         f: F,
     ) -> Result<T, ParseError> {
+        if self.cursor_stack.len() >= MAX_PARSE_DEPTH {
+            return Err(ParseError::invalid_syntax(
+                format!("maximum syntax nesting depth ({MAX_PARSE_DEPTH}) exceeded"),
+                self.peek_next_token().kind,
+                self.next_token_span(),
+            ));
+        }
         self.enter();
         let result = stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || f(self));
         self.exit();
@@ -223,6 +233,13 @@ impl<'a> Parser<'a> {
     ) -> Result<T, ParseError> {
         if !self.peek(prefix) {
             return Ok(Default::default());
+        }
+        if self.cursor_stack.len() >= MAX_PARSE_DEPTH {
+            return Err(ParseError::invalid_syntax(
+                format!("maximum syntax nesting depth ({MAX_PARSE_DEPTH}) exceeded"),
+                self.peek_next_token().kind,
+                self.next_token_span(),
+            ));
         }
 
         self.enter();
@@ -446,3 +463,44 @@ impl<'a> Parser<'a> {
 }
 
 pub type ParseResult = Result<NodeIndex, ParseError>;
+
+#[cfg(test)]
+mod depth_limit_tests {
+    use super::*;
+    use rustc_span::FileName;
+    use rustc_span::source_map::FilePathMapping;
+
+    #[test]
+    fn deeply_nested_expression_returns_parse_error_instead_of_stack_overflow() {
+        let depth = MAX_PARSE_DEPTH + 64;
+        let mut src = String::from("pub fn main() -> i32 { ");
+        for _ in 0..depth {
+            src.push('(');
+        }
+        src.push('1');
+        for _ in 0..depth {
+            src.push(')');
+        }
+        src.push_str(" }\n");
+
+        let map = SourceMap::new(FilePathMapping::empty());
+        let file = map.new_source_file(FileName::Custom("deep_nest.fl".into()), src.clone());
+        let (tokens, symbols, lex_errors) = lex::lex(&src, file.start_pos);
+        assert!(lex_errors.is_empty(), "unexpected lex errors: {lex_errors:?}");
+        let mut parser = Parser::new(&map, tokens, symbols, file.start_pos);
+        let diag = DiagnosticContext::new(&map);
+        let ok = parser.parse(&diag);
+        assert!(
+            !ok,
+            "expected nesting depth limit failure for {depth} nested parens"
+        );
+        assert!(
+            parser
+                .errors()
+                .iter()
+                .any(|e| format!("{e:?}").contains("nesting depth")),
+            "expected nesting depth diagnostic, got {:?}",
+            parser.errors()
+        );
+    }
+}
