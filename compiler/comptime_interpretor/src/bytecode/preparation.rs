@@ -27,6 +27,7 @@ impl Preparation {
     pub(crate) fn is_definition(&self) -> bool {
         matches!(self.operation, Operation::Definition { .. })
     }
+
     pub(crate) fn is_method(&self) -> bool {
         match &self.operation {
             Operation::Method { .. } => true,
@@ -38,10 +39,7 @@ impl Preparation {
                 dynamic_method.is_some()
                     || matches!(
                         &code.instructions()[*instruction].op,
-                        Op::BeginCall {
-                            method: Some(_),
-                            ..
-                        }
+                        Op::BeginCall(op) if op.method.is_some()
                     )
             }
             _ => false,
@@ -70,6 +68,7 @@ pub(crate) struct MethodWait {
     pub(crate) request: trait_methods::Request,
     pub(crate) continuation: MethodContinuation,
 }
+
 pub(crate) enum MethodContinuation {
     Value {
         destination: usize,
@@ -80,11 +79,13 @@ pub(crate) enum MethodContinuation {
         setup: CallSetup,
     },
 }
+
 pub(crate) struct CallSetup {
     defaults: Option<method_catalog::Inputs<Term>>,
     program: nir::contracts::ProgramContract,
     parameters: Option<Vec<LocalId>>,
 }
+
 impl fmt::Display for MethodContinuation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -95,6 +96,7 @@ impl fmt::Display for MethodContinuation {
         }
     }
 }
+
 impl fmt::Display for MethodWait {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "(method-wait {} {})", self.continuation, self.request)
@@ -309,9 +311,10 @@ impl<'a> Interpreter<'a> {
                     &code.instructions()[instruction],
                     dynamic_method.as_ref(),
                 )?;
-                let Op::BeginCall { method, .. } = &code.instructions()[instruction].op else {
+                let Op::BeginCall(op) = &code.instructions()[instruction].op else {
                     return Err(self.failure(ErrorKind::InvalidControlFlow, None));
                 };
+                let method = &op.method;
                 let method = method
                     .clone()
                     .or_else(|| dynamic_method.map(Arc::new))
@@ -406,9 +409,11 @@ impl<'a> Interpreter<'a> {
             kind: ErrorKind::MissingBinding,
             source: Some(source),
         };
-        let Op::BeginCall { callee, method, .. } = &instruction.op else {
+        let Op::BeginCall(op) = &instruction.op else {
             return Err(self.failure(ErrorKind::InvalidControlFlow, Some(source)));
         };
+        let callee = &op.callee;
+        let method = &op.method;
         let setup = self.bytecode_call_setup(instruction, dynamic_method.as_ref())?;
         let method = method.as_deref().or(dynamic_method.as_ref());
         let callee = if let Some(method) = method {
@@ -425,14 +430,11 @@ impl<'a> Interpreter<'a> {
         instruction: &comptime_compiler::Instruction,
         dynamic_method: Option<&comptime_compiler::methods::Method>,
     ) -> Result<CallSetup, Error> {
-        let Op::BeginCall {
-            prepare_defaults,
-            method,
-            ..
-        } = &instruction.op
-        else {
+        let Op::BeginCall(op) = &instruction.op else {
             return Err(self.failure(ErrorKind::InvalidControlFlow, Some(instruction.source)));
         };
+        let prepare_defaults = &op.prepare_defaults;
+        let method = &op.method;
         let defaults = if *prepare_defaults {
             dynamic_method
                 .map(|method| self.trait_method_default_inputs(method.view()))
@@ -460,15 +462,12 @@ impl<'a> Interpreter<'a> {
         setup: CallSetup,
     ) -> Result<(), Error> {
         let source = instruction.source;
-        let Op::BeginCall {
-            call,
-            parameter_bindings,
-            prepare_defaults,
-            ..
-        } = &instruction.op
-        else {
+        let Op::BeginCall(op) = &instruction.op else {
             return Err(self.failure(ErrorKind::InvalidControlFlow, Some(source)));
         };
+        let call = &op.call;
+        let parameter_bindings = &op.parameter_bindings;
+        let prepare_defaults = &op.prepare_defaults;
         let CallSetup {
             defaults: trait_defaults,
             program: interface_program,

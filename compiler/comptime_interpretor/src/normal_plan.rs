@@ -840,8 +840,8 @@ mod tests {
             ],
         };
         let expected_value = Value::NormalForm {
-            term: expected_term.clone(),
-            ty: Term::Primitive(Primitive::Bool),
+            term: Box::new(expected_term.clone()),
+            ty: Box::new(Term::Primitive(Primitive::Bool)),
         };
         let body = Expr {
             source: SOURCE,
@@ -988,15 +988,15 @@ mod tests {
             assert_eq!(
                 valid,
                 Value::NormalForm {
-                    term: Term::NormalForm {
+                    term: Box::new(Term::NormalForm {
                         head: id(0),
                         sort: nir::Sort::ComptimeValue,
                         arguments: vec![
                             Term::Primitive(Primitive::U32),
                             Term::Integer(comptime_runtime::Integer::from_i128(7)),
                         ],
-                    },
-                    ty: Term::Primitive(Primitive::U32),
+                    }),
+                    ty: Box::new(Term::Primitive(Primitive::U32)),
                 },
                 "{entry}"
             );

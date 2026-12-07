@@ -207,9 +207,10 @@ fn failed_preparation_cannot_resume_or_retry_after_consuming_its_operand() {
     let Operation::Call { instruction, .. } = &pending.operation else {
         unreachable!()
     };
-    let Op::BeginCall { callee, .. } = &code.instructions()[*instruction].op else {
+    let Op::BeginCall(op) = &code.instructions()[*instruction].op else {
         unreachable!()
     };
+    let callee = &op.callee;
     frame.slots[*callee] = Some(Value::Bool(false));
     assert!(vm.prepare_bytecode_request(&mut frame, pending).is_err());
     assert!(frame.slots[*callee].is_none());

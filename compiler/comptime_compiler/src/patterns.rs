@@ -118,12 +118,12 @@ pub(super) fn lower<'a>(
                 }
                 code.push(Work::Emit(
                     source,
-                    Op::BeginTypePattern {
+                    Op::BeginTypePattern(Box::new(crate::BeginTypePatternOp {
                         identity,
                         destination: condition,
                         value: *input,
                         shape,
-                    },
+                    })),
                 ));
                 code.push(Work::Emit(
                     source,

@@ -143,11 +143,11 @@ pub(super) fn compile_input<'a>(
     };
     let transfer = |destination, value, diverges| {
         if staged {
-            Op::Stage(staged_inputs::Instruction::Transfer {
+            Op::Stage(Box::new(staged_inputs::Instruction::Transfer {
                 destination,
                 value,
                 diverges,
-            })
+            }))
         } else {
             Op::NormalResult {
                 destination,
@@ -253,7 +253,7 @@ pub(super) fn compile_input<'a>(
                     ));
                 } else {
                     let unit = if staged {
-                        Op::Stage(staged_inputs::Instruction::Unit(slot))
+                        Op::Stage(Box::new(staged_inputs::Instruction::Unit(slot)))
                     } else {
                         Op::Unit(slot)
                     };
@@ -278,12 +278,12 @@ pub(super) fn compile_input<'a>(
                 code.push(Work::Emit(
                     source,
                     if staged {
-                        Op::Stage(staged_inputs::Instruction::Append {
+                        Op::Stage(Box::new(staged_inputs::Instruction::Append {
                             parent,
                             value: child.slot,
                             spread,
                             diverges: child.diverges,
-                        })
+                        }))
                     } else {
                         Op::AppendNormalContainer {
                             parent,
@@ -313,12 +313,12 @@ pub(super) fn compile_input<'a>(
                 code.push(Work::Emit(
                     argument.source(),
                     if staged {
-                        Op::Stage(staged_inputs::Instruction::Container {
+                        Op::Stage(Box::new(staged_inputs::Instruction::Container {
                             path: retained_path(&path[..depth], fuel, argument.source())?,
                             value: slot,
                             list: matches!(kind, ShapeKind::List(_)),
                             diverges,
-                        })
+                        }))
                     } else {
                         Op::FinishNormalContainer {
                             value: slot,
@@ -344,11 +344,11 @@ pub(super) fn compile_input<'a>(
                     }
                     code.push(Work::Emit(
                         argument.source(),
-                        Op::Stage(staged_inputs::Instruction::Enter),
+                        Op::Stage(Box::new(staged_inputs::Instruction::Enter)),
                     ));
                     pending.push(Task::Code(Work::Emit(
                         argument.source(),
-                        Op::Stage(staged_inputs::Instruction::Leave),
+                        Op::Stage(Box::new(staged_inputs::Instruction::Leave)),
                     )));
                 }
                 let slot = fresh();
@@ -491,10 +491,10 @@ pub(super) fn compile_input<'a>(
                         code.push(Work::Emit(
                             argument.source(),
                             if staged {
-                                Op::Stage(staged_inputs::Instruction::Literal {
+                                Op::Stage(Box::new(staged_inputs::Instruction::Literal {
                                     value: slot,
                                     path: retained_path(&path, fuel, argument.source())?,
-                                })
+                                }))
                             } else {
                                 Op::NormalLiteral { destination: slot }
                             },

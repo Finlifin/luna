@@ -2,7 +2,9 @@
 //! mutable slice access explicitly materializes a detached snapshot.
 use super::Value;
 use std::sync::{Arc, OnceLock};
+
 mod owned;
+
 pub use owned::ListIntoIter;
 
 #[derive(Clone)]
@@ -26,6 +28,7 @@ struct Cursor<'a> {
     pending: Vec<&'a Node>,
     leaf: std::slice::Iter<'a, Value>,
 }
+
 impl<'a> Cursor<'a> {
     fn new(root: &'a Node) -> Self {
         match root {
@@ -39,6 +42,7 @@ impl<'a> Cursor<'a> {
             },
         }
     }
+
     fn next(&mut self, reverse: bool) -> Option<&'a Value> {
         loop {
             if let Some(value) = if reverse {
@@ -72,8 +76,10 @@ pub struct ListIter<'a> {
     back: Cursor<'a>,
     remaining: usize,
 }
+
 impl<'a> Iterator for ListIter<'a> {
     type Item = &'a Value;
+
     fn next(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
             return None;
@@ -82,10 +88,12 @@ impl<'a> Iterator for ListIter<'a> {
         self.remaining -= 1;
         Some(value)
     }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         (self.remaining, Some(self.remaining))
     }
 }
+
 impl DoubleEndedIterator for ListIter<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
         if self.remaining == 0 {
@@ -96,7 +104,9 @@ impl DoubleEndedIterator for ListIter<'_> {
         Some(value)
     }
 }
+
 impl ExactSizeIterator for ListIter<'_> {}
+
 impl std::iter::FusedIterator for ListIter<'_> {}
 
 impl Node {
@@ -106,18 +116,21 @@ impl Node {
             Self::Branch { len, .. } => *len,
         }
     }
+
     fn height(&self) -> usize {
         match self {
             Self::Leaf(_) => 1,
             Self::Branch { height, .. } => *height,
         }
     }
+
     fn children(&self) -> (&Arc<Node>, &Arc<Node>) {
         match self {
             Self::Branch { left, right, .. } => (left, right),
             Self::Leaf(_) => unreachable!("only a tall tree is rotated"),
         }
     }
+
     fn branch(left: Arc<Self>, right: Arc<Self>, work: &mut usize) -> Arc<Self> {
         *work += 1;
         Arc::new(Self::Branch {
@@ -130,6 +143,7 @@ impl Node {
             right,
         })
     }
+
     fn balance(left: Arc<Self>, right: Arc<Self>, work: &mut usize) -> Arc<Self> {
         if left.height() > right.height() + 1 {
             let (ll, lr) = left.children();
@@ -157,6 +171,7 @@ impl Node {
             Self::branch(left, right, work)
         }
     }
+
     fn join(left: Arc<Self>, right: Arc<Self>, work: &mut usize) -> Arc<Self> {
         if left.len() == 0 {
             return right;
@@ -176,12 +191,14 @@ impl Node {
             Self::branch(left, right, work)
         }
     }
+
     fn first(&self) -> Option<&Value> {
         match self {
             Self::Leaf(values) => values.first(),
             Self::Branch { left, .. } => left.first(),
         }
     }
+
     fn collect(&self, output: &mut Vec<Value>) {
         match self {
             Self::Leaf(values) => output.extend(values.iter().cloned()),
@@ -191,6 +208,7 @@ impl Node {
             }
         }
     }
+
     fn prefix(root: &Arc<Self>, len: usize) -> Arc<Self> {
         if len >= root.len() {
             return root.clone();
@@ -216,6 +234,7 @@ impl From<Vec<Value>> for Storage {
         }
     }
 }
+
 impl Storage {
     pub fn iter(&self) -> ListIter<'_> {
         ListIter {
@@ -224,12 +243,15 @@ impl Storage {
             remaining: self.len(),
         }
     }
+
     pub fn len(&self) -> usize {
         self.root.len()
     }
+
     pub fn first(&self) -> Option<&Value> {
         self.root.first()
     }
+
     pub fn element(&self, mut index: usize) -> Option<(&Value, usize)> {
         if index >= self.len() {
             return None;
@@ -251,6 +273,7 @@ impl Storage {
             }
         }
     }
+
     pub fn append(&mut self, other: Self) -> usize {
         // Preserve the contiguous fast path when no snapshot shares either
         // leaf. Shared prefixes use persistent joins instead of copy-on-write.
@@ -276,6 +299,7 @@ impl Storage {
         self.flat.take();
         work
     }
+
     pub fn truncate(&mut self, len: usize) {
         if let Some(Node::Leaf(values)) = Arc::get_mut(&mut self.root) {
             if let Some(values) = Arc::get_mut(values) {
@@ -287,6 +311,7 @@ impl Storage {
         self.root = Node::prefix(&self.root, len);
         self.flat.take();
     }
+
     pub fn flat(&self) -> &Vec<Value> {
         if let Node::Leaf(values) = self.root.as_ref() {
             return values;
@@ -297,6 +322,7 @@ impl Storage {
             Arc::new(values)
         })
     }
+
     pub fn flat_mut(&mut self) -> &mut Vec<Value> {
         // Moving a unique leaf needs no copy. A shared leaf or a branch must
         // detach before mutation, including when a flattened view was cached.
@@ -321,6 +347,7 @@ impl Storage {
             _ => unreachable!("unique leaf after detachment"),
         }
     }
+
     pub fn into_vec(self) -> Vec<Value> {
         if let Some(values) = self.flat.into_inner() {
             return Arc::unwrap_or_clone(values);
@@ -331,6 +358,7 @@ impl Storage {
             Err(node) => ListIntoIter::new(node).collect(),
         }
     }
+
     pub fn into_iter(self) -> ListIntoIter {
         // A borrowed flat view is only a cache. Release it so it cannot keep
         // otherwise unique element allocations shared during consumption.
@@ -521,6 +549,6 @@ mod tests {
         let Value::List { values, .. } = value else {
             unreachable!()
         };
-        assert!(values.values.flat.get().is_none());
+        assert!(values.0.values.flat.get().is_none());
     }
 }

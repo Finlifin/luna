@@ -1,5 +1,6 @@
 //! Persistent list payloads invalidate structural summaries before mutable access.
 mod storage;
+
 use super::Value;
 use std::{
     fmt,
@@ -77,26 +78,32 @@ pub(super) fn scalar_shape(value: &Value) -> Option<ScalarShape> {
     .then(|| ScalarShape::Uniform(std::mem::discriminant(value)))
 }
 
-/// List payload storage. The summary describes closed representation work and
-/// scalar ranges, never nominal admission, assumptions or type equality.
 #[derive(Clone)]
-pub struct ListValues {
+struct ListValuesData {
     values: storage::Storage,
     summary: OnceLock<Summary>,
     /// Every element can be checkpointed at depth one in any comptime scope.
     /// Learned while walking the payload. This grants no formation evidence.
     flat_checkpoint: OnceLock<()>,
 }
+
+/// List payload storage. The summary describes closed representation work and
+/// scalar ranges, never nominal admission, assumptions or type equality.
+#[derive(Clone)]
+pub struct ListValues(Box<ListValuesData>);
+
 impl ListValues {
     pub(super) fn has_flat_checkpoint(&self) -> bool {
-        self.flat_checkpoint.get().is_some()
+        self.0.flat_checkpoint.get().is_some()
             || self
                 .summary()
                 .is_some_and(|summary| summary.scalars.is_some())
     }
+
     pub(super) fn remember_flat_checkpoint(&self) {
-        let _ = self.flat_checkpoint.set(());
+        let _ = self.0.flat_checkpoint.set(());
     }
+
     /// Share immutable payloads and charge the newly allocated tree paths.
     /// Concatenation does not recursively copy either input's elements.
     pub(crate) fn append_payload(&mut self, other: Self) -> usize {
@@ -118,9 +125,9 @@ impl ListValues {
                     },
                 })
             });
-        self.flat_checkpoint.take();
-        self.summary.take();
-        let moved = self.values.append(other.values);
+        self.0.flat_checkpoint.take();
+        self.0.summary.take();
+        let moved = self.0.values.append(other.0.values);
         if flat {
             self.remember_flat_checkpoint();
         }
@@ -129,101 +136,128 @@ impl ListValues {
         }
         moved
     }
+
     pub fn into_vec(self) -> Vec<Value> {
-        self.values.into_vec()
+        self.0.values.into_vec()
     }
+
     pub fn len(&self) -> usize {
-        self.values.len()
+        self.0.values.len()
     }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
     pub fn first(&self) -> Option<&Value> {
-        self.values.first()
+        self.0.values.first()
     }
+
     pub fn iter(&self) -> ListIter<'_> {
-        self.values.iter()
+        self.0.values.iter()
     }
+
     /// Read one immutable element without materializing a contiguous payload.
     /// The work count includes each visited tree node, including the leaf.
     pub(crate) fn element(&self, index: usize) -> Option<(&Value, usize)> {
-        self.values.element(index)
+        self.0.values.element(index)
     }
+
     pub fn truncate(&mut self, len: usize) {
-        self.flat_checkpoint.take();
-        self.summary.take();
-        self.values.truncate(len);
+        self.0.flat_checkpoint.take();
+        self.0.summary.take();
+        self.0.values.truncate(len);
     }
+
     pub(super) fn summary(&self) -> Option<Summary> {
-        self.summary.get().copied()
+        self.0.summary.get().copied()
     }
+
     pub(super) fn remember(&self, summary: Summary) {
-        let _ = self.summary.set(summary);
+        let _ = self.0.summary.set(summary);
     }
 }
+
 impl Default for ListValues {
     fn default() -> Self {
         Vec::new().into()
     }
 }
+
 impl From<Vec<Value>> for ListValues {
     fn from(values: Vec<Value>) -> Self {
-        Self {
+        Self(Box::new(ListValuesData {
             values: values.into(),
             summary: OnceLock::new(),
             flat_checkpoint: OnceLock::new(),
-        }
+        }))
     }
 }
+
 impl FromIterator<Value> for ListValues {
     fn from_iter<T: IntoIterator<Item = Value>>(iter: T) -> Self {
         Vec::from_iter(iter).into()
     }
 }
+
 impl Deref for ListValues {
     type Target = Vec<Value>;
+
     fn deref(&self) -> &Self::Target {
-        self.values.flat()
+        self.0.values.flat()
     }
 }
+
 impl DerefMut for ListValues {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.flat_checkpoint.take();
-        self.summary.take();
-        self.values.flat_mut()
+        self.0.flat_checkpoint.take();
+        self.0.summary.take();
+        self.0.values.flat_mut()
     }
 }
+
 impl IntoIterator for ListValues {
     type Item = Value;
+
     type IntoIter = ListIntoIter;
+
     fn into_iter(self) -> Self::IntoIter {
-        self.values.into_iter()
+        self.0.values.into_iter()
     }
 }
+
 impl<'a> IntoIterator for &'a ListValues {
     type Item = &'a Value;
+
     type IntoIter = ListIter<'a>;
+
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
+
 impl<'a> IntoIterator for &'a mut ListValues {
     type Item = &'a mut Value;
+
     type IntoIter = std::slice::IterMut<'a, Value>;
+
     fn into_iter(self) -> Self::IntoIter {
         self.deref_mut().iter_mut()
     }
 }
+
 impl PartialEq for ListValues {
     fn eq(&self, other: &Self) -> bool {
         self.len() == other.len() && self.iter().eq(other.iter())
     }
 }
+
 impl PartialEq<Vec<Value>> for ListValues {
     fn eq(&self, other: &Vec<Value>) -> bool {
         self.len() == other.len() && self.iter().eq(other.iter())
     }
 }
+
 impl fmt::Debug for ListValues {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.iter()).finish()
@@ -241,6 +275,7 @@ mod tests {
         };
         values
     }
+
     #[test]
     fn warmed_checkpoints_share_payloads_but_recheck_depth_and_mutation() {
         let package = crate::Package::default();
@@ -288,6 +323,7 @@ mod tests {
         }
         assert_eq!(costs[0], costs[1]);
     }
+
     #[test]
     fn immutable_value_copies_share_payloads_without_aliasing_mutations() {
         let package = crate::Package::default();
@@ -509,6 +545,7 @@ mod tests {
         assert!(changed.immutable_copy_work().is_none());
         assert!(payload(&changed).summary().is_none());
     }
+
     #[test]
     fn append_composes_summaries_and_rollback_restores_the_prefix_summary() {
         let mut left = test_type_list(vec![Term::Primitive(Primitive::Bool)]);
@@ -531,6 +568,7 @@ mod tests {
         ]);
         assert_eq!(left.immutable_copy_work(), fresh.immutable_copy_work());
     }
+
     #[test]
     fn warmed_summaries_respect_enclosing_depth_size_and_scope() {
         let list = test_type_list(vec![Term::Primitive(Primitive::Bool)]);

@@ -131,8 +131,8 @@ impl Restore<'_> {
             })?),
             Value::Type(ty) => Value::Type(self.ty(ty)?),
             Value::NormalForm { term, ty } => Value::NormalForm {
-                term: self.ty(term)?,
-                ty: self.ty(ty)?,
+                term: Box::new(self.ty(term)?),
+                ty: Box::new(self.ty(ty)?),
             },
             Value::AbstractValue { declaration, ty } => {
                 let symbol = self.ty(&Term::Rigid {

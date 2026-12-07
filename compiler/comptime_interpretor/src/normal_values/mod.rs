@@ -137,8 +137,8 @@ impl Interpreter<'_> {
                 self.check_type_description(ty, None)?;
                 self.admit_type(ty, depth)?;
                 Ok(Value::NormalForm {
-                    term: term.clone(),
-                    ty: ty.clone(),
+                    term: Box::new(term.clone()),
+                    ty: Box::new(ty.clone()),
                 })
             }
             Term::Runtime(_) | Term::RuntimeField { .. } if matches!(ty, Term::Lift(_)) => {
@@ -146,8 +146,8 @@ impl Interpreter<'_> {
                 self.check_type_description(ty, None)?;
                 self.admit_type(ty, depth)?;
                 Ok(Value::NormalForm {
-                    term: term.clone(),
-                    ty: ty.clone(),
+                    term: Box::new(term.clone()),
+                    ty: Box::new(ty.clone()),
                 })
             }
             _ => self.decode_scalar_normal_value(term, ty),

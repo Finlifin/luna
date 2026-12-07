@@ -223,8 +223,8 @@ pub enum Value {
     /// Completed opaque non-Type normal-form application result, retaining its
     /// comptime-value term and declared output domain.
     NormalForm {
-        term: Term,
-        ty: Term,
+        term: Box<Term>,
+        ty: Box<Term>,
     },
     /// Completed gradual Type data without a concrete type identity.
     Description(nir::program::DescriptionLiteral),
@@ -291,6 +291,10 @@ pub enum Value {
     RuntimeTraitMethod(Box<TraitMethodIdentity>),
     Closure(Arc<Closure>),
 }
+
+const _: () = assert!(std::mem::size_of::<Value>() <= 96);
+
+const _: () = assert!(std::mem::size_of::<Term>() <= 56);
 
 /// Preserve the original entry domain, including opaque normal-form identity.
 /// Constructing this host representation does not establish its validity.
@@ -3524,8 +3528,8 @@ impl<'a> Interpreter<'a> {
         };
         self.check_normal_requirements(metadata, values, &[], source)?;
         Ok(Value::NormalForm {
-            term,
-            ty: result_ty.clone(),
+            term: Box::new(term),
+            ty: Box::new(result_ty.clone()),
         })
     }
 

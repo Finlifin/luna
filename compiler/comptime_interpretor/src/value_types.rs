@@ -976,7 +976,7 @@ impl Interpreter<'_> {
             (Value::NormalForm { term, ty: actual }, expected) => {
                 self.comptime_only
                     && (matches!(
-                        (actual, expected),
+                        (actual.as_ref(), expected),
                         (Term::Lift(_), Term::Lift(inner)) if inner.as_ref() == &Term::AnyType
                     ) || checks.same(actual, expected, &self.associated_values))
                     && checks

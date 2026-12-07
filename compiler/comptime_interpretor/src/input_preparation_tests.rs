@@ -1,9 +1,12 @@
 use super::*;
 use nir::program::{NormalFormPreparation, Pattern, Place};
+
 const SOURCE: SourceRange = SourceRange { start: 1, end: 2 };
+
 fn local(index: u32) -> LocalId {
     LocalId { owner: 74, index }
 }
+
 fn expr(ty: Primitive, kind: K) -> Expr {
     Expr {
         source: SOURCE,
@@ -11,9 +14,11 @@ fn expr(ty: Primitive, kind: K) -> Expr {
         kind,
     }
 }
+
 fn boolean(value: bool) -> Expr {
     expr(Primitive::Bool, K::Literal(Literal::Bool(value)))
 }
+
 fn tuple(values: Vec<Expr>) -> Expr {
     Expr {
         source: SOURCE,
@@ -21,6 +26,7 @@ fn tuple(values: Vec<Expr>) -> Expr {
         kind: K::Tuple(values),
     }
 }
+
 fn preparation(result: Expr) -> NormalFormPreparation {
     let ty = result.ty.clone();
     NormalFormPreparation {
@@ -263,7 +269,7 @@ fn normal_plan_cleans_exported_bindings_and_executes_trailing_empty_packets() {
                 .instructions()
                 .iter()
                 .find_map(|instruction| match &instruction.op {
-                    Op::TypeInputPlan { plan, .. } => Some(plan),
+                    Op::TypeInputPlan(op) => Some(&op.plan),
                     _ => None,
                 })
                 .unwrap();
@@ -367,7 +373,7 @@ fn a_packet_site_reuses_code_across_activations_and_publishes_only_after_compila
         code.instructions()
             .iter()
             .find_map(|instruction| match &instruction.op {
-                Op::TypeInputPlan { plan, .. } => Some(plan.clone()),
+                Op::TypeInputPlan(op) => Some(op.plan.clone()),
                 _ => None,
             })
             .unwrap()
