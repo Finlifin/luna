@@ -1,4 +1,5 @@
 use builtin.fmt.{ByteWriter, Display}
+use builtin.text.FromStr;
 use errors.JsonErr;
 use parser.{number_has_float_syntax, unescape_json_to_string}
 use scanner.{JsonScanner, JsonToken}
@@ -562,12 +563,10 @@ where
                     out.write_str("false")
                 }
             },
-            .int_val(v) => v.as(Display).fmt(out),
+            .int_val(v) => v.fmt(out),
             .float_val(f) => {
-                if not builtin.math.isfinite(f) {
-                    return error SerializeErr.InvalidValue;
-                }
-                f.as(Display).fmt(out)
+                return error SerializeErr.InvalidValue while not builtin.math.isfinite(f);
+                f.fmt(out)
             },
             .string_val(sp) => {
                 let s = self.span_str(sp) match {
@@ -729,19 +728,15 @@ where
 
 fn parse_number_node(raw: str) -> !JsonErr JsonNode {
     if not number_has_float_syntax(raw) {
-        let int_res = i64.as(builtin.text.FromStr).from_str(raw);
-        int_res match {
+        i64.from_str(raw) match {
             v! => return JsonNode.int_val(v),
-            error _ => {},
+            error _ => do {},
         }
     }
-    let f = builtin.text.parse_f64(raw) match {
-        v! => v,
-        error _ => return error JsonErr.InvalidNumber,
+    let f = builtin.text.parse_f64(raw)! {
+        _ => return error JsonErr.InvalidNumber,
     };
-    if not builtin.math.isfinite(f) {
-        return error JsonErr.InvalidNumber;
-    }
+    return error JsonErr.InvalidNumber while not builtin.math.isfinite(f);
     JsonNode.float_val(f)
 }
 

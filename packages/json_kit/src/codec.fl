@@ -1,7 +1,7 @@
 use builtin.fmt.{ByteWriter, Display}
 use builtin.text.FromStr;
 use dom.write_escaped_json_str;
-use errors.JsonErr;
+use errors.{JsonErr, json_err_to_deserialize_err}
 use parser.{number_has_float_syntax, unescape_json_to_string}
 use scanner.{JsonScanner, JsonTokenKind, JsonTokenSpan}
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
@@ -38,11 +38,12 @@ pub trait JsonDecode {
     }
 }
 
--- Precision 0 blanket bridge: any type implementing Tier 2 `Serialize<.json>`
+-- Precision 0 blanket bridge: any non-pointer type implementing Tier 2 `Serialize<.json>`
 -- automatically participates in `JsonEncode` (nested fields, `Vec<T>`, `?T`).
 impl JsonEncode for T
 where
     T: Type,
+    requires not Type.predicates.is_pointer(T),
     requires T :- Serialize<.json>,
 {
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void
@@ -53,11 +54,12 @@ where
     }
 }
 
--- Precision 0 blanket bridge: any type implementing Tier 2 `Deserialize<.json>`
+-- Precision 0 blanket bridge: any non-pointer type implementing Tier 2 `Deserialize<.json>`
 -- automatically participates in `JsonDecode` via zero-copy sub-value slicing.
 impl JsonDecode for T
 where
     T: Type,
+    requires not Type.predicates.is_pointer(T),
     requires T :- Deserialize<.json>,
 {
     fn decode_json(scanner: *JsonScanner, depth: usize, max_depth: usize) -> !DeserializeErr Self {
@@ -125,7 +127,7 @@ impl JsonEncode for i8 {
     where
         W :- ByteWriter,
     {
-        self.*.as(Display).fmt(out)
+        self.*.fmt(out)
     }
 }
 
@@ -134,7 +136,7 @@ impl JsonEncode for i16 {
     where
         W :- ByteWriter,
     {
-        self.*.as(Display).fmt(out)
+        self.*.fmt(out)
     }
 }
 
@@ -143,7 +145,7 @@ impl JsonEncode for i32 {
     where
         W :- ByteWriter,
     {
-        self.*.as(Display).fmt(out)
+        self.*.fmt(out)
     }
 }
 
@@ -152,7 +154,7 @@ impl JsonEncode for i64 {
     where
         W :- ByteWriter,
     {
-        self.*.as(Display).fmt(out)
+        self.*.fmt(out)
     }
 }
 
@@ -161,7 +163,7 @@ impl JsonEncode for isize {
     where
         W :- ByteWriter,
     {
-        self.*.as(Display).fmt(out)
+        self.*.fmt(out)
     }
 }
 
@@ -170,7 +172,7 @@ impl JsonEncode for u8 {
     where
         W :- ByteWriter,
     {
-        self.*.as(Display).fmt(out)
+        self.*.fmt(out)
     }
 }
 
@@ -179,7 +181,7 @@ impl JsonEncode for u16 {
     where
         W :- ByteWriter,
     {
-        self.*.as(Display).fmt(out)
+        self.*.fmt(out)
     }
 }
 
@@ -188,7 +190,7 @@ impl JsonEncode for u32 {
     where
         W :- ByteWriter,
     {
-        self.*.as(Display).fmt(out)
+        self.*.fmt(out)
     }
 }
 
@@ -197,7 +199,7 @@ impl JsonEncode for u64 {
     where
         W :- ByteWriter,
     {
-        self.*.as(Display).fmt(out)
+        self.*.fmt(out)
     }
 }
 
@@ -206,7 +208,7 @@ impl JsonEncode for usize {
     where
         W :- ByteWriter,
     {
-        self.*.as(Display).fmt(out)
+        self.*.fmt(out)
     }
 }
 
@@ -219,7 +221,7 @@ impl JsonEncode for f32 {
         if not builtin.math.isfinite(v) {
             return error SerializeErr.InvalidValue;
         }
-        v.as(Display).fmt(out)
+        v.fmt(out)
     }
 }
 
@@ -231,7 +233,7 @@ impl JsonEncode for f64 {
         if not builtin.math.isfinite(self.*) {
             return error SerializeErr.InvalidValue;
         }
-        self.*.as(Display).fmt(out)
+        self.*.fmt(out)
     }
 }
 
@@ -322,12 +324,12 @@ where
     where
         W :- ByteWriter,
     {
-        let taken = self.as(OptionalOps<T>).take();
+        let taken = self.take();
         taken match {
             inner? => {
                 var val = inner;
-                let res = T.as(JsonEncode).encode_json(val.ref, out);
-                let _ = self.as(OptionalOps<T>).replace(val);
+                let res = val.ref.encode_json(out);
+                let _ = self.replace(val);
                 res
             },
             null => out.write_str("null"),
@@ -335,10 +337,10 @@ where
     }
 
     fn is_json_null(*self) -> bool {
-        let taken = self.as(OptionalOps<T>).take();
+        let taken = self.take();
         taken match {
             inner? => {
-                let _ = self.as(OptionalOps<T>).replace(inner);
+                let _ = self.replace(inner);
                 false
             },
             null => true,
@@ -363,7 +365,7 @@ where
                 out.write_byte(44u8)!;
             }
             var elem = self.get(i) match { v? => v, null => break };
-            T.as(JsonEncode).encode_json(elem.ref, out)!;
+            elem.ref.encode_json(out)!;
             i = i.wrapping_add(1usize);
         }
         out.write_byte(93u8)
@@ -389,7 +391,7 @@ where
             if i > 0usize {
                 out.write_byte(44u8)!;
             }
-            self.with_ref(i, |elem| T.as(JsonEncode).encode_json(elem, out)) match {
+            self.with_ref(i, |elem| elem.encode_json(out)) match {
                 r? => r!,
                 null => break,
             }
@@ -411,7 +413,7 @@ where
     where
         W :- ByteWriter,
     {
-        self.with_ref(|inner| T.as(JsonEncode).encode_json(inner, out))
+        self.with_ref(|inner| inner.encode_json(out))
     }
 }
 
@@ -420,20 +422,15 @@ where
 -- ============================================================================
 
 fn next_span_de(scanner: *JsonScanner) -> !DeserializeErr JsonTokenSpan {
-    scanner.next_token_span() match {
-        tok! => tok,
-        error e => error e.to_deserialize_err(),
-    }
+    scanner.next_token_span().use(json_err_to_deserialize_err)
 }
 
 fn peek_kind_de(scanner: *JsonScanner) -> !DeserializeErr JsonTokenKind {
     let saved = scanner.position();
     let res = scanner.next_token_span();
     scanner.set_position(saved);
-    res match {
-        tok! => tok.kind(),
-        error e => error e.to_deserialize_err(),
-    }
+    let tok = res.use(json_err_to_deserialize_err)!;
+    tok.kind()
 }
 
 fn parse_int_token(scanner: *JsonScanner, reject_negative: bool) -> !DeserializeErr T
@@ -451,13 +448,9 @@ where
         s? => s,
         null => return error DeserializeErr.SyntaxError,
     };
-    if number_has_float_syntax(raw) {
-        return error DeserializeErr.TypeMismatch;
-    }
-    if reject_negative and (raw.byte(0u64) matches 45u8?) {
-        return error DeserializeErr.NumericOverflow;
-    }
-    T.as(FromStr).from_str(raw) match {
+    return error DeserializeErr.TypeMismatch while number_has_float_syntax(raw);
+    return error DeserializeErr.NumericOverflow while reject_negative and (raw.byte(0u64) matches 45u8?);
+    T.from_str(raw) match {
         v! => v,
         error _ => error DeserializeErr.NumericOverflow,
     }
@@ -594,7 +587,7 @@ impl JsonDecode for f32 {
 
 impl JsonDecode for char {
     fn decode_json(scanner: *JsonScanner, depth: usize, max_depth: usize) -> !DeserializeErr Self {
-        let s = String.as(JsonDecode).decode_json(scanner, depth, max_depth)!;
+        let s = String.decode_json(scanner, depth, max_depth)!;
         let text = s.ref.as_str();
         let (ch, next_pos) = builtin.text.decode_utf8_char(text, 0u64) match {
             pair? => pair,
@@ -685,7 +678,7 @@ where
             let _ = next_span_de(scanner)!;
             return null;
         }
-        let val = T.as(JsonDecode).decode_json(scanner, depth, max_depth)!;
+        let val = T.decode_json(scanner, depth, max_depth)!;
         let opt: ?T = val;
         opt
     }
@@ -704,9 +697,7 @@ where
     quote alloc: lift *A,
 {
     fn decode_json(scanner: *JsonScanner, depth: usize, max_depth: usize) -> !DeserializeErr Self {
-        if depth >= max_depth {
-            return error DeserializeErr.DepthLimitExceeded;
-        }
+        return error DeserializeErr.DepthLimitExceeded while depth >= max_depth;
         let open = next_span_de(scanner)!;
         open.kind() match {
             .lbracket => {},
@@ -724,7 +715,7 @@ where
         }
 
         while true {
-            let elem = T.as(JsonDecode).decode_json(scanner, next_depth, max_depth)!;
+            let elem = T.decode_json(scanner, next_depth, max_depth)!;
             items.ref.push(elem) match {
                 _! => {},
                 error _ => {
@@ -762,7 +753,7 @@ where
     quote alloc: lift *A,
 {
     fn decode_json(scanner: *JsonScanner, depth: usize, max_depth: usize) -> !DeserializeErr Self {
-        let inner = T.as(JsonDecode).decode_json(scanner, depth, max_depth)!;
+        let inner = T.decode_json(scanner, depth, max_depth)!;
         Box<T, .A = A, .allocator = alloc>.new(inner) match {
             b! => b,
             error _ => {
@@ -790,7 +781,7 @@ where
     W: Type,
     requires W :- ByteWriter,
 {
-    T.as(JsonEncode).encode_json(value, out)
+    value.encode_json(out)
 }
 
 pub fn to_json_vec(
@@ -805,12 +796,12 @@ where
 {
     var buf = Vec<u8, .A = A, .allocator = allocator>.new();
     inline if Id<allocator> == Id<DefaultAllocator.default> {
-        T.as(JsonEncode).encode_json(value, buf.ref)! {
+        value.encode_json(buf.ref)! {
             AllocErr.OutOfMemory => builtin.control.runtime_abort(),
             AllocErr.InvalidLayout => builtin.control.runtime_abort(),
         };
     } else {
-        T.as(JsonEncode).encode_json(value, buf.ref)!;
+        value.encode_json(buf.ref)!;
     }
     buf
 }
@@ -826,7 +817,7 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     var buf = Vec<u8, .A = A, .allocator = allocator>.new();
-    T.as(JsonEncode).encode_json(value, buf.ref)!;
+    value.encode_json(buf.ref)!;
     String<.A = A, .allocator = allocator>.from_utf8(buf) match {
         s! => s,
         error _ => error SerializeErr.InvalidValue,
@@ -862,7 +853,7 @@ where
     requires T :- JsonDecode,
 {
     var scanner = JsonScanner.new(input);
-    let value = T.as(JsonDecode).decode_json(scanner.ref, 0usize, max_depth)!;
+    let value = T.decode_json(scanner.ref, 0usize, max_depth)!;
     let trailing = next_span_de(scanner.ref)!;
     trailing.kind() match {
         .eof => value,
@@ -879,11 +870,8 @@ where
     requires T :- JsonDecode,
 {
     var bytes = input;
-    var scanner = JsonScanner.from_bytes(bytes.ref) match {
-        sc! => sc,
-        error e => return error e.to_deserialize_err(),
-    };
-    let value = T.as(JsonDecode).decode_json(scanner.ref, 0usize, max_depth)!;
+    var scanner = JsonScanner.from_bytes(bytes.ref).use(json_err_to_deserialize_err)!;
+    let value = T.decode_json(scanner.ref, 0usize, max_depth)!;
     let trailing = next_span_de(scanner.ref)!;
     trailing.kind() match {
         .eof => value,

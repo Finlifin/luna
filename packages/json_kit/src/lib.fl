@@ -102,26 +102,26 @@ test json_primitives_and_numbers {
 
 test json_strict_number_rejections {
     -- Leading zero rejected
-    expect(parse_json("01") matches error JsonErr.InvalidNumber);
-    expect(parse_json("-01") matches error JsonErr.InvalidNumber);
-    expect(parse_json("00") matches error JsonErr.InvalidNumber);
+    expect(parse_json("01").contains_err(JsonErr.InvalidNumber));
+    expect(parse_json("-01").contains_err(JsonErr.InvalidNumber));
+    expect(parse_json("00").contains_err(JsonErr.InvalidNumber));
 
     -- Leading '+' rejected
-    expect(parse_json("+1") matches error JsonErr.UnexpectedToken);
+    expect(parse_json("+1").contains_err(JsonErr.UnexpectedToken));
 
     -- Trailing or leading decimal point rejected
-    expect(parse_json("1.") matches error JsonErr.InvalidNumber);
-    expect(parse_json("-1.") matches error JsonErr.InvalidNumber);
-    expect(parse_json(".5") matches error JsonErr.UnexpectedToken);
+    expect(parse_json("1.").contains_err(JsonErr.InvalidNumber));
+    expect(parse_json("-1.").contains_err(JsonErr.InvalidNumber));
+    expect(parse_json(".5").contains_err(JsonErr.UnexpectedToken));
 
     -- Incomplete exponent rejected
-    expect(parse_json("1e") matches error JsonErr.InvalidNumber);
-    expect(parse_json("1e+") matches error JsonErr.InvalidNumber);
-    expect(parse_json("1E-") matches error JsonErr.InvalidNumber);
+    expect(parse_json("1e").contains_err(JsonErr.InvalidNumber));
+    expect(parse_json("1e+").contains_err(JsonErr.InvalidNumber));
+    expect(parse_json("1E-").contains_err(JsonErr.InvalidNumber));
 
     -- Trailing tokens rejected
-    expect(parse_json("123 456") matches error JsonErr.TrailingCharacters);
-    expect(parse_json("[1, 2,]") matches error JsonErr.UnexpectedToken);
+    expect(parse_json("123 456").contains_err(JsonErr.TrailingCharacters));
+    expect(parse_json("[1, 2,]").contains_err(JsonErr.UnexpectedToken));
 }
 
 test json_string_escapes_and_utf16_surrogate_pair {
@@ -161,11 +161,11 @@ test json_string_escapes_and_utf16_surrogate_pair {
     expect(es.byte(7u64) matches 33u8?);
 
     -- Reject lone high surrogate, lone low surrogate, bad escape, unescaped control char
-    expect(parse_json("\"\\uD83D\"") matches error JsonErr.InvalidSurrogate);
-    expect(parse_json("\"\\uD83D\\u0041\"") matches error JsonErr.InvalidSurrogate);
-    expect(parse_json("\"\\uDE00\"") matches error JsonErr.InvalidSurrogate);
-    expect(parse_json("\"\\x41\"") matches error JsonErr.InvalidEscape);
-    expect(parse_json("\"line\nbreak\"") matches error JsonErr.ControlCharInString);
+    expect(parse_json("\"\\uD83D\"").contains_err(JsonErr.InvalidSurrogate));
+    expect(parse_json("\"\\uD83D\\u0041\"").contains_err(JsonErr.InvalidSurrogate));
+    expect(parse_json("\"\\uDE00\"").contains_err(JsonErr.InvalidSurrogate));
+    expect(parse_json("\"\\x41\"").contains_err(JsonErr.InvalidEscape));
+    expect(parse_json("\"line\nbreak\"").contains_err(JsonErr.ControlCharInString));
 }
 
 test json_depth_limit_protection {
@@ -174,7 +174,7 @@ test json_depth_limit_protection {
     expect(ok_doc.ref.node_count() == 6usize);
 
     let err_doc = parse_json(deep, .max_depth = 4usize);
-    expect(err_doc matches error JsonErr.DepthLimitExceeded);
+    expect(err_doc.contains_err(JsonErr.DepthLimitExceeded));
 }
 
 test json_pointer_rfc6901_queries {
@@ -209,9 +209,9 @@ test json_pointer_rfc6901_queries {
     expect(missing matches null);
     let leading_zero_idx = doc.ref.pointer("/users/00/name")! { _ => fail() };
     expect(leading_zero_idx matches null);
-    expect(doc.ref.pointer("users/0") matches error JsonErr.InvalidPointer);
-    expect(doc.ref.pointer("/bad~2esc") matches error JsonErr.InvalidPointer);
-    expect(doc.ref.pointer("/trailing~") matches error JsonErr.InvalidPointer);
+    expect(doc.ref.pointer("users/0").contains_err(JsonErr.InvalidPointer));
+    expect(doc.ref.pointer("/bad~2esc").contains_err(JsonErr.InvalidPointer));
+    expect(doc.ref.pointer("/trailing~").contains_err(JsonErr.InvalidPointer));
 }
 
 test json_scanner_zero_copy_and_effect_stream {
@@ -288,7 +288,7 @@ test json_compact_pretty_emit_and_serialization_protocol {
     -- Deserialize invalid JSON maps cleanly to Tier 2 DeserializeErr
     let bad_bytes = str_to_vec("{\"a\": 01}");
     let bad_res = JsonDoc.as(Deserialize<.json>).deserialize(bad_bytes.ref.as_slice());
-    expect(bad_res matches error DeserializeErr.SyntaxError);
+    expect(bad_res.contains_err(DeserializeErr.SyntaxError));
 
     -- Runtime-dependent ArenaAllocator end-to-end test
     var arena = ArenaAllocator.new();
@@ -454,10 +454,10 @@ test json_derive_struct_attrs_roundtrip_and_allocator {
     expect(nick_val.ref.equals_str("G"));
 
     -- Missing required field & duplicate field rejections
-    expect(from_json_str<UserRecord>("{\"user_id\":1,\"scores\":[]}") matches error DeserializeErr.MissingField);
+    expect(from_json_str<UserRecord>("{\"user_id\":1,\"scores\":[]}").contains_err(DeserializeErr.MissingField));
     expect(
         from_json_str<UserRecord>("{\"user_id\":1,\"user_id\":2,\"label\":\"x\",\"scores\":[]}")
-            matches error DeserializeErr.DuplicateField
+            .contains_err(DeserializeErr.DuplicateField)
     );
 
     -- Runtime-dependent ArenaAllocator on UserRecord<.A = ArenaAllocator, .allocator = arena.ref>
@@ -502,7 +502,7 @@ test json_derive_parameterized_strategies_and_nested_structs {
     expect(parsed.addr.zip == 94107u32);
 
     let unknown_wire = str_to_vec("{\"port\":443,\"host\":\"flurry.dev\",\"addr\":{\"zip\":1,\"city\":\"SF\"},\"oops\":1}");
-    expect(StrictConfig.as(Deserialize<.json>).deserialize(unknown_wire.ref.as_slice()) matches error DeserializeErr.UnknownField);
+    expect(StrictConfig.as(Deserialize<.json>).deserialize(unknown_wire.ref.as_slice()).contains_err(DeserializeErr.UnknownField));
 }
 
 test json_derive_enums_external_internal_and_adjacent {
