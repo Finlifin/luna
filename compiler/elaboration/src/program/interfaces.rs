@@ -3611,14 +3611,20 @@ impl Checker<'_, '_> {
         allow_contextual: bool,
         span: Span,
     ) -> Result<Option<n::Expr>, Error> {
-        if self.in_required_comptime && !self.interfaces_ready {
-            if interface.is_none() {
+        if !self.interfaces_ready {
+            if let Some(interface) = interface.as_ref() {
+                if self.checked_traits.by_id(interface.declaration).is_none() {
+                    return self.early_trait_method(
+                        subject,
+                        interface.clone(),
+                        name,
+                        allow_contextual,
+                        span,
+                    );
+                }
+            } else if self.in_required_comptime || self.in_staged_input {
                 return self.early_inherent_method(subject, name, allow_contextual, span);
             }
-            return Err(error(
-                span,
-                "required comptime evaluation is waiting for the trait implementation world",
-            ));
         }
         let incomplete_given = if let Some(interface) = interface.as_ref() {
             // Establish membership before querying implementations. An absent
