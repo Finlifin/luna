@@ -497,7 +497,7 @@ pub mod mem {
     };
     pub use pool.PoolAllocator;
     pub use scratch.{ScratchAllocator, ScratchMark};
-    pub use slab.MimAllocator;
+    pub use slab.{MimAllocator, SlabAllocator};
     pub use builtin_mem.{
         Align,
         ManuallyDrop,
