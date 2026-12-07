@@ -391,6 +391,7 @@ pub(super) fn validate_inputs(
             nir::effects::Abi::Direct
                 | nir::effects::Abi::DirectPassing
                 | nir::effects::Abi::Capturing
+                | nir::effects::Abi::Async
         ) || input.abi == nir::effects::Abi::DirectPassing
             && !data_passing_signature(Some(package), &input.signature, fuel)?
         {
@@ -437,7 +438,10 @@ pub(super) fn validate_inputs(
             && (effect_transfer_layout(Some(package), result, fuel)?
                 || effect_data_layout(Some(package), result, fuel, 0)?);
         let data_result = effect_data_layout(Some(package), result, fuel, 0)?;
-        if input.owned_inputs && (input.abi != nir::effects::Abi::Direct || !data_result) {
+        if input.owned_inputs
+            && (!matches!(input.abi, nir::effects::Abi::Direct | nir::effects::Abi::Async)
+                || !data_result)
+        {
             return Err(
                 "owned effect inputs require direct delivery with a data-only result".into(),
             );
@@ -1555,7 +1559,7 @@ fn infer_handler_arm_memory_with_captures_for(
 ) -> Result<HandlerParameterSummary, String> {
     if !matches!(
         handler.abi,
-        nir::effects::Abi::Direct | nir::effects::Abi::Capturing
+        nir::effects::Abi::Direct | nir::effects::Abi::Capturing | nir::effects::Abi::Async
     ) {
         return Err("handler parameter inference requires direct or capturing ABI".into());
     }
@@ -2115,7 +2119,7 @@ pub(crate) fn direct_handler_accesses_with_code_for(
     };
     if !matches!(
         handler.abi,
-        nir::effects::Abi::Direct | nir::effects::Abi::Capturing
+        nir::effects::Abi::Direct | nir::effects::Abi::Capturing | nir::effects::Abi::Async
     ) || !effect_capturing_value_layout(Some(package), completion_result, text_provenance, fuel)?
     {
         return Ok(None);

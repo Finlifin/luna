@@ -84,12 +84,12 @@ pub(super) fn collect<'h>(
                     }
                 }
             }
+            P::Async(inner) => pending.push(inner),
             P::Wild
             | P::Const(_)
             | P::Comptime(_)
             | P::OptionNull
             | P::Range(..)
-            | P::Async
             | P::Invalid => {}
         }
         if pending.len() > *fuel {

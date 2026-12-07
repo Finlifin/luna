@@ -73,8 +73,8 @@ pub enum PatternKind<'hir> {
         BoundType,
     ),
 
-    // TODO
-    Async,
+    /// Matches an `async` effect handler operation arm (`async op(args...)`).
+    Async(&'hir Pattern<'hir>),
     BitVec {
         radix: u32,
         segments: Vec<BitSegment<'hir>>,

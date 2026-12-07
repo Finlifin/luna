@@ -48,6 +48,24 @@ macro_rules! visit_children {
                     $visit(argument)?;
                 }
             }
+            Self::AssociatedValue(proj) => {
+                $visit(& $($borrow)? proj.subject)?;
+                for argument in & $($borrow)? proj.arguments {
+                    $visit(argument)?;
+                }
+            }
+            Self::CodeExpr(code) => {
+                for (_, ty) in & $($borrow)? code.context {
+                    $visit(ty)?;
+                }
+                $visit(& $($borrow)? code.result)?;
+            }
+            Self::CodePattern(code) => {
+                $visit(& $($borrow)? code.subject)?;
+                for (_, ty) in & $($borrow)? code.context {
+                    $visit(ty)?;
+                }
+            }
             Self::AssociatedTypeCall(call) => {
                 $visit(& $($borrow)? call.subject)?;
                 for argument in & $($borrow)? call.arguments {

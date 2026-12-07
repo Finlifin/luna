@@ -716,7 +716,10 @@ impl HirWriter {
                     BoundType::Exclusive => 1,
                 });
             }
-            PatternKind::Async => self.enc.write_u8(24),
+            PatternKind::Async(inner) => {
+                self.enc.write_u8(24);
+                self.write_pattern(inner)?;
+            }
             PatternKind::BitVec { radix, segments } => {
                 self.enc.write_u8(25);
                 self.enc.write_var_u32(*radix);
@@ -955,6 +958,10 @@ impl HirWriter {
             }
             ExprKind::EffectRequest(e) => {
                 self.enc.write_u8(34);
+                self.write_expr(e)?;
+            }
+            ExprKind::Await(e) => {
+                self.enc.write_u8(118);
                 self.write_expr(e)?;
             }
             ExprKind::EffectHandle(s, arms) => {
@@ -2758,7 +2765,7 @@ impl<'a, 'hir> HirReader<'a, 'hir> {
                 };
                 PatternKind::Range(a, b, bt)
             }
-            24 => PatternKind::Async,
+            24 => PatternKind::Async(self.read_pattern_alloc()?),
             25 => {
                 let radix = self.dec.read_var_u32()?;
                 let len = self.read_len("bitvec segments")?;
@@ -3174,6 +3181,7 @@ impl<'a, 'hir> HirReader<'a, 'hir> {
                 range: self.read_opt_expr_alloc()?,
             },
             117 => ExprKind::ComptimeBlock(self.read_block_alloc()?),
+            118 => ExprKind::Await(self.read_expr_alloc()?),
             tag => return Err(CodecError::InvalidTag("ExprKind", u32::from(tag))),
         };
         Ok(Expr { hir_id, kind, span })

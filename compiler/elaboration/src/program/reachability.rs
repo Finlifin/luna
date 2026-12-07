@@ -50,6 +50,9 @@ fn term_head(term: &Term) -> TypeHead {
         | Term::VariantFieldType { .. }
         | Term::AssociatedType { .. }
         | Term::AssociatedTypeCall(_)
+        | Term::AssociatedValue(_)
+        | Term::CodeExpr(_)
+        | Term::CodePattern(_)
         | Term::ComptimeCall(_)
         | Term::ClosureContextType
         | Term::EffectRowType
@@ -618,9 +621,30 @@ impl ReachabilityState {
                 self.scan_term(sup);
             }
             n::TypePredicate::BvUnsignedLe { left, right, .. }
-            | n::TypePredicate::BvSignedLe { left, right, .. } => {
+            | n::TypePredicate::BvSignedLe { left, right, .. }
+            | n::TypePredicate::RowSubset { left, right, .. }
+            | n::TypePredicate::RowDisjoint { left, right, .. } => {
                 self.scan_term(left);
                 self.scan_term(right);
+            }
+            n::TypePredicate::HasHeadShape { subject, head } => {
+                self.scan_term(subject);
+                self.note_decl(*head);
+            }
+            n::TypePredicate::IntCongruent { term, .. } => {
+                self.scan_integer_term(term);
+            }
+            n::TypePredicate::RowContains { row, label, .. } => {
+                self.scan_term(row);
+                match label {
+                    nir::RowLabel::Error(ty) => self.scan_term(ty),
+                    nir::RowLabel::Effect(op) => {
+                        self.note_decl(op.declaration);
+                        for arg in &op.arguments {
+                            self.scan_term(arg);
+                        }
+                    }
+                }
             }
             n::TypePredicate::PredicateCall {
                 definition,
@@ -732,6 +756,26 @@ impl ReachabilityState {
                     stack.push(&call.subject);
                     for arg in &call.call_arguments {
                         stack.push(arg);
+                    }
+                }
+                Term::AssociatedValue(proj) => {
+                    self.note_decl(proj.origin.interface);
+                    self.note_decl(proj.origin.member);
+                    for arg in &proj.arguments {
+                        stack.push(arg);
+                    }
+                    stack.push(&proj.subject);
+                }
+                Term::CodeExpr(code) => {
+                    for (_, ty) in &code.context {
+                        stack.push(ty);
+                    }
+                    stack.push(&code.result);
+                }
+                Term::CodePattern(code) => {
+                    stack.push(&code.subject);
+                    for (_, ty) in &code.context {
+                        stack.push(ty);
                     }
                 }
                 Term::ComptimeCall(call) => {

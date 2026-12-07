@@ -1018,7 +1018,7 @@ impl<'a> InstantiationSession<'a> {
         publication_fuel = publication_fuel
             .checked_sub(source_match_plans.entry_count())
             .ok_or("IIR match plans copy budget exhausted")?;
-        let output = iir::Package {
+        let mut output = iir::Package {
             target: package.target,
             expansion_sources,
             effect_contracts,
@@ -1040,6 +1040,7 @@ impl<'a> InstantiationSession<'a> {
             statics,
             layout_alignments: package.layout_alignments.clone(),
         };
+        resolve_needs_drop_queries(&mut output, source_pkg, &mut publication_fuel)?;
         validate_materialized_bit_convert_safety(
             &output,
             published_source
@@ -1304,7 +1305,7 @@ impl<'a> InstantiationSession<'a> {
                 publication_fuel = usize::try_from(remaining).unwrap_or(usize::MAX);
             }
         }
-        let output = iir::Package {
+        let mut output = iir::Package {
             target: package.target,
             expansion_sources: builder.quote_sources.clone(),
             effect_contracts: builder.effect_contracts.clone(),
@@ -1326,6 +1327,7 @@ impl<'a> InstantiationSession<'a> {
             statics: builder.statics.clone(),
             layout_alignments: package.layout_alignments.clone(),
         };
+        resolve_needs_drop_queries(&mut output, source_pkg, &mut publication_fuel)?;
         validate_materialized_bit_convert_safety(&output, source_pkg, &mut publication_fuel)?;
         output.validate(&mut publication_fuel)?;
         self.incremental = Some(IncrementalIir {
@@ -2793,8 +2795,25 @@ impl Builder<'_, '_> {
                 sup: right,
             }
             | n::TypePredicate::BvUnsignedLe { left, right, .. }
-            | n::TypePredicate::BvSignedLe { left, right, .. } => {
+            | n::TypePredicate::BvSignedLe { left, right, .. }
+            | n::TypePredicate::RowSubset { left, right, .. }
+            | n::TypePredicate::RowDisjoint { left, right, .. } => {
                 for ty in [left, right] {
+                    crate::associated::charge_projection_copy(ty, &mut self.fuel)?;
+                    self.queue.push_back(Task::Type(ty.clone()));
+                }
+            }
+            n::TypePredicate::HasHeadShape { subject, .. } => {
+                crate::associated::charge_projection_copy(subject, &mut self.fuel)?;
+                self.queue.push_back(Task::Type(subject.clone()));
+            }
+            n::TypePredicate::IntCongruent { .. } => {}
+            n::TypePredicate::RowContains { row, label, .. } => {
+                crate::associated::charge_projection_copy(row, &mut self.fuel)?;
+                self.queue.push_back(Task::Type(row.clone()));
+                let mut label_terms = Vec::new();
+                label.collect_terms(&mut label_terms);
+                for ty in label_terms {
                     crate::associated::charge_projection_copy(ty, &mut self.fuel)?;
                     self.queue.push_back(Task::Type(ty.clone()));
                 }
@@ -4727,6 +4746,58 @@ impl Builder<'_, '_> {
                 left: left.clone(),
                 right: right.clone(),
                 width: *width,
+            },
+            P::HasHeadShape { subject, head } => P::HasHeadShape {
+                subject: self.normalized_type(subject)?,
+                head: *head,
+            },
+            P::IntCongruent {
+                term,
+                remainder,
+                modulus,
+            } => P::IntCongruent {
+                term: term.clone(),
+                remainder: *remainder,
+                modulus: *modulus,
+            },
+            P::RowContains { kind, row, label } => {
+                let label = match label {
+                    nir::RowLabel::Error(ty) => nir::RowLabel::Error(self.normalized_type(ty)?),
+                    nir::RowLabel::Effect(op) => {
+                        if op.arguments.len() > self.fuel {
+                            return Err("IIR predicate normalization budget exhausted".into());
+                        }
+                        nir::RowLabel::Effect(nir::effects::Operation {
+                            declaration: op.declaration,
+                            arguments: op
+                                .arguments
+                                .iter()
+                                .map(|arg| {
+                                    if arg.sort() == nir::Sort::Type {
+                                        self.normalized_type(arg)
+                                    } else {
+                                        Ok(arg.clone())
+                                    }
+                                })
+                                .collect::<Result<_, _>>()?,
+                        })
+                    }
+                };
+                P::RowContains {
+                    kind: *kind,
+                    row: self.normalized_type(row)?,
+                    label,
+                }
+            }
+            P::RowSubset { kind, left, right } => P::RowSubset {
+                kind: *kind,
+                left: self.normalized_type(left)?,
+                right: self.normalized_type(right)?,
+            },
+            P::RowDisjoint { kind, left, right } => P::RowDisjoint {
+                kind: *kind,
+                left: self.normalized_type(left)?,
+                right: self.normalized_type(right)?,
             },
             P::PredicateCall {
                 definition,
@@ -6670,6 +6741,14 @@ impl nir::LayoutWorld for MaterializationLayoutWorld<'_> {
         }
     }
 
+    fn nominal_implements_drop(
+        &self,
+        ty: &Term,
+        fuel: &mut usize,
+    ) -> Result<Option<bool>, nir::LayoutError> {
+        nir::PackageLayoutWorld(self.package).nominal_implements_drop(ty, fuel)
+    }
+
     fn nominal_layout(
         &self,
         ty: &Term,
@@ -6876,6 +6955,46 @@ fn validate_materialized_bit_packed_struct(
             definition.name
         )),
     }
+}
+
+fn resolve_needs_drop_queries(
+    output: &mut iir::Package,
+    package: &n::Package,
+    fuel: &mut usize,
+) -> Result<(), String> {
+    let world = MaterializationLayoutWorld {
+        package,
+        nominals: &output.nominals,
+    };
+    let mut fold = |expr: &mut n::Expr, fuel: &mut usize| -> Result<(), String> {
+        let K::TypeLayout {
+            query: nir::TypeLayoutQuery::NeedsDrop,
+            operand,
+        } = &expr.kind
+        else {
+            return Ok(());
+        };
+        let K::TypeValue(ty) = &operand.kind else {
+            return Ok(());
+        };
+        match nir::layout::compute_needs_drop(&world, ty, fuel) {
+            Ok(needs) => {
+                expr.kind = K::Literal(n::Literal::Bool(needs));
+                Ok(())
+            }
+            Err(nir::LayoutError::TargetRequired | nir::LayoutError::Unresolved(_)) => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
+    };
+    for instance in &mut output.functions {
+        iir::visit::expression_mut(&mut instance.function.body, fuel, &mut fold)?;
+    }
+    for static_def in &mut output.statics {
+        if let Some(init) = &mut static_def.initializer {
+            iir::visit::expression_mut(init, fuel, &mut fold)?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_materialized_bit_convert_safety(

@@ -677,6 +677,18 @@ pub(super) fn inspect<'signature>(
                 pending.push(Work::Visit(context, depth + 1));
                 pending.push(Work::Visit(signature, depth + 1));
             }
+            Term::AssociatedValue(proj) => {
+                pending.push(Work::Visit(&proj.subject, depth + 1));
+                pending.extend(proj.arguments.iter().map(|t| Work::Visit(t, depth + 1)));
+            }
+            Term::CodeExpr(code) => {
+                pending.extend(code.context.iter().map(|(_, ty)| Work::Visit(ty, depth + 1)));
+                pending.push(Work::Visit(&code.result, depth + 1));
+            }
+            Term::CodePattern(code) => {
+                pending.push(Work::Visit(&code.subject, depth + 1));
+                pending.extend(code.context.iter().map(|(_, ty)| Work::Visit(ty, depth + 1)));
+            }
             Term::Optional(inner)
             | Term::Pointer(inner)
             | Term::Lift(inner)

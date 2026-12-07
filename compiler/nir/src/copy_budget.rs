@@ -843,7 +843,25 @@ fn walk_node_terms_inner<E: From<CopyBudgetExhausted>>(
                     P::Kind(ty, _)
                     | P::NotSized(ty)
                     | P::InUniverse(ty, _)
-                    | P::Qualified(ty, _) => work.push((Node::Type(ty), depth + 1)),
+                    | P::Qualified(ty, _)
+                    | P::HasHeadShape { subject: ty, .. } => work.push((Node::Type(ty), depth + 1)),
+                    P::IntCongruent { .. } => {}
+                    P::RowSubset { left, right, .. } | P::RowDisjoint { left, right, .. } => {
+                        work.push((Node::Type(left), depth + 1));
+                        work.push((Node::Type(right), depth + 1));
+                    }
+                    P::RowContains { row, label, .. } => {
+                        work.push((Node::Type(row), depth + 1));
+                        match label {
+                            crate::RowLabel::Error(ty) => {
+                                work.push((Node::Type(ty), depth + 1));
+                            }
+                            crate::RowLabel::Effect(op) => {
+                                charge_width(steps, op.arguments.len().saturating_add(1))?;
+                                work.extend(op.arguments.iter().map(|ty| (Node::Type(ty), depth + 1)));
+                            }
+                        }
+                    }
                     P::HasField { subject, field } => {
                         work.push((Node::Type(subject), depth + 1));
                         work.push((Node::Type(field), depth + 1));

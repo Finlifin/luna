@@ -1167,7 +1167,7 @@ impl Checker<'_, '_> {
         }) else {
             return Ok(None);
         };
-        let arguments: Vec<_> = self.type_parameters[&parent]
+        let mut arguments: Vec<_> = self.type_parameters[&parent]
             .iter()
             .map(|parameter| Term::Rigid {
                 declaration: *parameter,
@@ -1178,7 +1178,7 @@ impl Checker<'_, '_> {
             })
             .collect();
         let parent_decl = declaration(self.package, &self.package_identities, parent);
-        let interface_instance = n::InterfaceInstance {
+        let mut interface_instance = n::InterfaceInstance {
             declaration: parent_decl,
             arguments: arguments.clone(),
         };
@@ -1188,10 +1188,24 @@ impl Checker<'_, '_> {
             .cloned()
         {
             Some(current) => {
-                if current == subject
-                    || self
-                        .symbolic_interface_evidence(&current, &interface_instance)
-                        .map_err(|failure| error(span, failure.to_string()))?
+                if current == subject {
+                    current
+                } else if let Term::Rigid {
+                    declaration: current_trait_decl,
+                    sort: Sort::Type,
+                } = &current
+                    && let Some(inherited) = self.inherited_trait_parent_instance(
+                        *current_trait_decl,
+                        parent_decl,
+                        span,
+                    )?
+                {
+                    arguments = inherited.arguments.clone();
+                    interface_instance = inherited;
+                    current
+                } else if self
+                    .symbolic_interface_evidence(&current, &interface_instance)
+                    .map_err(|failure| error(span, failure.to_string()))?
                 {
                     current
                 } else {
@@ -1218,7 +1232,13 @@ impl Checker<'_, '_> {
         }
         let contract = self.associated_contract(owner, false);
         self.active_associated_signatures.remove(&owner);
-        let ty = contract?.ty;
+        let mut ty = contract?.ty;
+        if target_subject != subject && !self.type_parameters[&parent].is_empty() {
+            let parent_params = self.type_parameters[&parent].clone();
+            if parent_params.len() == arguments.len() {
+                ty = self.instantiate_input_types(&ty, &parent_params, &arguments, span)?;
+            }
+        }
         if ty != p(P::Type) {
             return Ok(Some(n::Expr {
                 ty,
@@ -1242,6 +1262,104 @@ impl Checker<'_, '_> {
                 subject: Box::new(target_subject),
             }),
         }))
+    }
+
+    pub(in crate::program) fn inherited_trait_parent_instance(
+        &mut self,
+        child_decl: DeclarationId,
+        target_decl: DeclarationId,
+        span: Span,
+    ) -> Result<Option<n::InterfaceInstance>, Error> {
+        let Some(child_owner) = self.source_declarations.owner(child_decl) else {
+            return Ok(None);
+        };
+        if !matches!(
+            self.package.item(child_owner).map(|item| &item.kind),
+            Some(ItemKind::Trait(_))
+        ) {
+            return Ok(None);
+        }
+        let initial_args: Vec<_> = self
+            .type_parameters
+            .get(&child_owner)
+            .into_iter()
+            .flatten()
+            .map(|parameter| Term::Rigid {
+                declaration: *parameter,
+                sort: self
+                    .trait_input_domain(*parameter)
+                    .as_ref()
+                    .map_or(Sort::Type, Sort::of_comptime_domain),
+            })
+            .collect();
+        let mut pending = vec![(child_decl, initial_args)];
+        let mut seen = BTreeSet::new();
+        while let Some((cur_decl, cur_args)) = pending.pop() {
+            if !seen.insert(cur_decl) {
+                continue;
+            }
+            if seen.len() > 1024 {
+                return Err(error(span, "trait supertrait search budget exhausted"));
+            }
+            let (cur_params, raw_parents): (Vec<DeclarationId>, Vec<n::InterfaceInstance>) =
+                if let Some(contract) = self.checked_traits.by_id(cur_decl) {
+                    (
+                        contract.type_parameters.clone(),
+                        contract
+                            .parents
+                            .iter()
+                            .map(|p| n::InterfaceInstance {
+                                declaration: p.declaration,
+                                arguments: p.arguments.clone(),
+                            })
+                            .collect(),
+                    )
+                } else if let Some(cur_owner) = self.source_declarations.owner(cur_decl)
+                    && let Some(ItemKind::Trait(def)) =
+                        self.package.item(cur_owner).map(|item| &item.kind)
+                {
+                    let super_traits = def.super_traits;
+                    let params = self
+                        .type_parameters
+                        .get(&cur_owner)
+                        .cloned()
+                        .unwrap_or_default();
+                    let parents = if let Some(super_expr) = super_traits {
+                        let saved_owner = self.signature_owner;
+                        let def_ctx = self.definition_context(cur_owner);
+                        let saved_context = std::mem::replace(&mut self.context, def_ctx);
+                        self.signature_owner = Some(cur_owner);
+                        let res = self.parent_interfaces(super_expr);
+                        self.signature_owner = saved_owner;
+                        self.context = saved_context;
+                        res?
+                    } else {
+                        Vec::new()
+                    };
+                    (params, parents)
+                } else {
+                    continue;
+                };
+            for parent in raw_parents {
+                let substituted_args = if !cur_params.is_empty() && cur_params.len() == cur_args.len() {
+                    parent
+                        .arguments
+                        .iter()
+                        .map(|arg| self.instantiate_input_types(arg, &cur_params, &cur_args, span))
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    parent.arguments
+                };
+                if parent.declaration == target_decl {
+                    return Ok(Some(n::InterfaceInstance {
+                        declaration: parent.declaration,
+                        arguments: substituted_args,
+                    }));
+                }
+                pending.push((parent.declaration, substituted_args));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -1285,6 +1403,68 @@ impl Checker<'_, '_> {
                 return Err(error(span, "associated signature equation depth exhausted"));
             }
             match term {
+                Term::AssociatedValue(ref proj)
+                    if proj.origin.interface == interface.declaration
+                        && &proj.subject == subject
+                        && proj.arguments.as_slice() == arguments =>
+                {
+                    let member = proj.origin.member;
+                    if completed.contains(&member) {
+                        continue;
+                    }
+                    if !active.insert(member) {
+                        return Err(error(
+                            span,
+                            "cyclic implementation associated value dependency",
+                        ));
+                    }
+                    let contract = interface
+                        .associated
+                        .iter()
+                        .find(|a| a.declaration == member)
+                        .ok_or_else(|| error(span, "associated signature has an unknown member"))?;
+                    let (declaration, substitution) = if let Some(actual) =
+                        supplied.get(&contract.name)
+                    {
+                        (actual.declaration, false)
+                    } else {
+                        (contract.declaration, true)
+                    };
+                    let owner = self.associated_owner(declaration).unwrap();
+                    let Some(value) = self.associated_contract(owner, true)?.default else {
+                        active.remove(&member);
+                        completed.insert(member);
+                        continue;
+                    };
+                    constants::charge_copy(&value, &mut self.required_steps, span)?;
+                    let mut budget = comptime_runtime::Budget {
+                        steps: fuel,
+                        max_limbs: 4096,
+                    };
+                    let observed =
+                        self.observe_normal_input_in(&value, 0, &mut budget, &BTreeMap::new());
+                    fuel = budget.steps;
+                    let Ok(mut value_term) = observed else {
+                        active.remove(&member);
+                        completed.insert(member);
+                        continue;
+                    };
+                    if substitution {
+                        let inputs: Vec<_> = std::iter::once(subject.clone())
+                            .chain(arguments.iter().cloned())
+                            .collect();
+                        value_term = interface
+                            .input_substitution(&inputs, &[], &mut fuel)
+                            .and_then(|substitution| {
+                                substitution.instantiate_bounded(&value_term, &mut fuel)
+                            })
+                            .map_err(|e| error(span, e.to_string()))?;
+                    }
+                    crate::associated::charge_projection_copy(&value_term, &mut fuel)
+                        .map_err(|message| error(span, message))?;
+                    pending.push(Work::Finish(member, term, value_term.clone()));
+                    pending.push(Work::Visit(value_term, depth + 1));
+                }
                 Term::AssociatedType {
                     ref origin,
                     subject: ref projected_subject,
@@ -1447,6 +1627,30 @@ impl Checker<'_, '_> {
                         call.call_arguments
                             .into_iter()
                             .map(|t| Work::Visit(t, depth + 1)),
+                    );
+                }
+                Term::AssociatedValue(proj) => {
+                    pending.push(Work::Visit(proj.subject, depth + 1));
+                    pending.extend(
+                        proj.arguments
+                            .into_iter()
+                            .map(|t| Work::Visit(t, depth + 1)),
+                    );
+                }
+                Term::CodeExpr(code) => {
+                    pending.push(Work::Visit(code.result, depth + 1));
+                    pending.extend(
+                        code.context
+                            .into_iter()
+                            .map(|(_, t)| Work::Visit(t, depth + 1)),
+                    );
+                }
+                Term::CodePattern(code) => {
+                    pending.push(Work::Visit(code.subject, depth + 1));
+                    pending.extend(
+                        code.context
+                            .into_iter()
+                            .map(|(_, t)| Work::Visit(t, depth + 1)),
                     );
                 }
                 Term::AssociatedType {

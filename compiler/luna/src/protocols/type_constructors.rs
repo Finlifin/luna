@@ -53,6 +53,9 @@ pub struct Selectors<'a> {
     pub implies: Option<&'a str>,
     pub comptime_implies: Option<&'a str>,
     pub handle_error: Option<&'a str>,
+    pub handle_effect: Option<&'a str>,
+    pub handle_capturing_effect: Option<&'a str>,
+    pub async_handle: Option<&'a str>,
     pub deref: Option<&'a str>,
     pub deref_mut: Option<&'a str>,
     pub reference: Option<&'a str>,
@@ -134,6 +137,9 @@ impl Selectors<'_> {
                 self.implies,
                 self.comptime_implies,
                 self.handle_error,
+                self.handle_effect,
+                self.handle_capturing_effect,
+                self.async_handle,
                 self.deref,
                 self.deref_mut,
                 self.reference,
@@ -514,6 +520,16 @@ pub(crate) fn resolve_source(
                 selectors.handle_error,
                 &mut result.handle_error,
             ),
+            (
+                "HandleEffect".into(),
+                selectors.handle_effect,
+                &mut result.handle_effect,
+            ),
+            (
+                "HandleCapturingEffect".into(),
+                selectors.handle_capturing_effect,
+                &mut result.handle_capturing_effect,
+            ),
             ("Deref".into(), selectors.deref, &mut result.deref),
             (
                 "DerefMut".into(),
@@ -767,6 +783,11 @@ pub(crate) fn resolve_source(
             &mut result.call_description,
         ),
         ("SourceSpan", selectors.source_span, &mut result.source_span),
+        (
+            "AsyncHandle",
+            selectors.async_handle,
+            &mut result.async_handle,
+        ),
     ] {
         let Some(selector) = selector else {
             continue;
@@ -954,6 +975,9 @@ pub(crate) struct SysrootBindings {
     implies: Option<String>,
     comptime_implies: Option<String>,
     handle_error: Option<String>,
+    handle_effect: Option<String>,
+    handle_capturing_effect: Option<String>,
+    async_handle: Option<String>,
     deref: Option<String>,
     deref_mut: Option<String>,
     reference: Option<String>,
@@ -1090,6 +1114,9 @@ impl SysrootBindings {
                 "implies-protocol" => &mut result.implies,
                 "comptime-implies-protocol" => &mut result.comptime_implies,
                 "handle-error-protocol" => &mut result.handle_error,
+                "handle-effect-protocol" => &mut result.handle_effect,
+                "handle-capturing-effect-protocol" => &mut result.handle_capturing_effect,
+                "async-handle-type" => &mut result.async_handle,
                 "deref-protocol" => &mut result.deref,
                 "deref-mut-protocol" => &mut result.deref_mut,
                 "reference-protocol" => &mut result.reference,
@@ -1527,6 +1554,27 @@ impl SysrootBindings {
                     .handle_error
                     .is_none()
                     .then_some(self.handle_error.as_deref())
+                    .flatten()
+            }),
+            handle_effect: explicit.handle_effect.or_else(|| {
+                identities
+                    .handle_effect
+                    .is_none()
+                    .then_some(self.handle_effect.as_deref())
+                    .flatten()
+            }),
+            handle_capturing_effect: explicit.handle_capturing_effect.or_else(|| {
+                identities
+                    .handle_capturing_effect
+                    .is_none()
+                    .then_some(self.handle_capturing_effect.as_deref())
+                    .flatten()
+            }),
+            async_handle: explicit.async_handle.or_else(|| {
+                identities
+                    .async_handle
+                    .is_none()
+                    .then_some(self.async_handle.as_deref())
                     .flatten()
             }),
             deref: explicit.deref.or_else(|| {

@@ -649,47 +649,65 @@ impl Checker<'_, '_> {
         callee: &Expr<'h>,
         args: &[Arg<'h>],
     ) -> Result<Option<CompletedType>, Error> {
-        let assoc_expr = match &callee.kind {
+        let (interface, subject, member, callable_ty) = match &callee.kind {
             H::ResolvedDef { def_id, .. } => {
                 let Some(owner) = self.package.definition_owner(*def_id) else {
                     return Ok(None);
                 };
-                if !matches!(
-                    self.package.item(owner).map(|item| &item.kind),
-                    Some(ItemKind::Associated(_))
-                ) {
-                    return Ok(None);
+                match self.package.item(owner).map(|item| &item.kind) {
+                    Some(ItemKind::Associated(_)) => {
+                        let assoc_expr = self.lexical_associated_value(owner, callee.span)?;
+                        let K::AssociatedValue {
+                            interface,
+                            subject,
+                            member,
+                        } = assoc_expr.kind
+                        else {
+                            return Ok(None);
+                        };
+                        (interface, subject, member, assoc_expr.ty)
+                    }
+                    Some(ItemKind::Fn(sig, _) | ItemKind::FnDeclaration(sig))
+                        if sig.modifiers.is_comptime =>
+                    {
+                        let Some(found) =
+                            self.lexical_trait_type_factory(owner, callee.span)?
+                        else {
+                            return Ok(None);
+                        };
+                        found
+                    }
+                    _ => return Ok(None),
                 }
-                self.lexical_associated_value(owner, callee.span)?
             }
             H::Projection(view, field) => {
-                let Some(assoc) = self.associated_projection(
+                if let Some(assoc) = self.associated_projection(
                     view,
                     field.name.as_str(),
                     callee.span,
                     callee.hir_id,
-                )?
-                else {
+                )? {
+                    let K::AssociatedValue {
+                        interface,
+                        subject,
+                        member,
+                    } = assoc.kind
+                    else {
+                        return Ok(None);
+                    };
+                    (interface, subject, member, assoc.ty)
+                } else {
                     return Ok(None);
-                };
-                assoc
+                }
             }
             _ => return Ok(None),
         };
-        let K::AssociatedValue {
-            interface,
-            subject,
-            member,
-        } = assoc_expr.kind
-        else {
-            return Ok(None);
-        };
-        if !crate::associated::is_type_call_contract(&assoc_expr.ty, args.len())
-            || matches!(expr.kind, H::NFApplication(..)) != assoc_expr.ty.is_normal_form_callable()
+        if !crate::associated::is_type_call_contract(&callable_ty, args.len())
+            || matches!(expr.kind, H::NFApplication(..)) != callable_ty.is_normal_form_callable()
         {
             return Ok(None);
         }
-        let Term::Function { parameters, .. } = assoc_expr.ty.callable_signature().clone() else {
+        let Term::Function { parameters, .. } = callable_ty.callable_signature().clone() else {
             unreachable!()
         };
         let mut call_arguments = Vec::with_capacity(args.len());
@@ -707,20 +725,20 @@ impl Checker<'_, '_> {
                 && let (ItemKind::Fn(sig, _) | ItemKind::FnDeclaration(sig), Some(domains)) =
                     (&item.kind, self.signature_domains.get(&id.owner))
                 && sig.modifiers.is_comptime
-                && let Some((slot, (_, (_, Some(domain))))) = sig
+                && let Some((slot, (_, (bound_sort, Some(domain))))) = sig
                     .params
                     .iter()
                     .zip(domains)
                     .enumerate()
                     .find(|(_, (p, _))| p.hir_id == id)
-                && domains[slot].0 == nir::Sort::Runtime
             {
+                let bound_sort = *bound_sort;
                 let domain = domain.clone();
                 self.require(&domain, &param.ty, value.span)?;
                 call_arguments.push(nir::Term::Bound {
                     depth: 0,
                     index: slot,
-                    sort: nir::Sort::Runtime,
+                    sort: bound_sort,
                 });
                 continue;
             }
@@ -761,5 +779,95 @@ impl Checker<'_, '_> {
         self.observe_call_type(&term, expr)
             .map(CompletedType::Identity)
             .map(Some)
+    }
+
+    /// Recognize a `pure comptime fn` method on the enclosing (or inherited
+    /// super-) trait returning `Type`, such as `CaptureLayout(pattern)` inside
+    /// `PatternCompile.compile_pattern`'s return type, so it forms an open
+    /// `Term::AssociatedTypeCall` instead of waiting for the implementation world.
+    fn lexical_trait_type_factory(
+        &mut self,
+        method_owner: OwnerId,
+        span: Span,
+    ) -> Result<Option<(n::InterfaceInstance, Term, DeclarationId, Term)>, Error> {
+        let Some(subject) = self.self_types.get(&method_owner).cloned() else {
+            return Ok(None);
+        };
+        let Some(parent) = self.package.owners().find_map(|(candidate, info)| {
+            match &info.node.expect_item().kind {
+                ItemKind::Trait(def) if def.items.contains(&method_owner) => Some(candidate),
+                _ => None,
+            }
+        }) else {
+            return Ok(None);
+        };
+        let parent_decl = declaration(self.package, &self.package_identities, parent);
+        let mut arguments: Vec<_> = self.type_parameters[&parent]
+            .iter()
+            .map(|parameter| Term::Rigid {
+                declaration: *parameter,
+                sort: self
+                    .trait_input_domain(*parameter)
+                    .as_ref()
+                    .map_or(Sort::Type, Sort::of_comptime_domain),
+            })
+            .collect();
+        let mut interface = n::InterfaceInstance {
+            declaration: parent_decl,
+            arguments: arguments.clone(),
+        };
+        let Some(current) = self
+            .signature_owner
+            .and_then(|current| self.self_types.get(&current))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let target_subject = if current == subject {
+            current
+        } else if let Term::Rigid {
+            declaration: current_trait_decl,
+            sort: Sort::Type,
+        } = &current
+            && let Some(inherited) =
+                self.inherited_trait_parent_instance(*current_trait_decl, parent_decl, span)?
+        {
+            arguments = inherited.arguments.clone();
+            interface = inherited;
+            current
+        } else if self
+            .symbolic_interface_evidence(&current, &interface)
+            .map_err(|failure| error(span, failure.to_string()))?
+        {
+            current
+        } else {
+            return Ok(None);
+        };
+        let saved_owner = self.signature_owner;
+        let saved_context = self.context.clone();
+        self.ensure_signature(method_owner, span)?;
+        self.signature_owner = saved_owner;
+        self.context = saved_context;
+        let Some(mut sig) = self
+            .declared_signature(method_owner)
+            .map(|s| s.into_owned())
+        else {
+            return Ok(None);
+        };
+        if let Some(ItemKind::Fn(fn_sig, _) | ItemKind::FnDeclaration(fn_sig)) =
+            self.package.item(method_owner).map(|item| &item.kind)
+            && fn_sig.modifiers.is_comptime
+            && !sig.is_comptime_callable()
+        {
+            sig = Term::ComptimeFunction(Box::new(sig));
+        }
+        if target_subject != subject && !self.type_parameters[&parent].is_empty() {
+            let parent_params = self.type_parameters[&parent].clone();
+            if parent_params.len() == arguments.len() {
+                sig = self.instantiate_input_types(&sig, &parent_params, &arguments, span)?;
+            }
+        }
+        let member_decl = declaration(self.package, &self.package_identities, method_owner);
+        Ok(Some((interface, target_subject, member_decl, sig)))
     }
 }

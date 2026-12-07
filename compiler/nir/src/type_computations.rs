@@ -742,6 +742,7 @@ pub fn contains_associated_projection(
         found |= matches!(
             term,
             Term::AssociatedType { .. }
+                | Term::AssociatedValue(_)
                 | Term::AssociatedTypeCall(_)
                 | Term::ComptimeCall(_)
                 | Term::DeferredErrorResult { .. }
@@ -779,6 +780,7 @@ pub fn runtime_dependencies_bounded(
             Term::Rigid { .. }
             | Term::Hole { .. }
             | Term::AssociatedType { .. }
+            | Term::AssociatedValue(_)
             | Term::AssociatedTypeCall(_)
             | Term::ComptimeCall(_)
             | Term::DeferredErrorResult { .. }

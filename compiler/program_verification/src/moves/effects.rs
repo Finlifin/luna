@@ -647,6 +647,7 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
             nir::effects::Abi::Direct
                 | nir::effects::Abi::DirectPassing
                 | nir::effects::Abi::Capturing
+                | nir::effects::Abi::Async
         ) {
             return Err(error(
                 expr.source,
@@ -659,8 +660,28 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
                 "effect request requires an operation signature",
             ));
         };
+        let async_wrapped_result = abi == nir::effects::Abi::Async
+            && matches!(
+                &expr.ty,
+                Term::Nominal { declaration, .. }
+                    if self
+                        .package
+                        .and_then(|pkg| pkg.structs.iter().find(|s| s.declaration == *declaration))
+                        .is_some_and(|s| s.fields.len() == 1)
+            )
+            && owned_field_type(
+                self.package,
+                &expr.ty,
+                &[0],
+                &mut self.fuel,
+                expr.source,
+            )
+            .ok()
+            .as_ref()
+                == Some(result.as_ref());
         if arguments.len() != parameters.len()
             || !(expr.ty == **result
+                || async_wrapped_result
                 || expr.ty == Term::Primitive(nir::Primitive::Never)
                     && arguments
                         .iter()
@@ -717,7 +738,7 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
         // completion cannot return their pointer dependencies; the installed
         // access summary and handler cleanup still check every actual access.
         let consumes_owned_input = admitted_owned_input
-            && abi == nir::effects::Abi::Direct
+            && matches!(abi, nir::effects::Abi::Direct | nir::effects::Abi::Async)
             && super::super::memory::effect_data_layout(self.package, result, &mut self.fuel, 0)
                 .map_err(|reason| error(expr.source, reason))?;
         let mut returned_guards: Option<ValuePointerGuards> = None;
@@ -921,7 +942,7 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
         let may_resume = self.restore_effect_result(expr, flow, &input_values)?;
         if matches!(
             abi,
-            nir::effects::Abi::Direct | nir::effects::Abi::Capturing
+            nir::effects::Abi::Direct | nir::effects::Abi::Capturing | nir::effects::Abi::Async
         ) {
             // Input ownership has crossed to the handler. Only surviving
             // caller positions and enclosing incomplete constructions unwind.
@@ -1034,7 +1055,9 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
             let mut completions = vec![];
             if !matches!(
                 handler.abi,
-                nir::effects::Abi::Direct | nir::effects::Abi::Capturing
+                nir::effects::Abi::Direct
+                    | nir::effects::Abi::Capturing
+                    | nir::effects::Abi::Async
             ) && !(handler.abi == nir::effects::Abi::DirectPassing
                 && super::super::memory::data_passing_signature(
                     self.package,
@@ -2153,7 +2176,10 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
                     }
                 }
                 result_inputs.push(EffectResultInput {
-                    owned_inputs: handler.abi == nir::effects::Abi::Direct
+                    owned_inputs: matches!(
+                        handler.abi,
+                        nir::effects::Abi::Direct | nir::effects::Abi::Async
+                    )
                         && super::super::memory::effect_data_layout(
                             self.package,
                             result,
@@ -2168,7 +2194,10 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
                     abi: handler.abi,
                     signature: handler.signature.clone(),
                     values: completions,
-                    forwarded_parameters: if handler.abi == nir::effects::Abi::Capturing {
+                    forwarded_parameters: if matches!(
+                        handler.abi,
+                        nir::effects::Abi::Capturing | nir::effects::Abi::Async
+                    ) {
                         None
                     } else {
                         let local = super::super::effect_transfer::forwarded_parameters_in(
@@ -2459,6 +2488,7 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
                 nir::effects::Abi::Direct
                     | nir::effects::Abi::DirectPassing
                     | nir::effects::Abi::Capturing
+                    | nir::effects::Abi::Async
             ) || handler.abi == nir::effects::Abi::DirectPassing
                 && (!parameters.is_empty()
                     || !super::super::memory::effect_data_layout(
@@ -2509,7 +2539,10 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
                 .fuel
                 .checked_sub(results.len().saturating_add(1))
                 .ok_or_else(|| error(source, "owned effect input admission budget exhausted"))?;
-            let owned_input = handler.abi == nir::effects::Abi::Direct
+            let owned_input = matches!(
+                handler.abi,
+                nir::effects::Abi::Direct | nir::effects::Abi::Async
+            )
                 && data_result
                 && results.iter().any(|result| {
                     result.owned_inputs
@@ -2717,6 +2750,9 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
                 unreachable!()
             };
             return Ok(**result != Term::Primitive(nir::Primitive::Never));
+        }
+        if *abi == nir::effects::Abi::Async {
+            return Ok(!values.is_empty());
         }
         if values.is_empty() {
             return Ok(false);

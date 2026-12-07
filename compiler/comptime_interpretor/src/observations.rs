@@ -325,12 +325,12 @@ impl Interpreter<'_> {
                     return Err(self.failure(ErrorKind::Type, Some(source)));
                 }
             }
-            O::TypeLayout(_) => {
+            O::TypeLayout(query) => {
                 let never = Term::Primitive(Primitive::Never);
                 let expected = if *input == never {
                     never.clone()
                 } else {
-                    Term::Primitive(Primitive::Usize)
+                    query.return_type()
                 };
                 if *output != expected
                     || (*input != never && *input != Term::Primitive(Primitive::Type))
@@ -986,7 +986,7 @@ impl Interpreter<'_> {
         })?;
         let before = usize::try_from(self.budget.steps).unwrap_or(usize::MAX);
         let mut fuel = before;
-        let result = nir::compute_type_layout_query(
+        let result = nir::compute_type_layout_query_value(
             &InterpreterLayoutWorld(self),
             query,
             &subject,
@@ -994,7 +994,7 @@ impl Interpreter<'_> {
             &mut fuel,
         );
         self.budget.steps -= (before - fuel) as u64;
-        let raw = result.map_err(|err| {
+        let computed = result.map_err(|err| {
             let kind = match err {
                 nir::LayoutError::BudgetExhausted => ErrorKind::StepsExhausted,
                 nir::LayoutError::TargetRequired | nir::LayoutError::Unresolved(_) => {
@@ -1009,15 +1009,40 @@ impl Interpreter<'_> {
             };
             self.failure(kind, Some(source))
         })?;
-        let val = u128::from(raw);
-        if let Some(target) = self.target
-            && target.pointer_bits() < 128
-            && let Some(limit) = 1u128.checked_shl(target.pointer_bits())
-            && val >= limit
-        {
-            return Err(self.failure(ErrorKind::MachineOverflow, Some(source)));
+        match computed {
+            nir::TypeLayoutResult::Usize(raw) => {
+                let val = u128::from(raw);
+                if let Some(target) = self.target
+                    && target.pointer_bits() < 128
+                    && let Some(limit) = 1u128.checked_shl(target.pointer_bits())
+                    && val >= limit
+                {
+                    return Err(self.failure(ErrorKind::MachineOverflow, Some(source)));
+                }
+                Ok(Value::UnsignedInteger(val))
+            }
+            nir::TypeLayoutResult::Bool(flag) => Ok(Value::Bool(flag)),
+            nir::TypeLayoutResult::OptionalUsize(opt) => {
+                let value = match opt {
+                    Some(raw) => {
+                        let val = u128::from(raw);
+                        if let Some(target) = self.target
+                            && target.pointer_bits() < 128
+                            && let Some(limit) = 1u128.checked_shl(target.pointer_bits())
+                            && val >= limit
+                        {
+                            return Err(self.failure(ErrorKind::MachineOverflow, Some(source)));
+                        }
+                        Some(Box::new(Value::UnsignedInteger(val)))
+                    }
+                    None => None,
+                };
+                Ok(Value::Optional {
+                    ty: query.return_type(),
+                    value,
+                })
+            }
         }
-        Ok(Value::UnsignedInteger(val))
     }
 
     #[inline(never)]
@@ -1120,6 +1145,29 @@ impl nir::LayoutWorld for InterpreterLayoutWorld<'_, '_> {
                     .declaration_world
                     .and_then(|world| world.layout_alignments.field_align(declaration, index))
             })
+    }
+
+    fn nominal_implements_drop(
+        &self,
+        ty: &Term,
+        fuel: &mut usize,
+    ) -> Result<Option<bool>, nir::LayoutError> {
+        if let Some(pkg) = self.0.declaration_world {
+            return nir::PackageLayoutWorld(pkg).nominal_implements_drop(ty, fuel);
+        }
+        if let Some(graph) = self.0.graph {
+            *fuel = fuel
+                .checked_sub(1)
+                .ok_or(nir::LayoutError::BudgetExhausted)?;
+            let found = graph.interfaces.iter().any(|t| {
+                t.subject == *ty
+                    && t.interface.arguments.is_empty()
+                    && t.methods.len() == 1
+                    && t.methods[0].name == "drop"
+            });
+            return Ok(Some(found));
+        }
+        Ok(None)
     }
 
     fn nominal_kind(&self, ty: &Term) -> Option<nir::NominalKind> {

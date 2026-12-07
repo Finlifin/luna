@@ -582,6 +582,23 @@ impl nir::LayoutWorld for HostLayoutWorld<'_> {
         self.graph.layout_alignments.field_align(declaration, index)
     }
 
+    fn nominal_implements_drop(
+        &self,
+        ty: &Term,
+        fuel: &mut usize,
+    ) -> Result<Option<bool>, nir::LayoutError> {
+        *fuel = fuel
+            .checked_sub(1)
+            .ok_or(nir::LayoutError::BudgetExhausted)?;
+        let found = self.graph.interfaces.iter().any(|t| {
+            t.subject == *ty
+                && t.interface.arguments.is_empty()
+                && t.methods.len() == 1
+                && t.methods[0].name == "drop"
+        });
+        Ok(Some(found))
+    }
+
     fn nominal_kind(&self, ty: &Term) -> Option<nir::NominalKind> {
         let instance = self.graph.nominals.iter().find(|entry| entry.ty == *ty)?;
         Some(match &instance.definition {
@@ -3882,24 +3899,63 @@ impl Emitter<'_> {
                     graph: self.graph,
                     pointer_fallback: None,
                 };
-                let raw = nir::compute_type_layout_query(&world, *query, ty, field_name, self.fuel)
-                    .map_err(|err| err.to_string())?;
-                let target = self
-                    .graph
-                    .target
-                    .ok_or("host layout query requires target pointer width")?;
-                let bits = target.pointer_bits();
-                let val = u128::from(raw);
-                if bits < 128
-                    && let Some(limit) = 1u128.checked_shl(bits)
-                    && val >= limit
-                {
-                    return Err("host layout query overflows target usize".into());
+                let computed = nir::compute_type_layout_query_value(
+                    &world,
+                    *query,
+                    ty,
+                    field_name,
+                    self.fuel,
+                )
+                .map_err(|err| err.to_string())?;
+                match computed {
+                    nir::TypeLayoutResult::Usize(raw) => {
+                        let target = self
+                            .graph
+                            .target
+                            .ok_or("host layout query requires target pointer width")?;
+                        let bits = target.pointer_bits();
+                        let val = u128::from(raw);
+                        if bits < 128
+                            && let Some(limit) = 1u128.checked_shl(bits)
+                            && val >= limit
+                        {
+                            return Err("host layout query overflows target usize".into());
+                        }
+                        Ok(Value {
+                            ty: Ty::Int(bits, false),
+                            text: val.to_string(),
+                        })
+                    }
+                    nir::TypeLayoutResult::Bool(flag) => Ok(Value {
+                        ty: Ty::Bool,
+                        text: if flag { "true" } else { "false" }.into(),
+                    }),
+                    nir::TypeLayoutResult::OptionalUsize(opt) => {
+                        let opt_ty = repr(self.graph, &expr.ty, self.checked)?;
+                        match opt {
+                            None => self.optional_absent_value(&opt_ty),
+                            Some(raw) => {
+                                let target = self
+                                    .graph
+                                    .target
+                                    .ok_or("host layout query requires target pointer width")?;
+                                let bits = target.pointer_bits();
+                                let val = u128::from(raw);
+                                if bits < 128
+                                    && let Some(limit) = 1u128.checked_shl(bits)
+                                    && val >= limit
+                                {
+                                    return Err("host layout query overflows target usize".into());
+                                }
+                                let payload = Value {
+                                    ty: Ty::Int(bits, false),
+                                    text: val.to_string(),
+                                };
+                                self.optional_present_value(&opt_ty, payload)
+                            }
+                        }
+                    }
                 }
-                Ok(Value {
-                    ty: Ty::Int(bits, false),
-                    text: val.to_string(),
-                })
             }
             K::TypeKind { kind, operand } => {
                 let K::TypeValue(ty) = &operand.kind else {

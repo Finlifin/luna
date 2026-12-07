@@ -72,6 +72,8 @@ impl Payloads<'_> {
             )
             | Term::ComptimeFunction(_)
             | Term::NormalFormFunction(..)
+            | Term::CodeExpr(_)
+            | Term::CodePattern(_)
             | Term::Lift(_) => Err(COMPTIME_ONLY),
             Term::ContextualClosure { context, signature } => {
                 let scoped = match context.as_ref() {

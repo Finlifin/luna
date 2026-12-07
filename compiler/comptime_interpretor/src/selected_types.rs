@@ -203,6 +203,54 @@ pub(super) fn predicate(
             right: normalize(right, values, fuel, depth + 1)?,
             width: *width,
         },
+        P::HasHeadShape { subject, head } => P::HasHeadShape {
+            subject: normalize(subject, values, fuel, depth + 1)?,
+            head: *head,
+        },
+        P::IntCongruent {
+            term,
+            remainder,
+            modulus,
+        } => P::IntCongruent {
+            term: term.clone(),
+            remainder: *remainder,
+            modulus: *modulus,
+        },
+        P::RowContains { kind, row, label } => {
+            let label = match label {
+                nir::RowLabel::Error(ty) => {
+                    nir::RowLabel::Error(normalize(ty, values, fuel, depth + 1)?)
+                }
+                nir::RowLabel::Effect(op) => {
+                    if op.arguments.len() > *fuel {
+                        return Err(ErrorKind::StepsExhausted);
+                    }
+                    nir::RowLabel::Effect(nir::effects::Operation {
+                        declaration: op.declaration,
+                        arguments: op
+                            .arguments
+                            .iter()
+                            .map(|term| normalize(term, values, fuel, depth + 1))
+                            .collect::<Result<_, _>>()?,
+                    })
+                }
+            };
+            P::RowContains {
+                kind: *kind,
+                row: normalize(row, values, fuel, depth + 1)?,
+                label,
+            }
+        }
+        P::RowSubset { kind, left, right } => P::RowSubset {
+            kind: *kind,
+            left: normalize(left, values, fuel, depth + 1)?,
+            right: normalize(right, values, fuel, depth + 1)?,
+        },
+        P::RowDisjoint { kind, left, right } => P::RowDisjoint {
+            kind: *kind,
+            left: normalize(left, values, fuel, depth + 1)?,
+            right: normalize(right, values, fuel, depth + 1)?,
+        },
         P::PredicateCall {
             definition,
             arguments,
@@ -332,6 +380,39 @@ fn walk_compound<'p, L: Lookup<'p>>(
                 subject: walk(&call.subject, values, fuel, depth + 1)?,
                 call_arguments: walk_many(&call.call_arguments, values, fuel, depth + 1)?,
             }))
+        }
+        Term::AssociatedValue(proj) => {
+            Term::AssociatedValue(Box::new(nir::AssociatedValueProjection {
+                origin: proj.origin.clone(),
+                arguments: walk_many(&proj.arguments, values, fuel, depth + 1)?,
+                subject: walk(&proj.subject, values, fuel, depth + 1)?,
+            }))
+        }
+        Term::CodeExpr(code) => {
+            *fuel = fuel
+                .checked_sub(code.context.len())
+                .ok_or(ErrorKind::StepsExhausted)?;
+            let context = code
+                .context
+                .iter()
+                .map(|(name, ty)| Ok((name.clone(), walk(ty, values, fuel, depth + 1)?)))
+                .collect::<Result<Vec<_>, L::Failure>>()?;
+            Term::CodeExpr(Box::new(nir::CodeExprType {
+                context,
+                result: walk(&code.result, values, fuel, depth + 1)?,
+            }))
+        }
+        Term::CodePattern(code) => {
+            *fuel = fuel
+                .checked_sub(code.context.len())
+                .ok_or(ErrorKind::StepsExhausted)?;
+            let subject = walk(&code.subject, values, fuel, depth + 1)?;
+            let context = code
+                .context
+                .iter()
+                .map(|(name, ty)| Ok((name.clone(), walk(ty, values, fuel, depth + 1)?)))
+                .collect::<Result<Vec<_>, L::Failure>>()?;
+            Term::CodePattern(Box::new(nir::CodePatternType { subject, context }))
         }
         Term::ComptimeCall(call) => Term::ComptimeCall(Box::new(nir::ComptimeCall {
             declaration: call.declaration,
@@ -495,6 +576,9 @@ fn walk<'p, L: Lookup<'p>>(
         Term::ErrorResult { .. }
         | Term::Computation { .. }
         | Term::AssociatedTypeCall(_)
+        | Term::AssociatedValue(_)
+        | Term::CodeExpr(_)
+        | Term::CodePattern(_)
         | Term::ComptimeCall(_)
         | Term::DeferredErrorResult { .. }
         | Term::FieldType { .. }

@@ -216,9 +216,30 @@ pub(crate) fn admit_in(
                         sup: right,
                     }
                     | TypePredicate::BvUnsignedLe { left, right, .. }
-                    | TypePredicate::BvSignedLe { left, right, .. } => {
+                    | TypePredicate::BvSignedLe { left, right, .. }
+                    | TypePredicate::RowSubset { left, right, .. }
+                    | TypePredicate::RowDisjoint { left, right, .. } => {
                         charge(fuel, 2)?;
                         pending.extend([Work::Term(left), Work::Term(right)]);
+                    }
+                    TypePredicate::HasHeadShape { subject, .. } => {
+                        charge(fuel, 1)?;
+                        pending.push(Work::Term(subject));
+                    }
+                    TypePredicate::IntCongruent { .. } => {}
+                    TypePredicate::RowContains { row, label, .. } => {
+                        charge(fuel, 1)?;
+                        pending.push(Work::Term(row));
+                        match label {
+                            crate::RowLabel::Error(ty) => {
+                                charge(fuel, 1)?;
+                                pending.push(Work::Term(ty));
+                            }
+                            crate::RowLabel::Effect(op) => {
+                                charge(fuel, op.arguments.len())?;
+                                pending.extend(op.arguments.iter().map(Work::Term));
+                            }
+                        }
                     }
                     TypePredicate::PredicateCall { arguments, .. } => {
                         charge(fuel, arguments.len().saturating_add(1))?;

@@ -104,9 +104,9 @@ pub mod type_id;
 
 pub use layout::{
     BitPackedError, BitPackedFieldLayout, BitPackedStructLayout, FieldLookup, LayoutError,
-    LayoutWorld, NominalLayout, PackageLayoutWorld, TypeLayout, TypeLayoutQuery,
+    LayoutWorld, NominalLayout, PackageLayoutWorld, TypeLayout, TypeLayoutQuery, TypeLayoutResult,
     bit_packed_field_info, bit_packed_struct_layout, compute_bit_width, compute_field_offset,
-    compute_layout, compute_stride, compute_type_layout_query,
+    compute_layout, compute_stride, compute_type_layout_query, compute_type_layout_query_value,
 };
 pub use type_id::{
     CanonicalDigest, ConcreteEnumInfo, ConcreteStructInfo, ConcreteVariantInfo, PackageTypeIdWorld,

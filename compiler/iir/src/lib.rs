@@ -1152,7 +1152,9 @@ impl Package {
                 for handler in handlers {
                     if !matches!(
                         handler.abi,
-                        nir::effects::Abi::Direct | nir::effects::Abi::Capturing
+                        nir::effects::Abi::Direct
+                            | nir::effects::Abi::Capturing
+                            | nir::effects::Abi::Async
                     ) && !(handler.abi == nir::effects::Abi::DirectPassing
                         && effects::data_passing_signature(self, &handler.signature, fuel)?)
                     {
@@ -1173,7 +1175,9 @@ impl Package {
             K::EffectRequest { abi, signature, .. }
                 if !matches!(
                     abi,
-                    nir::effects::Abi::Direct | nir::effects::Abi::Capturing
+                    nir::effects::Abi::Direct
+                        | nir::effects::Abi::Capturing
+                        | nir::effects::Abi::Async
                 ) && !(*abi == nir::effects::Abi::DirectPassing
                     && effects::data_passing_signature(self, signature, fuel)?) =>
             {
@@ -2208,7 +2212,7 @@ mod validate_memo_tests {
                 .contains("IIR resume has no matching lexical branch result")
         );
 
-        // Abi::Async remains rejected by both effect validation and cleanup control checks.
+        // Abi::Async is accepted when its handler arms produce the operation result Y (u32).
         let mut async_pkg = valid_pkg;
         let K::Discard(inner) = &mut async_pkg.functions[0].function.body.kind else {
             unreachable!()
@@ -2222,6 +2226,7 @@ mod validate_memo_tests {
             unreachable!()
         };
         handlers[0].abi = nir::effects::Abi::Async;
+        handlers[0].arms[0].body = u32_expr(42);
         let K::EffectComputation { body, .. } = &mut computation.kind else {
             unreachable!()
         };
@@ -2235,17 +2240,7 @@ mod validate_memo_tests {
             unreachable!()
         };
         *abi = nir::effects::Abi::Async;
-        assert!(
-            async_pkg
-                .validate(&mut 100_000)
-                .unwrap_err()
-                .contains("IIR non-direct effects require control ABI lowering")
-        );
-        assert!(
-            async_pkg
-                .validate_cleanup_control(&mut 100_000)
-                .unwrap_err()
-                .contains("slot/capture cleanup protocol lowering")
-        );
+        async_pkg.validate(&mut 100_000).unwrap();
+        async_pkg.validate_cleanup_control(&mut 100_000).unwrap();
     }
 }

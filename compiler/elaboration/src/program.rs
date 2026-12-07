@@ -580,6 +580,9 @@ pub struct Protocols {
     pub implies: Option<DeclarationId>,
     pub comptime_implies: Option<DeclarationId>,
     pub handle_error: Option<DeclarationId>,
+    pub handle_effect: Option<DeclarationId>,
+    pub handle_capturing_effect: Option<DeclarationId>,
+    pub async_handle: Option<DeclarationId>,
     pub deref: Option<DeclarationId>,
     pub deref_mut: Option<DeclarationId>,
     pub reference: Option<DeclarationId>,
@@ -4257,6 +4260,11 @@ fn default_strategy_predicate_has_trait(predicate: &n::TypePredicate) -> bool {
             | n::TypePredicate::Subtype { .. }
             | n::TypePredicate::BvUnsignedLe { .. }
             | n::TypePredicate::BvSignedLe { .. }
+            | n::TypePredicate::HasHeadShape { .. }
+            | n::TypePredicate::IntCongruent { .. }
+            | n::TypePredicate::RowContains { .. }
+            | n::TypePredicate::RowSubset { .. }
+            | n::TypePredicate::RowDisjoint { .. }
             | n::TypePredicate::PredicateCall { .. } => {}
         }
     }
@@ -8885,6 +8893,67 @@ impl Checker<'_, '_> {
             H::TyPtr(inner) => Ok(Term::Pointer(Box::new(self.type_expr(inner)?))),
             H::LiftType(inner) => Ok(Term::Lift(Box::new(self.type_expr(inner)?))),
             H::ReachabilityQualifiedType { inner, .. } => self.type_expr(inner),
+            H::ContextualExprType(bindings, result) => {
+                let mut seen = BTreeSet::new();
+                let mut context = Vec::with_capacity(bindings.len());
+                for entry in bindings {
+                    let name = entry.name.name.to_string();
+                    if !seen.insert(name.clone()) {
+                        return Err(error(entry.name.span, "duplicate code context name"));
+                    }
+                    let ty = self.type_expr(entry.ty)?;
+                    if ty == p(P::Type)
+                        || ty.is_comptime_callable()
+                        || matches!(ty, Term::NormalFormFunction(..))
+                    {
+                        return Err(error(
+                            entry.name.span,
+                            "quote contexts contain only runtime bindings",
+                        ));
+                    }
+                    context.push((name, ty));
+                }
+                let result = self.contextual_code_result_type(result)?;
+                if result == p(P::Type)
+                    || result.is_comptime_callable()
+                    || matches!(result, Term::NormalFormFunction(..))
+                {
+                    return Err(error(
+                        expr.span,
+                        "expression code must deliver a runtime result",
+                    ));
+                }
+                Ok(Term::CodeExpr(Box::new(nir::CodeExprType {
+                    context,
+                    result,
+                })))
+            }
+            H::ContextualPatternType(subject, bindings) => {
+                let subject = self.type_expr(subject)?;
+                let mut seen = BTreeSet::new();
+                let mut context = Vec::with_capacity(bindings.len());
+                for entry in bindings {
+                    let name = entry.name.name.to_string();
+                    if !seen.insert(name.clone()) {
+                        return Err(error(entry.name.span, "duplicate code context name"));
+                    }
+                    let ty = self.type_expr(entry.ty)?;
+                    if ty == p(P::Type)
+                        || ty.is_comptime_callable()
+                        || matches!(ty, Term::NormalFormFunction(..))
+                    {
+                        return Err(error(
+                            entry.name.span,
+                            "quote contexts contain only runtime bindings",
+                        ));
+                    }
+                    context.push((name, ty));
+                }
+                Ok(Term::CodePattern(Box::new(nir::CodePatternType {
+                    subject,
+                    context,
+                })))
+            }
             H::Tuple(_) => Err(error(
                 expr.span,
                 "a parenthesized tuple is a value, not a type; use Tuple<...> to construct a tuple type",
@@ -8938,6 +9007,40 @@ impl Checker<'_, '_> {
                 expr.span,
                 "type expression requires comptime elaboration not yet implemented",
             )),
+        }
+    }
+
+    /// Elaborate the result type of a first-class contextual code type
+    /// `< ctx |- R >`, allowing gradual `Any` inside error, effect, optional,
+    /// or bare result positions (e.g. `< input: str |- !ParseErr Any >`).
+    fn contextual_code_result_type(&mut self, expr: &Expr<'_>) -> Result<Term, Error> {
+        match &expr.kind {
+            H::ErrorQualifiedType(errors, result) => match self.error_type_row(errors)? {
+                error_handlers::ErrorTypeRow::Labels(labels) => {
+                    Ok(Term::error_result(labels, self.contextual_code_result_type(result)?))
+                }
+                error_handlers::ErrorTypeRow::Deferred(row) => Ok(Term::deferred_error_result(
+                    row,
+                    self.contextual_code_result_type(result)?,
+                )),
+            },
+            H::EffectQualifiedType(effects, result) => {
+                let operations = self.effect_row(effects, 0)?;
+                Ok(Term::computation(
+                    operations,
+                    self.contextual_code_result_type(result)?,
+                ))
+            }
+            H::TyOptional(inner) => Ok(Term::Optional(Box::new(
+                self.contextual_code_result_type(inner)?,
+            ))),
+            H::ReachabilityQualifiedType { inner, .. } => self.contextual_code_result_type(inner),
+            _ => match self.completed_type(expr)? {
+                type_data::CompletedType::Description(n::DescriptionLiteral::Any) => {
+                    Ok(Term::AnyType)
+                }
+                other => other.identity(expr.span),
+            },
         }
     }
 
@@ -9521,6 +9624,46 @@ impl Checker<'_, '_> {
                 left: self.capability_argument_view(left, span)?,
                 right: self.capability_argument_view(right, span)?,
                 width: *width,
+            },
+            Q::HasHeadShape { subject, head } => Q::HasHeadShape {
+                subject: self.callable_input_view(subject, span)?,
+                head: *head,
+            },
+            Q::IntCongruent {
+                term,
+                remainder,
+                modulus,
+            } => Q::IntCongruent {
+                term: term.clone(),
+                remainder: *remainder,
+                modulus: *modulus,
+            },
+            Q::RowContains { kind, row, label } => Q::RowContains {
+                kind: *kind,
+                row: self.callable_input_view(row, span)?,
+                label: match label {
+                    nir::RowLabel::Error(ty) => {
+                        nir::RowLabel::Error(self.callable_input_view(ty, span)?)
+                    }
+                    nir::RowLabel::Effect(op) => nir::RowLabel::Effect(nir::effects::Operation {
+                        declaration: op.declaration,
+                        arguments: op
+                            .arguments
+                            .iter()
+                            .map(|term| self.capability_argument_view(term, span))
+                            .collect::<Result<_, _>>()?,
+                    }),
+                },
+            },
+            Q::RowSubset { kind, left, right } => Q::RowSubset {
+                kind: *kind,
+                left: self.callable_input_view(left, span)?,
+                right: self.callable_input_view(right, span)?,
+            },
+            Q::RowDisjoint { kind, left, right } => Q::RowDisjoint {
+                kind: *kind,
+                left: self.callable_input_view(left, span)?,
+                right: self.callable_input_view(right, span)?,
             },
             Q::PredicateCall {
                 definition,
@@ -12648,7 +12791,11 @@ impl Checker<'_, '_> {
                 let never = is_never(&subject_op.ty);
                 (subject_op, never)
             };
-            let ty = p(if never_operand { P::Never } else { P::Usize });
+            let ty = if never_operand {
+                p(P::Never)
+            } else {
+                query.return_type()
+            };
             if let Some(expected) = expected {
                 self.require_expression(&ty, expected, expr.span)?;
             }

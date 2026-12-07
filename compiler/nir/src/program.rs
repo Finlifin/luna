@@ -6156,6 +6156,30 @@ pub enum TypePredicate {
         right: Term,
         width: u32,
     },
+    HasHeadShape {
+        subject: Term,
+        head: DeclarationId,
+    },
+    IntCongruent {
+        term: crate::IntegerTerm,
+        remainder: i128,
+        modulus: i128,
+    },
+    RowContains {
+        kind: crate::RowKind,
+        row: Term,
+        label: crate::RowLabel,
+    },
+    RowSubset {
+        kind: crate::RowKind,
+        left: Term,
+        right: Term,
+    },
+    RowDisjoint {
+        kind: crate::RowKind,
+        left: Term,
+        right: Term,
+    },
     PredicateCall {
         definition: DeclarationId,
         arguments: Vec<Term>,
@@ -6232,6 +6256,34 @@ impl TypePredicate {
                 right: transform(right)?,
                 width: *width,
             },
+            Self::HasHeadShape { subject, head } => Self::HasHeadShape {
+                subject: transform(subject)?,
+                head: *head,
+            },
+            Self::IntCongruent {
+                term,
+                remainder,
+                modulus,
+            } => Self::IntCongruent {
+                term: term.try_map_rigid(transform, invalid_integer)?,
+                remainder: *remainder,
+                modulus: *modulus,
+            },
+            Self::RowContains { kind, row, label } => Self::RowContains {
+                kind: *kind,
+                row: transform(row)?,
+                label: label.try_map_types(transform)?,
+            },
+            Self::RowSubset { kind, left, right } => Self::RowSubset {
+                kind: *kind,
+                left: transform(left)?,
+                right: transform(right)?,
+            },
+            Self::RowDisjoint { kind, left, right } => Self::RowDisjoint {
+                kind: *kind,
+                left: transform(left)?,
+                right: transform(right)?,
+            },
             Self::PredicateCall {
                 definition,
                 arguments,
@@ -6299,7 +6351,9 @@ impl TypePredicate {
                     sup: right,
                 }
                 | Self::BvUnsignedLe { left, right, .. }
-                | Self::BvSignedLe { left, right, .. } => {
+                | Self::BvSignedLe { left, right, .. }
+                | Self::RowSubset { left, right, .. }
+                | Self::RowDisjoint { left, right, .. } => {
                     term_rigids(left, fuel, declarations)?;
                     term_rigids(right, fuel, declarations)?;
                 }
@@ -6311,12 +6365,29 @@ impl TypePredicate {
                         declarations.insert(id);
                     }
                 }
+                Self::IntCongruent { term, .. } => {
+                    if let Some(id) = term.variable {
+                        declarations.insert(id);
+                    }
+                }
                 Self::Kind(ty, _)
                 | Self::NotSized(ty)
                 | Self::InUniverse(ty, _)
                 | Self::Qualified(ty, _)
-                | Self::HasSlot { subject: ty, .. } => {
+                | Self::HasSlot { subject: ty, .. }
+                | Self::HasHeadShape { subject: ty, .. } => {
                     term_rigids(ty, fuel, declarations)?;
+                }
+                Self::RowContains { row, label, .. } => {
+                    term_rigids(row, fuel, declarations)?;
+                    match label {
+                        crate::RowLabel::Error(ty) => term_rigids(ty, fuel, declarations)?,
+                        crate::RowLabel::Effect(op) => {
+                            for arg in &op.arguments {
+                                term_rigids(arg, fuel, declarations)?;
+                            }
+                        }
+                    }
                 }
                 Self::HasField { subject, field } => {
                     term_rigids(subject, fuel, declarations)?;
@@ -6365,6 +6436,11 @@ impl TypePredicate {
                 | TypePredicate::Subtype { .. }
                 | TypePredicate::BvUnsignedLe { .. }
                 | TypePredicate::BvSignedLe { .. }
+                | TypePredicate::HasHeadShape { .. }
+                | TypePredicate::IntCongruent { .. }
+                | TypePredicate::RowContains { .. }
+                | TypePredicate::RowSubset { .. }
+                | TypePredicate::RowDisjoint { .. }
                 | TypePredicate::PredicateCall { .. } => None,
                 TypePredicate::HasField { subject, field } => match (subject, field) {
                     (Term::Record(fields), Term::Symbol(name)) => {
@@ -6423,6 +6499,12 @@ impl TypePredicate {
                 }
                 | Self::BvSignedLe {
                     left: a, right: b, ..
+                }
+                | Self::RowSubset {
+                    left: a, right: b, ..
+                }
+                | Self::RowDisjoint {
+                    left: a, right: b, ..
                 } => {
                     terms.push(a);
                     terms.push(b);
@@ -6432,11 +6514,21 @@ impl TypePredicate {
                         return true;
                     }
                 }
+                Self::IntCongruent { term, .. } => {
+                    if term.variable == Some(declaration) {
+                        return true;
+                    }
+                }
                 Self::Kind(ty, _)
                 | Self::NotSized(ty)
                 | Self::InUniverse(ty, _)
                 | Self::Qualified(ty, _)
-                | Self::HasSlot { subject: ty, .. } => terms.push(ty),
+                | Self::HasSlot { subject: ty, .. }
+                | Self::HasHeadShape { subject: ty, .. } => terms.push(ty),
+                Self::RowContains { row, label, .. } => {
+                    terms.push(row);
+                    label.collect_terms(&mut terms);
+                }
                 Self::HasField { subject, field } => {
                     terms.push(subject);
                     terms.push(field);
@@ -6523,6 +6615,23 @@ impl fmt::Display for TypePredicate {
             }
             Self::BvSignedLe { left, right, width } => {
                 write!(f, "(bv-signed-le {width} {left} {right})")
+            }
+            Self::HasHeadShape { subject, head } => {
+                write!(f, "(has-head-shape {subject} {head})")
+            }
+            Self::IntCongruent {
+                term,
+                remainder,
+                modulus,
+            } => write!(f, "(int-congruent {term} {remainder} {modulus})"),
+            Self::RowContains { kind, row, label } => {
+                write!(f, "(row-contains {kind} {row} {label})")
+            }
+            Self::RowSubset { kind, left, right } => {
+                write!(f, "(row-subset {kind} {left} {right})")
+            }
+            Self::RowDisjoint { kind, left, right } => {
+                write!(f, "(row-disjoint {kind} {left} {right})")
             }
             Self::PredicateCall {
                 definition,

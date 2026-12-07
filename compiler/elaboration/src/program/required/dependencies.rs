@@ -302,6 +302,16 @@ impl Discovery<'_> {
                             fuel,
                         )?;
                     }
+                    Term::AssociatedValue(proj) => {
+                        self.member(
+                            proj.origin.interface,
+                            &proj.arguments,
+                            &proj.subject,
+                            Member::Associated(proj.origin.member),
+                            found,
+                            fuel,
+                        )?;
+                    }
                     Term::ComptimeCall(call) => {
                         found.insert(Dependency::Callable(call.declaration));
                     }

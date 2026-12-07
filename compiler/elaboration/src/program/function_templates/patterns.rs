@@ -11,7 +11,8 @@ impl<'h> Rebind<'_, 'h> {
         self.charge(pattern.span, depth)?;
         let depth = depth + 1;
         let kind = match &pattern.kind {
-            P::Wild | P::OptionNull | P::Async | P::Invalid => pattern.kind.clone(),
+            P::Wild | P::OptionNull | P::Invalid => pattern.kind.clone(),
+            P::Async(inner) => P::Async(self.pattern(inner, depth)?),
             P::Binding(mode, name, inner) => P::Binding(
                 *mode,
                 *name,

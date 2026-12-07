@@ -34,6 +34,9 @@ fn ty(ty: &Term, fuel: &mut usize) -> Result<(), Error> {
                 })
             }
             Term::AssociatedType { arguments, .. } => arguments.len().saturating_add(1),
+            Term::AssociatedValue(proj) => proj.arguments.len().saturating_add(1),
+            Term::CodeExpr(code) => code.context.len().saturating_add(1),
+            Term::CodePattern(code) => code.context.len().saturating_add(1),
             Term::AssociatedTypeCall(call) => call
                 .arguments
                 .len()
@@ -113,6 +116,18 @@ fn ty(ty: &Term, fuel: &mut usize) -> Result<(), Error> {
             } => {
                 children.push(subject.as_ref());
                 children.extend(arguments);
+            }
+            Term::AssociatedValue(proj) => {
+                children.push(&proj.subject);
+                children.extend(&proj.arguments);
+            }
+            Term::CodeExpr(code) => {
+                children.push(&code.result);
+                children.extend(code.context.iter().map(|(_, ty)| ty));
+            }
+            Term::CodePattern(code) => {
+                children.push(&code.subject);
+                children.extend(code.context.iter().map(|(_, ty)| ty));
             }
             Term::AssociatedTypeCall(call) => {
                 children.push(&call.subject);
@@ -261,6 +276,68 @@ impl CompletedValue {
 
     pub fn into_expression(self) -> Expr {
         self.0
+    }
+
+    /// Extract a symbolic `Term` for a closed completed expression when representable.
+    pub fn as_term(&self, remaining: &mut usize) -> Result<Option<Term>, String> {
+        use crate::program::{ExprKind, Literal as L};
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or_else(|| "completed value term conversion budget exhausted".to_string())?;
+        Ok(match &self.0.kind {
+            ExprKind::ComptimeValue(term)
+            | ExprKind::TypeValue(term)
+            | ExprKind::StagedValue(term) => {
+                crate::type_computations::charge_term(term, remaining)
+                    .map_err(|e| e.to_string())?;
+                Some(term.clone())
+            }
+            ExprKind::Unit => Some(Term::Unit),
+            ExprKind::Literal(lit) => match lit {
+                L::Bool(v) => Some(Term::Bool(*v)),
+                L::Char(v) => Some(Term::Char(*v)),
+                L::Float32(v) => Some(Term::Float32(*v)),
+                L::Float64(v) => Some(Term::Float64(*v)),
+                L::String(s) => {
+                    *remaining = remaining
+                        .checked_sub(s.len())
+                        .ok_or_else(|| "completed value term conversion budget exhausted".to_string())?;
+                    Some(Term::String(s.as_str().into()))
+                }
+                L::Symbol(s) => {
+                    *remaining = remaining
+                        .checked_sub(s.len())
+                        .ok_or_else(|| "completed value term conversion budget exhausted".to_string())?;
+                    Some(Term::Symbol(s.as_str().into()))
+                }
+                L::SignedInteger(v) => {
+                    Some(Term::Integer(comptime_runtime::Integer::from_i128(*v)))
+                }
+                L::UnsignedInteger(v) => {
+                    Some(Term::Integer(comptime_runtime::Integer::from_u128(*v)))
+                }
+                L::Integer(raw) => {
+                    let mut budget = comptime_runtime::Budget {
+                        steps: *remaining,
+                        max_limbs: 4096,
+                    };
+                    let (digits, negative) = raw
+                        .strip_prefix('-')
+                        .map_or((raw.as_str(), false), |d| (d, true));
+                    let parsed = comptime_runtime::Integer::parse_literal(digits, &mut budget)
+                        .map_err(|e| e.to_string())?;
+                    let val = if negative {
+                        parsed.negate(&mut budget).map_err(|e| e.to_string())?
+                    } else {
+                        parsed
+                    };
+                    *remaining = budget.steps;
+                    Some(Term::Integer(val))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
     }
 }
 

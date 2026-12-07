@@ -454,6 +454,29 @@ pub struct AssociatedTypeCall {
     pub call_arguments: Vec<Term>,
 }
 
+/// A non-Type comptime value member of an interface instance (e.g. `Self.DIGEST_BYTES`
+/// or `Self.SEED_BYTES`), kept boxed to preserve `Term` size.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AssociatedValueProjection {
+    pub origin: AssociatedTypeOrigin,
+    pub arguments: Vec<Term>,
+    pub subject: Term,
+}
+
+/// First-class CMTT contextual expression code type `< x: T, ... |- R >`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CodeExprType {
+    pub context: Vec<(String, Term)>,
+    pub result: Term,
+}
+
+/// First-class CMTT contextual pattern code type `< T |- x: U, ... >`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CodePatternType {
+    pub subject: Term,
+    pub context: Vec<(String, Term)>,
+}
+
 /// Application of a pure comptime callable to symbolic or open inputs inside a type.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ComptimeCall {
@@ -512,10 +535,16 @@ pub enum Term {
         arguments: Vec<Term>,
         subject: Box<Term>,
     },
+    /// A non-Type comptime value member of a complete interface instance.
+    AssociatedValue(Box<AssociatedValueProjection>),
     /// Application of a Type-returning associated comptime callable to value arguments.
     AssociatedTypeCall(Box<AssociatedTypeCall>),
     /// Application of a pure comptime callable inside a type or error row.
     ComptimeCall(Box<ComptimeCall>),
+    /// First-class contextual expression code type `< x: T |- R >`.
+    CodeExpr(Box<CodeExprType>),
+    /// First-class contextual pattern code type `< T |- x: U >`.
+    CodePattern(Box<CodePatternType>),
     Nominal {
         declaration: DeclarationId,
         arguments: Vec<Term>,
@@ -962,6 +991,18 @@ impl Term {
                 } => {
                     pending.push(*subject);
                     pending.extend(arguments);
+                }
+                Self::AssociatedValue(proj) => {
+                    pending.push(proj.subject);
+                    pending.extend(proj.arguments);
+                }
+                Self::CodeExpr(code) => {
+                    pending.extend(code.context.into_iter().map(|(_, ty)| ty));
+                    pending.push(code.result);
+                }
+                Self::CodePattern(code) => {
+                    pending.push(code.subject);
+                    pending.extend(code.context.into_iter().map(|(_, ty)| ty));
                 }
                 Self::AssociatedTypeCall(call) => {
                     pending.push(call.subject);
@@ -1410,6 +1451,7 @@ impl Term {
             Self::ComptimeCall(call) => Sort::of_comptime_domain(&call.ty),
             Self::Runtime(_) | Self::RuntimeField { .. } => Sort::Runtime,
             Self::OptionalValue { .. }
+            | Self::AssociatedValue(_)
             | Self::ErrorValue { .. }
             | Self::NominalValue { .. }
             | Self::TupleValue(_)
@@ -1897,8 +1939,11 @@ impl Term {
             | Self::TupleAppend { .. }
             | Self::Computation { .. }
             | Self::AssociatedType { .. }
+            | Self::AssociatedValue(_)
             | Self::AssociatedTypeCall(_)
-            | Self::ComptimeCall(_) => self.rewrite_symbolic(nesting, leaf),
+            | Self::ComptimeCall(_)
+            | Self::CodeExpr(_)
+            | Self::CodePattern(_) => self.rewrite_symbolic(nesting, leaf),
             Self::Nominal { .. }
             | Self::TraitObject { .. }
             | Self::ClosureSnapshot { .. }
@@ -1983,6 +2028,29 @@ impl Term {
                 arguments: rewrite_many(arguments, nesting, leaf)?,
                 subject: Box::new(subject.rewrite(nesting, leaf)?),
             },
+            Self::AssociatedValue(proj) => {
+                Self::AssociatedValue(Box::new(AssociatedValueProjection {
+                    origin: proj.origin.clone(),
+                    arguments: rewrite_many(&proj.arguments, nesting, leaf)?,
+                    subject: proj.subject.rewrite(nesting, leaf)?,
+                }))
+            }
+            Self::CodeExpr(code) => Self::CodeExpr(Box::new(CodeExprType {
+                context: code
+                    .context
+                    .iter()
+                    .map(|(name, ty)| Ok((name.clone(), ty.rewrite(nesting, leaf)?)))
+                    .collect::<Result<Vec<_>, TypeError>>()?,
+                result: code.result.rewrite(nesting, leaf)?,
+            })),
+            Self::CodePattern(code) => Self::CodePattern(Box::new(CodePatternType {
+                subject: code.subject.rewrite(nesting, leaf)?,
+                context: code
+                    .context
+                    .iter()
+                    .map(|(name, ty)| Ok((name.clone(), ty.rewrite(nesting, leaf)?)))
+                    .collect::<Result<Vec<_>, TypeError>>()?,
+            })),
             Self::AssociatedTypeCall(call) => {
                 Self::AssociatedTypeCall(Box::new(AssociatedTypeCall {
                     origin: call.origin.clone(),
@@ -3065,6 +3133,29 @@ fn validate<'term>(
                 validate(argument, holes, frames, allow_free, core)?;
             }
         }
+        Term::AssociatedValue(proj) => {
+            require_sort(&proj.subject, Sort::Type)?;
+            validate(&proj.subject, holes, frames, allow_free, core)?;
+            for argument in &proj.arguments {
+                validate(argument, holes, frames, allow_free, core)?;
+            }
+        }
+        Term::CodeExpr(code) => {
+            for (_, ty) in &code.context {
+                require_sort(ty, Sort::Type)?;
+                validate(ty, holes, frames, allow_free, core)?;
+            }
+            require_sort(&code.result, Sort::Type)?;
+            validate(&code.result, holes, frames, allow_free, core)?;
+        }
+        Term::CodePattern(code) => {
+            require_sort(&code.subject, Sort::Type)?;
+            validate(&code.subject, holes, frames, allow_free, core)?;
+            for (_, ty) in &code.context {
+                require_sort(ty, Sort::Type)?;
+                validate(ty, holes, frames, allow_free, core)?;
+            }
+        }
         Term::AssociatedTypeCall(call) => {
             require_sort(&call.subject, Sort::Type)?;
             validate(&call.subject, holes, frames, allow_free, core)?;
@@ -3256,6 +3347,33 @@ impl fmt::Display for Term {
                 )?;
                 list(f, arguments)?;
                 write!(f, ") (subject {subject}) (member {}))", origin.member)
+            }
+            Self::AssociatedValue(proj) => {
+                write!(
+                    f,
+                    "(associated-value (interface {}) (arguments ",
+                    proj.origin.interface
+                )?;
+                list(f, &proj.arguments)?;
+                write!(
+                    f,
+                    ") (subject {}) (member {}))",
+                    proj.subject, proj.origin.member
+                )
+            }
+            Self::CodeExpr(code) => {
+                f.write_str("(code-expr (context")?;
+                for (name, ty) in &code.context {
+                    write!(f, " ({name} {ty})")?;
+                }
+                write!(f, ") (result {}))", code.result)
+            }
+            Self::CodePattern(code) => {
+                write!(f, "(code-pattern (subject {}) (context", code.subject)?;
+                for (name, ty) in &code.context {
+                    write!(f, " ({name} {ty})")?;
+                }
+                f.write_str("))")
             }
             Self::AssociatedTypeCall(call) => {
                 write!(

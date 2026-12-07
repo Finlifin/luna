@@ -177,8 +177,11 @@ fn local_identity(
             | Term::Computation { .. }
             | Term::NormalForm { .. }
             | Term::AssociatedType { .. }
+            | Term::AssociatedValue(_)
             | Term::AssociatedTypeCall(_)
             | Term::ComptimeCall(_)
+            | Term::CodeExpr(_)
+            | Term::CodePattern(_)
             | Term::FieldType { .. }
             | Term::VariantFieldType { .. }
             | Term::TupleAppend { .. }

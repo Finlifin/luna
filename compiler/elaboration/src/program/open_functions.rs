@@ -1695,6 +1695,7 @@ impl Checker<'_, '_> {
                 | H::ErrorPropagate(value)
                 | H::OptionPropagate(value)
                 | H::EffectRequest(value)
+                | H::Await(value)
                 | H::Assumes(value)
                 | H::Asserts(value)
                 | H::Invariant(value)
@@ -1793,7 +1794,8 @@ impl Checker<'_, '_> {
                         }
                     }
                 }
-                P::Wild | P::OptionNull | P::Async | P::Invalid => {}
+                P::Async(inner) => pending.push(inner),
+                P::Wild | P::OptionNull | P::Invalid => {}
             }
         }
         Ok(())
@@ -2556,11 +2558,21 @@ impl Checker<'_, '_> {
                 _ => return Err(error(span, "expected open function definition")),
             };
             this.unsafe_depth = usize::from(sig.modifiers.is_unsafe);
+            let mut extra_owners = BTreeSet::from([owner]);
+            for &tp in this.type_parameters.get(&owner).into_iter().flatten() {
+                if let Some(&param_owner) = this.parameter_domain_owners.get(&tp) {
+                    extra_owners.insert(param_owner);
+                }
+            }
             let metadata = n::Package {
                 target: this.target,
                 structs: this.structs.values_snapshot(),
                 enums: this.enums.values_snapshot(),
+                newtypes: this.newtypes.values_snapshot(),
                 normal_forms: this.normal_form_metadata(),
+                function_parameters: this
+                    .function_parameter_metadata_for(&BTreeSet::new(), &extra_owners)
+                    .into(),
                 ..Default::default()
             };
             let frames = vec![
@@ -4035,7 +4047,7 @@ impl Checker<'_, '_> {
                         depth + 1,
                     )?;
                     D::Known(Term::Optional(Box::new(p(P::Type))))
-                } else if let Some((_, arg, field)) = self.type_layout_query_call(expr)? {
+                } else if let Some((query, arg, field)) = self.type_layout_query_call(expr)? {
                     self.describe_open_expression(
                         arg,
                         locals,
@@ -4052,7 +4064,7 @@ impl Checker<'_, '_> {
                             depth + 1,
                         )?;
                     }
-                    D::Known(p(P::Usize))
+                    D::Known(query.return_type())
                 } else {
                     self.describe_open_call(
                         expr,
@@ -11415,12 +11427,6 @@ impl Checker<'_, '_> {
                         )
                     })
                 });
-            let body = if sig.modifiers.is_spec {
-                this.with_spec_context(|this| this.function_body(owner, body.value, result))?
-            } else {
-                this.function_body(owner, body.value, result)?
-            };
-            let decreases = this.program_decreases(owner)?;
             if sig.modifiers.is_spec {
                 this.safety_contracts
                     .levels
@@ -11434,6 +11440,12 @@ impl Checker<'_, '_> {
                     .levels
                     .insert(id, n::SafetyLevel::Unsafe);
             }
+            let body = if sig.modifiers.is_spec {
+                this.with_spec_context(|this| this.function_body(owner, body.value, result))?
+            } else {
+                this.function_body(owner, body.value, result)?
+            };
+            let decreases = this.program_decreases(owner)?;
             if !decreases.is_empty() {
                 this.safety_contracts.decreases.insert(id, decreases);
             }

@@ -592,6 +592,9 @@ impl Checker<'_, '_> {
             "stride_of" => nir::TypeLayoutQuery::StrideOf,
             "bit_width_of" => nir::TypeLayoutQuery::BitWidthOf,
             "field_offset_of" => nir::TypeLayoutQuery::FieldOffset,
+            "variant_tag_offset_of" => nir::TypeLayoutQuery::VariantTagOffset,
+            "has_niche" => nir::TypeLayoutQuery::HasNiche,
+            "needs_drop" => nir::TypeLayoutQuery::NeedsDrop,
             _ => return Ok(None),
         };
         if !self.is_metatype_namespace_receiver(base)? {
@@ -1969,6 +1972,17 @@ impl Checker<'_, '_> {
                 let ty = self.type_expr(value)?;
                 if let Some(constant) =
                     self.float_associated_constant(&ty, field.name.as_str(), expr.span)?
+                {
+                    if let Some(expected) = expected {
+                        self.require(&constant.ty, expected, expr.span)?;
+                    }
+                    return Ok(splicing::Operand::Value(constant));
+                }
+            }
+            if self.is_type_receiver(value)? {
+                let ty = self.type_expr(value)?;
+                if let Some(constant) =
+                    self.inherent_constant(ty, field.name.as_str(), expr.span)?
                 {
                     if let Some(expected) = expected {
                         self.require(&constant.ty, expected, expr.span)?;

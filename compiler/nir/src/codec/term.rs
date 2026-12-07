@@ -5,9 +5,10 @@ use super::{CodecError, CodecResult, Decoder, Encoder};
 use crate::effects::{Abi, Operation as EffectOperation};
 use crate::program::{InterfaceInstance, TraitRequirement, TypePredicate};
 use crate::{
-    AssociatedTypeCall, AssociatedTypeOrigin, CompatibilityDomain, ComptimeCall, IntegerTerm,
-    MatchDomain, MatchPattern, NominalKind, Parameter, Primitive, SlotSelector, Sort, Term,
-    TraitMethodIdentity, TypeKind, TypeQualifier, Universe,
+    AssociatedTypeCall, AssociatedTypeOrigin, AssociatedValueProjection, CodeExprType,
+    CodePatternType, CompatibilityDomain, ComptimeCall, IntegerTerm, MatchDomain, MatchPattern,
+    NominalKind, Parameter, Primitive, SlotSelector, Sort, Term, TraitMethodIdentity, TypeKind,
+    TypeQualifier, Universe,
 };
 use std::sync::Arc;
 
@@ -328,6 +329,59 @@ impl Encoder {
                 enc.write_var_u32(*width);
                 Ok(())
             }
+            TypePredicate::HasHeadShape { subject, head } => {
+                enc.write_u8(19);
+                enc.write_term(subject)?;
+                enc.write_declaration_id(*head);
+                Ok(())
+            }
+            TypePredicate::IntCongruent {
+                term,
+                remainder,
+                modulus,
+            } => {
+                enc.write_u8(20);
+                enc.write_integer_term(term);
+                enc.write_i128(*remainder);
+                enc.write_i128(*modulus);
+                Ok(())
+            }
+            TypePredicate::RowContains { kind, row, label } => {
+                enc.write_u8(21);
+                enc.write_u8(match kind {
+                    crate::RowKind::Error => 0,
+                    crate::RowKind::Effect => 1,
+                });
+                enc.write_term(row)?;
+                match label {
+                    crate::RowLabel::Error(ty) => {
+                        enc.write_u8(0);
+                        enc.write_term(ty)
+                    }
+                    crate::RowLabel::Effect(op) => {
+                        enc.write_u8(1);
+                        enc.write_effect_operation(op)
+                    }
+                }
+            }
+            TypePredicate::RowSubset { kind, left, right } => {
+                enc.write_u8(22);
+                enc.write_u8(match kind {
+                    crate::RowKind::Error => 0,
+                    crate::RowKind::Effect => 1,
+                });
+                enc.write_term(left)?;
+                enc.write_term(right)
+            }
+            TypePredicate::RowDisjoint { kind, left, right } => {
+                enc.write_u8(23);
+                enc.write_u8(match kind {
+                    crate::RowKind::Error => 0,
+                    crate::RowKind::Effect => 1,
+                });
+                enc.write_term(left)?;
+                enc.write_term(right)
+            }
             TypePredicate::PredicateCall {
                 definition,
                 arguments,
@@ -403,6 +457,29 @@ impl Encoder {
                 enc.write_declaration_id(origin.member);
                 enc.write_slice(arguments, |enc, t| enc.write_term(t))?;
                 enc.write_term(subject)
+            }
+            Term::AssociatedValue(proj) => {
+                enc.write_u8(58);
+                enc.write_declaration_id(proj.origin.interface);
+                enc.write_declaration_id(proj.origin.member);
+                enc.write_slice(&proj.arguments, |enc, t| enc.write_term(t))?;
+                enc.write_term(&proj.subject)
+            }
+            Term::CodeExpr(code) => {
+                enc.write_u8(59);
+                enc.write_slice(&code.context, |enc, (name, ty)| {
+                    enc.write_str(name);
+                    enc.write_term(ty)
+                })?;
+                enc.write_term(&code.result)
+            }
+            Term::CodePattern(code) => {
+                enc.write_u8(60);
+                enc.write_term(&code.subject)?;
+                enc.write_slice(&code.context, |enc, (name, ty)| {
+                    enc.write_str(name);
+                    enc.write_term(ty)
+                })
             }
             Term::AssociatedTypeCall(call) => {
                 enc.write_u8(8);
@@ -966,6 +1043,53 @@ impl<'a> Decoder<'a> {
             18 => Ok(TypePredicate::Or(
                 dec.read_vec(1, |dec| dec.read_type_predicate())?,
             )),
+            19 => Ok(TypePredicate::HasHeadShape {
+                subject: dec.read_term()?,
+                head: dec.read_declaration_id()?,
+            }),
+            20 => Ok(TypePredicate::IntCongruent {
+                term: dec.read_integer_term()?,
+                remainder: dec.read_i128()?,
+                modulus: dec.read_i128()?,
+            }),
+            21 => {
+                let kind = match dec.read_u8()? {
+                    0 => crate::RowKind::Error,
+                    1 => crate::RowKind::Effect,
+                    tag => return Err(CodecError::InvalidTag("RowKind", u32::from(tag))),
+                };
+                let row = dec.read_term()?;
+                let label = match dec.read_u8()? {
+                    0 => crate::RowLabel::Error(dec.read_term()?),
+                    1 => crate::RowLabel::Effect(dec.read_effect_operation()?),
+                    tag => return Err(CodecError::InvalidTag("RowLabel", u32::from(tag))),
+                };
+                Ok(TypePredicate::RowContains { kind, row, label })
+            }
+            22 => {
+                let kind = match dec.read_u8()? {
+                    0 => crate::RowKind::Error,
+                    1 => crate::RowKind::Effect,
+                    tag => return Err(CodecError::InvalidTag("RowKind", u32::from(tag))),
+                };
+                Ok(TypePredicate::RowSubset {
+                    kind,
+                    left: dec.read_term()?,
+                    right: dec.read_term()?,
+                })
+            }
+            23 => {
+                let kind = match dec.read_u8()? {
+                    0 => crate::RowKind::Error,
+                    1 => crate::RowKind::Effect,
+                    tag => return Err(CodecError::InvalidTag("RowKind", u32::from(tag))),
+                };
+                Ok(TypePredicate::RowDisjoint {
+                    kind,
+                    left: dec.read_term()?,
+                    right: dec.read_term()?,
+                })
+            }
             tag => Err(CodecError::InvalidTag("TypePredicate", u32::from(tag))),
         })
     }
@@ -1145,6 +1269,22 @@ impl<'a> Decoder<'a> {
             }),
             56 => Ok(Term::Integer(dec.read_comptime_integer()?)),
             57 => Ok(Term::Float(dec.read_comptime_decimal()?)),
+            58 => Ok(Term::AssociatedValue(Box::new(AssociatedValueProjection {
+                origin: AssociatedTypeOrigin {
+                    interface: dec.read_declaration_id()?,
+                    member: dec.read_declaration_id()?,
+                },
+                arguments: dec.read_vec(1, |dec| dec.read_term())?,
+                subject: dec.read_term()?,
+            }))),
+            59 => Ok(Term::CodeExpr(Box::new(CodeExprType {
+                context: dec.read_vec(2, |dec| Ok((dec.read_string()?, dec.read_term()?)))?,
+                result: dec.read_term()?,
+            }))),
+            60 => Ok(Term::CodePattern(Box::new(CodePatternType {
+                subject: dec.read_term()?,
+                context: dec.read_vec(2, |dec| Ok((dec.read_string()?, dec.read_term()?)))?,
+            }))),
             tag => Err(CodecError::InvalidTag("Term", u32::from(tag))),
         })
     }

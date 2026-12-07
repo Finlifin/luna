@@ -175,6 +175,21 @@ impl Formula {
             P::BvSignedLe { left, right, width } => {
                 Self::bv_signed_le(left.clone(), right.clone(), *width)
             }
+            P::HasHeadShape { subject, head } => Self::has_head_shape(subject.clone(), *head),
+            P::IntCongruent {
+                term,
+                remainder,
+                modulus,
+            } => Self::int_congruent(term.clone(), *remainder, *modulus),
+            P::RowContains { kind, row, label } => {
+                Self::row_contains(*kind, row.clone(), label.clone())
+            }
+            P::RowSubset { kind, left, right } => {
+                Self::row_subset_with_kind(*kind, left.clone(), right.clone())
+            }
+            P::RowDisjoint { kind, left, right } => {
+                Self::row_disjoint_with_kind(*kind, left.clone(), right.clone())
+            }
             P::PredicateCall {
                 definition,
                 arguments,
@@ -274,11 +289,27 @@ impl Formula {
     }
 
     pub fn row_subset(left: Term, right: Term) -> Self {
-        Self::RowSubset(RowSubsetQuery { left, right })
+        Self::RowSubset(RowSubsetQuery {
+            kind: RowKind::Error,
+            left,
+            right,
+        })
+    }
+
+    pub fn row_subset_with_kind(kind: RowKind, left: Term, right: Term) -> Self {
+        Self::RowSubset(RowSubsetQuery { kind, left, right })
     }
 
     pub fn row_disjoint(left: Term, right: Term) -> Self {
-        Self::RowDisjoint(RowDisjointQuery { left, right })
+        Self::RowDisjoint(RowDisjointQuery {
+            kind: RowKind::Error,
+            left,
+            right,
+        })
+    }
+
+    pub fn row_disjoint_with_kind(kind: RowKind, left: Term, right: Term) -> Self {
+        Self::RowDisjoint(RowDisjointQuery { kind, left, right })
     }
 
     pub fn negate(self) -> Self {
@@ -359,8 +390,8 @@ impl Formula {
                         }
                     }
                 }
-                Self::RowSubset(RowSubsetQuery { left, right })
-                | Self::RowDisjoint(RowDisjointQuery { left, right }) => {
+                Self::RowSubset(RowSubsetQuery { left, right, .. })
+                | Self::RowDisjoint(RowDisjointQuery { left, right, .. }) => {
                     if term_has_bound_or_hole(left) || term_has_bound_or_hole(right) {
                         return true;
                     }
@@ -1579,10 +1610,28 @@ fn visit_input_terms(
             Input::Predicate(
                 P::Compatible { left, right, .. }
                 | P::BvUnsignedLe { left, right, .. }
-                | P::BvSignedLe { left, right, .. },
+                | P::BvSignedLe { left, right, .. }
+                | P::RowSubset { left, right, .. }
+                | P::RowDisjoint { left, right, .. },
             ) => {
                 pending.push((Input::Term(left), depth + 1));
                 pending.push((Input::Term(right), depth + 1));
+            }
+            Input::Predicate(P::HasHeadShape { subject, .. }) => {
+                pending.push((Input::Term(subject), depth + 1));
+            }
+            Input::Predicate(P::IntCongruent { .. }) => {}
+            Input::Predicate(P::RowContains { row, label, .. }) => {
+                pending.push((Input::Term(row), depth + 1));
+                match label {
+                    RowLabel::Error(ty) => pending.push((Input::Term(ty), depth + 1)),
+                    RowLabel::Effect(op) => {
+                        if op.arguments.len() > room {
+                            return Err(ProofError::BudgetExhausted);
+                        }
+                        pending.extend(op.arguments.iter().map(|t| (Input::Term(t), depth + 1)));
+                    }
+                }
             }
             Input::Predicate(P::Subtype { sub, sup }) => {
                 pending.push((Input::Term(sub), depth + 1));
@@ -1731,6 +1780,20 @@ fn subterms(term: &Term) -> Vec<&Term> {
             .iter()
             .chain(std::iter::once(subject.as_ref()))
             .collect(),
+        Term::AssociatedValue(proj) => proj
+            .arguments
+            .iter()
+            .chain(std::iter::once(&proj.subject))
+            .collect(),
+        Term::CodeExpr(code) => code
+            .context
+            .iter()
+            .map(|(_, ty)| ty)
+            .chain(std::iter::once(&code.result))
+            .collect(),
+        Term::CodePattern(code) => std::iter::once(&code.subject)
+            .chain(code.context.iter().map(|(_, ty)| ty))
+            .collect(),
         Term::AssociatedTypeCall(call) => call
             .arguments
             .iter()
@@ -1823,6 +1886,15 @@ fn has_bound(term: &Term) -> bool {
         Term::AssociatedType {
             arguments, subject, ..
         } => arguments.iter().any(has_bound) || has_bound(subject),
+        Term::AssociatedValue(proj) => {
+            proj.arguments.iter().any(has_bound) || has_bound(&proj.subject)
+        }
+        Term::CodeExpr(code) => {
+            code.context.iter().any(|(_, ty)| has_bound(ty)) || has_bound(&code.result)
+        }
+        Term::CodePattern(code) => {
+            has_bound(&code.subject) || code.context.iter().any(|(_, ty)| has_bound(ty))
+        }
         Term::AssociatedTypeCall(call) => {
             call.arguments.iter().any(has_bound)
                 || call.call_arguments.iter().any(has_bound)
@@ -2029,11 +2101,19 @@ fn validate_atom_inputs(
                 if term.sort() != Sort::Type {
                     return Err("RowSubset requires Type row terms".into());
                 }
-                if is_scoped_effect_row_term(term) {
-                    return Err(
-                        "RowSubset applies only to unordered error rows, not scoped effect rows"
-                            .into(),
-                    );
+                match query.kind {
+                    RowKind::Error if is_scoped_effect_row_term(term) => {
+                        return Err(
+                            "RowSubset applies only to unordered error rows, not scoped effect rows"
+                                .into(),
+                        );
+                    }
+                    RowKind::Effect if is_error_row_term(term) => {
+                        return Err(
+                            "effect RowSubset applies only to effect rows, not error rows".into(),
+                        );
+                    }
+                    _ => {}
                 }
                 term.check_scope(scope)
                     .map_err(|e| format!("invalid RowSubset row type: {e:?}"))?;
@@ -2044,11 +2124,19 @@ fn validate_atom_inputs(
                 if term.sort() != Sort::Type {
                     return Err("RowDisjoint requires Type row terms".into());
                 }
-                if is_scoped_effect_row_term(term) {
-                    return Err(
-                        "RowDisjoint applies only to unordered error rows, not scoped effect rows"
-                            .into(),
-                    );
+                match query.kind {
+                    RowKind::Error if is_scoped_effect_row_term(term) => {
+                        return Err(
+                            "RowDisjoint applies only to unordered error rows, not scoped effect rows"
+                                .into(),
+                        );
+                    }
+                    RowKind::Effect if is_error_row_term(term) => {
+                        return Err(
+                            "effect RowDisjoint applies only to effect rows, not error rows".into(),
+                        );
+                    }
+                    _ => {}
                 }
                 term.check_scope(scope)
                     .map_err(|e| format!("invalid RowDisjoint row type: {e:?}"))?;
@@ -2754,6 +2842,23 @@ fn same_congruent_head(a: &Term, b: &Term, context: &Context) -> bool {
     {
         // A projection is a query with fixed origin, not an injective constructor.
         return a == b && aa.len() == ba.len();
+    }
+    if let (Term::AssociatedValue(a), Term::AssociatedValue(b)) = (a, b) {
+        return a.origin == b.origin && a.arguments.len() == b.arguments.len();
+    }
+    if let (Term::CodeExpr(a), Term::CodeExpr(b)) = (a, b) {
+        return a.context.len() == b.context.len()
+            && a.context
+                .iter()
+                .zip(&b.context)
+                .all(|((an, _), (bn, _))| an == bn);
+    }
+    if let (Term::CodePattern(a), Term::CodePattern(b)) = (a, b) {
+        return a.context.len() == b.context.len()
+            && a.context
+                .iter()
+                .zip(&b.context)
+                .all(|((an, _), (bn, _))| an == bn);
     }
     if let (Term::AssociatedTypeCall(a), Term::AssociatedTypeCall(b)) = (a, b) {
         return a.origin == b.origin
@@ -3751,7 +3856,7 @@ fn model_atom(
             if !closed_type(&left, nominal) || !closed_type(&right, nominal) {
                 return None;
             }
-            rows::eval_model_row_subset(&left, &right, fuel)
+            rows::eval_model_row_subset(query.kind, &left, &right, fuel)
         }
         Atom::RowDisjoint(query) => {
             let left = substitute_types(&query.left, env, fuel)?;
@@ -3759,7 +3864,7 @@ fn model_atom(
             if !closed_type(&left, nominal) || !closed_type(&right, nominal) {
                 return None;
             }
-            rows::eval_model_row_disjoint(&left, &right, fuel)
+            rows::eval_model_row_disjoint(query.kind, &left, &right, fuel)
         }
         Atom::Kind(query) => {
             // Classification is independent of Tuple elements, but a concrete

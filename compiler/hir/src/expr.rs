@@ -110,6 +110,8 @@ pub enum ExprKind<'hir> {
     Match(&'hir Expr<'hir>, &'hir [PatternArm<'hir>]),
     /// Request/propagate the effects of a computation (`value#`).
     EffectRequest(&'hir Expr<'hir>),
+    /// Await an async effect handle (`expr.await`).
+    Await(&'hir Expr<'hir>),
     /// Install branches around a computation. Branches execute in the outer
     /// effect environment; the computation retains this handler on resumption.
     EffectHandle(&'hir Expr<'hir>, &'hir [PatternArm<'hir>]),

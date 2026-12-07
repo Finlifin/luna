@@ -921,6 +921,7 @@ impl<'a, 'h> Reads<'a, 'h> {
             | H::TacticArgument(value)
             | H::Unary(_, value)
             | H::EffectRequest(value)
+            | H::Await(value)
             | H::Assumes(value)
             | H::Asserts(value)
             | H::Invariant(value)
@@ -1252,7 +1253,8 @@ impl<'a, 'h> Reads<'a, 'h> {
                     }
                 }
             }
-            Pattern::Wild | Pattern::OptionNull | Pattern::Async => {}
+            Pattern::Async(inner) => self.push(Node::Pattern(inner))?,
+            Pattern::Wild | Pattern::OptionNull => {}
             Pattern::Invalid => {
                 return Err(error(pattern.span, "invalid lexical dependency pattern"));
             }

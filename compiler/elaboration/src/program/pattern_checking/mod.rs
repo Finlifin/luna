@@ -804,7 +804,10 @@ impl Checker<'_, '_> {
                     }),
                 })
             }
-            HP::Async => Err(error(pattern.span, "async patterns are not supported")),
+            HP::Async(_) => Err(error(
+                pattern.span,
+                "async patterns are only valid in async effect handlers",
+            )),
             HP::Comptime(_) => Err(error(
                 pattern.span,
                 "comptime patterns are not supported; use `<expr>` for computed pattern constants",

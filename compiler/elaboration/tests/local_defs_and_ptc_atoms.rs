@@ -1620,9 +1620,143 @@ fn all_nine_new_type_predicates_and_enum_variant_admission_work_in_ptc() {
         &ctx,
         &n::TypePredicate::PredicateCall {
             definition: pred_def,
-            arguments: vec![u32_ty],
+            arguments: vec![u32_ty.clone()],
         },
         "A19 PredicateCall unfolded via register_predicate_rule",
+    );
+
+    // A06: HasHeadShape
+    let box_decl = DeclarationId {
+        package: PKG,
+        local: 1001,
+    };
+    let boxed_u32 = Term::Nominal {
+        declaration: box_decl,
+        arguments: vec![u32_ty.clone()],
+    };
+    assert_entailed(
+        &ctx,
+        &n::TypePredicate::HasHeadShape {
+            subject: boxed_u32,
+            head: box_decl,
+        },
+        "A06 HasHeadShape(Box<u32>, Box)",
+    );
+
+    // A13: IntCongruent (12 % 4 == 0)
+    assert_entailed(
+        &ctx,
+        &n::TypePredicate::IntCongruent {
+            term: nir::IntegerTerm::constant(12),
+            remainder: 0,
+            modulus: 4,
+        },
+        "A13 IntCongruent(12, 0, 4)",
+    );
+
+    // A16-A18: RowContains, RowSubset, RowDisjoint (both Error and Effect rows)
+    let err_a = Term::Nominal {
+        declaration: DeclarationId {
+            package: PKG,
+            local: 1010,
+        },
+        arguments: vec![],
+    };
+    let err_b = Term::Nominal {
+        declaration: DeclarationId {
+            package: PKG,
+            local: 1011,
+        },
+        arguments: vec![],
+    };
+    let err_c = Term::Nominal {
+        declaration: DeclarationId {
+            package: PKG,
+            local: 1012,
+        },
+        arguments: vec![],
+    };
+    let row_a = Term::error_result(vec![err_a.clone()], u32_ty.clone());
+    let row_ab = Term::error_result(vec![err_a.clone(), err_b.clone()], u32_ty.clone());
+    let row_c = Term::error_result(vec![err_c.clone()], u32_ty.clone());
+    assert_entailed(
+        &ctx,
+        &n::TypePredicate::RowContains {
+            kind: nir::RowKind::Error,
+            row: row_ab.clone(),
+            label: nir::RowLabel::Error(err_a.clone()),
+        },
+        "A16 RowContains(Error, ![A, B] u32, A)",
+    );
+    assert_entailed(
+        &ctx,
+        &n::TypePredicate::RowSubset {
+            kind: nir::RowKind::Error,
+            left: row_a.clone(),
+            right: row_ab.clone(),
+        },
+        "A17 RowSubset(Error, ![A] u32, ![A, B] u32)",
+    );
+    assert_entailed(
+        &ctx,
+        &n::TypePredicate::RowDisjoint {
+            kind: nir::RowKind::Error,
+            left: row_ab,
+            right: row_c,
+        },
+        "A18 RowDisjoint(Error, ![A, B] u32, ![C] u32)",
+    );
+
+    let op_1 = nir::effects::Operation {
+        declaration: DeclarationId {
+            package: PKG,
+            local: 1020,
+        },
+        arguments: vec![],
+    };
+    let op_2 = nir::effects::Operation {
+        declaration: DeclarationId {
+            package: PKG,
+            local: 1021,
+        },
+        arguments: vec![],
+    };
+    let op_3 = nir::effects::Operation {
+        declaration: DeclarationId {
+            package: PKG,
+            local: 1022,
+        },
+        arguments: vec![],
+    };
+    let eff_1 = Term::computation(vec![op_1.clone()], u32_ty.clone());
+    let eff_12 = Term::computation(vec![op_1.clone(), op_2.clone()], u32_ty.clone());
+    let eff_3 = Term::computation(vec![op_3], u32_ty);
+    assert_entailed(
+        &ctx,
+        &n::TypePredicate::RowContains {
+            kind: nir::RowKind::Effect,
+            row: eff_12.clone(),
+            label: nir::RowLabel::Effect(op_1),
+        },
+        "A16 RowContains(Effect, #[op1, op2] u32, op1)",
+    );
+    assert_entailed(
+        &ctx,
+        &n::TypePredicate::RowSubset {
+            kind: nir::RowKind::Effect,
+            left: eff_1,
+            right: eff_12.clone(),
+        },
+        "A17 RowSubset(Effect, #[op1] u32, #[op1, op2] u32)",
+    );
+    assert_entailed(
+        &ctx,
+        &n::TypePredicate::RowDisjoint {
+            kind: nir::RowKind::Effect,
+            left: eff_12,
+            right: eff_3,
+        },
+        "A18 RowDisjoint(Effect, #[op1, op2] u32, #[op3] u32)",
     );
 }
 

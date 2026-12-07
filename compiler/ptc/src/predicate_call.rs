@@ -324,10 +324,12 @@ fn instantiate_formula(
                 })
             }
             Formula::RowSubset(q) => Formula::RowSubset(RowSubsetQuery {
+                kind: q.kind,
                 left: inst(&q.left)?,
                 right: inst(&q.right)?,
             }),
             Formula::RowDisjoint(q) => Formula::RowDisjoint(RowDisjointQuery {
+                kind: q.kind,
                 left: inst(&q.left)?,
                 right: inst(&q.right)?,
             }),

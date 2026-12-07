@@ -1030,7 +1030,7 @@ fn map_io_err_to_net(err: IoErr) -> NetErr {
 impl TcpStream {
     pub fn read_async(*self, buf: Slice<u8>) -> #NetIoWait !NetErr usize {
         let fd = self.raw_handle.*;
-        NetIoWait.wait_readable(fd)#!;
+        NetIoWait.wait_readable(fd)#.await!;
         self.read(buf) match {
             n! => n,
             error err => error map_io_err_to_net(err),
@@ -1039,7 +1039,7 @@ impl TcpStream {
 
     pub fn write_async(*self, buf: Slice<u8>) -> #NetIoWait !NetErr usize {
         let fd = self.raw_handle.*;
-        NetIoWait.wait_writable(fd)#!;
+        NetIoWait.wait_writable(fd)#.await!;
         self.write(buf) match {
             n! => n,
             error err => error map_io_err_to_net(err),
@@ -1050,7 +1050,7 @@ impl TcpStream {
 impl TcpListener {
     pub fn accept_async(*self) -> #NetIoWait !NetErr Tuple<TcpStream, SocketAddr> {
         let fd = self.raw_handle.*;
-        NetIoWait.wait_readable(fd)#!;
+        NetIoWait.wait_readable(fd)#.await!;
         self.accept()
     }
 }
@@ -1058,13 +1058,13 @@ impl TcpListener {
 impl UdpSocket {
     pub fn recv_from_async(*self, buf: Slice<u8>) -> #NetIoWait !NetErr Tuple<usize, SocketAddr> {
         let fd = self.raw_handle.*;
-        NetIoWait.wait_readable(fd)#!;
+        NetIoWait.wait_readable(fd)#.await!;
         self.recv_from(buf)
     }
 
     pub fn send_to_async(*self, buf: Slice<u8>, addr: SocketAddr) -> #NetIoWait !NetErr usize {
         let fd = self.raw_handle.*;
-        NetIoWait.wait_writable(fd)#!;
+        NetIoWait.wait_writable(fd)#.await!;
         self.send_to(buf, addr)
     }
 }
@@ -1072,7 +1072,7 @@ impl UdpSocket {
 impl UnixStream {
     pub fn read_async(*self, buf: Slice<u8>) -> #NetIoWait !NetErr usize {
         let fd = self.raw_handle.*;
-        NetIoWait.wait_readable(fd)#!;
+        NetIoWait.wait_readable(fd)#.await!;
         self.read(buf) match {
             n! => n,
             error err => error map_io_err_to_net(err),
@@ -1081,7 +1081,7 @@ impl UnixStream {
 
     pub fn write_async(*self, buf: Slice<u8>) -> #NetIoWait !NetErr usize {
         let fd = self.raw_handle.*;
-        NetIoWait.wait_writable(fd)#!;
+        NetIoWait.wait_writable(fd)#.await!;
         self.write(buf) match {
             n! => n,
             error err => error map_io_err_to_net(err),
@@ -1099,7 +1099,7 @@ impl UnixListener {
         quote .allocator: lift *A = DefaultAllocator.default,
     {
         let fd = self.raw_handle.*;
-        NetIoWait.wait_readable(fd)#!;
+        NetIoWait.wait_readable(fd)#.await!;
         self.accept<.A = A, .allocator = allocator>()
     }
 }

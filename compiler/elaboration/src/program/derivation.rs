@@ -1809,6 +1809,7 @@ mod splice_auto {
             | E::Loop(_)
             | E::Match(..)
             | E::EffectRequest(_)
+            | E::Await(_)
             | E::EffectHandle(..)
             | E::Assign(..)
             | E::AssignOp(..)

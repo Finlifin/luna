@@ -361,8 +361,26 @@ impl Checker<'_, '_> {
                     sup: right,
                 }
                 | n::TypePredicate::BvUnsignedLe { left, right, .. }
-                | n::TypePredicate::BvSignedLe { left, right, .. } => {
+                | n::TypePredicate::BvSignedLe { left, right, .. }
+                | n::TypePredicate::RowSubset { left, right, .. }
+                | n::TypePredicate::RowDisjoint { left, right, .. } => {
                     if term_is_open(left) || term_is_open(right) {
+                        return true;
+                    }
+                }
+                n::TypePredicate::HasHeadShape { subject, .. } => {
+                    if term_is_open(subject) {
+                        return true;
+                    }
+                }
+                n::TypePredicate::IntCongruent { .. } => {}
+                n::TypePredicate::RowContains { row, label, .. } => {
+                    if term_is_open(row) {
+                        return true;
+                    }
+                    let mut label_terms = Vec::new();
+                    label.collect_terms(&mut label_terms);
+                    if label_terms.into_iter().any(term_is_open) {
                         return true;
                     }
                 }

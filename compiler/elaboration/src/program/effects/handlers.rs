@@ -204,7 +204,11 @@ impl Checker<'_, '_> {
             let mut comparisons = 100_000usize;
             for arm in arms {
                 self.locals = saved_locals.clone();
-                let hir::pattern::PatternKind::AppTuple(head, fields) = &arm.pat.kind else {
+                let (is_async_arm, inner_pat) = match &arm.pat.kind {
+                    hir::pattern::PatternKind::Async(inner) => (true, *inner),
+                    _ => (false, &arm.pat),
+                };
+                let hir::pattern::PatternKind::AppTuple(head, fields) = &inner_pat.kind else {
                     return Err(error(
                         arm.span,
                         "effect handler requires an operation application pattern",
@@ -279,6 +283,7 @@ impl Checker<'_, '_> {
                         nir::effects::Abi::Direct
                             | nir::effects::Abi::DirectPassing
                             | nir::effects::Abi::Capturing
+                            | nir::effects::Abi::Async
                     ) {
                         return Err(error(
                             arm.span,
@@ -299,6 +304,18 @@ impl Checker<'_, '_> {
                     index
                 };
                 let abi = handlers[index].abi;
+                if abi == nir::effects::Abi::Async && !is_async_arm {
+                    return Err(error(
+                        arm.span,
+                        "async effect handler arm requires `async` pattern",
+                    ));
+                }
+                if abi != nir::effects::Abi::Async && is_async_arm {
+                    return Err(error(
+                        arm.span,
+                        "`async` handler arm requires an `async effect` operation",
+                    ));
+                }
                 let Term::Function { parameters, result } = &handlers[index].signature else {
                     return Err(error(arm.span, "invalid effect signature"));
                 };

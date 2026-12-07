@@ -780,8 +780,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             }
 
             NodeKind::AsyncPattern => {
-                self.emit_invalid_pattern("async patterns are not supported", span);
-                self.make_error_pattern(span)
+                let inner = self.lower_pattern(children[0]);
+                Pattern {
+                    hir_id: self.next_hir_id(),
+                    kind: PatternKind::Async(self.arena.alloc_pattern(inner)),
+                    span,
+                }
             }
 
             other => {
@@ -884,6 +888,7 @@ fn pattern_output_names(pattern: &Pattern<'_>) -> Vec<hir::common::Ident> {
             | PatternKind::OptionSome(inner)
             | PatternKind::ErrorOk(inner)
             | PatternKind::ErrorErr(inner)
+            | PatternKind::Async(inner)
             | PatternKind::Ref(inner) => pending.push(inner),
             PatternKind::List(fields, rest) => {
                 pending.extend(*fields);

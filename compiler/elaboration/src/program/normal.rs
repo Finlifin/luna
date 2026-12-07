@@ -1000,7 +1000,8 @@ impl Checker<'_, '_> {
         if parameters.is_empty()
             || !(self.signatures.contains_key(&owner)
                 || self.interface_signatures.contains_key(&owner)
-                || self.open_functions.contains_key(&owner))
+                || self.open_functions.contains_key(&owner)
+                || self.active_signatures.contains(&owner))
         {
             return None;
         }
@@ -1795,6 +1796,46 @@ impl Checker<'_, '_> {
             }
             K::TypeValue(ty) | K::ComptimeValue(ty) | K::StagedValue(ty) => {
                 copy_observed_term(ty, budget)
+            }
+            K::AssociatedValue {
+                interface,
+                member,
+                subject,
+            } => {
+                let mut open = !self.interfaces_ready
+                    || subject.check_scope(&[]).is_err()
+                    || nir::type_computations::has_rigid_parameters_bounded(
+                        subject,
+                        &mut budget.steps,
+                    )
+                    .map_err(|_| Failure::Steps)?;
+                if !open {
+                    for arg in &interface.arguments {
+                        if arg.check_scope(&[]).is_err()
+                            || nir::type_computations::has_rigid_parameters_bounded(
+                                arg,
+                                &mut budget.steps,
+                            )
+                            .map_err(|_| Failure::Steps)?
+                        {
+                            open = true;
+                            break;
+                        }
+                    }
+                }
+                if !open {
+                    return Err(Failure::Unavailable);
+                }
+                Ok(Term::AssociatedValue(Box::new(
+                    nir::AssociatedValueProjection {
+                        origin: nir::AssociatedTypeOrigin {
+                            interface: interface.declaration,
+                            member: *member,
+                        },
+                        arguments: copy_observed_terms(&interface.arguments, budget)?,
+                        subject: copy_observed_term(subject, budget)?,
+                    },
+                )))
             }
             K::OptionalAbsent if matches!(expr.ty, Term::Optional(_)) => Ok(Term::OptionalValue {
                 ty: Box::new(copy_observed_term(&expr.ty, budget)?),
@@ -2613,26 +2654,60 @@ impl Checker<'_, '_> {
                     (nir::TypeLayoutQuery::FieldOffset, _) => return Err(Failure::Unavailable),
                     _ => (&operand, None),
                 };
-                let value = u128::from(
-                    nir::compute_type_layout_query(self, *query, ty, field, &mut budget.steps)
-                        .map_err(|err| match err {
-                            nir::LayoutError::TargetRequired | nir::LayoutError::Unresolved(_) => {
-                                Failure::Unavailable
+                let result = nir::compute_type_layout_query_value(
+                    self,
+                    *query,
+                    ty,
+                    field,
+                    &mut budget.steps,
+                )
+                .map_err(|err| match err {
+                    nir::LayoutError::TargetRequired | nir::LayoutError::Unresolved(_) => {
+                        Failure::Unavailable
+                    }
+                    nir::LayoutError::BudgetExhausted => Failure::Steps,
+                    _ => Failure::Evaluation(err.to_string()),
+                })?;
+                match result {
+                    nir::TypeLayoutResult::Usize(raw) => {
+                        let value = u128::from(raw);
+                        if let Some(target) = self.target
+                            && target.pointer_bits() < 128
+                            && let Some(limit) = 1u128.checked_shl(target.pointer_bits())
+                            && value >= limit
+                        {
+                            return Err(Failure::Evaluation(
+                                "layout size overflows target usize".into(),
+                            ));
+                        }
+                        Ok(Term::Integer(comptime_runtime::Integer::from_u128(value)))
+                    }
+                    nir::TypeLayoutResult::Bool(flag) => Ok(Term::Bool(flag)),
+                    nir::TypeLayoutResult::OptionalUsize(opt) => {
+                        let inner = match opt {
+                            Some(raw) => {
+                                let value = u128::from(raw);
+                                if let Some(target) = self.target
+                                    && target.pointer_bits() < 128
+                                    && let Some(limit) = 1u128.checked_shl(target.pointer_bits())
+                                    && value >= limit
+                                {
+                                    return Err(Failure::Evaluation(
+                                        "layout offset overflows target usize".into(),
+                                    ));
+                                }
+                                Some(Box::new(Term::Integer(
+                                    comptime_runtime::Integer::from_u128(value),
+                                )))
                             }
-                            nir::LayoutError::BudgetExhausted => Failure::Steps,
-                            _ => Failure::Evaluation(err.to_string()),
-                        })?,
-                );
-                if let Some(target) = self.target
-                    && target.pointer_bits() < 128
-                    && let Some(limit) = 1u128.checked_shl(target.pointer_bits())
-                    && value >= limit
-                {
-                    return Err(Failure::Evaluation(
-                        "layout size overflows target usize".into(),
-                    ));
+                            None => None,
+                        };
+                        Ok(Term::OptionalValue {
+                            ty: Box::new(Term::Optional(Box::new(p(P::Usize)))),
+                            value: inner,
+                        })
+                    }
                 }
-                Ok(Term::Integer(comptime_runtime::Integer::from_u128(value)))
             }
             K::ReadPointer(pointer) => {
                 let K::AddressOf(place) = &pointer.kind else {
@@ -3635,6 +3710,33 @@ impl nir::LayoutWorld for Checker<'_, '_> {
 
     fn is_list_head(&self, head: DeclarationId) -> bool {
         self.protocols.meta_list == Some(head)
+    }
+
+    fn nominal_implements_drop(
+        &self,
+        ty: &Term,
+        fuel: &mut usize,
+    ) -> Result<Option<bool>, nir::LayoutError> {
+        *fuel = fuel
+            .checked_sub(1)
+            .ok_or(nir::LayoutError::BudgetExhausted)?;
+        let Some(drop_id) = self.protocols.drop else {
+            return Ok(Some(false));
+        };
+        let instance = n::InterfaceInstance {
+            declaration: drop_id,
+            arguments: vec![],
+        };
+        if self.symbolic_interface_evidence(ty, &instance).ok() == Some(true) {
+            return Ok(Some(true));
+        }
+        match self.resolve_trait_capability(&instance, ty, crate::ptc::Budget::default()) {
+            Ok(res) => Ok(Some(matches!(
+                res.selection,
+                crate::implementation::Selection::Selected(_)
+            ))),
+            Err(_) => Ok(None),
+        }
     }
 
     fn nominal_kind(&self, ty: &Term) -> Option<nir::NominalKind> {

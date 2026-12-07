@@ -1058,6 +1058,7 @@ impl<'s, 'h> DraftSubst<'s, 'h> {
             E::InlineControl(e) => E::InlineControl(self.rewrite_expr(e, d)?),
             E::Defer(e) => E::Defer(self.rewrite_expr(e, d)?),
             E::EffectRequest(e) => E::EffectRequest(self.rewrite_expr(e, d)?),
+            E::Await(e) => E::Await(self.rewrite_expr(e, d)?),
             E::ErrorNew(e) => E::ErrorNew(self.rewrite_expr(e, d)?),
             E::ErrorPropagate(e) => E::ErrorPropagate(self.rewrite_expr(e, d)?),
             E::OptionPropagate(e) => E::OptionPropagate(self.rewrite_expr(e, d)?),

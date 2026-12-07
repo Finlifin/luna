@@ -31,6 +31,11 @@ impl Interpreter<'_> {
             | P::Subtype { .. }
             | P::BvUnsignedLe { .. }
             | P::BvSignedLe { .. }
+            | P::HasHeadShape { .. }
+            | P::IntCongruent { .. }
+            | P::RowContains { .. }
+            | P::RowSubset { .. }
+            | P::RowDisjoint { .. }
             | P::PredicateCall { .. }
             | P::Trait(_) => {
                 return Ok(None);
@@ -67,6 +72,11 @@ impl Interpreter<'_> {
                 | P::Subtype { .. }
                 | P::BvUnsignedLe { .. }
                 | P::BvSignedLe { .. }
+                | P::HasHeadShape { .. }
+                | P::IntCongruent { .. }
+                | P::RowContains { .. }
+                | P::RowSubset { .. }
+                | P::RowDisjoint { .. }
                 | P::PredicateCall { .. }
                 | P::Trait(_) => {}
             }
@@ -140,6 +150,11 @@ impl Interpreter<'_> {
             | P::Subtype { .. }
             | P::BvUnsignedLe { .. }
             | P::BvSignedLe { .. }
+            | P::HasHeadShape { .. }
+            | P::IntCongruent { .. }
+            | P::RowContains { .. }
+            | P::RowSubset { .. }
+            | P::RowDisjoint { .. }
             | P::PredicateCall { .. } => {
                 self.charge_copy_work(None, |fuel| {
                     nir::copy_budget::charge_predicate_substitution(predicate, &[], &[], fuel)

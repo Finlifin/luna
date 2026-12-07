@@ -41,12 +41,34 @@ impl Checker<'_, '_> {
         };
         let value = self.expr(literal, Some(&source_type))?;
         let comptime = !self.runtime_value_context() && !self.in_code_body;
-        let has_comptime_method = self.checked_traits.by_id(protocol).is_some_and(|contract| {
-            contract
-                .methods
-                .iter()
-                .any(|m| m.name == "comptime_literal_into")
-        });
+        let has_comptime_method = self
+            .checked_traits
+            .by_id(protocol)
+            .map(|contract| {
+                contract
+                    .methods
+                    .iter()
+                    .any(|m| m.name == "comptime_literal_into")
+            })
+            .unwrap_or_else(|| {
+                self.source_declarations
+                    .owner(protocol)
+                    .and_then(|owner| self.package.item(owner))
+                    .is_some_and(|item| match &item.kind {
+                        ItemKind::Trait(def) => def.items.iter().any(|member| {
+                            self.package.item(*member).is_some_and(|m| {
+                                m.ident.name.as_str() == "comptime_literal_into"
+                                    && matches!(
+                                        m.kind,
+                                        ItemKind::Fn(..)
+                                            | ItemKind::Case(..)
+                                            | ItemKind::FnDeclaration(_)
+                                    )
+                            })
+                        }),
+                        _ => false,
+                    })
+            });
         let method_name = if comptime && has_comptime_method {
             "comptime_literal_into"
         } else {

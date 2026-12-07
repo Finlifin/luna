@@ -1,6 +1,8 @@
 use List;
 use ast_impl.span.SourceSpan;
+use bindings;
 use builtin.{Integer, Symbol, Type, bool, str}
+use builtin.compiler.{tuple_elem, tuple_len}
 use reflection_impl.structure.{
     AttributeInfo,
     ReflectErr,
@@ -498,7 +500,28 @@ pub pure comptime fn reflect_tuple(subject: Type) -> !ReflectErr TupleInfo {
     if not Type.predicates.is_tuple(subject) {
         return error ReflectErr.NotTuple;
     }
-    error ReflectErr.OpaqueTypeNotInspectable
+    let len = tuple_len(subject) match {
+        n? => bindings.from_usize(n),
+        null => {
+            return error ReflectErr.OpaqueTypeNotInspectable;
+        },
+    };
+    var elems: List<Type> = [];
+    inline for index in 0..len {
+        let elem = tuple_elem(subject, bindings.to_usize(index)) match {
+            t? => t,
+            null => {
+                return error ReflectErr.OpaqueTypeNotInspectable;
+            },
+        };
+        elems.append(elem);
+    }
+    TupleInfo {
+        raw_subject: subject,
+        raw_elements: elems,
+        raw_length: len,
+        raw_span: SourceSpan.synthetic(),
+    }
 }
 
 pub pure comptime fn reflect_function(subject: Type) -> !ReflectErr FunctionInfo {

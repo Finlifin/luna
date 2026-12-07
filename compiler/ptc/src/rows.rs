@@ -6,37 +6,8 @@
 use super::*;
 use crate::effects::Relation;
 use nir::effects::Operation;
+pub use nir::{RowKind, RowLabel};
 use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RowKind {
-    Error,
-    Effect,
-}
-
-impl fmt::Display for RowKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Error => "error",
-            Self::Effect => "effect",
-        })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum RowLabel {
-    Error(Term),
-    Effect(Operation),
-}
-
-impl fmt::Display for RowLabel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Error(ty) => ty.fmt(f),
-            Self::Effect(op) => op.fmt(f),
-        }
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RowContainsQuery {
@@ -57,25 +28,31 @@ impl fmt::Display for RowContainsQuery {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RowSubsetQuery {
+    pub kind: RowKind,
     pub left: Term,
     pub right: Term,
 }
 
 impl fmt::Display for RowSubsetQuery {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "(row-subset error {} {})", self.left, self.right)
+        write!(f, "(row-subset {} {} {})", self.kind, self.left, self.right)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RowDisjointQuery {
+    pub kind: RowKind,
     pub left: Term,
     pub right: Term,
 }
 
 impl fmt::Display for RowDisjointQuery {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "(row-disjoint error {} {})", self.left, self.right)
+        write!(
+            f,
+            "(row-disjoint {} {} {})",
+            self.kind, self.left, self.right
+        )
     }
 }
 
@@ -87,6 +64,7 @@ struct ErrorRowSummary {
 
 struct EffectRowSummary<'a> {
     operations: Vec<&'a Operation>,
+    tail_root: usize,
     tail_closed: bool,
 }
 
@@ -144,31 +122,51 @@ pub(super) fn eval_model_row_contains(
 }
 
 pub(super) fn eval_model_row_subset(
+    kind: RowKind,
     left: &Term,
     right: &Term,
     fuel: &std::cell::Cell<usize>,
 ) -> Option<bool> {
-    let left_labels = closed_error_labels(left, fuel)?;
-    let right_labels = closed_error_labels(right, fuel)?;
-    Some(
-        left_labels
-            .iter()
-            .all(|l| right_labels.iter().any(|r| r == l)),
-    )
+    match kind {
+        RowKind::Error => {
+            let left_labels = closed_error_labels(left, fuel)?;
+            let right_labels = closed_error_labels(right, fuel)?;
+            Some(
+                left_labels
+                    .iter()
+                    .all(|l| right_labels.iter().any(|r| r == l)),
+            )
+        }
+        RowKind::Effect => {
+            let left_ops = closed_effect_operations(left, fuel)?;
+            let right_ops = closed_effect_operations(right, fuel)?;
+            Some(left_ops.iter().all(|l| right_ops.iter().any(|r| r == l)))
+        }
+    }
 }
 
 pub(super) fn eval_model_row_disjoint(
+    kind: RowKind,
     left: &Term,
     right: &Term,
     fuel: &std::cell::Cell<usize>,
 ) -> Option<bool> {
-    let left_labels = closed_error_labels(left, fuel)?;
-    let right_labels = closed_error_labels(right, fuel)?;
-    Some(
-        left_labels
-            .iter()
-            .all(|l| right_labels.iter().all(|r| r != l)),
-    )
+    match kind {
+        RowKind::Error => {
+            let left_labels = closed_error_labels(left, fuel)?;
+            let right_labels = closed_error_labels(right, fuel)?;
+            Some(
+                left_labels
+                    .iter()
+                    .all(|l| right_labels.iter().all(|r| r != l)),
+            )
+        }
+        RowKind::Effect => {
+            let left_ops = closed_effect_operations(left, fuel)?;
+            let right_ops = closed_effect_operations(right, fuel)?;
+            Some(left_ops.iter().all(|l| right_ops.iter().all(|r| r != l)))
+        }
+    }
 }
 
 impl<'a> Search<'a> {
@@ -257,6 +255,7 @@ impl<'a> Search<'a> {
         let tail_closed = self.is_closed_non_effect_class(tail_root, classes)?;
         Ok(Some(EffectRowSummary {
             operations,
+            tail_root,
             tail_closed,
         }))
     }
@@ -323,6 +322,37 @@ impl<'a> Search<'a> {
         if classes.root(left_id) == classes.root(right_id) {
             return Ok(Some(true));
         }
+        if query.kind == RowKind::Effect {
+            let (Some(left), Some(right)) = (
+                self.effect_row_summary(left_id, classes)?,
+                self.effect_row_summary(right_id, classes)?,
+            ) else {
+                return Ok(None);
+            };
+            let mut all_present = left.tail_closed || left.tail_root == right.tail_root;
+            for l_op in &left.operations {
+                let mut matched = false;
+                let mut all_diff = true;
+                for r_op in &right.operations {
+                    match self.operation_relation(l_op, r_op, classes, assignment)? {
+                        Relation::Same => {
+                            matched = true;
+                            all_diff = false;
+                            break;
+                        }
+                        Relation::Pending => all_diff = false,
+                        Relation::Different => {}
+                    }
+                }
+                if !matched {
+                    all_present = false;
+                    if right.tail_closed && all_diff {
+                        return Ok(Some(false));
+                    }
+                }
+            }
+            return Ok(all_present.then_some(true));
+        }
         let (Some(left), Some(right)) = (
             self.error_row_summary(left_id, classes)?,
             self.error_row_summary(right_id, classes)?,
@@ -368,6 +398,33 @@ impl<'a> Search<'a> {
     ) -> Result<Option<bool>, UnknownReason> {
         let left_id = self.terms.ids[&query.left];
         let right_id = self.terms.ids[&query.right];
+        if query.kind == RowKind::Effect {
+            let (Some(left), Some(right)) = (
+                self.effect_row_summary(left_id, classes)?,
+                self.effect_row_summary(right_id, classes)?,
+            ) else {
+                return Ok(None);
+            };
+            let mut all_diff = true;
+            for l_op in &left.operations {
+                for r_op in &right.operations {
+                    match self.operation_relation(l_op, r_op, classes, assignment)? {
+                        Relation::Same => return Ok(Some(false)),
+                        Relation::Pending => all_diff = false,
+                        Relation::Different => {}
+                    }
+                }
+            }
+            if (left.tail_closed && left.operations.is_empty())
+                || (right.tail_closed && right.operations.is_empty())
+            {
+                return Ok(Some(true));
+            }
+            if !left.tail_closed || !right.tail_closed || !all_diff {
+                return Ok(None);
+            }
+            return Ok(Some(true));
+        }
         let (Some(left), Some(right)) = (
             self.error_row_summary(left_id, classes)?,
             self.error_row_summary(right_id, classes)?,
@@ -438,12 +495,14 @@ impl<'a> Search<'a> {
                     {
                         return Ok(false);
                     }
-                    let l = classes.root(self.terms.ids[&query.left]);
-                    let r = classes.root(self.terms.ids[&query.right]);
-                    if truth {
-                        subsets_true.push((l, r));
-                    } else {
-                        subsets_false.push((l, r));
+                    if query.kind == RowKind::Error {
+                        let l = classes.root(self.terms.ids[&query.left]);
+                        let r = classes.root(self.terms.ids[&query.right]);
+                        if truth {
+                            subsets_true.push((l, r));
+                        } else {
+                            subsets_false.push((l, r));
+                        }
                     }
                 }
                 Atom::RowDisjoint(query) => {
@@ -452,9 +511,11 @@ impl<'a> Search<'a> {
                     {
                         return Ok(false);
                     }
-                    let l = classes.root(self.terms.ids[&query.left]);
-                    let r = classes.root(self.terms.ids[&query.right]);
-                    disjoints.push((l, r, truth));
+                    if query.kind == RowKind::Error {
+                        let l = classes.root(self.terms.ids[&query.left]);
+                        let r = classes.root(self.terms.ids[&query.right]);
+                        disjoints.push((l, r, truth));
+                    }
                 }
                 _ => {}
             }

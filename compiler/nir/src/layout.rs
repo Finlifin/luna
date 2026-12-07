@@ -21,16 +21,41 @@ pub enum TypeLayoutQuery {
     StrideOf,
     BitWidthOf,
     FieldOffset,
+    VariantTagOffset,
+    HasNiche,
+    NeedsDrop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TypeLayoutResult {
+    Usize(u64),
+    Bool(bool),
+    OptionalUsize(Option<u64>),
 }
 
 impl TypeLayoutQuery {
+    pub fn return_type(self) -> Term {
+        match self {
+            Self::SizeOf
+            | Self::AlignOf
+            | Self::StrideOf
+            | Self::BitWidthOf
+            | Self::FieldOffset => Term::Primitive(Primitive::Usize),
+            Self::HasNiche | Self::NeedsDrop => Term::Primitive(Primitive::Bool),
+            Self::VariantTagOffset => Term::Optional(Box::new(Term::Primitive(Primitive::Usize))),
+        }
+    }
+
     pub fn select(self, layout: TypeLayout) -> Result<u64, LayoutError> {
         match self {
             Self::SizeOf => Ok(layout.size),
             Self::AlignOf => Ok(layout.align),
             Self::StrideOf => align_up(layout.size, layout.align),
             Self::BitWidthOf => layout.size.checked_mul(8).ok_or(LayoutError::Overflow),
-            Self::FieldOffset => Err(LayoutError::Overflow),
+            Self::FieldOffset
+            | Self::VariantTagOffset
+            | Self::HasNiche
+            | Self::NeedsDrop => Err(LayoutError::Overflow),
         }
     }
 }
@@ -43,6 +68,9 @@ impl fmt::Display for TypeLayoutQuery {
             Self::StrideOf => "stride-of",
             Self::BitWidthOf => "bit-width-of",
             Self::FieldOffset => "field-offset",
+            Self::VariantTagOffset => "variant-tag-offset",
+            Self::HasNiche => "has-niche",
+            Self::NeedsDrop => "needs-drop",
         })
     }
 }
@@ -481,6 +509,36 @@ pub fn compute_type_layout_query(
                 return Err(LayoutError::Unsupported(ty.clone()));
             };
             compute_field_offset(world, ty, field, fuel)
+        }
+        TypeLayoutQuery::VariantTagOffset
+        | TypeLayoutQuery::HasNiche
+        | TypeLayoutQuery::NeedsDrop => Err(LayoutError::Unsupported(ty.clone())),
+    }
+}
+
+pub fn compute_type_layout_query_value(
+    world: &impl LayoutWorld,
+    query: TypeLayoutQuery,
+    ty: &Term,
+    field: Option<&str>,
+    fuel: &mut usize,
+) -> Result<TypeLayoutResult, LayoutError> {
+    match query {
+        TypeLayoutQuery::SizeOf
+        | TypeLayoutQuery::AlignOf
+        | TypeLayoutQuery::StrideOf
+        | TypeLayoutQuery::BitWidthOf
+        | TypeLayoutQuery::FieldOffset => {
+            compute_type_layout_query(world, query, ty, field, fuel).map(TypeLayoutResult::Usize)
+        }
+        TypeLayoutQuery::VariantTagOffset => {
+            compute_variant_tag_offset(world, ty, fuel).map(TypeLayoutResult::OptionalUsize)
+        }
+        TypeLayoutQuery::HasNiche => {
+            compute_has_niche(world, ty, fuel).map(TypeLayoutResult::Bool)
+        }
+        TypeLayoutQuery::NeedsDrop => {
+            compute_needs_drop(world, ty, fuel).map(TypeLayoutResult::Bool)
         }
     }
 }
@@ -2207,7 +2265,9 @@ fn layout_with_niche_at(
         | Term::TupleAppend { .. }
         | Term::ContextualClosure { .. }
         | Term::ClosureContextValue(_) => Err(LayoutError::Unresolved(ty.clone())),
-        Term::ClosureContextType => Err(LayoutError::ComptimeOnly(ty.clone())),
+        Term::ClosureContextType | Term::CodeExpr(_) | Term::CodePattern(_) => {
+            Err(LayoutError::ComptimeOnly(ty.clone()))
+        }
         _ => Err(LayoutError::Unsupported(ty.clone())),
     }
 }
@@ -2422,6 +2482,8 @@ fn bit_packed_field_info_at(
             Err(BitPackedError::Layout(LayoutError::Unresolved(ty.clone())))
         }
         Term::ClosureContextType
+        | Term::CodeExpr(_)
+        | Term::CodePattern(_)
         | Term::ClosureValue { .. }
         | Term::EffectRowType
         | Term::ErrorRowType

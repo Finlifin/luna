@@ -1008,6 +1008,14 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     span,
                 }
             }
+            NodeKind::Await => {
+                let inner = self.lower_expr(ctx, children[0]);
+                Expr {
+                    hir_id: self.next_hir_id(),
+                    kind: ExprKind::Await(self.arena.alloc_expr(inner)),
+                    span,
+                }
+            }
             NodeKind::EffectElimination => {
                 // Reuse lexical pattern binding, not match evaluation semantics.
                 let computation = self.lower_expr(ctx, children[0]);
@@ -3186,6 +3194,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             | PatternKind::OptionSome(pattern)
             | PatternKind::ErrorOk(pattern)
             | PatternKind::ErrorErr(pattern)
+            | PatternKind::Async(pattern)
             | PatternKind::Ref(pattern) => self.bind_arm_pattern_inner(children[0], pattern, seen),
             PatternKind::Binding(_, name, inner) => {
                 if let Some(inner) = inner {

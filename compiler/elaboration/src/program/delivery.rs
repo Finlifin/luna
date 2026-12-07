@@ -103,6 +103,7 @@ impl Checker<'_, '_> {
             | H::When(_)
             | H::Return(_)
             | H::EffectRequest(_)
+            | H::Await(_)
             | H::ErrorHandle { .. }
             | H::EffectHandle(..) => TagInput::Whole,
             _ => {

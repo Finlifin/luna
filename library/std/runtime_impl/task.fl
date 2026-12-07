@@ -405,7 +405,7 @@ where
 
     pub fn wait(self) -> #AsyncCore !TaskErr T {
         while not self.ref.is_ready() {
-            AsyncCore.await_future_raw(self.ref.raw_addr())#!;
+            AsyncCore.await_future_raw(self.ref.raw_addr())#.await!;
         }
         self.try_take() match {
             res? => res,
@@ -624,13 +624,11 @@ where
 }
 
 pub fn yield_now() -> #AsyncCore !TaskErr void {
-    -- HOOK(async lowering): append `.await` once `async effect` returns `Future<Y>`.
-    AsyncCore.yield_now()#
+    AsyncCore.yield_now()#.await
 }
 
 pub fn sleep(duration: Duration) -> #AsyncCore ![CancelErr, TaskErr] void {
-    -- HOOK(async lowering): append `.await` once `async effect` returns `Future<Y>`.
-    AsyncCore.sleep_for(duration)#
+    AsyncCore.sleep_for(duration)#.await
 }
 
 pub fn join_pair(
@@ -708,7 +706,7 @@ where
                 val,
             );
         }
-        AsyncCore.yield_now()# match {
+        AsyncCore.yield_now()#.await match {
             _! => {},
             error err => {
                 return Select2<L, R, .AL = AL, .alloc_l = alloc_l, .AR = AR, .alloc_r = alloc_r>.first(

@@ -158,19 +158,37 @@ impl<'world> World<'world> {
         if interface.arguments.len() != contract.type_parameters.len() {
             return Err("associated value interface argument count mismatch".into());
         }
-        let member = contract
+        let (raw_member_ty, member_phase) = if let Some(member) = contract
             .associated
             .iter()
             .find(|member| member.declaration == member_id)
-            .ok_or("associated value member does not belong to its interface")?;
+        {
+            (member.ty.clone(), member.phase)
+        } else if matches!(access, Access::TypeCallProjection(_))
+            && let Some(method) = contract
+                .methods
+                .iter()
+                .find(|method| method.declaration == member_id)
+        {
+            (
+                method
+                    .signature
+                    .ordinary()
+                    .map_err(|e| e.to_string())?
+                    .clone(),
+                method.phase,
+            )
+        } else {
+            return Err("associated value member does not belong to its interface".into());
+        };
         let parameters = contract.binders_with_self_checked(&mut budget.steps)?;
         let inputs: Vec<_> = std::iter::once(subject.clone())
             .chain(interface.arguments.iter().cloned())
             .collect();
-        charge_projection_substitution(&member.ty, &parameters, &inputs, &mut budget.steps)?;
+        charge_projection_substitution(&raw_member_ty, &parameters, &inputs, &mut budget.steps)?;
         let substitution =
             contract.input_substitution(&inputs, self.context.scope(), &mut budget.steps)?;
-        let member_type = substitution.instantiate_bounded(&member.ty, &mut budget.steps)?;
+        let member_type = substitution.instantiate_bounded(&raw_member_ty, &mut budget.steps)?;
         match access {
             Access::TypeProjection => {
                 if member_type != Term::Primitive(Primitive::Type) {
@@ -228,7 +246,7 @@ impl<'world> World<'world> {
                 break (slot, row);
             }
         };
-        if member.phase == nir::program::TraitPhase::Comptime && !implementation.phases.comptime {
+        if member_phase == nir::program::TraitPhase::Comptime && !implementation.phases.comptime {
             return Err("selected implementation lacks comptime trait phase".into());
         }
         Ok(SelectedAssociatedMember {
