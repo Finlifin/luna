@@ -224,8 +224,12 @@ impl Default for Toolchain {
                 .unwrap_or_else(|| "cc".into())
                 .into(),
             target_triple: None,
-            target_cpu: None,
-            target_attrs: None,
+            target_cpu: std::env::var("LUNA_TARGET_CPU")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            target_attrs: std::env::var("LUNA_TARGET_ATTRS")
+                .ok()
+                .filter(|s| !s.is_empty()),
         }
     }
 }
@@ -988,8 +992,116 @@ impl Toolchain {
         Ok(())
     }
 
+    fn is_implicit_native_host(&self) -> bool {
+        self.target_triple.is_none() && self.target_cpu.is_none() && self.target_attrs.is_none()
+    }
+
+    /// Detect the native host CPU name and LLVM feature string via libLLVM C-API
+    /// (when loaded) or `/proc/cpuinfo` fallback on Linux.
+    pub(crate) fn host_cpu_and_features(&self) -> (Option<String>, Option<String>) {
+        static HOST_CPU_CACHE: OnceLock<(Option<String>, Option<String>)> = OnceLock::new();
+        // Fast path for default toolchain when C-API is enabled.
+        if std::env::var_os("LUNA_LLVM_CLI_ONLY").is_none() {
+            return HOST_CPU_CACHE
+                .get_or_init(|| {
+                    if let Ok(directory) = self.directory()
+                        && let Some(capi) = self.in_process_engine(&directory)
+                    {
+                        let cpu = capi.host_cpu_name();
+                        let feats = capi.host_cpu_features();
+                        if cpu.is_some() || feats.is_some() {
+                            return (cpu, feats);
+                        }
+                    }
+                    (Some("native".to_owned()), linux_proc_cpuinfo_llvm_attrs())
+                })
+                .clone();
+        }
+        (Some("native".to_owned()), linux_proc_cpuinfo_llvm_attrs())
+    }
+
+    /// Resolve effective `(cpu, attrs)` for LLVM C-API `TargetMachine` creation.
+    /// Cross-target and explicit CPU/attr configurations are preserved verbatim;
+    /// implicit native host builds (and explicit `target_cpu = "native"`) receive
+    /// the detected host CPU and feature set so AVX2/AVX-512/BMI2/PCLMUL lower cleanly.
+    pub(crate) fn effective_capi_cpu_and_attrs(
+        &self,
+        capi: &llvm_capi::LlvmCapi,
+    ) -> (Option<String>, Option<String>) {
+        if self.is_implicit_native_host() {
+            return (capi.host_cpu_name(), capi.host_cpu_features());
+        }
+        if self.target_cpu.as_deref() == Some("native") && self.target_triple.is_none() {
+            let cpu = capi.host_cpu_name();
+            let attrs = self
+                .target_attrs
+                .clone()
+                .or_else(|| capi.host_cpu_features());
+            return (cpu, attrs);
+        }
+        (self.target_cpu.clone(), self.target_attrs.clone())
+    }
+
+    /// Effective `(cpu, attrs)` used for binary cache key discrimination.
+    pub(crate) fn effective_cache_cpu_and_attrs(&self) -> (Option<String>, Option<String>) {
+        if self.is_implicit_native_host()
+            || (self.target_cpu.as_deref() == Some("native") && self.target_triple.is_none())
+        {
+            let (cpu, feats) = self.host_cpu_and_features();
+            let attrs = self.target_attrs.clone().or(feats);
+            return (cpu, attrs);
+        }
+        (self.target_cpu.clone(), self.target_attrs.clone())
+    }
+
+    /// Construct the host pipeline's `build.target` snapshot (arch, os, pointer layout,
+    /// and detected host CPU features) for native compilation.
+    pub fn native_build_target(&self) -> Result<elaboration::program::build_context::Target, String> {
+        let layout_info = self.target_layout()?;
+        let semantic_layout = layout_info.semantic_target()?;
+        let triple_info = TargetTripleInfo::parse(&layout_info.triple);
+        let arch = match triple_info.arch {
+            "amd64" => "x86_64".to_owned(),
+            "arm64" => "aarch64".to_owned(),
+            other if !other.is_empty() => other.to_owned(),
+            _ => std::env::consts::ARCH.to_owned(),
+        };
+        let os = if triple_info.is_linux {
+            "linux".to_owned()
+        } else if triple_info.is_windows {
+            "windows".to_owned()
+        } else if layout_info.triple.contains("darwin") || layout_info.triple.contains("macos") {
+            "macos".to_owned()
+        } else {
+            std::env::consts::OS.to_owned()
+        };
+        let mut features = std::collections::BTreeMap::new();
+        if self.target_triple.is_none() {
+            let (_, llvm_feats) = self.host_cpu_and_features();
+            if let Some(ref feat_str) = llvm_feats {
+                populate_build_features_from_llvm_attrs(feat_str, &mut features);
+            }
+            if features.is_empty() {
+                populate_build_features_from_linux_cpuinfo(&mut features);
+            }
+        }
+        if let Some(ref explicit_attrs) = self.target_attrs {
+            populate_build_features_from_llvm_attrs(explicit_attrs, &mut features);
+        }
+        Ok(elaboration::program::build_context::Target {
+            arch,
+            os,
+            layout: semantic_layout,
+            features,
+        })
+    }
+
     fn append_target_flags(&self, args: &mut Vec<OsString>, triple: &str) -> Result<(), String> {
         args.push(format!("-mtriple={triple}").into());
+        if self.is_implicit_native_host() {
+            args.push("-mcpu=native".into());
+            return Ok(());
+        }
         if let Some(cpu) = &self.target_cpu {
             Self::validate_tool_flag_value(cpu, "CPU")?;
             args.push(format!("-mcpu={cpu}").into());
@@ -1139,11 +1251,12 @@ impl Toolchain {
         if let Some(capi) = self.in_process_engine(&directory) {
             self.validate_target_options()?;
             let target = self.target_layout_in(&directory)?;
+            let (cpu, attrs) = self.effective_capi_cpu_and_attrs(capi);
             return capi.optimized_ir(
                 ir,
                 &target,
-                self.target_cpu.as_deref(),
-                self.target_attrs.as_deref(),
+                cpu.as_deref(),
+                attrs.as_deref(),
                 self.optimization,
             );
         }
@@ -1191,11 +1304,12 @@ impl Toolchain {
         if let Some(capi) = self.in_process_engine(&directory) {
             self.validate_target_options()?;
             let target = self.target_layout_in(&directory)?;
+            let (cpu, attrs) = self.effective_capi_cpu_and_attrs(capi);
             return capi.bitcode(
                 ir,
                 &target,
-                self.target_cpu.as_deref(),
-                self.target_attrs.as_deref(),
+                cpu.as_deref(),
+                attrs.as_deref(),
                 self.optimization,
             );
         }
@@ -1257,11 +1371,12 @@ impl Toolchain {
         if let Some(capi) = self.in_process_engine(&directory) {
             self.validate_target_options()?;
             let target = self.target_layout_in(&directory)?;
+            let (cpu, attrs) = self.effective_capi_cpu_and_attrs(capi);
             return capi.assembly(
                 ir,
                 &target,
-                self.target_cpu.as_deref(),
-                self.target_attrs.as_deref(),
+                cpu.as_deref(),
+                attrs.as_deref(),
                 self.optimization,
             );
         }
@@ -1275,11 +1390,12 @@ impl Toolchain {
         if let Some(capi) = self.in_process_engine(&directory) {
             self.validate_target_options()?;
             let target = self.target_layout_in(&directory)?;
+            let (cpu, attrs) = self.effective_capi_cpu_and_attrs(capi);
             return capi.object(
                 ir,
                 &target,
-                self.target_cpu.as_deref(),
-                self.target_attrs.as_deref(),
+                cpu.as_deref(),
+                attrs.as_deref(),
                 self.optimization,
             );
         }
@@ -1293,11 +1409,12 @@ impl Toolchain {
         let object = if let Some(capi) = self.in_process_engine(&directory) {
             self.validate_target_options()?;
             let target = self.target_layout_in(&directory)?;
+            let (cpu, attrs) = self.effective_capi_cpu_and_attrs(capi);
             let obj_bytes = capi.object(
                 ir,
                 &target,
-                self.target_cpu.as_deref(),
-                self.target_attrs.as_deref(),
+                cpu.as_deref(),
+                attrs.as_deref(),
                 self.optimization,
             )?;
             let obj_path = work.0.join("module.o");
@@ -1341,6 +1458,137 @@ impl Toolchain {
         let executable = self.compile_executable_in(ir, &work)?;
         std::fs::read(executable).map_err(|e| format!("cannot read linked executable: {e}"))
     }
+}
+
+fn insert_normalized_feature(
+    features: &mut std::collections::BTreeMap<String, bool>,
+    raw_name: &str,
+    enabled: bool,
+) {
+    let normalized = raw_name.trim().replace('.', "_").replace('-', "_");
+    if normalized.is_empty() {
+        return;
+    }
+    features.insert(normalized.clone(), enabled);
+    // Keep LLVM and Linux/Flurry feature aliases in sync.
+    match normalized.as_str() {
+        "pclmul" => {
+            features.insert("pclmulqdq".into(), enabled);
+        }
+        "pclmulqdq" => {
+            features.insert("pclmul".into(), enabled);
+        }
+        "bmi" => {
+            features.insert("bmi1".into(), enabled);
+        }
+        "bmi1" => {
+            features.insert("bmi".into(), enabled);
+        }
+        _ => {}
+    }
+}
+
+fn populate_build_features_from_llvm_attrs(
+    attrs: &str,
+    features: &mut std::collections::BTreeMap<String, bool>,
+) {
+    for token in attrs.split(',') {
+        let token = token.trim();
+        if let Some(name) = token.strip_prefix('+') {
+            insert_normalized_feature(features, name, true);
+        } else if let Some(name) = token.strip_prefix('-') {
+            insert_normalized_feature(features, name, false);
+        }
+    }
+}
+
+fn read_linux_cpuinfo_flags() -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") else {
+        return Vec::new();
+    };
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed
+            .strip_prefix("flags")
+            .or_else(|| trimmed.strip_prefix("Features"))
+        {
+            if let Some((_, rhs)) = rest.split_once(':') {
+                return rhs.split_whitespace().map(str::to_owned).collect();
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn populate_build_features_from_linux_cpuinfo(
+    features: &mut std::collections::BTreeMap<String, bool>,
+) {
+    for flag in read_linux_cpuinfo_flags() {
+        insert_normalized_feature(features, &flag, true);
+    }
+}
+
+fn linux_proc_cpuinfo_llvm_attrs() -> Option<String> {
+    let flags = read_linux_cpuinfo_flags();
+    if flags.is_empty() {
+        return None;
+    }
+    let mut attrs = Vec::new();
+    for flag in flags {
+        let llvm_name = match flag.as_str() {
+            "sse2" => "sse2",
+            "ssse3" => "ssse3",
+            "sse4_1" => "sse4.1",
+            "sse4_2" => "sse4.2",
+            "pclmulqdq" => "pclmul",
+            "avx" => "avx",
+            "avx2" => "avx2",
+            "fma" => "fma",
+            "bmi1" => "bmi",
+            "bmi2" => "bmi2",
+            "popcnt" => "popcnt",
+            "abm" => "lzcnt",
+            "aes" => "aes",
+            "vaes" => "vaes",
+            "vpclmulqdq" => "vpclmulqdq",
+            "gfni" => "gfni",
+            "avx512f" => "avx512f",
+            "avx512bw" => "avx512bw",
+            "avx512vl" => "avx512vl",
+            "avx512dq" => "avx512dq",
+            "avx512cd" => "avx512cd",
+            "avx512vbmi" => "avx512vbmi",
+            "avx512_vbmi2" => "avx512vbmi2",
+            "avx512_vnni" => "avx512vnni",
+            "avx512_bitalg" => "avx512bitalg",
+            "avx512_vpopcntdq" => "avx512vpopcntdq",
+            _ => continue,
+        };
+        attrs.push(format!("+{llvm_name}"));
+    }
+    (!attrs.is_empty()).then(|| attrs.join(","))
+}
+
+/// Cached native host pipeline `build.target` snapshot for default host builds.
+pub fn default_native_build_target() -> Option<elaboration::program::build_context::Target> {
+    static NATIVE_TARGET: OnceLock<Option<elaboration::program::build_context::Target>> =
+        OnceLock::new();
+    NATIVE_TARGET
+        .get_or_init(|| {
+            if let Ok(target) = Toolchain::default().native_build_target() {
+                return Some(target);
+            }
+            let layout = nir::target::TargetData::new(usize::BITS).ok()?;
+            let mut features = std::collections::BTreeMap::new();
+            populate_build_features_from_linux_cpuinfo(&mut features);
+            Some(elaboration::program::build_context::Target {
+                arch: std::env::consts::ARCH.to_owned(),
+                os: std::env::consts::OS.to_owned(),
+                layout,
+                features,
+            })
+        })
+        .clone()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -404,8 +404,19 @@ impl TargetSelection {
 pub struct TargetOptions {
     primary: TargetSelection,
     packages: BTreeMap<u64, TargetSelection>,
+    pub target_cpu: Option<String>,
 }
 impl TargetOptions {
+    pub fn set_target_cpu(&mut self, value: String) -> Result<(), String> {
+        if value.is_empty() {
+            return Err("--target-cpu requires a nonempty CPU name".into());
+        }
+        if self.target_cpu.is_some() {
+            return Err("--target-cpu may only be specified once".into());
+        }
+        self.target_cpu = Some(value);
+        Ok(())
+    }
     fn selection(&mut self, owner: Option<u64>) -> &mut TargetSelection {
         match owner {
             Some(owner) => self.packages.entry(owner).or_default(),
@@ -564,5 +575,47 @@ impl TargetOptions {
             protocols.build_targets.insert(owner, target);
         }
         Ok(protocols)
+    }
+
+    /// Populate missing `build.target` entries with the native host target (or primary's
+    /// explicit target when cross-targeting). Always populates sysroot packages so `std`
+    /// can inspect `build.target`; populates primary and dependency packages when
+    /// `include_primary_and_deps` is true (host pipeline builds, native tests, and sysroot checks).
+    pub fn fill_default_host_targets(
+        protocols: &mut elaboration::program::Protocols,
+        sysroot_ids: impl IntoIterator<Item = u64>,
+        all_ids: impl IntoIterator<Item = u64>,
+        primary_identity: u64,
+        include_primary_and_deps: bool,
+        layout_override: Option<TargetData>,
+    ) {
+        let fallback = if let Some(explicit_primary) = protocols.build_targets.get(&primary_identity)
+        {
+            Some(explicit_primary.clone())
+        } else {
+            crate::host::default_native_build_target().map(|mut native| {
+                if let Some(layout) = layout_override {
+                    native.layout = layout;
+                }
+                native
+            })
+        };
+        let Some(fallback) = fallback else {
+            return;
+        };
+        for id in sysroot_ids {
+            protocols
+                .build_targets
+                .entry(id)
+                .or_insert_with(|| fallback.clone());
+        }
+        if include_primary_and_deps {
+            for id in all_ids {
+                protocols
+                    .build_targets
+                    .entry(id)
+                    .or_insert_with(|| fallback.clone());
+            }
+        }
     }
 }

@@ -30,6 +30,7 @@ mod pointers;
 mod records;
 mod strings;
 mod text_queries;
+mod x86;
 
 use nir::program::{Expr, ExprKind as K, Function, IntegerOp as Op, Literal, LocalId};
 use nir::{Primitive as P, Sort, Term};
@@ -2581,6 +2582,10 @@ impl Emitter<'_> {
             let result_ty = repr(self.graph, &expr.ty, self.checked)?;
             return self.continuation_intrinsic(checked.operation(), &values, result_ty);
         }
+        if checked.operation().is_x86() {
+            let result_ty = repr(self.graph, &expr.ty, self.checked)?;
+            return self.x86_intrinsic(checked.operation(), &values, result_ty);
+        }
         let width = checked
             .validate_target_layout(self.graph.target)
             .map_err(str::to_owned)?
@@ -4635,6 +4640,105 @@ fn emit_graph_unit(
         body: String,
         behavior: Option<iir::BehaviorAttributes>,
         effects: attributes::EmittedBodyEffects,
+        has_simd_array_abi: bool,
+    }
+    fn is_simd_scalar_elem(ty: &Ty) -> bool {
+        matches!(
+            ty,
+            Ty::Int(8 | 16 | 32 | 64, _)
+                | Ty::Float16
+                | Ty::BFloat16
+                | Ty::Float32
+                | Ty::Float64
+        )
+    }
+    fn ty_contains_simd_array(ty: &Ty) -> bool {
+        match ty {
+            Ty::Array { elem, len, .. } => *len >= 2 && is_simd_scalar_elem(elem),
+            Ty::Record(fields) | Ty::PackedRecord(fields) => {
+                fields.iter().any(ty_contains_simd_array)
+            }
+            Ty::AlignedRecord(layout) => layout.fields.iter().any(ty_contains_simd_array),
+            Ty::Aligned { inner, .. } => ty_contains_simd_array(inner),
+            Ty::Optional(opt) => ty_contains_simd_array(&opt.payload),
+            _ => false,
+        }
+    }
+    fn body_has_x86_or_vector_ir(prologue: &str, body: &str) -> bool {
+        let has_vec = |s: &str| {
+            s.contains("@llvm.x86.")
+                || s.contains("asm sideeffect")
+                || s.contains("@llvm.prefetch")
+                || s.contains("@llvm.cttz.")
+                || s.contains("<16 x ")
+                || s.contains("<32 x ")
+                || s.contains("<64 x ")
+                || s.contains("<2 x ")
+                || s.contains("<4 x ")
+                || s.contains("<8 x ")
+        };
+        has_vec(prologue) || has_vec(body)
+    }
+    fn recursive_function_mask(callees: &[Vec<usize>]) -> Vec<bool> {
+        let n = callees.len();
+        let mut recursive = vec![false; n];
+        let mut index = vec![usize::MAX; n];
+        let mut lowlink = vec![0usize; n];
+        let mut on_stack = vec![false; n];
+        let mut tarjan_stack: Vec<usize> = Vec::new();
+        let mut next_index = 0usize;
+        for start in 0..n {
+            if index[start] != usize::MAX {
+                continue;
+            }
+            let mut dfs: Vec<(usize, usize)> = vec![(start, 0)];
+            index[start] = next_index;
+            lowlink[start] = next_index;
+            next_index += 1;
+            tarjan_stack.push(start);
+            on_stack[start] = true;
+            while let Some((v, edge_idx)) = dfs.last_mut() {
+                let v = *v;
+                if *edge_idx < callees[v].len() {
+                    let w = callees[v][*edge_idx];
+                    *edge_idx += 1;
+                    if w == v {
+                        recursive[v] = true;
+                    }
+                    if index[w] == usize::MAX {
+                        index[w] = next_index;
+                        lowlink[w] = next_index;
+                        next_index += 1;
+                        tarjan_stack.push(w);
+                        on_stack[w] = true;
+                        dfs.push((w, 0));
+                    } else if on_stack[w] {
+                        lowlink[v] = lowlink[v].min(index[w]);
+                    }
+                } else {
+                    dfs.pop();
+                    if let Some(&(parent, _)) = dfs.last() {
+                        lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                    }
+                    if lowlink[v] == index[v] {
+                        let mut comp = Vec::new();
+                        while let Some(w) = tarjan_stack.pop() {
+                            on_stack[w] = false;
+                            comp.push(w);
+                            if w == v {
+                                break;
+                            }
+                        }
+                        if comp.len() > 1 {
+                            for node in comp {
+                                recursive[node] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        recursive
     }
     let mut emitted_bodies = Vec::with_capacity(bodies.len());
     for (symbol, signature, bindings, body, instance_opt, closure, closure_scope, owner_package) in
@@ -4730,6 +4834,7 @@ fn emit_graph_unit(
                 e.native_return = Some(effects::ReturnStorage { token, value });
             }
         }
+        let mut has_simd_array_abi = ty_contains_simd_array(&result);
         let mut raw_inputs: Vec<(String, Option<usize>)> = Vec::new();
         let mut extra_inputs = Vec::new();
         if let Some(node) = closure {
@@ -4743,6 +4848,7 @@ fn emit_graph_unit(
                 return Err("host function retains staged inputs".into());
             }
             let ty = repr(graph, &p.ty, checked)?;
+            has_simd_array_abi |= ty_contains_simd_array(&ty);
             if ty != Ty::Unit {
                 raw_inputs.push((
                     format!("{} %arg{i}", ty.llvm()),
@@ -4760,6 +4866,7 @@ fn emit_graph_unit(
         if let Some(f) = metadata {
             for (i, env) in f.env_parameters.iter().enumerate() {
                 let ty = repr(graph, &env.ty, checked)?;
+                has_simd_array_abi |= ty_contains_simd_array(&ty);
                 if ty != Ty::Unit {
                     raw_inputs.push((
                         format!("{} %env{i}", ty.llvm()),
@@ -4778,6 +4885,7 @@ fn emit_graph_unit(
             let closure_envs = graph.closure_runtime_env_parameters(&node.ty)?;
             for (i, env) in closure_envs.iter().enumerate() {
                 let ty = repr(graph, &env.ty, checked)?;
+                has_simd_array_abi |= ty_contains_simd_array(&ty);
                 if ty != Ty::Unit {
                     raw_inputs.push((format!("{} %env{i}", ty.llvm()), None));
                 }
@@ -4864,16 +4972,21 @@ fn emit_graph_unit(
             let inputs: Vec<_> = raw_inputs.iter().map(|(input, _)| input.as_str()).collect();
             let arguments = inputs.join(", ");
             let wrapper_result = control::packet(&result).llvm();
+            let thunk_inline = if emit_options.optimization != crate::host::OptimizationLevel::O0 {
+                " alwaysinline"
+            } else {
+                ""
+            };
             if result == Ty::Unit {
                 let _ = write!(
                     &mut functions,
-                    "define internal {wrapper_result} @{symbol}({arguments}) {{\nentry:\n  call void @{symbol}_scalar({arguments})\n  ret {wrapper_result} zeroinitializer\n}}\n\n"
+                    "define internal {wrapper_result} @{symbol}({arguments}){thunk_inline} {{\nentry:\n  call void @{symbol}_scalar({arguments})\n  ret {wrapper_result} zeroinitializer\n}}\n\n"
                 );
             } else {
                 let ty = result.llvm();
                 let _ = write!(
                     &mut functions,
-                    "define internal {wrapper_result} @{symbol}({arguments}) {{\nentry:\n  %value = call {ty} @{symbol}_scalar({arguments})\n  %result = insertvalue {wrapper_result} zeroinitializer, {ty} %value, 0\n  ret {wrapper_result} %result\n}}\n\n"
+                    "define internal {wrapper_result} @{symbol}({arguments}){thunk_inline} {{\nentry:\n  %value = call {ty} @{symbol}_scalar({arguments})\n  %result = insertvalue {wrapper_result} zeroinitializer, {ty} %value, 0\n  ret {wrapper_result} %result\n}}\n\n"
                 );
             }
         }
@@ -4893,6 +5006,7 @@ fn emit_graph_unit(
             body: e.body,
             behavior: base_behavior,
             effects: e.emitted_effects,
+            has_simd_array_abi,
         });
     }
     // Layer 2 machine-IR soundness pass: strip unsafe attrs on any body or transitive
@@ -4916,16 +5030,32 @@ fn emit_graph_unit(
         .enumerate()
         .map(|(i, b)| (b.symbol.clone(), i))
         .collect();
-    let direct_callees: Vec<Vec<usize>> = emitted_bodies
+    let all_direct_callees: Vec<Vec<usize>> = emitted_bodies
         .iter()
-        .enumerate()
-        .map(|(self_idx, b)| {
+        .map(|b| {
             extract_direct_callees(&b.body)
                 .into_iter()
-                .filter_map(|name| sym_index.get(&name).copied().filter(|&j| j != self_idx))
+                .filter_map(|name| {
+                    sym_index
+                        .get(&name)
+                        .copied()
+                        .or_else(|| sym_index.get(&format!("{name}_scalar")).copied())
+                })
                 .collect()
         })
         .collect();
+    let direct_callees: Vec<Vec<usize>> = all_direct_callees
+        .iter()
+        .enumerate()
+        .map(|(self_idx, callees)| {
+            callees
+                .iter()
+                .copied()
+                .filter(|&j| j != self_idx)
+                .collect()
+        })
+        .collect();
+    let is_recursive = recursive_function_mask(&all_direct_callees);
     for b in &mut emitted_bodies {
         if let Some(attrs) = &mut b.behavior {
             attributes::sanitize_for_emitted_body(attrs, b.effects);
@@ -4965,7 +5095,8 @@ fn emit_graph_unit(
             break;
         }
     }
-    for b in emitted_bodies {
+    let optimize_inlining = emit_options.optimization != crate::host::OptimizationLevel::O0;
+    for (i, b) in emitted_bodies.into_iter().enumerate() {
         let rendered_inputs: Vec<String> = b
             .inputs
             .iter()
@@ -4983,6 +5114,24 @@ fn emit_graph_unit(
                 }
             })
             .collect();
+        let inline_attr = if optimize_inlining && !is_recursive[i] {
+            let body_lines = b.body.bytes().filter(|&c| c == b'\n').count();
+            let is_leaf =
+                all_direct_callees[i].is_empty() && !b.effects.has_external_or_indirect_call;
+            let has_x86_vec = body_has_x86_or_vector_ir(&b.prologue, &b.body);
+            if (has_x86_vec && body_lines <= 120)
+                || (b.has_simd_array_abi && body_lines <= 120)
+                || (is_leaf && body_lines <= 32)
+            {
+                " alwaysinline"
+            } else if body_lines <= 80 && !b.effects.has_external_or_indirect_call {
+                " inlinehint"
+            } else {
+                ""
+            }
+        } else {
+            ""
+        };
         let attr_suffix = b
             .behavior
             .as_ref()
@@ -4990,7 +5139,7 @@ fn emit_graph_unit(
             .map_or(String::new(), |id| format!(" #{id}"));
         let _ = write!(
             &mut functions,
-            "define internal {} @{}({}){attr_suffix} {{\nentry:\n{}{}}}\n\n",
+            "define internal {} @{}({}){inline_attr}{attr_suffix} {{\nentry:\n{}{}}}\n\n",
             b.result_llvm,
             b.symbol,
             rendered_inputs.join(", "),

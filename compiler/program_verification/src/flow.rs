@@ -1748,9 +1748,18 @@ impl<'a> MachineOwnerCache<'a> {
         package: &'a nir::program::Package,
         source: type_resolution::dispatch::DeclarationSource<'a>,
     ) -> Self {
+        let declarations = std::rc::Rc::new(crate::declarations::Metadata::new(Some(package)));
+        let mut prep_fuel = package
+            .functions
+            .len()
+            .saturating_mul(4)
+            .saturating_add(package.quote_templates.len().saturating_mul(2))
+            .saturating_add(package.runtime_instances.len().saturating_mul(2))
+            .saturating_add(16_384);
+        declarations.warm_indexes(&mut prep_fuel);
         Self {
             source,
-            declarations: std::rc::Rc::new(crate::declarations::Metadata::new(Some(package))),
+            declarations,
             method_callees: super::memory::MethodCallees::default(),
             memory_summaries: super::memory::SummaryCache::default(),
         }

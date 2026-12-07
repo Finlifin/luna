@@ -102,8 +102,20 @@ impl Checker<'_, '_> {
                 .map_err(|reason| error(expr.span, reason))?;
             let types: Vec<_> = inputs.iter().map(|input| input.ty.clone()).collect();
             let scalar = operation.payload_or_scalar(&types, &output);
-            let admission = if operation.is_polymorphic_memory() {
+            let admission = if operation.uses_payload_signature() {
                 if nir::intrinsics::concrete_payload(scalar) {
+                    if operation.is_x86_simd_array_payload() {
+                        let is_array = matches!(
+                            scalar,
+                            Term::NormalForm { head, .. } if Some(*head) == self.protocols.array
+                        );
+                        if !is_array {
+                            return Err(error(
+                                expr.span,
+                                "x86 SIMD intrinsic requires a concrete Array<T, N> vector type",
+                            ));
+                        }
+                    }
                     registry.check(tag, &types, &output)
                 } else {
                     registry.defer(tag, &types, &output)
@@ -140,6 +152,9 @@ impl Checker<'_, '_> {
             }
             if comptime && operation.is_memory() {
                 return Err(error(expr.span, "raw memory operations are runtime-only"));
+            }
+            if comptime && operation.is_runtime_only() {
+                return Err(error(expr.span, "host runtime operations are runtime-only"));
             }
             Some(if comptime {
                 admission.for_comptime()

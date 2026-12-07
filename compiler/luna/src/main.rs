@@ -120,10 +120,13 @@ fn main() -> ExitCode {
             let frontend::Artifact::Nir(package) = artifact else {
                 return Err("host pipeline requires NIR".into());
             };
-            let toolchain = luna::host::Toolchain {
+            let mut toolchain = luna::host::Toolchain {
                 optimization: optimization.unwrap_or_default(),
                 ..Default::default()
             };
+            if let Some(cpu) = &options.build_targets.target_cpu {
+                toolchain.target_cpu = Some(cpu.clone());
+            }
             let emit_options = luna::host::HostEmitOptions::from_toolchain_and_modes(
                 &toolchain,
                 &bindings.build_modes,

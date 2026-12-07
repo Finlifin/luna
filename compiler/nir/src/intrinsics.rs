@@ -181,6 +181,107 @@ pub enum Operation {
     MemWriteUnaligned,
     MemPtrRead,
     MemPtrWrite,
+    X86Syscall0,
+    X86Syscall1,
+    X86Syscall2,
+    X86Syscall3,
+    X86Syscall4,
+    X86Syscall5,
+    X86Syscall6,
+    X86Pause,
+    X86Rdtsc,
+    X86Lfence,
+    X86Sfence,
+    X86Mfence,
+    X86PrefetchT0,
+    X86Sse2Loadu128,
+    X86Sse2Loada128,
+    X86Sse2Storeu128,
+    X86Sse2Storea128,
+    X86Sse2SplatEpi8,
+    X86Sse2SplatEpi32,
+    X86Sse2SplatEpi64,
+    X86Sse2Pcmpeqb,
+    X86Sse2Pcmpgtb,
+    X86Sse2Pcmpltu8,
+    X86Sse2Pand,
+    X86Sse2Por,
+    X86Sse2Pxor,
+    X86Sse2Pandn,
+    X86Sse2Paddb,
+    X86Sse2Psubb,
+    X86Sse2Pminub,
+    X86Sse2Pmaxub,
+    X86Sse2Pmovmskb,
+    X86Sse2PsrlNibble,
+    X86Sse2Paddd,
+    X86Sse2Psubd,
+    X86Sse2Addpd,
+    X86Sse2Subpd,
+    X86Sse2Mulpd,
+    X86Sse2Divpd,
+    X86Ssse3Pshufb,
+    X86PclmulClmulPrefixXor,
+    X86PclmulPclmulqdq,
+    X86Avx2Loadu256,
+    X86Avx2Loada256,
+    X86Avx2Storeu256,
+    X86Avx2Storea256,
+    X86Avx2SplatEpi8,
+    X86Avx2SplatEpi32,
+    X86Avx2SplatEpi64,
+    X86Avx2Vpcmpeqb,
+    X86Avx2Vpcmpgtb,
+    X86Avx2Vpcmpltu8,
+    X86Avx2Vpand,
+    X86Avx2Vpor,
+    X86Avx2Vpxor,
+    X86Avx2Vpandn,
+    X86Avx2Vpaddb,
+    X86Avx2Vpsubb,
+    X86Avx2Vpminub,
+    X86Avx2Vpmaxub,
+    X86Avx2Vpshufb,
+    X86Avx2Vpmovmskb,
+    X86Avx2VpsrlNibble,
+    X86Avx2Vpaddd,
+    X86Avx2Vpsubd,
+    X86Avx2Vaddpd,
+    X86Avx2Vsubpd,
+    X86Avx2Vmulpd,
+    X86Avx2Vdivpd,
+    X86Avx512Loadu512,
+    X86Avx512Loada512,
+    X86Avx512Storeu512,
+    X86Avx512Storea512,
+    X86Avx512SplatEpi8,
+    X86Avx512SplatEpi32,
+    X86Avx512SplatEpi64,
+    X86Avx512VpcmpeqbMask,
+    X86Avx512Vpcmpltu8Mask,
+    X86Avx512Vpcmpgtu8Mask,
+    X86Avx512VpcmpgtbMask,
+    X86Avx512Vpandq,
+    X86Avx512Vporq,
+    X86Avx512Vpxorq,
+    X86Avx512Vpaddb,
+    X86Avx512Vpsubb,
+    X86Avx512Vpminub,
+    X86Avx512Vpmaxub,
+    X86Avx512Vpshufb,
+    X86Avx512Vmovb2m,
+    X86Avx512VpsrlNibble,
+    X86Avx512Vpaddd,
+    X86Avx512Vpsubd,
+    X86Avx512Vaddpd,
+    X86Avx512Vsubpd,
+    X86Avx512Vmulpd,
+    X86Avx512Vdivpd,
+    X86Bmi1Tzcnt64,
+    X86Bmi1Blsr64,
+    X86Bmi1Blsi64,
+    X86Bmi2Pext64,
+    X86Bmi2Pdep64,
 }
 
 impl Operation {
@@ -313,6 +414,107 @@ impl Operation {
         Self::MemWriteUnaligned,
         Self::MemPtrRead,
         Self::MemPtrWrite,
+        Self::X86Syscall0,
+        Self::X86Syscall1,
+        Self::X86Syscall2,
+        Self::X86Syscall3,
+        Self::X86Syscall4,
+        Self::X86Syscall5,
+        Self::X86Syscall6,
+        Self::X86Pause,
+        Self::X86Rdtsc,
+        Self::X86Lfence,
+        Self::X86Sfence,
+        Self::X86Mfence,
+        Self::X86PrefetchT0,
+        Self::X86Sse2Loadu128,
+        Self::X86Sse2Loada128,
+        Self::X86Sse2Storeu128,
+        Self::X86Sse2Storea128,
+        Self::X86Sse2SplatEpi8,
+        Self::X86Sse2SplatEpi32,
+        Self::X86Sse2SplatEpi64,
+        Self::X86Sse2Pcmpeqb,
+        Self::X86Sse2Pcmpgtb,
+        Self::X86Sse2Pcmpltu8,
+        Self::X86Sse2Pand,
+        Self::X86Sse2Por,
+        Self::X86Sse2Pxor,
+        Self::X86Sse2Pandn,
+        Self::X86Sse2Paddb,
+        Self::X86Sse2Psubb,
+        Self::X86Sse2Pminub,
+        Self::X86Sse2Pmaxub,
+        Self::X86Sse2Pmovmskb,
+        Self::X86Sse2PsrlNibble,
+        Self::X86Sse2Paddd,
+        Self::X86Sse2Psubd,
+        Self::X86Sse2Addpd,
+        Self::X86Sse2Subpd,
+        Self::X86Sse2Mulpd,
+        Self::X86Sse2Divpd,
+        Self::X86Ssse3Pshufb,
+        Self::X86PclmulClmulPrefixXor,
+        Self::X86PclmulPclmulqdq,
+        Self::X86Avx2Loadu256,
+        Self::X86Avx2Loada256,
+        Self::X86Avx2Storeu256,
+        Self::X86Avx2Storea256,
+        Self::X86Avx2SplatEpi8,
+        Self::X86Avx2SplatEpi32,
+        Self::X86Avx2SplatEpi64,
+        Self::X86Avx2Vpcmpeqb,
+        Self::X86Avx2Vpcmpgtb,
+        Self::X86Avx2Vpcmpltu8,
+        Self::X86Avx2Vpand,
+        Self::X86Avx2Vpor,
+        Self::X86Avx2Vpxor,
+        Self::X86Avx2Vpandn,
+        Self::X86Avx2Vpaddb,
+        Self::X86Avx2Vpsubb,
+        Self::X86Avx2Vpminub,
+        Self::X86Avx2Vpmaxub,
+        Self::X86Avx2Vpshufb,
+        Self::X86Avx2Vpmovmskb,
+        Self::X86Avx2VpsrlNibble,
+        Self::X86Avx2Vpaddd,
+        Self::X86Avx2Vpsubd,
+        Self::X86Avx2Vaddpd,
+        Self::X86Avx2Vsubpd,
+        Self::X86Avx2Vmulpd,
+        Self::X86Avx2Vdivpd,
+        Self::X86Avx512Loadu512,
+        Self::X86Avx512Loada512,
+        Self::X86Avx512Storeu512,
+        Self::X86Avx512Storea512,
+        Self::X86Avx512SplatEpi8,
+        Self::X86Avx512SplatEpi32,
+        Self::X86Avx512SplatEpi64,
+        Self::X86Avx512VpcmpeqbMask,
+        Self::X86Avx512Vpcmpltu8Mask,
+        Self::X86Avx512Vpcmpgtu8Mask,
+        Self::X86Avx512VpcmpgtbMask,
+        Self::X86Avx512Vpandq,
+        Self::X86Avx512Vporq,
+        Self::X86Avx512Vpxorq,
+        Self::X86Avx512Vpaddb,
+        Self::X86Avx512Vpsubb,
+        Self::X86Avx512Vpminub,
+        Self::X86Avx512Vpmaxub,
+        Self::X86Avx512Vpshufb,
+        Self::X86Avx512Vmovb2m,
+        Self::X86Avx512VpsrlNibble,
+        Self::X86Avx512Vpaddd,
+        Self::X86Avx512Vpsubd,
+        Self::X86Avx512Vaddpd,
+        Self::X86Avx512Vsubpd,
+        Self::X86Avx512Vmulpd,
+        Self::X86Avx512Vdivpd,
+        Self::X86Bmi1Tzcnt64,
+        Self::X86Bmi1Blsr64,
+        Self::X86Bmi1Blsi64,
+        Self::X86Bmi2Pext64,
+        Self::X86Bmi2Pdep64,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -444,6 +646,107 @@ impl Operation {
             Self::MemWriteUnaligned => "mem_write_unaligned",
             Self::MemPtrRead => "mem_ptr_read",
             Self::MemPtrWrite => "mem_ptr_write",
+            Self::X86Syscall0 => "x86_syscall0",
+            Self::X86Syscall1 => "x86_syscall1",
+            Self::X86Syscall2 => "x86_syscall2",
+            Self::X86Syscall3 => "x86_syscall3",
+            Self::X86Syscall4 => "x86_syscall4",
+            Self::X86Syscall5 => "x86_syscall5",
+            Self::X86Syscall6 => "x86_syscall6",
+            Self::X86Pause => "x86_pause",
+            Self::X86Rdtsc => "x86_rdtsc",
+            Self::X86Lfence => "x86_lfence",
+            Self::X86Sfence => "x86_sfence",
+            Self::X86Mfence => "x86_mfence",
+            Self::X86PrefetchT0 => "x86_prefetch_t0",
+            Self::X86Sse2Loadu128 => "x86_sse2_loadu_128",
+            Self::X86Sse2Loada128 => "x86_sse2_loada_128",
+            Self::X86Sse2Storeu128 => "x86_sse2_storeu_128",
+            Self::X86Sse2Storea128 => "x86_sse2_storea_128",
+            Self::X86Sse2SplatEpi8 => "x86_sse2_splat_epi8",
+            Self::X86Sse2SplatEpi32 => "x86_sse2_splat_epi32",
+            Self::X86Sse2SplatEpi64 => "x86_sse2_splat_epi64",
+            Self::X86Sse2Pcmpeqb => "x86_sse2_pcmpeqb",
+            Self::X86Sse2Pcmpgtb => "x86_sse2_pcmpgtb",
+            Self::X86Sse2Pcmpltu8 => "x86_sse2_pcmpltu8",
+            Self::X86Sse2Pand => "x86_sse2_pand",
+            Self::X86Sse2Por => "x86_sse2_por",
+            Self::X86Sse2Pxor => "x86_sse2_pxor",
+            Self::X86Sse2Pandn => "x86_sse2_pandn",
+            Self::X86Sse2Paddb => "x86_sse2_paddb",
+            Self::X86Sse2Psubb => "x86_sse2_psubb",
+            Self::X86Sse2Pminub => "x86_sse2_pminub",
+            Self::X86Sse2Pmaxub => "x86_sse2_pmaxub",
+            Self::X86Sse2Pmovmskb => "x86_sse2_pmovmskb",
+            Self::X86Sse2PsrlNibble => "x86_sse2_psrl_nibble",
+            Self::X86Sse2Paddd => "x86_sse2_paddd",
+            Self::X86Sse2Psubd => "x86_sse2_psubd",
+            Self::X86Sse2Addpd => "x86_sse2_addpd",
+            Self::X86Sse2Subpd => "x86_sse2_subpd",
+            Self::X86Sse2Mulpd => "x86_sse2_mulpd",
+            Self::X86Sse2Divpd => "x86_sse2_divpd",
+            Self::X86Ssse3Pshufb => "x86_ssse3_pshufb",
+            Self::X86PclmulClmulPrefixXor => "x86_pclmul_clmul_prefix_xor",
+            Self::X86PclmulPclmulqdq => "x86_pclmul_pclmulqdq",
+            Self::X86Avx2Loadu256 => "x86_avx2_loadu_256",
+            Self::X86Avx2Loada256 => "x86_avx2_loada_256",
+            Self::X86Avx2Storeu256 => "x86_avx2_storeu_256",
+            Self::X86Avx2Storea256 => "x86_avx2_storea_256",
+            Self::X86Avx2SplatEpi8 => "x86_avx2_splat_epi8",
+            Self::X86Avx2SplatEpi32 => "x86_avx2_splat_epi32",
+            Self::X86Avx2SplatEpi64 => "x86_avx2_splat_epi64",
+            Self::X86Avx2Vpcmpeqb => "x86_avx2_vpcmpeqb",
+            Self::X86Avx2Vpcmpgtb => "x86_avx2_vpcmpgtb",
+            Self::X86Avx2Vpcmpltu8 => "x86_avx2_vpcmpltu8",
+            Self::X86Avx2Vpand => "x86_avx2_vpand",
+            Self::X86Avx2Vpor => "x86_avx2_vpor",
+            Self::X86Avx2Vpxor => "x86_avx2_vpxor",
+            Self::X86Avx2Vpandn => "x86_avx2_vpandn",
+            Self::X86Avx2Vpaddb => "x86_avx2_vpaddb",
+            Self::X86Avx2Vpsubb => "x86_avx2_vpsubb",
+            Self::X86Avx2Vpminub => "x86_avx2_vpminub",
+            Self::X86Avx2Vpmaxub => "x86_avx2_vpmaxub",
+            Self::X86Avx2Vpshufb => "x86_avx2_vpshufb",
+            Self::X86Avx2Vpmovmskb => "x86_avx2_vpmovmskb",
+            Self::X86Avx2VpsrlNibble => "x86_avx2_vpsrl_nibble",
+            Self::X86Avx2Vpaddd => "x86_avx2_vpaddd",
+            Self::X86Avx2Vpsubd => "x86_avx2_vpsubd",
+            Self::X86Avx2Vaddpd => "x86_avx2_vaddpd",
+            Self::X86Avx2Vsubpd => "x86_avx2_vsubpd",
+            Self::X86Avx2Vmulpd => "x86_avx2_vmulpd",
+            Self::X86Avx2Vdivpd => "x86_avx2_vdivpd",
+            Self::X86Avx512Loadu512 => "x86_avx512_loadu_512",
+            Self::X86Avx512Loada512 => "x86_avx512_loada_512",
+            Self::X86Avx512Storeu512 => "x86_avx512_storeu_512",
+            Self::X86Avx512Storea512 => "x86_avx512_storea_512",
+            Self::X86Avx512SplatEpi8 => "x86_avx512_splat_epi8",
+            Self::X86Avx512SplatEpi32 => "x86_avx512_splat_epi32",
+            Self::X86Avx512SplatEpi64 => "x86_avx512_splat_epi64",
+            Self::X86Avx512VpcmpeqbMask => "x86_avx512_vpcmpeqb_mask",
+            Self::X86Avx512Vpcmpltu8Mask => "x86_avx512_vpcmpltu8_mask",
+            Self::X86Avx512Vpcmpgtu8Mask => "x86_avx512_vpcmpgtu8_mask",
+            Self::X86Avx512VpcmpgtbMask => "x86_avx512_vpcmpgtb_mask",
+            Self::X86Avx512Vpandq => "x86_avx512_vpandq",
+            Self::X86Avx512Vporq => "x86_avx512_vporq",
+            Self::X86Avx512Vpxorq => "x86_avx512_vpxorq",
+            Self::X86Avx512Vpaddb => "x86_avx512_vpaddb",
+            Self::X86Avx512Vpsubb => "x86_avx512_vpsubb",
+            Self::X86Avx512Vpminub => "x86_avx512_vpminub",
+            Self::X86Avx512Vpmaxub => "x86_avx512_vpmaxub",
+            Self::X86Avx512Vpshufb => "x86_avx512_vpshufb",
+            Self::X86Avx512Vmovb2m => "x86_avx512_vmovb2m",
+            Self::X86Avx512VpsrlNibble => "x86_avx512_vpsrl_nibble",
+            Self::X86Avx512Vpaddd => "x86_avx512_vpaddd",
+            Self::X86Avx512Vpsubd => "x86_avx512_vpsubd",
+            Self::X86Avx512Vaddpd => "x86_avx512_vaddpd",
+            Self::X86Avx512Vsubpd => "x86_avx512_vsubpd",
+            Self::X86Avx512Vmulpd => "x86_avx512_vmulpd",
+            Self::X86Avx512Vdivpd => "x86_avx512_vdivpd",
+            Self::X86Bmi1Tzcnt64 => "x86_bmi1_tzcnt64",
+            Self::X86Bmi1Blsr64 => "x86_bmi1_blsr64",
+            Self::X86Bmi1Blsi64 => "x86_bmi1_blsi64",
+            Self::X86Bmi2Pext64 => "x86_bmi2_pext64",
+            Self::X86Bmi2Pdep64 => "x86_bmi2_pdep64",
         }
     }
 
@@ -533,6 +836,188 @@ impl Operation {
         )
     }
 
+    /// Raw x86-64 Linux syscall intrinsics (`std.asm.X86.syscall0..6`).
+    pub fn is_x86_syscall(self) -> bool {
+        matches!(
+            self,
+            Self::X86Syscall0
+                | Self::X86Syscall1
+                | Self::X86Syscall2
+                | Self::X86Syscall3
+                | Self::X86Syscall4
+                | Self::X86Syscall5
+                | Self::X86Syscall6
+        )
+    }
+
+    /// Scalar architectural x86-64 instructions (`pause`, `rdtsc`, fences, `prefetch_t0`).
+    pub fn is_x86_scalar_asm(self) -> bool {
+        matches!(
+            self,
+            Self::X86Pause
+                | Self::X86Rdtsc
+                | Self::X86Lfence
+                | Self::X86Sfence
+                | Self::X86Mfence
+                | Self::X86PrefetchT0
+        )
+    }
+
+    /// x86-64 SIMD vector loads (`loadu_*`, `loada_*`).
+    pub fn is_x86_simd_load(self) -> bool {
+        matches!(
+            self,
+            Self::X86Sse2Loadu128
+                | Self::X86Sse2Loada128
+                | Self::X86Avx2Loadu256
+                | Self::X86Avx2Loada256
+                | Self::X86Avx512Loadu512
+                | Self::X86Avx512Loada512
+        )
+    }
+
+    /// x86-64 SIMD vector stores (`storeu_*`, `storea_*`).
+    pub fn is_x86_simd_store(self) -> bool {
+        matches!(
+            self,
+            Self::X86Sse2Storeu128
+                | Self::X86Sse2Storea128
+                | Self::X86Avx2Storeu256
+                | Self::X86Avx2Storea256
+                | Self::X86Avx512Storeu512
+                | Self::X86Avx512Storea512
+        )
+    }
+
+    /// x86-64 SIMD operations whose signature involves a vector `Array<T, N>` payload.
+    pub fn is_x86_simd_array_payload(self) -> bool {
+        self.is_x86()
+            && !self.is_x86_syscall()
+            && !self.is_x86_scalar_asm()
+            && !matches!(
+                self,
+                Self::X86PclmulClmulPrefixXor
+                    | Self::X86Bmi1Tzcnt64
+                    | Self::X86Bmi1Blsr64
+                    | Self::X86Bmi1Blsi64
+                    | Self::X86Bmi2Pext64
+                    | Self::X86Bmi2Pdep64
+            )
+    }
+
+    /// All x86-64 target intrinsics under `std.asm.X86`.
+    pub fn is_x86(self) -> bool {
+        matches!(
+            self,
+            Self::X86Syscall0
+                | Self::X86Syscall1
+                | Self::X86Syscall2
+                | Self::X86Syscall3
+                | Self::X86Syscall4
+                | Self::X86Syscall5
+                | Self::X86Syscall6
+                | Self::X86Pause
+                | Self::X86Rdtsc
+                | Self::X86Lfence
+                | Self::X86Sfence
+                | Self::X86Mfence
+                | Self::X86PrefetchT0
+                | Self::X86Sse2Loadu128
+                | Self::X86Sse2Loada128
+                | Self::X86Sse2Storeu128
+                | Self::X86Sse2Storea128
+                | Self::X86Sse2SplatEpi8
+                | Self::X86Sse2SplatEpi32
+                | Self::X86Sse2SplatEpi64
+                | Self::X86Sse2Pcmpeqb
+                | Self::X86Sse2Pcmpgtb
+                | Self::X86Sse2Pcmpltu8
+                | Self::X86Sse2Pand
+                | Self::X86Sse2Por
+                | Self::X86Sse2Pxor
+                | Self::X86Sse2Pandn
+                | Self::X86Sse2Paddb
+                | Self::X86Sse2Psubb
+                | Self::X86Sse2Pminub
+                | Self::X86Sse2Pmaxub
+                | Self::X86Sse2Pmovmskb
+                | Self::X86Sse2PsrlNibble
+                | Self::X86Sse2Paddd
+                | Self::X86Sse2Psubd
+                | Self::X86Sse2Addpd
+                | Self::X86Sse2Subpd
+                | Self::X86Sse2Mulpd
+                | Self::X86Sse2Divpd
+                | Self::X86Ssse3Pshufb
+                | Self::X86PclmulClmulPrefixXor
+                | Self::X86PclmulPclmulqdq
+                | Self::X86Avx2Loadu256
+                | Self::X86Avx2Loada256
+                | Self::X86Avx2Storeu256
+                | Self::X86Avx2Storea256
+                | Self::X86Avx2SplatEpi8
+                | Self::X86Avx2SplatEpi32
+                | Self::X86Avx2SplatEpi64
+                | Self::X86Avx2Vpcmpeqb
+                | Self::X86Avx2Vpcmpgtb
+                | Self::X86Avx2Vpcmpltu8
+                | Self::X86Avx2Vpand
+                | Self::X86Avx2Vpor
+                | Self::X86Avx2Vpxor
+                | Self::X86Avx2Vpandn
+                | Self::X86Avx2Vpaddb
+                | Self::X86Avx2Vpsubb
+                | Self::X86Avx2Vpminub
+                | Self::X86Avx2Vpmaxub
+                | Self::X86Avx2Vpshufb
+                | Self::X86Avx2Vpmovmskb
+                | Self::X86Avx2VpsrlNibble
+                | Self::X86Avx2Vpaddd
+                | Self::X86Avx2Vpsubd
+                | Self::X86Avx2Vaddpd
+                | Self::X86Avx2Vsubpd
+                | Self::X86Avx2Vmulpd
+                | Self::X86Avx2Vdivpd
+                | Self::X86Avx512Loadu512
+                | Self::X86Avx512Loada512
+                | Self::X86Avx512Storeu512
+                | Self::X86Avx512Storea512
+                | Self::X86Avx512SplatEpi8
+                | Self::X86Avx512SplatEpi32
+                | Self::X86Avx512SplatEpi64
+                | Self::X86Avx512VpcmpeqbMask
+                | Self::X86Avx512Vpcmpltu8Mask
+                | Self::X86Avx512Vpcmpgtu8Mask
+                | Self::X86Avx512VpcmpgtbMask
+                | Self::X86Avx512Vpandq
+                | Self::X86Avx512Vporq
+                | Self::X86Avx512Vpxorq
+                | Self::X86Avx512Vpaddb
+                | Self::X86Avx512Vpsubb
+                | Self::X86Avx512Vpminub
+                | Self::X86Avx512Vpmaxub
+                | Self::X86Avx512Vpshufb
+                | Self::X86Avx512Vmovb2m
+                | Self::X86Avx512VpsrlNibble
+                | Self::X86Avx512Vpaddd
+                | Self::X86Avx512Vpsubd
+                | Self::X86Avx512Vaddpd
+                | Self::X86Avx512Vsubpd
+                | Self::X86Avx512Vmulpd
+                | Self::X86Avx512Vdivpd
+                | Self::X86Bmi1Tzcnt64
+                | Self::X86Bmi1Blsr64
+                | Self::X86Bmi1Blsi64
+                | Self::X86Bmi2Pext64
+                | Self::X86Bmi2Pdep64
+        )
+    }
+
+    /// Operations that carry a general `Signature::Payload(Term)` rather than a primitive scalar.
+    pub fn uses_payload_signature(self) -> bool {
+        self.is_polymorphic_memory() || self.is_x86_simd_array_payload()
+    }
+
     /// Raw typed reads, writes, and polymorphic atomics accept a `Type` payload instead of a fixed scalar set.
     pub fn is_polymorphic_memory(self) -> bool {
         matches!(
@@ -557,6 +1042,122 @@ impl Operation {
 
     pub fn supports_payload(self, scalar: &Term) -> bool {
         use Primitive::*;
+        if self.is_x86_simd_array_payload() {
+            let Term::NormalForm {
+                sort: crate::Sort::Type,
+                arguments,
+                ..
+            } = scalar
+            else {
+                return false;
+            };
+            let [Term::Primitive(elem), Term::Integer(len_val)] = arguments.as_slice() else {
+                return false;
+            };
+            let Ok(len_u128) = len_val.to_unsigned(64) else {
+                return false;
+            };
+            let Ok(len) = u64::try_from(len_u128) else {
+                return false;
+            };
+            let elem_bytes: Option<u64> = match elem {
+                U8 | I8 => Some(1),
+                U16 | I16 | F16 | Bf16 => Some(2),
+                U32 | I32 | F32 => Some(4),
+                U64 | I64 | F64 => Some(8),
+                _ => None,
+            };
+            return match self {
+                Self::X86Sse2Loadu128
+                | Self::X86Sse2Loada128
+                | Self::X86Sse2Storeu128
+                | Self::X86Sse2Storea128 => elem_bytes
+                    .and_then(|b| b.checked_mul(len))
+                    .is_some_and(|total| total == 16),
+                Self::X86Avx2Loadu256
+                | Self::X86Avx2Loada256
+                | Self::X86Avx2Storeu256
+                | Self::X86Avx2Storea256 => elem_bytes
+                    .and_then(|b| b.checked_mul(len))
+                    .is_some_and(|total| total == 32),
+                Self::X86Avx512Loadu512
+                | Self::X86Avx512Loada512
+                | Self::X86Avx512Storeu512
+                | Self::X86Avx512Storea512 => elem_bytes
+                    .and_then(|b| b.checked_mul(len))
+                    .is_some_and(|total| total == 64),
+                Self::X86Sse2SplatEpi8
+                | Self::X86Sse2Pcmpeqb
+                | Self::X86Sse2Pcmpgtb
+                | Self::X86Sse2Pcmpltu8
+                | Self::X86Sse2Pand
+                | Self::X86Sse2Por
+                | Self::X86Sse2Pxor
+                | Self::X86Sse2Pandn
+                | Self::X86Sse2Paddb
+                | Self::X86Sse2Psubb
+                | Self::X86Sse2Pminub
+                | Self::X86Sse2Pmaxub
+                | Self::X86Sse2Pmovmskb
+                | Self::X86Sse2PsrlNibble
+                | Self::X86Ssse3Pshufb => *elem == U8 && len == 16,
+                Self::X86Sse2SplatEpi32 | Self::X86Sse2Paddd | Self::X86Sse2Psubd => {
+                    *elem == I32 && len == 4
+                }
+                Self::X86Sse2SplatEpi64 | Self::X86PclmulPclmulqdq => *elem == U64 && len == 2,
+                Self::X86Sse2Addpd
+                | Self::X86Sse2Subpd
+                | Self::X86Sse2Mulpd
+                | Self::X86Sse2Divpd => *elem == F64 && len == 2,
+                Self::X86Avx2SplatEpi8
+                | Self::X86Avx2Vpcmpeqb
+                | Self::X86Avx2Vpcmpgtb
+                | Self::X86Avx2Vpcmpltu8
+                | Self::X86Avx2Vpand
+                | Self::X86Avx2Vpor
+                | Self::X86Avx2Vpxor
+                | Self::X86Avx2Vpandn
+                | Self::X86Avx2Vpaddb
+                | Self::X86Avx2Vpsubb
+                | Self::X86Avx2Vpminub
+                | Self::X86Avx2Vpmaxub
+                | Self::X86Avx2Vpshufb
+                | Self::X86Avx2Vpmovmskb
+                | Self::X86Avx2VpsrlNibble => *elem == U8 && len == 32,
+                Self::X86Avx2SplatEpi32 | Self::X86Avx2Vpaddd | Self::X86Avx2Vpsubd => {
+                    *elem == I32 && len == 8
+                }
+                Self::X86Avx2SplatEpi64 => *elem == U64 && len == 4,
+                Self::X86Avx2Vaddpd
+                | Self::X86Avx2Vsubpd
+                | Self::X86Avx2Vmulpd
+                | Self::X86Avx2Vdivpd => *elem == F64 && len == 4,
+                Self::X86Avx512SplatEpi8
+                | Self::X86Avx512VpcmpeqbMask
+                | Self::X86Avx512Vpcmpltu8Mask
+                | Self::X86Avx512Vpcmpgtu8Mask
+                | Self::X86Avx512VpcmpgtbMask
+                | Self::X86Avx512Vpandq
+                | Self::X86Avx512Vporq
+                | Self::X86Avx512Vpxorq
+                | Self::X86Avx512Vpaddb
+                | Self::X86Avx512Vpsubb
+                | Self::X86Avx512Vpminub
+                | Self::X86Avx512Vpmaxub
+                | Self::X86Avx512Vpshufb
+                | Self::X86Avx512Vmovb2m
+                | Self::X86Avx512VpsrlNibble => *elem == U8 && len == 64,
+                Self::X86Avx512SplatEpi32 | Self::X86Avx512Vpaddd | Self::X86Avx512Vpsubd => {
+                    *elem == I32 && len == 16
+                }
+                Self::X86Avx512SplatEpi64 => *elem == U64 && len == 8,
+                Self::X86Avx512Vaddpd
+                | Self::X86Avx512Vsubpd
+                | Self::X86Avx512Vmulpd
+                | Self::X86Avx512Vdivpd => *elem == F64 && len == 8,
+                _ => false,
+            };
+        }
         if !self.is_polymorphic_atomic() {
             return true;
         }
@@ -593,6 +1194,7 @@ impl Operation {
             || self.is_atomic()
             || self.is_control_runtime()
             || self.is_continuation()
+            || self.is_x86()
     }
 
     /// Numeric operations exported by the scalar math libraries. Platform and
@@ -665,8 +1267,20 @@ impl Operation {
         } else if matches!(
             self,
             Self::MemRawWrite | Self::MemVolatileWrite | Self::MemWriteUnaligned
-        ) {
+        ) || self.is_x86_simd_store()
+        {
             inputs.get(1).unwrap_or(output)
+        } else if matches!(
+            self,
+            Self::X86Sse2Pmovmskb
+                | Self::X86Avx2Vpmovmskb
+                | Self::X86Avx512Vmovb2m
+                | Self::X86Avx512VpcmpeqbMask
+                | Self::X86Avx512Vpcmpltu8Mask
+                | Self::X86Avx512Vpcmpgtu8Mask
+                | Self::X86Avx512VpcmpgtbMask
+        ) {
+            inputs.first().unwrap_or(output)
         } else {
             output
         }
@@ -806,6 +1420,49 @@ impl Operation {
                 }
                 _ => unreachable!("continuation operand index validated by arity"),
             }
+        } else if self.is_x86() {
+            use Primitive::*;
+            if self.is_x86_syscall() {
+                Term::Primitive(U64)
+            } else if self.is_x86_simd_load() || matches!(self, Self::X86PrefetchT0) {
+                Term::Primitive(Usize)
+            } else if self.is_x86_simd_store() {
+                match index {
+                    0 => Term::Primitive(Usize),
+                    1 => scalar.clone(),
+                    _ => unreachable!("x86 simd store operand index validated by arity"),
+                }
+            } else {
+                match (self, index) {
+                    (
+                        Self::X86Sse2SplatEpi8 | Self::X86Avx2SplatEpi8 | Self::X86Avx512SplatEpi8,
+                        0,
+                    ) => Term::Primitive(U8),
+                    (
+                        Self::X86Sse2SplatEpi32
+                        | Self::X86Avx2SplatEpi32
+                        | Self::X86Avx512SplatEpi32,
+                        0,
+                    ) => Term::Primitive(I32),
+                    (
+                        Self::X86Sse2SplatEpi64
+                        | Self::X86Avx2SplatEpi64
+                        | Self::X86Avx512SplatEpi64,
+                        0,
+                    ) => Term::Primitive(U64),
+                    (Self::X86PclmulPclmulqdq, 2) => Term::Primitive(U8),
+                    (
+                        Self::X86PclmulClmulPrefixXor
+                        | Self::X86Bmi1Tzcnt64
+                        | Self::X86Bmi1Blsr64
+                        | Self::X86Bmi1Blsi64
+                        | Self::X86Bmi2Pext64
+                        | Self::X86Bmi2Pdep64,
+                        _,
+                    ) => Term::Primitive(U64),
+                    _ => scalar.clone(),
+                }
+            }
         } else if self.has_integer_exponent() && index == 1 {
             Term::Primitive(Primitive::I32)
         } else if self.has_u32_shift() && index == 1 {
@@ -863,6 +1520,27 @@ impl Operation {
             Self::ContinuationAbortRaw => Term::Primitive(Primitive::Void),
             Self::ContinuationCrossesCFrame => Term::Primitive(Primitive::Bool),
             Self::ContinuationOriginThreadId => Term::Primitive(Primitive::U64),
+            _ if self.is_x86_syscall() => Term::Primitive(Primitive::I64),
+            Self::X86Pause
+            | Self::X86Lfence
+            | Self::X86Sfence
+            | Self::X86Mfence
+            | Self::X86PrefetchT0 => Term::Primitive(Primitive::Void),
+            Self::X86Rdtsc
+            | Self::X86PclmulClmulPrefixXor
+            | Self::X86Bmi1Tzcnt64
+            | Self::X86Bmi1Blsr64
+            | Self::X86Bmi1Blsi64
+            | Self::X86Bmi2Pext64
+            | Self::X86Bmi2Pdep64
+            | Self::X86Avx512VpcmpeqbMask
+            | Self::X86Avx512Vpcmpltu8Mask
+            | Self::X86Avx512Vpcmpgtu8Mask
+            | Self::X86Avx512VpcmpgtbMask
+            | Self::X86Avx512Vmovb2m => Term::Primitive(Primitive::U64),
+            Self::X86Sse2Pmovmskb | Self::X86Avx2Vpmovmskb => Term::Primitive(Primitive::U32),
+            _ if self.is_x86_simd_store() => Term::Primitive(Primitive::Void),
+            _ if self.is_x86_simd_array_payload() => scalar.clone(),
             _ if self.is_platform() => Term::Primitive(Primitive::I64),
             _ if self.returns_bool() => Term::Primitive(Primitive::Bool),
             _ if self.returns_i32() => Term::Primitive(Primitive::I32),
@@ -913,7 +1591,108 @@ impl Operation {
             | Self::AtomicCompilerFence
             | Self::ContinuationAbortRaw => &[Void],
             Self::ContinuationCrossesCFrame => &[Bool],
-            Self::ContinuationOriginThreadId => &[U64],
+            Self::ContinuationOriginThreadId
+            | Self::X86Rdtsc
+            | Self::X86PclmulClmulPrefixXor
+            | Self::X86Bmi1Tzcnt64
+            | Self::X86Bmi1Blsr64
+            | Self::X86Bmi1Blsi64
+            | Self::X86Bmi2Pext64
+            | Self::X86Bmi2Pdep64 => &[U64],
+            Self::X86Syscall0
+            | Self::X86Syscall1
+            | Self::X86Syscall2
+            | Self::X86Syscall3
+            | Self::X86Syscall4
+            | Self::X86Syscall5
+            | Self::X86Syscall6 => &[I64],
+            Self::X86Pause
+            | Self::X86Lfence
+            | Self::X86Sfence
+            | Self::X86Mfence
+            | Self::X86PrefetchT0 => &[Void],
+            Self::X86Sse2Loadu128
+            | Self::X86Sse2Loada128
+            | Self::X86Sse2Storeu128
+            | Self::X86Sse2Storea128
+            | Self::X86Sse2SplatEpi8
+            | Self::X86Sse2SplatEpi32
+            | Self::X86Sse2SplatEpi64
+            | Self::X86Sse2Pcmpeqb
+            | Self::X86Sse2Pcmpgtb
+            | Self::X86Sse2Pcmpltu8
+            | Self::X86Sse2Pand
+            | Self::X86Sse2Por
+            | Self::X86Sse2Pxor
+            | Self::X86Sse2Pandn
+            | Self::X86Sse2Paddb
+            | Self::X86Sse2Psubb
+            | Self::X86Sse2Pminub
+            | Self::X86Sse2Pmaxub
+            | Self::X86Sse2Pmovmskb
+            | Self::X86Sse2PsrlNibble
+            | Self::X86Sse2Paddd
+            | Self::X86Sse2Psubd
+            | Self::X86Sse2Addpd
+            | Self::X86Sse2Subpd
+            | Self::X86Sse2Mulpd
+            | Self::X86Sse2Divpd
+            | Self::X86Ssse3Pshufb
+            | Self::X86PclmulPclmulqdq
+            | Self::X86Avx2Loadu256
+            | Self::X86Avx2Loada256
+            | Self::X86Avx2Storeu256
+            | Self::X86Avx2Storea256
+            | Self::X86Avx2SplatEpi8
+            | Self::X86Avx2SplatEpi32
+            | Self::X86Avx2SplatEpi64
+            | Self::X86Avx2Vpcmpeqb
+            | Self::X86Avx2Vpcmpgtb
+            | Self::X86Avx2Vpcmpltu8
+            | Self::X86Avx2Vpand
+            | Self::X86Avx2Vpor
+            | Self::X86Avx2Vpxor
+            | Self::X86Avx2Vpandn
+            | Self::X86Avx2Vpaddb
+            | Self::X86Avx2Vpsubb
+            | Self::X86Avx2Vpminub
+            | Self::X86Avx2Vpmaxub
+            | Self::X86Avx2Vpshufb
+            | Self::X86Avx2Vpmovmskb
+            | Self::X86Avx2VpsrlNibble
+            | Self::X86Avx2Vpaddd
+            | Self::X86Avx2Vpsubd
+            | Self::X86Avx2Vaddpd
+            | Self::X86Avx2Vsubpd
+            | Self::X86Avx2Vmulpd
+            | Self::X86Avx2Vdivpd
+            | Self::X86Avx512Loadu512
+            | Self::X86Avx512Loada512
+            | Self::X86Avx512Storeu512
+            | Self::X86Avx512Storea512
+            | Self::X86Avx512SplatEpi8
+            | Self::X86Avx512SplatEpi32
+            | Self::X86Avx512SplatEpi64
+            | Self::X86Avx512VpcmpeqbMask
+            | Self::X86Avx512Vpcmpltu8Mask
+            | Self::X86Avx512Vpcmpgtu8Mask
+            | Self::X86Avx512VpcmpgtbMask
+            | Self::X86Avx512Vpandq
+            | Self::X86Avx512Vporq
+            | Self::X86Avx512Vpxorq
+            | Self::X86Avx512Vpaddb
+            | Self::X86Avx512Vpsubb
+            | Self::X86Avx512Vpminub
+            | Self::X86Avx512Vpmaxub
+            | Self::X86Avx512Vpshufb
+            | Self::X86Avx512Vmovb2m
+            | Self::X86Avx512VpsrlNibble
+            | Self::X86Avx512Vpaddd
+            | Self::X86Avx512Vpsubd
+            | Self::X86Avx512Vaddpd
+            | Self::X86Avx512Vsubpd
+            | Self::X86Avx512Vmulpd
+            | Self::X86Avx512Vdivpd => &[],
             Self::RuntimePanic | Self::RuntimeAbort => &[Never],
             Self::AtomicFetchAdd
             | Self::AtomicFetchSub
@@ -1013,7 +1792,106 @@ impl Operation {
 
     pub fn operand_count(self) -> usize {
         match self {
-            Self::AtomicCompareExchange | Self::AtomicCompareExchangeWeak => 5,
+            Self::X86Syscall6 => 7,
+            Self::X86Syscall5 => 6,
+            Self::X86Syscall4 | Self::AtomicCompareExchange | Self::AtomicCompareExchangeWeak => 5,
+            Self::X86Syscall3 => 4,
+            Self::X86Syscall2 | Self::X86PclmulPclmulqdq => 3,
+            Self::X86Syscall1
+            | Self::X86Sse2Storeu128
+            | Self::X86Sse2Storea128
+            | Self::X86Avx2Storeu256
+            | Self::X86Avx2Storea256
+            | Self::X86Avx512Storeu512
+            | Self::X86Avx512Storea512
+            | Self::X86Sse2Pcmpeqb
+            | Self::X86Sse2Pcmpgtb
+            | Self::X86Sse2Pcmpltu8
+            | Self::X86Sse2Pand
+            | Self::X86Sse2Por
+            | Self::X86Sse2Pxor
+            | Self::X86Sse2Pandn
+            | Self::X86Sse2Paddb
+            | Self::X86Sse2Psubb
+            | Self::X86Sse2Pminub
+            | Self::X86Sse2Pmaxub
+            | Self::X86Sse2Paddd
+            | Self::X86Sse2Psubd
+            | Self::X86Sse2Addpd
+            | Self::X86Sse2Subpd
+            | Self::X86Sse2Mulpd
+            | Self::X86Sse2Divpd
+            | Self::X86Ssse3Pshufb
+            | Self::X86Avx2Vpcmpeqb
+            | Self::X86Avx2Vpcmpgtb
+            | Self::X86Avx2Vpcmpltu8
+            | Self::X86Avx2Vpand
+            | Self::X86Avx2Vpor
+            | Self::X86Avx2Vpxor
+            | Self::X86Avx2Vpandn
+            | Self::X86Avx2Vpaddb
+            | Self::X86Avx2Vpsubb
+            | Self::X86Avx2Vpminub
+            | Self::X86Avx2Vpmaxub
+            | Self::X86Avx2Vpshufb
+            | Self::X86Avx2Vpaddd
+            | Self::X86Avx2Vpsubd
+            | Self::X86Avx2Vaddpd
+            | Self::X86Avx2Vsubpd
+            | Self::X86Avx2Vmulpd
+            | Self::X86Avx2Vdivpd
+            | Self::X86Avx512VpcmpeqbMask
+            | Self::X86Avx512Vpcmpltu8Mask
+            | Self::X86Avx512Vpcmpgtu8Mask
+            | Self::X86Avx512VpcmpgtbMask
+            | Self::X86Avx512Vpandq
+            | Self::X86Avx512Vporq
+            | Self::X86Avx512Vpxorq
+            | Self::X86Avx512Vpaddb
+            | Self::X86Avx512Vpsubb
+            | Self::X86Avx512Vpminub
+            | Self::X86Avx512Vpmaxub
+            | Self::X86Avx512Vpshufb
+            | Self::X86Avx512Vpaddd
+            | Self::X86Avx512Vpsubd
+            | Self::X86Avx512Vaddpd
+            | Self::X86Avx512Vsubpd
+            | Self::X86Avx512Vmulpd
+            | Self::X86Avx512Vdivpd
+            | Self::X86Bmi2Pext64
+            | Self::X86Bmi2Pdep64 => 2,
+            Self::X86Syscall0
+            | Self::X86PrefetchT0
+            | Self::X86Sse2Loadu128
+            | Self::X86Sse2Loada128
+            | Self::X86Sse2SplatEpi8
+            | Self::X86Sse2SplatEpi32
+            | Self::X86Sse2SplatEpi64
+            | Self::X86Sse2Pmovmskb
+            | Self::X86Sse2PsrlNibble
+            | Self::X86PclmulClmulPrefixXor
+            | Self::X86Avx2Loadu256
+            | Self::X86Avx2Loada256
+            | Self::X86Avx2SplatEpi8
+            | Self::X86Avx2SplatEpi32
+            | Self::X86Avx2SplatEpi64
+            | Self::X86Avx2Vpmovmskb
+            | Self::X86Avx2VpsrlNibble
+            | Self::X86Avx512Loadu512
+            | Self::X86Avx512Loada512
+            | Self::X86Avx512SplatEpi8
+            | Self::X86Avx512SplatEpi32
+            | Self::X86Avx512SplatEpi64
+            | Self::X86Avx512Vmovb2m
+            | Self::X86Avx512VpsrlNibble
+            | Self::X86Bmi1Tzcnt64
+            | Self::X86Bmi1Blsr64
+            | Self::X86Bmi1Blsi64 => 1,
+            Self::X86Pause
+            | Self::X86Rdtsc
+            | Self::X86Lfence
+            | Self::X86Sfence
+            | Self::X86Mfence => 0,
             Self::LinuxWrite
             | Self::LinuxOpen
             | Self::LinuxDealloc
@@ -1279,7 +2157,7 @@ impl Registry {
         if *output != operation.result_type(scalar) {
             return Err(Error::OutputType(tag));
         }
-        if operation.is_polymorphic_memory() {
+        if operation.uses_payload_signature() {
             if scalar.sort() != crate::Sort::Type || concrete_payload(scalar) {
                 return Err(Error::OutputType(tag));
             }
@@ -1291,7 +2169,7 @@ impl Registry {
                 return Err(Error::OperandType { tag, index });
             }
         }
-        let signature = if operation.is_polymorphic_memory() {
+        let signature = if operation.uses_payload_signature() {
             Signature::Payload(scalar.clone())
         } else {
             Signature::Pending(scalar.clone())
@@ -1319,7 +2197,7 @@ impl Registry {
         if *output != operation.result_type(scalar) {
             return Err(Error::OutputType(tag));
         }
-        if operation.is_polymorphic_memory() {
+        if operation.uses_payload_signature() {
             if !concrete_payload(scalar) || !operation.supports_payload(scalar) {
                 return Err(Error::OutputType(tag));
             }
@@ -1526,16 +2404,18 @@ impl Checked {
         }
         let expected = match &self.signature {
             Signature::Concrete(primitive)
-                if !self.operation.is_polymorphic_memory()
+                if !self.operation.uses_payload_signature()
                     && self.operation.scalar_types().contains(primitive) =>
             {
                 Term::Primitive(*primitive)
             }
-            Signature::Pending(ty) if !self.operation.is_polymorphic_memory() && parameter(ty) => {
+            Signature::Pending(ty)
+                if !self.operation.uses_payload_signature() && parameter(ty) =>
+            {
                 ty.clone()
             }
             Signature::Payload(ty)
-                if self.operation.is_polymorphic_memory() && ty.sort() == crate::Sort::Type =>
+                if self.operation.uses_payload_signature() && ty.sort() == crate::Sort::Type =>
             {
                 if concrete_payload(ty) && !self.operation.supports_payload(ty) {
                     return Err("invalid intrinsic scalar specialization");

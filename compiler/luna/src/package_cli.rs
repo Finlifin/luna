@@ -223,6 +223,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Request, String
                 | "--dispatch-fuel"
                 | "--definition-fuel"
                 | "--build-feature"
+                | "--target-cpu"
                 | "--build-mode"
                 | "--package-build-mode"
                 | "--host-fma"
@@ -552,13 +553,14 @@ impl Request {
             }
             value
         } else {
-            self.action.run_with_jobs_and_catalog(
+            self.action.run_with_jobs_and_catalog_and_cpu(
                 artifact,
                 &bindings,
                 identity,
                 self.options.incremental.effective_jobs(),
                 prepared_catalog,
                 single_shot,
+                self.options.build_targets.target_cpu.as_deref(),
             )?
         };
         if single_shot {
@@ -629,10 +631,13 @@ impl Request {
         if single_shot {
             std::mem::forget((package, bindings));
         }
-        let toolchain = crate::host::Toolchain {
+        let mut toolchain = crate::host::Toolchain {
             optimization: optimization.unwrap_or_default(),
             ..Default::default()
         };
+        if let Some(cpu) = &self.options.build_targets.target_cpu {
+            toolchain.target_cpu = Some(cpu.clone());
+        }
         let bytes = cached_host_binary(&ir, &toolchain, *output, &self.options.incremental);
         if single_shot {
             std::mem::forget(ir);
@@ -710,6 +715,24 @@ impl Request {
             primary_identity,
             &configured,
         )?;
+        let all_ids: Vec<u64> = expanded
+            .packages
+            .iter()
+            .map(|package| package.identity)
+            .collect();
+        let include_primary_and_deps = self.options.sysroot.is_some()
+            || matches!(
+                &self.action,
+                Action::Build { .. } | Action::EmitHost { .. } | Action::Tests { native: true, .. }
+            );
+        crate::build_context::TargetOptions::fill_default_host_targets(
+            &mut configured,
+            expanded.builtin_implementation_packages.iter().copied(),
+            all_ids,
+            primary_identity,
+            include_primary_and_deps,
+            target,
+        );
         configured
             .builtin_implementation_packages
             .extend(expanded.builtin_implementation_packages.iter().copied());
@@ -1082,6 +1105,24 @@ impl Request {
             primary_identity,
             &configured,
         )?;
+        let all_ids: Vec<u64> = expanded
+            .packages
+            .iter()
+            .map(|package| package.identity)
+            .collect();
+        let include_primary_and_deps = self.options.sysroot.is_some()
+            || matches!(
+                &self.action,
+                Action::Build { .. } | Action::EmitHost { .. } | Action::Tests { native: true, .. }
+            );
+        crate::build_context::TargetOptions::fill_default_host_targets(
+            &mut configured,
+            expanded.builtin_implementation_packages.iter().copied(),
+            all_ids,
+            primary_identity,
+            include_primary_and_deps,
+            target,
+        );
         configured
             .builtin_implementation_packages
             .extend(expanded.builtin_implementation_packages.iter().copied());
@@ -1486,6 +1527,28 @@ impl Action {
         prepared_catalog: Option<elaboration::materialization::PreparedCatalog>,
         single_shot: bool,
     ) -> Result<String, String> {
+        self.run_with_jobs_and_catalog_and_cpu(
+            artifact,
+            bindings,
+            identity,
+            jobs,
+            prepared_catalog,
+            single_shot,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_jobs_and_catalog_and_cpu(
+        &self,
+        artifact: Artifact,
+        bindings: &elaboration::program::Protocols,
+        identity: u64,
+        jobs: usize,
+        prepared_catalog: Option<elaboration::materialization::PreparedCatalog>,
+        single_shot: bool,
+        target_cpu: Option<&str>,
+    ) -> Result<String, String> {
         if *self == Action::Compile {
             let out = artifact.to_string();
             if single_shot {
@@ -1528,21 +1591,27 @@ impl Action {
                     std::mem::forget(package);
                 }
                 if *assembly {
-                    let result = crate::host::Toolchain {
+                    let mut toolchain = crate::host::Toolchain {
                         optimization: optimization.unwrap_or_default(),
                         ..Default::default()
+                    };
+                    if let Some(cpu) = target_cpu {
+                        toolchain.target_cpu = Some(cpu.to_owned());
                     }
-                    .assembly(&ir);
+                    let result = toolchain.assembly(&ir);
                     if single_shot {
                         std::mem::forget(ir);
                     }
                     result
                 } else if let Some(optimization) = optimization {
-                    let result = crate::host::Toolchain {
+                    let mut toolchain = crate::host::Toolchain {
                         optimization: *optimization,
                         ..Default::default()
+                    };
+                    if let Some(cpu) = target_cpu {
+                        toolchain.target_cpu = Some(cpu.to_owned());
                     }
-                    .optimized_ir(&ir);
+                    let result = toolchain.optimized_ir(&ir);
                     if single_shot {
                         std::mem::forget(ir);
                     }
@@ -1574,10 +1643,13 @@ impl Action {
                 inline,
                 ..
             } => {
-                let toolchain = crate::host::Toolchain {
+                let mut toolchain = crate::host::Toolchain {
                     optimization: optimization.unwrap_or_default(),
                     ..Default::default()
                 };
+                if let Some(cpu) = target_cpu {
+                    toolchain.target_cpu = Some(cpu.to_owned());
+                }
                 let emit_options = crate::host::HostEmitOptions::from_toolchain_and_modes(
                     &toolchain,
                     &bindings.build_modes,
@@ -1865,10 +1937,11 @@ fn compute_native_binary_cache_key(
     });
     hasher.update_os_str(toolchain.llvm_config.as_os_str());
     hasher.update_os_str(toolchain.linker.as_os_str());
+    let (effective_cpu, effective_attrs) = toolchain.effective_cache_cpu_and_attrs();
     for opt_str in [
         toolchain.target_triple.as_deref(),
-        toolchain.target_cpu.as_deref(),
-        toolchain.target_attrs.as_deref(),
+        effective_cpu.as_deref(),
+        effective_attrs.as_deref(),
     ] {
         hasher.update_bool(opt_str.is_some());
         if let Some(value) = opt_str {

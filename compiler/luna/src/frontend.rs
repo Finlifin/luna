@@ -1908,6 +1908,20 @@ fn check_sysroot_internal(
         identity,
         &configured,
     )?;
+    let sysroot_ids: Vec<u64> = packages[1..sysroot_end]
+        .iter()
+        .map(|package| package.identity)
+        .collect();
+    let all_ids: Vec<u64> = packages.iter().map(|package| package.identity).collect();
+    let fill_all = protocols.build_targets.is_empty();
+    crate::build_context::TargetOptions::fill_default_host_targets(
+        &mut configured,
+        sysroot_ids,
+        all_ids,
+        identity,
+        fill_all,
+        target,
+    );
     configured.builtin_implementation_packages.extend(
         packages[1..sysroot_end]
             .iter()
@@ -2035,6 +2049,20 @@ fn compile_sysroot_internal(
         identity,
         &configured,
     )?;
+    let sysroot_ids: Vec<u64> = packages[1..sysroot_end]
+        .iter()
+        .map(|package| package.identity)
+        .collect();
+    let all_ids: Vec<u64> = packages.iter().map(|package| package.identity).collect();
+    let fill_all = protocols.build_targets.is_empty();
+    crate::build_context::TargetOptions::fill_default_host_targets(
+        &mut configured,
+        sysroot_ids,
+        all_ids,
+        identity,
+        fill_all,
+        target,
+    );
     configured.builtin_implementation_packages.extend(
         packages[1..sysroot_end]
             .iter()

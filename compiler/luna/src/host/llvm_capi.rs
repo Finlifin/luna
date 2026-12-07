@@ -146,6 +146,8 @@ mod imp {
         const_int_get_sext_value: unsafe extern "C" fn(LLVMValueRef) -> c_longlong,
 
         get_default_target_triple: unsafe extern "C" fn() -> *mut c_char,
+        get_host_cpu_name: Option<unsafe extern "C" fn() -> *mut c_char>,
+        get_host_cpu_features: Option<unsafe extern "C" fn() -> *mut c_char>,
         normalize_target_triple: unsafe extern "C" fn(*const c_char) -> *mut c_char,
         get_target_from_triple:
             unsafe extern "C" fn(*const c_char, *mut LLVMTargetRef, *mut *mut c_char) -> LLVMBool,
@@ -350,6 +352,8 @@ mod imp {
             const_int_get_sext_value: sym!(c"LLVMConstIntGetSExtValue"),
 
             get_default_target_triple: sym!(c"LLVMGetDefaultTargetTriple"),
+            get_host_cpu_name: unsafe { resolve_symbol(handle, c"LLVMGetHostCPUName") },
+            get_host_cpu_features: unsafe { resolve_symbol(handle, c"LLVMGetHostCPUFeatures") },
             normalize_target_triple: sym!(c"LLVMNormalizeTargetTriple"),
             get_target_from_triple: sym!(c"LLVMGetTargetFromTriple"),
             create_target_machine: sym!(c"LLVMCreateTargetMachine"),
@@ -717,6 +721,34 @@ mod imp {
                 return Err("LLVM host target is empty".into());
             }
             Ok(trimmed)
+        }
+
+        pub(crate) fn host_cpu_name(&self) -> Option<String> {
+            let func = self.sym.get_host_cpu_name?;
+            let _lock = self
+                .single_thread_lock
+                .as_ref()
+                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            let ptr = unsafe { func() };
+            if ptr.is_null() {
+                return None;
+            }
+            let cpu = self.take_message(ptr).trim().to_owned();
+            (!cpu.is_empty() && cpu != "generic").then_some(cpu)
+        }
+
+        pub(crate) fn host_cpu_features(&self) -> Option<String> {
+            let func = self.sym.get_host_cpu_features?;
+            let _lock = self
+                .single_thread_lock
+                .as_ref()
+                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            let ptr = unsafe { func() };
+            if ptr.is_null() {
+                return None;
+            }
+            let features = self.take_message(ptr).trim().to_owned();
+            (!features.is_empty()).then_some(features)
         }
 
         fn create_target_machine(
@@ -1207,6 +1239,12 @@ mod imp {
         }
         pub(crate) fn default_target_triple(&self) -> Result<String, String> {
             unreachable!()
+        }
+        pub(crate) fn host_cpu_name(&self) -> Option<String> {
+            None
+        }
+        pub(crate) fn host_cpu_features(&self) -> Option<String> {
+            None
         }
         pub(crate) fn probe_layout(&self, _triple: &str) -> Result<TargetLayout, String> {
             unreachable!()

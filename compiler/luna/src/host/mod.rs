@@ -18,7 +18,9 @@ pub(crate) use test_entry::{
 mod tools;
 
 use nir::program::Package;
-pub use tools::{HostEmitOptions, OptimizationLevel, TargetLayout, Toolchain};
+pub use tools::{
+    HostEmitOptions, OptimizationLevel, TargetLayout, Toolchain, default_native_build_target,
+};
 
 pub fn llvm_ir(package: &Package, entry: &str, fuel: u64) -> Result<String, String> {
     llvm_ir_with_options(package, entry, fuel, &HostEmitOptions::default())

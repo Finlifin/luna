@@ -361,6 +361,13 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
                     }
                     continue;
                 }
+                Some("--target-cpu") => {
+                    let value = option_value(&mut args, "--target-cpu")?
+                        .into_string()
+                        .map_err(|_| "target CPU must be UTF-8")?;
+                    build_targets.set_target_cpu(value)?;
+                    continue;
+                }
                 Some("--build-mode") => {
                     let value = option_value(&mut args, "--build-mode")?
                         .into_string()

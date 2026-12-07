@@ -162,6 +162,27 @@ impl Selectors<'_> {
     }
 }
 
+fn find_unit_variant_in_subenum(variants: &[hir::Variant<'_>], path: &[&str]) -> bool {
+    let Some((&first, rest)) = path.split_first() else {
+        return false;
+    };
+    for variant in variants {
+        if variant.ident.name.as_str() != first {
+            continue;
+        }
+        if rest.is_empty() {
+            if matches!(variant.kind, hir::VariantKind::Unit) {
+                return true;
+            }
+        } else if let hir::VariantKind::SubEnum(children) = &variant.kind {
+            if find_unit_variant_in_subenum(children, rest) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn resolve_host_tag(
     paths: &super::source::ModulePaths<'_, '_>,
     hir: &hir::Package<'_>,
@@ -169,7 +190,7 @@ fn resolve_host_tag(
     label: &str,
     selector: &str,
 ) -> Result<(nir::DeclarationId, String), String> {
-    let parts: Vec<_> = selector.split(".").collect();
+    let parts: Vec<_> = selector.split('.').collect();
     if parts.len() < 3 || parts.iter().any(|part| part.is_empty()) {
         return Err(format!(
             "host {label} selector requires package.module.Enum.variant (module optional)"
@@ -182,20 +203,31 @@ fn resolve_host_tag(
     let [provider] = providers.as_slice() else {
         return Err(format!("host {label} package is missing or ambiguous"));
     };
-    let owner = paths
-        .resolve(provider.0, &parts[1..parts.len() - 1])
-        .ok_or(format!(
+    // Support both flat `Enum.variant` and nested subenum `Enum.sub1.sub2.variant`:
+    // try splitting from the longest module/enum prefix down to `package.Enum`.
+    let mut resolved_owner = None;
+    for split in (2..parts.len()).rev() {
+        if let Some(candidate) = paths.resolve(provider.0, &parts[1..split]) {
+            if matches!(hir.item(candidate).map(|item| &item.kind), Some(hir::ItemKind::Enum(_))) {
+                resolved_owner = Some((candidate, &parts[split..]));
+                break;
+            }
+            // If the longest standard prefix (parts.len() - 1) resolved to a non-enum item,
+            // keep exact diagnostic unless a shorter prefix is an enum.
+            if split == parts.len() - 1 && resolved_owner.is_none() {
+                resolved_owner = Some((candidate, &parts[split..]));
+            }
+        }
+    }
+    let Some((owner, variant_segments)) = resolved_owner else {
+        return Err(format!(
             "host {label} enum selector is missing or ambiguous"
-        ))?;
+        ));
+    };
     let Some(hir::ItemKind::Enum(family)) = hir.item(owner).map(|item| &item.kind) else {
         return Err(format!("host {label} selector requires an enum"));
     };
-    let variant = parts[parts.len() - 1];
-    if !family
-        .variants
-        .iter()
-        .any(|v| v.ident.name.as_str() == variant && matches!(v.kind, hir::VariantKind::Unit))
-    {
+    if !find_unit_variant_in_subenum(family.variants, variant_segments) {
         return Err(format!(
             "host {label} selector requires a declared unit variant"
         ));
@@ -208,7 +240,7 @@ fn resolve_host_tag(
             package: provider.1,
             local: definition.index,
         },
-        variant.to_owned(),
+        variant_segments.join("."),
     );
     Ok(binding)
 }
@@ -1894,6 +1926,26 @@ mod repository_bindings_tests {
                     "builtin.runtime_impl.continuation.target.Continuation.{}",
                     operation.name().strip_prefix("continuation_").unwrap()
                 )
+            } else if operation.is_x86() {
+                let tail = operation.name().strip_prefix("x86_").unwrap();
+                let dotted = if let Some(rest) = tail.strip_prefix("sse2_") {
+                    format!("sse2.{rest}")
+                } else if let Some(rest) = tail.strip_prefix("ssse3_") {
+                    format!("ssse3.{rest}")
+                } else if let Some(rest) = tail.strip_prefix("pclmul_") {
+                    format!("pclmul.{rest}")
+                } else if let Some(rest) = tail.strip_prefix("avx2_") {
+                    format!("avx2.{rest}")
+                } else if let Some(rest) = tail.strip_prefix("avx512_") {
+                    format!("avx512.{rest}")
+                } else if let Some(rest) = tail.strip_prefix("bmi1_") {
+                    format!("bmi1.{rest}")
+                } else if let Some(rest) = tail.strip_prefix("bmi2_") {
+                    format!("bmi2.{rest}")
+                } else {
+                    tail.to_owned()
+                };
+                format!("std.asm_impl.x86.X86.{dotted}")
             } else {
                 format!(
                     "builtin.numeric.math_intrinsics.target.Scalar.{}",

@@ -1270,6 +1270,7 @@ fn is_single_value_frontend_flag(flag: &str) -> bool {
             | "--dispatch-fuel"
             | "--build-mode"
             | "--build-feature"
+            | "--target-cpu"
             | "--package-build-mode"
             | "--copy-protocol"
             | "--drop-protocol"

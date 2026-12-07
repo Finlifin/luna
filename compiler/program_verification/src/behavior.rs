@@ -1823,6 +1823,122 @@ impl<'a, 'b> Analyzer<'a, 'b> {
                 self.memory = self.memory.join(MemoryEffect::ReadOnly);
                 self.no_sync = false;
             }
+            Op::X86Syscall0
+            | Op::X86Syscall1
+            | Op::X86Syscall2
+            | Op::X86Syscall3
+            | Op::X86Syscall4
+            | Op::X86Syscall5
+            | Op::X86Syscall6 => {
+                self.memory = MemoryEffect::Unknown;
+                self.written.fill(true);
+                self.no_free = false;
+                self.no_sync = false;
+                self.no_trap_or_unwind = false;
+            }
+            Op::X86Pause
+            | Op::X86Rdtsc
+            | Op::X86Lfence
+            | Op::X86Sfence
+            | Op::X86Mfence
+            | Op::X86PrefetchT0 => {
+                self.memory = MemoryEffect::Unknown;
+                self.no_sync = false;
+                self.no_trap_or_unwind = false;
+            }
+            Op::X86Sse2Loadu128
+            | Op::X86Sse2Loada128
+            | Op::X86Avx2Loadu256
+            | Op::X86Avx2Loada256
+            | Op::X86Avx512Loadu512
+            | Op::X86Avx512Loada512 => {
+                self.memory = self.memory.join(MemoryEffect::ReadOnly);
+            }
+            Op::X86Sse2Storeu128
+            | Op::X86Sse2Storea128
+            | Op::X86Avx2Storeu256
+            | Op::X86Avx2Storea256
+            | Op::X86Avx512Storeu512
+            | Op::X86Avx512Storea512 => {
+                self.memory = MemoryEffect::Unknown;
+                self.written.fill(true);
+            }
+            Op::X86Sse2SplatEpi8
+            | Op::X86Sse2SplatEpi32
+            | Op::X86Sse2SplatEpi64
+            | Op::X86Sse2Pcmpeqb
+            | Op::X86Sse2Pcmpgtb
+            | Op::X86Sse2Pcmpltu8
+            | Op::X86Sse2Pand
+            | Op::X86Sse2Por
+            | Op::X86Sse2Pxor
+            | Op::X86Sse2Pandn
+            | Op::X86Sse2Paddb
+            | Op::X86Sse2Psubb
+            | Op::X86Sse2Pminub
+            | Op::X86Sse2Pmaxub
+            | Op::X86Sse2Pmovmskb
+            | Op::X86Sse2PsrlNibble
+            | Op::X86Sse2Paddd
+            | Op::X86Sse2Psubd
+            | Op::X86Sse2Addpd
+            | Op::X86Sse2Subpd
+            | Op::X86Sse2Mulpd
+            | Op::X86Sse2Divpd
+            | Op::X86Ssse3Pshufb
+            | Op::X86PclmulClmulPrefixXor
+            | Op::X86PclmulPclmulqdq
+            | Op::X86Avx2SplatEpi8
+            | Op::X86Avx2SplatEpi32
+            | Op::X86Avx2SplatEpi64
+            | Op::X86Avx2Vpcmpeqb
+            | Op::X86Avx2Vpcmpgtb
+            | Op::X86Avx2Vpcmpltu8
+            | Op::X86Avx2Vpand
+            | Op::X86Avx2Vpor
+            | Op::X86Avx2Vpxor
+            | Op::X86Avx2Vpandn
+            | Op::X86Avx2Vpaddb
+            | Op::X86Avx2Vpsubb
+            | Op::X86Avx2Vpminub
+            | Op::X86Avx2Vpmaxub
+            | Op::X86Avx2Vpshufb
+            | Op::X86Avx2Vpmovmskb
+            | Op::X86Avx2VpsrlNibble
+            | Op::X86Avx2Vpaddd
+            | Op::X86Avx2Vpsubd
+            | Op::X86Avx2Vaddpd
+            | Op::X86Avx2Vsubpd
+            | Op::X86Avx2Vmulpd
+            | Op::X86Avx2Vdivpd
+            | Op::X86Avx512SplatEpi8
+            | Op::X86Avx512SplatEpi32
+            | Op::X86Avx512SplatEpi64
+            | Op::X86Avx512VpcmpeqbMask
+            | Op::X86Avx512Vpcmpltu8Mask
+            | Op::X86Avx512Vpcmpgtu8Mask
+            | Op::X86Avx512VpcmpgtbMask
+            | Op::X86Avx512Vpandq
+            | Op::X86Avx512Vporq
+            | Op::X86Avx512Vpxorq
+            | Op::X86Avx512Vpaddb
+            | Op::X86Avx512Vpsubb
+            | Op::X86Avx512Vpminub
+            | Op::X86Avx512Vpmaxub
+            | Op::X86Avx512Vpshufb
+            | Op::X86Avx512Vmovb2m
+            | Op::X86Avx512VpsrlNibble
+            | Op::X86Avx512Vpaddd
+            | Op::X86Avx512Vpsubd
+            | Op::X86Avx512Vaddpd
+            | Op::X86Avx512Vsubpd
+            | Op::X86Avx512Vmulpd
+            | Op::X86Avx512Vdivpd
+            | Op::X86Bmi1Tzcnt64
+            | Op::X86Bmi1Blsr64
+            | Op::X86Bmi1Blsi64
+            | Op::X86Bmi2Pext64
+            | Op::X86Bmi2Pdep64 => {}
         }
     }
 

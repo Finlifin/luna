@@ -14,6 +14,7 @@ Frontend options:
   --build-mode <mode>
   --build-target <arch> <os> <bits>
   --build-feature <name=true|false>
+  --target-cpu <cpu>
   --package-build-mode <identity=mode>
   --package-build-target <identity> <arch> <os> <bits>
   --package-build-feature <identity> <name=true|false>

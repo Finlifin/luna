@@ -46,7 +46,9 @@ impl Walker<'_> {
                 | MemCopyNonOverlapping
                 | MemSetBytes
                 | LinuxReadRaw
-        ) {
+        ) || checked.operation().is_x86_syscall()
+            || checked.operation().is_x86_simd_store()
+        {
             state.havoc_with_retained_reads(
                 Some(&self.addressed_locals),
                 BTreeMap::new(),

@@ -1129,10 +1129,10 @@ impl<'a> Analysis<'a> {
                 K::Intrinsic { .. } => match nir::intrinsics::checked(node) {
                     Ok(checked) => {
                         let op = checked.operation();
-                        if op.is_platform() {
+                        if op.is_platform() || op.is_x86_syscall() {
                             failure = Some("platform syscall intrinsic is forbidden".into());
                         } else if tier >= PurityTier::P2
-                            && matches!(
+                            && (matches!(
                                 op,
                                 Op::MemRawWrite
                                     | Op::MemPtrWrite
@@ -1142,7 +1142,7 @@ impl<'a> Analysis<'a> {
                                     | Op::MemCopy
                                     | Op::MemCopyNonOverlapping
                                     | Op::MemSetBytes
-                            )
+                            ) || op.is_x86_simd_store())
                         {
                             failure = Some("memory write intrinsic is forbidden in P2/P3".into());
                         }
@@ -1595,6 +1595,8 @@ fn validate_runtime_promises_incremental_with_optional_catalog<'a>(
         analysis.fuel = prep_fuel;
         let _ = analysis.resource_world_parts();
     }
+    let mut index_fuel = prep_fuel;
+    analysis.declarations.warm_indexes(&mut index_fuel);
     for (static_item, init, source) in static_targets {
         verify_pure_closures_in_expr(
             &mut analysis,

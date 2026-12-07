@@ -2145,10 +2145,13 @@ impl RunRequest {
         let frontend::Artifact::Nir(package) = artifact else {
             return Err("host pipeline requires NIR".into());
         };
-        let toolchain = Toolchain {
+        let mut toolchain = Toolchain {
             optimization: optimization.unwrap_or_default(),
             ..Default::default()
         };
+        if let Some(cpu) = &options.build_targets.target_cpu {
+            toolchain.target_cpu = Some(cpu.clone());
+        }
         let emit_options =
             HostEmitOptions::from_toolchain_and_modes(&toolchain, &bindings.build_modes)
                 .with_source_locator(bindings.source_locator.clone());

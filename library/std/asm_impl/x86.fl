@@ -1,0 +1,141 @@
+{-
+    Target x86-64 low-level assembly, Linux syscall, and SIMD/BMI intrinsic tags.
+    ISA extensions are organized as Flurry subenums under `std.asm.X86`.
+    All variants are host runtime-only intrinsics lowered directly by the LLVM backend.
+-}
+
+^attrs.compilation.intrinsic_enum
+pub enum X86 {
+    -- Linux x86-64 raw syscalls (nr in %rax; args in %rdi,%rsi,%rdx,%r10,%r8,%r9; returns i64 in %rax).
+    syscall0,
+    syscall1,
+    syscall2,
+    syscall3,
+    syscall4,
+    syscall5,
+    syscall6,
+
+    -- Scalar architectural instructions and fences.
+    pause,
+    rdtsc,
+    lfence,
+    sfence,
+    mfence,
+    prefetch_t0,
+
+    -- SSE2 128-bit SIMD operations.
+    sse2.{
+        loadu_128,
+        loada_128,
+        storeu_128,
+        storea_128,
+        splat_epi8,
+        splat_epi32,
+        splat_epi64,
+        pcmpeqb,
+        pcmpgtb,
+        pcmpltu8,
+        pand,
+        por,
+        pxor,
+        pandn,
+        paddb,
+        psubb,
+        pminub,
+        pmaxub,
+        pmovmskb,
+        psrl_nibble,
+        paddd,
+        psubd,
+        addpd,
+        subpd,
+        mulpd,
+        divpd,
+    },
+
+    -- SSSE3 128-bit byte shuffle.
+    ssse3.{
+        pshufb,
+    },
+
+    -- PCLMULQDQ carry-less multiplication operations.
+    pclmul.{
+        clmul_prefix_xor,
+        pclmulqdq,
+    },
+
+    -- AVX2 256-bit SIMD operations.
+    avx2.{
+        loadu_256,
+        loada_256,
+        storeu_256,
+        storea_256,
+        splat_epi8,
+        splat_epi32,
+        splat_epi64,
+        vpcmpeqb,
+        vpcmpgtb,
+        vpcmpltu8,
+        vpand,
+        vpor,
+        vpxor,
+        vpandn,
+        vpaddb,
+        vpsubb,
+        vpminub,
+        vpmaxub,
+        vpshufb,
+        vpmovmskb,
+        vpsrl_nibble,
+        vpaddd,
+        vpsubd,
+        vaddpd,
+        vsubpd,
+        vmulpd,
+        vdivpd,
+    },
+
+    -- AVX-512 (F/BW/VL) 512-bit SIMD and mask operations.
+    avx512.{
+        loadu_512,
+        loada_512,
+        storeu_512,
+        storea_512,
+        splat_epi8,
+        splat_epi32,
+        splat_epi64,
+        vpcmpeqb_mask,
+        vpcmpltu8_mask,
+        vpcmpgtu8_mask,
+        vpcmpgtb_mask,
+        vpandq,
+        vporq,
+        vpxorq,
+        vpaddb,
+        vpsubb,
+        vpminub,
+        vpmaxub,
+        vpshufb,
+        vmovb2m,
+        vpsrl_nibble,
+        vpaddd,
+        vpsubd,
+        vaddpd,
+        vsubpd,
+        vmulpd,
+        vdivpd,
+    },
+
+    -- BMI1 bit manipulation instructions.
+    bmi1.{
+        tzcnt64,
+        blsr64,
+        blsi64,
+    },
+
+    -- BMI2 bit manipulation instructions.
+    bmi2.{
+        pext64,
+        pdep64,
+    },
+}

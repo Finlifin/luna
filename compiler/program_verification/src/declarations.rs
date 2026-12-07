@@ -700,6 +700,52 @@ impl<'a> Metadata<'a> {
     pub(crate) fn domains_prepared(&self) -> bool {
         self.domains.get().is_some()
     }
+
+    /// Pre-build package-wide function and runtime-instance lookup indices under
+    /// package-scaled preparation fuel so per-function analyses do not pay O(package)
+    /// indexing costs out of a single function's budget.
+    pub(crate) fn warm_indexes(&self, fuel: &mut usize) {
+        let _ = self.function_index(fuel);
+        if let Some(package) = self.package {
+            if self.source_function_index.get().is_none() {
+                let cost = package
+                    .functions
+                    .len()
+                    .saturating_add(package.quote_templates.len())
+                    .max(1);
+                if let Some(remaining) = fuel.checked_sub(cost) {
+                    *fuel = remaining;
+                    let mut definitions: BTreeMap<DeclarationId, SourceFunctionSlot> =
+                        BTreeMap::new();
+                    for (slot, function) in package.functions.iter().enumerate() {
+                        definitions
+                            .entry(function.declaration)
+                            .and_modify(|existing| *existing = SourceFunctionSlot::Ambiguous)
+                            .or_insert(SourceFunctionSlot::Function(slot));
+                    }
+                    for (slot, function) in package.quote_templates.iter().enumerate() {
+                        definitions
+                            .entry(function.declaration)
+                            .and_modify(|existing| *existing = SourceFunctionSlot::Ambiguous)
+                            .or_insert(SourceFunctionSlot::QuoteTemplate(slot));
+                    }
+                    let _ = self.source_function_index.set(Arc::new(definitions));
+                }
+            }
+            if self.runtime_instance_index.get().is_none() {
+                let runtime_instances = self.runtime_instances();
+                let cost = runtime_instances.len().max(1);
+                if let Some(remaining) = fuel.checked_sub(cost) {
+                    *fuel = remaining;
+                    let mut grouped: BTreeMap<DeclarationId, Vec<usize>> = BTreeMap::new();
+                    for (slot, instance) in runtime_instances.iter().enumerate() {
+                        grouped.entry(instance.declaration).or_default().push(slot);
+                    }
+                    let _ = self.runtime_instance_index.set(Arc::new(grouped));
+                }
+            }
+        }
+    }
 }
 
 fn term_has_noncanonical_error_row(ty: &Term, fuel: &mut usize) -> Result<bool, Error> {
