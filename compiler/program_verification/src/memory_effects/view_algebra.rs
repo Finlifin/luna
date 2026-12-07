@@ -673,7 +673,7 @@ pub struct ExportedViewContainment {
 pub struct AlgebraFacts {
     pub separated_pairs: Vec<(ViewIdentity, ViewIdentity)>,
     pub int_relations: Vec<IntRelation>,
-    pub view_containments: BTreeSet<ExportedViewContainment>,
+    pub view_containments: std::sync::Arc<BTreeSet<ExportedViewContainment>>,
 }
 
 impl AlgebraFacts {
@@ -713,11 +713,19 @@ impl AlgebraFacts {
             .filter(|rel| other.int_relations.contains(*rel))
             .cloned()
             .collect();
-        let view_containments = self
-            .view_containments
-            .intersection(&other.view_containments)
-            .cloned()
-            .collect();
+        let view_containments = if std::sync::Arc::ptr_eq(
+            &self.view_containments,
+            &other.view_containments,
+        ) {
+            std::sync::Arc::clone(&self.view_containments)
+        } else {
+            std::sync::Arc::new(
+                self.view_containments
+                    .intersection(&other.view_containments)
+                    .cloned()
+                    .collect(),
+            )
+        };
         Self {
             separated_pairs,
             int_relations,

@@ -2,7 +2,8 @@
 //! `&r T` return reachability verification with fix-it generation, and trait
 //! `impl` conformance checking.
 use super::two_graph::{
-    Analyzer, BodyAnalysis, DepEdge, EffectFootprint, TwoGraphState, is_constant_view,
+    Analyzer, AnalyzerIndex, BodyAnalysis, DepEdge, EffectFootprint, TwoGraphState,
+    is_constant_view,
 };
 use super::view_algebra::{
     ExportedViewContainment, ResourceInstanceId, TriBool, ViewIdentity, ViewRecord, view_subset,
@@ -16,6 +17,7 @@ use nir::program::{
 use nir::{DeclarationId, Term};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Resolved callee contract exposed to callers (strictly obeying visibility boundaries).
 #[derive(Clone, Debug)]
@@ -54,7 +56,7 @@ pub trait ContractOracle {
         limits: &mut Limits,
     ) -> Result<Option<EffectiveCallContract>, Error>;
 
-    fn exported_containments(&self) -> &BTreeSet<ExportedViewContainment>;
+    fn exported_containments(&self) -> &Arc<BTreeSet<ExportedViewContainment>>;
 
     fn parameter_names(&self, _declaration: DeclarationId) -> Option<&[String]> {
         None
@@ -63,11 +65,12 @@ pub trait ContractOracle {
 
 struct PackageOracle<'a> {
     package: &'a Package,
+    analyzer_index: AnalyzerIndex<'a>,
     functions_by_id: BTreeMap<DeclarationId, &'a Function>,
     trait_methods_by_id: BTreeMap<(DeclarationId, DeclarationId), &'a MethodContract>,
     trait_self_params: BTreeMap<DeclarationId, DeclarationId>,
     method_impls: BTreeMap<DeclarationId, (&'a nir::program::Implementation, DeclarationId)>,
-    exported_containments: BTreeSet<ExportedViewContainment>,
+    exported_containments: Arc<BTreeSet<ExportedViewContainment>>,
     parameter_names: Option<&'a BTreeMap<DeclarationId, Vec<String>>>,
     summaries: RefCell<BTreeMap<DeclarationId, FunctionSummary>>,
     in_progress: RefCell<BTreeSet<DeclarationId>>,
@@ -78,6 +81,7 @@ impl<'a> PackageOracle<'a> {
         package: &'a Package,
         parameter_names: Option<&'a BTreeMap<DeclarationId, Vec<String>>>,
     ) -> Self {
+        let analyzer_index = AnalyzerIndex::new(package);
         let functions_by_id = package
             .functions
             .iter()
@@ -112,11 +116,12 @@ impl<'a> PackageOracle<'a> {
         }
         Self {
             package,
+            analyzer_index,
             functions_by_id,
             trait_methods_by_id,
             trait_self_params,
             method_impls,
-            exported_containments: BTreeSet::new(),
+            exported_containments: Arc::new(BTreeSet::new()),
             parameter_names,
             summaries: RefCell::new(BTreeMap::new()),
             in_progress: RefCell::new(BTreeSet::new()),
@@ -268,7 +273,7 @@ impl ContractOracle for PackageOracle<'_> {
         }))
     }
 
-    fn exported_containments(&self) -> &BTreeSet<ExportedViewContainment> {
+    fn exported_containments(&self) -> &Arc<BTreeSet<ExportedViewContainment>> {
         &self.exported_containments
     }
 
@@ -307,7 +312,7 @@ pub fn verify_package_incremental_with_param_names(
     // 1. Pre-derive exported `spec fn` containment summaries within this package
     //    and make them available to all functions verified in this pass.
     let containments = derive_spec_view_containments(package, &oracle, limits)?;
-    oracle.exported_containments = containments.clone();
+    oracle.exported_containments = Arc::new(containments.clone());
     report.exported_containments = containments;
 
     // 2. Verify every runtime non-`spec` function body not in `verified_packages`.
@@ -352,7 +357,12 @@ fn verify_function_inner(
     limits: &mut Limits,
 ) -> Result<FunctionSummary, Error> {
     let boundary = oracle.boundary_of(function.declaration);
-    let mut analyzer = Analyzer::new(package, oracle, function.declaration.package);
+    let mut analyzer = Analyzer::with_index(
+        package,
+        &oracle.analyzer_index,
+        oracle,
+        function.declaration.package,
+    );
     if let Some(&(imp, self_param)) = oracle.method_impls.get(&function.declaration) {
         analyzer = analyzer.with_active_impl(imp, self_param);
     }
@@ -642,6 +652,27 @@ fn check_footprint_within_bound(
         }
     }
 
+    for (holder, target) in &actual.connects {
+        let allowed_targets = ViewIdentity::union(
+            allowed
+                .connects
+                .iter()
+                .filter(|(ah, _)| view_subset(&holder.identity, &ah.identity, facts) == TriBool::True)
+                .map(|(_, at)| at.identity.clone()),
+        );
+        if view_subset(&target.identity, &allowed_targets, facts) != TriBool::True {
+            return Err(Error::new(
+                ErrorKind::OutcomeFootprintExceeded,
+                holder.provenance.source,
+                format!(
+                    "function `{fn_name}` connects `{}` -> `{}` which is not permitted by its declared `outcomes`{arm_desc}",
+                    holder.provenance.description, target.provenance.description
+                ),
+            )
+            .with_note(contract_source, format!("declared `outcomes`{arm_desc} here")));
+        }
+    }
+
     if actual.has_system && !allowed.has_system {
         let offending = actual
             .system_sources
@@ -840,8 +871,13 @@ fn verify_trait_impl_conformance(
             if impl_fn.phase != FunctionPhase::Runtime {
                 continue;
             }
-            let analyzer = Analyzer::new(package, oracle, impl_fn.declaration.package)
-                .with_active_impl(imp, tr.self_parameter);
+            let analyzer = Analyzer::with_index(
+                package,
+                &oracle.analyzer_index,
+                oracle,
+                impl_fn.declaration.package,
+            )
+            .with_active_impl(imp, tr.self_parameter);
             let (entry_state, _) = analyzer.build_entry_state(impl_fn, limits)?;
             // Map trait parameter bindings onto impl parameter locals in a snapshot state.
             let mut trait_state = entry_state.clone();
@@ -858,41 +894,167 @@ fn verify_trait_impl_conformance(
                 }
             }
 
-            // 1. Outcomes conformance: if trait specifies `outcomes`, impl's explicit `outcomes`
-            //    (or body footprint) must be `<=` the trait's `outcomes`!
-            if let Some(OutcomeContract::Unconditional {
-                effect: trait_eff,
-                source: trait_src,
-            }) = &trait_method.program.outcomes
-            {
-                let trait_allowed =
-                    analyzer.eval_effect_expr(&trait_state, trait_eff, limits, 0)?;
-                if let Some(OutcomeContract::Unconditional {
-                    effect: impl_eff,
-                    source: impl_src,
-                }) = &impl_fn.outcomes
-                {
-                    let impl_declared =
-                        analyzer.eval_effect_expr(&entry_state, impl_eff, limits, 0)?;
-                    check_footprint_within_bound(
-                        &impl_declared,
-                        &trait_allowed,
-                        &entry_state.facts,
-                        &impl_fn.name,
-                        None,
-                        *trait_src,
-                    )
-                    .map_err(|inner| {
+            // 1. Outcomes conformance: if trait specifies `outcomes` (unconditional or
+            //    conditional), impl's explicit `outcomes` (unconditional or conditional)
+            //    OR its actual analyzed body footprint (when `outcomes` is omitted on a
+            //    non-`pure` impl) must be `<=` the trait's `outcomes`!
+            if let Some(trait_outcomes) = &trait_method.program.outcomes {
+                let check_impl_against_trait_bound = |impl_state: &TwoGraphState,
+                                                      trait_allowed: &EffectFootprint,
+                                                      trait_src: SourceRange,
+                                                      case_label: Option<&str>,
+                                                      limits: &mut Limits|
+                 -> Result<(), Error> {
+                    let map_err = |impl_src: SourceRange, inner: Error| {
                         Error::new(
                             ErrorKind::TraitContractViolation,
-                            *impl_src,
+                            impl_src,
                             format!(
-                                "impl method `{}` declares `outcomes` exceeding trait `{}.{}` contract: {}",
+                                "impl method `{}` violates trait `{}.{}` `outcomes` contract: {}",
                                 impl_fn.name, tr.name, trait_method.name, inner.message
                             ),
                         )
-                        .with_note(*trait_src, "trait `outcomes` declared here")
-                    })?;
+                        .with_note(trait_src, "trait `outcomes` declared here")
+                    };
+                    match &impl_fn.outcomes {
+                        Some(OutcomeContract::Unconditional {
+                            effect: impl_eff,
+                            source: impl_src,
+                        }) => {
+                            let impl_declared =
+                                analyzer.eval_effect_expr(impl_state, impl_eff, limits, 0)?;
+                            check_footprint_within_bound(
+                                &impl_declared,
+                                trait_allowed,
+                                &impl_state.facts,
+                                &impl_fn.name,
+                                case_label,
+                                trait_src,
+                            )
+                            .map_err(|inner| map_err(*impl_src, inner))?;
+                        }
+                        Some(OutcomeContract::Conditional {
+                            cases: impl_cases,
+                            source: impl_src,
+                        }) => {
+                            for impl_case in impl_cases {
+                                let verdict = match &impl_case.condition {
+                                    Some(cond) => {
+                                        analyzer.eval_bool_condition(impl_state, cond, limits, 0)?
+                                    }
+                                    None => TriBool::True,
+                                };
+                                if verdict == TriBool::False {
+                                    continue;
+                                }
+                                let mut sub_state = impl_state.clone();
+                                if let Some(cond) = &impl_case.condition {
+                                    let mut ignored = Vec::new();
+                                    analyzer.assume_predicate(
+                                        &mut sub_state,
+                                        cond,
+                                        true,
+                                        &mut ignored,
+                                        limits,
+                                        0,
+                                    )?;
+                                }
+                                let impl_declared = analyzer.eval_effect_expr(
+                                    &sub_state,
+                                    &impl_case.effect,
+                                    limits,
+                                    0,
+                                )?;
+                                check_footprint_within_bound(
+                                    &impl_declared,
+                                    trait_allowed,
+                                    &sub_state.facts,
+                                    &impl_fn.name,
+                                    impl_case.label.as_deref().or(case_label),
+                                    trait_src,
+                                )
+                                .map_err(|inner| map_err(*impl_src, inner))?;
+                            }
+                        }
+                        None => {
+                            if !impl_fn.pure {
+                                let actual_footprint = oracle
+                                    .summary_of(impl_fn.declaration)
+                                    .map(|s| s.footprint)
+                                    .unwrap_or_else(|| {
+                                        let mut conservative = EffectFootprint::default();
+                                        conservative.record_system(impl_fn.source);
+                                        conservative
+                                    });
+                                check_footprint_within_bound(
+                                    &actual_footprint,
+                                    trait_allowed,
+                                    &impl_state.facts,
+                                    &impl_fn.name,
+                                    case_label,
+                                    trait_src,
+                                )
+                                .map_err(|inner| map_err(impl_fn.source, inner))?;
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+
+                match trait_outcomes {
+                    OutcomeContract::Unconditional {
+                        effect: trait_eff,
+                        source: trait_src,
+                    } => {
+                        let trait_allowed =
+                            analyzer.eval_effect_expr(&trait_state, trait_eff, limits, 0)?;
+                        check_impl_against_trait_bound(
+                            &entry_state,
+                            &trait_allowed,
+                            *trait_src,
+                            None,
+                            limits,
+                        )?;
+                    }
+                    OutcomeContract::Conditional {
+                        cases: trait_cases,
+                        source: trait_src,
+                    } => {
+                        for trait_case in trait_cases {
+                            let mut case_trait_state = trait_state.clone();
+                            let mut case_impl_state = entry_state.clone();
+                            if let Some(cond) = &trait_case.condition {
+                                let mut ignored = Vec::new();
+                                analyzer.assume_predicate(
+                                    &mut case_trait_state,
+                                    cond,
+                                    true,
+                                    &mut ignored,
+                                    limits,
+                                    0,
+                                )?;
+                                for (a, b) in &case_trait_state.facts.separated_pairs {
+                                    case_impl_state.facts.add_separated(a.clone(), b.clone());
+                                }
+                                for rel in &case_trait_state.facts.int_relations {
+                                    case_impl_state.facts.add_relation(rel.clone());
+                                }
+                            }
+                            let trait_allowed = analyzer.eval_effect_expr(
+                                &case_trait_state,
+                                &trait_case.effect,
+                                limits,
+                                0,
+                            )?;
+                            check_impl_against_trait_bound(
+                                &case_impl_state,
+                                &trait_allowed,
+                                *trait_src,
+                                trait_case.label.as_deref(),
+                                limits,
+                            )?;
+                        }
+                    }
                 }
             }
 
@@ -958,10 +1120,17 @@ fn derive_spec_view_containments(
     }
     let mut evaluated: Vec<(DeclarationId, ViewRecord)> = Vec::new();
     for f in &spec_view_fns {
-        let analyzer = Analyzer::new(package, oracle, f.declaration.package);
+        let analyzer = Analyzer::with_index(
+            package,
+            &oracle.analyzer_index,
+            oracle,
+            f.declaration.package,
+        );
         let (state, _) = analyzer.build_entry_state(f, limits)?;
-        if let Ok(view) = analyzer.eval_view_expr(&state, &f.body, limits, 0) {
-            evaluated.push((f.declaration, view));
+        match analyzer.eval_view_expr(&state, &f.body, limits, 0) {
+            Ok(view) => evaluated.push((f.declaration, view)),
+            Err(err) if err.kind == ErrorKind::BudgetExceeded => return Err(err),
+            Err(_) => {}
         }
     }
     let empty_facts = super::view_algebra::AlgebraFacts::default();

@@ -951,3 +951,146 @@ fn subview_separation_does_not_emit_noalias_and_pure_bool_spec_fn_erases() {
         );
     }
 }
+
+#[test]
+fn act_p0_02_two_graph_and_contracts_soundness() {
+    // 1. Unannotated `pub fn` taking `*Vec<i32>` must conservatively invalidate
+    //    previously borrowed container element views (`E7302`).
+    let unannotated_vec_kill = Case::new(
+        r#"
+        use std.collections.Vec;
+        use std.mem.AllocErr;
+
+        pub fn unannotated_mutate(v: *Vec<i32>) -> !AllocErr void {
+            v.push(99)!;
+        }
+
+        fn bad_unannotated_uaf() -> !AllocErr usize {
+            var v = Vec<i32>.new();
+            v.ref.push(1)!;
+            let old_slice = v.ref.as_slice();
+            unannotated_mutate(v.ref)!;
+            old_slice.len()
+        }
+        fn run() -> i32 { 0 }
+        "#,
+    );
+    let err_uaf = unannotated_vec_kill.check_err();
+    assert!(
+        err_uaf.contains("E7302"),
+        "expected E7302 when using Vec slice view after unannotated pub fn(*Vec) call, got:\n{err_uaf}"
+    );
+
+    // 2. Trait impl omitting `outcomes` whose body exceeds trait `outcomes`
+    //    must be rejected (`E7301` when inherited or `E7308` on contract check),
+    //    and a conditional impl `outcomes` exceeding trait `outcomes` must be
+    //    rejected with `E7308`.
+    let omitted_impl_outcomes = Case::new(
+        r#"
+        struct Cell {
+            v: i32,
+        }
+
+        pub trait Reader {
+            fn peek(*self) -> i32
+            where outcomes read(self);
+        }
+
+        impl Reader for Cell {
+            fn peek(*self) -> i32 {
+                self.v.* = 42;
+                self.v.*
+            }
+        }
+        fn run() -> i32 { 0 }
+        "#,
+    );
+    let err_omitted = omitted_impl_outcomes.check_err();
+    assert!(
+        err_omitted.contains("E7301") || err_omitted.contains("E7308"),
+        "expected E7301/E7308 when trait impl omits `outcomes` and mutates beyond trait `read(self)`, got:\n{err_omitted}"
+    );
+
+    let conditional_impl_outcomes = Case::new(
+        r#"
+        struct Cell {
+            v: i32,
+        }
+
+        pub trait Reader {
+            fn peek(*self) -> i32
+            where outcomes read(self);
+        }
+
+        impl Reader for Cell {
+            fn peek(*self) -> i32
+            where
+                outcomes
+                    case:always self.v.* == 0 => modify(self),
+                    case:fallback else => read(self),
+            {
+                self.v.*
+            }
+        }
+        fn run() -> i32 { 0 }
+        "#,
+    );
+    let err_cond = conditional_impl_outcomes.check_err();
+    assert!(
+        err_cond.contains("E7308"),
+        "expected E7308 when conditional impl `outcomes` exceeds trait `read(self)`, got:\n{err_cond}"
+    );
+
+    // 3. Dangling view used inside a closure body must be caught (`E7302`).
+    let closure_body_uaf = Case::new(
+        r#"
+        use std.collections.Vec;
+        use std.mem.AllocErr;
+
+        fn bad_closure_uaf() -> !AllocErr usize {
+            var v = Vec<i32>.new();
+            v.ref.push(7)!;
+            let old_slice = v.ref.as_slice();
+            v.ref.push(8)!;
+            let f = || old_slice.len();
+            let _ = f;
+            0usize
+        }
+        fn run() -> i32 { 0 }
+        "#,
+    );
+    let err_closure = closure_body_uaf.check_err();
+    assert!(
+        err_closure.contains("E7302"),
+        "expected E7302 for dangling view used inside closure body, got:\n{err_closure}"
+    );
+
+    // 4. Loop that kills container heap across backedge must invalidate
+    //    a pre-loop view read on the next iteration (`E7302`).
+    let loop_backedge_uaf = Case::new(
+        r#"
+        use std.collections.Vec;
+        use std.mem.AllocErr;
+
+        fn bad_loop_uaf(n: i32) -> !AllocErr usize {
+            var v = Vec<i32>.new();
+            v.ref.push(1)!;
+            let old_slice = v.ref.as_slice();
+            var i = 0i32;
+            var acc = 0usize;
+            while i < n {
+                acc = acc + old_slice.len();
+                v.ref.push(i)!;
+                i = i + 1;
+            }
+            acc
+        }
+        fn run() -> i32 { 0 }
+        "#,
+    );
+    let err_loop = loop_backedge_uaf.check_err();
+    assert!(
+        err_loop.contains("E7302"),
+        "expected E7302 for pre-loop view invalidated across loop backedge, got:\n{err_loop}"
+    );
+}

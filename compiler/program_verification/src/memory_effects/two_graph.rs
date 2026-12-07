@@ -563,6 +563,54 @@ impl DepGraph {
         }
     }
 
+    /// Conservatively invalidate all dependent holders targeting owned heap
+    /// resources or encapsulated symbolic sub-views rooted at `container`
+    /// (e.g., `v.at(0)` depending on `v.buffer()`) when a `*T` container pointer
+    /// crosses an unannotated/indirect/effect boundary, while keeping the
+    /// container's own storage slot `Alive`.
+    pub fn invalidate_owned_subresources(
+        &mut self,
+        container: &ResourceInstanceId,
+        kill: &KillProvenance,
+    ) {
+        let Some(holders) = self.reverse_index.get(container).cloned() else {
+            return;
+        };
+        for holder in holders {
+            let Some(edges) = self.holder_deps.get(&holder) else {
+                continue;
+            };
+            for edge in edges {
+                let is_owned_subresource = match &edge.target {
+                    ViewIdentity::Symbolic { .. } => {
+                        let mut roots = BTreeSet::new();
+                        edge.target.root_instances(&mut roots);
+                        roots.contains(container)
+                    }
+                    ViewIdentity::Grounded {
+                        instance: ResourceInstanceId::ParamOwnedHeap { param, .. },
+                        ..
+                    } => matches!(
+                        container,
+                        ResourceInstanceId::ParamPointee { param: cp, .. } if cp == param
+                    ),
+                    _ => false,
+                };
+                if is_owned_subresource {
+                    self.invalidated.entry(holder.clone()).or_insert_with(|| {
+                        InvalidationRecord::Killed {
+                            target: edge.target.clone(),
+                            kill: kill.clone(),
+                            edge_provenance: edge.provenance.description.clone(),
+                            edge_source: edge.provenance.source,
+                        }
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
     /// Invalidate all `DepKind::LayoutStable` edges targeting `written_instance`
     /// (called on whole-enum overwrite `write(v'cell)`).
     pub fn invalidate_layout_stable(
@@ -1128,27 +1176,22 @@ pub struct BodyAnalysis {
     pub required_separations: Vec<(ViewIdentity, ViewIdentity)>,
 }
 
-/// Package-scoped forward two-graph analyzer.
-pub struct Analyzer<'a> {
-    pub package: &'a Package,
-    pub oracle: &'a dyn ContractOracle,
-    pub current_package_id: u64,
-    enum_decls: BTreeSet<DeclarationId>,
-    drop_trait: Option<DeclarationId>,
-    as_cell_trait: Option<DeclarationId>,
-    as_cell_nominals: BTreeSet<DeclarationId>,
-    functions_by_id: BTreeMap<DeclarationId, &'a Function>,
-    trait_methods_by_id: BTreeMap<(DeclarationId, DeclarationId), &'a nir::program::MethodContract>,
-    active_impl: Option<(&'a nir::program::Implementation, DeclarationId)>,
-    call_self_subst: std::cell::RefCell<Option<(DeclarationId, Term)>>,
+/// Pre-built package-level lookup indexes shared across all functions verified
+/// in a single package pass, eliminating per-function O(N) map rebuilds and
+/// linear scans over `package.implementations`.
+pub struct AnalyzerIndex<'a> {
+    pub enum_decls: BTreeSet<DeclarationId>,
+    pub drop_trait: Option<DeclarationId>,
+    pub as_cell_trait: Option<DeclarationId>,
+    pub as_cell_nominals: BTreeSet<DeclarationId>,
+    pub functions_by_id: BTreeMap<DeclarationId, &'a Function>,
+    pub trait_methods_by_id:
+        BTreeMap<(DeclarationId, DeclarationId), &'a nir::program::MethodContract>,
+    pub drop_impls_by_nominal: BTreeMap<DeclarationId, DeclarationId>,
 }
 
-impl<'a> Analyzer<'a> {
-    pub fn new(
-        package: &'a Package,
-        oracle: &'a dyn ContractOracle,
-        current_package_id: u64,
-    ) -> Self {
+impl<'a> AnalyzerIndex<'a> {
+    pub fn new(package: &'a Package) -> Self {
         let enum_decls = package.enums.iter().map(|e| e.declaration).collect();
         let drop_trait = package
             .traits
@@ -1161,13 +1204,22 @@ impl<'a> Analyzer<'a> {
             .find(|t| t.name == "AsCell")
             .map(|t| t.declaration);
         let mut as_cell_nominals = BTreeSet::new();
-        if let Some(as_cell_id) = as_cell_trait {
-            for imp in &package.implementations {
-                if imp.interface == Some(as_cell_id)
-                    && let Term::Nominal { declaration, .. } = &imp.subject
-                {
-                    as_cell_nominals.insert(*declaration);
-                }
+        let mut drop_impls_by_nominal = BTreeMap::new();
+        for imp in &package.implementations {
+            if let Some(as_cell_id) = as_cell_trait
+                && imp.interface == Some(as_cell_id)
+                && let Term::Nominal { declaration, .. } = &imp.subject
+            {
+                as_cell_nominals.insert(*declaration);
+            }
+            if let Some(drop_id) = drop_trait
+                && imp.interface == Some(drop_id)
+                && let Term::Nominal { declaration, .. } = &imp.subject
+                && let Some((_, drop_fn_id)) = imp.methods.iter().find(|(name, _)| name == "drop")
+            {
+                drop_impls_by_nominal
+                    .entry(*declaration)
+                    .or_insert(*drop_fn_id);
             }
         }
         let functions_by_id = package
@@ -1182,15 +1234,70 @@ impl<'a> Analyzer<'a> {
             }
         }
         Self {
-            package,
-            oracle,
-            current_package_id,
             enum_decls,
             drop_trait,
             as_cell_trait,
             as_cell_nominals,
             functions_by_id,
             trait_methods_by_id,
+            drop_impls_by_nominal,
+        }
+    }
+}
+
+enum IndexRef<'a> {
+    Borrowed(&'a AnalyzerIndex<'a>),
+    Owned(Box<AnalyzerIndex<'a>>),
+}
+
+impl<'a> std::ops::Deref for IndexRef<'a> {
+    type Target = AnalyzerIndex<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(idx) => idx,
+            Self::Owned(idx) => idx,
+        }
+    }
+}
+
+/// Package-scoped forward two-graph analyzer.
+pub struct Analyzer<'a> {
+    pub package: &'a Package,
+    pub oracle: &'a dyn ContractOracle,
+    pub current_package_id: u64,
+    index: IndexRef<'a>,
+    active_impl: Option<(&'a nir::program::Implementation, DeclarationId)>,
+    call_self_subst: std::cell::RefCell<Option<(DeclarationId, Term)>>,
+}
+
+impl<'a> Analyzer<'a> {
+    pub fn new(
+        package: &'a Package,
+        oracle: &'a dyn ContractOracle,
+        current_package_id: u64,
+    ) -> Self {
+        Self {
+            package,
+            oracle,
+            current_package_id,
+            index: IndexRef::Owned(Box::new(AnalyzerIndex::new(package))),
+            active_impl: None,
+            call_self_subst: std::cell::RefCell::new(None),
+        }
+    }
+
+    pub fn with_index(
+        package: &'a Package,
+        index: &'a AnalyzerIndex<'a>,
+        oracle: &'a dyn ContractOracle,
+        current_package_id: u64,
+    ) -> Self {
+        Self {
+            package,
+            oracle,
+            current_package_id,
+            index: IndexRef::Borrowed(index),
             active_impl: None,
             call_self_subst: std::cell::RefCell::new(None),
         }
@@ -1213,6 +1320,7 @@ impl<'a> Analyzer<'a> {
         interface_arguments: &[Term],
     ) -> Option<(&'a Function, bool)> {
         let trait_method = self
+            .index
             .trait_methods_by_id
             .get(&(interface, member))
             .copied()?;
@@ -1250,13 +1358,14 @@ impl<'a> Analyzer<'a> {
                     .find(|(name, _)| *name == trait_method.name)
                 {
                     return self
+                        .index
                         .functions_by_id
                         .get(body_id)
                         .copied()
                         .map(|func| (func, trait_method.default == Some(*body_id)));
                 }
                 if let Some(default_id) = trait_method.default
-                    && let Some(func) = self.functions_by_id.get(&default_id).copied()
+                    && let Some(func) = self.index.functions_by_id.get(&default_id).copied()
                 {
                     return Some((func, true));
                 }
@@ -1285,7 +1394,7 @@ impl<'a> Analyzer<'a> {
                     .iter()
                     .find(|(name, _)| *name == trait_method.name)
             {
-                if let Some(func) = self.functions_by_id.get(body_id).copied() {
+                if let Some(func) = self.index.functions_by_id.get(body_id).copied() {
                     let is_default = trait_method.default == Some(*body_id);
                     return Some((func, is_default));
                 }
@@ -1294,7 +1403,7 @@ impl<'a> Analyzer<'a> {
             }
         }
         if let Some(default_id) = trait_method.default
-            && let Some(func) = self.functions_by_id.get(&default_id).copied()
+            && let Some(func) = self.index.functions_by_id.get(&default_id).copied()
         {
             return Some((func, true));
         }
@@ -1312,13 +1421,13 @@ impl<'a> Analyzer<'a> {
         interface: DeclarationId,
         member: DeclarationId,
     ) -> bool {
-        let Some(method) = self.trait_methods_by_id.get(&(interface, member)).copied() else {
+        let Some(method) = self.index.trait_methods_by_id.get(&(interface, member)).copied() else {
             return false;
         };
         let Some(default_id) = method.default else {
             return false;
         };
-        let Some(func) = self.functions_by_id.get(&default_id).copied() else {
+        let Some(func) = self.index.functions_by_id.get(&default_id).copied() else {
             return false;
         };
         let body = match &func.body.kind {
@@ -1340,7 +1449,7 @@ impl<'a> Analyzer<'a> {
         interface: DeclarationId,
         member: DeclarationId,
     ) -> String {
-        if let Some(method) = self.trait_methods_by_id.get(&(interface, member)) {
+        if let Some(method) = self.index.trait_methods_by_id.get(&(interface, member)) {
             format!("{}(...)", method.name)
         } else {
             format!("trait_spec#{member}")
@@ -1349,7 +1458,7 @@ impl<'a> Analyzer<'a> {
 
     pub fn is_enum_type(&self, ty: &Term) -> bool {
         match ty {
-            Term::Nominal { declaration, .. } => self.enum_decls.contains(declaration),
+            Term::Nominal { declaration, .. } => self.index.enum_decls.contains(declaration),
             Term::Optional(_) | Term::ErrorResult { .. } => true,
             _ => false,
         }
@@ -1370,7 +1479,7 @@ impl<'a> Analyzer<'a> {
                 declaration,
                 arguments,
             } => {
-                if self.as_cell_nominals.contains(declaration) {
+                if self.index.as_cell_nominals.contains(declaration) {
                     return true;
                 }
                 if let Some(st) = self
@@ -1467,7 +1576,7 @@ impl<'a> Analyzer<'a> {
                 declaration,
                 arguments,
             } => {
-                if self.as_cell_nominals.contains(declaration) {
+                if self.index.as_cell_nominals.contains(declaration) {
                     return false;
                 }
                 if !arguments
@@ -1891,7 +2000,7 @@ impl<'a> Analyzer<'a> {
                 let resolved_spec_fn = if let Some(decl) = self.callee_decl_id(callee)
                     && self.package.safety_contracts.is_spec(decl)
                 {
-                    self.functions_by_id.get(&decl).copied()
+                    self.index.functions_by_id.get(&decl).copied()
                 } else if let K::TraitMethod {
                     interface,
                     interface_arguments,
@@ -2116,7 +2225,7 @@ impl<'a> Analyzer<'a> {
                 let resolved_spec_fn = if let Some(decl) = self.callee_decl_id(callee)
                     && self.package.safety_contracts.is_spec(decl)
                 {
-                    self.functions_by_id.get(&decl).copied()
+                    self.index.functions_by_id.get(&decl).copied()
                 } else if let K::TraitMethod {
                     interface,
                     interface_arguments,
@@ -2252,6 +2361,7 @@ impl<'a> Analyzer<'a> {
                     && arguments.len() == 1
                     && is_int_primitive_type(&expr.ty)
                     && self
+                        .index
                         .trait_methods_by_id
                         .get(&(*interface, *member))
                         .is_some_and(|m| {
@@ -2264,7 +2374,7 @@ impl<'a> Analyzer<'a> {
                     // Unfold same-package `spec fn -> int` (e.g. `self.length()` -> `self.raw_len.*`)
                     // while keeping cross-package calls symbolic (Hard Boundary 1).
                     if decl.package == self.current_package_id
-                        && let Some(callee_fn) = self.functions_by_id.get(&decl).copied()
+                        && let Some(callee_fn) = self.index.functions_by_id.get(&decl).copied()
                         && self.package.safety_contracts.is_spec(decl)
                         && arguments.len() == callee_fn.parameters.len()
                     {
@@ -2469,10 +2579,10 @@ impl<'a> Analyzer<'a> {
     ) -> Result<ViewRecord, Error> {
         self.charge(limits, expr.source)?;
         if depth >= MAX_EVAL_DEPTH {
-            return Ok(ViewRecord::new(
-                ViewIdentity::RootTop(MemoryRootKind::External),
-                Cardinality::Summary,
-                ViewProvenance::new(expr.source, "external"),
+            return Err(Error::new(
+                ErrorKind::BudgetExceeded,
+                expr.source,
+                "specification memory view evaluation exceeded maximum depth",
             ));
         }
         match &expr.kind {
@@ -2541,7 +2651,7 @@ impl<'a> Analyzer<'a> {
                 // (private fields visible); cross-package or trait `spec fn` stays Symbolic!
                 if let Some(decl_id) = self.callee_decl_id(callee) {
                     if decl_id.package == self.current_package_id
-                        && let Some(callee_fn) = self.functions_by_id.get(&decl_id).copied()
+                        && let Some(callee_fn) = self.index.functions_by_id.get(&decl_id).copied()
                         && self.package.safety_contracts.is_spec(decl_id)
                         && arguments.len() == callee_fn.parameters.len()
                     {
@@ -2570,6 +2680,7 @@ impl<'a> Analyzer<'a> {
                         .and_then(|inst| state.resources.nodes.get(inst).map(|n| n.content_version))
                         .unwrap_or(0);
                     let name = self
+                        .index
                         .functions_by_id
                         .get(&decl_id)
                         .map(|f| f.name.clone())
@@ -2754,12 +2865,20 @@ impl<'a> Analyzer<'a> {
     ) -> Result<(), Error> {
         self.charge(limits, stmt.source)?;
         if depth >= MAX_EVAL_DEPTH {
-            return Ok(());
+            return Err(Error::new(
+                ErrorKind::BudgetExceeded,
+                stmt.source,
+                "specification view statement evaluation exceeded maximum depth",
+            ));
         }
         match &stmt.kind {
             K::Let { binding, value } => {
-                if let Ok(view) = self.eval_view_expr(state, value, limits, depth + 1) {
-                    state.local_views.insert(*binding, vec![view]);
+                match self.eval_view_expr(state, value, limits, depth + 1) {
+                    Ok(view) => {
+                        state.local_views.insert(*binding, vec![view]);
+                    }
+                    Err(err) if err.kind == ErrorKind::BudgetExceeded => return Err(err),
+                    Err(_) => {}
                 }
                 if let K::Local(src_local) = &value.kind
                     && let Some(&param) = state.param_by_local.get(src_local)
@@ -2771,8 +2890,12 @@ impl<'a> Analyzer<'a> {
                     .insert(*binding, self.eval_index_term(state, value, depth + 1));
             }
             K::Assign { place, value } if place.fields.is_empty() => {
-                if let Ok(view) = self.eval_view_expr(state, value, limits, depth + 1) {
-                    state.local_views.insert(place.root, vec![view]);
+                match self.eval_view_expr(state, value, limits, depth + 1) {
+                    Ok(view) => {
+                        state.local_views.insert(place.root, vec![view]);
+                    }
+                    Err(err) if err.kind == ErrorKind::BudgetExceeded => return Err(err),
+                    Err(_) => {}
                 }
                 state
                     .local_int_values
@@ -2805,8 +2928,12 @@ impl<'a> Analyzer<'a> {
         }
         let mut sub_state = caller_state.clone();
         for (arg, &param_local) in arguments.iter().zip(&callee.parameters) {
-            if let Ok(view) = self.eval_view_expr(caller_state, &arg.value, limits, depth + 1) {
-                sub_state.local_views.insert(param_local, vec![view]);
+            match self.eval_view_expr(caller_state, &arg.value, limits, depth + 1) {
+                Ok(view) => {
+                    sub_state.local_views.insert(param_local, vec![view]);
+                }
+                Err(err) if err.kind == ErrorKind::BudgetExceeded => return Err(err),
+                Err(_) => {}
             }
             if let K::Local(src_local) = &arg.value.kind {
                 if let Some(&caller_param) = caller_state.param_by_local.get(src_local) {
@@ -2826,8 +2953,12 @@ impl<'a> Analyzer<'a> {
         }
         if !env_arguments.is_empty() {
             for (env_expr, callee_env) in env_arguments.iter().zip(&callee.env_parameters) {
-                if let Ok(view) = self.eval_view_expr(caller_state, env_expr, limits, depth + 1) {
-                    sub_state.local_views.insert(callee_env.binding, vec![view]);
+                match self.eval_view_expr(caller_state, env_expr, limits, depth + 1) {
+                    Ok(view) => {
+                        sub_state.local_views.insert(callee_env.binding, vec![view]);
+                    }
+                    Err(err) if err.kind == ErrorKind::BudgetExceeded => return Err(err),
+                    Err(_) => {}
                 }
                 if let K::Local(src_local) = &env_expr.kind {
                     if let Some(&caller_param) = caller_state.param_by_local.get(src_local) {
@@ -3128,7 +3259,7 @@ impl<'a> Analyzer<'a> {
                 callee, arguments, ..
             } => {
                 if let Some(decl_id) = self.callee_decl_id(callee)
-                    && let Some(callee_fn) = self.functions_by_id.get(&decl_id).copied()
+                    && let Some(callee_fn) = self.index.functions_by_id.get(&decl_id).copied()
                 {
                     let body = match &callee_fn.body.kind {
                         K::Block {
@@ -3392,7 +3523,11 @@ impl<'a> Analyzer<'a> {
     ) -> Result<EffectFootprint, Error> {
         self.charge(limits, expr.source)?;
         if depth >= MAX_EVAL_DEPTH {
-            return Ok(EffectFootprint::default());
+            return Err(Error::new(
+                ErrorKind::BudgetExceeded,
+                expr.source,
+                "specification memory effect evaluation exceeded maximum depth",
+            ));
         }
         let mut out = EffectFootprint::default();
         match &expr.kind {
@@ -3489,7 +3624,7 @@ impl<'a> Analyzer<'a> {
                 } else if self.is_named_builtin_spec(callee, "empty_effect") {
                     // Empty footprint.
                 } else if let Some(decl_id) = self.callee_decl_id(callee)
-                    && let Some(callee_fn) = self.functions_by_id.get(&decl_id).copied()
+                    && let Some(callee_fn) = self.index.functions_by_id.get(&decl_id).copied()
                     && self.package.safety_contracts.is_spec(decl_id)
                     && arguments.len() == callee_fn.parameters.len()
                 {
@@ -4302,46 +4437,46 @@ impl<'a> Analyzer<'a> {
             K::Loop { body, .. } => {
                 // Bounded fixed-point with 1-step recency abstraction (Hard Boundary 3):
                 // current-iteration allocations demote to `History` (`Summary`) on backedge.
+                let pre_loop = state.clone();
                 let mut current = state.clone();
-                let mut accumulated_footprint = state.footprint.clone();
-                let mut accumulated_returns = state.return_deps.clone();
+                let mut converged = false;
                 for _iter in 0..MAX_LOOP_ITERATIONS {
-                    let prev_sig = (
-                        current.resources.nodes.len(),
-                        current.deps.invalidated.len(),
-                        current.footprint.reads.len(),
-                        current.footprint.writes.len(),
-                        current.footprint.kills.len(),
-                        current.footprint.has_system,
-                    );
                     let mut iter_state = current.clone();
                     iter_state.terminated = false;
                     let _ = self.eval_expr(&mut iter_state, body, limits, depth + 1)?;
-                    accumulated_footprint.union_with(&iter_state.footprint);
-                    accumulated_returns = dedup_edges(
-                        accumulated_returns
-                            .into_iter()
-                            .chain(iter_state.return_deps.iter().cloned())
-                            .collect(),
-                    );
                     // Demote `AllocSite { site, Current }` -> `History` (`Summary`) across backedge.
                     demote_loop_allocations(&mut iter_state);
                     let joined = current.join(&iter_state);
-                    let next_sig = (
-                        joined.resources.nodes.len(),
-                        joined.deps.invalidated.len(),
-                        joined.footprint.reads.len(),
-                        joined.footprint.writes.len(),
-                        joined.footprint.kills.len(),
-                        joined.footprint.has_system,
-                    );
-                    current = joined;
-                    if next_sig == prev_sig {
+                    if loop_state_converged(&current, &joined).is_ok() {
+                        current = joined;
+                        converged = true;
                         break;
                     }
+                    current = joined;
                 }
-                current.footprint = accumulated_footprint;
-                current.return_deps = accumulated_returns;
+                if !converged {
+                    // Sound widening pass: stabilize loop-modified generations/snapshots
+                    // into Summary/widened identities, preserve all invalidations and
+                    // kills, then verify one more iteration is a post-fixpoint.
+                    widen_loop_state(&pre_loop, &mut current);
+                    let mut verify_state = current.clone();
+                    verify_state.terminated = false;
+                    let _ = self.eval_expr(&mut verify_state, body, limits, depth + 1)?;
+                    demote_loop_allocations(&mut verify_state);
+                    let joined = current.join(&verify_state);
+                    let mut widened_joined = joined.clone();
+                    widen_loop_state(&pre_loop, &mut widened_joined);
+                    if let Err(reason) = loop_state_converged(&current, &widened_joined) {
+                        return Err(Error::new(
+                            ErrorKind::BudgetExceeded,
+                            expr.source,
+                            format!(
+                                "loop memory-effect fixed-point failed to converge within iteration budget ({reason})"
+                            ),
+                        ));
+                    }
+                    current = widened_joined;
+                }
                 current.terminated = false;
                 *state = current;
                 Ok(ExprValue::default())
@@ -4376,13 +4511,136 @@ impl<'a> Analyzer<'a> {
             ),
             K::DynCall(dyn_call) => {
                 let recv = self.eval_expr(state, &dyn_call.receiver, limits, depth + 1)?;
-                let mut arg_vals = vec![recv];
-                for arg in &dyn_call.arguments {
-                    arg_vals.push(self.eval_expr(state, &arg.value, limits, depth + 1)?);
+                if let Some(holder) = &recv.source_holder {
+                    state.deps.check_holder_valid(holder, dyn_call.receiver.source)?;
                 }
-                // Trait object dispatch uses trait contract or conservative dynamic upper bound.
-                state.footprint.record_system(expr.source);
-                Ok(ExprValue::default())
+                self.check_deps_live(state, &recv.deps, dyn_call.receiver.source)?;
+                let mut arg_vals = vec![recv];
+                let mut arg_tys = vec![dyn_call.receiver.ty.clone()];
+                for arg in &dyn_call.arguments {
+                    let val = self.eval_expr(state, &arg.value, limits, depth + 1)?;
+                    if let Some(holder) = &val.source_holder {
+                        state.deps.check_holder_valid(holder, arg.value.source)?;
+                    }
+                    self.check_deps_live(state, &val.deps, arg.value.source)?;
+                    arg_vals.push(val);
+                    arg_tys.push(arg.value.ty.clone());
+                }
+                let trait_method = self
+                    .index
+                    .trait_methods_by_id
+                    .get(&(dyn_call.interface.declaration, dyn_call.member))
+                    .copied();
+                if let Some(method) = trait_method {
+                    let mut call_state = state.clone();
+                    for (idx, val) in arg_vals.iter().enumerate() {
+                        if let Some(&param_local) = method.parameter_bindings.get(idx) {
+                            call_state.param_by_local.remove(&param_local);
+                            if !val.views.is_empty() {
+                                call_state
+                                    .local_views
+                                    .insert(param_local, val.views.clone());
+                            }
+                        }
+                    }
+                    if let Some(outcomes) = &method.program.outcomes {
+                        let fp = match outcomes {
+                            OutcomeContract::Unconditional { effect, .. } => {
+                                self.eval_effect_expr(&call_state, effect, limits, depth + 1)?
+                            }
+                            OutcomeContract::Conditional { cases, .. } => {
+                                let mut combined = EffectFootprint::default();
+                                for case in cases {
+                                    let verdict = match &case.condition {
+                                        Some(cond) => self.eval_bool_condition(
+                                            &call_state,
+                                            cond,
+                                            limits,
+                                            depth + 1,
+                                        )?,
+                                        None => TriBool::True,
+                                    };
+                                    if verdict != TriBool::False {
+                                        let fp = self.eval_effect_expr(
+                                            &call_state,
+                                            &case.effect,
+                                            limits,
+                                            depth + 1,
+                                        )?;
+                                        combined.union_with(&fp);
+                                        if verdict == TriBool::True {
+                                            break;
+                                        }
+                                    }
+                                }
+                                combined
+                            }
+                        };
+                        self.apply_footprint(state, &fp, &method.name, None, expr.source);
+                    } else if !method.pure {
+                        self.apply_conservative_boundary_effects(
+                            state,
+                            &arg_vals,
+                            &arg_tys,
+                            &method.name,
+                            expr.source,
+                        );
+                    }
+                    let mut return_views = Vec::new();
+                    let mut return_deps = Vec::new();
+                    if !method.program.result_reachability.is_empty() {
+                        for target in &method.program.result_reachability {
+                            let view = self.eval_view_expr(
+                                &call_state,
+                                &target.view,
+                                limits,
+                                depth + 1,
+                            )?;
+                            return_views.push(view.clone());
+                            if !is_constant_view(&view.identity) {
+                                return_deps.push(DepEdge {
+                                    target: view.identity,
+                                    kind: DepKind::Alive,
+                                    provenance: view.provenance,
+                                });
+                            }
+                        }
+                    } else if !self.is_pure_scalar_type(&expr.ty) {
+                        // Without explicit `&r` on the trait method, parameters cannot
+                        // escape into the return value (enforced by E7304/E7308 at impl
+                        // definition), but a by-value `dyn Trait` receiver's captured
+                        // environment may still be carried in the result.
+                        if let (Some(recv_val), Some(recv_ty)) = (arg_vals.first(), arg_tys.first())
+                            && !matches!(recv_ty, Term::Pointer(_))
+                        {
+                            return_deps.extend(recv_val.deps.iter().cloned());
+                        }
+                    }
+                    return Ok(ExprValue {
+                        views: return_views,
+                        deps: dedup_edges(return_deps),
+                        ..Default::default()
+                    });
+                }
+                self.apply_conservative_boundary_effects(
+                    state,
+                    &arg_vals,
+                    &arg_tys,
+                    "dyn call",
+                    expr.source,
+                );
+                let mut return_deps = Vec::new();
+                if !self.is_pure_scalar_type(&expr.ty) {
+                    for (val, ty) in arg_vals.iter().zip(&arg_tys) {
+                        if !matches!(ty, Term::Pointer(_)) {
+                            return_deps.extend(val.deps.iter().cloned());
+                        }
+                    }
+                }
+                Ok(ExprValue {
+                    deps: dedup_edges(return_deps),
+                    ..Default::default()
+                })
             }
             K::DynCast(cast) => {
                 let inner = self.eval_expr(state, &cast.value, limits, depth + 1)?;
@@ -4392,7 +4650,11 @@ impl<'a> Analyzer<'a> {
                 // Type erasure NEVER drops external reachability requirements!
                 Ok(inner)
             }
-            K::Closure { captures, body, .. } => {
+            K::Closure {
+                parameters,
+                captures,
+                body,
+            } => {
                 let mut captured_deps = Vec::new();
                 for cap in captures {
                     if let Some(init) = &cap.value {
@@ -4402,9 +4664,88 @@ impl<'a> Analyzer<'a> {
                         captured_deps.extend(state.deps.deps_of(&HolderKey::Local(cap.binding)));
                     }
                 }
+                // Verify closure body in an isolated child state so dangling views,
+                // local escapes, and unproven separations inside closures are caught,
+                // without polluting the enclosing function's immediate footprint.
+                let mut closure_state = state.clone();
+                closure_state.footprint = EffectFootprint::default();
+                closure_state.return_deps.clear();
+                closure_state.terminated = false;
+                let closure_param_tys: Vec<Term> = match expr.ty.callable_signature() {
+                    Term::Function {
+                        parameters: sig_params,
+                        ..
+                    } => sig_params.iter().map(|p| p.ty.clone()).collect(),
+                    _ => Vec::new(),
+                };
+                let mut closure_scope = Vec::new();
+                for (idx, &param_local) in parameters.iter().enumerate() {
+                    let param_ty = closure_param_tys
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or(Term::Primitive(nir::Primitive::Void));
+                    let slot = ResourceInstanceId::LocalSlot(param_local);
+                    let generation = closure_state.resources.insert_alive(
+                        slot.clone(),
+                        MemoryRootKind::Local,
+                        Cardinality::Singleton,
+                        self.is_enum_type(&param_ty),
+                        expr.source,
+                        format!("closure_arg{idx}"),
+                    );
+                    closure_state
+                        .local_types
+                        .insert(param_local, param_ty.clone());
+                    if matches!(param_ty, Term::Pointer(_)) {
+                        let pointee = ResourceInstanceId::ParamPointee {
+                            param: u32::MAX.saturating_sub(idx as u32),
+                            deref_depth: 0,
+                        };
+                        let pgen = closure_state.resources.insert_preexisting_alive(
+                            pointee.clone(),
+                            MemoryRootKind::External,
+                            Cardinality::Summary,
+                            false,
+                            expr.source,
+                            format!("*closure_arg{idx}"),
+                        );
+                        let pv = ViewRecord::new(
+                            ViewIdentity::Grounded {
+                                instance: pointee,
+                                generation: pgen,
+                                path: ViewPath::Whole,
+                            },
+                            Cardinality::Summary,
+                            ViewProvenance::new(expr.source, format!("closure_arg{idx}")),
+                        );
+                        closure_state.local_views.insert(param_local, vec![pv]);
+                    } else {
+                        let lv = ViewRecord::new(
+                            ViewIdentity::Grounded {
+                                instance: slot,
+                                generation,
+                                path: ViewPath::Whole,
+                            },
+                            Cardinality::Singleton,
+                            ViewProvenance::new(expr.source, format!("closure_arg{idx}")),
+                        );
+                        closure_state.local_views.insert(param_local, vec![lv]);
+                    }
+                    closure_scope.push(param_local);
+                }
+                closure_state.scope_stack.push(closure_scope);
+                let body_val = self.eval_expr(&mut closure_state, body, limits, depth + 1)?;
+                if !closure_state.terminated {
+                    self.pop_scope(
+                        &mut closure_state,
+                        body.source,
+                        &body_val.deps,
+                        limits,
+                        depth + 1,
+                    )?;
+                }
                 // Keep closure capture dependencies attached to the closure value so
                 // escaping closures cannot smuggle dangling local references!
-                let _ = body;
                 Ok(ExprValue {
                     deps: dedup_edges(captured_deps),
                     ..Default::default()
@@ -4608,33 +4949,225 @@ impl<'a> Analyzer<'a> {
                 Ok(ExprValue::default())
             }
             K::EffectRequest { arguments, .. } => {
+                let mut arg_vals = Vec::with_capacity(arguments.len());
+                let mut arg_tys = Vec::with_capacity(arguments.len());
                 for arg in arguments {
-                    let _ = self.eval_expr(state, arg, limits, depth + 1)?;
+                    let val = self.eval_expr(state, arg, limits, depth + 1)?;
+                    if let Some(holder) = &val.source_holder {
+                        state.deps.check_holder_valid(holder, arg.source)?;
+                    }
+                    self.check_deps_live(state, &val.deps, arg.source)?;
+                    arg_vals.push(val);
+                    arg_tys.push(arg.ty.clone());
                 }
-                state.footprint.record_system(expr.source);
-                Ok(ExprValue::default())
+                // Effect suspension may allow an enclosing handler to mutate or
+                // reallocate any `*T` container passed across the boundary.
+                self.apply_conservative_boundary_effects(
+                    state,
+                    &arg_vals,
+                    &arg_tys,
+                    "effect request",
+                    expr.source,
+                );
+                let mut return_deps = Vec::new();
+                if !self.is_pure_scalar_type(&expr.ty) {
+                    for (val, ty) in arg_vals.iter().zip(&arg_tys) {
+                        if !matches!(ty, Term::Pointer(_)) {
+                            return_deps.extend(val.deps.iter().cloned());
+                        }
+                    }
+                }
+                Ok(ExprValue {
+                    deps: dedup_edges(return_deps),
+                    ..Default::default()
+                })
             }
             K::EffectHandle {
                 computation,
                 handlers,
                 ..
             } => {
-                let res = self.eval_expr(state, computation, limits, depth + 1)?;
+                let mut merged_state = state.clone();
+                let res = self.eval_expr(&mut merged_state, computation, limits, depth + 1)?;
+                let mut merged_val = res;
+                let mut merged_term = merged_state.terminated;
                 for h in handlers {
                     for arm in &h.arms {
-                        let mut h_state = state.clone();
-                        let _ = self.eval_expr(&mut h_state, &arm.body, limits, depth + 1)?;
-                        state.footprint.union_with(&h_state.footprint);
+                        let mut h_state = merged_state.clone();
+                        h_state.terminated = false;
+                        h_state.scope_stack.push(Vec::new());
+                        if let Some(guard) = &arm.guard {
+                            let _ = self.eval_expr(&mut h_state, guard, limits, depth + 1)?;
+                        }
+                        let arm_val = self.eval_expr(&mut h_state, &arm.body, limits, depth + 1)?;
+                        self.pop_scope(
+                            &mut h_state,
+                            arm.body.source,
+                            &arm_val.deps,
+                            limits,
+                            depth + 1,
+                        )?;
+                        let arm_term = h_state.terminated;
+                        merged_state = merged_state.join(&h_state);
+                        merged_val = merge_expr_values(merged_val, merged_term, arm_val, arm_term);
+                        merged_term = merged_term && arm_term;
                     }
                 }
-                Ok(res)
+                *state = merged_state;
+                Ok(merged_val)
             }
             K::EffectRun { computation, .. }
             | K::EffectComputation {
                 body: computation, ..
             } => self.eval_expr(state, computation, limits, depth + 1),
             K::EffectResume(inner) => self.eval_expr(state, inner, limits, depth + 1),
-            _ => Ok(ExprValue::default()),
+            K::FieldPtr { pointer, field } => {
+                let base = self.eval_expr(state, pointer, limits, depth + 1)?;
+                let _ = self.eval_expr(state, field, limits, depth + 1)?;
+                if let Some(holder) = &base.source_holder {
+                    state.deps.check_holder_valid(holder, expr.source)?;
+                }
+                self.check_deps_live(state, &base.deps, expr.source)?;
+                Ok(ExprValue {
+                    views: base.views,
+                    deps: base.deps,
+                    ..Default::default()
+                })
+            }
+            K::FieldValue { value, field } => {
+                let base = self.eval_expr(state, value, limits, depth + 1)?;
+                let _ = self.eval_expr(state, field, limits, depth + 1)?;
+                if let Some(holder) = &base.source_holder {
+                    state.deps.check_holder_valid(holder, expr.source)?;
+                }
+                self.check_deps_live(state, &base.deps, expr.source)?;
+                Ok(ExprValue {
+                    views: base.views,
+                    deps: base.deps,
+                    ..Default::default()
+                })
+            }
+            K::NamedField { value, .. } | K::TupleElem(value) | K::ConstructStruct { fields: value } => {
+                let inner = self.eval_expr(state, value, limits, depth + 1)?;
+                if let Some(holder) = &inner.source_holder {
+                    state.deps.check_holder_valid(holder, expr.source)?;
+                }
+                self.check_deps_live(state, &inner.deps, expr.source)?;
+                Ok(ExprValue {
+                    views: inner.views,
+                    deps: inner.deps,
+                    ..Default::default()
+                })
+            }
+            K::ConstructEnum { variant, fields } => {
+                let _ = self.eval_expr(state, variant, limits, depth + 1)?;
+                let inner = self.eval_expr(state, fields, limits, depth + 1)?;
+                Ok(ExprValue {
+                    views: inner.views,
+                    deps: inner.deps,
+                    ..Default::default()
+                })
+            }
+            K::TupleAppend { tuple, element } => {
+                let t = self.eval_expr(state, tuple, limits, depth + 1)?;
+                let e = self.eval_expr(state, element, limits, depth + 1)?;
+                let mut views = t.views;
+                views.extend(e.views);
+                let mut deps = t.deps;
+                deps.extend(e.deps);
+                Ok(ExprValue {
+                    views,
+                    deps: dedup_edges(deps),
+                    ..Default::default()
+                })
+            }
+            K::WithTypeInputs { body, .. } => self.eval_expr(state, body, limits, depth + 1),
+            K::PublishLocalDef { captures, .. } => {
+                for (_, cap_expr) in captures {
+                    let _ = self.eval_expr(state, cap_expr, limits, depth + 1)?;
+                }
+                Ok(ExprValue::default())
+            }
+            // Pure compile-time, type-level, reflection, and specification-only nodes
+            // carry zero runtime memory side effects.
+            K::OptionalType(_)
+            | K::TraitObjectType { .. }
+            | K::StagedValue(_)
+            | K::BuildMetadata { .. }
+            | K::TypeList(_)
+            | K::TypeListIndex { .. }
+            | K::ListLength(_)
+            | K::TupleLen(_)
+            | K::CompileError(_)
+            | K::EmitDiagnostic(_)
+            | K::BoundedStackBytes(_)
+            | K::NewtypeRepresentation(_)
+            | K::DefinitionAttributes(_)
+            | K::StructFieldTypes(_)
+            | K::StructFieldNames(_)
+            | K::RecordFieldTypes(_)
+            | K::RecordFieldNames(_)
+            | K::ReflectCallable(_)
+            | K::TypeId(_)
+            | K::TypeName(_)
+            | K::ImplicitQuery { .. }
+            | K::TypeHasField { .. }
+            | K::TypeFieldType { .. }
+            | K::StructFieldType { .. }
+            | K::VariantFieldType { .. }
+            | K::ComptimeFieldEntry { .. }
+            | K::StructFieldSpans(_)
+            | K::StructFieldAttributes(_)
+            | K::RecordFieldSpans(_)
+            | K::DeclarationSpan(_)
+            | K::EnumVariantSpans(_)
+            | K::EnumVariantAttributes(_)
+            | K::EnumVariantFieldSpans(_)
+            | K::ComptimeEnumVariantIndex(_)
+            | K::ComptimeEnumVariantFieldValues(_)
+            | K::BuildStruct(_)
+            | K::BuildNewtype(_)
+            | K::BuildEnum(_)
+            | K::EnumStructure { .. }
+            | K::ComptimeFunctionInstance { .. }
+            | K::PlannedFunctionInstance { .. }
+            | K::ObjectEdit { .. }
+            | K::ObjectQuery { .. }
+            | K::ListConcat(..)
+            | K::AssociatedValue { .. }
+            | K::BitVecType(_)
+            | K::TypeEqual(..)
+            | K::TypeKind { .. }
+            | K::TypeQualified { .. }
+            | K::TypeNotSized { .. }
+            | K::TypeLayout { .. }
+            | K::TemplateEqual(..)
+            | K::NominalType { .. }
+            | K::CheckTypeAlias { .. }
+            | K::PointerType(_)
+            | K::ClosureType { .. }
+            | K::FunctionType { .. }
+            | K::FunctionResultType { .. }
+            | K::NormalFormType { .. }
+            | K::ApplyNormalForm { .. }
+            | K::Function(_)
+            | K::TraitMethod { .. }
+            | K::FunctionInstance { .. }
+            | K::Object { .. }
+            | K::SymbolName(_)
+            | K::IntegerRepresentation(_)
+            | K::ComptimeIntegerConvert(_)
+            | K::ComptimeFloatConvert(_)
+            | K::MemoryCellView(_)
+            | K::MemoryRefCellView { .. }
+            | K::MemoryViewRoot(_)
+            | K::MemoryViewUnion(_)
+            | K::MemoryViewEmpty
+            | K::MemoryStrView(_)
+            | K::MemoryAddrPtr(_)
+            | K::MemoryEffectAtomic { .. }
+            | K::MemoryEffectJoin(..)
+            | K::MemorySeparated(..) => Ok(ExprValue::default()),
         }
     }
 
@@ -4791,12 +5324,37 @@ impl<'a> Analyzer<'a> {
         }
 
         let Some(contract) = self.oracle.resolve_call_contract(callee, limits)? else {
-            // Indirect call through a `pure fn` value guarantees zero external
-            // write/kill/system effects (P4); non-pure indirect calls default to `system()`.
-            if !callee.ty.is_pure_callable() {
-                state.footprint.record_system(call_expr.source);
+            // Indirect call through a closure/function value: first verify the
+            // callable value itself (including its captured reachability) is live.
+            let callee_val = self.eval_expr(state, callee, limits, depth + 1)?;
+            if let Some(holder) = &callee_val.source_holder {
+                state.deps.check_holder_valid(holder, callee.source)?;
             }
-            return Ok(ExprValue::default());
+            self.check_deps_live(state, &callee_val.deps, callee.source)?;
+            // A `pure fn` value guarantees zero external write/kill/system effects
+            // (P4); non-pure indirect calls apply the conservative boundary upper
+            // bound (`system()`, arg reads, `*T` writes + container owned-heap kills).
+            if !callee.ty.is_pure_callable() {
+                let arg_tys: Vec<Term> = arguments.iter().map(|a| a.value.ty.clone()).collect();
+                self.apply_conservative_boundary_effects(
+                    state,
+                    &arg_vals,
+                    &arg_tys,
+                    "indirect call",
+                    call_expr.source,
+                );
+            }
+            let mut return_deps = Vec::new();
+            if !self.is_pure_scalar_type(&call_expr.ty) {
+                // Without `&param` on the callable type, arguments cannot escape
+                // into the return value (checked at the closure/fn boundary), but
+                // the closure's own captured reachability (`callee_val.deps`) can.
+                return_deps.extend(callee_val.deps.iter().cloned());
+            }
+            return Ok(ExprValue {
+                deps: dedup_edges(return_deps),
+                ..Default::default()
+            });
         };
 
         // Build caller-side snapshot state mapping callee parameter bindings to call arguments.
@@ -5001,6 +5559,42 @@ impl<'a> Analyzer<'a> {
             if call_footprint.has_system {
                 state.footprint.record_system(call_expr.source);
             }
+            // For unannotated non-`pure` interface boundaries (`pub fn`/`case def`/`trait`),
+            // also conservatively invalidate owned sub-resources of `*T` container arguments
+            // (`docs/resource-management/memory-effects.md:76`).
+            if contract.outcomes.is_none()
+                && !contract.pure
+                && contract.boundary != ContractBoundary::Private
+            {
+                let arg_tys: Vec<Term> = arguments.iter().map(|a| a.value.ty.clone()).collect();
+                let kill_prov = KillProvenance::new(
+                    call_expr.source,
+                    format!("call to unannotated `{}`", contract.name),
+                    None,
+                );
+                for (idx, val) in arg_vals.iter().enumerate() {
+                    let pointee_ty = contract
+                        .parameter_types
+                        .get(idx)
+                        .or_else(|| arg_tys.get(idx))
+                        .and_then(|t| match t {
+                            Term::Pointer(inner) => Some(inner.as_ref()),
+                            _ => None,
+                        });
+                    if let Some(inner_ty) = pointee_ty
+                        && self.is_owning_container_type(inner_ty)
+                    {
+                        for v in &val.views {
+                            let mut roots = BTreeSet::new();
+                            v.identity.root_instances(&mut roots);
+                            for root in roots {
+                                state.deps.invalidate_owned_subresources(&root, &kill_prov);
+                                state.resources.bump_content_version(&root);
+                            }
+                        }
+                    }
+                }
+            }
 
             // 4. Propagate return reachability dependencies strictly from contract!
             //    For `Public`/`CaseDef`/`TraitMethod`, ONLY declared `result_reachability`
@@ -5173,18 +5767,199 @@ impl<'a> Analyzer<'a> {
         let mut conservative = EffectFootprint::default();
         conservative.record_system(call_source);
         for (idx, val) in arg_vals.iter().enumerate() {
-            let is_ptr = contract
-                .parameter_types
-                .get(idx)
-                .is_some_and(|t| matches!(t, Term::Pointer(_)));
+            let param_ty = contract.parameter_types.get(idx);
+            let pointee_ty = param_ty.and_then(|t| match t {
+                Term::Pointer(inner) => Some(inner.as_ref()),
+                _ => None,
+            });
+            let is_ptr = pointee_ty.is_some();
+            let is_owning_value = !is_ptr
+                && param_ty.is_some_and(|t| self.is_owning_container_type(t));
             for v in &val.views {
                 conservative.record_read(v.clone());
                 if is_ptr {
                     conservative.record_write(v.clone());
+                    if let Some(inner_ty) = pointee_ty
+                        && self.is_owning_container_type(inner_ty)
+                    {
+                        self.record_conservative_container_kills(
+                            call_state,
+                            v,
+                            call_source,
+                            &mut conservative,
+                        );
+                    }
+                } else if is_owning_value {
+                    conservative.record_move(v.clone());
                 }
             }
         }
         Ok((conservative, None))
+    }
+
+    fn is_owning_container_type(&self, ty: &Term) -> bool {
+        match ty {
+            Term::Nominal { declaration, .. } => {
+                self.index.drop_impls_by_nominal.contains_key(declaration)
+            }
+            Term::NormalForm { .. } => true,
+            _ => false,
+        }
+    }
+
+    fn record_conservative_container_kills(
+        &self,
+        state: &TwoGraphState,
+        view: &ViewRecord,
+        call_source: SourceRange,
+        footprint: &mut EffectFootprint,
+    ) {
+        let mut roots = BTreeSet::new();
+        view.identity.root_instances(&mut roots);
+        for root in roots {
+            if let Some(node) = state.resources.nodes.get(&root) {
+                for owned in &node.owns {
+                    let generation = state.resources.current_gen(owned);
+                    footprint.record_kill(ViewRecord::new(
+                        ViewIdentity::Grounded {
+                            instance: owned.clone(),
+                            generation,
+                            path: ViewPath::Whole,
+                        },
+                        Cardinality::Summary,
+                        ViewProvenance::new(call_source, format!("{}.owned", view.provenance.description)),
+                    ));
+                }
+            }
+            if let ResourceInstanceId::ParamPointee { param, .. } = root {
+                let heap_inst = ResourceInstanceId::ParamOwnedHeap { param, tag: 0 };
+                let generation = state.resources.current_gen(&heap_inst);
+                footprint.record_kill(ViewRecord::new(
+                    ViewIdentity::Grounded {
+                        instance: heap_inst,
+                        generation,
+                        path: ViewPath::Whole,
+                    },
+                    Cardinality::Summary,
+                    ViewProvenance::new(call_source, format!("{}.owned_heap", view.provenance.description)),
+                ));
+            }
+        }
+    }
+
+    fn apply_footprint(
+        &self,
+        state: &mut TwoGraphState,
+        fp: &EffectFootprint,
+        callee_name: &str,
+        kill_label: Option<String>,
+        call_source: SourceRange,
+    ) {
+        for r in &fp.reads {
+            state.footprint.record_read(r.clone());
+        }
+        for w in &fp.writes {
+            state.footprint.record_write(w.clone());
+            let mut roots = BTreeSet::new();
+            w.identity.root_instances(&mut roots);
+            for root in roots {
+                state.resources.bump_content_version(&root);
+                if state.resources.nodes.get(&root).is_some_and(|n| n.is_enum)
+                    && matches!(
+                        &w.identity,
+                        ViewIdentity::Grounded {
+                            path: ViewPath::Whole,
+                            ..
+                        }
+                    )
+                {
+                    state.deps.invalidate_layout_stable(
+                        &root,
+                        call_source,
+                        format!("call to `{callee_name}`"),
+                    );
+                }
+            }
+        }
+        for k in &fp.kills {
+            let prov = KillProvenance::new(
+                call_source,
+                format!("call to `{callee_name}`"),
+                kill_label.clone(),
+            );
+            self.apply_kill(state, k, &prov);
+        }
+        for m in &fp.moves {
+            state.footprint.record_move(m.clone());
+        }
+        for (h, t) in &fp.connects {
+            state.footprint.record_connect(h.clone(), t.clone());
+            let edge = DepEdge {
+                target: t.identity.clone(),
+                kind: DepKind::Alive,
+                provenance: t.provenance.clone(),
+            };
+            let mut holder_roots = BTreeSet::new();
+            h.identity.root_instances(&mut holder_roots);
+            for inst in holder_roots {
+                let key = match inst {
+                    ResourceInstanceId::LocalSlot(slot_id) => HolderKey::Local(slot_id),
+                    _ => HolderKey::External,
+                };
+                state.deps.add_weak(key, vec![edge.clone()]);
+            }
+        }
+        if fp.has_system {
+            state.footprint.record_system(call_source);
+        }
+    }
+
+    fn apply_conservative_boundary_effects(
+        &self,
+        state: &mut TwoGraphState,
+        arg_vals: &[ExprValue],
+        arg_tys: &[Term],
+        boundary_name: &str,
+        call_source: SourceRange,
+    ) {
+        let mut conservative = EffectFootprint::default();
+        conservative.record_system(call_source);
+        let kill_prov = KillProvenance::new(call_source, boundary_name.to_string(), None);
+        for (idx, val) in arg_vals.iter().enumerate() {
+            let param_ty = arg_tys.get(idx);
+            let pointee_ty = param_ty.and_then(|t| match t {
+                Term::Pointer(inner) => Some(inner.as_ref()),
+                _ => None,
+            });
+            let is_ptr = pointee_ty.is_some();
+            let is_owning_value = !is_ptr
+                && param_ty.is_some_and(|t| self.is_owning_container_type(t));
+            for v in &val.views {
+                conservative.record_read(v.clone());
+                if is_ptr {
+                    conservative.record_write(v.clone());
+                    if let Some(inner_ty) = pointee_ty
+                        && self.is_owning_container_type(inner_ty)
+                    {
+                        self.record_conservative_container_kills(
+                            state,
+                            v,
+                            call_source,
+                            &mut conservative,
+                        );
+                        let mut roots = BTreeSet::new();
+                        v.identity.root_instances(&mut roots);
+                        for root in roots {
+                            state.deps.invalidate_owned_subresources(&root, &kill_prov);
+                            state.resources.bump_content_version(&root);
+                        }
+                    }
+                } else if is_owning_value {
+                    conservative.record_move(v.clone());
+                }
+            }
+        }
+        self.apply_footprint(state, &conservative, boundary_name, None, call_source);
     }
 
     fn apply_kill(&self, state: &mut TwoGraphState, view: &ViewRecord, prov: &KillProvenance) {
@@ -5370,46 +6145,38 @@ impl<'a> Analyzer<'a> {
         limits: &mut Limits,
         depth: usize,
     ) -> Result<(), Error> {
-        if depth >= MAX_EVAL_DEPTH || self.is_pure_scalar_type(ty) {
+        if self.is_pure_scalar_type(ty) {
             return Ok(());
         }
-        let Some(drop_trait) = self.drop_trait else {
-            return Ok(());
-        };
+        if depth >= MAX_EVAL_DEPTH {
+            return Err(Error::new(
+                ErrorKind::BudgetExceeded,
+                site,
+                "implicit Drop memory-effect analysis exceeded maximum evaluation depth",
+            ));
+        }
         let Term::Nominal { declaration, .. } = ty else {
             return Ok(());
         };
-        for imp in &self.package.implementations {
-            if imp.interface != Some(drop_trait) {
-                continue;
-            }
-            let matches_subject = match &imp.subject {
-                Term::Nominal { declaration: s, .. } => s == declaration,
-                _ => false,
-            };
-            if !matches_subject {
-                continue;
-            }
-            if let Some((_, drop_fn_id)) = imp.methods.iter().find(|(name, _)| name == "drop") {
-                if let Some(contract) = self.oracle.resolve_decl_contract(*drop_fn_id, limits)? {
-                    if let Some(outcomes) = &contract.outcomes {
-                        if let OutcomeContract::Unconditional { effect, .. } = outcomes {
-                            let fp = self.eval_effect_expr(state, effect, limits, depth + 1)?;
-                            state.footprint.union_with(&fp.external_only());
-                        } else {
-                            state.footprint.record_system(site);
-                        }
-                    } else if !contract.pure {
-                        // Look at the concrete `Drop.drop` body/summary if available, else conservative.
-                        if contract.inferred_footprint.has_system {
-                            state.footprint.record_system(site);
-                        }
-                        state
-                            .footprint
-                            .union_with(&contract.inferred_footprint.external_only());
-                    }
+        let Some(&drop_fn_id) = self.index.drop_impls_by_nominal.get(declaration) else {
+            return Ok(());
+        };
+        if let Some(contract) = self.oracle.resolve_decl_contract(drop_fn_id, limits)? {
+            if let Some(outcomes) = &contract.outcomes {
+                if let OutcomeContract::Unconditional { effect, .. } = outcomes {
+                    let fp = self.eval_effect_expr(state, effect, limits, depth + 1)?;
+                    state.footprint.union_with(&fp.external_only());
+                } else {
+                    state.footprint.record_system(site);
                 }
-                break;
+            } else if !contract.pure {
+                // Look at the concrete `Drop.drop` body/summary if available, else conservative.
+                if contract.inferred_footprint.has_system {
+                    state.footprint.record_system(site);
+                }
+                state
+                    .footprint
+                    .union_with(&contract.inferred_footprint.external_only());
             }
         }
         Ok(())
@@ -5685,7 +6452,7 @@ impl<'a> Analyzer<'a> {
         if !self.package.safety_contracts.is_spec(decl) {
             return false;
         }
-        if let Some(f) = self.functions_by_id.get(&decl) {
+        if let Some(f) = self.index.functions_by_id.get(&decl) {
             return f.name == name;
         }
         self.package
@@ -5696,11 +6463,12 @@ impl<'a> Analyzer<'a> {
 
     fn is_as_cell_call(&self, callee: &Expr) -> bool {
         match &callee.kind {
-            K::TraitMethod { interface, .. } => self.as_cell_trait == Some(*interface),
+            K::TraitMethod { interface, .. } => self.index.as_cell_trait == Some(*interface),
             K::Function(id)
             | K::FunctionInstance {
                 declaration: id, ..
             } => self
+                .index
                 .functions_by_id
                 .get(id)
                 .is_some_and(|f| f.name == "as_cell" && self.package.safety_contracts.is_spec(*id)),
@@ -5979,6 +6747,369 @@ fn demote_loop_allocations(state: &mut TwoGraphState) {
         node.cardinality = Cardinality::Summary;
         state.resources.nodes.insert(hist_id, node);
     }
+}
+
+/// Exact semantic fixed-point comparison across loop iterations covering
+/// resource liveness/init/cardinality/ownership, dependency edges &
+/// invalidations, all 6 footprint channels, local view bindings, facts,
+/// and return dependencies (ignoring monotonic `content_version` counters).
+fn loop_state_converged(prev: &TwoGraphState, next: &TwoGraphState) -> Result<(), String> {
+    if prev.resources.nodes.len() != next.resources.nodes.len() {
+        return Err(format!(
+            "resource nodes len {} -> {}",
+            prev.resources.nodes.len(),
+            next.resources.nodes.len()
+        ));
+    }
+    for (id, pnode) in &prev.resources.nodes {
+        let Some(nnode) = next.resources.nodes.get(id) else {
+            return Err(format!("missing resource node {id}"));
+        };
+        if pnode.liveness != nnode.liveness
+            || pnode.init != nnode.init
+            || pnode.cardinality != nnode.cardinality
+            || pnode.owns != nnode.owns
+            || pnode.contains != nnode.contains
+        {
+            return Err(format!(
+                "resource node {id} changed: liveness={}->{}, init={}->{}, card={:?}->{:?}",
+                pnode.liveness,
+                nnode.liveness,
+                pnode.init,
+                nnode.init,
+                pnode.cardinality,
+                nnode.cardinality
+            ));
+        }
+    }
+    if prev.deps.invalidated.len() != next.deps.invalidated.len()
+        || !prev
+            .deps
+            .invalidated
+            .keys()
+            .all(|k| next.deps.invalidated.contains_key(k))
+    {
+        return Err(format!(
+            "invalidated holders {} -> {}",
+            prev.deps.invalidated.len(),
+            next.deps.invalidated.len()
+        ));
+    }
+    if prev.deps.holder_deps != next.deps.holder_deps {
+        return Err(format!(
+            "holder_deps changed ({} -> {})",
+            prev.deps.holder_deps.len(),
+            next.deps.holder_deps.len()
+        ));
+    }
+    if prev.footprint.reads != next.footprint.reads
+        || prev.footprint.writes != next.footprint.writes
+        || prev.footprint.kills != next.footprint.kills
+        || prev.footprint.moves != next.footprint.moves
+        || prev.footprint.connects != next.footprint.connects
+        || prev.footprint.has_system != next.footprint.has_system
+    {
+        let extra_write = next
+            .footprint
+            .writes
+            .iter()
+            .find(|w| !prev.footprint.writes.contains(w))
+            .map(|w| format!("; extra_write={w}"))
+            .unwrap_or_default();
+        return Err(format!(
+            "footprint changed (r {}->{}, w {}->{}, k {}->{}, m {}->{}, c {}->{}, sys {}->{}{extra_write})",
+            prev.footprint.reads.len(),
+            next.footprint.reads.len(),
+            prev.footprint.writes.len(),
+            next.footprint.writes.len(),
+            prev.footprint.kills.len(),
+            next.footprint.kills.len(),
+            prev.footprint.moves.len(),
+            next.footprint.moves.len(),
+            prev.footprint.connects.len(),
+            next.footprint.connects.len(),
+            prev.footprint.has_system,
+            next.footprint.has_system
+        ));
+    }
+    if prev.local_views != next.local_views {
+        return Err(format!(
+            "local_views changed ({} -> {})",
+            prev.local_views.len(),
+            next.local_views.len()
+        ));
+    }
+    if prev.facts != next.facts || prev.bool_facts != next.bool_facts {
+        return Err("facts/bool_facts changed".into());
+    }
+    if prev.return_deps != next.return_deps {
+        return Err("return_deps changed".into());
+    }
+    Ok(())
+}
+
+/// Sound widening operator applied when a loop does not converge within
+/// `MAX_LOOP_ITERATIONS`:
+/// 1. Demotes loop-modified resources to `Summary` and resets their monotonic
+///    `GenId`/`content_version` stamps to pre-loop baselines.
+/// 2. Resets loop-modified `local_versions` so loop induction variables (`i = i + 1`)
+///    stabilize instead of spawning unbounded SSA versions (`i@v1, i@v2, ...`).
+/// 3. Widens `ViewPath::Index(_)` / `ViewPath::Range(..)` to `ViewPath::Whole`
+///    (a sound over-approximation: `base[i] ⊆ base`) and normalizes symbolic
+///    snapshot versions / opaque index arguments, while preserving EVERY
+///    liveness degradation, invalidation, kill, write, and dependency edge.
+fn widen_loop_state(pre_loop: &TwoGraphState, state: &mut TwoGraphState) {
+    let mut modified_base_gens: BTreeMap<ResourceInstanceId, GenId> = BTreeMap::new();
+    for (id, node) in &mut state.resources.nodes {
+        let changed = match pre_loop.resources.nodes.get(id) {
+            None => true,
+            Some(pre) => {
+                pre.generation != node.generation
+                    || pre.content_version != node.content_version
+                    || pre.liveness != node.liveness
+                    || pre.init != node.init
+                    || pre.cardinality != node.cardinality
+            }
+        };
+        if changed {
+            node.cardinality = Cardinality::Summary;
+            let base_gen = pre_loop
+                .resources
+                .nodes
+                .get(id)
+                .map_or(GenId(0), |n| n.generation);
+            node.generation = base_gen;
+            node.content_version = pre_loop
+                .resources
+                .nodes
+                .get(id)
+                .map_or(0, |n| n.content_version);
+            modified_base_gens.insert(id.clone(), base_gen);
+        }
+    }
+    let mut modified_locals = BTreeSet::new();
+    for (&local, &ver) in &state.local_versions {
+        if pre_loop.local_version(local) != ver {
+            modified_locals.insert(local);
+        }
+    }
+    for &local in &modified_locals {
+        let base_ver = pre_loop.local_version(local);
+        if base_ver == 0 {
+            state.local_versions.remove(&local);
+        } else {
+            state.local_versions.insert(local, base_ver);
+        }
+    }
+
+    fn widen_path(path: ViewPath) -> ViewPath {
+        match path {
+            ViewPath::Whole => ViewPath::Whole,
+            ViewPath::Fields(steps) => ViewPath::Fields(steps),
+            ViewPath::Element(_) | ViewPath::Interval { .. } => ViewPath::Whole,
+        }
+    }
+
+    fn widened_gen_for(
+        inst: &ResourceInstanceId,
+        current_gen: GenId,
+        pre_nodes: &BTreeMap<ResourceInstanceId, ResourceNode>,
+        modified: &BTreeMap<ResourceInstanceId, GenId>,
+    ) -> Option<GenId> {
+        if let Some(&g) = modified.get(inst) {
+            Some(g)
+        } else if !pre_nodes.contains_key(inst) {
+            // Loop-local resource (e.g. declared on a `break`-terminated path or
+            // nested loop) not present before loop entry collapses to GenId(0).
+            Some(GenId(0))
+        } else {
+            let _ = current_gen;
+            None
+        }
+    }
+
+    fn normalize_sym_arg(
+        arg: SymbolicArg,
+        pre_nodes: &BTreeMap<ResourceInstanceId, ResourceNode>,
+        modified: &BTreeMap<ResourceInstanceId, GenId>,
+        widen_indices: bool,
+    ) -> SymbolicArg {
+        match arg {
+            SymbolicArg::Instance(inst, generation) => {
+                let next_gen = widened_gen_for(&inst, generation, pre_nodes, modified)
+                    .unwrap_or(generation);
+                SymbolicArg::Instance(inst, next_gen)
+            }
+            SymbolicArg::InstancePath(inst, generation, steps) => {
+                let next_gen = widened_gen_for(&inst, generation, pre_nodes, modified)
+                    .unwrap_or(generation);
+                SymbolicArg::InstancePath(inst, next_gen, steps)
+            }
+            SymbolicArg::Int(t) => {
+                if widen_indices {
+                    SymbolicArg::Opaque(0)
+                } else {
+                    SymbolicArg::Int(t)
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn normalize_view_id(
+        id: ViewIdentity,
+        pre_nodes: &BTreeMap<ResourceInstanceId, ResourceNode>,
+        modified: &BTreeMap<ResourceInstanceId, GenId>,
+        widen_indices: bool,
+    ) -> ViewIdentity {
+        match id {
+            ViewIdentity::Grounded {
+                instance,
+                generation,
+                path,
+            } => {
+                let next_gen = widened_gen_for(&instance, generation, pre_nodes, modified)
+                    .unwrap_or(generation);
+                let next_path = if widen_indices {
+                    widen_path(path)
+                } else {
+                    path
+                };
+                ViewIdentity::Grounded {
+                    instance,
+                    generation: next_gen,
+                    path: next_path,
+                }
+            }
+            ViewIdentity::Symbolic {
+                spec_fn,
+                receiver,
+                args,
+                snapshot_ver,
+            } => {
+                let is_modified = receiver
+                    .as_ref()
+                    .and_then(|r| r.instance())
+                    .is_some_and(|inst| {
+                        modified.contains_key(inst) || !pre_nodes.contains_key(inst)
+                    });
+                let ver = if is_modified || widen_indices {
+                    0
+                } else {
+                    snapshot_ver
+                };
+                let next_receiver = receiver
+                    .map(|r| normalize_sym_arg(r, pre_nodes, modified, widen_indices));
+                let next_args = args
+                    .into_iter()
+                    .map(|a| normalize_sym_arg(a, pre_nodes, modified, widen_indices))
+                    .collect();
+                ViewIdentity::Symbolic {
+                    spec_fn,
+                    receiver: next_receiver,
+                    args: next_args,
+                    snapshot_ver: ver,
+                }
+            }
+            ViewIdentity::Union(items) => ViewIdentity::union(
+                items
+                    .into_iter()
+                    .map(|i| normalize_view_id(i, pre_nodes, modified, widen_indices)),
+            ),
+            other => other,
+        }
+    }
+    fn normalize_view_record(
+        mut v: ViewRecord,
+        pre_nodes: &BTreeMap<ResourceInstanceId, ResourceNode>,
+        modified: &BTreeMap<ResourceInstanceId, GenId>,
+        widen_indices: bool,
+    ) -> ViewRecord {
+        let mut roots = BTreeSet::new();
+        v.identity.root_instances(&mut roots);
+        let touches_modified = roots
+            .iter()
+            .any(|r| modified.contains_key(r) || !pre_nodes.contains_key(r));
+        let path_widened = matches!(
+            &v.identity,
+            ViewIdentity::Grounded {
+                path: ViewPath::Element(_) | ViewPath::Interval { .. },
+                ..
+            }
+        );
+        v.identity = normalize_view_id(v.identity, pre_nodes, modified, widen_indices);
+        if touches_modified || (widen_indices && path_widened) {
+            v.cardinality = Cardinality::Summary;
+        }
+        v
+    }
+    fn normalize_views(
+        views: &mut Vec<ViewRecord>,
+        pre_nodes: &BTreeMap<ResourceInstanceId, ResourceNode>,
+        modified: &BTreeMap<ResourceInstanceId, GenId>,
+        widen_indices: bool,
+    ) {
+        let mut out: Vec<ViewRecord> = Vec::with_capacity(views.len());
+        for v in std::mem::take(views) {
+            let v = normalize_view_record(v, pre_nodes, modified, widen_indices);
+            if let Some(existing) = out.iter_mut().find(|e| e.identity == v.identity) {
+                if v.cardinality == Cardinality::Summary {
+                    existing.cardinality = Cardinality::Summary;
+                }
+            } else {
+                out.push(v);
+            }
+        }
+        *views = out;
+    }
+    fn normalize_edges(
+        edges: &mut Vec<DepEdge>,
+        pre_nodes: &BTreeMap<ResourceInstanceId, ResourceNode>,
+        modified: &BTreeMap<ResourceInstanceId, GenId>,
+        widen_indices: bool,
+    ) {
+        let normalized: Vec<DepEdge> = std::mem::take(edges)
+            .into_iter()
+            .map(|mut e| {
+                e.target = normalize_view_id(e.target, pre_nodes, modified, widen_indices);
+                e
+            })
+            .collect();
+        *edges = dedup_edges(normalized);
+    }
+    let pre_nodes = &pre_loop.resources.nodes;
+    normalize_views(&mut state.footprint.reads, pre_nodes, &modified_base_gens, true);
+    normalize_views(&mut state.footprint.writes, pre_nodes, &modified_base_gens, true);
+    normalize_views(&mut state.footprint.kills, pre_nodes, &modified_base_gens, true);
+    normalize_views(&mut state.footprint.moves, pre_nodes, &modified_base_gens, true);
+    let mut norm_connects: Vec<(ViewRecord, ViewRecord)> =
+        Vec::with_capacity(state.footprint.connects.len());
+    for (h, t) in std::mem::take(&mut state.footprint.connects) {
+        let h = normalize_view_record(h, pre_nodes, &modified_base_gens, true);
+        let t = normalize_view_record(t, pre_nodes, &modified_base_gens, true);
+        if !norm_connects.contains(&(h.clone(), t.clone())) {
+            norm_connects.push((h, t));
+        }
+    }
+    state.footprint.connects = norm_connects;
+    for views in state.local_views.values_mut() {
+        normalize_views(views, pre_nodes, &modified_base_gens, true);
+    }
+    normalize_edges(&mut state.return_deps, pre_nodes, &modified_base_gens, true);
+    let mut new_deps = DepGraph::default();
+    new_deps.invalidated = state.deps.invalidated.clone();
+    for (holder, mut edges) in std::mem::take(&mut state.deps.holder_deps) {
+        normalize_edges(&mut edges, pre_nodes, &modified_base_gens, true);
+        new_deps.set_strong(holder, edges);
+    }
+    state.deps = new_deps;
+    state.facts = pre_loop.facts.intersect(&state.facts);
+    state
+        .bool_facts
+        .retain(|k, v| pre_loop.bool_facts.get(k) == Some(v));
+    state
+        .local_int_values
+        .retain(|k, v| pre_loop.local_int_values.get(k) == Some(v));
 }
 
 fn map_view_to_caller(

@@ -1087,3 +1087,232 @@ fn move_preserves_owned_heap_while_kill_invalidates_g0_and_loop_recency_stabiliz
     ));
     verify_package(&pkg, &mut Limits::default()).expect("loop recency should converge cleanly");
 }
+
+#[test]
+fn undeclared_connects_effect_is_rejected_e7301() {
+    // Helper declares `connect(a'refcell, b'refcell)`, while caller declares only `empty()`.
+    let helper_id = decl(60);
+    let caller_id = decl(61);
+    let hp0 = loc(60, 0);
+    let hp1 = loc(60, 1);
+    let cp0 = loc(61, 0);
+    let cp1 = loc(61, 1);
+
+    let mut helper = base_function(
+        helper_id,
+        "link_nodes",
+        fn_sig(vec![ptr_i32(), ptr_i32()], Term::Primitive(P::Void)),
+        vec![hp0, hp1],
+        expr(Term::Primitive(P::Void), K::Unit, sr(5, 7)),
+    );
+    helper.interface.outcomes = Some(OutcomeContract::Unconditional {
+        effect: expr(
+            Term::Primitive(P::MemoryEffect),
+            K::MemoryEffectAtomic {
+                kind: AtomicMemoryEffectKind::Connect,
+                view: Some(Box::new(refcell_of_local(hp0, ptr_i32(), sr(2, 4)))),
+                target: Some(Box::new(refcell_of_local(hp1, ptr_i32(), sr(2, 4)))),
+            },
+            sr(2, 4),
+        ),
+        source: sr(2, 4),
+    });
+
+    let call_helper = expr(
+        Term::Primitive(P::Void),
+        K::Call {
+            callee: Box::new(expr(
+                helper.interface.signature.clone(),
+                K::Function(helper_id),
+                sr(15, 20),
+            )),
+            arguments: vec![
+                CallArgument {
+                    passing: Default::default(),
+                    parameter: 0,
+                    value: expr(ptr_i32(), K::Local(cp0), sr(21, 22)),
+                    is_default: false,
+                },
+                CallArgument {
+                    passing: Default::default(),
+                    parameter: 1,
+                    value: expr(ptr_i32(), K::Local(cp1), sr(23, 24)),
+                    is_default: false,
+                },
+            ],
+            env_arguments: vec![],
+            parameter_bindings: vec![],
+        },
+        sr(15, 25),
+    );
+    let mut caller = base_function(
+        caller_id,
+        "caller_hides_connect",
+        fn_sig(vec![ptr_i32(), ptr_i32()], Term::Primitive(P::Void)),
+        vec![cp0, cp1],
+        call_helper,
+    );
+    caller.interface.outcomes = Some(OutcomeContract::Unconditional {
+        effect: effect_atomic(AtomicMemoryEffectKind::Empty, None, sr(12, 14)),
+        source: sr(12, 14),
+    });
+
+    let mut pkg = Package::default();
+    pkg.functions.push(helper);
+    pkg.functions.push(caller);
+    pkg.contract_boundaries
+        .insert(helper_id, ContractBoundary::Public);
+    pkg.contract_boundaries
+        .insert(caller_id, ContractBoundary::Public);
+
+    let err = verify_package(&pkg, &mut Limits::default()).unwrap_err();
+    assert_eq!(
+        err.error_code(),
+        7301,
+        "expected E7301 for undeclared connect effect, got: {err}"
+    );
+    assert!(
+        err.message.contains("connect"),
+        "expected connect diagnostic, got: {err}"
+    );
+}
+
+#[test]
+fn conditional_trait_outcomes_and_omitted_impl_outcomes_are_checked_e7308() {
+    let tr_id = decl(70);
+    let m_id = decl(71);
+    let impl_fn_id = decl(72);
+    let s_id = decl(73);
+    let s_ty = Term::Nominal {
+        declaration: s_id,
+        arguments: vec![],
+    };
+    let trait_p = loc(71, 0);
+    let impl_p = loc(72, 0);
+
+    // Trait declares conditional `outcomes`: `case:ok -> read(p'refcell)`.
+    let mut tr_program = nir::contracts::ProgramContract::default();
+    tr_program.outcomes = Some(OutcomeContract::Conditional {
+        cases: vec![OutcomeCase {
+            label: Some("ok".into()),
+            condition: Some(expr(
+                Term::Primitive(P::Bool),
+                K::Literal(Literal::Bool(true)),
+                sr(2, 4),
+            )),
+            effect: effect_atomic(
+                AtomicMemoryEffectKind::Read,
+                Some(refcell_of_local(trait_p, ptr_i32(), sr(2, 4))),
+                sr(2, 4),
+            ),
+            source: sr(2, 4),
+        }],
+        source: sr(2, 4),
+    });
+
+    let mut pkg = Package::default();
+    pkg.traits.push(Trait {
+        parameter_types: vec![],
+        capabilities: vec![],
+        requirements: vec![],
+        comptime_only: false,
+        self_parameter: decl(92),
+        type_parameters: vec![],
+        declaration: tr_id,
+        name: "CondReader".into(),
+        associated: vec![],
+        parents: vec![],
+        methods: vec![MethodContract {
+            source: sr(1, 6),
+            phase: TraitPhase::Runtime,
+            is_quote: false,
+            is_optional: false,
+            pure: false,
+            is_unsafe: false,
+            is_spec: false,
+            type_arguments: vec![],
+            type_parameters: vec![],
+            capabilities: vec![],
+            requirements: vec![],
+            declaration: m_id,
+            name: "peek".into(),
+            signature: MethodSignature::Callable(fn_sig(vec![ptr_i32()], Term::Primitive(P::Void))),
+            parameter_bindings: vec![trait_p],
+            by_value_receiver: false,
+            by_reference_receiver: false,
+            program: tr_program,
+            default: None,
+        }],
+    });
+    pkg.implementations.push(Implementation {
+        phases: ImplementationPhases::default(),
+        parameter_types: vec![],
+        associated: vec![],
+        associated_initializers: vec![],
+        interface_arguments: vec![],
+        capabilities: vec![],
+        type_parameters: vec![],
+        requirements: vec![],
+        declaration: decl(74),
+        subject: s_ty,
+        interface: Some(tr_id),
+        methods: vec![("peek".into(), impl_fn_id)],
+    });
+
+    // Impl omits `outcomes` entirely, yet writes through `*p` in its body!
+    let write_body = expr(
+        Term::Primitive(P::Void),
+        K::WritePointer {
+            pointer: Box::new(expr(ptr_i32(), K::Local(impl_p), sr(15, 16))),
+            value: Box::new(expr(
+                Term::Primitive(P::I32),
+                K::Literal(Literal::Integer("7".into())),
+                sr(17, 18),
+            )),
+        },
+        sr(15, 18),
+    );
+    let impl_fn = base_function(
+        impl_fn_id,
+        "peek",
+        fn_sig(vec![ptr_i32()], Term::Primitive(P::Void)),
+        vec![impl_p],
+        write_body,
+    );
+    pkg.functions.push(impl_fn);
+    pkg.contract_boundaries
+        .insert(impl_fn_id, ContractBoundary::TraitMethod);
+
+    let err = verify_package(&pkg, &mut Limits::default()).unwrap_err();
+    assert_eq!(
+        err.error_code(),
+        7308,
+        "expected E7308 when omitted-outcomes impl writes beyond conditional trait outcomes, got: {err}"
+    );
+}
+
+#[test]
+fn max_eval_depth_propagates_budget_exceeded_instead_of_silent_skip() {
+    let mut deep_expr = expr(Term::Primitive(P::Void), K::Unit, sr(50, 52));
+    for _ in 0..60 {
+        deep_expr = expr(
+            Term::Primitive(P::Void),
+            K::UnsafeScope(Box::new(deep_expr)),
+            sr(50, 52),
+        );
+    }
+    let mut pkg = Package::default();
+    pkg.functions.push(base_function(
+        decl(80),
+        "deeply_nested",
+        fn_sig(vec![], Term::Primitive(P::Void)),
+        vec![],
+        deep_expr,
+    ));
+    let err = verify_package(&pkg, &mut Limits::default()).unwrap_err();
+    assert_eq!(
+        err.error_code(),
+        7309,
+        "expected E7309 BudgetExceeded beyond MAX_EVAL_DEPTH, got: {err}"
+    );
+}
