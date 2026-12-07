@@ -1,0 +1,480 @@
+use errors.SemVerErr;
+use scanner.{
+    byte_or_zero,
+    compare_semver_parts,
+    scan_u64_strict,
+    slice_str,
+    slice_str_u64,
+    trim_ascii_range,
+    validate_build_range,
+    validate_prerelease_range,
+};
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.prelude.*;
+use version.VersionRef;
+
+pub enum CompOp {
+    exact,
+    greater,
+    greater_eq,
+    less,
+    less_eq,
+    tilde,
+    caret,
+    wildcard,
+}
+
+derive Copy, Clone, Eq, Debug for CompOp;
+
+pub struct Comparator
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    op: CompOp,
+    major: u64,
+    minor: ?u64,
+    patch: ?u64,
+    pre: String<.A = A, .allocator = allocator>,
+    is_any: bool,
+}
+
+pure fn is_wildcard_byte(b: u8) -> bool {
+    b == 42 or b == 120 or b == 88
+}
+
+pure fn lt_triple(v: VersionRef, maj: u64, min: u64, pat: u64) -> bool {
+    if v.major() != maj {
+        return v.major() < maj;
+    }
+    if v.minor() != min {
+        return v.minor() < min;
+    }
+    v.patch() < pat
+}
+
+pure fn cmp_with_parts(v: VersionRef, maj: u64, min: u64, pat: u64, pre: str) -> Order {
+    compare_semver_parts(v.major(), v.minor(), v.patch(), v.prerelease(), maj, min, pat, pre)
+}
+
+pure fn match_exact(v: VersionRef, maj: u64, min_opt: ?u64, pat_opt: ?u64, pre: str) -> bool {
+    let m = min_opt match {
+        val? => val,
+        null => return v.major() == maj,
+    };
+    let p = pat_opt match {
+        val? => val,
+        null => return v.major() == maj and v.minor() == m,
+    };
+    cmp_with_parts(v, maj, m, p, pre) match {
+        .equal => true,
+        _ => false,
+    }
+}
+
+pure fn match_greater(v: VersionRef, maj: u64, min_opt: ?u64, pat_opt: ?u64, pre: str) -> bool {
+    let m = min_opt match {
+        val? => val,
+        null => return v.major() > maj,
+    };
+    let p = pat_opt match {
+        val? => val,
+        null => return v.major() > maj or (v.major() == maj and v.minor() > m),
+    };
+    cmp_with_parts(v, maj, m, p, pre) match {
+        .greater => true,
+        _ => false,
+    }
+}
+
+pure fn match_less_eq(v: VersionRef, maj: u64, min_opt: ?u64, pat_opt: ?u64, pre: str) -> bool {
+    let m = min_opt match {
+        val? => val,
+        null => return v.major() <= maj,
+    };
+    let p = pat_opt match {
+        val? => val,
+        null => return v.major() < maj or (v.major() == maj and v.minor() <= m),
+    };
+    cmp_with_parts(v, maj, m, p, pre) match {
+        .greater => false,
+        _ => true,
+    }
+}
+
+pure fn match_tilde(v: VersionRef, maj: u64, min_opt: ?u64, min_val: u64, pat_val: u64, pre: str) -> bool {
+    let lower_ok = cmp_with_parts(v, maj, min_val, pat_val, pre) match {
+        .less => false,
+        _ => true,
+    };
+    if not lower_ok {
+        return false;
+    }
+    min_opt match {
+        null => v.major() == maj,
+        m? => v.major() == maj and v.minor() == m,
+    }
+}
+
+pure fn match_caret(v: VersionRef, maj: u64, min_opt: ?u64, pat_opt: ?u64, min_val: u64, pat_val: u64, pre: str) -> bool {
+    let lower_ok = cmp_with_parts(v, maj, min_val, pat_val, pre) match {
+        .less => false,
+        _ => true,
+    };
+    if not lower_ok {
+        return false;
+    }
+    if maj > 0 {
+        return v.major() == maj;
+    }
+    let m = min_opt match {
+        val? => val,
+        null => return v.major() == 0,
+    };
+    if m > 0 {
+        return v.major() == 0 and v.minor() == m;
+    }
+    pat_opt match {
+        null => v.major() == 0 and v.minor() == 0,
+        p? => v.major() == 0 and v.minor() == 0 and v.patch() == p,
+    }
+}
+
+pure fn parse_op_prefix(trimmed: str) -> Tuple<CompOp, usize, bool> {
+    let tlen = trimmed.byte_length();
+    let b0 = byte_or_zero(trimmed, 0);
+    let b1 = if tlen >= 2u64 { byte_or_zero(trimmed, 1) } else { 0u8 };
+    if b0 == 62 and b1 == 61 {
+        return (CompOp.greater_eq, 2, true);
+    }
+    if b0 == 60 and b1 == 61 {
+        return (CompOp.less_eq, 2, true);
+    }
+    if b0 == 62 {
+        return (CompOp.greater, 1, true);
+    }
+    if b0 == 60 {
+        return (CompOp.less, 1, true);
+    }
+    if b0 == 61 {
+        return (CompOp.exact, 1, true);
+    }
+    if b0 == 94 {
+        return (CompOp.caret, 1, true);
+    }
+    if b0 == 126 {
+        return (CompOp.tilde, 1, true);
+    }
+    (CompOp.exact, 0, false)
+}
+
+struct ParsedCore {
+    major: u64,
+    minor: ?u64,
+    patch: ?u64,
+    saw_wildcard: bool,
+    end_pos: u64,
+}
+
+pure fn is_core_delim(b: u8) -> bool {
+    b == 46 or b == 45 or b == 43
+}
+
+pure fn parse_core_token_wildcard(s: str, pos: u64, len: u64) -> ?u64 {
+    if pos >= len or not is_wildcard_byte(byte_or_zero(s, pos)) {
+        return null;
+    }
+    let next = pos + 1;
+    if next < len and not is_core_delim(byte_or_zero(s, next)) {
+        return null;
+    }
+    next
+}
+
+pure fn check_core_end(ver_str: str, pos: u64, len: u64) -> !SemVerErr void {
+    if pos >= len {
+        return;
+    }
+    let b = byte_or_zero(ver_str, pos);
+    if b == 46 {
+        return error SemVerErr.InvalidComparator;
+    }
+    if b != 45 and b != 43 {
+        return error SemVerErr.InvalidNumber;
+    }
+}
+
+pure fn parse_wildcard_after_minor(ver_str: str, major: u64, p2: u64, len: u64) -> !SemVerErr ParsedCore {
+    if p2 >= len or byte_or_zero(ver_str, p2) != 46 {
+        return ParsedCore { major: major, minor: null, patch: null, saw_wildcard: true, end_pos: p2 };
+    }
+    let p3 = parse_core_token_wildcard(ver_str, p2 + 1, len) match {
+        end? => end,
+        null => return error SemVerErr.InvalidWildcard,
+    };
+    if p3 < len and byte_or_zero(ver_str, p3) == 46 {
+        return error SemVerErr.InvalidComparator;
+    }
+    ParsedCore { major: major, minor: null, patch: null, saw_wildcard: true, end_pos: p3 }
+}
+
+pure fn parse_patch_component(ver_str: str, major: u64, minor_v: u64, pat_start: u64, len: u64) -> !SemVerErr ParsedCore {
+    parse_core_token_wildcard(ver_str, pat_start, len) match {
+        p3? => {
+            if p3 < len and byte_or_zero(ver_str, p3) == 46 {
+                return error SemVerErr.InvalidComparator;
+            }
+            return ParsedCore { major: major, minor: minor_v, patch: null, saw_wildcard: true, end_pos: p3 };
+        },
+        null => {},
+    }
+    let (patch_v, p3) = scan_u64_strict(ver_str, pat_start, len)!;
+    check_core_end(ver_str, p3, len)!;
+    ParsedCore { major: major, minor: minor_v, patch: patch_v, saw_wildcard: false, end_pos: p3 }
+}
+
+pure fn parse_comparator_core(ver_str: str) -> !SemVerErr ParsedCore {
+    let len = ver_str.byte_length();
+    if len == 0 {
+        return error SemVerErr.InvalidComparator;
+    }
+    if parse_core_token_wildcard(ver_str, 0, len) match { _? => true, null => false } {
+        return error SemVerErr.InvalidWildcard;
+    }
+    let (major, p1) = scan_u64_strict(ver_str, 0, len)!;
+    if p1 >= len or byte_or_zero(ver_str, p1) != 46 {
+        check_core_end(ver_str, p1, len)!;
+        return ParsedCore { major: major, minor: null, patch: null, saw_wildcard: false, end_pos: p1 };
+    }
+
+    let min_start = p1 + 1;
+    parse_core_token_wildcard(ver_str, min_start, len) match {
+        p2? => return parse_wildcard_after_minor(ver_str, major, p2, len),
+        null => {},
+    }
+
+    let (minor_v, p2) = scan_u64_strict(ver_str, min_start, len)!;
+    if p2 >= len or byte_or_zero(ver_str, p2) != 46 {
+        check_core_end(ver_str, p2, len)!;
+        return ParsedCore { major: major, minor: minor_v, patch: null, saw_wildcard: false, end_pos: p2 };
+    }
+
+    parse_patch_component(ver_str, major, minor_v, p2 + 1, len)
+}
+
+pure fn parse_optional_pre_and_build(ver_str: str, start: u64) -> &ver_str !SemVerErr str {
+    let len = ver_str.byte_length();
+    var cur = start;
+    var pre_slice: str = "";
+    if cur < len and byte_or_zero(ver_str, cur) == 45 {
+        let pre_start = cur + 1;
+        var pre_end = pre_start;
+        while pre_end < len and byte_or_zero(ver_str, pre_end) != 43 {
+            pre_end = pre_end + 1;
+        }
+        validate_prerelease_range(ver_str, pre_start, pre_end)!;
+        pre_slice = slice_str_u64(ver_str, pre_start, pre_end);
+        cur = pre_end;
+    }
+    if cur < len {
+        if byte_or_zero(ver_str, cur) != 43 {
+            return error SemVerErr.InvalidComparator;
+        }
+        validate_build_range(ver_str, cur + 1, len)!;
+    }
+    pre_slice
+}
+
+pure fn resolve_wildcard_op(op: CompOp, explicit_op: bool) -> !SemVerErr CompOp {
+    if not explicit_op {
+        return CompOp.wildcard;
+    }
+    op match {
+        .exact => CompOp.wildcard,
+        .caret => CompOp.caret,
+        .tilde => CompOp.tilde,
+        _ => return error SemVerErr.InvalidWildcard,
+    }
+}
+
+impl Comparator<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn op(*self) -> CompOp {
+        self.op.*
+    }
+
+    pub fn major(*self) -> u64 {
+        self.major.*
+    }
+
+    pub fn minor(*self) -> ?u64 {
+        self.minor.*
+    }
+
+    pub fn patch(*self) -> ?u64 {
+        self.patch.*
+    }
+
+    pub fn is_any(*self) -> bool {
+        self.is_any.*
+    }
+
+    pub fn has_prerelease_for(*self, v: VersionRef) -> bool {
+        if self.pre.len() == 0 {
+            return false;
+        }
+        let min_v = self.minor.* match { m? => m, null => 0u64 };
+        let pat_v = self.patch.* match { p? => p, null => 0u64 };
+        v.major() == self.major.* and v.minor() == min_v and v.patch() == pat_v
+    }
+
+    pub fn matches_version_raw(*self, v: VersionRef) -> bool {
+        if self.is_any.* {
+            return true;
+        }
+        let maj = self.major.*;
+        let min_opt = self.minor.*;
+        let pat_opt = self.patch.*;
+        let pre = self.pre.as_str();
+        let min_val = min_opt match { m? => m, null => 0u64 };
+        let pat_val = pat_opt match { p? => p, null => 0u64 };
+
+        self.op.* match {
+            .wildcard => min_opt match {
+                null => v.major() == maj,
+                m? => v.major() == maj and v.minor() == m,
+            },
+            .exact => match_exact(v, maj, min_opt, pat_opt, pre),
+            .greater => match_greater(v, maj, min_opt, pat_opt, pre),
+            .greater_eq => cmp_with_parts(v, maj, min_val, pat_val, pre) match {
+                .less => false,
+                _ => true,
+            },
+            .less => if pre.len() == 0 {
+                lt_triple(v, maj, min_val, pat_val)
+            } else {
+                cmp_with_parts(v, maj, min_val, pat_val, pre) match {
+                    .less => true,
+                    _ => false,
+                }
+            },
+            .less_eq => match_less_eq(v, maj, min_opt, pat_opt, pre),
+            .tilde => match_tilde(v, maj, min_opt, min_val, pat_val, pre),
+            .caret => match_caret(v, maj, min_opt, pat_opt, min_val, pat_val, pre),
+        }
+    }
+
+    pub fn parse_raw(input: str) -> ![AllocErr, SemVerErr] Self {
+        let (start, end) = trim_ascii_range(input, 0, input.len());
+        if start >= end {
+            return error SemVerErr.InvalidComparator;
+        }
+        let trimmed = slice_str(input, start, end);
+        let (op0, rest_start, explicit_op) = parse_op_prefix(trimmed);
+        let (vstart, vend) = trim_ascii_range(trimmed, rest_start, trimmed.len());
+        if vstart >= vend {
+            return error SemVerErr.InvalidComparator;
+        }
+        var ver_str = slice_str(trimmed, vstart, vend);
+        if ver_str.len() > 1 {
+            let vb0 = byte_or_zero(ver_str, 0);
+            if vb0 == 118 or vb0 == 86 {
+                ver_str = slice_str(ver_str, 1, ver_str.len());
+            }
+        }
+        if ver_str.len() == 1 and is_wildcard_byte(byte_or_zero(ver_str, 0)) {
+            if explicit_op {
+                return error SemVerErr.InvalidWildcard;
+            }
+            return Comparator<.A = A, .allocator = alloc> {
+                op: CompOp.wildcard,
+                major: 0,
+                minor: null,
+                patch: null,
+                pre: String<.A = A, .allocator = alloc>.new(),
+                is_any: true,
+            };
+        }
+
+        let core = parse_comparator_core(ver_str)!;
+        let pre_slice = parse_optional_pre_and_build(ver_str, core.end_pos)!;
+        var op = op0;
+        if core.saw_wildcard {
+            if pre_slice.len() > 0 {
+                return error SemVerErr.InvalidWildcard;
+            }
+            op = resolve_wildcard_op(op, explicit_op)!;
+        } else if pre_slice.len() > 0 {
+            let has_patch = core.patch match { _? => true, null => false };
+            if not has_patch {
+                return error SemVerErr.InvalidPrerelease;
+            }
+        }
+
+        let pre_owned = String<.A = A, .allocator = alloc>.from_str(pre_slice)!;
+        Comparator<.A = A, .allocator = alloc> {
+            op: op,
+            major: core.major,
+            minor: core.minor,
+            patch: core.patch,
+            pre: pre_owned,
+            is_any: false,
+        }
+    }
+}
+
+pub struct ComparatorSet
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    comparators: Vec<Comparator<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+}
+
+impl ComparatorSet<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn len(*self) -> usize {
+        self.comparators.len()
+    }
+
+    pub fn matches_ref(
+        *self,
+        v: VersionRef,
+        .include_prerelease: bool = false,
+    ) -> bool {
+        let count = self.comparators.len();
+        if count == 0 {
+            return false;
+        }
+        let slice = self.comparators.as_slice();
+        var i: usize = 0;
+        var has_pre_match = false;
+        while i < count {
+            let comp = slice.get_ref(i) match {
+                p? => p,
+                null => return false,
+            };
+            if not comp.matches_version_raw(v) {
+                return false;
+            }
+            if comp.has_prerelease_for(v) {
+                has_pre_match = true;
+            }
+            i = i + 1;
+        }
+        if v.is_prerelease() and not include_prerelease and not has_pre_match {
+            return false;
+        }
+        true
+    }
+}

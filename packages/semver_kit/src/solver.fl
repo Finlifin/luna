@@ -1,7 +1,57 @@
-use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
 use req.VersionReq;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+use std.prelude.*;
 use version.{Version, VersionRef};
+
+fn is_newer_than(
+    versions: Slice<Version<.A = B, .allocator = b>>,
+    cand: VersionRef,
+    best_idx: ?usize,
+) -> bool
+where
+    B: Type,
+    requires B :- Allocator,
+    quote b: lift *B,
+{
+    let prev_i = best_idx match {
+        idx? => idx,
+        null => return true,
+    };
+    let prev_ptr = versions.get_ref(prev_i) match {
+        p? => p,
+        null => return true,
+    };
+    cand.cmp_version(prev_ptr.to_ref()) match {
+        .greater => true,
+        _ => false,
+    }
+}
+
+fn count_satisfied_reqs(
+    cand: VersionRef,
+    reqs: Slice<VersionReq<.A = A, .allocator = a>>,
+    include_prerelease: bool,
+) -> usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote a: lift *A,
+{
+    let total = reqs.len();
+    var sat_cnt: usize = 0;
+    var ri: usize = 0;
+    while ri < total {
+        let req_ptr = reqs.get_ref(ri) match {
+            p? => p,
+            null => break,
+        };
+        if req_ptr.matches_ref(cand, .include_prerelease = include_prerelease) {
+            sat_cnt = sat_cnt + 1;
+        }
+        ri = ri + 1;
+    }
+    sat_cnt
+}
 
 pub fn resolve_best(
     versions: Slice<Version<.A = B, .allocator = b>>,
@@ -23,26 +73,12 @@ where
         let cand_ptr = versions.get_ref(i) match {
             p? => p,
             null => break,
-        }
+        };
         let cand = cand_ptr.to_ref();
-        if req.matches_ref(cand, .include_prerelease = include_prerelease) {
-            best_idx match {
-                null => {
-                    best_idx = i;
-                },
-                prev_i? => {
-                    let prev_ptr = versions.get_ref(prev_i) match {
-                        p? => p,
-                        null => break,
-                    }
-                    cand.cmp_version(prev_ptr.to_ref()) match {
-                        .greater => {
-                            best_idx = i;
-                        },
-                        _ => {},
-                    }
-                },
-            }
+        if req.matches_ref(cand, .include_prerelease = include_prerelease)
+            and is_newer_than(versions, cand, best_idx)
+        {
+            best_idx = i;
         }
         i = i + 1;
     }
@@ -81,7 +117,7 @@ where
         let req = reqs.get_ref(i) match {
             p? => p,
             null => return false,
-        }
+        };
         if not req.matches_ref(version, .include_prerelease = include_prerelease) {
             return false;
         }
@@ -110,26 +146,12 @@ where
         let cand_ptr = versions.get_ref(i) match {
             p? => p,
             null => break,
-        }
+        };
         let cand = cand_ptr.to_ref();
-        if satisfies_all(cand, reqs, .include_prerelease = include_prerelease) {
-            best_idx match {
-                null => {
-                    best_idx = i;
-                },
-                prev_i? => {
-                    let prev_ptr = versions.get_ref(prev_i) match {
-                        p? => p,
-                        null => break,
-                    }
-                    cand.cmp_version(prev_ptr.to_ref()) match {
-                        .greater => {
-                            best_idx = i;
-                        },
-                        _ => {},
-                    }
-                },
-            }
+        if satisfies_all(cand, reqs, .include_prerelease = include_prerelease)
+            and is_newer_than(versions, cand, best_idx)
+        {
+            best_idx = i;
         }
         i = i + 1;
     }
@@ -202,14 +224,12 @@ where
         quote c: lift *C,
     {
         let total = reqs.len();
-        let best = resolve_best_all(versions, reqs, .include_prerelease = include_prerelease);
-        best match {
+        resolve_best_all(versions, reqs, .include_prerelease = include_prerelease) match {
             idx? => {
-                let empty_unsat = Vec<usize, .A = A, .allocator = alloc>.new();
                 return ConflictReport<.A = A, .allocator = alloc> {
                     kind: ConflictKind.resolved,
                     resolved_index: idx,
-                    unsatisfiable_reqs: empty_unsat,
+                    unsatisfiable_reqs: Vec<usize, .A = A, .allocator = alloc>.new(),
                     best_partial_index: idx,
                     best_partial_satisfied: total,
                     total_reqs: total,
@@ -224,17 +244,14 @@ where
             let req_ptr = reqs.get_ref(r) match {
                 p? => p,
                 null => break,
-            }
-            resolve_best(versions, req_ptr, .include_prerelease = include_prerelease) match {
-                null => {
-                    unsat.ref.push(r)!;
-                },
-                _? => {},
+            };
+            let matched = resolve_best(versions, req_ptr, .include_prerelease = include_prerelease);
+            if matched match { null => true, _? => false } {
+                unsat.ref.push(r)!;
             }
             r = r + 1;
         }
 
-        -- Find version satisfying the maximum number of requirements (tie-break by highest version)
         let vlen = versions.len();
         var best_p_idx: ?usize = null;
         var best_p_cnt: usize = 0;
@@ -243,40 +260,14 @@ where
             let cand_ptr = versions.get_ref(vi) match {
                 p? => p,
                 null => break,
-            }
+            };
             let cand = cand_ptr.to_ref();
-            var sat_cnt: usize = 0;
-            var ri: usize = 0;
-            while ri < total {
-                let req_ptr = reqs.get_ref(ri) match {
-                    p? => p,
-                    null => break,
-                }
-                if req_ptr.matches_ref(cand, .include_prerelease = include_prerelease) {
-                    sat_cnt = sat_cnt + 1;
-                }
-                ri = ri + 1;
-            }
+            let sat_cnt = count_satisfied_reqs(cand, reqs, include_prerelease);
             if sat_cnt > best_p_cnt {
                 best_p_cnt = sat_cnt;
                 best_p_idx = vi;
-            } else if sat_cnt == best_p_cnt and sat_cnt > 0 {
-                let better = best_p_idx match {
-                    null => true,
-                    prev_i? => {
-                        let prev_ptr = versions.get_ref(prev_i) match {
-                            p? => p,
-                            null => break,
-                        }
-                        cand.cmp_version(prev_ptr.to_ref()) match {
-                            .greater => true,
-                            _ => false,
-                        }
-                    },
-                }
-                if better {
-                    best_p_idx = vi;
-                }
+            } else if sat_cnt == best_p_cnt and sat_cnt > 0 and is_newer_than(versions, cand, best_p_idx) {
+                best_p_idx = vi;
             }
             vi = vi + 1;
         }
@@ -285,7 +276,7 @@ where
             ConflictKind.no_candidate_for_req
         } else {
             ConflictKind.mutually_incompatible
-        }
+        };
 
         ConflictReport<.A = A, .allocator = alloc> {
             kind: kind,

@@ -1,12 +1,21 @@
 use std.prelude.*;
-use std.mem.ArenaAllocator;
+use std.mem.{AllocErr, ArenaAllocator};
 use cli.{ArgDescriptor, ArgValue, CliErr};
+use args.ArgvList;
+use parse_cmd.{parse_argv, parse_cmdline};
 use schema.{ArgSpec, CliBool, CliI64, CliU64, CommandSpec};
-use parser.{ArgvList, parse_argv, parse_cmdline};
 use help.render_help_string;
 
 fn assert_true(cond: bool) {
     assumes cond;
+}
+
+fn decode_gnu_arg(raw: str) -> ![CliErr, AllocErr] T
+where
+    T: Type,
+    requires T :- ArgValue<.gnu>,
+{
+    T.parse_arg_value(raw)
 }
 
 test gnu_posix_flags_combined_short_repeatable_and_double_dash {
@@ -189,13 +198,27 @@ test cli_error_cases_and_tier2_protocols {
     };
     assert_true(bad_u64);
 
-    -- Verify Tier 2 `cli.ArgValue<.gnu>` decoders
-    let iv = CliI64.as(ArgValue<.gnu>).parse_arg_value("-12345")! { _ => { assumes false; 0i64.as(CliI64) } };
-    let uv = CliU64.as(ArgValue<.gnu>).parse_arg_value("9001")! { _ => { assumes false; 0u64.as(CliU64) } };
-    let bv = CliBool.as(ArgValue<.gnu>).parse_arg_value("yes")! { _ => { assumes false; false.as(CliBool) } };
+    -- Verify Tier 2 `cli.ArgValue<.gnu>` decoders via generic helper
+    let iv = decode_gnu_arg<CliI64>("-12345")! { _ => { assumes false; 0i64.as(CliI64) } };
+    let uv = decode_gnu_arg<CliU64>("9001")! { _ => { assumes false; 0u64.as(CliU64) } };
+    let bv = decode_gnu_arg<CliBool>("yes")! { _ => { assumes false; false.as(CliBool) } };
     assert_true(iv.as(i64) == -12345i64);
     assert_true(uv.as(u64) == 9001u64);
     assert_true(bv.as(bool));
+
+    -- Edge cases: unclosed quote, value on flag, i64 min boundary, backslash escape
+    assert_true(parse_cmdline(cmd.ref, "-p 'unclosed") match {
+        error CliErr.InvalidValue => true,
+        _ => false,
+    });
+    assert_true(parse_cmdline(cmd.ref, "-p 80 --debug=true") match {
+        error CliErr.InvalidValue => true,
+        _ => false,
+    });
+    let imin = decode_gnu_arg<CliI64>("-9223372036854775808")! {
+        _ => { assumes false; 0i64.as(CliI64) },
+    };
+    assert_true(imin.as(i64) == -9223372036854775807i64 - 1i64);
 }
 
 test auto_help_renderer_alignment_and_sections {

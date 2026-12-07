@@ -1,3 +1,4 @@
+use simd;
 use std.prelude.*;
 
 pub pure fn bit_or_u64(a: u64, b: u64) -> u64 {
@@ -28,6 +29,93 @@ pub pure fn is_digit_byte(b: u8) -> bool {
     b >= 48 and b <= 57
 }
 
+-- ── Raw-Pointer & SIMD Byte Scanning Helpers ─────────────────────────────────
+
+pub fn str_raw_addr(text: str) -> usize {
+    if text.byte_length() == 0u64 {
+        return 0usize;
+    }
+    var local_s = text;
+    unsafe { builtin.mem.raw_read<usize>(builtin.mem.ptr_addr(local_s.ref)) }
+}
+
+pub fn slice_u8_addr(s: Slice<u8>) -> usize {
+    s.get_ref(0) match {
+        p? => unsafe { builtin.mem.ptr_addr(p) },
+        null => 0usize,
+    }
+}
+
+pub unsafe fn read_byte_raw(addr: usize, idx: usize) -> u8 {
+    builtin.mem.raw_read<u8>(addr.wrapping_add(idx))
+}
+
+-- SWAR 8-byte word equality + scalar tail for fast prefix/literal verification.
+pub unsafe fn bytes_eq_raw(a_addr: usize, b_addr: usize, len: usize) -> bool {
+    var i: usize = 0;
+    while i + 8 <= len {
+        let wa = builtin.mem.raw_read<u64>(a_addr.wrapping_add(i));
+        let wb = builtin.mem.raw_read<u64>(b_addr.wrapping_add(i));
+        if wa != wb {
+            return false;
+        }
+        i = i + 8;
+    }
+    while i < len {
+        if read_byte_raw(a_addr, i) != read_byte_raw(b_addr, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+-- SIMD-accelerated literal substring search using `simd.bytes.find_byte` (`memchr`)
+-- to skip non-matching prefixes at AVX-512 / AVX2 / SSE2 throughput.
+pub fn find_literal_simd(
+    text_addr: usize,
+    text_len: usize,
+    start: usize,
+    pat_addr: usize,
+    pat_len: usize,
+) -> ?usize {
+    if pat_len == 0 {
+        if start <= text_len {
+            return start;
+        }
+        return null;
+    }
+    if start > text_len or text_len - start < pat_len {
+        return null;
+    }
+    let first = unsafe { read_byte_raw(pat_addr, 0) };
+    let last_start = text_len - pat_len;
+    var pos = start;
+    while pos <= last_start {
+        let search_len = (last_start - pos) + 1;
+        let off = unsafe { simd.bytes.find_byte(text_addr.wrapping_add(pos), search_len, first) };
+        if off >= search_len {
+            return null;
+        }
+        let cand = pos + off;
+        if pat_len == 1 {
+            return cand;
+        }
+        let rest_ok = unsafe {
+            bytes_eq_raw(
+                text_addr.wrapping_add(cand + 1),
+                pat_addr.wrapping_add(1),
+                pat_len - 1,
+            )
+        };
+        if rest_ok {
+            return cand;
+        }
+        pos = cand + 1;
+    }
+    null
+}
+
 {-
     Compact 256-bit ASCII/byte character class backed by 4 x u64 words.
     O(1) membership test with zero heap allocation per PikeVM transition.
@@ -52,37 +140,17 @@ impl CharClass {
     }
 
     pub pure fn set_byte(self, b: u8) -> Self {
-        let word = b / 64;
-        let bit = (b % 64).as(u32);
+        let word = b.wrapping_shr(6u32);
+        let bit = (b'bitvec and 63u8'bitvec).as(u8).as(u32);
         let mask = bit_mask_u64(bit);
         if word == 0 {
-            CharClass {
-                w0: bit_or_u64(self.w0, mask),
-                w1: self.w1,
-                w2: self.w2,
-                w3: self.w3,
-            }
+            CharClass { w0: bit_or_u64(self.w0, mask), w1: self.w1, w2: self.w2, w3: self.w3 }
         } else if word == 1 {
-            CharClass {
-                w0: self.w0,
-                w1: bit_or_u64(self.w1, mask),
-                w2: self.w2,
-                w3: self.w3,
-            }
+            CharClass { w0: self.w0, w1: bit_or_u64(self.w1, mask), w2: self.w2, w3: self.w3 }
         } else if word == 2 {
-            CharClass {
-                w0: self.w0,
-                w1: self.w1,
-                w2: bit_or_u64(self.w2, mask),
-                w3: self.w3,
-            }
+            CharClass { w0: self.w0, w1: self.w1, w2: bit_or_u64(self.w2, mask), w3: self.w3 }
         } else {
-            CharClass {
-                w0: self.w0,
-                w1: self.w1,
-                w2: self.w2,
-                w3: bit_or_u64(self.w3, mask),
-            }
+            CharClass { w0: self.w0, w1: self.w1, w2: self.w2, w3: bit_or_u64(self.w3, mask) }
         }
     }
 
@@ -116,8 +184,8 @@ impl CharClass {
     }
 
     pub pure fn contains(self, b: u8) -> bool {
-        let word = b / 64;
-        let bit = (b % 64).as(u32);
+        let word = b.wrapping_shr(6u32);
+        let bit = (b'bitvec and 63u8'bitvec).as(u8).as(u32);
         let mask = bit_mask_u64(bit);
         let w = if word == 0 {
             self.w0
@@ -127,7 +195,7 @@ impl CharClass {
             self.w2
         } else {
             self.w3
-        }
+        };
         bit_and_u64(w, mask) != 0
     }
 

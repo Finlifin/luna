@@ -1,0 +1,256 @@
+use std.mem.{AllocErr, Allocator};
+use std.prelude.*;
+
+const DIGITS_10: str = "0123456789";
+
+pub fn str_raw_addr(text: str) -> usize {
+    if text.byte_length() == 0u64 {
+        return 0usize;
+    }
+    var local_s = text;
+    unsafe { builtin.mem.raw_read<usize>(builtin.mem.ptr_addr(local_s.ref)) }
+}
+
+pub unsafe fn read_byte_raw(addr: usize, idx: usize) -> u8 {
+    builtin.mem.raw_read<u8>(addr.wrapping_add(idx))
+}
+
+-- SWAR 8-byte word comparison + scalar tail.
+pub unsafe fn bytes_eq_raw(a_addr: usize, b_addr: usize, len: usize) -> bool {
+    var i: usize = 0;
+    while i + 8 <= len {
+        let wa = builtin.mem.raw_read<u64>(a_addr.wrapping_add(i));
+        let wb = builtin.mem.raw_read<u64>(b_addr.wrapping_add(i));
+        if wa != wb {
+            return false;
+        }
+        i = i + 8;
+    }
+    while i < len {
+        if read_byte_raw(a_addr, i) != read_byte_raw(b_addr, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn str_bytes_eq(a: str, b: str) -> bool {
+    let alen = a.len();
+    if alen != b.len() {
+        return false;
+    }
+    if alen == 0 {
+        return true;
+    }
+    unsafe { bytes_eq_raw(str_raw_addr(a), str_raw_addr(b), alen) }
+}
+
+-- Fast FNV-1a 64-bit hash over raw bytes.
+pub unsafe fn hash_bytes_raw(addr: usize, len: usize) -> u64 {
+    var h: u64 = 14695981039346656037u64;
+    var i: usize = 0;
+    while i < len {
+        let b = read_byte_raw(addr, i).as(u64);
+        h = builtin.math.bit_xor(h, b);
+        h = h.wrapping_mul(1099511628211u64);
+        i = i + 1;
+    }
+    h
+}
+
+pub struct LineSpan {
+    start: usize,
+    end: usize,
+}
+
+derive Copy, Clone, Eq, Debug for LineSpan;
+
+impl LineSpan {
+    pub pure fn new(start: usize, end: usize) -> Self {
+        LineSpan { start: start, end: end }
+    }
+
+    pub pure fn start(self) -> usize {
+        self.start
+    }
+
+    pub pure fn end(self) -> usize {
+        self.end
+    }
+
+    pub pure fn len(self) -> usize {
+        if self.end >= self.start {
+            self.end - self.start
+        } else {
+            0usize
+        }
+    }
+
+    pub pure fn as_str(self, text: str) -> &text str {
+        text.slice(self.start.as(u64), self.end.as(u64)) match {
+            s? => s,
+            null => "",
+        }
+    }
+}
+
+pub struct HashedLine {
+    span: LineSpan,
+    hash: u64,
+}
+
+derive Copy, Clone, Eq for HashedLine;
+
+pub fn span_equals_bytes(
+    a_text: str,
+    a_span: LineSpan,
+    b_text: str,
+    b_span: LineSpan,
+) -> bool {
+    let alen = a_span.end - a_span.start;
+    if alen != b_span.end - b_span.start {
+        return false;
+    }
+    if alen == 0 {
+        return true;
+    }
+    unsafe {
+        bytes_eq_raw(
+            str_raw_addr(a_text).wrapping_add(a_span.start),
+            str_raw_addr(b_text).wrapping_add(b_span.start),
+            alen,
+        )
+    }
+}
+
+pub fn hashed_line_equals(
+    a_addr: usize,
+    a: HashedLine,
+    b_addr: usize,
+    b: HashedLine,
+) -> bool {
+    if a.hash != b.hash {
+        return false;
+    }
+    let alen = a.span.end - a.span.start;
+    if alen != b.span.end - b.span.start {
+        return false;
+    }
+    if alen == 0 {
+        return true;
+    }
+    unsafe {
+        bytes_eq_raw(
+            a_addr.wrapping_add(a.span.start),
+            b_addr.wrapping_add(b.span.start),
+            alen,
+        )
+    }
+}
+
+pub fn split_line_spans_raw(
+    text: str,
+) -> !AllocErr Tuple<Vec<LineSpan, .A = A, .allocator = alloc>, bool>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var spans = Vec<LineSpan, .A = A, .allocator = alloc>.new();
+    let len = text.len();
+    if len == 0 {
+        return (spans, false);
+    }
+    let addr = str_raw_addr(text);
+    var line_start: usize = 0;
+    var i: usize = 0;
+    while i < len {
+        if unsafe { read_byte_raw(addr, i) } == 10 {
+            spans.ref.push(LineSpan { start: line_start, end: i })!;
+            line_start = i + 1;
+        }
+        i = i + 1;
+    }
+    let has_trailing_nl = unsafe { read_byte_raw(addr, len - 1) } == 10;
+    if not has_trailing_nl {
+        spans.ref.push(LineSpan { start: line_start, end: len })!;
+    }
+    (spans, has_trailing_nl)
+}
+
+pub fn split_hashed_lines_raw(
+    text: str,
+) -> !AllocErr Tuple<Vec<HashedLine, .A = A, .allocator = alloc>, bool>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var lines = Vec<HashedLine, .A = A, .allocator = alloc>.new();
+    let len = text.len();
+    if len == 0 {
+        return (lines, false);
+    }
+    let addr = str_raw_addr(text);
+    var line_start: usize = 0;
+    var h: u64 = 14695981039346656037u64;
+    var i: usize = 0;
+    while i < len {
+        let b = unsafe { read_byte_raw(addr, i) };
+        if b == 10 {
+            lines.ref.push(HashedLine {
+                span: LineSpan { start: line_start, end: i },
+                hash: h,
+            })!;
+            line_start = i + 1;
+            h = 14695981039346656037u64;
+        } else {
+            h = builtin.math.bit_xor(h, b.as(u64));
+            h = h.wrapping_mul(1099511628211u64);
+        }
+        i = i + 1;
+    }
+    let has_trailing_nl = unsafe { read_byte_raw(addr, len - 1) } == 10;
+    if not has_trailing_nl {
+        lines.ref.push(HashedLine {
+            span: LineSpan { start: line_start, end: len },
+            hash: h,
+        })!;
+    }
+    (lines, has_trailing_nl)
+}
+
+-- Zero-heap-allocation decimal integer formatting using a fixed stack buffer.
+pub fn push_usize_decimal(
+    out: *String<.A = A, .allocator = alloc>,
+    value: usize,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if value == 0 {
+        out.push_str("0")!;
+        return;
+    }
+    var buf = Array<u8, 24>.from_repeat(0u8);
+    let base = unsafe { buf.ref.as_mut_ptr() };
+    var cnt: usize = 0;
+    var n = value;
+    while n > 0 {
+        unsafe { builtin.mem.write<u8>(builtin.mem.ptr_add<u8>(base, cnt), (n % 10)'bitvec[0..8].as(u8)); }
+        cnt = cnt + 1;
+        n = n / 10;
+    }
+    while cnt > 0 {
+        cnt = cnt - 1;
+        let d = unsafe { builtin.mem.read<u8>(builtin.mem.ptr_add<u8>(base, cnt)) }.as(u64);
+        let ch = DIGITS_10.slice(d, d + 1) match {
+            s? => s,
+            null => "0",
+        };
+        out.push_str(ch)!;
+    }
+}

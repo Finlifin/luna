@@ -1,0 +1,346 @@
+use std.prelude.*;
+use builtin.fmt.ByteWriter;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.string.String;
+use telemetry.{FieldScalar, LogField, LogFieldSink, LogValue, SpanId};
+use encode.{
+    str_raw_addr,
+    write_f64_clean,
+    write_i64_dec,
+    write_json_escaped_string,
+    write_logfmt_string,
+    write_string_bytes,
+    write_u64_dec,
+};
+use wire.{WireField, WireFieldBatch, WireFieldKind};
+
+{-
+    Owned structured telemetry fields (`OwnedField`), `LogFieldSink` collector
+    (`FieldBag`), `LogValue` wrapper (`LoggedSpanId`), and JSON/logfmt field
+    encoders.
+-}
+
+pub enum OwnedFieldKind {
+    bool_val,
+    i64_val,
+    u64_val,
+    f64_val,
+    str_val,
+}
+
+derive Copy, Clone, Eq, Debug for OwnedFieldKind;
+
+pub struct OwnedField
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    key: String<.A = A, .allocator = allocator>,
+    kind: OwnedFieldKind,
+    bool_v: bool,
+    i64_v: i64,
+    u64_v: u64,
+    f64_v: f64,
+    str_v: String<.A = A, .allocator = allocator>,
+}
+
+pub fn string_from_utf8_bytes(
+    bytes: Slice<u8>,
+) -> !AllocErr String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let n = bytes.len();
+    if n == 0usize {
+        return String<.A = A, .allocator = allocator>.new();
+    }
+    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(n)!;
+    unsafe {
+        let src = builtin.mem.ptr_addr<u8>(bytes.as_ptr());
+        buf.ref.write_raw_bytes(src, n)!;
+    }
+    String<.A = A, .allocator = allocator>.from_utf8(buf)! {
+        _ => String<.A = A, .allocator = allocator>.new(),
+    }
+}
+
+pub fn string_eq_bytes(
+    s: *String<.A = A, .allocator = alloc>,
+    bytes: Slice<u8>,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = s.len();
+    if n != bytes.len() {
+        return false;
+    }
+    if n == 0usize {
+        return true;
+    }
+    let a_base = str_raw_addr(s.as_str());
+    unsafe {
+        let b_base = builtin.mem.ptr_addr<u8>(bytes.as_ptr());
+        var i: usize = 0usize;
+        while i < n {
+            if builtin.mem.raw_read<u8>(a_base.wrapping_add(i))
+                != builtin.mem.raw_read<u8>(b_base.wrapping_add(i))
+            {
+                return false;
+            }
+            i = i.wrapping_add(1usize);
+        }
+    }
+    true
+}
+
+impl OwnedField<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn from_scalar(key: str, scalar: FieldScalar) -> !AllocErr Self {
+        let k = String<.A = A, .allocator = alloc>.from_str(key)!;
+        var kind = OwnedFieldKind.bool_val;
+        var bool_v = false;
+        var i64_v: i64 = 0i64;
+        var u64_v: u64 = 0u64;
+        var f64_v: f64 = 0.0f64;
+        var has_str = false;
+        let s_raw: str = scalar match {
+            .bool_val(b) => { kind = OwnedFieldKind.bool_val; bool_v = b; "" },
+            .i64_val(n) => { kind = OwnedFieldKind.i64_val; i64_v = n; "" },
+            .u64_val(n) => { kind = OwnedFieldKind.u64_val; u64_v = n; "" },
+            .f64_val(f) => { kind = OwnedFieldKind.f64_val; f64_v = f; "" },
+            .str_val(s) => { kind = OwnedFieldKind.str_val; has_str = true; s },
+            .bytes_val(_) => { kind = OwnedFieldKind.str_val; has_str = true; "<bytes>" },
+            .symbol_val(_) => { kind = OwnedFieldKind.str_val; has_str = true; "<symbol>" },
+        };
+        let str_v = if has_str {
+            String<.A = A, .allocator = alloc>.from_str(s_raw)!
+        } else {
+            String<.A = A, .allocator = alloc>.new()
+        };
+        OwnedField<.A = A, .allocator = alloc> {
+            key: k,
+            kind: kind,
+            bool_v: bool_v,
+            i64_v: i64_v,
+            u64_v: u64_v,
+            f64_v: f64_v,
+            str_v: str_v,
+        }
+    }
+
+    pub fn from_wire(field: WireField) -> !AllocErr Self {
+        let k = field.key.to_string<.A = A, .allocator = alloc>()!;
+        let wkind = field.kind();
+        let kind: OwnedFieldKind = wkind match {
+            .bool_val => OwnedFieldKind.bool_val,
+            .i64_val => OwnedFieldKind.i64_val,
+            .u64_val => OwnedFieldKind.u64_val,
+            .f64_val => OwnedFieldKind.f64_val,
+            .str_val => OwnedFieldKind.str_val,
+        };
+        let str_v = if wkind == WireFieldKind.str_val {
+            field.str_v.to_string<.A = A, .allocator = alloc>()!
+        } else {
+            String<.A = A, .allocator = alloc>.new()
+        };
+        OwnedField<.A = A, .allocator = alloc> {
+            key: k,
+            kind: kind,
+            bool_v: field.bool_v,
+            i64_v: field.i64_v,
+            u64_v: field.u64_v,
+            f64_v: field.f64_v,
+            str_v: str_v,
+        }
+    }
+
+    pub fn try_clone(*self) -> !AllocErr Self {
+        let k = self.key.try_clone()!;
+        let sv = self.str_v.try_clone()!;
+        OwnedField<.A = A, .allocator = alloc> {
+            key: k,
+            kind: self.kind.*,
+            bool_v: self.bool_v.*,
+            i64_v: self.i64_v.*,
+            u64_v: self.u64_v.*,
+            f64_v: self.f64_v.*,
+            str_v: sv,
+        }
+    }
+
+    pub fn equals(*self, other: *Self) -> bool {
+        if not self.key.equals(other.key) {
+            return false;
+        }
+        if self.kind.* != other.kind.* {
+            return false;
+        }
+        self.kind.* match {
+            .bool_val => self.bool_v.* == other.bool_v.*,
+            .i64_val => self.i64_v.* == other.i64_v.*,
+            .u64_val => self.u64_v.* == other.u64_v.*,
+            .f64_val => self.f64_v.* == other.f64_v.*,
+            .str_val => self.str_v.equals(other.str_v),
+        }
+    }
+}
+
+pub fn clone_fields_slice(
+    fields: Slice<LogField>,
+) -> !AllocErr Vec<OwnedField<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let n = fields.len();
+    var out = Vec<OwnedField<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>.with_capacity(n)!;
+    var i: usize = 0usize;
+    while i < n {
+        let f = fields.get(i) match { v? => v, null => break };
+        let owned = OwnedField<.A = A, .allocator = allocator>.from_scalar(f.key(), f.value())!;
+        out.ref.push(owned)!;
+        i = i.wrapping_add(1usize);
+    }
+    out
+}
+
+pub fn clone_wire_field_batch(
+    batch: WireFieldBatch,
+) -> !AllocErr Vec<OwnedField<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let n = batch.len();
+    var out = Vec<OwnedField<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>.with_capacity(n)!;
+    var i: usize = 0usize;
+    while i < n {
+        let owned = OwnedField<.A = A, .allocator = allocator>.from_wire(batch.get(i))!;
+        out.ref.push(owned)!;
+        i = i.wrapping_add(1usize);
+    }
+    out
+}
+
+pub fn write_owned_field_json(
+    field: *OwnedField<.A = A, .allocator = alloc>,
+    out: *W,
+) -> !W.as(ByteWriter).Err void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    W :- ByteWriter,
+{
+    write_json_escaped_string(field.key, out)!;
+    out.write_byte(58u8)!; -- ':'
+    field.kind.* match {
+        .bool_val => out.write_str(if field.bool_v.* { "true" } else { "false" }),
+        .i64_val => write_i64_dec(field.i64_v.*, out),
+        .u64_val => write_u64_dec(field.u64_v.*, out),
+        .f64_val => write_f64_clean(field.f64_v.*, out),
+        .str_val => write_json_escaped_string(field.str_v, out),
+    }
+}
+
+pub fn write_owned_field_logfmt(
+    field: *OwnedField<.A = A, .allocator = alloc>,
+    out: *W,
+) -> !W.as(ByteWriter).Err void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    W :- ByteWriter,
+{
+    write_string_bytes(field.key, out)!;
+    out.write_byte(61u8)!; -- '='
+    field.kind.* match {
+        .bool_val => out.write_str(if field.bool_v.* { "true" } else { "false" }),
+        .i64_val => write_i64_dec(field.i64_v.*, out),
+        .u64_val => write_u64_dec(field.u64_v.*, out),
+        .f64_val => write_f64_clean(field.f64_v.*, out),
+        .str_val => write_logfmt_string(field.str_v, out),
+    }
+}
+
+pub struct FieldBag
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    fields: Vec<OwnedField<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    overflowed: bool,
+}
+
+impl FieldBag<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        FieldBag<.A = A, .allocator = alloc> {
+            fields: Vec<OwnedField<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            overflowed: false,
+        }
+    }
+
+    pub fn len(*self) -> usize {
+        self.fields.len()
+    }
+}
+
+impl LogFieldSink for FieldBag<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn emit_field(*self, key: str, value: FieldScalar) {
+        let owned = OwnedField<.A = A, .allocator = alloc>.from_scalar(key, value) match {
+            o! => o,
+            error _ => { self.overflowed.* = true; return; },
+        };
+        self.fields.push(owned) match {
+            _! => {},
+            error _ => { self.overflowed.* = true; },
+        }
+    }
+}
+
+pub struct LoggedSpanId {
+    id: SpanId,
+}
+
+derive Copy, Clone, Eq, Debug for LoggedSpanId;
+
+impl LoggedSpanId {
+    pub pure fn new(id: SpanId) -> Self {
+        LoggedSpanId { id: id }
+    }
+
+    pub fn emit_log_value(*self, key: str, sink: *S) where S :- LogFieldSink {
+        sink.emit_field(key, FieldScalar.u64_val(self.id.*.as_u64()));
+    }
+}
+
+impl LogValue for LoggedSpanId {
+    fn emit_log_value(*self, key: str, sink: *S) where S :- LogFieldSink {
+        LoggedSpanId.emit_log_value(self, key, sink);
+    }
+}

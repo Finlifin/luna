@@ -1,0 +1,323 @@
+use std.prelude.*;
+use std.mem.{AllocErr, Allocator};
+use ast.{
+    BinaryOp,
+    Env,
+    ExprNode,
+    ExprTree,
+    UnaryOp,
+    Value,
+    factorial_i64,
+    i64_to_f64,
+    pow_i64,
+};
+use diagnostics.ParseErr;
+
+{-
+    Flat, type-dispatched expression evaluator for `ExprTree`.
+    Splits binary evaluation into integer, float, and boolean kernels so there
+    are no deeply nested `op × lhs × rhs` match pyramids.
+-}
+
+pub fn eval_unary_value(op: UnaryOp, val: Value) -> !ParseErr Value {
+    op match {
+        .neg => val match {
+            .int_val(n) => Value.int_val(n.wrapping_neg()),
+            .float_val(f) => Value.float_val(-f),
+            _ => error ParseErr.TypeMismatch,
+        },
+        .pos => val match {
+            .int_val(n) => Value.int_val(n),
+            .float_val(f) => Value.float_val(f),
+            _ => error ParseErr.TypeMismatch,
+        },
+        .not_op => val match {
+            .bool_val(b) => Value.bool_val(not b),
+            _ => error ParseErr.TypeMismatch,
+        },
+        .postfix_bang => {
+            let n = val.as_int() match {
+                v? => v,
+                null => return error ParseErr.TypeMismatch,
+            };
+            factorial_i64(n) match {
+                f? => Value.int_val(f),
+                null => error ParseErr.TypeMismatch,
+            }
+        },
+    }
+}
+
+fn eval_int_binary(op: BinaryOp, a: i64, b: i64) -> !ParseErr Value {
+    op match {
+        .add => Value.int_val(a.wrapping_add(b)),
+        .sub => Value.int_val(a.wrapping_sub(b)),
+        .mul => Value.int_val(a.wrapping_mul(b)),
+        .div => {
+            if b == 0 { return error ParseErr.DivisionByZero; }
+            Value.int_val(a / b)
+        },
+        .rem => {
+            if b == 0 { return error ParseErr.DivisionByZero; }
+            Value.int_val(a % b)
+        },
+        .pow => {
+            if b < 0 { return error ParseErr.NegativeExponent; }
+            Value.int_val(pow_i64(a, b))
+        },
+        .eq_op => Value.bool_val(a == b),
+        .ne_op => Value.bool_val(a != b),
+        .lt_op => Value.bool_val(a < b),
+        .le_op => Value.bool_val(a <= b),
+        .gt_op => Value.bool_val(a > b),
+        .ge_op => Value.bool_val(a >= b),
+        _ => error ParseErr.TypeMismatch,
+    }
+}
+
+fn eval_float_binary(op: BinaryOp, a: f64, b: f64) -> !ParseErr Value {
+    op match {
+        .add => Value.float_val(a + b),
+        .sub => Value.float_val(a - b),
+        .mul => Value.float_val(a * b),
+        .div => {
+            if b == 0.0 { return error ParseErr.DivisionByZero; }
+            Value.float_val(a / b)
+        },
+        .pow => Value.float_val(builtin.math.pow(a, b)),
+        .eq_op => Value.bool_val(a == b),
+        .ne_op => Value.bool_val(a != b),
+        .lt_op => Value.bool_val(a < b),
+        .le_op => Value.bool_val(a <= b),
+        .gt_op => Value.bool_val(a > b),
+        .ge_op => Value.bool_val(a >= b),
+        _ => error ParseErr.TypeMismatch,
+    }
+}
+
+fn eval_bool_binary(op: BinaryOp, a: bool, b: bool) -> !ParseErr Value {
+    op match {
+        .eq_op => Value.bool_val(a == b),
+        .ne_op => Value.bool_val(a != b),
+        .and_op => Value.bool_val(a and b),
+        .or_op => Value.bool_val(a or b),
+        _ => error ParseErr.TypeMismatch,
+    }
+}
+
+pub fn eval_binary_eager(op: BinaryOp, lhs: Value, rhs: Value) -> !ParseErr Value {
+    lhs match {
+        .int_val(a) => rhs match {
+            .int_val(b) => eval_int_binary(op, a, b),
+            .float_val(b) => eval_float_binary(op, i64_to_f64(a), b),
+            _ => error ParseErr.TypeMismatch,
+        },
+        .float_val(a) => rhs match {
+            .int_val(b) => eval_float_binary(op, a, i64_to_f64(b)),
+            .float_val(b) => eval_float_binary(op, a, b),
+            _ => error ParseErr.TypeMismatch,
+        },
+        .bool_val(a) => rhs match {
+            .bool_val(b) => eval_bool_binary(op, a, b),
+            _ => error ParseErr.TypeMismatch,
+        },
+    }
+}
+
+fn require_arg(args: Slice<Value>, idx: usize) -> !ParseErr Value {
+    args.ref.get(idx) match {
+        v? => v,
+        null => error ParseErr.ArityMismatch,
+    }
+}
+
+fn eval_min_max(want_min: bool, arg_vals: Slice<Value>) -> !ParseErr Value {
+    let argc = arg_vals.ref.len();
+    if argc < 1usize {
+        return error ParseErr.ArityMismatch;
+    }
+    var best = require_arg(arg_vals, 0usize)!;
+    let cmp_op = if want_min { BinaryOp.lt_op } else { BinaryOp.gt_op };
+    var i: usize = 1usize;
+    while i < argc {
+        let cur = require_arg(arg_vals, i)!;
+        let is_better = eval_binary_eager(cmp_op, cur, best)!;
+        let flag = is_better.as_bool() match {
+            b? => b,
+            null => return error ParseErr.TypeMismatch,
+        };
+        if flag {
+            best = cur;
+        }
+        i = i.wrapping_add(1usize);
+    }
+    best
+}
+
+fn eval_clamp(arg_vals: Slice<Value>) -> !ParseErr Value {
+    if arg_vals.ref.len() != 3usize {
+        return error ParseErr.ArityMismatch;
+    }
+    let x = require_arg(arg_vals, 0usize)!;
+    let lo = require_arg(arg_vals, 1usize)!;
+    let hi = require_arg(arg_vals, 2usize)!;
+    let below = eval_binary_eager(BinaryOp.lt_op, x, lo)!.as_bool() match {
+        b? => b,
+        null => return error ParseErr.TypeMismatch,
+    };
+    if below {
+        return lo;
+    }
+    let above = eval_binary_eager(BinaryOp.gt_op, x, hi)!.as_bool() match {
+        b? => b,
+        null => return error ParseErr.TypeMismatch,
+    };
+    if above { hi } else { x }
+}
+
+pub fn eval_builtin_call(name: str, arg_vals: Slice<Value>) -> !ParseErr Value {
+    let argc = arg_vals.ref.len();
+    if name == "abs" {
+        if argc != 1usize { return error ParseErr.ArityMismatch; }
+        let v = require_arg(arg_vals, 0usize)!;
+        return v match {
+            .int_val(n) => Value.int_val(if n < 0 { n.wrapping_neg() } else { n }),
+            .float_val(f) => Value.float_val(builtin.math.abs(f)),
+            _ => error ParseErr.TypeMismatch,
+        };
+    }
+    if name == "sqrt" or name == "floor" or name == "ceil" {
+        if argc != 1usize { return error ParseErr.ArityMismatch; }
+        let f = require_arg(arg_vals, 0usize)!.as_float() match {
+            x? => x,
+            null => return error ParseErr.TypeMismatch,
+        };
+        if name == "sqrt" { return Value.float_val(builtin.math.sqrt(f)); }
+        if name == "floor" { return Value.float_val(builtin.math.floor(f)); }
+        return Value.float_val(builtin.math.ceil(f));
+    }
+    if name == "pow" {
+        if argc != 2usize { return error ParseErr.ArityMismatch; }
+        return eval_binary_eager(BinaryOp.pow, require_arg(arg_vals, 0usize)!, require_arg(arg_vals, 1usize)!);
+    }
+    if name == "min" { return eval_min_max(true, arg_vals); }
+    if name == "max" { return eval_min_max(false, arg_vals); }
+    if name == "clamp" { return eval_clamp(arg_vals); }
+    error ParseErr.UnknownFunction
+}
+
+fn eval_short_circuit(
+    tree: *ExprTree<.A = A, .allocator = alloc>,
+    is_and: bool,
+    lhs_id: usize,
+    rhs_id: usize,
+    env: *Env<.A = A, .allocator = alloc>,
+) -> ![AllocErr, ParseErr] Value
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let lb = eval_node_raw<A, alloc>(tree, lhs_id, env)!.as_bool() match {
+        flag? => flag,
+        null => return error ParseErr.TypeMismatch,
+    };
+    if is_and and not lb {
+        return Value.bool_val(false);
+    }
+    if not is_and and lb {
+        return Value.bool_val(true);
+    }
+    let rb = eval_node_raw<A, alloc>(tree, rhs_id, env)!.as_bool() match {
+        flag? => flag,
+        null => return error ParseErr.TypeMismatch,
+    };
+    Value.bool_val(rb)
+}
+
+fn eval_call_node(
+    tree: *ExprTree<.A = A, .allocator = alloc>,
+    ident_id: usize,
+    arg_start: usize,
+    arg_count: usize,
+    env: *Env<.A = A, .allocator = alloc>,
+) -> ![AllocErr, ParseErr] Value
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var arg_vals = Vec<Value, .A = A, .allocator = alloc>.with_capacity(arg_count)!;
+    var i: usize = 0usize;
+    while i < arg_count {
+        let arg_node = tree.arg_node(arg_start.wrapping_add(i)) match {
+            v? => v,
+            null => return error ParseErr.ArityMismatch,
+        };
+        let av = eval_node_raw<A, alloc>(tree, arg_node, env)!;
+        arg_vals.ref.push(av)!;
+        i = i.wrapping_add(1usize);
+    }
+    let fname = tree.ident_name(ident_id) match {
+        s? => s,
+        null => return error ParseErr.UnknownFunction,
+    };
+    eval_builtin_call(fname, arg_vals.ref.as_slice())!
+}
+
+pub fn eval_node_raw(
+    tree: *ExprTree<.A = A, .allocator = alloc>,
+    node_id: usize,
+    env: *Env<.A = A, .allocator = alloc>,
+) -> ![AllocErr, ParseErr] Value
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = tree.node(node_id) match {
+        v? => v,
+        null => return error ParseErr.ExpectedExpression,
+    };
+    n match {
+        .int_lit(v, _) => Value.int_val(v),
+        .float_lit(v, _) => Value.float_val(v),
+        .bool_lit(v, _) => Value.bool_val(v),
+        .error_node(_) => error ParseErr.ExpectedExpression,
+        .var_ref(ident_id, _) => {
+            let name = tree.ident_name(ident_id) match {
+                s? => s,
+                null => return error ParseErr.UndefinedVariable,
+            };
+            env.get(name) match {
+                v? => v,
+                null => error ParseErr.UndefinedVariable,
+            }
+        },
+        .unary(op, child, _) => {
+            let cv = eval_node_raw<A, alloc>(tree, child, env)!;
+            eval_unary_value(op, cv)!
+        },
+        .binary(op, lhs_id, rhs_id, _) => {
+            op match {
+                .and_op => return eval_short_circuit<A, alloc>(tree, true, lhs_id, rhs_id, env),
+                .or_op => return eval_short_circuit<A, alloc>(tree, false, lhs_id, rhs_id, env),
+                _ => {},
+            }
+            let lv = eval_node_raw<A, alloc>(tree, lhs_id, env)!;
+            let rv = eval_node_raw<A, alloc>(tree, rhs_id, env)!;
+            eval_binary_eager(op, lv, rv)!
+        },
+        .ternary(cond_id, then_id, else_id, _) => {
+            let flag = eval_node_raw<A, alloc>(tree, cond_id, env)!.as_bool() match {
+                f? => f,
+                null => return error ParseErr.TypeMismatch,
+            };
+            let branch = if flag { then_id } else { else_id };
+            eval_node_raw<A, alloc>(tree, branch, env)!
+        },
+        .call(ident_id, arg_start, arg_count, _) => {
+            eval_call_node<A, alloc>(tree, ident_id, arg_start, arg_count, env)!
+        },
+    }
+}

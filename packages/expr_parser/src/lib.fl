@@ -1,18 +1,24 @@
+use ast;
 use cursor;
 use diagnostics;
-use expr;
+use eval;
+use fold;
+use lexer;
+use parser;
 use pratt;
 use tests;
 
 pub use cursor.{Checkpoint, SourceCursor, Span};
 pub use diagnostics.{Diagnostic, DiagnosticKind, ParseErr, emit_diagnostic};
-pub use expr.{
+pub use ast.{
     BinaryOp,
     Env,
     ExprNode,
     ExprTree,
     UnaryOp,
     Value,
+};
+pub use parser.{
     parse_expr,
     parse_expr_recovering,
     parse_expr_recovering_with_table,

@@ -1,0 +1,348 @@
+{-
+    Owned arena-backed `CsvTable<.A, .allocator>` with header-name indexing,
+    direct-to-slab unescaping, and Tier 2 `Serialize<.csv>` / `Deserialize<.csv>`.
+-}
+use builtin.fmt.ByteWriter;
+use builtin.mem as raw_mem;
+use cursor.{CsvCursor, CsvFieldEvent, CsvRowSlice, CsvSpan}
+use errors.CsvErr;
+use scan_simd.{find_byte_from, str_raw_addr}
+use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.prelude.*;
+use writer.CsvWriter;
+
+pub struct CsvTable
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    text_slab: String<.A = A, .allocator = allocator>,
+    headers: Vec<CsvSpan, .A = A, .allocator = allocator>,
+    rows: Vec<CsvRowSlice, .A = A, .allocator = allocator>,
+    cells: Vec<CsvSpan, .A = A, .allocator = allocator>,
+    has_header: bool,
+}
+
+impl CsvTable<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn buffer(*self) -> MemoryView {
+        self.text_slab.buffer()
+    }
+
+    pub fn new(.has_header: bool = true) -> Self {
+        CsvTable<.A = A, .allocator = alloc> {
+            text_slab: String<.A = A, .allocator = alloc>.new(),
+            headers: Vec<CsvSpan, .A = A, .allocator = alloc>.new(),
+            rows: Vec<CsvRowSlice, .A = A, .allocator = alloc>.new(),
+            cells: Vec<CsvSpan, .A = A, .allocator = alloc>.new(),
+            has_header: has_header,
+        }
+    }
+
+    fn with_estimated_capacity(input_bytes: usize, has_header: bool) -> !AllocErr Self {
+        var slab = String<.A = A, .allocator = alloc>.new();
+        if input_bytes > 0usize {
+            slab.ref.reserve(input_bytes)!;
+        }
+        CsvTable<.A = A, .allocator = alloc> {
+            text_slab: slab,
+            headers: Vec<CsvSpan, .A = A, .allocator = alloc>.new(),
+            rows: Vec<CsvRowSlice, .A = A, .allocator = alloc>.new(),
+            cells: Vec<CsvSpan, .A = A, .allocator = alloc>.new(),
+            has_header: has_header,
+        }
+    }
+
+    pub fn has_header(*self) -> bool {
+        self.has_header.*
+    }
+
+    pub fn header_count(*self) -> usize {
+        self.headers.len()
+    }
+
+    pub fn row_count(*self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn row_len(*self, row: usize) -> ?usize {
+        self.rows.get(row) match {
+            r? => r.cell_count(),
+            null => null,
+        }
+    }
+
+    pub fn header(*self, col: usize) -> &self.text_slab.buffer() ?str {
+        let slab = self.text_slab.as_str();
+        let sp = self.headers.get(col) match { s? => s, null => return null };
+        slab.slice(sp.start().as(u64), sp.start().wrapping_add(sp.len()).as(u64))
+    }
+
+    pub fn column_index(*self, name: str) -> ?usize {
+        let slab = self.text_slab.as_str();
+        let count = self.headers.len();
+        var i: usize = 0usize;
+        while i < count {
+            let sp = self.headers.get(i) match { s? => s, null => break };
+            let start = sp.start().as(u64);
+            let end = sp.start().wrapping_add(sp.len()).as(u64);
+            if (slab.slice(start, end) match { s? => s == name, null => false }) {
+                return i;
+            }
+            i = i.wrapping_add(1usize);
+        }
+        null
+    }
+
+    pub fn get(*self, row: usize, col: usize) -> &self.text_slab.buffer() ?str {
+        let slab = self.text_slab.as_str();
+        let r = self.rows.get(row) match { v? => v, null => return null };
+        if col >= r.cell_count() {
+            return null;
+        }
+        let sp = self.cells.get(r.start_cell().wrapping_add(col)) match {
+            s? => s,
+            null => return null,
+        };
+        slab.slice(sp.start().as(u64), sp.start().wrapping_add(sp.len()).as(u64))
+    }
+
+    pub fn get_by_name(*self, row: usize, col_name: str) -> &self.text_slab.buffer() ?str {
+        let slab = self.text_slab.as_str();
+        let col = self.column_index(col_name) match { idx? => idx, null => return null };
+        let r = self.rows.get(row) match { v? => v, null => return null };
+        if col >= r.cell_count() {
+            return null;
+        }
+        let sp = self.cells.get(r.start_cell().wrapping_add(col)) match {
+            s? => s,
+            null => return null,
+        };
+        slab.slice(sp.start().as(u64), sp.start().wrapping_add(sp.len()).as(u64))
+    }
+
+    -- Appends unescaped field bytes directly into `text_slab` with zero temporary allocations.
+    fn push_field_event(*self, input: str, ev: CsvFieldEvent, quote_char: u8) -> !AllocErr CsvSpan {
+        let start = self.text_slab.len();
+        if not ev.has_escaped_quote() {
+            let raw = ev.raw_slice(input) match { s? => s, null => "" };
+            self.text_slab.push_str(raw)!;
+            return CsvSpan.new(start, self.text_slab.len().wrapping_sub(start));
+        }
+
+        let base = str_raw_addr(input);
+        let end = ev.end_offset().as(usize);
+        var pos = ev.start_offset().as(usize);
+        while pos < end {
+            let hit = unsafe { find_byte_from(base, pos, end, quote_char) };
+            if hit > pos {
+                let run = input.slice(pos.as(u64), hit.as(u64)) match { s? => s, null => "" };
+                self.text_slab.push_str(run)!;
+            }
+            if hit >= end {
+                break;
+            }
+            let q_slice = input.slice(hit.as(u64), hit.wrapping_add(1usize).as(u64)) match {
+                s? => s,
+                null => "",
+            };
+            self.text_slab.push_str(q_slice)!;
+            let next = hit.wrapping_add(1usize);
+            if next < end and unsafe { raw_mem.raw_read<u8>(base.wrapping_add(next)) } == quote_char {
+                pos = hit.wrapping_add(2usize);
+            } else {
+                pos = next;
+            }
+        }
+        CsvSpan.new(start, self.text_slab.len().wrapping_sub(start))
+    }
+
+    fn write_span_range(
+        *self,
+        writer: *CsvWriter,
+        out: *W,
+        spans: *Vec<CsvSpan, .A = A, .allocator = alloc>,
+        start: usize,
+        count: usize,
+    ) -> !W.as(ByteWriter).Err void
+    where
+        W :- ByteWriter,
+    {
+        let slab = self.text_slab.as_str();
+        var i: usize = 0usize;
+        while i < count {
+            let sp = spans.get(start.wrapping_add(i)) match { s? => s, null => break };
+            let s = slab.slice(sp.start().as(u64), sp.start().wrapping_add(sp.len()).as(u64)) match {
+                v? => v,
+                null => "",
+            };
+            writer.write_field(s, out)!;
+            i = i.wrapping_add(1usize);
+        }
+        writer.end_record(out)
+    }
+
+    pub fn write_csv_into(
+        *self,
+        out: *W,
+        .delimiter: u8 = 44u8,
+        .quote_char: u8 = 34u8,
+        .crlf: bool = false,
+    ) -> !W.as(ByteWriter).Err void
+    where
+        W :- ByteWriter,
+    {
+        var writer = CsvWriter.new(.delimiter = delimiter, .quote_char = quote_char, .crlf = crlf);
+
+        if self.has_header.* and self.headers.len() > 0usize {
+            self.write_span_range(writer.ref, out, self.headers, 0usize, self.headers.len())!;
+        }
+
+        var r: usize = 0usize;
+        let nrows = self.rows.len();
+        while r < nrows {
+            let row = self.rows.get(r) match { v? => v, null => break };
+            self.write_span_range(writer.ref, out, self.cells, row.start_cell(), row.cell_count())!;
+            r = r.wrapping_add(1usize);
+        }
+    }
+
+    fn to_csv_string_alloc(
+        *self,
+        delimiter: u8,
+        quote_char: u8,
+        crlf: bool,
+    ) -> !AllocErr String<.A = A, .allocator = alloc> {
+        let est = self.text_slab.len().wrapping_add(self.cells.len().wrapping_mul(2usize));
+        var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(est)!;
+        self.write_csv_into(buf.ref, .delimiter = delimiter, .quote_char = quote_char, .crlf = crlf)!;
+        unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf) }
+    }
+
+    pub fn to_csv_string(
+        *self,
+        .delimiter: u8 = 44u8,
+        .quote_char: u8 = 34u8,
+        .crlf: bool = false,
+    ) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc> {
+        deliver_alloc<alloc>(self.to_csv_string_alloc(delimiter, quote_char, crlf))
+    }
+}
+
+fn parse_csv_alloc(
+    input: str,
+    delimiter: u8,
+    quote_char: u8,
+    has_header: bool,
+    trim_whitespace: bool,
+) -> ![AllocErr, CsvErr] CsvTable<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var table = CsvTable<.A = A, .allocator = allocator>.with_estimated_capacity(input.len(), has_header)!;
+    var cursor = CsvCursor.new(
+        input,
+        .delimiter = delimiter,
+        .quote_char = quote_char,
+        .has_header = has_header,
+        .trim_whitespace = trim_whitespace,
+    );
+    var row_start_cell: usize = 0usize;
+
+    while true {
+        cursor.ref.next_step()! match {
+            .field(ev) => {
+                let sp = table.ref.push_field_event(input, ev, quote_char)!;
+                if ev.is_header() {
+                    table.ref.headers.push(sp)!;
+                } else {
+                    table.ref.cells.push(sp)!;
+                }
+            },
+            .row(row_ev) => {
+                if row_ev.is_header() {
+                    continue;
+                }
+                let count = table.ref.cells.len().wrapping_sub(row_start_cell);
+                table.ref.rows.push(CsvRowSlice.new(row_start_cell, count))!;
+                row_start_cell = table.ref.cells.len();
+            },
+            .eof => break,
+        }
+    }
+
+    table
+}
+
+pub fn parse_csv(
+    input: str,
+    .delimiter: u8 = 44u8,
+    .quote_char: u8 = 34u8,
+    .has_header: bool = true,
+    .trim_whitespace: bool = false,
+) -> !DecideAllocErr(allocator) !CsvErr CsvTable<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        parse_csv_alloc<.A = A, .allocator = allocator>(
+            input,
+            delimiter,
+            quote_char,
+            has_header,
+            trim_whitespace,
+        )! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+    } else {
+        parse_csv_alloc<.A = A, .allocator = allocator>(
+            input,
+            delimiter,
+            quote_char,
+            has_header,
+            trim_whitespace,
+        )
+    }
+}
+
+impl Serialize<.csv> for CsvTable<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn serialize_into(
+        *self,
+        writer: *W,
+    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        self.write_csv_into(writer, .delimiter = 44u8, .quote_char = 34u8, .crlf = false)
+    }
+}
+
+impl Deserialize<.csv> for CsvTable {
+    fn deserialize(input: Slice<u8>) -> !DecideAllocErr(allocator) !DeserializeErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        var bytes = input;
+        let text = builtin.text.from_utf8(bytes.ref)! {
+            _ => return error DeserializeErr.InvalidUtf8,
+        };
+        parse_csv(text)! {
+            e => error e.to_deserialize_err(),
+        }
+    }
+}

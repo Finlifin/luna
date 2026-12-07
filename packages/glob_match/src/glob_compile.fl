@@ -1,0 +1,322 @@
+use byte_class.{
+    ByteClass,
+    has_slash_in_range,
+    read_byte_raw,
+    slice_u8_addr,
+    str_raw_addr,
+};
+use errors.GlobErr;
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.prelude.*;
+
+pub enum GlobToken {
+    lit(u8),
+    any_non_slash,
+    star_non_slash,
+    globstar_entry,
+    globstar_body,
+    globstar_any,
+    class_ref(usize),
+}
+
+derive Copy, Clone, Eq for GlobToken;
+
+pub enum BranchFastKind {
+    general,
+    exact,
+    prefix_star,
+    prefix_globstar,
+    star_suffix,
+    globstar_star_suffix,
+    globstar_exact_tail,
+}
+
+derive Copy, Clone, Eq for BranchFastKind;
+
+pub struct CompiledBranch
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    tokens: Vec<GlobToken, .A = A, .allocator = allocator>,
+    classes: Vec<ByteClass, .A = A, .allocator = allocator>,
+    fast_kind: BranchFastKind,
+    prefix_lit: Vec<u8, .A = A, .allocator = allocator>,
+    suffix_lit: Vec<u8, .A = A, .allocator = allocator>,
+    eps1_mask: u64,
+    eps2_mask: u64,
+}
+
+pure fn bor64(a: u64, b: u64) -> u64 {
+    (a'bitvec or b'bitvec).as(u64)
+}
+
+fn read_class_byte(addr: usize, len: usize, pos: *usize) -> !GlobErr u8 {
+    let i = pos.*;
+    if i >= len {
+        return error GlobErr.UnclosedCharClass;
+    }
+    let b = unsafe { read_byte_raw(addr, i) };
+    if b != 92 {
+        pos.* = i + 1;
+        return b;
+    }
+    if i + 1 >= len {
+        return error GlobErr.TrailingEscape;
+    }
+    pos.* = i + 2;
+    unsafe { read_byte_raw(addr, i + 1) }
+}
+
+fn parse_glob_char_class(addr: usize, len: usize, pos: *usize) -> !GlobErr ByteClass {
+    var i = pos.* + 1;
+    if i >= len {
+        return error GlobErr.UnclosedCharClass;
+    }
+    var negated = false;
+    let f0 = unsafe { read_byte_raw(addr, i) };
+    if f0 == 33 or f0 == 94 {
+        negated = true;
+        i = i + 1;
+    }
+    var cls = ByteClass.empty();
+    var first = true;
+    var closed = false;
+    while i < len {
+        let cb = unsafe { read_byte_raw(addr, i) };
+        if cb == 93 and not first {
+            closed = true;
+            i = i + 1;
+            break;
+        }
+        first = false;
+        var cur = i;
+        let lo = read_class_byte(addr, len, cur.ref)!;
+        i = cur;
+        let has_range = i + 1 < len
+            and unsafe { read_byte_raw(addr, i) } == 45
+            and unsafe { read_byte_raw(addr, i + 1) } != 93;
+        if has_range {
+            var hi_pos = i + 1;
+            let hi = read_class_byte(addr, len, hi_pos.ref)!;
+            i = hi_pos;
+            if hi < lo {
+                return error GlobErr.InvalidCharRange;
+            }
+            cls = cls.set_range(lo, hi);
+        } else {
+            cls = cls.set_byte(lo);
+        }
+    }
+    if not closed {
+        return error GlobErr.UnclosedCharClass;
+    }
+    if negated {
+        cls = cls.invert();
+    }
+    pos.* = i;
+    -- POSIX glob character classes never match path separator '/'.
+    cls.clear_byte(47)
+}
+
+fn emit_star_run(
+    addr: usize,
+    len: usize,
+    start: usize,
+    tokens: *Vec<GlobToken, .A = A, .allocator = alloc>,
+) -> !AllocErr usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let prev_is_boundary = start == 0 or unsafe { read_byte_raw(addr, start - 1) } == 47;
+    var star_end = start + 1;
+    while star_end < len and unsafe { read_byte_raw(addr, star_end) } == 42 {
+        star_end = star_end + 1;
+    }
+    if star_end - start == 1 {
+        tokens.push(GlobToken.star_non_slash)!;
+        return star_end;
+    }
+    let next_is_slash = star_end < len and unsafe { read_byte_raw(addr, star_end) } == 47;
+    if prev_is_boundary and next_is_slash {
+        tokens.push(GlobToken.globstar_entry)!;
+        tokens.push(GlobToken.globstar_body)!;
+        return star_end + 1;
+    }
+    tokens.push(GlobToken.globstar_any)!;
+    star_end
+}
+
+fn classify_branch_fast_kind(
+    tokens: Slice<GlobToken>,
+    prefix_len: usize,
+    suffix_len: usize,
+) -> BranchFastKind {
+    let m = tokens.len();
+    if prefix_len == m {
+        return BranchFastKind.exact;
+    }
+    if prefix_len + 1 == m {
+        let last = tokens.get(prefix_len) match {
+            t? => t,
+            null => return BranchFastKind.general,
+        };
+        return last match {
+            .star_non_slash => BranchFastKind.prefix_star,
+            .globstar_any => BranchFastKind.prefix_globstar,
+            _ => BranchFastKind.general,
+        };
+    }
+    if suffix_len + 1 == m {
+        let first = tokens.get(0) match {
+            t? => t,
+            null => return BranchFastKind.general,
+        };
+        return first match {
+            .star_non_slash => BranchFastKind.star_suffix,
+            _ => BranchFastKind.general,
+        };
+    }
+    if m < 2 {
+        return BranchFastKind.general;
+    }
+    let t0 = tokens.get(0) match { t? => t, null => return BranchFastKind.general };
+    let t1 = tokens.get(1) match { t? => t, null => return BranchFastKind.general };
+    let starts_gs = (t0 match { .globstar_entry => true, _ => false })
+        and (t1 match { .globstar_body => true, _ => false });
+    if not starts_gs {
+        return BranchFastKind.general;
+    }
+    if suffix_len + 2 == m {
+        return BranchFastKind.globstar_exact_tail;
+    }
+    if suffix_len + 3 == m {
+        let t2 = tokens.get(2) match { t? => t, null => return BranchFastKind.general };
+        if t2 match { .star_non_slash => true, _ => false } {
+            return BranchFastKind.globstar_star_suffix;
+        }
+    }
+    BranchFastKind.general
+}
+
+fn precompute_epsilon_masks(tok_slice: Slice<GlobToken>) -> Tuple<u64, u64> {
+    let m = tok_slice.len();
+    if m >= 64 {
+        return (0u64, 0u64);
+    }
+    var eps1_mask: u64 = 0;
+    var eps2_mask: u64 = 0;
+    var j: usize = 0;
+    while j < m {
+        let bit = 1u64.wrapping_shl(j'bitvec[0..32].as(u32));
+        let tok = tok_slice.get(j) match { t? => t, null => break };
+        tok match {
+            .star_non_slash => { eps1_mask = bor64(eps1_mask, bit); },
+            .globstar_any => { eps1_mask = bor64(eps1_mask, bit); },
+            .globstar_entry => { eps2_mask = bor64(eps2_mask, bit); },
+            _ => {},
+        }
+        j = j + 1;
+    }
+    (eps1_mask, eps2_mask)
+}
+
+pub fn compile_single_branch(
+    pat: str,
+) -> ![AllocErr, GlobErr] CompiledBranch<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var tokens = Vec<GlobToken, .A = A, .allocator = alloc>.new();
+    var classes = Vec<ByteClass, .A = A, .allocator = alloc>.new();
+    let addr = str_raw_addr(pat);
+    let len = pat.len();
+    var i: usize = 0;
+
+    while i < len {
+        let b = unsafe { read_byte_raw(addr, i) };
+        if b == 92 {
+            if i + 1 >= len {
+                return error GlobErr.TrailingEscape;
+            }
+            tokens.ref.push(GlobToken.lit(unsafe { read_byte_raw(addr, i + 1) }))!;
+            i = i + 2;
+        } else if b == 63 {
+            tokens.ref.push(GlobToken.any_non_slash)!;
+            i = i + 1;
+        } else if b == 42 {
+            i = emit_star_run<A, alloc>(addr, len, i, tokens.ref)!;
+        } else if b == 91 {
+            let cls = parse_glob_char_class(addr, len, i.ref)!;
+            let cid = classes.ref.len();
+            classes.ref.push(cls)!;
+            tokens.ref.push(GlobToken.class_ref(cid))!;
+        } else {
+            tokens.ref.push(GlobToken.lit(b))!;
+            i = i + 1;
+        }
+    }
+
+    let tok_slice = tokens.ref.as_slice();
+    let m = tok_slice.len();
+
+    var prefix_lit = Vec<u8, .A = A, .allocator = alloc>.new();
+    var pi: usize = 0;
+    while pi < m {
+        let tok = tok_slice.get(pi) match { t? => t, null => break };
+        tok match {
+            .lit(ch) => {
+                prefix_lit.ref.push(ch)!;
+                pi = pi + 1;
+            },
+            _ => break,
+        }
+    }
+
+    var suffix_lit = Vec<u8, .A = A, .allocator = alloc>.new();
+    var si = m;
+    while si > 0 {
+        let tok = tok_slice.get(si - 1) match { t? => t, null => break };
+        tok match {
+            .lit(ch) => {
+                suffix_lit.ref.push(ch)!;
+                si = si - 1;
+            },
+            _ => break,
+        }
+    }
+    suffix_lit.ref.reverse();
+
+    var fast_kind = classify_branch_fast_kind(tok_slice, prefix_lit.ref.len(), suffix_lit.ref.len());
+    fast_kind match {
+        .globstar_star_suffix => {
+            let s_slice = suffix_lit.ref.as_slice();
+            if has_slash_in_range(slice_u8_addr(s_slice), 0, s_slice.len()) {
+                fast_kind = BranchFastKind.general;
+            }
+        },
+        .globstar_exact_tail => {
+            let s_slice = suffix_lit.ref.as_slice();
+            if has_slash_in_range(slice_u8_addr(s_slice), 0, s_slice.len()) {
+                fast_kind = BranchFastKind.general;
+            }
+        },
+        _ => {},
+    };
+
+    let (eps1_mask, eps2_mask) = precompute_epsilon_masks(tok_slice);
+    CompiledBranch<.A = A, .allocator = alloc> {
+        tokens: tokens,
+        classes: classes,
+        fast_kind: fast_kind,
+        prefix_lit: prefix_lit,
+        suffix_lit: suffix_lit,
+        eps1_mask: eps1_mask,
+        eps2_mask: eps2_mask,
+    }
+}

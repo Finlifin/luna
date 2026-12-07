@@ -1,13 +1,16 @@
 {-
-    `math_linalg` — SOTA arbitrary-precision BigInt, exact Rational, Complex,
-    dense Matrix with partial-pivoting LU solver/inverse, Radix-2 Cooley-Tukey
-    FFT/IFFT, and descriptive statistics built atop `lang.flurry.numerics`.
+    `math_linalg` — SOTA SIMD-Accelerated Dense Matrix / LU / Dot / MatVec,
+    Arbitrary-Precision BigInt, Exact Rational, Complex, Radix-2 Cooley-Tukey
+    FFT/IFFT, and Descriptive Statistics built atop `lang.flurry.numerics` and
+    `lang.flurry.packages.simd`.
 -}
+use tests;
 
 pub use bigint.BigInt;
-pub use rational.Rational;
 pub use complex.Complex;
-pub use matrix.{LuDecomposition, Matrix};
+pub use matrix.{LuDecomposition, Matrix}
+pub use rational.Rational;
+pub use simd_kernels.dot_f64;
 pub use spectral.{
     PI,
     TAU,
@@ -19,6 +22,4 @@ pub use spectral.{
     median,
     std_dev,
     variance,
-};
-
-use tests;
+}

@@ -1,0 +1,359 @@
+{-
+    SIMD-accelerated `f64` linear-algebra and statistics kernels powered by
+    `packages/simd` (`f64x8` AVX-512F / `f64x4` AVX2 / `f64x2` SSE2) with
+    unrolled scalar tails:
+    - `dot_f64_raw` / `dot_f64`: inner product
+    - `axpy_f64_raw`: `y[j] += alpha * x[j]` (powers SIMD `matmul` & LU elimination)
+    - `add_f64_raw`, `scale_f64_raw`: vectorized element-wise matrix ops
+    - `matmul_4x4_simd`: register-blocked 4x4 `f64x4` matrix multiplication
+    - `sum_f64_raw`, `sum_sq_diff_f64_raw`, `sum_sq_sub_f64_raw`: vectorized reductions
+-}
+use builtin.mem as raw_mem;
+use numerics.NumericErr;
+use simd.{f64x2, f64x4, f64x8}
+use std.prelude.*;
+
+fn hsum_f64x8(v: f64x8) -> f64 {
+    let a = v.to_array();
+    ((a[0].* + a[1].*) + (a[2].* + a[3].*)) + ((a[4].* + a[5].*) + (a[6].* + a[7].*))
+}
+
+fn hsum_f64x4(v: f64x4) -> f64 {
+    let a = v.to_array();
+    (a[0].* + a[1].*) + (a[2].* + a[3].*)
+}
+
+fn hsum_f64x2(v: f64x2) -> f64 {
+    let a = v.to_array();
+    a[0].* + a[1].*
+}
+
+-- SIMD dot product over raw `f64` buffers `a[0..n]` and `b[0..n]`.
+pub unsafe fn dot_f64_raw(a: usize, b: usize, n: usize) -> f64 {
+    var i: usize = 0usize;
+    var total = 0.0f64;
+
+    inline if simd.x86.has_avx512f() {
+        if i.wrapping_add(8usize) <= n {
+            var acc = f64x8.splat(0.0f64);
+            while i.wrapping_add(8usize) <= n {
+                let off = i.wrapping_shl(3u32);
+                let va = f64x8.load_unaligned(a.wrapping_add(off));
+                let vb = f64x8.load_unaligned(b.wrapping_add(off));
+                acc = acc.add(va.mul(vb));
+                i = i.wrapping_add(8usize);
+            }
+            total = total + hsum_f64x8(acc);
+        }
+    }
+
+    inline if simd.x86.has_avx2() {
+        if i.wrapping_add(4usize) <= n {
+            var acc = f64x4.splat(0.0f64);
+            while i.wrapping_add(4usize) <= n {
+                let off = i.wrapping_shl(3u32);
+                let va = f64x4.load_unaligned(a.wrapping_add(off));
+                let vb = f64x4.load_unaligned(b.wrapping_add(off));
+                acc = acc.add(va.mul(vb));
+                i = i.wrapping_add(4usize);
+            }
+            total = total + hsum_f64x4(acc);
+        }
+    }
+
+    inline if simd.x86.has_sse2() {
+        if i.wrapping_add(2usize) <= n {
+            var acc = f64x2.splat(0.0f64);
+            while i.wrapping_add(2usize) <= n {
+                let off = i.wrapping_shl(3u32);
+                let va = f64x2.load_unaligned(a.wrapping_add(off));
+                let vb = f64x2.load_unaligned(b.wrapping_add(off));
+                acc = acc.add(va.mul(vb));
+                i = i.wrapping_add(2usize);
+            }
+            total = total + hsum_f64x2(acc);
+        }
+    }
+
+    while i < n {
+        let off = i.wrapping_shl(3u32);
+        total = total + raw_mem.raw_read<f64>(a.wrapping_add(off)) * raw_mem.raw_read<f64>(b.wrapping_add(off));
+        i = i.wrapping_add(1usize);
+    }
+    total
+}
+
+-- Public safe SIMD dot product over two equal-length `Slice<f64>` vectors.
+pub fn dot_f64(a: Slice<f64>, b: Slice<f64>) -> !NumericErr f64 {
+    let n = a.len();
+    if n != b.len() {
+        return error NumericErr.DimensionMismatch;
+    }
+    if n == 0usize {
+        return 0.0f64;
+    }
+    var sa = a;
+    var sb = b;
+    unsafe { dot_f64_raw(sa.ref.as_addr(), sb.ref.as_addr(), n) }
+}
+
+-- SIMD AXPY kernel: `y[j] += alpha * x[j]` for `j in 0..n`.
+pub unsafe fn axpy_f64_raw(y: usize, x: usize, alpha: f64, n: usize) {
+    if alpha == 0.0f64 {
+        return;
+    }
+    var i: usize = 0usize;
+
+    inline if simd.x86.has_avx512f() {
+        if i.wrapping_add(8usize) <= n {
+            let va = f64x8.splat(alpha);
+            while i.wrapping_add(8usize) <= n {
+                let off = i.wrapping_shl(3u32);
+                let vx = f64x8.load_unaligned(x.wrapping_add(off));
+                let vy = f64x8.load_unaligned(y.wrapping_add(off));
+                vy.add(va.mul(vx)).store_unaligned(y.wrapping_add(off));
+                i = i.wrapping_add(8usize);
+            }
+        }
+    }
+
+    inline if simd.x86.has_avx2() {
+        if i.wrapping_add(4usize) <= n {
+            let va = f64x4.splat(alpha);
+            while i.wrapping_add(4usize) <= n {
+                let off = i.wrapping_shl(3u32);
+                let vx = f64x4.load_unaligned(x.wrapping_add(off));
+                let vy = f64x4.load_unaligned(y.wrapping_add(off));
+                vy.add(va.mul(vx)).store_unaligned(y.wrapping_add(off));
+                i = i.wrapping_add(4usize);
+            }
+        }
+    }
+
+    inline if simd.x86.has_sse2() {
+        if i.wrapping_add(2usize) <= n {
+            let va = f64x2.splat(alpha);
+            while i.wrapping_add(2usize) <= n {
+                let off = i.wrapping_shl(3u32);
+                let vx = f64x2.load_unaligned(x.wrapping_add(off));
+                let vy = f64x2.load_unaligned(y.wrapping_add(off));
+                vy.add(va.mul(vx)).store_unaligned(y.wrapping_add(off));
+                i = i.wrapping_add(2usize);
+            }
+        }
+    }
+
+    while i < n {
+        let off = i.wrapping_shl(3u32);
+        let cur = raw_mem.raw_read<f64>(y.wrapping_add(off));
+        let xv = raw_mem.raw_read<f64>(x.wrapping_add(off));
+        raw_mem.raw_write<f64>(y.wrapping_add(off), cur + alpha * xv);
+        i = i.wrapping_add(1usize);
+    }
+}
+
+-- Register-blocked 4x4 matrix multiply using `f64x4` (`C = A * B`).
+-- Loads all 4 rows of `B` once into vector registers and broadcasts each `A[i, k]`.
+pub unsafe fn matmul_4x4_simd(a: usize, b: usize, out: usize) {
+    let b0 = f64x4.load_unaligned(b);
+    let b1 = f64x4.load_unaligned(b.wrapping_add(32usize));
+    let b2 = f64x4.load_unaligned(b.wrapping_add(64usize));
+    let b3 = f64x4.load_unaligned(b.wrapping_add(96usize));
+
+    var r: usize = 0usize;
+    while r < 4usize {
+        let row_off = r.wrapping_shl(5u32); -- r * 4 * 8
+        let a0 = f64x4.splat(raw_mem.raw_read<f64>(a.wrapping_add(row_off)));
+        let a1 = f64x4.splat(raw_mem.raw_read<f64>(a.wrapping_add(row_off.wrapping_add(8usize))));
+        let a2 = f64x4.splat(raw_mem.raw_read<f64>(a.wrapping_add(row_off.wrapping_add(16usize))));
+        let a3 = f64x4.splat(raw_mem.raw_read<f64>(a.wrapping_add(row_off.wrapping_add(24usize))));
+        let c_row = a0.mul(b0).add(a1.mul(b1)).add(a2.mul(b2).add(a3.mul(b3)));
+        c_row.store_unaligned(out.wrapping_add(row_off));
+        r = r.wrapping_add(1usize);
+    }
+}
+
+-- SIMD element-wise addition: `dst[i] = a[i] + b[i]`.
+pub unsafe fn add_f64_raw(dst: usize, a: usize, b: usize, n: usize) {
+    var i: usize = 0usize;
+
+    inline if simd.x86.has_avx512f() {
+        while i.wrapping_add(8usize) <= n {
+            let off = i.wrapping_shl(3u32);
+            f64x8.load_unaligned(a.wrapping_add(off))
+                .add(f64x8.load_unaligned(b.wrapping_add(off)))
+                .store_unaligned(dst.wrapping_add(off));
+            i = i.wrapping_add(8usize);
+        }
+    }
+
+    inline if simd.x86.has_avx2() {
+        while i.wrapping_add(4usize) <= n {
+            let off = i.wrapping_shl(3u32);
+            f64x4.load_unaligned(a.wrapping_add(off))
+                .add(f64x4.load_unaligned(b.wrapping_add(off)))
+                .store_unaligned(dst.wrapping_add(off));
+            i = i.wrapping_add(4usize);
+        }
+    }
+
+    inline if simd.x86.has_sse2() {
+        while i.wrapping_add(2usize) <= n {
+            let off = i.wrapping_shl(3u32);
+            f64x2.load_unaligned(a.wrapping_add(off))
+                .add(f64x2.load_unaligned(b.wrapping_add(off)))
+                .store_unaligned(dst.wrapping_add(off));
+            i = i.wrapping_add(2usize);
+        }
+    }
+
+    while i < n {
+        let off = i.wrapping_shl(3u32);
+        let v = raw_mem.raw_read<f64>(a.wrapping_add(off)) + raw_mem.raw_read<f64>(b.wrapping_add(off));
+        raw_mem.raw_write<f64>(dst.wrapping_add(off), v);
+        i = i.wrapping_add(1usize);
+    }
+}
+
+-- SIMD element-wise scaling: `dst[i] = src[i] * factor`.
+pub unsafe fn scale_f64_raw(dst: usize, src: usize, factor: f64, n: usize) {
+    var i: usize = 0usize;
+
+    inline if simd.x86.has_avx512f() {
+        if i.wrapping_add(8usize) <= n {
+            let vf = f64x8.splat(factor);
+            while i.wrapping_add(8usize) <= n {
+                let off = i.wrapping_shl(3u32);
+                f64x8.load_unaligned(src.wrapping_add(off)).mul(vf).store_unaligned(dst.wrapping_add(off));
+                i = i.wrapping_add(8usize);
+            }
+        }
+    }
+
+    inline if simd.x86.has_avx2() {
+        if i.wrapping_add(4usize) <= n {
+            let vf = f64x4.splat(factor);
+            while i.wrapping_add(4usize) <= n {
+                let off = i.wrapping_shl(3u32);
+                f64x4.load_unaligned(src.wrapping_add(off)).mul(vf).store_unaligned(dst.wrapping_add(off));
+                i = i.wrapping_add(4usize);
+            }
+        }
+    }
+
+    inline if simd.x86.has_sse2() {
+        if i.wrapping_add(2usize) <= n {
+            let vf = f64x2.splat(factor);
+            while i.wrapping_add(2usize) <= n {
+                let off = i.wrapping_shl(3u32);
+                f64x2.load_unaligned(src.wrapping_add(off)).mul(vf).store_unaligned(dst.wrapping_add(off));
+                i = i.wrapping_add(2usize);
+            }
+        }
+    }
+
+    while i < n {
+        let off = i.wrapping_shl(3u32);
+        raw_mem.raw_write<f64>(dst.wrapping_add(off), raw_mem.raw_read<f64>(src.wrapping_add(off)) * factor);
+        i = i.wrapping_add(1usize);
+    }
+}
+
+-- SIMD sum reduction over `x[0..n]`.
+pub unsafe fn sum_f64_raw(x: usize, n: usize) -> f64 {
+    var i: usize = 0usize;
+    var total = 0.0f64;
+
+    inline if simd.x86.has_avx512f() {
+        if i.wrapping_add(8usize) <= n {
+            var acc = f64x8.splat(0.0f64);
+            while i.wrapping_add(8usize) <= n {
+                acc = acc.add(f64x8.load_unaligned(x.wrapping_add(i.wrapping_shl(3u32))));
+                i = i.wrapping_add(8usize);
+            }
+            total = total + hsum_f64x8(acc);
+        }
+    }
+
+    inline if simd.x86.has_avx2() {
+        if i.wrapping_add(4usize) <= n {
+            var acc = f64x4.splat(0.0f64);
+            while i.wrapping_add(4usize) <= n {
+                acc = acc.add(f64x4.load_unaligned(x.wrapping_add(i.wrapping_shl(3u32))));
+                i = i.wrapping_add(4usize);
+            }
+            total = total + hsum_f64x4(acc);
+        }
+    }
+
+    inline if simd.x86.has_sse2() {
+        if i.wrapping_add(2usize) <= n {
+            var acc = f64x2.splat(0.0f64);
+            while i.wrapping_add(2usize) <= n {
+                acc = acc.add(f64x2.load_unaligned(x.wrapping_add(i.wrapping_shl(3u32))));
+                i = i.wrapping_add(2usize);
+            }
+            total = total + hsum_f64x2(acc);
+        }
+    }
+
+    while i < n {
+        total = total + raw_mem.raw_read<f64>(x.wrapping_add(i.wrapping_shl(3u32)));
+        i = i.wrapping_add(1usize);
+    }
+    total
+}
+
+-- SIMD squared-deviation sum: `sum((x[i] - mu)^2)` for `variance` / `std_dev`.
+pub unsafe fn sum_sq_diff_f64_raw(x: usize, mu: f64, n: usize) -> f64 {
+    var i: usize = 0usize;
+    var total = 0.0f64;
+
+    inline if simd.x86.has_avx2() {
+        if i.wrapping_add(4usize) <= n {
+            let vmu = f64x4.splat(mu);
+            var acc = f64x4.splat(0.0f64);
+            while i.wrapping_add(4usize) <= n {
+                let d = f64x4.load_unaligned(x.wrapping_add(i.wrapping_shl(3u32))).sub(vmu);
+                acc = acc.add(d.mul(d));
+                i = i.wrapping_add(4usize);
+            }
+            total = total + hsum_f64x4(acc);
+        }
+    }
+
+    while i < n {
+        let d = raw_mem.raw_read<f64>(x.wrapping_add(i.wrapping_shl(3u32))) - mu;
+        total = total + d * d;
+        i = i.wrapping_add(1usize);
+    }
+    total
+}
+
+-- SIMD squared L2 distance: `sum((a[i] - b[i])^2)` for `residual_norm`.
+pub unsafe fn sum_sq_sub_f64_raw(a: usize, b: usize, n: usize) -> f64 {
+    var i: usize = 0usize;
+    var total = 0.0f64;
+
+    inline if simd.x86.has_avx2() {
+        if i.wrapping_add(4usize) <= n {
+            var acc = f64x4.splat(0.0f64);
+            while i.wrapping_add(4usize) <= n {
+                let off = i.wrapping_shl(3u32);
+                let d = f64x4.load_unaligned(a.wrapping_add(off))
+                    .sub(f64x4.load_unaligned(b.wrapping_add(off)));
+                acc = acc.add(d.mul(d));
+                i = i.wrapping_add(4usize);
+            }
+            total = total + hsum_f64x4(acc);
+        }
+    }
+
+    while i < n {
+        let off = i.wrapping_shl(3u32);
+        let d = raw_mem.raw_read<f64>(a.wrapping_add(off)) - raw_mem.raw_read<f64>(b.wrapping_add(off));
+        total = total + d * d;
+        i = i.wrapping_add(1usize);
+    }
+    total
+}

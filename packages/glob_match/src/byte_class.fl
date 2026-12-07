@@ -1,0 +1,153 @@
+use simd;
+use std.prelude.*;
+
+pure fn bor(a: u64, b: u64) -> u64 {
+    (a'bitvec or b'bitvec).as(u64)
+}
+
+pure fn band(a: u64, b: u64) -> u64 {
+    (a'bitvec and b'bitvec).as(u64)
+}
+
+pure fn bnot(a: u64) -> u64 {
+    (not a'bitvec).as(u64)
+}
+
+-- ── Raw-Pointer & SIMD Byte Helpers ──────────────────────────────────────────
+
+pub fn str_raw_addr(text: str) -> usize {
+    if text.byte_length() == 0u64 {
+        return 0usize;
+    }
+    var local_s = text;
+    unsafe { builtin.mem.raw_read<usize>(builtin.mem.ptr_addr(local_s.ref)) }
+}
+
+pub fn slice_u8_addr(s: Slice<u8>) -> usize {
+    s.get_ref(0) match {
+        p? => unsafe { builtin.mem.ptr_addr(p) },
+        null => 0usize,
+    }
+}
+
+pub unsafe fn read_byte_raw(addr: usize, idx: usize) -> u8 {
+    builtin.mem.raw_read<u8>(addr.wrapping_add(idx))
+}
+
+pub unsafe fn bytes_eq_raw(a_addr: usize, b_addr: usize, len: usize) -> bool {
+    var i: usize = 0;
+    while i + 8 <= len {
+        let wa = builtin.mem.raw_read<u64>(a_addr.wrapping_add(i));
+        let wb = builtin.mem.raw_read<u64>(b_addr.wrapping_add(i));
+        if wa != wb {
+            return false;
+        }
+        i = i + 8;
+    }
+    while i < len {
+        if read_byte_raw(a_addr, i) != read_byte_raw(b_addr, i) {
+            return false;
+        }
+        i = i + 1;
+    }
+    true
+}
+
+pub fn find_byte_from_simd(addr: usize, len: usize, start: usize, needle: u8) -> usize {
+    if start >= len {
+        return len;
+    }
+    let off = unsafe { simd.bytes.find_byte(addr.wrapping_add(start), len - start, needle) };
+    start + off
+}
+
+pub fn has_slash_in_range(addr: usize, start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    let span_len = end - start;
+    unsafe { simd.bytes.find_byte(addr.wrapping_add(start), span_len, 47u8) < span_len }
+}
+
+-- ── 256-bit ByteClass ────────────────────────────────────────────────────────
+
+pub struct ByteClass {
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+}
+
+derive Copy, Clone, Eq, Debug for ByteClass;
+
+impl ByteClass {
+    pub pure fn empty() -> Self {
+        ByteClass { w0: 0, w1: 0, w2: 0, w3: 0 }
+    }
+
+    pub pure fn set_byte(self, b: u8) -> Self {
+        let word = b.wrapping_shr(6u32);
+        let bit = (b'bitvec and 63u8'bitvec).as(u8).as(u32);
+        let mask = 1u64.wrapping_shl(bit);
+        if word == 0 {
+            ByteClass { w0: bor(self.w0, mask), w1: self.w1, w2: self.w2, w3: self.w3 }
+        } else if word == 1 {
+            ByteClass { w0: self.w0, w1: bor(self.w1, mask), w2: self.w2, w3: self.w3 }
+        } else if word == 2 {
+            ByteClass { w0: self.w0, w1: self.w1, w2: bor(self.w2, mask), w3: self.w3 }
+        } else {
+            ByteClass { w0: self.w0, w1: self.w1, w2: self.w2, w3: bor(self.w3, mask) }
+        }
+    }
+
+    pub pure fn clear_byte(self, b: u8) -> Self {
+        let word = b.wrapping_shr(6u32);
+        let bit = (b'bitvec and 63u8'bitvec).as(u8).as(u32);
+        let mask = bnot(1u64.wrapping_shl(bit));
+        if word == 0 {
+            ByteClass { w0: band(self.w0, mask), w1: self.w1, w2: self.w2, w3: self.w3 }
+        } else if word == 1 {
+            ByteClass { w0: self.w0, w1: band(self.w1, mask), w2: self.w2, w3: self.w3 }
+        } else if word == 2 {
+            ByteClass { w0: self.w0, w1: self.w1, w2: band(self.w2, mask), w3: self.w3 }
+        } else {
+            ByteClass { w0: self.w0, w1: self.w1, w2: self.w2, w3: band(self.w3, mask) }
+        }
+    }
+
+    pub pure fn set_range(self, lo: u8, hi: u8) -> Self {
+        var cur = self;
+        var b = lo.as(u32);
+        let end = hi.as(u32);
+        while b <= end {
+            cur = cur.set_byte(b'bitvec[0..8].as(u8));
+            b = b + 1;
+        }
+        cur
+    }
+
+    pub pure fn invert(self) -> Self {
+        ByteClass {
+            w0: bnot(self.w0),
+            w1: bnot(self.w1),
+            w2: bnot(self.w2),
+            w3: bnot(self.w3),
+        }
+    }
+
+    pub pure fn contains(self, b: u8) -> bool {
+        let word = b.wrapping_shr(6u32);
+        let bit = (b'bitvec and 63u8'bitvec).as(u8).as(u32);
+        let mask = 1u64.wrapping_shl(bit);
+        let w = if word == 0 {
+            self.w0
+        } else if word == 1 {
+            self.w1
+        } else if word == 2 {
+            self.w2
+        } else {
+            self.w3
+        };
+        band(w, mask) != 0
+    }
+}

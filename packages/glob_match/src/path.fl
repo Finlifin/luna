@@ -1,11 +1,19 @@
-use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use byte_class.{bytes_eq_raw, find_byte_from_simd, read_byte_raw, str_raw_addr};
 use errors.GlobErr;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use std.prelude.*;
 
 pure fn slice_u64(s: str, start: u64, end: u64) -> &s str {
     s.slice(start, end) match {
         sub? => sub,
         null => "",
+    }
+}
+
+pure fn byte_or_zero(s: str, idx: u64) -> u8 {
+    s.byte(idx) match {
+        v? => v,
+        null => 0u8,
     }
 }
 
@@ -15,98 +23,55 @@ pure fn strip_trailing_slashes_end(path: str) -> u64 {
         return 0;
     }
     var end = len;
-    while end > 1 {
-        let b = path.byte(end - 1) match {
-            v? => v,
-            null => break,
-        }
-        if b != 47 {
-            break;
-        }
+    while end > 1 and byte_or_zero(path, end - 1) == 47 {
         end = end - 1;
     }
     end
 }
 
 pub pure fn path_is_absolute(path: str) -> bool {
-    if path.byte_length() == 0 {
-        return false;
-    }
-    path.byte(0) match {
-        b? => b == 47,
-        null => false,
-    }
+    path.byte_length() > 0 and byte_or_zero(path, 0) == 47
 }
 
 pub pure fn path_parent(path: str) -> &path ?str {
-    let len = path.byte_length();
-    if len == 0 {
+    if path.byte_length() == 0 {
         return null;
     }
     let end = strip_trailing_slashes_end(path);
-    if end == 1 {
-        let b0 = path.byte(0) match {
-            v? => v,
-            null => 0u8,
-        }
-        if b0 == 47 {
-            -- "/" has no parent
-            return null;
-        }
+    if end == 1 and byte_or_zero(path, 0) == 47 {
+        return null;
     }
     var i = end;
     while i > 0 {
         i = i - 1;
-        let b = path.byte(i) match {
-            v? => v,
-            null => break,
+        if byte_or_zero(path, i) != 47 {
+            continue;
         }
-        if b == 47 {
-            -- Trim repeated slashes before parent boundary, keeping "/" if root
-            var parent_end = i;
-            while parent_end > 1 {
-                let pb = path.byte(parent_end - 1) match {
-                    v? => v,
-                    null => break,
-                }
-                if pb != 47 {
-                    break;
-                }
-                parent_end = parent_end - 1;
-            }
-            if parent_end == 0 {
-                return slice_u64(path, 0, 1);
-            }
-            return slice_u64(path, 0, parent_end);
+        var parent_end = i;
+        while parent_end > 1 and byte_or_zero(path, parent_end - 1) == 47 {
+            parent_end = parent_end - 1;
         }
+        if parent_end == 0 {
+            return slice_u64(path, 0, 1);
+        }
+        return slice_u64(path, 0, parent_end);
     }
     ""
 }
 
 pub pure fn path_file_name(path: str) -> &path ?str {
-    let len = path.byte_length();
-    if len == 0 {
+    if path.byte_length() == 0 {
         return null;
     }
     let end = strip_trailing_slashes_end(path);
-    if end == 1 {
-        let b0 = path.byte(0) match {
-            v? => v,
-            null => 0u8,
-        }
-        if b0 == 47 {
-            return null;
-        }
+    if end == 1 and byte_or_zero(path, 0) == 47 {
+        return null;
     }
     var start: u64 = 0;
     var i = end;
     while i > 0 {
         i = i - 1;
-        let b = path.byte(i) match {
-            v? => v,
-            null => break,
-        }
-        if b == 47 {
+        if byte_or_zero(path, i) == 47 {
             start = i + 1;
             break;
         }
@@ -115,28 +80,12 @@ pub pure fn path_file_name(path: str) -> &path ?str {
         return null;
     }
     let name = slice_u64(path, start, end);
-    -- "." and ".." are not file names per POSIX / Rust Path semantics
     let nlen = name.byte_length();
-    if nlen == 1 {
-        let b0 = name.byte(0) match {
-            v? => v,
-            null => 0u8,
-        }
-        if b0 == 46 {
-            return null;
-        }
-    } else if nlen == 2 {
-        let b0 = name.byte(0) match {
-            v? => v,
-            null => 0u8,
-        }
-        let b1 = name.byte(1) match {
-            v? => v,
-            null => 0u8,
-        }
-        if b0 == 46 and b1 == 46 {
-            return null;
-        }
+    if nlen == 1 and byte_or_zero(name, 0) == 46 {
+        return null;
+    }
+    if nlen == 2 and byte_or_zero(name, 0) == 46 and byte_or_zero(name, 1) == 46 {
+        return null;
     }
     name
 }
@@ -145,7 +94,7 @@ pub pure fn path_extension(path: str) -> &path ?str {
     let name = path_file_name(path) match {
         n? => n,
         null => return null,
-    }
+    };
     let nlen = name.byte_length();
     if nlen <= 1 {
         return null;
@@ -153,12 +102,7 @@ pub pure fn path_extension(path: str) -> &path ?str {
     var i = nlen;
     while i > 0 {
         i = i - 1;
-        let b = name.byte(i) match {
-            v? => v,
-            null => break,
-        }
-        if b == 46 {
-            -- Leading dot (e.g., ".gitignore") is NOT an extension
+        if byte_or_zero(name, i) == 46 {
             if i == 0 {
                 return null;
             }
@@ -172,16 +116,12 @@ pub pure fn path_stem(path: str) -> &path ?str {
     let name = path_file_name(path) match {
         n? => n,
         null => return null,
-    }
+    };
     let nlen = name.byte_length();
     var i = nlen;
     while i > 0 {
         i = i - 1;
-        let b = name.byte(i) match {
-            v? => v,
-            null => break,
-        }
-        if b == 46 {
+        if byte_or_zero(name, i) == 46 {
             if i == 0 {
                 return name;
             }
@@ -199,52 +139,49 @@ struct SegSpan {
 
 derive Copy, Clone, Eq for SegSpan;
 
-pure fn seg_is_dot(s: str, start: usize, end: usize) -> bool {
-    if end - start != 1 {
-        return false;
-    }
-    s.byte(start.as(u64)) match {
-        b? => b == 46,
-        null => false,
-    }
+fn seg_is_dot(addr: usize, start: usize, end: usize) -> bool {
+    end - start == 1 and unsafe { read_byte_raw(addr, start) } == 46
 }
 
-pure fn seg_is_dotdot(s: str, start: usize, end: usize) -> bool {
-    if end - start != 2 {
-        return false;
-    }
-    let b0 = s.byte(start.as(u64)) match {
-        b? => b,
-        null => 0u8,
-    }
-    let b1 = s.byte((start + 1).as(u64)) match {
-        b? => b,
-        null => 0u8,
-    }
-    b0 == 46 and b1 == 46
+fn seg_is_dotdot(addr: usize, start: usize, end: usize) -> bool {
+    end - start == 2
+        and unsafe { read_byte_raw(addr, start) } == 46
+        and unsafe { read_byte_raw(addr, start + 1) } == 46
 }
 
-pure fn seg_equals(a: str, a_s: usize, a_e: usize, b: str, b_s: usize, b_e: usize) -> bool {
-    let len = a_e - a_s;
-    if len != b_e - b_s {
+fn seg_equals(a_addr: usize, a: SegSpan, b_addr: usize, b: SegSpan) -> bool {
+    let len = a.end - a.start;
+    if len != b.end - b.start {
         return false;
     }
-    var i: usize = 0;
-    while i < len {
-        let ba = a.byte((a_s + i).as(u64)) match {
+    unsafe { bytes_eq_raw(a_addr.wrapping_add(a.start), b_addr.wrapping_add(b.start), len) }
+}
+
+fn push_dotdot_seg(
+    stack: *Vec<SegSpan, .A = A, .allocator = alloc>,
+    start: usize,
+    end: usize,
+    is_abs: bool,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let slen = stack.len();
+    if slen > 0 {
+        let top = stack.get(slen - 1) match {
             v? => v,
-            null => return false,
+            null => SegSpan { start: 0, end: 0, is_dotdot: true },
+        };
+        if not top.is_dotdot {
+            let _ = stack.pop();
+            return;
         }
-        let bb = b.byte((b_s + i).as(u64)) match {
-            v? => v,
-            null => return false,
-        }
-        if ba != bb {
-            return false;
-        }
-        i = i + 1;
     }
-    true
+    if not is_abs {
+        stack.push(SegSpan { start: start, end: end, is_dotdot: true })!;
+    }
 }
 
 fn collect_normalized_segments(
@@ -256,64 +193,27 @@ where
     quote alloc: lift *A,
 {
     let is_abs = path_is_absolute(path);
+    let addr = str_raw_addr(path);
     let len = path.len();
     var stack = Vec<SegSpan, .A = A, .allocator = alloc>.new();
     var i: usize = 0;
     while i < len {
-        -- Skip '/'
-        while i < len {
-            let b = path.byte(i.as(u64)) match {
-                v? => v,
-                null => break,
-            }
-            if b != 47 {
-                break;
-            }
+        while i < len and unsafe { read_byte_raw(addr, i) } == 47 {
             i = i + 1;
         }
         if i >= len {
             break;
         }
         let start = i;
-        while i < len {
-            let b = path.byte(i.as(u64)) match {
-                v? => v,
-                null => break,
-            }
-            if b == 47 {
-                break;
-            }
-            i = i + 1;
-        }
-        let end = i;
-        if seg_is_dot(path, start, end) {
+        let end = find_byte_from_simd(addr, len, start, 47u8);
+        i = end;
+        if seg_is_dot(addr, start, end) {
             continue;
         }
-        if seg_is_dotdot(path, start, end) {
-            let slen = stack.ref.len();
-            if slen > 0 {
-                let top = stack.ref.get(slen - 1) match {
-                    v? => v,
-                    null => SegSpan { start: 0, end: 0, is_dotdot: true },
-                }
-                if not top.is_dotdot {
-                    let _ = stack.ref.pop();
-                    continue;
-                }
-            }
-            if not is_abs {
-                stack.ref.push(SegSpan {
-                    start: start,
-                    end: end,
-                    is_dotdot: true,
-                })!;
-            }
+        if seg_is_dotdot(addr, start, end) {
+            push_dotdot_seg(stack.ref, start, end, is_abs)!;
         } else {
-            stack.ref.push(SegSpan {
-                start: start,
-                end: end,
-                is_dotdot: false,
-            })!;
+            stack.ref.push(SegSpan { start: start, end: end, is_dotdot: false })!;
         }
     }
     (is_abs, stack)
@@ -326,14 +226,10 @@ where
     quote alloc: lift *A,
 {
     let (is_abs, segs) = collect_normalized_segments<A, alloc>(path)!;
-    var out = String<.A = A, .allocator = alloc>.new();
+    var out = String<.A = A, .allocator = alloc>.with_capacity(path.len() + 1)!;
     let cnt = segs.ref.len();
     if cnt == 0 {
-        if is_abs {
-            out.ref.push_str("/")!;
-        } else {
-            out.ref.push_str(".")!;
-        }
+        out.ref.push_str(if is_abs { "/" } else { "." })!;
         return out;
     }
     if is_abs {
@@ -344,12 +240,8 @@ where
         if i > 0 {
             out.ref.push_str("/")!;
         }
-        let seg = segs.ref.get(i) match {
-            v? => v,
-            null => break,
-        }
-        let piece = slice_u64(path, seg.start.as(u64), seg.end.as(u64));
-        out.ref.push_str(piece)!;
+        let seg = segs.ref.get(i) match { v? => v, null => break };
+        out.ref.push_str(slice_u64(path, seg.start.as(u64), seg.end.as(u64)))!;
         i = i + 1;
     }
     out
@@ -377,10 +269,7 @@ where
         return String<.A = A, .allocator = alloc>.from_str(base);
     }
     let blen = base.len();
-    let ends_with_slash = base.byte((blen - 1).as(u64)) match {
-        b? => b == 47,
-        null => false,
-    }
+    let ends_with_slash = byte_or_zero(base, (blen - 1).as(u64)) == 47;
     var out = String<.A = A, .allocator = alloc>.with_capacity(blen + 1 + other.len())!;
     out.ref.push_str(base)!;
     if not ends_with_slash {
@@ -416,19 +305,15 @@ where
     if t_abs != b_abs {
         return error GlobErr.IncompatiblePathRoots;
     }
+    let t_addr = str_raw_addr(target);
+    let b_addr = str_raw_addr(base);
     let tlen = t_segs.ref.len();
     let blen = b_segs.ref.len();
     var common: usize = 0;
     while common < tlen and common < blen {
-        let ts = t_segs.ref.get(common) match {
-            v? => v,
-            null => break,
-        }
-        let bs = b_segs.ref.get(common) match {
-            v? => v,
-            null => break,
-        }
-        if not seg_equals(target, ts.start, ts.end, base, bs.start, bs.end) {
+        let ts = t_segs.ref.get(common) match { v? => v, null => break };
+        let bs = b_segs.ref.get(common) match { v? => v, null => break };
+        if not seg_equals(t_addr, ts, b_addr, bs) {
             break;
         }
         common = common + 1;
@@ -449,10 +334,7 @@ where
         if wrote_any {
             out.ref.push_str("/")!;
         }
-        let ts = t_segs.ref.get(ti) match {
-            v? => v,
-            null => break,
-        }
+        let ts = t_segs.ref.get(ti) match { v? => v, null => break };
         out.ref.push_str(slice_u64(target, ts.start.as(u64), ts.end.as(u64)))!;
         wrote_any = true;
         ti = ti + 1;

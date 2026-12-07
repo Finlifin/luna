@@ -1,7 +1,7 @@
 use std.prelude.*;
 use std.mem.ArenaAllocator;
 use errors.RegexErr;
-use vm.{Captures, MatchSpan, Regex};
+use regex.{Captures, MatchSpan, Regex};
 
 fn check(cond: bool) {
     assumes cond;
@@ -293,4 +293,80 @@ test regex_syntax_errors_and_custom_arena_allocator {
     }
     check(rep.ref.as_str() == "pkg#42");
     check(arena.ref.total_allocated() > 0);
+}
+
+test regex_simd_prefix_and_fast_literal_paths {
+    -- Long >128-byte haystack to exercise AVX-512 / AVX2 / SSE2 SIMD memchr paths
+    let long_haystack = "................................................................................prefix_miss_1234567890_................................................needle_42_end";
+
+    -- Pure literal fast path (plain_lit, exact_lit, prefix_lit, suffix_lit)
+    let plain = must_compile("needle_42");
+    check(plain.ref.is_match(long_haystack));
+    check(plain.ref.find_str(long_haystack) match {
+        s? => s == "needle_42",
+        null => false,
+    });
+    check(not plain.ref.is_match("................................................................................no_match_here"));
+
+    let exact = must_compile("^hello_world_0123456789$");
+    check(exact.ref.is_match("hello_world_0123456789"));
+    check(not exact.ref.is_match("hello_world_0123456789!"));
+    check(not exact.ref.is_match("xhello_world_0123456789"));
+    check(exact.ref.find_at("hello_world_0123456789", 1) match {
+        null => true,
+        _? => false,
+    });
+
+    let pref = must_compile("^alpha_beta");
+    check(pref.ref.is_match("alpha_beta_gamma"));
+    check(not pref.ref.is_match("xalpha_beta_gamma"));
+    check(pref.ref.find_at("alpha_beta_gamma", 1) match {
+        null => true,
+        _? => false,
+    });
+
+    let suff = must_compile("end_marker$");
+    check(suff.ref.is_match("........................................................................end_marker"));
+    check(not suff.ref.is_match("end_marker_trailing"));
+    check(suff.ref.find_at("xxend_marker", 3) match {
+        null => true,
+        _? => false,
+    });
+
+    let empty_anc = must_compile("^$");
+    check(empty_anc.ref.is_match(""));
+    check(not empty_anc.ref.is_match("a"));
+
+    -- General PikeVM with SIMD mandatory prefix skipping + false-positive recovery
+    let pref_re = must_compile("needle_(\\d+)_end");
+    pref_re.ref.captures(long_haystack) match {
+        caps? => {
+            check(caps.ref.full_str(long_haystack) == "needle_42_end");
+            check(caps.ref.get_str(1, long_haystack) match {
+                s? => s == "42",
+                null => false,
+            });
+        },
+        null => check(false),
+    };
+
+    -- Overlapping mandatory prefix where first candidate fails and second starts 1 byte later
+    let overlap_re = must_compile("aab\\d+");
+    check(overlap_re.ref.find_str("................................................................aaab99") match {
+        s? => s == "aab99",
+        null => false,
+    });
+
+    -- Word boundary with mandatory prefix where earlier occurrences fail boundary check
+    let wb_re = must_compile("\\bcat\\b");
+    check(wb_re.ref.find_str("................................................................concatenate scatter cat!") match {
+        s? => s == "cat",
+        null => false,
+    });
+
+    -- Anchored start with prefix fast reject
+    let anc_re = must_compile("^header:\\s+\\w+");
+    check(anc_re.ref.is_match("header: ok"));
+    check(not anc_re.ref.is_match("  header: ok"));
+    check(not anc_re.ref.is_match("other: ok"));
 }

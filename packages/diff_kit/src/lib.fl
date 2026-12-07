@@ -1,12 +1,15 @@
 use errors;
+use lines;
 use myers;
 use patch;
 use similarity;
 use tests;
+use unified;
 
 pub use errors.DiffErr;
-pub use myers.{EditOp, LineSpan, diff_bytes, diff_lines, diff_slice};
-pub use patch.{apply_patch, unified_diff};
+pub use lines.LineSpan;
+pub use myers.{EditOp, diff_bytes, diff_lines, diff_slice};
+pub use patch.apply_patch;
 pub use similarity.{
     damerau_levenshtein,
     jaro_similarity,
@@ -14,3 +17,4 @@ pub use similarity.{
     lcs_length,
     levenshtein,
 };
+pub use unified.unified_diff;

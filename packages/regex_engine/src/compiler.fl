@@ -1,10 +1,12 @@
-use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DefaultAllocator};
 use charset.CharClass;
 use errors.RegexErr;
+use parser.{AstNode, parse_pattern};
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.prelude.*;
 
+pub use parser.MAX_QUANTIFIER;
 pub const MAX_COMPILED_INSTS: usize = 65536;
-pub const MAX_QUANTIFIER: usize = 1024;
+const MAX_PREFIX_LIT: usize = 64;
 
 pub enum Inst {
     byte(u8),
@@ -28,529 +30,15 @@ impl Clone for Inst {
     }
 }
 
-enum AstNode {
-    empty,
-    lit(u8),
-    any(bool),
-    class_ref(usize),
-    anchor_start,
-    anchor_end,
-    word_boundary(bool),
-    concat(usize, usize),
-    alt(usize, usize),
-    group(usize, ?usize),
-    repeat(usize, usize, ?usize, bool),
+pub enum FastKind {
+    none,
+    exact_lit,
+    prefix_lit,
+    suffix_lit,
+    plain_lit,
 }
 
-derive Copy for AstNode;
-
-impl Clone for AstNode {
-    fn clone(*self) -> Self {
-        self.*
-    }
-}
-
-struct ParserState
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
-{
-    pattern: str,
-    pos: usize,
-    len: usize,
-    dot_matches_newline: bool,
-    next_group: usize,
-    nodes: Vec<AstNode, .A = A, .allocator = allocator>,
-    children: Vec<usize, .A = A, .allocator = allocator>,
-    classes: Vec<CharClass, .A = A, .allocator = allocator>,
-}
-
-impl ParserState<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    fn new(pattern: str, dot_matches_newline: bool) -> Self {
-        ParserState<.A = A, .allocator = alloc> {
-            pattern: pattern,
-            pos: 0,
-            len: pattern.len(),
-            dot_matches_newline: dot_matches_newline,
-            next_group: 1,
-            nodes: Vec<AstNode, .A = A, .allocator = alloc>.new(),
-            children: Vec<usize, .A = A, .allocator = alloc>.new(),
-            classes: Vec<CharClass, .A = A, .allocator = alloc>.new(),
-        }
-    }
-
-    fn peek(*self) -> ?u8 {
-        let p = self.pos.*;
-        if p >= self.len.* {
-            return null;
-        }
-        self.pattern.*.byte(p.as(u64))
-    }
-
-    fn peek_at(*self, offset: usize) -> ?u8 {
-        let p = self.pos.* + offset;
-        if p >= self.len.* {
-            return null;
-        }
-        self.pattern.*.byte(p.as(u64))
-    }
-
-    fn bump(*self) -> ?u8 {
-        let b = self.peek();
-        b match {
-            v? => {
-                self.pos.* = self.pos.* + 1;
-                v
-            },
-            null => null,
-        }
-    }
-
-    fn add_node(*self, node: AstNode) -> !AllocErr usize {
-        let id = self.nodes.len();
-        self.nodes.push(node)!;
-        id
-    }
-
-    fn add_class(*self, cls: CharClass) -> !AllocErr usize {
-        let id = self.classes.len();
-        self.classes.push(cls)!;
-        id
-    }
-
-    fn parse_alternation(*self) -> ![AllocErr, RegexErr] usize {
-        var branches = Vec<usize, .A = A, .allocator = alloc>.new();
-        let first = self.parse_concat()!;
-        branches.ref.push(first)!;
-        while true {
-            let is_pipe = self.peek() match {
-                b? => b == 124,
-                null => false,
-            }
-            if not is_pipe {
-                break;
-            }
-            let _ = self.bump();
-            let next_branch = self.parse_concat()!;
-            branches.ref.push(next_branch)!;
-        }
-        let cnt = branches.ref.len();
-        if cnt == 1 {
-            return first;
-        }
-        let start_idx = self.children.len();
-        var i: usize = 0;
-        while i < cnt {
-            let child_id = branches.ref.get(i) match {
-                v? => v,
-                null => break,
-            }
-            self.children.push(child_id)!;
-            i = i + 1;
-        }
-        self.add_node(AstNode.alt(start_idx, cnt))!
-    }
-
-    fn parse_concat(*self) -> ![AllocErr, RegexErr] usize {
-        var items = Vec<usize, .A = A, .allocator = alloc>.new();
-        while true {
-            let b = self.peek() match {
-                v? => v,
-                null => break,
-            }
-            -- Stop on '|' (124) or ')' (41)
-            if b == 124 or b == 41 {
-                break;
-            }
-            let item = self.parse_quantified()!;
-            items.ref.push(item)!;
-        }
-        let cnt = items.ref.len();
-        if cnt == 0 {
-            return self.add_node(AstNode.empty)!;
-        }
-        if cnt == 1 {
-            return items.ref.get(0) match {
-                v? => v,
-                null => self.add_node(AstNode.empty)!,
-            }
-        }
-        let start_idx = self.children.len();
-        var i: usize = 0;
-        while i < cnt {
-            let child_id = items.ref.get(i) match {
-                v? => v,
-                null => break,
-            }
-            self.children.push(child_id)!;
-            i = i + 1;
-        }
-        self.add_node(AstNode.concat(start_idx, cnt))!
-    }
-
-    fn parse_quantified(*self) -> ![AllocErr, RegexErr] usize {
-        let atom = self.parse_atom()!;
-        var cur = atom;
-        while true {
-            let b = self.peek() match {
-                v? => v,
-                null => break,
-            }
-            if b == 42 {
-                -- '*'
-                let _ = self.bump();
-                let greedy = self.consume_greedy_flag();
-                cur = self.add_node(AstNode.repeat(cur, 0, null, greedy))!;
-            } else if b == 43 {
-                -- '+'
-                let _ = self.bump();
-                let greedy = self.consume_greedy_flag();
-                cur = self.add_node(AstNode.repeat(cur, 1, null, greedy))!;
-            } else if b == 63 {
-                -- '?'
-                let _ = self.bump();
-                let greedy = self.consume_greedy_flag();
-                cur = self.add_node(AstNode.repeat(cur, 0, 1, greedy))!;
-            } else if b == 123 {
-                -- '{m}', '{m,}', '{m,n}'
-                let (min_c, max_c) = self.parse_brace_quantifier()!;
-                let greedy = self.consume_greedy_flag();
-                cur = self.add_node(AstNode.repeat(cur, min_c, max_c, greedy))!;
-            } else {
-                break;
-            }
-        }
-        cur
-    }
-
-    fn consume_greedy_flag(*self) -> bool {
-        self.peek() match {
-            b? => {
-                if b == 63 {
-                    let _ = self.bump();
-                    false
-                } else {
-                    true
-                }
-            },
-            null => true,
-        }
-    }
-
-    fn parse_quant_uint(*self) -> !RegexErr usize {
-        var acc: usize = 0;
-        var saw_digit = false;
-        while true {
-            let b = self.peek() match {
-                v? => v,
-                null => break,
-            }
-            if b < 48 or b > 57 {
-                break;
-            }
-            let _ = self.bump();
-            saw_digit = true;
-            let digit = (b - 48).as(usize);
-            if acc > MAX_QUANTIFIER {
-                return error RegexErr.QuantifierTooLarge;
-            }
-            acc = acc * 10 + digit;
-            if acc > MAX_QUANTIFIER {
-                return error RegexErr.QuantifierTooLarge;
-            }
-        }
-        if not saw_digit {
-            return error RegexErr.InvalidQuantifier;
-        }
-        acc
-    }
-
-    fn parse_brace_quantifier(*self) -> !RegexErr Tuple<usize, ?usize> {
-        -- Consume '{'
-        let _ = self.bump();
-        let min_c = self.parse_quant_uint()!;
-        let next = self.peek() match {
-            v? => v,
-            null => return error RegexErr.InvalidQuantifier,
-        }
-        if next == 125 {
-            -- '}' -> exact {m}
-            let _ = self.bump();
-            return (min_c, min_c);
-        }
-        if next != 44 {
-            -- expected ','
-            return error RegexErr.InvalidQuantifier;
-        }
-        let _ = self.bump();
-        let after_comma = self.peek() match {
-            v? => v,
-            null => return error RegexErr.InvalidQuantifier,
-        }
-        if after_comma == 125 {
-            -- '{m,}'
-            let _ = self.bump();
-            return (min_c, null);
-        }
-        let max_c = self.parse_quant_uint()!;
-        let close = self.peek() match {
-            v? => v,
-            null => return error RegexErr.InvalidQuantifier,
-        }
-        if close != 125 {
-            return error RegexErr.InvalidQuantifier;
-        }
-        let _ = self.bump();
-        if max_c < min_c {
-            return error RegexErr.QuantifierRangeReversed;
-        }
-        (min_c, max_c)
-    }
-
-    fn parse_atom(*self) -> ![AllocErr, RegexErr] usize {
-        let b = self.bump() match {
-            v? => v,
-            null => return error RegexErr.UnexpectedEnd,
-        }
-        if b == 42 or b == 43 or b == 63 or b == 123 {
-            return error RegexErr.NothingToRepeat;
-        }
-        if b == 41 {
-            return error RegexErr.UnmatchedRightParen;
-        }
-        if b == 46 {
-            -- '.'
-            return self.add_node(AstNode.any(self.dot_matches_newline.*))!;
-        }
-        if b == 94 {
-            -- '^'
-            return self.add_node(AstNode.anchor_start)!;
-        }
-        if b == 36 {
-            -- '$'
-            return self.add_node(AstNode.anchor_end)!;
-        }
-        if b == 40 {
-            -- '(' or '(?:'
-            var is_non_capturing = false;
-            let p0 = self.peek() match {
-                v? => v,
-                null => 0u8,
-            }
-            let p1 = self.peek_at(1) match {
-                v? => v,
-                null => 0u8,
-            }
-            if p0 == 63 and p1 == 58 {
-                let _ = self.bump();
-                let _ = self.bump();
-                is_non_capturing = true;
-            }
-            let group_id: ?usize = if is_non_capturing {
-                null
-            } else {
-                let g = self.next_group.*;
-                self.next_group.* = g + 1;
-                g
-            }
-            let body = self.parse_alternation()!;
-            let close = self.bump() match {
-                v? => v,
-                null => return error RegexErr.UnclosedGroup,
-            }
-            if close != 41 {
-                return error RegexErr.UnclosedGroup;
-            }
-            return self.add_node(AstNode.group(body, group_id))!;
-        }
-        if b == 91 {
-            -- '['
-            return self.parse_char_class()!;
-        }
-        if b == 92 {
-            -- '\' escape
-            return self.parse_escape_atom()!;
-        }
-        self.add_node(AstNode.lit(b))!
-    }
-
-    fn parse_escape_atom(*self) -> ![AllocErr, RegexErr] usize {
-        let esc = self.bump() match {
-            v? => v,
-            null => return error RegexErr.InvalidEscape,
-        }
-        if esc == 100 {
-            -- \d
-            let cid = self.add_class(CharClass.digits())!;
-            return self.add_node(AstNode.class_ref(cid))!;
-        }
-        if esc == 68 {
-            -- \D
-            let cid = self.add_class(CharClass.non_digits())!;
-            return self.add_node(AstNode.class_ref(cid))!;
-        }
-        if esc == 119 {
-            -- \w
-            let cid = self.add_class(CharClass.word_chars())!;
-            return self.add_node(AstNode.class_ref(cid))!;
-        }
-        if esc == 87 {
-            -- \W
-            let cid = self.add_class(CharClass.non_word_chars())!;
-            return self.add_node(AstNode.class_ref(cid))!;
-        }
-        if esc == 115 {
-            -- \s
-            let cid = self.add_class(CharClass.whitespace())!;
-            return self.add_node(AstNode.class_ref(cid))!;
-        }
-        if esc == 83 {
-            -- \S
-            let cid = self.add_class(CharClass.non_whitespace())!;
-            return self.add_node(AstNode.class_ref(cid))!;
-        }
-        if esc == 98 {
-            -- \b
-            return self.add_node(AstNode.word_boundary(true))!;
-        }
-        if esc == 66 {
-            -- \B
-            return self.add_node(AstNode.word_boundary(false))!;
-        }
-        let lit_byte: u8 = if esc == 110 {
-            10u8
-        } else if esc == 114 {
-            13u8
-        } else if esc == 116 {
-            9u8
-        } else if esc == 48 {
-            0u8
-        } else {
-            esc
-        }
-        self.add_node(AstNode.lit(lit_byte))!
-    }
-
-    fn parse_class_escape(*self) -> !RegexErr Tuple<bool, CharClass, u8> {
-        let esc = self.bump() match {
-            v? => v,
-            null => return error RegexErr.InvalidEscape,
-        }
-        if esc == 100 {
-            return (true, CharClass.digits(), 0u8);
-        }
-        if esc == 68 {
-            return (true, CharClass.non_digits(), 0u8);
-        }
-        if esc == 119 {
-            return (true, CharClass.word_chars(), 0u8);
-        }
-        if esc == 87 {
-            return (true, CharClass.non_word_chars(), 0u8);
-        }
-        if esc == 115 {
-            return (true, CharClass.whitespace(), 0u8);
-        }
-        if esc == 83 {
-            return (true, CharClass.non_whitespace(), 0u8);
-        }
-        let lit_byte: u8 = if esc == 110 {
-            10u8
-        } else if esc == 114 {
-            13u8
-        } else if esc == 116 {
-            9u8
-        } else if esc == 48 {
-            0u8
-        } else {
-            esc
-        };
-        (false, CharClass.empty(), lit_byte)
-    }
-
-    fn parse_char_class(*self) -> ![AllocErr, RegexErr] usize {
-        var negated = false;
-        let is_caret = self.peek() match {
-            b? => b == 94,
-            null => false,
-        }
-        if is_caret {
-            let _ = self.bump();
-            negated = true;
-        }
-        var cls = CharClass.empty();
-        var first = true;
-        var closed = false;
-        while true {
-            let b = self.bump() match {
-                v? => v,
-                null => break,
-            }
-            if b == 93 and not first {
-                closed = true;
-                break;
-            }
-            first = false;
-            var item_is_class = false;
-            var item_cls = CharClass.empty();
-            var item_byte: u8 = b;
-            if b == 92 {
-                let (is_c, cc, lb) = self.parse_class_escape()!;
-                item_is_class = is_c;
-                item_cls = cc;
-                item_byte = lb;
-            }
-            if item_is_class {
-                cls = cls.union_with(item_cls);
-                continue;
-            }
-            -- Check for range 'a-z' (only if next is '-' and char after '-' is not ']')
-            let next_is_dash = self.peek() match {
-                v? => v == 45,
-                null => false,
-            }
-            let after_dash = self.peek_at(1) match {
-                v? => v,
-                null => 93u8,
-            }
-            if next_is_dash and after_dash != 93 {
-                let _ = self.bump();
-                let hi_raw = self.bump() match {
-                    v? => v,
-                    null => return error RegexErr.UnclosedCharClass,
-                }
-                var hi_byte = hi_raw;
-                if hi_raw == 92 {
-                    let (hi_is_c, _, hi_lb) = self.parse_class_escape()!;
-                    if hi_is_c {
-                        return error RegexErr.InvalidCharRange;
-                    }
-                    hi_byte = hi_lb;
-                }
-                if hi_byte < item_byte {
-                    return error RegexErr.InvalidCharRange;
-                }
-                cls = cls.set_range(item_byte, hi_byte);
-            } else {
-                cls = cls.set_byte(item_byte);
-            }
-        }
-        if not closed {
-            return error RegexErr.UnclosedCharClass;
-        }
-        if negated {
-            cls = cls.invert();
-        }
-        let cid = self.add_class(cls)!;
-        self.add_node(AstNode.class_ref(cid))!
-    }
-}
+derive Copy, Clone, Eq, Debug for FastKind;
 
 pub struct CompiledProgram
 where
@@ -561,7 +49,12 @@ where
     insts: Vec<Inst, .A = A, .allocator = allocator>,
     classes: Vec<CharClass, .A = A, .allocator = allocator>,
     num_groups: usize,
+    fast_kind: FastKind,
+    is_anchored_start: bool,
+    prefix_lit: Vec<u8, .A = A, .allocator = allocator>,
 }
+
+-- ── Bytecode Emitter ─────────────────────────────────────────────────────────
 
 fn emit_inst(
     insts: *Vec<Inst, .A = A, .allocator = alloc>,
@@ -580,6 +73,138 @@ where
     idx
 }
 
+fn emit_concat(
+    nodes: Slice<AstNode>,
+    children: Slice<usize>,
+    start: usize,
+    count: usize,
+    insts: *Vec<Inst, .A = A, .allocator = alloc>,
+) -> ![AllocErr, RegexErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var i: usize = 0;
+    while i < count {
+        let cid = children.get(start + i) match {
+            v? => v,
+            null => break,
+        };
+        emit_node(nodes, children, cid, insts)!;
+        i = i + 1;
+    }
+}
+
+fn emit_alt(
+    nodes: Slice<AstNode>,
+    children: Slice<usize>,
+    start: usize,
+    count: usize,
+    insts: *Vec<Inst, .A = A, .allocator = alloc>,
+) -> ![AllocErr, RegexErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if count == 0 {
+        return;
+    }
+    if count == 1 {
+        let cid = children.get(start) match {
+            v? => v,
+            null => return,
+        };
+        emit_node(nodes, children, cid, insts)!;
+        return;
+    }
+    var jump_patches = Vec<usize, .A = A, .allocator = alloc>.new();
+    var i: usize = 0;
+    while i + 1 < count {
+        let split_pc = emit_inst(insts, Inst.split(0, 0))!;
+        let branch_start = insts.len();
+        let cid = children.get(start + i) match {
+            v? => v,
+            null => break,
+        };
+        emit_node(nodes, children, cid, insts)!;
+        let jmp_pc = emit_inst(insts, Inst.jump(0))!;
+        jump_patches.ref.push(jmp_pc)!;
+        let next_branch_pc = insts.len();
+        let _ = insts.set(split_pc, Inst.split(branch_start, next_branch_pc));
+        i = i + 1;
+    }
+    let last_cid = children.get(start + count - 1) match {
+        v? => v,
+        null => return,
+    };
+    emit_node(nodes, children, last_cid, insts)!;
+    let end_pc = insts.len();
+    var j: usize = 0;
+    let jcnt = jump_patches.ref.len();
+    while j < jcnt {
+        let jpc = jump_patches.ref.get(j) match {
+            v? => v,
+            null => break,
+        };
+        let _ = insts.set(jpc, Inst.jump(end_pc));
+        j = j + 1;
+    }
+}
+
+fn emit_repeat(
+    nodes: Slice<AstNode>,
+    children: Slice<usize>,
+    body_id: usize,
+    min_c: usize,
+    max_opt: ?usize,
+    greedy: bool,
+    insts: *Vec<Inst, .A = A, .allocator = alloc>,
+) -> ![AllocErr, RegexErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var i: usize = 0;
+    while i < min_c {
+        emit_node(nodes, children, body_id, insts)!;
+        i = i + 1;
+    }
+    max_opt match {
+        null => {
+            let loop_split = emit_inst(insts, Inst.split(0, 0))!;
+            let body_start = insts.len();
+            emit_node(nodes, children, body_id, insts)!;
+            let _ = emit_inst(insts, Inst.jump(loop_split))!;
+            let exit_pc = insts.len();
+            let patched = if greedy {
+                Inst.split(body_start, exit_pc)
+            } else {
+                Inst.split(exit_pc, body_start)
+            };
+            let _ = insts.set(loop_split, patched);
+        },
+        max_c? => {
+            var opt_i = min_c;
+            while opt_i < max_c {
+                let opt_split = emit_inst(insts, Inst.split(0, 0))!;
+                let body_start = insts.len();
+                emit_node(nodes, children, body_id, insts)!;
+                let skip_pc = insts.len();
+                let patched = if greedy {
+                    Inst.split(body_start, skip_pc)
+                } else {
+                    Inst.split(skip_pc, body_start)
+                };
+                let _ = insts.set(opt_split, patched);
+                opt_i = opt_i + 1;
+            }
+        },
+    }
+}
+
 fn emit_node(
     nodes: Slice<AstNode>,
     children: Slice<usize>,
@@ -594,7 +219,7 @@ where
     let node = nodes.get(node_id) match {
         n? => n,
         null => return,
-    }
+    };
     node match {
         .empty => {},
         .lit(b) => {
@@ -613,67 +238,18 @@ where
             let _ = emit_inst(insts, Inst.assert_end)!;
         },
         .word_boundary(is_word) => {
-            if is_word {
-                let _ = emit_inst(insts, Inst.assert_word_boundary)!;
+            let op = if is_word {
+                Inst.assert_word_boundary
             } else {
-                let _ = emit_inst(insts, Inst.assert_non_word_boundary)!;
-            }
+                Inst.assert_non_word_boundary
+            };
+            let _ = emit_inst(insts, op)!;
         },
         .concat(start, count) => {
-            var i: usize = 0;
-            while i < count {
-                let cid = children.get(start + i) match {
-                    v? => v,
-                    null => break,
-                }
-                emit_node(nodes, children, cid, insts)!;
-                i = i + 1;
-            }
+            emit_concat(nodes, children, start, count, insts)!;
         },
         .alt(start, count) => {
-            if count == 0 {
-                return;
-            }
-            if count == 1 {
-                let cid = children.get(start) match {
-                    v? => v,
-                    null => return,
-                }
-                emit_node(nodes, children, cid, insts)!;
-                return;
-            }
-            var jump_patches = Vec<usize, .A = A, .allocator = alloc>.new();
-            var i: usize = 0;
-            while i + 1 < count {
-                let split_pc = emit_inst(insts, Inst.split(0, 0))!;
-                let branch_start = insts.len();
-                let cid = children.get(start + i) match {
-                    v? => v,
-                    null => break,
-                }
-                emit_node(nodes, children, cid, insts)!;
-                let jmp_pc = emit_inst(insts, Inst.jump(0))!;
-                jump_patches.ref.push(jmp_pc)!;
-                let next_branch_pc = insts.len();
-                let _ = insts.set(split_pc, Inst.split(branch_start, next_branch_pc));
-                i = i + 1;
-            }
-            let last_cid = children.get(start + count - 1) match {
-                v? => v,
-                null => return,
-            }
-            emit_node(nodes, children, last_cid, insts)!;
-            let end_pc = insts.len();
-            var j: usize = 0;
-            let jcnt = jump_patches.ref.len();
-            while j < jcnt {
-                let jpc = jump_patches.ref.get(j) match {
-                    v? => v,
-                    null => break,
-                }
-                let _ = insts.set(jpc, Inst.jump(end_pc));
-                j = j + 1;
-            }
+            emit_alt(nodes, children, start, count, insts)!;
         },
         .group(body_id, cap_opt) => {
             cap_opt match {
@@ -688,44 +264,170 @@ where
             }
         },
         .repeat(body_id, min_c, max_opt, greedy) => {
-            -- Emit min_c mandatory copies
-            var i: usize = 0;
-            while i < min_c {
-                emit_node(nodes, children, body_id, insts)!;
-                i = i + 1;
+            emit_repeat(nodes, children, body_id, min_c, max_opt, greedy, insts)!;
+        },
+    }
+}
+
+-- ── Compile-Time Prefix & Fast-Path Analyzer ─────────────────────────────────
+
+struct FastAnalysis {
+    pure_lit: bool,
+    has_start: bool,
+    has_end: bool,
+    saw_end_early: bool,
+    saw_lit: bool,
+}
+
+fn analyze_pure_lit(
+    nodes: Slice<AstNode>,
+    children: Slice<usize>,
+    node_id: usize,
+    state: *FastAnalysis,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if not state.pure_lit.* {
+        return;
+    }
+    let node = nodes.get(node_id) match {
+        n? => n,
+        null => return,
+    };
+    node match {
+        .empty => {},
+        .lit(b) => {
+            if state.has_end.* {
+                state.pure_lit.* = false;
+                return;
             }
-            max_opt match {
-                null => {
-                    -- Unbounded tail: e* (greedy) or e*? (lazy)
-                    let loop_split = emit_inst(insts, Inst.split(0, 0))!;
-                    let body_start = insts.len();
-                    emit_node(nodes, children, body_id, insts)!;
-                    let _ = emit_inst(insts, Inst.jump(loop_split))!;
-                    let exit_pc = insts.len();
-                    if greedy {
-                        let _ = insts.set(loop_split, Inst.split(body_start, exit_pc));
-                    } else {
-                        let _ = insts.set(loop_split, Inst.split(exit_pc, body_start));
-                    }
+            state.saw_lit.* = true;
+            out.push(b)!;
+        },
+        .anchor_start => {
+            if state.saw_lit.* or state.has_end.* {
+                state.pure_lit.* = false;
+                return;
+            }
+            state.has_start.* = true;
+        },
+        .anchor_end => {
+            state.has_end.* = true;
+        },
+        .group(body_id, cap_opt) => {
+            cap_opt match {
+                _? => {
+                    state.pure_lit.* = false;
                 },
-                max_c? => {
-                    -- Optional copies: (max_c - min_c) copies of e? (or e??)
-                    var opt_i = min_c;
-                    while opt_i < max_c {
-                        let opt_split = emit_inst(insts, Inst.split(0, 0))!;
-                        let body_start = insts.len();
-                        emit_node(nodes, children, body_id, insts)!;
-                        let skip_pc = insts.len();
-                        if greedy {
-                            let _ = insts.set(opt_split, Inst.split(body_start, skip_pc));
-                        } else {
-                            let _ = insts.set(opt_split, Inst.split(skip_pc, body_start));
-                        }
-                        opt_i = opt_i + 1;
-                    }
+                null => {
+                    analyze_pure_lit(nodes, children, body_id, state, out)!;
                 },
             }
         },
+        .concat(start, count) => {
+            var i: usize = 0;
+            while i < count and state.pure_lit.* {
+                let cid = children.get(start + i) match {
+                    v? => v,
+                    null => break,
+                };
+                analyze_pure_lit(nodes, children, cid, state, out)!;
+                i = i + 1;
+            }
+        },
+        _ => {
+            state.pure_lit.* = false;
+        },
+    }
+}
+
+fn detect_anchored_start(nodes: Slice<AstNode>, children: Slice<usize>, node_id: usize) -> bool {
+    let node = nodes.get(node_id) match {
+        n? => n,
+        null => return false,
+    };
+    node match {
+        .anchor_start => true,
+        .group(body_id, _) => detect_anchored_start(nodes, children, body_id),
+        .concat(start, count) => {
+            if count == 0 {
+                return false;
+            }
+            let first = children.get(start) match {
+                v? => v,
+                null => return false,
+            };
+            detect_anchored_start(nodes, children, first)
+        },
+        _ => false,
+    }
+}
+
+fn extract_mandatory_prefix(
+    nodes: Slice<AstNode>,
+    children: Slice<usize>,
+    node_id: usize,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+) -> !AllocErr bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if out.len() >= MAX_PREFIX_LIT {
+        return false;
+    }
+    let node = nodes.get(node_id) match {
+        n? => n,
+        null => return false,
+    };
+    node match {
+        .empty => true,
+        .anchor_start => true,
+        .anchor_end => true,
+        .word_boundary(_) => true,
+        .lit(b) => {
+            out.push(b)!;
+            out.len() < MAX_PREFIX_LIT
+        },
+        .group(body_id, _) => extract_mandatory_prefix(nodes, children, body_id, out)!,
+        .concat(start, count) => {
+            var i: usize = 0;
+            while i < count {
+                let cid = children.get(start + i) match {
+                    v? => v,
+                    null => break,
+                };
+                let keep_going = extract_mandatory_prefix(nodes, children, cid, out)!;
+                if not keep_going {
+                    return false;
+                }
+                i = i + 1;
+            }
+            true
+        },
+        .repeat(body_id, min_c, max_opt, _) => {
+            if min_c == 0 {
+                return false;
+            }
+            var r: usize = 0;
+            while r < min_c {
+                let keep_going = extract_mandatory_prefix(nodes, children, body_id, out)!;
+                if not keep_going {
+                    return false;
+                }
+                r = r + 1;
+            }
+            max_opt match {
+                max_c? => max_c == min_c,
+                null => false,
+            }
+        },
+        _ => false,
     }
 }
 
@@ -738,25 +440,53 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    var parser = ParserState<.A = A, .allocator = allocator>.new(pattern, dot_matches_newline);
-    let root = parser.ref.parse_alternation()!;
-    if parser.pos < parser.len {
-        return error RegexErr.UnmatchedRightParen;
-    }
+    let ast = parse_pattern<.A = A, .allocator = allocator>(pattern, dot_matches_newline)!;
+    let node_slice = ast.nodes.ref.as_slice();
+    let child_slice = ast.children.ref.as_slice();
+
     var insts = Vec<Inst, .A = A, .allocator = allocator>.new();
     let _ = emit_inst(insts.ref, Inst.save(0))!;
-    emit_node(
-        parser.nodes.ref.as_slice(),
-        parser.children.ref.as_slice(),
-        root,
-        insts.ref,
-    )!;
+    emit_node(node_slice, child_slice, ast.root, insts.ref)!;
     let _ = emit_inst(insts.ref, Inst.save(1))!;
     let _ = emit_inst(insts.ref, Inst.matched)!;
 
+    let anchored = detect_anchored_start(node_slice, child_slice, ast.root);
+
+    var prefix_lit = Vec<u8, .A = A, .allocator = allocator>.new();
+    var fast_kind = FastKind.none;
+    if ast.num_groups == 1 {
+        var fa = FastAnalysis {
+            pure_lit: true,
+            has_start: false,
+            has_end: false,
+            saw_end_early: false,
+            saw_lit: false,
+        };
+        analyze_pure_lit(node_slice, child_slice, ast.root, fa.ref, prefix_lit.ref)!;
+        if fa.pure_lit {
+            fast_kind = if fa.has_start and fa.has_end {
+                FastKind.exact_lit
+            } else if fa.has_start {
+                FastKind.prefix_lit
+            } else if fa.has_end {
+                FastKind.suffix_lit
+            } else {
+                FastKind.plain_lit
+            };
+        } else {
+            prefix_lit.ref.clear();
+            let _ = extract_mandatory_prefix(node_slice, child_slice, ast.root, prefix_lit.ref)!;
+        }
+    } else {
+        let _ = extract_mandatory_prefix(node_slice, child_slice, ast.root, prefix_lit.ref)!;
+    }
+
     CompiledProgram<.A = A, .allocator = allocator> {
         insts: insts,
-        classes: parser.classes,
-        num_groups: parser.next_group,
+        classes: ast.classes,
+        num_groups: ast.num_groups,
+        fast_kind: fast_kind,
+        is_anchored_start: anchored,
+        prefix_lit: prefix_lit,
     }
 }

@@ -7,6 +7,7 @@ use bigint.BigInt;
 use rational.Rational;
 use complex.Complex;
 use matrix.Matrix;
+use simd_kernels.dot_f64;
 use spectral.{TAU, fft, fft_real, ifft, magnitude_spectrum, mean, median, std_dev, variance};
 
 fn assert_true(cond: bool) {
@@ -54,11 +55,11 @@ test bigint_2_to_200_50_factorial_div_gcd_and_pow_mod {
 
     -- Multi-limb division & EuclideanDomain verification: fact50 / 2^100
     let pow100 = two.ref.pow(100u32)! { _ => { assumes false; return; } };
-    let (q, r) = fact50.ref.as(EuclideanDomain).try_div_rem(pow100.ref)! {
+    let (q, r) = fact50.ref.try_div_rem(pow100.ref)! {
         _ => { assumes false; return; },
     };
-    let recomposed = q.ref.as(Ring).ring_mul(pow100.ref);
-    let check_sum = recomposed.ref.as(Ring).ring_add(r.ref);
+    let recomposed = q.ref.ring_mul(pow100.ref);
+    let check_sum = recomposed.ref.ring_add(r.ref);
     assert_true(check_sum.ref.equals(fact50.ref));
 
     -- Exact GCD of two large multiples
@@ -98,23 +99,23 @@ test rational_gcd_reduction_and_numerics_field_protocols {
 
     let r2 = Rational.new(5i128, 6i128)! { _ => { assumes false; return; } };
     -- -2/3 + 5/6 = 1/6
-    let sum = r1.ref.as(Monoid).op_combine(r2.ref);
+    let sum = r1.ref.op_combine(r2.ref);
     assumes sum.num() == 1i128;
     assumes sum.den() == 6i128;
 
     -- Group inverse: r1 + (-r1) == 0
-    let inv = r1.ref.as(Group).inverse();
-    let zero_chk = r1.ref.as(Monoid).op_combine(inv.ref);
+    let inv = r1.ref.inverse();
+    let zero_chk = r1.ref.op_combine(inv.ref);
     assumes zero_chk.is_zero();
 
     -- Field division: (5/6) / (-2/3) = -5/4
-    let quot = r2.ref.as(Field).field_div(r1.ref)! { _ => { assumes false; return; } };
+    let quot = r2.ref.field_div(r1.ref)! { _ => { assumes false; return; } };
     assumes quot.num() == -5i128;
     assumes quot.den() == 4i128;
 
     -- OrderedField abs & signum
-    let abs_q = quot.ref.as(OrderedField).field_abs();
-    let sgn_q = quot.ref.as(OrderedField).field_signum();
+    let abs_q = quot.ref.field_abs();
+    let sgn_q = quot.ref.field_signum();
     assumes abs_q.num() == 5i128 and abs_q.den() == 4i128;
     assumes sgn_q.num() == -1i128 and sgn_q.den() == 1i128;
 
@@ -138,7 +139,7 @@ test complex_euler_polar_and_numerics_field_protocols {
     let pi = 3.14159265358979323846f64;
     let e_ipi = Complex.from_polar(1.0f64, pi);
     let c_one = Complex.one();
-    let sum = e_ipi.ref.as(Ring).ring_add(c_one.ref);
+    let sum = e_ipi.ref.ring_add(c_one.ref);
     assert_true(sum.abs() < 0.000000000001f64);
 
     -- Complex field division: (3 + 4i) / (1 - 2i) = (-5 + 10i) / 5 = -1 + 2i
@@ -146,7 +147,7 @@ test complex_euler_polar_and_numerics_field_protocols {
     let z2 = Complex.new(1.0f64, -2.0f64);
     assert_true(math.abs(z1.abs() - 5.0f64) < 0.000000000001f64);
 
-    let q = z1.ref.as(Field).field_div(z2.ref)! { _ => { assumes false; return; } };
+    let q = z1.ref.field_div(z2.ref)! { _ => { assumes false; return; } };
     assert_true(q.approx_eq(Complex.new(-1.0f64, 2.0f64)));
 
     -- Generic Field algorithm over Complex! a = 1, b = 0, c = 1 -> (0 - 4) / 2 = -2
@@ -336,4 +337,56 @@ test radix2_fft_sine_peak_ifft_roundtrip_and_statistics {
     assert_true(math.abs(pop_var - 4.0f64) < 0.0000000001f64);
     assert_true(math.abs(pop_sd - 2.0f64) < 0.0000000001f64);
     assert_true(math.abs(med - 4.5f64) < 0.0000000001f64);
+}
+
+test simd_dot_matvec_matmul_and_wide_lu {
+    -- Exercises AVX-512F (8-wide) / AVX2 (4-wide) / SSE2 (2-wide) + scalar tail
+    let n: usize = 19usize;
+    var va = Vec<f64>.with_capacity(n)! { _ => { assumes false; return; } };
+    var vb = Vec<f64>.with_capacity(n)! { _ => { assumes false; return; } };
+    var expected_dot = 0.0f64;
+    var i: usize = 0usize;
+    while i < n {
+        let fi = i'bitvec[0..32].as(u32).as(f64) + 1.0f64;
+        let gi = 20.0f64 - fi;
+        va.ref.push(fi)! { _ => assumes false };
+        vb.ref.push(gi)! { _ => assumes false };
+        expected_dot = expected_dot + fi * gi;
+        i = i + 1usize;
+    }
+    let d = dot_f64(va.ref.as_slice(), vb.ref.as_slice())! { _ => { assumes false; 0.0f64 } };
+    assert_true(math.abs(d - expected_dot) < 0.000000001f64);
+
+    -- 10x10 diagonally-dominant matrix exercises multi-lane SIMD AXPY in matmul & LU
+    let dim: usize = 10usize;
+    var mat = Matrix.zeros(dim, dim)! { _ => { assumes false; return; } };
+    var r: usize = 0usize;
+    while r < dim {
+        var c: usize = 0usize;
+        while c < dim {
+            let v = if r == c { 12.0f64 + r'bitvec[0..32].as(u32).as(f64) } else { 0.5f64 };
+            let _ = mat.ref.set(r, c, v);
+            c = c + 1usize;
+        }
+        r = r + 1usize;
+    }
+    let scaled = mat.ref.scale(2.0f64)! { _ => { assumes false; return; } };
+    let doubled = mat.ref.add(mat.ref)! { _ => { assumes false; return; } };
+    let s00 = scaled.ref.get(0usize, 0usize) match { v? => v, null => 0.0f64 };
+    let d00 = doubled.ref.get(0usize, 0usize) match { v? => v, null => 0.0f64 };
+    assert_true(math.abs(s00 - d00) < 0.000000001f64);
+
+    let inv = mat.ref.inverse()! { _ => { assumes false; return; } };
+    let prod = mat.ref.matmul(inv.ref)! { _ => { assumes false; return; } };
+    var ri: usize = 0usize;
+    while ri < dim {
+        var ci: usize = 0usize;
+        while ci < dim {
+            let pv = prod.ref.get(ri, ci) match { v? => v, null => 99.0f64 };
+            let target = if ri == ci { 1.0f64 } else { 0.0f64 };
+            assert_true(math.abs(pv - target) < 0.000000001f64);
+            ci = ci + 1usize;
+        }
+        ri = ri + 1usize;
+    }
 }

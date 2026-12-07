@@ -9,5 +9,10 @@ pub const PACKAGE = {
         std: {
             namespace: "lang.flurry",
         },
+        simd: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../simd",
+        },
     },
 }

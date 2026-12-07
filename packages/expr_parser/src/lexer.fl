@@ -1,0 +1,368 @@
+use std.prelude.*;
+use ast.{BinaryOp, UnaryOp, i64_to_f64};
+use cursor.{SourceCursor, Span};
+use pratt.{
+    OP_ADD,
+    OP_AND,
+    OP_BANG,
+    OP_DIV,
+    OP_EQ,
+    OP_GE,
+    OP_GT,
+    OP_LE,
+    OP_LT,
+    OP_MUL,
+    OP_NE,
+    OP_NOT,
+    OP_OR,
+    OP_POW,
+    OP_QUESTION,
+    OP_REM,
+    OP_SUB,
+};
+
+{-
+    Zero-copy raw-pointer & LUT expression lexer.
+    - 256-byte character-class LUT (`CHAR_CLASS`) for O(1) digit/ident/ws dispatch.
+    - Integer fast path avoids all FP math unless `.` or `e`/`E` is encountered.
+    - Static `POW10_F64` table + exponentiation-by-squaring for fast scientific floats.
+-}
+
+const CC_WS: u8 = 1u8;
+const CC_DIGIT: u8 = 2u8;
+const CC_IDENT_START: u8 = 4u8;
+
+static CHAR_CLASS: Array<u8, 256usize> = [
+    -- 0x00..0x0F (0x09='\t', 0x0A='\n', 0x0D='\r')
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 0u8,
+    -- 0x10..0x1F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    -- 0x20..0x2F (0x20=' ')
+    1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    -- 0x30..0x3F ('0'..'9')
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    -- 0x40..0x4F ('A'..'O')
+    0u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    -- 0x50..0x5F ('P'..'Z', 0x5F='_')
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 0u8, 0u8, 0u8, 0u8, 4u8,
+    -- 0x60..0x6F ('a'..'o')
+    0u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    -- 0x70..0x7F ('p'..'z')
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    -- 0x80..0xFF
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+];
+
+static POW10_F64: Array<f64, 23usize> = [
+    1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0,
+    100000000.0, 1000000000.0, 10000000000.0, 100000000000.0, 1000000000000.0,
+    10000000000000.0, 100000000000000.0, 1000000000000000.0, 10000000000000000.0,
+    100000000000000000.0, 1000000000000000000.0, 10000000000000000000.0,
+    100000000000000000000.0, 1000000000000000000000.0, 10000000000000000000000.0,
+];
+
+fn char_class(b: u8) -> u8 {
+    unsafe {
+        let base = builtin.mem.ptr_addr<u8>(CHAR_CLASS.as_ptr());
+        builtin.mem.raw_read<u8>(base.wrapping_add(b.as(usize)))
+    }
+}
+
+fn pow10_scale(exp: i32) -> f64 {
+    if exp <= 22i32 {
+        let idx = exp'bitvec.as(u32).as(usize);
+        return unsafe {
+            let base = builtin.mem.ptr_addr<f64>(POW10_F64.as_ptr());
+            builtin.mem.raw_read<f64>(base.wrapping_add(idx.wrapping_shl(3u32)))
+        };
+    }
+    var acc: f64 = 1.0;
+    var factor: f64 = 10.0;
+    var e = exp;
+    while e > 0i32 {
+        if e % 2 == 1i32 {
+            acc = acc * factor;
+        }
+        factor = factor * factor;
+        e = e / 2;
+    }
+    acc
+}
+
+pub enum TokenKind {
+    eof,
+    int_tok(i64),
+    float_tok(f64),
+    bool_tok(bool),
+    ident_tok,
+    op_tok(u32),
+    lparen,
+    rparen,
+    comma,
+    colon,
+    invalid_num,
+    unknown,
+}
+
+derive Copy for TokenKind;
+
+impl Clone for TokenKind {
+    fn clone(*self) -> Self {
+        self.*
+    }
+}
+
+pub struct Token {
+    kind: TokenKind,
+    span: Span,
+}
+
+derive Copy, Clone for Token;
+
+fn scan_exponent(base: usize, start: usize, len: usize) -> Tuple<i32, bool, usize> {
+    var pos = start;
+    var neg = false;
+    if pos < len {
+        let sb = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) };
+        if sb == 45u8 {
+            neg = true;
+            pos = pos.wrapping_add(1usize);
+        } else if sb == 43u8 {
+            pos = pos.wrapping_add(1usize);
+        }
+    }
+    var exp_val: i32 = 0i32;
+    var saw = false;
+    while pos < len {
+        let d = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) }.wrapping_sub(48u8);
+        if d > 9u8 {
+            break;
+        }
+        saw = true;
+        if exp_val < 300i32 {
+            exp_val = exp_val * 10i32 + d.as(i32);
+        }
+        pos = pos.wrapping_add(1usize);
+    }
+    let signed_exp = if neg { -exp_val } else { exp_val };
+    (signed_exp, saw, pos)
+}
+
+fn parse_number_token(cur: *SourceCursor) -> Token {
+    let cp = cur.checkpoint();
+    let base = cur.raw_base();
+    let len = cur.raw_len();
+    let start = cur.offset();
+    var pos = start;
+
+    -- Fast integer-only loop (zero FP operations on integer literals!)
+    var int_acc: i64 = 0i64;
+    var int_digits: usize = 0usize;
+    while pos < len {
+        let d = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) }.wrapping_sub(48u8);
+        if d > 9u8 {
+            break;
+        }
+        int_acc = int_acc.wrapping_mul(10i64).wrapping_add(d.as(i64));
+        int_digits = int_digits.wrapping_add(1usize);
+        pos = pos.wrapping_add(1usize);
+    }
+
+    let next_b = if pos < len {
+        unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) }
+    } else {
+        0u8
+    };
+    -- Pure integer fast exit
+    if next_b != 46u8 and next_b != 101u8 and next_b != 69u8 {
+        cur.advance_no_newline(pos.wrapping_sub(start));
+        return Token { kind: TokenKind.int_tok(int_acc), span: cur.span_from(cp) };
+    }
+
+    -- Float path: materialize integer prefix as f64
+    var float_acc: f64 = if int_digits <= 18usize {
+        i64_to_f64(int_acc)
+    } else {
+        var acc: f64 = 0.0;
+        var k = start;
+        while k < pos {
+            let d = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(k)) }.wrapping_sub(48u8);
+            acc = acc * 10.0 + d.as(u32).as(f64);
+            k = k.wrapping_add(1usize);
+        }
+        acc
+    };
+
+    var invalid = false;
+    var frac_exp: i32 = 0i32;
+
+    if next_b == 46u8 {
+        pos = pos.wrapping_add(1usize);
+        var frac_digits: usize = 0usize;
+        while pos < len {
+            let d = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) }.wrapping_sub(48u8);
+            if d > 9u8 {
+                break;
+            }
+            float_acc = float_acc * 10.0 + d.as(u32).as(f64);
+            frac_digits = frac_digits.wrapping_add(1usize);
+            frac_exp = frac_exp - 1i32;
+            pos = pos.wrapping_add(1usize);
+        }
+        if frac_digits == 0usize and int_digits == 0usize {
+            invalid = true;
+        }
+        -- Reject extra '.' like 1.2.3
+        if pos < len and unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) } == 46u8 {
+            invalid = true;
+            while pos < len {
+                let cb = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) };
+                if cb != 46u8 and (char_class(cb) != CC_DIGIT) {
+                    break;
+                }
+                pos = pos.wrapping_add(1usize);
+            }
+        }
+    }
+
+    var total_exp = frac_exp;
+    if pos < len {
+        let eb = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) };
+        if eb == 101u8 or eb == 69u8 {
+            let (exp_val, saw_exp, next_pos) = scan_exponent(base, pos.wrapping_add(1usize), len);
+            pos = next_pos;
+            if not saw_exp {
+                invalid = true;
+            } else {
+                total_exp = total_exp + exp_val;
+            }
+        }
+    }
+
+    cur.advance_no_newline(pos.wrapping_sub(start));
+    let sp = cur.span_from(cp);
+    if invalid {
+        return Token { kind: TokenKind.invalid_num, span: sp };
+    }
+    if total_exp > 0i32 {
+        float_acc = float_acc * pow10_scale(total_exp);
+    } else if total_exp < 0i32 {
+        float_acc = float_acc / pow10_scale(-total_exp);
+    }
+    Token { kind: TokenKind.float_tok(float_acc), span: sp }
+}
+
+fn classify_ident_keyword(text: str) -> TokenKind {
+    if text == "true" { return TokenKind.bool_tok(true); }
+    if text == "false" { return TokenKind.bool_tok(false); }
+    if text == "and" { return TokenKind.op_tok(OP_AND); }
+    if text == "or" { return TokenKind.op_tok(OP_OR); }
+    if text == "not" { return TokenKind.op_tok(OP_NOT); }
+    TokenKind.ident_tok
+}
+
+fn match_two_char_op(b0: u8, b1: u8) -> ?u32 {
+    if b0 == 42u8 and b1 == 42u8 { return OP_POW; }
+    if b0 == 61u8 and b1 == 61u8 { return OP_EQ; }
+    if b0 == 33u8 and b1 == 61u8 { return OP_NE; }
+    if b0 == 60u8 and b1 == 61u8 { return OP_LE; }
+    if b0 == 62u8 and b1 == 61u8 { return OP_GE; }
+    if b0 == 38u8 and b1 == 38u8 { return OP_AND; }
+    if b0 == 124u8 and b1 == 124u8 { return OP_OR; }
+    null
+}
+
+fn match_single_char_token(b: u8) -> TokenKind {
+    if b == 43u8 { return TokenKind.op_tok(OP_ADD); }
+    if b == 45u8 { return TokenKind.op_tok(OP_SUB); }
+    if b == 42u8 { return TokenKind.op_tok(OP_MUL); }
+    if b == 47u8 { return TokenKind.op_tok(OP_DIV); }
+    if b == 37u8 { return TokenKind.op_tok(OP_REM); }
+    if b == 60u8 { return TokenKind.op_tok(OP_LT); }
+    if b == 62u8 { return TokenKind.op_tok(OP_GT); }
+    if b == 33u8 { return TokenKind.op_tok(OP_BANG); }
+    if b == 63u8 { return TokenKind.op_tok(OP_QUESTION); }
+    if b == 40u8 { return TokenKind.lparen; }
+    if b == 41u8 { return TokenKind.rparen; }
+    if b == 44u8 { return TokenKind.comma; }
+    if b == 58u8 { return TokenKind.colon; }
+    TokenKind.unknown
+}
+
+pub fn next_token(cur: *SourceCursor) -> Token {
+    cur.skip_whitespace();
+    let cp = cur.checkpoint();
+    let base = cur.raw_base();
+    let len = cur.raw_len();
+    let start = cur.offset();
+    if start >= len {
+        return Token { kind: TokenKind.eof, span: cur.span_from(cp) };
+    }
+
+    let b = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(start)) };
+    let cls = char_class(b);
+    if cls == CC_DIGIT {
+        return parse_number_token(cur);
+    }
+
+    if cls == CC_IDENT_START {
+        var pos = start.wrapping_add(1usize);
+        while pos < len {
+            let cb = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) };
+            if char_class(cb) < CC_DIGIT {
+                break;
+            }
+            pos = pos.wrapping_add(1usize);
+        }
+        cur.advance_no_newline(pos.wrapping_sub(start));
+        let sp = cur.span_from(cp);
+        let text = sp.slice_of(cur.*.source());
+        return Token { kind: classify_ident_keyword(text), span: sp };
+    }
+
+    if start.wrapping_add(1usize) < len {
+        let b1 = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(start.wrapping_add(1usize))) };
+        match_two_char_op(b, b1) match {
+            tag? => {
+                cur.advance_no_newline(2usize);
+                return Token { kind: TokenKind.op_tok(tag), span: cur.span_from(cp) };
+            },
+            null => {},
+        }
+    }
+
+    cur.advance_no_newline(1usize);
+    Token { kind: match_single_char_token(b), span: cur.span_from(cp) }
+}
+
+pub pure fn tag_to_binary_op(tag: u32) -> ?BinaryOp {
+    if tag == OP_ADD { return BinaryOp.add; }
+    if tag == OP_SUB { return BinaryOp.sub; }
+    if tag == OP_MUL { return BinaryOp.mul; }
+    if tag == OP_DIV { return BinaryOp.div; }
+    if tag == OP_REM { return BinaryOp.rem; }
+    if tag == OP_POW { return BinaryOp.pow; }
+    if tag == OP_EQ { return BinaryOp.eq_op; }
+    if tag == OP_NE { return BinaryOp.ne_op; }
+    if tag == OP_LT { return BinaryOp.lt_op; }
+    if tag == OP_LE { return BinaryOp.le_op; }
+    if tag == OP_GT { return BinaryOp.gt_op; }
+    if tag == OP_GE { return BinaryOp.ge_op; }
+    if tag == OP_AND { return BinaryOp.and_op; }
+    if tag == OP_OR { return BinaryOp.or_op; }
+    null
+}
+
+pub pure fn tag_to_prefix_op(tag: u32) -> ?UnaryOp {
+    if tag == OP_SUB { return UnaryOp.neg; }
+    if tag == OP_ADD { return UnaryOp.pos; }
+    if tag == OP_NOT or tag == OP_BANG { return UnaryOp.not_op; }
+    null
+}

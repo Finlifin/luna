@@ -1,0 +1,480 @@
+use std.prelude.*;
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator};
+use std.string.String;
+use cli.CliErr;
+use args.{ok_alloc, some_alloc};
+use schema.{parse_i64_strict, parse_u64_strict};
+
+{-
+    Compact match storage (`ArgBinding`, `CommandMatch`, `ParsedMatches`)
+    with flat helper accessors (max indent <= 4) and zero double-cloning.
+-}
+
+pub struct ArgBinding
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    id: String<.A = A, .allocator = allocator>,
+    values: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    occurrences: usize,
+    from_default: bool,
+}
+
+impl ArgBinding<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new(id: str) -> !AllocErr Self {
+        let s = String<.A = A, .allocator = alloc>.from_str(id)!;
+        ArgBinding<.A = A, .allocator = alloc> {
+            id: s,
+            values: Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            occurrences: 0usize,
+            from_default: false,
+        }
+    }
+
+    fn append_last_value_into(
+        *self,
+        out: *String<.A = A, .allocator = alloc>,
+    ) -> !AllocErr bool {
+        let vlen = self.values.len();
+        if vlen == 0usize {
+            return false;
+        }
+        let err = self.values.with_ref(vlen.wrapping_sub(1usize), |s| {
+            out.push_string(s) match {
+                _! => ok_alloc(),
+                error e => e,
+            }
+        }) match { opt? => opt, null => null };
+        err match {
+            e? => return error e,
+            null => true,
+        }
+    }
+
+    fn clone_all_values_into(
+        *self,
+        out: *Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
+    ) -> !AllocErr void {
+        let count = self.values.len();
+        var i: usize = 0usize;
+        while i < count {
+            let err = self.values.with_ref(i, |s| {
+                let cloned = s.try_clone() match {
+                    c! => c,
+                    error e => return some_alloc(e),
+                };
+                out.push(cloned) match {
+                    _! => ok_alloc(),
+                    error e => some_alloc(e),
+                }
+            }) match { opt? => opt, null => ok_alloc() };
+            err match {
+                e? => return error e,
+                null => {},
+            }
+            i = i.wrapping_add(1usize);
+        }
+    }
+
+    fn last_equals_str(*self, expected: str) -> bool {
+        let vlen = self.values.len();
+        if vlen == 0usize {
+            return false;
+        }
+        self.values.with_ref(vlen.wrapping_sub(1usize), |s| s.equals_str(expected)) match {
+            eq? => eq,
+            null => false,
+        }
+    }
+
+    fn last_as_bool(*self) -> bool {
+        let vlen = self.values.len();
+        if vlen == 0usize {
+            return self.occurrences.* > 0usize;
+        }
+        self.values.with_ref(vlen.wrapping_sub(1usize), |s| {
+            s.equals_str("true") or s.equals_str("1") or s.equals_str("yes") or s.equals_str("on")
+        }) match {
+            v? => v,
+            null => false,
+        }
+    }
+
+    fn last_as_i64(*self) -> !CliErr ?i64 {
+        let vlen = self.values.len();
+        if vlen == 0usize {
+            return null;
+        }
+        let parsed = self.values.with_ref(vlen.wrapping_sub(1usize), |s| parse_i64_strict(s.as_str()));
+        let inner = parsed match {
+            res? => res,
+            null => return null,
+        };
+        let v = inner!;
+        v
+    }
+
+    fn last_as_u64(*self) -> !CliErr ?u64 {
+        let vlen = self.values.len();
+        if vlen == 0usize {
+            return null;
+        }
+        let parsed = self.values.with_ref(vlen.wrapping_sub(1usize), |s| parse_u64_strict(s.as_str()));
+        let inner = parsed match {
+            res? => res,
+            null => return null,
+        };
+        let v = inner!;
+        v
+    }
+}
+
+pub struct CommandMatch
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    node_idx: usize,
+    command_name: String<.A = A, .allocator = allocator>,
+    bindings: Vec<ArgBinding<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    positionals: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+}
+
+impl CommandMatch<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new_owned(node_idx: usize, cname: String<.A = A, .allocator = alloc>) -> Self {
+        CommandMatch<.A = A, .allocator = alloc> {
+            node_idx: node_idx,
+            command_name: cname,
+            bindings: Vec<ArgBinding<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            positionals: Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn new(node_idx: usize, name: str) -> !AllocErr Self {
+        let cname = String<.A = A, .allocator = alloc>.from_str(name)!;
+        Self.new_owned(node_idx, cname)
+    }
+
+    fn find_binding_idx(*self, id: str) -> ?usize {
+        let n = self.bindings.len();
+        var i: usize = 0usize;
+        while i < n {
+            let matched = self.bindings.with_ref(i, |b| b.id.equals_str(id)) match {
+                v? => v,
+                null => false,
+            };
+            if matched {
+                return i;
+            }
+            i = i.wrapping_add(1usize);
+        }
+        null
+    }
+
+    fn find_binding_idx_string(*self, id: *String<.A = A, .allocator = alloc>) -> ?usize {
+        let n = self.bindings.len();
+        var i: usize = 0usize;
+        while i < n {
+            let matched = self.bindings.with_ref(i, |b| b.id.equals(id)) match {
+                v? => v,
+                null => false,
+            };
+            if matched {
+                return i;
+            }
+            i = i.wrapping_add(1usize);
+        }
+        null
+    }
+
+    pub fn ensure_binding_string(*self, id: *String<.A = A, .allocator = alloc>) -> !AllocErr usize {
+        self.find_binding_idx_string(id) match {
+            idx? => return idx,
+            null => {},
+        }
+        let idx = self.bindings.len();
+        let owned_id = id.try_clone()!;
+        let b = ArgBinding<.A = A, .allocator = alloc> {
+            id: owned_id,
+            values: Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            occurrences: 0usize,
+            from_default: false,
+        };
+        self.bindings.push(b)!;
+        idx
+    }
+
+    pub fn occurrences(*self, id: str) -> usize {
+        let idx = self.find_binding_idx(id) match { i? => i, null => return 0usize };
+        self.bindings.with_ref(idx, |b| b.occurrences.*) match { v? => v, null => 0usize }
+    }
+
+    pub fn occurrences_string(*self, id: *String<.A = A, .allocator = alloc>) -> usize {
+        let idx = self.find_binding_idx_string(id) match { i? => i, null => return 0usize };
+        self.bindings.with_ref(idx, |b| b.occurrences.*) match { v? => v, null => 0usize }
+    }
+
+    pub fn has_binding(*self, id: str) -> bool {
+        let idx = self.find_binding_idx(id) match { i? => i, null => return false };
+        self.bindings.with_ref(idx, |b| b.occurrences.* > 0usize or b.from_default.*) match {
+            v? => v,
+            null => false,
+        }
+    }
+
+    pub fn append_str_into(
+        *self,
+        id: str,
+        out: *String<.A = A, .allocator = alloc>,
+    ) -> !AllocErr bool {
+        let idx = self.find_binding_idx(id) match { i? => i, null => return false };
+        let res = self.bindings.with_ref(idx, |b| b.append_last_value_into(out));
+        res match {
+            inner? => inner!,
+            null => false,
+        }
+    }
+
+    pub fn get_str_owned(*self, id: str) -> !AllocErr ?String<.A = A, .allocator = alloc> {
+        var out = String<.A = A, .allocator = alloc>.new();
+        if (self.append_str_into(id, out.ref)!) {
+            return out;
+        }
+        null
+    }
+
+    pub fn get_str_equals(*self, id: str, expected: str) -> bool {
+        let idx = self.find_binding_idx(id) match { i? => i, null => return false };
+        self.bindings.with_ref(idx, |b| b.last_equals_str(expected)) match {
+            v? => v,
+            null => false,
+        }
+    }
+
+    pub fn clone_many_into(
+        *self,
+        id: str,
+        out: *Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
+    ) -> !AllocErr void {
+        let idx = self.find_binding_idx(id) match { i? => i, null => return };
+        let res = self.bindings.with_ref(idx, |b| b.clone_all_values_into(out));
+        res match {
+            inner? => inner!,
+            null => {},
+        }
+    }
+
+    pub fn get_many(
+        *self,
+        id: str,
+    ) -> !AllocErr Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
+        var out = Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
+        self.clone_many_into(id, out.ref)!;
+        out
+    }
+
+    pub fn get_i64(*self, id: str) -> !CliErr ?i64 {
+        let idx = self.find_binding_idx(id) match { i? => i, null => return null };
+        let res = self.bindings.with_ref(idx, |b| b.last_as_i64());
+        res match {
+            inner? => inner!,
+            null => null,
+        }
+    }
+
+    pub fn get_u64(*self, id: str) -> !CliErr ?u64 {
+        let idx = self.find_binding_idx(id) match { i? => i, null => return null };
+        let res = self.bindings.with_ref(idx, |b| b.last_as_u64());
+        res match {
+            inner? => inner!,
+            null => null,
+        }
+    }
+
+    pub fn get_bool(*self, id: str) -> bool {
+        let idx = self.find_binding_idx(id) match { i? => i, null => return false };
+        self.bindings.with_ref(idx, |b| b.last_as_bool()) match {
+            v? => v,
+            null => false,
+        }
+    }
+
+    pub fn positionals_len(*self) -> usize {
+        self.positionals.len()
+    }
+
+    pub fn positional_equals(*self, idx: usize, expected: str) -> bool {
+        self.positionals.with_ref(idx, |s| s.equals_str(expected)) match {
+            v? => v,
+            null => false,
+        }
+    }
+}
+
+pub struct ParsedMatches
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    levels: Vec<CommandMatch<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+}
+
+impl ParsedMatches<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn depth(*self) -> usize {
+        self.levels.len()
+    }
+
+    pub fn active_node_idx(*self) -> usize {
+        let n = self.levels.len();
+        if n == 0usize {
+            return 0usize;
+        }
+        self.levels.with_ref(n.wrapping_sub(1usize), |m| m.node_idx.*) match {
+            v? => v,
+            null => 0usize,
+        }
+    }
+
+    pub fn subcommand_equals(*self, level_idx: usize, expected: str) -> bool {
+        self.levels.with_ref(level_idx, |m| m.command_name.equals_str(expected)) match {
+            v? => v,
+            null => false,
+        }
+    }
+
+    fn find_level_with(*self, id: str) -> ?usize {
+        var idx = self.levels.len();
+        while idx > 0usize {
+            idx = idx.wrapping_sub(1usize);
+            let has = self.levels.with_ref(idx, |m| m.has_binding(id)) match {
+                v? => v,
+                null => false,
+            };
+            if has {
+                return idx;
+            }
+        }
+        null
+    }
+
+    pub fn get_str(*self, id: str) -> !AllocErr ?String<.A = A, .allocator = alloc> {
+        let lvl = self.find_level_with(id) match { i? => i, null => return null };
+        var out = String<.A = A, .allocator = alloc>.new();
+        let out_p = out.ref;
+        let found = self.levels.with_ref(lvl, |m| m.append_str_into(id, out_p)) match {
+            res? => res!,
+            null => false,
+        };
+        if found { out } else { null }
+    }
+
+    pub fn get_str_equals(*self, id: str, expected: str) -> bool {
+        let lvl = self.find_level_with(id) match { i? => i, null => return false };
+        self.levels.with_ref(lvl, |m| m.get_str_equals(id, expected)) match {
+            v? => v,
+            null => false,
+        }
+    }
+
+    pub fn get_i64(*self, id: str) -> !CliErr ?i64 {
+        let lvl = self.find_level_with(id) match { i? => i, null => return null };
+        self.levels.with_ref(lvl, |m| m.get_i64(id)) match {
+            inner? => inner!,
+            null => null,
+        }
+    }
+
+    pub fn get_u64(*self, id: str) -> !CliErr ?u64 {
+        let lvl = self.find_level_with(id) match { i? => i, null => return null };
+        self.levels.with_ref(lvl, |m| m.get_u64(id)) match {
+            inner? => inner!,
+            null => null,
+        }
+    }
+
+    pub fn get_bool(*self, id: str) -> bool {
+        let lvl = self.find_level_with(id) match { i? => i, null => return false };
+        self.levels.with_ref(lvl, |m| m.get_bool(id)) match {
+            v? => v,
+            null => false,
+        }
+    }
+
+    pub fn count(*self, id: str) -> usize {
+        let lvl = self.find_level_with(id) match { i? => i, null => return 0usize };
+        self.levels.with_ref(lvl, |m| m.occurrences(id)) match {
+            v? => v,
+            null => 0usize,
+        }
+    }
+
+    pub fn get_many(
+        *self,
+        id: str,
+    ) -> !AllocErr Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
+        var out = Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
+        let out_p = out.ref;
+        let lvl = self.find_level_with(id) match { i? => i, null => return out };
+        self.levels.with_ref(lvl, |m| m.clone_many_into(id, out_p)) match {
+            res? => res!,
+            null => {},
+        }
+        out
+    }
+
+    pub fn active_positionals_len(*self) -> usize {
+        let n = self.levels.len();
+        if n == 0usize {
+            return 0usize;
+        }
+        self.levels.with_ref(n.wrapping_sub(1usize), |m| m.positionals_len()) match {
+            v? => v,
+            null => 0usize,
+        }
+    }
+
+    pub fn active_positional_equals(*self, pos_idx: usize, expected: str) -> bool {
+        let n = self.levels.len();
+        if n == 0usize {
+            return false;
+        }
+        self.levels.with_ref(n.wrapping_sub(1usize), |m| m.positional_equals(pos_idx, expected)) match {
+            v? => v,
+            null => false,
+        }
+    }
+
+    pub fn level_get_bool(*self, level_idx: usize, id: str) -> bool {
+        self.levels.with_ref(level_idx, |m| m.get_bool(id)) match {
+            v? => v,
+            null => false,
+        }
+    }
+
+    pub fn level_get_str_equals(*self, level_idx: usize, id: str, expected: str) -> bool {
+        self.levels.with_ref(level_idx, |m| m.get_str_equals(id, expected)) match {
+            v? => v,
+            null => false,
+        }
+    }
+}

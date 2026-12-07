@@ -1,14 +1,34 @@
-use std.prelude.*;
-use builtin.math;
-use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator};
-use numerics.NumericErr;
-
 {-
-    Dense row-major `f64` matrix (`Matrix<.A, .allocator>`), Doolittle LU
-    factorization with partial pivoting (`PA = LU`), determinant `det`, linear
-    system solver `solve(A, b)`, matrix inverse, and Euclidean residual norms.
+    SIMD-accelerated dense row-major `f64` matrix (`Matrix<.A, .allocator>`),
+    register-blocked 4x4 `f64x4` matmul, SIMD AXPY `matmul` & LU Gaussian
+    elimination, SIMD `matvec` dot products, determinant, solver, and inverse.
 -}
+use builtin.math;
+use builtin.mem as raw_mem;
+use numerics.NumericErr;
+use simd_kernels.{
+    add_f64_raw,
+    axpy_f64_raw,
+    dot_f64_raw,
+    matmul_4x4_simd,
+    scale_f64_raw,
+    sum_sq_sub_f64_raw,
+}
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+
+unsafe fn swap_rows_raw(row_a: usize, row_b: usize, n: usize) {
+    var col: usize = 0usize;
+    while col < n {
+        let off = col.wrapping_shl(3u32);
+        let a_val = raw_mem.raw_read<f64>(row_a.wrapping_add(off));
+        let b_val = raw_mem.raw_read<f64>(row_b.wrapping_add(off));
+        raw_mem.raw_write<f64>(row_a.wrapping_add(off), b_val);
+        raw_mem.raw_write<f64>(row_b.wrapping_add(off), a_val);
+        col = col.wrapping_add(1usize);
+    }
+}
 
 pub struct Matrix
 where
@@ -40,12 +60,12 @@ where
     quote alloc: lift *A,
 {
     pub fn zeros(rows: usize, cols: usize) -> !AllocErr Self {
-        let total = rows * cols;
+        let total = rows.wrapping_mul(cols);
         var data = Vec<f64, .A = A, .allocator = alloc>.with_capacity(total)!;
         var i: usize = 0usize;
         while i < total {
             data.ref.push(0.0f64)!;
-            i = i + 1usize;
+            i = i.wrapping_add(1usize);
         }
         Matrix<.A = A, .allocator = alloc> { rows: rows, cols: cols, data: data }
     }
@@ -55,54 +75,47 @@ where
         var i: usize = 0usize;
         while i < n {
             let _ = m.ref.set(i, i, 1.0f64);
-            i = i + 1usize;
+            i = i.wrapping_add(1usize);
         }
         m
     }
 
     pub fn from_slice(rows: usize, cols: usize, values: Slice<f64>) -> ![NumericErr, AllocErr] Self {
-        let total = rows * cols;
+        let total = rows.wrapping_mul(cols);
         if values.len() != total {
             return error NumericErr.DimensionMismatch;
         }
         var data = Vec<f64, .A = A, .allocator = alloc>.with_capacity(total)!;
-        var i: usize = 0usize;
-        while i < total {
-            let v = values.get(i) match { x? => x, null => 0.0f64 };
-            data.ref.push(v)!;
-            i = i + 1usize;
-        }
+        data.ref.extend_from_slice(values)!;
         Matrix<.A = A, .allocator = alloc> { rows: rows, cols: cols, data: data }
     }
 
-    pub fn rows(*self) -> usize {
-        self.rows.*
-    }
+    pub fn rows(*self) -> usize { self.rows.* }
+    pub fn cols(*self) -> usize { self.cols.* }
 
-    pub fn cols(*self) -> usize {
-        self.cols.*
+    pub fn as_slice(*self) -> &self.data.buffer() Slice<f64> {
+        self.data.as_slice()
     }
 
     pub fn get(*self, r: usize, c: usize) -> ?f64 {
         if r >= self.rows.* or c >= self.cols.* {
             return null;
         }
-        self.data.get(r * self.cols.* + c)
+        self.data.get(r.wrapping_mul(self.cols.*).wrapping_add(c))
     }
 
     pub fn set(*self, r: usize, c: usize, val: f64) -> bool {
         if r >= self.rows.* or c >= self.cols.* {
             return false;
         }
-        self.data.set(r * self.cols.* + c, val)
+        self.data.set(r.wrapping_mul(self.cols.*).wrapping_add(c), val)
     }
 
     pub fn try_clone(*self) -> !AllocErr Self {
-        let cloned = self.data.try_clone()!;
         Matrix<.A = A, .allocator = alloc> {
             rows: self.rows.*,
             cols: self.cols.*,
-            data: cloned,
+            data: self.data.try_clone()!,
         }
     }
 
@@ -110,56 +123,58 @@ where
         let r = self.rows.*;
         let c = self.cols.*;
         var out = Self.zeros(c, r)!;
+        if r == 0usize or c == 0usize {
+            return out;
+        }
+        let src_sl = self.data.as_slice();
+        let dst_sl = out.ref.data.as_slice();
+        let psrc = src_sl.ref.as_addr();
+        let pdst = dst_sl.ref.as_addr();
         var i: usize = 0usize;
         while i < r {
+            let row_off = i.wrapping_mul(c);
             var j: usize = 0usize;
             while j < c {
-                let v = self.get(i, j) match { x? => x, null => 0.0f64 };
-                let _ = out.ref.set(j, i, v);
-                j = j + 1usize;
+                let v = unsafe { raw_mem.raw_read<f64>(psrc.wrapping_add(row_off.wrapping_add(j).wrapping_shl(3u32))) };
+                unsafe { raw_mem.raw_write<f64>(pdst.wrapping_add(j.wrapping_mul(r).wrapping_add(i).wrapping_shl(3u32)), v); }
+                j = j.wrapping_add(1usize);
             }
-            i = i + 1usize;
+            i = i.wrapping_add(1usize);
         }
         out
     }
 
+    -- SIMD-accelerated element-wise matrix addition.
     pub fn add(*self, rhs: *Self) -> ![NumericErr, AllocErr] Self {
         if self.rows.* != rhs.rows.* or self.cols.* != rhs.cols.* {
             return error NumericErr.DimensionMismatch;
         }
-        let total = self.rows.* * self.cols.*;
-        var data = Vec<f64, .A = A, .allocator = alloc>.with_capacity(total)!;
-        var i: usize = 0usize;
-        while i < total {
-            let a = self.data.get(i) match { x? => x, null => 0.0f64 };
-            let b = rhs.data.get(i) match { x? => x, null => 0.0f64 };
-            data.ref.push(a + b)!;
-            i = i + 1usize;
+        let total = self.rows.*.wrapping_mul(self.cols.*);
+        var out = Self.zeros(self.rows.*, self.cols.*)!;
+        if total > 0usize {
+            let sa = self.data.as_slice();
+            let sb = rhs.data.as_slice();
+            let sd = out.ref.data.as_slice();
+            unsafe { add_f64_raw(sd.ref.as_addr(), sa.ref.as_addr(), sb.ref.as_addr(), total); }
         }
-        Matrix<.A = A, .allocator = alloc> {
-            rows: self.rows.*,
-            cols: self.cols.*,
-            data: data,
-        }
+        out
     }
 
+    -- SIMD-accelerated element-wise matrix scaling.
     pub fn scale(*self, factor: f64) -> !AllocErr Self {
-        let total = self.rows.* * self.cols.*;
-        var data = Vec<f64, .A = A, .allocator = alloc>.with_capacity(total)!;
-        var i: usize = 0usize;
-        while i < total {
-            let a = self.data.get(i) match { x? => x, null => 0.0f64 };
-            data.ref.push(a * factor)!;
-            i = i + 1usize;
+        let total = self.rows.*.wrapping_mul(self.cols.*);
+        var out = Self.zeros(self.rows.*, self.cols.*)!;
+        if total > 0usize {
+            let sa = self.data.as_slice();
+            let sd = out.ref.data.as_slice();
+            unsafe { scale_f64_raw(sd.ref.as_addr(), sa.ref.as_addr(), factor, total); }
         }
-        Matrix<.A = A, .allocator = alloc> {
-            rows: self.rows.*,
-            cols: self.cols.*,
-            data: data,
-        }
+        out
     }
 
-    -- Cache-friendly i-k-j dense matrix multiplication.
+    -- SIMD-accelerated dense matrix multiply:
+    -- Dispatches 4x4 matrices to register-blocked `matmul_4x4_simd` (`f64x4`),
+    -- and general MxK * KxN matrices to cache-friendly i-k-j SIMD AXPY kernels.
     pub fn matmul(*self, rhs: *Self) -> ![NumericErr, AllocErr] Self {
         let m = self.rows.*;
         let k_dim = self.cols.*;
@@ -168,25 +183,40 @@ where
             return error NumericErr.DimensionMismatch;
         }
         var out = Self.zeros(m, n)!;
+        if m == 0usize or k_dim == 0usize or n == 0usize {
+            return out;
+        }
+        let sa = self.data.as_slice();
+        let sb = rhs.data.as_slice();
+        let sc = out.ref.data.as_slice();
+        let pa = sa.ref.as_addr();
+        let pb = sb.ref.as_addr();
+        let pc = sc.ref.as_addr();
+
+        if m == 4usize and k_dim == 4usize and n == 4usize {
+            unsafe { matmul_4x4_simd(pa, pb, pc); }
+            return out;
+        }
+
+        let row_bytes_c = n.wrapping_shl(3u32);
+        let row_bytes_b = n.wrapping_shl(3u32);
         var i: usize = 0usize;
         while i < m {
+            let c_row = pc.wrapping_add(i.wrapping_mul(row_bytes_c));
+            let a_row_base = i.wrapping_mul(k_dim);
             var k: usize = 0usize;
             while k < k_dim {
-                let aik = self.data.get(i * k_dim + k) match { x? => x, null => 0.0f64 };
-                var j: usize = 0usize;
-                while j < n {
-                    let bkj = rhs.data.get(k * n + j) match { x? => x, null => 0.0f64 };
-                    let cur = out.ref.data.get(i * n + j) match { x? => x, null => 0.0f64 };
-                    let _ = out.ref.data.set(i * n + j, cur + aik * bkj);
-                    j = j + 1usize;
-                }
-                k = k + 1usize;
+                let aik = unsafe { raw_mem.raw_read<f64>(pa.wrapping_add(a_row_base.wrapping_add(k).wrapping_shl(3u32))) };
+                let b_row = pb.wrapping_add(k.wrapping_mul(row_bytes_b));
+                unsafe { axpy_f64_raw(c_row, b_row, aik, n); }
+                k = k.wrapping_add(1usize);
             }
-            i = i + 1usize;
+            i = i.wrapping_add(1usize);
         }
         out
     }
 
+    -- SIMD-accelerated matrix-vector product (`y[i] = dot(A[i], x)`).
     pub fn matvec(*self, x: Slice<f64>) -> ![NumericErr, AllocErr] Vec<f64, .A = A, .allocator = alloc> {
         let m = self.rows.*;
         let n = self.cols.*;
@@ -194,27 +224,29 @@ where
             return error NumericErr.DimensionMismatch;
         }
         var out = Vec<f64, .A = A, .allocator = alloc>.with_capacity(m)!;
+        if m == 0usize {
+            return out;
+        }
+        let sa = self.data.as_slice();
+        var sx = x;
+        let pa = sa.ref.as_addr();
+        let px = sx.ref.as_addr();
+        let row_bytes = n.wrapping_shl(3u32);
         var i: usize = 0usize;
         while i < m {
-            var acc = 0.0f64;
-            var j: usize = 0usize;
-            while j < n {
-                let aij = self.data.get(i * n + j) match { v? => v, null => 0.0f64 };
-                let xj = x.get(j) match { v? => v, null => 0.0f64 };
-                acc = acc + aij * xj;
-                j = j + 1usize;
-            }
-            out.ref.push(acc)!;
-            i = i + 1usize;
+            let val = if n == 0usize {
+                0.0f64
+            } else {
+                unsafe { dot_f64_raw(pa.wrapping_add(i.wrapping_mul(row_bytes)), px, n) }
+            };
+            out.ref.push(val)!;
+            i = i.wrapping_add(1usize);
         }
         out
     }
 
-    {-
-        Doolittle LU decomposition with partial pivoting (`PA = LU`).
-        Stores strict lower triangular multipliers `L` below the diagonal and
-        upper triangular `U` on and above the diagonal inside a single flat buffer.
-    -}
+    -- Doolittle LU decomposition with partial pivoting (`PA = LU`) using SIMD
+    -- AXPY row elimination on the trailing submatrix.
     pub fn lu_decompose(
         *self,
         .pivot_tol: f64 = 0.000000000001f64,
@@ -228,58 +260,54 @@ where
         var init_i: usize = 0usize;
         while init_i < n {
             piv.ref.push(init_i)!;
-            init_i = init_i + 1usize;
+            init_i = init_i.wrapping_add(1usize);
         }
+
+        let lu_sl = lu.ref.as_slice();
+        let plu = lu_sl.ref.as_addr();
+        let row_bytes = n.wrapping_shl(3u32);
         var sign = 1.0f64;
 
         var k: usize = 0usize;
         while k < n {
-            -- Partial pivoting: find row `p >= k` maximizing `|lu[p, k]|`
             var pivot_row = k;
-            var max_abs = math.abs(lu.ref.get(k * n + k) match { v? => v, null => 0.0f64 });
-            var r = k + 1usize;
+            var max_abs = math.abs(unsafe { raw_mem.raw_read<f64>(plu.wrapping_add(k.wrapping_mul(n).wrapping_add(k).wrapping_shl(3u32))) });
+            var r = k.wrapping_add(1usize);
             while r < n {
-                let cand = math.abs(lu.ref.get(r * n + k) match { v? => v, null => 0.0f64 });
+                let cand = math.abs(unsafe { raw_mem.raw_read<f64>(plu.wrapping_add(r.wrapping_mul(n).wrapping_add(k).wrapping_shl(3u32))) });
                 if cand > max_abs {
                     max_abs = cand;
                     pivot_row = r;
                 }
-                r = r + 1usize;
+                r = r.wrapping_add(1usize);
             }
             if max_abs <= pivot_tol {
                 return error NumericErr.SingularMatrix;
             }
             if pivot_row != k {
                 let _ = piv.ref.swap(k, pivot_row);
-                var col: usize = 0usize;
-                while col < n {
-                    let _ = lu.ref.swap(k * n + col, pivot_row * n + col);
-                    col = col + 1usize;
-                }
+                let row_k = plu.wrapping_add(k.wrapping_mul(row_bytes));
+                let row_p = plu.wrapping_add(pivot_row.wrapping_mul(row_bytes));
+                unsafe { swap_rows_raw(row_k, row_p, n); }
                 sign = -sign;
             }
-            let pivot_val = lu.ref.get(k * n + k) match { v? => v, null => 0.0f64 };
-            var i = k + 1usize;
+            let pivot_val = unsafe { raw_mem.raw_read<f64>(plu.wrapping_add(k.wrapping_mul(n).wrapping_add(k).wrapping_shl(3u32))) };
+            let tail_cols = n.wrapping_sub(k.wrapping_add(1usize));
+            let u_tail_ptr = plu.wrapping_add(k.wrapping_mul(n).wrapping_add(k.wrapping_add(1usize)).wrapping_shl(3u32));
+            var i = k.wrapping_add(1usize);
             while i < n {
-                let lik = (lu.ref.get(i * n + k) match { v? => v, null => 0.0f64 }) / pivot_val;
-                let _ = lu.ref.set(i * n + k, lik);
-                var j = k + 1usize;
-                while j < n {
-                    let u_kj = lu.ref.get(k * n + j) match { v? => v, null => 0.0f64 };
-                    let a_ij = lu.ref.get(i * n + j) match { v? => v, null => 0.0f64 };
-                    let _ = lu.ref.set(i * n + j, a_ij - lik * u_kj);
-                    j = j + 1usize;
+                let lik_off = i.wrapping_mul(n).wrapping_add(k).wrapping_shl(3u32);
+                let lik = unsafe { raw_mem.raw_read<f64>(plu.wrapping_add(lik_off)) } / pivot_val;
+                unsafe { raw_mem.raw_write<f64>(plu.wrapping_add(lik_off), lik); }
+                if tail_cols > 0usize {
+                    let i_tail_ptr = plu.wrapping_add(i.wrapping_mul(n).wrapping_add(k.wrapping_add(1usize)).wrapping_shl(3u32));
+                    unsafe { axpy_f64_raw(i_tail_ptr, u_tail_ptr, -lik, tail_cols); }
                 }
-                i = i + 1usize;
+                i = i.wrapping_add(1usize);
             }
-            k = k + 1usize;
+            k = k.wrapping_add(1usize);
         }
-        LuDecomposition<.A = A, .allocator = alloc> {
-            n: n,
-            lu: lu,
-            piv: piv,
-            sign: sign,
-        }
+        LuDecomposition<.A = A, .allocator = alloc> { n: n, lu: lu, piv: piv, sign: sign }
     }
 
     pub fn det(*self) -> ![NumericErr, AllocErr] f64 {
@@ -289,18 +317,10 @@ where
         if self.rows.* == 0usize {
             return 1.0f64;
         }
-        self.lu_decompose() match {
-            decomp! => decomp.ref.det(),
-            error NumericErr.SingularMatrix => 0.0f64,
-            error NumericErr.DimensionMismatch => error NumericErr.DimensionMismatch,
-            error NumericErr.DivisionByZero => error NumericErr.DivisionByZero,
-            error NumericErr.DomainError => error NumericErr.DomainError,
-            error NumericErr.Overflow => error NumericErr.Overflow,
-            error NumericErr.NotInvertible => error NumericErr.NotInvertible,
-            error NumericErr.ConvergenceFailed => error NumericErr.ConvergenceFailed,
-            error AllocErr.OutOfMemory => error AllocErr.OutOfMemory,
-            error AllocErr.InvalidLayout => error AllocErr.InvalidLayout,
-        }
+        let decomp = (self.lu_decompose()! {
+            NumericErr.SingularMatrix => return 0.0f64,
+        })!;
+        decomp.ref.det()
     }
 
     pub fn solve(*self, b: Slice<f64>) -> ![NumericErr, AllocErr] Vec<f64, .A = A, .allocator = alloc> {
@@ -313,21 +333,19 @@ where
         decomp.ref.inverse()
     }
 
-    -- Computes Euclidean residual norm `||A*x - b||_2`.
+    -- SIMD-accelerated Euclidean residual norm `||A*x - b||_2`.
     pub fn residual_norm(*self, x: Slice<f64>, b: Slice<f64>) -> ![NumericErr, AllocErr] f64 {
-        if b.len() != self.rows.* {
+        let m = self.rows.*;
+        if b.len() != m {
             return error NumericErr.DimensionMismatch;
         }
         let ax = self.matvec(x)!;
-        var sum_sq = 0.0f64;
-        var i: usize = 0usize;
-        while i < self.rows.* {
-            let v_ax = ax.ref.get(i) match { v? => v, null => 0.0f64 };
-            let v_b = b.get(i) match { v? => v, null => 0.0f64 };
-            let d = v_ax - v_b;
-            sum_sq = sum_sq + d * d;
-            i = i + 1usize;
+        if m == 0usize {
+            return 0.0f64;
         }
+        let sax = ax.ref.as_slice();
+        var sb = b;
+        let sum_sq = unsafe { sum_sq_sub_f64_raw(sax.ref.as_addr(), sb.ref.as_addr(), m) };
         math.sqrt(sum_sq)
     }
 }
@@ -340,65 +358,67 @@ where
 {
     pub fn det(*self) -> f64 {
         let n = self.n.*;
+        let sl = self.lu.as_slice();
+        let plu = sl.ref.as_addr();
         var prod = self.sign.*;
         var i: usize = 0usize;
         while i < n {
-            let diag = self.lu.get(i * n + i) match { v? => v, null => 0.0f64 };
+            let diag = unsafe { raw_mem.raw_read<f64>(plu.wrapping_add(i.wrapping_mul(n).wrapping_add(i).wrapping_shl(3u32))) };
             prod = prod * diag;
-            i = i + 1usize;
+            i = i.wrapping_add(1usize);
         }
         prod
     }
 
-    -- Forward substitution (`Ly = Pb`) followed by backward substitution (`Ux = y`).
     pub fn solve(*self, b: Slice<f64>) -> ![NumericErr, AllocErr] Vec<f64, .A = A, .allocator = alloc> {
         let n = self.n.*;
         if b.len() != n {
             return error NumericErr.DimensionMismatch;
         }
+        let lu_sl = self.lu.as_slice();
+        let plu = lu_sl.ref.as_addr();
+
         var y = Vec<f64, .A = A, .allocator = alloc>.with_capacity(n)!;
         var i: usize = 0usize;
         while i < n {
             let p_idx = self.piv.get(i) match { v? => v, null => i };
             var sum = b.get(p_idx) match { v? => v, null => 0.0f64 };
-            var j: usize = 0usize;
-            while j < i {
-                let lij = self.lu.get(i * n + j) match { v? => v, null => 0.0f64 };
-                let yj = y.ref.get(j) match { v? => v, null => 0.0f64 };
-                sum = sum - lij * yj;
-                j = j + 1usize;
+            if i > 0usize {
+                let y_sl = y.ref.as_slice();
+                let row_ptr = plu.wrapping_add(i.wrapping_mul(n).wrapping_shl(3u32));
+                sum = sum - unsafe { dot_f64_raw(row_ptr, y_sl.ref.as_addr(), i) };
             }
             y.ref.push(sum)!;
-            i = i + 1usize;
+            i = i.wrapping_add(1usize);
         }
 
         var x = Vec<f64, .A = A, .allocator = alloc>.with_capacity(n)!;
         var zi: usize = 0usize;
         while zi < n {
             x.ref.push(0.0f64)!;
-            zi = zi + 1usize;
+            zi = zi.wrapping_add(1usize);
         }
+        let x_sl = x.ref.as_slice();
+        let px = x_sl.ref.as_addr();
         var r = n;
         while r > 0usize {
-            r = r - 1usize;
+            r = r.wrapping_sub(1usize);
             var sum = y.ref.get(r) match { v? => v, null => 0.0f64 };
-            var j = r + 1usize;
-            while j < n {
-                let urj = self.lu.get(r * n + j) match { v? => v, null => 0.0f64 };
-                let xj = x.ref.get(j) match { v? => v, null => 0.0f64 };
-                sum = sum - urj * xj;
-                j = j + 1usize;
+            let tail = n.wrapping_sub(r.wrapping_add(1usize));
+            if tail > 0usize {
+                let u_ptr = plu.wrapping_add(r.wrapping_mul(n).wrapping_add(r.wrapping_add(1usize)).wrapping_shl(3u32));
+                let x_ptr = px.wrapping_add(r.wrapping_add(1usize).wrapping_shl(3u32));
+                sum = sum - unsafe { dot_f64_raw(u_ptr, x_ptr, tail) };
             }
-            let urr = self.lu.get(r * n + r) match { v? => v, null => 0.0f64 };
+            let urr = unsafe { raw_mem.raw_read<f64>(plu.wrapping_add(r.wrapping_mul(n).wrapping_add(r).wrapping_shl(3u32))) };
             if urr == 0.0f64 {
                 return error NumericErr.SingularMatrix;
             }
-            let _ = x.ref.set(r, sum / urr);
+            unsafe { raw_mem.raw_write<f64>(px.wrapping_add(r.wrapping_shl(3u32)), sum / urr); }
         }
         x
     }
 
-    -- Solves `A * X = I` column-by-column reusing this LU factorization.
     pub fn inverse(*self) -> ![NumericErr, AllocErr] Matrix<.A = A, .allocator = alloc> {
         let n = self.n.*;
         var inv = Matrix<.A = A, .allocator = alloc>.zeros(n, n)!;
@@ -406,12 +426,12 @@ where
         var k: usize = 0usize;
         while k < n {
             e_col.ref.push(0.0f64)!;
-            k = k + 1usize;
+            k = k.wrapping_add(1usize);
         }
         var col: usize = 0usize;
         while col < n {
             if col > 0usize {
-                let _ = e_col.ref.set(col - 1usize, 0.0f64);
+                let _ = e_col.ref.set(col.wrapping_sub(1usize), 0.0f64);
             }
             let _ = e_col.ref.set(col, 1.0f64);
             let x_col = self.solve(e_col.ref.as_slice())!;
@@ -419,9 +439,9 @@ where
             while row < n {
                 let v = x_col.ref.get(row) match { val? => val, null => 0.0f64 };
                 let _ = inv.ref.set(row, col, v);
-                row = row + 1usize;
+                row = row.wrapping_add(1usize);
             }
-            col = col + 1usize;
+            col = col.wrapping_add(1usize);
         }
         inv
     }

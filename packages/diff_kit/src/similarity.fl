@@ -1,5 +1,6 @@
-use std.prelude.*;
+use lines.{read_byte_raw, str_raw_addr};
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+use std.prelude.*;
 
 pure fn min2(a: usize, b: usize) -> usize {
     if a < b { a } else { b }
@@ -13,6 +14,10 @@ pure fn min4(a: usize, b: usize, c: usize, d: usize) -> usize {
     min2(min2(a, b), min2(c, d))
 }
 
+pure fn max2(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
+}
+
 pure fn usize_to_f64(n: usize) -> f64 {
     let v = n.as(u64);
     let hi = v'bitvec[32..64].as(u32);
@@ -20,12 +25,34 @@ pure fn usize_to_f64(n: usize) -> f64 {
     hi.as(f64) * 4294967296.0 + lo.as(f64)
 }
 
-pure fn max2(a: usize, b: usize) -> usize {
-    if a > b { a } else { b }
+fn trim_common_bounds(
+    a_addr: usize,
+    n: usize,
+    b_addr: usize,
+    m: usize,
+) -> Tuple<usize, usize, usize> {
+    var prefix: usize = 0;
+    while prefix < n and prefix < m {
+        if unsafe { read_byte_raw(a_addr, prefix) != read_byte_raw(b_addr, prefix) } {
+            break;
+        }
+        prefix = prefix + 1;
+    }
+    var a_end = n;
+    var b_end = m;
+    while a_end > prefix and b_end > prefix {
+        if unsafe { read_byte_raw(a_addr, a_end - 1) != read_byte_raw(b_addr, b_end - 1) } {
+            break;
+        }
+        a_end = a_end - 1;
+        b_end = b_end - 1;
+    }
+    (prefix, a_end - prefix, b_end - prefix)
 }
 
 {-
-    Levenshtein edit distance in O(n*m) time and O(min(n, m)) space.
+    Levenshtein edit distance in O(n*m) time and O(min(n, m)) space with
+    common prefix/suffix trimming and raw-pointer inner loops.
 -}
 pub fn levenshtein_raw(a: str, b: str) -> !AllocErr usize
 where
@@ -33,14 +60,28 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    let n = a.len();
-    let m = b.len();
-    if n == 0 {
-        return m;
+    var a_addr = str_raw_addr(a);
+    var b_addr = str_raw_addr(b);
+    let (prefix, n0, m0) = trim_common_bounds(a_addr, a.len(), b_addr, b.len());
+    if n0 == 0 {
+        return m0;
     }
-    if m == 0 {
-        return n;
+    if m0 == 0 {
+        return n0;
     }
+    a_addr = a_addr.wrapping_add(prefix);
+    b_addr = b_addr.wrapping_add(prefix);
+    var n = n0;
+    var m = m0;
+    if m > n {
+        let ta = a_addr;
+        a_addr = b_addr;
+        b_addr = ta;
+        let tn = n;
+        n = m;
+        m = tn;
+    }
+
     var prev = Vec<usize, .A = A, .allocator = alloc>.with_capacity(m + 1)!;
     var curr = Vec<usize, .A = A, .allocator = alloc>.with_capacity(m + 1)!;
     var j: usize = 0;
@@ -51,11 +92,11 @@ where
     }
     var i: usize = 1;
     while i <= n {
-        let ca = a.byte((i - 1).as(u64)) match { v? => v, null => 0u8 };
+        let ca = unsafe { read_byte_raw(a_addr, i - 1) };
         let _ = curr.ref.set(0, i);
         j = 1;
         while j <= m {
-            let cb = b.byte((j - 1).as(u64)) match { v? => v, null => 0u8 };
+            let cb = unsafe { read_byte_raw(b_addr, j - 1) };
             let cost: usize = if ca == cb { 0 } else { 1 };
             let del = (prev.ref.get(j) match { v? => v, null => 0usize }) + 1;
             let ins = (curr.ref.get(j - 1) match { v? => v, null => 0usize }) + 1;
@@ -98,6 +139,8 @@ where
     if m == 0 {
         return n;
     }
+    let a_addr = str_raw_addr(a);
+    let b_addr = str_raw_addr(b);
 
     let max_dist = n + m;
     let rows = n + 2;
@@ -113,32 +156,27 @@ where
     let _ = dp.ref.set(0, max_dist);
     var i: usize = 0;
     while i <= n {
-        let _ = dp.ref.set((i + 1) * cols + 0, max_dist);
+        let _ = dp.ref.set((i + 1) * cols, max_dist);
         let _ = dp.ref.set((i + 1) * cols + 1, i);
         i = i + 1;
     }
     var j: usize = 0;
     while j <= m {
-        let _ = dp.ref.set(0 * cols + (j + 1), max_dist);
-        let _ = dp.ref.set(1 * cols + (j + 1), j);
+        let _ = dp.ref.set(j + 1, max_dist);
+        let _ = dp.ref.set(cols + (j + 1), j);
         j = j + 1;
     }
 
-    var da = Vec<usize, .A = A, .allocator = alloc>.with_capacity(256)!;
-    var c: usize = 0;
-    while c < 256 {
-        da.ref.push(0usize)!;
-        c = c + 1;
-    }
-
+    var da = Array<usize, 256>.from_repeat(0usize);
+    let da_base = unsafe { da.ref.as_mut_ptr() };
     i = 1;
     while i <= n {
-        let ca = a.byte((i - 1).as(u64)) match { v? => v, null => 0u8 };
+        let ca = unsafe { read_byte_raw(a_addr, i - 1) };
         var db: usize = 0;
         j = 1;
         while j <= m {
-            let cb = b.byte((j - 1).as(u64)) match { v? => v, null => 0u8 };
-            let i1 = da.ref.get(cb.as(usize)) match { v? => v, null => 0usize };
+            let cb = unsafe { read_byte_raw(b_addr, j - 1) };
+            let i1 = unsafe { builtin.mem.read<usize>(builtin.mem.ptr_add<usize>(da_base, cb.as(usize))) };
             let j1 = db;
             var cost: usize = 1;
             if ca == cb {
@@ -153,7 +191,7 @@ where
             let _ = dp.ref.set((i + 1) * cols + (j + 1), min4(sub, ins, del, tr));
             j = j + 1;
         }
-        let _ = da.ref.set(ca.as(usize), i);
+        unsafe { builtin.mem.write<usize>(builtin.mem.ptr_add<usize>(da_base, ca.as(usize)), i); }
         i = i + 1;
     }
 
@@ -167,6 +205,30 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     deliver_alloc<allocator>(damerau_levenshtein_raw<A, allocator>(a, b))
+}
+
+fn find_jaro_match(
+    ca: u8,
+    b_addr: usize,
+    lo: usize,
+    hi: usize,
+    b_matched: *Vec<bool, .A = A, .allocator = alloc>,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var j = lo;
+    while j < hi {
+        let already = b_matched.get(j) match { v? => v, null => true };
+        if not already and unsafe { read_byte_raw(b_addr, j) } == ca {
+            let _ = b_matched.set(j, true);
+            return true;
+        }
+        j = j + 1;
+    }
+    false
 }
 
 {-
@@ -186,7 +248,8 @@ where
     if n == 0 or m == 0 {
         return 0.0;
     }
-
+    let a_addr = str_raw_addr(a);
+    let b_addr = str_raw_addr(b);
     let max_len = max2(n, m);
     let match_dist = if max_len >= 2 { max_len / 2 - 1 } else { 0usize };
 
@@ -206,27 +269,16 @@ where
     var match_count: usize = 0;
     i = 0;
     while i < n {
-        let ca = a.byte(i.as(u64)) match { v? => v, null => 0u8 };
+        let ca = unsafe { read_byte_raw(a_addr, i) };
         let lo = if i > match_dist { i - match_dist } else { 0usize };
         let hi_raw = i + match_dist + 1;
         let hi = if hi_raw < m { hi_raw } else { m };
-        j = lo;
-        while j < hi {
-            let already = b_matched.ref.get(j) match { v? => v, null => true };
-            if not already {
-                let cb = b.byte(j.as(u64)) match { v? => v, null => 1u8 };
-                if ca == cb {
-                    let _ = a_matched.ref.set(i, true);
-                    let _ = b_matched.ref.set(j, true);
-                    match_count = match_count + 1;
-                    break;
-                }
-            }
-            j = j + 1;
+        if find_jaro_match(ca, b_addr, lo, hi, b_matched.ref) {
+            let _ = a_matched.ref.set(i, true);
+            match_count = match_count + 1;
         }
         i = i + 1;
     }
-
     if match_count == 0 {
         return 0.0;
     }
@@ -236,21 +288,17 @@ where
     i = 0;
     while i < n {
         let am = a_matched.ref.get(i) match { v? => v, null => false };
-        if am {
-            while bk < m {
-                let bm = b_matched.ref.get(bk) match { v? => v, null => false };
-                if bm {
-                    break;
-                }
-                bk = bk + 1;
-            }
-            let ca = a.byte(i.as(u64)) match { v? => v, null => 0u8 };
-            let cb = b.byte(bk.as(u64)) match { v? => v, null => 1u8 };
-            if ca != cb {
-                transpositions = transpositions + 1;
-            }
+        if not am {
+            i = i + 1;
+            continue;
+        }
+        while bk < m and not (b_matched.ref.get(bk) match { v? => v, null => false }) {
             bk = bk + 1;
         }
+        if unsafe { read_byte_raw(a_addr, i) != read_byte_raw(b_addr, bk) } {
+            transpositions = transpositions + 1;
+        }
+        bk = bk + 1;
         i = i + 1;
     }
 
@@ -270,10 +318,6 @@ where
     deliver_alloc<allocator>(jaro_similarity_raw<A, allocator>(a, b))
 }
 
-{-
-    Jaro-Winkler similarity in [0.0, 1.0] with configurable prefix scaling
-    factor (default 0.1, up to 4-byte common prefix).
--}
 pub fn jaro_winkler_similarity_raw(
     a: str,
     b: str,
@@ -285,12 +329,12 @@ where
     quote alloc: lift *A,
 {
     let jaro = jaro_similarity_raw<A, alloc>(a, b)!;
+    let a_addr = str_raw_addr(a);
+    let b_addr = str_raw_addr(b);
     let max_prefix = min3(4, a.len(), b.len());
     var prefix_len: usize = 0;
     while prefix_len < max_prefix {
-        let ca = a.byte(prefix_len.as(u64)) match { v? => v, null => break };
-        let cb = b.byte(prefix_len.as(u64)) match { v? => v, null => break };
-        if ca != cb {
+        if unsafe { read_byte_raw(a_addr, prefix_len) != read_byte_raw(b_addr, prefix_len) } {
             break;
         }
         prefix_len = prefix_len + 1;
@@ -326,7 +370,8 @@ where
 }
 
 {-
-    Longest Common Subsequence (LCS) length in O(n*m) time and O(m) space.
+    Longest Common Subsequence (LCS) length in O(n*m) time and O(min(n, m)) space
+    with common prefix/suffix trimming.
 -}
 pub fn lcs_length_raw(a: str, b: str) -> !AllocErr usize
 where
@@ -334,11 +379,31 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    let n = a.len();
-    let m = b.len();
-    if n == 0 or m == 0 {
+    let a_len = a.len();
+    let b_len = b.len();
+    if a_len == 0 or b_len == 0 {
         return 0;
     }
+    var a_addr = str_raw_addr(a);
+    var b_addr = str_raw_addr(b);
+    let (prefix, n0, m0) = trim_common_bounds(a_addr, a_len, b_addr, b_len);
+    let common = a_len - n0;
+    if n0 == 0 or m0 == 0 {
+        return common;
+    }
+    a_addr = a_addr.wrapping_add(prefix);
+    b_addr = b_addr.wrapping_add(prefix);
+    var n = n0;
+    var m = m0;
+    if m > n {
+        let ta = a_addr;
+        a_addr = b_addr;
+        b_addr = ta;
+        let tn = n;
+        n = m;
+        m = tn;
+    }
+
     var prev = Vec<usize, .A = A, .allocator = alloc>.with_capacity(m + 1)!;
     var curr = Vec<usize, .A = A, .allocator = alloc>.with_capacity(m + 1)!;
     var j: usize = 0;
@@ -349,11 +414,11 @@ where
     }
     var i: usize = 1;
     while i <= n {
-        let ca = a.byte((i - 1).as(u64)) match { v? => v, null => 0u8 };
+        let ca = unsafe { read_byte_raw(a_addr, i - 1) };
         let _ = curr.ref.set(0, 0);
         j = 1;
         while j <= m {
-            let cb = b.byte((j - 1).as(u64)) match { v? => v, null => 1u8 };
+            let cb = unsafe { read_byte_raw(b_addr, j - 1) };
             let val = if ca == cb {
                 (prev.ref.get(j - 1) match { v? => v, null => 0usize }) + 1
             } else {
@@ -369,7 +434,7 @@ where
         curr = tmp;
         i = i + 1;
     }
-    prev.ref.get(m) match { v? => v, null => 0usize }
+    common + (prev.ref.get(m) match { v? => v, null => 0usize })
 }
 
 pub fn lcs_length(a: str, b: str) -> !DecideAllocErr(allocator) usize

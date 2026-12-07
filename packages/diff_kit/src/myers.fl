@@ -1,5 +1,15 @@
-use std.prelude.*;
+use lines.{
+    HashedLine,
+    LineSpan,
+    hashed_line_equals,
+    read_byte_raw,
+    split_hashed_lines_raw,
+    str_raw_addr,
+};
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc};
+use std.prelude.*;
+
+pub use lines.LineSpan;
 
 pub enum EditOp {
     equal(usize, usize),
@@ -9,106 +19,176 @@ pub enum EditOp {
 
 derive Copy, Clone, Eq, Debug for EditOp;
 
-pub struct LineSpan {
-    start: usize,
-    end: usize,
-}
-
-derive Copy, Clone, Eq, Debug for LineSpan;
-
-impl LineSpan {
-    pub pure fn start(self) -> usize {
-        self.start
-    }
-
-    pub pure fn end(self) -> usize {
-        self.end
-    }
-
-    pub pure fn as_str(self, text: str) -> &text str {
-        text.slice(self.start.as(u64), self.end.as(u64)) match {
-            s? => s,
-            null => "",
-        }
-    }
-}
-
-pub fn split_line_spans_raw(
-    text: str,
-) -> !AllocErr Tuple<Vec<LineSpan, .A = A, .allocator = alloc>, bool>
+fn vec_get_or(v: *Vec<usize, .A = A, .allocator = alloc>, idx: usize) -> usize
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    var spans = Vec<LineSpan, .A = A, .allocator = alloc>.new();
-    let len = text.len();
-    if len == 0 {
-        return (spans, false);
+    v.get(idx) match {
+        val? => val,
+        null => 0usize,
     }
-    var line_start: usize = 0;
-    var i: usize = 0;
-    while i < len {
-        let b = text.byte(i.as(u64)) match {
-            v? => v,
-            null => break,
-        }
-        if b == 10 {
-            spans.ref.push(LineSpan {
-                start: line_start,
-                end: i,
-            })!;
-            line_start = i + 1;
-        }
-        i = i + 1;
-    }
-    let has_trailing_nl = text.byte((len - 1).as(u64)) match {
-        b? => b == 10,
-        null => false,
-    }
-    if not has_trailing_nl {
-        spans.ref.push(LineSpan {
-            start: line_start,
-            end: len,
-        })!;
-    }
-    (spans, has_trailing_nl)
 }
 
-pub pure fn span_equals_bytes(
-    a_text: str,
-    a_span: LineSpan,
-    b_text: str,
-    b_span: LineSpan,
-) -> bool {
-    let alen = a_span.end - a_span.start;
-    let blen = b_span.end - b_span.start;
-    if alen != blen {
-        return false;
+fn pick_step_x(
+    v: *Vec<usize, .A = A, .allocator = alloc>,
+    d: usize,
+    k: i64,
+    d_i64: i64,
+    k_idx: usize,
+) -> usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if d == 0 {
+        return 0;
     }
-    var i: usize = 0;
-    while i < alen {
-        let ba = a_text.byte((a_span.start + i).as(u64)) match {
-            v? => v,
-            null => return false,
-        }
-        let bb = b_text.byte((b_span.start + i).as(u64)) match {
-            v? => v,
-            null => return false,
-        }
-        if ba != bb {
-            return false;
-        }
-        i = i + 1;
+    if k == -d_i64 {
+        return vec_get_or(v, k_idx + 1);
     }
-    true
+    if k == d_i64 {
+        return vec_get_or(v, k_idx - 1) + 1;
+    }
+    let left_x = vec_get_or(v, k_idx - 1);
+    let up_x = vec_get_or(v, k_idx + 1);
+    if left_x < up_x {
+        up_x
+    } else {
+        left_x + 1
+    }
+}
+
+fn myers_forward_raw(
+    n: usize,
+    m: usize,
+    prefix: usize,
+    eq_at: %c fn(usize, usize) -> bool,
+    trace_pool: *Vec<usize, .A = A, .allocator = alloc>,
+    trace_starts: *Vec<usize, .A = A, .allocator = alloc>,
+) -> !AllocErr usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    c: Type.vars.Closure,
+{
+    let max_d = n + m;
+    let v_width = 2 * max_d + 1;
+    let offset = max_d'bitvec.as(i64);
+
+    var v = Vec<usize, .A = A, .allocator = alloc>.with_capacity(v_width)!;
+    var vi: usize = 0;
+    while vi < v_width {
+        v.ref.push(0usize)!;
+        vi = vi + 1;
+    }
+
+    var d: usize = 0;
+    while d <= max_d {
+        let d_i64 = d'bitvec.as(i64);
+        var found = false;
+        var k: i64 = -d_i64;
+        while k <= d_i64 {
+            let k_idx = (k + offset)'bitvec.as(usize);
+            var x = pick_step_x(v.ref, d, k, d_i64, k_idx);
+            let y_i64 = x'bitvec.as(i64) - k;
+            var y: usize = if y_i64 < 0 { 0usize } else { y_i64'bitvec.as(usize) };
+            while x < n and y < m and eq_at(prefix + x, prefix + y) {
+                x = x + 1;
+                y = y + 1;
+            }
+            let _ = v.ref.set(k_idx, x);
+            if x >= n and y >= m {
+                found = true;
+                break;
+            }
+            k = k + 2;
+        }
+
+        let snap_start = trace_pool.len();
+        trace_starts.push(snap_start)!;
+        var sk: i64 = -d_i64;
+        while sk <= d_i64 {
+            let s_idx = (sk + offset)'bitvec.as(usize);
+            trace_pool.push(vec_get_or(v.ref, s_idx))!;
+            sk = sk + 1;
+        }
+        if found {
+            return d;
+        }
+        d = d + 1;
+    }
+    max_d
+}
+
+fn myers_backtrack_raw(
+    n: usize,
+    m: usize,
+    prefix: usize,
+    final_d: usize,
+    trace_pool: *Vec<usize, .A = A, .allocator = alloc>,
+    trace_starts: *Vec<usize, .A = A, .allocator = alloc>,
+    mid_ops: *Vec<EditOp, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var x = n;
+    var y = m;
+    var cur_d = final_d;
+    while cur_d > 0 {
+        let prev_d = cur_d - 1;
+        let prev_d_i64 = prev_d'bitvec.as(i64);
+        let cur_d_i64 = cur_d'bitvec.as(i64);
+        let prev_base = vec_get_or(trace_starts, prev_d);
+        let k = x'bitvec.as(i64) - y'bitvec.as(i64);
+
+        let go_down = if k == -cur_d_i64 {
+            true
+        } else if k == cur_d_i64 {
+            false
+        } else {
+            let left_x = vec_get_or(trace_pool, prev_base + (k - 1 + prev_d_i64)'bitvec.as(usize));
+            let up_x = vec_get_or(trace_pool, prev_base + (k + 1 + prev_d_i64)'bitvec.as(usize));
+            left_x < up_x
+        };
+
+        let prev_k = if go_down { k + 1 } else { k - 1 };
+        let prev_x = vec_get_or(trace_pool, prev_base + (prev_k + prev_d_i64)'bitvec.as(usize));
+        let prev_y_i64 = prev_x'bitvec.as(i64) - prev_k;
+        let prev_y = if prev_y_i64 < 0 { 0usize } else { prev_y_i64'bitvec.as(usize) };
+
+        while x > prev_x and y > prev_y {
+            x = x - 1;
+            y = y - 1;
+            mid_ops.push(EditOp.equal(prefix + x, prefix + y))!;
+        }
+        if x > prev_x {
+            x = x - 1;
+            mid_ops.push(EditOp.delete(prefix + x))!;
+        } else if y > prev_y {
+            y = y - 1;
+            mid_ops.push(EditOp.insert(prefix + y))!;
+        }
+        cur_d = prev_d;
+    }
+
+    while x > 0 and y > 0 {
+        x = x - 1;
+        y = y - 1;
+        mid_ops.push(EditOp.equal(prefix + x, prefix + y))!;
+    }
+    mid_ops.reverse();
 }
 
 {-
-    Core Eugene Myers O(ND) shortest edit script algorithm parameterized by an
-    element-equality predicate `eq_at(old_idx, new_idx) -> bool`.
-    Records compact O(D^2) forward V-vector trace and backtracks to emit a
-    guaranteed minimal edit script.
+    Core Eugene Myers O(ND) shortest edit script algorithm with automatic common
+    prefix/suffix trimming so unchanged file boundaries are skipped in O(N).
 -}
 pub fn myers_core_raw(
     n: usize,
@@ -121,181 +201,99 @@ where
     quote alloc: lift *A,
     c: Type.vars.Closure,
 {
-    var ops = Vec<EditOp, .A = A, .allocator = alloc>.new();
-    if n == 0 {
+    var prefix: usize = 0;
+    while prefix < n and prefix < m and eq_at(prefix, prefix) {
+        prefix = prefix + 1;
+    }
+    var suffix: usize = 0;
+    while suffix < (n - prefix) and suffix < (m - prefix) and eq_at(n - 1 - suffix, m - 1 - suffix) {
+        suffix = suffix + 1;
+    }
+
+    let mid_n = n - prefix - suffix;
+    let mid_m = m - prefix - suffix;
+    var ops = Vec<EditOp, .A = A, .allocator = alloc>.with_capacity(n + m)!;
+
+    var pi: usize = 0;
+    while pi < prefix {
+        ops.ref.push(EditOp.equal(pi, pi))!;
+        pi = pi + 1;
+    }
+
+    if mid_n == 0 {
         var j: usize = 0;
-        while j < m {
-            ops.ref.push(EditOp.insert(j))!;
+        while j < mid_m {
+            ops.ref.push(EditOp.insert(prefix + j))!;
             j = j + 1;
         }
-        return ops;
-    }
-    if m == 0 {
+    } else if mid_m == 0 {
         var i: usize = 0;
-        while i < n {
-            ops.ref.push(EditOp.delete(i))!;
+        while i < mid_n {
+            ops.ref.push(EditOp.delete(prefix + i))!;
             i = i + 1;
         }
-        return ops;
+    } else {
+        var trace_pool = Vec<usize, .A = A, .allocator = alloc>.new();
+        var trace_starts = Vec<usize, .A = A, .allocator = alloc>.new();
+        let final_d = myers_forward_raw<A, alloc, c>(
+            mid_n,
+            mid_m,
+            prefix,
+            eq_at,
+            trace_pool.ref,
+            trace_starts.ref,
+        )!;
+        var mid_ops = Vec<EditOp, .A = A, .allocator = alloc>.with_capacity(mid_n + mid_m)!;
+        myers_backtrack_raw<A, alloc>(
+            mid_n,
+            mid_m,
+            prefix,
+            final_d,
+            trace_pool.ref,
+            trace_starts.ref,
+            mid_ops.ref,
+        )!;
+        let mcnt = mid_ops.ref.len();
+        var mi: usize = 0;
+        while mi < mcnt {
+            let op = mid_ops.ref.get(mi) match { v? => v, null => break };
+            ops.ref.push(op)!;
+            mi = mi + 1;
+        }
     }
 
-    let max_d = n + m;
-    let v_width = 2 * max_d + 1;
-    let offset = max_d'bitvec.as(i64);
-
-    var v = Vec<usize, .A = A, .allocator = alloc>.with_capacity(v_width)!;
-    var vi: usize = 0;
-    while vi < v_width {
-        v.ref.push(0usize)!;
-        vi = vi + 1;
+    var si: usize = 0;
+    while si < suffix {
+        ops.ref.push(EditOp.equal(n - suffix + si, m - suffix + si))!;
+        si = si + 1;
     }
-
-    -- Compact trace: for each edit distance d, store v[-d ..= d] (length 2*d + 1)
-    var trace_pool = Vec<usize, .A = A, .allocator = alloc>.new();
-    var trace_starts = Vec<usize, .A = A, .allocator = alloc>.new();
-
-    var final_d: usize = 0;
-    var found = false;
-    var d: usize = 0;
-    while d <= max_d and not found {
-        let d_i64 = d'bitvec.as(i64);
-        var k: i64 = -d_i64;
-        while k <= d_i64 {
-            let k_idx = (k + offset)'bitvec.as(usize);
-            var x: usize = 0;
-            if d == 0 {
-                x = 0;
-            } else {
-                let go_down = if k == -d_i64 {
-                    true
-                } else if k == d_i64 {
-                    false
-                } else {
-                    let left_x = v.ref.get(k_idx - 1) match {
-                        val? => val,
-                        null => 0usize,
-                    }
-                    let up_x = v.ref.get(k_idx + 1) match {
-                        val? => val,
-                        null => 0usize,
-                    }
-                    left_x < up_x
-                };
-                if go_down {
-                    x = v.ref.get(k_idx + 1) match {
-                        val? => val,
-                        null => 0usize,
-                    };
-                } else {
-                    let left_x = v.ref.get(k_idx - 1) match {
-                        val? => val,
-                        null => 0usize,
-                    }
-                    x = left_x + 1;
-                }
-            }
-
-            let y_i64 = x'bitvec.as(i64) - k;
-            var y: usize = if y_i64 < 0 { 0usize } else { y_i64'bitvec.as(usize) };
-            while x < n and y < m and eq_at(x, y) {
-                x = x + 1;
-                y = y + 1;
-            }
-            let _ = v.ref.set(k_idx, x);
-            if x >= n and y >= m {
-                found = true;
-                final_d = d;
-                break;
-            }
-            k = k + 2;
-        }
-
-        -- Record snapshot of v[-d ..= d]
-        let snap_start = trace_pool.ref.len();
-        trace_starts.ref.push(snap_start)!;
-        var sk: i64 = -d_i64;
-        while sk <= d_i64 {
-            let s_idx = (sk + offset)'bitvec.as(usize);
-            let sv = v.ref.get(s_idx) match {
-                val? => val,
-                null => 0usize,
-            }
-            trace_pool.ref.push(sv)!;
-            sk = sk + 1;
-        }
-
-        if found {
-            break;
-        }
-        d = d + 1;
-    }
-
-    -- Backtrack from (n, m) down to (0, 0)
-    var x = n;
-    var y = m;
-    var cur_d = final_d;
-    while cur_d > 0 {
-        let prev_d = cur_d - 1;
-        let prev_d_i64 = prev_d'bitvec.as(i64);
-        let cur_d_i64 = cur_d'bitvec.as(i64);
-        let prev_base = trace_starts.ref.get(prev_d) match {
-            val? => val,
-            null => 0usize,
-        }
-        let k = x'bitvec.as(i64) - y'bitvec.as(i64);
-        let go_down = if k == -cur_d_i64 {
-            true
-        } else if k == cur_d_i64 {
-            false
-        } else {
-            let l_pos = prev_base + (k - 1 + prev_d_i64)'bitvec.as(usize);
-            let u_pos = prev_base + (k + 1 + prev_d_i64)'bitvec.as(usize);
-            let left_x = trace_pool.ref.get(l_pos) match {
-                val? => val,
-                null => 0usize,
-            }
-            let up_x = trace_pool.ref.get(u_pos) match {
-                val? => val,
-                null => 0usize,
-            }
-            left_x < up_x
-        };
-
-        let prev_k = if go_down { k + 1 } else { k - 1 };
-        let prev_pos = prev_base + (prev_k + prev_d_i64)'bitvec.as(usize);
-        let prev_x = trace_pool.ref.get(prev_pos) match {
-            val? => val,
-            null => 0usize,
-        }
-        let prev_y_i64 = prev_x'bitvec.as(i64) - prev_k;
-        let prev_y = if prev_y_i64 < 0 { 0usize } else { prev_y_i64'bitvec.as(usize) };
-
-        -- Emit snake (equal diagonal steps) in reverse
-        while x > prev_x and y > prev_y {
-            x = x - 1;
-            y = y - 1;
-            ops.ref.push(EditOp.equal(x, y))!;
-        }
-        -- Emit single edit step
-        if x > prev_x {
-            x = x - 1;
-            ops.ref.push(EditOp.delete(x))!;
-        } else if y > prev_y {
-            y = y - 1;
-            ops.ref.push(EditOp.insert(y))!;
-        }
-        cur_d = prev_d;
-    }
-
-    -- Emit remaining d=0 leading diagonal snake
-    while x > 0 and y > 0 {
-        x = x - 1;
-        y = y - 1;
-        ops.ref.push(EditOp.equal(x, y))!;
-    }
-
-    ops.ref.reverse();
     ops
+}
+
+pub fn diff_hashed_lines_raw(
+    old_addr: usize,
+    old_lines: Slice<HashedLine>,
+    new_addr: usize,
+    new_lines: Slice<HashedLine>,
+) -> !AllocErr Vec<EditOp, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = old_lines.len();
+    let m = new_lines.len();
+    myers_core_raw<A, alloc>(n, m, |i, j| {
+        let a = old_lines.get(i) match {
+            v? => v,
+            null => HashedLine { span: LineSpan.new(0, 0), hash: 0u64 },
+        };
+        let b = new_lines.get(j) match {
+            v? => v,
+            null => HashedLine { span: LineSpan.new(0, 0), hash: 0u64 },
+        };
+        hashed_line_equals(old_addr, a, new_addr, b)
+    })
 }
 
 pub fn diff_lines_raw(
@@ -307,23 +305,14 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    let (old_lines, _) = split_line_spans_raw<A, alloc>(old_text)!;
-    let (new_lines, _) = split_line_spans_raw<A, alloc>(new_text)!;
-    let old_s = old_lines.ref.as_slice();
-    let new_s = new_lines.ref.as_slice();
-    let n = old_s.ref.len();
-    let m = new_s.ref.len();
-    myers_core_raw<A, alloc>(n, m, |i, j| {
-        let a = old_s.ref.get(i) match {
-            v? => v,
-            null => LineSpan { start: 0, end: 0 },
-        }
-        let b = new_s.ref.get(j) match {
-            v? => v,
-            null => LineSpan { start: 0, end: 0 },
-        }
-        span_equals_bytes(old_text, a, new_text, b)
-    })
+    let (old_lines, _) = split_hashed_lines_raw<A, alloc>(old_text)!;
+    let (new_lines, _) = split_hashed_lines_raw<A, alloc>(new_text)!;
+    diff_hashed_lines_raw<A, alloc>(
+        str_raw_addr(old_text),
+        old_lines.ref.as_slice(),
+        str_raw_addr(new_text),
+        new_lines.ref.as_slice(),
+    )
 }
 
 pub fn diff_lines(
@@ -349,16 +338,10 @@ where
 {
     let n = old_text.len();
     let m = new_text.len();
+    let old_addr = str_raw_addr(old_text);
+    let new_addr = str_raw_addr(new_text);
     myers_core_raw<A, alloc>(n, m, |i, j| {
-        let ba = old_text.byte(i.as(u64)) match {
-            v? => v,
-            null => 0u8,
-        }
-        let bb = new_text.byte(j.as(u64)) match {
-            v? => v,
-            null => 1u8,
-        }
-        ba == bb
+        unsafe { read_byte_raw(old_addr, i) == read_byte_raw(new_addr, j) }
     })
 }
 
@@ -390,12 +373,12 @@ where
         let a = old_items.ref.get_ref(i) match {
             p? => p,
             null => return false,
-        }
+        };
         let b = new_items.ref.get_ref(j) match {
             p? => p,
             null => return false,
-        }
-        a.as(Eq).eq(b)
+        };
+        a.eq(b)
     })
 }
 

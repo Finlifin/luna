@@ -1,0 +1,208 @@
+{-
+    Test suite for `toml_cfg`, covering TOML v1.0 tables, arrays of tables,
+    multiline/escaped strings, SIMD wide strings/comments, layered config
+    merging, algebraic effect handlers, and ArenaAllocator.
+-}
+use config.{ConfigErr, ConfigLoad}
+use dom.TomlDoc;
+use errors.TomlErr;
+use layered.LayeredConfig;
+use parser.parse_toml;
+use std.mem.ArenaAllocator;
+use std.prelude.*;
+use types.{TomlView, toml_lookup_node, toml_require_i64, toml_require_node}
+
+fn expect(cond: bool) {
+    assumes cond;
+}
+
+fn fail() -> NoReturn {
+    builtin.control.runtime_abort()
+}
+
+fn str_to_vec(s: str) -> Vec<u8> {
+    var out = Vec<u8>.new();
+    let len = s.byte_length();
+    var i: u64 = 0u64;
+    while i < len {
+        let b = s.byte(i) match { v? => v, null => 0u8 };
+        out.ref.push(b)! { _ => fail() };
+        i = i.wrapping_add(1u64);
+    }
+    out
+}
+
+fn service_effective_port(port_key: Slice<u8>, pool_key: Slice<u8>) -> #toml_require_i64 #toml_lookup_node !ConfigErr i64 {
+    let port = toml_require_i64(port_key)#!;
+    let has_pool = toml_lookup_node(pool_key)# match { _? => true, null => false };
+    if has_pool { port } else { 0i64 }
+}
+
+test toml_tables_dotted_keys_and_primitives {
+    let src = "# Application configuration\ntitle = \"Flurry Service\"\ndebug = true\nmax_conn = 1_000_000\nhex_mask = 0xdead_beef\noct_mode = 0o755\nbin_flags = 0b1101_0110\nratio = 3.1415\nneg_exp = -2.5e-2\na.b.c = 42\n\n[server]\nhost = \"127.0.0.1\"\nport = 8080\ntls = { enabled = true, cert = '/etc/ssl/cert.pem' }\nports = [8000, 8001, 8002,]\n";
+    let doc = parse_toml(src)! { _ => fail() };
+
+    let title = doc.ref.get_str("title") match { s? => s, null => fail() };
+    expect(title == "Flurry Service");
+    expect(doc.ref.get_bool("debug") matches true?);
+    expect(doc.ref.get_i64("max_conn") matches 1000000i64?);
+    expect(doc.ref.get_i64("hex_mask") matches 3735928559i64?);
+    expect(doc.ref.get_i64("oct_mode") matches 493i64?);
+    expect(doc.ref.get_i64("bin_flags") matches 214i64?);
+    expect(doc.ref.get_i64("a.b.c") matches 42i64?);
+
+    let r = doc.ref.get_f64("ratio") match { v? => v, null => fail() };
+    expect(r > 3.14 and r < 3.15);
+    let ne = doc.ref.get_f64("neg_exp") match { v? => v, null => fail() };
+    expect(ne < -0.024 and ne > -0.026);
+
+    let host = doc.ref.get_str("server.host") match { s? => s, null => fail() };
+    expect(host == "127.0.0.1");
+    expect(doc.ref.get_i64("server.port") matches 8080i64?);
+    expect(doc.ref.get_bool("server.tls.enabled") matches true?);
+    let cert = doc.ref.get_str("server.tls.cert") match { s? => s, null => fail() };
+    expect(cert == "/etc/ssl/cert.pem");
+
+    let srv_tbl = doc.ref.get_table("server") match { id? => id, null => fail() };
+    expect(doc.ref.table_len(srv_tbl) matches 4usize?);
+
+    let ports_arr = doc.ref.get_array("server.ports") match { id? => id, null => fail() };
+    expect(doc.ref.array_len(ports_arr) matches 3usize?);
+    expect(doc.ref.get_i64("server.ports.0") matches 8000i64?);
+    expect(doc.ref.get_i64("server.ports.2") matches 8002i64?);
+}
+
+test toml_strings_multiline_and_escapes {
+    let src = "escaped = \"line1\\n\\t\\\"quoted\\\"\\\\\\u0041\"\nliteral = 'C:\\Users\\new\\tab'\nml_basic = \"\"\"\nHello \\\n   World!\"\"\"\nml_literal = '''\nraw \\n line1\nline2'''\n";
+    let doc = parse_toml(src)! { _ => fail() };
+
+    let esc = doc.ref.get_str("escaped") match { s? => s, null => fail() };
+    expect(esc == "line1\n\t\"quoted\"\\A");
+
+    let lit = doc.ref.get_str("literal") match { s? => s, null => fail() };
+    expect(lit == "C:\\Users\\new\\tab");
+
+    let mlb = doc.ref.get_str("ml_basic") match { s? => s, null => fail() };
+    expect(mlb == "Hello World!");
+
+    let mll = doc.ref.get_str("ml_literal") match { s? => s, null => fail() };
+    expect(mll == "raw \\n line1\nline2");
+}
+
+test toml_array_of_tables_and_nested_sections {
+    let src = "[[products]]\nname = \"Hammer\"\nsku = 738594937\n\n[[products]]\n\n[[products]]\nname = \"Nail\"\nsku = 284758393\ncolor = \"gray\"\n";
+    let doc = parse_toml(src)! { _ => fail() };
+
+    let arr = doc.ref.get_array("products") match { id? => id, null => fail() };
+    expect(doc.ref.array_len(arr) matches 3usize?);
+
+    let p0_name = doc.ref.get_str("products.0.name") match { s? => s, null => fail() };
+    expect(p0_name == "Hammer");
+    expect(doc.ref.get_i64("products.0.sku") matches 738594937i64?);
+
+    let p1 = doc.ref.get_table("products.1") match { id? => id, null => fail() };
+    expect(doc.ref.table_len(p1) matches 0usize?);
+
+    let p2_name = doc.ref.get_str("products.2.name") match { s? => s, null => fail() };
+    expect(p2_name == "Nail");
+    let p2_color = doc.ref.get_str("products.2.color") match { s? => s, null => fail() };
+    expect(p2_color == "gray");
+}
+
+test toml_rejects_duplicate_and_malformed {
+    expect(parse_toml("a = 1\na = 2\n") matches error TomlErr.DuplicateKey);
+    expect(parse_toml("[a]\nx = 1\n[a]\ny = 2\n") matches error TomlErr.DuplicateKey);
+    expect(parse_toml("n = 1__000\n") matches error TomlErr.InvalidNumber);
+    expect(parse_toml("n = 100_\n") matches error TomlErr.InvalidNumber);
+    expect(parse_toml("n = 01\n") matches error TomlErr.InvalidNumber);
+}
+
+test toml_layered_config_merge_and_effect_handlers {
+    let default_layer = "[server]\nhost = \"localhost\"\nport = 3000\nprotocol = \"http\"\n[db]\npool = 4\nname = \"app_dev\"\n";
+    let file_layer = "[server]\nhost = \"api.internal\"\nport = 8443\nprotocol = \"https\"\n[db]\npool = 16\n";
+    let override_layer = "[server]\nhost = \"prod.flurry.dev\"\nregion = \"eu-west-1\"\n";
+
+    var layered = LayeredConfig.new();
+    layered.ref.add_layer(default_layer)! { _ => fail() };
+    layered.ref.add_layer(file_layer)! { _ => fail() };
+    layered.ref.add_layer(override_layer)! { _ => fail() };
+    expect(layered.ref.layer_count() == 3usize);
+
+    let h = layered.ref.get_str("server.host") match { s? => s, null => fail() };
+    expect(h == "prod.flurry.dev");
+    expect(layered.ref.get_i64("server.port") matches 8443i64?);
+    expect(layered.ref.get_i64("db.pool") matches 16i64?);
+    let db_name = layered.ref.get_str("db.name") match { s? => s, null => fail() };
+    expect(db_name == "app_dev");
+
+    let req_host = layered.ref.require_str("server.host")! { _ => fail() };
+    expect(req_host == "prod.flurry.dev");
+    expect(layered.ref.require_str("server.missing") matches error ConfigErr.KeyNotFound);
+    expect(layered.ref.require_str("server.port") matches error ConfigErr.TypeMismatch);
+
+    let port_key = str_to_vec("server.port");
+    let pool_key = str_to_vec("db.pool");
+    let doc_p = layered.ref.doc_ref();
+    let view = TomlView.from_slices(
+        doc_p.nodes_slice(),
+        doc_p.raw_bytes_slice(),
+        doc_p.tables_slice(),
+        doc_p.table_entries_slice(),
+        doc_p.arrays_slice(),
+        doc_p.array_items_slice(),
+        doc_p.root_id(),
+    );
+    let effective_port = service_effective_port(port_key.ref.as_slice(), pool_key.ref.as_slice())# {
+        toml_require_i64(path) => view.require_i64_bytes(path),
+        toml_lookup_node(path) => view.resolve_path_bytes(path),
+    }! { _ => fail() };
+    expect(effective_port == 8443i64);
+
+    let missing_key = str_to_vec("server.nonexistent");
+    let host_key = str_to_vec("server.host");
+    let miss_res: !ConfigErr i64 = (toml_require_i64(missing_key.ref.as_slice())#) # {
+        toml_require_i64(path) => view.require_i64_bytes(path),
+    };
+    expect(miss_res matches error ConfigErr.KeyNotFound);
+
+    let bad_type_res: !ConfigErr i64 = (toml_require_i64(host_key.ref.as_slice())#) # {
+        toml_require_i64(path) => view.require_i64_bytes(path),
+    };
+    expect(bad_type_res matches error ConfigErr.TypeMismatch);
+
+    let host_node = (toml_require_node(host_key.ref.as_slice())#) # {
+        toml_require_node(path) => view.require_node_bytes(path),
+    }! { _ => fail() };
+    let resolved_host = layered.ref.node_as_str(host_node) match { s? => s, null => fail() };
+    expect(resolved_host == "prod.flurry.dev");
+}
+
+test toml_tier2_config_load_and_arena_allocator {
+    let raw = str_to_vec("[app]\nname = \"luna\"\nworkers = 8\n");
+    let loaded = TomlDoc.as(ConfigLoad<.toml>).load_config(raw.ref.as_slice())! { _ => fail() };
+    let name = loaded.ref.get_str("app.name") match { s? => s, null => fail() };
+    expect(name == "luna");
+    expect(loaded.ref.get_i64("app.workers") matches 8i64?);
+
+    var arena = ArenaAllocator.new();
+    var arena_cfg = LayeredConfig<.A = ArenaAllocator, .allocator = arena.ref>.new()! { _ => fail() };
+    arena_cfg.ref.add_layer("[x]\nval = \"arena_ok\"\nnum = 99\n")! { _ => fail() };
+    let av = arena_cfg.ref.get_str("x.val") match { s? => s, null => fail() };
+    expect(av == "arena_ok");
+    expect(arena_cfg.ref.get_i64("x.num") matches 99i64?);
+    expect(arena.ref.total_allocated() > 0usize);
+}
+
+test toml_simd_wide_strings_comments_and_underscored_floats {
+    let src = "# A very long comment spanning well past 64 bytes to exercise SIMD memchr newline skipping: 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\nwide_basic = \"clean_basic_string_0123456789_0123456789_0123456789_0123456789_0123456789_end\"\nwide_lit = 'clean_literal_0123456789_0123456789_0123456789_0123456789_0123456789_end'\nwide_esc = \"prefix_0123456789_0123456789_0123456789_0123456789_\\n_suffix_0123456789\"\npi_us = 3_1.41_59e-1\n";
+    let doc = parse_toml(src)! { _ => fail() };
+
+    let wb = doc.ref.get_str("wide_basic") match { s? => s, null => fail() };
+    expect(wb == "clean_basic_string_0123456789_0123456789_0123456789_0123456789_0123456789_end");
+    let wl = doc.ref.get_str("wide_lit") match { s? => s, null => fail() };
+    expect(wl == "clean_literal_0123456789_0123456789_0123456789_0123456789_0123456789_end");
+    let we = doc.ref.get_str("wide_esc") match { s? => s, null => fail() };
+    expect(we == "prefix_0123456789_0123456789_0123456789_0123456789_\n_suffix_0123456789");
+    let pf = doc.ref.get_f64("pi_us") match { v? => v, null => fail() };
+    expect(pf > 3.141 and pf < 3.142);
+}

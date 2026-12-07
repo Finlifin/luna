@@ -1,622 +1,40 @@
-use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use comparator.{CompOp, Comparator, ComparatorSet};
 use errors.SemVerErr;
-use version.{
-    Version,
-    VersionRef,
-    compare_prerelease,
-    compare_semver_parts,
-    parse_u64_strict,
-    slice_str,
-    str_byte_at,
-    validate_build,
-    validate_prerelease,
-};
+use scanner.{byte_or_zero, slice_str, trim_ascii_range};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id};
+use std.prelude.*;
+use version.{Version, VersionRef};
 
-pub enum CompOp {
-    exact,
-    greater,
-    greater_eq,
-    less,
-    less_eq,
-    tilde,
-    caret,
-    wildcard,
-}
+pub use comparator.{CompOp, Comparator, ComparatorSet};
 
-derive Copy, Clone, Eq, Debug for CompOp;
-
-pub struct Comparator
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
-{
-    op: CompOp,
-    major: u64,
-    minor: ?u64,
-    patch: ?u64,
-    pre: String<.A = A, .allocator = allocator>,
-    is_any: bool,
-}
-
-pure fn is_ws(b: u8) -> bool {
-    b == 32 or b == 9 or b == 10 or b == 13
-}
-
-pure fn trim_ascii_range(s: str, start: usize, end: usize) -> Tuple<usize, usize> {
-    var lo = start;
-    var hi = end;
-    while lo < hi {
-        let b = str_byte_at(s, lo) match {
-            v? => v,
-            null => break,
-        }
-        if not is_ws(b) {
-            break;
-        }
-        lo = lo + 1;
-    }
-    while hi > lo {
-        let b = str_byte_at(s, hi - 1) match {
-            v? => v,
-            null => break,
-        }
-        if not is_ws(b) {
-            break;
-        }
-        hi = hi - 1;
-    }
-    (lo, hi)
-}
-
-pure fn is_wildcard_token(s: str) -> bool {
-    if s.byte_length() != 1u64 {
-        return false;
-    }
-    let b = s.byte(0u64) match {
-        v? => v,
-        null => return false,
-    }
-    b == 42 or b == 120 or b == 88
-}
-
-pure fn lt_triple(v: VersionRef, maj: u64, min: u64, pat: u64) -> bool {
-    if v.major() != maj {
-        return v.major() < maj;
-    }
-    if v.minor() != min {
-        return v.minor() < min;
-    }
-    v.patch() < pat
-}
-
-pure fn ge_triple(v: VersionRef, maj: u64, min: u64, pat: u64) -> bool {
-    not lt_triple(v, maj, min, pat)
-}
-
-impl Comparator<.A = A, .allocator = alloc>
+fn parse_clause_raw(
+    input: str,
+    clause_start: usize,
+    clause_end: usize,
+) -> ![AllocErr, SemVerErr] ComparatorSet<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn op(*self) -> CompOp {
-        self.op.*
+    let (c_lo, c_hi) = trim_ascii_range(input, clause_start, clause_end);
+    if c_lo >= c_hi {
+        return error SemVerErr.EmptyRequirement;
     }
-
-    pub fn major(*self) -> u64 {
-        self.major.*
+    var comps = Vec<Comparator<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
+    var comp_start = c_lo;
+    var j = c_lo;
+    while j <= c_hi {
+        let at_comma = j == c_hi or byte_or_zero(input, j.as(u64)) == 44;
+        if at_comma {
+            let comp_str = slice_str(input, comp_start, j);
+            let comp = Comparator<.A = A, .allocator = alloc>.parse_raw(comp_str)!;
+            comps.ref.push(comp)!;
+            comp_start = j + 1;
+        }
+        j = j + 1;
     }
-
-    pub fn minor(*self) -> ?u64 {
-        self.minor.*
-    }
-
-    pub fn patch(*self) -> ?u64 {
-        self.patch.*
-    }
-
-    pub fn is_any(*self) -> bool {
-        self.is_any.*
-    }
-
-    pub fn has_prerelease_for(*self, v: VersionRef) -> bool {
-        if self.pre.len() == 0 {
-            return false;
-        }
-        let min_v = self.minor.* match {
-            m? => m,
-            null => 0u64,
-        }
-        let pat_v = self.patch.* match {
-            p? => p,
-            null => 0u64,
-        }
-        v.major() == self.major.* and v.minor() == min_v and v.patch() == pat_v
-    }
-
-    pub fn matches_version_raw(*self, v: VersionRef) -> bool {
-        if self.is_any.* {
-            return true;
-        }
-        let maj = self.major.*;
-        let min_opt = self.minor.*;
-        let pat_opt = self.patch.*;
-        let pre = self.pre.as_str();
-        let min_val = min_opt match {
-            m? => m,
-            null => 0u64,
-        }
-        let pat_val = pat_opt match {
-            p? => p,
-            null => 0u64,
-        }
-
-        self.op.* match {
-            .wildcard => {
-                min_opt match {
-                    null => v.major() == maj,
-                    m? => v.major() == maj and v.minor() == m,
-                }
-            },
-            .exact => {
-                min_opt match {
-                    null => v.major() == maj,
-                    m? => pat_opt match {
-                        null => v.major() == maj and v.minor() == m,
-                        p? => {
-                            compare_semver_parts(
-                                v.major(),
-                                v.minor(),
-                                v.patch(),
-                                v.prerelease(),
-                                maj,
-                                m,
-                                p,
-                                pre,
-                            ) match {
-                                .equal => true,
-                                _ => false,
-                            }
-                        },
-                    },
-                }
-            },
-            .greater => {
-                min_opt match {
-                    null => v.major() > maj,
-                    m? => pat_opt match {
-                        null => v.major() > maj or (v.major() == maj and v.minor() > m),
-                        p? => {
-                            compare_semver_parts(
-                                v.major(),
-                                v.minor(),
-                                v.patch(),
-                                v.prerelease(),
-                                maj,
-                                m,
-                                p,
-                                pre,
-                            ) match {
-                                .greater => true,
-                                _ => false,
-                            }
-                        },
-                    },
-                }
-            },
-            .greater_eq => {
-                compare_semver_parts(
-                    v.major(),
-                    v.minor(),
-                    v.patch(),
-                    v.prerelease(),
-                    maj,
-                    min_val,
-                    pat_val,
-                    pre,
-                ) match {
-                    .less => false,
-                    _ => true,
-                }
-            },
-            .less => {
-                if pre.len() == 0 {
-                    lt_triple(v, maj, min_val, pat_val)
-                } else {
-                    compare_semver_parts(
-                        v.major(),
-                        v.minor(),
-                        v.patch(),
-                        v.prerelease(),
-                        maj,
-                        min_val,
-                        pat_val,
-                        pre,
-                    ) match {
-                        .less => true,
-                        _ => false,
-                    }
-                }
-            },
-            .less_eq => {
-                min_opt match {
-                    null => v.major() <= maj,
-                    m? => pat_opt match {
-                        null => v.major() < maj or (v.major() == maj and v.minor() <= m),
-                        p? => {
-                            compare_semver_parts(
-                                v.major(),
-                                v.minor(),
-                                v.patch(),
-                                v.prerelease(),
-                                maj,
-                                m,
-                                p,
-                                pre,
-                            ) match {
-                                .greater => false,
-                                _ => true,
-                            }
-                        },
-                    },
-                }
-            },
-            .tilde => {
-                let lower_ok = compare_semver_parts(
-                    v.major(),
-                    v.minor(),
-                    v.patch(),
-                    v.prerelease(),
-                    maj,
-                    min_val,
-                    pat_val,
-                    pre,
-                ) match {
-                    .less => false,
-                    _ => true,
-                }
-                if not lower_ok {
-                    return false;
-                }
-                min_opt match {
-                    null => v.major() == maj,
-                    m? => v.major() == maj and v.minor() == m,
-                }
-            },
-            .caret => {
-                let lower_ok = compare_semver_parts(
-                    v.major(),
-                    v.minor(),
-                    v.patch(),
-                    v.prerelease(),
-                    maj,
-                    min_val,
-                    pat_val,
-                    pre,
-                ) match {
-                    .less => false,
-                    _ => true,
-                }
-                if not lower_ok {
-                    return false;
-                }
-                if maj > 0 {
-                    v.major() == maj
-                } else {
-                    min_opt match {
-                        null => v.major() == 0,
-                        m? => {
-                            if m > 0 {
-                                v.major() == 0 and v.minor() == m
-                            } else {
-                                pat_opt match {
-                                    null => v.major() == 0 and v.minor() == 0,
-                                    p? => v.major() == 0 and v.minor() == 0 and v.patch() == p,
-                                }
-                            }
-                        },
-                    }
-                }
-            },
-        }
-    }
-
-    pub fn parse_raw(input: str) -> ![AllocErr, SemVerErr] Self {
-        let len = input.len();
-        let (start, end) = trim_ascii_range(input, 0, len);
-        if start >= end {
-            return error SemVerErr.InvalidComparator;
-        }
-        let trimmed = slice_str(input, start, end);
-        let tlen = trimmed.len();
-        let b0 = str_byte_at(trimmed, 0) match {
-            v? => v,
-            null => return error SemVerErr.InvalidComparator,
-        }
-        let b1 = if tlen >= 2 {
-            str_byte_at(trimmed, 1) match {
-                v? => v,
-                null => 0u8,
-            }
-        } else {
-            0u8
-        }
-
-        var op: CompOp = CompOp.exact;
-        var rest_start: usize = 0;
-        var explicit_op = false;
-
-        if b0 == 62 and b1 == 61 {
-            -- '>='
-            op = CompOp.greater_eq;
-            rest_start = 2;
-            explicit_op = true;
-        } else if b0 == 60 and b1 == 61 {
-            -- '<='
-            op = CompOp.less_eq;
-            rest_start = 2;
-            explicit_op = true;
-        } else if b0 == 62 {
-            -- '>'
-            op = CompOp.greater;
-            rest_start = 1;
-            explicit_op = true;
-        } else if b0 == 60 {
-            -- '<'
-            op = CompOp.less;
-            rest_start = 1;
-            explicit_op = true;
-        } else if b0 == 61 {
-            -- '='
-            op = CompOp.exact;
-            rest_start = 1;
-            explicit_op = true;
-        } else if b0 == 94 {
-            -- '^'
-            op = CompOp.caret;
-            rest_start = 1;
-            explicit_op = true;
-        } else if b0 == 126 {
-            -- '~'
-            op = CompOp.tilde;
-            rest_start = 1;
-            explicit_op = true;
-        }
-
-        let (vstart, vend) = trim_ascii_range(trimmed, rest_start, tlen);
-        if vstart >= vend {
-            return error SemVerErr.InvalidComparator;
-        }
-        var ver_str = slice_str(trimmed, vstart, vend);
-        -- Optional leading 'v' or 'V'
-        if ver_str.len() > 1 {
-            let vb0 = str_byte_at(ver_str, 0) match {
-                v? => v,
-                null => 0u8,
-            }
-            if vb0 == 118 or vb0 == 86 {
-                ver_str = slice_str(ver_str, 1, ver_str.len());
-            }
-        }
-
-        if is_wildcard_token(ver_str) {
-            if explicit_op {
-                return error SemVerErr.InvalidWildcard;
-            }
-            let empty_pre = String<.A = A, .allocator = alloc>.new();
-            return Comparator<.A = A, .allocator = alloc> {
-                op: CompOp.wildcard,
-                major: 0,
-                minor: null,
-                patch: null,
-                pre: empty_pre,
-                is_any: true,
-            };
-        }
-
-        -- Split off optional -pre and +build
-        let vlen = ver_str.len();
-        var core_end = vlen;
-        var i: usize = 0;
-        while i < vlen {
-            let b = str_byte_at(ver_str, i) match {
-                v? => v,
-                null => break,
-            }
-            if b == 45 or b == 43 {
-                core_end = i;
-                break;
-            }
-            i = i + 1;
-        }
-        let core_part = slice_str(ver_str, 0, core_end);
-        var pre_slice: str = "";
-        var cur = core_end;
-        if cur < vlen {
-            let sep = str_byte_at(ver_str, cur) match {
-                v? => v,
-                null => 0u8,
-            }
-            if sep == 45 {
-                let pre_start = cur + 1;
-                var pre_end = pre_start;
-                while pre_end < vlen {
-                    let b = str_byte_at(ver_str, pre_end) match {
-                        v? => v,
-                        null => break,
-                    }
-                    if b == 43 {
-                        break;
-                    }
-                    pre_end = pre_end + 1;
-                }
-                pre_slice = slice_str(ver_str, pre_start, pre_end);
-                validate_prerelease(pre_slice)!;
-                cur = pre_end;
-            }
-        }
-        if cur < vlen {
-            let sep = str_byte_at(ver_str, cur) match {
-                v? => v,
-                null => 0u8,
-            }
-            if sep == 43 {
-                let build_slice = slice_str(ver_str, cur + 1, vlen);
-                validate_build(build_slice)!;
-            } else {
-                return error SemVerErr.InvalidComparator;
-            }
-        }
-
-        -- Parse core_part: major[.minor[.patch]]
-        let clen = core_part.len();
-        if clen == 0 {
-            return error SemVerErr.InvalidComparator;
-        }
-        var d1 = clen;
-        var d2 = clen;
-        var dot_count: usize = 0;
-        var k: usize = 0;
-        while k < clen {
-            let b = str_byte_at(core_part, k) match {
-                v? => v,
-                null => break,
-            }
-            if b == 46 {
-                dot_count = dot_count + 1;
-                if dot_count == 1 {
-                    d1 = k;
-                } else if dot_count == 2 {
-                    d2 = k;
-                } else {
-                    return error SemVerErr.InvalidComparator;
-                }
-            }
-            k = k + 1;
-        }
-
-        let maj_str = slice_str(core_part, 0, d1);
-        if is_wildcard_token(maj_str) {
-            return error SemVerErr.InvalidWildcard;
-        }
-        let major_num = parse_u64_strict(maj_str)!;
-
-        var minor_opt: ?u64 = null;
-        var patch_opt: ?u64 = null;
-        var saw_wildcard = false;
-
-        if dot_count >= 1 {
-            let min_str = slice_str(core_part, d1 + 1, d2);
-            if is_wildcard_token(min_str) {
-                saw_wildcard = true;
-                if dot_count >= 2 {
-                    let pat_str = slice_str(core_part, d2 + 1, clen);
-                    if not is_wildcard_token(pat_str) {
-                        return error SemVerErr.InvalidWildcard;
-                    }
-                }
-            } else {
-                let min_v = parse_u64_strict(min_str)!;
-                minor_opt = min_v;
-                if dot_count == 2 {
-                    let pat_str = slice_str(core_part, d2 + 1, clen);
-                    if is_wildcard_token(pat_str) {
-                        saw_wildcard = true;
-                    } else {
-                        let pat_v = parse_u64_strict(pat_str)!;
-                        patch_opt = pat_v;
-                    }
-                }
-            }
-        }
-
-        if saw_wildcard {
-            if pre_slice.len() > 0 {
-                return error SemVerErr.InvalidWildcard;
-            }
-            if not explicit_op {
-                op = CompOp.wildcard;
-            } else {
-                op match {
-                    .exact => { op = CompOp.wildcard; },
-                    .caret => {},
-                    .tilde => {},
-                    _ => return error SemVerErr.InvalidWildcard,
-                }
-            }
-        } else if pre_slice.len() > 0 {
-            let has_patch = patch_opt match {
-                _? => true,
-                null => false,
-            }
-            if not has_patch {
-                return error SemVerErr.InvalidPrerelease;
-            }
-        }
-
-        let pre_owned = String<.A = A, .allocator = alloc>.from_str(pre_slice)!;
-        Comparator<.A = A, .allocator = alloc> {
-            op: op,
-            major: major_num,
-            minor: minor_opt,
-            patch: patch_opt,
-            pre: pre_owned,
-            is_any: false,
-        }
-    }
-}
-
-pub struct ComparatorSet
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
-{
-    comparators: Vec<Comparator<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
-}
-
-impl ComparatorSet<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    pub fn len(*self) -> usize {
-        self.comparators.len()
-    }
-
-    pub fn matches_ref(
-        *self,
-        v: VersionRef,
-        .include_prerelease: bool = false,
-    ) -> bool {
-        let count = self.comparators.len();
-        if count == 0 {
-            return false;
-        }
-        let slice = self.comparators.as_slice();
-        var i: usize = 0;
-        var has_pre_match = false;
-        while i < count {
-            let comp = slice.get_ref(i) match {
-                p? => p,
-                null => return false,
-            }
-            if not comp.matches_version_raw(v) {
-                return false;
-            }
-            if comp.has_prerelease_for(v) {
-                has_pre_match = true;
-            }
-            i = i + 1;
-        }
-        if v.is_prerelease() and not include_prerelease and not has_pre_match {
-            return false;
-        }
-        true
-    }
+    ComparatorSet<.A = A, .allocator = alloc> { comparators: comps }
 }
 
 pub struct VersionReq
@@ -635,66 +53,28 @@ where
     quote alloc: lift *A,
 {
     fn parse_impl(input: str) -> ![AllocErr, SemVerErr] Self {
-        let len = input.len();
-        let (start, end) = trim_ascii_range(input, 0, len);
+        let (start, end) = trim_ascii_range(input, 0, input.len());
         if start >= end {
             return error SemVerErr.EmptyRequirement;
         }
-
         var clauses = Vec<ComparatorSet<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
         var clause_start = start;
         var i = start;
         while i <= end {
-            let is_or = if i + 1 < end {
-                let b0 = str_byte_at(input, i) match {
-                    v? => v,
-                    null => 0u8,
-                }
-                let b1 = str_byte_at(input, i + 1) match {
-                    v? => v,
-                    null => 0u8,
-                }
-                b0 == 124 and b1 == 124
-            } else {
-                false
-            }
-            if is_or or i == end {
-                let (c_lo, c_hi) = trim_ascii_range(input, clause_start, i);
-                if c_lo >= c_hi {
-                    return error SemVerErr.EmptyRequirement;
-                }
-                var comps = Vec<Comparator<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
-                var comp_start = c_lo;
-                var j = c_lo;
-                while j <= c_hi {
-                    let is_comma = if j < c_hi {
-                        str_byte_at(input, j) match {
-                            v? => v == 44,
-                            null => false,
-                        }
-                    } else {
-                        true
-                    }
-                    if is_comma {
-                        let comp_str = slice_str(input, comp_start, j);
-                        let comp = Comparator<.A = A, .allocator = alloc>.parse_raw(comp_str)!;
-                        comps.ref.push(comp)!;
-                        comp_start = j + 1;
-                    }
-                    j = j + 1;
-                }
-                clauses.ref.push(ComparatorSet<.A = A, .allocator = alloc> {
-                    comparators: comps,
-                })!;
-                if is_or {
-                    i = i + 2;
-                    clause_start = i;
-                } else {
-                    break;
-                }
-            } else {
+            let is_or = i + 1 < end
+                and byte_or_zero(input, i.as(u64)) == 124
+                and byte_or_zero(input, (i + 1).as(u64)) == 124;
+            if not is_or and i < end {
                 i = i + 1;
+                continue;
             }
+            let clause = parse_clause_raw<A, alloc>(input, clause_start, i)!;
+            clauses.ref.push(clause)!;
+            if not is_or {
+                break;
+            }
+            i = i + 2;
+            clause_start = i;
         }
         VersionReq<.A = A, .allocator = alloc> { clauses: clauses }
     }
@@ -726,7 +106,7 @@ where
             let clause = slice.get_ref(i) match {
                 p? => p,
                 null => break,
-            }
+            };
             if clause.matches_ref(v, .include_prerelease = include_prerelease) {
                 return true;
             }

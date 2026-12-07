@@ -4,6 +4,14 @@
     atop `lang.flurry.cli`.
 -}
 
+use args;
+use help;
+use matched;
+use parse_cmd;
+use parse_flags;
+use schema;
+use tests;
+
 pub use schema.{
     ArgSpec,
     CliBool,
@@ -17,18 +25,7 @@ pub use schema.{
     parse_i64_strict,
     parse_u64_strict,
 };
-pub use parser.{
-    ArgBinding,
-    ArgSpan,
-    ArgvList,
-    CommandMatch,
-    ParsedMatches,
-    parse_argv,
-    parse_cmdline,
-};
-pub use help.{
-    render_help,
-    render_help_string,
-};
-
-use tests;
+pub use args.{ArgSpan, ArgvList};
+pub use matched.{ArgBinding, CommandMatch, ParsedMatches};
+pub use parse_cmd.{parse_argv, parse_cmdline};
+pub use help.{render_help, render_help_string};

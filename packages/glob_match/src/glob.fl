@@ -1,575 +1,164 @@
-use std.prelude.*;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use brace.expand_braces_raw;
+use byte_class.{
+    ByteClass,
+    bytes_eq_raw,
+    has_slash_in_range,
+    read_byte_raw,
+    slice_u8_addr,
+    str_raw_addr,
+};
 use errors.GlobErr;
+use glob_compile.{BranchFastKind, CompiledBranch, GlobToken, compile_single_branch};
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc};
+use std.prelude.*;
 
-pub const MAX_BRACE_EXPANSIONS: usize = 1024;
+pub use brace.{MAX_BRACE_EXPANSIONS, expand_braces};
+pub use byte_class.ByteClass;
 
--- ── 256-bit ByteClass ────────────────────────────────────────────────────────
-
-pure fn bor(a: u64, b: u64) -> u64 {
+pure fn bor64(a: u64, b: u64) -> u64 {
     (a'bitvec or b'bitvec).as(u64)
 }
 
-pure fn band(a: u64, b: u64) -> u64 {
+pure fn band64(a: u64, b: u64) -> u64 {
     (a'bitvec and b'bitvec).as(u64)
 }
 
-pure fn bnot(a: u64) -> u64 {
-    (not a'bitvec).as(u64)
-}
+-- ── Zero-Allocation Fast Paths & Register-Only Bitmask DP ────────────────────
 
-pub struct ByteClass {
-    w0: u64,
-    w1: u64,
-    w2: u64,
-    w3: u64,
-}
-
-derive Copy, Clone, Eq, Debug for ByteClass;
-
-impl ByteClass {
-    pub pure fn empty() -> Self {
-        ByteClass { w0: 0, w1: 0, w2: 0, w3: 0 }
-    }
-
-    pub pure fn set_byte(self, b: u8) -> Self {
-        let word = b / 64;
-        let mask = 1u64.wrapping_shl((b % 64).as(u32));
-        if word == 0 {
-            ByteClass { w0: bor(self.w0, mask), w1: self.w1, w2: self.w2, w3: self.w3 }
-        } else if word == 1 {
-            ByteClass { w0: self.w0, w1: bor(self.w1, mask), w2: self.w2, w3: self.w3 }
-        } else if word == 2 {
-            ByteClass { w0: self.w0, w1: self.w1, w2: bor(self.w2, mask), w3: self.w3 }
-        } else {
-            ByteClass { w0: self.w0, w1: self.w1, w2: self.w2, w3: bor(self.w3, mask) }
-        }
-    }
-
-    pub pure fn clear_byte(self, b: u8) -> Self {
-        let word = b / 64;
-        let mask = bnot(1u64.wrapping_shl((b % 64).as(u32)));
-        if word == 0 {
-            ByteClass { w0: band(self.w0, mask), w1: self.w1, w2: self.w2, w3: self.w3 }
-        } else if word == 1 {
-            ByteClass { w0: self.w0, w1: band(self.w1, mask), w2: self.w2, w3: self.w3 }
-        } else if word == 2 {
-            ByteClass { w0: self.w0, w1: self.w1, w2: band(self.w2, mask), w3: self.w3 }
-        } else {
-            ByteClass { w0: self.w0, w1: self.w1, w2: self.w2, w3: band(self.w3, mask) }
-        }
-    }
-
-    pub pure fn set_range(self, lo: u8, hi: u8) -> Self {
-        var cur = self;
-        var b = lo.as(u32);
-        let end = hi.as(u32);
-        while b <= end {
-            cur = cur.set_byte(b'bitvec[0..8].as(u8));
-            b = b + 1;
-        }
-        cur
-    }
-
-    pub pure fn invert(self) -> Self {
-        ByteClass {
-            w0: bnot(self.w0),
-            w1: bnot(self.w1),
-            w2: bnot(self.w2),
-            w3: bnot(self.w3),
-        }
-    }
-
-    pub pure fn contains(self, b: u8) -> bool {
-        let word = b / 64;
-        let mask = 1u64.wrapping_shl((b % 64).as(u32));
-        let w = if word == 0 {
-            self.w0
-        } else if word == 1 {
-            self.w1
-        } else if word == 2 {
-            self.w2
-        } else {
-            self.w3
-        }
-        band(w, mask) != 0
+fn match_fast_branch(
+    kind: BranchFastKind,
+    text_addr: usize,
+    n: usize,
+    pref_addr: usize,
+    pref_len: usize,
+    suf_addr: usize,
+    suf_len: usize,
+) -> bool {
+    kind match {
+        .exact => n == pref_len and unsafe { bytes_eq_raw(text_addr, pref_addr, pref_len) },
+        .prefix_star => {
+            if n < pref_len or not unsafe { bytes_eq_raw(text_addr, pref_addr, pref_len) } {
+                return false;
+            }
+            not has_slash_in_range(text_addr, pref_len, n)
+        },
+        .prefix_globstar => n >= pref_len and unsafe { bytes_eq_raw(text_addr, pref_addr, pref_len) },
+        .star_suffix => {
+            if n < suf_len {
+                return false;
+            }
+            let tail_start = n - suf_len;
+            if not unsafe { bytes_eq_raw(text_addr.wrapping_add(tail_start), suf_addr, suf_len) } {
+                return false;
+            }
+            not has_slash_in_range(text_addr, 0, tail_start)
+        },
+        .globstar_star_suffix => {
+            n >= suf_len and unsafe { bytes_eq_raw(text_addr.wrapping_add(n - suf_len), suf_addr, suf_len) }
+        },
+        .globstar_exact_tail => {
+            if n < suf_len {
+                return false;
+            }
+            let tail_start = n - suf_len;
+            if not unsafe { bytes_eq_raw(text_addr.wrapping_add(tail_start), suf_addr, suf_len) } {
+                return false;
+            }
+            tail_start == 0 or unsafe { read_byte_raw(text_addr, tail_start - 1) } == 47
+        },
+        .general => false,
     }
 }
 
--- ── Nested Brace Expander {a,b,{c,d}} ────────────────────────────────────────
-
-struct BraceSpan {
-    open_idx: usize,
-    close_idx: usize,
-}
-
-derive Copy, Clone, Eq for BraceSpan;
-
-fn find_first_outer_brace(s: str) -> !GlobErr ?BraceSpan {
-    let len = s.len();
-    var i: usize = 0;
-    var in_bracket = false;
-    var depth: usize = 0;
-    var open_pos: usize = 0;
-
-    while i < len {
-        let b = s.byte(i.as(u64)) match {
-            v? => v,
-            null => break,
-        }
-        if b == 92 {
-            -- Escape skips next byte
-            if i + 1 >= len {
-                return error GlobErr.TrailingEscape;
-            }
-            i = i + 2;
-            continue;
-        }
-        if in_bracket {
-            if b == 93 {
-                in_bracket = false;
-            }
-            i = i + 1;
-            continue;
-        }
-        if b == 91 {
-            in_bracket = true;
-            i = i + 1;
-            if i < len {
-                let nb = s.byte(i.as(u64)) match {
-                    v? => v,
-                    null => 0u8,
-                }
-                if nb == 33 or nb == 94 {
-                    i = i + 1;
-                }
-                if i < len {
-                    let nb2 = s.byte(i.as(u64)) match {
-                        v? => v,
-                        null => 0u8,
-                    }
-                    if nb2 == 93 {
-                        i = i + 1;
-                    }
-                }
-            }
-            continue;
-        }
-        if b == 123 {
-            -- '{'
-            if depth == 0 {
-                open_pos = i;
-            }
-            depth = depth + 1;
-        } else if b == 125 {
-            -- '}'
-            if depth == 0 {
-                return error GlobErr.UnmatchedBrace;
-            }
-            depth = depth - 1;
-            if depth == 0 {
-                return BraceSpan {
-                    open_idx: open_pos,
-                    close_idx: i,
-                };
-            }
-        }
-        i = i + 1;
-    }
-    if depth > 0 {
-        return error GlobErr.UnclosedBrace;
-    }
-    null
-}
-
-struct AltSpan {
-    start: usize,
-    end: usize,
-}
-
-derive Copy, Clone, Eq for AltSpan;
-
-fn split_top_level_alts(
-    s: str,
-    inner_start: usize,
-    inner_end: usize,
-) -> ![AllocErr, GlobErr] Vec<AltSpan, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    var alts = Vec<AltSpan, .A = A, .allocator = alloc>.new();
-    var seg_start = inner_start;
-    var i = inner_start;
-    var depth: usize = 0;
-    var in_bracket = false;
-
-    while i < inner_end {
-        let b = s.byte(i.as(u64)) match {
-            v? => v,
-            null => break,
-        }
-        if b == 92 {
-            if i + 1 >= inner_end {
-                return error GlobErr.TrailingEscape;
-            }
-            i = i + 2;
-            continue;
-        }
-        if in_bracket {
-            if b == 93 {
-                in_bracket = false;
-            }
-            i = i + 1;
-            continue;
-        }
-        if b == 91 {
-            in_bracket = true;
-            i = i + 1;
-            continue;
-        }
-        if b == 123 {
-            depth = depth + 1;
-        } else if b == 125 {
-            if depth == 0 {
-                return error GlobErr.UnmatchedBrace;
-            }
-            depth = depth - 1;
-        } else if b == 44 and depth == 0 {
-            alts.ref.push(AltSpan {
-                start: seg_start,
-                end: i,
-            })!;
-            seg_start = i + 1;
-        }
-        i = i + 1;
-    }
-    if depth > 0 {
-        return error GlobErr.UnclosedBrace;
-    }
-    alts.ref.push(AltSpan {
-        start: seg_start,
-        end: inner_end,
-    })!;
-    alts
-}
-
-fn expand_braces_raw(
-    pattern: str,
-) -> ![AllocErr, GlobErr] Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    var queue = Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
-    var out = Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
-    let initial = String<.A = A, .allocator = alloc>.from_str(pattern)!;
-    queue.ref.push(initial)!;
-
+pure fn close_epsilon_u64(mask: u64, eps1: u64, eps2: u64) -> u64 {
+    var cur = mask;
     while true {
-        let cur_opt = queue.ref.pop();
-        cur_opt match {
-            null => break,
-            cur? => {
-                let cur_str = cur.ref.as_str();
-                let span_opt = find_first_outer_brace(cur_str)!;
-                span_opt match {
-                    null => {
-                        if out.ref.len() >= MAX_BRACE_EXPANSIONS {
-                            return error GlobErr.TooManyExpansions;
-                        }
-                        out.ref.push(cur)!;
-                    },
-                    span? => {
-                        let alts = split_top_level_alts<A, alloc>(
-                            cur_str,
-                            span.open_idx + 1,
-                            span.close_idx,
-                        )!;
-                        let prefix = cur_str.slice(0u64, span.open_idx.as(u64)) match {
-                            p? => p,
-                            null => "",
-                        }
-                        let suffix = cur_str.slice(
-                            (span.close_idx + 1).as(u64),
-                            cur_str.byte_length(),
-                        ) match {
-                            p? => p,
-                            null => "",
-                        }
-                        -- Push in reverse so pop() preserves left-to-right expansion order
-                        var idx = alts.ref.len();
-                        while idx > 0 {
-                            idx = idx - 1;
-                            if queue.ref.len() + out.ref.len() >= MAX_BRACE_EXPANSIONS {
-                                return error GlobErr.TooManyExpansions;
-                            }
-                            let alt = alts.ref.get(idx) match {
-                                a? => a,
-                                null => break,
-                            }
-                            let alt_str = cur_str.slice(
-                                alt.start.as(u64),
-                                alt.end.as(u64),
-                            ) match {
-                                p? => p,
-                                null => "",
-                            }
-                            var combined = String<.A = A, .allocator = alloc>.with_capacity(
-                                prefix.len() + alt_str.len() + suffix.len(),
-                            )!;
-                            combined.ref.push_str(prefix)!;
-                            combined.ref.push_str(alt_str)!;
-                            combined.ref.push_str(suffix)!;
-                            queue.ref.push(combined)!;
-                        }
-                    },
-                }
-            },
+        let add1 = band64(cur, eps1).wrapping_shl(1u32);
+        let add2 = band64(cur, eps2).wrapping_shl(2u32);
+        let next = bor64(cur, bor64(add1, add2));
+        if next == cur {
+            return cur;
         }
+        cur = next;
     }
-    out
+    cur
 }
 
-pub fn expand_braces(
-    pattern: str,
-) -> !DecideAllocErr(allocator) !GlobErr Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
-{
-    inline if Id<allocator> == Id<DefaultAllocator.default> {
-        expand_braces_raw<A, allocator>(pattern)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
-        }
-    } else {
-        expand_braces_raw<A, allocator>(pattern)
+fn step_token_u64(tok: GlobToken, classes: Slice<ByteClass>, ch: u8, j: usize, m: usize) -> u64 {
+    let sh = j'bitvec[0..32].as(u32);
+    let bit_j = 1u64.wrapping_shl(sh);
+    let bit_j1 = bit_j.wrapping_shl(1u32);
+    tok match {
+        .lit(expected) => if ch == expected { bit_j1 } else { 0u64 },
+        .any_non_slash => if ch != 47 { bit_j1 } else { 0u64 },
+        .star_non_slash => if ch != 47 { bit_j } else { 0u64 },
+        .globstar_any => bit_j,
+        .globstar_entry => {
+            if ch != 47 {
+                return bit_j1;
+            }
+            if j + 2 <= m {
+                bor64(bit_j, bit_j.wrapping_shl(2u32))
+            } else {
+                bit_j
+            }
+        },
+        .globstar_body => {
+            if ch != 47 {
+                return bit_j;
+            }
+            if j >= 1 {
+                bor64(bit_j.wrapping_shr(1u32), bit_j1)
+            } else {
+                bit_j1
+            }
+        },
+        .class_ref(cid) => {
+            let ok = classes.get(cid) match {
+                c? => c.contains(ch),
+                null => false,
+            };
+            if ok { bit_j1 } else { 0u64 }
+        },
     }
 }
 
--- ── Linear-Time O(n*m) Glob Token Compiler & DP Matcher ──────────────────────
+fn match_branch_bitset_u64(
+    tokens: Slice<GlobToken>,
+    classes: Slice<ByteClass>,
+    eps1: u64,
+    eps2: u64,
+    text_addr: usize,
+    n: usize,
+) -> bool {
+    let m = tokens.len();
+    let accept_bit = 1u64.wrapping_shl(m'bitvec[0..32].as(u32));
+    let active_mask = accept_bit.wrapping_sub(1u64);
+    var curr = close_epsilon_u64(1u64, eps1, eps2);
 
-enum GlobToken {
-    lit(u8),
-    any_non_slash,
-    star_non_slash,
-    globstar_entry,
-    globstar_body,
-    globstar_any,
-    class_ref(usize),
-}
-
-derive Copy, Clone, Eq for GlobToken;
-
-struct CompiledBranch
-where
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
-{
-    tokens: Vec<GlobToken, .A = A, .allocator = allocator>,
-    classes: Vec<ByteClass, .A = A, .allocator = allocator>,
-}
-
-fn compile_single_branch(
-    pat: str,
-) -> ![AllocErr, GlobErr] CompiledBranch<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    var tokens = Vec<GlobToken, .A = A, .allocator = alloc>.new();
-    var classes = Vec<ByteClass, .A = A, .allocator = alloc>.new();
-    let len = pat.len();
     var i: usize = 0;
-
-    while i < len {
-        let b = pat.byte(i.as(u64)) match {
-            v? => v,
-            null => break,
+    while i < n {
+        let ch = unsafe { read_byte_raw(text_addr, i) };
+        var next: u64 = 0;
+        var rem = band64(curr, active_mask);
+        while rem != 0u64 {
+            let j = rem.trailing_zeros().as(usize);
+            rem = band64(rem, rem - 1u64);
+            let tok = tokens.get(j) match { t? => t, null => break };
+            next = bor64(next, step_token_u64(tok, classes, ch, j, m));
         }
-        if b == 92 {
-            -- Backslash escape
-            if i + 1 >= len {
-                return error GlobErr.TrailingEscape;
-            }
-            let next_b = pat.byte((i + 1).as(u64)) match {
-                v? => v,
-                null => return error GlobErr.TrailingEscape,
-            }
-            tokens.ref.push(GlobToken.lit(next_b))!;
-            i = i + 2;
-            continue;
+        if next == 0u64 {
+            return false;
         }
-        if b == 63 {
-            -- '?'
-            tokens.ref.push(GlobToken.any_non_slash)!;
-            i = i + 1;
-            continue;
-        }
-        if b == 42 {
-            -- '*' or '**'
-            let prev_is_boundary = if i == 0 {
-                true
-            } else {
-                pat.byte((i - 1).as(u64)) match {
-                    pb? => pb == 47,
-                    null => false,
-                }
-            }
-            var star_end = i + 1;
-            while star_end < len {
-                let sb = pat.byte(star_end.as(u64)) match {
-                    v? => v,
-                    null => break,
-                }
-                if sb != 42 {
-                    break;
-                }
-                star_end = star_end + 1;
-            }
-            let star_count = star_end - i;
-            if star_count >= 2 {
-                let next_is_slash = if star_end < len {
-                    pat.byte(star_end.as(u64)) match {
-                        nb? => nb == 47,
-                        null => false,
-                    }
-                } else {
-                    false
-                }
-                if prev_is_boundary and next_is_slash {
-                    -- Segment '**/': 2-state automaton matching 0 or more full segments ending in '/'
-                    tokens.ref.push(GlobToken.globstar_entry)!;
-                    tokens.ref.push(GlobToken.globstar_body)!;
-                    i = star_end + 1;
-                } else {
-                    tokens.ref.push(GlobToken.globstar_any)!;
-                    i = star_end;
-                }
-            } else {
-                tokens.ref.push(GlobToken.star_non_slash)!;
-                i = star_end;
-            }
-            continue;
-        }
-        if b == 91 {
-            -- Character class '[...]' or '[!...]' or '[^...]'
-            i = i + 1;
-            if i >= len {
-                return error GlobErr.UnclosedCharClass;
-            }
-            var negated = false;
-            let f0 = pat.byte(i.as(u64)) match {
-                v? => v,
-                null => 0u8,
-            }
-            if f0 == 33 or f0 == 94 {
-                negated = true;
-                i = i + 1;
-            }
-            var cls = ByteClass.empty();
-            var first = true;
-            var closed = false;
-            while i < len {
-                let cb = pat.byte(i.as(u64)) match {
-                    v? => v,
-                    null => break,
-                }
-                if cb == 93 and not first {
-                    closed = true;
-                    i = i + 1;
-                    break;
-                }
-                first = false;
-                var lo = cb;
-                if cb == 92 {
-                    if i + 1 >= len {
-                        return error GlobErr.TrailingEscape;
-                    }
-                    lo = pat.byte((i + 1).as(u64)) match {
-                        v? => v,
-                        null => return error GlobErr.TrailingEscape,
-                    }
-                    i = i + 2;
-                } else {
-                    i = i + 1;
-                }
-                -- Check range lo-hi
-                let is_dash = if i < len {
-                    pat.byte(i.as(u64)) match {
-                        v? => v == 45,
-                        null => false,
-                    }
-                } else {
-                    false
-                }
-                let after_is_close = if i + 1 < len {
-                    pat.byte((i + 1).as(u64)) match {
-                        v? => v == 93,
-                        null => true,
-                    }
-                } else {
-                    true
-                }
-                if is_dash and not after_is_close {
-                    i = i + 1;
-                    if i >= len {
-                        return error GlobErr.UnclosedCharClass;
-                    }
-                    var hi = pat.byte(i.as(u64)) match {
-                        v? => v,
-                        null => return error GlobErr.UnclosedCharClass,
-                    }
-                    if hi == 92 {
-                        if i + 1 >= len {
-                            return error GlobErr.TrailingEscape;
-                        }
-                        hi = pat.byte((i + 1).as(u64)) match {
-                            v? => v,
-                            null => return error GlobErr.TrailingEscape,
-                        }
-                        i = i + 2;
-                    } else {
-                        i = i + 1;
-                    }
-                    if hi < lo {
-                        return error GlobErr.InvalidCharRange;
-                    }
-                    cls = cls.set_range(lo, hi);
-                } else {
-                    cls = cls.set_byte(lo);
-                }
-            }
-            if not closed {
-                return error GlobErr.UnclosedCharClass;
-            }
-            if negated {
-                cls = cls.invert();
-            }
-            -- POSIX glob character classes never match path separator '/'
-            cls = cls.clear_byte(47);
-            let cid = classes.ref.len();
-            classes.ref.push(cls)!;
-            tokens.ref.push(GlobToken.class_ref(cid))!;
-            continue;
-        }
-        tokens.ref.push(GlobToken.lit(b))!;
+        curr = close_epsilon_u64(next, eps1, eps2);
         i = i + 1;
     }
-
-    CompiledBranch<.A = A, .allocator = alloc> {
-        tokens: tokens,
-        classes: classes,
-    }
+    band64(curr, accept_bit) != 0u64
 }
 
-fn close_epsilon(
+-- ── General Fallback DP Matcher (m >= 64 tokens) ─────────────────────────────
+
+fn close_epsilon_vec(
     tokens: Slice<GlobToken>,
     dp: *Vec<bool, .A = A, .allocator = alloc>,
 )
@@ -581,48 +170,102 @@ where
     let m = tokens.len();
     var j: usize = 0;
     while j < m {
-        let active = dp.get(j) match {
-            v? => v,
-            null => false,
+        let active = dp.get(j) match { v? => v, null => false };
+        if not active {
+            j = j + 1;
+            continue;
         }
-        if active {
-            let tok = tokens.get(j) match {
-                t? => t,
-                null => break,
-            }
-            tok match {
-                .star_non_slash => {
-                    let _ = dp.set(j + 1, true);
-                },
-                .globstar_any => {
-                    let _ = dp.set(j + 1, true);
-                },
-                .globstar_entry => {
-                    if j + 2 <= m {
-                        let _ = dp.set(j + 2, true);
-                    }
-                },
-                _ => {},
-            }
+        let tok = tokens.get(j) match { t? => t, null => break };
+        tok match {
+            .star_non_slash => { let _ = dp.set(j + 1, true); },
+            .globstar_any => { let _ = dp.set(j + 1, true); },
+            .globstar_entry => {
+                if j + 2 <= m {
+                    let _ = dp.set(j + 2, true);
+                }
+            },
+            _ => {},
         }
         j = j + 1;
     }
 }
 
-fn match_branch_raw(
-    branch: *CompiledBranch<.A = A, .allocator = alloc>,
-    text: str,
+fn step_token_vec(
+    tok: GlobToken,
+    classes: Slice<ByteClass>,
+    ch: u8,
+    j: usize,
+    m: usize,
+    next: *Vec<bool, .A = A, .allocator = alloc>,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    tok match {
+        .lit(expected) => {
+            if ch != expected { return false; }
+            let _ = next.set(j + 1, true);
+            true
+        },
+        .any_non_slash => {
+            if ch == 47 { return false; }
+            let _ = next.set(j + 1, true);
+            true
+        },
+        .star_non_slash => {
+            if ch == 47 { return false; }
+            let _ = next.set(j, true);
+            true
+        },
+        .globstar_any => {
+            let _ = next.set(j, true);
+            true
+        },
+        .globstar_entry => {
+            if ch == 47 {
+                let _ = next.set(j, true);
+                if j + 2 <= m {
+                    let _ = next.set(j + 2, true);
+                }
+            } else {
+                let _ = next.set(j + 1, true);
+            }
+            true
+        },
+        .globstar_body => {
+            if ch == 47 {
+                if j >= 1 {
+                    let _ = next.set(j - 1, true);
+                }
+                let _ = next.set(j + 1, true);
+            } else {
+                let _ = next.set(j, true);
+            }
+            true
+        },
+        .class_ref(cid) => {
+            let ok = classes.get(cid) match { c? => c.contains(ch), null => false };
+            if not ok { return false; }
+            let _ = next.set(j + 1, true);
+            true
+        },
+    }
+}
+
+fn match_branch_vec_dp(
+    tokens: Slice<GlobToken>,
+    classes: Slice<ByteClass>,
+    text_addr: usize,
+    n: usize,
 ) -> !AllocErr bool
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    let tokens = branch.tokens.as_slice();
-    let classes = branch.classes.as_slice();
     let m = tokens.len();
-    let n = text.len();
-
     var curr = Vec<bool, .A = A, .allocator = alloc>.with_capacity(m + 1)!;
     var next = Vec<bool, .A = A, .allocator = alloc>.with_capacity(m + 1)!;
     var k: usize = 0;
@@ -632,14 +275,11 @@ where
         k = k + 1;
     }
     let _ = curr.ref.set(0, true);
-    close_epsilon(tokens, curr.ref);
+    close_epsilon_vec(tokens, curr.ref);
 
     var i: usize = 0;
     while i < n {
-        let ch = text.byte(i.as(u64)) match {
-            v? => v,
-            null => break,
-        }
+        let ch = unsafe { read_byte_raw(text_addr, i) };
         var z: usize = 0;
         while z <= m {
             let _ = next.ref.set(z, false);
@@ -648,94 +288,88 @@ where
         var any_alive = false;
         var j: usize = 0;
         while j < m {
-            let active = curr.ref.get(j) match {
-                v? => v,
-                null => false,
-            }
-            if not active {
-                j = j + 1;
-                continue;
-            }
-            let tok = tokens.get(j) match {
-                t? => t,
-                null => break,
-            }
-            tok match {
-                .lit(expected) => {
-                    if ch == expected {
-                        let _ = next.ref.set(j + 1, true);
-                        any_alive = true;
-                    }
-                },
-                .any_non_slash => {
-                    if ch != 47 {
-                        let _ = next.ref.set(j + 1, true);
-                        any_alive = true;
-                    }
-                },
-                .star_non_slash => {
-                    if ch != 47 {
-                        let _ = next.ref.set(j, true);
-                        any_alive = true;
-                    }
-                },
-                .globstar_entry => {
-                    if ch == 47 {
-                        let _ = next.ref.set(j, true);
-                        if j + 2 <= m {
-                            let _ = next.ref.set(j + 2, true);
-                        }
-                        any_alive = true;
-                    } else {
-                        let _ = next.ref.set(j + 1, true);
-                        any_alive = true;
-                    }
-                },
-                .globstar_body => {
-                    if ch == 47 {
-                        if j >= 1 {
-                            let _ = next.ref.set(j - 1, true);
-                        }
-                        let _ = next.ref.set(j + 1, true);
-                        any_alive = true;
-                    } else {
-                        let _ = next.ref.set(j, true);
-                        any_alive = true;
-                    }
-                },
-                .globstar_any => {
-                    let _ = next.ref.set(j, true);
+            let active = curr.ref.get(j) match { v? => v, null => false };
+            if active {
+                let tok = tokens.get(j) match { t? => t, null => break };
+                if step_token_vec(tok, classes, ch, j, m, next.ref) {
                     any_alive = true;
-                },
-                .class_ref(cid) => {
-                    let cls = classes.get(cid) match {
-                        c? => c,
-                        null => ByteClass.empty(),
-                    }
-                    if cls.contains(ch) {
-                        let _ = next.ref.set(j + 1, true);
-                        any_alive = true;
-                    }
-                },
+                }
             }
             j = j + 1;
         }
-
         if not any_alive {
             return false;
         }
-        close_epsilon(tokens, next.ref);
+        close_epsilon_vec(tokens, next.ref);
         let tmp = curr;
         curr = next;
         next = tmp;
         i = i + 1;
     }
 
-    curr.ref.get(m) match {
-        v? => v,
-        null => false,
-    }
+    curr.ref.get(m) match { v? => v, null => false }
 }
+
+fn match_branch_raw(
+    branch: *CompiledBranch<.A = A, .allocator = alloc>,
+    text_addr: usize,
+    n: usize,
+) -> !AllocErr bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let pref = branch.prefix_lit.as_slice();
+    let suf = branch.suffix_lit.as_slice();
+    let pref_len = pref.len();
+    let suf_len = suf.len();
+    let pref_addr = slice_u8_addr(pref);
+    let suf_addr = slice_u8_addr(suf);
+
+    let is_fast = branch.fast_kind.* match {
+        .general => false,
+        _ => true,
+    };
+    if is_fast {
+        return match_fast_branch(
+            branch.fast_kind.*,
+            text_addr,
+            n,
+            pref_addr,
+            pref_len,
+            suf_addr,
+            suf_len,
+        );
+    }
+
+    if pref_len > 0 {
+        if n < pref_len or not unsafe { bytes_eq_raw(text_addr, pref_addr, pref_len) } {
+            return false;
+        }
+    }
+    if suf_len > 0 {
+        if n < suf_len or not unsafe { bytes_eq_raw(text_addr.wrapping_add(n - suf_len), suf_addr, suf_len) } {
+            return false;
+        }
+    }
+
+    let tokens = branch.tokens.as_slice();
+    let classes = branch.classes.as_slice();
+    if tokens.len() < 64 {
+        return match_branch_bitset_u64(
+            tokens,
+            classes,
+            branch.eps1_mask.*,
+            branch.eps2_mask.*,
+            text_addr,
+            n,
+        );
+    }
+    match_branch_vec_dp<A, alloc>(tokens, classes, text_addr, n)
+}
+
+-- ── Public Glob Matcher ──────────────────────────────────────────────────────
 
 pub struct Glob
 where
@@ -762,7 +396,7 @@ where
             let s_ptr = exp_slice.ref.get_ref(i) match {
                 p? => p,
                 null => break,
-            }
+            };
             let b = compile_single_branch<A, alloc>(s_ptr.as_str())!;
             branches.ref.push(b)!;
             i = i + 1;
@@ -786,6 +420,8 @@ where
     }
 
     pub fn is_match_raw(*self, path: str) -> !AllocErr bool {
+        let text_addr = str_raw_addr(path);
+        let n = path.len();
         let slice = self.branches.as_slice();
         let cnt = slice.ref.len();
         var i: usize = 0;
@@ -793,8 +429,8 @@ where
             let b_ptr = slice.ref.get_ref(i) match {
                 p? => p,
                 null => break,
-            }
-            let ok = match_branch_raw<A, alloc>(b_ptr, path)!;
+            };
+            let ok = match_branch_raw<A, alloc>(b_ptr, text_addr, n)!;
             if ok {
                 return true;
             }

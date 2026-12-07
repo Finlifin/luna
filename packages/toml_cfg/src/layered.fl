@@ -1,0 +1,98 @@
+{-
+    Multi-layer deep-merge TOML configuration store (`LayeredConfig<.A, .allocator>`).
+-}
+use config.ConfigErr;
+use dom.TomlDoc;
+use errors.TomlErr;
+use parser.parse_toml_alloc;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.prelude.*;
+use types.TomlNodeId;
+
+pub struct LayeredConfig
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    doc: TomlDoc<.A = A, .allocator = allocator>,
+    layers: usize,
+}
+
+impl LayeredConfig<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn buffer(*self) -> MemoryView {
+        self.doc.buffer()
+    }
+
+    fn new_alloc() -> !AllocErr Self {
+        let doc = TomlDoc<.A = A, .allocator = alloc>.new_empty()!;
+        LayeredConfig<.A = A, .allocator = alloc> { doc: doc, layers: 0usize }
+    }
+
+    pub fn new() -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.new_alloc())
+    }
+
+    pub fn layer_count(*self) -> usize { self.layers.* }
+
+    fn apply_layer_alloc(*self, toml_src: str) -> ![AllocErr, TomlErr] void {
+        let parsed = parse_toml_alloc<.A = A, .allocator = alloc>(toml_src)!;
+        self.doc.merge_from(parsed.ref)!;
+        self.layers.* = self.layers.*.wrapping_add(1usize);
+    }
+
+    pub fn add_layer(*self, toml_src: str) -> !DecideAllocErr(alloc) !TomlErr void {
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            self.apply_layer_alloc(toml_src)! {
+                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            }
+        } else {
+            self.apply_layer_alloc(toml_src)
+        }
+    }
+
+    pub fn get_str(*self, path: str) -> &self.doc.buffer() ?str {
+        self.doc.get_str(path)
+    }
+
+    pub fn require_str(*self, path: str) -> &self.doc.buffer() !ConfigErr str {
+        self.doc.require_str(path)
+    }
+
+    pub fn get_i64(*self, path: str) -> ?i64 { self.doc.get_i64(path) }
+    pub fn get_f64(*self, path: str) -> ?f64 { self.doc.get_f64(path) }
+    pub fn get_bool(*self, path: str) -> ?bool { self.doc.get_bool(path) }
+    pub fn get_table(*self, path: str) -> ?TomlNodeId { self.doc.get_table(path) }
+    pub fn get_array(*self, path: str) -> ?TomlNodeId { self.doc.get_array(path) }
+    pub fn lookup_node_bytes(*self, path: Slice<u8>) -> ?TomlNodeId { self.doc.resolve_path_bytes(path) }
+
+    pub fn require_node_bytes(*self, path: Slice<u8>) -> !ConfigErr TomlNodeId {
+        self.doc.resolve_path_bytes(path) match {
+            id? => id,
+            null => error ConfigErr.KeyNotFound,
+        }
+    }
+
+    pub fn require_i64_bytes(*self, path: Slice<u8>) -> !ConfigErr i64 {
+        let id = self.doc.resolve_path_bytes(path) match {
+            v? => v,
+            null => return error ConfigErr.KeyNotFound,
+        };
+        let n = self.doc.node(id) match { v? => v, null => return error ConfigErr.KeyNotFound };
+        n match { .int_val(i) => i, _ => error ConfigErr.TypeMismatch }
+    }
+
+    pub fn doc_ref(*self) -> &self.doc *TomlDoc<.A = A, .allocator = alloc> {
+        self.doc
+    }
+
+    pub fn node_as_str(*self, id: TomlNodeId) -> &self.doc.buffer() ?str {
+        self.doc.node_as_str(id)
+    }
+}

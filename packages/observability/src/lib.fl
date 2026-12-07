@@ -1,19 +1,22 @@
 {-
-    `observability` — SOTA algebraic-effect structured logger (JSON Lines &
-    logfmt), nested distributed span tracer, and Counter/Gauge/Histogram
-    Prometheus exporter built atop `lang.flurry.telemetry`.
+    `observability` — SOTA algebraic-effect structured logger (SIMD-escaped
+    JSON Lines & logfmt), nested distributed span tracer, and
+    Counter/Gauge/Histogram Prometheus exporter built atop `lang.flurry.telemetry`.
 -}
 
-pub use effects.{
+use encode;
+use fields;
+use hub;
+use logger;
+use metrics;
+use prometheus;
+use rings;
+use tests;
+use tracer;
+use wire;
+
+pub use wire.{
     InlineBytes32,
-    LogRing,
-    MetricRing,
-    RingLogEntry,
-    RingMetricOp,
-    RingMetricOpKind,
-    RingTraceOp,
-    RingTraceOpKind,
-    TraceRing,
     WireField,
     WireFieldBatch,
     WireFieldKind,
@@ -26,22 +29,36 @@ pub use effects.{
     emit_telemetry_span_lifecycle,
     severity_from_rank,
 };
-pub use logger.{
+pub use rings.{
+    LogRing,
+    MetricRing,
+    RingLogEntry,
+    RingMetricOp,
+    RingMetricOpKind,
+    RingTraceOp,
+    RingTraceOpKind,
+    TraceRing,
+};
+pub use encode.{
+    write_f64_clean,
+    write_i64_dec,
+    write_json_escaped,
+    write_logfmt_str,
+    write_u64_dec,
+};
+pub use fields.{
     FieldBag,
-    LogCollector,
-    LogRecord,
     LoggedSpanId,
     OwnedField,
     OwnedFieldKind,
     clone_fields_slice,
     clone_wire_field_batch,
-    write_f64_clean,
-    write_i64_dec,
-    write_json_escaped,
-    write_logfmt_str,
     write_owned_field_json,
     write_owned_field_logfmt,
-    write_u64_dec,
+};
+pub use logger.{
+    LogCollector,
+    LogRecord,
 };
 pub use tracer.{
     SpanRecord,
@@ -55,5 +72,3 @@ pub use metrics.{
     MetricsRegistry,
 };
 pub use hub.ObservabilityHub;
-
-use tests;

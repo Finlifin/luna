@@ -1,0 +1,163 @@
+use std.prelude.*;
+use datetime.DateTimeErr;
+
+{-
+    Fast branchless fixed-width decimal parsing & 2-digit/4-digit LUT formatting
+    primitives for RFC 3339 and ISO-8601 timestamps. Uses direct raw-pointer reads
+    and unaligned 16-bit LUT stores with zero heap allocations.
+-}
+
+const DIGITS_200: str = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+static POW10_U32: Array<u32, 10usize> = [
+    1u32,
+    10u32,
+    100u32,
+    1000u32,
+    10000u32,
+    100000u32,
+    1000000u32,
+    10000000u32,
+    100000000u32,
+    1000000000u32,
+];
+
+{- Zero-cost raw data address extraction from a Flurry `str` (`{ ptr, i64 }`). -}
+pub fn str_raw_addr(text: str) -> usize {
+    if text.byte_length() == 0u64 {
+        return 0usize;
+    }
+    var local_s = text;
+    unsafe { builtin.mem.raw_read<usize>(builtin.mem.ptr_addr(local_s.ref)) }
+}
+
+{-
+    Branchless 2-digit ASCII parser at `base + offset`.
+    Safety: caller guarantees `offset + 2 <= len`.
+-}
+pub unsafe fn parse_2_digits_raw(base: usize, offset: usize) -> !DateTimeErr u32 {
+    let d0 = builtin.mem.raw_read<u8>(base.wrapping_add(offset)).wrapping_sub(48u8);
+    let d1 = builtin.mem.raw_read<u8>(base.wrapping_add(offset.wrapping_add(1usize))).wrapping_sub(48u8);
+    if d0 > 9u8 or d1 > 9u8 {
+        return error DateTimeErr.ParseFailed;
+    }
+    d0.as(u32).wrapping_mul(10u32).wrapping_add(d1.as(u32))
+}
+
+{-
+    Branchless 4-digit ASCII parser at `base + offset`.
+    Safety: caller guarantees `offset + 4 <= len`.
+-}
+pub unsafe fn parse_4_digits_raw(base: usize, offset: usize) -> !DateTimeErr u32 {
+    let p = base.wrapping_add(offset);
+    let d0 = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
+    let d1 = builtin.mem.raw_read<u8>(p.wrapping_add(1usize)).wrapping_sub(48u8);
+    let d2 = builtin.mem.raw_read<u8>(p.wrapping_add(2usize)).wrapping_sub(48u8);
+    let d3 = builtin.mem.raw_read<u8>(p.wrapping_add(3usize)).wrapping_sub(48u8);
+    if d0 > 9u8 or d1 > 9u8 or d2 > 9u8 or d3 > 9u8 {
+        return error DateTimeErr.ParseFailed;
+    }
+    d0.as(u32).wrapping_mul(1000u32)
+        .wrapping_add(d1.as(u32).wrapping_mul(100u32))
+        .wrapping_add(d2.as(u32).wrapping_mul(10u32))
+        .wrapping_add(d3.as(u32))
+}
+
+{-
+    Parses 1..=9 fractional second digits starting at `base + start` (after '.').
+    Returns `(nanoseconds, next_pos)` with zero divisions inside the loop.
+    Safety: caller guarantees `start <= len` and `base` has `len` readable bytes.
+-}
+pub unsafe fn parse_frac_nanos_raw(
+    base: usize,
+    start: usize,
+    len: usize,
+) -> !DateTimeErr Tuple<u32, usize> {
+    var pos = start;
+    var acc: u32 = 0u32;
+    var digits: usize = 0usize;
+    while pos < len {
+        let d = builtin.mem.raw_read<u8>(base.wrapping_add(pos)).wrapping_sub(48u8);
+        if d > 9u8 {
+            break;
+        }
+        if digits >= 9usize {
+            return error DateTimeErr.ParseFailed;
+        }
+        acc = acc.wrapping_mul(10u32).wrapping_add(d.as(u32));
+        digits = digits.wrapping_add(1usize);
+        pos = pos.wrapping_add(1usize);
+    }
+    if digits == 0usize {
+        return error DateTimeErr.ParseFailed;
+    }
+    let scale_idx = 9usize.wrapping_sub(digits);
+    let pow_base = builtin.mem.ptr_addr<u32>(POW10_U32.as_ptr());
+    let scale = builtin.mem.raw_read<u32>(pow_base.wrapping_add(scale_idx.wrapping_shl(2u32)));
+    (acc.wrapping_mul(scale), pos)
+}
+
+{-
+    Writes 2 zero-padded decimal digits for `val < 100` using a single unaligned
+    16-bit load from `DIGITS_200` and a single 16-bit store into `dst`.
+    Safety: caller guarantees `val < 100` and `dst` has >= 2 writable bytes.
+-}
+pub unsafe fn write_2_digits_raw(dst: usize, val: u32) {
+    let lut = str_raw_addr(DIGITS_200);
+    let pair = builtin.mem.raw_read_unaligned<u16>(lut.wrapping_add(val.as(usize).wrapping_shl(1u32)));
+    builtin.mem.raw_write_unaligned<u16>(dst, pair);
+}
+
+{-
+    Writes 4 zero-padded decimal digits for `val < 10000` using two 16-bit LUT stores.
+    Safety: caller guarantees `val < 10000` and `dst` has >= 4 writable bytes.
+-}
+pub unsafe fn write_4_digits_raw(dst: usize, val: u32) {
+    let hi = val / 100;
+    let lo = val.wrapping_sub(hi.wrapping_mul(100u32));
+    write_2_digits_raw(dst, hi);
+    write_2_digits_raw(dst.wrapping_add(2usize), lo);
+}
+
+{-
+    Writes `.` followed by `digits` (`1..=9`) most-significant digits of `nanos`
+    into `dst`, returning the number of bytes written (`0` if `digits == 0`, else `digits + 1`).
+    Safety: caller guarantees `digits <= 9` and `dst` has >= 10 writable bytes.
+-}
+pub unsafe fn write_frac_nanos_raw(dst: usize, nanos: u32, digits: u8) -> usize {
+    if digits == 0u8 {
+        return 0usize;
+    }
+    builtin.mem.raw_write<u8>(dst, 46u8); -- '.'
+    -- Render all 9 digits into `dst + 1..dst + 10` using 4-digit/2-digit LUT writes,
+    -- then return `1 + digits` so the caller slices the exact prefix without per-digit divisions.
+    let top1 = nanos / 100000000;
+    let rem8 = nanos.wrapping_sub(top1.wrapping_mul(100000000u32));
+    let hi4 = rem8 / 10000;
+    let lo4 = rem8.wrapping_sub(hi4.wrapping_mul(10000u32));
+    builtin.mem.raw_write<u8>(dst.wrapping_add(1usize), 48u8.wrapping_add(top1'bitvec[0..8].as(u8)));
+    write_4_digits_raw(dst.wrapping_add(2usize), hi4);
+    write_4_digits_raw(dst.wrapping_add(6usize), lo4);
+    1usize.wrapping_add(digits.as(usize))
+}
+
+{- Computes the minimal non-trailing-zero fractional digit count (`0..=9`). -}
+pub pure fn minimal_frac_digits(nanos: u32) -> u8 {
+    if nanos == 0u32 {
+        return 0u8;
+    }
+    var n = nanos;
+    var digits: u8 = 9u8;
+    if n % 1000000 == 0u32 {
+        n = n / 1000000;
+        digits = digits - 6u8;
+    } else if n % 1000 == 0u32 {
+        n = n / 1000;
+        digits = digits - 3u8;
+    }
+    while digits > 0u8 and (n % 10 == 0u32) {
+        n = n / 10;
+        digits = digits - 1u8;
+    }
+    digits
+}

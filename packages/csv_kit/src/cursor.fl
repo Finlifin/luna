@@ -1,0 +1,508 @@
+{-
+    Zero-copy SIMD-accelerated streaming RFC 4180 CSV/TSV cursor and algebraic
+    effect stream (`on_field`, `on_row`).
+-}
+use builtin.fmt.ByteWriter;
+use builtin.mem as raw_mem;
+use errors.CsvErr;
+use scan_simd.{find_byte_from, find_csv_special, find_quote_or_lf, str_raw_addr}
+use std.prelude.*;
+
+pub struct CsvOptions {
+    delimiter: u8,
+    quote_char: u8,
+    has_header: bool,
+    trim_whitespace: bool,
+}
+
+derive Clone, Copy, Eq, Debug for CsvOptions;
+
+impl CsvOptions {
+    pub pure fn new(
+        .delimiter: u8 = 44u8,
+        .quote_char: u8 = 34u8,
+        .has_header: bool = true,
+        .trim_whitespace: bool = false,
+    ) -> Self {
+        CsvOptions {
+            delimiter: delimiter,
+            quote_char: quote_char,
+            has_header: has_header,
+            trim_whitespace: trim_whitespace,
+        }
+    }
+
+    pub pure fn tsv(.has_header: bool = true, .trim_whitespace: bool = false) -> Self {
+        CsvOptions {
+            delimiter: 9u8,
+            quote_char: 34u8,
+            has_header: has_header,
+            trim_whitespace: trim_whitespace,
+        }
+    }
+}
+
+pub struct CsvSpan {
+    start: usize,
+    len: usize,
+}
+
+derive Clone, Copy, Eq, Debug for CsvSpan;
+
+impl CsvSpan {
+    pub pure fn new(start: usize, len: usize) -> Self {
+        CsvSpan { start: start, len: len }
+    }
+
+    pub pure fn start(self) -> usize {
+        self.start
+    }
+
+    pub pure fn len(self) -> usize {
+        self.len
+    }
+}
+
+pub struct CsvRowSlice {
+    start_cell: usize,
+    cell_count: usize,
+}
+
+derive Clone, Copy, Eq, Debug for CsvRowSlice;
+
+impl CsvRowSlice {
+    pub pure fn new(start_cell: usize, cell_count: usize) -> Self {
+        CsvRowSlice { start_cell: start_cell, cell_count: cell_count }
+    }
+
+    pub pure fn start_cell(self) -> usize {
+        self.start_cell
+    }
+
+    pub pure fn cell_count(self) -> usize {
+        self.cell_count
+    }
+}
+
+pub struct CsvRowEvent {
+    row_index: usize,
+    line_number: usize,
+    start_offset: u64,
+    end_offset: u64,
+    field_count: usize,
+    is_header: bool,
+}
+
+derive Clone, Copy, Eq, Debug for CsvRowEvent;
+
+impl CsvRowEvent {
+    pub pure fn row_index(self) -> usize {
+        self.row_index
+    }
+
+    pub pure fn line_number(self) -> usize {
+        self.line_number
+    }
+
+    pub pure fn field_count(self) -> usize {
+        self.field_count
+    }
+
+    pub pure fn is_header(self) -> bool {
+        self.is_header
+    }
+
+    pub fn raw_slice(self, input: str) -> &input ?str {
+        input.slice(self.start_offset, self.end_offset)
+    }
+}
+
+pub struct CsvFieldEvent {
+    row_index: usize,
+    col_index: usize,
+    start_offset: u64,
+    end_offset: u64,
+    quoted: bool,
+    has_escaped_quote: bool,
+    is_header: bool,
+}
+
+derive Clone, Copy, Eq, Debug for CsvFieldEvent;
+
+impl CsvFieldEvent {
+    pub pure fn row_index(self) -> usize {
+        self.row_index
+    }
+
+    pub pure fn col_index(self) -> usize {
+        self.col_index
+    }
+
+    pub pure fn start_offset(self) -> u64 {
+        self.start_offset
+    }
+
+    pub pure fn end_offset(self) -> u64 {
+        self.end_offset
+    }
+
+    pub pure fn is_quoted(self) -> bool {
+        self.quoted
+    }
+
+    pub pure fn has_escaped_quote(self) -> bool {
+        self.has_escaped_quote
+    }
+
+    pub pure fn is_header(self) -> bool {
+        self.is_header
+    }
+
+    pub fn raw_slice(self, input: str) -> &input ?str {
+        input.slice(self.start_offset, self.end_offset)
+    }
+
+    pub fn write_unescaped(
+        self,
+        input: str,
+        out: *W,
+        .quote_char: u8 = 34u8,
+    ) -> !W.as(ByteWriter).Err void
+    where
+        W :- ByteWriter,
+    {
+        if not self.has_escaped_quote {
+            input.slice(self.start_offset, self.end_offset) match {
+                s? => return out.write_str(s),
+                null => return,
+            }
+        }
+        let base = str_raw_addr(input);
+        let end = self.end_offset.as(usize);
+        var pos = self.start_offset.as(usize);
+
+        while pos < end {
+            let hit = unsafe { find_byte_from(base, pos, end, quote_char) };
+            if hit > pos {
+                let run = input.slice(pos.as(u64), hit.as(u64)) match { s? => s, null => "" };
+                out.write_str(run)!;
+            }
+            if hit >= end {
+                break;
+            }
+            out.write_byte(quote_char)!;
+            let next = hit.wrapping_add(1usize);
+            if next < end and unsafe { raw_mem.raw_read<u8>(base.wrapping_add(next)) } == quote_char {
+                pos = hit.wrapping_add(2usize);
+            } else {
+                pos = next;
+            }
+        }
+    }
+}
+
+pub effect on_row(row: CsvRowEvent) -> void;
+pub effect on_field(field: CsvFieldEvent) -> void;
+
+pub enum CsvStep {
+    field(CsvFieldEvent),
+    row(CsvRowEvent),
+    eof,
+}
+
+derive Clone, Copy, Eq for CsvStep;
+
+pure fn is_trim_ws(b: u8, delimiter: u8) -> bool {
+    (b == 32u8 or b == 9u8) and b != delimiter
+}
+
+unsafe fn skip_ws_raw(base: usize, start: usize, len: usize, delimiter: u8) -> usize {
+    var pos = start;
+    while pos < len and is_trim_ws(raw_mem.raw_read<u8>(base.wrapping_add(pos)), delimiter) {
+        pos = pos.wrapping_add(1usize);
+    }
+    pos
+}
+
+unsafe fn trim_span_raw(base: usize, start: usize, end: usize, delimiter: u8) -> Tuple<usize, usize> {
+    let s = skip_ws_raw(base, start, end, delimiter);
+    var e = end;
+    while e > s and is_trim_ws(raw_mem.raw_read<u8>(base.wrapping_add(e.wrapping_sub(1usize))), delimiter) {
+        e = e.wrapping_sub(1usize);
+    }
+    (s, e)
+}
+
+pub struct CsvCursor {
+    input: str,
+    base: usize,
+    len: usize,
+    pos: usize,
+    line: usize,
+    record_idx: usize,
+    row_start: usize,
+    row_line: usize,
+    col: usize,
+    in_row: bool,
+    pending_row: ?CsvRowEvent,
+    delimiter: u8,
+    quote_char: u8,
+    has_header: bool,
+    trim_whitespace: bool,
+}
+
+impl AsCell for CsvCursor {
+    spec fn as_cell(self) -> MemoryView {
+        self.input
+    }
+}
+
+impl CsvCursor {
+    pub fn new(
+        input: str,
+        .delimiter: u8 = 44u8,
+        .quote_char: u8 = 34u8,
+        .has_header: bool = true,
+        .trim_whitespace: bool = false,
+    ) -> &input Self {
+        CsvCursor {
+            input: input,
+            base: str_raw_addr(input),
+            len: input.len(),
+            pos: 0usize,
+            line: 1usize,
+            record_idx: 0usize,
+            row_start: 0usize,
+            row_line: 1usize,
+            col: 0usize,
+            in_row: false,
+            pending_row: null,
+            delimiter: delimiter,
+            quote_char: quote_char,
+            has_header: has_header,
+            trim_whitespace: trim_whitespace,
+        }
+    }
+
+    fn scan_quoted(
+        *self,
+        open_pos: usize,
+        record_idx: usize,
+        col: usize,
+        is_header: bool,
+    ) -> !CsvErr Tuple<CsvFieldEvent, usize, usize> {
+        let base = self.base.*;
+        let len = self.len.*;
+        let qch = self.quote_char.*;
+        let quote_open_line = self.line.*;
+        var line = quote_open_line;
+        var pos = open_pos.wrapping_add(1usize);
+        let content_start = pos;
+        var has_escaped = false;
+
+        while pos < len {
+            pos = unsafe { find_quote_or_lf(base, pos, len, qch) };
+            if pos >= len {
+                break;
+            }
+            let b = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(pos)) };
+            if b == 10u8 {
+                line = line.wrapping_add(1usize);
+                pos = pos.wrapping_add(1usize);
+                continue;
+            }
+            -- `b == qch`: doubled quote is escaped; single quote closes the field.
+            let next = pos.wrapping_add(1usize);
+            if next < len and unsafe { raw_mem.raw_read<u8>(base.wrapping_add(next)) } == qch {
+                has_escaped = true;
+                pos = pos.wrapping_add(2usize);
+                continue;
+            }
+            let content_end = pos;
+            pos = next;
+            if self.trim_whitespace.* {
+                pos = unsafe { skip_ws_raw(base, pos, len, self.delimiter.*) };
+            }
+            let ev = CsvFieldEvent {
+                row_index: record_idx,
+                col_index: col,
+                start_offset: content_start.as(u64),
+                end_offset: content_end.as(u64),
+                quoted: true,
+                has_escaped_quote: has_escaped,
+                is_header: is_header,
+            };
+            return (ev, pos, line);
+        }
+
+        error CsvErr.UnclosedQuote(quote_open_line)
+    }
+
+    fn scan_unquoted(
+        *self,
+        raw_start: usize,
+        record_idx: usize,
+        col: usize,
+        is_header: bool,
+    ) -> !CsvErr Tuple<CsvFieldEvent, usize> {
+        let base = self.base.*;
+        let len = self.len.*;
+        let delim = self.delimiter.*;
+        let qch = self.quote_char.*;
+        let end_pos = unsafe { find_csv_special(base, raw_start, len, delim, qch) };
+
+        if end_pos < len and unsafe { raw_mem.raw_read<u8>(base.wrapping_add(end_pos)) } == qch {
+            return error CsvErr.InvalidQuote(self.line.*);
+        }
+
+        let (fs, fe) = if self.trim_whitespace.* {
+            unsafe { trim_span_raw(base, raw_start, end_pos, delim) }
+        } else {
+            (raw_start, end_pos)
+        };
+        let ev = CsvFieldEvent {
+            row_index: record_idx,
+            col_index: col,
+            start_offset: fs.as(u64),
+            end_offset: fe.as(u64),
+            quoted: false,
+            has_escaped_quote: false,
+            is_header: is_header,
+        };
+        (ev, end_pos)
+    }
+
+    fn finish_field_terminator(
+        *self,
+        pos: usize,
+        line: usize,
+        record_idx: usize,
+        next_col: usize,
+        is_header: bool,
+    ) -> !CsvErr void {
+        let base = self.base.*;
+        let len = self.len.*;
+        self.col.* = next_col;
+
+        if pos >= len {
+            self.pos.* = pos;
+            self.line.* = line;
+            self.pending_row.* = CsvRowEvent {
+                row_index: record_idx,
+                line_number: self.row_line.*,
+                start_offset: self.row_start.*.as(u64),
+                end_offset: pos.as(u64),
+                field_count: next_col,
+                is_header: is_header,
+            };
+            return;
+        }
+
+        let after = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(pos)) };
+        if after == self.delimiter.* {
+            self.pos.* = pos.wrapping_add(1usize);
+            self.line.* = line;
+            return;
+        }
+        if after != 10u8 and after != 13u8 {
+            return error CsvErr.InvalidQuote(line);
+        }
+
+        var next_pos = pos.wrapping_add(1usize);
+        if after == 13u8
+            and next_pos < len
+            and unsafe { raw_mem.raw_read<u8>(base.wrapping_add(next_pos)) } == 10u8
+        {
+            next_pos = next_pos.wrapping_add(1usize);
+        }
+        self.pos.* = next_pos;
+        self.line.* = line.wrapping_add(1usize);
+        self.pending_row.* = CsvRowEvent {
+            row_index: record_idx,
+            line_number: self.row_line.*,
+            start_offset: self.row_start.*.as(u64),
+            end_offset: pos.as(u64),
+            field_count: next_col,
+            is_header: is_header,
+        };
+    }
+
+    pub fn next_step(*self) -> !CsvErr CsvStep {
+        self.pending_row.* match {
+            ev? => {
+                self.pending_row.* = null;
+                self.in_row.* = false;
+                self.record_idx.* = self.record_idx.*.wrapping_add(1usize);
+                self.col.* = 0usize;
+                return CsvStep.row(ev);
+            },
+            null => {},
+        }
+
+        let len = self.len.*;
+        var pos = self.pos.*;
+        if not self.in_row.* {
+            if pos >= len {
+                return CsvStep.eof;
+            }
+            self.in_row.* = true;
+            self.row_start.* = pos;
+            self.row_line.* = self.line.*;
+            self.col.* = 0usize;
+        }
+
+        let record_idx = self.record_idx.*;
+        let is_header = self.has_header.* and record_idx == 0usize;
+        let col = self.col.*;
+        let raw_start = pos;
+
+        if self.trim_whitespace.* {
+            pos = unsafe { skip_ws_raw(self.base.*, pos, len, self.delimiter.*) };
+        }
+        let is_quoted = pos < len
+            and unsafe { raw_mem.raw_read<u8>(self.base.*.wrapping_add(pos)) } == self.quote_char.*;
+
+        let (field_ev, after_pos, next_line) = if is_quoted {
+            self.scan_quoted(pos, record_idx, col, is_header)!
+        } else {
+            let (ev, end_pos) = self.scan_unquoted(raw_start, record_idx, col, is_header)!;
+            (ev, end_pos, self.line.*)
+        };
+
+        self.finish_field_terminator(
+            after_pos,
+            next_line,
+            record_idx,
+            col.wrapping_add(1usize),
+            is_header,
+        )!;
+        CsvStep.field(field_ev)
+    }
+}
+
+{-
+    Zero-allocation RFC 4180 streaming parser emitting `on_field` for each field
+    and `on_row` at the completion of each record.
+-}
+pub fn stream_csv(
+    input: str,
+    .delimiter: u8 = 44u8,
+    .quote_char: u8 = 34u8,
+    .has_header: bool = true,
+    .trim_whitespace: bool = false,
+) -> #on_row #on_field !CsvErr void {
+    var cursor = CsvCursor.new(
+        input,
+        .delimiter = delimiter,
+        .quote_char = quote_char,
+        .has_header = has_header,
+        .trim_whitespace = trim_whitespace,
+    );
+    while true {
+        cursor.ref.next_step()! match {
+            .field(ev) => on_field(ev)#,
+            .row(ev) => on_row(ev)#,
+            .eof => break,
+        }
+    }
+}
