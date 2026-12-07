@@ -101,9 +101,25 @@ fn predicate_scope(predicate: &TypePredicate) -> Result<(), nir::TypeError> {
         }
         TypePredicate::Compatible { left, right, .. }
         | TypePredicate::BvUnsignedLe { left, right, .. }
-        | TypePredicate::BvSignedLe { left, right, .. } => {
+        | TypePredicate::BvSignedLe { left, right, .. }
+        | TypePredicate::RowSubset { left, right, .. }
+        | TypePredicate::RowDisjoint { left, right, .. } => {
             left.check_scope(&[])?;
             right.check_scope(&[])
+        }
+        TypePredicate::HasHeadShape { subject, .. } => subject.check_scope(&[]),
+        TypePredicate::IntCongruent { .. } => Ok(()),
+        TypePredicate::RowContains { row, label, .. } => {
+            row.check_scope(&[])?;
+            match label {
+                nir::RowLabel::Error(ty) => ty.check_scope(&[]),
+                nir::RowLabel::Effect(op) => {
+                    for arg in &op.arguments {
+                        arg.check_scope(&[])?;
+                    }
+                    Ok(())
+                }
+            }
         }
         TypePredicate::Subtype { sub, sup } => {
             sub.check_scope(&[])?;

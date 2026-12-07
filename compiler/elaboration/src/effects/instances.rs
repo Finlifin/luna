@@ -122,9 +122,25 @@ fn predicate_cost(value: &TypePredicate, fuel: &mut usize, depth: usize) -> Resu
             sup: right,
         }
         | TypePredicate::BvUnsignedLe { left, right, .. }
-        | TypePredicate::BvSignedLe { left, right, .. } => {
+        | TypePredicate::BvSignedLe { left, right, .. }
+        | TypePredicate::RowSubset { left, right, .. }
+        | TypePredicate::RowDisjoint { left, right, .. } => {
             charge(left, fuel, depth - 1)?;
             charge(right, fuel, depth - 1)
+        }
+        TypePredicate::HasHeadShape { subject, .. } => charge(subject, fuel, depth - 1),
+        TypePredicate::IntCongruent { .. } => Ok(()),
+        TypePredicate::RowContains { row, label, .. } => {
+            charge(row, fuel, depth - 1)?;
+            match label {
+                nir::RowLabel::Error(ty) => charge(ty, fuel, depth - 1),
+                nir::RowLabel::Effect(op) => {
+                    for arg in &op.arguments {
+                        charge(arg, fuel, depth - 1)?;
+                    }
+                    Ok(())
+                }
+            }
         }
         TypePredicate::PredicateCall { arguments, .. } => {
             if arguments.len() > *fuel {

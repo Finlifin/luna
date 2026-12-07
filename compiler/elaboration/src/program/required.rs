@@ -2924,9 +2924,17 @@ pub(super) fn requirement_terms<'a>(
                 sup: right,
             }
             | n::TypePredicate::BvUnsignedLe { left, right, .. }
-            | n::TypePredicate::BvSignedLe { left, right, .. } => {
+            | n::TypePredicate::BvSignedLe { left, right, .. }
+            | n::TypePredicate::RowSubset { left, right, .. }
+            | n::TypePredicate::RowDisjoint { left, right, .. } => {
                 terms.push(left);
                 terms.push(right);
+            }
+            n::TypePredicate::HasHeadShape { subject, .. } => terms.push(subject),
+            n::TypePredicate::IntCongruent { .. } => {}
+            n::TypePredicate::RowContains { row, label, .. } => {
+                terms.push(row);
+                label.collect_terms(&mut terms);
             }
             n::TypePredicate::PredicateCall { arguments, .. } => {
                 terms.extend(arguments);
@@ -3048,6 +3056,39 @@ pub(super) fn map_requirement(
             left: map(left)?,
             right: map(right)?,
             width: *width,
+        },
+        Q::HasHeadShape { subject, head } => Q::HasHeadShape {
+            subject: map(subject)?,
+            head: *head,
+        },
+        Q::IntCongruent {
+            term,
+            remainder,
+            modulus,
+        } => Q::IntCongruent {
+            term: term.try_map_rigid(map, || {
+                error(
+                    span,
+                    "integer congruence term cannot be represented in i128 after substitution",
+                )
+            })?,
+            remainder: *remainder,
+            modulus: *modulus,
+        },
+        Q::RowContains { kind, row, label } => Q::RowContains {
+            kind: *kind,
+            row: map(row)?,
+            label: label.try_map_types(map)?,
+        },
+        Q::RowSubset { kind, left, right } => Q::RowSubset {
+            kind: *kind,
+            left: map(left)?,
+            right: map(right)?,
+        },
+        Q::RowDisjoint { kind, left, right } => Q::RowDisjoint {
+            kind: *kind,
+            left: map(left)?,
+            right: map(right)?,
         },
         Q::PredicateCall {
             definition,

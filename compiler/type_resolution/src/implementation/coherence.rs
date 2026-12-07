@@ -361,9 +361,19 @@ fn separation_goal(
                 }
                 TypePredicate::Compatible { left, right, .. }
                 | TypePredicate::BvUnsignedLe { left, right, .. }
-                | TypePredicate::BvSignedLe { left, right, .. } => {
+                | TypePredicate::BvSignedLe { left, right, .. }
+                | TypePredicate::RowSubset { left, right, .. }
+                | TypePredicate::RowDisjoint { left, right, .. } => {
                     terms.push(left);
                     terms.push(right);
+                }
+                TypePredicate::HasHeadShape { subject, .. } => terms.push(subject),
+                TypePredicate::IntCongruent { term, .. } => {
+                    used.extend(term.variable);
+                }
+                TypePredicate::RowContains { row, label, .. } => {
+                    terms.push(row);
+                    label.collect_terms(&mut terms);
                 }
                 TypePredicate::Subtype { sub, sup } => {
                     terms.push(sub);

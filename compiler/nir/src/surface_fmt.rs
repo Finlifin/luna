@@ -709,6 +709,56 @@ fn write_predicate(out: &mut String, pred: &TypePredicate, names: &dyn SurfaceNa
             write_term(out, right, names);
             out.push(')');
         }
+        TypePredicate::HasHeadShape { subject, head } => {
+            out.push_str("has_head(");
+            write_term(out, subject, names);
+            out.push_str(", ");
+            out.push_str(&fmt_decl(*head, names));
+            out.push(')');
+        }
+        TypePredicate::IntCongruent {
+            term,
+            remainder,
+            modulus,
+        } => {
+            let _ = write!(out, "({term} % {modulus} == {remainder})");
+        }
+        TypePredicate::RowContains { kind, row, label } => {
+            let _ = write!(out, "row_contains<{kind}>(");
+            write_term(out, row, names);
+            out.push_str(", ");
+            match label {
+                crate::RowLabel::Error(ty) => write_term(out, ty, names),
+                crate::RowLabel::Effect(op) => {
+                    out.push_str(&fmt_decl(op.declaration, names));
+                    if !op.arguments.is_empty() {
+                        out.push('<');
+                        for (i, arg) in op.arguments.iter().enumerate() {
+                            if i > 0 {
+                                out.push_str(", ");
+                            }
+                            write_term(out, arg, names);
+                        }
+                        out.push('>');
+                    }
+                }
+            }
+            out.push(')');
+        }
+        TypePredicate::RowSubset { kind, left, right } => {
+            let _ = write!(out, "row_subset<{kind}>(");
+            write_term(out, left, names);
+            out.push_str(", ");
+            write_term(out, right, names);
+            out.push(')');
+        }
+        TypePredicate::RowDisjoint { kind, left, right } => {
+            let _ = write!(out, "row_disjoint<{kind}>(");
+            write_term(out, left, names);
+            out.push_str(", ");
+            write_term(out, right, names);
+            out.push(')');
+        }
         TypePredicate::PredicateCall {
             definition,
             arguments,

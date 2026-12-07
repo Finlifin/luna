@@ -380,9 +380,28 @@ pub fn validate_in(
                     sup: right,
                 }
                 | TypePredicate::BvUnsignedLe { left, right, .. }
-                | TypePredicate::BvSignedLe { left, right, .. } => {
+                | TypePredicate::BvSignedLe { left, right, .. }
+                | TypePredicate::RowSubset { left, right, .. }
+                | TypePredicate::RowDisjoint { left, right, .. } => {
                     validate_contract_capture(left, &parameters, fuel)?;
                     validate_contract_capture(right, &parameters, fuel)?;
+                }
+                TypePredicate::HasHeadShape { subject, .. } => {
+                    validate_contract_capture(subject, &parameters, fuel)?;
+                }
+                TypePredicate::IntCongruent { .. } => {}
+                TypePredicate::RowContains { row, label, .. } => {
+                    validate_contract_capture(row, &parameters, fuel)?;
+                    match label {
+                        crate::RowLabel::Error(ty) => {
+                            validate_contract_capture(ty, &parameters, fuel)?;
+                        }
+                        crate::RowLabel::Effect(op) => {
+                            for arg in &op.arguments {
+                                validate_contract_capture(arg, &parameters, fuel)?;
+                            }
+                        }
+                    }
                 }
                 TypePredicate::PredicateCall { arguments, .. } => {
                     metadata_spend(fuel, arguments.len())?;

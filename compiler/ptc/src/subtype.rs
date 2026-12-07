@@ -97,7 +97,8 @@ fn eval_closed(
             if sub_errors.is_empty() {
                 return eval_closed(ctx, sub_result, sup, fuel, depth + 1);
             }
-            if sub_result == sup_result && rows::eval_model_row_subset(sub, sup, fuel) == Some(true)
+            if sub_result == sup_result
+                && rows::eval_model_row_subset(rows::RowKind::Error, sub, sup, fuel) == Some(true)
             {
                 return Some(true);
             }

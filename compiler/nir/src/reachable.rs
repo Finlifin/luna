@@ -682,9 +682,32 @@ impl<'a> Collector<'a> {
                     sup: right,
                 }
                 | TypePredicate::BvUnsignedLe { left, right, .. }
-                | TypePredicate::BvSignedLe { left, right, .. } => {
+                | TypePredicate::BvSignedLe { left, right, .. }
+                | TypePredicate::RowSubset { left, right, .. }
+                | TypePredicate::RowDisjoint { left, right, .. } => {
                     self.scan_term(left);
                     self.scan_term(right);
+                }
+                TypePredicate::HasHeadShape { subject, head } => {
+                    self.scan_term(subject);
+                    self.push_declaration(*head);
+                }
+                TypePredicate::IntCongruent { term, .. } => {
+                    if let Some(id) = term.variable {
+                        self.push_declaration(id);
+                    }
+                }
+                TypePredicate::RowContains { row, label, .. } => {
+                    self.scan_term(row);
+                    match label {
+                        crate::RowLabel::Error(ty) => self.scan_term(ty),
+                        crate::RowLabel::Effect(op) => {
+                            self.push_declaration(op.declaration);
+                            for arg in &op.arguments {
+                                self.scan_term(arg);
+                            }
+                        }
+                    }
                 }
                 TypePredicate::PredicateCall {
                     definition,

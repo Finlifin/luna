@@ -309,7 +309,7 @@ fn specialize_bound_inputs<C>(
         charge(fuel, 1)?;
         use nir::program::TypePredicate as P;
         match predicate {
-            P::Bool(_) | P::IntLe(..) => {}
+            P::Bool(_) | P::IntLe(..) | P::IntCongruent { .. } => {}
             P::Trait(requirement) => rebind_requirement(requirement, scope, fuel)?,
             P::Equal(left, right) => {
                 *left = scope.rebind(left).map_err(|e| e.to_string())?;
@@ -319,12 +319,26 @@ fn specialize_bound_inputs<C>(
             | P::NotSized(ty)
             | P::InUniverse(ty, _)
             | P::Qualified(ty, _)
-            | P::HasSlot { subject: ty, .. } => {
+            | P::HasSlot { subject: ty, .. }
+            | P::HasHeadShape { subject: ty, .. } => {
                 *ty = scope.rebind(ty).map_err(|e| e.to_string())?;
             }
             P::HasField { subject, field } => {
                 *subject = scope.rebind(subject).map_err(|e| e.to_string())?;
                 *field = scope.rebind(field).map_err(|e| e.to_string())?;
+            }
+            P::RowContains { row, label, .. } => {
+                *row = scope.rebind(row).map_err(|e| e.to_string())?;
+                match label {
+                    nir::RowLabel::Error(ty) => {
+                        *ty = scope.rebind(ty).map_err(|e| e.to_string())?;
+                    }
+                    nir::RowLabel::Effect(op) => {
+                        for arg in &mut op.arguments {
+                            *arg = scope.rebind(arg).map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
             }
             P::Matches {
                 subject, pattern, ..
@@ -334,7 +348,9 @@ fn specialize_bound_inputs<C>(
             }
             P::Compatible { left, right, .. }
             | P::BvUnsignedLe { left, right, .. }
-            | P::BvSignedLe { left, right, .. } => {
+            | P::BvSignedLe { left, right, .. }
+            | P::RowSubset { left, right, .. }
+            | P::RowDisjoint { left, right, .. } => {
                 *left = scope.rebind(left).map_err(|e| e.to_string())?;
                 *right = scope.rebind(right).map_err(|e| e.to_string())?;
             }

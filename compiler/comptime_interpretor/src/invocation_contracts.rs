@@ -143,7 +143,7 @@ impl Interpreter<'_> {
                     .map_err(|_| self.failure(ErrorKind::TypeContractUnresolved, Some(source)))
             };
         match predicate {
-            P::Bool(_) | P::IntLe(..) => Ok(()),
+            P::Bool(_) | P::IntLe(..) | P::IntCongruent { .. } => Ok(()),
             P::Equal(a, b) => {
                 rebind(a)?;
                 rebind(b)
@@ -152,7 +152,8 @@ impl Interpreter<'_> {
             | P::NotSized(ty)
             | P::InUniverse(ty, _)
             | P::Qualified(ty, _)
-            | P::HasSlot { subject: ty, .. } => rebind(ty),
+            | P::HasSlot { subject: ty, .. }
+            | P::HasHeadShape { subject: ty, .. } => rebind(ty),
             P::HasField { subject, field } => {
                 rebind(subject)?;
                 rebind(field)
@@ -181,9 +182,18 @@ impl Interpreter<'_> {
                 sup: right,
             }
             | P::BvUnsignedLe { left, right, .. }
-            | P::BvSignedLe { left, right, .. } => {
+            | P::BvSignedLe { left, right, .. }
+            | P::RowSubset { left, right, .. }
+            | P::RowDisjoint { left, right, .. } => {
                 rebind(left)?;
                 rebind(right)
+            }
+            P::RowContains { row, label, .. } => {
+                rebind(row)?;
+                match label {
+                    nir::RowLabel::Error(ty) => rebind(ty),
+                    nir::RowLabel::Effect(op) => op.arguments.iter_mut().try_for_each(rebind),
+                }
             }
             P::PredicateCall { arguments, .. } => arguments.iter_mut().try_for_each(rebind),
             P::Trait(requirement) => {
@@ -210,14 +220,15 @@ pub(super) fn formation_capability_is_closed(requirement: &nir::program::TraitRe
 pub(super) fn formation_predicate_is_closed(predicate: &nir::program::TypePredicate) -> bool {
     use nir::program::TypePredicate as P;
     match predicate {
-        P::Bool(_) | P::IntLe(..) => true,
+        P::Bool(_) | P::IntLe(..) | P::IntCongruent { .. } => true,
         P::Trait(requirement) => formation_capability_is_closed(requirement),
         P::Equal(left, right) => left.check_scope(&[]).is_ok() && right.check_scope(&[]).is_ok(),
         P::Kind(ty, _)
         | P::NotSized(ty)
         | P::InUniverse(ty, _)
         | P::Qualified(ty, _)
-        | P::HasSlot { subject: ty, .. } => ty.check_scope(&[]).is_ok(),
+        | P::HasSlot { subject: ty, .. }
+        | P::HasHeadShape { subject: ty, .. } => ty.check_scope(&[]).is_ok(),
         P::HasField { subject, field } => {
             subject.check_scope(&[]).is_ok() && field.check_scope(&[]).is_ok()
         }
@@ -241,8 +252,19 @@ pub(super) fn formation_predicate_is_closed(predicate: &nir::program::TypePredic
             sup: right,
         }
         | P::BvUnsignedLe { left, right, .. }
-        | P::BvSignedLe { left, right, .. } => {
+        | P::BvSignedLe { left, right, .. }
+        | P::RowSubset { left, right, .. }
+        | P::RowDisjoint { left, right, .. } => {
             left.check_scope(&[]).is_ok() && right.check_scope(&[]).is_ok()
+        }
+        P::RowContains { row, label, .. } => {
+            row.check_scope(&[]).is_ok()
+                && match label {
+                    nir::RowLabel::Error(ty) => ty.check_scope(&[]).is_ok(),
+                    nir::RowLabel::Effect(op) => {
+                        op.arguments.iter().all(|term| term.check_scope(&[]).is_ok())
+                    }
+                }
         }
         P::PredicateCall { arguments, .. } => {
             arguments.iter().all(|term| term.check_scope(&[]).is_ok())

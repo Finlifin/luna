@@ -2795,8 +2795,25 @@ impl Builder<'_, '_> {
                 sup: right,
             }
             | n::TypePredicate::BvUnsignedLe { left, right, .. }
-            | n::TypePredicate::BvSignedLe { left, right, .. } => {
+            | n::TypePredicate::BvSignedLe { left, right, .. }
+            | n::TypePredicate::RowSubset { left, right, .. }
+            | n::TypePredicate::RowDisjoint { left, right, .. } => {
                 for ty in [left, right] {
+                    crate::associated::charge_projection_copy(ty, &mut self.fuel)?;
+                    self.queue.push_back(Task::Type(ty.clone()));
+                }
+            }
+            n::TypePredicate::HasHeadShape { subject, .. } => {
+                crate::associated::charge_projection_copy(subject, &mut self.fuel)?;
+                self.queue.push_back(Task::Type(subject.clone()));
+            }
+            n::TypePredicate::IntCongruent { .. } => {}
+            n::TypePredicate::RowContains { row, label, .. } => {
+                crate::associated::charge_projection_copy(row, &mut self.fuel)?;
+                self.queue.push_back(Task::Type(row.clone()));
+                let mut label_terms = Vec::new();
+                label.collect_terms(&mut label_terms);
+                for ty in label_terms {
                     crate::associated::charge_projection_copy(ty, &mut self.fuel)?;
                     self.queue.push_back(Task::Type(ty.clone()));
                 }
@@ -4729,6 +4746,58 @@ impl Builder<'_, '_> {
                 left: left.clone(),
                 right: right.clone(),
                 width: *width,
+            },
+            P::HasHeadShape { subject, head } => P::HasHeadShape {
+                subject: self.normalized_type(subject)?,
+                head: *head,
+            },
+            P::IntCongruent {
+                term,
+                remainder,
+                modulus,
+            } => P::IntCongruent {
+                term: term.clone(),
+                remainder: *remainder,
+                modulus: *modulus,
+            },
+            P::RowContains { kind, row, label } => {
+                let label = match label {
+                    nir::RowLabel::Error(ty) => nir::RowLabel::Error(self.normalized_type(ty)?),
+                    nir::RowLabel::Effect(op) => {
+                        if op.arguments.len() > self.fuel {
+                            return Err("IIR predicate normalization budget exhausted".into());
+                        }
+                        nir::RowLabel::Effect(nir::effects::Operation {
+                            declaration: op.declaration,
+                            arguments: op
+                                .arguments
+                                .iter()
+                                .map(|arg| {
+                                    if arg.sort() == nir::Sort::Type {
+                                        self.normalized_type(arg)
+                                    } else {
+                                        Ok(arg.clone())
+                                    }
+                                })
+                                .collect::<Result<_, _>>()?,
+                        })
+                    }
+                };
+                P::RowContains {
+                    kind: *kind,
+                    row: self.normalized_type(row)?,
+                    label,
+                }
+            }
+            P::RowSubset { kind, left, right } => P::RowSubset {
+                kind: *kind,
+                left: self.normalized_type(left)?,
+                right: self.normalized_type(right)?,
+            },
+            P::RowDisjoint { kind, left, right } => P::RowDisjoint {
+                kind: *kind,
+                left: self.normalized_type(left)?,
+                right: self.normalized_type(right)?,
             },
             P::PredicateCall {
                 definition,

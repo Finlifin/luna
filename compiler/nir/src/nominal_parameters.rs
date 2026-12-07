@@ -847,6 +847,36 @@ impl<T: Borrow<Term>> AdmittedArguments<'_, T> {
                 right: self.instantiate(right, fuel)?,
                 width: *width,
             },
+            P::HasHeadShape { subject, head } => P::HasHeadShape {
+                subject: self.instantiate(subject, fuel)?,
+                head: *head,
+            },
+            P::IntCongruent {
+                term,
+                remainder,
+                modulus,
+            } => P::IntCongruent {
+                term: term.try_map_rigid(&mut |ty| self.instantiate(ty, fuel), || {
+                    Error::Scope(crate::TypeError::InvalidIntegerTerm)
+                })?,
+                remainder: *remainder,
+                modulus: *modulus,
+            },
+            P::RowContains { kind, row, label } => P::RowContains {
+                kind: *kind,
+                row: self.instantiate(row, fuel)?,
+                label: label.try_map_types(&mut |ty| self.instantiate(ty, fuel))?,
+            },
+            P::RowSubset { kind, left, right } => P::RowSubset {
+                kind: *kind,
+                left: self.instantiate(left, fuel)?,
+                right: self.instantiate(right, fuel)?,
+            },
+            P::RowDisjoint { kind, left, right } => P::RowDisjoint {
+                kind: *kind,
+                left: self.instantiate(left, fuel)?,
+                right: self.instantiate(right, fuel)?,
+            },
             P::PredicateCall {
                 definition,
                 arguments,

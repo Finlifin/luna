@@ -4260,6 +4260,11 @@ fn default_strategy_predicate_has_trait(predicate: &n::TypePredicate) -> bool {
             | n::TypePredicate::Subtype { .. }
             | n::TypePredicate::BvUnsignedLe { .. }
             | n::TypePredicate::BvSignedLe { .. }
+            | n::TypePredicate::HasHeadShape { .. }
+            | n::TypePredicate::IntCongruent { .. }
+            | n::TypePredicate::RowContains { .. }
+            | n::TypePredicate::RowSubset { .. }
+            | n::TypePredicate::RowDisjoint { .. }
             | n::TypePredicate::PredicateCall { .. } => {}
         }
     }
@@ -9600,6 +9605,46 @@ impl Checker<'_, '_> {
                 left: self.capability_argument_view(left, span)?,
                 right: self.capability_argument_view(right, span)?,
                 width: *width,
+            },
+            Q::HasHeadShape { subject, head } => Q::HasHeadShape {
+                subject: self.callable_input_view(subject, span)?,
+                head: *head,
+            },
+            Q::IntCongruent {
+                term,
+                remainder,
+                modulus,
+            } => Q::IntCongruent {
+                term: term.clone(),
+                remainder: *remainder,
+                modulus: *modulus,
+            },
+            Q::RowContains { kind, row, label } => Q::RowContains {
+                kind: *kind,
+                row: self.callable_input_view(row, span)?,
+                label: match label {
+                    nir::RowLabel::Error(ty) => {
+                        nir::RowLabel::Error(self.callable_input_view(ty, span)?)
+                    }
+                    nir::RowLabel::Effect(op) => nir::RowLabel::Effect(nir::effects::Operation {
+                        declaration: op.declaration,
+                        arguments: op
+                            .arguments
+                            .iter()
+                            .map(|term| self.capability_argument_view(term, span))
+                            .collect::<Result<_, _>>()?,
+                    }),
+                },
+            },
+            Q::RowSubset { kind, left, right } => Q::RowSubset {
+                kind: *kind,
+                left: self.callable_input_view(left, span)?,
+                right: self.callable_input_view(right, span)?,
+            },
+            Q::RowDisjoint { kind, left, right } => Q::RowDisjoint {
+                kind: *kind,
+                left: self.callable_input_view(left, span)?,
+                right: self.callable_input_view(right, span)?,
             },
             Q::PredicateCall {
                 definition,

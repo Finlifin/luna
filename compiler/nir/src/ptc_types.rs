@@ -227,6 +227,64 @@ impl fmt::Display for CompatibilityDomain {
     }
 }
 
+/// Row axis for PTC row predicates (`RowContains`, `RowSubset`, `RowDisjoint`, A16–A18).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RowKind {
+    Error,
+    Effect,
+}
+
+impl fmt::Display for RowKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Error => "error",
+            Self::Effect => "effect",
+        })
+    }
+}
+
+/// Row element label for PTC `RowContains` predicates (A16).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RowLabel {
+    Error(Term),
+    Effect(crate::effects::Operation),
+}
+
+impl fmt::Display for RowLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Error(ty) => ty.fmt(f),
+            Self::Effect(op) => op.fmt(f),
+        }
+    }
+}
+
+impl RowLabel {
+    pub fn try_map_types<E>(
+        &self,
+        transform: &mut impl FnMut(&Term) -> Result<Term, E>,
+    ) -> Result<Self, E> {
+        Ok(match self {
+            Self::Error(ty) => Self::Error(transform(ty)?),
+            Self::Effect(op) => Self::Effect(crate::effects::Operation {
+                declaration: op.declaration,
+                arguments: op
+                    .arguments
+                    .iter()
+                    .map(&mut *transform)
+                    .collect::<Result<_, _>>()?,
+            }),
+        })
+    }
+
+    pub fn collect_terms<'a>(&'a self, out: &mut Vec<&'a Term>) {
+        match self {
+            Self::Error(ty) => out.push(ty),
+            Self::Effect(op) => out.extend(&op.arguments),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

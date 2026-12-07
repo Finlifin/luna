@@ -417,7 +417,9 @@ impl Checker<'_, '_> {
                         sup: right,
                     }
                     | n::TypePredicate::BvUnsignedLe { left, right, .. }
-                    | n::TypePredicate::BvSignedLe { left, right, .. } => {
+                    | n::TypePredicate::BvSignedLe { left, right, .. }
+                    | n::TypePredicate::RowSubset { left, right, .. }
+                    | n::TypePredicate::RowDisjoint { left, right, .. } => {
                         let (l_ok, l_mentions) =
                             term_in_scope(left, type_scope, required_steps, span)?;
                         let (r_ok, r_mentions) =
@@ -426,6 +428,43 @@ impl Checker<'_, '_> {
                             return Ok(false);
                         }
                         mentions |= l_mentions | r_mentions;
+                    }
+                    n::TypePredicate::HasHeadShape { subject, .. } => {
+                        let (ok, m) = term_in_scope(subject, type_scope, required_steps, span)?;
+                        if !ok {
+                            return Ok(false);
+                        }
+                        mentions |= m;
+                    }
+                    n::TypePredicate::IntCongruent { term, .. } => {
+                        if let Some(id) = term.variable {
+                            let rigid = Term::Rigid {
+                                declaration: id,
+                                sort: Sort::ComptimeValue,
+                            };
+                            let (ok, m) =
+                                term_in_scope(&rigid, type_scope, required_steps, span)?;
+                            if !ok {
+                                return Ok(false);
+                            }
+                            mentions |= m;
+                        }
+                    }
+                    n::TypePredicate::RowContains { row, label, .. } => {
+                        let (ok, m) = term_in_scope(row, type_scope, required_steps, span)?;
+                        if !ok {
+                            return Ok(false);
+                        }
+                        mentions |= m;
+                        let mut label_terms = Vec::new();
+                        label.collect_terms(&mut label_terms);
+                        for term in label_terms {
+                            let (ok, m) = term_in_scope(term, type_scope, required_steps, span)?;
+                            if !ok {
+                                return Ok(false);
+                            }
+                            mentions |= m;
+                        }
                     }
                     n::TypePredicate::PredicateCall { arguments, .. } => {
                         for arg in arguments {

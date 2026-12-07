@@ -621,9 +621,30 @@ impl ReachabilityState {
                 self.scan_term(sup);
             }
             n::TypePredicate::BvUnsignedLe { left, right, .. }
-            | n::TypePredicate::BvSignedLe { left, right, .. } => {
+            | n::TypePredicate::BvSignedLe { left, right, .. }
+            | n::TypePredicate::RowSubset { left, right, .. }
+            | n::TypePredicate::RowDisjoint { left, right, .. } => {
                 self.scan_term(left);
                 self.scan_term(right);
+            }
+            n::TypePredicate::HasHeadShape { subject, head } => {
+                self.scan_term(subject);
+                self.note_decl(*head);
+            }
+            n::TypePredicate::IntCongruent { term, .. } => {
+                self.scan_integer_term(term);
+            }
+            n::TypePredicate::RowContains { row, label, .. } => {
+                self.scan_term(row);
+                match label {
+                    nir::RowLabel::Error(ty) => self.scan_term(ty),
+                    nir::RowLabel::Effect(op) => {
+                        self.note_decl(op.declaration);
+                        for arg in &op.arguments {
+                            self.scan_term(arg);
+                        }
+                    }
+                }
             }
             n::TypePredicate::PredicateCall {
                 definition,
