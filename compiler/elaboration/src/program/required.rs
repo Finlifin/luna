@@ -2046,8 +2046,9 @@ impl Checker<'_, '_> {
             {
                 extra_param_owners.insert(parent);
             }
-            let function_parameters =
-                self.function_parameter_metadata_for(&keep_param_decls, &extra_param_owners);
+            let function_parameters = intern_function_parameters(
+                self.function_parameter_metadata_for(&keep_param_decls, &extra_param_owners),
+            );
             let mut safety_contracts = self.safety_contracts.clone();
             for func in &functions {
                 let id = func.interface.declaration;
@@ -2075,7 +2076,7 @@ impl Checker<'_, '_> {
                 traits,
                 implementations,
                 normal_forms,
-                function_parameters: function_parameters.into(),
+                function_parameters,
                 functions: functions.into(),
                 structs: self.structs.values_snapshot(),
                 newtypes: self.newtypes.values_snapshot(),
@@ -3779,6 +3780,41 @@ fn canonical_required_body(expr: &n::Expr) -> Option<String> {
     let mut out = String::new();
     write_expr(expr, &mut out, 0)?;
     Some(out)
+}
+
+fn intern_function_parameters(
+    params: Vec<nir::function_parameters::Declaration>,
+) -> nir::SharedVec<nir::function_parameters::Declaration> {
+    const MAX_INTERNED_FN_PARAMS: usize = 64;
+    thread_local! {
+        static INTERNED: RefCell<Vec<(u64, nir::SharedVec<nir::function_parameters::Declaration>)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+    let mut hasher = RequiredHashWriter::new();
+    hasher.hash_value(&params);
+    let digest = hasher.0;
+    INTERNED.with(|cell| {
+        if let Ok(mut entries) = cell.try_borrow_mut() {
+            if let Some(pos) = entries
+                .iter()
+                .position(|(h, cached)| *h == digest && cached.as_slice() == params.as_slice())
+            {
+                let shared = entries[pos].1.clone();
+                if pos > 0 {
+                    let entry = entries.remove(pos);
+                    entries.insert(0, entry);
+                }
+                return shared;
+            }
+            let shared = nir::SharedVec::from_vec(params);
+            if entries.len() >= MAX_INTERNED_FN_PARAMS {
+                entries.pop();
+            }
+            entries.insert(0, (digest, shared.clone()));
+            return shared;
+        }
+        nir::SharedVec::from_vec(params)
+    })
 }
 
 fn cached_declaration_paths_hash(

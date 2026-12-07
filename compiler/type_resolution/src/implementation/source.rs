@@ -16,6 +16,7 @@ struct SourceIndexCacheKey {
     implementations: SharedVecKey<nir::program::Implementation>,
     alias_contracts: SharedVecKey<nir::type_aliases::Contract>,
     function_parameters: SharedVecKey<nir::function_parameters::Declaration>,
+    function_parameters_empty: bool,
     builtin_implementation_packages: BTreeSet<u64>,
     normal_form_results: BTreeMap<nir::DeclarationId, nir::Term>,
     named_implementations: BTreeMap<nir::DeclarationId, String>,
@@ -34,6 +35,7 @@ impl SourceIndexCacheKey {
             implementations: package.implementations.weak_key(),
             alias_contracts: package.alias_contracts.weak_key(),
             function_parameters: package.function_parameters.weak_key(),
+            function_parameters_empty: package.function_parameters.is_empty(),
             builtin_implementation_packages: package.builtin_implementation_packages.clone(),
             normal_form_results: package.normal_form_results.clone(),
             named_implementations: package.named_implementations.clone(),
@@ -49,7 +51,7 @@ impl SourceIndexCacheKey {
             && self.traits.is_alive()
             && self.implementations.is_alive()
             && self.alias_contracts.is_alive()
-            && self.function_parameters.is_alive()
+            && (self.function_parameters_empty || self.function_parameters.is_alive())
     }
 
     fn matches(&self, package: &Package) -> bool {
@@ -61,9 +63,10 @@ impl SourceIndexCacheKey {
             && self.newtypes.matches(&package.newtypes)
             && self.normal_forms.matches(&package.normal_forms)
             && self.alias_contracts.matches(&package.alias_contracts)
-            && self
-                .function_parameters
-                .matches(&package.function_parameters)
+            && ((self.function_parameters_empty && package.function_parameters.is_empty())
+                || self
+                    .function_parameters
+                    .matches(&package.function_parameters))
             && self.builtin_implementation_packages == package.builtin_implementation_packages
             && self.named_implementations == package.named_implementations
             && self.normal_form_results == package.normal_form_results
@@ -77,7 +80,7 @@ struct SourceIndexCacheEntry {
     fuel_cost: usize,
 }
 
-const MAX_SOURCE_INDEX_CACHE: usize = 32;
+const MAX_SOURCE_INDEX_CACHE: usize = 64;
 
 thread_local! {
     static SOURCE_INDEX_CACHE: RefCell<Vec<SourceIndexCacheEntry>> = const { RefCell::new(Vec::new()) };

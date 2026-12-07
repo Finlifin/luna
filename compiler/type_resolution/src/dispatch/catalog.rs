@@ -115,6 +115,102 @@ impl std::fmt::Display for ClosedDeclarations {
     }
 }
 
+fn cached_declaration_theory_metered(
+    package: &n::Package,
+    steps: &mut usize,
+) -> Result<DeclarationTheory, nir::normal_forms::ValidationError> {
+    struct TheoryKey {
+        target: Option<nir::target::TargetData>,
+        normal_forms: nir::SharedVecKey<nir::normal_forms::Head>,
+        structs: nir::SharedVecKey<n::Struct>,
+        enums: nir::SharedVecKey<n::Enum>,
+        newtypes: nir::SharedVecKey<nir::newtypes::Newtype>,
+        functions: nir::SharedVecKey<n::Function>,
+        formed_nullary_nominals: n::FormedNullaryNominals,
+    }
+    impl TheoryKey {
+        fn from_package(package: &n::Package) -> Self {
+            Self {
+                target: package.target,
+                normal_forms: package.normal_forms.weak_key(),
+                structs: package.structs.weak_key(),
+                enums: package.enums.weak_key(),
+                newtypes: package.newtypes.weak_key(),
+                functions: package.functions.weak_key(),
+                formed_nullary_nominals: package.formed_nullary_nominals.clone(),
+            }
+        }
+        fn is_alive(&self) -> bool {
+            self.normal_forms.is_alive()
+                && self.structs.is_alive()
+                && self.enums.is_alive()
+                && self.newtypes.is_alive()
+                && self.functions.is_alive()
+        }
+        fn matches(&self, package: &n::Package) -> bool {
+            self.target == package.target
+                && self.normal_forms.matches(&package.normal_forms)
+                && self.structs.matches(&package.structs)
+                && self.enums.matches(&package.enums)
+                && self.newtypes.matches(&package.newtypes)
+                && self.functions.matches(&package.functions)
+                && self.formed_nullary_nominals == package.formed_nullary_nominals
+        }
+    }
+    struct TheoryEntry {
+        key: TheoryKey,
+        theory: DeclarationTheory,
+        fuel_cost: usize,
+    }
+    const MAX_THEORY_CACHE: usize = 32;
+    thread_local! {
+        static THEORY_CACHE: std::cell::RefCell<Vec<TheoryEntry>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let cached = THEORY_CACHE.with(|cell| {
+        let Ok(mut entries) = cell.try_borrow_mut() else {
+            return None;
+        };
+        entries.retain(|entry| entry.key.is_alive());
+        let pos = entries
+            .iter()
+            .position(|entry| entry.key.matches(package))?;
+        if *steps < entries[pos].fuel_cost {
+            return None;
+        }
+        let hit = (entries[pos].theory.clone(), entries[pos].fuel_cost);
+        if pos > 0 {
+            let entry = entries.remove(pos);
+            entries.insert(0, entry);
+        }
+        Some(hit)
+    });
+    if let Some((theory, fuel_cost)) = cached {
+        *steps -= fuel_cost;
+        return Ok(theory);
+    }
+    let before = *steps;
+    let completed = DeclarationTheory::from_package_metered(package, steps)?;
+    let fuel_cost = before - *steps;
+    THEORY_CACHE.with(|cell| {
+        if let Ok(mut entries) = cell.try_borrow_mut() {
+            entries.retain(|entry| entry.key.is_alive() && !entry.key.matches(package));
+            if entries.len() >= MAX_THEORY_CACHE {
+                entries.pop();
+            }
+            entries.insert(
+                0,
+                TheoryEntry {
+                    key: TheoryKey::from_package(package),
+                    theory: completed.clone(),
+                    fuel_cost,
+                },
+            );
+        }
+    });
+    Ok(completed)
+}
+
 impl DeclarationSnapshot {
     pub fn new(package: Arc<n::Package>) -> Self {
         Self::from_parts(package, Default::default(), None)
@@ -309,7 +405,7 @@ impl DeclarationSnapshot {
         let theory = match self.0.theory.get() {
             Some(theory) => theory,
             None => {
-                let completed = DeclarationTheory::from_package_metered(self.package(), steps)?;
+                let completed = cached_declaration_theory_metered(self.package(), steps)?;
                 self.0.theory.get_or_init(|| completed)
             }
         };
@@ -434,7 +530,7 @@ impl<'a> BorrowedCatalog<'a> {
         let theory = match self.theory.get() {
             Some(theory) => theory,
             None => {
-                let completed = DeclarationTheory::from_package_metered(self.package, steps)?;
+                let completed = cached_declaration_theory_metered(self.package, steps)?;
                 self.theory.get_or_init(|| completed)
             }
         };
