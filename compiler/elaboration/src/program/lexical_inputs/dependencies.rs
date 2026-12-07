@@ -1001,7 +1001,10 @@ impl<'a, 'h> Reads<'a, 'h> {
                     self.expression(arm.body)?;
                 }
             }
-            H::Block(block) | H::UnsafeBlock(block) | H::Loop(block) => {
+            H::Block(block)
+            | H::UnsafeBlock(block)
+            | H::ComptimeBlock(block)
+            | H::Loop(block) => {
                 self.push(Node::Block(block))?
             }
             H::Match(value, arms) | H::EffectHandle(value, arms) => {

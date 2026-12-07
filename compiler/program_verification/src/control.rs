@@ -448,6 +448,7 @@ fn loop_may_transfer(
                     return Ok(false);
                 }
                 K::TypeKind { operand, .. }
+                | K::TypeQualified { operand, .. }
                 | K::TypeNotSized { operand }
                 | K::TypeLayout { operand, .. }
                 | K::NamedField { value: operand, .. }

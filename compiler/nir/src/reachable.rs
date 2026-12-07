@@ -4,9 +4,9 @@ use crate::{
     code_interfaces::{CodeInput, MethodSignature},
     normal_forms::Role,
     program::{
-        Expr, ExprKind as K, FieldOwner, Function, LayoutAlignments, NormalFormPreparation,
-        Package, Pattern as P, ReflectionSpans, SafetyContracts, TraitRequirement, TypePredicate,
-        VolatileStorage,
+        Expr, ExprKind as K, FieldOwner, Function, LayoutAlignments, MemberAttributes,
+        NormalFormPreparation, Package, Pattern as P, ReflectionSpans, SafetyContracts,
+        TraitRequirement, TypePredicate, VolatileStorage,
     },
     visit,
 };
@@ -265,6 +265,22 @@ pub fn prune_package(package: &Package, closure: &Closure) -> Package {
             .cloned()
             .collect(),
         definition_attributes: package.definition_attributes.clone(),
+        member_attributes: MemberAttributes {
+            struct_fields: package
+                .member_attributes
+                .struct_fields
+                .iter()
+                .filter(|(id, _)| keep.contains(id))
+                .map(|(id, v)| (*id, v.clone()))
+                .collect(),
+            enum_variants: package
+                .member_attributes
+                .enum_variants
+                .iter()
+                .filter(|(id, _)| keep.contains(id))
+                .map(|(id, v)| (*id, v.clone()))
+                .collect(),
+        },
         volatile_storage: VolatileStorage {
             declarations: package
                 .volatile_storage

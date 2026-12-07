@@ -2502,6 +2502,9 @@ impl Checker<'_, '_> {
                         )
                     })?;
             let mut connections = BTreeMap::new();
+            let mut context = previous.context.clone();
+            let mut defaults = previous.defaults.clone();
+            let mut implicit_added = BTreeSet::new();
             let alpha = code.context.len() == previous.context.len()
                 && code
                     .context
@@ -2524,13 +2527,18 @@ impl Checker<'_, '_> {
                     .filter(|(_, binding)| *binding == from)
                     .map(|(name, _)| name)
                     .collect::<Vec<_>>();
+                let is_unnamed = names.is_empty();
                 let targets = if alpha {
                     BTreeSet::from([positions[from]])
-                } else if names.is_empty() {
-                    previous
-                        .context
+                } else if is_unnamed {
+                    let actual_from = code.defaults.get(from).copied().unwrap_or(*from);
+                    context
                         .keys()
-                        .filter(|to| *to == from || previous.defaults.get(to) == Some(from))
+                        .filter(|to| {
+                            **to == *from
+                                || **to == actual_from
+                                || defaults.get(to) == Some(&actual_from)
+                        })
                         .copied()
                         .collect::<BTreeSet<_>>()
                 } else {
@@ -2546,17 +2554,34 @@ impl Checker<'_, '_> {
                         })
                         .collect::<Result<BTreeSet<_>, _>>()?
                 };
+                if is_unnamed
+                    && targets.is_empty()
+                    && (code.defaults.contains_key(from)
+                        || (self.locals.contains_key(from)
+                            && !self.generator_data.contains_key(from)
+                            && !self.code_values.contains_key(from)))
+                {
+                    context.insert(*from, ty.clone());
+                    if let Some(&actual) = code.defaults.get(from) {
+                        defaults.insert(*from, actual);
+                    }
+                    implicit_added.insert(*from);
+                    connections.insert(*from, *from);
+                    continue;
+                }
                 let (1, Some(&to)) = (targets.len(), targets.first()) else {
                     return Err(error(
                         value.span,
                         "code assignment requires an unambiguous existing runtime context connection",
                     ));
                 };
-                self.require(ty, &previous.context[&to], value.span)?;
+                self.require(ty, &context[&to], value.span)?;
                 connections.insert(*from, to);
             }
-            let mut defaults = previous.defaults.clone();
             for (from, to) in &connections {
+                if implicit_added.contains(to) {
+                    continue;
+                }
                 defaults.remove(to);
                 if let Some(actual) = code.defaults.get(from) {
                     defaults.insert(*to, *actual);
@@ -2585,7 +2610,7 @@ impl Checker<'_, '_> {
                     } else {
                         previous.result.clone()
                     },
-                    context: previous.context.clone(),
+                    context,
                     ports: previous.ports.clone(),
                     defaults,
                 }),

@@ -168,7 +168,9 @@ fn validate_expressions_with_local_cache(
                     // not runtime locals. Their terms are checked by IIR typing.
                     Ok(false)
                 }
-                K::TypeKind { operand, .. } | K::TypeNotSized { operand }
+                K::TypeKind { operand, .. }
+                | K::TypeQualified { operand, .. }
+                | K::TypeNotSized { operand }
                     if matches!(operand.kind, K::TypeValue(_)) =>
                 {
                     // Immutable descriptions are operands of type observation,

@@ -1317,9 +1317,11 @@ fn walk_node_terms_inner<E: From<CopyBudgetExhausted>>(
                     | K::ConstructStruct { fields: value }
                     | K::EnumVariantIndex(value)
                     | K::StructFieldSpans(value)
+                    | K::StructFieldAttributes(value)
                     | K::RecordFieldSpans(value)
                     | K::DeclarationSpan(value)
                     | K::EnumVariantSpans(value)
+                    | K::EnumVariantAttributes(value)
                     | K::EnumVariantFieldSpans(value)
                     | K::ComptimeEnumVariantIndex(value)
                     | K::ComptimeEnumVariantFieldValues(value)
@@ -1345,6 +1347,7 @@ fn walk_node_terms_inner<E: From<CopyBudgetExhausted>>(
                     | K::SymbolName(value)
                     | K::EnumName(value)
                     | K::TypeKind { operand: value, .. }
+                    | K::TypeQualified { operand: value, .. }
                     | K::TypeNotSized { operand: value }
                     | K::TypeLayout { operand: value, .. }
                     | K::Not(value)

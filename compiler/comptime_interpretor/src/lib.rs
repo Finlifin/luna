@@ -473,6 +473,17 @@ impl Value {
         )
     }
 
+    /// Freeze an invocation input whose embedded `Type` terms may reference
+    /// live runtime-dependent values in the enclosing function's scope.
+    pub fn into_runtime_scoped_invocation_term(
+        self,
+        budget: &mut comptime_runtime::Budget,
+        parameters: &BTreeSet<DeclarationId>,
+        runtime_domains: &BTreeMap<nir::RuntimeId, Term>,
+    ) -> Result<Term, ErrorKind> {
+        self.into_scoped_term(budget, parameters, &BTreeMap::new(), runtime_domains, true)
+    }
+
     /// Validate immutable callable declaration inputs for capture snapshots.
     /// This checks data shape only; the receiving VM still checks invocation authority.
     pub fn validate_callable_identity_snapshot(
@@ -3183,6 +3194,7 @@ impl<'a> Interpreter<'a> {
             | K::ScalarGreaterEqual(..) => self.eval_scalar_operation(expr, environment),
             K::TypeEqual(..) => self.eval_type_equal(expr, environment),
             K::TypeKind { .. } => self.eval_type_kind(expr, environment),
+            K::TypeQualified { .. } => self.eval_type_qualified(expr, environment),
             K::TypeNotSized { .. } => self.eval_type_not_sized(expr, environment),
             K::TemplateEqual(..) => self.eval_template_equal(expr, environment),
             K::ListLength(_) | K::ListConcat(..) => self.eval_list_operation(expr, environment),
@@ -3208,9 +3220,11 @@ impl<'a> Interpreter<'a> {
             | K::TypeLayout { .. }
             | K::ImplicitQuery { .. }
             | K::StructFieldSpans(_)
+            | K::StructFieldAttributes(_)
             | K::RecordFieldSpans(_)
             | K::DeclarationSpan(_)
             | K::EnumVariantSpans(_)
+            | K::EnumVariantAttributes(_)
             | K::EnumVariantFieldSpans(_)
             | K::ComptimeEnumVariantIndex(_)
             | K::ComptimeEnumVariantFieldValues(_)

@@ -285,6 +285,7 @@ pub(super) fn check(
             | K::SymbolName(_)
             | K::EnumName(_)
             | K::TypeKind { .. }
+            | K::TypeQualified { .. }
             | K::TypeNotSized { .. }
             | K::TypeLayout { .. }
             | K::TypeHasField { .. }

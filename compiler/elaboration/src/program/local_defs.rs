@@ -662,7 +662,10 @@ impl<'a, 'h> CaptureCollector<'a, 'h> {
                     self.walk_expr(otherwise)?;
                 }
             }
-            H::Block(block) | H::UnsafeBlock(block) | H::Loop(block) => {
+            H::Block(block)
+            | H::UnsafeBlock(block)
+            | H::ComptimeBlock(block)
+            | H::Loop(block) => {
                 self.walk_block(block)?;
             }
             H::If(cond, then_block, else_expr) => {

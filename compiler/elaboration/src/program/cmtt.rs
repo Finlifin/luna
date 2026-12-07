@@ -447,7 +447,9 @@ impl Checker<'_, '_> {
                 )?;
                 self.ascribe_code(code, interface, value.span)
             }
-            H::Block(block) => self.code_block(block, interface, result_context, depth + 1),
+            H::Block(block) | H::ComptimeBlock(block) => {
+                self.code_block(block, interface, result_context, depth + 1)
+            }
             H::Match(subject, arms) => self.generator_code_match(
                 value,
                 subject,
@@ -1113,7 +1115,7 @@ impl Checker<'_, '_> {
                 }
                 self.any_data_fallback(value)
             }
-            H::Block(block) => self.any_code_block(block, depth + 1),
+            H::Block(block) | H::ComptimeBlock(block) => self.any_code_block(block, depth + 1),
             H::Return(Some(inner)) => self.any_code_value(inner, depth + 1),
             H::InlineControl(inner)
                 if matches!(inner.kind, H::If(..) | H::When(..) | H::Match(..)) =>

@@ -3717,7 +3717,9 @@ impl<'a> Analysis<'a> {
                 self.set_code_fields(fields);
                 true
             }
-            K::TypeKind { operand, .. } | K::TypeNotSized { operand } => {
+            K::TypeKind { operand, .. }
+            | K::TypeQualified { operand, .. }
+            | K::TypeNotSized { operand } => {
                 matches!(operand.kind, K::TypeValue(_)) && self.copy_type(&value.ty)
             }
             K::TypeLayout {

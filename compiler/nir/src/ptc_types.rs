@@ -30,6 +30,63 @@ pub enum TypeQualifier {
     Lifted,
 }
 
+impl TypeQualifier {
+    /// Evaluate outer qualification for a concrete type term.
+    /// Open rigids, bound slots, holes, and unresolved projections return `None`.
+    pub fn evaluate_term(self, ty: &crate::Term) -> Option<bool> {
+        use crate::Term;
+        match ty {
+            Term::Optional(_) => Some(self == Self::Optional),
+            Term::ErrorResult { errors, result } => {
+                if errors.is_empty() {
+                    self.evaluate_term(result)
+                } else {
+                    Some(self == Self::ErrorResult)
+                }
+            }
+            Term::DeferredErrorResult { .. } => Some(self == Self::ErrorResult),
+            Term::Computation { effects, result } => {
+                if effects.is_empty() {
+                    self.evaluate_term(result)
+                } else {
+                    Some(self == Self::Effectful)
+                }
+            }
+            Term::ContextualClosure { .. } | Term::ClosureContextType => {
+                Some(self == Self::Closure)
+            }
+            Term::Closure {
+                environment,
+                signature,
+            } => {
+                if environment.is_empty() {
+                    self.evaluate_term(signature)
+                } else {
+                    Some(self == Self::Closure)
+                }
+            }
+            Term::Lift(_) => Some(self == Self::Lifted),
+            Term::Primitive(_)
+            | Term::Pointer(_)
+            | Term::Tuple(_)
+            | Term::Record(_)
+            | Term::Nominal { .. }
+            | Term::NormalForm { .. }
+            | Term::Function { .. }
+            | Term::ComptimeFunction(_)
+            | Term::NormalFormFunction(..)
+            | Term::UnsafeFunction(_)
+            | Term::PureFunction(_)
+            | Term::TraitObject { .. }
+            | Term::AnyType
+            | Term::EffectRowType
+            | Term::ErrorRowType
+            | Term::ReachabilityType => Some(false),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for TypeQualifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {

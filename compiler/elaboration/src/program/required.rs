@@ -54,10 +54,12 @@ fn entry_call(mut expr: &Expr<'_>, steps: &mut u64) -> Result<Option<(hir::HirId
             H::Application(..) | H::ExtendedApplication(..) => {
                 return Ok(Some((expr.hir_id, expr.span)));
             }
-            H::Block(block) | H::UnsafeBlock(block) => match block.stmts.first().or(block.expr) {
-                Some(first) => first,
-                None => return Ok(None),
-            },
+            H::Block(block) | H::UnsafeBlock(block) | H::ComptimeBlock(block) => {
+                match block.stmts.first().or(block.expr) {
+                    Some(first) => first,
+                    None => return Ok(None),
+                }
+            }
             H::Let(decl) => match decl.init {
                 Some(value) => value,
                 None => return Ok(None),
@@ -2081,6 +2083,7 @@ impl Checker<'_, '_> {
                 enums: self.enums.values_snapshot(),
                 statics: self.statics.values_snapshot(),
                 definition_attributes: self.definition_attributes.clone(),
+                member_attributes: self.member_attributes.clone(),
                 volatile_storage: self.volatile_storage.clone(),
                 layout_alignments: self.layout_alignments.clone(),
                 runtime_domains: self.runtime_domains.clone(),
@@ -2638,7 +2641,7 @@ pub(super) fn mentions_value_parameter(
             }
             found
         }
-        H::Block(block) | H::UnsafeBlock(block) => {
+        H::Block(block) | H::UnsafeBlock(block) | H::ComptimeBlock(block) => {
             let mut found = false;
             for expression in block.stmts.iter().chain(block.expr) {
                 found |= mentions_value_parameter(expression, depth + 1, is_type)?;
@@ -3478,15 +3481,18 @@ fn is_pure_cacheable_expr(root: &n::Expr, package: &n::Package) -> bool {
             | K::SymbolName(value)
             | K::EnumName(value)
             | K::TypeKind { operand: value, .. }
+            | K::TypeQualified { operand: value, .. }
             | K::TypeNotSized { operand: value }
             | K::TypeLayout { operand: value, .. }
             | K::NamedField { value, .. }
             | K::ConstructStruct { fields: value }
             | K::EnumVariantIndex(value)
             | K::StructFieldSpans(value)
+            | K::StructFieldAttributes(value)
             | K::RecordFieldSpans(value)
             | K::DeclarationSpan(value)
             | K::EnumVariantSpans(value)
+            | K::EnumVariantAttributes(value)
             | K::EnumVariantFieldSpans(value)
             | K::ComptimeEnumVariantIndex(value)
             | K::ComptimeEnumVariantFieldValues(value) => stack.push(value),

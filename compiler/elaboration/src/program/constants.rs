@@ -2218,10 +2218,13 @@ impl Checker<'_, '_> {
             };
             let before = budget.steps;
             // This is an invocation input, not an exported data constant.
-            // Preserve named comptime callable identity through specialization.
-            let symbolic = value
-                .clone()
-                .into_scoped_invocation_term(&mut budget, &BTreeSet::new());
+            // Preserve named comptime callable identity and enclosing
+            // runtime-dependent type identities through specialization.
+            let symbolic = value.clone().into_runtime_scoped_invocation_term(
+                &mut budget,
+                &BTreeSet::new(),
+                &self.runtime_domains,
+            );
             self.required_steps -= (before - budget.steps) as u64;
             let symbolic = symbolic.map_err(|e| {
                 error(
@@ -2435,15 +2438,18 @@ impl Checker<'_, '_> {
                 | K::ObjectEdit { subject: value, .. }
                 | K::BitVecType(value)
                 | K::TypeKind { operand: value, .. }
+                | K::TypeQualified { operand: value, .. }
                 | K::TypeNotSized { operand: value }
                 | K::TypeLayout { operand: value, .. }
                 | K::NamedField { value, .. }
                 | K::ConstructStruct { fields: value }
                 | K::EnumVariantIndex(value)
                 | K::StructFieldSpans(value)
+                | K::StructFieldAttributes(value)
                 | K::RecordFieldSpans(value)
                 | K::DeclarationSpan(value)
                 | K::EnumVariantSpans(value)
+                | K::EnumVariantAttributes(value)
                 | K::EnumVariantFieldSpans(value)
                 | K::ComptimeEnumVariantIndex(value)
                 | K::ComptimeEnumVariantFieldValues(value)

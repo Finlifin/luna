@@ -2957,6 +2957,13 @@ impl Builder<'_, '_> {
                 let ty = self.normalized_type(ty)?;
                 Ok(Some(n::TypePredicate::Kind(ty, *kind)))
             }
+            K::TypeQualified { qualifier, operand } => {
+                let K::TypeValue(ty) = &operand.kind else {
+                    return Ok(None);
+                };
+                let ty = self.normalized_type(ty)?;
+                Ok(Some(n::TypePredicate::Qualified(ty, *qualifier)))
+            }
             K::TypeNotSized { operand } => {
                 let K::TypeValue(ty) = &operand.kind else {
                     return Ok(None);
@@ -3008,6 +3015,7 @@ impl Builder<'_, '_> {
             },
             K::TypeEqual(..)
             | K::TypeKind { .. }
+            | K::TypeQualified { .. }
             | K::TypeNotSized { .. }
             | K::TypeHasField { .. } => {
                 let Some(predicate) = self.static_type_predicate_expr(condition, depth + 1)? else {
@@ -5728,15 +5736,18 @@ impl Builder<'_, '_> {
                 | K::SymbolName(value)
                 | K::EnumName(value)
                 | K::TypeKind { operand: value, .. }
+                | K::TypeQualified { operand: value, .. }
                 | K::TypeNotSized { operand: value }
                 | K::TypeLayout { operand: value, .. }
                 | K::NamedField { value, .. }
                 | K::ConstructStruct { fields: value }
                 | K::EnumVariantIndex(value)
                 | K::StructFieldSpans(value)
+                | K::StructFieldAttributes(value)
                 | K::RecordFieldSpans(value)
                 | K::DeclarationSpan(value)
                 | K::EnumVariantSpans(value)
+                | K::EnumVariantAttributes(value)
                 | K::EnumVariantFieldSpans(value)
                 | K::ComptimeEnumVariantIndex(value)
                 | K::ComptimeEnumVariantFieldValues(value)
@@ -6372,15 +6383,18 @@ impl Builder<'_, '_> {
             | K::SymbolName(value)
             | K::EnumName(value)
             | K::TypeKind { operand: value, .. }
+            | K::TypeQualified { operand: value, .. }
             | K::TypeNotSized { operand: value }
             | K::TypeLayout { operand: value, .. }
             | K::NamedField { value, .. }
             | K::ConstructStruct { fields: value }
             | K::EnumVariantIndex(value)
             | K::StructFieldSpans(value)
+            | K::StructFieldAttributes(value)
             | K::RecordFieldSpans(value)
             | K::DeclarationSpan(value)
             | K::EnumVariantSpans(value)
+            | K::EnumVariantAttributes(value)
             | K::EnumVariantFieldSpans(value)
             | K::ComptimeEnumVariantIndex(value)
             | K::ComptimeEnumVariantFieldValues(value)

@@ -2152,6 +2152,7 @@ impl Emitter<'_> {
             | K::ComptimeFloatConvert(_)
             | K::TypeLayout { .. }
             | K::TypeKind { .. }
+            | K::TypeQualified { .. }
             | K::TypeNotSized { .. }
             | K::TypeHasField { .. }
             | K::IntegerRepresentation(_)
@@ -3905,6 +3906,18 @@ impl Emitter<'_> {
                 };
                 let result = nir::layout::evaluate_kind(&world, *kind, ty)
                     .ok_or("host type predicate evaluation is unresolved")?;
+                Ok(Value {
+                    ty: Ty::Bool,
+                    text: if result { "true" } else { "false" }.into(),
+                })
+            }
+            K::TypeQualified { qualifier, operand } => {
+                let K::TypeValue(ty) = &operand.kind else {
+                    return Err("host type predicate requires a resolved Type value".into());
+                };
+                let result = qualifier
+                    .evaluate_term(ty)
+                    .ok_or("host type qualifier predicate evaluation is unresolved")?;
                 Ok(Value {
                     ty: Ty::Bool,
                     text: if result { "true" } else { "false" }.into(),

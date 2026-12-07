@@ -11,7 +11,7 @@ mod definition_attributes;
 
 pub use definition_attributes::{
     CallingConvention, DefinitionAttributes, EffectiveAttributeError, EffectiveAttributes,
-    STABLE_SINCE_KEY, is_valid_semver,
+    MemberAttributes, STABLE_SINCE_KEY, is_valid_semver,
 };
 
 mod formed_nominals;
@@ -1661,9 +1661,11 @@ pub enum ExprKind {
         element: Box<Expr>,
     },
     StructFieldSpans(Box<Expr>),
+    StructFieldAttributes(Box<Expr>),
     RecordFieldSpans(Box<Expr>),
     DeclarationSpan(Box<Expr>),
     EnumVariantSpans(Box<Expr>),
+    EnumVariantAttributes(Box<Expr>),
     EnumVariantFieldSpans(Box<Expr>),
     ComptimeEnumVariantIndex(Box<Expr>),
     ComptimeEnumVariantFieldValues(Box<Expr>),
@@ -1716,6 +1718,11 @@ pub enum ExprKind {
     /// Decide closed or assumed type kind classification only with positive or negative proof.
     TypeKind {
         kind: crate::TypeKind,
+        operand: Box<Expr>,
+    },
+    /// Decide closed or assumed outer type qualification (`is_optional`, `is_error`, etc.).
+    TypeQualified {
+        qualifier: crate::TypeQualifier,
         operand: Box<Expr>,
     },
     /// Decide whether a runtime-representable Type is size-dependent (`is_not_sized`).
@@ -2694,6 +2701,7 @@ pub struct Package {
     pub enums: crate::SharedVec<Enum>,
     pub statics: crate::SharedVec<Static>,
     pub definition_attributes: DefinitionAttributes,
+    pub member_attributes: MemberAttributes,
     pub volatile_storage: VolatileStorage,
     pub layout_alignments: LayoutAlignments,
     pub match_plans: MatchPlans,
@@ -4463,9 +4471,15 @@ impl fmt::Display for ExprKind {
                 write!(f, "(tuple-append {tuple} {element})")
             }
             Self::StructFieldSpans(subject) => write!(f, "(struct-field-spans {subject})"),
+            Self::StructFieldAttributes(subject) => {
+                write!(f, "(struct-field-attributes {subject})")
+            }
             Self::RecordFieldSpans(subject) => write!(f, "(record-field-spans {subject})"),
             Self::DeclarationSpan(subject) => write!(f, "(declaration-span {subject})"),
             Self::EnumVariantSpans(subject) => write!(f, "(enum-variant-spans {subject})"),
+            Self::EnumVariantAttributes(subject) => {
+                write!(f, "(enum-variant-attributes {subject})")
+            }
             Self::EnumVariantFieldSpans(subject) => {
                 write!(f, "(enum-variant-field-spans {subject})")
             }
@@ -4482,6 +4496,9 @@ impl fmt::Display for ExprKind {
             Self::TypeEqual(left, right) => write!(f, "(type-equal (left {left}) (right {right}))"),
             Self::TypeKind { kind, operand } => {
                 write!(f, "(type-kind {kind} (operand {operand}))")
+            }
+            Self::TypeQualified { qualifier, operand } => {
+                write!(f, "(type-qualified {qualifier} (operand {operand}))")
             }
             Self::TypeNotSized { operand } => {
                 write!(f, "(type-not-sized (operand {operand}))")
@@ -4728,6 +4745,9 @@ impl fmt::Display for Package {
         }
         if !self.definition_attributes.is_empty() {
             write!(f, "\n {}", self.definition_attributes)?;
+        }
+        if !self.member_attributes.is_empty() {
+            write!(f, "\n {}", self.member_attributes)?;
         }
         if !self.volatile_storage.is_empty() {
             write!(f, "\n {}", self.volatile_storage)?;
@@ -5033,9 +5053,11 @@ impl Expr {
                     | ExprKind::EnumVariantFieldPtr { .. }
                     | ExprKind::TupleAppend { .. }
                     | ExprKind::StructFieldSpans(_)
+                    | ExprKind::StructFieldAttributes(_)
                     | ExprKind::RecordFieldSpans(_)
                     | ExprKind::DeclarationSpan(_)
                     | ExprKind::EnumVariantSpans(_)
+                    | ExprKind::EnumVariantAttributes(_)
                     | ExprKind::EnumVariantFieldSpans(_)
                     | ExprKind::ComptimeEnumVariantIndex(_)
                     | ExprKind::ComptimeEnumVariantFieldValues(_)
@@ -5055,6 +5077,7 @@ impl Expr {
                     | ExprKind::SymbolName(_)
                     | ExprKind::EnumName(_)
                     | ExprKind::TypeKind { .. }
+                    | ExprKind::TypeQualified { .. }
                     | ExprKind::TypeNotSized { .. }
                     | ExprKind::TypeLayout { .. }
                     | ExprKind::Not(_)
@@ -5185,9 +5208,11 @@ impl Expr {
                 | ExprKind::ConstructStruct { fields: value }
                 | ExprKind::EnumVariantIndex(value)
                 | ExprKind::StructFieldSpans(value)
+                | ExprKind::StructFieldAttributes(value)
                 | ExprKind::RecordFieldSpans(value)
                 | ExprKind::DeclarationSpan(value)
                 | ExprKind::EnumVariantSpans(value)
+                | ExprKind::EnumVariantAttributes(value)
                 | ExprKind::EnumVariantFieldSpans(value)
                 | ExprKind::ComptimeEnumVariantIndex(value)
                 | ExprKind::ComptimeEnumVariantFieldValues(value)
@@ -5207,6 +5232,7 @@ impl Expr {
                 | ExprKind::SymbolName(value)
                 | ExprKind::EnumName(value)
                 | ExprKind::TypeKind { operand: value, .. }
+                | ExprKind::TypeQualified { operand: value, .. }
                 | ExprKind::TypeNotSized { operand: value }
                 | ExprKind::TypeLayout { operand: value, .. }
                 | ExprKind::Not(value)
@@ -5839,9 +5865,11 @@ impl Expr {
             | ExprKind::ConstructStruct { fields: value }
             | ExprKind::EnumVariantIndex(value)
             | ExprKind::StructFieldSpans(value)
+            | ExprKind::StructFieldAttributes(value)
             | ExprKind::RecordFieldSpans(value)
             | ExprKind::DeclarationSpan(value)
             | ExprKind::EnumVariantSpans(value)
+            | ExprKind::EnumVariantAttributes(value)
             | ExprKind::EnumVariantFieldSpans(value)
             | ExprKind::ComptimeEnumVariantIndex(value)
             | ExprKind::ComptimeEnumVariantFieldValues(value)
@@ -5861,6 +5889,7 @@ impl Expr {
             | ExprKind::SymbolName(value)
             | ExprKind::EnumName(value)
             | ExprKind::TypeKind { operand: value, .. }
+            | ExprKind::TypeQualified { operand: value, .. }
             | ExprKind::TypeNotSized { operand: value }
             | ExprKind::TypeLayout { operand: value, .. }
             | ExprKind::Not(value)

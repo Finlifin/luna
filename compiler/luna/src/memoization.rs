@@ -635,6 +635,7 @@ pub fn scope_for(package: &Package, items: &LangItems) -> Scope {
         defs.byte(0xff);
     }
     defs.display(&package.definition_attributes);
+    defs.display(&package.member_attributes);
     defs.display(&package.volatile_storage);
     for (pkg_id, meta) in &package.package_metadata {
         defs.u64(*pkg_id);

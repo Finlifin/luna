@@ -1126,7 +1126,30 @@ impl<E: TypeProjectionEnvironment> Normalizer<'_, E> {
             Term::TupleAppend { tuple, element } => {
                 let tuple = self.normalize(tuple, depth + 1)?;
                 let element = self.normalize(element, depth + 1)?;
-                Term::tuple_append(tuple, element)
+                let context = self.environment.world().context;
+                if let Term::NormalForm {
+                    head,
+                    sort: nir::Sort::Type,
+                    ref arguments,
+                } = tuple
+                    && context.is_tuple_head(head)
+                    && let [
+                        Term::NominalValue {
+                            ty: list_ty,
+                            variant: None,
+                            fields,
+                        },
+                    ] = arguments.as_slice()
+                    && context.is_list_type(list_ty)
+                    && fields.iter().all(|field| field.sort() == nir::Sort::Type)
+                {
+                    self.spend(fields.len())?;
+                    let mut extended = fields.clone();
+                    extended.push(element);
+                    Term::Tuple(extended)
+                } else {
+                    Term::tuple_append(tuple, element)
+                }
             }
             Term::ComptimeCall(call) => {
                 let key_call = nir::ComptimeCall {

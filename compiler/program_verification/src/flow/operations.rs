@@ -638,7 +638,9 @@ impl Walker<'_> {
                 // This layer tracks the evaluation, not type-theory equality.
                 // Its Bool result remains unknown without program evidence.
             }
-            K::TypeKind { operand, .. } | K::TypeNotSized { operand } => {
+            K::TypeKind { operand, .. }
+            | K::TypeQualified { operand, .. }
+            | K::TypeNotSized { operand } => {
                 self.child(operand, state, depth)?;
             }
             K::TypeLayout { operand, .. } => {
@@ -664,9 +666,11 @@ impl Walker<'_> {
             | K::ConstructStruct { fields: operand }
             | K::EnumVariantIndex(operand)
             | K::StructFieldSpans(operand)
+            | K::StructFieldAttributes(operand)
             | K::RecordFieldSpans(operand)
             | K::DeclarationSpan(operand)
             | K::EnumVariantSpans(operand)
+            | K::EnumVariantAttributes(operand)
             | K::EnumVariantFieldSpans(operand)
             | K::ComptimeEnumVariantIndex(operand)
             | K::ComptimeEnumVariantFieldValues(operand) => {

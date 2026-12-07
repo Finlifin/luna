@@ -520,7 +520,11 @@ impl ValueFreezer<'_, '_> {
                 for argument in arguments {
                     nir::type_computations::charge_term(argument, &mut self.budget.steps)
                         .map_err(|error| error.to_string())?;
-                    iir::completed_type(argument, &BTreeSet::new(), &mut self.budget.steps)?;
+                    iir::completed_type_in_domains(
+                        argument,
+                        Some(&self.package.runtime_domains),
+                        &mut self.budget.steps,
+                    )?;
                 }
                 K::FunctionInstance {
                     declaration,
@@ -543,7 +547,11 @@ impl ValueFreezer<'_, '_> {
                 {
                     nir::type_computations::charge_term(argument, &mut self.budget.steps)
                         .map_err(|error| error.to_string())?;
-                    iir::completed_type(argument, &BTreeSet::new(), &mut self.budget.steps)?;
+                    iir::completed_type_in_domains(
+                        argument,
+                        Some(&self.package.runtime_domains),
+                        &mut self.budget.steps,
+                    )?;
                 }
                 K::TraitMethod {
                     interface: interface.declaration,

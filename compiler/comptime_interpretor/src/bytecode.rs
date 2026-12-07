@@ -1979,7 +1979,9 @@ impl<'a> Interpreter<'a> {
                     frame.slots[*destination] =
                         Some(self.complete_template_equal(a, b, &inputs[0], &inputs[1], source)?);
                 }
-                Op::PrepareTypeKind { ty, operand } | Op::PrepareTypeNotSized { ty, operand } => {
+                Op::PrepareTypeKind { ty, operand }
+                | Op::PrepareTypeQualified { ty, operand }
+                | Op::PrepareTypeNotSized { ty, operand } => {
                     self.prepare_type_kind(ty, operand, source)?
                 }
                 Op::TypeKind {
@@ -1990,6 +1992,15 @@ impl<'a> Interpreter<'a> {
                     let operand = frame.slots[*operand].take().ok_or_else(missing)?;
                     frame.slots[*destination] =
                         Some(self.complete_type_kind_value(*kind, operand, source)?);
+                }
+                Op::TypeQualified {
+                    destination,
+                    qualifier,
+                    operand,
+                } => {
+                    let operand = frame.slots[*operand].take().ok_or_else(missing)?;
+                    frame.slots[*destination] =
+                        Some(self.complete_type_qualified_value(*qualifier, operand, source)?);
                 }
                 Op::TypeNotSized {
                     destination,

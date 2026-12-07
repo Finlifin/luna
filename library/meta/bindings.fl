@@ -72,6 +72,8 @@ pub const compiler_object_slice: comptime fn(Object, Integer, Integer) -> Object
     .object_slice'builtin;
 const compiler_struct_field_types: comptime fn(Type) -> List<Type> = .struct_field_types'builtin;
 const compiler_struct_field_names: comptime fn(Type) -> List<Symbol> = .struct_field_names'builtin;
+const compiler_struct_field_attributes: comptime fn(Type) -> List<Object> =
+    .struct_field_attributes'builtin;
 const compiler_record_field_types: comptime fn(Type) -> List<Type> = .record_field_types'builtin;
 const compiler_record_field_names: comptime fn(Type) -> List<Symbol> = .record_field_names'builtin;
 const compiler_reflect_callable: comptime fn(Type) -> Object = .reflect_callable'builtin;
@@ -83,6 +85,8 @@ const compiler_enum_variant_paths: comptime fn(Type) -> List<List<Symbol>> =
     .enum_variant_paths'builtin;
 const compiler_enum_variant_shapes: comptime fn(Type) -> List<Symbol> =
     .enum_variant_shapes'builtin;
+const compiler_enum_variant_attributes: comptime fn(Type) -> List<Object> =
+    .enum_variant_attributes'builtin;
 const compiler_enum_variant_field_names: comptime fn(Type) -> List<List<Symbol>> =
     .enum_variant_field_names'builtin;
 const compiler_enum_variant_field_types: comptime fn(Type) -> List<List<Type>> =
@@ -268,6 +272,10 @@ pub pure comptime fn struct_field_names(subject: Type) -> List<Symbol> {
     compiler_struct_field_names(subject)
 }
 
+pub pure comptime fn struct_field_attributes(subject: Type) -> List<Object> {
+    compiler_struct_field_attributes(subject)
+}
+
 pub pure comptime fn record_field_types(subject: Type) -> List<Type> {
     compiler_record_field_types(subject)
 }
@@ -298,6 +306,10 @@ pub pure comptime fn enum_variant_paths(subject: Type) -> List<List<Symbol>> {
 
 pub pure comptime fn enum_variant_shapes(subject: Type) -> List<Symbol> {
     compiler_enum_variant_shapes(subject)
+}
+
+pub pure comptime fn enum_variant_attributes(subject: Type) -> List<Object> {
+    compiler_enum_variant_attributes(subject)
 }
 
 pub pure comptime fn enum_variant_field_names(subject: Type) -> List<List<Symbol>> {

@@ -103,7 +103,9 @@ impl Observation<'_> {
         }
         let depth = depth + 1;
         match value.kind {
-            H::Block(block) => self.block(checker, block, expected, depth),
+            H::Block(block) | H::ComptimeBlock(block) => {
+                self.block(checker, block, expected, depth)
+            }
             H::Semi(inner) => Ok(self.expr(checker, inner, None, depth)?.discarded(expected)),
             H::Return(output) => {
                 let delivered = match output {

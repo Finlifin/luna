@@ -396,15 +396,18 @@ pub fn remap_predicate_metered(
             | K::SymbolName(v)
             | K::EnumName(v)
             | K::TypeKind { operand: v, .. }
+            | K::TypeQualified { operand: v, .. }
             | K::TypeNotSized { operand: v }
             | K::TypeLayout { operand: v, .. }
             | K::NamedField { value: v, .. }
             | K::ConstructStruct { fields: v }
             | K::EnumVariantIndex(v)
             | K::StructFieldSpans(v)
+            | K::StructFieldAttributes(v)
             | K::RecordFieldSpans(v)
             | K::DeclarationSpan(v)
             | K::EnumVariantSpans(v)
+            | K::EnumVariantAttributes(v)
             | K::EnumVariantFieldSpans(v)
             | K::ComptimeEnumVariantIndex(v)
             | K::ComptimeEnumVariantFieldValues(v)

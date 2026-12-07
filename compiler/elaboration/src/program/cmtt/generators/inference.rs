@@ -102,7 +102,7 @@ impl Checker<'_, '_> {
             return Ok(Some(ty));
         }
         let ty = match &value.kind {
-            H::Block(block) => {
+            H::Block(block) | H::ComptimeBlock(block) => {
                 return self.generator_block_type_hint(block, depth + 1);
             }
             H::InlineControl(inner) => {
@@ -1290,7 +1290,7 @@ impl Checker<'_, '_> {
                     argument.span,
                 );
             }
-            H::Block(block) if block.stmts.is_empty() => {
+            H::Block(block) | H::ComptimeBlock(block) if block.stmts.is_empty() => {
                 return match block.expr {
                     Some(value) => {
                         self.generator_static_value_hint(value, domain, depth + 1, bindings)
@@ -1426,7 +1426,8 @@ impl Checker<'_, '_> {
             return Ok(None);
         }
         match &value.kind {
-            H::Block(block) if block.stmts.is_empty() => match block.expr {
+            H::Block(block) | H::ComptimeBlock(block) if block.stmts.is_empty() => match block.expr
+            {
                 Some(value) => self.generator_static_type_hint(value, depth + 1, bindings),
                 None => Ok(None),
             },

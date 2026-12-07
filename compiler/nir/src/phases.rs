@@ -1639,7 +1639,9 @@ impl<'a> PhaseContext<'a> {
                             work.push(Work::Expr(left, false, true), inspection_fuel)?;
                             work.push(Work::Expr(right, false, true), inspection_fuel)?;
                         }
-                        K::TypeKind { operand, .. } | K::TypeNotSized { operand }
+                        K::TypeKind { operand, .. }
+                        | K::TypeQualified { operand, .. }
+                        | K::TypeNotSized { operand }
                             if matches!(operand.kind, K::TypeValue(_)) =>
                         {
                             work.push(Work::Expr(operand, false, true), inspection_fuel)?;
@@ -2194,9 +2196,11 @@ impl<'a> PhaseContext<'a> {
                         | K::ImplicitQuery { operand: value, .. }
                         | K::NamedField { value, .. }
                         | K::StructFieldSpans(value)
+                        | K::StructFieldAttributes(value)
                         | K::RecordFieldSpans(value)
                         | K::DeclarationSpan(value)
                         | K::EnumVariantSpans(value)
+                        | K::EnumVariantAttributes(value)
                         | K::EnumVariantFieldSpans(value)
                         | K::ComptimeEnumVariantIndex(value)
                         | K::ComptimeEnumVariantFieldValues(value)
@@ -2320,6 +2324,7 @@ impl<'a> PhaseContext<'a> {
                         | K::SymbolName(value)
                         | K::EnumName(value)
                         | K::TypeKind { operand: value, .. }
+                        | K::TypeQualified { operand: value, .. }
                         | K::TypeNotSized { operand: value }
                         | K::TypeLayout { operand: value, .. }
                         | K::Not(value)

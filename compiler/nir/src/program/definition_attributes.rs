@@ -52,6 +52,42 @@ pub enum DefinitionAttributes {
     Frozen(Arc<BTreeMap<DeclarationId, Arc<Term>>>),
 }
 
+/// Merged, frozen member-level attribute Objects for nominal declarations
+/// (struct fields and leaf enum variants in declaration order).
+#[derive(Clone, Debug, Default, PartialEq, Hash)]
+pub struct MemberAttributes {
+    pub struct_fields: BTreeMap<DeclarationId, Vec<Arc<Term>>>,
+    pub enum_variants: BTreeMap<DeclarationId, Vec<Arc<Term>>>,
+}
+
+impl MemberAttributes {
+    pub fn is_empty(&self) -> bool {
+        self.struct_fields.is_empty() && self.enum_variants.is_empty()
+    }
+}
+
+impl fmt::Display for MemberAttributes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("(member-attributes (struct-fields")?;
+        for (id, fields) in &self.struct_fields {
+            write!(f, " ({id}")?;
+            for obj in fields {
+                write!(f, " {obj}")?;
+            }
+            f.write_str(")")?;
+        }
+        f.write_str(") (enum-variants")?;
+        for (id, variants) in &self.enum_variants {
+            write!(f, " ({id}")?;
+            for obj in variants {
+                write!(f, " {obj}")?;
+            }
+            f.write_str(")")?;
+        }
+        f.write_str("))")
+    }
+}
+
 pub const STABLE_SINCE_KEY: &str = "__flurry_stable_since";
 
 fn is_canonical_numeric_semver_id(segment: &str) -> bool {

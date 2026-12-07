@@ -584,7 +584,7 @@ impl Checker<'_, '_> {
             .checked_sub(1)
             .ok_or_else(|| error(value.span, "contextual data construction budget exhausted"))?;
         match value.kind {
-            H::Block(block) => self.consumer_block(block, ty, depth + 1),
+            H::Block(block) | H::ComptimeBlock(block) => self.consumer_block(block, ty, depth + 1),
             H::InlineControl(inner) => self.consumer_result(inner, ty, depth + 1),
             H::If(condition, yes, no) => {
                 let selected = self.generator_when_condition(Some(condition))?;

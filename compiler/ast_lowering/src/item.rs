@@ -1785,6 +1785,32 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
         let (variants, nested_items, configurations) = self.lower_enum_body(body_node);
         let variants_slice = self.arena.alloc_variant_slice(variants);
+        let mut nodes = OwnerNodes::new();
+        fn record_variant_nodes<'hir>(
+            nodes: &mut OwnerNodes<'hir>,
+            variants: &'hir [Variant<'hir>],
+            parent: ItemLocalId,
+        ) {
+            for variant in variants {
+                nodes.insert(variant.hir_id.local_id, parent, hir::Node::Variant(variant));
+                match variant.kind {
+                    VariantKind::Struct(fields) => {
+                        for field in fields {
+                            nodes.insert(
+                                field.hir_id.local_id,
+                                variant.hir_id.local_id,
+                                hir::Node::FieldDef(field),
+                            );
+                        }
+                    }
+                    VariantKind::SubEnum(sub) => {
+                        record_variant_nodes(nodes, sub, variant.hir_id.local_id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        record_variant_nodes(&mut nodes, variants_slice, ItemLocalId::ZERO);
 
         let enum_def = EnumDef {
             is_intrinsic: false,
@@ -1806,7 +1832,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             owner_id,
             OwnerInfo {
                 node: OwnerNode::Item(item_ref),
-                nodes: OwnerNodes::new(),
+                nodes,
             },
         );
 

@@ -338,6 +338,9 @@ impl Checker<'_, '_> {
                 if !matched {
                     self.inline_selection = Some((expr.hir_id, usize::MAX));
                     self.in_unselected_inline = true;
+                    for &id in &staged {
+                        self.generator_data.entry(id).or_insert(None);
+                    }
                 }
                 let selected = if let Some(guard) = guard {
                     if !matched {
@@ -631,6 +634,9 @@ impl Checker<'_, '_> {
                             self.check_inline_pattern_availability(&index_pattern, index_pat.span)?;
                         }
                         self.open_staged_locals.extend(index_staged.iter().copied());
+                        for &id in &index_staged {
+                            self.generator_data.entry(id).or_insert(None);
+                        }
                     }
                     elem_pat
                 } else {

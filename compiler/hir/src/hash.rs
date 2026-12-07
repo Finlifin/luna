@@ -1613,6 +1613,11 @@ impl<'a> HashCtx<'a> {
                 self.bind_local(expr.hir_id);
                 self.hash_block(block);
             }
+            ExprKind::ComptimeBlock(block) => {
+                self.tag(b"e:comptime-block");
+                self.bind_local(expr.hir_id);
+                self.hash_block(block);
+            }
             ExprKind::Loop(block) => {
                 self.tag(b"e:loop");
                 self.bind_local(expr.hir_id);

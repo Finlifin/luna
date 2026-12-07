@@ -10004,6 +10004,7 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
             | K::ComptimeFloatConvert(value)
             | K::SymbolName(value)
             | K::TypeKind { operand: value, .. }
+            | K::TypeQualified { operand: value, .. }
             | K::TypeNotSized { operand: value }
             | K::TypeLayout { operand: value, .. }
             | K::NamedField { value, .. }

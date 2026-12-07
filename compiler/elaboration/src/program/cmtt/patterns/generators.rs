@@ -1904,7 +1904,7 @@ impl Checker<'_, '_> {
         let declared_context = definition.map(Self::pattern_interface_context);
         let input_context = input_context.or(declared_context.as_ref());
         let code = match &value.kind {
-            H::Block(block) => {
+            H::Block(block) | H::ComptimeBlock(block) => {
                 return self.pattern_generator_block(
                     block,
                     definition,

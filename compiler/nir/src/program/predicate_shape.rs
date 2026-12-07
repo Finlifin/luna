@@ -219,6 +219,7 @@ fn predicate_shape(
             | ExprKind::SymbolName(value)
             | ExprKind::EnumName(value)
             | ExprKind::TypeKind { operand: value, .. }
+            | ExprKind::TypeQualified { operand: value, .. }
             | ExprKind::TypeNotSized { operand: value } => pending.push(value),
             ExprKind::TypeLayout { operand, .. } => {
                 if matches!(operand.kind, ExprKind::TypeValue(_)) {

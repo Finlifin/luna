@@ -363,6 +363,7 @@ impl Analyzer<'_, '_, '_, '_> {
             | K::SymbolName(value)
             | K::EnumName(value)
             | K::TypeKind { operand: value, .. }
+            | K::TypeQualified { operand: value, .. }
             | K::TypeNotSized { operand: value }
             | K::TypeLayout { operand: value, .. }
             | K::NamedField { value, .. }

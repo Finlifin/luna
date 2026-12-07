@@ -924,6 +924,7 @@ impl Display for ExprKind<'_> {
             }
             Self::When(arms) => form!(f, "when", "arms" => List(arms)),
             Self::UnsafeBlock(block) => form!(f, "unsafe-block-expr", "block" => block),
+            Self::ComptimeBlock(block) => form!(f, "comptime-block-expr", "block" => block),
             Self::Block(block) => form!(f, "block-expr", "block" => block),
             Self::For {
                 label,

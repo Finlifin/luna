@@ -153,6 +153,13 @@ impl Checker<'_, '_> {
         }
         constants::charge_copy(value, &mut self.required_steps, span)?;
         let mut value = value.clone();
+        if self.unsafe_depth > 0 {
+            value = n::Expr {
+                source: value.source,
+                ty: value.ty.clone(),
+                kind: K::UnsafeScope(Box::new(value)),
+            };
+        }
         if !self.in_staged_input {
             if let Some(effects) = &self.effect_environment {
                 value = n::Expr {

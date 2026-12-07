@@ -32,55 +32,7 @@ impl QualifiedQuery {
 /// Evaluate outer qualification for a concrete type term.
 /// Open rigids, bound slots, holes, and unresolved projections return `None`.
 pub(crate) fn evaluate_term(ty: &Term, qualifier: TypeQualifier) -> Option<bool> {
-    match ty {
-        Term::Optional(_) => Some(qualifier == TypeQualifier::Optional),
-        Term::ErrorResult { errors, result } => {
-            if errors.is_empty() {
-                evaluate_term(result, qualifier)
-            } else {
-                Some(qualifier == TypeQualifier::ErrorResult)
-            }
-        }
-        Term::DeferredErrorResult { .. } => Some(qualifier == TypeQualifier::ErrorResult),
-        Term::Computation { effects, result } => {
-            if effects.is_empty() {
-                evaluate_term(result, qualifier)
-            } else {
-                Some(qualifier == TypeQualifier::Effectful)
-            }
-        }
-        Term::ContextualClosure { .. } | Term::ClosureContextType => {
-            Some(qualifier == TypeQualifier::Closure)
-        }
-        Term::Closure {
-            environment,
-            signature,
-        } => {
-            if environment.is_empty() {
-                evaluate_term(signature, qualifier)
-            } else {
-                Some(qualifier == TypeQualifier::Closure)
-            }
-        }
-        Term::Lift(_) => Some(qualifier == TypeQualifier::Lifted),
-        Term::Primitive(_)
-        | Term::Pointer(_)
-        | Term::Tuple(_)
-        | Term::Record(_)
-        | Term::Nominal { .. }
-        | Term::NormalForm { .. }
-        | Term::Function { .. }
-        | Term::ComptimeFunction(_)
-        | Term::NormalFormFunction(..)
-        | Term::UnsafeFunction(_)
-        | Term::PureFunction(_)
-        | Term::TraitObject { .. }
-        | Term::AnyType
-        | Term::EffectRowType
-        | Term::ErrorRowType
-        | Term::ReachabilityType => Some(false),
-        _ => None,
-    }
+    qualifier.evaluate_term(ty)
 }
 
 /// Outermost qualification axes are mutually exclusive on any EUF class:

@@ -258,6 +258,7 @@ impl<F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<Shap
             | K::ComptimeFloatConvert(value)
             | K::SymbolName(value)
             | K::TypeKind { operand: value, .. }
+            | K::TypeQualified { operand: value, .. }
             | K::TypeNotSized { operand: value }
             | K::TypeLayout { operand: value, .. }
             | K::BitSlice { value, .. } => self.expr(value, flow, depth + 1)?,

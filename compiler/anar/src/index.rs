@@ -2087,7 +2087,10 @@ impl<'a> IndexBuilder<'a> {
                     self.walk_expr(ctx, body, false);
                 }
             }
-            ExprKind::Block(blk) | ExprKind::UnsafeBlock(blk) | ExprKind::Loop(blk) => {
+            ExprKind::Block(blk)
+            | ExprKind::UnsafeBlock(blk)
+            | ExprKind::ComptimeBlock(blk)
+            | ExprKind::Loop(blk) => {
                 self.walk_block(ctx, blk);
             }
             ExprKind::Match(scrutinee, arms) | ExprKind::EffectHandle(scrutinee, arms) => {

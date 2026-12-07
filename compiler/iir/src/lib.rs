@@ -1504,13 +1504,35 @@ pub fn completed_type(
     available: &BTreeSet<RuntimeId>,
     fuel: &mut usize,
 ) -> Result<(), String> {
+    completed_type_with(ty, |id| available.contains(&id), fuel)
+}
+
+/// Check a completed type/semantic argument against an optional package runtime
+/// domain table without allocating an intermediate `BTreeSet`.
+pub fn completed_type_in_domains(
+    ty: &Term,
+    domains: Option<&BTreeMap<RuntimeId, Term>>,
+    fuel: &mut usize,
+) -> Result<(), String> {
+    completed_type_with(
+        ty,
+        |id| domains.is_some_and(|map| map.contains_key(&id)),
+        fuel,
+    )
+}
+
+fn completed_type_with(
+    ty: &Term,
+    has_runtime: impl Fn(RuntimeId) -> bool,
+    fuel: &mut usize,
+) -> Result<(), String> {
     // Scope validation is recursive; guard depth and payload work first, even
     // for externally assembled IIR that has not passed a producer's preflight.
     nir::type_computations::charge_term(ty, fuel)
         .map_err(|e| format!("IIR type validation budget: {e}"))?;
     ty.check_scope(&[])
         .map_err(|e| format!("IIR type scope: {e}"))?;
-    completed_dependencies(ty, available, fuel)
+    completed_dependencies_with(ty, has_runtime, fuel)
 }
 
 /// Check dependencies within a term whose outer binder scope was already
@@ -1518,6 +1540,14 @@ pub fn completed_type(
 pub fn completed_dependencies(
     ty: &Term,
     available: &BTreeSet<RuntimeId>,
+    fuel: &mut usize,
+) -> Result<(), String> {
+    completed_dependencies_with(ty, |id| available.contains(&id), fuel)
+}
+
+fn completed_dependencies_with(
+    ty: &Term,
+    has_runtime: impl Fn(RuntimeId) -> bool,
     fuel: &mut usize,
 ) -> Result<(), String> {
     let mut pending = vec![ty];
@@ -1541,7 +1571,7 @@ pub fn completed_dependencies(
                     "IIR type has an unresolved declaration parameter or template hole".into(),
                 );
             }
-            Term::Runtime(id) if !available.contains(id) => {
+            Term::Runtime(id) if !has_runtime(*id) => {
                 return Err(format!(
                     "IIR type has an unavailable runtime binding {}",
                     fmt_runtime_id(*id)

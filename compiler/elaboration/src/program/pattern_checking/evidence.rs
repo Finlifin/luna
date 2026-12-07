@@ -203,6 +203,7 @@ pub(in crate::program) fn readonly_guard_comparison(
             (left, right)
         }
         K::TypeKind { operand, .. }
+        | K::TypeQualified { operand, .. }
         | K::TypeNotSized { operand }
         | K::TypeLayout { operand, .. } => {
             return readonly_guard_operand(operand, fuel, span);
@@ -240,6 +241,7 @@ pub(in crate::program) fn readonly_guard_operand(
             | K::ComptimeFloatConvert(value)
             | K::SymbolName(value)
             | K::TypeKind { operand: value, .. }
+            | K::TypeQualified { operand: value, .. }
             | K::TypeNotSized { operand: value }
             | K::TypeLayout { operand: value, .. }
             | K::BitSlice { value, .. } => pending.push((value, depth + 1)),

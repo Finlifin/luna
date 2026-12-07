@@ -13,9 +13,9 @@ use crate::enum_encoding;
 use crate::newtypes::Newtype;
 use crate::program::{
     AssociatedContract, ContractBoundary, DefinitionAttributes, Enum, Implementation,
-    ImplementationPhases, LayoutAlignments, MatchPlans, MethodContract, OutcomeCase,
-    OutcomeContract, PackedMode, ReachabilityTarget, ReflectionSpans, SafetyContracts, Static,
-    Struct, Trait, TraitPhase, Variant, VariantShape, VolatileStorage,
+    ImplementationPhases, LayoutAlignments, MatchPlans, MemberAttributes, MethodContract,
+    OutcomeCase, OutcomeContract, PackedMode, ReachabilityTarget, ReflectionSpans, SafetyContracts,
+    Static, Struct, Trait, TraitPhase, Variant, VariantShape, VolatileStorage,
 };
 use crate::type_aliases;
 use std::collections::{BTreeMap, BTreeSet};
@@ -436,6 +436,26 @@ impl Encoder {
                 Ok(())
             }
         }
+    }
+
+    pub fn write_member_attributes(&mut self, attrs: &MemberAttributes) -> CodecResult {
+        self.write_usize(attrs.struct_fields.len());
+        for (&id, fields) in &attrs.struct_fields {
+            self.write_declaration_id(id);
+            self.write_usize(fields.len());
+            for term in fields {
+                self.write_term(term)?;
+            }
+        }
+        self.write_usize(attrs.enum_variants.len());
+        for (&id, variants) in &attrs.enum_variants {
+            self.write_declaration_id(id);
+            self.write_usize(variants.len());
+            for term in variants {
+                self.write_term(term)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn write_volatile_storage(&mut self, storage: &VolatileStorage) {
@@ -1067,6 +1087,27 @@ impl Decoder<'_> {
                 u32::from(tag),
             )),
         }
+    }
+
+    pub fn read_member_attributes(&mut self) -> CodecResult<MemberAttributes> {
+        let sf_len = self.read_bounded_len(3)?;
+        let mut struct_fields = BTreeMap::new();
+        for _ in 0..sf_len {
+            let id = self.read_declaration_id()?;
+            let fields = self.read_vec(2, |dec| Ok(Arc::new(dec.read_term()?)))?;
+            struct_fields.insert(id, fields);
+        }
+        let ev_len = self.read_bounded_len(3)?;
+        let mut enum_variants = BTreeMap::new();
+        for _ in 0..ev_len {
+            let id = self.read_declaration_id()?;
+            let variants = self.read_vec(2, |dec| Ok(Arc::new(dec.read_term()?)))?;
+            enum_variants.insert(id, variants);
+        }
+        Ok(MemberAttributes {
+            struct_fields,
+            enum_variants,
+        })
     }
 
     pub fn read_volatile_storage(&mut self) -> CodecResult<VolatileStorage> {

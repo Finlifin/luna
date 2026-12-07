@@ -407,7 +407,12 @@ impl<'package, 'hir> DefinitionBatch<'package, 'hir> {
                 return Err(error("invalid attribute lexical context", owner));
             }
             if let crate::AttributeTarget::Member(id) = attribute.target {
-                if id.local_id.raw() == 0 || definition.info.nodes.get(id.local_id).is_none() {
+                let valid = match definition.info.nodes.get(id.local_id).map(|p| &p.node) {
+                    Some(crate::Node::Variant(_)) => true,
+                    Some(_) => id.local_id.raw() != 0,
+                    None => false,
+                };
+                if !valid {
                     return Err(error("missing attribute member target", owner));
                 }
             }

@@ -80,7 +80,8 @@ impl Checker<'_, '_> {
             | H::NFApplication(..)
             | H::Application(..)
             | H::ExtendedApplication(..)
-            | H::Block(..) => self.completed_type_is_any_or_out_of_scope(value),
+            | H::Block(..)
+            | H::ComptimeBlock(..) => self.completed_type_is_any_or_out_of_scope(value),
             _ => Ok(false),
         }
     }
@@ -268,7 +269,7 @@ impl Checker<'_, '_> {
                 }
                 found
             }
-            H::Block(body) | H::Loop(body) | H::For { body, .. } => {
+            H::Block(body) | H::ComptimeBlock(body) | H::Loop(body) | H::For { body, .. } => {
                 self.any_code_block_producer(body, bindings, seen, depth + 1)?
             }
             H::When(arms) => {
@@ -446,7 +447,7 @@ impl Checker<'_, '_> {
                 };
                 yes || no
             }
-            H::Block(body) | H::Loop(body) | H::For { body, .. } => {
+            H::Block(body) | H::ComptimeBlock(body) | H::Loop(body) | H::For { body, .. } => {
                 self.quoted_block_producer(body, bindings, seen, depth + 1, kind)?
             }
             H::When(arms) => {
@@ -509,7 +510,7 @@ impl Checker<'_, '_> {
                     containers.insert(def_id);
                 }
                 H::NFApplication(head, _) => pending.push(head),
-                H::Block(block) => match block.expr {
+                H::Block(block) | H::ComptimeBlock(block) => match block.expr {
                     Some(value) => pending.push(value),
                     None => return Ok(None),
                 },

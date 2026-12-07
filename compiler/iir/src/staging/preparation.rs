@@ -233,10 +233,10 @@ fn delivery_constant_with_locals<'layout>(
             K::Function(_) | K::FunctionInstance { .. } | K::TraitMethod { .. }
                 if matches!(value.ty.callable_signature(), Term::Function { .. }) =>
             {
-                crate::completed_type(&value.ty, &BTreeSet::new(), fuel)?;
+                heads.completed_type(&value.ty, fuel)?;
                 if let K::FunctionInstance { arguments, .. } = &value.kind {
                     for argument in arguments {
-                        crate::completed_type(argument, &BTreeSet::new(), fuel)?;
+                        heads.completed_type(argument, fuel)?;
                     }
                 }
                 if let K::TraitMethod {
@@ -249,9 +249,9 @@ fn delivery_constant_with_locals<'layout>(
                     // The origin is fixed by elaboration. Validate all parts of
                     // its instance without redoing member lookup or erasing the
                     // interface/implementation selection at delivery.
-                    crate::completed_type(subject, &BTreeSet::new(), fuel)?;
+                    heads.completed_type(subject, fuel)?;
                     for argument in interface_arguments.iter().chain(method_arguments) {
-                        crate::completed_type(argument, &BTreeSet::new(), fuel)?;
+                        heads.completed_type(argument, fuel)?;
                     }
                 }
             }
@@ -322,10 +322,10 @@ fn delivery_constant_with_locals<'layout>(
                 }
             }
             K::OptionalAbsent => {
-                crate::completed_type(&value.ty, &BTreeSet::new(), fuel)?;
+                heads.completed_type(&value.ty, fuel)?;
             }
             K::OptionalPresent(inner) | K::NewtypeConvert(inner) => {
-                crate::completed_type(&value.ty, &BTreeSet::new(), fuel)?;
+                heads.completed_type(&value.ty, fuel)?;
                 pending.push(inner);
             }
             _ => {

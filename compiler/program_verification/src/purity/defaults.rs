@@ -277,6 +277,7 @@ pub fn stable_default(expr: &n::Expr) -> bool {
         | K::BitVecType(_)
         | K::TypeEqual(..)
         | K::TypeKind { .. }
+        | K::TypeQualified { .. }
         | K::TypeNotSized { .. }
         | K::TypeLayout { .. }
         | K::ListLength(_)
@@ -318,9 +319,11 @@ pub fn stable_default(expr: &n::Expr) -> bool {
         | K::EnumVariantFieldPtr { .. }
         | K::TupleAppend { .. }
         | K::StructFieldSpans(_)
+        | K::StructFieldAttributes(_)
         | K::RecordFieldSpans(_)
         | K::DeclarationSpan(_)
         | K::EnumVariantSpans(_)
+        | K::EnumVariantAttributes(_)
         | K::EnumVariantFieldSpans(_)
         | K::ComptimeEnumVariantIndex(_)
         | K::ComptimeEnumVariantFieldValues(_)

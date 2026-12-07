@@ -772,6 +772,7 @@ impl<'h> Rebind<'_, 'h> {
             ),
             E::Block(block) => E::Block(self.block(block, depth)?),
             E::UnsafeBlock(block) => E::UnsafeBlock(self.block(block, depth)?),
+            E::ComptimeBlock(block) => E::ComptimeBlock(self.block(block, depth)?),
             E::Loop(block) => E::Loop(self.block(block, depth)?),
             E::Match(value, arms) => E::Match(self.expr(value, depth)?, self.arms(arms, depth)?),
             E::EffectHandle(value, arms) => {

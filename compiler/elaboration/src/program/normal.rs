@@ -2315,6 +2315,15 @@ impl Checker<'_, '_> {
                 let operand = self.observe_normal_input_in(operand, depth + 1, budget, bindings)?;
                 known_type_kind(&self.context, *kind, &operand, budget).map(Term::Bool)
             }
+            K::TypeQualified { qualifier, operand } => {
+                let operand = self.observe_normal_input_in(operand, depth + 1, budget, bindings)?;
+                let pos = crate::ptc::Formula::qualified(
+                    copy_observed_term(&operand, budget)?,
+                    *qualifier,
+                );
+                let neg = pos.clone().negate();
+                known_type_formula(&self.context, pos, neg, budget).map(Term::Bool)
+            }
             K::TypeNotSized { operand } => {
                 let operand = self.observe_normal_input_in(operand, depth + 1, budget, bindings)?;
                 let pos = crate::ptc::Formula::not_sized(copy_observed_term(&operand, budget)?);

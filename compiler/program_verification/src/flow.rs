@@ -7292,6 +7292,7 @@ impl Walker<'_> {
             | K::ClosureType { .. }
             | K::TypeEqual(..)
             | K::TypeKind { .. }
+            | K::TypeQualified { .. }
             | K::TypeNotSized { .. }
             | K::TypeLayout { .. }
             | K::TypeHasField { .. }
@@ -8655,6 +8656,7 @@ fn exportable_postcondition(
             | K::SymbolName(a)
             | K::EnumName(a)
             | K::TypeKind { operand: a, .. }
+            | K::TypeQualified { operand: a, .. }
             | K::TypeNotSized { operand: a }
             | K::TypeLayout { operand: a, .. }
             | K::NamedField { value: a, .. }

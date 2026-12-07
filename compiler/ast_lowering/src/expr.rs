@@ -857,7 +857,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             | NodeKind::UnsafeBlock
             | NodeKind::AsyncBlock
             | NodeKind::ComptimeBlock => {
-                if matches!(kind, NodeKind::AsyncBlock | NodeKind::ComptimeBlock) {
+                if matches!(kind, NodeKind::AsyncBlock) {
                     self.package
                         .pending_semantics
                         .push((span, format!("{kind:?}")));
@@ -866,10 +866,10 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 let block_ref = self.arena.alloc_block(block);
                 Expr {
                     hir_id: self.next_hir_id(),
-                    kind: if kind == NodeKind::UnsafeBlock {
-                        ExprKind::UnsafeBlock(block_ref)
-                    } else {
-                        ExprKind::Block(block_ref)
+                    kind: match kind {
+                        NodeKind::UnsafeBlock => ExprKind::UnsafeBlock(block_ref),
+                        NodeKind::ComptimeBlock => ExprKind::ComptimeBlock(block_ref),
+                        _ => ExprKind::Block(block_ref),
                     },
                     span,
                 }

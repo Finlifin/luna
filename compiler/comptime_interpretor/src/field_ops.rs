@@ -73,6 +73,13 @@ impl Interpreter<'_> {
                     return Err(type_err());
                 }
             }
+            O::StructFieldAttributes | O::EnumVariantAttributes => {
+                if *input != Term::Primitive(Primitive::Type)
+                    || self.list_element(output) != Some(&Term::Primitive(Primitive::Object))
+                {
+                    return Err(type_err());
+                }
+            }
             O::EnumVariantFieldSpans => {
                 if *input != Term::Primitive(Primitive::Type) {
                     return Err(type_err());
@@ -150,6 +157,82 @@ impl Interpreter<'_> {
                         .and_then(|list| list.get(i).copied())
                         .unwrap_or(SourceRange { start: 0, end: 0 });
                     items.push(self.encode_source_span_value(span_ty, r)?);
+                }
+                Ok(Value::List {
+                    ty: output.clone(),
+                    values: ListValues::from(items),
+                })
+            }
+            O::StructFieldAttributes => {
+                let Value::Type(ty) = value else {
+                    return Err(self.failure(ErrorKind::Type, source));
+                };
+                let Term::Nominal { declaration, .. } = &ty else {
+                    return Err(self.failure(ErrorKind::Type, source));
+                };
+                let field_count = world
+                    .structs
+                    .iter()
+                    .find(|s| s.declaration == *declaration)
+                    .map(|s| s.fields.len())
+                    .or_else(|| self.structs.get(declaration).map(|s| s.fields.len()))
+                    .ok_or_else(|| self.failure(ErrorKind::Type, source))?;
+                let stored: Option<Vec<Arc<Term>>> = world
+                    .member_attributes
+                    .struct_fields
+                    .get(declaration)
+                    .cloned();
+                let obj_ty = Term::Primitive(Primitive::Object);
+                let mut items = Vec::with_capacity(field_count);
+                for i in 0..field_count {
+                    let obj = if let Some(frozen) = stored.as_ref().and_then(|list| list.get(i)) {
+                        self.decode_immutable_input(frozen, &obj_ty)
+                            .map_err(|mut err| {
+                                err.source = source;
+                                err
+                            })?
+                    } else {
+                        Value::Object(Object::from_entries(Vec::new()))
+                    };
+                    items.push(obj);
+                }
+                Ok(Value::List {
+                    ty: output.clone(),
+                    values: ListValues::from(items),
+                })
+            }
+            O::EnumVariantAttributes => {
+                let Value::Type(ty) = value else {
+                    return Err(self.failure(ErrorKind::Type, source));
+                };
+                let Term::Nominal { declaration, .. } = &ty else {
+                    return Err(self.failure(ErrorKind::Type, source));
+                };
+                let variant_count = world
+                    .enums
+                    .iter()
+                    .find(|e| e.declaration == *declaration)
+                    .map(|e| e.variants.len())
+                    .or_else(|| self.enums.get(declaration).map(|e| e.variants.len()))
+                    .ok_or_else(|| self.failure(ErrorKind::Type, source))?;
+                let stored: Option<Vec<Arc<Term>>> = world
+                    .member_attributes
+                    .enum_variants
+                    .get(declaration)
+                    .cloned();
+                let obj_ty = Term::Primitive(Primitive::Object);
+                let mut items = Vec::with_capacity(variant_count);
+                for i in 0..variant_count {
+                    let obj = if let Some(frozen) = stored.as_ref().and_then(|list| list.get(i)) {
+                        self.decode_immutable_input(frozen, &obj_ty)
+                            .map_err(|mut err| {
+                                err.source = source;
+                                err
+                            })?
+                    } else {
+                        Value::Object(Object::from_entries(Vec::new()))
+                    };
+                    items.push(obj);
                 }
                 Ok(Value::List {
                     ty: output.clone(),

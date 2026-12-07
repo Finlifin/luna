@@ -354,6 +354,9 @@ pub(super) fn callable(
         | "record_field_names"
         | "enum_variant_shapes"
         | "enum_symbol_values" => (vec![p(P::Type)], list(p(P::Symbol))?),
+        "struct_field_attributes" | "enum_variant_attributes" => {
+            (vec![p(P::Type)], list(p(P::Object))?)
+        }
         "enum_group_paths" | "enum_variant_paths" | "enum_variant_field_names" => {
             (vec![p(P::Type)], list(list(p(P::Symbol))?)?)
         }

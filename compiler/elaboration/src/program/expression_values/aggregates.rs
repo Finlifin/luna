@@ -48,7 +48,14 @@ impl Checker<'_, '_> {
             H::Range { .. } => return self.range_value_expression(expr, expected),
             H::InlineControl(value)
                 if (matches!(value.kind, H::If(cond, _, _) if !self.is_type_assumption(cond))
-                    || matches!(value.kind, H::When(..) | H::Match(..)))
+                    || matches!(
+                        value.kind,
+                        H::When(arms)
+                            if !arms.iter().any(|arm| {
+                                arm.cond.is_some_and(|cond| self.is_type_assumption(cond))
+                            })
+                    )
+                    || matches!(value.kind, H::Match(..)))
                     && self.closed_comptime_control_body() =>
             {
                 // This body executes wholly at comptime. Keep typed branch
@@ -191,15 +198,41 @@ impl Checker<'_, '_> {
                 let mut selected = arms.len();
                 for (index, arm) in arms.iter().enumerate() {
                     let matches = if let Some(condition) = arm.cond {
-                        let comptime_interpretor::Value::Bool(value) =
-                            self.required_value(condition, P::Bool)?
-                        else {
-                            return Err(error(
-                                condition.span,
-                                "inline when condition must produce a comptime bool",
-                            ));
-                        };
-                        value
+                        let mut ptc_selected = None;
+                        if self.is_type_assumption(condition) {
+                            let predicate = self.type_predicate(condition)?;
+                            let fact = crate::ptc::Formula::from_predicate(&predicate);
+                            let mut budget = crate::ptc::Budget::default();
+                            self.context
+                                .validate_formula(&fact, &mut budget)
+                                .map_err(|e| error(condition.span, e.to_string()))?;
+                            if matches!(
+                                self.context.prove(fact.clone(), budget),
+                                crate::ptc::Outcome::Entailed(_)
+                            ) {
+                                ptc_selected = Some(true);
+                            } else if matches!(
+                                self.context.prove(fact.negate(), budget),
+                                crate::ptc::Outcome::Entailed(_)
+                            ) {
+                                ptc_selected = Some(false);
+                            } else if Self::predicate_has_open_terms(&predicate) {
+                                return self.ordinary_inline_branches(value, expected);
+                            }
+                        }
+                        if let Some(matched) = ptc_selected {
+                            matched
+                        } else {
+                            let comptime_interpretor::Value::Bool(matched) =
+                                self.required_value(condition, P::Bool)?
+                            else {
+                                return Err(error(
+                                    condition.span,
+                                    "inline when condition must produce a comptime bool",
+                                ));
+                            };
+                            matched
+                        }
                     } else {
                         true
                     };

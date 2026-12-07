@@ -234,6 +234,7 @@ pub struct UpstreamDeclarationWorld {
 
     // Attributes, layout, storage, reflection, phase flags.
     definition_attributes: n::DefinitionAttributes,
+    member_attributes: n::MemberAttributes,
     packed_structs: BTreeMap<OwnerId, n::PackedMode>,
     packed_struct_sources: BTreeMap<OwnerId, n::SourceRange>,
     volatile_storage: n::VolatileStorage,
@@ -658,6 +659,7 @@ impl UpstreamDeclarationWorld {
             member_phases: checker.member_phases.clone(),
             inherited_pure_methods: checker.inherited_pure_methods.clone(),
             definition_attributes: checker.definition_attributes.clone(),
+            member_attributes: checker.member_attributes.clone(),
             packed_structs: checker.packed_structs.clone(),
             packed_struct_sources: checker.packed_struct_sources.clone(),
             volatile_storage: checker.volatile_storage.clone(),
@@ -1065,6 +1067,7 @@ impl UpstreamDeclarationWorld {
         checker.member_phases = self.member_phases;
         checker.inherited_pure_methods = self.inherited_pure_methods;
         checker.definition_attributes = self.definition_attributes;
+        checker.member_attributes = self.member_attributes;
         checker.packed_structs = self.packed_structs;
         checker.packed_struct_sources = self.packed_struct_sources;
         checker.bit_packed_validation_ready = true;
@@ -1708,6 +1711,7 @@ impl UpstreamDeclarationWorld {
         write_owner_set(enc, &self.inherited_pure_methods);
 
         enc.write_definition_attributes(&self.definition_attributes)?;
+        enc.write_member_attributes(&self.member_attributes)?;
         write_owner_map(enc, &self.packed_structs, |enc, mode| {
             enc.write_packed_mode(*mode);
             Ok(())
@@ -2181,6 +2185,7 @@ impl UpstreamDeclarationWorld {
         let inherited_pure_methods = read_owner_set(dec)?;
 
         let definition_attributes = dec.read_definition_attributes()?;
+        let member_attributes = dec.read_member_attributes()?;
         let packed_structs = read_owner_map(dec, 2, |dec| dec.read_packed_mode())?;
         let packed_struct_sources = read_owner_map(dec, 3, |dec| dec.read_source_range())?;
         let volatile_storage = dec.read_volatile_storage()?;
@@ -2447,6 +2452,7 @@ impl UpstreamDeclarationWorld {
             member_phases,
             inherited_pure_methods,
             definition_attributes,
+            member_attributes,
             packed_structs,
             packed_struct_sources,
             volatile_storage,

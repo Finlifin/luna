@@ -13,11 +13,13 @@
 | `enum_variant_fields()` | 每个 variant 的字段描述 `List<Object>` |
 | `struct_field_names()` | 声明顺序的 `List<Symbol>` |
 | `struct_field_types()` | 对应的 `List<Type>` |
+| `struct_field_attributes()` | 每个结构体字段合并冻结后的属性 `List<Object>` |
 | `enum_group_paths()` | 分组路径的 `List<List<Symbol>>` |
 | `enum_variant_paths()` | variant 路径的 `List<List<Symbol>>` |
 | `enum_variant_shapes()` | `.unit`、`.tuple`、`.named` 的 `List<Symbol>` |
 | `enum_variant_field_names()` | 每个 variant 的具名字段列表 |
 | `enum_variant_field_types()` | 每个 variant 的字段 Type 列表 |
+| `enum_variant_attributes()` | 每个 enum variant 合并冻结后的属性 `List<Object>` |
 
 ```flurry
 struct Row { active: bool, count: u8 }

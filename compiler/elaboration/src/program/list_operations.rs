@@ -261,6 +261,9 @@ impl Checker<'_, '_> {
         let (element, kind) = match name.as_str() {
             "struct_field_names" => (p(P::Symbol), K::StructFieldNames(Box::new(subject))),
             "struct_field_types" => (p(P::Type), K::StructFieldTypes(Box::new(subject))),
+            "struct_field_attributes" => {
+                (p(P::Object), K::StructFieldAttributes(Box::new(subject)))
+            }
             "record_field_names" => (p(P::Symbol), K::RecordFieldNames(Box::new(subject))),
             "record_field_types" => (p(P::Type), K::RecordFieldTypes(Box::new(subject))),
             "struct_field_spans" | "record_field_spans" => {
@@ -288,6 +291,7 @@ impl Checker<'_, '_> {
         let ty = if is_never(match &kind {
             K::StructFieldNames(s)
             | K::StructFieldTypes(s)
+            | K::StructFieldAttributes(s)
             | K::RecordFieldNames(s)
             | K::RecordFieldTypes(s)
             | K::StructFieldSpans(s)
@@ -377,6 +381,31 @@ impl Checker<'_, '_> {
         let H::Builtin(name) = &callee.kind else {
             unreachable!()
         };
+        if name.as_str() == "enum_variant_attributes" {
+            let head = self
+                .protocols
+                .meta_list
+                .ok_or_else(|| error(expr.span, "enum reflection requires a bound meta.List<T>"))?;
+            self.ensure_meta_list_metadata(head, expr.span)?;
+            let subject = self.expr(subject, Some(&p(P::Type)))?;
+            let ty = if is_never(&subject.ty) {
+                p(P::Never)
+            } else {
+                Term::NormalForm {
+                    head,
+                    sort: Sort::Type,
+                    arguments: vec![p(P::Object)],
+                }
+            };
+            if let Some(expected) = expected {
+                self.require_expression(&ty, expected, expr.span)?;
+            }
+            return Ok(n::Expr {
+                source: source(expr.span),
+                ty,
+                kind: K::EnumVariantAttributes(Box::new(subject)),
+            });
+        }
         if matches!(
             name.as_str(),
             "enum_variant_spans" | "enum_variant_field_spans"

@@ -625,6 +625,7 @@ fn every_expression_variant_keeps_its_tag_and_payload() {
         (ExprKind::When(&conds), "when", vec![]),
         (ExprKind::Block(&block), "block-expr", vec![]),
         (ExprKind::UnsafeBlock(&block), "unsafe-block-expr", vec![]),
+        (ExprKind::ComptimeBlock(&block), "comptime-block-expr", vec![]),
         (ExprKind::Loop(&block), "loop", vec![]),
         (
             ExprKind::For {
@@ -872,7 +873,7 @@ fn every_expression_variant_keeps_its_tag_and_payload() {
             vec![("value", &a_tree)],
         ),
     ];
-    assert_eq!(cases.len(), 95);
+    assert_eq!(cases.len(), 96);
     for (kind, tag, children) in cases {
         let tree = parsed(&kind);
         assert_eq!(tree.tag(), tag);

@@ -406,10 +406,13 @@ impl Checker<'_, '_> {
                     }
                 }
             }
-            let frozen = if inspect_only {
-                None
+            let (frozen, member_frozen) = if inspect_only {
+                (None, None)
             } else {
-                Some(self.publish_definition_attributes(&selected, demanded, &mut budget)?)
+                (
+                    Some(self.publish_definition_attributes(&selected, demanded, &mut budget)?),
+                    Some(self.publish_member_attributes(&selected, &mut budget)?),
+                )
             };
             Ok((
                 phases,
@@ -421,6 +424,7 @@ impl Checker<'_, '_> {
                 stable_cases,
                 intrinsic_enums,
                 frozen,
+                member_frozen,
             ))
         })();
         self.required_steps = self
@@ -445,6 +449,7 @@ impl Checker<'_, '_> {
             stable_cases,
             intrinsic_enums,
             frozen,
+            member_frozen,
         ) = result.map_err(merge_error)?;
         if !is_suffix {
             self.member_phases.clear();
@@ -560,6 +565,18 @@ impl Checker<'_, '_> {
         } else if let Some(existing) = prefix_frozen {
             self.definition_attributes = n::DefinitionAttributes::Frozen(existing);
         }
+        if let Some(member_frozen) = member_frozen {
+            if is_suffix {
+                self.member_attributes
+                    .struct_fields
+                    .extend(member_frozen.struct_fields);
+                self.member_attributes
+                    .enum_variants
+                    .extend(member_frozen.enum_variants);
+            } else {
+                self.member_attributes = member_frozen;
+            }
+        }
         Ok(attributes)
     }
 
@@ -594,6 +611,58 @@ impl Checker<'_, '_> {
             };
             if let Some(value) = object {
                 published.insert(id, value);
+            }
+        }
+        Ok(published)
+    }
+
+    fn publish_member_attributes(
+        &self,
+        selected: &[MergedTarget<'_>],
+        budget: &mut comptime_runtime::Budget,
+    ) -> Result<n::MemberAttributes, MergeFailure> {
+        let mut published = n::MemberAttributes::default();
+        let empty_obj = Arc::new(nir::objects::value(Vec::new()));
+        for target in selected {
+            let hir::AttributeTarget::Member(hir_id) = target.target else {
+                continue;
+            };
+            let owner = hir_id.owner;
+            let Some(item) = self.package.item(owner) else {
+                continue;
+            };
+            let Some(obj) = self.freeze_attribute_object(target, budget)? else {
+                continue;
+            };
+            let id = declaration(self.package, &self.package_identities, owner);
+            match &item.kind {
+                ItemKind::Struct(def) => {
+                    if let Some(field_index) = def.fields.iter().position(|f| f.hir_id == hir_id) {
+                        let slot = published
+                            .struct_fields
+                            .entry(id)
+                            .or_insert_with(|| vec![empty_obj.clone(); def.fields.len()]);
+                        if let Some(cell) = slot.get_mut(field_index) {
+                            *cell = Arc::new(obj);
+                        }
+                    }
+                }
+                ItemKind::Enum(def) => {
+                    if let Ok((leaves, _)) = nominal::enum_leaves(def.variants) {
+                        if let Some(variant_index) =
+                            leaves.iter().position(|(v, _)| v.hir_id == hir_id)
+                        {
+                            let slot = published
+                                .enum_variants
+                                .entry(id)
+                                .or_insert_with(|| vec![empty_obj.clone(); leaves.len()]);
+                            if let Some(cell) = slot.get_mut(variant_index) {
+                                *cell = Arc::new(obj);
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         Ok(published)
@@ -700,7 +769,12 @@ impl Checker<'_, '_> {
             ));
         }
         if let hir::AttributeTarget::Member(id) = attribute.target {
-            if id.local_id.raw() == 0 || self.package.node(id).is_none() {
+            let valid = match self.package.node(id) {
+                Some(hir::Node::Variant(_)) => true,
+                Some(_) => id.local_id.raw() != 0,
+                None => false,
+            };
+            if !valid {
                 return Err(error(attribute.span, "missing attribute member target"));
             }
         }

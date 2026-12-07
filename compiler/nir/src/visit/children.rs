@@ -290,9 +290,11 @@ pub(super) fn expand<'a, T: From<Node<'a>>>(
             | K::ConstructStruct { fields: value }
             | K::EnumVariantIndex(value)
             | K::StructFieldSpans(value)
+            | K::StructFieldAttributes(value)
             | K::RecordFieldSpans(value)
             | K::DeclarationSpan(value)
             | K::EnumVariantSpans(value)
+            | K::EnumVariantAttributes(value)
             | K::EnumVariantFieldSpans(value)
             | K::ComptimeEnumVariantIndex(value)
             | K::ComptimeEnumVariantFieldValues(value)
@@ -313,6 +315,7 @@ pub(super) fn expand<'a, T: From<Node<'a>>>(
             | K::SymbolName(value)
             | K::EnumName(value)
             | K::TypeKind { operand: value, .. }
+            | K::TypeQualified { operand: value, .. }
             | K::TypeNotSized { operand: value }
             | K::TypeLayout { operand: value, .. }
             | K::Not(value)

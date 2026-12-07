@@ -333,6 +333,15 @@ pub enum Op {
         kind: nir::TypeKind,
         operand: Register,
     },
+    PrepareTypeQualified {
+        ty: Arc<Term>,
+        operand: Arc<Term>,
+    },
+    TypeQualified {
+        destination: Register,
+        qualifier: nir::TypeQualifier,
+        operand: Register,
+    },
     PrepareTypeNotSized {
         ty: Arc<Term>,
         operand: Arc<Term>,
@@ -1114,6 +1123,15 @@ impl fmt::Display for Program {
                     kind,
                     operand,
                 } => write!(f, "(type-kind %{destination} {kind} %{operand})")?,
+                Op::PrepareTypeQualified { ty, operand } => write!(
+                    f,
+                    "(prepare-type-qualified (type {ty}) (operand {operand}))"
+                )?,
+                Op::TypeQualified {
+                    destination,
+                    qualifier,
+                    operand,
+                } => write!(f, "(type-qualified %{destination} {qualifier} %{operand})")?,
                 Op::PrepareTypeNotSized { ty, operand } => write!(
                     f,
                     "(prepare-type-not-sized (type {ty}) (operand {operand}))"
@@ -1991,9 +2009,11 @@ fn compile_root<'a>(
                     | K::TypeLayout { .. }
                     | K::ImplicitQuery { .. }
                     | K::StructFieldSpans(_)
+                    | K::StructFieldAttributes(_)
                     | K::RecordFieldSpans(_)
                     | K::DeclarationSpan(_)
                     | K::EnumVariantSpans(_)
+                    | K::EnumVariantAttributes(_)
                     | K::EnumVariantFieldSpans(_)
                     | K::ComptimeEnumVariantIndex(_)
                     | K::ComptimeEnumVariantFieldValues(_) => {
@@ -2035,9 +2055,15 @@ fn compile_root<'a>(
                                 (O::ImplicitQuery(*kind), operand.as_ref())
                             }
                             K::StructFieldSpans(operand) => (O::StructFieldSpans, operand.as_ref()),
+                            K::StructFieldAttributes(operand) => {
+                                (O::StructFieldAttributes, operand.as_ref())
+                            }
                             K::RecordFieldSpans(operand) => (O::RecordFieldSpans, operand.as_ref()),
                             K::DeclarationSpan(operand) => (O::DeclarationSpan, operand.as_ref()),
                             K::EnumVariantSpans(operand) => (O::EnumVariantSpans, operand.as_ref()),
+                            K::EnumVariantAttributes(operand) => {
+                                (O::EnumVariantAttributes, operand.as_ref())
+                            }
                             K::EnumVariantFieldSpans(operand) => {
                                 (O::EnumVariantFieldSpans, operand.as_ref())
                             }
@@ -2973,6 +2999,26 @@ fn compile_root<'a>(
                         emit(
                             &mut work,
                             Op::PrepareTypeKind {
+                                ty: Arc::new(copy_term(&expr.ty, fuel, source)?),
+                                operand: Arc::new(copy_term(&operand.ty, fuel, source)?),
+                            },
+                        );
+                    }
+                    K::TypeQualified { qualifier, operand } => {
+                        let slot = fresh();
+                        emit(
+                            &mut work,
+                            Op::TypeQualified {
+                                destination: dst,
+                                qualifier: *qualifier,
+                                operand: slot,
+                            },
+                        );
+                        emit(&mut work, Op::TypeDescription(slot));
+                        work.push(Work::Expression(operand, slot));
+                        emit(
+                            &mut work,
+                            Op::PrepareTypeQualified {
                                 ty: Arc::new(copy_term(&expr.ty, fuel, source)?),
                                 operand: Arc::new(copy_term(&operand.ty, fuel, source)?),
                             },

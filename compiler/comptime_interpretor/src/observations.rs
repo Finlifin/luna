@@ -90,9 +90,11 @@ impl Interpreter<'_> {
             K::TypeName(operand) => (O::TypeName, operand.as_ref()),
             K::EnumStructure { subject, query } => (O::EnumStructure(*query), subject.as_ref()),
             K::StructFieldSpans(operand) => (O::StructFieldSpans, operand.as_ref()),
+            K::StructFieldAttributes(operand) => (O::StructFieldAttributes, operand.as_ref()),
             K::RecordFieldSpans(operand) => (O::RecordFieldSpans, operand.as_ref()),
             K::DeclarationSpan(operand) => (O::DeclarationSpan, operand.as_ref()),
             K::EnumVariantSpans(operand) => (O::EnumVariantSpans, operand.as_ref()),
+            K::EnumVariantAttributes(operand) => (O::EnumVariantAttributes, operand.as_ref()),
             K::EnumVariantFieldSpans(operand) => (O::EnumVariantFieldSpans, operand.as_ref()),
             K::ComptimeEnumVariantIndex(operand) => (O::ComptimeEnumVariantIndex, operand.as_ref()),
             K::ComptimeEnumVariantFieldValues(operand) => {
@@ -132,9 +134,11 @@ impl Interpreter<'_> {
         let output: &Term = observation.output.borrow();
         match observation.kind {
             O::StructFieldSpans
+            | O::StructFieldAttributes
             | O::RecordFieldSpans
             | O::DeclarationSpan
             | O::EnumVariantSpans
+            | O::EnumVariantAttributes
             | O::EnumVariantFieldSpans
             | O::ComptimeEnumVariantIndex
             | O::ComptimeEnumVariantFieldValues => {
@@ -564,9 +568,11 @@ impl Interpreter<'_> {
             O::TypeName => self.observe_type_name(value, source),
             O::EnumStructure(query) => self.observe_enum_structure(value, output, query, source),
             O::StructFieldSpans
+            | O::StructFieldAttributes
             | O::RecordFieldSpans
             | O::DeclarationSpan
             | O::EnumVariantSpans
+            | O::EnumVariantAttributes
             | O::EnumVariantFieldSpans
             | O::ComptimeEnumVariantIndex
             | O::ComptimeEnumVariantFieldValues => {

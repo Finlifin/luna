@@ -285,7 +285,7 @@ fn expr_mentions_clause<'h>(
                 .map(|e| expr_mentions_clause(e, target, fuel, d))
                 .transpose()?
                 .unwrap_or(false)),
-        E::Block(block) | E::UnsafeBlock(block) | E::Loop(block) => {
+        E::Block(block) | E::UnsafeBlock(block) | E::ComptimeBlock(block) | E::Loop(block) => {
             block_mentions_clause(block, target, fuel, d)
         }
         E::Let(decl) => {
@@ -958,6 +958,7 @@ impl<'s, 'h> DraftSubst<'s, 'h> {
             ),
             E::Block(block) => E::Block(self.rewrite_block(block, d)?),
             E::UnsafeBlock(block) => E::UnsafeBlock(self.rewrite_block(block, d)?),
+            E::ComptimeBlock(block) => E::ComptimeBlock(self.rewrite_block(block, d)?),
             E::Loop(block) => E::Loop(self.rewrite_block(block, d)?),
             E::Match(val, arms) => {
                 E::Match(self.rewrite_expr(val, d)?, self.rewrite_arms(arms, d)?)

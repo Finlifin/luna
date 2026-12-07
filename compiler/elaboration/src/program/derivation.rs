@@ -1805,6 +1805,7 @@ mod splice_auto {
             | E::When(_)
             | E::Block(_)
             | E::UnsafeBlock(_)
+            | E::ComptimeBlock(_)
             | E::Loop(_)
             | E::Match(..)
             | E::EffectRequest(_)

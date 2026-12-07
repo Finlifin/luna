@@ -56,7 +56,7 @@ pub(super) fn validate_closed_closure_delivery<'layout>(
     match &expr.kind {
         K::Local(id) if locals.contains(id) => Ok(()),
         K::Block { statements, result } => {
-            crate::completed_type(&expr.ty, &BTreeSet::new(), fuel)?;
+            heads.completed_type(&expr.ty, fuel)?;
             let mut inner = locals.clone();
             for statement in statements {
                 let K::Let { binding, value } = &statement.kind else {
@@ -81,11 +81,11 @@ pub(super) fn validate_closed_closure_delivery<'layout>(
             captures,
             body,
         } => {
-            validate_closure_type(&expr.ty, fuel)?;
+            validate_closure_type(heads, &expr.ty, fuel)?;
             charge(fuel, parameters.len() + captures.len())?;
             let mut allowed: BTreeSet<LocalId> = parameters.iter().copied().collect();
             for capture in captures {
-                crate::completed_type(&capture.ty, &BTreeSet::new(), fuel)?;
+                heads.completed_type(&capture.ty, fuel)?;
                 if let Some(value) = &capture.value {
                     if value.ty != capture.ty {
                         return Err("staged closure capture type mismatch".into());
@@ -119,13 +119,13 @@ pub(super) fn canonicalize_closed_closure<'layout>(
         usize,
     ) -> Result<Term, String>,
 ) -> Result<Term, String> {
-    validate_closure_type(&expr.ty, fuel)?;
+    validate_closure_type(heads, &expr.ty, fuel)?;
     charge(fuel, parameters.len() + captures.len())?;
 
     let mut allowed: BTreeSet<LocalId> = parameters.iter().copied().collect();
     let mut capture_terms = Vec::with_capacity(captures.len());
     for capture in captures {
-        crate::completed_type(&capture.ty, &BTreeSet::new(), fuel)?;
+        heads.completed_type(&capture.ty, fuel)?;
         let term = if let Some(value) = &capture.value {
             if value.ty != capture.ty {
                 return Err("staged closure capture type mismatch".into());
@@ -150,8 +150,8 @@ pub(super) fn canonicalize_closed_closure<'layout>(
     })
 }
 
-fn validate_closure_type(ty: &Term, fuel: &mut usize) -> Result<(), String> {
-    crate::completed_type(ty, &BTreeSet::new(), fuel)?;
+fn validate_closure_type(heads: Layouts<'_>, ty: &Term, fuel: &mut usize) -> Result<(), String> {
+    heads.completed_type(ty, fuel)?;
     if !matches!(
         ty,
         Term::Closure { .. }

@@ -937,6 +937,10 @@ impl HirWriter {
                 self.enc.write_u8(31);
                 self.write_block(b)?;
             }
+            ExprKind::ComptimeBlock(b) => {
+                self.enc.write_u8(117);
+                self.write_block(b)?;
+            }
             ExprKind::Loop(b) => {
                 self.enc.write_u8(32);
                 self.write_block(b)?;
@@ -3169,6 +3173,7 @@ impl<'a, 'hir> HirReader<'a, 'hir> {
                 target: self.read_expr_alloc()?,
                 range: self.read_opt_expr_alloc()?,
             },
+            117 => ExprKind::ComptimeBlock(self.read_block_alloc()?),
             tag => return Err(CodecError::InvalidTag("ExprKind", u32::from(tag))),
         };
         Ok(Expr { hir_id, kind, span })
@@ -3358,6 +3363,32 @@ impl<'a, 'hir> HirReader<'a, 'hir> {
                     Node::FieldDef(field),
                 );
             }
+        } else if let ItemKind::Enum(def) = &kind {
+            fn record_variant_nodes<'hir>(
+                nodes: &mut OwnerNodes<'hir>,
+                variants: &'hir [Variant<'hir>],
+                parent: ItemLocalId,
+            ) {
+                for variant in variants {
+                    nodes.insert(variant.hir_id.local_id, parent, Node::Variant(variant));
+                    match variant.kind {
+                        VariantKind::Struct(fields) => {
+                            for field in fields {
+                                nodes.insert(
+                                    field.hir_id.local_id,
+                                    variant.hir_id.local_id,
+                                    Node::FieldDef(field),
+                                );
+                            }
+                        }
+                        VariantKind::SubEnum(sub) => {
+                            record_variant_nodes(nodes, sub, variant.hir_id.local_id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            record_variant_nodes(&mut nodes, def.variants, ItemLocalId::ZERO);
         }
         let item = self.arena.alloc_item(Item {
             owner_id,

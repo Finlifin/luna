@@ -3673,6 +3673,7 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             | K::ComptimeIntegerConvert(value)
             | K::ComptimeFloatConvert(value)
             | K::TypeKind { operand: value, .. }
+            | K::TypeQualified { operand: value, .. }
             | K::TypeNotSized { operand: value }
             | K::TypeLayout { operand: value, .. }
             | K::EnumVariantIndex(value)

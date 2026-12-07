@@ -58,7 +58,10 @@ pub fn omit_generation_sources<'h>(
         let item = arena.alloc_item(item);
         info.node = OwnerNode::Item(item);
         // The root index must point at the replacement descriptor.
-        if info.nodes.get(crate::ItemLocalId::new(0)).is_some() {
+        if matches!(
+            info.nodes.get(crate::ItemLocalId::new(0)).map(|p| &p.node),
+            Some(crate::Node::Item(_))
+        ) {
             info.nodes.insert(
                 crate::ItemLocalId::new(0),
                 crate::ItemLocalId::new(0),

@@ -497,7 +497,18 @@ fn unprocessed_stage_and_attribute_information_blocks_nir() {
         "const unknown = {unknown:true}; ^unknown fn pending() { }",
         "definition attribute or modifier `unknown`",
     );
-    rejected("fn pending() { comptime { true; } }", "ComptimeBlock");
+}
+
+#[test]
+fn comptime_block_evaluates_and_isolates_runtime_locals() {
+    let runtime = accepted("fn evaluated() { comptime { true; }; }");
+    assert!(runtime.contains("(unit)"), "{runtime}");
+    let comptime_fn = accepted("comptime fn calc() -> bool { comptime { true } }");
+    assert!(comptime_fn.contains("(bool true)"), "{comptime_fn}");
+    rejected(
+        "fn leaks_runtime(x: bool) { comptime { x; }; }",
+        "runtime",
+    );
 }
 
 #[test]

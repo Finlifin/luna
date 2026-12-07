@@ -161,6 +161,69 @@ impl Interpreter<'_> {
             .map(Flow::Value)
     }
 
+    pub(super) fn complete_type_qualified(
+        &mut self,
+        qualifier: nir::TypeQualifier,
+        operand: Term,
+        source: SourceRange,
+    ) -> Result<Value, Error> {
+        self.check_type_description(&operand, Some(source))?;
+        let predicate = nir::program::TypePredicate::Qualified(operand, qualifier);
+        self.tick(Some(source))?;
+        if self
+            .solve_type_predicate(&predicate)
+            .map_err(|kind| self.failure(kind, Some(source)))?
+            == ContractOutcome::Satisfied
+        {
+            return Ok(Value::Bool(true));
+        }
+        self.tick(Some(source))?;
+        if self
+            .solve_type_predicate(&nir::program::TypePredicate::Not(Box::new(predicate)))
+            .map_err(|kind| self.failure(kind, Some(source)))?
+            == ContractOutcome::Satisfied
+        {
+            return Ok(Value::Bool(false));
+        }
+        Err(self.failure(ErrorKind::TypeContractUnresolved, Some(source)))
+    }
+
+    pub(super) fn complete_type_qualified_value(
+        &mut self,
+        qualifier: nir::TypeQualifier,
+        operand: Value,
+        source: SourceRange,
+    ) -> Result<Value, Error> {
+        if let Value::Description(ref data) = operand {
+            use nir::program::TypePredicate as P;
+            let mut evidence = self.description_evidence(data, None, source)?;
+            let target = P::Qualified(evidence.subject.clone(), qualifier);
+            if evidence.entails(self, target.clone(), source)? {
+                return Ok(Value::Bool(true));
+            }
+            if evidence.entails(self, P::Not(Box::new(target)), source)? {
+                return Ok(Value::Bool(false));
+            }
+            return Err(self.failure(ErrorKind::TypeContractUnresolved, Some(source)));
+        }
+        let operand = self.type_identity_term(operand, source)?;
+        self.complete_type_qualified(qualifier, operand, source)
+    }
+
+    pub(super) fn eval_type_qualified(
+        &mut self,
+        expr: &Expr,
+        environment: &mut Environment,
+    ) -> Result<Flow, Error> {
+        let K::TypeQualified { qualifier, operand } = &expr.kind else {
+            unreachable!()
+        };
+        self.prepare_type_kind(&expr.ty, &operand.ty, expr.source)?;
+        let operand = value!(self.eval(operand, environment));
+        self.complete_type_qualified_value(*qualifier, operand, expr.source)
+            .map(Flow::Value)
+    }
+
     pub(super) fn complete_type_not_sized(
         &mut self,
         operand: Term,

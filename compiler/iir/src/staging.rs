@@ -33,6 +33,7 @@ pub struct Layouts<'a> {
     newtypes: &'a [nir::newtypes::Newtype],
     newtype_index:
         Option<&'a std::collections::BTreeMap<nir::DeclarationId, nir::newtypes::Newtype>>,
+    runtime_domains: Option<&'a std::collections::BTreeMap<nir::RuntimeId, Term>>,
 }
 
 impl<'a> Layouts<'a> {
@@ -73,6 +74,7 @@ impl<'a> Layouts<'a> {
             heads,
             newtypes,
             newtype_index: None,
+            runtime_domains: None,
         }
     }
 
@@ -85,12 +87,25 @@ impl<'a> Layouts<'a> {
             heads,
             newtypes: &[],
             newtype_index: Some(newtypes),
+            runtime_domains: None,
         }
     }
 
     pub fn with_target(mut self, target: Option<nir::target::TargetData>) -> Self {
         self.target = target;
         self
+    }
+
+    pub fn with_runtime_domains(
+        mut self,
+        runtime_domains: &'a std::collections::BTreeMap<nir::RuntimeId, Term>,
+    ) -> Self {
+        self.runtime_domains = Some(runtime_domains);
+        self
+    }
+
+    pub(super) fn completed_type(self, ty: &Term, fuel: &mut usize) -> Result<(), String> {
+        crate::completed_type_in_domains(ty, self.runtime_domains, fuel)
     }
 
     fn integer_layout(self, primitive: Primitive) -> Option<(bool, u32)> {
@@ -152,7 +167,9 @@ impl<'a> From<&'a Vec<nir::normal_forms::Head>> for Layouts<'a> {
 
 impl<'a> From<&'a nir::program::Package> for Layouts<'a> {
     fn from(package: &'a nir::program::Package) -> Self {
-        Self::new(&package.normal_forms, &package.newtypes).with_target(package.target)
+        Self::new(&package.normal_forms, &package.newtypes)
+            .with_target(package.target)
+            .with_runtime_domains(&package.runtime_domains)
     }
 }
 
@@ -3591,13 +3608,13 @@ fn constant_with_locals<'layout>(
             },
             ty,
         ) => {
-            crate::completed_type(ty, &BTreeSet::new(), fuel)?;
+            heads.completed_type(ty, fuel)?;
             for argument in std::iter::once(subject)
                 .chain(interface_arguments)
                 .chain(method_arguments)
             {
                 nir::type_computations::charge_term(argument, fuel).map_err(|e| e.to_string())?;
-                crate::completed_type(argument, &BTreeSet::new(), fuel)?;
+                heads.completed_type(argument, fuel)?;
             }
             Term::MethodValue(Box::new(nir::TraitMethodIdentity {
                 interface: nir::program::InterfaceInstance {
@@ -3615,7 +3632,7 @@ fn constant_with_locals<'layout>(
                 .iter()
                 .find(|head| head.declaration == *declaration)
                 .ok_or("staged normal-form callable has no declaration evidence")?;
-            crate::completed_type(&expr.ty, &BTreeSet::new(), fuel)?;
+            heads.completed_type(&expr.ty, fuel)?;
             if head
                 .callable_type_in(fuel)
                 .map_err(|error| error.to_string())?
@@ -3639,7 +3656,7 @@ fn constant_with_locals<'layout>(
                     | Term::PureFunction(_)
             ) =>
         {
-            crate::completed_type(ty, &BTreeSet::new(), fuel)?;
+            heads.completed_type(ty, fuel)?;
             Term::FunctionValue {
                 declaration: *declaration,
                 arguments: vec![],
@@ -3659,11 +3676,11 @@ fn constant_with_locals<'layout>(
                 | Term::PureFunction(_)
         ) =>
         {
-            crate::completed_type(ty, &BTreeSet::new(), fuel)?;
+            heads.completed_type(ty, fuel)?;
             for argument in arguments {
                 nir::type_computations::charge_term(argument, fuel)
                     .map_err(|error| error.to_string())?;
-                crate::completed_type(argument, &BTreeSet::new(), fuel)?;
+                heads.completed_type(argument, fuel)?;
             }
             Term::FunctionValue {
                 declaration: *declaration,
@@ -3734,7 +3751,7 @@ fn constant_with_locals<'layout>(
             }
         }
         (K::TypeValue(ty), Term::Primitive(Primitive::Type)) => {
-            crate::completed_type(ty, &BTreeSet::new(), fuel)?;
+            heads.completed_type(ty, fuel)?;
             if ty.sort() != Sort::Type {
                 return Err("staged Type input is not a type".into());
             }

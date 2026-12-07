@@ -4118,6 +4118,24 @@ fn substitute_types(
                 items.push(element);
                 Term::Tuple(items)
             }
+            Term::NormalForm {
+                head,
+                sort: Sort::Type,
+                arguments,
+            } if theory.constructors.tuple_heads.contains(&head)
+                && matches!(
+                    arguments.as_slice(),
+                    [Term::NominalValue { variant: None, fields, .. }]
+                        if fields.iter().all(|field| field.sort() == Sort::Type)
+                ) =>
+            {
+                let mut items = match arguments.into_iter().next() {
+                    Some(Term::NominalValue { fields, .. }) => fields,
+                    _ => return None,
+                };
+                items.push(element);
+                Term::Tuple(items)
+            }
             _ => return None,
         };
         model_applications::charge(&resolved, fuel)?;

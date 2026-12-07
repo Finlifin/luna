@@ -1219,7 +1219,10 @@ fn elaborate_in_mode(
         !(allow_derivation_pending && feature == "derivation expansion")
             && !matches!(
                 feature.as_str(),
-                "definition attribute" | "definition configuration" | "struct member attribute"
+                "definition attribute"
+                    | "definition configuration"
+                    | "struct member attribute"
+                    | "enum variant attribute"
             )
     }) {
         return Err(error(
@@ -1238,7 +1241,10 @@ fn elaborate_in_mode(
         if let Some((span, feature)) = package.pending_semantics.iter().find(|(_, feature)| {
             matches!(
                 feature.as_str(),
-                "definition attribute" | "definition configuration" | "struct member attribute"
+                "definition attribute"
+                    | "definition configuration"
+                    | "struct member attribute"
+                    | "enum variant attribute"
             )
         }) {
             return Err(error(
@@ -1287,6 +1293,7 @@ fn elaborate_in_mode(
             .collect(),
         signatures: BTreeMap::new(),
         open_functions: BTreeMap::new(),
+        open_trait_forwarders: BTreeSet::new(),
         active_open_definitions: BTreeSet::new(),
         observing_call_results: BTreeSet::new(),
         closed_const_regions: BTreeMap::new(),
@@ -1354,6 +1361,7 @@ fn elaborate_in_mode(
         pattern_fn_arm_targets: BTreeMap::new(),
         internal_return_empty_replacements: BTreeMap::new(),
         definition_attributes,
+        member_attributes: Default::default(),
         attribute_demands,
         allow_packed_pointer_projection: false,
         unsafe_depth: 0,
@@ -3289,6 +3297,7 @@ fn elaborate_candidate<'a, 'h>(
     );
     output.refinements = std::mem::take(&mut checker.refinements);
     output.definition_attributes = std::mem::take(&mut checker.definition_attributes);
+    output.member_attributes = std::mem::take(&mut checker.member_attributes);
     output.volatile_storage = std::mem::take(&mut checker.volatile_storage);
     output.layout_alignments = std::mem::take(&mut checker.layout_alignments);
     let mut verified_upstream = crate::verification::flow::VerifiedUpstream::default();
@@ -5359,6 +5368,7 @@ struct Checker<'a, 'h> {
     effect_parents: BTreeMap<OwnerId, OwnerId>,
     signatures: BTreeMap<OwnerId, Term>,
     open_functions: BTreeMap<OwnerId, open_functions::Definition>,
+    open_trait_forwarders: BTreeSet<OwnerId>,
     active_open_definitions: BTreeSet<OwnerId>,
     observing_call_results: BTreeSet<OwnerId>,
     closed_const_regions: BTreeMap<OwnerId, open_functions::CheckedRegions>,
@@ -5426,6 +5436,7 @@ struct Checker<'a, 'h> {
     pattern_fn_arm_targets: BTreeMap<OwnerId, OwnerId>,
     internal_return_empty_replacements: BTreeMap<(u32, u32), DeclarationId>,
     definition_attributes: n::DefinitionAttributes,
+    member_attributes: n::MemberAttributes,
     attribute_demands: attributes::Demands,
     allow_packed_pointer_projection: bool,
     unsafe_depth: usize,
@@ -12086,6 +12097,49 @@ impl Checker<'_, '_> {
                         result
                     }
                 }
+                H::ComptimeBlock(block) => {
+                    let saved = self.comptime_callee_result;
+                    if saved == Some(expr.hir_id) {
+                        self.comptime_callee_result = block.expr.map(|tail| tail.hir_id);
+                    }
+                    let result = if !self.runtime_value_context() {
+                        self.block_context(block, expected, partial)
+                    } else if self.checking_open_behavior
+                        || (self.in_unselected_inline && !self.checking_code_generator)
+                    {
+                        self.with_staged_input(true, |this| {
+                            let checked = this.block_context(block, expected, partial)?;
+                            if this.checking_open_behavior {
+                                this.check_open_fragment(&checked, expr.span, false)?;
+                            } else {
+                                this.check_inline_input_availability(
+                                    &checked,
+                                    &BTreeSet::new(),
+                                    expr.span,
+                                )?;
+                            }
+                            Ok(checked)
+                        })
+                    } else {
+                        let (value, ty) = self.required_typed_expression(expr, expected)?;
+                        if ty == p(P::Void) {
+                            if let Some(expected) = expected {
+                                self.require(&p(P::Void), expected, expr.span)?;
+                            }
+                            Ok(n::Expr {
+                                source: source(expr.span),
+                                ty: p(P::Void),
+                                kind: K::Unit,
+                            })
+                        } else {
+                            let materialized =
+                                self.materialize_local_constant(value, ty, expr.span)?;
+                            self.splice_value(expr, materialized, expected)
+                        }
+                    };
+                    self.comptime_callee_result = saved;
+                    result
+                }
                 H::If(..) => self.check_ordinary_if_region(expr, expected, partial),
                 H::Match(..) => self.check_ordinary_match_region(expr, expected, partial, None),
                 H::When(_) => self.check_ordinary_when_region(expr, expected, partial, None),
@@ -12205,6 +12259,7 @@ impl Checker<'_, '_> {
                 | "enum_bit_values"
                 | "enum_bit_offsets"
                 | "enum_variant_spans"
+                | "enum_variant_attributes"
                 | "enum_variant_field_spans" => {
                     return self
                         .enum_reflection_builtin(expr, callee, args, expected)
@@ -12248,8 +12303,13 @@ impl Checker<'_, '_> {
                         .newtype_reflection_builtin(expr, args, expected)
                         .map(Some);
                 }
-                "struct_field_types" | "struct_field_names" | "record_field_types"
-                | "record_field_names" | "struct_field_spans" | "record_field_spans" => {
+                "struct_field_types"
+                | "struct_field_names"
+                | "struct_field_attributes"
+                | "record_field_types"
+                | "record_field_names"
+                | "struct_field_spans"
+                | "record_field_spans" => {
                     return self
                         .struct_reflection_builtin(expr, callee, args, expected)
                         .map(Some);
@@ -12437,6 +12497,25 @@ impl Checker<'_, '_> {
                 ty,
                 kind: K::TypeKind {
                     kind,
+                    operand: Box::new(operand),
+                },
+            }));
+        }
+        if let Some((qualifier, arg)) = self.type_predicate_qualifier_call(expr)? {
+            let operand = self.type_observation_operand(arg)?;
+            let ty = p(if is_never(&operand.ty) {
+                P::Never
+            } else {
+                P::Bool
+            });
+            if let Some(expected) = expected {
+                self.require_expression(&ty, expected, expr.span)?;
+            }
+            return Ok(Some(n::Expr {
+                source: source(expr.span),
+                ty,
+                kind: K::TypeQualified {
+                    qualifier,
                     operand: Box::new(operand),
                 },
             }));

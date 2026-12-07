@@ -9,7 +9,7 @@ pub(super) fn fold(
     depth: usize,
 ) -> Result<Expr, String> {
     nir::type_computations::charge_term(value, fuel).map_err(|e| e.to_string())?;
-    crate::completed_type(value, &BTreeSet::new(), fuel)?;
+    heads.completed_type(value, fuel)?;
     nir::type_computations::charge_term(&expr.ty, fuel).map_err(|e| e.to_string())?;
     let result = decode(heads, value, &expr.ty, expr.source, fuel, depth)?;
     // Reuse admission for ordinary constructors, including every element,
@@ -60,7 +60,7 @@ fn decode(
                     K::Function(*declaration)
                 } else {
                     for argument in arguments {
-                        crate::completed_type(argument, &std::collections::BTreeSet::new(), fuel)?;
+                        heads.completed_type(argument, fuel)?;
                     }
                     K::FunctionInstance {
                         declaration: *declaration,
@@ -77,14 +77,14 @@ fn decode(
                         | Term::PureFunction(_)
                 ) =>
             {
-                crate::completed_type(&method.subject, &std::collections::BTreeSet::new(), fuel)?;
+                heads.completed_type(&method.subject, fuel)?;
                 for argument in method
                     .interface
                     .arguments
                     .iter()
                     .chain(&method.method_arguments)
                 {
-                    crate::completed_type(argument, &std::collections::BTreeSet::new(), fuel)?;
+                    heads.completed_type(argument, fuel)?;
                 }
                 K::TraitMethod {
                     interface: method.interface.declaration,

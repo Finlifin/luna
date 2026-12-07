@@ -251,7 +251,7 @@ impl Checker<'_, '_> {
             {
                 self.generator_statement_in_sequence(inner, interface, depth + 1, loops, sequence)
             }
-            H::Block(block) => {
+            H::Block(block) | H::ComptimeBlock(block) => {
                 self.generator_block_in_sequence(block, interface, depth + 1, loops, sequence)
             }
             H::If(condition, yes, no) => {

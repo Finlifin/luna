@@ -17,6 +17,7 @@ pub use bindings.enum_bit_values;
 pub use bindings.enum_bit_width;
 pub use bindings.enum_group_paths;
 pub use bindings.enum_symbol_values;
+pub use bindings.enum_variant_attributes;
 pub use bindings.enum_variant_field_names;
 pub use bindings.enum_variant_field_spans;
 pub use bindings.enum_variant_field_types;
@@ -26,6 +27,7 @@ pub use bindings.enum_variant_spans;
 pub use bindings.record_field_names;
 pub use bindings.record_field_spans;
 pub use bindings.record_field_types;
+pub use bindings.struct_field_attributes;
 pub use bindings.struct_field_names;
 pub use bindings.struct_field_spans;
 pub use bindings.struct_field_types;
@@ -994,6 +996,10 @@ impl Type {
         bindings.struct_field_types(self)
     }
 
+    pub pure comptime fn struct_field_attributes(self) -> List<Object> {
+        bindings.struct_field_attributes(self)
+    }
+
     pub pure comptime fn enum_group_paths(self) -> List<List<Symbol>> {
         bindings.enum_group_paths(self)
     }
@@ -1004,6 +1010,10 @@ impl Type {
 
     pub pure comptime fn enum_variant_shapes(self) -> List<Symbol> {
         bindings.enum_variant_shapes(self)
+    }
+
+    pub pure comptime fn enum_variant_attributes(self) -> List<Object> {
+        bindings.enum_variant_attributes(self)
     }
 
     pub pure comptime fn enum_variant_field_names(self) -> List<List<Symbol>> {

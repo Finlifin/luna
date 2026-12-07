@@ -362,7 +362,8 @@ impl<'h> Frame<'h> {
         checker: &mut Checker<'_, '_>,
         condition: Option<n::Expr>,
     ) -> Result<Step<'h>, Error> {
-        let arm = &self.arms[self.branches.len()];
+        let arm_index = self.branches.len();
+        let arm = &self.arms[arm_index];
         if self
             .ordinary
             .as_ref()
@@ -371,6 +372,37 @@ impl<'h> Frame<'h> {
             && let Some(condition) = &condition
         {
             checker.check_inline_input_availability(condition, &BTreeSet::new(), arm.body.span)?;
+        }
+        if let Some(ordinary) = &self.ordinary
+            && let Some(selected) = ordinary.selection
+            && selected != usize::MAX
+            && selected != arm_index
+            && (checker.dependent_signature_instantiation || !checker.checking_open_behavior)
+            && (arm.cond.is_some_and(|c| checker.is_type_assumption(c))
+                || (selected < arm_index
+                    && self
+                        .arms
+                        .get(selected)
+                        .and_then(|chosen| chosen.cond)
+                        .is_some_and(|c| checker.is_type_assumption(c))))
+        {
+            let dead_body = CheckedBlock::Ordinary(n::Expr {
+                ty: p(P::Never),
+                source: source(arm.body.span),
+                kind: K::Unit,
+            });
+            self.leave_branch(checker);
+            if let Some(condition) = &condition {
+                checker.assume_source_type_condition(
+                    arm.cond,
+                    condition,
+                    false,
+                    arm.body.span,
+                )?;
+            }
+            self.branches.push((condition, dead_body));
+            self.state = State::Ready;
+            return Ok(Step::Continue);
         }
         if let Some(condition) = &condition {
             self.premise = Some(checker.enter_source_type_condition(

@@ -1979,6 +1979,12 @@ impl Checker<'_, '_> {
                     None => None,
                 }
             }
+            K::TypeQualified { qualifier, operand } => {
+                match self.observed_condition_type_value(operand, fuel)? {
+                    Some(ty) => Some(F::qualified(ty, *qualifier)),
+                    None => None,
+                }
+            }
             K::TypeNotSized { operand } => self
                 .observed_condition_type_value(operand, fuel)?
                 .map(F::not_sized),

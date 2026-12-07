@@ -5883,10 +5883,22 @@ fn enum_variant_attributes_preserve_payloads_and_target_identity() {
     let checked = sandbox.run(&["input.fl", "--emit", "nir"]);
     assert!(!checked.status.success());
     assert!(
-        String::from_utf8_lossy(&checked.stderr).contains("enum variant attribute"),
+        !String::from_utf8_lossy(&checked.stderr)
+            .contains("elaboration is not implemented for enum variant attribute"),
         "{}",
         details(&checked)
     );
+    sandbox.write(
+        "evaluated.fl",
+        r#"const tag = { note: true };
+enum Choice {
+    ^tag Empty,
+    ^tag Pair(bool, bool),
+    ^tag Record { flag: bool },
+}"#,
+    );
+    let evaluated = sandbox.run(&["evaluated.fl", "--emit", "nir"]);
+    assert!(evaluated.status.success(), "{}", details(&evaluated));
     sandbox.write(
         "nested.fl",
         r#"enum Choice {
@@ -5919,7 +5931,7 @@ fn enum_variant_attributes_preserve_payloads_and_target_identity() {
     let checked = sandbox.run(&["nested.fl", "--emit", "nir"]);
     assert!(!checked.status.success());
     assert!(
-        String::from_utf8_lossy(&checked.stderr).contains("enum variant attribute"),
+        String::from_utf8_lossy(&checked.stderr).contains("struct field attribute"),
         "{}",
         details(&checked)
     );

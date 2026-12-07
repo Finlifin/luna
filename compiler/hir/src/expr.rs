@@ -104,6 +104,8 @@ pub enum ExprKind<'hir> {
     Block(&'hir Block<'hir>),
     /// Lexical unsafe audit boundary; does not itself discharge behavior contracts.
     UnsafeBlock(&'hir Block<'hir>),
+    /// Compile-time evaluation block (`comptime { ... }`).
+    ComptimeBlock(&'hir Block<'hir>),
     Loop(&'hir Block<'hir>),
     Match(&'hir Expr<'hir>, &'hir [PatternArm<'hir>]),
     /// Request/propagate the effects of a computation (`value#`).

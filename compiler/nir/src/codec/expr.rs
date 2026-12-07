@@ -1778,6 +1778,19 @@ impl Encoder {
                 self.write_u8(162);
                 self.write_expr(v)
             }
+            ExprKind::StructFieldAttributes(e) => {
+                self.write_u8(163);
+                self.write_expr(e)
+            }
+            ExprKind::EnumVariantAttributes(e) => {
+                self.write_u8(164);
+                self.write_expr(e)
+            }
+            ExprKind::TypeQualified { qualifier, operand } => {
+                self.write_u8(165);
+                self.write_type_qualifier(*qualifier);
+                self.write_expr(operand)
+            }
         }
     }
 }
@@ -2739,6 +2752,12 @@ impl<'a> Decoder<'a> {
                 targets: self.read_vec(1, |dec| dec.read_expr())?,
             },
             162 => ExprKind::MemoryAddrPtr(Box::new(self.read_expr()?)),
+            163 => ExprKind::StructFieldAttributes(Box::new(self.read_expr()?)),
+            164 => ExprKind::EnumVariantAttributes(Box::new(self.read_expr()?)),
+            165 => ExprKind::TypeQualified {
+                qualifier: self.read_type_qualifier()?,
+                operand: Box::new(self.read_expr()?),
+            },
             tag => return Err(CodecError::InvalidTag("ExprKind", u32::from(tag))),
         })
     }
