@@ -1,0 +1,349 @@
+{-
+    Concise unit test suite for `lang.flurry.packages.simd`:
+    - `Mask<N>` bitmask operations (16 / 32 / 64 lanes)
+    - `Simd<T, N>` across u8/i8/i32/u64/f64 at 128/256/512-bit widths
+    - `simd.bytes` kernels (`find_byte`, `find_json_escape`, `copy_until_json_escape`,
+      `copy_json_clean_prefix`, `write_escaped_copy_fast`, `skip_json_ws`,
+      `prefix_xor`, and exhaustive 256-byte `classify_json_64` verification).
+-}
+use builtin.math;
+use builtin.mem as raw_mem;
+use bytes_impl as bytes;
+use mask.Mask;
+use std.prelude.*;
+use vec.{
+    Simd,
+    f64x2,
+    f64x4,
+    f64x8,
+    i32x4,
+    i32x8,
+    i32x16,
+    i8x16,
+    i8x32,
+    i8x64,
+    u64x2,
+    u64x4,
+    u64x8,
+    u8x16,
+    u8x32,
+    u8x64,
+};
+
+fn check(cond: bool) {
+    assumes cond;
+}
+
+test simd_mask_operations {
+    let m16 = Mask<16>.from_bits(0xFFFF_1024u64);
+    check(m16.to_u64() == 0x1024u64);
+    check(m16.to_u32() == 0x1024u32);
+    check(m16.any());
+    check(not m16.none());
+    check(not m16.all());
+    check(m16.count_ones() == 3usize);
+    check(m16.first_set() matches 2?);
+    check(m16.is_set(2usize));
+    check(m16.is_set(5usize));
+    check(m16.is_set(12usize));
+    check(not m16.is_set(0usize));
+    check(not m16.is_set(16usize));
+
+    let m16_next = m16.clear_lowest();
+    check(m16_next.first_set() matches 5?);
+    check(m16_next.count_ones() == 2usize);
+
+    let inv16 = m16.bit_not();
+    check(inv16.bit_and(m16).none());
+    check(inv16.bit_or(m16).all());
+    check(inv16.bit_xor(m16).all());
+
+    let m32 = Mask<32>.splat(true);
+    check(m32.all());
+    check(m32.count_ones() == 32usize);
+    check(m32.to_u64() == 0xFFFF_FFFFu64);
+
+    let m64 = Mask<64>.from_bits(0x8000_0000_0000_0001u64);
+    check(m64.count_ones() == 2usize);
+    check(m64.first_set() matches 0?);
+    check(m64.clear_lowest().first_set() matches 63?);
+    check(m64.clear_lowest().clear_lowest().first_set() matches null);
+}
+
+test simd_vec_u8_and_i8_lanes {
+    -- u8x64: splat, load/store, eq/lt/gt, add/sub/min/max, bit ops, nibble, msb, shuffle
+    var src = Array<u8, 64>.from_repeat(0u8);
+    var i: usize = 0usize;
+    while i < 64usize {
+        src[i].* = (i * 4usize)'bitvec[0..8].as(u8);
+        i = i + 1usize;
+    }
+
+    let addr = unsafe { raw_mem.ptr_addr<Array<u8, 64>>(src.ref) };
+    let v = unsafe { u8x64.load_unaligned(addr) };
+    let c32 = u8x64.splat(32u8);
+
+    -- Lanes 0..7 have values 0, 4, ..., 28 (< 32); lane 8 has 32.
+    let lt_m = v.lt(c32);
+    check(lt_m.to_u64() == 0xFFu64);
+    let eq_m = v.eq(c32);
+    check(eq_m.to_u64() == 0x100u64);
+    let gt_m = v.gt(c32);
+    check(gt_m.count_ones() == 55usize);
+
+    -- msb_mask: lanes 32..63 have values 128..252 (bit 7 set)
+    let msb = v.msb_mask();
+    check(msb.to_u64() == 0xFFFF_FFFF_0000_0000u64);
+
+    -- shr4_nibble
+    let nib = v.shr4_nibble();
+    check(nib.lane(0usize) matches 0u8?);
+    check(nib.lane(4usize) matches 1u8?);
+    check(nib.lane(63usize) matches 15u8?);
+
+    -- add / sub / min / max / bit_and / bit_or / bit_xor
+    let one = u8x64.splat(1u8);
+    let added = v.add(one);
+    check(added.lane(0usize) matches 1u8?);
+    check(added.lane(10usize) matches 41u8?);
+    let subbed = added.sub(one);
+    check(subbed == v);
+    let lo = v.min(c32);
+    check(lo.lane(0usize) matches 0u8?);
+    check(lo.lane(10usize) matches 32u8?);
+    let hi = v.max(c32);
+    check(hi.lane(0usize) matches 32u8?);
+    check(hi.lane(10usize) matches 40u8?);
+    check(v.bit_xor(v).eq(u8x64.splat(0u8)).all());
+    check(v.bit_and(u8x64.splat(0x0Fu8)).lane(1usize) matches 4u8?);
+    check(u8x64.splat(0x0Fu8).bit_or(u8x64.splat(0xF0u8)).eq(u8x64.splat(0xFFu8)).all());
+
+    -- store_unaligned round-trip
+    var dst = Array<u8, 64>.from_repeat(0u8);
+    let dst_addr = unsafe { raw_mem.ptr_addr<Array<u8, 64>>(dst.ref) };
+    unsafe { added.store_unaligned(dst_addr) };
+    check(dst[0usize].* == 1u8);
+    check(dst[63usize].* == 253u8);
+
+    -- shuffle_bytes (u8x16, u8x32, u8x64)
+    let tbl16 = u8x16.from_array([
+        10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8,
+        18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8,
+    ]);
+    let idx16 = u8x16.from_array([
+        15u8, 0u8, 0x80u8, 3u8, 1u8, 2u8, 4u8, 5u8,
+        6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 0xFFu8,
+    ]);
+    let shuf = tbl16.shuffle_bytes(idx16);
+    check(shuf.lane(0usize) matches 25u8?);
+    check(shuf.lane(1usize) matches 10u8?);
+    check(shuf.lane(2usize) matches 0u8?);
+    check(shuf.lane(3usize) matches 13u8?);
+    check(shuf.lane(15usize) matches 0u8?);
+
+    -- u8x32 and u8x16 comparisons
+    let a32 = u8x32.splat(5u8);
+    let b32 = u8x32.splat(10u8);
+    check(a32.lt(b32).all());
+    check(b32.gt(a32).all());
+    check(a32.add(a32).eq(b32).all());
+
+    -- Signed i8 comparisons (negative < positive!)
+    let neg16 = i8x16.splat(-1i8);
+    let pos16 = i8x16.splat(1i8);
+    check(neg16.lt(pos16).all());
+    check(pos16.gt(neg16).all());
+    let neg32 = i8x32.splat(-10i8);
+    let pos32 = i8x32.splat(2i8);
+    check(neg32.lt(pos32).all());
+    let neg64 = i8x64.splat(-128i8);
+    let pos64 = i8x64.splat(127i8);
+    check(neg64.lt(pos64).all());
+    check(pos64.gt(neg64).all());
+}
+
+test simd_vec_i32_u64_f64_lanes {
+    let a4 = i32x4.from_array([1i32, -2i32, 10i32, 100i32]);
+    let b4 = i32x4.splat(5i32);
+    let s4 = a4.add(b4);
+    check(s4.lane(0usize) matches 6i32?);
+    check(s4.lane(1usize) matches 3i32?);
+    check(s4.sub(b4) == a4);
+
+    let a8 = i32x8.splat(7i32);
+    let b8 = i32x8.splat(3i32);
+    check(a8.add(b8).eq(i32x8.splat(10i32)).all());
+    check(a8.sub(b8).eq(i32x8.splat(4i32)).all());
+
+    let a16 = i32x16.splat(100i32);
+    let b16 = i32x16.splat(42i32);
+    check(a16.sub(b16).eq(i32x16.splat(58i32)).all());
+
+    let u2 = u64x2.from_array([10u64, 20u64]);
+    let u2b = u64x2.splat(5u64);
+    check(u2.add(u2b).lane(1usize) matches 25u64?);
+    let u4 = u64x4.splat(0x0Fu64);
+    check(u4.bit_or(u64x4.splat(0xF0u64)).eq(u64x4.splat(0xFFu64)).all());
+    let u8v = u64x8.splat(42u64);
+    check(u8v.eq(u64x8.splat(42u64)).all());
+
+    let f2 = f64x2.from_array([2.0f64, 6.0f64]);
+    let g2 = f64x2.from_array([4.0f64, 3.0f64]);
+    check(f2.add(g2).lane(0usize) matches 6.0f64?);
+    check(f2.mul(g2).lane(1usize) matches 18.0f64?);
+    check(f2.div(g2).lane(1usize) matches 2.0f64?);
+
+    let f4 = f64x4.splat(8.0f64);
+    let g4 = f64x4.splat(2.0f64);
+    check(f4.div(g4).eq(f64x4.splat(4.0f64)).all());
+    check(f4.sub(g4).eq(f64x4.splat(6.0f64)).all());
+
+    let f8 = f64x8.splat(3.0f64);
+    let g8 = f64x8.splat(5.0f64);
+    check(f8.mul(g8).eq(f64x8.splat(15.0f64)).all());
+}
+
+test simd_bytes_find_and_escape {
+    let width = bytes.simd_lane_bytes();
+    check(width == 64usize or width == 32usize or width == 16usize or width == 1usize);
+
+    var buf = Array<u8, 160>.from_repeat(97u8); -- 'a'
+    let addr = unsafe { raw_mem.ptr_addr<Array<u8, 160>>(buf.ref) };
+
+    -- Clean buffer: find_json_escape returns len across all cascade sizes
+    check(unsafe { bytes.find_json_escape(addr, 0usize) } == 0usize);
+    check(unsafe { bytes.find_json_escape(addr, 7usize) } == 7usize);
+    check(unsafe { bytes.find_json_escape(addr, 16usize) } == 16usize);
+    check(unsafe { bytes.find_json_escape(addr, 31usize) } == 31usize);
+    check(unsafe { bytes.find_json_escape(addr, 32usize) } == 32usize);
+    check(unsafe { bytes.find_json_escape(addr, 63usize) } == 63usize);
+    check(unsafe { bytes.find_json_escape(addr, 64usize) } == 64usize);
+    check(unsafe { bytes.find_json_escape(addr, 160usize) } == 160usize);
+
+    -- High bytes (UTF-8 >= 0x80) and 0x20 (' ') are clean (must NOT trigger escape)
+    buf[10usize].* = 0x20u8;
+    buf[25usize].* = 0x7Fu8;
+    buf[70usize].* = 0xC3u8;
+    buf[71usize].* = 0xA9u8;
+    buf[130usize].* = 0xFFu8;
+    check(unsafe { bytes.find_json_escape(addr, 160usize) } == 160usize);
+
+    -- Escape triggers at various offsets: quote, backslash, control byte
+    buf[140usize].* = 0x22u8; -- '"'
+    check(unsafe { bytes.find_json_escape(addr, 160usize) } == 140usize);
+    check(unsafe { bytes.find_byte(addr, 160usize, 0x22u8) } == 140usize);
+    check(unsafe { bytes.find_byte(addr, 140usize, 0x22u8) } == 140usize);
+
+    buf[65usize].* = 0x5Cu8; -- '\\'
+    check(unsafe { bytes.find_json_escape(addr, 160usize) } == 65usize);
+    -- Unaligned start (+3)
+    check(unsafe { bytes.find_json_escape(addr + 3usize, 157usize) } == 62usize);
+
+    buf[19usize].* = 0x1Fu8; -- control byte
+    check(unsafe { bytes.find_json_escape(addr, 160usize) } == 19usize);
+    buf[0usize].* = 0x00u8;
+    check(unsafe { bytes.find_json_escape(addr, 160usize) } == 0usize);
+
+    -- Speculative copy_until_json_escape / copy_json_clean_prefix
+    var src2 = Array<u8, 140>.from_repeat(120u8); -- 'x'
+    src2[95usize].* = 0x22u8;
+    var dst2 = Array<u8, 200>.from_repeat(0u8);
+    let src2_addr = unsafe { raw_mem.ptr_addr<Array<u8, 140>>(src2.ref) };
+    let dst2_addr = unsafe { raw_mem.ptr_addr<Array<u8, 200>>(dst2.ref) };
+    let copied = unsafe { bytes.copy_json_clean_prefix(dst2_addr, src2_addr, 140usize) };
+    check(copied == 95usize);
+    check(dst2[0usize].* == 120u8);
+    check(dst2[94usize].* == 120u8);
+
+    -- write_escaped_copy_fast: "ab\"c\\d\n\x01"
+    var raw_s = Array<u8, 9>.from_repeat(0u8);
+    raw_s[0usize].* = 97u8;  -- a
+    raw_s[1usize].* = 98u8;  -- b
+    raw_s[2usize].* = 34u8;  -- "
+    raw_s[3usize].* = 99u8;  -- c
+    raw_s[4usize].* = 92u8;  -- \
+    raw_s[5usize].* = 100u8; -- d
+    raw_s[6usize].* = 10u8;  -- \n
+    raw_s[7usize].* = 1u8;   -- \u0001
+    raw_s[8usize].* = 101u8; -- e
+    var esc_out = Array<u8, 64>.from_repeat(0u8);
+    let raw_s_addr = unsafe { raw_mem.ptr_addr<Array<u8, 9>>(raw_s.ref) };
+    let esc_addr = unsafe { raw_mem.ptr_addr<Array<u8, 64>>(esc_out.ref) };
+    let written = unsafe { bytes.write_escaped_copy_fast(esc_addr, raw_s_addr, 9usize) };
+    -- a b \" c \\ d \n \u0001 e = 1+1+2+1+2+1+2+6+1 = 17 bytes
+    check(written == 17usize);
+    check(esc_out[2usize].* == 92u8 and esc_out[3usize].* == 34u8);
+    check(esc_out[5usize].* == 92u8 and esc_out[6usize].* == 92u8);
+    check(esc_out[8usize].* == 92u8 and esc_out[9usize].* == 110u8);
+    check(esc_out[10usize].* == 92u8 and esc_out[11usize].* == 117u8);
+    check(esc_out[14usize].* == 48u8 and esc_out[15usize].* == 49u8);
+    check(esc_out[16usize].* == 101u8);
+}
+
+test simd_bytes_ws_prefix_xor_and_classify {
+    -- skip_json_ws
+    var ws_buf = Array<u8, 128>.from_repeat(0x20u8);
+    ws_buf[5usize].* = 0x09u8;
+    ws_buf[20usize].* = 0x0Au8;
+    ws_buf[70usize].* = 0x0Du8;
+    ws_buf[90usize].* = 0x7Bu8; -- '{'
+    let ws_addr = unsafe { raw_mem.ptr_addr<Array<u8, 128>>(ws_buf.ref) };
+    check(unsafe { bytes.skip_json_ws(ws_addr, 0usize, 128usize) } == 90usize);
+    check(unsafe { bytes.skip_json_ws(ws_addr, 90usize, 128usize) } == 90usize);
+    check(unsafe { bytes.skip_json_ws(ws_addr, 89usize, 128usize) } == 90usize);
+    check(unsafe { bytes.skip_json_ws(ws_addr, 0usize, 80usize) } == 80usize);
+    -- Form-feed (0x0C) is NOT RFC 8259 whitespace
+    ws_buf[1usize].* = 0x0Cu8;
+    check(unsafe { bytes.skip_json_ws(ws_addr, 0usize, 128usize) } == 1usize);
+
+    -- prefix_xor
+    check(unsafe { bytes.prefix_xor(0u64) } == 0u64);
+    -- Quotes at bits 1 and 5 -> bits 1,2,3,4 set (0b0001_1110 = 0x1E)
+    check(unsafe { bytes.prefix_xor(0x22u64) } == 0x1Eu64);
+    -- Single quote at bit 0 -> all 64 bits set
+    check(unsafe { bytes.prefix_xor(1u64) } == 0xFFFF_FFFF_FFFF_FFFFu64);
+    -- Single quote at bit 63 -> only bit 63 set
+    check(unsafe { bytes.prefix_xor(0x8000_0000_0000_0000u64) } == 0x8000_0000_0000_0000u64);
+
+    -- Exhaustive classify_json_64 test across ALL 256 byte values 0x00..0xFF!
+    var all_bytes = Array<u8, 256>.from_repeat(0u8);
+    var b: usize = 0usize;
+    while b < 256usize {
+        all_bytes[b].* = b'bitvec[0..8].as(u8);
+        b = b + 1usize;
+    }
+    let all_addr = unsafe { raw_mem.ptr_addr<Array<u8, 256>>(all_bytes.ref) };
+
+    var chunk_idx: usize = 0usize;
+    while chunk_idx < 4usize {
+        let base = chunk_idx * 64usize;
+        let (ws_m, st_m, q_m, bs_m) = unsafe { bytes.classify_json_64(all_addr + base) };
+        var exp_ws: u64 = 0u64;
+        var exp_st: u64 = 0u64;
+        var exp_q: u64 = 0u64;
+        var exp_bs: u64 = 0u64;
+        var j: usize = 0usize;
+        while j < 64usize {
+            let v = all_bytes[base + j].*;
+            let bit = 1u64.wrapping_shl(j'bitvec[0..32].as(u32));
+            if v == 0x20u8 or v == 0x09u8 or v == 0x0Au8 or v == 0x0Du8 {
+                exp_ws = math.bit_or(exp_ws, bit);
+            }
+            if v == 0x7Bu8 or v == 0x7Du8 or v == 0x5Bu8 or v == 0x5Du8 or v == 0x3Au8 or v == 0x2Cu8 {
+                exp_st = math.bit_or(exp_st, bit);
+            }
+            if v == 0x22u8 {
+                exp_q = math.bit_or(exp_q, bit);
+            }
+            if v == 0x5Cu8 {
+                exp_bs = math.bit_or(exp_bs, bit);
+            }
+            j = j + 1usize;
+        }
+        check(ws_m == exp_ws);
+        check(st_m == exp_st);
+        check(q_m == exp_q);
+        check(bs_m == exp_bs);
+        chunk_idx = chunk_idx + 1usize;
+    }
+}
