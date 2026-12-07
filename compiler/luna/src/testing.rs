@@ -842,6 +842,7 @@ fn run_native_report_filtered_cow(
     let prep_workers = jobs.max(1).min(runnable.len().max(1));
     let mut prepared_tests: Vec<crate::host::PreparedNativeTest> =
         Vec::with_capacity(runnable.len());
+    let _prep_timing = crate::timings::phase("test_prepare_cleanup");
 
     if let Some((copy, drop)) = selected {
         let context = match crate::resources::ProtocolContext::selected_in_source(
@@ -1050,6 +1051,7 @@ fn run_native_report_filtered_cow(
         }
     }
 
+    drop(_prep_timing);
     if prepared_tests.is_empty() {
         if single_shot {
             std::mem::forget(arc_package);

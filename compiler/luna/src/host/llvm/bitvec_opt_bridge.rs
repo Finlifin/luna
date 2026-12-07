@@ -10,8 +10,8 @@
 use super::*;
 use bitvec_opt::{
     BaselineOp, BaselineProgram, BitValue, Budget, ChosenImplementation, ExtractStart, InputEffect,
-    InputIdentity, Node, OutputKind, Region, RegionBuilder, SynthesisCache, TargetOp,
-    TargetProfile, TargetProgram, eliminate_zero_width, simplify_region, synthesize_with_budget,
+    InputIdentity, Node, OutputKind, Region, RegionBuilder, TargetOp, TargetProfile, TargetProgram,
+    eliminate_zero_width, simplify_region, synthesize_with_budget,
 };
 
 const MAX_DAG_DEPTH: usize = 64;
@@ -1713,7 +1713,7 @@ impl Emitter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bitvec_opt::{FallbackReason, ProofStatus, lower_to_baseline};
+    use bitvec_opt::{FallbackReason, ProofStatus, SynthesisCache, lower_to_baseline};
 
     fn make_test_emitter<'a>(
         graph: &'a iir::Package,

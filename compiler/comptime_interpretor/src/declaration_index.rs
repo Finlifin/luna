@@ -1,21 +1,64 @@
 //! Snapshot-local declaration positions, shared without self-referential storage.
 use super::*;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct FastIdBuildHasher;
+
+pub(super) struct FastIdHasher(u64);
+
+impl Hasher for FastIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl BuildHasher for FastIdBuildHasher {
+    type Hasher = FastIdHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastIdHasher(0)
+    }
+}
+
+pub(super) type PositionMap = HashMap<DeclarationId, usize, FastIdBuildHasher>;
 
 pub(super) struct Declarations<'a, T> {
     declarations: &'a [T],
-    pub(super) positions: Arc<BTreeMap<DeclarationId, usize>>,
+    pub(super) positions: Arc<PositionMap>,
 }
 
 impl<'a, T> Declarations<'a, T> {
     pub(super) fn new(
         declarations: &'a [T],
-        positions: Option<Arc<BTreeMap<DeclarationId, usize>>>,
+        positions: Option<Arc<PositionMap>>,
         identity: impl Fn(&T) -> DeclarationId,
     ) -> Result<Self, Error> {
         let positions = match positions {
             Some(positions) => positions,
             None => {
-                let mut positions = BTreeMap::new();
+                let mut positions =
+                    PositionMap::with_capacity_and_hasher(declarations.len(), FastIdBuildHasher);
                 for (position, declaration) in declarations.iter().enumerate() {
                     if positions.insert(identity(declaration), position).is_some() {
                         return Err(Error {
@@ -48,7 +91,7 @@ impl<T> Default for Declarations<'_, T> {
     fn default() -> Self {
         Self {
             declarations: &[],
-            positions: Arc::new(BTreeMap::new()),
+            positions: Arc::new(PositionMap::default()),
         }
     }
 }
@@ -74,7 +117,7 @@ impl<'a> Newtypes<'a> {
 
     pub(super) fn new(
         declarations: &'a [nir::newtypes::Newtype],
-        positions: Option<Arc<BTreeMap<DeclarationId, usize>>>,
+        positions: Option<Arc<PositionMap>>,
         identity: impl Fn(&nir::newtypes::Newtype) -> DeclarationId,
     ) -> Result<Self, Error> {
         Ok(Self {
@@ -203,16 +246,16 @@ pub(super) struct SourceIndexes {
     pub(super) associated: Arc<associated_catalog::Positions>,
     pub(super) initializers: Arc<associated_catalog::Positions>,
     pub(super) method_contracts: Arc<method_catalog::Entries>,
-    pub(super) normal_forms: Arc<BTreeMap<DeclarationId, usize>>,
-    pub(super) newtypes: Arc<BTreeMap<DeclarationId, usize>>,
-    pub(super) aliases: Arc<BTreeMap<DeclarationId, usize>>,
+    pub(super) normal_forms: Arc<PositionMap>,
+    pub(super) newtypes: Arc<PositionMap>,
+    pub(super) aliases: Arc<PositionMap>,
     pub(super) structs: Arc<BTreeMap<DeclarationId, generated_structs::StructDefinition<'static>>>,
     pub(super) enums: Arc<BTreeMap<DeclarationId, generated_enums::EnumDefinition<'static>>>,
     pub(super) method_parameters: Arc<BTreeMap<(DeclarationId, DeclarationId), Vec<LocalId>>>,
     pub(super) method_origins: Arc<BTreeMap<DeclarationId, Option<DeclarationId>>>,
     pub(super) parameter_domains: Arc<BTreeMap<DeclarationId, Term>>,
-    pub(super) effects: Arc<BTreeMap<DeclarationId, usize>>,
-    pub(super) traits: Arc<BTreeMap<DeclarationId, usize>>,
+    pub(super) effects: Arc<PositionMap>,
+    pub(super) traits: Arc<PositionMap>,
 }
 
 /// Shape admission needs declaration lookup, not ownership of a particular map.

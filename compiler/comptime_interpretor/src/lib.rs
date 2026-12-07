@@ -1122,12 +1122,12 @@ impl ResolvingBaseKey {
 }
 
 struct ResolvingBaseIndexes {
-    effects: Arc<BTreeMap<DeclarationId, usize>>,
-    normal_forms: Arc<BTreeMap<DeclarationId, usize>>,
-    traits: Arc<BTreeMap<DeclarationId, usize>>,
-    implementations: Arc<BTreeMap<DeclarationId, usize>>,
-    structs: Arc<BTreeMap<DeclarationId, usize>>,
-    enums: Arc<BTreeMap<DeclarationId, usize>>,
+    effects: Arc<declaration_index::PositionMap>,
+    normal_forms: Arc<declaration_index::PositionMap>,
+    traits: Arc<declaration_index::PositionMap>,
+    implementations: Arc<declaration_index::PositionMap>,
+    structs: Arc<declaration_index::PositionMap>,
+    enums: Arc<declaration_index::PositionMap>,
     trait_default_bodies: Arc<Vec<(DeclarationId, bool)>>,
     method_parameters: Arc<BTreeMap<(DeclarationId, DeclarationId), Vec<LocalId>>>,
     method_contracts: Arc<method_catalog::Entries>,
@@ -1303,7 +1303,10 @@ impl<'a> Interpreter<'a> {
         } else if let Some(cached) = cached_resolving.as_ref() {
             layout_catalog::Catalog::from_indexed(&package.structs, Arc::clone(&cached.structs))
         } else {
-            let mut struct_positions = BTreeMap::new();
+            let mut struct_positions = declaration_index::PositionMap::with_capacity_and_hasher(
+                package.structs.len(),
+                declaration_index::FastIdBuildHasher,
+            );
             for (slot, definition) in package.structs.iter().enumerate() {
                 if struct_positions
                     .insert(definition.declaration, slot)
@@ -1324,7 +1327,10 @@ impl<'a> Interpreter<'a> {
         } else if let Some(cached) = cached_resolving.as_ref() {
             layout_catalog::Catalog::from_indexed(&package.enums, Arc::clone(&cached.enums))
         } else {
-            let mut enum_positions = BTreeMap::new();
+            let mut enum_positions = declaration_index::PositionMap::with_capacity_and_hasher(
+                package.enums.len(),
+                declaration_index::FastIdBuildHasher,
+            );
             for (slot, definition) in package.enums.iter().enumerate() {
                 if !skip_enum_validation && definition.validate_encoding_in(package.target).is_err()
                 {

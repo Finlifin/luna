@@ -527,6 +527,84 @@ pub fn charge_term_with_depth(
     charge_term_tree(root, fuel, max_depth).map_err(|_| Error::Budget)
 }
 
+#[inline]
+fn is_zero_cost_leaf_term(term: &Term) -> bool {
+    match term {
+        Term::Primitive(_)
+        | Term::Bound { .. }
+        | Term::Rigid { .. }
+        | Term::Hole { .. }
+        | Term::Runtime(_)
+        | Term::Unit
+        | Term::Bool(_)
+        | Term::Char(_)
+        | Term::Float16(_)
+        | Term::BFloat16(_)
+        | Term::Float32(_)
+        | Term::Float64(_)
+        | Term::ClosureContextType
+        | Term::EffectRowType
+        | Term::ErrorRowType
+        | Term::ReachabilityType
+        | Term::AnyType
+        | Term::Value { .. } => true,
+        Term::Nominal { arguments, .. }
+        | Term::TraitObject { arguments, .. }
+        | Term::NormalForm { arguments, .. }
+        | Term::FunctionValue { arguments, .. }
+        | Term::ClosureSnapshot { arguments, .. }
+        | Term::Tuple(arguments)
+        | Term::TupleValue(arguments)
+        | Term::ClosureContextValue(arguments) => arguments.is_empty(),
+        _ => false,
+    }
+}
+
+struct InlineStack<T: Copy, const N: usize> {
+    inline: [T; N],
+    inline_len: usize,
+    overflow: Vec<T>,
+}
+
+impl<T: Copy, const N: usize> InlineStack<T, N> {
+    #[inline]
+    fn new(seed: T) -> Self {
+        Self {
+            inline: [seed; N],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.inline_len + self.overflow.len()
+    }
+
+    #[inline]
+    fn push(&mut self, value: T) {
+        if self.inline_len < N {
+            self.inline[self.inline_len] = value;
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(value);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<T> {
+        if let Some(value) = self.overflow.pop() {
+            return Some(value);
+        }
+        if self.inline_len > 0 {
+            self.inline_len -= 1;
+            Some(self.inline[self.inline_len])
+        } else {
+            None
+        }
+    }
+}
+
 /// Fast-path structural and payload charging with no substitution or visitor.
 #[inline]
 pub(crate) fn charge_term_tree(
@@ -535,14 +613,7 @@ pub(crate) fn charge_term_tree(
     max_depth: usize,
 ) -> Result<(), crate::copy_budget::CopyBudgetExhausted> {
     use crate::copy_budget::CopyBudgetExhausted as Limit;
-    if matches!(
-        root,
-        Term::Primitive(_)
-            | Term::Bound { .. }
-            | Term::Rigid { .. }
-            | Term::Hole { .. }
-            | Term::Runtime(_)
-    ) {
+    if is_zero_cost_leaf_term(root) {
         *fuel = fuel.checked_sub(1).ok_or(Limit::Steps)?;
         if max_depth == 0 {
             return Err(Limit::Depth);
@@ -560,11 +631,14 @@ fn charge_term_tree_slow(
     use crate::copy_budget::CopyBudgetExhausted as Limit;
     let limit = max_depth.min(128);
     let mut next = Some((root, 0usize));
-    let mut siblings = Vec::new();
+    let mut siblings = InlineStack::<(&Term, usize), 16>::new((root, 0usize));
     while let Some((term, depth)) = next.take().or_else(|| siblings.pop()) {
         *fuel = fuel.checked_sub(1).ok_or(Limit::Steps)?;
         if depth >= limit {
             return Err(Limit::Depth);
+        }
+        if is_zero_cost_leaf_term(term) {
+            continue;
         }
         crate::copy_budget::charge_term_payload(term, fuel)?;
         let mut push = |child| {
@@ -833,11 +907,11 @@ pub(crate) fn visit_expansion<'a>(
         root,
         fuel,
         max_depth,
-        &|term, _| match term {
+        |term, _| match term {
             Term::Rigid { declaration, .. } => replacement(*declaration),
             _ => None,
         },
-        visit,
+        |term, nesting| visit(term, nesting),
     )
 }
 
@@ -882,15 +956,19 @@ pub(crate) fn charge_frame_slots<'a>(
     slot: impl Fn(usize) -> Option<&'a Term>,
     fuel: &mut usize,
 ) -> Result<(), Error> {
+    if !matches!(root, Term::Bound { .. }) && is_zero_cost_leaf_term(root) {
+        *fuel = fuel.checked_sub(1).ok_or(Error::Budget)?;
+        return Ok(());
+    }
     Ok(visit_replacements(
         root,
         fuel,
         128,
-        &|term, nesting| match term {
+        |term, nesting| match term {
             Term::Bound { depth, index, .. } if *depth == nesting => slot(*index),
             _ => None,
         },
-        &mut |_, _| {},
+        |_, _| {},
     )?)
 }
 
@@ -898,16 +976,18 @@ fn visit_replacements<'a>(
     root: &Term,
     fuel: &mut usize,
     max_depth: usize,
-    replacement: &dyn Fn(&Term, u32) -> Option<&'a Term>,
-    visit: &mut dyn FnMut(&Term, u32),
+    replacement: impl Fn(&Term, u32) -> Option<&'a Term>,
+    mut visit: impl FnMut(&Term, u32),
 ) -> Result<(), crate::copy_budget::CopyBudgetExhausted> {
     use crate::copy_budget::CopyBudgetExhausted as Limit;
+    let limit = max_depth.min(128);
     // Keep the next visit inline. Leaves and unary paths have no siblings to store.
     let mut next = Some((root, 0usize, 0u32, true));
-    let mut siblings = Vec::new();
+    let mut siblings =
+        InlineStack::<(&Term, usize, u32, bool), 16>::new((root, 0usize, 0u32, true));
     while let Some((term, depth, nesting, substitute)) = next.take().or_else(|| siblings.pop()) {
         *fuel = fuel.checked_sub(1).ok_or(Limit::Steps)?;
-        if depth >= max_depth.min(128) {
+        if depth >= limit {
             return Err(Limit::Depth);
         }
         if substitute && let Some(value) = replacement(term, nesting) {
@@ -915,6 +995,9 @@ fn visit_replacements<'a>(
             continue;
         }
         visit(term, nesting);
+        if is_zero_cost_leaf_term(term) {
+            continue;
+        }
         crate::copy_budget::charge_term_payload(term, fuel)?;
         let child_nesting = nesting + u32::from(matches!(term, Term::Function { .. }));
         let mut push = |term| {

@@ -16,7 +16,7 @@ pub(crate) struct GraphIndexes {
     pub(crate) declarations: BTreeSet<DeclarationId>,
     pub(crate) nominals: DeterministicMap<Term, usize>,
     pub(crate) callables: BTreeMap<DeclarationId, DeterministicMap<Arc<[Term]>, usize>>,
-    pub(crate) normal_forms: Arc<BTreeMap<DeclarationId, usize>>,
+    pub(crate) normal_forms: Arc<declaration_index::PositionMap>,
     pub(crate) implementations: Arc<DeterministicMap<(InterfaceInstance, Term), DeclarationId>>,
 }
 
@@ -57,7 +57,10 @@ impl GraphIndexes {
                 nir::type_computations::charge_term(&instance.ty, &mut fuel).map_err(|_| ())?;
                 nominals.insert(instance.ty.clone(), index);
             }
-            let mut normal_forms = BTreeMap::new();
+            let mut normal_forms = declaration_index::PositionMap::with_capacity_and_hasher(
+                graph.normal_forms.len(),
+                declaration_index::FastIdBuildHasher,
+            );
             for (index, head) in graph.normal_forms.iter().enumerate() {
                 fuel = fuel.checked_sub(1).ok_or(())?;
                 normal_forms.insert(head.declaration, index);

@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) struct Catalog<'a, S, T> {
     pub(super) base: Arc<BTreeMap<DeclarationId, T>>,
-    indexed: Option<(&'a [S], Arc<BTreeMap<DeclarationId, usize>>)>,
+    indexed: Option<(&'a [S], Arc<declaration_index::PositionMap>)>,
     local: BTreeMap<DeclarationId, T>,
 }
 
@@ -32,7 +32,7 @@ impl<'a, S, T> Catalog<'a, S, T> {
 
     pub(super) fn from_indexed(
         slice: &'a [S],
-        positions: Arc<BTreeMap<DeclarationId, usize>>,
+        positions: Arc<declaration_index::PositionMap>,
     ) -> Self {
         Self {
             base: Arc::new(BTreeMap::new()),
@@ -41,7 +41,7 @@ impl<'a, S, T> Catalog<'a, S, T> {
         }
     }
 
-    pub(super) fn indexed_positions(&self) -> Option<Arc<BTreeMap<DeclarationId, usize>>> {
+    pub(super) fn indexed_positions(&self) -> Option<Arc<declaration_index::PositionMap>> {
         self.indexed.as_ref().map(|(_, pos)| Arc::clone(pos))
     }
 
