@@ -749,7 +749,51 @@ impl Checker<'_, '_> {
     ) -> Result<n::Expr, Error> {
         let handler_expr = self.expr(handler, None)?;
         let handler_ty = handler_expr.ty.clone();
-        let input = self.expr(value, None)?;
+        let saved_preserve = self.preserve_effect_value;
+        let saved_locals = self.locals.clone();
+        self.preserve_effect_value = true;
+        let probed = self.expr(value, None);
+        self.preserve_effect_value = saved_preserve;
+        let input = match probed {
+            Ok(input)
+                if matches!(
+                    &input.ty,
+                    Term::Computation { effects, .. } if !effects.is_empty()
+                ) =>
+            {
+                let Term::Computation { effects, result } = input.ty.clone() else {
+                    unreachable!()
+                };
+                self.locals = saved_locals;
+                if let Some(handled) = self.effect_handler_application(
+                    expr,
+                    value,
+                    handler,
+                    handler_expr.clone(),
+                    &handler_ty,
+                    &effects,
+                    &result,
+                    expected,
+                    partial,
+                )? {
+                    return Ok(handled);
+                }
+                if matches!(result.as_ref(), Term::ErrorResult { .. }) {
+                    self.expr(value, None)?
+                } else {
+                    return Err(error(
+                        expr.span,
+                        "handler does not implement HandleEffect or HandleCapturingEffect for any operation in target computation",
+                    )
+                    .with_code(codes::EFFECT));
+                }
+            }
+            Ok(input) => input,
+            Err(_) => {
+                self.locals = saved_locals;
+                self.expr(value, None)?
+            }
+        };
         if is_never(&input.ty) {
             let handler_local = self.spread_binding(handler.span)?;
             return Ok(n::Expr {
@@ -757,7 +801,7 @@ impl Checker<'_, '_> {
                 ty: p(P::Never),
                 kind: K::Block {
                     statements: vec![n::Expr {
-                        source: source(handler.span),
+                        source: self.error_generated_source(handler.span)?,
                         ty: p(P::Void),
                         kind: K::Let {
                             binding: handler_local,
@@ -771,7 +815,7 @@ impl Checker<'_, '_> {
         let Term::ErrorResult { errors, result } = &input.ty else {
             return Err(error(
                 expr.span,
-                "handler application `.use(...)` requires an error-qualified operand",
+                "handler application `.use(...)` requires an error-qualified or effectful operand",
             ));
         };
         let success = (**result).clone();
@@ -1023,6 +1067,317 @@ impl Checker<'_, '_> {
                 result: Some(Box::new(matched)),
             },
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn effect_handler_application(
+        &mut self,
+        expr: &Expr<'_>,
+        value: &Expr<'_>,
+        handler: &Expr<'_>,
+        handler_expr: n::Expr,
+        handler_ty: &Term,
+        effects: &[nir::effects::Operation],
+        result_ty: &Term,
+        expected: Option<&Term>,
+        partial: Option<&crate::calls::CallableContext>,
+    ) -> Result<Option<n::Expr>, Error> {
+        let handler_local = self.spread_binding(handler.span)?;
+        let handler_ptr_local = self.spread_binding(handler.span)?;
+        let handler_ptr_ty = Term::Pointer(Box::new(handler_ty.clone()));
+        let outer = self.active_effect_environment().unwrap_or(&[]).to_vec();
+        let mut handlers: Vec<n::EffectHandler> = Vec::new();
+        let mut comparisons = 100_000usize;
+        for operation in effects {
+            let mut already_seen = false;
+            for existing in &handlers {
+                comparisons = comparisons.checked_sub(1).ok_or_else(|| {
+                    error(expr.span, "effect handler identity budget exhausted")
+                })?;
+                match crate::effects::select_layer(
+                    std::slice::from_ref(&existing.operation),
+                    operation,
+                    0,
+                    &self.context,
+                    crate::ptc::Budget::default(),
+                ) {
+                    Ok(_) => {
+                        already_seen = true;
+                        break;
+                    }
+                    Err(crate::effects::Error::MissingEntry) => {}
+                    Err(failure) => return Err(error(expr.span, failure.to_string())),
+                }
+            }
+            if already_seen {
+                continue;
+            }
+            let metadata = self.effect_metadata(operation, expr.span)?;
+            if !matches!(
+                metadata.abi,
+                nir::effects::Abi::Direct
+                    | nir::effects::Abi::DirectPassing
+                    | nir::effects::Abi::Capturing
+                    | nir::effects::Abi::Async
+            ) {
+                continue;
+            }
+            let signature = self.formed_effect_signature(&metadata, operation, expr.span)?;
+            let Term::Function {
+                parameters,
+                result: op_result,
+            } = &signature
+            else {
+                return Err(error(expr.span, "invalid effect signature"));
+            };
+            if op_result.check_scope(&[]).is_err()
+                || parameters.iter().any(|param| param.ty.check_scope(&[]).is_err())
+            {
+                return Err(error(
+                    expr.span,
+                    "runtime-dependent effect handler `.use(...)` lowering is not implemented",
+                ));
+            }
+            let is_capturing = metadata.abi == nir::effects::Abi::Capturing;
+            let Some(protocol) = (if is_capturing {
+                self.protocols.handle_capturing_effect
+            } else {
+                self.protocols.handle_effect
+            }) else {
+                continue;
+            };
+            let method_name = if is_capturing {
+                "handle_capturing_effect"
+            } else {
+                "handle_effect"
+            };
+            let target_output = if is_capturing {
+                result_ty.clone()
+            } else {
+                (**op_result).clone()
+            };
+            let arg_candidates: Vec<(Term, bool)> = match parameters.len() {
+                0 => {
+                    let mut cands = Vec::with_capacity(2);
+                    if let Ok(empty_tuple) = self.tuple_value_type(vec![], expr.span) {
+                        cands.push((empty_tuple, true));
+                    }
+                    cands.push((p(P::Void), false));
+                    cands
+                }
+                1 => vec![(parameters[0].ty.clone(), false)],
+                _ => {
+                    let elem_tys = parameters
+                        .iter()
+                        .map(|param| param.ty.clone())
+                        .collect::<Vec<_>>();
+                    vec![(self.tuple_value_type(elem_tys, expr.span)?, true)]
+                }
+            };
+            let mut matched_instance = None;
+            for (args_ty, pack_tuple) in arg_candidates {
+                let instance = n::InterfaceInstance {
+                    declaration: protocol,
+                    arguments: vec![args_ty.clone(), target_output.clone()],
+                };
+                let selected = match self.symbolic_interface_evidence(handler_ty, &instance) {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        let resolution = self
+                            .resolve_trait_capability(
+                                &instance,
+                                handler_ty,
+                                crate::ptc::Budget::default(),
+                            )
+                            .map_err(|e| {
+                                error(
+                                    expr.span,
+                                    format!("`{method_name}` capability query failed: {e}"),
+                                )
+                                .with_code(codes::EFFECT)
+                            })?;
+                        !matches!(
+                            resolution.selection,
+                            crate::implementation::Selection::NoApplicableCandidate
+                        )
+                    }
+                    Err(nir::NominalAdmissionError::Unresolved(_)) => {
+                        let resolution = self
+                            .resolve_trait_capability(
+                                &instance,
+                                handler_ty,
+                                crate::ptc::Budget::default(),
+                            )
+                            .map_err(|e| {
+                                error(
+                                    expr.span,
+                                    format!("`{method_name}` capability query failed: {e}"),
+                                )
+                                .with_code(codes::EFFECT)
+                            })?;
+                        !matches!(
+                            resolution.selection,
+                            crate::implementation::Selection::NoApplicableCandidate
+                        )
+                    }
+                    Err(e) => return Err(error(expr.span, e.to_string())),
+                };
+                if selected {
+                    matched_instance = Some((instance, args_ty, pack_tuple));
+                    break;
+                }
+            }
+            let Some((instance, args_ty, pack_tuple)) = matched_instance else {
+                continue;
+            };
+            let callee = self
+                .selected_method(handler_ty.clone(), Some(instance), method_name, expr.span)?
+                .ok_or_else(|| {
+                    error(
+                        expr.span,
+                        format!("{method_name} did not resolve to a callable method"),
+                    )
+                })?;
+            let mut param_patterns = Vec::with_capacity(parameters.len() + usize::from(is_capturing));
+            let mut param_exprs = Vec::with_capacity(parameters.len());
+            for param in parameters {
+                let local_id = self.spread_binding(expr.span)?;
+                param_patterns.push(n::Pattern::Binding {
+                    binding: local_id,
+                    inner: Box::new(n::Pattern::Wild),
+                });
+                param_exprs.push(n::Expr {
+                    source: self.error_generated_source(expr.span)?,
+                    ty: param.ty.clone(),
+                    kind: K::Local(local_id),
+                });
+            }
+            let packed_args = if parameters.is_empty() {
+                if pack_tuple {
+                    n::Expr {
+                        source: self.error_generated_source(expr.span)?,
+                        ty: args_ty,
+                        kind: K::Tuple(vec![]),
+                    }
+                } else {
+                    n::Expr {
+                        source: self.error_generated_source(expr.span)?,
+                        ty: p(P::Void),
+                        kind: K::Unit,
+                    }
+                }
+            } else if parameters.len() == 1 {
+                param_exprs.into_iter().next().unwrap()
+            } else {
+                n::Expr {
+                    source: self.error_generated_source(expr.span)?,
+                    ty: args_ty,
+                    kind: K::Tuple(param_exprs),
+                }
+            };
+            let receiver = n::Expr {
+                source: self.error_generated_source(handler.span)?,
+                ty: handler_ptr_ty.clone(),
+                kind: K::Local(handler_ptr_local),
+            };
+            let mut call_args = vec![receiver, packed_args];
+            if is_capturing {
+                let cont_binding = self.spread_binding(expr.span)?;
+                param_patterns.push(n::Pattern::Binding {
+                    binding: cont_binding,
+                    inner: Box::new(n::Pattern::Wild),
+                });
+                call_args.push(n::Expr {
+                    source: self.error_generated_source(expr.span)?,
+                    ty: p(P::Continuation),
+                    kind: K::Local(cont_binding),
+                });
+            }
+            let mut call = self.finish_call(
+                expr,
+                callee,
+                &[],
+                call_args,
+                Some(&target_output),
+                partial,
+            )?;
+            call.source = self.error_generated_source(expr.span)?;
+            handlers.push(n::EffectHandler {
+                operation: operation.clone(),
+                abi: metadata.abi,
+                signature,
+                arms: vec![n::MatchArm {
+                    pattern: n::Pattern::Tuple(param_patterns),
+                    guard: None,
+                    body: call,
+                }],
+                fallback: None,
+            });
+        }
+        if handlers.is_empty() {
+            return Ok(None);
+        }
+        let mut installed: Vec<_> = handlers.iter().map(|h| h.operation.clone()).collect();
+        installed.extend_from_slice(&outer);
+        let saved_environment = self.effect_environment.clone();
+        self.effect_environment = Some(installed.clone());
+        let body = self.expr(value, expected);
+        self.effect_environment = saved_environment;
+        let body = body?;
+        let ty = body.ty.clone();
+        if let Some(expected) = expected {
+            self.require_expression(&ty, expected, expr.span)?;
+        }
+        let computation = n::Expr {
+            source: self.error_generated_source(value.span)?,
+            ty: Term::computation(installed.clone(), ty.clone()),
+            kind: K::EffectComputation {
+                effects: installed,
+                body: Box::new(body),
+            },
+        };
+        let handled = n::Expr {
+            source: self.error_generated_source(expr.span)?,
+            ty: ty.clone(),
+            kind: K::EffectHandle {
+                computation: Box::new(computation),
+                handlers,
+                outer,
+            },
+        };
+        Ok(Some(n::Expr {
+            source: source(expr.span),
+            ty,
+            kind: K::Block {
+                statements: vec![
+                    n::Expr {
+                        source: self.error_generated_source(handler.span)?,
+                        ty: p(P::Void),
+                        kind: K::Let {
+                            binding: handler_local,
+                            value: Box::new(handler_expr),
+                        },
+                    },
+                    n::Expr {
+                        source: self.error_generated_source(handler.span)?,
+                        ty: p(P::Void),
+                        kind: K::Let {
+                            binding: handler_ptr_local,
+                            value: Box::new(n::Expr {
+                                source: self.error_generated_source(handler.span)?,
+                                ty: handler_ptr_ty,
+                                kind: K::AddressOf(Box::new(n::Expr {
+                                    source: self.error_generated_source(handler.span)?,
+                                    ty: handler_ty.clone(),
+                                    kind: K::Local(handler_local),
+                                })),
+                            }),
+                        },
+                    },
+                ],
+                result: Some(Box::new(handled)),
+            },
+        }))
     }
 
     fn discover_handle_error_adaptor_return(
