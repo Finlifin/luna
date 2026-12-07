@@ -13,6 +13,9 @@ pub const UMBRELLA = {
     name: "flurry-infra",
     members: [
         "slot_map",
+        "small_vec",
+        "thin_vec",
+        "soa_kit",
         "btree",
         "lru_cache",
         "bitset",
