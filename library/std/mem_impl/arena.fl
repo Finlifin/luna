@@ -14,6 +14,7 @@ use mem_impl.layout.Layout;
       `reallocate`.
 -}
 
+^attrs.compilation.inline_always
 fn layout_parts_usize(layout: Layout) -> ?Tuple<usize, usize> {
     let size = layout.byte_size_usize() match {
         value? => value,
@@ -29,6 +30,7 @@ fn layout_parts_usize(layout: Layout) -> ?Tuple<usize, usize> {
     (size, align)
 }
 
+^attrs.compilation.inline_always
 pure fn fast_align_up(addr: usize, align: usize) -> ?usize {
     let mask = align - 1;
     let rounded = builtin.mem.checked_add_usize(addr, mask) match {
@@ -39,6 +41,7 @@ pure fn fast_align_up(addr: usize, align: usize) -> ?usize {
     builtin.math.bit_and<usize>(rounded, inv_mask)
 }
 
+^attrs.compilation.inline_always
 pure fn is_aligned_usize(addr: usize, align: usize) -> bool {
     if align == 0 {
         return false;
@@ -46,6 +49,7 @@ pure fn is_aligned_usize(addr: usize, align: usize) -> bool {
     builtin.math.bit_and<usize>(addr, align - 1) == 0
 }
 
+^attrs.compilation.inline_always
 fn alloc_err_to_realloc_err(err: AllocErr) -> ReallocErr {
     err match {
         .OutOfMemory => ReallocErr.OutOfMemory,
@@ -280,12 +284,14 @@ struct ArenaChunkHeader {
 }
 
 const DEFAULT_ARENA_CHUNK_BYTES: usize = 4096;
-const MAX_ARENA_CHUNK_BYTES: usize = 1048576; -- 1 MiB geometric cap
+const MAX_ARENA_CHUNK_BYTES: usize = 33554432; -- 32 MiB geometric cap
+const MIN_RECYCLE_HOLE_BYTES: usize = 512;
 
 pub struct ArenaMark {
     chunk_addr: usize,
     cursor: usize,
-    total_allocated: usize,
+    data_start: usize,
+    prev_allocated: usize,
     chunk_count: usize,
 }
 
@@ -297,13 +303,17 @@ where
     requires Backing :- Allocator,
     quote .backing: lift *Backing = DefaultAllocator.default,
 {
-    raw_head_addr: usize,
     raw_cursor: usize,
     raw_end: usize,
+    raw_data_start: usize,
+    raw_head_addr: usize,
+    raw_prev_allocated: usize,
     raw_chunk_size: usize,
     raw_next_chunk_size: usize,
-    raw_total_allocated: usize,
     raw_chunk_count: usize,
+    raw_saved_cursor: usize,
+    raw_saved_end: usize,
+    raw_saved_data_start: usize,
 }
 
 impl Drop for ArenaAllocator<.Backing = Backing, .backing = backing>
@@ -325,13 +335,17 @@ where
 {
     pub pure fn new() -> Self {
         ArenaAllocator<.Backing = Backing, .backing = backing> {
-            raw_head_addr: 0,
             raw_cursor: 0,
             raw_end: 0,
+            raw_data_start: 0,
+            raw_head_addr: 0,
+            raw_prev_allocated: 0,
             raw_chunk_size: DEFAULT_ARENA_CHUNK_BYTES,
             raw_next_chunk_size: DEFAULT_ARENA_CHUNK_BYTES,
-            raw_total_allocated: 0,
             raw_chunk_count: 0,
+            raw_saved_cursor: 0,
+            raw_saved_end: 0,
+            raw_saved_data_start: 0,
         }
     }
 
@@ -342,13 +356,17 @@ where
             chunk_size
         }
         ArenaAllocator<.Backing = Backing, .backing = backing> {
-            raw_head_addr: 0,
             raw_cursor: 0,
             raw_end: 0,
+            raw_data_start: 0,
+            raw_head_addr: 0,
+            raw_prev_allocated: 0,
             raw_chunk_size: effective,
             raw_next_chunk_size: effective,
-            raw_total_allocated: 0,
             raw_chunk_count: 0,
+            raw_saved_cursor: 0,
+            raw_saved_end: 0,
+            raw_saved_data_start: 0,
         }
     }
 
@@ -371,24 +389,96 @@ where
         arena
     }
 
+    ^attrs.compilation.inline_always
     pub fn total_allocated(*self) -> usize {
-        self.raw_total_allocated.*
+        let cur = self.raw_cursor.*;
+        let start = self.raw_data_start.*;
+        let cur_used = if cur >= start { cur - start } else { 0 };
+        builtin.math.wrapping_add<usize>(self.raw_prev_allocated.*, cur_used)
     }
 
+    ^attrs.compilation.inline_always
     pub fn chunk_count(*self) -> usize {
         self.raw_chunk_count.*
     }
 
+    fn leave_recycled_hole(*self) {
+        let saved_cur = self.raw_saved_cursor.*;
+        if saved_cur != 0 {
+            let cur = self.raw_cursor.*;
+            let start = self.raw_data_start.*;
+            if cur > start {
+                self.raw_prev_allocated.* = builtin
+                    .math
+                    .wrapping_add<usize>(self.raw_prev_allocated.*, cur - start);
+            }
+            self.raw_cursor.* = saved_cur;
+            self.raw_end.* = self.raw_saved_end.*;
+            self.raw_data_start.* = self.raw_saved_data_start.*;
+            self.raw_saved_cursor.* = 0;
+            self.raw_saved_end.* = 0;
+            self.raw_saved_data_start.* = 0;
+        }
+    }
+
+    ^attrs.compilation.cold
+    fn recycle_abandoned_block(*self, addr: usize, size: usize) {
+        if size < MIN_RECYCLE_HOLE_BYTES {
+            return;
+        }
+        let inv7 = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), 7);
+        let hole_end = builtin.math.bit_and<usize>(
+            builtin.math.wrapping_add<usize>(addr, size),
+            inv7,
+        );
+        if hole_end <= addr {
+            return;
+        }
+        let hole_bytes = builtin.math.wrapping_sub<usize>(hole_end, addr);
+        let cur = self.raw_cursor.*;
+        let end = self.raw_end.*;
+        let start = self.raw_data_start.*;
+        if self.raw_saved_cursor.* == 0 {
+            -- Fold main-slab usage so far into raw_prev_allocated, then swap into hot hole
+            if cur > start {
+                self.raw_prev_allocated.* = builtin
+                    .math
+                    .wrapping_add<usize>(self.raw_prev_allocated.*, cur - start);
+            }
+            self.raw_saved_cursor.* = cur;
+            self.raw_saved_end.* = end;
+            self.raw_saved_data_start.* = cur;
+            self.raw_data_start.* = addr;
+            self.raw_cursor.* = addr;
+            self.raw_end.* = hole_end;
+        } else if hole_bytes > builtin.math.wrapping_sub<usize>(end, cur) {
+            -- Replace smaller nearly-spent hole with this larger L2-hot abandoned block
+            if cur > start {
+                self.raw_prev_allocated.* = builtin
+                    .math
+                    .wrapping_add<usize>(self.raw_prev_allocated.*, cur - start);
+            }
+            self.raw_data_start.* = addr;
+            self.raw_cursor.* = addr;
+            self.raw_end.* = hole_end;
+        }
+    }
+
     pub fn mark(*self) -> ArenaMark {
+        self.leave_recycled_hole();
         ArenaMark {
             chunk_addr: self.raw_head_addr.*,
             cursor: self.raw_cursor.*,
-            total_allocated: self.raw_total_allocated.*,
+            data_start: self.raw_data_start.*,
+            prev_allocated: self.raw_prev_allocated.*,
             chunk_count: self.raw_chunk_count.*,
         }
     }
 
     pub fn rewind(*self, saved: ArenaMark) {
+        self.raw_saved_cursor.* = 0;
+        self.raw_saved_end.* = 0;
+        self.raw_saved_data_start.* = 0;
         var cur = self.raw_head_addr.*;
         while cur != 0 and cur != saved.chunk_addr {
             let hdr = unsafe { builtin.mem.raw_read<ArenaChunkHeader>(cur) };
@@ -406,7 +496,8 @@ where
         if cur == saved.chunk_addr {
             self.raw_head_addr.* = saved.chunk_addr;
             self.raw_cursor.* = saved.cursor;
-            self.raw_total_allocated.* = saved.total_allocated;
+            self.raw_data_start.* = saved.data_start;
+            self.raw_prev_allocated.* = saved.prev_allocated;
             self.raw_chunk_count.* = saved.chunk_count;
             if cur != 0 {
                 let hdr_ptr = unsafe { builtin.mem.raw_ptr<ArenaChunkHeader>(cur) };
@@ -420,48 +511,87 @@ where
             self.raw_head_addr.* = 0;
             self.raw_cursor.* = 0;
             self.raw_end.* = 0;
-            self.raw_total_allocated.* = 0;
+            self.raw_data_start.* = 0;
+            self.raw_prev_allocated.* = 0;
             self.raw_chunk_count.* = 0;
             self.raw_next_chunk_size.* = self.raw_chunk_size.*;
         }
     }
 
     {-
-        Retain the head (largest) slab while releasing all older slabs back to
+        Retain the single largest slab while releasing all other slabs back to
         `backing`, resetting the bump cursor with ZERO syscalls on repeated reuse.
     -}
     pub fn reset_retain(*self) {
+        self.raw_saved_cursor.* = 0;
+        self.raw_saved_end.* = 0;
+        self.raw_saved_data_start.* = 0;
         let head = self.raw_head_addr.*;
         if head == 0 {
             self.raw_cursor.* = 0;
             self.raw_end.* = 0;
-            self.raw_total_allocated.* = 0;
+            self.raw_data_start.* = 0;
+            self.raw_prev_allocated.* = 0;
             self.raw_chunk_count.* = 0;
             self.raw_next_chunk_size.* = self.raw_chunk_size.*;
             return;
         }
+        -- Fast path: single chunk already retained (the steady-state hot path)
         let head_ptr = unsafe { builtin.mem.raw_ptr<ArenaChunkHeader>(head) };
-        var cur = head_ptr.prev_addr.*;
-        head_ptr.prev_addr.* = 0;
-        let start = head_ptr.data_start.*;
-        head_ptr.cursor.* = start;
-        self.raw_cursor.* = start;
-        self.raw_end.* = head_ptr.end.*;
-        self.raw_total_allocated.* = 0;
-        self.raw_chunk_count.* = 1;
+        let prev = head_ptr.prev_addr.*;
+        if prev == 0 {
+            let start = head_ptr.data_start.*;
+            head_ptr.cursor.* = start;
+            self.raw_data_start.* = start;
+            self.raw_cursor.* = start;
+            self.raw_end.* = head_ptr.end.*;
+            self.raw_prev_allocated.* = 0;
+            self.raw_chunk_count.* = 1;
+            return;
+        }
+        -- Multi-chunk path: retain the largest slab and release all others
+        var best = head;
+        var best_size = head_ptr.block_size.*;
+        var scan = prev;
+        while scan != 0 {
+            let scan_ptr = unsafe { builtin.mem.raw_ptr<ArenaChunkHeader>(scan) };
+            let sz = scan_ptr.block_size.*;
+            if sz > best_size {
+                best = scan;
+                best_size = sz;
+            }
+            scan = scan_ptr.prev_addr.*;
+        }
+        var cur = head;
         while cur != 0 {
             let hdr = unsafe { builtin.mem.raw_read<ArenaChunkHeader>(cur) };
-            cur = hdr.prev_addr;
-            let layout = Layout.new(hdr.block_size, hdr.block_align) match {
-                found? => found,
-                null => continue,
-            };
-            unsafe {
-                backing
-                    .as(Allocator)
-                    .deallocate(RawBlock.from_raw_parts(hdr.block_addr, layout));
+            let next_cur = hdr.prev_addr;
+            if cur != best {
+                let layout = Layout.new(hdr.block_size, hdr.block_align) match {
+                    found? => found,
+                    null => {
+                        cur = next_cur;
+                        continue;
+                    },
+                };
+                unsafe {
+                    backing
+                        .as(Allocator)
+                        .deallocate(RawBlock.from_raw_parts(hdr.block_addr, layout));
+                }
             }
+            cur = next_cur;
         }
+        let best_ptr = unsafe { builtin.mem.raw_ptr<ArenaChunkHeader>(best) };
+        best_ptr.prev_addr.* = 0;
+        let start = best_ptr.data_start.*;
+        best_ptr.cursor.* = start;
+        self.raw_head_addr.* = best;
+        self.raw_data_start.* = start;
+        self.raw_cursor.* = start;
+        self.raw_end.* = best_ptr.end.*;
+        self.raw_prev_allocated.* = 0;
+        self.raw_chunk_count.* = 1;
     }
 
     pub fn reset(*self) {
@@ -469,9 +599,13 @@ where
         self.raw_head_addr.* = 0;
         self.raw_cursor.* = 0;
         self.raw_end.* = 0;
-        self.raw_total_allocated.* = 0;
+        self.raw_data_start.* = 0;
+        self.raw_prev_allocated.* = 0;
         self.raw_chunk_count.* = 0;
         self.raw_next_chunk_size.* = self.raw_chunk_size.*;
+        self.raw_saved_cursor.* = 0;
+        self.raw_saved_end.* = 0;
+        self.raw_saved_data_start.* = 0;
         while cur != 0 {
             let hdr = unsafe { builtin.mem.raw_read<ArenaChunkHeader>(cur) }
             cur = hdr.prev_addr;
@@ -487,6 +621,7 @@ where
         }
     }
 
+    ^attrs.compilation.cold
     fn allocate_chunk(*self, min_payload: usize, align: usize) -> !AllocErr void {
         let next_chunks = builtin.mem.checked_add_usize(self.raw_chunk_count.*, 1) match {
             value? => value,
@@ -509,11 +644,16 @@ where
             null => return error AllocErr.InvalidLayout,
         }
         let planned = self.raw_next_chunk_size.*;
-        let chunk_bytes = if min_total > planned {
+        let raw_chunk_bytes = if min_total > planned {
             min_total
         } else {
             planned
-        }
+        };
+        -- Ensure chunk_bytes is a multiple of 8 so data_end is always 8-byte aligned
+        let chunk_bytes = fast_align_up(raw_chunk_bytes, 8) match {
+            v? => v,
+            null => return error AllocErr.InvalidLayout,
+        };
         let chunk_bytes_u64 = builtin.compiler.try_usize_to_u64(chunk_bytes) match {
             value? => value,
             null => return error AllocErr.InvalidLayout,
@@ -533,7 +673,7 @@ where
             null => return error AllocErr.InvalidLayout,
         }
         let block = backing.as(Allocator).allocate(chunk_layout)!;
-        let data_start = builtin.mem.checked_add_usize(block.address(), hdr_size) match {
+        let raw_data_start = builtin.mem.checked_add_usize(block.address(), hdr_size) match {
             addr? => addr,
             null => {
                 unsafe {
@@ -541,7 +681,20 @@ where
                 }
                 return error AllocErr.InvalidLayout;
             },
-        }
+        };
+        let data_start = if align > 8 {
+            fast_align_up(raw_data_start, align) match {
+                addr? => addr,
+                null => {
+                    unsafe {
+                        backing.as(Allocator).deallocate(block);
+                    }
+                    return error AllocErr.InvalidLayout;
+                },
+            }
+        } else {
+            raw_data_start
+        };
         let data_end = builtin.mem.checked_add_usize(block.address(), chunk_bytes) match {
             addr? => addr,
             null => {
@@ -550,11 +703,24 @@ where
                 }
                 return error AllocErr.InvalidLayout;
             },
+        };
+        if data_start > data_end {
+            unsafe {
+                backing.as(Allocator).deallocate(block);
+            }
+            return error AllocErr.OutOfMemory;
         }
         let old_head = self.raw_head_addr.*;
         if old_head != 0 {
             let old_hdr = unsafe { builtin.mem.raw_ptr<ArenaChunkHeader>(old_head) };
-            old_hdr.cursor.* = self.raw_cursor.*;
+            let old_cur = self.raw_cursor.*;
+            let old_start = self.raw_data_start.*;
+            old_hdr.cursor.* = old_cur;
+            if old_cur > old_start {
+                self.raw_prev_allocated.* = builtin
+                    .math
+                    .wrapping_add<usize>(self.raw_prev_allocated.*, old_cur - old_start);
+            }
         }
         let hdr = ArenaChunkHeader {
             prev_addr: old_head,
@@ -569,6 +735,7 @@ where
             builtin.mem.raw_write<ArenaChunkHeader>(block.address(), hdr);
         }
         self.raw_head_addr.* = block.address();
+        self.raw_data_start.* = data_start;
         self.raw_cursor.* = data_start;
         self.raw_end.* = data_end;
         self.raw_chunk_count.* = next_chunks;
@@ -587,8 +754,36 @@ where
         }
     }
 
-    fn alloc_cold(*self, layout: Layout, size: usize, align: usize) -> !AllocErr RawBlock {
-        self.allocate_chunk(size, align)!;
+    ^attrs.compilation.cold
+    fn alloc_cold_raw(*self, size: usize, align: usize) -> usize {
+        -- If we were bumping inside a recycled realloc hole and it filled up,
+        -- return to the saved main slab first before allocating a new chunk!
+        if self.raw_saved_cursor.* != 0 {
+            self.leave_recycled_hole();
+            let cur = self.raw_cursor.*;
+            let end = self.raw_end.*;
+            let mask = builtin.math.wrapping_sub<usize>(align, 1);
+            let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
+            let aligned = builtin.math.bit_and<usize>(
+                builtin.math.wrapping_add<usize>(cur, mask),
+                inv_mask,
+            );
+            if aligned >= cur
+                and aligned <= end
+                and size <= builtin.math.wrapping_sub<usize>(end, aligned)
+            {
+                self.raw_cursor.* = builtin.math.wrapping_add<usize>(aligned, size);
+                return aligned;
+            }
+        }
+        self.allocate_chunk(size, align) match {
+            _! => {},
+            error reason =>
+                return reason match {
+                    .OutOfMemory => 0,
+                    .InvalidLayout => 1,
+                },
+        };
         let fresh_cursor = self.raw_cursor.*;
         let fresh_end = self.raw_end.*;
         let mask = align - 1;
@@ -598,62 +793,55 @@ where
             inv_mask,
         );
         if aligned < fresh_cursor or aligned > fresh_end or size > fresh_end - aligned {
-            return error AllocErr.OutOfMemory;
+            return 0;
         }
         self.raw_cursor.* = builtin.math.wrapping_add<usize>(aligned, size);
-        self.raw_total_allocated.* =
-            builtin.math.wrapping_add<usize>(self.raw_total_allocated.*, size);
-        RawBlock.from_raw_parts(aligned, layout)
+        aligned
     }
 
-    fn alloc_raw(*self, layout: Layout) -> !AllocErr RawBlock {
-        let (size, align) = layout_parts_usize(layout) match {
-            parts? => parts,
-            null => return error AllocErr.InvalidLayout,
-        };
-        if size == 0 {
-            return RawBlock.dangling(layout) match {
-                empty? => empty,
-                null => error AllocErr.InvalidLayout,
-            };
-        }
-        -- Branchless bump fast path: single align-up + overflow-proof remaining check
+    ^attrs.compilation.inline_always
+    fn bump_alloc_addr(*self, size: usize, align: usize) -> usize {
         let cursor = self.raw_cursor.*;
         let end = self.raw_end.*;
-        let mask = align - 1;
+        let mask = builtin.math.wrapping_sub<usize>(align, 1);
         let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
         let aligned = builtin.math.bit_and<usize>(
             builtin.math.wrapping_add<usize>(cursor, mask),
             inv_mask,
         );
-        if aligned >= cursor and aligned <= end and size <= end - aligned {
+        -- For align <= 8 (all standard scalars, strings, structs, Vecs),
+        -- data_end is guaranteed 8-byte aligned and cursor <= end (including 0 <= 0),
+        -- so cursor <= aligned <= end holds without overflow: single remaining check!
+        if align <= 8 {
+            if size <= builtin.math.wrapping_sub<usize>(end, aligned) {
+                self.raw_cursor.* = builtin.math.wrapping_add<usize>(aligned, size);
+                return aligned;
+            }
+        } else if aligned >= cursor
+            and aligned <= end
+            and size <= builtin.math.wrapping_sub<usize>(end, aligned)
+        {
             self.raw_cursor.* = builtin.math.wrapping_add<usize>(aligned, size);
-            self.raw_total_allocated.* =
-                builtin.math.wrapping_add<usize>(self.raw_total_allocated.*, size);
-            return RawBlock.from_raw_parts(aligned, layout);
+            return aligned;
         }
-        self.alloc_cold(layout, size, align)
+        self.alloc_cold_raw(size, align)
     }
 
+    ^attrs.compilation.inline_always
     fn tail_reclaim(*self, block: RawBlock) {
-        let head = self.raw_head_addr.*;
         let addr = block.address();
-        if head == 0 or addr == 0 {
-            return;
-        }
-        let (size, _) = layout_parts_usize(block.layout()) match {
-            parts? => parts,
+        let size = block.layout().byte_size_usize() match {
+            v? => v,
             null => return,
-        }
-        if size == 0 {
+        };
+        if size == 0 or addr == 0 {
             return;
         }
         let cursor = self.raw_cursor.*;
-        if addr >= head and addr <= cursor and cursor - addr == size {
-            self.raw_cursor.* = addr;
-            let total = self.raw_total_allocated.*;
-            if total >= size {
-                self.raw_total_allocated.* = total - size;
+        if builtin.math.wrapping_add<usize>(addr, size) == cursor {
+            let start = self.raw_data_start.*;
+            if start != 0 and addr >= start and addr < cursor {
+                self.raw_cursor.* = addr;
             }
         }
     }
@@ -669,24 +857,74 @@ where
         union_view(self, Backing.as(Allocator).alloc_state_view(backing))
     }
 
+    ^attrs.compilation.inline_always
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
-        self.alloc_raw(layout)
-    }
-
-    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
-        let block = self.alloc_raw(layout)!;
-        let size = layout.byte_size_usize() match {
-            bytes? => bytes,
+        let (size, align) = layout_parts_usize(layout) match {
+            parts? => parts,
             null => return error AllocErr.InvalidLayout,
+        };
+        if size == 0 {
+            return RawBlock.dangling(layout) match {
+                empty? => empty,
+                null => error AllocErr.InvalidLayout,
+            };
         }
-        if size > 0 {
-            unsafe {
-                builtin.mem.set_bytes(block.address(), 0, size);
+        let cursor = self.raw_cursor.*;
+        let end = self.raw_end.*;
+        let mask = builtin.math.wrapping_sub<usize>(align, 1);
+        let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
+        let aligned = builtin.math.bit_and<usize>(
+            builtin.math.wrapping_add<usize>(cursor, mask),
+            inv_mask,
+        );
+        if align <= 8 {
+            if size <= builtin.math.wrapping_sub<usize>(end, aligned) {
+                self.raw_cursor.* = builtin.math.wrapping_add<usize>(aligned, size);
+                return RawBlock.from_raw_parts(aligned, layout);
             }
+        } else if aligned >= cursor
+            and aligned <= end
+            and size <= builtin.math.wrapping_sub<usize>(end, aligned)
+        {
+            self.raw_cursor.* = builtin.math.wrapping_add<usize>(aligned, size);
+            return RawBlock.from_raw_parts(aligned, layout);
         }
-        block
+        let addr = self.alloc_cold_raw(size, align);
+        if addr > 1 {
+            return RawBlock.from_raw_parts(addr, layout);
+        }
+        if addr == 0 {
+            return error AllocErr.OutOfMemory;
+        }
+        error AllocErr.InvalidLayout
     }
 
+    ^attrs.compilation.inline_always
+    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
+        let (size, align) = layout_parts_usize(layout) match {
+            parts? => parts,
+            null => return error AllocErr.InvalidLayout,
+        };
+        if size == 0 {
+            return RawBlock.dangling(layout) match {
+                empty? => empty,
+                null => error AllocErr.InvalidLayout,
+            };
+        }
+        let addr = self.bump_alloc_addr(size, align);
+        if addr <= 1 {
+            if addr == 0 {
+                return error AllocErr.OutOfMemory;
+            }
+            return error AllocErr.InvalidLayout;
+        }
+        unsafe {
+            builtin.mem.set_bytes(addr, 0, size);
+        }
+        RawBlock.from_raw_parts(addr, layout)
+    }
+
+    ^attrs.compilation.inline_always
     unsafe fn deallocate(*self, block: RawBlock) {
         self.tail_reclaim(block);
     }
@@ -708,43 +946,41 @@ where
             }
         }
         if old_size == 0 {
-            return self.alloc_raw(new_layout) match {
-                fresh! => fresh,
-                error reason => error alloc_err_to_realloc_err(reason),
+            let addr = self.bump_alloc_addr(new_size, new_align);
+            if addr > 1 {
+                return RawBlock.from_raw_parts(addr, new_layout);
             }
+            if addr == 0 {
+                return error ReallocErr.OutOfMemory;
+            }
+            return error ReallocErr.InvalidLayout;
         }
-        let head = self.raw_head_addr.*;
         let addr = block.address();
-        if head != 0 and is_aligned_usize(addr, new_align) {
-            let cursor = self.raw_cursor.*;
+        let cursor = self.raw_cursor.*;
+        -- Fast path 1: In-place tail grow/shrink with zero header reads & zero memcpy
+        if builtin.math.wrapping_add<usize>(addr, old_size) == cursor {
+            let start = self.raw_data_start.*;
             let end_addr = self.raw_end.*;
-            -- In-place tail grow/shrink with zero header reads
-            if addr >= head
-                and addr <= cursor
-                and addr <= end_addr
-                and cursor - addr == old_size
-                and new_size <= end_addr - addr
+            if start != 0
+                and addr >= start
+                and addr < cursor
+                and is_aligned_usize(addr, new_align)
+                and new_size <= builtin.math.wrapping_sub<usize>(end_addr, addr)
             {
-                self.raw_cursor.* = addr + new_size;
-                let total = self.raw_total_allocated.*;
-                if new_size >= old_size {
-                    self.raw_total_allocated.* =
-                        builtin.math.wrapping_add<usize>(total, new_size - old_size);
-                } else {
-                    let delta = old_size - new_size;
-                    if total >= delta {
-                        self.raw_total_allocated.* = total - delta;
-                    }
-                }
-                return RawBlock.from_raw_parts(addr, new_layout);
-            }
-            if new_size <= old_size {
+                self.raw_cursor.* = builtin.math.wrapping_add<usize>(addr, new_size);
                 return RawBlock.from_raw_parts(addr, new_layout);
             }
         }
-        let fresh = self.alloc_raw(new_layout) match {
-            allocated! => allocated,
-            error reason => return error alloc_err_to_realloc_err(reason),
+        -- Fast path 2: Non-tail shrink in-place
+        if new_size <= old_size and is_aligned_usize(addr, new_align) {
+            return RawBlock.from_raw_parts(addr, new_layout);
+        }
+        let fresh_addr = self.bump_alloc_addr(new_size, new_align);
+        if fresh_addr <= 1 {
+            if fresh_addr == 0 {
+                return error ReallocErr.OutOfMemory;
+            }
+            return error ReallocErr.InvalidLayout;
         }
         let copy_count = if old_size < new_size {
             old_size
@@ -754,9 +990,9 @@ where
         if copy_count > 0 {
             builtin
                 .mem
-                .copy_bytes_nonoverlapping(fresh.address(), block.address(), copy_count);
+                .copy_bytes_nonoverlapping(fresh_addr, addr, copy_count);
         }
-        self.tail_reclaim(block);
-        fresh
+        self.recycle_abandoned_block(addr, old_size);
+        RawBlock.from_raw_parts(fresh_addr, new_layout)
     }
 }
