@@ -130,6 +130,10 @@ where
     requires T :- Deserialize<.json>,
 {
     fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
+        let b_dst = reader.batch_dst();
+        let b_lim = reader.batch_limit();
+        let b_stride = reader.batch_stride();
+        reader.clear_batch();
         var saved_pos = reader.position();
         let end_addr = reader.end_addr();
         if saved_pos < end_addr and unsafe { builtin.mem.raw_read<u8>(saved_pos) } <= 32u8 {
@@ -137,7 +141,7 @@ where
             saved_pos = reader.position();
         }
         let rem_slice = unsafe { Slice<u8>.from_raw_parts(saved_pos, end_addr.wrapping_sub(saved_pos)) };
-        var cursor = JsonCursorAlloc.new(saved_pos, depth, max_depth);
+        var cursor = JsonCursorAlloc.new_batch(saved_pos, depth, max_depth, b_dst, b_lim, b_stride);
         let res_de: !DeserializeErr Self =
             T.as(Deserialize<.json>).deserialize<.A = JsonCursorAlloc, .allocator = cursor.ref>(rem_slice)! {
                 AllocErr.OutOfMemory => return error DeserializeErr.AllocFailed,
@@ -146,10 +150,16 @@ where
         res_de match {
             val! => {
                 reader.set_position(if cursor.consumed { cursor.pos } else { end_addr });
+                if cursor.consumed and cursor.batch_count > 0usize {
+                    reader.set_batch_written(cursor.batch_count);
+                }
                 return val;
             },
             error err => {
                 if cursor.consumed {
+                    if cursor.batch_count > 0usize {
+                        reader.set_batch_written(cursor.batch_count);
+                    }
                     return error err;
                 }
             },
@@ -941,6 +951,7 @@ where
     requires T :- JsonDecode,
 {
     fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
+        reader.clear_batch();
         if reader.try_consume_null() {
             return null;
         }
@@ -1463,6 +1474,7 @@ where
     quote alloc: lift *A,
 {
     fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
+        reader.clear_batch();
         return error DeserializeErr.DepthLimitExceeded while depth >= max_depth;
         reader.expect_lbracket()!;
 
@@ -1596,13 +1608,24 @@ where
                 base_ptr = items.ref.as_addr();
                 cap = items.ref.capacity();
             }
+            let avail = cap.wrapping_sub(cur_len);
+            if avail >= 2usize {
+                reader.set_batch(
+                    base_ptr.wrapping_add(cur_len.wrapping_mul(stride)),
+                    avail.wrapping_sub(1usize),
+                    stride,
+                );
+            }
             let elem = T.decode_json_raw(reader, next_depth, max_depth) match {
                 v! => v,
                 error err => {
-                    unsafe { items.ref.set_len(cur_len); }
+                    let bw = reader.take_batch_written();
+                    unsafe { items.ref.set_len(cur_len.wrapping_add(bw)); }
                     return error err;
                 },
             };
+            let bw = reader.take_batch_written();
+            cur_len = cur_len.wrapping_add(bw);
             unsafe { builtin.mem.raw_write<T>(base_ptr.wrapping_add(cur_len.wrapping_mul(stride)), elem); }
             cur_len = cur_len.wrapping_add(1usize);
         }
@@ -1624,6 +1647,7 @@ where
     quote alloc: lift *A,
 {
     fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
+        reader.clear_batch();
         let inner = T.decode_json_raw(reader, depth, max_depth)!;
         box_new_de<T, A, alloc>(inner)
     }
