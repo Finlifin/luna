@@ -216,9 +216,27 @@ fn format_tokens_inner(attrs: &BehaviorAttributes, allow_speculatable: bool) -> 
     tokens.join(" ")
 }
 
-/// Format LLVM 23 pointer parameter attributes (`ptr [readonly] [noalias] [captures(none)] [nonnull]`).
+/// Sound layout facts for compiler-guaranteed pointer parameters (e.g. lifted
+/// `quote` runtime environment pointers `%env*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PointerLayoutHint {
+    pub guaranteed_nonnull: bool,
+    pub align: Option<u64>,
+    pub deref_bytes: Option<u64>,
+}
+
+/// Format LLVM 23 pointer parameter attributes (`ptr [readonly] [noalias] [captures(none)] [nonnull] [align A] [dereferenceable(N)]`).
+#[cfg(test)]
 pub(super) fn format_pointer_param(param: Option<&PointerParamAttrs>) -> String {
+    format_pointer_param_with_layout(param, None)
+}
+
+pub(super) fn format_pointer_param_with_layout(
+    param: Option<&PointerParamAttrs>,
+    layout: Option<PointerLayoutHint>,
+) -> String {
     let mut out = String::from("ptr");
+    let mut is_nonnull = false;
     if let Some(p) = param {
         if p.readonly {
             out.push_str(" readonly");
@@ -230,7 +248,27 @@ pub(super) fn format_pointer_param(param: Option<&PointerParamAttrs>) -> String 
             out.push_str(" captures(none)");
         }
         if p.nonnull {
-            out.push_str(" nonnull");
+            is_nonnull = true;
+        }
+    }
+    if let Some(hint) = layout
+        && hint.guaranteed_nonnull
+    {
+        is_nonnull = true;
+    }
+    if is_nonnull {
+        out.push_str(" nonnull");
+    }
+    if let Some(hint) = layout {
+        if let Some(align) = hint.align
+            && align > 1
+        {
+            out.push_str(&format!(" align {align}"));
+        }
+        if let Some(bytes) = hint.deref_bytes
+            && bytes > 0
+        {
+            out.push_str(&format!(" dereferenceable({bytes})"));
         }
     }
     out
@@ -374,6 +412,34 @@ mod tests {
             }
             .format_inline_and_cold(true),
             " cold alwaysinline"
+        );
+    }
+
+    #[test]
+    fn pointer_param_layout_hints_deduplicate_nonnull_and_skip_zero_deref() {
+        let param = PointerParamAttrs {
+            readonly: true,
+            noalias: false,
+            captures_none: true,
+            nonnull: true,
+        };
+        let hint = PointerLayoutHint {
+            guaranteed_nonnull: true,
+            align: Some(8),
+            deref_bytes: Some(24),
+        };
+        assert_eq!(
+            format_pointer_param_with_layout(Some(&param), Some(hint)),
+            "ptr readonly captures(none) nonnull align 8 dereferenceable(24)"
+        );
+        let zst_hint = PointerLayoutHint {
+            guaranteed_nonnull: true,
+            align: Some(1),
+            deref_bytes: None,
+        };
+        assert_eq!(
+            format_pointer_param_with_layout(None, Some(zst_hint)),
+            "ptr nonnull"
         );
     }
 }

@@ -1214,6 +1214,28 @@ impl Toolchain {
                 }
             }
         }
+        let opt_input = if module_header(canonical, "target datalayout")
+            .filter(|s| !s.is_empty())
+            .is_none()
+            && !target.data_layout.is_empty()
+            && let Ok(text_src) = std::fs::read_to_string(source)
+            && !text_src
+                .lines()
+                .any(|line| line.trim_start().starts_with("target datalayout"))
+        {
+            let stamped_path = output.with_extension("datalayout.ll");
+            let mut stamped =
+                String::with_capacity(text_src.len() + target.data_layout.len() + 32);
+            stamped.push_str("target datalayout = \"");
+            stamped.push_str(&target.data_layout);
+            stamped.push_str("\"\n");
+            stamped.push_str(&text_src);
+            std::fs::write(&stamped_path, stamped)
+                .map_err(|e| format!("cannot write stamped host LLVM input: {e}"))?;
+            Some(stamped_path)
+        } else {
+            None
+        };
         let extra_passes = match self.optimization {
             OptimizationLevel::O0 => ",deadargelim",
             OptimizationLevel::O1 | OptimizationLevel::O2 | OptimizationLevel::O3 => "",
@@ -1227,7 +1249,11 @@ impl Toolchain {
             )
             .into(),
             "-verify-each".into(),
-            source.as_os_str().to_owned(),
+            opt_input
+                .as_deref()
+                .unwrap_or(source)
+                .as_os_str()
+                .to_owned(),
             "-o".into(),
             output.as_os_str().to_owned(),
         ]);

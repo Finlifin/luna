@@ -14,6 +14,43 @@ pub(super) fn packet(payload: &Ty) -> Ty {
     Ty::Record(std::sync::Arc::new(vec![payload.clone(), Ty::Pointer]))
 }
 
+/// Single-exit return slot for functions returning LLVM aggregate types under
+/// optimization.
+///
+/// When a callee has multiple `ret` instructions returning a first-class
+/// aggregate (`{ i8, [N x i64] }`, `{ i1, T }`, `{ Payload, ptr }`, structs),
+/// LLVM's inliner merges them into a single aggregate `%common.ret.op = phi { ... }`
+/// which InstCombine/JumpThreading/SCCP refuse to scalarize. Routing returns
+/// through an entry-block `alloca` to a single exit block lets SROA split the
+/// aggregate into scalar PHIs before inlining so callers see `insertvalue` of
+/// scalars instead of an opaque aggregate PHI.
+#[derive(Clone)]
+pub(super) struct UnifiedReturn {
+    pub(super) ty: Ty,
+    pub(super) slot: Option<Slot>,
+    pub(super) exit_label: Option<String>,
+    pub(super) return_count: usize,
+}
+
+impl UnifiedReturn {
+    pub(super) fn new(ty: Ty) -> Self {
+        Self {
+            ty,
+            slot: None,
+            exit_label: None,
+            return_count: 0,
+        }
+    }
+}
+
+pub(super) fn is_aggregate_llvm_ty(ty: &Ty) -> bool {
+    if *ty == Ty::Unit {
+        return false;
+    }
+    let llvm = ty.llvm();
+    (llvm.starts_with('{') && llvm != "{}") || llvm.starts_with('[')
+}
+
 pub(super) fn scalar(instance: &iir::FunctionInstance) -> bool {
     let Term::Function { result, .. } = &instance.function.signature else {
         return false;
@@ -33,10 +70,59 @@ impl Emitter<'_> {
         format!("%{token}")
     }
 
+    fn try_unified_return(&mut self, ret_val: &Value) -> bool {
+        let Some(mut ur) = self.unified_return.take() else {
+            return false;
+        };
+        if ur.ty != ret_val.ty {
+            self.unified_return = Some(ur);
+            return false;
+        }
+        let slot = match ur.slot.clone() {
+            Some(slot) => slot,
+            None => {
+                let slot = self.slot(ur.ty.clone());
+                ur.slot = Some(slot.clone());
+                slot
+            }
+        };
+        let exit_label = match ur.exit_label.clone() {
+            Some(label) => label,
+            None => {
+                let label = self.fresh();
+                ur.exit_label = Some(label.clone());
+                label
+            }
+        };
+        ur.return_count += 1;
+        self.unified_return = Some(ur);
+        let _ = self.store(&slot, ret_val);
+        self.branch(&exit_label);
+        true
+    }
+
+    pub(super) fn emit_unified_return_epilogue(&mut self) {
+        let Some(ur) = self.unified_return.take() else {
+            return;
+        };
+        if ur.return_count == 0 {
+            return;
+        }
+        let (Some(slot), Some(exit_label)) = (ur.slot, ur.exit_label) else {
+            return;
+        };
+        self.label(&exit_label);
+        let loaded = self.load(&slot);
+        self.line(format!("ret {} {}", loaded.ty.llvm(), loaded.text));
+        self.terminated = true;
+    }
+
     pub(super) fn machine_return(&mut self, value: &Value, control: &str) {
         if control != "null" {
             self.emitted_effects.has_trap_or_unwind = true;
             self.has_control_escape = true;
+        } else {
+            self.has_normal_return = true;
         }
         if self.failure_result.is_some() {
             if control != "null"
@@ -76,13 +162,16 @@ impl Emitter<'_> {
                     )
                     .text;
             }
-            self.line(format!("ret {} {fields}", ty.llvm()));
+            let ret_val = Value { ty, text: fields };
+            if !self.try_unified_return(&ret_val) {
+                self.line(format!("ret {} {}", ret_val.ty.llvm(), ret_val.text));
+            }
         } else if control != "null" {
             self.emit_trap();
             self.line("unreachable");
         } else if value.ty == Ty::Unit {
             self.line("ret void");
-        } else {
+        } else if !self.try_unified_return(value) {
             self.line(format!("ret {} {}", value.ty.llvm(), value.text));
         }
         self.terminated = true;

@@ -446,7 +446,7 @@ impl Emitter<'_> {
         } else {
             let name = self.fresh();
             self.line(format!(
-                "%{name} = getelementptr {}, ptr {}, {path}",
+                "%{name} = getelementptr inbounds {}, ptr {}, {path}",
                 root.ty.llvm(),
                 root.pointer
             ));

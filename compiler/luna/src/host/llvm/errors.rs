@@ -2,7 +2,324 @@
 use super::*;
 use nir::error_results::Conversion;
 
+/// Check whether a single scalar `Ty` fits into one `[N x i{word_bits}]` union
+/// word at byte offset 0 of that word with exact memory-layout parity.
+/// Returns `(size_bytes, align_bytes)` when eligible.
+fn union_scalar_layout(ty: &Ty, word_bytes: u64, pointer_bits: u32) -> Option<(u64, u64)> {
+    let pointer_bytes = u64::from(pointer_bits / 8);
+    let (size, align) = match ty {
+        Ty::Bool => (1, 1),
+        Ty::Int(bits @ (8 | 16 | 32 | 64 | 128), _) => {
+            let b = u64::from(*bits / 8);
+            (b, b)
+        }
+        Ty::Float16 | Ty::BFloat16 => (2, 2),
+        Ty::Float32 => (4, 4),
+        Ty::Float64 | Ty::TemplateIdentity(_) => (8, 8),
+        Ty::Pointer | Ty::FunctionPointer => (pointer_bytes, pointer_bytes),
+        Ty::Enum(layout) => match &layout.repr {
+            enums::EnumRepr::Unit {
+                width: w @ (8 | 16 | 32 | 64),
+            }
+            | enums::EnumRepr::FixedBits {
+                width: w @ (8 | 16 | 32 | 64),
+                ..
+            } => {
+                let b = u64::from(*w / 8);
+                (b, b)
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if size > word_bytes {
+        return None;
+    }
+    if size < word_bytes && !cfg!(target_endian = "little") {
+        return None;
+    }
+    Some((size, align))
+}
+
+/// Compute `(field_index, word_index)` mapping for a flat sequence of fields
+/// laid out according to standard struct alignment inside `[word_count x i{word_bits}]`.
+/// Returns `None` if any non-Unit field is non-scalar, crosses or misaligns with
+/// a word boundary, shares a word with another field, or exceeds `word_count`.
+fn plan_union_fields_words(
+    fields: &[Ty],
+    payload_size: u64,
+    payload_align: u64,
+    pointer_bits: u32,
+) -> Option<Vec<(usize, usize)>> {
+    if payload_align == 0 || payload_size == 0 || payload_size % payload_align != 0 {
+        return None;
+    }
+    let word_bytes = payload_align;
+    let word_count = usize::try_from(payload_size / payload_align).ok()?;
+    let mut plan = Vec::with_capacity(fields.len());
+    let mut offset = 0u64;
+    let mut last_word: Option<usize> = None;
+    for (field_idx, fty) in fields.iter().enumerate() {
+        if *fty == Ty::Unit {
+            continue;
+        }
+        let (f_size, f_align) = union_scalar_layout(fty, word_bytes, pointer_bits)?;
+        offset = nir::layout::align_up(offset, f_align).ok()?;
+        if offset % word_bytes != 0 {
+            return None;
+        }
+        let word_idx = usize::try_from(offset / word_bytes).ok()?;
+        if word_idx >= word_count || last_word == Some(word_idx) {
+            return None;
+        }
+        plan.push((field_idx, word_idx));
+        last_word = Some(word_idx);
+        offset = offset.checked_add(f_size)?;
+    }
+    Some(plan)
+}
+
 impl Emitter<'_> {
+    fn pack_scalar_to_union_word(&mut self, val: &Value, word_bits: u32) -> Option<String> {
+        let pointer_bits = self.graph.target.map_or(64, |t| t.pointer_bits());
+        let word_bytes = u64::from(word_bits / 8);
+        let _ = union_scalar_layout(&val.ty, word_bytes, pointer_bits)?;
+        let raw_int = match &val.ty {
+            Ty::Bool => Some((1u32, val.text.clone())),
+            Ty::Int(bits, _) => Some((*bits, val.text.clone())),
+            Ty::TemplateIdentity(_) => Some((64, val.text.clone())),
+            Ty::BFloat16 => Some((16, val.text.clone())),
+            Ty::Float16 => Some((
+                16,
+                self.instruction(Ty::Int(16, false), format!("bitcast half {} to i16", val.text))
+                    .text,
+            )),
+            Ty::Float32 => Some((
+                32,
+                self.instruction(Ty::Int(32, false), format!("bitcast float {} to i32", val.text))
+                    .text,
+            )),
+            Ty::Float64 => Some((
+                64,
+                self.instruction(
+                    Ty::Int(64, false),
+                    format!("bitcast double {} to i64", val.text),
+                )
+                .text,
+            )),
+            Ty::Pointer | Ty::FunctionPointer => Some((
+                pointer_bits,
+                self.instruction(
+                    Ty::Int(pointer_bits, false),
+                    format!("ptrtoint ptr {} to i{pointer_bits}", val.text),
+                )
+                .text,
+            )),
+            Ty::Enum(layout) => match &layout.repr {
+                enums::EnumRepr::Unit { width } | enums::EnumRepr::FixedBits { width, .. } => {
+                    Some((*width, val.text.clone()))
+                }
+                _ => None,
+            },
+            _ => None,
+        }?;
+        let (bits, text) = raw_int;
+        if bits == word_bits {
+            Some(text)
+        } else if bits < word_bits {
+            Some(
+                self.instruction(
+                    Ty::Int(word_bits, false),
+                    format!("zext i{bits} {text} to i{word_bits}"),
+                )
+                .text,
+            )
+        } else {
+            None
+        }
+    }
+
+    fn unpack_scalar_from_union_word(
+        &mut self,
+        word_text: &str,
+        word_bits: u32,
+        target_ty: &Ty,
+    ) -> Option<Value> {
+        let pointer_bits = self.graph.target.map_or(64, |t| t.pointer_bits());
+        let word_bytes = u64::from(word_bits / 8);
+        let _ = union_scalar_layout(target_ty, word_bytes, pointer_bits)?;
+        let narrow = |emitter: &mut Self, bits: u32| -> String {
+            if bits == word_bits {
+                word_text.to_string()
+            } else {
+                emitter
+                    .instruction(
+                        Ty::Int(bits, false),
+                        format!("trunc i{word_bits} {word_text} to i{bits}"),
+                    )
+                    .text
+            }
+        };
+        match target_ty {
+            Ty::Bool => Some(self.instruction(
+                Ty::Bool,
+                format!("trunc i{word_bits} {word_text} to i1"),
+            )),
+            Ty::Int(bits, _) => {
+                let text = narrow(self, *bits);
+                Some(Value {
+                    ty: target_ty.clone(),
+                    text,
+                })
+            }
+            Ty::TemplateIdentity(_) => {
+                let text = narrow(self, 64);
+                Some(Value {
+                    ty: target_ty.clone(),
+                    text,
+                })
+            }
+            Ty::BFloat16 => {
+                let text = narrow(self, 16);
+                Some(Value {
+                    ty: Ty::BFloat16,
+                    text,
+                })
+            }
+            Ty::Float16 => {
+                let bits = narrow(self, 16);
+                Some(self.instruction(Ty::Float16, format!("bitcast i16 {bits} to half")))
+            }
+            Ty::Float32 => {
+                let bits = narrow(self, 32);
+                Some(self.instruction(Ty::Float32, format!("bitcast i32 {bits} to float")))
+            }
+            Ty::Float64 => {
+                let bits = narrow(self, 64);
+                Some(self.instruction(Ty::Float64, format!("bitcast i64 {bits} to double")))
+            }
+            Ty::Pointer | Ty::FunctionPointer => {
+                let bits = narrow(self, pointer_bits);
+                Some(self.instruction(
+                    target_ty.clone(),
+                    format!("inttoptr i{pointer_bits} {bits} to ptr"),
+                ))
+            }
+            Ty::Enum(layout) => match &layout.repr {
+                enums::EnumRepr::Unit { width } | enums::EnumRepr::FixedBits { width, .. } => {
+                    let text = narrow(self, *width);
+                    Some(Value {
+                        ty: target_ty.clone(),
+                        text,
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Pack a sequence of variant fields into `{ i{tag_bits}, [N x i{word_bits}] }`
+    /// in pure SSA when every field aligns to a distinct union word.
+    pub(super) fn try_ssa_union_pack_fields(
+        &mut self,
+        union_ty: &Ty,
+        tag_bits: u32,
+        tag_index: usize,
+        payload_size: u64,
+        payload_align: u64,
+        values: &[Value],
+    ) -> Option<Value> {
+        let pointer_bits = self.graph.target.map_or(64, |t| t.pointer_bits());
+        let field_tys: Vec<Ty> = values.iter().map(|v| v.ty.clone()).collect();
+        let plan = plan_union_fields_words(&field_tys, payload_size, payload_align, pointer_bits)?;
+        let word_bits = (payload_align * 8) as u32;
+        let ty_llvm = union_ty.llvm();
+        let mut acc = if tag_index == 0 {
+            "zeroinitializer".to_string()
+        } else {
+            self.instruction(
+                union_ty.clone(),
+                format!("insertvalue {ty_llvm} zeroinitializer, i{tag_bits} {tag_index}, 0"),
+            )
+            .text
+        };
+        for (field_idx, word_idx) in plan {
+            let word_text = self.pack_scalar_to_union_word(&values[field_idx], word_bits)?;
+            acc = self
+                .instruction(
+                    union_ty.clone(),
+                    format!("insertvalue {ty_llvm} {acc}, i{word_bits} {word_text}, 1, {word_idx}"),
+                )
+                .text;
+        }
+        Some(Value {
+            ty: union_ty.clone(),
+            text: acc,
+        })
+    }
+
+    /// Unpack a single field `target_field` of a variant from `{ i{tag_bits}, [N x i{word_bits}] }`
+    /// in pure SSA when that field is a scalar landing on a word boundary.
+    pub(super) fn try_ssa_union_unpack_variant_field(
+        &mut self,
+        union_val: &Value,
+        payload_size: u64,
+        payload_align: u64,
+        variant_fields: &[Ty],
+        target_field: usize,
+    ) -> Option<Value> {
+        if payload_align == 0 || payload_size == 0 || payload_size % payload_align != 0 {
+            return None;
+        }
+        let pointer_bits = self.graph.target.map_or(64, |t| t.pointer_bits());
+        let word_bytes = payload_align;
+        let word_bits = (payload_align * 8) as u32;
+        let word_count = usize::try_from(payload_size / payload_align).ok()?;
+        let target_ty = variant_fields.get(target_field)?;
+        let (_, target_align) = union_scalar_layout(target_ty, word_bytes, pointer_bits)?;
+        let mut offset = 0u64;
+        for fty in &variant_fields[..target_field] {
+            if *fty == Ty::Unit {
+                continue;
+            }
+            let layout = fty.storage_layout_at(pointer_bits, 0, self.fuel).ok()?;
+            offset = nir::layout::align_up(offset, layout.align).ok()?;
+            offset = offset.checked_add(layout.size)?;
+        }
+        offset = nir::layout::align_up(offset, target_align).ok()?;
+        if offset % word_bytes != 0 {
+            return None;
+        }
+        let word_idx = usize::try_from(offset / word_bytes).ok()?;
+        if word_idx >= word_count {
+            return None;
+        }
+        let word = self.instruction(
+            Ty::Int(word_bits, false),
+            format!(
+                "extractvalue {} {}, 1, {word_idx}",
+                union_val.ty.llvm(),
+                union_val.text
+            ),
+        );
+        self.unpack_scalar_from_union_word(&word.text, word_bits, target_ty)
+    }
+
+    /// Store a value into a union payload slot, zero-extending `i1` to `i8` so
+    /// bits 1..7 are never left `undef` (which would block LLVM SROA promotion).
+    pub(super) fn store_union_payload(&mut self, slot: &Slot, value: &Value) -> Result<(), String> {
+        if value.ty == Ty::Bool {
+            let byte = self.instruction(
+                Ty::Int(8, false),
+                format!("zext i1 {} to i8", value.text),
+            );
+            self.line(format!("store i8 {}, ptr {}, align 1", byte.text, slot.pointer));
+            return Ok(());
+        }
+        self.store(slot, value)
+    }
+
     pub(super) fn error_index(&self, ty: &Ty, label: Option<&Term>) -> Result<usize, String> {
         let Ty::ErrorResult(layout) = ty else {
             return Err("host error result layout missing".into());
@@ -43,38 +360,82 @@ impl Emitter<'_> {
                 text: "zeroinitializer".into(),
             });
         }
-        // SSA fast path: single-word integer/float payload matching exact word width
-        // avoids emitting a temporary stack alloca + store + GEP + load.
-        if layout.payload_size == layout.payload_align {
-            let word_bits = (layout.payload_align * 8) as u32;
-            match &branch_ty {
-                Ty::Int(bits, _) if *bits == word_bits => {
-                    return Ok(self.instruction(
-                        branch_ty,
-                        format!("extractvalue {} {}, 1, 0", value.ty.llvm(), value.text),
-                    ));
-                }
-                Ty::Float32 if word_bits == 32 => {
-                    let bits = self.instruction(
-                        Ty::Int(32, false),
-                        format!("extractvalue {} {}, 1, 0", value.ty.llvm(), value.text),
-                    );
-                    return Ok(self.instruction(
-                        Ty::Float32,
-                        format!("bitcast i32 {} to float", bits.text),
-                    ));
-                }
-                Ty::Float64 if word_bits == 64 => {
-                    let bits = self.instruction(
-                        Ty::Int(64, false),
-                        format!("extractvalue {} {}, 1, 0", value.ty.llvm(), value.text),
-                    );
-                    return Ok(self.instruction(
-                        Ty::Float64,
-                        format!("bitcast i64 {} to double", bits.text),
-                    ));
-                }
-                _ => {}
+        let payload_size = layout.payload_size;
+        let payload_align = layout.payload_align;
+        let pointer_bits = self.graph.target.map_or(64, |t| t.pointer_bits());
+        let word_bits = (payload_align * 8) as u32;
+        // Pure-SSA fast path for scalars, str/Symbol, and word-aligned flat records
+        // across single- and multi-word union payloads (`[N x i{word_bits}]`).
+        if union_scalar_layout(&branch_ty, payload_align, pointer_bits).is_some() {
+            let word = self.instruction(
+                Ty::Int(word_bits, false),
+                format!("extractvalue {} {}, 1, 0", value.ty.llvm(), value.text),
+            );
+            if let Some(unpacked) =
+                self.unpack_scalar_from_union_word(&word.text, word_bits, &branch_ty)
+            {
+                return Ok(unpacked);
+            }
+        } else if matches!(branch_ty, Ty::String | Ty::Symbol)
+            && payload_align == 8
+            && pointer_bits == 64
+            && payload_size >= 16
+        {
+            let w0 = self.instruction(
+                Ty::Int(64, false),
+                format!("extractvalue {} {}, 1, 0", value.ty.llvm(), value.text),
+            );
+            let w1 = self.instruction(
+                Ty::Int(64, false),
+                format!("extractvalue {} {}, 1, 1", value.ty.llvm(), value.text),
+            );
+            let ptr = self.instruction(Ty::Pointer, format!("inttoptr i64 {} to ptr", w0.text));
+            let s0 = self.instruction(
+                branch_ty.clone(),
+                format!("insertvalue {{ ptr, i64 }} poison, ptr {}, 0", ptr.text),
+            );
+            return Ok(self.instruction(
+                branch_ty,
+                format!("insertvalue {{ ptr, i64 }} {}, i64 {}, 1", s0.text, w1.text),
+            ));
+        } else if let Ty::Record(fields) = &branch_ty
+            && let Some(plan) =
+                plan_union_fields_words(fields, payload_size, payload_align, pointer_bits)
+        {
+            let rec_llvm = branch_ty.llvm();
+            let mut acc = "zeroinitializer".to_string();
+            let mut ok = true;
+            for (field_idx, word_idx) in plan {
+                let word = self.instruction(
+                    Ty::Int(word_bits, false),
+                    format!(
+                        "extractvalue {} {}, 1, {word_idx}",
+                        value.ty.llvm(),
+                        value.text
+                    ),
+                );
+                let Some(fval) =
+                    self.unpack_scalar_from_union_word(&word.text, word_bits, &fields[field_idx])
+                else {
+                    ok = false;
+                    break;
+                };
+                acc = self
+                    .instruction(
+                        branch_ty.clone(),
+                        format!(
+                            "insertvalue {rec_llvm} {acc}, {} {}, {field_idx}",
+                            fval.ty.llvm(),
+                            fval.text
+                        ),
+                    )
+                    .text;
+            }
+            if ok {
+                return Ok(Value {
+                    ty: branch_ty,
+                    text: acc,
+                });
             }
         }
         let slot = self.slot(value.ty.clone());
@@ -82,7 +443,7 @@ impl Emitter<'_> {
         let payload_ptr = self.instruction(
             Ty::Pointer,
             format!(
-                "getelementptr {}, ptr {}, i32 0, i32 1",
+                "getelementptr inbounds {}, ptr {}, i32 0, i32 1",
                 value.ty.llvm(),
                 slot.pointer
             ),
@@ -112,42 +473,99 @@ impl Emitter<'_> {
                 ),
             ));
         }
-        // SSA fast path: single-word integer/float payload matching exact word width.
-        if layout.payload_size == layout.payload_align {
-            let word_bits = (layout.payload_align * 8) as u32;
-            let raw_word = match &payload.ty {
-                Ty::Int(bits, _) if *bits == word_bits => Some(payload.text.clone()),
-                Ty::Float32 if word_bits == 32 => Some(
-                    self.instruction(
-                        Ty::Int(32, false),
-                        format!("bitcast float {} to i32", payload.text),
-                    )
-                    .text,
-                ),
-                Ty::Float64 if word_bits == 64 => Some(
-                    self.instruction(
-                        Ty::Int(64, false),
-                        format!("bitcast double {} to i64", payload.text),
-                    )
-                    .text,
-                ),
-                _ => None,
+        let payload_size = layout.payload_size;
+        let payload_align = layout.payload_align;
+        let pointer_bits = self.graph.target.map_or(64, |t| t.pointer_bits());
+        let word_bits = (payload_align * 8) as u32;
+        // Pure-SSA fast path for scalars, str/Symbol, and word-aligned flat records
+        // across single- and multi-word union payloads (`[N x i{word_bits}]`).
+        if let Some(word_text) = self.pack_scalar_to_union_word(&payload, word_bits) {
+            let ty_llvm = ty.llvm();
+            let with_tag = if index == 0 {
+                "zeroinitializer".to_string()
+            } else {
+                self.instruction(
+                    ty.clone(),
+                    format!("insertvalue {ty_llvm} zeroinitializer, i{tag_bits} {index}, 0"),
+                )
+                .text
             };
-            if let Some(word_text) = raw_word {
-                let ty_llvm = ty.llvm();
-                let with_tag = if index == 0 {
-                    "zeroinitializer".to_string()
-                } else {
-                    self.instruction(
-                        ty.clone(),
-                        format!("insertvalue {ty_llvm} zeroinitializer, i{tag_bits} {index}, 0"),
-                    )
-                    .text
+            return Ok(self.instruction(
+                ty,
+                format!("insertvalue {ty_llvm} {with_tag}, i{word_bits} {word_text}, 1, 0"),
+            ));
+        } else if matches!(payload.ty, Ty::String | Ty::Symbol)
+            && payload_align == 8
+            && pointer_bits == 64
+            && payload_size >= 16
+        {
+            let ptr = self.instruction(
+                Ty::Pointer,
+                format!("extractvalue {{ ptr, i64 }} {}, 0", payload.text),
+            );
+            let len = self.instruction(
+                Ty::Int(64, false),
+                format!("extractvalue {{ ptr, i64 }} {}, 1", payload.text),
+            );
+            let w0 = self.instruction(
+                Ty::Int(64, false),
+                format!("ptrtoint ptr {} to i64", ptr.text),
+            );
+            let ty_llvm = ty.llvm();
+            let with_tag = if index == 0 {
+                "zeroinitializer".to_string()
+            } else {
+                self.instruction(
+                    ty.clone(),
+                    format!("insertvalue {ty_llvm} zeroinitializer, i{tag_bits} {index}, 0"),
+                )
+                .text
+            };
+            let with_w0 = self.instruction(
+                ty.clone(),
+                format!("insertvalue {ty_llvm} {with_tag}, i64 {}, 1, 0", w0.text),
+            );
+            return Ok(self.instruction(
+                ty,
+                format!("insertvalue {ty_llvm} {}, i64 {}, 1, 1", with_w0.text, len.text),
+            ));
+        } else if let Ty::Record(fields) = &payload.ty
+            && let Some(plan) =
+                plan_union_fields_words(fields, payload_size, payload_align, pointer_bits)
+        {
+            let fields = fields.clone();
+            let rec_llvm = payload.ty.llvm();
+            let ty_llvm = ty.llvm();
+            let mut acc = if index == 0 {
+                "zeroinitializer".to_string()
+            } else {
+                self.instruction(
+                    ty.clone(),
+                    format!("insertvalue {ty_llvm} zeroinitializer, i{tag_bits} {index}, 0"),
+                )
+                .text
+            };
+            let mut ok = true;
+            for (field_idx, word_idx) in plan {
+                let fval = self.instruction(
+                    fields[field_idx].clone(),
+                    format!("extractvalue {rec_llvm} {}, {field_idx}", payload.text),
+                );
+                let Some(word_text) = self.pack_scalar_to_union_word(&fval, word_bits) else {
+                    ok = false;
+                    break;
                 };
-                return Ok(self.instruction(
-                    ty,
-                    format!("insertvalue {ty_llvm} {with_tag}, i{word_bits} {word_text}, 1, 0"),
-                ));
+                acc = self
+                    .instruction(
+                        ty.clone(),
+                        format!(
+                            "insertvalue {ty_llvm} {acc}, i{word_bits} {word_text}, 1, {word_idx}"
+                        ),
+                    )
+                    .text;
+            }
+            if ok {
+                return Ok(Value { ty, text: acc });
             }
         }
         let slot = self.slot(ty.clone());
@@ -161,7 +579,7 @@ impl Emitter<'_> {
         let tag_ptr = self.instruction(
             Ty::Pointer,
             format!(
-                "getelementptr {}, ptr {}, i32 0, i32 0",
+                "getelementptr inbounds {}, ptr {}, i32 0, i32 0",
                 ty.llvm(),
                 slot.pointer
             ),
@@ -170,7 +588,7 @@ impl Emitter<'_> {
         let payload_ptr = self.instruction(
             Ty::Pointer,
             format!(
-                "getelementptr {}, ptr {}, i32 0, i32 1",
+                "getelementptr inbounds {}, ptr {}, i32 0, i32 1",
                 ty.llvm(),
                 slot.pointer
             ),
@@ -180,7 +598,7 @@ impl Emitter<'_> {
             payload_ptr.text,
             matches!(payload.ty, Ty::PackedRecord(_)).then_some(1),
         );
-        self.store(&payload_slot, &payload)?;
+        self.store_union_payload(&payload_slot, &payload)?;
         Ok(self.load(&slot))
     }
 
@@ -427,6 +845,8 @@ mod tests {
                 locals: BTreeMap::new(),
                 ssa_eligible: BTreeSet::new(),
                 ssa_locals: BTreeMap::new(),
+                nan_oblivious_locals: BTreeSet::new(),
+                unnormalized_float_node: None,
                 live: BTreeMap::new(),
                 temporaries: BTreeMap::new(),
                 temporary_live: BTreeMap::new(),
@@ -439,6 +859,8 @@ mod tests {
                 body: String::new(),
                 emitted_effects: attributes::EmittedBodyEffects::default(),
                 has_control_escape: false,
+            has_normal_return: false,
+            unified_return: None,
                 use_fastcc_scalar: false,
                 scalar_promoted: None,
                 target_triple: None,
@@ -664,6 +1086,8 @@ mod tests {
             locals: BTreeMap::new(),
             ssa_eligible: BTreeSet::new(),
             ssa_locals: BTreeMap::new(),
+            nan_oblivious_locals: BTreeSet::new(),
+            unnormalized_float_node: None,
             live: BTreeMap::new(),
             temporaries: BTreeMap::new(),
             temporary_live: BTreeMap::new(),
@@ -676,6 +1100,8 @@ mod tests {
             body: String::new(),
             emitted_effects: attributes::EmittedBodyEffects::default(),
             has_control_escape: false,
+            has_normal_return: false,
+            unified_return: None,
             use_fastcc_scalar: false,
             scalar_promoted: None,
             target_triple: None,
@@ -726,5 +1152,270 @@ mod tests {
         let optimized = toolchain.optimized_ir(&ir).unwrap();
         assert!(!optimized.contains("alloca"), "{optimized}");
         assert!(optimized.contains("ret i64 %x"), "{optimized}");
+    }
+
+    #[test]
+    fn multi_word_error_result_packs_bool_and_pair_in_pure_ssa_without_alloca() {
+        let graph = iir::Package::default();
+        let lambdas = BTreeMap::new();
+        let template_identities = callables::TemplateIdentities::default();
+        let wide_err = Term::Record(vec![
+            ("tag".into(), Term::Primitive(P::U8)),
+            ("pos".into(), Term::Primitive(P::U64)),
+            ("extra".into(), Term::Primitive(P::U64)),
+        ]);
+        let bool_row = Term::ErrorResult {
+            errors: vec![wide_err.clone()],
+            result: Box::new(Term::Primitive(P::Bool)),
+        };
+        let pair_ty_term = Term::Record(vec![
+            ("val".into(), Term::Primitive(P::U64)),
+            ("pos".into(), Term::Primitive(P::U64)),
+        ]);
+        let pair_row = Term::ErrorResult {
+            errors: vec![wide_err],
+            result: Box::new(pair_ty_term),
+        };
+        let bool_row_ty = repr(&graph, &bool_row, true).unwrap();
+        let pair_row_ty = repr(&graph, &pair_row, true).unwrap();
+        let mut declarations = BTreeSet::new();
+        let mut fuel = 10_000;
+        let mut emitter = Emitter {
+            graph: &graph,
+            cleanup: None,
+            schedules: None,
+            resource_unwinds: vec![],
+            checked: true,
+            function: None,
+            function_instance: None,
+            symbol_prefix: "",
+            closure_body: None,
+            failure_result: None,
+            effects: vec![],
+            effect_resume: None,
+            capturing_resume: None,
+            native_return: None,
+            loop_destinations: Default::default(),
+            outlined_return: None,
+            outlined_loops: BTreeMap::new(),
+            outlined_outer_locals: BTreeSet::new(),
+            lambdas: &lambdas,
+            template_identities: &template_identities,
+            locals: BTreeMap::new(),
+            ssa_eligible: BTreeSet::new(),
+            ssa_locals: BTreeMap::new(),
+            nan_oblivious_locals: BTreeSet::new(),
+            unnormalized_float_node: None,
+            live: BTreeMap::new(),
+            temporaries: BTreeMap::new(),
+            temporary_live: BTreeMap::new(),
+            prepared: BTreeMap::new(),
+            receipt_paths: vec![],
+            pattern_orders: BTreeMap::new(),
+            temporary_fields: BTreeMap::new(),
+            loops: BTreeMap::new(),
+            prologue: String::new(),
+            body: String::new(),
+            emitted_effects: attributes::EmittedBodyEffects::default(),
+            has_control_escape: false,
+            has_normal_return: false,
+            unified_return: None,
+            use_fastcc_scalar: false,
+            scalar_promoted: None,
+            target_triple: None,
+            declarations: &mut declarations,
+            text_constants: &mut strings::TextConstants::default(),
+            attr_table: None,
+            bitvec_cache: None,
+            safety_contracts: None,
+            emit_assumes: true,
+            serial: 0,
+            terminated: false,
+            fuel: &mut fuel,
+        };
+        let packed_bool = emitter
+            .error_pack(
+                bool_row_ty.clone(),
+                0,
+                Value {
+                    ty: Ty::Bool,
+                    text: "true".into(),
+                },
+            )
+            .unwrap();
+        let unpacked_bool = emitter.error_payload(&packed_bool, 0).unwrap();
+        let pair_ty = Ty::Record(std::sync::Arc::new(vec![
+            Ty::Int(64, false),
+            Ty::Int(64, false),
+        ]));
+        let packed_pair = emitter
+            .error_pack(
+                pair_row_ty,
+                0,
+                Value {
+                    ty: pair_ty,
+                    text: "%p".into(),
+                },
+            )
+            .unwrap();
+        let unpacked_pair = emitter.error_payload(&packed_pair, 0).unwrap();
+        assert!(
+            !emitter.prologue.contains("alloca"),
+            "expected zero allocas for multi-word bool/pair error packing, got:\n{}",
+            emitter.prologue
+        );
+        assert!(
+            !emitter.body.contains("store i1"),
+            "expected no `store i1` SROA hazard, got:\n{}",
+            emitter.body
+        );
+        emitter.line(format!("ret i1 {}", unpacked_bool.text));
+        let ir = format!(
+            "define i1 @bool_roundtrip({} %p) {{\nentry:\n{}{}}}\n",
+            unpacked_pair.ty.llvm(),
+            emitter.prologue,
+            emitter.body
+        );
+        let toolchain = crate::host::Toolchain {
+            optimization: crate::host::OptimizationLevel::O3,
+            ..Default::default()
+        };
+        let optimized = toolchain.optimized_ir(&ir).unwrap();
+        assert!(optimized.contains("ret i1 true"), "{optimized}");
+    }
+
+    #[test]
+    fn unified_aggregate_return_scalarizes_error_result_across_inlining() {
+        let graph = iir::Package::default();
+        let lambdas = BTreeMap::new();
+        let template_identities = callables::TemplateIdentities::default();
+        let wide_err = Term::Record(vec![
+            ("tag".into(), Term::Primitive(P::U8)),
+            ("pos".into(), Term::Primitive(P::U64)),
+            ("extra".into(), Term::Primitive(P::U64)),
+        ]);
+        let row_term = Term::ErrorResult {
+            errors: vec![wide_err],
+            result: Box::new(Term::Primitive(P::Bool)),
+        };
+        let row_ty = repr(&graph, &row_term, true).unwrap();
+        let mut fuel = 10_000;
+        let mut declarations = BTreeSet::new();
+        let mut emitter = Emitter {
+            graph: &graph,
+            cleanup: None,
+            schedules: None,
+            resource_unwinds: vec![],
+            checked: false,
+            function: None,
+            function_instance: None,
+            symbol_prefix: "",
+            closure_body: None,
+            failure_result: None,
+            effects: vec![],
+            effect_resume: None,
+            capturing_resume: None,
+            native_return: None,
+            loop_destinations: Default::default(),
+            outlined_return: None,
+            outlined_loops: BTreeMap::new(),
+            outlined_outer_locals: BTreeSet::new(),
+            lambdas: &lambdas,
+            template_identities: &template_identities,
+            locals: BTreeMap::new(),
+            ssa_eligible: BTreeSet::new(),
+            ssa_locals: BTreeMap::new(),
+            nan_oblivious_locals: BTreeSet::new(),
+            unnormalized_float_node: None,
+            live: BTreeMap::new(),
+            temporaries: BTreeMap::new(),
+            temporary_live: BTreeMap::new(),
+            prepared: BTreeMap::new(),
+            receipt_paths: vec![],
+            pattern_orders: BTreeMap::new(),
+            temporary_fields: BTreeMap::new(),
+            loops: BTreeMap::new(),
+            prologue: String::new(),
+            body: String::new(),
+            emitted_effects: attributes::EmittedBodyEffects::default(),
+            has_control_escape: false,
+            has_normal_return: false,
+            unified_return: Some(control::UnifiedReturn::new(row_ty.clone())),
+            use_fastcc_scalar: false,
+            scalar_promoted: None,
+            target_triple: None,
+            declarations: &mut declarations,
+            text_constants: &mut strings::TextConstants::default(),
+            attr_table: None,
+            bitvec_cache: None,
+            safety_contracts: None,
+            emit_assumes: true,
+            serial: 0,
+            terminated: false,
+            fuel: &mut fuel,
+        };
+        emitter.line("br i1 %cond, label %err_bb, label %ok_bb");
+        emitter.label("err_bb");
+        let err_val = Value {
+            ty: row_ty.clone(),
+            text: "{ i8 1, [3 x i64] [i64 7, i64 0, i64 0] }".into(),
+        };
+        emitter.machine_return(&err_val, "null");
+        emitter.label("ok_bb");
+        let ok_val = emitter
+            .error_pack(
+                row_ty.clone(),
+                0,
+                Value {
+                    ty: Ty::Bool,
+                    text: "true".into(),
+                },
+            )
+            .unwrap();
+        emitter.machine_return(&ok_val, "null");
+        emitter.emit_unified_return_epilogue();
+        assert_eq!(
+            emitter.body.matches("ret ").count(),
+            1,
+            "expected a single unified ret instruction, got:\n{}",
+            emitter.body
+        );
+        let row_llvm = row_ty.llvm();
+        let ir = format!(
+            "declare void @dead_fallback()\n\
+             define internal fastcc {row_llvm} @callee(i1 %cond) {{\nentry:\n{}{}}}\n\
+             define i64 @caller(i1 %cond) {{\nentry:\n\
+               %r = call fastcc {row_llvm} @callee(i1 %cond)\n\
+               %tag = extractvalue {row_llvm} %r, 0\n\
+               %is_ok = icmp eq i8 %tag, 0\n\
+               br i1 %is_ok, label %ok, label %err\n\
+             ok:\n\
+               %w0 = extractvalue {row_llvm} %r, 1, 0\n\
+               %b = trunc i64 %w0 to i1\n\
+               br i1 %b, label %done, label %slow\n\
+             slow:\n\
+               call void @dead_fallback()\n\
+               ret i64 0\n\
+             done:\n\
+               ret i64 42\n\
+             err:\n\
+               %e0 = extractvalue {row_llvm} %r, 1, 0\n\
+               ret i64 %e0\n\
+             }}\n",
+            emitter.prologue, emitter.body
+        );
+        let toolchain = crate::host::Toolchain {
+            optimization: crate::host::OptimizationLevel::O3,
+            ..Default::default()
+        };
+        let optimized = toolchain.optimized_ir(&ir).unwrap();
+        assert!(
+            !optimized.contains("@dead_fallback"),
+            "expected unified return slot to let LLVM scalarize and eliminate dead branch, got:\n{optimized}"
+        );
+        assert!(
+            !optimized.contains("phi {"),
+            "expected no surviving aggregate PHI after inlining, got:\n{optimized}"
+        );
     }
 }

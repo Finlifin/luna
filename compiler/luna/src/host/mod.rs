@@ -303,11 +303,91 @@ pub(super) fn prepare_declaration_with_protocols_and_catalog(
     // `executable.graph` was already validated by `InstantiationSession::extend`
     // inside `prepare_checked_source_with_scratch`; `certify_iir_package` only
     // attaches behavior attributes that `Package::validate` does not inspect.
+    let attributes = resolve_generated_definition_attributes(&arc_package, &executable.graph);
     Ok(Prepared {
         executable,
-        attributes: arc_package.definition_attributes.clone(),
+        attributes,
         safety_contracts: arc_package.safety_contracts.clone(),
     })
+}
+
+const GENERATED_FUNCTION_PACKAGE: u64 = u64::MAX - 1;
+
+/// Propagate `DefinitionAttributes` from source template declarations (e.g.
+/// generic functions and methods containing `inline if` / `inline when` /
+/// `quote`) to their elaborated generated specializations
+/// (`declaration.package == u64::MAX - 1`), which share the exact source span
+/// of their originating template.
+fn resolve_generated_definition_attributes(
+    package: &Package,
+    graph: &iir::Package,
+) -> nir::program::DefinitionAttributes {
+    let nir::program::DefinitionAttributes::Frozen(existing) = &package.definition_attributes
+    else {
+        return package.definition_attributes.clone();
+    };
+    if existing.is_empty() {
+        return package.definition_attributes.clone();
+    }
+    let has_unresolved_generated = graph.functions.iter().any(|inst| {
+        let decl = inst.function.declaration;
+        decl.package == GENERATED_FUNCTION_PACKAGE && !existing.contains_key(&decl)
+    });
+    if !has_unresolved_generated {
+        return package.definition_attributes.clone();
+    }
+    let mut by_source: std::collections::BTreeMap<
+        nir::program::SourceRange,
+        Option<nir::DeclarationId>,
+    > = std::collections::BTreeMap::new();
+    let mut record = |source: nir::program::SourceRange, decl: nir::DeclarationId| {
+        if decl.package == GENERATED_FUNCTION_PACKAGE || !existing.contains_key(&decl) {
+            return;
+        }
+        by_source
+            .entry(source)
+            .and_modify(|slot| {
+                if *slot != Some(decl) {
+                    *slot = None;
+                }
+            })
+            .or_insert(Some(decl));
+    };
+    for id in &package.runtime_function_identities {
+        record(id.source, id.declaration);
+    }
+    for link in &package.open_function_identities {
+        record(link.source, link.declaration);
+    }
+    for link in &package.method_links {
+        record(link.source, link.declaration);
+    }
+    for f in &package.functions {
+        record(f.source, f.declaration);
+    }
+    if by_source.is_empty() {
+        return package.definition_attributes.clone();
+    }
+    let mut merged: Option<
+        std::collections::BTreeMap<nir::DeclarationId, std::sync::Arc<nir::Term>>,
+    > = None;
+    for inst in &graph.functions {
+        let decl = inst.function.declaration;
+        if decl.package != GENERATED_FUNCTION_PACKAGE || existing.contains_key(&decl) {
+            continue;
+        }
+        if let Some(Some(origin_decl)) = by_source.get(&inst.function.source)
+            && let Some(attr) = existing.get(origin_decl)
+        {
+            merged
+                .get_or_insert_with(|| (**existing).clone())
+                .insert(decl, std::sync::Arc::clone(attr));
+        }
+    }
+    match merged {
+        Some(map) => nir::program::DefinitionAttributes::Frozen(map.into()),
+        None => package.definition_attributes.clone(),
+    }
 }
 
 /// Lower exactly the graph/schedule pair produced by checked preparation.
@@ -482,6 +562,7 @@ fn llvm_ir_declaration_with_entry_mode_and_catalog(
     graph.validate(&mut validation_steps)?;
     let mut cert_fuel = steps.max(250_000).min(2_000_000);
     elaboration::verification::behavior::certify_iir_package(&mut graph, None, &mut cert_fuel);
+    let attributes = resolve_generated_definition_attributes(&package, &graph);
     llvm::emit_with_entry_mode_and_contracts(
         &graph,
         steps,
@@ -490,7 +571,7 @@ fn llvm_ir_declaration_with_entry_mode_and_catalog(
         None,
         &[],
         mode,
-        &package.definition_attributes,
+        &attributes,
         Some(&package.safety_contracts),
         emit_options,
     )
@@ -531,5 +612,104 @@ pub fn binary(ir: &str, toolchain: &Toolchain, output: BinaryOutput) -> Result<V
         BinaryOutput::Executable => executable(ir, toolchain),
         BinaryOutput::Object => object(ir, toolchain),
         BinaryOutput::Bitcode => bitcode(ir, toolchain),
+    }
+}
+
+#[cfg(test)]
+mod hotloop_host_tests {
+    use super::*;
+
+    #[test]
+    fn unannotated_i64_load_gets_target_datalayout_align8() {
+        let ir = "define i64 @read_qword(ptr %p) {\nentry:\n  %v = load i64, ptr %p\n  ret i64 %v\n}\n";
+        let toolchain = Toolchain {
+            optimization: OptimizationLevel::O0,
+            ..Default::default()
+        };
+        let optimized = toolchain.optimized_ir(ir).unwrap();
+        assert!(
+            optimized.contains("load i64, ptr %p, align 8"),
+            "expected 64-bit target datalayout align 8 on unannotated load i64, got:\n{optimized}"
+        );
+    }
+
+    #[test]
+    fn resolves_definition_attributes_for_generated_template_specializations() {
+        let mut package = Package::default();
+        let origin_decl = nir::DeclarationId {
+            package: 2,
+            local: 42,
+        };
+        let gen_decl = nir::DeclarationId {
+            package: GENERATED_FUNCTION_PACKAGE,
+            local: 7,
+        };
+        let span = nir::program::SourceRange {
+            start: 100,
+            end: 200,
+        };
+        package
+            .runtime_function_identities
+            .push(nir::program::RuntimeFunctionIdentity {
+                source: span,
+                declaration: origin_decl,
+                type_parameters: vec![],
+                signature: nir::Term::Function {
+                    parameters: vec![],
+                    result: Box::new(nir::Term::Primitive(nir::Primitive::Void)),
+                },
+                requirements: vec![],
+                capabilities: vec![],
+            });
+        let attr_val = std::sync::Arc::new(nir::Term::Bool(true));
+        let mut attrs_map = std::collections::BTreeMap::new();
+        attrs_map.insert(origin_decl, std::sync::Arc::clone(&attr_val));
+        package.definition_attributes = nir::program::DefinitionAttributes::Frozen(attrs_map.into());
+
+        let mut graph = iir::Package::default();
+        graph.functions.push(iir::FunctionInstance::new(
+            iir::InstanceKey {
+                declaration: gen_decl,
+                arguments: vec![].into(),
+            },
+            nir::program::Function {
+                interface: nir::program::FunctionDeclaration {
+                    source: span,
+                    phase: nir::program::FunctionPhase::Runtime,
+                    inline: false,
+                    pure: false,
+                    is_unsafe: false,
+                    preconditions: vec![],
+                    postconditions: vec![],
+                    outcomes: None,
+                    result_reachability: vec![],
+                    result_binding: None,
+                    result_type_binder: None,
+                    result_guarantees: vec![],
+                    entry_snapshots: vec![],
+                    capabilities: vec![],
+                    requirements: vec![],
+                    type_parameters: vec![],
+                    declaration: gen_decl,
+                    name: "gen_helper".into(),
+                    signature: nir::Term::Function {
+                        parameters: vec![],
+                        result: Box::new(nir::Term::Primitive(nir::Primitive::Void)),
+                    },
+                    parameters: vec![],
+                    env_parameters: vec![],
+                    defaults: vec![],
+                },
+                body: nir::program::Expr {
+                    source: span,
+                    ty: nir::Term::Primitive(nir::Primitive::Void),
+                    kind: nir::program::ExprKind::Unit,
+                },
+                runtime_deliveries: std::collections::BTreeMap::new(),
+            },
+        ));
+
+        let resolved = resolve_generated_definition_attributes(&package, &graph);
+        assert_eq!(resolved.lookup(gen_decl).unwrap(), Some(attr_val.as_ref()));
     }
 }

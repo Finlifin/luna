@@ -468,11 +468,12 @@ impl Emitter<'_> {
             EnumRepr::TaggedUnion {
                 tag_bits,
                 payload_size,
+                payload_align,
                 fields: all_fields,
-                ..
             } => {
                 let tag_bits = *tag_bits;
                 let payload_size = *payload_size;
+                let payload_align = *payload_align;
                 let payload = all_fields
                     .get(index)
                     .ok_or("host enum payload layout missing")?
@@ -511,6 +512,17 @@ impl Emitter<'_> {
                     self.finish_prepared_construction(source)?;
                     return Ok(result);
                 }
+                if let Some(packed) = self.try_ssa_union_pack_fields(
+                    &ty,
+                    tag_bits,
+                    index,
+                    payload_size,
+                    payload_align,
+                    &evaluated,
+                ) {
+                    self.finish_prepared_construction(source)?;
+                    return Ok(packed);
+                }
                 let slot = self.slot(ty.clone());
                 self.store(
                     &slot,
@@ -522,7 +534,7 @@ impl Emitter<'_> {
                 let tag_ptr = self.instruction(
                     Ty::Pointer,
                     format!(
-                        "getelementptr {}, ptr {}, i32 0, i32 0",
+                        "getelementptr inbounds {}, ptr {}, i32 0, i32 0",
                         ty.llvm(),
                         slot.pointer
                     ),
@@ -531,7 +543,7 @@ impl Emitter<'_> {
                 let payload_ptr = self.instruction(
                     Ty::Pointer,
                     format!(
-                        "getelementptr {}, ptr {}, i32 0, i32 1",
+                        "getelementptr inbounds {}, ptr {}, i32 0, i32 1",
                         ty.llvm(),
                         slot.pointer
                     ),
@@ -543,7 +555,7 @@ impl Emitter<'_> {
                     let field_ptr = self.instruction(
                         Ty::Pointer,
                         format!(
-                            "getelementptr {variant_llvm}, ptr {}, i32 0, i32 {field_index}",
+                            "getelementptr inbounds {variant_llvm}, ptr {}, i32 0, i32 {field_index}",
                             payload_ptr.text
                         ),
                     );
@@ -552,7 +564,7 @@ impl Emitter<'_> {
                         field_ptr.text,
                         matches!(value.ty, Ty::PackedRecord(_)).then_some(1),
                     );
-                    self.store(&field_slot, value)?;
+                    self.store_union_payload(&field_slot, value)?;
                 }
                 self.finish_prepared_construction(source)?;
                 Ok(self.load(&slot))
@@ -683,12 +695,15 @@ impl Emitter<'_> {
             }
             EnumRepr::TaggedUnion {
                 payload_size,
+                payload_align,
                 fields: all_fields,
                 ..
             } => {
-                let ty = all_fields
+                let variant_fields = all_fields
                     .get(index)
-                    .and_then(|fields| fields.get(field))
+                    .ok_or("host enum field index out of range")?;
+                let ty = variant_fields
+                    .get(field)
                     .cloned()
                     .ok_or("host enum field index out of range")?;
                 if ty == Ty::Unit {
@@ -700,6 +715,15 @@ impl Emitter<'_> {
                         text: "zeroinitializer".into(),
                     });
                 }
+                if let Some(unpacked) = self.try_ssa_union_unpack_variant_field(
+                    value,
+                    *payload_size,
+                    *payload_align,
+                    variant_fields,
+                    field,
+                ) {
+                    return Ok(unpacked);
+                }
                 let variant_llvm = layout
                     .variant_record_ty(index)
                     .ok_or("host enum payload layout missing")?
@@ -709,7 +733,7 @@ impl Emitter<'_> {
                 let payload_ptr = self.instruction(
                     Ty::Pointer,
                     format!(
-                        "getelementptr {}, ptr {}, i32 0, i32 1",
+                        "getelementptr inbounds {}, ptr {}, i32 0, i32 1",
                         value.ty.llvm(),
                         slot.pointer
                     ),
@@ -717,7 +741,7 @@ impl Emitter<'_> {
                 let field_ptr = self.instruction(
                     Ty::Pointer,
                     format!(
-                        "getelementptr {variant_llvm}, ptr {}, i32 0, i32 {field}",
+                        "getelementptr inbounds {variant_llvm}, ptr {}, i32 0, i32 {field}",
                         payload_ptr.text
                     ),
                 );
@@ -1981,6 +2005,8 @@ mod tests {
             locals: BTreeMap::new(),
             ssa_eligible: BTreeSet::new(),
             ssa_locals: BTreeMap::new(),
+            nan_oblivious_locals: BTreeSet::new(),
+            unnormalized_float_node: None,
             live: BTreeMap::new(),
             temporaries: BTreeMap::new(),
             temporary_live: BTreeMap::new(),
@@ -1993,6 +2019,8 @@ mod tests {
             body: String::new(),
             emitted_effects: attributes::EmittedBodyEffects::default(),
             has_control_escape: false,
+            has_normal_return: false,
+            unified_return: None,
             use_fastcc_scalar: false,
             scalar_promoted: None,
             target_triple: None,
@@ -2236,6 +2264,8 @@ mod tests {
             locals: BTreeMap::new(),
             ssa_eligible: BTreeSet::new(),
             ssa_locals: BTreeMap::new(),
+            nan_oblivious_locals: BTreeSet::new(),
+            unnormalized_float_node: None,
             live: BTreeMap::new(),
             temporaries: BTreeMap::new(),
             temporary_live: BTreeMap::new(),
@@ -2248,6 +2278,8 @@ mod tests {
             body: String::new(),
             emitted_effects: attributes::EmittedBodyEffects::default(),
             has_control_escape: false,
+            has_normal_return: false,
+            unified_return: None,
             use_fastcc_scalar: false,
             scalar_promoted: None,
             target_triple: None,
@@ -2504,6 +2536,8 @@ mod tests {
             locals: BTreeMap::new(),
             ssa_eligible: BTreeSet::new(),
             ssa_locals: BTreeMap::new(),
+            nan_oblivious_locals: BTreeSet::new(),
+            unnormalized_float_node: None,
             live: BTreeMap::new(),
             temporaries: BTreeMap::new(),
             temporary_live: BTreeMap::new(),
@@ -2516,6 +2550,8 @@ mod tests {
             body: String::new(),
             emitted_effects: attributes::EmittedBodyEffects::default(),
             has_control_escape: false,
+            has_normal_return: false,
+            unified_return: None,
             use_fastcc_scalar: false,
             scalar_promoted: None,
             target_triple: None,
