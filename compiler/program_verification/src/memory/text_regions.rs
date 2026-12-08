@@ -101,6 +101,14 @@ impl Regions {
     fn new() -> Self {
         Self::default()
     }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.text.is_empty()
+            && self.code.is_empty()
+            && self.places.is_empty()
+            && self.variants.is_empty()
+    }
 }
 
 impl std::ops::Deref for Regions {
@@ -557,8 +565,9 @@ fn index_code_expression(
             }
             if matches!(
                 &value.kind,
-                K::Closure { .. } | K::Function(_) | K::FunctionInstance { .. } | K::Local(_)
-            ) {
+                K::Closure { .. } | K::Function(_) | K::FunctionInstance { .. }
+            ) || (matches!(&value.kind, K::Local(_)) && !matches!(&value.ty, Term::Primitive(_)))
+            {
                 nir::visit::expression(value, fuel, |_, _| Ok(()))?;
                 definitions.insert(*binding, CodeValue::new((**value).clone()));
             }
@@ -661,6 +670,16 @@ fn join_locals(
         let value = source
             .get(binding)
             .ok_or("text loop lost an outer binding")?;
+        if value.is_empty() {
+            if let Some(existing) = target.get_mut(binding) {
+                if !existing.variants.is_empty() {
+                    merge_variants(&mut existing.variants, VariantTags::new(), fuel)?;
+                }
+            } else {
+                target.insert(*binding, Regions::new());
+            }
+            continue;
+        }
         charge_regions(value, fuel)?;
         let mut joined = target.remove(binding);
         merge(&mut joined, Some(value.clone()), fuel)?;
@@ -759,6 +778,9 @@ fn charge_callback(code: &CallbackKey, fuel: &mut usize) -> Result<(), String> {
 }
 
 fn charge_regions(regions: &Regions, fuel: &mut usize) -> Result<(), String> {
+    if regions.is_empty() {
+        return Ok(());
+    }
     for (path, place) in &regions.places {
         charge(fuel, path.len().saturating_add(1))?;
         if let Some(targets) = place {
@@ -901,6 +923,9 @@ fn merge_variants(
     source: VariantTags,
     fuel: &mut usize,
 ) -> Result<(), String> {
+    if target.is_empty() && source.is_empty() {
+        return Ok(());
+    }
     let target_snapshot = target.clone();
     let mut joined = VariantTags::new();
     for (path, mut tags) in std::mem::take(target) {
@@ -933,9 +958,16 @@ fn merge_variants(
 }
 
 fn extend_disjoint(target: &mut Regions, source: Regions, fuel: &mut usize) -> Result<(), String> {
+    if source.is_empty() {
+        return Ok(());
+    }
     charge_regions(&source, fuel)?;
-    merge_known(&mut target.code, source.code, fuel)?;
-    merge_places(&mut target.places, source.places);
+    if !source.code.is_empty() {
+        merge_known(&mut target.code, source.code, fuel)?;
+    }
+    if !source.places.is_empty() {
+        merge_places(&mut target.places, source.places);
+    }
     for (path, origins) in source.text {
         target.text.entry(path).or_default().extend(origins);
     }
@@ -953,13 +985,27 @@ fn merge(
     let Some(source) = source else {
         return Ok(());
     };
+    if source.is_empty() {
+        if let Some(target) = target.as_mut() {
+            if !target.variants.is_empty() {
+                merge_variants(&mut target.variants, VariantTags::new(), fuel)?;
+            }
+        } else {
+            *target = Some(source);
+        }
+        return Ok(());
+    }
     charge_regions(&source, fuel)?;
     let Some(target) = target.as_mut() else {
         *target = Some(source);
         return Ok(());
     };
-    merge_known(&mut target.code, source.code, fuel)?;
-    merge_places(&mut target.places, source.places);
+    if !source.code.is_empty() {
+        merge_known(&mut target.code, source.code, fuel)?;
+    }
+    if !source.places.is_empty() {
+        merge_places(&mut target.places, source.places);
+    }
     for (path, origins) in source.text {
         target.text.entry(path).or_default().extend(origins);
     }
@@ -968,6 +1014,9 @@ fn merge(
 }
 
 fn project(regions: Regions, prefix: &[usize], fuel: &mut usize) -> Result<Regions, String> {
+    if regions.is_empty() {
+        return Ok(regions);
+    }
     charge_regions(&regions, fuel)?;
     Ok(Regions {
         places: regions
@@ -1002,6 +1051,9 @@ fn project(regions: Regions, prefix: &[usize], fuel: &mut usize) -> Result<Regio
 }
 
 fn prefix(regions: Regions, prefix: &[usize], fuel: &mut usize) -> Result<Regions, String> {
+    if regions.is_empty() {
+        return Ok(regions);
+    }
     charge_regions(&regions, fuel)?;
     let mut output = Regions::new();
     for (path, value) in regions.places {
@@ -1048,7 +1100,7 @@ pub fn infer_text_regions(
 /// bounded work from `fuel` so exhausted budgets fail closed.
 #[derive(Default)]
 pub struct TextRegionCache {
-    summaries: BTreeMap<OrderedInstanceKey, Summary>,
+    summaries: std::collections::HashMap<iir::InstanceKey, Summary>,
 }
 
 impl TextRegionCache {
@@ -1335,7 +1387,7 @@ fn infer_text_regions_internal<'a>(
         local_callables: BTreeMap::new(),
         closed_closures: vec![],
         storage_entries: vec![],
-        storage_index: BTreeMap::new(),
+        storage_index: std::collections::HashMap::new(),
         storage_pending: VecDeque::new(),
         storage_scheduled: BTreeSet::new(),
         storage_dependents: BTreeMap::new(),
@@ -1348,6 +1400,7 @@ fn infer_text_regions_internal<'a>(
         readonly_storage: None,
         parameter_ids: vec![],
         changed_callables: BTreeSet::new(),
+        indexed_callables_cache: std::collections::HashMap::new(),
         pending: VecDeque::new(),
         scheduled: BTreeSet::new(),
         dependents: BTreeMap::new(),
@@ -1355,7 +1408,7 @@ fn infer_text_regions_internal<'a>(
         reads: vec![],
         loops: vec![],
         exits: vec![],
-        cache: BTreeMap::new(),
+        cache: std::collections::HashMap::new(),
         methods,
         layout_cache: layout_cache.map_or_else(Default::default, TypeLayoutCacheStorage::Borrowed),
         external_cache: text_cache.map_or_else(Default::default, TextRegionCacheStorage::Borrowed),
@@ -1390,7 +1443,7 @@ pub(crate) fn verify_handler_arm_text_regions(
         local_callables: BTreeMap::new(),
         closed_closures: vec![],
         storage_entries: vec![],
-        storage_index: BTreeMap::new(),
+        storage_index: std::collections::HashMap::new(),
         storage_pending: VecDeque::new(),
         storage_scheduled: BTreeSet::new(),
         storage_dependents: BTreeMap::new(),
@@ -1403,6 +1456,7 @@ pub(crate) fn verify_handler_arm_text_regions(
         readonly_storage: None,
         parameter_ids: vec![],
         changed_callables: BTreeSet::new(),
+        indexed_callables_cache: std::collections::HashMap::new(),
         pending: VecDeque::new(),
         scheduled: BTreeSet::new(),
         dependents: BTreeMap::new(),
@@ -1410,7 +1464,7 @@ pub(crate) fn verify_handler_arm_text_regions(
         reads: vec![],
         loops: vec![],
         exits: vec![],
-        cache: BTreeMap::new(),
+        cache: std::collections::HashMap::new(),
         methods: &mut methods,
         layout_cache: TypeLayoutCacheStorage::default(),
         external_cache: TextRegionCacheStorage::default(),
@@ -1490,7 +1544,7 @@ struct Query<'a, 'd, 'm, 'f, 'l, 'c> {
     local_callables: BTreeMap<LocalId, CodeValue>,
     closed_closures: Vec<ClosedClosure>,
     storage_entries: Vec<StorageEntry>,
-    storage_index: BTreeMap<StorageKey, usize>,
+    storage_index: std::collections::HashMap<StorageKey, usize>,
     storage_pending: VecDeque<usize>,
     storage_scheduled: BTreeSet<usize>,
     storage_dependents: BTreeMap<usize, BTreeSet<usize>>,
@@ -1503,6 +1557,8 @@ struct Query<'a, 'd, 'm, 'f, 'l, 'c> {
     readonly_storage: Option<ReadonlyStorage>,
     parameter_ids: Vec<LocalId>,
     changed_callables: BTreeSet<LocalId>,
+    indexed_callables_cache:
+        std::collections::HashMap<usize, (BTreeMap<LocalId, CodeValue>, BTreeSet<LocalId>)>,
     pending: VecDeque<SummaryKey>,
     scheduled: BTreeSet<SummaryKey>,
     dependents: BTreeMap<SummaryKey, Vec<SummaryKey>>,
@@ -1510,7 +1566,7 @@ struct Query<'a, 'd, 'm, 'f, 'l, 'c> {
     reads: Vec<BTreeSet<TextRegionOrigin>>,
     loops: Vec<LoopRegions>,
     exits: Vec<Option<ExitRegions>>,
-    cache: BTreeMap<SummaryKey, Summary>,
+    cache: std::collections::HashMap<SummaryKey, Summary>,
     methods: &'m mut MethodCallees,
     layout_cache: TypeLayoutCacheStorage<'l>,
     external_cache: TextRegionCacheStorage<'c>,
@@ -1887,14 +1943,33 @@ impl Query<'_, '_, '_, '_, '_, '_> {
         }
     }
 
-    fn index_local_callables(&mut self, body: &Function) -> Result<(), String> {
+    fn index_local_callables(&mut self, body: &std::borrow::Cow<'_, Function>) -> Result<(), String> {
+        let cache_key = match body {
+            std::borrow::Cow::Borrowed(ptr) => Some((*ptr) as *const Function as usize),
+            std::borrow::Cow::Owned(_) => None,
+        };
+        if let Some(key) = cache_key
+            && let Some((definitions, changed)) = self.indexed_callables_cache.get(&key)
+        {
+            charge(
+                self.fuel,
+                definitions.len().saturating_add(changed.len()).saturating_add(1),
+            )?;
+            self.local_callables = definitions.clone();
+            self.changed_callables = changed.clone();
+            return Ok(());
+        }
         let mut definitions = BTreeMap::new();
         let mut seen: BTreeSet<_> = body.parameters.iter().copied().collect();
         let mut changed = BTreeSet::new();
-        nir::visit::expressions(body, self.fuel, |expr, fuel| {
+        nir::visit::expressions(body.as_ref(), self.fuel, |expr, fuel| {
             index_code_expression(expr, fuel, &mut definitions, &mut seen, &mut changed)
         })?;
         definitions.retain(|binding, _| !changed.contains(binding));
+        if let Some(key) = cache_key {
+            self.indexed_callables_cache
+                .insert(key, (definitions.clone(), changed.clone()));
+        }
         self.local_callables = definitions;
         self.changed_callables = changed;
         Ok(())
@@ -2213,10 +2288,10 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                 .external_cache
                 .as_ref()
                 .summaries
-                .get(&OrderedInstanceKey(iir::InstanceKey {
+                .get(&iir::InstanceKey {
                     declaration,
                     arguments: arguments.to_vec().into(),
-                }))
+                })
         {
             charge(self.fuel, arguments.len().saturating_add(1))?;
             if let Some(returned) = &summary.returned {
@@ -2254,7 +2329,7 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                 {
                     cache
                         .summaries
-                        .entry(OrderedInstanceKey(key.instance.clone()))
+                        .entry(key.instance.clone())
                         .or_insert_with(|| summary.clone());
                 }
             }
@@ -2307,10 +2382,10 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                 .external_cache
                 .as_ref()
                 .summaries
-                .get(&OrderedInstanceKey(iir::InstanceKey {
+                .get(&iir::InstanceKey {
                     declaration,
                     arguments: arguments.to_vec().into(),
-                }))
+                })
         {
             charge(self.fuel, arguments.len().saturating_add(1))?;
             if let Some(returned) = &summary.returned {
@@ -5204,7 +5279,7 @@ mod tests {
             local_callables: BTreeMap::new(),
             closed_closures: vec![],
             storage_entries: vec![],
-            storage_index: BTreeMap::new(),
+            storage_index: std::collections::HashMap::new(),
             storage_pending: VecDeque::new(),
             storage_scheduled: BTreeSet::new(),
             storage_dependents: BTreeMap::new(),
@@ -5217,6 +5292,7 @@ mod tests {
             readonly_storage: None,
             parameter_ids: vec![],
             changed_callables: BTreeSet::new(),
+            indexed_callables_cache: std::collections::HashMap::new(),
             pending: VecDeque::new(),
             scheduled: BTreeSet::new(),
             dependents: BTreeMap::new(),
@@ -5224,7 +5300,7 @@ mod tests {
             reads: vec![BTreeSet::new()],
             loops: vec![],
             exits: vec![],
-            cache: BTreeMap::new(),
+            cache: std::collections::HashMap::new(),
             methods: &mut methods,
             layout_cache: TypeLayoutCacheStorage::default(),
             external_cache: TextRegionCacheStorage::default(),

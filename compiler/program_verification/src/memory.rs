@@ -9995,22 +9995,80 @@ struct CachedSummary {
 /// inference attempts never enter this cache.
 #[derive(Clone, Default)]
 pub struct SummaryCache {
-    summaries: BTreeMap<(TextProvenance, OrderedInstanceKey), CachedSummary>,
+    base: Option<std::sync::Arc<std::collections::HashMap<(TextProvenance, iir::InstanceKey), CachedSummary>>>,
+    summaries: std::collections::HashMap<(TextProvenance, iir::InstanceKey), CachedSummary>,
 }
 
 impl SummaryCache {
-    pub fn merge_from(&mut self, other: Self) {
-        for (key, entry) in other.summaries {
+    /// Compact local entries into the shared immutable base so parallel workers
+    /// can fork in O(1) via `Arc::clone` without cloning any map entries.
+    pub fn freeze_base(&mut self) {
+        if self.summaries.is_empty() {
+            return;
+        }
+        let base = self
+            .base
+            .get_or_insert_with(|| std::sync::Arc::new(std::collections::HashMap::new()));
+        let map = std::sync::Arc::make_mut(base);
+        map.reserve(self.summaries.len());
+        for (k, v) in self.summaries.drain() {
+            map.insert(k, v);
+        }
+    }
+
+    /// O(1) worker fork sharing the immutable base with an empty local delta map.
+    pub fn fork_for_worker(&self) -> Self {
+        Self {
+            base: self.base.clone(),
+            summaries: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Merge only the worker's newly computed local delta entries.
+    pub fn merge_delta(&mut self, other: Self) {
+        let Self { base, summaries } = other;
+        drop(base);
+        for (key, entry) in summaries {
             self.summaries.entry(key).or_insert(entry);
         }
     }
+
+    pub fn merge_from(&mut self, other: Self) {
+        let Self { base, summaries } = other;
+        if let Some(other_base) = base {
+            let same_base = self
+                .base
+                .as_ref()
+                .is_some_and(|mine| std::sync::Arc::ptr_eq(mine, &other_base));
+            if !same_base {
+                for (key, entry) in other_base.iter() {
+                    if !self.contains_key(key) {
+                        self.summaries.insert(key.clone(), entry.clone());
+                    }
+                }
+            }
+        }
+        for (key, entry) in summaries {
+            if !self.contains_key(&key) {
+                self.summaries.insert(key, entry);
+            }
+        }
+    }
+
+    fn contains_key(&self, key: &(TextProvenance, iir::InstanceKey)) -> bool {
+        self.summaries.contains_key(key)
+            || self.base.as_ref().is_some_and(|b| b.contains_key(key))
+    }
+
     pub fn get(
         &self,
         provenance: TextProvenance,
         key: &iir::InstanceKey,
     ) -> Option<&std::sync::Arc<Summary>> {
+        let lookup = (provenance, key.clone());
         self.summaries
-            .get(&(provenance, OrderedInstanceKey(key.clone())))
+            .get(&lookup)
+            .or_else(|| self.base.as_ref().and_then(|b| b.get(&lookup)))
             .map(|entry| &entry.summary)
     }
 
@@ -10022,8 +10080,10 @@ impl SummaryCache {
         &std::sync::Arc<Summary>,
         &std::sync::Arc<BTreeSet<OrderedInstanceKey>>,
     )> {
+        let lookup = (provenance, key.clone());
         self.summaries
-            .get(&(provenance, OrderedInstanceKey(key.clone())))
+            .get(&lookup)
+            .or_else(|| self.base.as_ref().and_then(|b| b.get(&lookup)))
             .map(|entry| (&entry.summary, &entry.dependencies))
     }
 
@@ -10045,7 +10105,7 @@ impl SummaryCache {
         dependencies: std::sync::Arc<BTreeSet<OrderedInstanceKey>>,
     ) {
         self.summaries.insert(
-            (provenance, OrderedInstanceKey(key)),
+            (provenance, key),
             CachedSummary {
                 summary,
                 dependencies,
@@ -10058,24 +10118,29 @@ impl SummaryCache {
         if changed.is_empty() {
             return;
         }
-        self.summaries.retain(|(_, key), entry| {
-            !changed.contains(&key.0)
+        let keep = |(_, key): &(TextProvenance, iir::InstanceKey), entry: &mut CachedSummary| {
+            !changed.contains(key)
                 && !entry
                     .dependencies
                     .iter()
                     .any(|dep| changed.contains(&dep.0))
-        });
+        };
+        self.summaries.retain(keep);
+        if let Some(base) = self.base.as_mut() {
+            std::sync::Arc::make_mut(base).retain(keep);
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.summaries.len()
+        self.base.as_ref().map_or(0, |b| b.len()) + self.summaries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.summaries.is_empty()
+        self.summaries.is_empty() && self.base.as_ref().is_none_or(|b| b.is_empty())
     }
 
     pub fn clear(&mut self) {
+        self.base = None;
         self.summaries.clear();
     }
 }

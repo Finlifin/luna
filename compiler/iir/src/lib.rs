@@ -18,7 +18,7 @@ pub mod template_storage;
 pub mod visit;
 
 use nir::program::{DispatchInstance, Function};
-use nir::{DeclarationId, OrderedTerm, RuntimeId, Term};
+use nir::{DeclarationId, RuntimeId, Term};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -710,7 +710,7 @@ impl Package {
             }
         }
         let mut validated_types = std::collections::HashSet::<Term>::new();
-        let mut validated_closed_storage = BTreeSet::<OrderedTerm>::new();
+        let mut validated_closed_storage = std::collections::HashSet::<Term>::new();
         for identity in &self.callable_identities {
             let signature = identity.closed_signature()?;
             if !matches!(signature.callable_signature(), Term::Function { .. }) {
@@ -984,8 +984,7 @@ impl Package {
         }
         for static_def in &self.statics {
             self.validate_type_cached(&links, &mut validated_types, &static_def.ty, fuel)?;
-            let ordered_ty = OrderedTerm(static_def.ty.clone());
-            if validated_closed_storage.contains(&ordered_ty) {
+            if validated_closed_storage.contains(&static_def.ty) {
                 *fuel = fuel
                     .checked_sub(1)
                     .ok_or("storage inspection budget exhausted")?;
@@ -1003,7 +1002,7 @@ impl Package {
                         nir::surface_fmt::fmt_decl(static_def.declaration, &names)
                     )
                 })?;
-                validated_closed_storage.insert(ordered_ty);
+                validated_closed_storage.insert(static_def.ty.clone());
             }
             if let Some(init) = &static_def.initializer {
                 if init.ty != static_def.ty {
@@ -1054,8 +1053,7 @@ impl Package {
                 return Err("unsafe entry requires an explicit safe wrapper".into());
             }
             if instance.function.phase == nir::program::FunctionPhase::Runtime {
-                let ordered_signature = OrderedTerm(instance.function.signature.clone());
-                if validated_closed_storage.contains(&ordered_signature) {
+                if validated_closed_storage.contains(&instance.function.signature) {
                     *fuel = fuel
                         .checked_sub(1)
                         .ok_or("storage inspection budget exhausted")?;
@@ -1073,7 +1071,7 @@ impl Package {
                             fmt_instance_key(&instance.key, &names)
                         )
                     })?;
-                    validated_closed_storage.insert(ordered_signature);
+                    validated_closed_storage.insert(instance.function.signature.clone());
                 }
             }
 

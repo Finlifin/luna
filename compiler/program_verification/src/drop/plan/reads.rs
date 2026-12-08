@@ -317,7 +317,11 @@ impl CleanupSession<'_, '_> {
         fuel: &mut usize,
     ) -> Result<Option<CleanupReadFootprint>, String> {
         memory::bound_type(ty, fuel)?;
-        if let Some(cached) = self.read_footprints.get(ty) {
+        if let Some(cached) = self
+            .read_footprints
+            .get(ty)
+            .or_else(|| self.cache_base.as_ref().and_then(|b| b.read_footprints.get(ty)))
+        {
             if let Some(footprint) = cached {
                 footprint.charge_copy(fuel)?;
                 return Ok(Some(footprint.clone()));

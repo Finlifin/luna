@@ -75,6 +75,34 @@ pub(crate) fn is_external_raw_place(id: PlaceId) -> bool {
     id.owner == u64::MAX - 7
 }
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static OUTER_PARALLEL_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Guard marking that an outer parallel pool is already saturating CPU cores so
+/// inner verification passes run sequentially instead of oversubscribing threads.
+pub struct OuterParallelGuard;
+
+impl Drop for OuterParallelGuard {
+    fn drop(&mut self) {
+        OUTER_PARALLEL_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub fn enter_outer_parallel_scope() -> OuterParallelGuard {
+    OUTER_PARALLEL_WORKERS.fetch_add(1, Ordering::AcqRel);
+    OuterParallelGuard
+}
+
+pub(crate) fn default_parallel_jobs() -> usize {
+    if OUTER_PARALLEL_WORKERS.load(Ordering::Acquire) > 0 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(16)
+}
+
 use type_resolution::{associated, capabilities, implementation, ptc};
 
 pub use declarations::{PackageLookupIndexes, RuntimeInstanceIndex};
@@ -100,9 +128,7 @@ impl SessionCaches {
     /// on immutable declarations and bodies unless new instances arrive.
     pub fn retain_unaffected(&mut self, changed: &std::collections::HashSet<iir::InstanceKey>) {
         self.summaries.retain_unaffected(changed);
-        if !changed.is_empty() {
-            self.return_results.clear();
-        }
+        self.return_results.retain_unaffected(changed);
     }
 
     /// Reset caches that inspect materialized `runtime_instances` after the
@@ -120,27 +146,38 @@ impl SessionCaches {
         self.summaries.merge_from(other);
     }
 
+    /// Compact all local cache entries into shared immutable `Arc` bases so
+    /// parallel workers fork in O(1) without deep-cloning hash maps.
+    pub fn freeze_for_workers(&mut self) {
+        self.summaries.freeze_base();
+        self.layouts.freeze_base();
+        self.move_layouts.freeze_base();
+        self.ownership_shapes.freeze_base();
+        self.return_results.freeze_base();
+        self.rejection.freeze_base();
+    }
+
     pub fn clone_for_worker(&self) -> Self {
         Self {
-            summaries: self.summaries.clone(),
-            layouts: self.layouts.clone(),
-            move_layouts: self.move_layouts.clone(),
-            ownership_shapes: self.ownership_shapes.clone(),
+            summaries: self.summaries.fork_for_worker(),
+            layouts: self.layouts.fork_for_worker(),
+            move_layouts: self.move_layouts.fork_for_worker(),
+            ownership_shapes: self.ownership_shapes.fork_for_worker(),
             text_regions: Default::default(),
-            return_results: self.return_results.clone(),
-            rejection: self.rejection.clone(),
+            return_results: self.return_results.fork_for_worker(),
+            rejection: self.rejection.fork_for_worker(),
             package_indexes: self.package_indexes.clone(),
             global_const_globals: self.global_const_globals.clone(),
         }
     }
 
     pub fn merge_worker_caches(&mut self, other: Self) {
-        self.summaries.merge_from(other.summaries);
-        self.layouts.merge_from(other.layouts);
-        self.move_layouts.merge_from(other.move_layouts);
-        self.ownership_shapes.merge_from(other.ownership_shapes);
-        self.return_results.merge_from(other.return_results);
-        self.rejection.merge_from(other.rejection);
+        self.summaries.merge_delta(other.summaries);
+        self.layouts.merge_delta(other.layouts);
+        self.move_layouts.merge_delta(other.move_layouts);
+        self.ownership_shapes.merge_delta(other.ownership_shapes);
+        self.return_results.merge_delta(other.return_results);
+        self.rejection.merge_delta(other.rejection);
         if self.global_const_globals.is_none() {
             self.global_const_globals = other.global_const_globals;
         }

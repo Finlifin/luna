@@ -1590,6 +1590,7 @@ pub struct Report {
     pub cleanup_call_accesses: Vec<(super::memory::Access, BTreeSet<Place>)>,
     pub incomplete: Vec<IncompleteCleanup>,
     pub cleanups: Vec<Cleanup>,
+    pub(crate) return_cycle_hit: bool,
     /// Successful returns only; closure calls join these continuation states.
     pub exits: Vec<State>,
     /// Known result definition per successful exit; None is unknown/non-callable.
@@ -2587,23 +2588,100 @@ impl CachedReturnResult {
 
 #[derive(Clone, Default)]
 pub(crate) struct ReturnResultCache {
+    base: Option<std::sync::Arc<std::collections::HashMap<ReturnResultKey, CachedReturnResult>>>,
     entries: std::collections::HashMap<ReturnResultKey, CachedReturnResult>,
 }
 
 impl ReturnResultCache {
+    pub(crate) fn freeze_base(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let base = self
+            .base
+            .get_or_insert_with(|| std::sync::Arc::new(std::collections::HashMap::new()));
+        let map = std::sync::Arc::make_mut(base);
+        map.reserve(self.entries.len());
+        for (k, v) in self.entries.drain() {
+            map.insert(k, v);
+        }
+    }
+
+    pub(crate) fn fork_for_worker(&self) -> Self {
+        Self {
+            base: self.base.clone(),
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    pub(crate) fn merge_delta(&mut self, other: Self) {
+        let Self { base, entries } = other;
+        drop(base);
+        for (k, v) in entries {
+            self.entries.entry(k).or_insert(v);
+        }
+    }
+
+    fn get(&self, key: &ReturnResultKey) -> Option<&CachedReturnResult> {
+        self.entries
+            .get(key)
+            .or_else(|| self.base.as_ref().and_then(|b| b.get(key)))
+    }
+
     pub(crate) fn clear(&mut self) {
+        self.base = None;
         self.entries.clear();
     }
 
+    pub(crate) fn retain_unaffected(&mut self, changed: &std::collections::HashSet<iir::InstanceKey>) {
+        if changed.is_empty() {
+            return;
+        }
+        let is_changed = |k: &ReturnResultKey| {
+            changed.contains(&iir::InstanceKey {
+                declaration: k.declaration,
+                arguments: k.arguments.clone().into(),
+            })
+        };
+        if let Some(base) = self.base.take() {
+            let mut filtered = std::collections::HashMap::with_capacity(base.len());
+            for (k, v) in base.iter() {
+                if !is_changed(k) {
+                    filtered.insert(k.clone(), v.clone());
+                }
+            }
+            if !filtered.is_empty() {
+                self.base = Some(std::sync::Arc::new(filtered));
+            }
+        }
+        self.entries.retain(|k, _| !is_changed(k));
+    }
+
     pub(crate) fn merge_from(&mut self, other: Self) {
-        for (k, v) in other.entries {
-            self.entries.entry(k).or_insert(v);
+        let Self { base, entries } = other;
+        if let Some(other_base) = base {
+            let same = self
+                .base
+                .as_ref()
+                .is_some_and(|mine| std::sync::Arc::ptr_eq(mine, &other_base));
+            if !same {
+                for (k, v) in other_base.iter() {
+                    if self.get(k).is_none() {
+                        self.entries.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        for (k, v) in entries {
+            if self.get(&k).is_none() {
+                self.entries.insert(k, v);
+            }
         }
     }
 
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.base.as_ref().is_none_or(|b| b.is_empty())
     }
 }
 
@@ -2625,13 +2703,65 @@ impl ReturnResultCacheStorage<'_> {
 /// limits and deducting bounded budget on cache hits while never caching errors.
 #[derive(Clone, Default)]
 pub struct OwnershipShapeCache {
+    base: Option<std::sync::Arc<std::collections::HashMap<Term, (Shape, usize)>>>,
     entries: std::collections::HashMap<Term, (Shape, usize)>,
 }
 
 impl OwnershipShapeCache {
-    pub(crate) fn merge_from(&mut self, other: Self) {
-        for (k, v) in other.entries {
+    pub(crate) fn freeze_base(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let base = self
+            .base
+            .get_or_insert_with(|| std::sync::Arc::new(std::collections::HashMap::new()));
+        let map = std::sync::Arc::make_mut(base);
+        map.reserve(self.entries.len());
+        for (k, v) in self.entries.drain() {
+            map.insert(k, v);
+        }
+    }
+
+    pub(crate) fn fork_for_worker(&self) -> Self {
+        Self {
+            base: self.base.clone(),
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    pub(crate) fn merge_delta(&mut self, other: Self) {
+        let Self { base, entries } = other;
+        drop(base);
+        for (k, v) in entries {
             self.entries.entry(k).or_insert(v);
+        }
+    }
+
+    fn get(&self, ty: &Term) -> Option<&(Shape, usize)> {
+        self.entries
+            .get(ty)
+            .or_else(|| self.base.as_ref().and_then(|b| b.get(ty)))
+    }
+
+    pub(crate) fn merge_from(&mut self, other: Self) {
+        let Self { base, entries } = other;
+        if let Some(other_base) = base {
+            let same = self
+                .base
+                .as_ref()
+                .is_some_and(|mine| std::sync::Arc::ptr_eq(mine, &other_base));
+            if !same {
+                for (k, v) in other_base.iter() {
+                    if self.get(k).is_none() {
+                        self.entries.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        for (k, v) in entries {
+            if self.get(&k).is_none() {
+                self.entries.insert(k, v);
+            }
         }
     }
 
@@ -2645,21 +2775,79 @@ impl OwnershipShapeCache {
     }
 }
 
-/// Package-scoped memoization for callable-value path and return-evidence scans
-/// over closed types.
 #[derive(Clone, Default)]
-pub struct MoveLayoutCache {
+struct MoveLayoutMaps {
     callable_paths: std::collections::HashMap<Term, Vec<Vec<usize>>>,
     return_evidence: std::collections::HashMap<Term, bool>,
 }
 
+/// Package-scoped memoization for callable-value path and return-evidence scans
+/// over closed types.
+#[derive(Clone, Default)]
+pub struct MoveLayoutCache {
+    base: Option<std::sync::Arc<MoveLayoutMaps>>,
+    local: MoveLayoutMaps,
+}
+
 impl MoveLayoutCache {
-    pub(crate) fn merge_from(&mut self, other: Self) {
-        for (k, v) in other.callable_paths {
-            self.callable_paths.entry(k).or_insert(v);
+    pub(crate) fn freeze_base(&mut self) {
+        if self.local.callable_paths.is_empty() && self.local.return_evidence.is_empty() {
+            return;
         }
-        for (k, v) in other.return_evidence {
-            self.return_evidence.entry(k).or_insert(v);
+        let base = self
+            .base
+            .get_or_insert_with(|| std::sync::Arc::new(MoveLayoutMaps::default()));
+        let maps = std::sync::Arc::make_mut(base);
+        for (k, v) in self.local.callable_paths.drain() {
+            maps.callable_paths.entry(k).or_insert(v);
+        }
+        for (k, v) in self.local.return_evidence.drain() {
+            maps.return_evidence.entry(k).or_insert(v);
+        }
+    }
+
+    pub(crate) fn fork_for_worker(&self) -> Self {
+        Self {
+            base: self.base.clone(),
+            local: MoveLayoutMaps::default(),
+        }
+    }
+
+    pub(crate) fn merge_delta(&mut self, other: Self) {
+        let Self { base, local } = other;
+        drop(base);
+        for (k, v) in local.callable_paths {
+            self.local.callable_paths.entry(k).or_insert(v);
+        }
+        for (k, v) in local.return_evidence {
+            self.local.return_evidence.entry(k).or_insert(v);
+        }
+    }
+
+    pub(crate) fn merge_from(&mut self, other: Self) {
+        let Self { base, local } = other;
+        if let Some(other_base) = base {
+            let same = self
+                .base
+                .as_ref()
+                .is_some_and(|mine| std::sync::Arc::ptr_eq(mine, &other_base));
+            if !same {
+                for (k, v) in &other_base.callable_paths {
+                    self.local
+                        .callable_paths
+                        .entry(k.clone())
+                        .or_insert_with(|| v.clone());
+                }
+                for (k, &v) in &other_base.return_evidence {
+                    self.local.return_evidence.entry(k.clone()).or_insert(v);
+                }
+            }
+        }
+        for (k, v) in local.callable_paths {
+            self.local.callable_paths.entry(k).or_insert(v);
+        }
+        for (k, v) in local.return_evidence {
+            self.local.return_evidence.entry(k).or_insert(v);
         }
     }
     pub(crate) fn callable_value_paths(
@@ -2669,14 +2857,19 @@ impl MoveLayoutCache {
         fuel: &mut usize,
         source: SourceRange,
     ) -> Result<Vec<Vec<usize>>, Error> {
-        if let Some(cached) = self.callable_paths.get(ty) {
+        if let Some(cached) = self
+            .local
+            .callable_paths
+            .get(ty)
+            .or_else(|| self.base.as_ref().and_then(|b| b.callable_paths.get(ty)))
+        {
             *fuel = fuel
                 .checked_sub(cached.len().saturating_add(1))
                 .ok_or_else(|| error(source, "callable input layout budget exhausted"))?;
             return Ok(cached.clone());
         }
         let paths = callable_value_paths(package, ty, fuel, source, 0)?;
-        self.callable_paths.insert(ty.clone(), paths.clone());
+        self.local.callable_paths.insert(ty.clone(), paths.clone());
         Ok(paths)
     }
 
@@ -2687,7 +2880,12 @@ impl MoveLayoutCache {
         fuel: &mut usize,
         source: SourceRange,
     ) -> Result<bool, Error> {
-        if let Some(&cached) = self.return_evidence.get(ty) {
+        if let Some(&cached) = self
+            .local
+            .return_evidence
+            .get(ty)
+            .or_else(|| self.base.as_ref().and_then(|b| b.return_evidence.get(ty)))
+        {
             if *fuel == 0 {
                 return Err(error(source, "callable result layout budget exhausted"));
             }
@@ -2695,7 +2893,7 @@ impl MoveLayoutCache {
             return Ok(cached);
         }
         let result = contains_return_evidence(package, ty, fuel, source, 0)?;
-        self.return_evidence.insert(ty.clone(), result);
+        self.local.return_evidence.insert(ty.clone(), result);
         Ok(result)
     }
 
@@ -2739,6 +2937,29 @@ impl MoveLayoutCacheStorage<'_> {
     }
 }
 
+fn move_timings_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LUNA_CLEANUP_TIMINGS")
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+    })
+}
+
+#[derive(Default)]
+struct MoveProf {
+    enabled: bool,
+    named_res_ns: u64,
+    named_res_calls: u32,
+    named_res_hits: u32,
+    mem_sum_ns: u64,
+    mem_sum_calls: u32,
+    reject_ns: u64,
+    reject_calls: u32,
+    acquire_ns: u64,
+    acquire_calls: u32,
+}
+
 struct Analyzer<'a, F, G> {
     // Captured in this analysis's immutable cleanup world; never grants Copy.
     trivial_cleanup_types: std::collections::HashSet<Term>,
@@ -2758,7 +2979,7 @@ struct Analyzer<'a, F, G> {
     return_results: ReturnResultCacheStorage<'a>,
     layout_cache: super::memory::TypeLayoutCacheStorage<'a>,
     move_layouts: MoveLayoutCacheStorage<'a>,
-    return_cycle_hit: bool,
+    return_cycle_min_depth: Option<usize>,
     exit_contract: Option<&'a Function>,
     handler_result: Option<Term>,
     effect_return_enabled: bool,
@@ -2779,6 +3000,7 @@ struct Analyzer<'a, F, G> {
     allow_owned_then_result: bool,
     observation_locals: BTreeSet<PlaceId>,
     method_callees: super::memory::MethodCalleesStorage<'a>,
+    prof: MoveProf,
     persistent_roots: BTreeSet<PlaceId>,
     captured_roots: BTreeSet<PlaceId>,
     defer_unknown_calls: bool,
@@ -3678,8 +3900,10 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
     }
 
     fn call_may_reject(&mut self, callee: &Expr) -> Result<bool, &'static str> {
+        let t0 = self.prof.enabled.then(std::time::Instant::now);
         let policy = &mut self.cleanup;
-        self.rejection
+        let res = self
+            .rejection
             .may_reject_with_cleanup(
                 callee,
                 &mut self.fuel,
@@ -3687,10 +3911,16 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
                     Some(policy) => policy.may_reject(ty, fuel),
                     None => Ok(true),
                 },
-            )
+            );
+        if let Some(t0) = t0 {
+            self.prof.reject_calls += 1;
+            self.prof.reject_ns += t0.elapsed().as_nanos() as u64;
+        }
+        res
     }
 
     fn acquire_cleanup(&mut self, ty: &Term, source: SourceRange) -> Result<(), Error> {
+        let t0 = self.prof.enabled.then(std::time::Instant::now);
         if let Some(policy) = self.cleanup.as_mut() {
             if self.plan_cleanup || self.observation_region {
                 policy
@@ -3710,6 +3940,10 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
                 source,
                 "observation local cleanup requires captured selection evidence",
             ));
+        }
+        if let Some(t0) = t0 {
+            self.prof.acquire_calls += 1;
+            self.prof.acquire_ns += t0.elapsed().as_nanos() as u64;
         }
         Ok(())
     }
@@ -6465,6 +6699,36 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
         result_fields: &mut BTreeMap<Vec<usize>, Callable>,
         result_variants: &mut EnumDomains,
     ) -> Result<Option<Callable>, Error> {
+        let t0 = self.prof.enabled.then(std::time::Instant::now);
+        let res = self.named_callable_result_inner(
+            callee,
+            inputs,
+            enum_inputs,
+            borrowed_code,
+            source,
+            may_complete,
+            result_fields,
+            result_variants,
+        );
+        if let Some(t0) = t0 {
+            self.prof.named_res_calls += 1;
+            self.prof.named_res_ns += t0.elapsed().as_nanos() as u64;
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn named_callable_result_inner(
+        &mut self,
+        callee: &Expr,
+        inputs: &[CallableParameter],
+        enum_inputs: &[EnumParameter],
+        borrowed_code: &[BorrowedCode],
+        source: SourceRange,
+        may_complete: &mut bool,
+        result_fields: &mut BTreeMap<Vec<usize>, Callable>,
+        result_variants: &mut EnumDomains,
+    ) -> Result<Option<Callable>, Error> {
         let Term::Function { result, .. } = callee.ty.callable_signature() else {
             return Ok(None);
         };
@@ -6484,8 +6748,11 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
             super::memory::bound_type(argument, &mut self.fuel).map_err(|e| error(source, e))?;
         }
         let key = (declaration, arguments.to_vec());
-        if self.return_stack.contains(&key) {
-            self.return_cycle_hit = true;
+        if let Some(pos) = self.return_stack.iter().position(|entry| entry == &key) {
+            self.return_cycle_min_depth = Some(
+                self.return_cycle_min_depth
+                    .map_or(pos, |current| current.min(pos)),
+            );
             return Ok(None);
         }
         if self.return_stack.len() >= 128 || self.fuel == 0 {
@@ -6507,7 +6774,7 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
             with_cleanup: self.cleanup.is_some(),
         });
         if let Some(cache_key) = &cache_key {
-            if let Some(cached) = self.return_results.as_mut().entries.get(cache_key) {
+            if let Some(cached) = self.return_results.as_mut().get(cache_key) {
                 if cached.signature() == callee.ty.callable_signature() {
                     let hit_cost = match cached {
                         CachedReturnResult::Deferred { .. } => 1usize,
@@ -6529,6 +6796,9 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
                     self.fuel = self.fuel.checked_sub(hit_cost).ok_or_else(|| {
                         error(source, "callable result analysis budget exhausted")
                     })?;
+                    if self.prof.enabled {
+                        self.prof.named_res_hits += 1;
+                    }
                     return match cached {
                         CachedReturnResult::Deferred { .. } => Ok(None),
                         CachedReturnResult::Completed {
@@ -6640,9 +6910,10 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
                 return Err(error(source, "callable result borrowed signature mismatch"));
             }
         }
+        let callee_depth = self.return_stack.len();
         let mut stack = self.return_stack.clone();
         stack.push(key);
-        let mut child_cycle_hit = false;
+        let mut child_cycle_min_depth: Option<usize> = None;
         let report = analyze_with_shapes_and_borrowed_code(
             Some(package),
             &function,
@@ -6671,20 +6942,32 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
             Some(self.return_results.as_mut()),
             Some(self.layout_cache.as_mut()),
             Some(self.move_layouts.as_mut()),
-            Some(&mut child_cycle_hit),
+            Some(&mut child_cycle_min_depth),
             self.cached_global_consts.as_ref(),
         )?;
         self.fuel = self
             .fuel
             .checked_sub(report.entry_steps_used)
             .ok_or_else(|| error(source, "callable result analysis budget exhausted"))?;
-        self.return_cycle_hit |= child_cycle_hit;
+        // Only propagate cycle truncation to `self` when the cycle reaches an
+        // open ancestor strictly above `callee_depth`. A cycle contained wholly
+        // within `callee` (`d == callee_depth`) never depends on callers above
+        // `callee`, so callers remain context-independent and cacheable.
+        if let Some(d) = child_cycle_min_depth
+            && d < callee_depth
+        {
+            self.return_cycle_min_depth = Some(
+                self.return_cycle_min_depth
+                    .map_or(d, |current| current.min(d)),
+            );
+        }
+        let child_truncated = child_cycle_min_depth.is_some_and(|d| d <= callee_depth);
         let provisional_cleanup = self
             .cleanup
             .as_deref()
             .is_some_and(CleanupPolicy::has_provisional_dependencies);
         if !report.deferred_calls.is_empty() {
-            if !child_cycle_hit && !provisional_cleanup {
+            if !child_truncated && !provisional_cleanup {
                 if let Some(cache_key) = cache_key {
                     self.return_results.as_mut().entries.insert(
                         cache_key,
@@ -6703,7 +6986,7 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
         (*result_fields, *result_variants) =
             callable_aggregate_return_summary(&report, &mut self.fuel, source)?;
         let returned = callable_return_summary(&report, &mut self.fuel, source)?;
-        if !child_cycle_hit && !provisional_cleanup {
+        if !child_truncated && !provisional_cleanup {
             if let Some(cache_key) = cache_key {
                 self.return_results.as_mut().entries.insert(
                     cache_key,
@@ -13149,7 +13432,8 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
         } else {
             &[]
         };
-        super::memory::infer_with_effect_inputs_full_context(
+        let t0 = self.prof.enabled.then(std::time::Instant::now);
+        let res = super::memory::infer_with_effect_inputs_full_context(
             self.package.ok_or("memory summary requires a package")?,
             id,
             arguments,
@@ -13163,7 +13447,12 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
             Some(self.memory_summaries.as_mut()),
             Some(self.layout_cache.as_mut()),
             &mut self.fuel,
-        )
+        );
+        if let Some(t0) = t0 {
+            self.prof.mem_sum_calls += 1;
+            self.prof.mem_sum_ns += t0.elapsed().as_nanos() as u64;
+        }
+        res
     }
 
     /// Conditional borrowed-body analysis only. Concrete callers must establish
@@ -16698,7 +16987,7 @@ fn analyze_with_shapes_and_borrowed_code<'a>(
     return_results: Option<&'a mut ReturnResultCache>,
     layout_cache: Option<&'a mut super::memory::TypeLayoutCache>,
     move_layouts: Option<&'a mut MoveLayoutCache>,
-    return_cycle_hit: Option<&mut bool>,
+    return_cycle_min_depth: Option<&mut Option<usize>>,
     cached_global_consts: Option<&std::sync::Arc<BTreeMap<PlaceId, Term>>>,
 ) -> Result<Report, Error> {
     stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
@@ -16728,7 +17017,7 @@ fn analyze_with_shapes_and_borrowed_code<'a>(
             return_results,
             layout_cache,
             move_layouts,
-            return_cycle_hit,
+            return_cycle_min_depth,
             cached_global_consts,
         )
     })
@@ -16761,7 +17050,7 @@ fn analyze_with_shapes_and_borrowed_code_step<'a>(
     return_results: Option<&'a mut ReturnResultCache>,
     layout_cache: Option<&'a mut super::memory::TypeLayoutCache>,
     move_layouts: Option<&'a mut MoveLayoutCache>,
-    return_cycle_hit: Option<&mut bool>,
+    return_cycle_min_depth: Option<&mut Option<usize>>,
     cached_global_consts: Option<&std::sync::Arc<BTreeMap<PlaceId, Term>>>,
 ) -> Result<Report, Error> {
     // Callers supply many distinct closure types. Keep the large recursive
@@ -16827,7 +17116,7 @@ fn analyze_with_shapes_and_borrowed_code_step<'a>(
             || MoveLayoutCacheStorage::Owned(Default::default()),
             MoveLayoutCacheStorage::Borrowed,
         ),
-        return_cycle_hit: false,
+        return_cycle_min_depth: None,
         exit_contract: Some(function),
         handler_result: None,
         effect_return_enabled: false,
@@ -16854,6 +17143,10 @@ fn analyze_with_shapes_and_borrowed_code_step<'a>(
             || super::memory::MethodCalleesStorage::Owned(Default::default()),
             super::memory::MethodCalleesStorage::Borrowed,
         ),
+        prof: MoveProf {
+            enabled: move_timings_enabled() && return_stack.is_empty(),
+            ..Default::default()
+        },
         persistent_roots: BTreeSet::new(),
         captured_roots: BTreeSet::new(),
         defer_unknown_calls: false,
@@ -16872,6 +17165,7 @@ fn analyze_with_shapes_and_borrowed_code_step<'a>(
         loops: vec![],
         pending: vec![],
     });
+    let t_total_start = analyzer.prof.enabled.then(std::time::Instant::now);
     let mut flow = Flow {
         live: true,
         ..Default::default()
@@ -17231,8 +17525,30 @@ fn analyze_with_shapes_and_borrowed_code_step<'a>(
         analyzer.exit(&mut flow, source, CleanupReason::FunctionEnd)?;
     }
     analyzer.report.entry_steps_used = initial_fuel - analyzer.fuel;
-    if let Some(cycle_hit) = return_cycle_hit {
-        *cycle_hit |= analyzer.return_cycle_hit;
+    analyzer.report.return_cycle_hit = analyzer.return_cycle_min_depth.is_some();
+    if let Some(cycle_min) = return_cycle_min_depth
+        && let Some(d) = analyzer.return_cycle_min_depth
+    {
+        *cycle_min = Some(cycle_min.map_or(d, |current| current.min(d)));
+    }
+    if let Some(t_start) = t_total_start {
+        let total_ms = t_start.elapsed().as_secs_f64() * 1e3;
+        if total_ms >= 25.0 {
+            let p = &analyzer.prof;
+            eprintln!(
+                "  [move-prof] {:32} total={total_ms:6.1}ms named_res={:5.1}ms({}c/{}h) mem={:5.1}ms({}c) rej={:5.1}ms({}c) acq={:5.1}ms({}c)",
+                function.name,
+                p.named_res_ns as f64 / 1e6,
+                p.named_res_calls,
+                p.named_res_hits,
+                p.mem_sum_ns as f64 / 1e6,
+                p.mem_sum_calls,
+                p.reject_ns as f64 / 1e6,
+                p.reject_calls,
+                p.acquire_ns as f64 / 1e6,
+                p.acquire_calls,
+            );
+        }
     }
     Ok(analyzer.report)
 }
@@ -17555,6 +17871,63 @@ pub fn analyze_in_package_with_session<'a, 's>(
     )
 }
 
+/// Seed `session.return_results` from a completed top-level `analyze_in_package_with_session`
+/// report so callers in higher topological levels reuse the callee's return summary in O(1)
+/// instead of re-analyzing the callee body inside `named_callable_result`.
+#[allow(clippy::too_many_arguments)]
+pub fn seed_return_result_in_session(
+    session: &mut crate::PackageSession<'_>,
+    declaration: nir::DeclarationId,
+    arguments: &[Term],
+    text_provenance: super::memory::TextProvenance,
+    with_cleanup: bool,
+    function: &Function,
+    report: &Report,
+    fuel: &mut usize,
+) -> Result<(), Error> {
+    let source = function.body.source;
+    if report.return_cycle_hit {
+        return Ok(());
+    }
+    let Term::Function { result, .. } = function.signature.callable_signature() else {
+        return Ok(());
+    };
+    let result = completion_type(result);
+    if !session
+        .move_layouts
+        .contains_return_evidence(Some(session.package), result, fuel, source)?
+    {
+        return Ok(());
+    }
+    let cache_key = ReturnResultKey {
+        provenance: text_provenance,
+        declaration,
+        arguments: arguments.to_vec(),
+        with_cleanup,
+    };
+    if session.return_results.get(&cache_key).is_some() {
+        return Ok(());
+    }
+    let entry = if !report.deferred_calls.is_empty() {
+        CachedReturnResult::Deferred {
+            signature: function.signature.callable_signature().clone(),
+        }
+    } else {
+        let (result_fields, result_variants) =
+            callable_aggregate_return_summary(report, fuel, source)?;
+        let value = callable_return_summary(report, fuel, source)?;
+        CachedReturnResult::Completed {
+            signature: function.signature.callable_signature().clone(),
+            may_complete: !report.exits.is_empty(),
+            result_fields,
+            result_variants,
+            value,
+        }
+    };
+    session.return_results.entries.insert(cache_key, entry);
+    Ok(())
+}
+
 /// Reuse declarations across behavior cases, keeping each resource analysis
 /// and its rejection/cleanup evidence private to its own invocation.
 pub(crate) fn analyze_with_declarations<'a>(
@@ -17750,7 +18123,7 @@ fn ownership_shape_with_cache(
         return Err("ownership shape budget exhausted".into());
     }
     if let Some(cache) = cache.as_deref()
-        && let Some((cached, rel_depth)) = cache.entries.get(ty)
+        && let Some((cached, rel_depth)) = cache.get(ty)
     {
         if *fuel == 0 || depth.saturating_add(*rel_depth) > 128 {
             return Err("ownership shape budget exhausted".into());
@@ -21172,6 +21545,62 @@ mod return_result_cache_tests {
         )
         .unwrap();
         assert!(rec_session.return_results.is_empty());
+
+        // A non-recursive wrapper calling a self-recursive helper must NOT be
+        // poisoned by the helper's self-contained cycle: the caller calling the
+        // wrapper caches the wrapper while still leaving the recursive helper uncached.
+        let wrapper_decl = nir::DeclarationId {
+            package: 2,
+            local: 1,
+        };
+        let entry_decl = nir::DeclarationId {
+            package: 2,
+            local: 2,
+        };
+        rec_pkg
+            .functions
+            .push(optional_bool_fn(wrapper_decl, "wrapper", call_expr(rec_decl)));
+        rec_pkg.functions.push(optional_bool_fn(
+            entry_decl,
+            "entry",
+            call_expr(wrapper_decl),
+        ));
+        let mut wrap_session = crate::PackageSession::new(&rec_pkg);
+        analyze_in_package_with_session(
+            &mut wrap_session,
+            &rec_pkg.functions[2],
+            |_| Ok(Delivery::Copy),
+            25_000,
+            None,
+            &[],
+            &[],
+            &[],
+            vec![],
+            &[],
+            &[],
+            super::super::memory::TextProvenance::Unchecked,
+        )
+        .unwrap();
+        let wrapper_key = ReturnResultKey {
+            provenance: super::super::memory::TextProvenance::Unchecked,
+            declaration: wrapper_decl,
+            arguments: vec![],
+            with_cleanup: false,
+        };
+        let rec_key = ReturnResultKey {
+            provenance: super::super::memory::TextProvenance::Unchecked,
+            declaration: rec_decl,
+            arguments: vec![],
+            with_cleanup: false,
+        };
+        assert!(
+            wrap_session.return_results.get(&wrapper_key).is_some(),
+            "non-recursive wrapper over self-recursive helper should be cached"
+        );
+        assert!(
+            wrap_session.return_results.get(&rec_key).is_none(),
+            "directly self-recursive helper itself must remain uncached"
+        );
     }
 
     #[test]
@@ -21776,7 +22205,7 @@ mod env_parameter_frame_tests {
             return_results: ReturnResultCacheStorage::Owned(Default::default()),
             layout_cache: Default::default(),
             move_layouts: Default::default(),
-            return_cycle_hit: false,
+            return_cycle_min_depth: None,
             exit_contract: None,
             handler_result: None,
             effect_return_enabled: false,
@@ -21797,6 +22226,7 @@ mod env_parameter_frame_tests {
             allow_owned_then_result: false,
             observation_locals: BTreeSet::new(),
             method_callees: Default::default(),
+            prof: MoveProf::default(),
             persistent_roots: BTreeSet::new(),
             captured_roots: BTreeSet::new(),
             defer_unknown_calls: false,

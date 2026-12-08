@@ -134,11 +134,13 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                     return Err("text descriptor address root is unavailable".into());
                 }
                 locals.const_usizes.remove(root);
-                path.reverse();
-                regions.places.insert(
-                    vec![],
-                    Some(BTreeSet::from([(DescriptorRoot::Local(*root), path)])),
-                );
+                if may_hold || self.readonly_storage.is_some() {
+                    path.reverse();
+                    regions.places.insert(
+                        vec![],
+                        Some(BTreeSet::from([(DescriptorRoot::Local(*root), path)])),
+                    );
+                }
                 Ok(Some(regions))
             }
             K::ReadPointer(inner) if !may_hold => {

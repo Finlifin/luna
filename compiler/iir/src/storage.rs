@@ -1,13 +1,13 @@
 //! Storage-phase validation in concrete runtime bodies, retaining staged inputs.
 use nir::program::{Expr, ExprKind as K, Function, FunctionPhase, Package};
-use nir::{OrderedTerm, Sort, Term};
-use std::collections::BTreeSet;
+use nir::{Sort, Term};
+use std::collections::HashSet;
 
 pub(super) fn validate(
     function: &Function,
     metadata: &Package,
     resolve: &dyn Fn(&Term, &mut usize) -> Result<Vec<Term>, nir::phases::StorageError>,
-    validated_closed: &mut BTreeSet<OrderedTerm>,
+    validated_closed: &mut HashSet<Term>,
     fuel: &mut usize,
 ) -> Result<(), String> {
     if function.phase != FunctionPhase::Runtime {
@@ -17,7 +17,7 @@ pub(super) fn validate(
         return Err("IIR runtime function has no callable signature".into());
     };
     let frames = vec![parameters.iter().map(|p| p.sort).collect()];
-    let mut validated_in_fn = BTreeSet::<OrderedTerm>::new();
+    let mut validated_in_fn = HashSet::<Term>::new();
     for env in &function.env_parameters {
         check_storage(
             &env.ty,
@@ -65,11 +65,11 @@ pub(super) fn validate_expressions(
     frames: &[Vec<Sort>],
     metadata: &Package,
     resolve: &dyn Fn(&Term, &mut usize) -> Result<Vec<Term>, nir::phases::StorageError>,
-    validated_closed: &mut BTreeSet<OrderedTerm>,
+    validated_closed: &mut HashSet<Term>,
     owner_name: &str,
     fuel: &mut usize,
 ) -> Result<(), String> {
-    let mut validated_in_owner = BTreeSet::<OrderedTerm>::new();
+    let mut validated_in_owner = HashSet::<Term>::new();
     validate_expressions_with_local_cache(
         roots,
         frames,
@@ -87,12 +87,11 @@ fn check_storage(
     metadata: &Package,
     frames: &[Vec<Sort>],
     resolve: &dyn Fn(&Term, &mut usize) -> Result<Vec<Term>, nir::phases::StorageError>,
-    validated_closed: &mut BTreeSet<OrderedTerm>,
-    validated_in_owner: &mut BTreeSet<OrderedTerm>,
+    validated_closed: &mut HashSet<Term>,
+    validated_in_owner: &mut HashSet<Term>,
     fuel: &mut usize,
 ) -> Result<(), nir::phases::StorageError> {
-    let key = OrderedTerm(ty.clone());
-    if validated_closed.contains(&key) || validated_in_owner.contains(&key) {
+    if validated_closed.contains(ty) || validated_in_owner.contains(ty) {
         *fuel = fuel
             .checked_sub(1)
             .ok_or(nir::phases::StorageError::Budget)?;
@@ -100,9 +99,9 @@ fn check_storage(
     }
     nir::phases::validate_runtime_storage_with_nominals(ty, metadata, frames, resolve, fuel)?;
     if ty.check_scope(&[]).is_ok() {
-        validated_closed.insert(key);
+        validated_closed.insert(ty.clone());
     } else {
-        validated_in_owner.insert(key);
+        validated_in_owner.insert(ty.clone());
     }
     Ok(())
 }
@@ -113,8 +112,8 @@ fn validate_expressions_with_local_cache(
     frames: &[Vec<Sort>],
     metadata: &Package,
     resolve: &dyn Fn(&Term, &mut usize) -> Result<Vec<Term>, nir::phases::StorageError>,
-    validated_closed: &mut BTreeSet<OrderedTerm>,
-    validated_in_owner: &mut BTreeSet<OrderedTerm>,
+    validated_closed: &mut HashSet<Term>,
+    validated_in_owner: &mut HashSet<Term>,
     owner_name: &str,
     fuel: &mut usize,
 ) -> Result<(), String> {
