@@ -828,7 +828,12 @@ fn run_native_report_filtered_cow(
         ..Default::default()
     };
 
-    let prep_workers = jobs.max(1).min(runnable.len().max(1));
+    let prep_workers = crate::host::memory_bounded_workers(
+        jobs.max(1).min(8),
+        768 * 1024 * 1024,
+        2 * 1024 * 1024 * 1024,
+    )
+    .min(runnable.len().max(1));
     // Partition large test suites into balanced round-robin shards (target ~3
     // tests per shard when multiple workers are available, or 1 unified batch
     // when single-threaded or small). Each shard materializes and cleanup-checks
@@ -971,14 +976,10 @@ fn run_native_report_filtered_cow(
                                 .lock()
                                 .expect("shard prep lock poisoned") = Some(paired);
                         }
-                        if single_shot {
-                            std::mem::forget(batch_exec);
-                        }
+                        std::mem::drop(batch_exec);
                     }
                 }
-                if single_shot {
-                    std::mem::forget(scratch_package);
-                }
+                std::mem::drop(scratch_package);
             } else {
                 let next_shard = std::sync::atomic::AtomicUsize::new(0);
                 let base_session_ref = &base_session;
@@ -1012,15 +1013,11 @@ fn run_native_report_filtered_cow(
                                     .lock()
                                     .expect("shard prep lock poisoned") = Some(paired);
                             }
-                            if single_shot {
-                                std::mem::forget(batch_exec);
-                            }
+                            std::mem::drop(batch_exec);
                         }
                     }
-                    if single_shot {
-                        std::mem::forget(local_session);
-                        std::mem::forget(scratch_package);
-                    }
+                    std::mem::drop(local_session);
+                    std::mem::drop(scratch_package);
                 });
             }
             for slot in shard_slots {
@@ -1112,10 +1109,8 @@ fn run_native_report_filtered_cow(
                 }
             }
         }
-        if single_shot {
-            std::mem::forget(base_session);
-            std::mem::forget(context);
-        }
+        std::mem::drop(base_session);
+        std::mem::drop(context);
     } else {
         let source = elaboration::materialization::DeclarationSource::Snapshot(&snapshot);
         let mut sort_fuel = steps;
@@ -1179,9 +1174,7 @@ fn run_native_report_filtered_cow(
                             .lock()
                             .expect("shard prep lock poisoned") = Some(paired);
                     }
-                    if single_shot {
-                        std::mem::forget(batch_graph);
-                    }
+                    drop(batch_graph);
                 }
             };
             if shard_workers <= 1 {
@@ -1282,13 +1275,12 @@ fn run_native_report_filtered_cow(
                 }
             }
         }
-        if single_shot {
-            std::mem::forget(base_session);
-            std::mem::forget(snapshot);
-        }
+        drop(base_session);
+        drop(snapshot);
     }
 
     drop(_prep_timing);
+    crate::host::release_allocator_pages();
     if prepared_tests.is_empty() {
         if single_shot {
             std::mem::forget(arc_package);

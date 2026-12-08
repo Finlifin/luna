@@ -691,6 +691,46 @@ fn cc_supports_lld() -> bool {
     *HAS_LD_LLD.get_or_init(|| resolve_executable_path(Path::new("ld.lld")).is_some())
 }
 
+/// Ask glibc to return idle freed arena pages to the OS after large compiler
+/// phases (elaboration, test prep, LLVM O3 CGUs) so peak RSS stays bounded.
+pub(crate) fn release_allocator_pages() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
+/// Cap concurrent compiler/LLVM workers using Linux `MemAvailable` so large
+/// test suites on high-core, bounded-RAM machines cannot OOM-kill the host.
+pub(crate) fn memory_bounded_workers(
+    cpu_cap: usize,
+    bytes_per_worker: u64,
+    reserve_bytes: u64,
+) -> usize {
+    let cap = cpu_cap.max(1);
+    #[cfg(target_os = "linux")]
+    {
+        if bytes_per_worker > 0
+            && let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo")
+            && let Some(avail_kib) = meminfo.lines().find_map(|line| {
+                let rest = line.strip_prefix("MemAvailable:")?;
+                rest.split_whitespace().next()?.parse::<u64>().ok()
+            })
+        {
+            let avail_bytes = avail_kib.saturating_mul(1024);
+            let usable = avail_bytes.saturating_sub(reserve_bytes);
+            let mem_cap = (usable / bytes_per_worker).max(1) as usize;
+            return cap.min(mem_cap).max(1);
+        }
+    }
+    cap
+}
+
 impl Toolchain {
     /// Execute a fresh native test process. The deadline bounds execution,
     /// not compilation; each compiler tool has its own 120-second deadline.
@@ -1439,11 +1479,18 @@ impl Toolchain {
             if capi.is_multithreaded()
                 && let Some(cgu_modules) = split_batched_cgu_modules(ir)
             {
-                let max_threads = std::thread::available_parallelism()
+                let (hard_cap, per_worker_bytes) = match self.optimization {
+                    OptimizationLevel::O0 | OptimizationLevel::O1 => (8usize, 384 * 1024 * 1024),
+                    OptimizationLevel::O2 | OptimizationLevel::O3 => (4usize, 1024 * 1024 * 1024),
+                };
+                let cpu_cap = std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(4)
+                    .min(hard_cap)
                     .min(cgu_modules.len())
                     .max(1);
+                let max_threads =
+                    memory_bounded_workers(cpu_cap, per_worker_bytes, 3 * 1024 * 1024 * 1024);
                 let next_idx = std::sync::atomic::AtomicUsize::new(0);
                 let results: std::sync::Mutex<Vec<(usize, Result<Vec<u8>, String>)>> =
                     std::sync::Mutex::new(Vec::with_capacity(cgu_modules.len()));
@@ -1468,6 +1515,7 @@ impl Toolchain {
                                     opt,
                                 );
                                 results.lock().unwrap().push((idx, res));
+                                release_allocator_pages();
                             }
                         });
                     }

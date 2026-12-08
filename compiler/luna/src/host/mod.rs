@@ -18,6 +18,7 @@ pub(crate) use test_entry::{
 mod tools;
 
 use nir::program::Package;
+pub(crate) use tools::{memory_bounded_workers, release_allocator_pages};
 pub use tools::{
     HostEmitOptions, OptimizationLevel, TargetLayout, Toolchain, default_native_build_target,
 };

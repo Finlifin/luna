@@ -44,13 +44,29 @@ fn configured_elab_threads(incremental_jobs: Option<usize>) -> usize {
     if let Some(n) = env_override {
         return n.max(1);
     }
-    if let Some(jobs) = incremental_jobs {
-        return jobs.max(1);
+    let cpu_cap = incremental_jobs
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+        })
+        .clamp(1, 16);
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo")
+            && let Some(avail_kib) = meminfo.lines().find_map(|line| {
+                let rest = line.strip_prefix("MemAvailable:")?;
+                rest.split_whitespace().next()?.parse::<u64>().ok()
+            })
+        {
+            let usable = avail_kib
+                .saturating_mul(1024)
+                .saturating_sub(2 * 1024 * 1024 * 1024);
+            let mem_cap = (usable / (256 * 1024 * 1024)).max(1) as usize;
+            return cpu_cap.min(mem_cap).max(1);
+        }
     }
-    std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1)
-        .min(16)
+    cpu_cap
 }
 
 pub(super) fn worker_count_for(item_count: usize, incremental_jobs: Option<usize>) -> usize {
