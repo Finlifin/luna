@@ -133,7 +133,6 @@ where
     fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
         let b_dst = reader.batch_dst();
         let b_lim = reader.batch_limit();
-        let b_stride = reader.batch_stride();
         reader.clear_batch();
         var saved_pos = reader.position();
         let end_addr = reader.end_addr();
@@ -142,7 +141,7 @@ where
             saved_pos = reader.position();
         }
         let rem_slice = unsafe { Slice<u8>.from_raw_parts(saved_pos, end_addr.wrapping_sub(saved_pos)) };
-        var cursor = JsonCursorAlloc.new_batch(saved_pos, depth, max_depth, b_dst, b_lim, b_stride);
+        var cursor = JsonCursorAlloc.new_batch(saved_pos, depth, max_depth, b_dst, b_lim);
         let res_de: !DeserializeErr Self =
             T.as(Deserialize<.json>).deserialize<.A = JsonCursorAlloc, .allocator = cursor.ref>(rem_slice)! {
                 AllocErr.OutOfMemory => return error DeserializeErr.AllocFailed,
@@ -1907,7 +1906,6 @@ where
                 reader.set_batch(
                     base_ptr.wrapping_add(cur_len.wrapping_mul(stride)),
                     avail.wrapping_sub(1usize),
-                    stride,
                 );
             }
             let elem = T.decode_json_raw(reader, next_depth, max_depth) match {

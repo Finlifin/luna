@@ -935,6 +935,19 @@ pub unsafe fn validate_utf8(addr: usize, len: usize) -> bool {
     var i: usize = 0usize;
     while i < len {
         inline if x86.has_avx512bw() {
+            while i + 256usize <= len {
+                let c0 = X86.avx512.loadu_512'intrinsic(addr + i).as(Array<u8, 64>);
+                let c1 = X86.avx512.loadu_512'intrinsic(addr + i + 64usize).as(Array<u8, 64>);
+                let c2 = X86.avx512.loadu_512'intrinsic(addr + i + 128usize).as(Array<u8, 64>);
+                let c3 = X86.avx512.loadu_512'intrinsic(addr + i + 192usize).as(Array<u8, 64>);
+                let m01 = X86.avx512.vporq'intrinsic(c0, c1).as(Array<u8, 64>);
+                let m23 = X86.avx512.vporq'intrinsic(c2, c3).as(Array<u8, 64>);
+                let merged = X86.avx512.vporq'intrinsic(m01, m23).as(Array<u8, 64>);
+                if X86.avx512.vmovb2m'intrinsic(merged).as(u64) != 0u64 {
+                    break;
+                }
+                i = i + 256usize;
+            }
             while i + 128usize <= len {
                 let c0 = X86.avx512.loadu_512'intrinsic(addr + i).as(Array<u8, 64>);
                 let c1 = X86.avx512.loadu_512'intrinsic(addr + i + 64usize).as(Array<u8, 64>);

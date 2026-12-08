@@ -988,6 +988,59 @@ pub fn match_prefix_p3(
     true
 }
 
+pub fn batch_key_p1_exact(p: usize, e: usize, word0: u64) -> usize {
+    if e.wrapping_sub(p) < 8usize or unsafe { builtin.mem.raw_read_unaligned<u64>(p) } != word0 {
+        return 0usize;
+    }
+    p.wrapping_add(8usize)
+}
+
+pub fn batch_key_p1(p: usize, e: usize, word0: u64, mask0: u64, total_sz: usize) -> usize {
+    if e.wrapping_sub(p) < 8usize
+        or builtin.math.bit_and(unsafe { builtin.mem.raw_read_unaligned<u64>(p) }, mask0) != word0
+    {
+        return 0usize;
+    }
+    p.wrapping_add(total_sz)
+}
+
+pub fn batch_key_p2(p: usize, e: usize, word0: u64, word1: u64, mask1: u64, total_sz: usize) -> usize {
+    if e.wrapping_sub(p) < 16usize
+        or unsafe { builtin.mem.raw_read_unaligned<u64>(p) } != word0
+        or builtin.math.bit_and(unsafe { builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(8usize)) }, mask1) != word1
+    {
+        return 0usize;
+    }
+    p.wrapping_add(total_sz)
+}
+
+pub fn batch_key_p3(
+    p: usize,
+    e: usize,
+    word0: u64,
+    word1: u64,
+    word2: u64,
+    mask2: u64,
+    total_sz: usize,
+) -> usize {
+    if e.wrapping_sub(p) < 24usize
+        or unsafe { builtin.mem.raw_read_unaligned<u64>(p) } != word0
+        or unsafe { builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(8usize)) } != word1
+        or builtin.math.bit_and(unsafe { builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(16usize)) }, mask2) != word2
+    {
+        return 0usize;
+    }
+    p.wrapping_add(total_sz)
+}
+
+pub fn batch_decode_val(p: usize, e: usize, out: *T) -> usize
+where
+    T: Type,
+    requires T :- JsonDecode,
+{
+    T.try_decode_inline(p, e, unsafe { builtin.mem.ptr_addr<T>(out) })
+}
+
 pub fn batch_field_p1_exact(p: usize, e: usize, out: *T, word0: u64) -> usize
 where
     T: Type,
@@ -1887,27 +1940,30 @@ pub derive fn from_json for Deserialize<.json> {
                 var out_uninit = unsafe { builtin.mem.MaybeUninit<Self>.uninit() };
                 let out_addr = unsafe { builtin.mem.ptr_addr<Self>(out_uninit.ref.as_mut_ptr()) };
 
-                let (batch_dst, batch_limit, batch_stride) = inline if Type.predicates.eq(A, JsonCursorAlloc) {
+                let (batch_dst, batch_limit) = inline if Type.predicates.eq(A, JsonCursorAlloc) {
                     cursor_batch_info<A, allocator>()
                 } else {
-                    (0usize, 0usize, 0usize)
+                    (0usize, 0usize)
                 };
+                let elem_stride = builtin.mem.size_of<Self>();
+                let use_batch = batch_dst != 0usize and elem_stride != 0usize;
 
                 var p = obj_start_pos;
                 let e = reader.ref.end_addr();
-                var dst = batch_dst;
-                var written: usize = 0usize;
+                var dst = if use_batch { batch_dst } else { out_addr };
+                let batch_end = if use_batch {
+                    batch_dst.wrapping_add(batch_limit.wrapping_mul(elem_stride))
+                } else {
+                    out_addr
+                };
                 var elem_start = obj_start_pos;
                 var elem_init_count: usize = 0usize;
-                var failed_dst: usize = 0usize;
                 var have_ret = false;
-                var ret_dst: usize = 0usize;
 
                 var batch_ok = can_swar_fast and next_depth < max_depth;
                 while batch_ok {
                     elem_start = p;
-                    let cur_dst = if batch_dst != 0usize and written < batch_limit { dst } else { out_addr };
-                    let elem_ptr = unsafe { builtin.mem.raw_ptr<Self>(cur_dst) };
+                    let elem_ptr = unsafe { builtin.mem.raw_ptr<Self>(dst) };
                     var cur_init: usize = 0usize;
                     var step_ok = true;
                     inline for i in 0..field_count {
@@ -1923,27 +1979,28 @@ pub derive fn from_json for Deserialize<.json> {
                                         const klen_u64: u64 = baked_key_len(wk, pfx);
                                         const nwords_int: Integer = baked_key_word_count(klen_u64);
                                         const w0: u64 = pack_baked_key_word(wk, pfx, 0);
-                                        let np = inline when {
-                                            klen_u64 == 8 => batch_field_p1_exact(p, e, fptr, w0),
+                                        let kp = inline when {
+                                            klen_u64 == 8 => batch_key_p1_exact(p, e, w0),
                                             nwords_int == 1 => {
                                                 const m0: u64 = pack_baked_key_mask(klen_u64, 0);
                                                 const total_sz: usize = comptime_u64_to_usize(klen_u64);
-                                                batch_field_p1(p, e, fptr, w0, m0, total_sz)
+                                                batch_key_p1(p, e, w0, m0, total_sz)
                                             },
                                             nwords_int == 2 => {
                                                 const w1: u64 = pack_baked_key_word(wk, pfx, 1);
                                                 const m1: u64 = pack_baked_key_mask(klen_u64, 1);
                                                 const total_sz: usize = comptime_u64_to_usize(klen_u64);
-                                                batch_field_p2(p, e, fptr, w0, w1, m1, total_sz)
+                                                batch_key_p2(p, e, w0, w1, m1, total_sz)
                                             },
                                             else => {
                                                 const w1: u64 = pack_baked_key_word(wk, pfx, 1);
                                                 const w2: u64 = pack_baked_key_word(wk, pfx, 2);
                                                 const m2: u64 = pack_baked_key_mask(klen_u64, 2);
                                                 const total_sz: usize = comptime_u64_to_usize(klen_u64);
-                                                batch_field_p3(p, e, fptr, w0, w1, w2, m2, total_sz)
+                                                batch_key_p3(p, e, w0, w1, w2, m2, total_sz)
                                             },
                                         };
+                                        let np = if kp != 0usize { batch_decode_val(kp, e, fptr) } else { 0usize };
                                         if np != 0usize {
                                             p = np;
                                             cur_init = cur_init.wrapping_add(1usize);
@@ -1957,38 +2014,34 @@ pub derive fn from_json for Deserialize<.json> {
                     }
                     if step_ok and p < e and unsafe { builtin.mem.raw_read<u8>(p) } == 125u8 {
                         p = p.wrapping_add(1usize);
-                        if batch_dst != 0usize
-                            and written < batch_limit
+                        if dst < batch_end
                             and p.wrapping_add(1usize) < e
-                            and unsafe { builtin.mem.raw_read<u8>(p) } == 44u8
-                            and unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(1usize)) } == 123u8
+                            and unsafe { builtin.mem.raw_read_unaligned<u16>(p) } == 0x7B2Cu16
                         {
-                            written = written.wrapping_add(1usize);
-                            dst = dst.wrapping_add(batch_stride);
+                            dst = dst.wrapping_add(elem_stride);
                             p = p.wrapping_add(1usize);
                             continue;
                         }
                         have_ret = true;
-                        ret_dst = cur_dst;
                         break;
                     }
                     elem_init_count = cur_init;
-                    failed_dst = cur_dst;
                     batch_ok = false;
                 }
                 if have_ret {
                     inline if Type.predicates.eq(A, JsonCursorAlloc) {
-                        if written > 0usize {
+                        if use_batch and dst > batch_dst {
+                            let written = dst.wrapping_sub(batch_dst).checked_div(elem_stride).unwrap_or(0usize);
                             cursor_set_batch_count<A, allocator>(written);
                         }
                     }
-                    let value = unsafe { builtin.mem.raw_read<Self>(ret_dst) };
+                    let value = unsafe { builtin.mem.raw_read<Self>(dst) };
                     reader.ref.set_position(p);
                     deserialize_finish_reader<A, allocator>(reader.ref)!;
                     return value;
                 }
                 if elem_init_count > 0usize {
-                    let fail_ptr = unsafe { builtin.mem.raw_ptr<Self>(failed_dst) };
+                    let fail_ptr = unsafe { builtin.mem.raw_ptr<Self>(dst) };
                     var drop_idx: usize = 0usize;
                     inline for j in 0..field_count {
                         const sym_j: Symbol = field_names[j];
@@ -1999,7 +2052,8 @@ pub derive fn from_json for Deserialize<.json> {
                     }
                 }
                 inline if Type.predicates.eq(A, JsonCursorAlloc) {
-                    if written > 0usize {
+                    if use_batch and dst > batch_dst {
+                        let written = dst.wrapping_sub(batch_dst).checked_div(elem_stride).unwrap_or(0usize);
                         cursor_set_batch_count<A, allocator>(written);
                     }
                 }

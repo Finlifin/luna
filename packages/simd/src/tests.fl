@@ -11,6 +11,7 @@ use builtin.mem as raw_mem;
 use bytes_impl as bytes;
 use mask.Mask;
 use std.prelude.*;
+use x86_impl as x86;
 use vec.{
     Simd,
     f64x2,
@@ -432,4 +433,144 @@ test simd_count_json_structure_cross_boundary {
     check(nodes >= 7usize and nodes <= 8usize);
     -- String bytes: "a"(1) + (56 'a' + 4 chars `\":,` = 60) + "b"(1) = 62
     check(str_b == 62usize);
+}
+
+test simd_copy_bytes_short_64_exact_bounds {
+    var src = Array<u8, 128>.from_repeat(0u8);
+    var i: usize = 0usize;
+    while i < 128usize {
+        src[i].* = (i.wrapping_mul(37usize).wrapping_add(13usize))'bitvec[0..8].as(u8);
+        i = i + 1usize;
+    }
+    let src_addr = unsafe { raw_mem.ptr_addr<Array<u8, 128>>(src.ref) };
+
+    let lens: Array<usize, 19> = [
+        0usize, 1usize, 2usize, 3usize, 4usize, 7usize, 8usize, 9usize, 15usize,
+        16usize, 17usize, 31usize, 32usize, 33usize, 42usize, 63usize, 64usize,
+        65usize, 100usize,
+    ];
+    var li: usize = 0usize;
+    while li < 19usize {
+        let len = lens[li].*;
+        var dst = Array<u8, 128>.from_repeat(0xAAu8);
+        let dst_addr = unsafe { raw_mem.ptr_addr<Array<u8, 128>>(dst.ref) };
+        unsafe { bytes.copy_bytes_short_64(dst_addr, src_addr, len) };
+        var j: usize = 0usize;
+        while j < len {
+            check(dst[j].* == src[j].*);
+            j = j + 1usize;
+        }
+        while j < 128usize {
+            check(dst[j].* == 0xAAu8);
+            j = j + 1usize;
+        }
+        li = li + 1usize;
+    }
+}
+
+fn scan_int_array_str(s: str, out_delim: *u64, out_minus: *u64) -> u64 {
+    var buf = Array<u8, 64>.from_repeat(65u8);
+    let n = s.byte_length().as(usize);
+    var i: usize = 0usize;
+    while i < n and i < 64usize {
+        buf[i].* = s.byte(i.as(u64)) match { v? => v, null => 0u8 };
+        i = i + 1usize;
+    }
+    let addr = unsafe { raw_mem.ptr_addr<Array<u8, 64>>(buf.ref) };
+    unsafe { bytes.scan_int_array_64(addr, out_delim, out_minus) }
+}
+
+test simd_scan_int_array_64_validation {
+    var delim: u64 = 0u64;
+    var minus: u64 = 0u64;
+
+    inline if x86.has_avx512bw() {
+        -- Empty array `]`
+        check(scan_int_array_str("]", delim.ref, minus.ref) == 0x8000000000000000u64);
+
+        -- Single elements: `0]`, `-0]`, `-1]`
+        let r0 = scan_int_array_str("0]", delim.ref, minus.ref);
+        check(r0 == (1u64 + 256u64));
+        check(delim == 2u64 and minus == 0u64);
+
+        let rm0 = scan_int_array_str("-0]", delim.ref, minus.ref);
+        check(rm0 == (2u64 + 256u64));
+        check(delim == 4u64 and minus == 1u64);
+
+        let rm1 = scan_int_array_str("-1]", delim.ref, minus.ref);
+        check(rm1 == (2u64 + 256u64));
+        check(delim == 4u64 and minus == 1u64);
+
+        -- Typical multi-element arrays (all <= 4 digits -> bit 8 set)
+        let r_tags = scan_int_array_str("0,0,0,400,5000]", delim.ref, minus.ref);
+        check(r_tags == (14u64 + 256u64));
+        check(minus == 0u64);
+        check(math.count_ones(delim) == 5u64);
+
+        let r_signed = scan_int_array_str("1,3,-1,401,5001]", delim.ref, minus.ref);
+        check(r_signed == (15u64 + 256u64));
+        check(minus == 1u64.wrapping_shl(4u32));
+        check(math.count_ones(delim) == 5u64);
+
+        -- 5..8 digits: valid fast scan, but all_le4 bit (256) cleared
+        let r_wide = scan_int_array_str("12345,67890123]", delim.ref, minus.ref);
+        check(r_wide == 14u64);
+        check(minus == 0u64);
+        check(math.count_ones(delim) == 2u64);
+
+        -- Rejections / fallback to general streaming parser (`0u64`)
+        check(scan_int_array_str("123456789]", delim.ref, minus.ref) == 0u64);
+        check(scan_int_array_str("00]", delim.ref, minus.ref) == 0u64);
+        check(scan_int_array_str("01]", delim.ref, minus.ref) == 0u64);
+        check(scan_int_array_str("-01]", delim.ref, minus.ref) == 0u64);
+        check(scan_int_array_str("1,]", delim.ref, minus.ref) == 0u64);
+        check(scan_int_array_str(",1]", delim.ref, minus.ref) == 0u64);
+        check(scan_int_array_str("1,,2]", delim.ref, minus.ref) == 0u64);
+        check(scan_int_array_str("-]", delim.ref, minus.ref) == 0u64);
+        check(scan_int_array_str("1-2]", delim.ref, minus.ref) == 0u64);
+        check(scan_int_array_str("--1]", delim.ref, minus.ref) == 0u64);
+        check(scan_int_array_str("1.5]", delim.ref, minus.ref) == 0u64);
+        check(scan_int_array_str("1, 2]", delim.ref, minus.ref) == 0u64);
+        check(scan_int_array_str("1,2,3", delim.ref, minus.ref) == 0u64);
+    } else {
+        check(scan_int_array_str("0,0,0,400,5000]", delim.ref, minus.ref) == 0u64);
+    }
+}
+
+test simd_validate_utf8_256_unrolled {
+    -- Pure ASCII > 256B exercises the 4x64B (256B) unrolled AVX-512 loop
+    var buf = Array<u8, 320>.from_repeat(65u8);
+    let addr = unsafe { raw_mem.ptr_addr<Array<u8, 320>>(buf.ref) };
+    check(unsafe { bytes.validate_utf8(addr, 320usize) });
+
+    -- Valid 2-byte UTF-8 straddling the 256B boundary (offsets 255..256)
+    buf[255usize].* = 0xC3u8;
+    buf[256usize].* = 0xA9u8;
+    check(unsafe { bytes.validate_utf8(addr, 320usize) });
+
+    -- Valid 3-byte UTF-8 right after 256B (offsets 256..258)
+    buf[255usize].* = 65u8;
+    buf[256usize].* = 0xE4u8;
+    buf[257usize].* = 0xB8u8;
+    buf[258usize].* = 0xADu8;
+    check(unsafe { bytes.validate_utf8(addr, 320usize) });
+
+    -- Invalid UTF-8 at 255 (stray continuation inside 256B chunk)
+    buf[255usize].* = 0x80u8;
+    buf[256usize].* = 65u8;
+    buf[257usize].* = 65u8;
+    buf[258usize].* = 65u8;
+    check(not unsafe { bytes.validate_utf8(addr, 320usize) });
+
+    -- Invalid UTF-8 at 256 (overlong lead right after 256B chunk)
+    buf[255usize].* = 65u8;
+    buf[256usize].* = 0xC0u8;
+    buf[257usize].* = 0x80u8;
+    check(not unsafe { bytes.validate_utf8(addr, 320usize) });
+
+    -- Invalid UTF-8 at 257 (truncated 3-byte sequence)
+    buf[256usize].* = 65u8;
+    buf[257usize].* = 0xE4u8;
+    buf[258usize].* = 65u8;
+    check(not unsafe { bytes.validate_utf8(addr, 320usize) });
 }

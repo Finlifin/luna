@@ -41,7 +41,6 @@ pub struct JsonCursorAlloc {
     consumed: bool,
     batch_dst: usize,
     batch_limit: usize,
-    batch_stride: usize,
     batch_count: usize,
 }
 
@@ -56,7 +55,6 @@ impl JsonCursorAlloc {
             consumed: false,
             batch_dst: 0usize,
             batch_limit: 0usize,
-            batch_stride: 0usize,
             batch_count: 0usize,
         }
     }
@@ -67,7 +65,6 @@ impl JsonCursorAlloc {
         max_depth: usize,
         batch_dst: usize,
         batch_limit: usize,
-        batch_stride: usize,
     ) -> Self {
         JsonCursorAlloc {
             pos: pos,
@@ -76,7 +73,6 @@ impl JsonCursorAlloc {
             consumed: false,
             batch_dst: batch_dst,
             batch_limit: batch_limit,
-            batch_stride: batch_stride,
             batch_count: 0usize,
         }
     }
@@ -93,13 +89,13 @@ pub fn cursor_finish(alloc: *A, pos: usize) where A {
     cur.pos.* = pos;
 }
 
-pub fn cursor_batch_info() -> Tuple<usize, usize, usize>
+pub fn cursor_batch_info() -> Tuple<usize, usize>
 where
     A: Type,
     quote alloc: lift *A,
 {
     let cur = unsafe { builtin.mem.ptr_cast<A, JsonCursorAlloc>(alloc) };
-    (cur.batch_dst.*, cur.batch_limit.*, cur.batch_stride.*)
+    (cur.batch_dst.*, cur.batch_limit.*)
 }
 
 pub fn cursor_set_batch_count(written: usize)
@@ -216,7 +212,6 @@ pub struct JsonRawReader {
     end: usize,
     batch_dst: usize,
     batch_limit: usize,
-    batch_stride: usize,
     batch_written: usize,
 }
 
@@ -585,7 +580,6 @@ impl JsonRawReader {
             end: base.wrapping_add(len),
             batch_dst: 0usize,
             batch_limit: 0usize,
-            batch_stride: 0usize,
             batch_written: 0usize,
         }
     }
@@ -597,7 +591,6 @@ impl JsonRawReader {
             end: base.wrapping_add(len),
             batch_dst: 0usize,
             batch_limit: 0usize,
-            batch_stride: 0usize,
             batch_written: 0usize,
         }
     }
@@ -614,22 +607,19 @@ impl JsonRawReader {
             end: base.wrapping_add(len),
             batch_dst: 0usize,
             batch_limit: 0usize,
-            batch_stride: 0usize,
             batch_written: 0usize,
         }
     }
 
-    pub fn set_batch(*self, dst: usize, limit: usize, stride: usize) {
+    pub fn set_batch(*self, dst: usize, limit: usize) {
         self.batch_dst.* = dst;
         self.batch_limit.* = limit;
-        self.batch_stride.* = stride;
         self.batch_written.* = 0usize;
     }
 
     pub fn clear_batch(*self) {
         self.batch_dst.* = 0usize;
         self.batch_limit.* = 0usize;
-        self.batch_stride.* = 0usize;
         self.batch_written.* = 0usize;
     }
 
@@ -639,10 +629,6 @@ impl JsonRawReader {
 
     pub fn batch_limit(*self) -> usize {
         self.batch_limit.*
-    }
-
-    pub fn batch_stride(*self) -> usize {
-        self.batch_stride.*
     }
 
     pub fn set_batch_written(*self, written: usize) {
@@ -1038,12 +1024,6 @@ impl JsonRawReader {
     }
 
     pub fn read_f64(*self) -> !DeserializeErr f64 {
-        var out: f64 = 0.0;
-        let next_p = unsafe { parse_f64_fast_inline(self.pos.*, self.end.*, out.ref) };
-        if next_p != 0usize {
-            self.pos.* = next_p;
-            return out;
-        }
         self.read_f64_slow()
     }
 
