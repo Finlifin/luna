@@ -2198,10 +2198,29 @@ pub derive fn from_json for Deserialize<.json> {
                 const content_key: str = attr_content_field(Self).unwrap_or("content");
 
                 let next_depth = depth.wrapping_add(1usize);
+                let untagged_start = reader.ref.position();
+                inline if repr is do {
+                    .adjacent => return error DeserializeErr.DepthLimitExceeded while depth >= max_depth,
+                    .internal => return error DeserializeErr.DepthLimitExceeded while depth >= max_depth,
+                    _ => {},
+                }
                 let header: EnumHeaderRaw = inline if repr is do {
+                    .untagged => EnumHeaderRaw {
+                        tag_span: RawKeySpan.new(0usize, 0usize, false),
+                        is_unit_external: false,
+                        has_content: false,
+                        payload_pos: untagged_start,
+                        after_obj_pos: 0usize,
+                    },
                     .adjacent => scan_adjacent_header_raw(reader.ref, tag_key, content_key, next_depth, max_depth)!,
                     .internal => scan_internal_header_raw(reader.ref, tag_key, next_depth, max_depth)!,
-                    _ => scan_external_header_raw(reader.ref)!,
+                    _ => {
+                        let h = scan_external_header_raw(reader.ref)!;
+                        if not h.is_unit_external and depth >= max_depth {
+                            return error DeserializeErr.DepthLimitExceeded;
+                        }
+                        h
+                    },
                 };
 
                 inline for v in 0..variant_field_types.length() {
@@ -2228,34 +2247,61 @@ pub derive fn from_json for Deserialize<.json> {
                     const v_m0: u64 = pack_baked_key_mask(v_raw_len_u64, 0);
                     const v_w1: u64 = pack_raw_str_word(variant_wire, 1);
                     const v_m1: u64 = pack_baked_key_mask(v_raw_len_u64, 1);
-                    let is_var = tag_matches_swar(
-                        reader.ref,
-                        header.tag_span,
-                        variant_wire,
-                        v_raw_len_sz,
-                        v_w0,
-                        v_m0,
-                        v_w1,
-                        v_m1,
-                        v_nwords,
-                    )!;
+                    let is_var = inline if repr == .untagged {
+                        reader.ref.set_position(untagged_start);
+                        true
+                    } else {
+                        tag_matches_swar(
+                            reader.ref,
+                            header.tag_span,
+                            variant_wire,
+                            v_raw_len_sz,
+                            v_w0,
+                            v_m0,
+                            v_w1,
+                            v_m1,
+                            v_nwords,
+                        )!
+                    };
                     if is_var {
                         inline when {
                             field_count == 0 => {
                                 inline if repr is do {
-                                    .adjacent => reader.ref.set_position(header.after_obj_pos),
-                                    .internal => reader.ref.set_position(header.after_obj_pos),
+                                    .untagged => {
+                                        let nr = reader.ref.read_null();
+                                        nr match {
+                                            _! => {
+                                                let fin = deserialize_finish_reader<A, allocator>(reader.ref);
+                                                fin match {
+                                                    _! => return meta.enums.construct_enum(Self, variant_index, ()),
+                                                    error _ => {},
+                                                }
+                                            },
+                                            error _ => {},
+                                        }
+                                    },
+                                    .adjacent => {
+                                        reader.ref.set_position(header.after_obj_pos);
+                                        deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                        return meta.enums.construct_enum(Self, variant_index, ());
+                                    },
+                                    .internal => {
+                                        reader.ref.set_position(header.after_obj_pos);
+                                        deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                        return meta.enums.construct_enum(Self, variant_index, ());
+                                    },
                                     _ => {
                                         if not header.is_unit_external {
                                             return error DeserializeErr.TypeMismatch;
                                         }
+                                        deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                        return meta.enums.construct_enum(Self, variant_index, ());
                                     },
                                 }
-                                deserialize_finish_reader<A, allocator>(reader.ref)!;
-                                return meta.enums.construct_enum(Self, variant_index, ());
                             },
                             variant_shape == .tuple => {
                                 inline if repr is do {
+                                    .untagged => {},
                                     .internal => return error DeserializeErr.TypeMismatch,
                                     .adjacent => {
                                         if not header.has_content {
@@ -2270,31 +2316,47 @@ pub derive fn from_json for Deserialize<.json> {
                                     },
                                 }
                                 inline if field_count == 1 {
+                                    let single_depth = inline if repr == .untagged { depth } else { next_depth };
                                     const decode_single_tuple: Any = comptime {
                                         var acc: Any = '( ok_empty_tuple() );
                                         inline if field_count == 1 {
                                             const SingleFT: Type = meta.enums.VariantFieldType(Self, variant_index, 0usize);
-                                            acc = '( decode_single_tuple_val<SingleFT>(reader.ref, next_depth, max_depth) );
+                                            acc = '( decode_single_tuple_val<SingleFT>(reader.ref, single_depth, max_depth) );
                                         }
                                         acc
                                     };
-                                    let tuple_val = ~<decode_single_tuple>!;
-                                    let val = meta.enums.construct_enum(Self, variant_index, tuple_val);
-                                    inline if repr is do {
-                                        .adjacent => reader.ref.set_position(header.after_obj_pos),
-                                        .internal => {},
-                                        _ => reader.ref.expect_rbrace()!,
-                                    }
-                                    deserialize_finish_reader<A, allocator>(reader.ref)!;
-                                    return val;
-                                } else {
-                                    inline if field_count > 1 {
-                                        reader.ref.expect_lbracket()!;
-                                    }
-                                    let e_depth = inline if field_count > 1 {
-                                        next_depth.wrapping_add(1usize)
+                                    inline if repr == .untagged {
+                                        let tr = ~<decode_single_tuple>;
+                                        tr match {
+                                            tuple_val! => {
+                                                let fin = deserialize_finish_reader<A, allocator>(reader.ref);
+                                                fin match {
+                                                    _! => return meta.enums.construct_enum(Self, variant_index, tuple_val),
+                                                    error _ => {},
+                                                }
+                                            },
+                                            error e => {
+                                                if e matches DeserializeErr.AllocFailed {
+                                                    return error e;
+                                                }
+                                            },
+                                        }
                                     } else {
-                                        next_depth
+                                        let tuple_val = ~<decode_single_tuple>!;
+                                        let val = meta.enums.construct_enum(Self, variant_index, tuple_val);
+                                        inline if repr is do {
+                                            .adjacent => reader.ref.set_position(header.after_obj_pos),
+                                            .internal => {},
+                                            _ => reader.ref.expect_rbrace()!,
+                                        }
+                                        deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                        return val;
+                                    }
+                                } else {
+                                    let e_depth = inline when {
+                                        repr == .untagged => next_depth,
+                                        field_count > 1 => next_depth.wrapping_add(1usize),
+                                        else => next_depth,
                                     };
                                     const fill_tuple_slots: Any = comptime {
                                         const v_field_count = variant_field_types[v].length();
@@ -2310,23 +2372,67 @@ pub derive fn from_json for Deserialize<.json> {
                                         }
                                         acc
                                     };
-                                    var vslots = ~<fill_tuple_slots>!;
-                                    inline if field_count > 1 {
-                                        reader.ref.expect_rbracket()!;
+                                    inline if repr == .untagged {
+                                        if depth < max_depth {
+                                            let lb = reader.ref.expect_lbracket();
+                                            lb match {
+                                                _! => {
+                                                    let sr = ~<fill_tuple_slots>;
+                                                    sr match {
+                                                        vslots_ok! => {
+                                                            var vslots = vslots_ok;
+                                                            let rb = reader.ref.expect_rbracket();
+                                                            rb match {
+                                                                _! => {
+                                                                    let up = unpack_all_slots(vslots.ref);
+                                                                    up match {
+                                                                        tuple_val! => {
+                                                                            let fin = deserialize_finish_reader<A, allocator>(reader.ref);
+                                                                            fin match {
+                                                                                _! => return meta.enums.construct_enum(Self, variant_index, tuple_val),
+                                                                                error _ => {},
+                                                                            }
+                                                                        },
+                                                                        error _ => {},
+                                                                    }
+                                                                },
+                                                                error _ => {},
+                                                            }
+                                                        },
+                                                        error e => {
+                                                            if e matches DeserializeErr.AllocFailed {
+                                                                return error e;
+                                                            }
+                                                        },
+                                                    }
+                                                },
+                                                error _ => {},
+                                            }
+                                        }
+                                    } else {
+                                        inline if field_count > 1 {
+                                            return error DeserializeErr.DepthLimitExceeded while next_depth >= max_depth;
+                                            reader.ref.expect_lbracket()!;
+                                        }
+                                        var vslots = ~<fill_tuple_slots>!;
+                                        inline if field_count > 1 {
+                                            reader.ref.expect_rbracket()!;
+                                        }
+                                        let tuple_val = unpack_all_slots(vslots.ref)!;
+                                        let val = meta.enums.construct_enum(Self, variant_index, tuple_val);
+                                        inline if repr is do {
+                                            .adjacent => reader.ref.set_position(header.after_obj_pos),
+                                            .internal => {},
+                                            _ => reader.ref.expect_rbrace()!,
+                                        }
+                                        deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                        return val;
                                     }
-                                    let tuple_val = unpack_all_slots(vslots.ref)!;
-                                    let val = meta.enums.construct_enum(Self, variant_index, tuple_val);
-                                    inline if repr is do {
-                                        .adjacent => reader.ref.set_position(header.after_obj_pos),
-                                        .internal => {},
-                                        _ => reader.ref.expect_rbrace()!,
-                                    }
-                                    deserialize_finish_reader<A, allocator>(reader.ref)!;
-                                    return val;
                                 }
                             },
                             else => {
                                 inline if repr is do {
+                                    .untagged => {},
                                     .adjacent => {
                                         if not header.has_content {
                                             return error DeserializeErr.MissingField;
@@ -2341,51 +2447,134 @@ pub derive fn from_json for Deserialize<.json> {
                                     },
                                 }
                                 let body_depth = inline if repr is do {
+                                    .untagged => next_depth,
                                     .internal => next_depth,
-                                    _ => next_depth.wrapping_add(1usize),
+                                    _ => {
+                                        return error DeserializeErr.DepthLimitExceeded while next_depth >= max_depth;
+                                        next_depth.wrapping_add(1usize)
+                                    },
                                 };
                                 var vslots = ~<init_slots>;
-                                var f_key = reader.ref.begin_object()!;
-                                while true {
-                                    let raw_k = f_key match {
-                                        k? => k,
-                                        null => break,
-                                    };
-                                    const match_named_field: Any = comptime {
-                                        const v_field_count = variant_field_types[v].length();
-                                        var chain: Any = '( ok_false() );
-                                        inline if variant_shape != .tuple {
-                                            inline for f in 0..v_field_count {
-                                                const field_index: usize = meta.enums.to_usize(f);
-                                                const field_key: str = variant_fields[f]'tag_name;
-                                                const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
-                                                const SlotIndexPath: Type = SlotPath(v_field_count - 1 - f);
-                                                let prev_chain = chain;
-                                                chain = '( decode_named_slot_step<SlotIndexPath, FieldType>(~<prev_chain>, reader.ref, raw_k, field_key, body_depth, max_depth, vslots.ref) );
-                                            }
+                                inline if repr == .untagged {
+                                    if depth < max_depth {
+                                        let bo = reader.ref.begin_object();
+                                        bo match {
+                                            first_k! => {
+                                                var f_key = first_k;
+                                                var obj_ok = true;
+                                                while obj_ok {
+                                                    let raw_k = f_key match {
+                                                        k? => k,
+                                                        null => break,
+                                                    };
+                                                    const match_named_u: Any = comptime {
+                                                        const v_field_count = variant_field_types[v].length();
+                                                        var chain: Any = '( ok_false() );
+                                                        inline if variant_shape != .tuple {
+                                                            inline for f in 0..v_field_count {
+                                                                const field_index: usize = meta.enums.to_usize(f);
+                                                                const field_key: str = variant_fields[f]'tag_name;
+                                                                const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
+                                                                const SlotIndexPath: Type = SlotPath(v_field_count - 1 - f);
+                                                                let prev_chain = chain;
+                                                                chain = '( decode_named_slot_step<SlotIndexPath, FieldType>(~<prev_chain>, reader.ref, raw_k, field_key, body_depth, max_depth, vslots.ref) );
+                                                            }
+                                                        }
+                                                        chain
+                                                    };
+                                                    let fm_res = ~<match_named_u>;
+                                                    fm_res match {
+                                                        f_matched! => {
+                                                            if not f_matched {
+                                                                let sk = reader.ref.skip_value(body_depth, max_depth);
+                                                                sk match {
+                                                                    _! => {},
+                                                                    error _ => { obj_ok = false; },
+                                                                }
+                                                            }
+                                                        },
+                                                        error e => {
+                                                            if e matches DeserializeErr.AllocFailed {
+                                                                return error e;
+                                                            }
+                                                            obj_ok = false;
+                                                        },
+                                                    }
+                                                    if obj_ok {
+                                                        let nk = reader.ref.next_object_key();
+                                                        nk match {
+                                                            next_k! => { f_key = next_k; },
+                                                            error _ => { obj_ok = false; },
+                                                        }
+                                                    }
+                                                }
+                                                if obj_ok {
+                                                    let up = unpack_all_slots(vslots.ref);
+                                                    up match {
+                                                        tuple_val! => {
+                                                            let fin = deserialize_finish_reader<A, allocator>(reader.ref);
+                                                            fin match {
+                                                                _! => return meta.enums.construct_enum(Self, variant_index, tuple_val),
+                                                                error _ => {},
+                                                            }
+                                                        },
+                                                        error _ => {},
+                                                    }
+                                                }
+                                            },
+                                            error _ => {},
                                         }
-                                        chain
-                                    };
-                                    let f_matched = ~<match_named_field>!;
-                                    if not f_matched {
-                                        reader.ref.skip_value(body_depth, max_depth)!;
                                     }
-                                    f_key = reader.ref.next_object_key()!;
+                                } else {
+                                    var f_key = reader.ref.begin_object()!;
+                                    while true {
+                                        let raw_k = f_key match {
+                                            k? => k,
+                                            null => break,
+                                        };
+                                        const match_named_field: Any = comptime {
+                                            const v_field_count = variant_field_types[v].length();
+                                            var chain: Any = '( ok_false() );
+                                            inline if variant_shape != .tuple {
+                                                inline for f in 0..v_field_count {
+                                                    const field_index: usize = meta.enums.to_usize(f);
+                                                    const field_key: str = variant_fields[f]'tag_name;
+                                                    const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
+                                                    const SlotIndexPath: Type = SlotPath(v_field_count - 1 - f);
+                                                    let prev_chain = chain;
+                                                    chain = '( decode_named_slot_step<SlotIndexPath, FieldType>(~<prev_chain>, reader.ref, raw_k, field_key, body_depth, max_depth, vslots.ref) );
+                                                }
+                                            }
+                                            chain
+                                        };
+                                        let f_matched = ~<match_named_field>!;
+                                        if not f_matched {
+                                            reader.ref.skip_value(body_depth, max_depth)!;
+                                        }
+                                        f_key = reader.ref.next_object_key()!;
+                                    }
+                                    let tuple_val = unpack_all_slots(vslots.ref)!;
+                                    let val = meta.enums.construct_enum(Self, variant_index, tuple_val);
+                                    inline if repr is do {
+                                        .adjacent => reader.ref.set_position(header.after_obj_pos),
+                                        .internal => {},
+                                        _ => reader.ref.expect_rbrace()!,
+                                    }
+                                    deserialize_finish_reader<A, allocator>(reader.ref)!;
+                                    return val;
                                 }
-                                let tuple_val = unpack_all_slots(vslots.ref)!;
-                                let val = meta.enums.construct_enum(Self, variant_index, tuple_val);
-                                inline if repr is do {
-                                    .adjacent => reader.ref.set_position(header.after_obj_pos),
-                                    .internal => {},
-                                    _ => reader.ref.expect_rbrace()!,
-                                }
-                                deserialize_finish_reader<A, allocator>(reader.ref)!;
-                                return val;
                             },
                         }
                     }
                 }
-                error DeserializeErr.UnknownField
+                inline if repr == .untagged {
+                    reader.ref.set_position(untagged_start);
+                    reader.ref.skip_value(depth, max_depth)!;
+                    deserialize_finish_reader<A, allocator>(reader.ref)!;
+                    error DeserializeErr.TypeMismatch
+                } else {
+                    error DeserializeErr.UnknownField
+                }
             },
             else => meta.compilation.err("json_kit.from_json only supports structs and enums"),
         }
@@ -2529,9 +2718,10 @@ pub derive fn deserialize_json(
                 reader.ref.expect_eof()!;
                 value
             } else {
-                let (init_r, cur_depth, _caller_max) = deserialize_init_reader<A, allocator>(input, max_depth)!;
+                let (init_r, cur_depth, caller_max) = deserialize_init_reader<A, allocator>(input, max_depth)!;
+                let eff_max = if caller_max < max_depth { caller_max } else { max_depth };
                 var reader = init_r;
-                return error DeserializeErr.DepthLimitExceeded while cur_depth >= max_depth;
+                return error DeserializeErr.DepthLimitExceeded while cur_depth >= eff_max;
                 const field_names = meta.reflection.struct_field_names(Self);
                 const field_attrs = meta.reflection.struct_field_attributes(Self);
                 const field_count = field_names.length();
@@ -2567,7 +2757,7 @@ pub derive fn deserialize_json(
                                     const m2: u64 = pack_baked_key_mask(klen_u64, 2);
                                     const need_c: bool = emitted_any;
                                     emitted_any = true;
-                                    acc = '( fast_field_step<FieldType>(~<prev_code>, reader.ref, need_c, w0, m0, w1, m1, w2, m2, nwords_us, total_sz, next_depth, max_depth) );
+                                    acc = '( fast_field_step<FieldType>(~<prev_code>, reader.ref, need_c, w0, m0, w1, m1, w2, m2, nwords_us, total_sz, next_depth, eff_max) );
                                 }
                             }
                         }
@@ -2623,7 +2813,7 @@ pub derive fn deserialize_json(
                                     let is_key = reader.ref.key_equals(raw_key, wire_key)!;
                                     if is_key {
                                         const FieldType: Type = meta.structs.FieldType(Self, sym);
-                                        let val = FieldType.decode_json_raw(reader.ref, next_depth, max_depth)!;
+                                        let val = FieldType.decode_json_raw(reader.ref, next_depth, eff_max)!;
                                         set_slot_at<SlotPath(field_count - 1 - i), FieldType>(slots.ref, val)!;
                                         matched = true;
                                     }
@@ -2635,7 +2825,7 @@ pub derive fn deserialize_json(
                         inline if deny_unknown_fields {
                             return error DeserializeErr.UnknownField;
                         } else {
-                            reader.ref.skip_value(next_depth, max_depth)!;
+                            reader.ref.skip_value(next_depth, eff_max)!;
                         }
                     }
                     maybe_key = reader.ref.next_object_key()!;

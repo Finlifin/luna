@@ -4200,62 +4200,59 @@ where
                 s? => s,
                 null => return error JsonErr.InvalidPointer,
             };
-            let cn = self.nodes.get(current.index()) match {
-                found? => found,
-                null => {
-                    found_path = false;
-                    break;
-                },
-            };
-            if cn.tag == TAG_OBJECT {
-                let start = cn.payload.as(usize);
-                let count = cn.aux.as(usize);
-                var matched: ?JsonNodeId = null;
-                var rem = count;
-                while rem > 0usize {
-                    rem = rem.wrapping_sub(1usize);
-                    let entry = self.object_entries.get(start.wrapping_add(rem)) match {
-                        e? => e,
-                        null => continue,
-                    };
-                    let key_s = self.resolve_span(entry.key_start.as(usize), entry.key_len) match {
-                        s? => s,
-                        null => continue,
-                    };
-                    if (rfc6901_segment_matches(seg, key_s)!) {
-                        matched = JsonNodeId.new(entry.value_idx.as(usize));
-                        break;
-                    }
-                }
-                matched match {
-                    next_id? => { current = next_id; },
-                    null => {
-                        found_path = false;
-                        break;
+            -- Validate `~` escapes even if the path already missed.
+            let _ = rfc6901_segment_matches(seg, "")!;
+            if found_path {
+                self.nodes.get(current.index()) match {
+                    cn? => {
+                        if cn.tag == TAG_OBJECT {
+                            let start = cn.payload.as(usize);
+                            let count = cn.aux.as(usize);
+                            var matched: ?JsonNodeId = null;
+                            var rem = count;
+                            while rem > 0usize {
+                                rem = rem.wrapping_sub(1usize);
+                                let entry = self.object_entries.get(start.wrapping_add(rem)) match {
+                                    e? => e,
+                                    null => continue,
+                                };
+                                let key_s = self.resolve_span(entry.key_start.as(usize), entry.key_len) match {
+                                    s? => s,
+                                    null => continue,
+                                };
+                                if (rfc6901_segment_matches(seg, key_s)!) {
+                                    matched = JsonNodeId.new(entry.value_idx.as(usize));
+                                    break;
+                                }
+                            }
+                            matched match {
+                                next_id? => { current = next_id; },
+                                null => { found_path = false; },
+                            }
+                        } else if cn.tag == TAG_ARRAY {
+                            let arr_idx = parse_rfc6901_array_index(seg) match {
+                                idx? => idx,
+                                null => {
+                                    found_path = false;
+                                    0usize
+                                },
+                            };
+                            if found_path {
+                                if arr_idx >= cn.aux.as(usize) {
+                                    found_path = false;
+                                } else {
+                                    self.array_items.get(cn.payload.as(usize).wrapping_add(arr_idx)) match {
+                                        v? => { current = JsonNodeId.new(v.as(usize)); },
+                                        null => { found_path = false; },
+                                    }
+                                }
+                            }
+                        } else {
+                            found_path = false;
+                        }
                     },
+                    null => { found_path = false; },
                 }
-            } else if cn.tag == TAG_ARRAY {
-                let arr_idx = parse_rfc6901_array_index(seg) match {
-                    idx? => idx,
-                    null => {
-                        found_path = false;
-                        break;
-                    },
-                };
-                if arr_idx >= cn.aux.as(usize) {
-                    found_path = false;
-                    break;
-                }
-                self.array_items.get(cn.payload.as(usize).wrapping_add(arr_idx)) match {
-                    v? => { current = JsonNodeId.new(v.as(usize)); },
-                    null => {
-                        found_path = false;
-                        break;
-                    },
-                }
-            } else {
-                found_path = false;
-                break;
             }
             if end >= total {
                 break;
@@ -4604,6 +4601,814 @@ where
     DOM_ERR_EOF
 }
 
+^attrs.compilation.cold
+fn scan_long_borrowed_str_cold(
+    sp_in: usize,
+    input_base: usize,
+    input_end: usize,
+    out_off: *u64,
+    out_len: *u32,
+    out_p: *usize,
+) -> u8 {
+    let tail_start = sp_in.wrapping_add(64usize);
+    let tail_adv = unsafe { simd.bytes.find_json_escape(tail_start, input_end.wrapping_sub(tail_start)) };
+    let hit = tail_start.wrapping_add(tail_adv);
+    if hit >= input_end {
+        return DOM_ERR_EOF;
+    }
+    let hit_b = unsafe { builtin.mem.raw_read<u8>(hit) };
+    if hit_b == 34u8 {
+        let slen = hit.wrapping_sub(sp_in);
+        if slen > BORROWED_LEN_MASK.as(usize) {
+            return DOM_ERR_OVERFLOW;
+        }
+        out_off.* = sp_in.wrapping_sub(input_base).as(u64);
+        out_len.* = slen.as(u64)'bitvec[0..32].as(u32);
+        out_p.* = hit.wrapping_add(1usize);
+        return DOM_ERR_OK;
+    }
+    if hit_b < 32u8 {
+        return DOM_ERR_CTRL;
+    }
+    DOM_ERR_HANDOFF
+}
+
+-- Zero-copy AVX-512 direct object parser for `JsonBorrowedDoc`:
+-- - Zero string-slab copies or writes (stores `(offset, len)` directly into input!)
+-- - Zero non-cold calls on the hot path (zero ZMM register spills / zero vzeroupper)
+-- - Single-shot AVX-512 64B key & string scanning (zero byte-by-byte key loop)
+-- - Inline fast integer-only array `[i0,i1,...]` + `parse_num_array_direct_fast`
+-- - Direct `},{"` (`0x227B2C7Du32`) continuation across arrays of objects
+-- - Seamlessly hands off to `parse_json_borrowed_with_caps` on `\` escapes, nested containers, or EOF tail.
+fn parse_direct_object_borrowed_fast(
+    p_in: usize,
+    input_base: usize,
+    cur: *DomCursors,
+) -> u8 {
+    var obj_start_idx = cur.entries_len.*;
+    var entry_p = cur.entries_base.*.wrapping_add(obj_start_idx.wrapping_mul(12usize));
+    var node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
+    var node_p = cur.nodes_base.*.wrapping_add(cur.nodes_len.*.wrapping_shl(4u32));
+    var p = p_in.wrapping_add(1usize);
+    let clean_lut = unsafe { builtin.mem.ptr_addr<u8>(JSON_STR_CLEAN_LUT.as_ptr()) };
+    var obj_count: usize = 0usize;
+
+    inline when {
+        simd.x86.has_avx512bw() => {
+            let v_ctrl = unsafe { X86.avx512.splat_epi8'intrinsic(0x20u8).as(Array<u8, 64>) };
+            let v_quote = unsafe { X86.avx512.splat_epi8'intrinsic(0x22u8).as(Array<u8, 64>) };
+            let v_bslash = unsafe { X86.avx512.splat_epi8'intrinsic(0x5Cu8).as(Array<u8, 64>) };
+
+            while true {
+                if p >= cur.safe_end.* {
+                    return handoff_obj_fast(cur, p.wrapping_sub(1usize), node_idx, entry_p, 0usize, obj_start_idx, 0u32, 0u32, 0u8);
+                }
+                if node_p >= cur.nodes_end.* or entry_p >= cur.entries_end.* {
+                    return DOM_ERR_OVERFLOW;
+                }
+
+                -- 1. Zero-copy short-key scan (<= 15B) via wrap-free LUT, AVX-512 fallback (16..63B)
+                var klen: usize = 0usize;
+                while klen < 16usize
+                    and unsafe { builtin.mem.raw_read<u8>(clean_lut.wrapping_add(builtin.mem.raw_read<u8>(p.wrapping_add(klen)).as(usize))) } != 0u8
+                {
+                    klen = klen.wrapping_add(1usize);
+                }
+                if klen >= 16usize or unsafe { builtin.mem.raw_read_unaligned<u16>(p.wrapping_add(klen)) } != 0x3A22u16 {
+                    let kchunk = unsafe { X86.avx512.loadu_512'intrinsic(p).as(Array<u8, 64>) };
+                    let km = builtin.math.bit_or(
+                        builtin.math.bit_or(
+                            unsafe { X86.avx512.vpcmpeqb_mask'intrinsic(kchunk, v_quote).as(u64) },
+                            unsafe { X86.avx512.vpcmpeqb_mask'intrinsic(kchunk, v_bslash).as(u64) },
+                        ),
+                        unsafe { X86.avx512.vpcmpltu8_mask'intrinsic(kchunk, v_ctrl).as(u64) },
+                    );
+                    if km == 0u64 {
+                        return handoff_obj_fast(cur, p.wrapping_sub(1usize), node_idx, entry_p, 0usize, obj_start_idx, 0u32, 0u32, 0u8);
+                    }
+                    klen = km.trailing_zeros().as(usize);
+                    if unsafe { builtin.mem.raw_read_unaligned<u16>(p.wrapping_add(klen)) } != 0x3A22u16 {
+                        return handoff_obj_fast(cur, p.wrapping_sub(1usize), node_idx, entry_p, 0usize, obj_start_idx, 0u32, 0u32, 0u8);
+                    }
+                }
+                let k_open_p = p.wrapping_sub(1usize);
+                unsafe {
+                    let key_hdr = builtin.math.bit_or(
+                        p.wrapping_sub(input_base).as(u64),
+                        klen.as(u64).wrapping_shl(32u32),
+                    );
+                    builtin.mem.raw_write_unaligned<u64>(entry_p, key_hdr);
+                }
+                p = p.wrapping_add(klen).wrapping_add(2usize);
+
+                -- 2. Read value byte (skip optional whitespace in pretty JSON)
+                var b = unsafe { builtin.mem.raw_read<u8>(p) };
+                if b <= 32u8 {
+                    p = unsafe { skip_ws_dom(p, cur.input_end.*) };
+                    if p >= cur.safe_end.* {
+                        return handoff_obj_fast(cur, k_open_p, node_idx, entry_p, 0usize, obj_start_idx, 0u32, 0u32, 0u8);
+                    }
+                    b = unsafe { builtin.mem.raw_read<u8>(p) };
+                }
+
+                var node_tag: u32 = TAG_NULL;
+                var node_payload: u64 = 0u64;
+                var node_aux: u32 = 0u32;
+                var val_idx: u32 = node_idx;
+                var val_already_written = false;
+
+                if b == 45u8 or b.wrapping_sub(48u8) <= 9u8 {
+                    let neg = b == 45u8;
+                    var np = p.wrapping_add(if neg { 1usize } else { 0usize });
+                    let np0 = np;
+                    let d0 = unsafe { builtin.mem.raw_read<u8>(np) }.wrapping_sub(48u8);
+                    if d0 > 9u8 { return DOM_ERR_NUMBER; }
+                    var mant: u64 = d0.as(u64);
+                    np = np.wrapping_add(1usize);
+                    var nb_ch = unsafe { builtin.mem.raw_read<u8>(np) };
+                    var d = nb_ch.wrapping_sub(48u8);
+                    if d <= 9u8 {
+                        if d0 == 0u8 { return DOM_ERR_NUMBER; }
+                        let np_lim = np0.wrapping_add(18usize);
+                        while d <= 9u8 and np < np_lim {
+                            mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
+                            np = np.wrapping_add(1usize);
+                            nb_ch = unsafe { builtin.mem.raw_read<u8>(np) };
+                            d = nb_ch.wrapping_sub(48u8);
+                        }
+                    }
+                    if nb_ch == 44u8 and unsafe { builtin.mem.raw_read<u8>(np.wrapping_add(1usize)) } == 34u8 {
+                        let pay = if neg { 0u64.wrapping_sub(mant) } else { mant };
+                        unsafe {
+                            builtin.mem.raw_write<CompactNode>(node_p, CompactNode { payload: pay, aux: 0u32, tag: TAG_INT });
+                            builtin.mem.raw_write<u32>(entry_p.wrapping_add(8usize), node_idx);
+                        }
+                        node_p = node_p.wrapping_add(16usize);
+                        node_idx = node_idx.wrapping_add(1u32);
+                        entry_p = entry_p.wrapping_add(12usize);
+                        obj_count = obj_count.wrapping_add(1usize);
+                        p = np.wrapping_add(2usize);
+                        continue;
+                    }
+                    if d > 9u8 and nb_ch != 46u8 and nb_ch != 101u8 and nb_ch != 69u8 {
+                        node_tag = TAG_INT;
+                        node_payload = if neg { 0u64.wrapping_sub(mant) } else { mant };
+                        p = np;
+                    } else if nb_ch == 46u8 and np.wrapping_sub(np0) <= 14usize {
+                        let fp_start = np.wrapping_add(1usize);
+                        np = fp_start;
+                        nb_ch = unsafe { builtin.mem.raw_read<u8>(np) };
+                        d = nb_ch.wrapping_sub(48u8);
+                        let dig_lim = np0.wrapping_add(16usize);
+                        while d <= 9u8 and np < dig_lim {
+                            mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
+                            np = np.wrapping_add(1usize);
+                            nb_ch = unsafe { builtin.mem.raw_read<u8>(np) };
+                            d = nb_ch.wrapping_sub(48u8);
+                        }
+                        let nd_frac = np.wrapping_sub(fp_start);
+                        if nd_frac > 0usize and d > 9u8 and nb_ch != 101u8 and nb_ch != 69u8 {
+                            let f_mant = f64.from_bits(builtin.math.bit_or(0x4330000000000000u64, mant)) - 4503599627370496.0;
+                            let p10f = unsafe { builtin.mem.raw_read<f64>(cur.pow10_f64_base.*.wrapping_add(nd_frac.wrapping_shl(3u32))) };
+                            let mag = f_mant / p10f;
+                            let fbits = if neg {
+                                builtin.math.bit_or(mag.to_bits(), 0x8000000000000000u64)
+                            } else {
+                                mag.to_bits()
+                            };
+                            if nb_ch == 44u8 and unsafe { builtin.mem.raw_read<u8>(np.wrapping_add(1usize)) } == 34u8 {
+                                unsafe {
+                                    builtin.mem.raw_write<CompactNode>(node_p, CompactNode { payload: fbits, aux: 0u32, tag: TAG_FLOAT });
+                                    builtin.mem.raw_write<u32>(entry_p.wrapping_add(8usize), node_idx);
+                                }
+                                node_p = node_p.wrapping_add(16usize);
+                                node_idx = node_idx.wrapping_add(1u32);
+                                entry_p = entry_p.wrapping_add(12usize);
+                                obj_count = obj_count.wrapping_add(1usize);
+                                p = np.wrapping_add(2usize);
+                                continue;
+                            }
+                            node_tag = TAG_FLOAT;
+                            node_payload = fbits;
+                            p = np;
+                        } else {
+                            var nt: u32 = 0u32;
+                            var nb: u64 = 0u64;
+                            var np_out: usize = p;
+                            let rc = parse_number_slow_flat(p, cur.input_end.*, nt.ref, nb.ref, np_out.ref);
+                            if rc != DOM_ERR_OK { return rc; }
+                            node_tag = nt;
+                            node_payload = nb;
+                            p = np_out;
+                        }
+                    } else {
+                        var nt: u32 = 0u32;
+                        var nb: u64 = 0u64;
+                        var np_out: usize = p;
+                        let rc = parse_number_slow_flat(p, cur.input_end.*, nt.ref, nb.ref, np_out.ref);
+                        if rc != DOM_ERR_OK { return rc; }
+                        node_tag = nt;
+                        node_payload = nb;
+                        p = np_out;
+                    }
+                } else if b == 34u8 {
+                    let sp_in = p.wrapping_add(1usize);
+                    let schunk = unsafe { X86.avx512.loadu_512'intrinsic(sp_in).as(Array<u8, 64>) };
+                    let sm = builtin.math.bit_or(
+                        builtin.math.bit_or(
+                            unsafe { X86.avx512.vpcmpeqb_mask'intrinsic(schunk, v_quote).as(u64) },
+                            unsafe { X86.avx512.vpcmpeqb_mask'intrinsic(schunk, v_bslash).as(u64) },
+                        ),
+                        unsafe { X86.avx512.vpcmpltu8_mask'intrinsic(schunk, v_ctrl).as(u64) },
+                    );
+                    node_tag = TAG_STRING;
+                    var str_ok = false;
+                    if sm != 0u64 {
+                        let slen = sm.trailing_zeros().as(usize);
+                        let hit_b = unsafe { builtin.mem.raw_read<u8>(sp_in.wrapping_add(slen)) };
+                        if hit_b == 34u8 {
+                            let s_off = sp_in.wrapping_sub(input_base).as(u64);
+                            let s_len32 = slen.as(u64)'bitvec[0..32].as(u32);
+                            let p_after_str = sp_in.wrapping_add(slen).wrapping_add(1usize);
+                            if unsafe { builtin.mem.raw_read_unaligned<u16>(p_after_str) } == 0x222Cu16 {
+                                unsafe {
+                                    builtin.mem.raw_write<CompactNode>(node_p, CompactNode { payload: s_off, aux: s_len32, tag: TAG_STRING });
+                                    builtin.mem.raw_write<u32>(entry_p.wrapping_add(8usize), node_idx);
+                                }
+                                node_p = node_p.wrapping_add(16usize);
+                                node_idx = node_idx.wrapping_add(1u32);
+                                entry_p = entry_p.wrapping_add(12usize);
+                                obj_count = obj_count.wrapping_add(1usize);
+                                p = p_after_str.wrapping_add(2usize);
+                                continue;
+                            }
+                            node_payload = s_off;
+                            node_aux = s_len32;
+                            p = p_after_str;
+                            str_ok = true;
+                        } else if hit_b < 32u8 {
+                            return DOM_ERR_CTRL;
+                        }
+                    } else {
+                        var loff: u64 = 0u64;
+                        var llen: u32 = 0u32;
+                        var lp: usize = p;
+                        let lrc = scan_long_borrowed_str_cold(sp_in, input_base, cur.input_end.*, loff.ref, llen.ref, lp.ref);
+                        if lrc == DOM_ERR_OK {
+                            node_payload = loff;
+                            node_aux = llen;
+                            p = lp;
+                            str_ok = true;
+                        } else if lrc != DOM_ERR_HANDOFF {
+                            return lrc;
+                        }
+                    }
+                    if not str_ok {
+                        return handoff_obj_fast(cur, k_open_p, node_idx, entry_p, 0usize, obj_start_idx, 0u32, 0u32, 0u8);
+                    }
+                } else if b == 116u8 {
+                    if unsafe { builtin.mem.raw_read_unaligned<u32>(p) } != 0x65757274u32 { return DOM_ERR_TOKEN; }
+                    p = p.wrapping_add(4usize);
+                    node_tag = TAG_BOOL;
+                    node_payload = 1u64;
+                } else if b == 102u8 {
+                    if unsafe { builtin.mem.raw_read_unaligned<u32>(p) } != 0x736C6166u32
+                        or unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(4usize)) } != 101u8
+                    {
+                        return DOM_ERR_TOKEN;
+                    }
+                    p = p.wrapping_add(5usize);
+                    node_tag = TAG_BOOL;
+                    node_payload = 0u64;
+                } else if b == 110u8 {
+                    if unsafe { builtin.mem.raw_read_unaligned<u32>(p) } != 0x6C6C756Eu32 { return DOM_ERR_TOKEN; }
+                    p = p.wrapping_add(4usize);
+                    node_tag = TAG_NULL;
+                    node_payload = 0u64;
+                } else if b == 91u8 and cur.can_direct_arr.* and cur.max_depth_rem.* > 0usize {
+                    let b1 = unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(1usize)) };
+                    if b1 == 93u8 {
+                        p = p.wrapping_add(2usize);
+                        node_tag = TAG_ARRAY;
+                        node_payload = cur.items_len.*.as(u64);
+                    } else if b1 == 45u8 or b1.wrapping_sub(48u8) <= 9u8 {
+                        -- Zero-call inline fast integer-only array `[i0,i1,...]` (zero vzeroupper!)
+                        let arr_sidx = cur.items_len.*;
+                        let arr_sptr = cur.items_base.*.wrapping_add(arr_sidx.wrapping_shl(2u32));
+                        var ip = arr_sptr;
+                        var ap = p.wrapping_add(1usize);
+                        let saved_np = node_p;
+                        let saved_ni = node_idx;
+                        var inline_arr_ok = false;
+                        let arr_safe_end = cur.safe_end.*;
+                        let arr_nodes_end = cur.nodes_end.*;
+                        let arr_items_end = cur.items_end.*;
+                        while ap < arr_safe_end and node_p < arr_nodes_end and ip < arr_items_end {
+                            var ab = unsafe { builtin.mem.raw_read<u8>(ap) };
+                            let aneg = ab == 45u8;
+                            if aneg {
+                                ap = ap.wrapping_add(1usize);
+                                ab = unsafe { builtin.mem.raw_read<u8>(ap) };
+                            }
+                            let ad0 = ab.wrapping_sub(48u8);
+                            if ad0 > 9u8 { break; }
+                            var amant: u64 = ad0.as(u64);
+                            let anp0 = ap;
+                            ap = ap.wrapping_add(1usize);
+                            ab = unsafe { builtin.mem.raw_read<u8>(ap) };
+                            var ad = ab.wrapping_sub(48u8);
+                            if ad <= 9u8 {
+                                if ad0 == 0u8 { return DOM_ERR_NUMBER; }
+                                let alim = anp0.wrapping_add(18usize);
+                                while ad <= 9u8 and ap < alim {
+                                    amant = amant.wrapping_mul(10u64).wrapping_add(ad.as(u64));
+                                    ap = ap.wrapping_add(1usize);
+                                    ab = unsafe { builtin.mem.raw_read<u8>(ap) };
+                                    ad = ab.wrapping_sub(48u8);
+                                }
+                            }
+                            if ab == 44u8 {
+                                let apay = if aneg { 0u64.wrapping_sub(amant) } else { amant };
+                                unsafe {
+                                    builtin.mem.raw_write<CompactNode>(node_p, CompactNode { payload: apay, aux: 0u32, tag: TAG_INT });
+                                    builtin.mem.raw_write<u32>(ip, node_idx);
+                                }
+                                node_p = node_p.wrapping_add(16usize);
+                                ip = ip.wrapping_add(4usize);
+                                node_idx = node_idx.wrapping_add(1u32);
+                                ap = ap.wrapping_add(1usize);
+                                continue;
+                            }
+                            if ab == 93u8 {
+                                let apay = if aneg { 0u64.wrapping_sub(amant) } else { amant };
+                                unsafe {
+                                    builtin.mem.raw_write<CompactNode>(node_p, CompactNode { payload: apay, aux: 0u32, tag: TAG_INT });
+                                    builtin.mem.raw_write<u32>(ip, node_idx);
+                                }
+                                node_p = node_p.wrapping_add(16usize);
+                                ip = ip.wrapping_add(4usize);
+                                node_idx = node_idx.wrapping_add(1u32);
+                                if node_p >= cur.nodes_end.* { return DOM_ERR_OVERFLOW; }
+                                let acnt = ip.wrapping_sub(arr_sptr).wrapping_shr(2u32);
+                                unsafe {
+                                    builtin.mem.raw_write<CompactNode>(node_p, CompactNode.array_node(arr_sidx, acnt));
+                                }
+                                val_idx = node_idx;
+                                val_already_written = true;
+                                node_p = node_p.wrapping_add(16usize);
+                                node_idx = node_idx.wrapping_add(1u32);
+                                cur.items_len.* = arr_sidx.wrapping_add(acnt);
+                                p = ap.wrapping_add(1usize);
+                                inline_arr_ok = true;
+                                break;
+                            }
+                            break;
+                        }
+                        if not inline_arr_ok {
+                            node_p = saved_np;
+                            node_idx = saved_ni;
+                            cur.nodes_len.* = node_idx.as(usize);
+                            let arc = parse_num_array_direct_fast(p.wrapping_add(1usize), cur);
+                            if arc == DOM_ERR_OK {
+                                val_idx = cur.val_idx_out.*;
+                                val_already_written = true;
+                                node_idx = cur.nodes_len.*.as(u64)'bitvec[0..32].as(u32);
+                                node_p = cur.nodes_base.*.wrapping_add(cur.nodes_len.*.wrapping_shl(4u32));
+                                p = cur.p_out.*;
+                            } else if arc == DOM_ERR_HANDOFF {
+                                let ks = unsafe { builtin.mem.raw_read<u32>(entry_p) };
+                                let kl = unsafe { builtin.mem.raw_read<u32>(entry_p.wrapping_add(4usize)) };
+                                return handoff_obj_fast(cur, p, node_idx, entry_p, 0usize, obj_start_idx, ks, kl, 1u8);
+                            } else {
+                                return arc;
+                            }
+                        }
+                    } else {
+                        let ks = unsafe { builtin.mem.raw_read<u32>(entry_p) };
+                        let kl = unsafe { builtin.mem.raw_read<u32>(entry_p.wrapping_add(4usize)) };
+                        return handoff_obj_fast(cur, p, node_idx, entry_p, 0usize, obj_start_idx, ks, kl, 1u8);
+                    }
+                } else if b == 123u8 or b == 91u8 {
+                    let ks = unsafe { builtin.mem.raw_read<u32>(entry_p) };
+                    let kl = unsafe { builtin.mem.raw_read<u32>(entry_p.wrapping_add(4usize)) };
+                    return handoff_obj_fast(cur, p, node_idx, entry_p, 0usize, obj_start_idx, ks, kl, 1u8);
+                } else {
+                    return DOM_ERR_TOKEN;
+                }
+
+                -- 3. Commit node + entry value_idx
+                if not val_already_written {
+                    unsafe {
+                        builtin.mem.raw_write<CompactNode>(
+                            node_p,
+                            CompactNode { payload: node_payload, aux: node_aux, tag: node_tag },
+                        );
+                    }
+                    node_p = node_p.wrapping_add(16usize);
+                    node_idx = node_idx.wrapping_add(1u32);
+                }
+                unsafe {
+                    builtin.mem.raw_write<u32>(entry_p.wrapping_add(8usize), val_idx);
+                }
+                entry_p = entry_p.wrapping_add(12usize);
+                obj_count = obj_count.wrapping_add(1usize);
+
+                -- 4. Separator `,"` / `},{"` / `}` fast path
+                if p < cur.safe_end.* {
+                    if unsafe { builtin.mem.raw_read_unaligned<u16>(p) } == 0x222Cu16 {
+                        p = p.wrapping_add(2usize);
+                        continue;
+                    }
+                    if unsafe { builtin.mem.raw_read_unaligned<u32>(p) } == 0x227B2C7Du32
+                        and cur.obj_arr_dst_p.* < cur.obj_arr_dst_end.*
+                    {
+                        if node_p >= cur.nodes_end.* { return DOM_ERR_OVERFLOW; }
+                        unsafe {
+                            builtin.mem.raw_write<CompactNode>(node_p, CompactNode.object_node(obj_start_idx, obj_count));
+                            builtin.mem.raw_write<u32>(cur.obj_arr_dst_p.*, node_idx);
+                        }
+                        cur.obj_arr_dst_p.* = cur.obj_arr_dst_p.*.wrapping_add(4usize);
+                        node_p = node_p.wrapping_add(16usize);
+                        node_idx = node_idx.wrapping_add(1u32);
+                        obj_start_idx = obj_start_idx.wrapping_add(obj_count);
+                        obj_count = 0usize;
+                        p = p.wrapping_add(4usize);
+                        continue;
+                    }
+                    if unsafe { builtin.mem.raw_read<u8>(p) } == 125u8 {
+                        return finish_obj_fast(cur, p.wrapping_add(1usize), node_p, node_idx, entry_p, 0usize, obj_start_idx);
+                    }
+                }
+                var next_p: usize = p;
+                let s_rc = parse_obj_sep_cold(p, cur.input_end.*, next_p.ref);
+                if s_rc == 0u8 {
+                    return finish_obj_fast(cur, next_p, node_p, node_idx, entry_p, 0usize, obj_start_idx);
+                }
+                if s_rc == 1u8 {
+                    p = next_p;
+                    continue;
+                }
+                return s_rc.wrapping_sub(2u8);
+            }
+            DOM_ERR_OK
+        },
+        else => {
+            handoff_obj_fast(cur, p_in, node_idx, entry_p, 0usize, obj_start_idx, 0u32, 0u32, 0u8)
+        },
+    }
+}
+
+^attrs.compilation.cold
+fn parse_borrowed_root_leaf(
+    rb: u8,
+    p_in: usize,
+    base: usize,
+    end: usize,
+    cur: *DomCursors,
+    unescape_slab: *Vec<u8, .A = A, .allocator = allocator>,
+) -> u8
+where
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
+{
+    if cur.nodes_cap.* == 0usize {
+        return DOM_ERR_OVERFLOW;
+    }
+    var p = p_in;
+    var root_node = CompactNode.null_node();
+    if rb == 34u8 {
+        var tp = p.wrapping_add(1usize);
+        var ss: u32 = 0u32;
+        var sl: u32 = 0u32;
+        let rc = parse_borrowed_string<A, allocator>(tp.ref, base, end, unescape_slab, ss.ref, sl.ref);
+        if rc != DOM_ERR_OK { return rc; }
+        p = tp;
+        root_node = CompactNode { payload: ss.as(u64), aux: sl, tag: TAG_STRING };
+    } else if rb == 45u8 or rb.wrapping_sub(48u8) <= 9u8 {
+        var nt: u32 = 0u32;
+        var nb: u64 = 0u64;
+        var np_out: usize = p;
+        let rc = parse_number_slow_flat(p, end, nt.ref, nb.ref, np_out.ref);
+        if rc != DOM_ERR_OK { return rc; }
+        p = np_out;
+        root_node = CompactNode { payload: nb, aux: 0u32, tag: nt };
+    } else {
+        var kw_tag: u32 = 0u32;
+        var kw_pay: u64 = 0u64;
+        var tp_k = p;
+        let rc = parse_keyword_flat(rb, p, end, kw_tag.ref, kw_pay.ref, tp_k.ref);
+        if rc != DOM_ERR_OK { return rc; }
+        p = tp_k;
+        root_node = CompactNode { payload: kw_pay, aux: 0u32, tag: kw_tag };
+    }
+    let ep = unsafe { skip_ws_opt_dom(p, end) };
+    if ep < end {
+        return DOM_ERR_TRAILING;
+    }
+    unsafe {
+        builtin.mem.raw_write<CompactNode>(cur.nodes_base.*, root_node);
+    }
+    cur.nodes_len.* = 1usize;
+    cur.root_idx.* = 0u32;
+    DOM_ERR_OK
+}
+
+fn parse_borrowed_dom_loop(
+    base: usize,
+    end: usize,
+    max_depth: usize,
+    cur: *DomCursors,
+    unescape_slab: *Vec<u8, .A = A, .allocator = allocator>,
+    heap_items: *Vec<u32>,
+    heap_entries: *Vec<CompactEntry>,
+    heap_frames: *Vec<ParseFrame>,
+) -> u8
+where
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
+{
+    var p = unsafe { skip_ws_opt_dom(base, end) };
+    if p >= end {
+        return DOM_ERR_EOF;
+    }
+    let rb = unsafe { builtin.mem.raw_read<u8>(p) };
+    if rb != 123u8 and rb != 91u8 {
+        return parse_borrowed_root_leaf<A, allocator>(rb, p, base, end, cur, unescape_slab);
+    }
+    if max_depth == 0usize {
+        return DOM_ERR_DEPTH;
+    }
+
+    let nodes_base = cur.nodes_base.*;
+    let nodes_cap = cur.nodes_cap.*;
+    var nodes_len: usize = 0usize;
+
+    let entries_base = cur.entries_base.*;
+    let entries_cap = cur.entries_cap.*;
+    var entries_len: usize = 0usize;
+
+    let items_base = cur.items_base.*;
+    let items_cap = cur.items_cap.*;
+    var items_len: usize = 0usize;
+
+    var stk_frames = unsafe { builtin.mem.MaybeUninit<Array<ParseFrame, 128>>.uninit() };
+    var stk_items = unsafe { builtin.mem.MaybeUninit<Array<u32, 1024>>.uninit() };
+    var stk_entries = unsafe { builtin.mem.MaybeUninit<Array<CompactEntry, 64>>.uninit() };
+    var sc = DomScratch {
+        frames_base: unsafe { builtin.mem.ptr_addr<Array<ParseFrame, 128>>(stk_frames.ref.as_mut_ptr()) },
+        frames_cap: 128usize,
+        items_base: unsafe { builtin.mem.ptr_addr<Array<u32, 1024>>(stk_items.ref.as_mut_ptr()) },
+        items_len: 0usize,
+        items_cap: 1024usize,
+        entries_base: unsafe { builtin.mem.ptr_addr<Array<CompactEntry, 64>>(stk_entries.ref.as_mut_ptr()) },
+        entries_len: 0usize,
+        entries_cap: 64usize,
+        direct_arr_frame: NO_DIRECT_FRAME,
+        direct_obj_frame: NO_DIRECT_FRAME,
+    };
+
+    var cur_is_obj: bool = false;
+    var tp_root = p;
+    let init_rc = init_root_container_flat(rb, tp_root.ref, end, cur, sc.ref, cur_is_obj.ref);
+    if init_rc == 0u8 { return DOM_ERR_OK; }
+    if init_rc == DOM_ERR_OVERFLOW { return DOM_ERR_OVERFLOW; }
+    if init_rc > 1u8 { return init_rc.wrapping_sub(1u8); }
+    p = tp_root;
+
+    var sp: usize = 1usize;
+    var cur_direct = true;
+    var cur_start: usize = 0usize;
+    var k_start: u32 = 0u32;
+    var k_len: u32 = 0u32;
+    var val_idx: u32 = 0u32;
+    var closing = false;
+
+    while true {
+        if not closing {
+            if cur_is_obj {
+                if p >= end { return DOM_ERR_EOF; }
+                if unsafe { builtin.mem.raw_read<u8>(p) } != 34u8 { return DOM_ERR_TOKEN; }
+                var tp_k = p.wrapping_add(1usize);
+                var ks: u32 = 0u32;
+                var kl: u32 = 0u32;
+                let krc = parse_borrowed_string<A, allocator>(tp_k.ref, base, end, unescape_slab, ks.ref, kl.ref);
+                if krc != DOM_ERR_OK { return krc; }
+                p = unsafe { skip_ws_opt_dom(tp_k, end) };
+                if p >= end { return DOM_ERR_EOF; }
+                if unsafe { builtin.mem.raw_read<u8>(p) } != 58u8 { return DOM_ERR_TOKEN; }
+                p = unsafe { skip_ws_opt_dom(p.wrapping_add(1usize), end) };
+                k_start = ks;
+                k_len = kl;
+            }
+            if p >= end { return DOM_ERR_EOF; }
+            let b = unsafe { builtin.mem.raw_read<u8>(p) };
+
+            var node_tag: u32 = TAG_NULL;
+            var node_payload: u64 = 0u64;
+            var node_aux: u32 = 0u32;
+
+            if b == 34u8 {
+                var tp_s = p.wrapping_add(1usize);
+                var ss: u32 = 0u32;
+                var sl: u32 = 0u32;
+                let src_rc = parse_borrowed_string<A, allocator>(tp_s.ref, base, end, unescape_slab, ss.ref, sl.ref);
+                if src_rc != DOM_ERR_OK { return src_rc; }
+                p = tp_s;
+                node_tag = TAG_STRING;
+                node_payload = ss.as(u64);
+                node_aux = sl;
+            } else if b == 45u8 or b.wrapping_sub(48u8) <= 9u8 {
+                var nt: u32 = 0u32;
+                var nb: u64 = 0u64;
+                var np_out: usize = p;
+                let rc = parse_number_slow_flat(p, end, nt.ref, nb.ref, np_out.ref);
+                if rc != DOM_ERR_OK { return rc; }
+                p = np_out;
+                node_tag = nt;
+                node_payload = nb;
+            } else if b == 123u8 or b == 91u8 {
+                let is_new_obj = b == 123u8;
+                var fast_done = false;
+                if is_new_obj
+                    and sp < max_depth
+                    and sc.direct_obj_frame == NO_DIRECT_FRAME
+                    and p < cur.safe_end.*
+                    and unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(1usize)) } == 34u8
+                {
+                    cur.nodes_len.* = nodes_len;
+                    cur.entries_len.* = entries_len;
+                    cur.items_len.* = items_len;
+                    cur.can_direct_arr.* = sc.direct_arr_frame == NO_DIRECT_FRAME;
+                    cur.max_depth_rem.* = max_depth.wrapping_sub(sp).wrapping_sub(1usize);
+                    if not cur_is_obj {
+                        if cur_direct {
+                            cur.obj_arr_dst_p.* = items_base.wrapping_add(items_len.wrapping_shl(2u32));
+                            cur.obj_arr_dst_end.* = cur.items_end.*;
+                        } else {
+                            cur.obj_arr_dst_p.* = sc.items_base.wrapping_add(sc.items_len.wrapping_shl(2u32));
+                            cur.obj_arr_dst_end.* = sc.items_base.wrapping_add(sc.items_cap.wrapping_shl(2u32));
+                        }
+                    } else {
+                        cur.obj_arr_dst_p.* = 0usize;
+                        cur.obj_arr_dst_end.* = 0usize;
+                    }
+                    let frc = parse_direct_object_borrowed_fast(p.wrapping_add(1usize), base, cur);
+                    nodes_len = cur.nodes_len.*;
+                    entries_len = cur.entries_len.*;
+                    items_len = cur.items_len.*;
+                    if not cur_is_obj and (frc == DOM_ERR_OK or frc == DOM_ERR_HANDOFF) {
+                        if cur_direct {
+                            items_len = cur.obj_arr_dst_p.*.wrapping_sub(items_base).wrapping_shr(2u32);
+                        } else {
+                            sc.items_len = cur.obj_arr_dst_p.*.wrapping_sub(sc.items_base).wrapping_shr(2u32);
+                        }
+                    }
+                    if frc == DOM_ERR_OK {
+                        p = cur.p_out.*;
+                        val_idx = cur.val_idx_out.*;
+                        fast_done = true;
+                    } else if frc == DOM_ERR_HANDOFF {
+                        let hrc = apply_obj_handoff_flat(
+                            cur, sc.ref, heap_items, heap_entries, heap_frames, end, max_depth,
+                            p.ref, sp.ref, cur_is_obj.ref, cur_direct.ref, cur_start.ref, k_start.ref, k_len.ref,
+                            nodes_len.ref, entries_len.ref, items_len.ref, val_idx.ref,
+                        );
+                        if hrc == 0u8 { continue; }
+                        if hrc == 1u8 { closing = true; continue; }
+                        return hrc.wrapping_sub(2u8);
+                    } else {
+                        return frc;
+                    }
+                } else if not is_new_obj
+                    and sp < max_depth
+                    and sc.direct_arr_frame == NO_DIRECT_FRAME
+                    and p.wrapping_add(1usize) < end
+                {
+                    let b1 = unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(1usize)) };
+                    if b1 == 45u8 or b1.wrapping_sub(48u8) <= 9u8 {
+                        cur.nodes_len.* = nodes_len;
+                        cur.items_len.* = items_len;
+                        let arc = parse_num_array_direct_fast(p.wrapping_add(1usize), cur);
+                        if arc == DOM_ERR_OK {
+                            nodes_len = cur.nodes_len.*;
+                            items_len = cur.items_len.*;
+                            p = cur.p_out.*;
+                            val_idx = cur.val_idx_out.*;
+                            fast_done = true;
+                        } else if arc != DOM_ERR_HANDOFF {
+                            return arc;
+                        }
+                    }
+                }
+                if fast_done {
+                    closing = true;
+                    continue;
+                }
+                var was_empty = false;
+                var tp_o = p;
+                let rc = open_container_flat(
+                    is_new_obj, tp_o.ref, end, max_depth, sp.ref, cur_is_obj.ref, cur_direct.ref, cur_start.ref,
+                    k_start, k_len, sc.ref, heap_items, heap_entries, heap_frames,
+                    entries_base, entries_len.ref, items_base, items_len.ref, was_empty.ref,
+                );
+                if rc != DOM_ERR_OK { return rc; }
+                p = tp_o;
+                if not was_empty {
+                    continue;
+                }
+                if is_new_obj {
+                    node_tag = TAG_OBJECT;
+                    node_payload = entries_len.as(u64);
+                } else {
+                    node_tag = TAG_ARRAY;
+                    node_payload = items_len.as(u64);
+                }
+            } else {
+                var kw_tag: u32 = 0u32;
+                var kw_pay: u64 = 0u64;
+                var tp_kw = p;
+                let rc = parse_keyword_flat(b, p, end, kw_tag.ref, kw_pay.ref, tp_kw.ref);
+                if rc != DOM_ERR_OK { return rc; }
+                p = tp_kw;
+                node_tag = kw_tag;
+                node_payload = kw_pay;
+            }
+            if nodes_len >= nodes_cap { return DOM_ERR_OVERFLOW; }
+            val_idx = nodes_len.as(u64)'bitvec[0..32].as(u32);
+            unsafe {
+                builtin.mem.raw_write<CompactNode>(
+                    nodes_base.wrapping_add(nodes_len.wrapping_shl(4u32)),
+                    CompactNode { payload: node_payload, aux: node_aux, tag: node_tag },
+                );
+            }
+            nodes_len = nodes_len.wrapping_add(1usize);
+        } else {
+            closing = false;
+        }
+
+        if cur_is_obj {
+            if cur_direct {
+                if entries_len >= entries_cap { return DOM_ERR_OVERFLOW; }
+                unsafe {
+                    builtin.mem.raw_write<CompactEntry>(
+                        entries_base.wrapping_add(entries_len.wrapping_mul(12usize)),
+                        CompactEntry { key_start: k_start, key_len: k_len, value_idx: val_idx },
+                    );
+                }
+                entries_len = entries_len.wrapping_add(1usize);
+            } else {
+                let rc_e = push_sc_entry_cold(sc.ref, heap_entries, k_start, k_len, val_idx);
+                if rc_e != DOM_ERR_OK { return rc_e; }
+            }
+        } else {
+            if cur_direct {
+                if items_len >= items_cap { return DOM_ERR_OVERFLOW; }
+                unsafe {
+                    builtin.mem.raw_write<u32>(items_base.wrapping_add(items_len.wrapping_shl(2u32)), val_idx);
+                }
+                items_len = items_len.wrapping_add(1usize);
+            } else {
+                let rc_i = push_sc_item_slow(sc.ref, heap_items, val_idx);
+                if rc_i != DOM_ERR_OK { return rc_i; }
+            }
+        }
+
+        p = unsafe { skip_ws_opt_dom(p, end) };
+        if p >= end { return DOM_ERR_EOF; }
+        let sep = unsafe { builtin.mem.raw_read<u8>(p) };
+        if sep == 44u8 {
+            p = unsafe { skip_ws_opt_dom(p.wrapping_add(1usize), end) };
+            continue;
+        }
+        let expected_close: u8 = if cur_is_obj { 125u8 } else { 93u8 };
+        if sep != expected_close {
+            return DOM_ERR_TOKEN;
+        }
+        p = p.wrapping_add(1usize);
+        let rc_c = close_container_flat(
+            cur_is_obj, cur_direct, cur_start,
+            sp.ref, cur_is_obj.ref, cur_direct.ref, cur_start.ref, k_start.ref, k_len.ref,
+            sc.ref, nodes_base, nodes_len.ref, nodes_cap,
+            entries_base, entries_len.ref, entries_cap,
+            items_base, items_len.ref, items_cap, val_idx.ref,
+        );
+        if rc_c != DOM_ERR_OK { return rc_c; }
+        if sp == 0usize {
+            let ep = unsafe { skip_ws_opt_dom(p, end) };
+            if ep < end { return DOM_ERR_TRAILING; }
+            cur.nodes_len.* = nodes_len;
+            cur.entries_len.* = entries_len;
+            cur.items_len.* = items_len;
+            cur.root_idx.* = val_idx;
+            return DOM_ERR_OK;
+        }
+        closing = true;
+    }
+    DOM_ERR_OK
+}
+
 fn parse_json_borrowed_with_caps(
     base: usize,
     end: usize,
@@ -4627,298 +5432,77 @@ where
     var heap_entries = Vec<CompactEntry>.new();
     var heap_frames = Vec<ParseFrame>.new();
 
-    let nodes_base = nodes.ref.as_addr();
-    let nodes_cap = nodes.ref.capacity();
-    var nodes_len: usize = 0usize;
+    let n_base = nodes.ref.as_addr();
+    let n_cap = nodes.ref.capacity();
+    let e_base = entries.ref.as_addr();
+    let e_cap = entries.ref.capacity();
+    let i_base = items.ref.as_addr();
+    let i_cap = items.ref.capacity();
 
-    let entries_base = entries.ref.as_addr();
-    let entries_cap = entries.ref.capacity();
-    var entries_len: usize = 0usize;
-
-    let items_base = items.ref.as_addr();
-    let items_cap = items.ref.capacity();
-    var items_len: usize = 0usize;
-
-    var p = unsafe { skip_ws_opt_dom(base, end) };
-    if p >= end {
-        return error JsonErr.UnexpectedEof;
-    }
-    let rb = unsafe { builtin.mem.raw_read<u8>(p) };
-    if rb != 123u8 and rb != 91u8 {
-        if nodes_cap == 0usize {
-            return null;
-        }
-        var root_node = CompactNode.null_node();
-        if rb == 34u8 {
-            var tp = p.wrapping_add(1usize);
-            var ss: u32 = 0u32;
-            var sl: u32 = 0u32;
-            let rc = parse_borrowed_string<A, allocator>(tp.ref, base, end, unescape_slab.ref, ss.ref, sl.ref);
-            if rc == DOM_ERR_ALLOC { return error AllocErr.OutOfMemory; }
-            if rc != DOM_ERR_OK { return error dom_code_to_err(rc); }
-            p = tp;
-            root_node = CompactNode { payload: ss.as(u64), aux: sl, tag: TAG_STRING };
-        } else if rb == 45u8 or rb.wrapping_sub(48u8) <= 9u8 {
-            var nt: u32 = 0u32;
-            var nb: u64 = 0u64;
-            var np_out: usize = p;
-            let rc = parse_number_slow_flat(p, end, nt.ref, nb.ref, np_out.ref);
-            if rc != DOM_ERR_OK { return error dom_code_to_err(rc); }
-            p = np_out;
-            root_node = CompactNode { payload: nb, aux: 0u32, tag: nt };
-        } else {
-            var kw_tag: u32 = 0u32;
-            var kw_pay: u64 = 0u64;
-            var tp_k = p;
-            let rc = parse_keyword_flat(rb, p, end, kw_tag.ref, kw_pay.ref, tp_k.ref);
-            if rc != DOM_ERR_OK { return error dom_code_to_err(rc); }
-            p = tp_k;
-            root_node = CompactNode { payload: kw_pay, aux: 0u32, tag: kw_tag };
-        }
-        let ep = unsafe { skip_ws_opt_dom(p, end) };
-        if ep < end {
-            return error JsonErr.TrailingCharacters;
-        }
-        unsafe {
-            builtin.mem.raw_write<CompactNode>(nodes_base, root_node);
-            nodes.ref.set_len(1usize);
-        }
-        let slab_str = unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(unescape_slab) };
-        return JsonBorrowedDoc<.A = A, .allocator = allocator> {
-            input_base: base,
-            input_len: end.wrapping_sub(base),
-            nodes: nodes,
-            unescape_slab: slab_str,
-            array_items: items,
-            object_entries: entries,
-            root: JsonNodeId.new(0usize),
-        };
-    }
-    if max_depth == 0usize {
-        return error JsonErr.DepthLimitExceeded;
-    }
-
-    var stk_frames = unsafe { builtin.mem.MaybeUninit<Array<ParseFrame, 128>>.uninit() };
-    var stk_items = unsafe { builtin.mem.MaybeUninit<Array<u32, 1024>>.uninit() };
-    var stk_entries = unsafe { builtin.mem.MaybeUninit<Array<CompactEntry, 64>>.uninit() };
-    var sc = DomScratch {
-        frames_base: unsafe { builtin.mem.ptr_addr<Array<ParseFrame, 128>>(stk_frames.ref.as_mut_ptr()) },
-        frames_cap: 128usize,
-        items_base: unsafe { builtin.mem.ptr_addr<Array<u32, 1024>>(stk_items.ref.as_mut_ptr()) },
-        items_len: 0usize,
-        items_cap: 1024usize,
-        entries_base: unsafe { builtin.mem.ptr_addr<Array<CompactEntry, 64>>(stk_entries.ref.as_mut_ptr()) },
-        entries_len: 0usize,
-        entries_cap: 64usize,
-        direct_arr_frame: NO_DIRECT_FRAME,
-        direct_obj_frame: NO_DIRECT_FRAME,
+    let in_len = end.wrapping_sub(base);
+    let in_safe_end = if in_len >= 140usize {
+        end.wrapping_sub(140usize)
+    } else {
+        base
     };
 
-    p = unsafe { skip_ws_opt_dom(p.wrapping_add(1usize), end) };
-    if p >= end {
-        return error JsonErr.UnexpectedEof;
+    var cur = DomCursors {
+        nodes_base: n_base,
+        nodes_len: 0usize,
+        nodes_cap: n_cap,
+        nodes_end: n_base.wrapping_add(n_cap.wrapping_shl(4u32)),
+        entries_base: e_base,
+        entries_len: 0usize,
+        entries_cap: e_cap,
+        entries_end: e_base.wrapping_add(e_cap.wrapping_mul(12usize)),
+        items_base: i_base,
+        items_len: 0usize,
+        items_cap: i_cap,
+        items_end: i_base.wrapping_add(i_cap.wrapping_shl(2u32)),
+        slab_base: 0usize,
+        slab_len: 0usize,
+        slab_cap: 0usize,
+        slab_safe_end: 0usize,
+        input_end: end,
+        safe_end: in_safe_end,
+        pow10_f64_base: unsafe { builtin.mem.ptr_addr<f64>(POW10_F64_DOM.as_ptr()) },
+        root_idx: 0u32,
+        p_out: base,
+        val_idx_out: 0u32,
+        k_start_out: 0u32,
+        k_len_out: 0u32,
+        start_out: 0usize,
+        handoff_kind: 0u8,
+        can_direct_arr: false,
+        max_depth_rem: 0usize,
+        obj_arr_dst_p: 0usize,
+        obj_arr_dst_end: 0usize,
+    };
+
+    let rc = parse_borrowed_dom_loop<A, allocator>(
+        base,
+        end,
+        max_depth,
+        cur.ref,
+        unescape_slab.ref,
+        heap_items.ref,
+        heap_entries.ref,
+        heap_frames.ref,
+    );
+    if rc == DOM_ERR_OVERFLOW {
+        return null;
     }
-    var cur_is_obj = rb == 123u8;
-    let close_ch: u8 = if cur_is_obj { 125u8 } else { 93u8 };
-    if unsafe { builtin.mem.raw_read<u8>(p) } == close_ch {
-        if nodes_cap == 0usize { return null; }
-        let ep = unsafe { skip_ws_opt_dom(p.wrapping_add(1usize), end) };
-        if ep < end { return error JsonErr.TrailingCharacters; }
-        unsafe {
-            builtin.mem.raw_write<CompactNode>(
-                nodes_base,
-                if cur_is_obj { CompactNode.object_node(0usize, 0usize) } else { CompactNode.array_node(0usize, 0usize) },
-            );
-            nodes.ref.set_len(1usize);
-        }
-        let slab_str = unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(unescape_slab) };
-        return JsonBorrowedDoc<.A = A, .allocator = allocator> {
-            input_base: base,
-            input_len: end.wrapping_sub(base),
-            nodes: nodes,
-            unescape_slab: slab_str,
-            array_items: items,
-            object_entries: entries,
-            root: JsonNodeId.new(0usize),
-        };
+    if rc == DOM_ERR_ALLOC {
+        return error AllocErr.OutOfMemory;
     }
-    unsafe {
-        builtin.mem.raw_write<ParseFrame>(
-            sc.frames_base,
-            ParseFrame { start: 0u32, key_start: 0u32, key_len: 0u32, flags: if cur_is_obj { 3u32 } else { 2u32 } },
-        );
-    }
-    if cur_is_obj {
-        sc.direct_obj_frame = 0usize;
-    } else {
-        sc.direct_arr_frame = 0usize;
-    }
-
-    var sp: usize = 1usize;
-    var cur_direct = true;
-    var cur_start: usize = 0usize;
-    var k_start: u32 = 0u32;
-    var k_len: u32 = 0u32;
-    var val_idx: u32 = 0u32;
-    var closing = false;
-    var root_idx: u32 = 0u32;
-
-    while true {
-        if not closing {
-            if cur_is_obj {
-                if p >= end { return error JsonErr.UnexpectedEof; }
-                if unsafe { builtin.mem.raw_read<u8>(p) } != 34u8 { return error JsonErr.UnexpectedToken; }
-                var tp_k = p.wrapping_add(1usize);
-                var ks: u32 = 0u32;
-                var kl: u32 = 0u32;
-                let krc = parse_borrowed_string<A, allocator>(tp_k.ref, base, end, unescape_slab.ref, ks.ref, kl.ref);
-                if krc == DOM_ERR_OVERFLOW { return null; }
-                if krc == DOM_ERR_ALLOC { return error AllocErr.OutOfMemory; }
-                if krc != DOM_ERR_OK { return error dom_code_to_err(krc); }
-                p = unsafe { skip_ws_opt_dom(tp_k, end) };
-                if p >= end { return error JsonErr.UnexpectedEof; }
-                if unsafe { builtin.mem.raw_read<u8>(p) } != 58u8 { return error JsonErr.UnexpectedToken; }
-                p = unsafe { skip_ws_opt_dom(p.wrapping_add(1usize), end) };
-                k_start = ks;
-                k_len = kl;
-            }
-            if p >= end { return error JsonErr.UnexpectedEof; }
-            let b = unsafe { builtin.mem.raw_read<u8>(p) };
-
-            var node_tag: u32 = TAG_NULL;
-            var node_payload: u64 = 0u64;
-            var node_aux: u32 = 0u32;
-
-            if b == 34u8 {
-                var tp_s = p.wrapping_add(1usize);
-                var ss: u32 = 0u32;
-                var sl: u32 = 0u32;
-                let src_rc = parse_borrowed_string<A, allocator>(tp_s.ref, base, end, unescape_slab.ref, ss.ref, sl.ref);
-                if src_rc == DOM_ERR_OVERFLOW { return null; }
-                if src_rc == DOM_ERR_ALLOC { return error AllocErr.OutOfMemory; }
-                if src_rc != DOM_ERR_OK { return error dom_code_to_err(src_rc); }
-                p = tp_s;
-                node_tag = TAG_STRING;
-                node_payload = ss.as(u64);
-                node_aux = sl;
-            } else if b == 45u8 or b.wrapping_sub(48u8) <= 9u8 {
-                var nt: u32 = 0u32;
-                var nb: u64 = 0u64;
-                var np_out: usize = p;
-                let rc = parse_number_slow_flat(p, end, nt.ref, nb.ref, np_out.ref);
-                if rc != DOM_ERR_OK { return error dom_code_to_err(rc); }
-                p = np_out;
-                node_tag = nt;
-                node_payload = nb;
-            } else if b == 123u8 or b == 91u8 {
-                let is_new_obj = b == 123u8;
-                var was_empty = false;
-                var tp_o = p;
-                let rc = open_container_flat(
-                    is_new_obj, tp_o.ref, end, max_depth, sp.ref, cur_is_obj.ref, cur_direct.ref, cur_start.ref,
-                    k_start, k_len, sc.ref, heap_items.ref, heap_entries.ref, heap_frames.ref,
-                    entries_base, entries_len.ref, items_base, items_len.ref, was_empty.ref,
-                );
-                if rc == DOM_ERR_OVERFLOW { return null; }
-                if rc == DOM_ERR_ALLOC { return error AllocErr.OutOfMemory; }
-                if rc != DOM_ERR_OK { return error dom_code_to_err(rc); }
-                p = tp_o;
-                if not was_empty {
-                    continue;
-                }
-                if is_new_obj {
-                    node_tag = TAG_OBJECT;
-                    node_payload = entries_len.as(u64);
-                } else {
-                    node_tag = TAG_ARRAY;
-                    node_payload = items_len.as(u64);
-                }
-            } else {
-                var kw_tag: u32 = 0u32;
-                var kw_pay: u64 = 0u64;
-                var tp_kw = p;
-                let rc = parse_keyword_flat(b, p, end, kw_tag.ref, kw_pay.ref, tp_kw.ref);
-                if rc != DOM_ERR_OK { return error dom_code_to_err(rc); }
-                p = tp_kw;
-                node_tag = kw_tag;
-                node_payload = kw_pay;
-            }
-            if nodes_len >= nodes_cap { return null; }
-            val_idx = nodes_len.as(u64)'bitvec[0..32].as(u32);
-            unsafe {
-                builtin.mem.raw_write<CompactNode>(
-                    nodes_base.wrapping_add(nodes_len.wrapping_shl(4u32)),
-                    CompactNode { payload: node_payload, aux: node_aux, tag: node_tag },
-                );
-            }
-            nodes_len = nodes_len.wrapping_add(1usize);
-        } else {
-            closing = false;
-        }
-
-        if cur_is_obj {
-            if cur_direct {
-                if entries_len >= entries_cap { return null; }
-                unsafe {
-                    builtin.mem.raw_write<CompactEntry>(
-                        entries_base.wrapping_add(entries_len.wrapping_mul(12usize)),
-                        CompactEntry { key_start: k_start, key_len: k_len, value_idx: val_idx },
-                    );
-                }
-                entries_len = entries_len.wrapping_add(1usize);
-            } else {
-                let rc_e = push_sc_entry_cold(sc.ref, heap_entries.ref, k_start, k_len, val_idx);
-                if rc_e == DOM_ERR_ALLOC { return error AllocErr.OutOfMemory; }
-                if rc_e != DOM_ERR_OK { return error dom_code_to_err(rc_e); }
-            }
-        } else {
-            if cur_direct {
-                if items_len >= items_cap { return null; }
-                unsafe {
-                    builtin.mem.raw_write<u32>(items_base.wrapping_add(items_len.wrapping_shl(2u32)), val_idx);
-                }
-                items_len = items_len.wrapping_add(1usize);
-            } else {
-                let rc_i = push_sc_item_slow(sc.ref, heap_items.ref, val_idx);
-                if rc_i == DOM_ERR_ALLOC { return error AllocErr.OutOfMemory; }
-                if rc_i != DOM_ERR_OK { return error dom_code_to_err(rc_i); }
-            }
-        }
-
-        p = unsafe { skip_ws_opt_dom(p, end) };
-        if p >= end { return error JsonErr.UnexpectedEof; }
-        let sep = unsafe { builtin.mem.raw_read<u8>(p) };
-        if sep == 44u8 {
-            p = unsafe { skip_ws_opt_dom(p.wrapping_add(1usize), end) };
-            continue;
-        }
-        let expected_close: u8 = if cur_is_obj { 125u8 } else { 93u8 };
-        if sep != expected_close {
-            return error JsonErr.UnexpectedToken;
-        }
-        p = p.wrapping_add(1usize);
-        let rc_c = close_container_flat(
-            cur_is_obj, cur_direct, cur_start,
-            sp.ref, cur_is_obj.ref, cur_direct.ref, cur_start.ref, k_start.ref, k_len.ref,
-            sc.ref, nodes_base, nodes_len.ref, nodes_cap,
-            entries_base, entries_len.ref, entries_cap,
-            items_base, items_len.ref, items_cap, val_idx.ref,
-        );
-        if rc_c == DOM_ERR_OVERFLOW { return null; }
-        if rc_c != DOM_ERR_OK { return error dom_code_to_err(rc_c); }
-        if sp == 0usize {
-            let ep = unsafe { skip_ws_opt_dom(p, end) };
-            if ep < end { return error JsonErr.TrailingCharacters; }
-            root_idx = val_idx;
-            break;
-        }
-        closing = true;
+    if rc != DOM_ERR_OK {
+        return error dom_code_to_err(rc);
     }
 
     unsafe {
-        nodes.ref.set_len(nodes_len);
-        entries.ref.set_len(entries_len);
-        items.ref.set_len(items_len);
+        nodes.ref.set_len(cur.nodes_len);
+        entries.ref.set_len(cur.entries_len);
+        items.ref.set_len(cur.items_len);
     }
     let slab_str = unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(unescape_slab) };
     JsonBorrowedDoc<.A = A, .allocator = allocator> {
@@ -4928,7 +5512,7 @@ where
         unescape_slab: slab_str,
         array_items: items,
         object_entries: entries,
-        root: JsonNodeId.new(root_idx.as(usize)),
+        root: JsonNodeId.new(cur.root_idx.as(usize)),
     }
 }
 

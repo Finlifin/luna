@@ -168,6 +168,53 @@ fn structural_kind_from_cls(cls: u8) -> JsonTokenKind {
     }
 }
 
+unsafe fn parse_hex4_scanner(p: usize, end: usize) -> !JsonErr u32 {
+    if end.wrapping_sub(p) < 4usize {
+        return error JsonErr.InvalidEscape;
+    }
+    let d0 = decode_hex4_digit(builtin.mem.raw_read<u8>(p)) match {
+        v? => v,
+        null => return error JsonErr.InvalidEscape,
+    };
+    let d1 = decode_hex4_digit(builtin.mem.raw_read<u8>(p.wrapping_add(1usize))) match {
+        v? => v,
+        null => return error JsonErr.InvalidEscape,
+    };
+    let d2 = decode_hex4_digit(builtin.mem.raw_read<u8>(p.wrapping_add(2usize))) match {
+        v? => v,
+        null => return error JsonErr.InvalidEscape,
+    };
+    let d3 = decode_hex4_digit(builtin.mem.raw_read<u8>(p.wrapping_add(3usize))) match {
+        v? => v,
+        null => return error JsonErr.InvalidEscape,
+    };
+    d0.wrapping_shl(12u32)
+        .wrapping_add(d1.wrapping_shl(8u32))
+        .wrapping_add(d2.wrapping_shl(4u32))
+        .wrapping_add(d3)
+}
+
+unsafe fn validate_unicode_escape_scanner(u_pos: usize, end: usize) -> !JsonErr usize {
+    let u1 = parse_hex4_scanner(u_pos.wrapping_add(1usize), end)!;
+    var next = u_pos.wrapping_add(5usize);
+    if u1 >= 0xD800u32 and u1 <= 0xDBFFu32 {
+        if end.wrapping_sub(next) < 6usize
+            or builtin.mem.raw_read<u8>(next) != 92u8
+            or builtin.mem.raw_read<u8>(next.wrapping_add(1usize)) != 117u8
+        {
+            return error JsonErr.InvalidSurrogate;
+        }
+        let u2 = parse_hex4_scanner(next.wrapping_add(2usize), end)!;
+        if u2 < 0xDC00u32 or u2 > 0xDFFFu32 {
+            return error JsonErr.InvalidSurrogate;
+        }
+        next = next.wrapping_add(6usize);
+    } else if u1 >= 0xDC00u32 and u1 <= 0xDFFFu32 {
+        return error JsonErr.InvalidSurrogate;
+    }
+    next
+}
+
 unsafe fn scan_string_end_simd(base: usize, start: usize, len: usize) -> !JsonErr usize {
     var cur = base.wrapping_add(start);
     let end = base.wrapping_add(len);
@@ -203,21 +250,7 @@ unsafe fn scan_string_end_simd(base: usize, start: usize, len: usize) -> !JsonEr
                     continue;
                 }
                 if esc == 117u8 {
-                    if end.wrapping_sub(cur) < 5usize {
-                        return error JsonErr.InvalidEscape;
-                    }
-                    let h1 = builtin.mem.raw_read<u8>(cur.wrapping_add(1usize));
-                    let h2 = builtin.mem.raw_read<u8>(cur.wrapping_add(2usize));
-                    let h3 = builtin.mem.raw_read<u8>(cur.wrapping_add(3usize));
-                    let h4 = builtin.mem.raw_read<u8>(cur.wrapping_add(4usize));
-                    if (decode_hex4_digit(h1) matches null)
-                        or (decode_hex4_digit(h2) matches null)
-                        or (decode_hex4_digit(h3) matches null)
-                        or (decode_hex4_digit(h4) matches null)
-                    {
-                        return error JsonErr.InvalidEscape;
-                    }
-                    cur = cur.wrapping_add(5usize);
+                    cur = validate_unicode_escape_scanner(cur, end)!;
                     continue;
                 }
                 return error JsonErr.InvalidEscape;
@@ -251,21 +284,7 @@ unsafe fn scan_string_end_simd(base: usize, start: usize, len: usize) -> !JsonEr
                     continue;
                 }
                 if esc == 117u8 {
-                    if end.wrapping_sub(cur) < 5usize {
-                        return error JsonErr.InvalidEscape;
-                    }
-                    let h1 = builtin.mem.raw_read<u8>(cur.wrapping_add(1usize));
-                    let h2 = builtin.mem.raw_read<u8>(cur.wrapping_add(2usize));
-                    let h3 = builtin.mem.raw_read<u8>(cur.wrapping_add(3usize));
-                    let h4 = builtin.mem.raw_read<u8>(cur.wrapping_add(4usize));
-                    if (decode_hex4_digit(h1) matches null)
-                        or (decode_hex4_digit(h2) matches null)
-                        or (decode_hex4_digit(h3) matches null)
-                        or (decode_hex4_digit(h4) matches null)
-                    {
-                        return error JsonErr.InvalidEscape;
-                    }
-                    cur = cur.wrapping_add(5usize);
+                    cur = validate_unicode_escape_scanner(cur, end)!;
                     continue;
                 }
                 return error JsonErr.InvalidEscape;

@@ -64,6 +64,7 @@ pub use serialization.{
 
 use std.prelude.*;
 use std.mem.ArenaAllocator;
+use conformance_tests;
 
 fn expect(cond: bool) {
     assumes cond;

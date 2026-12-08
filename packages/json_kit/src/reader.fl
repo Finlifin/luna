@@ -277,8 +277,23 @@ unsafe fn skip_string_body_raw(start: usize, end: usize) -> !DeserializeErr usiz
         {
             p = p.wrapping_add(1usize);
         } else if esc == 117u8 {
-            let _ = parse_hex4_raw(p.wrapping_add(1usize), end)!;
+            let u1 = parse_hex4_raw(p.wrapping_add(1usize), end)!;
             p = p.wrapping_add(5usize);
+            if u1 >= 0xD800u32 and u1 <= 0xDBFFu32 {
+                if end.wrapping_sub(p) < 6usize
+                    or builtin.mem.raw_read<u8>(p) != 92u8
+                    or builtin.mem.raw_read<u8>(p.wrapping_add(1usize)) != 117u8
+                {
+                    return error DeserializeErr.InvalidUtf8;
+                }
+                let u2 = parse_hex4_raw(p.wrapping_add(2usize), end)!;
+                if u2 < 0xDC00u32 or u2 > 0xDFFFu32 {
+                    return error DeserializeErr.InvalidUtf8;
+                }
+                p = p.wrapping_add(6usize);
+            } else if u1 >= 0xDC00u32 and u1 <= 0xDFFFu32 {
+                return error DeserializeErr.InvalidUtf8;
+            }
         } else {
             return error DeserializeErr.SyntaxError;
         }
