@@ -1,0 +1,632 @@
+//! Module-scoped deterministic parallel CGU planner (`CguPlan`), content-addressed
+//! `CguCacheKey` (`flurry_hash::Sha256`), and atomic `.flobj` / `.flbc` disk cache
+//! (`04-downstream-no-package.md` §3.2).
+//!
+//! Guarantees:
+//! - **Physical ABI deduplication**: logically distinct `MonoKey`s that share the same
+//!   `PhysicalCodegenKey` (e.g. `Vec<u8, alloc_a>` and `Vec<u8, alloc_b>`) compile to ONE
+//!   machine function inside ONE CGU!
+//! - **Thread-count determinism (`threads = 1` vs `threads = N`)**: units are canonically
+//!   sorted by `(is_test, owner_pkg, owner_module, symbol)` prior to sharding, making CGU
+//!   assignments, `CguCacheKey`s, and `plan_hash` 100% permutation-invariant.
+//! - **Test-shard isolation**: library modules (`CguKind::LibraryModule`) and test shards
+//!   (`CguKind::TestShard`) are strictly separated so `luna test` reuses cached library `.flobj`s
+//!   with zero recompilation when editing tests or leaf modules!
+//! - **Artifact selection**: `.flobj` for `-O0`/`-O1`/debug/tests; ThinLTO `.flbc` for `-O2`/`-O3`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fcu::{CguId, Fcu, ModuleId, PackageId};
+use flurry_hash::{Sha256, hex_encode};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::mono::{CanonicalPhysicalKey, MonoKey};
+use crate::unit::IirUnit;
+
+/// Default compiler codegen ABI version bumped on LLVM lowering ABI changes.
+pub const COMPILER_CODEGEN_ABI_VERSION: u32 = 1;
+
+/// Optimization tier for CGU codegen & artifact selection.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OptimizationLevel {
+    #[default]
+    O0 = 0,
+    O1 = 1,
+    O2 = 2,
+    O3 = 3,
+}
+
+/// LTO strategy for CGU artifacts.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LtoMode {
+    #[default]
+    None = 0,
+    ThinLto = 1,
+}
+
+/// On-disk cached CGU artifact format.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CguArtifactKind {
+    /// Native object file (`.flobj`) used for `-O0`/`-O1`, debug builds, and `luna test`.
+    Flobj = 0,
+    /// ThinLTO bitcode with module summary index (`.flbc`) used for `-O2`/`-O3` release builds.
+    Flbc = 1,
+}
+
+impl CguArtifactKind {
+    #[inline]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Flobj => "flobj",
+            Self::Flbc => "flbc",
+        }
+    }
+
+    #[inline]
+    pub const fn for_config(
+        opt_level: OptimizationLevel,
+        lto_mode: LtoMode,
+        is_test: bool,
+    ) -> Self {
+        if is_test {
+            return Self::Flobj;
+        }
+        match (opt_level, lto_mode) {
+            (OptimizationLevel::O2 | OptimizationLevel::O3, LtoMode::ThinLto) => Self::Flbc,
+            _ => Self::Flobj,
+        }
+    }
+}
+
+/// Target triple / CPU / ISA specification included in [`CguCacheKey`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TargetConfig {
+    pub triple: String,
+    pub cpu: String,
+    pub attrs: String,
+    pub pointer_bits: u32,
+}
+
+impl Default for TargetConfig {
+    fn default() -> Self {
+        Self {
+            triple: "x86_64-unknown-linux-gnu".to_string(),
+            cpu: "generic".to_string(),
+            attrs: String::new(),
+            pointer_bits: 64,
+        }
+    }
+}
+
+/// Configuration for deterministic module-scoped CGU partitioning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CguPlannerConfig {
+    pub compiler_codegen_abi: u32,
+    pub llvm_major_version: u16,
+    pub target: TargetConfig,
+    pub opt_level: OptimizationLevel,
+    pub lto_mode: LtoMode,
+    pub emit_assumes: bool,
+    /// Split large library modules deterministically at this function count threshold.
+    pub max_fns_per_cgu: usize,
+    /// Split large library modules deterministically at this IIR instruction threshold.
+    pub max_ops_per_cgu: usize,
+    /// Number of test functions grouped per test-harness shard CGU.
+    pub tests_per_shard: usize,
+}
+
+impl Default for CguPlannerConfig {
+    fn default() -> Self {
+        Self {
+            compiler_codegen_abi: COMPILER_CODEGEN_ABI_VERSION,
+            llvm_major_version: 19,
+            target: TargetConfig::default(),
+            opt_level: OptimizationLevel::O0,
+            lto_mode: LtoMode::None,
+            emit_assumes: false,
+            max_fns_per_cgu: 250,
+            max_ops_per_cgu: 8_192,
+            tests_per_shard: 16,
+        }
+    }
+}
+
+impl CguPlannerConfig {
+    pub fn release_thinlto(target: TargetConfig) -> Self {
+        Self {
+            target,
+            opt_level: OptimizationLevel::O3,
+            lto_mode: LtoMode::ThinLto,
+            emit_assumes: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn fast_test(target: TargetConfig) -> Self {
+        Self {
+            target,
+            opt_level: OptimizationLevel::O0,
+            lto_mode: LtoMode::None,
+            emit_assumes: false,
+            ..Self::default()
+        }
+    }
+}
+
+/// Partitioning category of a single CGU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CguKind {
+    /// Library / application module CGU (`pkg`, `module`, deterministic `shard`).
+    LibraryModule {
+        pkg: PackageId,
+        module: ModuleId,
+        shard: u32,
+    },
+    /// Isolated test shard CGU so `luna test` reuses cached upstream library `.flobj`s!
+    TestShard { pkg: PackageId, shard: u32 },
+}
+
+/// External callee ABI declaration referenced by a CGU across a CGU boundary.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExternalSymbolAbi {
+    pub symbol: String,
+    pub abi_signature_hash: [u8; 16],
+}
+
+/// Exact content-addressed 256-bit cache key for a single CGU `.flobj` or `.flbc`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CguCacheKey(pub [u8; 32]);
+
+impl CguCacheKey {
+    /// Lowercase 64-character hexadecimal representation.
+    pub fn hex(&self) -> String {
+        hex_encode(&self.0)
+    }
+
+    /// Relative content-addressed path: `cgu/<hex[0..2]>/<hex>.{flobj,flbc}`.
+    pub fn relative_cache_path(&self, kind: CguArtifactKind) -> PathBuf {
+        let hex = self.hex();
+        PathBuf::from("cgu")
+            .join(&hex[0..2])
+            .join(format!("{hex}.{}", kind.extension()))
+    }
+}
+
+/// Deterministic descriptor for one Codegen Unit (`CGU`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CguDescriptor {
+    pub id: CguId,
+    pub name: String,
+    pub kind: CguKind,
+    pub artifact_kind: CguArtifactKind,
+    /// Indices into the caller's `&[IirUnit]` slice (deduplicated by `PhysicalCodegenKey`,
+    /// sorted deterministically by `symbol`).
+    pub unit_indices: Vec<usize>,
+    /// Sorted `(mangled_symbol, IirUnit::content_hash)` defined in this CGU.
+    pub defined_symbols: Vec<(String, [u8; 32])>,
+    /// Sorted external callee ABI signatures referenced from OTHER CGUs.
+    pub external_decls: Vec<ExternalSymbolAbi>,
+    /// SHA-256 digest of sorted static & vtable ownership in this CGU.
+    pub globals_hash: [u8; 32],
+    /// Exact content-addressed SHA-256 cache key.
+    pub cache_key: CguCacheKey,
+}
+
+/// Complete deterministic CGU partitioning plan for a set of reachable [`IirUnit`]s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CguPlan {
+    pub cgus: Vec<CguDescriptor>,
+    /// Maps every defined mangled symbol to its owning [`CguId`].
+    pub symbol_to_cgu: FxHashMap<String, CguId>,
+    /// Number of logically distinct `MonoKey`s deduplicated onto shared `PhysicalCodegenKey`s.
+    pub abi_shared_dedup_count: usize,
+    /// Deterministic SHA-256 hash over the entire plan.
+    pub plan_hash: [u8; 32],
+}
+
+impl CguPlan {
+    pub fn cgu_for_symbol(&self, symbol: &str) -> Option<&CguDescriptor> {
+        let id = *self.symbol_to_cgu.get(symbol)?;
+        self.cgus.get(id.0 as usize)
+    }
+
+    pub fn cgu_for_module(&self, pkg: PackageId, module: ModuleId) -> Vec<&CguDescriptor> {
+        self.cgus
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.kind,
+                    CguKind::LibraryModule { pkg: p, module: m, .. } if p == pkg && m == module
+                )
+            })
+            .collect()
+    }
+
+    pub fn test_cgus(&self) -> Vec<&CguDescriptor> {
+        self.cgus
+            .iter()
+            .filter(|c| matches!(c.kind, CguKind::TestShard { .. }))
+            .collect()
+    }
+}
+
+/// Partition reachable [`IirUnit`]s deterministically into module-scoped library CGUs and
+/// isolated test-shard CGUs (`04-downstream-no-package.md` §3.2).
+///
+/// Order-independent and thread-count-independent: any permutation of `units` produces the
+/// exact same `CguPlan`, `CguDescriptor` ordering, `CguCacheKey`s, and `plan_hash`.
+pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPlan {
+    // 1. Canonical sort + PhysicalCodegenKey deduplication (100% permutation-invariant).
+    let mut order: Vec<usize> = (0..units.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ua = &units[a];
+        let ub = &units[b];
+        (
+            ua.link_attrs.is_test,
+            ua.owner_pkg,
+            ua.owner_module,
+            &ua.symbol,
+            ua.content_hash,
+        )
+            .cmp(&(
+                ub.link_attrs.is_test,
+                ub.owner_pkg,
+                ub.owner_module,
+                &ub.symbol,
+                ub.content_hash,
+            ))
+    });
+
+    // Deduplicate identical physical codegen keys (keeping canonical winner).
+    let mut seen_phys: FxHashMap<CanonicalPhysicalKey, usize> = FxHashMap::default();
+    let mut mono_to_winner: FxHashMap<
+        (fcu::DeclId, Vec<u64>, crate::mono::RuntimeEnvShapeId),
+        usize,
+    > = FxHashMap::default();
+    let mut unique_indices: Vec<usize> = Vec::with_capacity(units.len());
+    let mut abi_shared_dedup_count = 0usize;
+
+    for idx in order {
+        let u = &units[idx];
+        let ckey = u.physical_key.canonicalize(&fcu.pool);
+        let winner = if let Some(&existing_idx) = seen_phys.get(&ckey) {
+            abi_shared_dedup_count += 1;
+            existing_idx
+        } else {
+            seen_phys.insert(ckey, idx);
+            unique_indices.push(idx);
+            idx
+        };
+        let mono_sig = mono_lookup_key(fcu, u.key);
+        mono_to_winner.insert(mono_sig, winner);
+    }
+
+    // 2. Group unique physical units deterministically into LibraryModule buckets & TestShard buckets.
+    let mut lib_buckets: BTreeMap<(PackageId, ModuleId), Vec<usize>> = BTreeMap::new();
+    let mut test_buckets: BTreeMap<PackageId, Vec<usize>> = BTreeMap::new();
+
+    for idx in unique_indices {
+        let u = &units[idx];
+        if u.link_attrs.is_test {
+            test_buckets.entry(u.owner_pkg).or_default().push(idx);
+        } else {
+            lib_buckets
+                .entry((u.owner_pkg, u.owner_module))
+                .or_default()
+                .push(idx);
+        }
+    }
+
+    let max_fns = cfg.max_fns_per_cgu.max(1);
+    let max_ops = cfg.max_ops_per_cgu.max(1);
+    let tests_per_shard = cfg.tests_per_shard.max(1);
+
+    let mut raw_cgus: Vec<(CguKind, String, CguArtifactKind, Vec<usize>)> = Vec::new();
+
+    // Library module CGUs (split deterministically on max_fns / max_ops thresholds).
+    for ((pkg, module), mut mod_units) in lib_buckets {
+        mod_units.sort_by(|&a, &b| units[a].symbol.cmp(&units[b].symbol));
+        let mut shard = 0u32;
+        let mut cur_units: Vec<usize> = Vec::new();
+        let mut cur_ops = 0usize;
+
+        for idx in mod_units {
+            let op_count = units[idx].inst_count();
+            if !cur_units.is_empty() && (cur_units.len() >= max_fns || cur_ops + op_count > max_ops)
+            {
+                let name = format!("pkg{}_mod{}_s{shard}", pkg.0, module.0);
+                let art = CguArtifactKind::for_config(cfg.opt_level, cfg.lto_mode, false);
+                raw_cgus.push((
+                    CguKind::LibraryModule { pkg, module, shard },
+                    name,
+                    art,
+                    std::mem::take(&mut cur_units),
+                ));
+                shard += 1;
+                cur_ops = 0;
+            }
+            cur_units.push(idx);
+            cur_ops += op_count;
+        }
+        if !cur_units.is_empty() {
+            let name = format!("pkg{}_mod{}_s{shard}", pkg.0, module.0);
+            let art = CguArtifactKind::for_config(cfg.opt_level, cfg.lto_mode, false);
+            raw_cgus.push((
+                CguKind::LibraryModule { pkg, module, shard },
+                name,
+                art,
+                cur_units,
+            ));
+        }
+    }
+
+    // Test shard CGUs (strictly separated from library modules!).
+    for (pkg, mut t_units) in test_buckets {
+        t_units.sort_by(|&a, &b| units[a].symbol.cmp(&units[b].symbol));
+        for (shard_idx, chunk) in t_units.chunks(tests_per_shard).enumerate() {
+            let shard = shard_idx as u32;
+            let name = format!("pkg{}_tests_s{shard}", pkg.0);
+            let art = CguArtifactKind::for_config(cfg.opt_level, cfg.lto_mode, true);
+            raw_cgus.push((CguKind::TestShard { pkg, shard }, name, art, chunk.to_vec()));
+        }
+    }
+
+    // 3. Build symbol -> CguId map and compute exact external ABI dependencies + CguCacheKeys.
+    let mut symbol_to_cgu: FxHashMap<String, CguId> = FxHashMap::default();
+    for (i, (_, _, _, unit_idxs)) in raw_cgus.iter().enumerate() {
+        let cid = CguId(i as u32);
+        for &u_idx in unit_idxs {
+            symbol_to_cgu.insert(units[u_idx].symbol.clone(), cid);
+        }
+    }
+
+    let mut cgus = Vec::with_capacity(raw_cgus.len());
+    for (i, (kind, name, artifact_kind, unit_indices)) in raw_cgus.into_iter().enumerate() {
+        let id = CguId(i as u32);
+
+        let mut defined_symbols: Vec<(String, [u8; 32])> = unit_indices
+            .iter()
+            .map(|&idx| (units[idx].symbol.clone(), units[idx].content_hash))
+            .collect();
+        defined_symbols.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let defined_set: FxHashSet<&str> =
+            defined_symbols.iter().map(|(s, _)| s.as_str()).collect();
+
+        // Collect external callees residing in OTHER CGUs (and record their abi_signature_hash!).
+        let mut ext_map: BTreeMap<String, [u8; 16]> = BTreeMap::new();
+        let mut owned_statics: Vec<u32> = Vec::new();
+        let mut owned_vtables: Vec<(u32, u64)> = Vec::new();
+
+        for &u_idx in &unit_indices {
+            let u = &units[u_idx];
+            for &st in &u.statics {
+                owned_statics.push(st.0);
+            }
+            for vt in &u.vtables {
+                owned_vtables.push((vt.interface.0, fcu.pool.stable_hash(vt.subject_ty)));
+            }
+            for &callee_key in &u.callees {
+                let lookup = mono_lookup_key(fcu, callee_key);
+                if let Some(&target_idx) = mono_to_winner.get(&lookup) {
+                    let target_unit = &units[target_idx];
+                    if !defined_set.contains(target_unit.symbol.as_str()) {
+                        ext_map.insert(target_unit.symbol.clone(), target_unit.abi_signature_hash);
+                    }
+                } else {
+                    // External declaration outside this batch: hash by decl + stable args.
+                    let ext_sym = format!("ext_decl_{}", callee_key.decl.0);
+                    let mut h = Sha256::new();
+                    h.update_u32(callee_key.decl.0);
+                    for a in fcu.pool.term_slice(callee_key.type_args) {
+                        h.update_u64(fcu.pool.stable_hash(a));
+                    }
+                    let d = h.finalize();
+                    let mut sig16 = [0u8; 16];
+                    sig16.copy_from_slice(&d[..16]);
+                    ext_map.insert(ext_sym, sig16);
+                }
+            }
+        }
+
+        let external_decls: Vec<ExternalSymbolAbi> = ext_map
+            .into_iter()
+            .map(|(symbol, abi_signature_hash)| ExternalSymbolAbi {
+                symbol,
+                abi_signature_hash,
+            })
+            .collect();
+
+        owned_statics.sort_unstable();
+        owned_statics.dedup();
+        owned_vtables.sort_unstable();
+        owned_vtables.dedup();
+
+        let mut gh = Sha256::new();
+        gh.update(b"FLURRY_CGU_GLOBALS_V1");
+        gh.update_u32(owned_statics.len() as u32);
+        for st in &owned_statics {
+            gh.update_u32(*st);
+        }
+        gh.update_u32(owned_vtables.len() as u32);
+        for &(iface, subj_h) in &owned_vtables {
+            gh.update_u32(iface);
+            gh.update_u64(subj_h);
+        }
+        let globals_hash = gh.finalize();
+
+        let cache_key = compute_cgu_cache_key(
+            cfg,
+            kind,
+            artifact_kind,
+            &defined_symbols,
+            &external_decls,
+            globals_hash,
+        );
+
+        cgus.push(CguDescriptor {
+            id,
+            name,
+            kind,
+            artifact_kind,
+            unit_indices,
+            defined_symbols,
+            external_decls,
+            globals_hash,
+            cache_key,
+        });
+    }
+
+    let mut ph = Sha256::new();
+    ph.update(b"FLURRY_CGU_PLAN_V1");
+    ph.update_u32(cgus.len() as u32);
+    for cgu in &cgus {
+        ph.update_str(&cgu.name);
+        ph.update(&cgu.cache_key.0);
+    }
+    let plan_hash = ph.finalize();
+
+    CguPlan {
+        cgus,
+        symbol_to_cgu,
+        abi_shared_dedup_count,
+        plan_hash,
+    }
+}
+
+fn mono_lookup_key(
+    fcu: &Fcu,
+    key: MonoKey,
+) -> (fcu::DeclId, Vec<u64>, crate::mono::RuntimeEnvShapeId) {
+    let args: Vec<u64> = fcu
+        .pool
+        .term_slice(key.type_args)
+        .iter()
+        .map(|&t| fcu.pool.stable_hash(t))
+        .collect();
+    (key.decl, args, key.env_shape)
+}
+
+/// Compute the deterministic SHA-256 [`CguCacheKey`] (`04-downstream-no-package.md` §3.2.3).
+pub fn compute_cgu_cache_key(
+    cfg: &CguPlannerConfig,
+    kind: CguKind,
+    artifact_kind: CguArtifactKind,
+    defined_symbols: &[(String, [u8; 32])],
+    external_decls: &[ExternalSymbolAbi],
+    globals_hash: [u8; 32],
+) -> CguCacheKey {
+    let mut h = Sha256::new();
+    h.update(b"FLURRY_CGU_CACHE_KEY_V1");
+    h.update_u32(cfg.compiler_codegen_abi);
+    h.update_u32(cfg.llvm_major_version as u32);
+    h.update_str(&cfg.target.triple);
+    h.update_str(&cfg.target.cpu);
+    h.update_str(&cfg.target.attrs);
+    h.update_u32(cfg.target.pointer_bits);
+    h.update_u8(cfg.opt_level as u8);
+    h.update_u8(cfg.lto_mode as u8);
+    h.update_bool(cfg.emit_assumes);
+    h.update_u8(artifact_kind as u8);
+    match kind {
+        CguKind::LibraryModule { pkg, module, shard } => {
+            h.update_u8(0);
+            h.update_u32(pkg.0 as u32);
+            h.update_u32(module.0);
+            h.update_u32(shard);
+        }
+        CguKind::TestShard { pkg, shard } => {
+            h.update_u8(1);
+            h.update_u32(pkg.0 as u32);
+            h.update_u32(shard);
+        }
+    }
+    h.update_u32(defined_symbols.len() as u32);
+    for (sym, unit_hash) in defined_symbols {
+        h.update_str(sym);
+        h.update(unit_hash);
+    }
+    h.update_u32(external_decls.len() as u32);
+    for ext in external_decls {
+        h.update_str(&ext.symbol);
+        h.update(&ext.abi_signature_hash);
+    }
+    h.update(&globals_hash);
+    CguCacheKey(h.finalize())
+}
+
+// ── Content-Addressed Atomic On-Disk `.flobj` / `.flbc` Cache ────────────────
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Content-addressed on-disk CGU cache storing immutable `.flobj` / `.flbc` artifacts
+/// published via atomic rename (`cache_root/cgu/<hex[0..2]>/<hex>.{flobj,flbc}`).
+#[derive(Clone, Debug)]
+pub struct CguDiskCache {
+    root: PathBuf,
+}
+
+impl CguDiskCache {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    #[inline]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Full filesystem path for `(key, kind)`.
+    pub fn artifact_path(&self, key: CguCacheKey, kind: CguArtifactKind) -> PathBuf {
+        self.root.join(key.relative_cache_path(kind))
+    }
+
+    /// Return the path if a cached `.flobj`/`.flbc` already exists on disk.
+    pub fn lookup(&self, key: CguCacheKey, kind: CguArtifactKind) -> Option<PathBuf> {
+        let path = self.artifact_path(key, kind);
+        path.is_file().then_some(path)
+    }
+
+    /// Read cached artifact bytes if present.
+    pub fn read(&self, key: CguCacheKey, kind: CguArtifactKind) -> io::Result<Option<Vec<u8>>> {
+        let path = self.artifact_path(key, kind);
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Write `bytes` atomically into `<root>/cgu/<hex[0..2]>/<hex>.{flobj,flbc}` using a unique
+    /// sibling temp file + atomic `rename()`, guaranteeing concurrent readers never observe
+    /// truncated files.
+    pub fn write_atomic(
+        &self,
+        key: CguCacheKey,
+        kind: CguArtifactKind,
+        bytes: &[u8],
+    ) -> io::Result<PathBuf> {
+        let final_path = self.artifact_path(key, kind);
+        if let Some(parent) = final_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_name = format!(".{}.{}.tmp.{pid}.{seq}", key.hex(), kind.extension());
+        let tmp_path = final_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(tmp_name);
+        fs::write(&tmp_path, bytes)?;
+        fs::rename(&tmp_path, &final_path)?;
+        Ok(final_path)
+    }
+}

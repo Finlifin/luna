@@ -17,6 +17,9 @@ members = [
     "compiler/semantic_pool",
     "compiler/body_ir",
     "compiler/fcu",
+    "compiler/comptime_vm",
+    "compiler/fcu_verify",
+    "compiler/fcu_iir",
     # Query / type / interface layer:
     "compiler/query",
     "compiler/middle",

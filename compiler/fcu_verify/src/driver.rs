@@ -1,0 +1,529 @@
+//! Per-`AnalUnit` `FnVerify` single-flight driver, `VerifyExecutor`, interface-boundary
+//! short-circuit oracle, and streaming `BodyIr` drop hook (`04-downstream-no-package.md` §2.3–2.4).
+
+use std::sync::Arc;
+
+use body_ir::{BodyIr, BodyIrRef};
+use fcu::{
+    AnalUnit, BodyIrHandle, ContractBoundary, DeclFlags, DeclId, Dependee, DiagId, ElabError,
+    ElabResult, Fcu, FileId, FnSummaryId, MemoryEffect, ModuleId, PerThread, PurityTier,
+    SafetyLevel, Severity, SourceSpan, StackBoundKind, TermId, UnitExecutor, VerifyFlags,
+    VerifyKey,
+};
+
+use crate::affine_cleanup::verify_affine_and_cleanup;
+use crate::codec::{SummaryDraft, diag_code};
+use crate::flow_behavior::verify_flow_and_certify_summary;
+use crate::memory_effects::verify_memory_effects;
+use crate::provider::{
+    CalleeContractView, CalleeOracle, VerifyBodyProvider, resolve_body_contract_header,
+};
+use crate::scc::{discover_private_scc, run_scc_kleene_fixpoint};
+
+/// Single-unit `FnVerify` entry point (`04-downstream-no-package.md` §2.3).
+///
+/// Drives single-flight execution on `pt.fcu.units`, ensuring identical behavior whether called
+/// directly on a single `PerThread` or concurrently across `N` worker threads via `Fcu::run_units`.
+pub fn verify_unit(
+    pt: &mut PerThread<'_>,
+    key: VerifyKey,
+    provider: &dyn VerifyBodyProvider,
+) -> Result<FnSummaryId, DiagId> {
+    let unit = AnalUnit::fn_verify(key);
+    if pt.active_unit == unit {
+        return verify_unit_claimed(pt, key, provider);
+    }
+    ensure_fn_verify_or_diag(pt, key, provider)
+}
+
+/// `fcu::UnitExecutor` adapter for driving parallel `FnVerify` batches through `Fcu::run_units`.
+pub struct VerifyExecutor<'a, P: VerifyBodyProvider> {
+    provider: &'a P,
+}
+
+impl<'a, P: VerifyBodyProvider> VerifyExecutor<'a, P> {
+    #[inline]
+    pub const fn new(provider: &'a P) -> Self {
+        Self { provider }
+    }
+}
+
+impl<P: VerifyBodyProvider> UnitExecutor for VerifyExecutor<'_, P> {
+    fn execute_unit(&self, pt: &mut PerThread<'_>, unit: AnalUnit) -> ElabResult<u32> {
+        let Some(key) = VerifyKey::from_anal_unit(unit) else {
+            return Err(ElabError::MissingData(unit));
+        };
+        match verify_unit_claimed(pt, key, self.provider) {
+            Ok(id) => Ok(id.0),
+            Err(diag) => Err(ElabError::Failed(diag)),
+        }
+    }
+}
+
+/// Internal trait-object `UnitExecutor` wrapper used when demanding callees or SCC leaders.
+pub(crate) struct DynVerifyExecutor<'a>(pub &'a dyn VerifyBodyProvider);
+
+impl UnitExecutor for DynVerifyExecutor<'_> {
+    fn execute_unit(&self, pt: &mut PerThread<'_>, unit: AnalUnit) -> ElabResult<u32> {
+        let Some(key) = VerifyKey::from_anal_unit(unit) else {
+            return Err(ElabError::MissingData(unit));
+        };
+        match verify_unit_claimed(pt, key, self.0) {
+            Ok(id) => Ok(id.0),
+            Err(diag) => Err(ElabError::Failed(diag)),
+        }
+    }
+}
+
+/// Demand `AnalUnit::FnVerify(key)` through `PerThread::drive_unit` (single-flight + cooperative
+/// work-stealing + `DepGraph` `Dependee::FnSummary` recording), mapping errors cleanly to `DiagId`.
+pub(crate) fn ensure_fn_verify_or_diag(
+    pt: &mut PerThread<'_>,
+    key: VerifyKey,
+    provider: &dyn VerifyBodyProvider,
+) -> Result<FnSummaryId, DiagId> {
+    if let VerifyKey::Decl(decl) = key {
+        pt.record_dep(Dependee::FnSummary(decl));
+    }
+    let unit = AnalUnit::fn_verify(key);
+    let exec = DynVerifyExecutor(provider);
+    match pt.drive_unit(unit, &exec) {
+        Ok(raw_id) => Ok(FnSummaryId(raw_id)),
+        Err(ElabError::Failed(diag)) => Err(diag),
+        Err(ElabError::Cycle(cycle)) => {
+            let u_min = cycle.first().copied().unwrap_or(unit);
+            Err(pt.fcu.diags.record_cycle_once(u_min, &cycle))
+        }
+        Err(_) => Err(first_or_synth_diag(
+            pt.fcu,
+            unit,
+            "verification failed due to transitive error",
+        )),
+    }
+}
+
+/// Execute `FnVerify` for a `unit` that has ALREADY been claimed on `pt` by `PerThread::drive_unit`.
+fn verify_unit_claimed(
+    pt: &mut PerThread<'_>,
+    key: VerifyKey,
+    provider: &dyn VerifyBodyProvider,
+) -> Result<FnSummaryId, DiagId> {
+    // Lease thread-local scratch bump arena (reset O(1) on scope exit, zero fragmentation).
+    let _scratch_lease = pt.lease_bump();
+
+    match key {
+        VerifyKey::Decl(decl) => verify_decl_claimed(pt, decl, provider),
+        VerifyKey::Instance(inst_id) => verify_instance_claimed(pt, inst_id, provider),
+        VerifyKey::DropGlue(ty) => verify_drop_glue_claimed(pt, ty, provider),
+    }
+}
+
+fn verify_decl_claimed(
+    pt: &mut PerThread<'_>,
+    decl: DeclId,
+    provider: &dyn VerifyBodyProvider,
+) -> Result<FnSummaryId, DiagId> {
+    let unit = AnalUnit::fn_verify(VerifyKey::Decl(decl));
+
+    // 1. Fast check: already published by an SCC leader?
+    if let Some(&existing) = pt.fcu.decls.verify_summaries.get(decl.0) {
+        return if !existing.is_none() {
+            Ok(existing)
+        } else {
+            Err(first_or_synth_diag(
+                pt.fcu,
+                unit,
+                "SCC verification failed for declaration",
+            ))
+        };
+    }
+
+    // 2. Check if `decl` belongs to a cyclic same-module `Private` SCC (Tarjan discovery).
+    if let Some(scc) = discover_private_scc(pt, decl, provider) {
+        if scc.leader == decl {
+            return run_scc_kleene_fixpoint(pt, &scc, provider);
+        }
+        // Non-leader member: drive deterministic `scc.leader = min(DeclId)`.
+        // Leader runs the entire SCC locally without ever waiting on us (strict DAG -> zero deadlock!).
+        let _leader_res = ensure_fn_verify_or_diag(pt, VerifyKey::Decl(scc.leader), provider);
+        if let Some(&published) = pt.fcu.decls.verify_summaries.get(decl.0) {
+            return if !published.is_none() {
+                Ok(published)
+            } else {
+                Err(first_or_synth_diag(
+                    pt.fcu,
+                    unit,
+                    "verification failed inside mutually recursive private SCC",
+                ))
+            };
+        }
+        return Err(first_or_synth_diag(
+            pt.fcu,
+            unit,
+            "SCC leader failed to publish summary",
+        ));
+    }
+
+    // 3. Acyclic or interface-boundary function: single-pass verification!
+    let key = VerifyKey::Decl(decl);
+    let body_opt = provider.body_for(pt, key)?;
+    let Some(body_arc) = body_opt else {
+        // Re-check in case a racing SCC leader published and dropped this body in `check_mode`.
+        if let Some(&published) = pt.fcu.decls.verify_summaries.get(decl.0) {
+            return if !published.is_none() {
+                Ok(published)
+            } else {
+                Err(first_or_synth_diag(
+                    pt.fcu,
+                    unit,
+                    "verification failed for declaration",
+                ))
+            };
+        }
+        // Body-less declaration (extern / abstract trait method): synthesize summary from interface sig.
+        let meta = provider.resolve_meta(pt.fcu, decl);
+        let sig = provider.resolve_decl_sig(pt, decl);
+        let contract = provider.resolve_contract(pt, decl);
+        let view = CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract);
+        let mut draft = SummaryDraft {
+            flags: view.flags.with(VerifyFlags::AFFINE_ONCE_VERIFIED),
+            safety_level: view.safety_level,
+            purity_tier: view.purity_tier,
+            memory_effect: view.memory_effect,
+            boundary: view.boundary,
+            stack_bytes: view.stack_bytes,
+            stack_bound_kind: view.stack_bound_kind,
+            error_row: view.error_row,
+            effect_row: view.effect_row,
+            footprint: view.footprint,
+            reachability: view.reachability,
+            param_contracts: view.param_contracts,
+            separated_pairs: Vec::new(),
+            cleanup_sites: Vec::new(),
+            drop_glue_roots: Vec::new(),
+            flow_elisions: Default::default(),
+            text_regions: view.text_regions,
+            callsite_behaviors: Vec::new(),
+        };
+        let id = draft.publish_to(pt.fcu);
+        pt.fcu.decls.verify_summaries.publish(decl.0, id);
+        return Ok(id);
+    };
+
+    let mut oracle = SingleFlightOracle { provider };
+    let (mut draft, first_err) =
+        verify_body_with_oracle(pt, unit, decl, (*body_arc).as_ref(), provider, &mut oracle);
+
+    if let Some(diag) = first_err {
+        pt.fcu
+            .decls
+            .verify_summaries
+            .publish(decl.0, FnSummaryId::NONE);
+        maybe_drop_opaque_body(pt.fcu, key, body_arc, provider);
+        return Err(diag);
+    }
+
+    let id = draft.publish_to(pt.fcu);
+    pt.fcu.decls.verify_summaries.publish(decl.0, id);
+
+    // 4. Streaming `BodyIr` drop hook (`check_mode = true`) IMMEDIATELY after summary publication!
+    maybe_drop_opaque_body(pt.fcu, key, body_arc, provider);
+    Ok(id)
+}
+
+fn verify_instance_claimed(
+    pt: &mut PerThread<'_>,
+    inst_id: fcu::OpenInstanceId,
+    provider: &dyn VerifyBodyProvider,
+) -> Result<FnSummaryId, DiagId> {
+    let key = VerifyKey::Instance(inst_id);
+    let unit = AnalUnit::fn_verify(key);
+    let owner_decl = pt
+        .fcu
+        .open_instances
+        .key(inst_id)
+        .map_or(DeclId(0), |k| k.owner);
+
+    let Some(body_arc) = provider.body_for(pt, key)? else {
+        let meta = provider.resolve_meta(pt.fcu, owner_decl);
+        let sig = provider.resolve_decl_sig(pt, owner_decl);
+        let contract = provider.resolve_contract(pt, owner_decl);
+        let view = CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract);
+        let mut draft = SummaryDraft {
+            flags: view.flags.with(VerifyFlags::AFFINE_ONCE_VERIFIED),
+            safety_level: view.safety_level,
+            purity_tier: view.purity_tier,
+            memory_effect: view.memory_effect,
+            boundary: view.boundary,
+            stack_bytes: view.stack_bytes,
+            stack_bound_kind: view.stack_bound_kind,
+            error_row: view.error_row,
+            effect_row: view.effect_row,
+            footprint: view.footprint,
+            reachability: view.reachability,
+            param_contracts: view.param_contracts,
+            separated_pairs: Vec::new(),
+            cleanup_sites: Vec::new(),
+            drop_glue_roots: Vec::new(),
+            flow_elisions: Default::default(),
+            text_regions: view.text_regions,
+            callsite_behaviors: Vec::new(),
+        };
+        return Ok(draft.publish_to(pt.fcu));
+    };
+
+    let mut oracle = SingleFlightOracle { provider };
+    let (mut draft, first_err) = verify_body_with_oracle(
+        pt,
+        unit,
+        owner_decl,
+        (*body_arc).as_ref(),
+        provider,
+        &mut oracle,
+    );
+
+    if let Some(diag) = first_err {
+        maybe_drop_opaque_body(pt.fcu, key, body_arc, provider);
+        return Err(diag);
+    }
+
+    let id = draft.publish_to(pt.fcu);
+    maybe_drop_opaque_body(pt.fcu, key, body_arc, provider);
+    Ok(id)
+}
+
+fn verify_drop_glue_claimed(
+    pt: &mut PerThread<'_>,
+    ty: TermId,
+    provider: &dyn VerifyBodyProvider,
+) -> Result<FnSummaryId, DiagId> {
+    let key = VerifyKey::DropGlue(ty);
+    let unit = AnalUnit::fn_verify(key);
+
+    if let Some(body_arc) = provider.body_for(pt, key)? {
+        let decl = body_arc.header.decl;
+        let mut oracle = SingleFlightOracle { provider };
+        let (mut draft, first_err) =
+            verify_body_with_oracle(pt, unit, decl, (*body_arc).as_ref(), provider, &mut oracle);
+        if let Some(diag) = first_err {
+            maybe_drop_opaque_body(pt.fcu, key, body_arc, provider);
+            return Err(diag);
+        }
+        let id = draft.publish_to(pt.fcu);
+        maybe_drop_opaque_body(pt.fcu, key, body_arc, provider);
+        return Ok(id);
+    }
+
+    // Trivial Copy / no-drop type vs structural non-Copy drop glue.
+    let trivial = provider.is_copy_type(pt, ty) || !provider.needs_drop_type(pt, ty);
+    let mut draft = if trivial {
+        SummaryDraft {
+            flags: VerifyFlags::EMPTY
+                .with(VerifyFlags::IS_PURE)
+                .with(VerifyFlags::TERMINATES)
+                .with(VerifyFlags::NO_TRAP_OR_UNWIND)
+                .with(VerifyFlags::NO_FREE)
+                .with(VerifyFlags::NO_SYNC)
+                .with(VerifyFlags::AFFINE_ONCE_VERIFIED),
+            safety_level: SafetyLevel::Safe,
+            purity_tier: PurityTier::P5,
+            memory_effect: MemoryEffect::None,
+            boundary: ContractBoundary::Private,
+            stack_bytes: 0,
+            stack_bound_kind: StackBoundKind::ExactBounded,
+            error_row: TermId::EMPTY_ROW,
+            effect_row: TermId::EMPTY_ROW,
+            footprint: Vec::new(),
+            reachability: Vec::new(),
+            param_contracts: Vec::new(),
+            separated_pairs: Vec::new(),
+            cleanup_sites: Vec::new(),
+            drop_glue_roots: Vec::new(),
+            flow_elisions: Default::default(),
+            text_regions: Vec::new(),
+            callsite_behaviors: Vec::new(),
+        }
+    } else {
+        SummaryDraft {
+            flags: VerifyFlags::EMPTY
+                .with(VerifyFlags::TERMINATES)
+                .with(VerifyFlags::NO_TRAP_OR_UNWIND)
+                .with(VerifyFlags::NO_SYNC)
+                .with(VerifyFlags::AFFINE_ONCE_VERIFIED),
+            safety_level: SafetyLevel::Safe,
+            purity_tier: PurityTier::P2,
+            memory_effect: MemoryEffect::ArgMemReadWrite,
+            boundary: ContractBoundary::Private,
+            stack_bytes: 0,
+            stack_bound_kind: StackBoundKind::UpperBounded,
+            error_row: TermId::EMPTY_ROW,
+            effect_row: TermId::EMPTY_ROW,
+            footprint: Vec::new(),
+            reachability: Vec::new(),
+            param_contracts: Vec::new(),
+            separated_pairs: Vec::new(),
+            cleanup_sites: Vec::new(),
+            drop_glue_roots: Vec::new(),
+            flow_elisions: Default::default(),
+            text_regions: Vec::new(),
+            callsite_behaviors: Vec::new(),
+        }
+    };
+    Ok(draft.publish_to(pt.fcu))
+}
+
+/// Run all three sub-verifiers (`affine_cleanup`, `memory_effects`, `flow_behavior`) on `body`.
+pub(crate) fn verify_body_with_oracle(
+    pt: &mut PerThread<'_>,
+    unit: AnalUnit,
+    decl: DeclId,
+    body: BodyIrRef<'_>,
+    provider: &dyn VerifyBodyProvider,
+    oracle: &mut dyn CalleeOracle,
+) -> (SummaryDraft, Option<DiagId>) {
+    let meta = provider.resolve_meta(pt.fcu, decl);
+    let sig = provider.resolve_decl_sig(pt, decl);
+    let contract = provider.resolve_contract(pt, decl);
+    let file = meta.map_or(FileId(0), |m| m.file);
+    let caller_module = meta.map_or(ModuleId(0), |m| m.module);
+    let declared_pure = meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_PURE));
+    let (boundary, safety_level, is_spec) = resolve_body_contract_header(body, meta, contract);
+
+    // Sub-Verifier 1: Affine `Once`, Move/Borrow Checking & `CleanupPlan`
+    let affine = verify_affine_and_cleanup(pt, unit, file, body, provider, oracle);
+
+    // Sub-Verifier 2: Two-Graph Memory Effects, Reachability `&r T` & Contract Boundaries
+    let mem = verify_memory_effects(
+        pt,
+        unit,
+        file,
+        caller_module,
+        boundary,
+        declared_pure,
+        body,
+        &affine,
+        provider,
+        oracle,
+    );
+
+    // Sub-Verifier 3: Flow / Check-Elision, Stack Bound, Text Provenance & LLVM Behavior
+    verify_flow_and_certify_summary(
+        pt,
+        unit,
+        file,
+        boundary,
+        safety_level,
+        is_spec,
+        declared_pure,
+        sig,
+        body,
+        affine,
+        mem,
+        oracle,
+    )
+}
+
+/// Standard single-flight oracle used for acyclic & interface-boundary verification.
+struct SingleFlightOracle<'a> {
+    provider: &'a dyn VerifyBodyProvider,
+}
+
+impl CalleeOracle for SingleFlightOracle<'_> {
+    fn resolve_callee(
+        &mut self,
+        pt: &mut PerThread<'_>,
+        caller_module: ModuleId,
+        callee: DeclId,
+    ) -> Result<CalleeContractView, DiagId> {
+        let meta = self.provider.resolve_meta(pt.fcu, callee);
+        let is_same_module_private = meta
+            .is_some_and(|m| m.boundary == ContractBoundary::Private && m.module == caller_module);
+
+        // Strict interface boundary isolation (`04-downstream-no-package.md` §2.3):
+        // Public / CaseDef / TraitMethod / cross-module callees read ONLY declared `DeclSig` /
+        // `ContractData` without inspecting or waiting on the callee's body!
+        if !is_same_module_private {
+            pt.record_dep(Dependee::DeclSig(callee));
+            let sig = self.provider.resolve_decl_sig(pt, callee);
+            let contract = self.provider.resolve_contract(pt, callee);
+            return Ok(CalleeContractView::from_interface_signature(
+                pt.fcu, meta, sig, contract,
+            ));
+        }
+
+        // Same-module private callee: demand its `FnVerificationSummary` via single-flight!
+        let summary_id = ensure_fn_verify_or_diag(pt, VerifyKey::Decl(callee), self.provider)?;
+        let summary = pt
+            .fcu
+            .summaries
+            .get(summary_id)
+            .expect("published summary for private callee");
+        Ok(CalleeContractView::from_published(pt.fcu, summary))
+    }
+
+    fn resolve_drop_glue(
+        &mut self,
+        pt: &mut PerThread<'_>,
+        ty: TermId,
+    ) -> Result<CalleeContractView, DiagId> {
+        let summary_id = ensure_fn_verify_or_diag(pt, VerifyKey::DropGlue(ty), self.provider)?;
+        let summary = pt
+            .fcu
+            .summaries
+            .get(summary_id)
+            .expect("published summary for drop glue");
+        Ok(CalleeContractView::from_published(pt.fcu, summary))
+    }
+
+    fn suppress_diagnostics(&self) -> bool {
+        false
+    }
+
+    fn is_in_cyclic_scc(&self) -> bool {
+        false
+    }
+}
+
+/// Streaming `BodyIr` drop hook (`04-downstream-no-package.md` §2.4):
+/// in `check_mode = true`, immediately releases opaque `BodyIr` from `Fcu::body_store`,
+/// reclaiming `BodyIrBudget` bytes so RSS stays bounded to O(`num_threads`).
+fn maybe_drop_opaque_body(
+    fcu: &Fcu,
+    key: VerifyKey,
+    body_arc: Arc<BodyIr>,
+    provider: &dyn VerifyBodyProvider,
+) {
+    if !provider.options().check_mode {
+        return;
+    }
+    let is_opaque = provider.is_opaque_body(fcu, key, &body_arc);
+    drop(body_arc);
+    if !is_opaque {
+        return;
+    }
+    if let Some(handle) = provider.body_handle(fcu, key) {
+        fcu.body_store.drop_body(handle);
+        if let VerifyKey::Decl(decl) = key {
+            fcu.decls.bodies.set(decl.0, BodyIrHandle::DROPPED);
+        }
+    }
+}
+
+fn first_or_synth_diag(fcu: &Fcu, unit: AnalUnit, fallback_msg: &str) -> DiagId {
+    if let Some(d) = fcu
+        .diags
+        .sorted_diagnostics()
+        .into_iter()
+        .find(|d| d.unit == unit)
+    {
+        return d.id;
+    }
+    fcu.diags.emit(
+        unit,
+        FileId(0),
+        SourceSpan::DUMMY,
+        Severity::Error,
+        Some(diag_code::BUDGET_EXCEEDED),
+        fallback_msg,
+    )
+}

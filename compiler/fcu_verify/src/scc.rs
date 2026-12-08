@@ -1,0 +1,445 @@
+//! Local Tarjan SCC discovery over module-local private callees and bounded monotone
+//! Kleene fixed-point iteration (`04-downstream-no-package.md` §2.3).
+//!
+//! Strictly triggered ONLY for mutually recursive or self-recursive same-module `Private`
+//! functions; `Public` / `CaseDef` / `TraitMethod` / cross-module callees short-circuit to
+//! their declared `DeclSig` / `ContractData` and NEVER participate in an SCC.
+
+use std::sync::Arc;
+
+use body_ir::BodyIr;
+use fcu::{
+    AnalUnit, BodyIrHandle, ContractBoundary, DeclFlags, DeclId, DiagId, FileId, FnSummaryId,
+    ModuleId, PerThread, PurityTier, StackBoundKind, TermId, VerifyFlags, VerifyKey,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+
+use crate::affine_cleanup::verify_affine_and_cleanup;
+use crate::codec::SummaryDraft;
+use crate::driver::{DynVerifyExecutor, ensure_fn_verify_or_diag, verify_body_with_oracle};
+use crate::flow_behavior::verify_flow_and_certify_summary;
+use crate::memory_effects::verify_memory_effects;
+use crate::provider::{
+    CalleeContractView, CalleeOracle, VerifyBodyProvider, collect_direct_callees,
+    resolve_body_contract_header,
+};
+
+/// Canonical cyclic same-module private SCC discovered by Tarjan's algorithm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateScc {
+    /// Deterministically smallest `DeclId` in `members` — elected SCC coordinator.
+    pub leader: DeclId,
+    /// All members sorted in ascending canonical `DeclId` order.
+    pub members: Vec<DeclId>,
+    /// Shared module owning all private members of this SCC.
+    pub module: ModuleId,
+}
+
+/// Discover whether `root` belongs to a cyclic same-module `Private` SCC (either `|SCC| >= 2`
+/// or a self-recursive private function `root -> root`).
+///
+/// Returns `None` for non-private declarations and acyclic private functions (zero iteration!).
+pub fn discover_private_scc(
+    pt: &mut PerThread<'_>,
+    root: DeclId,
+    provider: &dyn VerifyBodyProvider,
+) -> Option<PrivateScc> {
+    let root_meta = provider.resolve_meta(pt.fcu, root)?;
+    if root_meta.boundary != ContractBoundary::Private {
+        return None;
+    }
+    let module = root_meta.module;
+
+    // Collect adjacency lists for unfinished same-module private functions reachable from `root`.
+    let mut adj: FxHashMap<DeclId, Vec<DeclId>> = FxHashMap::default();
+    let mut stack = vec![root];
+    let mut seen = FxHashSet::default();
+    seen.insert(root);
+
+    while let Some(u) = stack.pop() {
+        // Already-verified functions cannot belong to an unfinished SCC with `root`.
+        if u != root && pt.fcu.decls.verify_summaries.get(u.0).is_some() {
+            continue;
+        }
+        let body = match provider.body_for(pt, VerifyKey::Decl(u)) {
+            Ok(Some(b)) => b,
+            _ => {
+                // Body may have just been dropped after a racing SCC leader published its summary.
+                continue;
+            }
+        };
+        let direct = collect_direct_callees((*body).as_ref());
+        let mut priv_edges = Vec::new();
+        for callee in direct {
+            if let Some(cmeta) = provider.resolve_meta(pt.fcu, callee) {
+                if cmeta.boundary == ContractBoundary::Private && cmeta.module == module {
+                    // Only follow edges to unfinished private helpers (or back to `root`).
+                    if callee == root || pt.fcu.decls.verify_summaries.get(callee.0).is_none() {
+                        priv_edges.push(callee);
+                        if seen.insert(callee) {
+                            stack.push(callee);
+                        }
+                    }
+                }
+            }
+        }
+        adj.insert(u, priv_edges);
+    }
+
+    // Run Tarjan's SCC over the discovered subgraph starting from `root`.
+    struct TarjanState {
+        next_index: u32,
+        indices: FxHashMap<DeclId, u32>,
+        lowlink: FxHashMap<DeclId, u32>,
+        on_stack: FxHashSet<DeclId>,
+        tarjan_stack: Vec<DeclId>,
+        root_scc: Option<Vec<DeclId>>,
+    }
+
+    fn strongconnect(
+        v: DeclId,
+        root: DeclId,
+        adj: &FxHashMap<DeclId, Vec<DeclId>>,
+        st: &mut TarjanState,
+    ) {
+        let idx = st.next_index;
+        st.next_index += 1;
+        st.indices.insert(v, idx);
+        st.lowlink.insert(v, idx);
+        st.tarjan_stack.push(v);
+        st.on_stack.insert(v);
+
+        if let Some(neighbors) = adj.get(&v) {
+            for &w in neighbors {
+                if !st.indices.contains_key(&w) {
+                    strongconnect(w, root, adj, st);
+                    let lw = st.lowlink[&w];
+                    let lv = st.lowlink.get_mut(&v).expect("v in lowlink");
+                    if lw < *lv {
+                        *lv = lw;
+                    }
+                } else if st.on_stack.contains(&w) {
+                    let iw = st.indices[&w];
+                    let lv = st.lowlink.get_mut(&v).expect("v in lowlink");
+                    if iw < *lv {
+                        *lv = iw;
+                    }
+                }
+            }
+        }
+
+        if st.lowlink[&v] == st.indices[&v] {
+            let mut comp = Vec::new();
+            while let Some(w) = st.tarjan_stack.pop() {
+                st.on_stack.remove(&w);
+                comp.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            if comp.contains(&root) {
+                st.root_scc = Some(comp);
+            }
+        }
+    }
+
+    let mut ts = TarjanState {
+        next_index: 0,
+        indices: FxHashMap::default(),
+        lowlink: FxHashMap::default(),
+        on_stack: FxHashSet::default(),
+        tarjan_stack: Vec::new(),
+        root_scc: None,
+    };
+    strongconnect(root, root, &adj, &mut ts);
+
+    let mut members = ts.root_scc?;
+    members.sort_unstable();
+    members.dedup();
+
+    let is_cyclic = members.len() > 1 || adj.get(&root).is_some_and(|edges| edges.contains(&root));
+    if !is_cyclic {
+        return None;
+    }
+
+    Some(PrivateScc {
+        leader: members[0],
+        members,
+        module,
+    })
+}
+
+/// Oracle used during Kleene fixed-point iteration and final diagnostic pass over a cyclic SCC.
+struct SccOracle<'a> {
+    scc_table: &'a FxHashMap<DeclId, SummaryDraft>,
+    provider: &'a dyn VerifyBodyProvider,
+    suppress_diags: bool,
+}
+
+impl CalleeOracle for SccOracle<'_> {
+    fn resolve_callee(
+        &mut self,
+        pt: &mut PerThread<'_>,
+        caller_module: ModuleId,
+        callee: DeclId,
+    ) -> Result<CalleeContractView, DiagId> {
+        // 1. Inside the active SCC: read current monotone lattice draft (zero blocking!).
+        if let Some(draft) = self.scc_table.get(&callee) {
+            return Ok(CalleeContractView::from_draft(draft));
+        }
+
+        // 2. Check visibility & module boundary.
+        let meta = self.provider.resolve_meta(pt.fcu, callee);
+        let is_same_module_private = meta
+            .is_some_and(|m| m.boundary == ContractBoundary::Private && m.module == caller_module);
+        if !is_same_module_private {
+            // Public / CaseDef / TraitMethod / cross-module: strictly interface signature ONLY!
+            let sig = self.provider.resolve_decl_sig(pt, callee);
+            let contract = self.provider.resolve_contract(pt, callee);
+            return Ok(CalleeContractView::from_interface_signature(
+                pt.fcu, meta, sig, contract,
+            ));
+        }
+
+        // 3. Same-module private callee outside this SCC (strictly lower in SCC DAG):
+        //    demand via single-flight `ensure_fn_verify`.
+        let summary_id = ensure_fn_verify_or_diag(pt, VerifyKey::Decl(callee), self.provider)?;
+        let summary = pt
+            .fcu
+            .summaries
+            .get(summary_id)
+            .expect("published summary for private callee");
+        Ok(CalleeContractView::from_published(pt.fcu, summary))
+    }
+
+    fn resolve_drop_glue(
+        &mut self,
+        pt: &mut PerThread<'_>,
+        ty: TermId,
+    ) -> Result<CalleeContractView, DiagId> {
+        let summary_id = ensure_fn_verify_or_diag(pt, VerifyKey::DropGlue(ty), self.provider)?;
+        let summary = pt
+            .fcu
+            .summaries
+            .get(summary_id)
+            .expect("published summary for drop glue");
+        Ok(CalleeContractView::from_published(pt.fcu, summary))
+    }
+
+    fn suppress_diagnostics(&self) -> bool {
+        self.suppress_diags
+    }
+
+    fn is_in_cyclic_scc(&self) -> bool {
+        true
+    }
+}
+
+/// Execute the bounded monotone Kleene fixed-point for `scc` (called ONLY by the deterministic
+/// elected leader `scc.leader = min(members)`), then atomically publish all SCC member summaries
+/// into `Fcu::summaries` and `Fcu::decls.verify_summaries`, and drop opaque bodies in `check_mode`.
+pub fn run_scc_kleene_fixpoint(
+    pt: &mut PerThread<'_>,
+    scc: &PrivateScc,
+    provider: &dyn VerifyBodyProvider,
+) -> Result<FnSummaryId, DiagId> {
+    let options = provider.options();
+    let max_rounds = options.max_scc_rounds.max(1);
+
+    // 1. Pin all SCC member bodies (`Arc<BodyIr>`) and initialize every member to lattice bottom `⊥`.
+    let mut bodies: FxHashMap<DeclId, Arc<BodyIr>> = FxHashMap::default();
+    let mut scc_table: FxHashMap<DeclId, SummaryDraft> = FxHashMap::default();
+
+    for &decl in &scc.members {
+        let Some(body) = provider.body_for(pt, VerifyKey::Decl(decl))? else {
+            // If another race already published it, use it; otherwise conservative bottom.
+            if let Some(&existing) = pt.fcu.decls.verify_summaries.get(decl.0) {
+                if let Some(s) = pt.fcu.summaries.get(existing) {
+                    scc_table.insert(decl, SummaryDraft::from_published(pt.fcu, s));
+                    continue;
+                }
+            }
+            scc_table.insert(
+                decl,
+                SummaryDraft::scc_bottom(ContractBoundary::Private, fcu::SafetyLevel::Safe),
+            );
+            continue;
+        };
+        let meta = provider.resolve_meta(pt.fcu, decl);
+        let contract = provider.resolve_contract(pt, decl);
+        let (boundary, safety, _) = resolve_body_contract_header((*body).as_ref(), meta, contract);
+        scc_table.insert(decl, SummaryDraft::scc_bottom(boundary, safety));
+        bodies.insert(decl, body);
+    }
+
+    // 2. Monotone Kleene fixed-point iteration in canonical `DeclId` order.
+    let mut converged = false;
+    for _round in 0..max_rounds {
+        let mut changed = false;
+        let snapshot = scc_table.clone();
+
+        for &decl in &scc.members {
+            let Some(body) = bodies.get(&decl) else {
+                continue;
+            };
+            let mut oracle = SccOracle {
+                scc_table: &snapshot,
+                provider,
+                suppress_diags: true,
+            };
+            let (next_draft, _) = verify_body_with_oracle(
+                pt,
+                AnalUnit::fn_verify(VerifyKey::Decl(decl)),
+                decl,
+                BodyIr::as_ref(body),
+                provider,
+                &mut oracle,
+            );
+            if let Some(cur) = scc_table.get_mut(&decl) {
+                if cur.join_monotone(&next_draft) {
+                    changed = true;
+                }
+            }
+        }
+
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+
+    // 3. Conservative top fallback if fixed-point did not converge within `max_rounds`.
+    if !converged {
+        for &decl in &scc.members {
+            if let Some(cur) = scc_table.get_mut(&decl) {
+                let mut top = SummaryDraft::conservative_top(cur.boundary, cur.safety_level);
+                top.join_monotone(cur);
+                top.flags = top.flags.with(VerifyFlags::CONSERVATIVE_FALLBACK);
+                *cur = top;
+            }
+        }
+    }
+
+    // 4. Final pass with stabilized SCC summaries to emit exact diagnostics and finalize
+    //    `cleanup_sites`, `flow_elisions`, `param_contracts`, and `summary_hash`.
+    let frozen_table = scc_table;
+    let mut final_results: Vec<(DeclId, Result<SummaryDraft, DiagId>)> =
+        Vec::with_capacity(scc.members.len());
+
+    for &decl in &scc.members {
+        let Some(body) = bodies.get(&decl) else {
+            let draft = frozen_table.get(&decl).cloned().unwrap_or_else(|| {
+                SummaryDraft::scc_bottom(ContractBoundary::Private, fcu::SafetyLevel::Safe)
+            });
+            final_results.push((decl, Ok(draft)));
+            continue;
+        };
+        let meta = provider.resolve_meta(pt.fcu, decl);
+        let contract = provider.resolve_contract(pt, decl);
+        let sig = provider.resolve_decl_sig(pt, decl);
+        let file = meta.map_or(FileId(0), |m| m.file);
+        let declared_pure = meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_PURE));
+        let body_ref = BodyIr::as_ref(body);
+        let (boundary, safety, is_spec) = resolve_body_contract_header(body_ref, meta, contract);
+        let unit = AnalUnit::fn_verify(VerifyKey::Decl(decl));
+
+        let mut oracle = SccOracle {
+            scc_table: &frozen_table,
+            provider,
+            suppress_diags: false,
+        };
+        let affine = verify_affine_and_cleanup(pt, unit, file, body_ref, provider, &mut oracle);
+        let mem = verify_memory_effects(
+            pt,
+            unit,
+            file,
+            scc.module,
+            boundary,
+            declared_pure,
+            body_ref,
+            &affine,
+            provider,
+            &mut oracle,
+        );
+        let (mut draft, first_err) = verify_flow_and_certify_summary(
+            pt,
+            unit,
+            file,
+            boundary,
+            safety,
+            is_spec,
+            declared_pure,
+            sig,
+            body_ref,
+            affine,
+            mem,
+            &oracle,
+        );
+
+        // Enforce cyclic SCC soundness invariants verbatim (`04-downstream-no-package.md` §2.3).
+        draft.flags = draft.flags.without(VerifyFlags::TERMINATES);
+        draft.stack_bound_kind = StackBoundKind::Unbounded;
+        draft.stack_bytes = 0;
+        if (draft.purity_tier as u8) > (PurityTier::P4 as u8) {
+            draft.purity_tier = PurityTier::P4;
+        }
+        if !converged {
+            if let Some(top) = frozen_table.get(&decl) {
+                draft.join_monotone(top);
+            }
+            draft.flags = draft.flags.with(VerifyFlags::CONSERVATIVE_FALLBACK);
+        }
+        draft.canonicalize();
+
+        if let Some(diag) = first_err {
+            final_results.push((decl, Err(diag)));
+        } else {
+            final_results.push((decl, Ok(draft)));
+        }
+    }
+
+    // 5. Atomic SCC publication: publish ALL member summaries into `Fcu::summaries` and
+    //    `Fcu::decls.verify_summaries` BEFORE releasing any opaque `BodyIr`s!
+    let mut leader_outcome: Option<Result<FnSummaryId, DiagId>> = None;
+    for (decl, res) in final_results {
+        match res {
+            Ok(mut draft) => {
+                let id = draft.publish_to(pt.fcu);
+                pt.fcu.decls.verify_summaries.publish(decl.0, id);
+                if decl == scc.leader {
+                    leader_outcome = Some(Ok(id));
+                }
+            }
+            Err(diag) => {
+                pt.fcu
+                    .decls
+                    .verify_summaries
+                    .publish(decl.0, FnSummaryId::NONE);
+                if decl == scc.leader {
+                    leader_outcome = Some(Err(diag));
+                }
+            }
+        }
+    }
+
+    // 6. Streaming `BodyIr` drop hook (`check_mode = true`) AFTER all SCC summaries are published.
+    if options.check_mode {
+        for &decl in &scc.members {
+            if let Some(body_arc) = bodies.remove(&decl) {
+                let is_opaque = provider.is_opaque_body(pt.fcu, VerifyKey::Decl(decl), &body_arc);
+                drop(body_arc);
+                if is_opaque {
+                    if let Some(handle) = provider.body_handle(pt.fcu, VerifyKey::Decl(decl)) {
+                        pt.fcu.body_store.drop_body(handle);
+                        pt.fcu.decls.bodies.set(decl.0, BodyIrHandle::DROPPED);
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep unused import warning away if DynVerifyExecutor is used via driver helpers.
+    let _ = std::marker::PhantomData::<DynVerifyExecutor<'_>>;
+
+    leader_outcome.expect("scc.leader present in scc.members")
+}

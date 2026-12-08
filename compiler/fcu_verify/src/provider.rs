@@ -1,0 +1,939 @@
+//! `VerifyBodyProvider`, `FcuVerifyProvider`, `CalleeOracle`, and `SemanticPool` / `Fcu`
+//! semantic query helpers for `FnVerify` (zero `nir::Package`).
+
+use std::sync::Arc;
+
+use body_ir::{BodyFlags, BodyIr, BodyIrRef, ExprId, ExprView, IntrinsicBinding};
+use fcu::{
+    BodyIrHandle, ContractBoundary, ContractData, DeclFlags, DeclId, DeclKind, DeclMeta,
+    DeclSigData, DiagId, Fcu, FnVerificationSummary, MemoryEffect, OpenInstanceId, PerThread,
+    PurityTier, SafetyLevel, StackBoundKind, TermId, TypeHeadKey, VerifyFlags, VerifyKey,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+use semantic_pool::{Primitive, TermData};
+
+use crate::codec::{
+    AffineParamDisposition, FootprintEntry, FootprintKind, FootprintRootKind, ParamContractEntry,
+    PointerParamAttrs, ReachabilityEdge, SummaryDraft, TextRegionEntry, convert_boundary,
+    convert_safety,
+};
+
+/// Default maximum Kleene iteration rounds for a local Tarjan SCC before conservative top fallback.
+pub const DEFAULT_MAX_SCC_ROUNDS: usize = 16;
+
+/// Default maximum widening rounds for loops inside a single function body.
+pub const DEFAULT_MAX_LOOP_ROUNDS: usize = 8;
+
+/// Verification configuration options.
+#[derive(Clone, Copy, Debug)]
+pub struct VerifyOptions {
+    /// When `true` (`luna check`), opaque runtime `BodyIr`s are dropped from `Fcu::body_store`
+    /// immediately once their `FnVerificationSummary` is published, reclaiming `BodyIrBudget`.
+    pub check_mode: bool,
+    /// Maximum Kleene fixed-point rounds for cyclic private SCCs before `CONSERVATIVE_FALLBACK`.
+    pub max_scc_rounds: usize,
+    /// Maximum abstract-interpretation rounds for loops.
+    pub max_loop_rounds: usize,
+}
+
+impl Default for VerifyOptions {
+    fn default() -> Self {
+        Self {
+            check_mode: false,
+            max_scc_rounds: DEFAULT_MAX_SCC_ROUNDS,
+            max_loop_rounds: DEFAULT_MAX_LOOP_ROUNDS,
+        }
+    }
+}
+
+/// Abstract callee contract viewed by the three `FnVerify` sub-verifiers.
+///
+/// For `Public` / `CaseDef` / `TraitMethod` (or cross-module) callees, this is synthesized
+/// **strictly** from declared `DeclSigData` / `ContractData` / `DeclMeta` without ever inspecting
+/// or waiting on the callee's body. For same-module `Private` callees, it is derived from the
+/// callee's `FnVerificationSummary` or active SCC Kleene lattice `SummaryDraft`.
+#[derive(Clone, Debug)]
+pub struct CalleeContractView {
+    pub flags: VerifyFlags,
+    pub safety_level: SafetyLevel,
+    pub purity_tier: PurityTier,
+    pub memory_effect: MemoryEffect,
+    pub boundary: ContractBoundary,
+    pub stack_bytes: u32,
+    pub stack_bound_kind: StackBoundKind,
+    pub error_row: TermId,
+    pub effect_row: TermId,
+    pub footprint: Vec<FootprintEntry>,
+    pub reachability: Vec<ReachabilityEdge>,
+    pub param_contracts: Vec<ParamContractEntry>,
+    pub text_regions: Vec<TextRegionEntry>,
+    /// True if this contract came from a body-independent public/interface signature rather than
+    /// a private body summary.
+    pub from_interface_only: bool,
+}
+
+impl CalleeContractView {
+    pub fn from_draft(draft: &SummaryDraft) -> Self {
+        Self {
+            flags: draft.flags,
+            safety_level: draft.safety_level,
+            purity_tier: draft.purity_tier,
+            memory_effect: draft.memory_effect,
+            boundary: draft.boundary,
+            stack_bytes: draft.stack_bytes,
+            stack_bound_kind: draft.stack_bound_kind,
+            error_row: draft.error_row,
+            effect_row: draft.effect_row,
+            footprint: draft.footprint.clone(),
+            reachability: draft.reachability.clone(),
+            param_contracts: draft.param_contracts.clone(),
+            text_regions: draft.text_regions.clone(),
+            from_interface_only: false,
+        }
+    }
+
+    pub fn from_published(fcu: &Fcu, summary: &FnVerificationSummary) -> Self {
+        let draft = SummaryDraft::from_published(fcu, summary);
+        Self::from_draft(&draft)
+    }
+
+    /// Mechanically derive an interface-only callee contract from `DeclMeta` / `DeclSigData` /
+    /// `ContractData` without touching the callee's `BodyIr` (`docs/resource-management/memory-effects.md`).
+    pub fn from_interface_signature(
+        fcu: &Fcu,
+        meta: Option<DeclMeta>,
+        sig: Option<DeclSigData>,
+        contract: Option<ContractData>,
+    ) -> Self {
+        let boundary = contract
+            .map(|c| c.boundary)
+            .or_else(|| meta.map(|m| m.boundary))
+            .unwrap_or(ContractBoundary::Public);
+        let safety_level = contract
+            .map(|c| c.safety_level)
+            .or_else(|| sig.map(|s| s.safety_level))
+            .unwrap_or(SafetyLevel::Safe);
+        let is_pure = meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_PURE))
+            || sig.is_some_and(|s| s.attrs.contains(fcu::DeclAttrBits::PURE_COMPTIME));
+        let is_unsafe = safety_level == SafetyLevel::Unsafe
+            || meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_UNSAFE));
+
+        let (param_tys, error_row, effect_row, sig_is_pure, sig_is_unsafe) = sig
+            .map(|s| inspect_fn_signature(fcu, s.sig))
+            .unwrap_or_else(|| {
+                (
+                    Vec::new(),
+                    TermId::EMPTY_ROW,
+                    TermId::EMPTY_ROW,
+                    false,
+                    false,
+                )
+            });
+
+        let is_pure = is_pure || sig_is_pure;
+        let is_unsafe = is_unsafe || sig_is_unsafe;
+        let has_explicit_outcomes = contract.is_some_and(|c| !c.outcomes.is_empty());
+
+        let mut flags = VerifyFlags::EMPTY;
+        if is_pure {
+            flags = flags
+                .with(VerifyFlags::IS_PURE)
+                .with(VerifyFlags::NO_SYNC)
+                .with(VerifyFlags::NO_FREE);
+        }
+        if is_unsafe {
+            flags = flags.with(VerifyFlags::IS_UNSAFE);
+        }
+
+        let mut footprint = Vec::new();
+        let mut param_contracts = Vec::with_capacity(param_tys.len());
+        let mut has_ptr_param = false;
+        let mut mentions_str = false;
+
+        for (i, &pty) in param_tys.iter().enumerate() {
+            if type_contains_str(fcu, pty) {
+                mentions_str = true;
+            }
+            let is_ptr = type_is_pointer(fcu, pty);
+            if is_ptr {
+                has_ptr_param = true;
+            }
+            let disposition = if is_ptr {
+                if is_pure {
+                    AffineParamDisposition::BorrowRead
+                } else {
+                    AffineParamDisposition::BorrowMut
+                }
+            } else if default_is_copy_type(fcu, pty) {
+                AffineParamDisposition::Copy
+            } else {
+                AffineParamDisposition::Move
+            };
+            let ptr_attrs = if is_ptr && is_pure {
+                PointerParamAttrs::READONLY
+            } else {
+                PointerParamAttrs::empty()
+            };
+            param_contracts.push(ParamContractEntry {
+                param_index: i as u16,
+                disposition,
+                ptr_attrs,
+            });
+            if is_ptr {
+                footprint.push(FootprintEntry {
+                    kind: FootprintKind::Read,
+                    root_kind: FootprintRootKind::Param,
+                    slot: i as u32,
+                    field_or_target: FootprintEntry::WHOLE_SLOT,
+                });
+                if !is_pure {
+                    footprint.push(FootprintEntry {
+                        kind: FootprintKind::Write,
+                        root_kind: FootprintRootKind::Param,
+                        slot: i as u32,
+                        field_or_target: FootprintEntry::WHOLE_SLOT,
+                    });
+                }
+            }
+        }
+
+        if mentions_str {
+            flags = flags.with(VerifyFlags::HAS_TEXT_PROVENANCE);
+        }
+
+        let (purity_tier, memory_effect) = if is_pure {
+            // `pure fn` promises P4: no `system()`, no global mutation.
+            let mem = if has_ptr_param {
+                MemoryEffect::ArgMemRead
+            } else {
+                MemoryEffect::None
+            };
+            (PurityTier::P4, mem)
+        } else if has_explicit_outcomes {
+            // Explicit outcomes declared on interface contract: read/write bounded to params
+            // unless outcomes explicitly list system/global (conservatively ArgMemReadWrite).
+            let mem = if has_ptr_param {
+                MemoryEffect::ArgMemReadWrite
+            } else {
+                MemoryEffect::None
+            };
+            (PurityTier::P2, mem)
+        } else {
+            // Unannotated non-pure public boundary: conservative mechanical upper bound
+            // permitting `system()` and arbitrary external memory effects.
+            footprint.push(FootprintEntry {
+                kind: FootprintKind::System,
+                root_kind: FootprintRootKind::RootRegion,
+                slot: body_ir::MemoryRootKind::External as u32,
+                field_or_target: FootprintEntry::WHOLE_SLOT,
+            });
+            (PurityTier::P0, MemoryEffect::Unknown)
+        };
+
+        // Interface signatures without body-proven stack/termination annotations are conservative.
+        Self {
+            flags,
+            safety_level: if is_unsafe {
+                SafetyLevel::Unsafe
+            } else {
+                safety_level
+            },
+            purity_tier,
+            memory_effect,
+            boundary,
+            stack_bytes: 0,
+            stack_bound_kind: StackBoundKind::Unbounded,
+            error_row,
+            effect_row,
+            footprint,
+            reachability: Vec::new(),
+            param_contracts,
+            text_regions: Vec::new(),
+            from_interface_only: true,
+        }
+    }
+}
+
+/// Oracle interface bridging sub-verifiers to either single-flight `PerThread::ensure_fn_verify`
+/// or an in-progress local Tarjan SCC Kleene table.
+pub trait CalleeOracle {
+    /// Resolve the contract for a direct call to `callee` from `caller_module`.
+    ///
+    /// - If `callee` is `Public` / `CaseDef` / `TraitMethod` or in a different module:
+    ///   returns an interface-only `CalleeContractView` strictly from `DeclSig`/`ContractData`.
+    /// - If `callee` is a same-module `Private` helper:
+    ///   reads from the active SCC Kleene table or demands `pt.ensure_fn_verify(Decl(callee))`.
+    fn resolve_callee(
+        &mut self,
+        pt: &mut PerThread<'_>,
+        caller_module: fcu::ModuleId,
+        callee: DeclId,
+    ) -> Result<CalleeContractView, DiagId>;
+
+    /// Verify or fetch the `DropGlue(ty)` summary for a non-Copy type requiring cleanup.
+    fn resolve_drop_glue(
+        &mut self,
+        pt: &mut PerThread<'_>,
+        ty: TermId,
+    ) -> Result<CalleeContractView, DiagId>;
+
+    /// Returns `true` if the current verification pass is a non-final SCC Kleene iteration
+    /// (suppresses duplicate diagnostic emission until the final converged pass).
+    fn suppress_diagnostics(&self) -> bool;
+
+    /// Returns `true` if the unit being verified belongs to a cyclic Tarjan SCC
+    /// (forces `TERMINATES = false`, `StackBoundKind::Unbounded`, `PurityTier <= P4`).
+    fn is_in_cyclic_scc(&self) -> bool;
+}
+
+/// Body and semantic metadata provider for `FnVerify`.
+///
+/// Implemented by downstream compilation drivers and tests; every method has a sensible
+/// default backed directly by `Fcu`'s lock-free slabs so callers only override what they need.
+pub trait VerifyBodyProvider: Sync {
+    /// Retrieve the `BodyIr` for `key` (returning `Ok(None)` for body-less declarations such as
+    /// externs or trivial `DropGlue`).
+    fn body_for(
+        &self,
+        pt: &mut PerThread<'_>,
+        key: VerifyKey,
+    ) -> Result<Option<Arc<BodyIr>>, DiagId> {
+        let handle = self.body_handle(pt.fcu, key);
+        Ok(handle.and_then(|h| pt.fcu.body_store.get(h)))
+    }
+
+    /// Return the `BodyIrHandle` in `Fcu::body_store` associated with `key`, if any.
+    fn body_handle(&self, fcu: &Fcu, key: VerifyKey) -> Option<BodyIrHandle> {
+        match key {
+            VerifyKey::Decl(d) => {
+                let h = fcu.decls.bodies.get(d.0);
+                h.is_live().then_some(h)
+            }
+            VerifyKey::Instance(_) | VerifyKey::DropGlue(_) => None,
+        }
+    }
+
+    /// Verification options (`check_mode`, bounded iteration caps).
+    fn options(&self) -> VerifyOptions {
+        VerifyOptions::default()
+    }
+
+    /// Returns `true` iff `key`'s body is an opaque runtime body eligible for immediate streaming
+    /// drop after `FnVerify` succeeds in `check_mode`.
+    fn is_opaque_body(&self, fcu: &Fcu, key: VerifyKey, body: &BodyIr) -> bool {
+        if body.header.flags.contains(BodyFlags::TRANSPARENT_BODY) {
+            return false;
+        }
+        if body.header.phase() != Some(body_ir::FunctionPhase::Runtime) {
+            return false;
+        }
+        match key {
+            VerifyKey::Decl(d) => {
+                if let Some(meta) = fcu.decls.meta(d) {
+                    !meta.flags.intersects(
+                        DeclFlags::IS_TRANSPARENT
+                            | DeclFlags::IS_COMPTIME
+                            | DeclFlags::IS_INLINE
+                            | DeclFlags::IS_GENERIC
+                            | DeclFlags::IS_OPEN,
+                    )
+                } else {
+                    true
+                }
+            }
+            VerifyKey::Instance(_) => true,
+            VerifyKey::DropGlue(_) => true,
+        }
+    }
+
+    /// Classify whether `ty` satisfies `Copy` (false => affine `Once` by default, `AGENTS.md` §5).
+    fn is_copy_type(&self, pt: &mut PerThread<'_>, ty: TermId) -> bool {
+        default_is_copy_type(pt.fcu, ty)
+    }
+
+    /// Classify whether `ty` requires non-trivial cleanup (`Drop` glue) when going out of scope.
+    fn needs_drop_type(&self, pt: &mut PerThread<'_>, ty: TermId) -> bool {
+        default_needs_drop_type(pt.fcu, ty)
+    }
+
+    /// Fetch declaration metadata for `decl`.
+    fn resolve_meta(&self, fcu: &Fcu, decl: DeclId) -> Option<DeclMeta> {
+        fcu.decls.meta(decl).copied()
+    }
+
+    /// Fetch declaration signature data for `decl`.
+    fn resolve_decl_sig(&self, pt: &mut PerThread<'_>, decl: DeclId) -> Option<DeclSigData> {
+        pt.fcu.decls.sigs.get(decl.0).copied()
+    }
+
+    /// Fetch declaration contract data for `decl`.
+    fn resolve_contract(&self, pt: &mut PerThread<'_>, decl: DeclId) -> Option<ContractData> {
+        pt.fcu.decls.contracts.get(decl.0).copied()
+    }
+
+    /// Optional body handle for an `OpenInstanceId` (used when `VerifyKey::Instance` is verified).
+    fn instance_body_handle(&self, _fcu: &Fcu, _id: OpenInstanceId) -> Option<BodyIrHandle> {
+        None
+    }
+
+    /// Classify whether an intrinsic performs external `system()` I/O or OS side effects.
+    fn is_system_intrinsic(
+        &self,
+        _family: DeclId,
+        _variant: u32,
+        _binding: Option<IntrinsicBinding>,
+    ) -> bool {
+        false
+    }
+
+    /// Classify whether an intrinsic performs heap allocation.
+    fn is_alloc_intrinsic(
+        &self,
+        _family: DeclId,
+        _variant: u32,
+        _binding: Option<IntrinsicBinding>,
+    ) -> bool {
+        false
+    }
+
+    /// Classify whether an intrinsic frees memory (clears LLVM `nofree`).
+    fn is_free_intrinsic(
+        &self,
+        _family: DeclId,
+        _variant: u32,
+        _binding: Option<IntrinsicBinding>,
+    ) -> bool {
+        false
+    }
+
+    /// Classify whether an intrinsic performs atomic/synchronization operations (clears LLVM `nosync`).
+    fn is_sync_intrinsic(
+        &self,
+        _family: DeclId,
+        _variant: u32,
+        _binding: Option<IntrinsicBinding>,
+    ) -> bool {
+        false
+    }
+
+    /// Classify whether an intrinsic may trap, abort, or unwind (clears LLVM `nounwind`).
+    fn is_abort_or_trap_intrinsic(
+        &self,
+        _family: DeclId,
+        _variant: u32,
+        _binding: Option<IntrinsicBinding>,
+    ) -> bool {
+        false
+    }
+}
+
+/// Ready-to-use `VerifyBodyProvider` backed directly by `Fcu`'s concurrent slabs, with optional
+/// configuration for `check_mode`, intrinsic classifications, and custom `Copy`/`Drop` type sets.
+#[derive(Clone, Debug, Default)]
+pub struct FcuVerifyProvider {
+    pub options: VerifyOptions,
+    pub copy_types: FxHashSet<TermId>,
+    pub non_copy_types: FxHashSet<TermId>,
+    pub drop_types: FxHashSet<TermId>,
+    pub instance_handles: FxHashMap<OpenInstanceId, BodyIrHandle>,
+    pub drop_glue_bodies: FxHashMap<TermId, BodyIrHandle>,
+    pub system_intrinsics: FxHashSet<(DeclId, u32)>,
+    pub alloc_intrinsics: FxHashSet<(DeclId, u32)>,
+    pub free_intrinsics: FxHashSet<(DeclId, u32)>,
+    pub sync_intrinsics: FxHashSet<(DeclId, u32)>,
+    pub trap_intrinsics: FxHashSet<(DeclId, u32)>,
+}
+
+impl FcuVerifyProvider {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_check_mode(mut self, check_mode: bool) -> Self {
+        self.options.check_mode = check_mode;
+        self
+    }
+
+    pub fn with_max_scc_rounds(mut self, max_scc_rounds: usize) -> Self {
+        self.options.max_scc_rounds = max_scc_rounds;
+        self
+    }
+
+    pub fn mark_copy(&mut self, ty: TermId) {
+        self.non_copy_types.remove(&ty);
+        self.copy_types.insert(ty);
+    }
+
+    pub fn mark_affine_drop(&mut self, ty: TermId) {
+        self.copy_types.remove(&ty);
+        self.non_copy_types.insert(ty);
+        self.drop_types.insert(ty);
+    }
+
+    pub fn register_instance_body(&mut self, id: OpenInstanceId, handle: BodyIrHandle) {
+        self.instance_handles.insert(id, handle);
+    }
+
+    pub fn register_drop_glue_body(&mut self, ty: TermId, handle: BodyIrHandle) {
+        self.drop_types.insert(ty);
+        self.drop_glue_bodies.insert(ty, handle);
+    }
+}
+
+impl VerifyBodyProvider for FcuVerifyProvider {
+    fn body_handle(&self, fcu: &Fcu, key: VerifyKey) -> Option<BodyIrHandle> {
+        match key {
+            VerifyKey::Decl(d) => {
+                let h = fcu.decls.bodies.get(d.0);
+                h.is_live().then_some(h)
+            }
+            VerifyKey::Instance(id) => self
+                .instance_handles
+                .get(&id)
+                .copied()
+                .filter(|h| h.is_live()),
+            VerifyKey::DropGlue(ty) => self
+                .drop_glue_bodies
+                .get(&ty)
+                .copied()
+                .filter(|h| h.is_live()),
+        }
+    }
+
+    fn options(&self) -> VerifyOptions {
+        self.options
+    }
+
+    fn is_copy_type(&self, pt: &mut PerThread<'_>, ty: TermId) -> bool {
+        if self.copy_types.contains(&ty) {
+            return true;
+        }
+        if self.non_copy_types.contains(&ty) {
+            return false;
+        }
+        default_is_copy_type(pt.fcu, ty)
+    }
+
+    fn needs_drop_type(&self, pt: &mut PerThread<'_>, ty: TermId) -> bool {
+        if self.drop_types.contains(&ty) {
+            return true;
+        }
+        if self.copy_types.contains(&ty) {
+            return false;
+        }
+        default_needs_drop_type(pt.fcu, ty)
+    }
+
+    fn instance_body_handle(&self, _fcu: &Fcu, id: OpenInstanceId) -> Option<BodyIrHandle> {
+        self.instance_handles.get(&id).copied()
+    }
+
+    fn is_system_intrinsic(
+        &self,
+        family: DeclId,
+        variant: u32,
+        _binding: Option<IntrinsicBinding>,
+    ) -> bool {
+        self.system_intrinsics.contains(&(family, variant))
+    }
+
+    fn is_alloc_intrinsic(
+        &self,
+        family: DeclId,
+        variant: u32,
+        _binding: Option<IntrinsicBinding>,
+    ) -> bool {
+        self.alloc_intrinsics.contains(&(family, variant))
+    }
+
+    fn is_free_intrinsic(
+        &self,
+        family: DeclId,
+        variant: u32,
+        _binding: Option<IntrinsicBinding>,
+    ) -> bool {
+        self.free_intrinsics.contains(&(family, variant))
+    }
+
+    fn is_sync_intrinsic(
+        &self,
+        family: DeclId,
+        variant: u32,
+        _binding: Option<IntrinsicBinding>,
+    ) -> bool {
+        self.sync_intrinsics.contains(&(family, variant))
+    }
+
+    fn is_abort_or_trap_intrinsic(
+        &self,
+        family: DeclId,
+        variant: u32,
+        _binding: Option<IntrinsicBinding>,
+    ) -> bool {
+        self.trap_intrinsics.contains(&(family, variant))
+    }
+}
+
+// ── SemanticPool & Fcu Type / Signature Inspection Helpers ──────────────────
+
+/// Default `Copy` classification directly over `SemanticPool` + `Fcu::impl_index`.
+///
+/// Every non-`Copy` type is affine (`Once`) by default (`AGENTS.md` §5: `impl Once for T where T {}`).
+pub fn default_is_copy_type(fcu: &Fcu, ty: TermId) -> bool {
+    default_is_copy_rec(fcu, ty, 0)
+}
+
+fn default_is_copy_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Primitive(_)
+        | TermData::Pointer(_)
+        | TermData::Function { .. }
+        | TermData::PureFunction(_)
+        | TermData::UnsafeFunction(_)
+        | TermData::ComptimeFunction(_)
+        | TermData::DomainMarker(_) => true,
+        TermData::Optional(inner) => default_is_copy_rec(fcu, inner, depth + 1),
+        TermData::Tuple(elems) => elems
+            .iter()
+            .all(|&e| default_is_copy_rec(fcu, e, depth + 1)),
+        TermData::Record(fields) => fields
+            .iter()
+            .all(|&(_, fty)| default_is_copy_rec(fcu, fty, depth + 1)),
+        TermData::ErrorResult { errors, result } => {
+            default_is_copy_rec(fcu, result, depth + 1)
+                && errors
+                    .iter()
+                    .all(|&e| default_is_copy_rec(fcu, e, depth + 1))
+        }
+        TermData::Nominal { decl, .. } => {
+            if let Some(copy_trait) = fcu.protocols.copy_trait {
+                let impls = fcu
+                    .impl_index
+                    .lookup_bucket(copy_trait, TypeHeadKey::nominal(decl));
+                if !impls.is_empty() {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Default `needs_drop` classification over `SemanticPool` + `Fcu::impl_index`.
+pub fn default_needs_drop_type(fcu: &Fcu, ty: TermId) -> bool {
+    default_needs_drop_rec(fcu, ty, 0)
+}
+
+fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
+    if depth > 32 {
+        return true;
+    }
+    if default_is_copy_rec(fcu, ty, depth) {
+        return false;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Primitive(_) | TermData::Pointer(_) => false,
+        TermData::Optional(inner) => default_needs_drop_rec(fcu, inner, depth + 1),
+        TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| default_needs_drop_rec(fcu, e, depth + 1)),
+        TermData::Record(fields) => fields
+            .iter()
+            .any(|&(_, fty)| default_needs_drop_rec(fcu, fty, depth + 1)),
+        TermData::ErrorResult { errors, result } => {
+            default_needs_drop_rec(fcu, result, depth + 1)
+                || errors
+                    .iter()
+                    .any(|&e| default_needs_drop_rec(fcu, e, depth + 1))
+        }
+        TermData::Nominal { decl, .. } => {
+            if let Some(drop_trait) = fcu.protocols.drop_trait {
+                if !fcu
+                    .impl_index
+                    .lookup_bucket(drop_trait, TypeHeadKey::nominal(decl))
+                    .is_empty()
+                {
+                    return true;
+                }
+            }
+            // Any non-Copy nominal defaults to requiring cleanup tracking unless proven trivial.
+            true
+        }
+        TermData::Closure { environment, .. } => environment
+            .iter()
+            .any(|&e| default_needs_drop_rec(fcu, e, depth + 1)),
+        _ => true,
+    }
+}
+
+/// Returns `true` if `ty` is a runtime pointer type (`*T`).
+#[inline]
+pub fn type_is_pointer(fcu: &Fcu, ty: TermId) -> bool {
+    matches!(fcu.pool.view(ty), TermData::Pointer(_))
+}
+
+/// Returns `true` if `ty` is a nominal `enum` declaration (for `LayoutStable` tracking).
+#[inline]
+pub fn type_is_enum(fcu: &Fcu, ty: TermId) -> bool {
+    match fcu.pool.view(ty) {
+        TermData::Nominal { decl, .. } => {
+            if let Some(nh) = fcu.decls.nominals.get(decl.0) {
+                matches!(nh.kind, DeclKind::Enum | DeclKind::SyntheticEnum)
+            } else if let Some(meta) = fcu.decls.meta(decl) {
+                matches!(meta.kind, DeclKind::Enum | DeclKind::SyntheticEnum)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if `ty` is or structurally mentions `builtin.str`.
+pub fn type_contains_str(fcu: &Fcu, ty: TermId) -> bool {
+    type_contains_str_rec(fcu, ty, 0)
+}
+
+fn type_contains_str_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    if ty == TermId::STR {
+        return true;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Primitive(Primitive::Str) => true,
+        TermData::Optional(inner) | TermData::Pointer(inner) | TermData::Lift(inner) => {
+            type_contains_str_rec(fcu, inner, depth + 1)
+        }
+        TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| type_contains_str_rec(fcu, e, depth + 1)),
+        TermData::Record(fields) => fields
+            .iter()
+            .any(|&(_, fty)| type_contains_str_rec(fcu, fty, depth + 1)),
+        TermData::ErrorResult { errors, result } => {
+            type_contains_str_rec(fcu, result, depth + 1)
+                || errors
+                    .iter()
+                    .any(|&e| type_contains_str_rec(fcu, e, depth + 1))
+        }
+        TermData::Computation { result, .. } => type_contains_str_rec(fcu, result, depth + 1),
+        _ => false,
+    }
+}
+
+/// Inspect a function type `TermId`, returning `(param_tys, error_row, effect_row, is_pure, is_unsafe)`.
+///
+/// Enforces `AGENTS.md` §5: error row (`ErrorResult`) and algebraic effect row (`Computation`)
+/// are extracted and kept strictly separate!
+pub fn inspect_fn_signature(
+    fcu: &Fcu,
+    mut sig: TermId,
+) -> (Vec<TermId>, TermId, TermId, bool, bool) {
+    let mut is_pure = false;
+    let mut is_unsafe = false;
+    for _ in 0..8 {
+        match fcu.pool.view(sig) {
+            TermData::PureFunction(inner) => {
+                is_pure = true;
+                sig = inner;
+            }
+            TermData::UnsafeFunction(inner) => {
+                is_unsafe = true;
+                sig = inner;
+            }
+            TermData::ComptimeFunction(inner) => {
+                sig = inner;
+            }
+            TermData::NormalFormFunction { inner, .. } => {
+                sig = inner;
+            }
+            _ => break,
+        }
+    }
+
+    match fcu.pool.view(sig) {
+        TermData::Function { params, result } => {
+            let param_tys = params.iter().map(|p| p.ty).collect();
+            let (error_row, effect_row) = extract_result_rows(fcu, result);
+            (param_tys, error_row, effect_row, is_pure, is_unsafe)
+        }
+        _ => (
+            Vec::new(),
+            TermId::EMPTY_ROW,
+            TermId::EMPTY_ROW,
+            is_pure,
+            is_unsafe,
+        ),
+    }
+}
+
+/// Extract `(error_row, effect_row)` from a return type `TermId`, strictly separating error rows
+/// from algebraic effect rows (`AGENTS.md` §5).
+pub fn extract_result_rows(fcu: &Fcu, mut ty: TermId) -> (TermId, TermId) {
+    let mut error_row = TermId::EMPTY_ROW;
+    let mut effect_row = TermId::EMPTY_ROW;
+    for _ in 0..4 {
+        match fcu.pool.view(ty) {
+            TermData::Computation { effects, result } => {
+                if !effects.is_empty() && effect_row == TermId::EMPTY_ROW {
+                    effect_row = ty;
+                }
+                ty = result;
+            }
+            TermData::ErrorResult { errors, result } => {
+                if !errors.is_empty() && error_row == TermId::EMPTY_ROW {
+                    error_row = ty;
+                }
+                ty = result;
+            }
+            TermData::DeferredErrorResult { errors, result } => {
+                if error_row == TermId::EMPTY_ROW {
+                    error_row = errors;
+                }
+                ty = result;
+            }
+            _ => break,
+        }
+    }
+    (error_row, effect_row)
+}
+
+/// Estimate static stack size in bytes for `ty` (`None` if unknown/unsized nominal).
+pub fn estimate_type_size_bytes(fcu: &Fcu, ty: TermId) -> Option<u32> {
+    estimate_type_size_rec(fcu, ty, 0)
+}
+
+fn estimate_type_size_rec(fcu: &Fcu, ty: TermId, depth: u32) -> Option<u32> {
+    if depth > 24 {
+        return None;
+    }
+    let ptr_bytes = (fcu.target_pointer_bits / 8).max(4);
+    match fcu.pool.view(ty) {
+        TermData::Primitive(p) => Some(match p {
+            Primitive::Unit | Primitive::Void | Primitive::Never => 0,
+            Primitive::Bool | Primitive::I8 | Primitive::U8 => 1,
+            Primitive::I16 | Primitive::U16 | Primitive::F16 | Primitive::Bf16 => 2,
+            Primitive::Char | Primitive::I32 | Primitive::U32 | Primitive::F32 => 4,
+            Primitive::I64 | Primitive::U64 | Primitive::F64 => 8,
+            Primitive::I128 | Primitive::U128 => 16,
+            Primitive::Isize | Primitive::Usize => ptr_bytes,
+            Primitive::Str => ptr_bytes * 2, // fat slice (ptr, len)
+            Primitive::BitVec(w) => w.div_ceil(8).max(1),
+            _ => ptr_bytes,
+        }),
+        TermData::Pointer(_)
+        | TermData::Function { .. }
+        | TermData::PureFunction(_)
+        | TermData::UnsafeFunction(_)
+        | TermData::ComptimeFunction(_) => Some(ptr_bytes),
+        TermData::TraitObject { .. } => Some(ptr_bytes * 2),
+        TermData::Optional(inner) => {
+            let inner_sz = estimate_type_size_rec(fcu, inner, depth + 1)?;
+            Some(
+                inner_sz
+                    .saturating_add(1)
+                    .next_multiple_of(ptr_bytes.min(8).max(1)),
+            )
+        }
+        TermData::Tuple(elems) => {
+            let mut total = 0u32;
+            for &e in &elems {
+                let sz = estimate_type_size_rec(fcu, e, depth + 1)?;
+                total = total.saturating_add(sz);
+            }
+            Some(total)
+        }
+        TermData::Record(fields) => {
+            let mut total = 0u32;
+            for &(_, fty) in &fields {
+                let sz = estimate_type_size_rec(fcu, fty, depth + 1)?;
+                total = total.saturating_add(sz);
+            }
+            Some(total)
+        }
+        TermData::Nominal { decl, .. } => {
+            if let Some(layout) = fcu.decls.layouts.get(decl.0) {
+                u32::try_from(layout.size_bytes).ok()
+            } else {
+                None
+            }
+        }
+        TermData::ErrorResult { errors, result } => {
+            let mut max_sz = estimate_type_size_rec(fcu, result, depth + 1)?;
+            for &e in &errors {
+                if let Some(es) = estimate_type_size_rec(fcu, e, depth + 1) {
+                    max_sz = max_sz.max(es);
+                }
+            }
+            Some(max_sz.saturating_add(4))
+        }
+        _ => None,
+    }
+}
+
+/// Extract the direct callee `DeclId` from a call target expression, if statically known.
+#[inline]
+pub fn extract_direct_callee_decl(body: BodyIrRef<'_>, callee: ExprId) -> Option<DeclId> {
+    if callee.is_none() || callee.index() >= body.node_count() {
+        return None;
+    }
+    match body.expr_view(callee) {
+        ExprView::Function(decl) => Some(decl),
+        ExprView::FunctionInstance { declaration, .. } => Some(declaration),
+        ExprView::ComptimeFnInstance { declaration, .. } => Some(declaration),
+        ExprView::PlannedFnInstance { declaration, .. } => Some(declaration),
+        _ => None,
+    }
+}
+
+/// Lightweight O(|nodes|) scan of all direct `DeclId` callees referenced in `body`.
+/// Used by Tarjan SCC discovery (`scc.rs`) over same-module private functions.
+pub fn collect_direct_callees(body: BodyIrRef<'_>) -> Vec<DeclId> {
+    let mut callees = Vec::new();
+    for i in 0..body.node_count() {
+        let id = ExprId::new(i as u32);
+        match body.expr_view(id) {
+            ExprView::Call { callee, .. } | ExprView::CallSimple { callee, .. } => {
+                if let Some(decl) = extract_direct_callee_decl(body, callee) {
+                    callees.push(decl);
+                }
+            }
+            _ => {}
+        }
+    }
+    callees.sort_unstable();
+    callees.dedup();
+    callees
+}
+
+/// Resolve the effective `(ContractBoundary, SafetyLevel, is_spec)` for a body + optional `DeclMeta`.
+pub fn resolve_body_contract_header(
+    body: BodyIrRef<'_>,
+    meta: Option<DeclMeta>,
+    contract: Option<ContractData>,
+) -> (ContractBoundary, SafetyLevel, bool) {
+    let body_boundary = body
+        .header
+        .boundary()
+        .map(convert_boundary)
+        .unwrap_or(ContractBoundary::Private);
+    let boundary = contract
+        .map(|c| c.boundary)
+        .or_else(|| meta.map(|m| m.boundary))
+        .unwrap_or(body_boundary);
+
+    let (body_safety, body_spec) = body
+        .header
+        .safety()
+        .map(convert_safety)
+        .unwrap_or((SafetyLevel::Safe, false));
+    let safety = contract.map(|c| c.safety_level).unwrap_or(body_safety);
+    let is_spec = body_spec || meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_SPEC));
+    (boundary, safety, is_spec)
+}

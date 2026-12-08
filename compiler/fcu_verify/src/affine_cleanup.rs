@@ -1,0 +1,1814 @@
+//! Sub-Verifier 1 — Affine `Once`, Move/Borrow Checking & `CleanupPlan` (`04-downstream-no-package.md` §2.3).
+//!
+//! Tracks local initialization, moves, partial field moves, read/mut borrows, `Copy` vs affine
+//! `Once` types, control-flow join states (`If`, `Match`, `Loop`, `Break`, `Continue`, `Return`,
+//! error & algebraic effect exits), dynamic drop flags, and compact `CleanupSite` + `DropGlue(TermId)`
+//! emission directly into `FnVerificationSummary::cleanup_sites`.
+
+use body_ir::{BodyIrRef, ErrorConversion, ExprId, ExprView, LocalFlags, LocalIdx, PatId, PatView};
+use fcu::{
+    AnalUnit, DiagId, FileId, MemoryEffect, PerThread, PurityTier, Severity, SourceSpan, TermId,
+    VerifyFlags,
+};
+use smallvec::SmallVec;
+
+use crate::codec::{
+    AffineParamDisposition, CleanupAction, CleanupSite, FootprintEntry, ParamContractEntry,
+    PointerParamAttrs, diag_code, join_memory_effect, join_purity_tier,
+};
+use crate::provider::{CalleeOracle, VerifyBodyProvider, type_is_pointer};
+
+/// Output produced by Sub-Verifier 1 (`affine_cleanup`).
+#[derive(Clone, Debug)]
+pub struct AffineCleanupOutput {
+    pub cleanup_sites: Vec<CleanupSite>,
+    pub drop_glue_roots: Vec<TermId>,
+    pub param_contracts: Vec<ParamContractEntry>,
+    /// Aggregated memory effect contributed by implicit `DropGlue(TermId)` invocations.
+    pub drop_memory_effect: MemoryEffect,
+    /// Aggregated purity tier ceiling contributed by implicit `DropGlue(TermId)` invocations.
+    pub drop_purity_tier: PurityTier,
+    /// Aggregated flags contributed by implicit `DropGlue` (e.g. clearing `NO_FREE`, `NO_SYNC`,
+    /// `NO_TRAP_OR_UNWIND`, setting `MAY_ABORT_OOM`, `HAS_TEXT_PROVENANCE`).
+    pub drop_clears_no_free: bool,
+    pub drop_clears_no_sync: bool,
+    pub drop_clears_no_trap: bool,
+    pub drop_clears_terminates: bool,
+    pub drop_may_abort_oom: bool,
+    pub drop_has_text_provenance: bool,
+    pub drop_footprints: Vec<FootprintEntry>,
+    pub first_error: Option<DiagId>,
+}
+
+impl Default for AffineCleanupOutput {
+    fn default() -> Self {
+        Self {
+            cleanup_sites: Vec::new(),
+            drop_glue_roots: Vec::new(),
+            param_contracts: Vec::new(),
+            drop_memory_effect: MemoryEffect::None,
+            drop_purity_tier: PurityTier::P5,
+            drop_clears_no_free: false,
+            drop_clears_no_sync: false,
+            drop_clears_no_trap: false,
+            drop_clears_terminates: false,
+            drop_may_abort_oom: false,
+            drop_has_text_provenance: false,
+            drop_footprints: Vec::new(),
+            first_error: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InitState {
+    Uninitialized,
+    Live,
+    Moved {
+        move_expr: ExprId,
+    },
+    MaybeMoved {
+        move_expr: ExprId,
+    },
+    PartialMoved {
+        moved_fields: SmallVec<[u32; 4]>,
+        first_move: ExprId,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BorrowTarget {
+    owner: LocalIdx,
+    is_mut: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LocalTrack {
+    state: InitState,
+    init_expr: Option<ExprId>,
+    drop_flag_emitted: bool,
+    shared_borrows: u16,
+    mut_borrows: u16,
+    last_borrow_expr: ExprId,
+    /// Active borrow held BY this local (when this local is a pointer referencing another local).
+    holds_borrow: Option<BorrowTarget>,
+}
+
+impl Default for LocalTrack {
+    fn default() -> Self {
+        Self {
+            state: InitState::Uninitialized,
+            init_expr: None,
+            drop_flag_emitted: false,
+            shared_borrows: 0,
+            mut_borrows: 0,
+            last_borrow_expr: ExprId::NONE,
+            holds_borrow: None,
+        }
+    }
+}
+
+impl LocalTrack {
+    #[inline]
+    fn is_borrowed(&self) -> bool {
+        self.shared_borrows > 0 || self.mut_borrows > 0
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ScopeFrame {
+    locals: SmallVec<[LocalIdx; 8]>,
+}
+
+#[derive(Clone, Debug)]
+struct FlowState {
+    locals: Vec<LocalTrack>,
+    scopes: Vec<ScopeFrame>,
+    diverged: bool,
+}
+
+impl FlowState {
+    fn new(local_count: usize) -> Self {
+        Self {
+            locals: vec![LocalTrack::default(); local_count],
+            scopes: vec![ScopeFrame {
+                locals: SmallVec::new(),
+            }],
+            diverged: false,
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(ScopeFrame {
+            locals: SmallVec::new(),
+        });
+    }
+
+    fn declare_in_scope(&mut self, local: LocalIdx) {
+        if let Some(top) = self.scopes.last_mut() {
+            if !top.locals.contains(&local) {
+                top.locals.push(local);
+            }
+        }
+    }
+
+    fn acquire_borrow(&mut self, owner: LocalIdx, is_mut: bool, borrow_expr: ExprId) {
+        if let Some(track) = self.locals.get_mut(owner.index()) {
+            if is_mut {
+                track.mut_borrows = track.mut_borrows.saturating_add(1);
+            } else {
+                track.shared_borrows = track.shared_borrows.saturating_add(1);
+            }
+            track.last_borrow_expr = borrow_expr;
+        }
+    }
+
+    fn release_borrow_held_by(&mut self, holder: LocalIdx) {
+        let held = self
+            .locals
+            .get_mut(holder.index())
+            .and_then(|t| t.holds_borrow.take());
+        if let Some(target) = held {
+            if let Some(owner_track) = self.locals.get_mut(target.owner.index()) {
+                if target.is_mut {
+                    owner_track.mut_borrows = owner_track.mut_borrows.saturating_sub(1);
+                } else {
+                    owner_track.shared_borrows = owner_track.shared_borrows.saturating_sub(1);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LoopFrame {
+    label: LocalIdx,
+    /// Snapshot of local states at loop entry (used to detect outer-local moves across iterations).
+    entry_locals: Vec<LocalTrack>,
+    /// Depth of `scopes` at loop entry.
+    entry_scope_depth: usize,
+    /// States observed on `Break(label)`.
+    break_states: Vec<FlowState>,
+    /// States observed on `Continue(label)`.
+    continue_states: Vec<FlowState>,
+}
+
+/// Evaluates an expression and returns an optional `BorrowTarget` if the expression directly
+/// evaluates to a borrow (`AddressOf`) or copies a pointer local that holds an active borrow.
+struct AffineChecker<'a, 'fcu> {
+    pt: &'a mut PerThread<'fcu>,
+    unit: AnalUnit,
+    file: FileId,
+    body: BodyIrRef<'a>,
+    provider: &'a dyn VerifyBodyProvider,
+    oracle: &'a mut dyn CalleeOracle,
+    local_is_copy: Vec<bool>,
+    local_needs_drop: Vec<bool>,
+    param_dispositions: Vec<AffineParamDisposition>,
+    cleanup_sites: Vec<CleanupSite>,
+    drop_glue_roots: Vec<TermId>,
+    loop_stack: Vec<LoopFrame>,
+    first_error: Option<DiagId>,
+}
+
+impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
+    fn emit_error(&mut self, expr: ExprId, code: u32, message: impl Into<String>) -> DiagId {
+        let span = self.expr_span(expr);
+        let id = if self.oracle.suppress_diagnostics() {
+            DiagId(u32::MAX - 1)
+        } else {
+            self.pt.fcu.diags.emit(
+                self.unit,
+                self.file,
+                span,
+                Severity::Error,
+                Some(code),
+                message,
+            )
+        };
+        if self.first_error.is_none() {
+            self.first_error = Some(id);
+        }
+        id
+    }
+
+    #[inline]
+    fn expr_span(&self, expr: ExprId) -> SourceSpan {
+        if expr.is_some() && expr.index() < self.body.spans.len() {
+            let r = self.body.span(expr);
+            SourceSpan::new(r.start, r.end)
+        } else {
+            SourceSpan::new(
+                self.body.header.body_span.start,
+                self.body.header.body_span.end,
+            )
+        }
+    }
+
+    #[inline]
+    fn record_drop_root(&mut self, ty: TermId) {
+        if !self.drop_glue_roots.contains(&ty) {
+            self.drop_glue_roots.push(ty);
+        }
+    }
+
+    fn emit_cleanup_site(
+        &mut self,
+        expr_id: ExprId,
+        action: CleanupAction,
+        local: LocalIdx,
+        ty: TermId,
+    ) {
+        self.cleanup_sites.push(CleanupSite {
+            expr_id: expr_id.0,
+            action,
+            local,
+            drop_ty: ty,
+        });
+        if matches!(
+            action,
+            CleanupAction::DropUnconditional
+                | CleanupAction::DropConditional
+                | CleanupAction::DropPartialField
+                | CleanupAction::ScopeExitDrop
+        ) {
+            self.record_drop_root(ty);
+        }
+    }
+
+    fn record_param_use(&mut self, local: LocalIdx, disp: AffineParamDisposition) {
+        let idx = local.index();
+        if idx < self.param_dispositions.len() {
+            self.param_dispositions[idx] = self.param_dispositions[idx].join(disp);
+        }
+    }
+
+    fn check_expr(&mut self, state: &mut FlowState, expr: ExprId) -> Option<BorrowTarget> {
+        if expr.is_none() || expr.index() >= self.body.node_count() || state.diverged {
+            return None;
+        }
+        match self.body.expr_view(expr) {
+            // ── Literals & unit ─────────────────────────────────────────────
+            ExprView::Unit
+            | ExprView::LitBool(_)
+            | ExprView::LitChar(_)
+            | ExprView::LitF16(_)
+            | ExprView::LitBf16(_)
+            | ExprView::LitF32(_)
+            | ExprView::LitF64(_)
+            | ExprView::LitI64(_)
+            | ExprView::LitU64(_)
+            | ExprView::LitStr(_)
+            | ExprView::LitSym(_)
+            | ExprView::LitTerm(_)
+            | ExprView::LitPendingNum { .. }
+            | ExprView::Function(_)
+            | ExprView::TypeValue(_)
+            | ExprView::ComptimeValue(_)
+            | ExprView::StagedValue(_)
+            | ExprView::OptionalAbsent
+            | ExprView::VariantUnit { .. }
+            | ExprView::StaticAddress(_)
+            | ExprView::FunctionInstance { .. }
+            | ExprView::TraitMethod { .. }
+            | ExprView::AssociatedValue { .. }
+            | ExprView::MemoryViewRoot(_)
+            | ExprView::MemoryViewEmpty
+            | ExprView::Unknown(_, _) => None,
+
+            // ── Local read / move (affine `Once` vs `Copy`) ─────────────────
+            ExprView::Local(local) => self.use_local_value(state, local, expr),
+
+            // ── Block & CallPrep (lexical scope + reverse-order exit cleanup)
+            ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
+                state.push_scope();
+                for stmt in statements.iter() {
+                    self.check_expr(state, stmt);
+                    if state.diverged {
+                        break;
+                    }
+                }
+                let res_borrow = if !state.diverged && result.is_some() {
+                    self.check_expr(state, result)
+                } else {
+                    None
+                };
+                self.exit_top_scope(state, expr);
+                res_borrow
+            }
+
+            // ── Let binding ─────────────────────────────────────────────────
+            ExprView::Let { binding, value } => {
+                let borrow = self.check_expr(state, value);
+                if state.diverged {
+                    return None;
+                }
+                state.declare_in_scope(binding);
+                if let Some(track) = state.locals.get_mut(binding.index()) {
+                    track.state = InitState::Live;
+                    track.init_expr = Some(expr);
+                    track.holds_borrow = borrow;
+                }
+                None
+            }
+
+            // ── LetPattern ──────────────────────────────────────────────────
+            ExprView::LetPattern {
+                pattern,
+                value,
+                guard,
+                otherwise,
+            } => {
+                self.check_expr(state, value);
+                if state.diverged {
+                    return None;
+                }
+                let mut otherwise_state = state.clone();
+                self.bind_pattern(state, pattern, expr);
+                if guard.is_some() {
+                    self.check_expr(state, guard);
+                }
+                if otherwise.is_some() {
+                    self.check_expr(&mut otherwise_state, otherwise);
+                    // Only join if `otherwise` does not diverge (usually it returns/breaks).
+                    if !otherwise_state.diverged {
+                        self.join_flow_states(state, &otherwise_state, expr);
+                    }
+                }
+                None
+            }
+
+            // ── Assignment to local (drops old live value, reinitializes!) ──
+            ExprView::AssignLocal { root, value } => {
+                let new_borrow = self.check_expr(state, value);
+                if state.diverged {
+                    return None;
+                }
+                let is_copy = self
+                    .local_is_copy
+                    .get(root.index())
+                    .copied()
+                    .unwrap_or(true);
+                let needs_drop = self
+                    .local_needs_drop
+                    .get(root.index())
+                    .copied()
+                    .unwrap_or(false);
+                let root_ty = self
+                    .body
+                    .locals
+                    .get(root.index())
+                    .map(|m| m.ty.core)
+                    .unwrap_or(TermId::UNIT);
+
+                // Releasing any old borrow held by `root` before overwriting it.
+                state.release_borrow_held_by(root);
+
+                if let Some(track) = state.locals.get(root.index()) {
+                    if !is_copy && track.is_borrowed() {
+                        self.emit_error(
+                            expr,
+                            diag_code::MOVE_WHILE_BORROWED,
+                            format!(
+                                "cannot overwrite local %{} while it is actively borrowed",
+                                root.0
+                            ),
+                        );
+                    }
+                    if needs_drop {
+                        match &track.state {
+                            InitState::Live => {
+                                self.emit_cleanup_site(
+                                    expr,
+                                    CleanupAction::DropUnconditional,
+                                    root,
+                                    root_ty,
+                                );
+                            }
+                            InitState::MaybeMoved { .. } => {
+                                self.emit_cleanup_site(
+                                    expr,
+                                    CleanupAction::DropConditional,
+                                    root,
+                                    root_ty,
+                                );
+                            }
+                            InitState::PartialMoved { .. } => {
+                                self.emit_cleanup_site(
+                                    expr,
+                                    CleanupAction::DropPartialField,
+                                    root,
+                                    root_ty,
+                                );
+                            }
+                            InitState::Uninitialized | InitState::Moved { .. } => {}
+                        }
+                    }
+                }
+
+                if let Some(track) = state.locals.get_mut(root.index()) {
+                    track.state = InitState::Live;
+                    track.init_expr = Some(expr);
+                    track.holds_borrow = new_borrow;
+                    if track.drop_flag_emitted && needs_drop {
+                        self.emit_cleanup_site(expr, CleanupAction::SetDropFlag, root, root_ty);
+                    }
+                }
+                None
+            }
+
+            // ── Assignment to projected place (partial field reinit) ────────
+            ExprView::AssignPlace { place, value } => {
+                self.check_expr(state, value);
+                if state.diverged {
+                    return None;
+                }
+                let root = place.root;
+                let first_field = place.fields().next().map(|f| f.index);
+                if let Some(track) = state.locals.get_mut(root.index()) {
+                    if track.is_borrowed() {
+                        self.emit_error(
+                            expr,
+                            diag_code::MOVE_WHILE_BORROWED,
+                            format!(
+                                "cannot mutate place rooted at %{} while actively borrowed",
+                                root.0
+                            ),
+                        );
+                    }
+                    if let (Some(fidx), InitState::PartialMoved { moved_fields, .. }) =
+                        (first_field, &mut track.state)
+                    {
+                        moved_fields.retain(|m| *m != fidx);
+                        if moved_fields.is_empty() {
+                            track.state = InitState::Live;
+                        }
+                    }
+                }
+                None
+            }
+
+            // ── Conditional branch (`If`) with join & drop flags ────────────
+            ExprView::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                self.check_expr(state, condition);
+                if state.diverged {
+                    return None;
+                }
+                let mut then_state = state.clone();
+                let mut else_state = state.clone();
+
+                let then_borrow = self.check_expr(&mut then_state, then_branch);
+                let else_borrow = if else_branch.is_some() {
+                    self.check_expr(&mut else_state, else_branch)
+                } else {
+                    None
+                };
+
+                match (then_state.diverged, else_state.diverged) {
+                    (true, true) => {
+                        state.diverged = true;
+                        None
+                    }
+                    (true, false) => {
+                        *state = else_state;
+                        else_borrow
+                    }
+                    (false, true) => {
+                        *state = then_state;
+                        then_borrow
+                    }
+                    (false, false) => {
+                        *state = then_state;
+                        self.join_flow_states(state, &else_state, expr);
+                        then_borrow.or(else_borrow)
+                    }
+                }
+            }
+
+            // ── Pattern Match ───────────────────────────────────────────────
+            ExprView::Match {
+                value, arms_raw, ..
+            } => {
+                self.check_expr(state, value);
+                if state.diverged {
+                    return None;
+                }
+                let arms: Vec<_> = ExprView::match_arms(arms_raw).collect();
+                if arms.is_empty() {
+                    return None;
+                }
+                let base_state = state.clone();
+                let mut joined: Option<FlowState> = None;
+                let mut joined_borrow: Option<BorrowTarget> = None;
+
+                for arm in arms {
+                    let mut arm_state = base_state.clone();
+                    arm_state.push_scope();
+                    self.bind_pattern(&mut arm_state, arm.pattern, expr);
+                    if arm.guard.is_some() {
+                        self.check_expr(&mut arm_state, arm.guard);
+                    }
+                    let arm_borrow = self.check_expr(&mut arm_state, arm.body);
+                    self.exit_top_scope(&mut arm_state, arm.body);
+                    if !arm_state.diverged {
+                        if let Some(ref mut acc) = joined {
+                            self.join_flow_states(acc, &arm_state, expr);
+                        } else {
+                            joined = Some(arm_state);
+                        }
+                        if joined_borrow.is_none() {
+                            joined_borrow = arm_borrow;
+                        }
+                    }
+                }
+
+                if let Some(final_state) = joined {
+                    *state = final_state;
+                } else {
+                    state.diverged = true;
+                }
+                joined_borrow
+            }
+
+            // ── Loop + Break + Continue (Loop Move Rule E7406) ──────────────
+            ExprView::Loop { identity, body } => {
+                let entry_locals = state.locals.clone();
+                let entry_scope_depth = state.scopes.len();
+                self.loop_stack.push(LoopFrame {
+                    label: identity,
+                    entry_locals: entry_locals.clone(),
+                    entry_scope_depth,
+                    break_states: Vec::new(),
+                    continue_states: Vec::new(),
+                });
+
+                let mut loop_state = state.clone();
+                loop_state.push_scope();
+                self.check_expr(&mut loop_state, body);
+                self.exit_top_scope(&mut loop_state, body);
+
+                let frame = self.loop_stack.pop().expect("balanced loop_stack");
+
+                // Check back-edge: normal fallthrough AND every `Continue(identity)`.
+                if !loop_state.diverged {
+                    self.verify_loop_back_edge(&frame.entry_locals, &loop_state.locals, expr);
+                }
+                for cont in &frame.continue_states {
+                    self.verify_loop_back_edge(&frame.entry_locals, &cont.locals, expr);
+                }
+
+                // Post-loop state is the join of all `Break(identity)` paths.
+                if frame.break_states.is_empty() {
+                    state.diverged = true;
+                } else {
+                    let mut iter = frame.break_states.into_iter();
+                    let mut acc = iter.next().expect("non-empty break_states");
+                    for other in iter {
+                        self.join_flow_states(&mut acc, &other, expr);
+                    }
+                    *state = acc;
+                }
+                None
+            }
+
+            ExprView::Break(label) => {
+                let target_depth = self
+                    .loop_stack
+                    .iter()
+                    .rev()
+                    .find(|f| f.label == label)
+                    .map(|f| f.entry_scope_depth);
+                if let Some(depth) = target_depth {
+                    let mut exit_state = state.clone();
+                    while exit_state.scopes.len() > depth {
+                        self.exit_top_scope(&mut exit_state, expr);
+                    }
+                    if let Some(frame) = self.loop_stack.iter_mut().rev().find(|f| f.label == label)
+                    {
+                        frame.break_states.push(exit_state);
+                    }
+                }
+                state.diverged = true;
+                None
+            }
+
+            ExprView::Continue(label) => {
+                let target_depth = self
+                    .loop_stack
+                    .iter()
+                    .rev()
+                    .find(|f| f.label == label)
+                    .map(|f| f.entry_scope_depth);
+                if let Some(depth) = target_depth {
+                    let mut cont_state = state.clone();
+                    while cont_state.scopes.len() > depth {
+                        self.exit_top_scope(&mut cont_state, expr);
+                    }
+                    if let Some(frame) = self.loop_stack.iter_mut().rev().find(|f| f.label == label)
+                    {
+                        frame.continue_states.push(cont_state);
+                    }
+                }
+                state.diverged = true;
+                None
+            }
+
+            ExprView::Return(val) => {
+                self.check_expr(state, val);
+                if !state.diverged {
+                    self.exit_all_scopes_for_return(state, expr);
+                }
+                state.diverged = true;
+                None
+            }
+
+            ExprView::Discard(inner) => {
+                self.check_expr(state, inner);
+                // If discarding a temporary of a needs-drop type, register its drop root.
+                if inner.is_some() && inner.index() < self.body.node_count() {
+                    let inner_ty = self.body.ty(inner).core;
+                    if self.provider.needs_drop_type(self.pt, inner_ty) {
+                        self.record_drop_root(inner_ty);
+                    }
+                }
+                None
+            }
+
+            ExprView::UnsafeScope(inner) => self.check_expr(state, inner),
+
+            // ── Runtime Pointers & Borrows ──────────────────────────────────
+            ExprView::AddressOf(target) => {
+                let root_local = self.resolve_root_local(target);
+                if let Some((local, field_opt)) = root_local {
+                    let is_mut = self
+                        .body
+                        .locals
+                        .get(local.index())
+                        .is_some_and(|m| m.flags.contains(LocalFlags::MUTABLE));
+                    // Validate target is live and not moved before taking its address.
+                    if let Some(track) = state.locals.get(local.index()) {
+                        match &track.state {
+                            InitState::Uninitialized => {
+                                self.emit_error(
+                                    expr,
+                                    diag_code::USE_BEFORE_INIT,
+                                    format!(
+                                        "cannot take address of uninitialized local %{}",
+                                        local.0
+                                    ),
+                                );
+                            }
+                            InitState::Moved { .. } | InitState::MaybeMoved { .. } => {
+                                self.emit_error(
+                                    expr,
+                                    diag_code::USE_AFTER_MOVE,
+                                    format!("cannot take address of moved local %{}", local.0),
+                                );
+                            }
+                            InitState::PartialMoved { moved_fields, .. } => {
+                                if let Some(f) = field_opt {
+                                    if moved_fields.contains(&f) {
+                                        self.emit_error(
+                                            expr,
+                                            diag_code::USE_AFTER_MOVE,
+                                            format!(
+                                                "cannot take address of moved field {} of local %{}",
+                                                f, local.0
+                                            ),
+                                        );
+                                    }
+                                } else {
+                                    self.emit_error(
+                                        expr,
+                                        diag_code::PARTIAL_MOVE_USE,
+                                        format!(
+                                            "cannot take address of partially moved local %{}",
+                                            local.0
+                                        ),
+                                    );
+                                }
+                            }
+                            InitState::Live => {}
+                        }
+                    }
+                    state.acquire_borrow(local, is_mut, expr);
+                    self.record_param_use(
+                        local,
+                        if is_mut {
+                            AffineParamDisposition::BorrowMut
+                        } else {
+                            AffineParamDisposition::BorrowRead
+                        },
+                    );
+                    Some(BorrowTarget {
+                        owner: local,
+                        is_mut,
+                    })
+                } else {
+                    self.check_expr(state, target);
+                    None
+                }
+            }
+
+            ExprView::ConstAddress { value, .. } => {
+                self.check_expr(state, value);
+                None
+            }
+
+            ExprView::ReadPtr(ptr) => {
+                let borrow = self.check_expr(state, ptr);
+                if let Some(bt) = borrow {
+                    self.record_param_use(bt.owner, AffineParamDisposition::BorrowRead);
+                } else if let Some((local, _)) = self.resolve_root_local(ptr) {
+                    if type_is_pointer(
+                        self.pt.fcu,
+                        self.body
+                            .locals
+                            .get(local.index())
+                            .map(|m| m.ty.core)
+                            .unwrap_or(TermId::UNIT),
+                    ) {
+                        self.record_param_use(local, AffineParamDisposition::BorrowRead);
+                    }
+                }
+                None
+            }
+
+            ExprView::WritePtr { pointer, value } => {
+                self.check_expr(state, pointer);
+                self.check_expr(state, value);
+                if let Some((local, _)) = self.resolve_root_local(pointer) {
+                    self.record_param_use(local, AffineParamDisposition::BorrowMut);
+                }
+                None
+            }
+
+            ExprView::PtrField { pointer, .. } | ExprView::PtrAnonField { pointer, .. } => {
+                self.check_expr(state, pointer)
+            }
+
+            // ── Field Projection (supports partial field moves!) ────────────
+            ExprView::Field { value, index, .. } | ExprView::AnonField { value, index, .. } => {
+                if let ExprView::Local(local) = self.body.expr_view(value) {
+                    let field_ty = self.body.ty(expr).core;
+                    let field_is_copy = self.provider.is_copy_type(self.pt, field_ty);
+                    self.use_local_field(state, local, index, field_is_copy, expr);
+                    return None;
+                }
+                self.check_expr(state, value);
+                None
+            }
+
+            ExprView::NamedField { value, .. } => {
+                self.check_expr(state, value);
+                None
+            }
+
+            // ── Calls & Intrinsics ──────────────────────────────────────────
+            ExprView::Call {
+                callee,
+                arguments,
+                env_arguments,
+                ..
+            } => {
+                self.check_expr(state, callee);
+                for arg in arguments.iter() {
+                    self.check_expr(state, arg.value);
+                }
+                for env_arg in env_arguments.iter() {
+                    self.check_expr(state, env_arg);
+                }
+                None
+            }
+
+            ExprView::CallSimple { callee, arguments } => {
+                self.check_expr(state, callee);
+                for arg in arguments.iter() {
+                    self.check_expr(state, arg);
+                }
+                None
+            }
+
+            ExprView::Intrinsic { inputs, .. } => {
+                for inp in inputs.iter() {
+                    self.check_expr(state, inp);
+                }
+                None
+            }
+
+            ExprView::DynCast {
+                value,
+                env_arguments,
+                ..
+            } => {
+                self.check_expr(state, value);
+                for e in env_arguments.iter() {
+                    self.check_expr(state, e);
+                }
+                None
+            }
+
+            ExprView::DynCall {
+                receiver,
+                arguments,
+                ..
+            } => {
+                self.check_expr(state, receiver);
+                for arg in arguments.iter() {
+                    self.check_expr(state, arg.value);
+                }
+                None
+            }
+
+            // ── Optional, Error Results & Algebraic Effects ─────────────────
+            ExprView::OptionalPresent(inner) => self.check_expr(state, inner),
+
+            ExprView::ErrorConvert { conversion, value } => {
+                self.check_expr(state, value);
+                if conversion == ErrorConversion::Failure {
+                    // Failure conversion unwinds current scope chain on error exit.
+                    self.record_exit_cleanup_roots(state);
+                }
+                None
+            }
+
+            ExprView::EffectResume(inner) => self.check_expr(state, inner),
+
+            ExprView::EffectComputation { body, .. } => {
+                let mut inner_state = state.clone();
+                self.check_expr(&mut inner_state, body);
+                None
+            }
+
+            ExprView::EffectRun { computation, .. } => self.check_expr(state, computation),
+
+            ExprView::EffectRequest { arguments, .. } => {
+                for arg in arguments.iter() {
+                    self.check_expr(state, arg);
+                }
+                // Effect request may suspend or abort to handler: ensure live locals have drop roots.
+                self.record_exit_cleanup_roots(state);
+                None
+            }
+
+            ExprView::EffectHandle {
+                computation,
+                handlers,
+                ..
+            } => {
+                self.check_expr(state, computation);
+                let base_state = state.clone();
+                for h in handlers.iter() {
+                    for arm in h.arms() {
+                        let mut arm_state = base_state.clone();
+                        arm_state.push_scope();
+                        self.bind_pattern(&mut arm_state, arm.pattern, expr);
+                        if arm.guard.is_some() {
+                            self.check_expr(&mut arm_state, arm.guard);
+                        }
+                        self.check_expr(&mut arm_state, arm.body);
+                        self.exit_top_scope(&mut arm_state, arm.body);
+                    }
+                }
+                None
+            }
+
+            // ── Aggregates & Closures ───────────────────────────────────────
+            ExprView::Tuple(items)
+            | ExprView::Array(items)
+            | ExprView::TypeList(items)
+            | ExprView::AnonRecord(items) => {
+                for it in items.iter() {
+                    self.check_expr(state, it);
+                }
+                None
+            }
+
+            ExprView::Record { fields, .. } | ExprView::Variant { fields, .. } => {
+                for f in fields.iter() {
+                    self.check_expr(state, f);
+                }
+                None
+            }
+
+            ExprView::Object(entries) => {
+                for e in entries.iter() {
+                    self.check_expr(state, e.value);
+                }
+                None
+            }
+
+            ExprView::Closure {
+                body,
+                parameters,
+                captures,
+            } => {
+                // Capture initializers execute in the outer scope (consuming affine captures!).
+                for cap in captures.iter() {
+                    self.check_expr(state, cap.initializer);
+                }
+                // Verify closure body in a nested frame where params & captures are live.
+                let mut closure_state = state.clone();
+                closure_state.push_scope();
+                for p in parameters.iter() {
+                    closure_state.declare_in_scope(p);
+                    if let Some(t) = closure_state.locals.get_mut(p.index()) {
+                        t.state = InitState::Live;
+                        t.init_expr = Some(expr);
+                    }
+                }
+                for cap in captures.iter() {
+                    closure_state.declare_in_scope(cap.binding);
+                    if let Some(t) = closure_state.locals.get_mut(cap.binding.index()) {
+                        t.state = InitState::Live;
+                        t.init_expr = Some(expr);
+                    }
+                }
+                self.check_expr(&mut closure_state, body);
+                self.exit_top_scope(&mut closure_state, body);
+                None
+            }
+
+            // ── Scalar / BitVec / Conversions ───────────────────────────────
+            ExprView::IntNeg(e)
+            | ExprView::FloatNeg(e)
+            | ExprView::Not(e)
+            | ExprView::UnaryConv { operand: e, .. }
+            | ExprView::BitSlice { value: e, .. }
+            | ExprView::TypeUnary { operand: e, .. }
+            | ExprView::ReflectUnary { operand: e, .. }
+            | ExprView::ImplicitQuery { operand: e, .. }
+            | ExprView::EnumStructure { subject: e, .. }
+            | ExprView::TypeKind { operand: e, .. }
+            | ExprView::TypeQualified { operand: e, .. }
+            | ExprView::TypeLayout { operand: e, .. }
+            | ExprView::ObjectEdit { subject: e, .. }
+            | ExprView::ObjectQuery { subject: e, .. }
+            | ExprView::TextQuery { subject: e, .. }
+            | ExprView::ConstructStruct { fields: e }
+            | ExprView::CompileError(e)
+            | ExprView::EmitDiagnostic(e)
+            | ExprView::BuildNominal { packet: e, .. }
+            | ExprView::SpliceExpr { code: e, .. } => {
+                self.check_expr(state, e);
+                None
+            }
+
+            ExprView::IntBinary { left, right, .. }
+            | ExprView::FloatBinary { left, right, .. }
+            | ExprView::ScalarEq(left, right)
+            | ExprView::TemplateEq(left, right)
+            | ExprView::ScalarLe(left, right)
+            | ExprView::ScalarLt(left, right)
+            | ExprView::ScalarGt(left, right)
+            | ExprView::ScalarGe(left, right)
+            | ExprView::BitEq(left, right)
+            | ExprView::And(left, right)
+            | ExprView::Or(left, right)
+            | ExprView::BitIndex(left, right)
+            | ExprView::BitConcat(left, right)
+            | ExprView::TypeEqual(left, right)
+            | ExprView::TypeListIndex(left, right)
+            | ExprView::ListConcat(left, right)
+            | ExprView::TupleAppend {
+                tuple: left,
+                element: right,
+            }
+            | ExprView::TypeHasField {
+                subject: left,
+                field: right,
+            }
+            | ExprView::TypeFieldType {
+                subject: left,
+                field: right,
+            }
+            | ExprView::StructFieldType {
+                subject: left,
+                field: right,
+            }
+            | ExprView::FieldPtr {
+                pointer: left,
+                field: right,
+            }
+            | ExprView::FieldValue {
+                value: left,
+                field: right,
+            }
+            | ExprView::ConstructEnum {
+                variant: left,
+                fields: right,
+            }
+            | ExprView::FunctionResultType {
+                signature: left,
+                result: right,
+            } => {
+                self.check_expr(state, left);
+                self.check_expr(state, right);
+                None
+            }
+
+            ExprView::BitWindow { value, start, end } => {
+                self.check_expr(state, value);
+                self.check_expr(state, start);
+                self.check_expr(state, end);
+                None
+            }
+
+            ExprView::BitAssign { value, .. } => {
+                self.check_expr(state, value);
+                None
+            }
+
+            ExprView::BitUpdate {
+                selections, value, ..
+            } => {
+                self.check_expr(state, value);
+                for sel in selections {
+                    match sel {
+                        body_ir::BitSelection::Index(i) => {
+                            self.check_expr(state, i);
+                        }
+                        body_ir::BitSelection::Window { start, end, .. } => {
+                            self.check_expr(state, start);
+                            self.check_expr(state, end);
+                        }
+                        body_ir::BitSelection::Static { .. } => {}
+                    }
+                }
+                None
+            }
+
+            ExprView::BitWritePtr {
+                pointer,
+                selections,
+                value,
+            } => {
+                self.check_expr(state, pointer);
+                self.check_expr(state, value);
+                for sel in selections {
+                    match sel {
+                        body_ir::BitSelection::Index(i) => {
+                            self.check_expr(state, i);
+                        }
+                        body_ir::BitSelection::Window { start, end, .. } => {
+                            self.check_expr(state, start);
+                            self.check_expr(state, end);
+                        }
+                        body_ir::BitSelection::Static { .. } => {}
+                    }
+                }
+                None
+            }
+
+            ExprView::VariantFieldType {
+                subject,
+                variant,
+                field,
+            }
+            | ExprView::EnumVariantFieldPtr {
+                pointer: subject,
+                variant,
+                field,
+            } => {
+                self.check_expr(state, subject);
+                self.check_expr(state, variant);
+                self.check_expr(state, field);
+                None
+            }
+
+            ExprView::ComptimeFieldEntry { value, field, ty } => {
+                self.check_expr(state, value);
+                self.check_expr(state, field);
+                self.check_expr(state, ty);
+                None
+            }
+
+            ExprView::BuildMetadata { selector, .. } => {
+                self.check_expr(state, selector);
+                None
+            }
+
+            ExprView::PublishLocalDef { captures, .. } => {
+                for (_, init) in captures.iter() {
+                    self.check_expr(state, init);
+                }
+                None
+            }
+
+            // ── Spec-layer ops do NOT consume affine runtime resources (`memory-effects.md`) ─
+            ExprView::Predicate { .. }
+            | ExprView::MemSpecUnary { .. }
+            | ExprView::MemRefCellView { .. }
+            | ExprView::MemViewUnion(_)
+            | ExprView::MemEffectAtomic { .. }
+            | ExprView::MemEffectJoin(_, _)
+            | ExprView::MemSeparated(_, _)
+            | ExprView::QuoteExpr { .. } => None,
+
+            ExprView::AssertReachability { value, .. } => self.check_expr(state, value),
+
+            // ── Type-construction ops ───────────────────────────────────────
+            ExprView::TraitObjectType { arguments, .. }
+            | ExprView::FunctionType {
+                parameters: arguments,
+                ..
+            } => {
+                for a in arguments.iter() {
+                    self.check_expr(state, a);
+                }
+                None
+            }
+
+            ExprView::ClosureType {
+                environment,
+                signature,
+            } => {
+                for e in environment.iter() {
+                    self.check_expr(state, e);
+                }
+                self.check_expr(state, signature);
+                None
+            }
+
+            ExprView::WithTypeInputs { body, .. } | ExprView::CheckTypeAlias { body, .. } => {
+                self.check_expr(state, body)
+            }
+
+            ExprView::NominalType { .. }
+            | ExprView::NormalFormType { .. }
+            | ExprView::ApplyNormalForm { .. }
+            | ExprView::ComptimeFnInstance { .. }
+            | ExprView::PlannedFnInstance { .. } => None,
+        }
+    }
+
+    fn use_local_value(
+        &mut self,
+        state: &mut FlowState,
+        local: LocalIdx,
+        expr: ExprId,
+    ) -> Option<BorrowTarget> {
+        let idx = local.index();
+        if idx >= state.locals.len() {
+            return None;
+        }
+        let is_copy = self.local_is_copy[idx];
+        let needs_drop = self.local_needs_drop[idx];
+        let local_ty = self.body.locals[idx].ty.core;
+
+        match &state.locals[idx].state {
+            InitState::Uninitialized => {
+                self.emit_error(
+                    expr,
+                    diag_code::USE_BEFORE_INIT,
+                    format!("use of uninitialized local %{}", local.0),
+                );
+                return None;
+            }
+            InitState::Moved { move_expr } => {
+                let code = if is_copy {
+                    diag_code::USE_AFTER_MOVE
+                } else {
+                    diag_code::DOUBLE_MOVE
+                };
+                self.emit_error(
+                    expr,
+                    code,
+                    format!(
+                        "use of moved affine local %{} (previously moved at e{})",
+                        local.0, move_expr.0
+                    ),
+                );
+                return None;
+            }
+            InitState::MaybeMoved { move_expr } => {
+                self.emit_error(
+                    expr,
+                    diag_code::USE_AFTER_MOVE,
+                    format!(
+                        "use of conditionally moved local %{} (moved on some path at e{})",
+                        local.0, move_expr.0
+                    ),
+                );
+                return None;
+            }
+            InitState::PartialMoved { first_move, .. } => {
+                self.emit_error(
+                    expr,
+                    diag_code::PARTIAL_MOVE_USE,
+                    format!(
+                        "use of partially moved local %{} (field moved at e{})",
+                        local.0, first_move.0
+                    ),
+                );
+                return None;
+            }
+            InitState::Live => {}
+        }
+
+        if is_copy {
+            self.record_param_use(local, AffineParamDisposition::Copy);
+            // Copying a pointer local propagates the borrow target it holds (if any).
+            if let Some(bt) = state.locals[idx].holds_borrow {
+                state.acquire_borrow(bt.owner, bt.is_mut, expr);
+                return Some(bt);
+            }
+            return None;
+        }
+
+        // Affine `Once` move!
+        if state.locals[idx].is_borrowed() {
+            let b_expr = state.locals[idx].last_borrow_expr;
+            self.emit_error(
+                expr,
+                diag_code::MOVE_WHILE_BORROWED,
+                format!(
+                    "cannot move affine local %{} while actively borrowed (borrow at e{})",
+                    local.0, b_expr.0
+                ),
+            );
+        }
+
+        state.locals[idx].state = InitState::Moved { move_expr: expr };
+        self.record_param_use(local, AffineParamDisposition::Move);
+
+        if state.locals[idx].drop_flag_emitted && needs_drop {
+            self.emit_cleanup_site(expr, CleanupAction::ClearDropFlag, local, local_ty);
+        }
+
+        state.locals[idx].holds_borrow.take()
+    }
+
+    fn use_local_field(
+        &mut self,
+        state: &mut FlowState,
+        local: LocalIdx,
+        field_index: u32,
+        field_is_copy: bool,
+        expr: ExprId,
+    ) {
+        let idx = local.index();
+        if idx >= state.locals.len() {
+            return;
+        }
+        match &state.locals[idx].state {
+            InitState::Uninitialized => {
+                self.emit_error(
+                    expr,
+                    diag_code::USE_BEFORE_INIT,
+                    format!("field access on uninitialized local %{}", local.0),
+                );
+                return;
+            }
+            InitState::Moved { move_expr } | InitState::MaybeMoved { move_expr } => {
+                self.emit_error(
+                    expr,
+                    diag_code::USE_AFTER_MOVE,
+                    format!(
+                        "field {} accessed after local %{} was moved at e{}",
+                        field_index, local.0, move_expr.0
+                    ),
+                );
+                return;
+            }
+            InitState::PartialMoved { moved_fields, .. } => {
+                if moved_fields.contains(&field_index) {
+                    let code = if field_is_copy {
+                        diag_code::USE_AFTER_MOVE
+                    } else {
+                        diag_code::DOUBLE_MOVE
+                    };
+                    self.emit_error(
+                        expr,
+                        code,
+                        format!(
+                            "field {} of local %{} was already moved out",
+                            field_index, local.0
+                        ),
+                    );
+                    return;
+                }
+            }
+            InitState::Live => {}
+        }
+
+        if field_is_copy {
+            return;
+        }
+
+        if state.locals[idx].is_borrowed() {
+            self.emit_error(
+                expr,
+                diag_code::MOVE_WHILE_BORROWED,
+                format!(
+                    "cannot move field {} out of local %{} while borrowed",
+                    field_index, local.0
+                ),
+            );
+        }
+
+        match &mut state.locals[idx].state {
+            InitState::Live => {
+                let mut fields = SmallVec::new();
+                fields.push(field_index);
+                state.locals[idx].state = InitState::PartialMoved {
+                    moved_fields: fields,
+                    first_move: expr,
+                };
+            }
+            InitState::PartialMoved { moved_fields, .. } => {
+                if !moved_fields.contains(&field_index) {
+                    moved_fields.push(field_index);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn bind_pattern(&mut self, state: &mut FlowState, pat: PatId, site: ExprId) {
+        if pat.is_none() || pat.index() >= self.body.patterns.len() {
+            return;
+        }
+        match self.body.pat_view(pat) {
+            PatView::Binding { local, inner } | PatView::Observe { local, inner } => {
+                state.declare_in_scope(local);
+                if let Some(track) = state.locals.get_mut(local.index()) {
+                    track.state = InitState::Live;
+                    track.init_expr = Some(site);
+                }
+                if inner.is_some() {
+                    self.bind_pattern(state, inner, site);
+                }
+            }
+            PatView::OptionalPresent(inner)
+            | PatView::ErrorResult { inner, .. }
+            | PatView::Remap { pattern: inner, .. } => {
+                self.bind_pattern(state, inner, site);
+            }
+            PatView::Variant { fields, .. }
+            | PatView::Record { fields, .. }
+            | PatView::Tuple(fields)
+            | PatView::TypeTuple(fields)
+            | PatView::NominalType { fields, .. }
+            | PatView::NormalForm {
+                arguments: fields, ..
+            }
+            | PatView::Or(fields) => {
+                for f in fields.iter() {
+                    self.bind_pattern(state, f, site);
+                }
+            }
+            PatView::AnonRecord(fields) => {
+                for (_, p) in fields.iter() {
+                    self.bind_pattern(state, p, site);
+                }
+            }
+            PatView::Guard { pattern, condition } => {
+                self.bind_pattern(state, pattern, site);
+                self.check_expr(state, condition);
+            }
+            PatView::Then { first, value, next } => {
+                self.bind_pattern(state, first, site);
+                self.check_expr(state, value);
+                self.bind_pattern(state, next, site);
+            }
+            PatView::CodeEvidence(outputs) => {
+                for (local, _) in outputs.iter() {
+                    state.declare_in_scope(local);
+                    if let Some(track) = state.locals.get_mut(local.index()) {
+                        track.state = InitState::Live;
+                        track.init_expr = Some(site);
+                    }
+                }
+            }
+            PatView::Wild
+            | PatView::Unit
+            | PatView::OptionalAbsent
+            | PatView::LitInline(_)
+            | PatView::LitTerm(_)
+            | PatView::LitPending { .. }
+            | PatView::VariantUnit { .. }
+            | PatView::Unknown(_, _) => {}
+        }
+    }
+
+    fn resolve_root_local(&self, expr: ExprId) -> Option<(LocalIdx, Option<u32>)> {
+        if expr.is_none() || expr.index() >= self.body.node_count() {
+            return None;
+        }
+        match self.body.expr_view(expr) {
+            ExprView::Local(l) => Some((l, None)),
+            ExprView::Field { value, index, .. } | ExprView::AnonField { value, index, .. } => {
+                let (root, _) = self.resolve_root_local(value)?;
+                Some((root, Some(index)))
+            }
+            _ => None,
+        }
+    }
+
+    fn join_flow_states(&mut self, acc: &mut FlowState, other: &FlowState, join_expr: ExprId) {
+        let len = acc.locals.len().min(other.locals.len());
+        for i in 0..len {
+            let local = LocalIdx::new(i as u32);
+            let needs_drop = self.local_needs_drop[i];
+            let local_ty = self.body.locals[i].ty.core;
+
+            let a = acc.locals[i].state.clone();
+            let b = other.locals[i].state.clone();
+            let joined = match (a, b) {
+                (InitState::Uninitialized, InitState::Uninitialized) => InitState::Uninitialized,
+                (InitState::Live, InitState::Live) => InitState::Live,
+                (InitState::Moved { move_expr }, InitState::Moved { .. }) => {
+                    InitState::Moved { move_expr }
+                }
+                (InitState::Live, InitState::Moved { move_expr })
+                | (InitState::Moved { move_expr }, InitState::Live)
+                | (InitState::Live, InitState::MaybeMoved { move_expr })
+                | (InitState::MaybeMoved { move_expr }, InitState::Live)
+                | (InitState::Moved { move_expr }, InitState::MaybeMoved { .. })
+                | (InitState::MaybeMoved { move_expr }, InitState::Moved { .. })
+                | (InitState::MaybeMoved { move_expr }, InitState::MaybeMoved { .. }) => {
+                    // Emit dynamic drop-flag management sites when transitioning to MaybeMoved!
+                    if needs_drop && !acc.locals[i].drop_flag_emitted {
+                        if let Some(init_e) = acc.locals[i].init_expr {
+                            self.emit_cleanup_site(
+                                init_e,
+                                CleanupAction::SetDropFlag,
+                                local,
+                                local_ty,
+                            );
+                        }
+                        self.emit_cleanup_site(
+                            move_expr,
+                            CleanupAction::ClearDropFlag,
+                            local,
+                            local_ty,
+                        );
+                        acc.locals[i].drop_flag_emitted = true;
+                    }
+                    InitState::MaybeMoved { move_expr }
+                }
+                (
+                    InitState::PartialMoved {
+                        moved_fields: mut f1,
+                        first_move,
+                    },
+                    InitState::PartialMoved {
+                        moved_fields: f2, ..
+                    },
+                ) => {
+                    for f in f2 {
+                        if !f1.contains(&f) {
+                            f1.push(f);
+                        }
+                    }
+                    InitState::PartialMoved {
+                        moved_fields: f1,
+                        first_move,
+                    }
+                }
+                (InitState::Uninitialized, InitState::Live)
+                | (InitState::Live, InitState::Uninitialized) => {
+                    if needs_drop && !acc.locals[i].drop_flag_emitted {
+                        self.emit_cleanup_site(
+                            join_expr,
+                            CleanupAction::SetDropFlag,
+                            local,
+                            local_ty,
+                        );
+                        acc.locals[i].drop_flag_emitted = true;
+                    }
+                    InitState::MaybeMoved {
+                        move_expr: join_expr,
+                    }
+                }
+                (InitState::PartialMoved { first_move, .. }, _)
+                | (_, InitState::PartialMoved { first_move, .. }) => InitState::MaybeMoved {
+                    move_expr: first_move,
+                },
+                (InitState::Uninitialized, InitState::Moved { move_expr })
+                | (InitState::Moved { move_expr }, InitState::Uninitialized)
+                | (InitState::Uninitialized, InitState::MaybeMoved { move_expr })
+                | (InitState::MaybeMoved { move_expr }, InitState::Uninitialized) => {
+                    InitState::MaybeMoved { move_expr }
+                }
+            };
+            acc.locals[i].state = joined;
+            acc.locals[i].shared_borrows = acc.locals[i]
+                .shared_borrows
+                .max(other.locals[i].shared_borrows);
+            acc.locals[i].mut_borrows = acc.locals[i].mut_borrows.max(other.locals[i].mut_borrows);
+            acc.locals[i].drop_flag_emitted |= other.locals[i].drop_flag_emitted;
+        }
+    }
+
+    fn verify_loop_back_edge(
+        &mut self,
+        entry_locals: &[LocalTrack],
+        back_locals: &[LocalTrack],
+        loop_expr: ExprId,
+    ) {
+        for (i, (entry, back)) in entry_locals.iter().zip(back_locals.iter()).enumerate() {
+            if self.local_is_copy[i] {
+                continue;
+            }
+            if matches!(entry.state, InitState::Live) {
+                match &back.state {
+                    InitState::Moved { move_expr }
+                    | InitState::MaybeMoved { move_expr }
+                    | InitState::PartialMoved {
+                        first_move: move_expr,
+                        ..
+                    } => {
+                        self.emit_error(
+                            *move_expr,
+                            diag_code::LOOP_MOVE_VIOLATION,
+                            format!(
+                                "affine local %{} moved inside loop (e{}) without reinitialization before next iteration",
+                                i, loop_expr.0
+                            ),
+                        );
+                    }
+                    InitState::Live | InitState::Uninitialized => {}
+                }
+            }
+        }
+    }
+
+    fn exit_top_scope(&mut self, state: &mut FlowState, exit_expr: ExprId) {
+        let Some(frame) = state.scopes.pop() else {
+            return;
+        };
+        // LIFO reverse-order cleanup per Flurry resource specification.
+        for &local in frame.locals.iter().rev() {
+            state.release_borrow_held_by(local);
+            let idx = local.index();
+            if idx >= state.locals.len() {
+                continue;
+            }
+            if !self.local_needs_drop[idx] {
+                continue;
+            }
+            let ty = self.body.locals[idx].ty.core;
+            match state.locals[idx].state {
+                InitState::Live => {
+                    self.emit_cleanup_site(exit_expr, CleanupAction::ScopeExitDrop, local, ty);
+                }
+                InitState::MaybeMoved { .. } => {
+                    self.emit_cleanup_site(exit_expr, CleanupAction::DropConditional, local, ty);
+                }
+                InitState::PartialMoved { .. } => {
+                    self.emit_cleanup_site(exit_expr, CleanupAction::DropPartialField, local, ty);
+                }
+                InitState::Moved { .. } | InitState::Uninitialized => {}
+            }
+        }
+    }
+
+    fn exit_all_scopes_for_return(&mut self, state: &mut FlowState, return_expr: ExprId) {
+        let scopes = state.scopes.clone();
+        for frame in scopes.iter().rev() {
+            for &local in frame.locals.iter().rev() {
+                state.release_borrow_held_by(local);
+                let idx = local.index();
+                if idx >= state.locals.len() || !self.local_needs_drop[idx] {
+                    continue;
+                }
+                let ty = self.body.locals[idx].ty.core;
+                match state.locals[idx].state {
+                    InitState::Live => {
+                        self.emit_cleanup_site(
+                            return_expr,
+                            CleanupAction::ScopeExitDrop,
+                            local,
+                            ty,
+                        );
+                    }
+                    InitState::MaybeMoved { .. } => {
+                        self.emit_cleanup_site(
+                            return_expr,
+                            CleanupAction::DropConditional,
+                            local,
+                            ty,
+                        );
+                    }
+                    InitState::PartialMoved { .. } => {
+                        self.emit_cleanup_site(
+                            return_expr,
+                            CleanupAction::DropPartialField,
+                            local,
+                            ty,
+                        );
+                    }
+                    InitState::Moved { .. } | InitState::Uninitialized => {}
+                }
+            }
+        }
+    }
+
+    fn record_exit_cleanup_roots(&mut self, state: &FlowState) {
+        for frame in state.scopes.iter().rev() {
+            for &local in frame.locals.iter().rev() {
+                let idx = local.index();
+                if idx < state.locals.len()
+                    && self.local_needs_drop[idx]
+                    && !matches!(
+                        state.locals[idx].state,
+                        InitState::Moved { .. } | InitState::Uninitialized
+                    )
+                {
+                    let ty = self.body.locals[idx].ty.core;
+                    self.record_drop_root(ty);
+                }
+            }
+        }
+    }
+}
+
+/// Run Sub-Verifier 1 (affine `Once`, move/borrow checking & compact `CleanupPlan` emission)
+/// on a single `BodyIrRef`.
+pub fn verify_affine_and_cleanup(
+    pt: &mut PerThread<'_>,
+    unit: AnalUnit,
+    file: FileId,
+    body: BodyIrRef<'_>,
+    provider: &dyn VerifyBodyProvider,
+    oracle: &mut dyn CalleeOracle,
+) -> AffineCleanupOutput {
+    let local_count = body.locals.len();
+    let param_count = (body.header.param_count as usize).min(local_count);
+
+    let mut local_is_copy = Vec::with_capacity(local_count);
+    let mut local_needs_drop = Vec::with_capacity(local_count);
+    for meta in body.locals {
+        let ty = meta.ty.core;
+        local_is_copy.push(provider.is_copy_type(pt, ty));
+        local_needs_drop.push(provider.needs_drop_type(pt, ty));
+    }
+
+    let mut param_dispositions = Vec::with_capacity(param_count);
+    for i in 0..param_count {
+        let ty = body.locals[i].ty.core;
+        let default_disp = if type_is_pointer(pt.fcu, ty) {
+            AffineParamDisposition::BorrowRead
+        } else if local_is_copy[i] {
+            AffineParamDisposition::Copy
+        } else {
+            AffineParamDisposition::Move
+        };
+        param_dispositions.push(default_disp);
+    }
+
+    let mut state = FlowState::new(local_count);
+    // Parameters and runtime env params start Live in the outermost function scope.
+    let init_params = (param_count + body.header.env_param_count as usize).min(local_count);
+    for i in 0..init_params {
+        let l = LocalIdx::new(i as u32);
+        state.declare_in_scope(l);
+        state.locals[i].state = InitState::Live;
+        state.locals[i].init_expr = Some(body.root);
+    }
+
+    let mut checker = AffineChecker {
+        pt,
+        unit,
+        file,
+        body,
+        provider,
+        oracle,
+        local_is_copy,
+        local_needs_drop,
+        param_dispositions,
+        cleanup_sites: Vec::new(),
+        drop_glue_roots: Vec::new(),
+        loop_stack: Vec::new(),
+        first_error: None,
+    };
+
+    if body.root.is_some() {
+        checker.check_expr(&mut state, body.root);
+    }
+    if !state.diverged {
+        checker.exit_top_scope(&mut state, body.root);
+    }
+
+    // Resolve `DropGlue(TermId)` summaries for all required drop roots and fold their effects.
+    let mut out = AffineCleanupOutput {
+        cleanup_sites: checker.cleanup_sites,
+        drop_glue_roots: checker.drop_glue_roots,
+        param_contracts: checker
+            .param_dispositions
+            .into_iter()
+            .enumerate()
+            .map(|(i, disposition)| ParamContractEntry {
+                param_index: i as u16,
+                disposition,
+                ptr_attrs: PointerParamAttrs::empty(),
+            })
+            .collect(),
+        first_error: checker.first_error,
+        ..AffineCleanupOutput::default()
+    };
+
+    let roots_snapshot = out.drop_glue_roots.clone();
+    for ty in roots_snapshot {
+        match checker.oracle.resolve_drop_glue(checker.pt, ty) {
+            Ok(drop_summary) => {
+                out.drop_memory_effect =
+                    join_memory_effect(out.drop_memory_effect, drop_summary.memory_effect);
+                out.drop_purity_tier =
+                    join_purity_tier(out.drop_purity_tier, drop_summary.purity_tier);
+                if !drop_summary.flags.contains(VerifyFlags::NO_FREE) {
+                    out.drop_clears_no_free = true;
+                }
+                if !drop_summary.flags.contains(VerifyFlags::NO_SYNC) {
+                    out.drop_clears_no_sync = true;
+                }
+                if !drop_summary.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND) {
+                    out.drop_clears_no_trap = true;
+                }
+                if !drop_summary.flags.contains(VerifyFlags::TERMINATES) {
+                    out.drop_clears_terminates = true;
+                }
+                if drop_summary.flags.contains(VerifyFlags::MAY_ABORT_OOM) {
+                    out.drop_may_abort_oom = true;
+                }
+                if drop_summary
+                    .flags
+                    .contains(VerifyFlags::HAS_TEXT_PROVENANCE)
+                {
+                    out.drop_has_text_provenance = true;
+                }
+                out.drop_footprints.extend(drop_summary.footprint);
+            }
+            Err(diag) => {
+                if !checker.oracle.suppress_diagnostics() {
+                    let span =
+                        SourceSpan::new(body.header.body_span.start, body.header.body_span.end);
+                    let missing = checker.pt.fcu.diags.emit(
+                        unit,
+                        file,
+                        span,
+                        Severity::Error,
+                        Some(diag_code::MISSING_CLEANUP),
+                        format!(
+                            "missing or invalid Drop cleanup obligation for type term {}",
+                            ty.0
+                        ),
+                    );
+                    if out.first_error.is_none() {
+                        out.first_error = Some(missing);
+                    }
+                } else if out.first_error.is_none() {
+                    out.first_error = Some(diag);
+                }
+            }
+        }
+    }
+
+    out
+}

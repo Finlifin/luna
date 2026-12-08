@@ -160,6 +160,21 @@ name = "comptime_runtime"
 version = "0.1.0"
 
 [[package]]
+name = "comptime_vm"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.9.4",
+ "body_ir",
+ "comptime_runtime",
+ "fcu",
+ "flurry_hash",
+ "parking_lot",
+ "rustc-hash",
+ "semantic_pool",
+ "smallvec",
+]
+
+[[package]]
 name = "concolor"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -314,6 +329,34 @@ dependencies = [
  "semantic_pool",
  "smallvec",
  "symbol",
+]
+
+[[package]]
+name = "fcu_iir"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.9.4",
+ "body_ir",
+ "comptime_runtime",
+ "fcu",
+ "flurry_hash",
+ "rustc-hash",
+ "semantic_pool",
+ "smallvec",
+]
+
+[[package]]
+name = "fcu_verify"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.9.4",
+ "body_ir",
+ "comptime_runtime",
+ "fcu",
+ "flurry_hash",
+ "rustc-hash",
+ "semantic_pool",
+ "smallvec",
 ]
 
 [[package]]

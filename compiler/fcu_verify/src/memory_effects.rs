@@ -1,0 +1,2312 @@
+//! Sub-Verifier 2 — Two-Graph Memory Effects, Reachability `&r T`, Contract Boundaries &
+//! `separated(param_i, param_j)` Alias-Disjointness (`04-downstream-no-package.md` §2.3,
+//! `docs/resource-management/memory-effects.md`, `docs/resource-management/reachability.md`).
+
+use body_ir::{
+    AtomicMemoryEffectKind, BodyFlags, BodyIrRef, CompactOutcomesRef, EffectAbi, ExprId, ExprView,
+    LocalIdx, MemSpecUnaryOp, MemoryRootKind, PatId, PatView,
+};
+use fcu::{
+    AnalUnit, ContractBoundary, DeclFlags, DeclId, DiagId, FileId, MemoryEffect, ModuleId,
+    PerThread, PurityTier, Severity, SourceSpan, StackBoundKind, TermId, VerifyFlags,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
+
+use crate::affine_cleanup::AffineCleanupOutput;
+use crate::codec::{
+    CallsiteBehaviorEntry, CallsiteBehaviorFlags, DepStrength, FootprintEntry, FootprintKind,
+    FootprintRootKind, ParamContractEntry, PointerParamAttrs, ReachSourceKind, ReachabilityEdge,
+    SeparatedPair, TextRegionEntry, diag_code, join_memory_effect, join_purity_tier,
+    join_stack_bound_kind,
+};
+use crate::provider::{
+    CalleeOracle, VerifyBodyProvider, extract_direct_callee_decl, type_is_enum, type_is_pointer,
+};
+
+/// Output produced by Sub-Verifier 2 (`memory_effects`).
+#[derive(Clone, Debug)]
+pub struct MemoryEffectOutput {
+    pub memory_effect: MemoryEffect,
+    pub purity_tier: PurityTier,
+    pub footprint: Vec<FootprintEntry>,
+    pub reachability: Vec<ReachabilityEdge>,
+    pub param_contracts: Vec<ParamContractEntry>,
+    pub separated_pairs: Vec<SeparatedPair>,
+    pub callsite_behaviors: Vec<CallsiteBehaviorEntry>,
+    pub callee_text_regions: Vec<TextRegionEntry>,
+    pub callee_max_stack_bytes: u32,
+    pub callee_stack_bound: StackBoundKind,
+    pub clears_terminates: bool,
+    pub clears_no_trap: bool,
+    pub clears_no_free: bool,
+    pub clears_no_sync: bool,
+    pub may_abort_oom: bool,
+    pub has_non_direct_effect: bool,
+    pub has_dynamic_call: bool,
+    pub has_callee_text_provenance: bool,
+    pub observed_effects: Vec<DeclId>,
+    pub first_error: Option<DiagId>,
+}
+
+impl Default for MemoryEffectOutput {
+    fn default() -> Self {
+        Self {
+            memory_effect: MemoryEffect::None,
+            purity_tier: PurityTier::P5,
+            footprint: Vec::new(),
+            reachability: Vec::new(),
+            param_contracts: Vec::new(),
+            separated_pairs: Vec::new(),
+            callsite_behaviors: Vec::new(),
+            callee_text_regions: Vec::new(),
+            callee_max_stack_bytes: 0,
+            callee_stack_bound: StackBoundKind::ExactBounded,
+            clears_terminates: false,
+            clears_no_trap: false,
+            clears_no_free: false,
+            clears_no_sync: false,
+            may_abort_oom: false,
+            has_non_direct_effect: false,
+            has_dynamic_call: false,
+            has_callee_text_provenance: false,
+            observed_effects: Vec::new(),
+            first_error: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ResourceNodeId(u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ResourceOrigin {
+    Param(u32),
+    EnvParam(u32),
+    Local(LocalIdx),
+    HeapAlloc(ExprId),
+    GlobalStatic(DeclId),
+    Constant,
+    RootRegion(MemoryRootKind),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AliveState {
+    Alive,
+    Dead { kill_expr: ExprId },
+}
+
+#[derive(Clone, Debug)]
+struct ResourceNode {
+    origin: ResourceOrigin,
+    alive: AliveState,
+    generation: u32,
+    layout_epoch: u32,
+    is_enum: bool,
+    contains: SmallVec<[ResourceNodeId; 4]>,
+}
+
+/// Dependency edge in $G_D$ carried by a pointer, view, or aggregate value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ViewDep {
+    node: ResourceNodeId,
+    generation: u32,
+    layout_epoch: u32,
+    field: u32,
+    strength: DepStrength,
+    origin_expr: ExprId,
+}
+
+type DepSet = SmallVec<[ViewDep; 4]>;
+
+fn insert_dep(set: &mut DepSet, dep: ViewDep) {
+    if !set.contains(&dep) {
+        set.push(dep);
+    }
+}
+
+fn union_deps(dst: &mut DepSet, src: &[ViewDep]) {
+    for &d in src {
+        insert_dep(dst, d);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TwoGraphState {
+    nodes: Vec<ResourceNode>,
+    /// Per-local dependency sets in $G_D$.
+    local_deps: Vec<DepSet>,
+    /// Lexical scope stack tracking locals declared in each block (for scope-exit kills).
+    scopes: Vec<SmallVec<[LocalIdx; 8]>>,
+    /// Maps `LocalIdx` -> its own `ResourceNodeId` in $G_R$.
+    local_nodes: Vec<ResourceNodeId>,
+    /// Maps static `DeclId` -> its `ResourceNodeId`.
+    static_nodes: FxHashMap<DeclId, ResourceNodeId>,
+    /// Fixed root region nodes (`MemoryRootKind`).
+    root_region_nodes: [ResourceNodeId; 6],
+    constant_node: ResourceNodeId,
+    diverged: bool,
+}
+
+impl TwoGraphState {
+    fn new(fcu: &fcu::Fcu, body: BodyIrRef<'_>) -> Self {
+        let mut nodes = Vec::new();
+        let alloc_node = |nodes: &mut Vec<ResourceNode>, origin: ResourceOrigin, is_enum: bool| {
+            let id = ResourceNodeId(nodes.len() as u32);
+            nodes.push(ResourceNode {
+                origin,
+                alive: AliveState::Alive,
+                generation: 0,
+                layout_epoch: 0,
+                is_enum,
+                contains: SmallVec::new(),
+            });
+            id
+        };
+
+        let constant_node = alloc_node(&mut nodes, ResourceOrigin::Constant, false);
+        let root_region_nodes = [
+            alloc_node(
+                &mut nodes,
+                ResourceOrigin::RootRegion(MemoryRootKind::Constant),
+                false,
+            ),
+            alloc_node(
+                &mut nodes,
+                ResourceOrigin::RootRegion(MemoryRootKind::Heap),
+                false,
+            ),
+            alloc_node(
+                &mut nodes,
+                ResourceOrigin::RootRegion(MemoryRootKind::Local),
+                false,
+            ),
+            alloc_node(
+                &mut nodes,
+                ResourceOrigin::RootRegion(MemoryRootKind::Global),
+                false,
+            ),
+            alloc_node(
+                &mut nodes,
+                ResourceOrigin::RootRegion(MemoryRootKind::Tls),
+                false,
+            ),
+            alloc_node(
+                &mut nodes,
+                ResourceOrigin::RootRegion(MemoryRootKind::External),
+                false,
+            ),
+        ];
+
+        let param_count = (body.header.param_count as usize).min(body.locals.len());
+        let env_count = body.header.env_param_count as usize;
+
+        let mut param_nodes = Vec::with_capacity(param_count);
+        for i in 0..param_count {
+            let is_enum = type_is_enum(fcu, body.locals[i].ty.core);
+            param_nodes.push(alloc_node(
+                &mut nodes,
+                ResourceOrigin::Param(i as u32),
+                is_enum,
+            ));
+        }
+
+        let mut env_param_nodes = Vec::with_capacity(env_count);
+        for i in 0..env_count {
+            env_param_nodes.push(alloc_node(
+                &mut nodes,
+                ResourceOrigin::EnvParam(i as u32),
+                false,
+            ));
+        }
+
+        let mut local_nodes = Vec::with_capacity(body.locals.len());
+        let mut local_deps = vec![DepSet::new(); body.locals.len()];
+        for (i, meta) in body.locals.iter().enumerate() {
+            let is_enum = type_is_enum(fcu, meta.ty.core);
+            let nid = alloc_node(
+                &mut nodes,
+                ResourceOrigin::Local(LocalIdx::new(i as u32)),
+                is_enum,
+            );
+            local_nodes.push(nid);
+            // Explicit parameters carry a dependency edge to their external `Param(i)` resource
+            // (for pointers, views, `str`, or aggregates containing pointers).
+            if i < param_count {
+                let pnode = param_nodes[i];
+                insert_dep(
+                    &mut local_deps[i],
+                    ViewDep {
+                        node: pnode,
+                        generation: 0,
+                        layout_epoch: 0,
+                        field: FootprintEntry::WHOLE_SLOT,
+                        strength: DepStrength::Alive,
+                        origin_expr: body.root,
+                    },
+                );
+            } else if i < param_count + env_count {
+                let enode = env_param_nodes[i - param_count];
+                insert_dep(
+                    &mut local_deps[i],
+                    ViewDep {
+                        node: enode,
+                        generation: 0,
+                        layout_epoch: 0,
+                        field: FootprintEntry::WHOLE_SLOT,
+                        strength: DepStrength::Alive,
+                        origin_expr: body.root,
+                    },
+                );
+            }
+        }
+
+        Self {
+            nodes,
+            local_deps,
+            scopes: vec![SmallVec::new()],
+            local_nodes,
+            static_nodes: FxHashMap::default(),
+            root_region_nodes,
+            constant_node,
+            diverged: false,
+        }
+    }
+
+    fn alloc_heap_node(&mut self, expr: ExprId) -> ResourceNodeId {
+        let id = ResourceNodeId(self.nodes.len() as u32);
+        self.nodes.push(ResourceNode {
+            origin: ResourceOrigin::HeapAlloc(expr),
+            alive: AliveState::Alive,
+            generation: 0,
+            layout_epoch: 0,
+            is_enum: false,
+            contains: SmallVec::new(),
+        });
+        id
+    }
+
+    fn get_or_alloc_static(&mut self, decl: DeclId) -> ResourceNodeId {
+        if let Some(&id) = self.static_nodes.get(&decl) {
+            return id;
+        }
+        let id = ResourceNodeId(self.nodes.len() as u32);
+        self.nodes.push(ResourceNode {
+            origin: ResourceOrigin::GlobalStatic(decl),
+            alive: AliveState::Alive,
+            generation: 0,
+            layout_epoch: 0,
+            is_enum: false,
+            contains: SmallVec::new(),
+        });
+        self.static_nodes.insert(decl, id);
+        id
+    }
+
+    fn kill_node(&mut self, id: ResourceNodeId, kill_expr: ExprId) {
+        let mut worklist = SmallVec::<[ResourceNodeId; 8]>::new();
+        worklist.push(id);
+        let mut visited = FxHashSet::default();
+        while let Some(cur) = worklist.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(node) = self.nodes.get_mut(cur.0 as usize) {
+                node.alive = AliveState::Dead { kill_expr };
+                node.generation = node.generation.wrapping_add(1);
+                for &child in &node.contains {
+                    worklist.push(child);
+                }
+            }
+        }
+    }
+
+    fn invalidate_layout(&mut self, id: ResourceNodeId) {
+        if let Some(node) = self.nodes.get_mut(id.0 as usize) {
+            node.layout_epoch = node.layout_epoch.wrapping_add(1);
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(SmallVec::new());
+    }
+
+    fn declare_local(&mut self, local: LocalIdx) {
+        if let Some(top) = self.scopes.last_mut() {
+            if !top.contains(&local) {
+                top.push(local);
+            }
+        }
+        if let Some(&nid) = self.local_nodes.get(local.index()) {
+            if let Some(node) = self.nodes.get_mut(nid.0 as usize) {
+                node.alive = AliveState::Alive;
+            }
+        }
+    }
+
+    fn exit_top_scope(&mut self, exit_expr: ExprId) {
+        let Some(frame) = self.scopes.pop() else {
+            return;
+        };
+        for &local in frame.iter().rev() {
+            if let Some(&nid) = self.local_nodes.get(local.index()) {
+                self.kill_node(nid, exit_expr);
+            }
+        }
+    }
+
+    fn join_from(&mut self, other: &Self) {
+        // Grow nodes if `other` allocated additional nodes (e.g. branch-local heap/static).
+        if other.nodes.len() > self.nodes.len() {
+            for node in &other.nodes[self.nodes.len()..] {
+                self.nodes.push(node.clone());
+            }
+        }
+        let n = self.nodes.len().min(other.nodes.len());
+        for i in 0..n {
+            if matches!(other.nodes[i].alive, AliveState::Dead { .. }) {
+                self.nodes[i].alive = other.nodes[i].alive;
+            }
+            self.nodes[i].generation = self.nodes[i].generation.max(other.nodes[i].generation);
+            self.nodes[i].layout_epoch =
+                self.nodes[i].layout_epoch.max(other.nodes[i].layout_epoch);
+        }
+        let l = self.local_deps.len().min(other.local_deps.len());
+        for i in 0..l {
+            union_deps(&mut self.local_deps[i], &other.local_deps[i]);
+        }
+    }
+}
+
+struct MemoryVerifier<'a, 'fcu> {
+    pt: &'a mut PerThread<'fcu>,
+    unit: AnalUnit,
+    file: FileId,
+    caller_module: ModuleId,
+    boundary: ContractBoundary,
+    body: BodyIrRef<'a>,
+    provider: &'a dyn VerifyBodyProvider,
+    oracle: &'a mut dyn CalleeOracle,
+    output: MemoryEffectOutput,
+    assumed_separated: FxHashSet<SeparatedPair>,
+    param_read: Vec<bool>,
+    param_written: Vec<bool>,
+    param_captured: Vec<bool>,
+}
+
+impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
+    fn emit_error(&mut self, expr: ExprId, code: u32, msg: impl Into<String>) -> DiagId {
+        let span = self.expr_span(expr);
+        let id = if self.oracle.suppress_diagnostics() {
+            DiagId(u32::MAX - 1)
+        } else {
+            self.pt
+                .fcu
+                .diags
+                .emit(self.unit, self.file, span, Severity::Error, Some(code), msg)
+        };
+        if self.output.first_error.is_none() {
+            self.output.first_error = Some(id);
+        }
+        id
+    }
+
+    fn expr_span(&self, expr: ExprId) -> SourceSpan {
+        if expr.is_some() && expr.index() < self.body.spans.len() {
+            let r = self.body.span(expr);
+            SourceSpan::new(r.start, r.end)
+        } else {
+            SourceSpan::new(
+                self.body.header.body_span.start,
+                self.body.header.body_span.end,
+            )
+        }
+    }
+
+    fn record_footprint(&mut self, entry: FootprintEntry) {
+        if !self.output.footprint.contains(&entry) {
+            self.output.footprint.push(entry);
+        }
+        match (entry.kind, entry.root_kind) {
+            (FootprintKind::System, _) => {
+                self.output.memory_effect = MemoryEffect::Unknown;
+                self.output.purity_tier = PurityTier::P0;
+                self.output.clears_no_sync = true;
+            }
+            (FootprintKind::Alloc, _) => {
+                self.output.memory_effect =
+                    join_memory_effect(self.output.memory_effect, MemoryEffect::Unknown);
+                self.output.purity_tier = join_purity_tier(self.output.purity_tier, PurityTier::P1);
+            }
+            (FootprintKind::Read, FootprintRootKind::Param) => {
+                if let Some(flag) = self.param_read.get_mut(entry.slot as usize) {
+                    *flag = true;
+                }
+                self.output.memory_effect =
+                    join_memory_effect(self.output.memory_effect, MemoryEffect::ArgMemRead);
+                self.output.purity_tier = join_purity_tier(self.output.purity_tier, PurityTier::P3);
+            }
+            (FootprintKind::Write | FootprintKind::Kill, FootprintRootKind::Param) => {
+                if let Some(flag) = self.param_written.get_mut(entry.slot as usize) {
+                    *flag = true;
+                }
+                self.output.memory_effect =
+                    join_memory_effect(self.output.memory_effect, MemoryEffect::ArgMemReadWrite);
+                self.output.purity_tier = join_purity_tier(self.output.purity_tier, PurityTier::P2);
+                if entry.kind == FootprintKind::Kill {
+                    self.output.clears_no_free = true;
+                }
+            }
+            (
+                FootprintKind::Read,
+                FootprintRootKind::GlobalStatic | FootprintRootKind::RootRegion,
+            ) => {
+                if entry.slot != MemoryRootKind::Constant as u32 {
+                    self.output.memory_effect =
+                        join_memory_effect(self.output.memory_effect, MemoryEffect::ReadOnly);
+                    self.output.purity_tier =
+                        join_purity_tier(self.output.purity_tier, PurityTier::P3);
+                }
+            }
+            (
+                FootprintKind::Write | FootprintKind::Kill,
+                FootprintRootKind::GlobalStatic | FootprintRootKind::RootRegion,
+            ) => {
+                self.output.memory_effect = MemoryEffect::Unknown;
+                self.output.purity_tier = PurityTier::P0;
+                if entry.kind == FootprintKind::Kill {
+                    self.output.clears_no_free = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_access_for_dep(&mut self, state: &TwoGraphState, dep: ViewDep, kind: FootprintKind) {
+        let Some(node) = state.nodes.get(dep.node.0 as usize) else {
+            return;
+        };
+        match node.origin {
+            ResourceOrigin::Param(idx) => {
+                self.record_footprint(FootprintEntry {
+                    kind,
+                    root_kind: FootprintRootKind::Param,
+                    slot: idx,
+                    field_or_target: dep.field,
+                });
+            }
+            ResourceOrigin::EnvParam(idx) => {
+                self.record_footprint(FootprintEntry {
+                    kind,
+                    root_kind: FootprintRootKind::EnvParam,
+                    slot: idx,
+                    field_or_target: dep.field,
+                });
+            }
+            ResourceOrigin::GlobalStatic(decl) => {
+                self.record_footprint(FootprintEntry {
+                    kind,
+                    root_kind: FootprintRootKind::GlobalStatic,
+                    slot: decl.0,
+                    field_or_target: dep.field,
+                });
+            }
+            ResourceOrigin::RootRegion(root) => {
+                self.record_footprint(FootprintEntry {
+                    kind,
+                    root_kind: FootprintRootKind::RootRegion,
+                    slot: root as u32,
+                    field_or_target: dep.field,
+                });
+            }
+            ResourceOrigin::Local(_) | ResourceOrigin::HeapAlloc(_) | ResourceOrigin::Constant => {
+                // Non-escaping private local storage / constant reads stay internal to the body!
+            }
+        }
+    }
+
+    fn check_dep_valid(&mut self, state: &TwoGraphState, dep: ViewDep, use_expr: ExprId) {
+        let Some(node) = state.nodes.get(dep.node.0 as usize) else {
+            return;
+        };
+        if let AliveState::Dead { kill_expr } = node.alive {
+            self.emit_error(
+                use_expr,
+                diag_code::USE_AFTER_KILL,
+                format!(
+                    "memory view (origin e{}) used after its target resource was killed at e{}",
+                    dep.origin_expr.0, kill_expr.0
+                ),
+            );
+            return;
+        }
+        if dep.generation != node.generation {
+            self.emit_error(
+                use_expr,
+                diag_code::USE_AFTER_KILL,
+                format!(
+                    "stale-generation memory view (origin e{}, gen {} != current gen {})",
+                    dep.origin_expr.0, dep.generation, node.generation
+                ),
+            );
+            return;
+        }
+        if dep.strength == DepStrength::LayoutStable && dep.layout_epoch != node.layout_epoch {
+            self.emit_error(
+                use_expr,
+                diag_code::LAYOUT_INVALIDATED,
+                format!(
+                    "variant payload view (origin e{}) invalidated by overwriting enclosing enum",
+                    dep.origin_expr.0
+                ),
+            );
+        }
+    }
+
+    fn verify_return_deps(&mut self, state: &TwoGraphState, deps: &[ViewDep], ret_expr: ExprId) {
+        for &dep in deps {
+            let Some(node) = state.nodes.get(dep.node.0 as usize) else {
+                continue;
+            };
+            if let ResourceOrigin::Local(l) = node.origin {
+                // Returning a pointer/view into this function's local storage is always
+                // `E7306 LocalAddressEscape` (whether via `return` or block tail after scope exit).
+                self.emit_error(
+                    ret_expr,
+                    diag_code::LOCAL_ADDRESS_ESCAPE,
+                    format!(
+                        "pointer or view to local storage %{} (origin e{}) escapes function scope",
+                        l.0, dep.origin_expr.0
+                    ),
+                );
+                continue;
+            }
+            self.check_dep_valid(state, dep, ret_expr);
+            let Some(node) = state.nodes.get(dep.node.0 as usize) else {
+                continue;
+            };
+            match node.origin {
+                ResourceOrigin::Local(_) => unreachable!("handled above"),
+                ResourceOrigin::Param(idx) => {
+                    if let Some(cap) = self.param_captured.get_mut(idx as usize) {
+                        *cap = true;
+                    }
+                    let edge = ReachabilityEdge {
+                        source_kind: ReachSourceKind::Param,
+                        strength: dep.strength,
+                        param_slot: idx,
+                        field_index: dep.field,
+                    };
+                    if !self.output.reachability.contains(&edge) {
+                        self.output.reachability.push(edge);
+                    }
+                }
+                ResourceOrigin::EnvParam(idx) => {
+                    let edge = ReachabilityEdge {
+                        source_kind: ReachSourceKind::EnvParam,
+                        strength: dep.strength,
+                        param_slot: idx,
+                        field_index: dep.field,
+                    };
+                    if !self.output.reachability.contains(&edge) {
+                        self.output.reachability.push(edge);
+                    }
+                }
+                ResourceOrigin::GlobalStatic(decl) => {
+                    let edge = ReachabilityEdge {
+                        source_kind: ReachSourceKind::Global,
+                        strength: dep.strength,
+                        param_slot: decl.0,
+                        field_index: dep.field,
+                    };
+                    if !self.output.reachability.contains(&edge) {
+                        self.output.reachability.push(edge);
+                    }
+                }
+                ResourceOrigin::Constant => {
+                    let edge = ReachabilityEdge {
+                        source_kind: ReachSourceKind::Constant,
+                        strength: DepStrength::Alive,
+                        param_slot: 0,
+                        field_index: FootprintEntry::WHOLE_SLOT,
+                    };
+                    if !self.output.reachability.contains(&edge) {
+                        self.output.reachability.push(edge);
+                    }
+                }
+                ResourceOrigin::HeapAlloc(_) | ResourceOrigin::RootRegion(MemoryRootKind::Heap) => {
+                    let edge = ReachabilityEdge {
+                        source_kind: ReachSourceKind::Heap,
+                        strength: dep.strength,
+                        param_slot: 0,
+                        field_index: dep.field,
+                    };
+                    if !self.output.reachability.contains(&edge) {
+                        self.output.reachability.push(edge);
+                    }
+                }
+                ResourceOrigin::RootRegion(_) => {}
+            }
+        }
+    }
+
+    fn eval_expr(&mut self, state: &mut TwoGraphState, expr: ExprId) -> DepSet {
+        if expr.is_none() || expr.index() >= self.body.node_count() || state.diverged {
+            return DepSet::new();
+        }
+        match self.body.expr_view(expr) {
+            // ── Literals & Constants ────────────────────────────────────────
+            ExprView::LitStr(_) => {
+                let mut deps = DepSet::new();
+                insert_dep(
+                    &mut deps,
+                    ViewDep {
+                        node: state.constant_node,
+                        generation: 0,
+                        layout_epoch: 0,
+                        field: FootprintEntry::WHOLE_SLOT,
+                        strength: DepStrength::Alive,
+                        origin_expr: expr,
+                    },
+                );
+                deps
+            }
+            ExprView::Unit
+            | ExprView::LitBool(_)
+            | ExprView::LitChar(_)
+            | ExprView::LitF16(_)
+            | ExprView::LitBf16(_)
+            | ExprView::LitF32(_)
+            | ExprView::LitF64(_)
+            | ExprView::LitI64(_)
+            | ExprView::LitU64(_)
+            | ExprView::LitSym(_)
+            | ExprView::LitTerm(_)
+            | ExprView::LitPendingNum { .. }
+            | ExprView::Function(_)
+            | ExprView::TypeValue(_)
+            | ExprView::ComptimeValue(_)
+            | ExprView::StagedValue(_)
+            | ExprView::OptionalAbsent
+            | ExprView::VariantUnit { .. }
+            | ExprView::FunctionInstance { .. }
+            | ExprView::TraitMethod { .. }
+            | ExprView::AssociatedValue { .. }
+            | ExprView::MemoryViewEmpty
+            | ExprView::Unknown(_, _) => DepSet::new(),
+
+            ExprView::MemoryViewRoot(root) => {
+                let mut deps = DepSet::new();
+                let nid = state.root_region_nodes[root as usize];
+                insert_dep(
+                    &mut deps,
+                    ViewDep {
+                        node: nid,
+                        generation: state.nodes[nid.0 as usize].generation,
+                        layout_epoch: state.nodes[nid.0 as usize].layout_epoch,
+                        field: FootprintEntry::WHOLE_SLOT,
+                        strength: DepStrength::Alive,
+                        origin_expr: expr,
+                    },
+                );
+                deps
+            }
+
+            // ── Locals ──────────────────────────────────────────────────────
+            ExprView::Local(local) => state
+                .local_deps
+                .get(local.index())
+                .cloned()
+                .unwrap_or_default(),
+
+            // ── Control flow & blocks ───────────────────────────────────────
+            ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
+                state.push_scope();
+                for stmt in statements.iter() {
+                    self.eval_expr(state, stmt);
+                    if state.diverged {
+                        break;
+                    }
+                }
+                let res = if !state.diverged && result.is_some() {
+                    self.eval_expr(state, result)
+                } else {
+                    DepSet::new()
+                };
+                state.exit_top_scope(expr);
+                res
+            }
+
+            ExprView::Let { binding, value } => {
+                let val_deps = self.eval_expr(state, value);
+                if !state.diverged {
+                    state.declare_local(binding);
+                    if let Some(slot) = state.local_deps.get_mut(binding.index()) {
+                        *slot = val_deps;
+                    }
+                }
+                DepSet::new()
+            }
+
+            ExprView::LetPattern {
+                pattern,
+                value,
+                guard,
+                otherwise,
+            } => {
+                let scrutinee_deps = self.eval_expr(state, value);
+                let scrutinee_node = self.resolve_expr_local_node(state, value);
+                if state.diverged {
+                    return DepSet::new();
+                }
+                let mut otherwise_state = state.clone();
+                self.bind_pattern_deps(state, pattern, &scrutinee_deps, scrutinee_node, expr);
+                if guard.is_some() {
+                    self.eval_expr(state, guard);
+                }
+                if otherwise.is_some() {
+                    self.eval_expr(&mut otherwise_state, otherwise);
+                    if !otherwise_state.diverged {
+                        state.join_from(&otherwise_state);
+                    }
+                }
+                DepSet::new()
+            }
+
+            ExprView::AssignLocal { root, value } => {
+                let val_deps = self.eval_expr(state, value);
+                if !state.diverged {
+                    // Whole-enum overwrite invalidates all prior `LayoutStable` payload views!
+                    if let Some(&nid) = state.local_nodes.get(root.index()) {
+                        if state.nodes[nid.0 as usize].is_enum {
+                            state.invalidate_layout(nid);
+                        }
+                    }
+                    if let Some(slot) = state.local_deps.get_mut(root.index()) {
+                        *slot = val_deps;
+                    }
+                }
+                DepSet::new()
+            }
+
+            ExprView::AssignPlace { place, value } => {
+                let val_deps = self.eval_expr(state, value);
+                if !state.diverged {
+                    if let Some(slot) = state.local_deps.get_mut(place.root.index()) {
+                        union_deps(slot, &val_deps);
+                    }
+                }
+                DepSet::new()
+            }
+
+            ExprView::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                self.eval_expr(state, condition);
+                if state.diverged {
+                    return DepSet::new();
+                }
+                let mut then_state = state.clone();
+                let mut else_state = state.clone();
+                let then_deps = self.eval_expr(&mut then_state, then_branch);
+                let else_deps = if else_branch.is_some() {
+                    self.eval_expr(&mut else_state, else_branch)
+                } else {
+                    DepSet::new()
+                };
+                match (then_state.diverged, else_state.diverged) {
+                    (true, true) => {
+                        state.diverged = true;
+                        DepSet::new()
+                    }
+                    (true, false) => {
+                        *state = else_state;
+                        else_deps
+                    }
+                    (false, true) => {
+                        *state = then_state;
+                        then_deps
+                    }
+                    (false, false) => {
+                        *state = then_state;
+                        state.join_from(&else_state);
+                        let mut out = then_deps;
+                        union_deps(&mut out, &else_deps);
+                        out
+                    }
+                }
+            }
+
+            ExprView::Match {
+                value, arms_raw, ..
+            } => {
+                let scrutinee_deps = self.eval_expr(state, value);
+                let scrutinee_node = self.resolve_expr_local_node(state, value);
+                if state.diverged {
+                    return DepSet::new();
+                }
+                let arms: Vec<_> = ExprView::match_arms(arms_raw).collect();
+                let base = state.clone();
+                let mut merged_state: Option<TwoGraphState> = None;
+                let mut merged_deps = DepSet::new();
+
+                for arm in arms {
+                    let mut arm_state = base.clone();
+                    arm_state.push_scope();
+                    self.bind_pattern_deps(
+                        &mut arm_state,
+                        arm.pattern,
+                        &scrutinee_deps,
+                        scrutinee_node,
+                        expr,
+                    );
+                    if arm.guard.is_some() {
+                        self.eval_expr(&mut arm_state, arm.guard);
+                    }
+                    let arm_deps = self.eval_expr(&mut arm_state, arm.body);
+                    arm_state.exit_top_scope(arm.body);
+                    if !arm_state.diverged {
+                        union_deps(&mut merged_deps, &arm_deps);
+                        if let Some(ref mut acc) = merged_state {
+                            acc.join_from(&arm_state);
+                        } else {
+                            merged_state = Some(arm_state);
+                        }
+                    }
+                }
+
+                if let Some(s) = merged_state {
+                    *state = s;
+                } else {
+                    state.diverged = true;
+                }
+                merged_deps
+            }
+
+            ExprView::Loop { body, .. } => {
+                // Bounded 2-round abstract pass over loop body so loop-carried kills & writes
+                // propagate across iterations without diverging.
+                let mut loop_state = state.clone();
+                for _ in 0..2 {
+                    let mut iter_state = loop_state.clone();
+                    iter_state.push_scope();
+                    self.eval_expr(&mut iter_state, body);
+                    iter_state.exit_top_scope(body);
+                    loop_state.join_from(&iter_state);
+                }
+                state.join_from(&loop_state);
+                DepSet::new()
+            }
+
+            ExprView::Break(_) | ExprView::Continue(_) => {
+                state.diverged = true;
+                DepSet::new()
+            }
+
+            ExprView::Return(val) => {
+                let ret_deps = self.eval_expr(state, val);
+                if !state.diverged {
+                    self.verify_return_deps(state, &ret_deps, expr);
+                }
+                state.diverged = true;
+                DepSet::new()
+            }
+
+            ExprView::Discard(inner) => {
+                self.eval_expr(state, inner);
+                DepSet::new()
+            }
+
+            ExprView::UnsafeScope(inner) => self.eval_expr(state, inner),
+
+            // ── Runtime Pointers (Two-Graph Core Operations) ────────────────
+            ExprView::AddressOf(target) => {
+                // Distinguish taking address of a local slot (`Local(l)` / `Field(Local(l), f)`)
+                // vs taking address of a variant payload bound via `LayoutStable`.
+                if let Some((local, field_opt)) = self.resolve_root_local(target) {
+                    // Check if `local` itself is a `LayoutStable` enum payload binding!
+                    if let Some(existing) = state.local_deps.get(local.index()) {
+                        let layout_deps: DepSet = existing
+                            .iter()
+                            .copied()
+                            .filter(|d| d.strength == DepStrength::LayoutStable)
+                            .collect();
+                        if !layout_deps.is_empty() {
+                            return layout_deps;
+                        }
+                    }
+                    let nid = state.local_nodes[local.index()];
+                    let node = &state.nodes[nid.0 as usize];
+                    let mut out = DepSet::new();
+                    insert_dep(
+                        &mut out,
+                        ViewDep {
+                            node: nid,
+                            generation: node.generation,
+                            layout_epoch: node.layout_epoch,
+                            field: field_opt.unwrap_or(FootprintEntry::WHOLE_SLOT),
+                            strength: DepStrength::Alive,
+                            origin_expr: expr,
+                        },
+                    );
+                    out
+                } else {
+                    self.eval_expr(state, target)
+                }
+            }
+
+            ExprView::ConstAddress { value, .. } => {
+                self.eval_expr(state, value);
+                let mut out = DepSet::new();
+                insert_dep(
+                    &mut out,
+                    ViewDep {
+                        node: state.constant_node,
+                        generation: 0,
+                        layout_epoch: 0,
+                        field: FootprintEntry::WHOLE_SLOT,
+                        strength: DepStrength::Alive,
+                        origin_expr: expr,
+                    },
+                );
+                out
+            }
+
+            ExprView::StaticAddress(decl) => {
+                if let Some(st) = self.pt.fcu.decls.statics.get(decl.0) {
+                    if st.volatile {
+                        self.output.clears_no_sync = true;
+                    }
+                }
+                if let Some(meta) = self.provider.resolve_meta(self.pt.fcu, decl) {
+                    if meta.flags.contains(DeclFlags::VOLATILE) {
+                        self.output.clears_no_sync = true;
+                    }
+                }
+                let nid = state.get_or_alloc_static(decl);
+                let node = &state.nodes[nid.0 as usize];
+                let mut out = DepSet::new();
+                insert_dep(
+                    &mut out,
+                    ViewDep {
+                        node: nid,
+                        generation: node.generation,
+                        layout_epoch: node.layout_epoch,
+                        field: FootprintEntry::WHOLE_SLOT,
+                        strength: DepStrength::Alive,
+                        origin_expr: expr,
+                    },
+                );
+                out
+            }
+
+            ExprView::ReadPtr(pointer) => {
+                let ptr_deps = self.eval_expr(state, pointer);
+                for &dep in &ptr_deps {
+                    self.check_dep_valid(state, dep, expr);
+                    self.record_access_for_dep(state, dep, FootprintKind::Read);
+                }
+                // Reading a scalar value detaches provenance; reading a pointer-typed field
+                // conservatively preserves target deps if result type is a pointer/view.
+                let res_ty = self.body.ty(expr).core;
+                if type_is_pointer(self.pt.fcu, res_ty) || res_ty == TermId::STR {
+                    ptr_deps
+                } else {
+                    DepSet::new()
+                }
+            }
+
+            ExprView::WritePtr { pointer, value } => {
+                let ptr_deps = self.eval_expr(state, pointer);
+                let val_deps = self.eval_expr(state, value);
+                for &dep in &ptr_deps {
+                    self.check_dep_valid(state, dep, expr);
+                    self.record_access_for_dep(state, dep, FootprintKind::Write);
+                    let node_info = state
+                        .nodes
+                        .get(dep.node.0 as usize)
+                        .map(|n| (n.is_enum, !matches!(n.origin, ResourceOrigin::Local(_))));
+                    if let Some((is_enum, target_is_external)) = node_info {
+                        if is_enum {
+                            state.invalidate_layout(dep.node);
+                        }
+                        if target_is_external {
+                            for &vdep in &val_deps {
+                                if let Some(vnode) = state.nodes.get(vdep.node.0 as usize) {
+                                    if let ResourceOrigin::Local(l) = vnode.origin {
+                                        self.emit_error(
+                                            expr,
+                                            diag_code::LOCAL_ADDRESS_ESCAPE,
+                                            format!(
+                                                "writing address of local %{} into external storage escapes scope",
+                                                l.0
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                DepSet::new()
+            }
+
+            ExprView::PtrField { pointer, index, .. }
+            | ExprView::PtrAnonField { pointer, index, .. } => {
+                let mut ptr_deps = self.eval_expr(state, pointer);
+                for d in &mut ptr_deps {
+                    d.field = index;
+                }
+                ptr_deps
+            }
+
+            // ── Spec-layer Memory Operations & Disjointness ─────────────────
+            ExprView::MemSpecUnary { op, operand } => {
+                let deps = self.eval_expr(state, operand);
+                match op {
+                    MemSpecUnaryOp::CellView
+                    | MemSpecUnaryOp::StrView
+                    | MemSpecUnaryOp::AddrPtr => deps,
+                }
+            }
+
+            ExprView::MemRefCellView { target, range } => {
+                let deps = self.eval_expr(state, target);
+                self.eval_expr(state, range);
+                deps
+            }
+
+            ExprView::MemViewUnion(views) => {
+                let mut out = DepSet::new();
+                for v in views.iter() {
+                    let d = self.eval_expr(state, v);
+                    union_deps(&mut out, &d);
+                }
+                out
+            }
+
+            ExprView::MemEffectAtomic { kind, view, target } => {
+                let view_deps = if view.is_some() {
+                    self.eval_expr(state, view)
+                } else {
+                    DepSet::new()
+                };
+                let target_deps = if target.is_some() {
+                    self.eval_expr(state, target)
+                } else {
+                    DepSet::new()
+                };
+                self.apply_atomic_mem_effect(state, kind, &view_deps, &target_deps, expr);
+                DepSet::new()
+            }
+
+            ExprView::MemEffectJoin(left, right) => {
+                self.eval_expr(state, left);
+                self.eval_expr(state, right);
+                DepSet::new()
+            }
+
+            ExprView::MemSeparated(left, right) => {
+                let l_deps = self.eval_expr(state, left);
+                let r_deps = self.eval_expr(state, right);
+                self.verify_separated(state, &l_deps, &r_deps, expr);
+                DepSet::new()
+            }
+
+            ExprView::AssertReachability { value, targets } => {
+                let val_deps = self.eval_expr(state, value);
+                let mut allowed = DepSet::new();
+                for t in targets.iter() {
+                    let td = self.eval_expr(state, t);
+                    union_deps(&mut allowed, &td);
+                }
+                for &vd in &val_deps {
+                    let covered = allowed.iter().any(|ad| ad.node == vd.node);
+                    if !covered {
+                        self.emit_error(
+                            expr,
+                            diag_code::LOCAL_REACHABILITY_VIOLATION,
+                            format!(
+                                "value dependency (origin e{}) is not covered by declared `&r T` reachability targets",
+                                vd.origin_expr.0
+                            ),
+                        );
+                    }
+                }
+                val_deps
+            }
+
+            // ── Calls, Dynamic Dispatch, Intrinsics & Algebraic Effects ─────
+            ExprView::Call {
+                callee,
+                arguments,
+                env_arguments,
+                ..
+            } => {
+                let mut arg_deps: SmallVec<[DepSet; 6]> = SmallVec::new();
+                for arg in arguments.iter() {
+                    arg_deps.push(self.eval_expr(state, arg.value));
+                }
+                for e in env_arguments.iter() {
+                    self.eval_expr(state, e);
+                }
+                self.eval_call(state, expr, callee, &arg_deps)
+            }
+
+            ExprView::CallSimple { callee, arguments } => {
+                let mut arg_deps: SmallVec<[DepSet; 6]> = SmallVec::new();
+                for arg in arguments.iter() {
+                    arg_deps.push(self.eval_expr(state, arg));
+                }
+                self.eval_call(state, expr, callee, &arg_deps)
+            }
+
+            ExprView::DynCall {
+                receiver,
+                member,
+                arguments,
+                ..
+            } => {
+                self.eval_expr(state, receiver);
+                for arg in arguments.iter() {
+                    self.eval_expr(state, arg.value);
+                }
+                self.output.has_dynamic_call = true;
+                self.output.clears_terminates = true;
+                self.output.callee_stack_bound = StackBoundKind::Unbounded;
+                self.output.memory_effect = MemoryEffect::Unknown;
+                self.output.purity_tier = PurityTier::P0;
+                self.output.callsite_behaviors.push(CallsiteBehaviorEntry {
+                    expr_id: expr.0,
+                    flags: CallsiteBehaviorFlags::INDIRECT_OR_DYN,
+                    target_id: member.0,
+                });
+                DepSet::new()
+            }
+
+            ExprView::Intrinsic {
+                family,
+                variant,
+                binding,
+                inputs,
+            } => {
+                for inp in inputs.iter() {
+                    self.eval_expr(state, inp);
+                }
+                if self.provider.is_system_intrinsic(family, variant, binding) {
+                    self.record_footprint(FootprintEntry {
+                        kind: FootprintKind::System,
+                        root_kind: FootprintRootKind::RootRegion,
+                        slot: MemoryRootKind::External as u32,
+                        field_or_target: FootprintEntry::WHOLE_SLOT,
+                    });
+                }
+                if self.provider.is_alloc_intrinsic(family, variant, binding) {
+                    let heap_id = state.alloc_heap_node(expr);
+                    self.record_footprint(FootprintEntry {
+                        kind: FootprintKind::Alloc,
+                        root_kind: FootprintRootKind::RootRegion,
+                        slot: MemoryRootKind::Heap as u32,
+                        field_or_target: FootprintEntry::WHOLE_SLOT,
+                    });
+                    let mut out = DepSet::new();
+                    insert_dep(
+                        &mut out,
+                        ViewDep {
+                            node: heap_id,
+                            generation: 0,
+                            layout_epoch: 0,
+                            field: FootprintEntry::WHOLE_SLOT,
+                            strength: DepStrength::Alive,
+                            origin_expr: expr,
+                        },
+                    );
+                    return out;
+                }
+                if self.provider.is_free_intrinsic(family, variant, binding) {
+                    self.output.clears_no_free = true;
+                }
+                if self.provider.is_sync_intrinsic(family, variant, binding) {
+                    self.output.clears_no_sync = true;
+                }
+                if self
+                    .provider
+                    .is_abort_or_trap_intrinsic(family, variant, binding)
+                {
+                    self.output.clears_no_trap = true;
+                }
+                DepSet::new()
+            }
+
+            ExprView::EffectRequest {
+                operation,
+                abi,
+                arguments,
+                ..
+            } => {
+                for a in arguments.iter() {
+                    self.eval_expr(state, a);
+                }
+                if !self
+                    .output
+                    .observed_effects
+                    .contains(&operation.declaration)
+                {
+                    self.output.observed_effects.push(operation.declaration);
+                }
+                let mut cflags = CallsiteBehaviorFlags::empty();
+                match abi {
+                    EffectAbi::Direct | EffectAbi::DirectPassing => {
+                        cflags |= CallsiteBehaviorFlags::DIRECT_EFFECT;
+                    }
+                    EffectAbi::Capturing | EffectAbi::Async => {
+                        cflags |= CallsiteBehaviorFlags::NON_DIRECT_EFFECT;
+                        self.output.has_non_direct_effect = true;
+                        self.output.callee_stack_bound = StackBoundKind::Unbounded;
+                    }
+                }
+                self.output.callsite_behaviors.push(CallsiteBehaviorEntry {
+                    expr_id: expr.0,
+                    flags: cflags,
+                    target_id: operation.declaration.0,
+                });
+                DepSet::new()
+            }
+
+            ExprView::EffectHandle {
+                computation,
+                handlers,
+                ..
+            } => {
+                let res = self.eval_expr(state, computation);
+                for h in handlers.iter() {
+                    if matches!(h.abi, EffectAbi::Capturing | EffectAbi::Async) {
+                        self.output.has_non_direct_effect = true;
+                    }
+                    for arm in h.arms() {
+                        let mut arm_state = state.clone();
+                        if arm.guard.is_some() {
+                            self.eval_expr(&mut arm_state, arm.guard);
+                        }
+                        self.eval_expr(&mut arm_state, arm.body);
+                    }
+                }
+                res
+            }
+
+            ExprView::EffectComputation { body, .. } => {
+                let mut inner = state.clone();
+                self.eval_expr(&mut inner, body)
+            }
+
+            ExprView::EffectRun { computation, .. }
+            | ExprView::EffectResume(computation)
+            | ExprView::OptionalPresent(computation)
+            | ExprView::ErrorConvert {
+                value: computation, ..
+            } => self.eval_expr(state, computation),
+
+            // ── Aggregates & Field Projections ──────────────────────────────
+            ExprView::Tuple(items)
+            | ExprView::Array(items)
+            | ExprView::TypeList(items)
+            | ExprView::AnonRecord(items) => {
+                let mut out = DepSet::new();
+                for it in items.iter() {
+                    let d = self.eval_expr(state, it);
+                    union_deps(&mut out, &d);
+                }
+                out
+            }
+
+            ExprView::Record { fields, .. } | ExprView::Variant { fields, .. } => {
+                let mut out = DepSet::new();
+                for f in fields.iter() {
+                    let d = self.eval_expr(state, f);
+                    union_deps(&mut out, &d);
+                }
+                out
+            }
+
+            ExprView::Object(entries) => {
+                let mut out = DepSet::new();
+                for e in entries.iter() {
+                    let d = self.eval_expr(state, e.value);
+                    union_deps(&mut out, &d);
+                }
+                out
+            }
+
+            ExprView::Field { value, index, .. } | ExprView::AnonField { value, index, .. } => {
+                let mut deps = self.eval_expr(state, value);
+                for d in &mut deps {
+                    if d.field == FootprintEntry::WHOLE_SLOT {
+                        d.field = index;
+                    }
+                }
+                deps
+            }
+
+            ExprView::NamedField { value, .. } => self.eval_expr(state, value),
+
+            ExprView::Closure { body, captures, .. } => {
+                let mut cap_deps = DepSet::new();
+                for cap in captures.iter() {
+                    let d = self.eval_expr(state, cap.initializer);
+                    union_deps(&mut cap_deps, &d);
+                }
+                let mut closure_state = state.clone();
+                self.eval_expr(&mut closure_state, body);
+                cap_deps
+            }
+
+            // ── Arithmetic, Logic, BitVec & Misc ────────────────────────────
+            ExprView::IntNeg(e)
+            | ExprView::FloatNeg(e)
+            | ExprView::Not(e)
+            | ExprView::UnaryConv { operand: e, .. }
+            | ExprView::BitSlice { value: e, .. }
+            | ExprView::TextQuery { subject: e, .. }
+            | ExprView::DynCast { value: e, .. }
+            | ExprView::Predicate { condition: e, .. } => {
+                self.eval_expr(state, e);
+                DepSet::new()
+            }
+
+            ExprView::IntBinary { left, right, .. }
+            | ExprView::FloatBinary { left, right, .. }
+            | ExprView::ScalarEq(left, right)
+            | ExprView::TemplateEq(left, right)
+            | ExprView::ScalarLe(left, right)
+            | ExprView::ScalarLt(left, right)
+            | ExprView::ScalarGt(left, right)
+            | ExprView::ScalarGe(left, right)
+            | ExprView::BitEq(left, right)
+            | ExprView::And(left, right)
+            | ExprView::Or(left, right)
+            | ExprView::BitIndex(left, right)
+            | ExprView::BitConcat(left, right) => {
+                self.eval_expr(state, left);
+                self.eval_expr(state, right);
+                DepSet::new()
+            }
+
+            ExprView::BitWindow { value, start, end } => {
+                self.eval_expr(state, value);
+                self.eval_expr(state, start);
+                self.eval_expr(state, end);
+                DepSet::new()
+            }
+
+            ExprView::BitAssign { value, .. } => {
+                self.eval_expr(state, value);
+                DepSet::new()
+            }
+
+            ExprView::BitUpdate { value, .. } => {
+                self.eval_expr(state, value);
+                DepSet::new()
+            }
+
+            ExprView::BitWritePtr { pointer, value, .. } => {
+                let ptr_deps = self.eval_expr(state, pointer);
+                self.eval_expr(state, value);
+                for &dep in &ptr_deps {
+                    self.check_dep_valid(state, dep, expr);
+                    self.record_access_for_dep(state, dep, FootprintKind::Write);
+                }
+                DepSet::new()
+            }
+
+            _ => DepSet::new(),
+        }
+    }
+
+    fn apply_atomic_mem_effect(
+        &mut self,
+        state: &mut TwoGraphState,
+        kind: AtomicMemoryEffectKind,
+        view_deps: &[ViewDep],
+        target_deps: &[ViewDep],
+        expr: ExprId,
+    ) {
+        match kind {
+            AtomicMemoryEffectKind::Empty => {}
+            AtomicMemoryEffectKind::System => {
+                self.record_footprint(FootprintEntry {
+                    kind: FootprintKind::System,
+                    root_kind: FootprintRootKind::RootRegion,
+                    slot: MemoryRootKind::External as u32,
+                    field_or_target: FootprintEntry::WHOLE_SLOT,
+                });
+            }
+            AtomicMemoryEffectKind::Read => {
+                for &dep in view_deps {
+                    self.check_dep_valid(state, dep, expr);
+                    self.record_access_for_dep(state, dep, FootprintKind::Read);
+                }
+            }
+            AtomicMemoryEffectKind::Write => {
+                for &dep in view_deps {
+                    self.check_dep_valid(state, dep, expr);
+                    self.record_access_for_dep(state, dep, FootprintKind::Write);
+                    let is_enum = state
+                        .nodes
+                        .get(dep.node.0 as usize)
+                        .is_some_and(|n| n.is_enum);
+                    if is_enum {
+                        state.invalidate_layout(dep.node);
+                    }
+                }
+            }
+            AtomicMemoryEffectKind::Kill => {
+                for &dep in view_deps {
+                    self.check_dep_valid(state, dep, expr);
+                    self.record_access_for_dep(state, dep, FootprintKind::Kill);
+                    state.kill_node(dep.node, expr);
+                }
+            }
+            AtomicMemoryEffectKind::Move => {
+                for &dep in view_deps {
+                    self.record_access_for_dep(state, dep, FootprintKind::Move);
+                }
+            }
+            AtomicMemoryEffectKind::Connect => {
+                for &src in view_deps {
+                    for &dst in target_deps {
+                        if let Some(snode) = state.nodes.get(src.node.0 as usize) {
+                            if let ResourceOrigin::Param(s_idx) = snode.origin {
+                                let dst_slot =
+                                    match state.nodes.get(dst.node.0 as usize).map(|n| n.origin) {
+                                        Some(ResourceOrigin::Param(d_idx)) => d_idx,
+                                        _ => FootprintEntry::WHOLE_SLOT,
+                                    };
+                                self.record_footprint(FootprintEntry {
+                                    kind: FootprintKind::Connect,
+                                    root_kind: FootprintRootKind::Param,
+                                    slot: s_idx,
+                                    field_or_target: dst_slot,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn eval_call(
+        &mut self,
+        state: &mut TwoGraphState,
+        call_expr: ExprId,
+        callee_expr: ExprId,
+        arg_deps: &[DepSet],
+    ) -> DepSet {
+        let Some(callee_decl) = extract_direct_callee_decl(self.body, callee_expr) else {
+            // Indirect / closure function-value call: conservative behavior!
+            self.eval_expr(state, callee_expr);
+            self.output.has_dynamic_call = true;
+            self.output.clears_terminates = true;
+            self.output.clears_no_trap = true;
+            self.output.callee_stack_bound = StackBoundKind::Unbounded;
+            self.output.memory_effect = MemoryEffect::Unknown;
+            self.output.purity_tier = PurityTier::P0;
+            self.output.callsite_behaviors.push(CallsiteBehaviorEntry {
+                expr_id: call_expr.0,
+                flags: CallsiteBehaviorFlags::INDIRECT_OR_DYN,
+                target_id: u32::MAX,
+            });
+            return DepSet::new();
+        };
+
+        // Check if calling `runtime_abort` (DefaultAllocator OOM path).
+        if self.pt.fcu.protocols.runtime_abort_fn == Some(callee_decl) {
+            self.output.may_abort_oom = true;
+            self.output.clears_no_trap = true;
+        }
+
+        let contract = match self
+            .oracle
+            .resolve_callee(self.pt, self.caller_module, callee_decl)
+        {
+            Ok(c) => c,
+            Err(diag) => {
+                if self.output.first_error.is_none() {
+                    self.output.first_error = Some(diag);
+                }
+                self.output.clears_no_trap = true;
+                return DepSet::new();
+            }
+        };
+
+        // Propagate callee flags, purity, stack bound, and text provenance.
+        if !contract.flags.contains(VerifyFlags::TERMINATES) {
+            self.output.clears_terminates = true;
+        }
+        if !contract.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND) {
+            self.output.clears_no_trap = true;
+        }
+        if !contract.flags.contains(VerifyFlags::NO_FREE) {
+            self.output.clears_no_free = true;
+        }
+        if !contract.flags.contains(VerifyFlags::NO_SYNC) {
+            self.output.clears_no_sync = true;
+        }
+        if contract.flags.contains(VerifyFlags::MAY_ABORT_OOM) {
+            self.output.may_abort_oom = true;
+        }
+        if contract.flags.contains(VerifyFlags::HAS_NON_DIRECT_EFFECT) {
+            self.output.has_non_direct_effect = true;
+        }
+        if contract.flags.contains(VerifyFlags::HAS_DYNAMIC_CALL) {
+            self.output.has_dynamic_call = true;
+        }
+        if contract.flags.contains(VerifyFlags::HAS_TEXT_PROVENANCE) {
+            self.output.has_callee_text_provenance = true;
+            self.output
+                .callee_text_regions
+                .extend(contract.text_regions.iter().copied());
+        }
+
+        self.output.callee_stack_bound =
+            join_stack_bound_kind(self.output.callee_stack_bound, contract.stack_bound_kind);
+        self.output.callee_max_stack_bytes =
+            self.output.callee_max_stack_bytes.max(contract.stack_bytes);
+
+        // Record certified per-callsite behavior flags.
+        let mut cflags = CallsiteBehaviorFlags::empty();
+        if contract.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND) {
+            cflags |= CallsiteBehaviorFlags::NO_UNWIND;
+        }
+        if contract.flags.contains(VerifyFlags::TERMINATES) {
+            cflags |= CallsiteBehaviorFlags::WILL_RETURN;
+        }
+        if matches!(
+            contract.memory_effect,
+            MemoryEffect::None | MemoryEffect::ArgMemRead | MemoryEffect::ReadOnly
+        ) {
+            cflags |= CallsiteBehaviorFlags::READ_ONLY;
+        }
+        if contract.flags.contains(VerifyFlags::NO_FREE) {
+            cflags |= CallsiteBehaviorFlags::NO_FREE;
+        }
+        if contract.flags.contains(VerifyFlags::NO_SYNC) {
+            cflags |= CallsiteBehaviorFlags::NO_SYNC;
+        }
+        self.output.callsite_behaviors.push(CallsiteBehaviorEntry {
+            expr_id: call_expr.0,
+            flags: cflags,
+            target_id: callee_decl.0,
+        });
+
+        // Relocate callee footprints from `Param(k)` to caller's actual argument `ViewDep`s!
+        let mut relocated_any_param_only = false;
+        for fp in &contract.footprint {
+            match fp.root_kind {
+                FootprintRootKind::Param => {
+                    relocated_any_param_only = true;
+                    if let Some(actuals) = arg_deps.get(fp.slot as usize) {
+                        for &adep in actuals {
+                            self.check_dep_valid(state, adep, call_expr);
+                            self.record_access_for_dep(state, adep, fp.kind);
+                            if fp.kind == FootprintKind::Kill {
+                                state.kill_node(adep.node, call_expr);
+                            } else if fp.kind == FootprintKind::Write {
+                                let is_enum = state
+                                    .nodes
+                                    .get(adep.node.0 as usize)
+                                    .is_some_and(|n| n.is_enum);
+                                if is_enum {
+                                    state.invalidate_layout(adep.node);
+                                }
+                            }
+                        }
+                    }
+                }
+                FootprintRootKind::RootRegion
+                | FootprintRootKind::GlobalStatic
+                | FootprintRootKind::EnvParam
+                | FootprintRootKind::ReturnSlot => {
+                    self.record_footprint(*fp);
+                }
+            }
+        }
+
+        // If callee has non-param-only memory effect (or no explicit footprint entries),
+        // fold callee's aggregate `MemoryEffect` and `PurityTier`.
+        if !relocated_any_param_only
+            || matches!(
+                contract.memory_effect,
+                MemoryEffect::ReadOnly | MemoryEffect::Unknown
+            )
+        {
+            self.output.memory_effect =
+                join_memory_effect(self.output.memory_effect, contract.memory_effect);
+            self.output.purity_tier =
+                join_purity_tier(self.output.purity_tier, contract.purity_tier);
+        } else {
+            // Even when all param footprints relocated to private locals, honor callee's purity cap
+            // for system/alloc effects if any were not captured in footprint.
+            if (contract.purity_tier as u8) <= (PurityTier::P1 as u8) {
+                self.output.purity_tier =
+                    join_purity_tier(self.output.purity_tier, contract.purity_tier);
+            }
+        }
+
+        // Relocate callee return `ReachabilityEdge`s onto caller argument `ViewDep`s!
+        let mut ret_deps = DepSet::new();
+        for edge in &contract.reachability {
+            match edge.source_kind {
+                ReachSourceKind::Param => {
+                    if let Some(actuals) = arg_deps.get(edge.param_slot as usize) {
+                        for &adep in actuals {
+                            let mut propagated = adep;
+                            if edge.field_index != ReachabilityEdge::WHOLE_SLOT {
+                                propagated.field = edge.field_index;
+                            }
+                            if edge.strength == DepStrength::LayoutStable {
+                                propagated.strength = DepStrength::LayoutStable;
+                            }
+                            insert_dep(&mut ret_deps, propagated);
+                        }
+                    }
+                }
+                ReachSourceKind::Constant => {
+                    insert_dep(
+                        &mut ret_deps,
+                        ViewDep {
+                            node: state.constant_node,
+                            generation: 0,
+                            layout_epoch: 0,
+                            field: FootprintEntry::WHOLE_SLOT,
+                            strength: DepStrength::Alive,
+                            origin_expr: call_expr,
+                        },
+                    );
+                }
+                ReachSourceKind::Global => {
+                    let nid = state.get_or_alloc_static(DeclId(edge.param_slot));
+                    let node = &state.nodes[nid.0 as usize];
+                    insert_dep(
+                        &mut ret_deps,
+                        ViewDep {
+                            node: nid,
+                            generation: node.generation,
+                            layout_epoch: node.layout_epoch,
+                            field: edge.field_index,
+                            strength: edge.strength,
+                            origin_expr: call_expr,
+                        },
+                    );
+                }
+                ReachSourceKind::Heap => {
+                    let hid = state.alloc_heap_node(call_expr);
+                    insert_dep(
+                        &mut ret_deps,
+                        ViewDep {
+                            node: hid,
+                            generation: 0,
+                            layout_epoch: 0,
+                            field: edge.field_index,
+                            strength: edge.strength,
+                            origin_expr: call_expr,
+                        },
+                    );
+                }
+                ReachSourceKind::EnvParam => {}
+            }
+        }
+        ret_deps
+    }
+
+    fn verify_separated(
+        &mut self,
+        state: &TwoGraphState,
+        left: &[ViewDep],
+        right: &[ViewDep],
+        expr: ExprId,
+    ) {
+        for &ld in left {
+            for &rd in right {
+                let l_orig = state.nodes.get(ld.node.0 as usize).map(|n| n.origin);
+                let r_orig = state.nodes.get(rd.node.0 as usize).map(|n| n.origin);
+                match (l_orig, r_orig) {
+                    (Some(ResourceOrigin::Local(a)), Some(ResourceOrigin::Local(b))) if a != b => {
+                        // Distinct local stack slots are provably disjoint.
+                    }
+                    (Some(ResourceOrigin::Param(a)), Some(ResourceOrigin::Param(b))) => {
+                        if a == b {
+                            // Same parameter: disjoint only if distinct non-whole fields!
+                            let distinct_fields = ld.field != FootprintEntry::WHOLE_SLOT
+                                && rd.field != FootprintEntry::WHOLE_SLOT
+                                && ld.field != rd.field;
+                            if !distinct_fields {
+                                self.emit_error(
+                                    expr,
+                                    diag_code::SEPARATED_UNPROVEN,
+                                    format!(
+                                        "separated(param {a}, param {b}) falsified: identical root view"
+                                    ),
+                                );
+                            }
+                        } else if let Some(pair) = SeparatedPair::canonical(a as u16, b as u16) {
+                            if self.assumed_separated.contains(&pair) {
+                                if !self.output.separated_pairs.contains(&pair) {
+                                    self.output.separated_pairs.push(pair);
+                                }
+                            } else {
+                                self.emit_error(
+                                    expr,
+                                    diag_code::SEPARATED_UNPROVEN,
+                                    format!(
+                                        "separated(param {}, param {}) is not proven (add `requires separated(p{}, p{})`)",
+                                        pair.param_a, pair.param_b, pair.param_a, pair.param_b
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    (Some(ResourceOrigin::Local(_)), Some(ResourceOrigin::Param(_)))
+                    | (Some(ResourceOrigin::Param(_)), Some(ResourceOrigin::Local(_))) => {
+                        // Stack-local storage is always disjoint from caller-passed parameter views.
+                    }
+                    (Some(a), Some(b)) if a == b => {
+                        let distinct_fields = ld.field != FootprintEntry::WHOLE_SLOT
+                            && rd.field != FootprintEntry::WHOLE_SLOT
+                            && ld.field != rd.field;
+                        if !distinct_fields {
+                            self.emit_error(
+                                expr,
+                                diag_code::SEPARATED_UNPROVEN,
+                                "memory view separation obligation `separated(a, b)` falsified on overlapping root",
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn bind_pattern_deps(
+        &mut self,
+        state: &mut TwoGraphState,
+        pat: PatId,
+        scrutinee_deps: &[ViewDep],
+        scrutinee_node: Option<ResourceNodeId>,
+        site: ExprId,
+    ) {
+        if pat.is_none() || pat.index() >= self.body.patterns.len() {
+            return;
+        }
+        match self.body.pat_view(pat) {
+            PatView::Binding { local, inner } | PatView::Observe { local, inner } => {
+                state.declare_local(local);
+                if let Some(slot) = state.local_deps.get_mut(local.index()) {
+                    *slot = scrutinee_deps.iter().copied().collect();
+                }
+                if inner.is_some() {
+                    self.bind_pattern_deps(state, inner, scrutinee_deps, scrutinee_node, site);
+                }
+            }
+            PatView::Variant { fields, .. } => {
+                // Destructuring an enum variant binds payload views with `DepStrength::LayoutStable`
+                // on the enclosing enum node so whole-enum overwrites invalidate payload pointers!
+                let mut payload_deps: DepSet = scrutinee_deps.iter().copied().collect();
+                if let Some(nid) = scrutinee_node {
+                    if let Some(node) = state.nodes.get(nid.0 as usize) {
+                        if node.is_enum {
+                            insert_dep(
+                                &mut payload_deps,
+                                ViewDep {
+                                    node: nid,
+                                    generation: node.generation,
+                                    layout_epoch: node.layout_epoch,
+                                    field: FootprintEntry::WHOLE_SLOT,
+                                    strength: DepStrength::LayoutStable,
+                                    origin_expr: site,
+                                },
+                            );
+                        }
+                    }
+                }
+                for f in fields.iter() {
+                    self.bind_pattern_deps(state, f, &payload_deps, scrutinee_node, site);
+                }
+            }
+            PatView::OptionalPresent(inner)
+            | PatView::ErrorResult { inner, .. }
+            | PatView::Remap { pattern: inner, .. } => {
+                self.bind_pattern_deps(state, inner, scrutinee_deps, scrutinee_node, site);
+            }
+            PatView::Record { fields, .. }
+            | PatView::Tuple(fields)
+            | PatView::TypeTuple(fields)
+            | PatView::NominalType { fields, .. }
+            | PatView::NormalForm {
+                arguments: fields, ..
+            }
+            | PatView::Or(fields) => {
+                for f in fields.iter() {
+                    self.bind_pattern_deps(state, f, scrutinee_deps, scrutinee_node, site);
+                }
+            }
+            PatView::AnonRecord(fields) => {
+                for (_, p) in fields.iter() {
+                    self.bind_pattern_deps(state, p, scrutinee_deps, scrutinee_node, site);
+                }
+            }
+            PatView::Guard { pattern, condition } => {
+                self.bind_pattern_deps(state, pattern, scrutinee_deps, scrutinee_node, site);
+                self.eval_expr(state, condition);
+            }
+            PatView::Then { first, value, next } => {
+                self.bind_pattern_deps(state, first, scrutinee_deps, scrutinee_node, site);
+                let next_deps = self.eval_expr(state, value);
+                self.bind_pattern_deps(state, next, &next_deps, None, site);
+            }
+            _ => {}
+        }
+    }
+
+    fn resolve_root_local(&self, expr: ExprId) -> Option<(LocalIdx, Option<u32>)> {
+        if expr.is_none() || expr.index() >= self.body.node_count() {
+            return None;
+        }
+        match self.body.expr_view(expr) {
+            ExprView::Local(l) => Some((l, None)),
+            ExprView::Field { value, index, .. } | ExprView::AnonField { value, index, .. } => {
+                let (root, _) = self.resolve_root_local(value)?;
+                Some((root, Some(index)))
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_expr_local_node(
+        &self,
+        state: &TwoGraphState,
+        expr: ExprId,
+    ) -> Option<ResourceNodeId> {
+        let (local, _) = self.resolve_root_local(expr)?;
+        state.local_nodes.get(local.index()).copied()
+    }
+
+    /// Extract precondition `separated(param_i, param_j)` assumptions before analyzing the body.
+    fn collect_precondition_separations(&mut self, state: &TwoGraphState) {
+        let preconds: Vec<ExprId> = self
+            .body
+            .contracts
+            .preconditions_slice(self.body.extra)
+            .iter()
+            .collect();
+        for pre in preconds {
+            self.scan_separation_assumption(state, pre);
+        }
+    }
+
+    fn scan_separation_assumption(&mut self, state: &TwoGraphState, expr: ExprId) {
+        if expr.is_none() || expr.index() >= self.body.node_count() {
+            return;
+        }
+        match self.body.expr_view(expr) {
+            ExprView::Predicate { condition, .. } => {
+                self.scan_separation_assumption(state, condition);
+            }
+            ExprView::And(l, r) => {
+                self.scan_separation_assumption(state, l);
+                self.scan_separation_assumption(state, r);
+            }
+            ExprView::MemSeparated(l, r) => {
+                if let (Some(a), Some(b)) = (
+                    self.resolve_param_slot(state, l),
+                    self.resolve_param_slot(state, r),
+                ) {
+                    if let Some(pair) = SeparatedPair::canonical(a as u16, b as u16) {
+                        self.assumed_separated.insert(pair);
+                        if !self.output.separated_pairs.contains(&pair) {
+                            self.output.separated_pairs.push(pair);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn resolve_param_slot(&self, state: &TwoGraphState, expr: ExprId) -> Option<u32> {
+        if expr.is_none() || expr.index() >= self.body.node_count() {
+            return None;
+        }
+        match self.body.expr_view(expr) {
+            ExprView::Local(l) => {
+                let param_count = self.body.header.param_count as u32;
+                if l.0 < param_count {
+                    Some(l.0)
+                } else {
+                    state.local_deps.get(l.index()).and_then(|deps| {
+                        deps.iter().find_map(|d| {
+                            match state.nodes.get(d.node.0 as usize).map(|n| n.origin) {
+                                Some(ResourceOrigin::Param(idx)) => Some(idx),
+                                _ => None,
+                            }
+                        })
+                    })
+                }
+            }
+            ExprView::MemSpecUnary { operand, .. } => self.resolve_param_slot(state, operand),
+            ExprView::MemRefCellView { target, .. } => self.resolve_param_slot(state, target),
+            ExprView::Field { value, .. }
+            | ExprView::AnonField { value, .. }
+            | ExprView::PtrField { pointer: value, .. }
+            | ExprView::PtrAnonField { pointer: value, .. } => {
+                self.resolve_param_slot(state, value)
+            }
+            _ => None,
+        }
+    }
+
+    /// Collect allowed `FootprintEntry`s from an explicit `outcomes` clause expression.
+    fn collect_allowed_outcomes(
+        &self,
+        state: &TwoGraphState,
+        expr: ExprId,
+        out: &mut Vec<FootprintEntry>,
+    ) {
+        if expr.is_none() || expr.index() >= self.body.node_count() {
+            return;
+        }
+        match self.body.expr_view(expr) {
+            ExprView::MemEffectJoin(l, r) => {
+                self.collect_allowed_outcomes(state, l, out);
+                self.collect_allowed_outcomes(state, r, out);
+            }
+            ExprView::MemEffectAtomic { kind, view, target } => match kind {
+                AtomicMemoryEffectKind::Empty => {}
+                AtomicMemoryEffectKind::System => {
+                    out.push(FootprintEntry {
+                        kind: FootprintKind::System,
+                        root_kind: FootprintRootKind::RootRegion,
+                        slot: MemoryRootKind::External as u32,
+                        field_or_target: FootprintEntry::WHOLE_SLOT,
+                    });
+                }
+                _ => {
+                    let fk = match kind {
+                        AtomicMemoryEffectKind::Read => FootprintKind::Read,
+                        AtomicMemoryEffectKind::Write => FootprintKind::Write,
+                        AtomicMemoryEffectKind::Kill => FootprintKind::Kill,
+                        AtomicMemoryEffectKind::Move => FootprintKind::Move,
+                        AtomicMemoryEffectKind::Connect => FootprintKind::Connect,
+                        AtomicMemoryEffectKind::System => FootprintKind::System,
+                        AtomicMemoryEffectKind::Empty => return,
+                    };
+                    let mut views = Vec::new();
+                    self.collect_spec_view_roots(state, view, &mut views);
+                    let target_slot = if target.is_some() {
+                        self.resolve_param_slot(state, target)
+                            .unwrap_or(FootprintEntry::WHOLE_SLOT)
+                    } else {
+                        FootprintEntry::WHOLE_SLOT
+                    };
+                    for (rk, slot) in views {
+                        out.push(FootprintEntry {
+                            kind: fk,
+                            root_kind: rk,
+                            slot,
+                            field_or_target: if fk == FootprintKind::Connect {
+                                target_slot
+                            } else {
+                                FootprintEntry::WHOLE_SLOT
+                            },
+                        });
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn collect_spec_view_roots(
+        &self,
+        state: &TwoGraphState,
+        expr: ExprId,
+        out: &mut Vec<(FootprintRootKind, u32)>,
+    ) {
+        if expr.is_none() || expr.index() >= self.body.node_count() {
+            return;
+        }
+        match self.body.expr_view(expr) {
+            ExprView::MemViewUnion(views) => {
+                for v in views.iter() {
+                    self.collect_spec_view_roots(state, v, out);
+                }
+            }
+            ExprView::MemSpecUnary { operand, .. } => {
+                self.collect_spec_view_roots(state, operand, out);
+            }
+            ExprView::MemRefCellView { target, .. } => {
+                self.collect_spec_view_roots(state, target, out);
+            }
+            ExprView::MemoryViewRoot(root) => {
+                out.push((FootprintRootKind::RootRegion, root as u32));
+            }
+            ExprView::StaticAddress(decl) => {
+                out.push((FootprintRootKind::GlobalStatic, decl.0));
+            }
+            _ => {
+                if let Some(p) = self.resolve_param_slot(state, expr) {
+                    out.push((FootprintRootKind::Param, p));
+                }
+            }
+        }
+    }
+
+    /// Enforce `ContractBoundary` (`Private | Public | CaseDef | TraitMethod`), `pure fn`
+    /// promises, explicit `outcomes` upper bounds, and `&r T` return reachability declarations.
+    fn enforce_contract_boundaries(&mut self, state: &TwoGraphState, declared_pure: bool) {
+        // 1. `pure fn` contract enforcement: strictly forbids `system()` and global writes (P4+).
+        if declared_pure {
+            let has_system = self
+                .output
+                .footprint
+                .iter()
+                .any(|e| e.kind == FootprintKind::System);
+            let has_global_write = self.output.footprint.iter().any(|e| {
+                matches!(e.kind, FootprintKind::Write | FootprintKind::Kill)
+                    && matches!(
+                        e.root_kind,
+                        FootprintRootKind::GlobalStatic | FootprintRootKind::RootRegion
+                    )
+            });
+            if has_system
+                || has_global_write
+                || (self.output.purity_tier as u8) < (PurityTier::P2 as u8)
+            {
+                let msg = if has_system {
+                    "`pure fn` cannot perform `system()` I/O or external side effects"
+                } else {
+                    "`pure fn` cannot mutate global/external state"
+                };
+                self.emit_error(self.body.root, diag_code::PURE_VIOLATION, msg);
+            }
+        }
+
+        // 2. Explicit `outcomes` upper-bound check (enforced on ALL boundaries when present!).
+        if let Some(outcomes) = self.body.contracts.outcomes {
+            let mut allowed = Vec::new();
+            match outcomes {
+                CompactOutcomesRef::Unconditional { effect, .. } => {
+                    self.collect_allowed_outcomes(state, effect, &mut allowed);
+                }
+                CompactOutcomesRef::Conditional { cases, .. } => {
+                    for c in cases {
+                        self.collect_allowed_outcomes(state, c.effect, &mut allowed);
+                    }
+                }
+            }
+            let actuals = self.output.footprint.clone();
+            for actual in actuals {
+                // `read(.constant)` is implicitly allowed without surface annotation (`memory-effects.md`).
+                if actual.kind == FootprintKind::Read
+                    && actual.root_kind == FootprintRootKind::RootRegion
+                    && actual.slot == MemoryRootKind::Constant as u32
+                {
+                    continue;
+                }
+                let subsumed = allowed.iter().any(|a| {
+                    a.kind == actual.kind
+                        && ((a.root_kind == actual.root_kind
+                            && a.slot == actual.slot
+                            && (a.field_or_target == FootprintEntry::WHOLE_SLOT
+                                || a.field_or_target == actual.field_or_target))
+                            || (a.root_kind == FootprintRootKind::RootRegion
+                                && a.slot == MemoryRootKind::External as u32))
+                });
+                if !subsumed {
+                    let code = if self.boundary == ContractBoundary::TraitMethod {
+                        diag_code::TRAIT_CONTRACT_VIOLATION
+                    } else {
+                        diag_code::OUTCOME_FOOTPRINT_EXCEEDED
+                    };
+                    self.emit_error(
+                        self.body.root,
+                        code,
+                        format!(
+                            "function body performs {} which exceeds declared `outcomes` bound",
+                            actual
+                        ),
+                    );
+                }
+            }
+        }
+
+        // 3. Public / CaseDef / TraitMethod `&r T` return reachability check (`reachability.md`).
+        if self.boundary != ContractBoundary::Private {
+            let mut declared_param_targets = FxHashSet::default();
+            let mut declared_any_external = false;
+            for entry in self.body.contracts.reachability_targets(self.body.extra) {
+                let mut roots = Vec::new();
+                self.collect_spec_view_roots(state, entry.view, &mut roots);
+                for (rk, slot) in roots {
+                    if rk == FootprintRootKind::Param {
+                        declared_param_targets.insert(slot);
+                    } else if rk == FootprintRootKind::RootRegion
+                        && slot == MemoryRootKind::External as u32
+                    {
+                        declared_any_external = true;
+                    }
+                }
+            }
+            if !declared_any_external {
+                let edges = self.output.reachability.clone();
+                for edge in edges {
+                    if edge.source_kind == ReachSourceKind::Param
+                        && !declared_param_targets.contains(&edge.param_slot)
+                    {
+                        let code = if self.boundary == ContractBoundary::TraitMethod {
+                            diag_code::TRAIT_CONTRACT_VIOLATION
+                        } else {
+                            diag_code::UNDECLARED_RETURN_REACHABILITY
+                        };
+                        self.emit_error(
+                            self.body.root,
+                            code,
+                            format!(
+                                "interface function ({}) returns view depending on param {} without declaring `&param{}` in return type",
+                                self.boundary.sexpr_name(),
+                                edge.param_slot,
+                                edge.param_slot
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Certify per-parameter LLVM pointer attributes (`NOALIAS`, `READONLY`, `WRITEONLY`, `NOCAPTURE`).
+    fn finalize_param_contracts(&mut self, affine_params: &[ParamContractEntry]) {
+        let param_count = (self.body.header.param_count as usize).min(self.body.locals.len());
+        let ptr_params: Vec<u16> = (0..param_count)
+            .filter(|&i| type_is_pointer(self.pt.fcu, self.body.locals[i].ty.core))
+            .map(|i| i as u16)
+            .collect();
+
+        let mut contracts = Vec::with_capacity(param_count);
+        for i in 0..param_count {
+            let disposition = affine_params
+                .get(i)
+                .map(|p| p.disposition)
+                .unwrap_or_default();
+            let mut attrs = PointerParamAttrs::empty();
+            let is_ptr = type_is_pointer(self.pt.fcu, self.body.locals[i].ty.core);
+            if is_ptr {
+                let rd = self.param_read.get(i).copied().unwrap_or(false);
+                let wr = self.param_written.get(i).copied().unwrap_or(false);
+                let cap = self.param_captured.get(i).copied().unwrap_or(false);
+                if rd && !wr {
+                    attrs |= PointerParamAttrs::READONLY;
+                } else if wr && !rd {
+                    attrs |= PointerParamAttrs::WRITEONLY;
+                }
+                if !cap && !self.output.has_dynamic_call {
+                    attrs |= PointerParamAttrs::NOCAPTURE;
+                }
+                // Certify LLVM `noalias` iff this pointer param is proven separated from every
+                // other pointer parameter (via `separated(i, j)` preconditions) AND no global
+                // aliasing write/read occurred!
+                let no_global_alias = !matches!(
+                    self.output.memory_effect,
+                    MemoryEffect::ReadOnly | MemoryEffect::Unknown
+                );
+                let separated_from_all_others = ptr_params.iter().all(|&other| {
+                    other == i as u16
+                        || SeparatedPair::canonical(i as u16, other)
+                            .is_some_and(|pair| self.output.separated_pairs.contains(&pair))
+                });
+                if separated_from_all_others && no_global_alias {
+                    attrs |= PointerParamAttrs::NOALIAS;
+                }
+            }
+            contracts.push(ParamContractEntry {
+                param_index: i as u16,
+                disposition,
+                ptr_attrs: attrs,
+            });
+        }
+        self.output.param_contracts = contracts;
+    }
+}
+
+/// Run Sub-Verifier 2 (two-graph memory effects, `&r T` reachability, contract boundaries &
+/// `separated(param_i, param_j)` alias-disjointness proofs) on a single `BodyIrRef`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_memory_effects(
+    pt: &mut PerThread<'_>,
+    unit: AnalUnit,
+    file: FileId,
+    caller_module: ModuleId,
+    boundary: ContractBoundary,
+    declared_pure: bool,
+    body: BodyIrRef<'_>,
+    affine: &AffineCleanupOutput,
+    provider: &dyn VerifyBodyProvider,
+    oracle: &mut dyn CalleeOracle,
+) -> MemoryEffectOutput {
+    let param_count = (body.header.param_count as usize).min(body.locals.len());
+    let mut state = TwoGraphState::new(pt.fcu, body);
+
+    let mut verifier = MemoryVerifier {
+        pt,
+        unit,
+        file,
+        caller_module,
+        boundary,
+        body,
+        provider,
+        oracle,
+        output: MemoryEffectOutput::default(),
+        assumed_separated: FxHashSet::default(),
+        param_read: vec![false; param_count],
+        param_written: vec![false; param_count],
+        param_captured: vec![false; param_count],
+    };
+
+    // 1. Register `separated(param_i, param_j)` preconditions before evaluating body.
+    verifier.collect_precondition_separations(&state);
+
+    // 2. Fold implicit `DropGlue` side effects from Sub-Verifier 1 (`memory-effects.md`!).
+    verifier.output.memory_effect =
+        join_memory_effect(verifier.output.memory_effect, affine.drop_memory_effect);
+    verifier.output.purity_tier =
+        join_purity_tier(verifier.output.purity_tier, affine.drop_purity_tier);
+    verifier.output.clears_no_free |= affine.drop_clears_no_free;
+    verifier.output.clears_no_sync |= affine.drop_clears_no_sync;
+    verifier.output.clears_no_trap |= affine.drop_clears_no_trap;
+    verifier.output.clears_terminates |= affine.drop_clears_terminates;
+    verifier.output.may_abort_oom |= affine.drop_may_abort_oom;
+    verifier.output.has_callee_text_provenance |= affine.drop_has_text_provenance;
+    for &fp in &affine.drop_footprints {
+        verifier.record_footprint(fp);
+    }
+
+    // 3. Forward flow-sensitive two-graph evaluation over `body.root`.
+    if body.root.is_some() {
+        let tail_deps = verifier.eval_expr(&mut state, body.root);
+        if !state.diverged {
+            verifier.verify_return_deps(&state, &tail_deps, body.root);
+        }
+    }
+
+    // 4. Enforce `ContractBoundary`, `pure fn`, explicit `outcomes`, and `&r T` reachability.
+    let is_pure_declared = declared_pure || body.header.flags.contains(BodyFlags::PURE);
+    verifier.enforce_contract_boundaries(&state, is_pure_declared);
+
+    // 5. Certify `param_contracts` (`noalias`, `readonly`, `writeonly`, `nocapture`).
+    verifier.finalize_param_contracts(&affine.param_contracts);
+
+    verifier.output
+}

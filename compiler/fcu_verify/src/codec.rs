@@ -1,0 +1,1370 @@
+//! Compact Pod `[u32]` codecs for all 7 `FnVerificationSummary` `summary_extra` payload
+//! slices, monotone lattice `SummaryDraft` for Tarjan SCC Kleene fixed-point iteration,
+//! deterministic 128-bit `summary_hash` (`flurry_hash::Sha256`), and Lisp-style S-expression
+//! formatting (`04-downstream-no-package.md` §2.2).
+
+use std::fmt;
+
+use bitflags::bitflags;
+use body_ir::LocalIdx;
+use fcu::{
+    ContractBoundary, Fcu, FnSummaryId, FnVerificationSummary, MemoryEffect, PurityTier,
+    SafetyLevel, StackBoundKind, SummaryInput, TermId, VerifyFlags,
+};
+use flurry_hash::Sha256;
+
+// ── Diagnostic Error Code Registry ──────────────────────────────────────────
+
+/// Stable diagnostic error codes emitted by `fcu_verify`.
+pub mod diag_code {
+    // Two-graph memory effects & reachability (`program_verification::memory_effects` E7301..=E7309)
+    pub const OUTCOME_FOOTPRINT_EXCEEDED: u32 = 7301;
+
+    pub const USE_AFTER_KILL: u32 = 7302;
+
+    pub const LAYOUT_INVALIDATED: u32 = 7303;
+
+    pub const UNDECLARED_RETURN_REACHABILITY: u32 = 7304;
+
+    pub const LOCAL_REACHABILITY_VIOLATION: u32 = 7305;
+
+    pub const LOCAL_ADDRESS_ESCAPE: u32 = 7306;
+
+    pub const SEPARATED_UNPROVEN: u32 = 7307;
+
+    pub const TRAIT_CONTRACT_VIOLATION: u32 = 7308;
+
+    pub const BUDGET_EXCEEDED: u32 = 7309;
+
+    // Affine `Once`, moves, borrows & cleanup (E7401..=E7408)
+    pub const USE_AFTER_MOVE: u32 = 7401;
+
+    pub const DOUBLE_MOVE: u32 = 7402;
+
+    pub const MOVE_WHILE_BORROWED: u32 = 7403;
+
+    pub const USE_BEFORE_INIT: u32 = 7404;
+
+    pub const MUTABLE_BORROW_CONFLICT: u32 = 7405;
+
+    pub const LOOP_MOVE_VIOLATION: u32 = 7406;
+
+    pub const MISSING_CLEANUP: u32 = 7407;
+
+    pub const PARTIAL_MOVE_USE: u32 = 7408;
+
+    // Purity, safety, flow arithmetic & text provenance (E7501..=E7505)
+    pub const PURE_VIOLATION: u32 = 7501;
+
+    pub const UNSAFE_OP_IN_SAFE_CONTEXT: u32 = 7502;
+
+    pub const UNPROVEN_DIV_BY_ZERO: u32 = 7503;
+
+    pub const UNPROVEN_PREDICATE: u32 = 7504;
+
+    pub const TEXT_REGION_ESCAPE: u32 = 7505;
+}
+
+// ── 1. Two-Graph Memory Effect Footprint (`footprint`) ──────────────────────
+
+/// Kind of memory effect recorded in a function's two-graph footprint.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FootprintKind {
+    Read = 0,
+    Write = 1,
+    Kill = 2,
+    Move = 3,
+    Connect = 4,
+    Alloc = 5,
+    System = 6,
+}
+
+impl FootprintKind {
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Read),
+            1 => Some(Self::Write),
+            2 => Some(Self::Kill),
+            3 => Some(Self::Move),
+            4 => Some(Self::Connect),
+            5 => Some(Self::Alloc),
+            6 => Some(Self::System),
+            _ => None,
+        }
+    }
+
+    pub const fn sexpr_name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Kill => "kill",
+            Self::Move => "move",
+            Self::Connect => "connect",
+            Self::Alloc => "alloc",
+            Self::System => "system",
+        }
+    }
+}
+
+/// Abstract memory root category for a `FootprintEntry`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FootprintRootKind {
+    Param = 0,
+    EnvParam = 1,
+    RootRegion = 2,
+    GlobalStatic = 3,
+    ReturnSlot = 4,
+}
+
+impl FootprintRootKind {
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Param),
+            1 => Some(Self::EnvParam),
+            2 => Some(Self::RootRegion),
+            3 => Some(Self::GlobalStatic),
+            4 => Some(Self::ReturnSlot),
+            _ => None,
+        }
+    }
+
+    pub const fn sexpr_name(self) -> &'static str {
+        match self {
+            Self::Param => "param",
+            Self::EnvParam => "env-param",
+            Self::RootRegion => "root-region",
+            Self::GlobalStatic => "global-static",
+            Self::ReturnSlot => "return-slot",
+        }
+    }
+}
+
+/// Compact 3-word footprint entry stored in `FnVerificationSummary::footprint`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FootprintEntry {
+    pub kind: FootprintKind,
+    pub root_kind: FootprintRootKind,
+    /// Parameter index, `MemoryRootKind as u32`, or `DeclId.0` depending on `root_kind`.
+    pub slot: u32,
+    /// Field index (`u32::MAX` for whole view) or target slot for `FootprintKind::Connect`.
+    pub field_or_target: u32,
+}
+
+impl FootprintEntry {
+    pub const WHOLE_SLOT: u32 = u32::MAX;
+
+    #[inline]
+    pub const fn encode(self) -> [u32; 3] {
+        let tag = (self.kind as u32) | ((self.root_kind as u32) << 8);
+        [tag, self.slot, self.field_or_target]
+    }
+
+    #[inline]
+    pub const fn decode(words: [u32; 3]) -> Option<Self> {
+        let Some(kind) = FootprintKind::from_u8((words[0] & 0xFF) as u8) else {
+            return None;
+        };
+        let Some(root_kind) = FootprintRootKind::from_u8(((words[0] >> 8) & 0xFF) as u8) else {
+            return None;
+        };
+        Some(Self {
+            kind,
+            root_kind,
+            slot: words[1],
+            field_or_target: words[2],
+        })
+    }
+}
+
+impl fmt::Display for FootprintEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.field_or_target == Self::WHOLE_SLOT {
+            write!(
+                f,
+                "({} ({} {}))",
+                self.kind.sexpr_name(),
+                self.root_kind.sexpr_name(),
+                self.slot
+            )
+        } else {
+            write!(
+                f,
+                "({} ({} {} :field {}))",
+                self.kind.sexpr_name(),
+                self.root_kind.sexpr_name(),
+                self.slot,
+                self.field_or_target
+            )
+        }
+    }
+}
+
+pub fn encode_footprint(entries: &[FootprintEntry]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(entries.len() * 3);
+    for e in entries {
+        out.extend_from_slice(&e.encode());
+    }
+    out
+}
+
+pub fn decode_footprint(words: &[u32]) -> Vec<FootprintEntry> {
+    let mut out = Vec::with_capacity(words.len() / 3);
+    for chunk in words.chunks_exact(3) {
+        if let Some(e) = FootprintEntry::decode([chunk[0], chunk[1], chunk[2]]) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+// ── 2. Return Reachability `&r T` (`reachability`) ──────────────────────────
+
+/// Strength of a dependency edge in the two-graph dependency graph $G_D$.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DepStrength {
+    /// Target allocation / slot must remain alive (ordinary scalar write preserves `Alive`).
+    Alive = 0,
+    /// Enclosing enum / structural layout must not be overwritten (`write(v'cell)` invalidates).
+    LayoutStable = 1,
+}
+
+impl DepStrength {
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Alive),
+            1 => Some(Self::LayoutStable),
+            _ => None,
+        }
+    }
+
+    pub const fn sexpr_name(self) -> &'static str {
+        match self {
+            Self::Alive => "alive",
+            Self::LayoutStable => "layout-stable",
+        }
+    }
+}
+
+/// Source kind of a return reachability edge (`&r T`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ReachSourceKind {
+    Param = 0,
+    EnvParam = 1,
+    Constant = 2,
+    Global = 3,
+    Heap = 4,
+}
+
+impl ReachSourceKind {
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Param),
+            1 => Some(Self::EnvParam),
+            2 => Some(Self::Constant),
+            3 => Some(Self::Global),
+            4 => Some(Self::Heap),
+            _ => None,
+        }
+    }
+
+    pub const fn sexpr_name(self) -> &'static str {
+        match self {
+            Self::Param => "param",
+            Self::EnvParam => "env-param",
+            Self::Constant => "constant",
+            Self::Global => "global",
+            Self::Heap => "heap",
+        }
+    }
+}
+
+/// Compact 3-word return reachability edge stored in `FnVerificationSummary::reachability`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReachabilityEdge {
+    pub source_kind: ReachSourceKind,
+    pub strength: DepStrength,
+    /// Parameter index, env param index, or `DeclId.0` for globals.
+    pub param_slot: u32,
+    /// Field index (`u32::MAX` for whole view / buffer).
+    pub field_index: u32,
+}
+
+impl ReachabilityEdge {
+    pub const WHOLE_SLOT: u32 = u32::MAX;
+
+    #[inline]
+    pub const fn encode(self) -> [u32; 3] {
+        let tag = (self.source_kind as u32) | ((self.strength as u32) << 8);
+        [tag, self.param_slot, self.field_index]
+    }
+
+    #[inline]
+    pub const fn decode(words: [u32; 3]) -> Option<Self> {
+        let Some(source_kind) = ReachSourceKind::from_u8((words[0] & 0xFF) as u8) else {
+            return None;
+        };
+        let Some(strength) = DepStrength::from_u8(((words[0] >> 8) & 0xFF) as u8) else {
+            return None;
+        };
+        Some(Self {
+            source_kind,
+            strength,
+            param_slot: words[1],
+            field_index: words[2],
+        })
+    }
+}
+
+impl fmt::Display for ReachabilityEdge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.field_index == Self::WHOLE_SLOT {
+            write!(
+                f,
+                "(reach {} {} :strength {})",
+                self.source_kind.sexpr_name(),
+                self.param_slot,
+                self.strength.sexpr_name()
+            )
+        } else {
+            write!(
+                f,
+                "(reach {} {} :field {} :strength {})",
+                self.source_kind.sexpr_name(),
+                self.param_slot,
+                self.field_index,
+                self.strength.sexpr_name()
+            )
+        }
+    }
+}
+
+pub fn encode_reachability(edges: &[ReachabilityEdge]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(edges.len() * 3);
+    for e in edges {
+        out.extend_from_slice(&e.encode());
+    }
+    out
+}
+
+pub fn decode_reachability(words: &[u32]) -> Vec<ReachabilityEdge> {
+    let mut out = Vec::with_capacity(words.len() / 3);
+    for chunk in words.chunks_exact(3) {
+        if let Some(e) = ReachabilityEdge::decode([chunk[0], chunk[1], chunk[2]]) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+// ── 3. Per-Param Contracts & `separated(param_i, param_j)` (`param_contracts`) ─
+
+/// Affine ownership disposition of a function parameter.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AffineParamDisposition {
+    #[default]
+    Copy = 0,
+    Move = 1,
+    BorrowRead = 2,
+    BorrowMut = 3,
+}
+
+impl AffineParamDisposition {
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Copy),
+            1 => Some(Self::Move),
+            2 => Some(Self::BorrowRead),
+            3 => Some(Self::BorrowMut),
+            _ => None,
+        }
+    }
+
+    pub const fn sexpr_name(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Move => "move",
+            Self::BorrowRead => "borrow-read",
+            Self::BorrowMut => "borrow-mut",
+        }
+    }
+
+    /// Monotone join for Kleene iteration.
+    #[inline]
+    pub const fn join(self, other: Self) -> Self {
+        use AffineParamDisposition::*;
+        match (self, other) {
+            (Copy, x) | (x, Copy) => x,
+            (BorrowRead, BorrowRead) => BorrowRead,
+            (BorrowRead, BorrowMut) | (BorrowMut, BorrowRead) | (BorrowMut, BorrowMut) => BorrowMut,
+            (Move, _) | (_, Move) => Move,
+        }
+    }
+}
+
+bitflags! {
+    /// Certified LLVM-compatible pointer parameter attributes.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct PointerParamAttrs: u16 {
+        const NOALIAS         = 1 << 0;
+        const READONLY        = 1 << 1;
+        const WRITEONLY       = 1 << 2;
+        const NOCAPTURE       = 1 << 3;
+        const NONNULL         = 1 << 4;
+        const DEREFERENCEABLE = 1 << 5;
+    }
+}
+
+/// Per-parameter ownership & pointer attribute contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ParamContractEntry {
+    pub param_index: u16,
+    pub disposition: AffineParamDisposition,
+    pub ptr_attrs: PointerParamAttrs,
+}
+
+impl ParamContractEntry {
+    #[inline]
+    pub const fn encode(self) -> [u32; 2] {
+        let w0 = (self.param_index as u32) | ((self.disposition as u32) << 16);
+        let w1 = self.ptr_attrs.bits() as u32;
+        [w0, w1]
+    }
+
+    #[inline]
+    pub const fn decode(words: [u32; 2]) -> Option<Self> {
+        let param_index = (words[0] & 0xFFFF) as u16;
+        let Some(disposition) = AffineParamDisposition::from_u8(((words[0] >> 16) & 0xFF) as u8)
+        else {
+            return None;
+        };
+        let ptr_attrs = PointerParamAttrs::from_bits_truncate((words[1] & 0xFFFF) as u16);
+        Some(Self {
+            param_index,
+            disposition,
+            ptr_attrs,
+        })
+    }
+}
+
+/// Canonical alias-disjointness pair `separated(param_a, param_b)` with `param_a < param_b`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SeparatedPair {
+    pub param_a: u16,
+    pub param_b: u16,
+}
+
+impl SeparatedPair {
+    #[inline]
+    pub const fn canonical(a: u16, b: u16) -> Option<Self> {
+        if a == b {
+            None
+        } else if a < b {
+            Some(Self {
+                param_a: a,
+                param_b: b,
+            })
+        } else {
+            Some(Self {
+                param_a: b,
+                param_b: a,
+            })
+        }
+    }
+
+    #[inline]
+    pub const fn encode(self) -> u32 {
+        ((self.param_a as u32) << 16) | (self.param_b as u32)
+    }
+
+    #[inline]
+    pub const fn decode(word: u32) -> Self {
+        Self {
+            param_a: (word >> 16) as u16,
+            param_b: (word & 0xFFFF) as u16,
+        }
+    }
+}
+
+/// Decoded contents of `FnVerificationSummary::param_contracts`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecodedParamContracts {
+    pub params: Vec<ParamContractEntry>,
+    pub separated: Vec<SeparatedPair>,
+}
+
+pub fn encode_param_contracts(
+    params: &[ParamContractEntry],
+    separated: &[SeparatedPair],
+) -> Vec<u32> {
+    if params.is_empty() && separated.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(2 + params.len() * 2 + separated.len());
+    out.push(params.len() as u32);
+    out.push(separated.len() as u32);
+    for p in params {
+        out.extend_from_slice(&p.encode());
+    }
+    for s in separated {
+        out.push(s.encode());
+    }
+    out
+}
+
+pub fn decode_param_contracts(words: &[u32]) -> DecodedParamContracts {
+    if words.len() < 2 {
+        return DecodedParamContracts::default();
+    }
+    let param_count = words[0] as usize;
+    let sep_count = words[1] as usize;
+    let mut cursor = 2usize;
+    let mut params = Vec::with_capacity(param_count);
+    for _ in 0..param_count {
+        if cursor + 2 > words.len() {
+            break;
+        }
+        if let Some(p) = ParamContractEntry::decode([words[cursor], words[cursor + 1]]) {
+            params.push(p);
+        }
+        cursor += 2;
+    }
+    let mut separated = Vec::with_capacity(sep_count);
+    for _ in 0..sep_count {
+        if cursor >= words.len() {
+            break;
+        }
+        separated.push(SeparatedPair::decode(words[cursor]));
+        cursor += 1;
+    }
+    DecodedParamContracts { params, separated }
+}
+
+// ── 4. Compact Cleanup Plan & Required `DropGlue(TermId)` Roots (`cleanup_sites`) ─
+
+/// Action to execute at a verified cleanup site during IIR lowering.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CleanupAction {
+    /// Unconditionally invoke `Drop` on a live local (e.g., before overwrite).
+    DropUnconditional = 0,
+    /// Conditionally invoke `Drop` guarded by a dynamic drop flag (after conditional move).
+    DropConditional = 1,
+    /// Initialize/set dynamic drop flag for a local to `true` (live).
+    SetDropFlag = 2,
+    /// Clear dynamic drop flag for a local to `false` (moved out).
+    ClearDropFlag = 3,
+    /// Drop remaining live fields of a partially moved aggregate.
+    DropPartialField = 4,
+    /// Unconditional reverse-order drop at scope / block / function exit.
+    ScopeExitDrop = 5,
+}
+
+impl CleanupAction {
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::DropUnconditional),
+            1 => Some(Self::DropConditional),
+            2 => Some(Self::SetDropFlag),
+            3 => Some(Self::ClearDropFlag),
+            4 => Some(Self::DropPartialField),
+            5 => Some(Self::ScopeExitDrop),
+            _ => None,
+        }
+    }
+
+    pub const fn sexpr_name(self) -> &'static str {
+        match self {
+            Self::DropUnconditional => "drop-unconditional",
+            Self::DropConditional => "drop-conditional",
+            Self::SetDropFlag => "set-drop-flag",
+            Self::ClearDropFlag => "clear-drop-flag",
+            Self::DropPartialField => "drop-partial-field",
+            Self::ScopeExitDrop => "scope-exit-drop",
+        }
+    }
+}
+
+/// Compact verified cleanup instruction indexed directly by `BodyIr` `ExprId` (`04` §2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CleanupSite {
+    pub expr_id: u32,
+    pub action: CleanupAction,
+    pub local: LocalIdx,
+    pub drop_ty: TermId,
+}
+
+impl CleanupSite {
+    #[inline]
+    pub const fn encode(self) -> [u32; 4] {
+        [
+            self.expr_id,
+            self.action as u32,
+            self.local.0,
+            self.drop_ty.0,
+        ]
+    }
+
+    #[inline]
+    pub const fn decode(words: [u32; 4]) -> Option<Self> {
+        let Some(action) = CleanupAction::from_u8((words[1] & 0xFF) as u8) else {
+            return None;
+        };
+        Some(Self {
+            expr_id: words[0],
+            action,
+            local: LocalIdx(words[2]),
+            drop_ty: TermId(words[3]),
+        })
+    }
+}
+
+impl fmt::Display for CleanupSite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "(cleanup e{} {} %{} ty:{})",
+            self.expr_id,
+            self.action.sexpr_name(),
+            self.local.0,
+            self.drop_ty.0
+        )
+    }
+}
+
+/// Decoded contents of `FnVerificationSummary::cleanup_sites`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecodedCleanupPlan {
+    pub sites: Vec<CleanupSite>,
+    pub drop_glue_roots: Vec<TermId>,
+}
+
+pub fn encode_cleanup_plan(sites: &[CleanupSite], drop_glue_roots: &[TermId]) -> Vec<u32> {
+    if sites.is_empty() && drop_glue_roots.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(2 + sites.len() * 4 + drop_glue_roots.len());
+    out.push(sites.len() as u32);
+    out.push(drop_glue_roots.len() as u32);
+    for site in sites {
+        out.extend_from_slice(&site.encode());
+    }
+    for &ty in drop_glue_roots {
+        out.push(ty.0);
+    }
+    out
+}
+
+pub fn decode_cleanup_plan(words: &[u32]) -> DecodedCleanupPlan {
+    if words.len() < 2 {
+        return DecodedCleanupPlan::default();
+    }
+    let site_count = words[0] as usize;
+    let root_count = words[1] as usize;
+    let mut cursor = 2usize;
+    let mut sites = Vec::with_capacity(site_count);
+    for _ in 0..site_count {
+        if cursor + 4 > words.len() {
+            break;
+        }
+        if let Some(site) = CleanupSite::decode([
+            words[cursor],
+            words[cursor + 1],
+            words[cursor + 2],
+            words[cursor + 3],
+        ]) {
+            sites.push(site);
+        }
+        cursor += 4;
+    }
+    let mut drop_glue_roots = Vec::with_capacity(root_count);
+    for _ in 0..root_count {
+        if cursor >= words.len() {
+            break;
+        }
+        drop_glue_roots.push(TermId(words[cursor]));
+        cursor += 1;
+    }
+    DecodedCleanupPlan {
+        sites,
+        drop_glue_roots,
+    }
+}
+
+// ── 5. Proven Check-Elision Bitset (`flow_elisions`) ────────────────────────
+
+/// Packed bitset of `BodyIr` `ExprId`s whose runtime predicate / overflow / div-zero checks
+/// have been statically proven and can be elided zero-copy during IIR lowering.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlowElisionBitset {
+    words: Vec<u32>,
+}
+
+impl FlowElisionBitset {
+    #[inline]
+    pub fn new() -> Self {
+        Self { words: Vec::new() }
+    }
+
+    #[inline]
+    pub fn set(&mut self, expr_id: u32) {
+        let word_idx = (expr_id / 32) as usize;
+        let bit = expr_id % 32;
+        if word_idx >= self.words.len() {
+            self.words.resize(word_idx + 1, 0);
+        }
+        self.words[word_idx] |= 1u32 << bit;
+    }
+
+    #[inline]
+    pub fn contains(&self, expr_id: u32) -> bool {
+        let word_idx = (expr_id / 32) as usize;
+        let bit = expr_id % 32;
+        self.words
+            .get(word_idx)
+            .is_some_and(|&w| ((w >> bit) & 1) != 0)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.words.iter().all(|&w| w == 0)
+    }
+
+    pub fn count_ones(&self) -> u32 {
+        self.words.iter().map(|w| w.count_ones()).sum()
+    }
+
+    /// Monotone intersection (for branch/SCC join: an elision holds only if proven on all paths)
+    /// or union when merging disjoint sub-passes over the same body.
+    pub fn union_with(&mut self, other: &Self) {
+        if other.words.len() > self.words.len() {
+            self.words.resize(other.words.len(), 0);
+        }
+        for (dst, &src) in self.words.iter_mut().zip(other.words.iter()) {
+            *dst |= src;
+        }
+        self.trim();
+    }
+
+    pub fn trim(&mut self) {
+        while self.words.last() == Some(&0) {
+            self.words.pop();
+        }
+    }
+
+    #[inline]
+    pub fn as_words(&self) -> &[u32] {
+        &self.words
+    }
+
+    pub fn from_words(words: &[u32]) -> Self {
+        let mut s = Self {
+            words: words.to_vec(),
+        };
+        s.trim();
+        s
+    }
+
+    /// Check if `expr_id` is marked elided in an encoded `summary_extra` slice.
+    #[inline]
+    pub fn slice_contains(words: &[u32], expr_id: u32) -> bool {
+        let word_idx = (expr_id / 32) as usize;
+        let bit = expr_id % 32;
+        words.get(word_idx).is_some_and(|&w| ((w >> bit) & 1) != 0)
+    }
+}
+
+// ── 6. Text Region Provenance (`text_regions`) ──────────────────────────────
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TextRegionKind {
+    ConstantStr = 0,
+    ParamStr = 1,
+    DerivedFromParam = 2,
+    OwnedBuffer = 3,
+}
+
+impl TextRegionKind {
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::ConstantStr),
+            1 => Some(Self::ParamStr),
+            2 => Some(Self::DerivedFromParam),
+            3 => Some(Self::OwnedBuffer),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TextRegionEntry {
+    pub kind: TextRegionKind,
+    pub source_slot: u32,
+    pub flags: u32,
+}
+
+impl TextRegionEntry {
+    #[inline]
+    pub const fn encode(self) -> [u32; 3] {
+        [self.kind as u32, self.source_slot, self.flags]
+    }
+
+    #[inline]
+    pub const fn decode(words: [u32; 3]) -> Option<Self> {
+        let Some(kind) = TextRegionKind::from_u8((words[0] & 0xFF) as u8) else {
+            return None;
+        };
+        Some(Self {
+            kind,
+            source_slot: words[1],
+            flags: words[2],
+        })
+    }
+}
+
+pub fn encode_text_regions(entries: &[TextRegionEntry]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(entries.len() * 3);
+    for e in entries {
+        out.extend_from_slice(&e.encode());
+    }
+    out
+}
+
+pub fn decode_text_regions(words: &[u32]) -> Vec<TextRegionEntry> {
+    let mut out = Vec::with_capacity(words.len() / 3);
+    for chunk in words.chunks_exact(3) {
+        if let Some(e) = TextRegionEntry::decode([chunk[0], chunk[1], chunk[2]]) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+// ── 7. Callsite Behavior Overrides (`callsite_behaviors`) ───────────────────
+
+bitflags! {
+    /// Per-callsite certified LLVM / effect behavior bits.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct CallsiteBehaviorFlags: u32 {
+        const NO_UNWIND        = 1 << 0;
+        const WILL_RETURN      = 1 << 1;
+        const READ_ONLY        = 1 << 2;
+        const NO_FREE          = 1 << 3;
+        const NO_SYNC          = 1 << 4;
+        const DIRECT_EFFECT    = 1 << 5;
+        const NON_DIRECT_EFFECT = 1 << 6;
+        const INDIRECT_OR_DYN  = 1 << 7;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CallsiteBehaviorEntry {
+    pub expr_id: u32,
+    pub flags: CallsiteBehaviorFlags,
+    pub target_id: u32,
+}
+
+impl CallsiteBehaviorEntry {
+    #[inline]
+    pub const fn encode(self) -> [u32; 3] {
+        [self.expr_id, self.flags.bits(), self.target_id]
+    }
+
+    #[inline]
+    pub const fn decode(words: [u32; 3]) -> Self {
+        Self {
+            expr_id: words[0],
+            flags: CallsiteBehaviorFlags::from_bits_truncate(words[1]),
+            target_id: words[2],
+        }
+    }
+}
+
+pub fn encode_callsite_behaviors(entries: &[CallsiteBehaviorEntry]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(entries.len() * 3);
+    for e in entries {
+        out.extend_from_slice(&e.encode());
+    }
+    out
+}
+
+pub fn decode_callsite_behaviors(words: &[u32]) -> Vec<CallsiteBehaviorEntry> {
+    words
+        .chunks_exact(3)
+        .map(|c| CallsiteBehaviorEntry::decode([c[0], c[1], c[2]]))
+        .collect()
+}
+
+// ── Lattice Operations & Mutable `SummaryDraft` ─────────────────────────────
+
+/// Monotone lattice join over `MemoryEffect` (finite height 3).
+#[inline]
+pub const fn join_memory_effect(a: MemoryEffect, b: MemoryEffect) -> MemoryEffect {
+    use MemoryEffect::*;
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Unknown, _) | (_, Unknown) => Unknown,
+        (ArgMemRead, ArgMemRead) => ArgMemRead,
+        (ArgMemReadWrite, ArgMemReadWrite)
+        | (ArgMemRead, ArgMemReadWrite)
+        | (ArgMemReadWrite, ArgMemRead) => ArgMemReadWrite,
+        (ReadOnly, ReadOnly) | (ArgMemRead, ReadOnly) | (ReadOnly, ArgMemRead) => ReadOnly,
+        (ArgMemReadWrite, ReadOnly) | (ReadOnly, ArgMemReadWrite) => Unknown,
+    }
+}
+
+/// Monotone join over `PurityTier` (higher tier = purer; joining two effects takes the lower tier).
+#[inline]
+pub const fn join_purity_tier(a: PurityTier, b: PurityTier) -> PurityTier {
+    if (a as u8) <= (b as u8) { a } else { b }
+}
+
+/// Monotone join over `StackBoundKind` (ExactBounded < UpperBounded < Unbounded).
+#[inline]
+pub const fn join_stack_bound_kind(a: StackBoundKind, b: StackBoundKind) -> StackBoundKind {
+    use StackBoundKind::*;
+    match (a, b) {
+        (Unbounded, _) | (_, Unbounded) => Unbounded,
+        (UpperBounded, _) | (_, UpperBounded) => UpperBounded,
+        (ExactBounded, ExactBounded) => ExactBounded,
+    }
+}
+
+/// In-memory mutable verification summary built during single-unit verification or Tarjan SCC
+/// Kleene fixed-point iteration, then canonically published into `Fcu::summaries`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SummaryDraft {
+    pub flags: VerifyFlags,
+    pub safety_level: SafetyLevel,
+    pub purity_tier: PurityTier,
+    pub memory_effect: MemoryEffect,
+    pub boundary: ContractBoundary,
+    pub stack_bytes: u32,
+    pub stack_bound_kind: StackBoundKind,
+    pub error_row: TermId,
+    pub effect_row: TermId,
+    pub footprint: Vec<FootprintEntry>,
+    pub reachability: Vec<ReachabilityEdge>,
+    pub param_contracts: Vec<ParamContractEntry>,
+    pub separated_pairs: Vec<SeparatedPair>,
+    pub cleanup_sites: Vec<CleanupSite>,
+    pub drop_glue_roots: Vec<TermId>,
+    pub flow_elisions: FlowElisionBitset,
+    pub text_regions: Vec<TextRegionEntry>,
+    pub callsite_behaviors: Vec<CallsiteBehaviorEntry>,
+}
+
+impl SummaryDraft {
+    /// Lattice bottom `⊥` for cyclic Tarjan SCC Kleene iteration (`04-downstream-no-package.md` §2.3).
+    ///
+    /// Soundness invariant: `TERMINATES` is NEVER set for a cyclic SCC, `stack_bound_kind` is
+    /// `Unbounded`, and `purity_tier` is capped at `P4` unless a structural termination measure
+    /// is proven.
+    pub fn scc_bottom(boundary: ContractBoundary, safety_level: SafetyLevel) -> Self {
+        let mut flags = VerifyFlags::EMPTY
+            .with(VerifyFlags::NO_TRAP_OR_UNWIND)
+            .with(VerifyFlags::NO_FREE)
+            .with(VerifyFlags::NO_SYNC);
+        if safety_level == SafetyLevel::Unsafe {
+            flags = flags.with(VerifyFlags::IS_UNSAFE);
+        }
+        Self {
+            flags,
+            safety_level,
+            purity_tier: PurityTier::P4,
+            memory_effect: MemoryEffect::None,
+            boundary,
+            stack_bytes: 0,
+            stack_bound_kind: StackBoundKind::Unbounded,
+            error_row: TermId::EMPTY_ROW,
+            effect_row: TermId::EMPTY_ROW,
+            footprint: Vec::new(),
+            reachability: Vec::new(),
+            param_contracts: Vec::new(),
+            separated_pairs: Vec::new(),
+            cleanup_sites: Vec::new(),
+            drop_glue_roots: Vec::new(),
+            flow_elisions: FlowElisionBitset::new(),
+            text_regions: Vec::new(),
+            callsite_behaviors: Vec::new(),
+        }
+    }
+
+    /// Conservative lattice top `⊤` used when SCC Kleene iteration exhausts `MAX_SCC_ROUNDS`.
+    pub fn conservative_top(boundary: ContractBoundary, safety_level: SafetyLevel) -> Self {
+        let mut flags = VerifyFlags::EMPTY.with(VerifyFlags::CONSERVATIVE_FALLBACK);
+        if safety_level == SafetyLevel::Unsafe {
+            flags = flags.with(VerifyFlags::IS_UNSAFE);
+        }
+        Self {
+            flags,
+            safety_level,
+            purity_tier: PurityTier::P0,
+            memory_effect: MemoryEffect::Unknown,
+            boundary,
+            stack_bytes: 0,
+            stack_bound_kind: StackBoundKind::Unbounded,
+            error_row: TermId::EMPTY_ROW,
+            effect_row: TermId::EMPTY_ROW,
+            footprint: vec![FootprintEntry {
+                kind: FootprintKind::System,
+                root_kind: FootprintRootKind::RootRegion,
+                slot: body_ir::MemoryRootKind::External as u32,
+                field_or_target: FootprintEntry::WHOLE_SLOT,
+            }],
+            reachability: Vec::new(),
+            param_contracts: Vec::new(),
+            separated_pairs: Vec::new(),
+            cleanup_sites: Vec::new(),
+            drop_glue_roots: Vec::new(),
+            flow_elisions: FlowElisionBitset::new(),
+            text_regions: Vec::new(),
+            callsite_behaviors: Vec::new(),
+        }
+    }
+
+    /// Reconstruct a `SummaryDraft` from an already-published `FnVerificationSummary`.
+    pub fn from_published(fcu: &Fcu, s: &FnVerificationSummary) -> Self {
+        let pc = decode_param_contracts(fcu.summaries.extra_slice(s.param_contracts));
+        let cp = decode_cleanup_plan(fcu.summaries.extra_slice(s.cleanup_sites));
+        Self {
+            flags: s.flags,
+            safety_level: s.safety_level_enum(),
+            purity_tier: s.purity_tier_enum(),
+            memory_effect: s.memory_effect_enum(),
+            boundary: s.boundary_enum(),
+            stack_bytes: s.stack_bytes,
+            stack_bound_kind: s.stack_bound_kind_enum(),
+            error_row: s.error_row,
+            effect_row: s.effect_row,
+            footprint: decode_footprint(fcu.summaries.extra_slice(s.footprint)),
+            reachability: decode_reachability(fcu.summaries.extra_slice(s.reachability)),
+            param_contracts: pc.params,
+            separated_pairs: pc.separated,
+            cleanup_sites: cp.sites,
+            drop_glue_roots: cp.drop_glue_roots,
+            flow_elisions: FlowElisionBitset::from_words(
+                fcu.summaries.extra_slice(s.flow_elisions),
+            ),
+            text_regions: decode_text_regions(fcu.summaries.extra_slice(s.text_regions)),
+            callsite_behaviors: decode_callsite_behaviors(
+                fcu.summaries.extra_slice(s.callsite_behaviors),
+            ),
+        }
+    }
+
+    /// Sort and deduplicate all payload slices so serialization and `summary_hash` are
+    /// 100% deterministic across any thread count and scheduling order.
+    pub fn canonicalize(&mut self) {
+        self.footprint.sort_unstable();
+        self.footprint.dedup();
+
+        self.reachability.sort_unstable();
+        self.reachability.dedup();
+
+        self.param_contracts.sort_unstable_by_key(|p| p.param_index);
+        self.param_contracts.dedup_by_key(|p| p.param_index);
+
+        self.separated_pairs.sort_unstable();
+        self.separated_pairs.dedup();
+
+        self.cleanup_sites.sort_unstable();
+        self.cleanup_sites.dedup();
+
+        self.drop_glue_roots.sort_unstable();
+        self.drop_glue_roots.dedup();
+
+        self.flow_elisions.trim();
+
+        self.text_regions.sort_unstable();
+        self.text_regions.dedup();
+
+        self.callsite_behaviors.sort_unstable();
+        self.callsite_behaviors.dedup();
+
+        if !self.cleanup_sites.is_empty() || !self.drop_glue_roots.is_empty() {
+            self.flags = self.flags.with(VerifyFlags::NEEDS_DROP_GLUE);
+        }
+    }
+
+    /// Monotone Kleene lattice join `self := self ⊔ other`. Returns `true` iff any lattice
+    /// component changed (used to detect fixed-point convergence in `scc.rs`).
+    pub fn join_monotone(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+
+        // Positive capability flags (intersect: must hold across all iterations).
+        const MUST_BITS: u32 = VerifyFlags::TERMINATES
+            | VerifyFlags::NO_TRAP_OR_UNWIND
+            | VerifyFlags::NO_FREE
+            | VerifyFlags::NO_SYNC;
+        // May-occur hazard flags (union: once observed, stays set).
+        const MAY_BITS: u32 = VerifyFlags::IS_UNSAFE
+            | VerifyFlags::IS_SPEC
+            | VerifyFlags::HAS_TEXT_PROVENANCE
+            | VerifyFlags::MAY_ABORT_OOM
+            | VerifyFlags::HAS_NON_DIRECT_EFFECT
+            | VerifyFlags::HAS_DYNAMIC_CALL
+            | VerifyFlags::CONSERVATIVE_FALLBACK
+            | VerifyFlags::NEEDS_DROP_GLUE;
+
+        let new_must = (self.flags.0 & MUST_BITS) & (other.flags.0 & MUST_BITS);
+        let new_may = (self.flags.0 & MAY_BITS) | (other.flags.0 & MAY_BITS);
+        let preserve = self.flags.0 & !(MUST_BITS | MAY_BITS);
+        let joined_flags = VerifyFlags(new_must | new_may | preserve);
+        if joined_flags != self.flags {
+            self.flags = joined_flags;
+            changed = true;
+        }
+
+        let new_mem = join_memory_effect(self.memory_effect, other.memory_effect);
+        if new_mem != self.memory_effect {
+            self.memory_effect = new_mem;
+            changed = true;
+        }
+
+        let new_purity = join_purity_tier(self.purity_tier, other.purity_tier);
+        if new_purity != self.purity_tier {
+            self.purity_tier = new_purity;
+            changed = true;
+        }
+
+        let new_stack_kind = join_stack_bound_kind(self.stack_bound_kind, other.stack_bound_kind);
+        if new_stack_kind != self.stack_bound_kind {
+            self.stack_bound_kind = new_stack_kind;
+            changed = true;
+        }
+        if new_stack_kind == StackBoundKind::Unbounded {
+            if self.stack_bytes != 0 {
+                self.stack_bytes = 0;
+                changed = true;
+            }
+        } else if other.stack_bytes > self.stack_bytes {
+            self.stack_bytes = other.stack_bytes;
+            changed = true;
+        }
+
+        if other.error_row != TermId::EMPTY_ROW && self.error_row == TermId::EMPTY_ROW {
+            self.error_row = other.error_row;
+            changed = true;
+        }
+        if other.effect_row != TermId::EMPTY_ROW && self.effect_row == TermId::EMPTY_ROW {
+            self.effect_row = other.effect_row;
+            changed = true;
+        }
+
+        let old_fp_len = self.footprint.len();
+        for &e in &other.footprint {
+            if !self.footprint.contains(&e) {
+                self.footprint.push(e);
+            }
+        }
+        if self.footprint.len() != old_fp_len {
+            self.footprint.sort_unstable();
+            changed = true;
+        }
+
+        let old_reach_len = self.reachability.len();
+        for &e in &other.reachability {
+            if !self.reachability.contains(&e) {
+                self.reachability.push(e);
+            }
+        }
+        if self.reachability.len() != old_reach_len {
+            self.reachability.sort_unstable();
+            changed = true;
+        }
+
+        let old_text_len = self.text_regions.len();
+        for &t in &other.text_regions {
+            if !self.text_regions.contains(&t) {
+                self.text_regions.push(t);
+            }
+        }
+        if self.text_regions.len() != old_text_len {
+            self.text_regions.sort_unstable();
+            changed = true;
+        }
+
+        // Join param contracts monotonically.
+        for other_p in &other.param_contracts {
+            if let Some(existing) = self
+                .param_contracts
+                .iter_mut()
+                .find(|p| p.param_index == other_p.param_index)
+            {
+                let next_disp = existing.disposition.join(other_p.disposition);
+                let next_attrs = existing.ptr_attrs & other_p.ptr_attrs;
+                if next_disp != existing.disposition || next_attrs != existing.ptr_attrs {
+                    existing.disposition = next_disp;
+                    existing.ptr_attrs = next_attrs;
+                    changed = true;
+                }
+            } else {
+                self.param_contracts.push(*other_p);
+                changed = true;
+            }
+        }
+
+        let old_roots = self.drop_glue_roots.len();
+        for &r in &other.drop_glue_roots {
+            if !self.drop_glue_roots.contains(&r) {
+                self.drop_glue_roots.push(r);
+            }
+        }
+        if self.drop_glue_roots.len() != old_roots {
+            self.drop_glue_roots.sort_unstable();
+            changed = true;
+        }
+
+        changed
+    }
+
+    /// Compute the deterministic 128-bit `summary_hash` via `flurry_hash::Sha256`
+    /// (bit-for-bit identical to `FnVerificationSummary::compute_hash_with_extra`).
+    pub fn compute_summary_hash(&self) -> [u8; 16] {
+        let mut copy = self.clone();
+        copy.canonicalize();
+        let fp = encode_footprint(&copy.footprint);
+        let reach = encode_reachability(&copy.reachability);
+        let pc = encode_param_contracts(&copy.param_contracts, &copy.separated_pairs);
+        let cs = encode_cleanup_plan(&copy.cleanup_sites, &copy.drop_glue_roots);
+        let fe = copy.flow_elisions.as_words();
+        let tr = encode_text_regions(&copy.text_regions);
+        let cb = encode_callsite_behaviors(&copy.callsite_behaviors);
+
+        compute_summary_hash_sha256(
+            copy.flags,
+            copy.safety_level,
+            copy.purity_tier,
+            copy.memory_effect,
+            copy.boundary,
+            copy.stack_bytes,
+            copy.stack_bound_kind,
+            copy.error_row,
+            copy.effect_row,
+            &fp,
+            &reach,
+            &pc,
+            &cs,
+            fe,
+            &tr,
+            &cb,
+        )
+    }
+
+    /// Canonicalize and publish this draft into `fcu.summaries`, returning its `FnSummaryId`.
+    pub fn publish_to(&mut self, fcu: &Fcu) -> FnSummaryId {
+        self.canonicalize();
+        let fp = encode_footprint(&self.footprint);
+        let reach = encode_reachability(&self.reachability);
+        let pc = encode_param_contracts(&self.param_contracts, &self.separated_pairs);
+        let cs = encode_cleanup_plan(&self.cleanup_sites, &self.drop_glue_roots);
+        let fe = self.flow_elisions.as_words();
+        let tr = encode_text_regions(&self.text_regions);
+        let cb = encode_callsite_behaviors(&self.callsite_behaviors);
+
+        let input = SummaryInput {
+            flags: self.flags,
+            safety_level: self.safety_level,
+            purity_tier: self.purity_tier,
+            memory_effect: self.memory_effect,
+            boundary: self.boundary,
+            stack_bytes: self.stack_bytes,
+            stack_bound_kind: self.stack_bound_kind,
+            error_row: self.error_row,
+            effect_row: self.effect_row,
+            footprint: &fp,
+            reachability: &reach,
+            param_contracts: &pc,
+            cleanup_sites: &cs,
+            flow_elisions: fe,
+            text_regions: &tr,
+            callsite_behaviors: &cb,
+        };
+        fcu.summaries.publish(&input)
+    }
+}
+
+/// Deterministic 128-bit SHA-256 summary hash matching `fcu::FnVerificationSummary::compute_hash_with_extra`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_summary_hash_sha256(
+    flags: VerifyFlags,
+    safety_level: SafetyLevel,
+    purity_tier: PurityTier,
+    memory_effect: MemoryEffect,
+    boundary: ContractBoundary,
+    stack_bytes: u32,
+    stack_bound_kind: StackBoundKind,
+    error_row: TermId,
+    effect_row: TermId,
+    footprint: &[u32],
+    reachability: &[u32],
+    param_contracts: &[u32],
+    cleanup_sites: &[u32],
+    flow_elisions: &[u32],
+    text_regions: &[u32],
+    callsite_behaviors: &[u32],
+) -> [u8; 16] {
+    let mut h = Sha256::new();
+    h.update_u32(flags.0);
+    h.update_u8(safety_level as u8);
+    h.update_u8(purity_tier as u8);
+    h.update_u8(memory_effect as u8);
+    h.update_u8(boundary as u8);
+    h.update_u32(stack_bytes);
+    h.update_u8(stack_bound_kind as u8);
+    h.update_u32(error_row.0);
+    h.update_u32(effect_row.0);
+    for slice in [
+        footprint,
+        reachability,
+        param_contracts,
+        cleanup_sites,
+        flow_elisions,
+        text_regions,
+        callsite_behaviors,
+    ] {
+        h.update_u32(slice.len() as u32);
+        for &w in slice {
+            h.update_u32(w);
+        }
+    }
+    let digest = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[0..16]);
+    out
+}
+
+/// Convert `body_ir::ContractBoundary` into `fcu::ContractBoundary`.
+#[inline]
+pub const fn convert_boundary(b: body_ir::ContractBoundary) -> ContractBoundary {
+    match b {
+        body_ir::ContractBoundary::Private => ContractBoundary::Private,
+        body_ir::ContractBoundary::Public => ContractBoundary::Public,
+        body_ir::ContractBoundary::CaseDef => ContractBoundary::CaseDef,
+        body_ir::ContractBoundary::TraitMethod => ContractBoundary::TraitMethod,
+    }
+}
+
+/// Convert `body_ir::SafetyLevel` into `(fcu::SafetyLevel, is_spec)`.
+#[inline]
+pub const fn convert_safety(s: body_ir::SafetyLevel) -> (SafetyLevel, bool) {
+    match s {
+        body_ir::SafetyLevel::Safe => (SafetyLevel::Safe, false),
+        body_ir::SafetyLevel::Spec => (SafetyLevel::Safe, true),
+        body_ir::SafetyLevel::Verified => (SafetyLevel::Verified, false),
+        body_ir::SafetyLevel::Unsafe => (SafetyLevel::Unsafe, false),
+    }
+}

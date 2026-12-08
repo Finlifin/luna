@@ -1,0 +1,648 @@
+//! Comprehensive tests for deterministic parallel CGU planning (`threads = 1` vs `threads = 8`),
+//! `CguCacheKey` incremental stability, `.flobj`/`.flbc` atomic disk caching, and direct
+//! `IirToLlvmEmitter` LLVM-C emission (certified `noalias` from `separated`, `nounwind`,
+//! `willreturn`, `nofree`, `nosync`, `memory(...)`).
+
+use std::sync::Arc;
+
+use body_ir::{
+    AnalUnitId, BodyIr, BodyIrBuilder, ContractBoundary as BodyBoundary, EffectAbi,
+    EffectHandlerInput, EffectOp, ExprId, FunctionPhase, IntegerOp, MatchArmRef, OptSymId,
+    PredicateKind, PredicateRole, SafetyLevel as BodySafety, SourceRange,
+};
+use fcu::{
+    ContractBoundary, DeclAttrBits, DeclFlags, DeclId, DeclKind, DeclMeta, DeclSigData, ExtraSlice,
+    Fcu, FileId, FnVerificationSummary, MemoryEffect, ModuleId, OptDeclId, PackageId, PurityTier,
+    SafetyLevel, StableDefHash128, SummaryInput, TermId, ThreadId, TypeRef, VerifyFlags,
+};
+use fcu_iir::{
+    AffineParamDisposition, CguArtifactKind, CguDiskCache, CguPlanDisplay, CguPlannerConfig,
+    CleanupActionKind, EmitError, IirToLlvmEmitter, IirUnit, LlvmFnAttr, LlvmMemoryAttr,
+    LlvmParamAttr, MonoKey, ParamContractsSummary, PointerParamAttrs, RecordedOp,
+    RecordingLlvmSink, RuntimeEnvShape, SummaryCleanupSite, TargetConfig, encode_cleanup_sites,
+    encode_flow_elisions, encode_param_contracts, intern_runtime_env_shape, lower_mono_unit,
+    lower_mono_unit_with_shape, plan_cgus,
+};
+
+fn span(s: u32, e: u32) -> SourceRange {
+    SourceRange::new(s, e)
+}
+
+fn reg_decl(
+    fcu: &Fcu,
+    pkg: PackageId,
+    module: ModuleId,
+    name: &str,
+    path: &str,
+    kind: DeclKind,
+    attrs: DeclAttrBits,
+) -> DeclId {
+    let sym = fcu.pool.intern_sym(ThreadId::MAIN, name);
+    let mut stable = [0u8; 16];
+    let digest = flurry_hash::Sha256::digest(path.as_bytes());
+    stable.copy_from_slice(&digest[..16]);
+    let decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg,
+        kind,
+        boundary: ContractBoundary::Public,
+        file: FileId(0),
+        module,
+        flags: DeclFlags::IS_PUBLIC,
+        hir_item: 0,
+        name: sym,
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128(stable),
+    });
+    fcu.cold_meta.set_decl_path(decl, path.to_string());
+    fcu.decls.sigs.publish(
+        decl.0,
+        DeclSigData {
+            sig: TermId::VOID,
+            type_params: ExtraSlice::EMPTY,
+            normal_params: ExtraSlice::EMPTY,
+            param_domains: ExtraSlice::EMPTY,
+            capabilities: ExtraSlice::EMPTY,
+            requirements: ExtraSlice::EMPTY,
+            result_guarantees: ExtraSlice::EMPTY,
+            defaults: ExtraSlice::EMPTY,
+            lexical_plan_id: 0,
+            safety_level: SafetyLevel::Safe,
+            attrs,
+        },
+    );
+    decl
+}
+
+fn make_add_const_body(decl: DeclId, k: u64, callee: Option<DeclId>) -> BodyIr {
+    let mut b = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        decl,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        span(0, 40),
+    );
+    let p_x = b.push_param(TypeRef::from_closed(TermId::U64), OptSymId::NONE, false);
+    let x = b.emit_local(p_x, TypeRef::from_closed(TermId::U64), span(1, 2));
+    let base = if let Some(c_decl) = callee {
+        let fref = b.emit_function(c_decl, TypeRef::from_closed(TermId::U64), span(3, 6));
+        b.emit_call_simple(fref, &[x], TypeRef::from_closed(TermId::U64), span(3, 9))
+    } else {
+        x
+    };
+    let lit = b.emit_lit_u64(k, TypeRef::from_closed(TermId::U64), span(10, 12));
+    let root = b.emit_int_binary(
+        IntegerOp::Add,
+        base,
+        lit,
+        TypeRef::from_closed(TermId::U64),
+        span(1, 12),
+    );
+    b.finish(root)
+}
+
+fn publish_pure_summary(fcu: &Fcu) -> FnVerificationSummary {
+    let id = fcu.summaries.publish(&SummaryInput {
+        flags: VerifyFlags::EMPTY
+            .with(VerifyFlags::IS_PURE)
+            .with(VerifyFlags::TERMINATES)
+            .with(VerifyFlags::NO_TRAP_OR_UNWIND)
+            .with(VerifyFlags::NO_FREE)
+            .with(VerifyFlags::NO_SYNC),
+        safety_level: SafetyLevel::Safe,
+        purity_tier: PurityTier::P5,
+        memory_effect: MemoryEffect::None,
+        boundary: ContractBoundary::Public,
+        ..SummaryInput::default()
+    });
+    *fcu.summaries.get(id).expect("summary")
+}
+
+#[test]
+fn cgu_partitioning_is_bit_identical_between_1_thread_and_8_threads() {
+    let fcu = Arc::new(Fcu::new(8));
+    let mut specs = Vec::new();
+    for pkg in 0..2u16 {
+        for module in 0..3u32 {
+            for f_i in 0..4u32 {
+                let is_test = pkg == 1 && module == 2 && f_i >= 2;
+                let kind = if is_test {
+                    DeclKind::Test
+                } else {
+                    DeclKind::Function
+                };
+                let name = format!("fn_p{pkg}_m{module}_{f_i}");
+                let path = format!("pkg{pkg}.mod{module}.{name}");
+                let decl = reg_decl(
+                    &fcu,
+                    PackageId(pkg),
+                    ModuleId(module),
+                    &name,
+                    &path,
+                    kind,
+                    if is_test {
+                        DeclAttrBits::TEST
+                    } else {
+                        DeclAttrBits::empty()
+                    },
+                );
+                let body = make_add_const_body(decl, (pkg as u64) * 100 + f_i as u64, None);
+                let summary = publish_pure_summary(&fcu);
+                specs.push((decl, Arc::new(body), summary));
+            }
+        }
+    }
+
+    let cfg = CguPlannerConfig::fast_test(TargetConfig::default());
+
+    // 1-thread lowering & planning.
+    let mut pt1 = fcu.per_thread(ThreadId::MAIN);
+    let units_1t: Vec<IirUnit> = specs
+        .iter()
+        .map(|(decl, body, sum)| {
+            lower_mono_unit(
+                &mut pt1,
+                MonoKey::monomorphic(*decl),
+                (**body).as_ref(),
+                sum,
+            )
+            .expect("1t lower")
+        })
+        .collect();
+    let plan_1t = plan_cgus(&fcu, &units_1t, &cfg);
+
+    // 8-thread parallel lowering (deliberately scrambled order across worker threads!).
+    let specs_arc = Arc::new(specs);
+    let units_8t: Vec<IirUnit> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for tid_raw in 0..8usize {
+            let fcu_ref = Arc::clone(&fcu);
+            let specs_ref = Arc::clone(&specs_arc);
+            handles.push(s.spawn(move || {
+                let mut pt = fcu_ref.per_thread(ThreadId(tid_raw as u16));
+                let mut local_units = Vec::new();
+                // Visit in reverse interleaved stride so lowering order differs from 1-thread run!
+                for idx in (0..specs_ref.len()).rev() {
+                    if idx % 8 == tid_raw {
+                        let (decl, ref body, sum) = specs_ref[idx];
+                        let u = lower_mono_unit(
+                            &mut pt,
+                            MonoKey::monomorphic(decl),
+                            (**body).as_ref(),
+                            &sum,
+                        )
+                        .expect("8t lower");
+                        local_units.push(u);
+                    }
+                }
+                local_units
+            }));
+        }
+        let mut all = Vec::new();
+        for h in handles {
+            all.extend(h.join().expect("worker"));
+        }
+        all
+    });
+    let plan_8t = plan_cgus(&fcu, &units_8t, &cfg);
+
+    assert_eq!(
+        plan_1t.plan_hash, plan_8t.plan_hash,
+        "threads=1 and threads=8 MUST produce bit-identical CguPlan hashes!"
+    );
+    assert_eq!(plan_1t.cgus.len(), plan_8t.cgus.len());
+    for (c1, c8) in plan_1t.cgus.iter().zip(plan_8t.cgus.iter()) {
+        assert_eq!(c1.name, c8.name);
+        assert_eq!(c1.kind, c8.kind);
+        assert_eq!(c1.cache_key, c8.cache_key);
+        assert_eq!(c1.defined_symbols, c8.defined_symbols);
+        assert_eq!(c1.external_decls, c8.external_decls);
+    }
+    assert_eq!(
+        CguPlanDisplay(&plan_1t).to_string(),
+        CguPlanDisplay(&plan_8t).to_string(),
+        "S-expression CGU plan dump must be byte-identical"
+    );
+    assert!(
+        !plan_1t.test_cgus().is_empty(),
+        "test functions must be isolated into dedicated TestShard CGUs"
+    );
+}
+
+#[test]
+fn cgu_cache_key_stability_across_leaf_edit_and_upstream_abi_invalidation() {
+    let fcu = Fcu::new(1);
+    let std_fn = reg_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "alloc_helper",
+        "std.mem.alloc_helper",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+    let leaf_fn = reg_decl(
+        &fcu,
+        PackageId(1),
+        ModuleId(1),
+        "main_entry",
+        "app.main.main_entry",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+    let test_fn = reg_decl(
+        &fcu,
+        PackageId(1),
+        ModuleId(1),
+        "test_basic",
+        "app.main.test_basic",
+        DeclKind::Test,
+        DeclAttrBits::TEST,
+    );
+
+    let std_body = make_add_const_body(std_fn, 1, None);
+    let leaf_body_v1 = make_add_const_body(leaf_fn, 10, Some(std_fn));
+    let leaf_body_v2 = make_add_const_body(leaf_fn, 999, Some(std_fn)); // edited leaf body!
+    let test_body = make_add_const_body(test_fn, 5, Some(std_fn));
+
+    let pure_sum = publish_pure_summary(&fcu);
+    let cfg = CguPlannerConfig::fast_test(TargetConfig::default());
+
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let u_std = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(std_fn),
+        std_body.as_ref(),
+        &pure_sum,
+    )
+    .unwrap();
+    let u_leaf_v1 = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(leaf_fn),
+        leaf_body_v1.as_ref(),
+        &pure_sum,
+    )
+    .unwrap();
+    let u_leaf_v2 = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(leaf_fn),
+        leaf_body_v2.as_ref(),
+        &pure_sum,
+    )
+    .unwrap();
+    let u_test = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(test_fn),
+        test_body.as_ref(),
+        &pure_sum,
+    )
+    .unwrap();
+
+    let plan_v1 = plan_cgus(&fcu, &[u_std.clone(), u_leaf_v1, u_test.clone()], &cfg);
+    let plan_v2 = plan_cgus(
+        &fcu,
+        &[u_std.clone(), u_leaf_v2.clone(), u_test.clone()],
+        &cfg,
+    );
+
+    let std_cgu_v1 = plan_v1.cgu_for_module(PackageId(0), ModuleId(0))[0];
+    let std_cgu_v2 = plan_v2.cgu_for_module(PackageId(0), ModuleId(0))[0];
+    let leaf_cgu_v1 = plan_v1.cgu_for_module(PackageId(1), ModuleId(1))[0];
+    let leaf_cgu_v2 = plan_v2.cgu_for_module(PackageId(1), ModuleId(1))[0];
+    let test_cgu_v1 = plan_v1.test_cgus()[0];
+    let test_cgu_v2 = plan_v2.test_cgus()[0];
+
+    // Editing leaf module MUST leave upstream std module CGU AND test shard CGU 100% UNCHANGED!
+    assert_eq!(
+        std_cgu_v1.cache_key, std_cgu_v2.cache_key,
+        "upstream library CGU cache key must be 100% unchanged after editing leaf module!"
+    );
+    assert_eq!(
+        test_cgu_v1.cache_key, test_cgu_v2.cache_key,
+        "unaffected test shard CGU cache key must remain unchanged!"
+    );
+    assert_ne!(
+        leaf_cgu_v1.cache_key, leaf_cgu_v2.cache_key,
+        "edited leaf module CGU cache key MUST change!"
+    );
+    assert_eq!(std_cgu_v1.artifact_kind, CguArtifactKind::Flobj);
+
+    // Changing upstream callee's certified behavior ABI (MemoryEffect::None -> Unknown)
+    // MUST invalidate caller's CGU cache key via `external_decls`!
+    let impure_sum_id = fcu.summaries.publish(&SummaryInput {
+        flags: VerifyFlags::EMPTY,
+        memory_effect: MemoryEffect::Unknown,
+        ..SummaryInput::default()
+    });
+    let impure_sum = *fcu.summaries.get(impure_sum_id).unwrap();
+    let u_std_impure = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(std_fn),
+        std_body.as_ref(),
+        &impure_sum,
+    )
+    .unwrap();
+    let plan_v3 = plan_cgus(&fcu, &[u_std_impure, u_leaf_v2, u_test], &cfg);
+    let leaf_cgu_v3 = plan_v3.cgu_for_module(PackageId(1), ModuleId(1))[0];
+    assert_ne!(
+        leaf_cgu_v2.cache_key, leaf_cgu_v3.cache_key,
+        "external callee ABI/attribute change MUST invalidate caller CGU cache key!"
+    );
+
+    // Release ThinLTO config selects `.flbc` for library CGUs and `.flobj` for tests!
+    let rel_cfg = CguPlannerConfig::release_thinlto(TargetConfig::default());
+    let plan_rel = plan_cgus(&fcu, &[u_std], &rel_cfg);
+    assert_eq!(plan_rel.cgus[0].artifact_kind, CguArtifactKind::Flbc);
+    assert!(
+        plan_rel.cgus[0]
+            .cache_key
+            .relative_cache_path(CguArtifactKind::Flbc)
+            .to_string_lossy()
+            .ends_with(".flbc")
+    );
+}
+
+#[test]
+fn cgu_abi_shared_dedup_and_disk_cache_roundtrip() {
+    let fcu = Fcu::new(1);
+    let fn_decl = reg_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "alloc_push",
+        "std.vec.alloc_push",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+    let body = make_add_const_body(fn_decl, 7, None);
+    let summary = publish_pure_summary(&fcu);
+    let args = fcu.pool.alloc_term_slice(ThreadId::MAIN, &[TermId::U8]);
+
+    let shape_a = RuntimeEnvShape::custom_allocator_ptr(1, TermId::TY_PTR_VOID);
+    let shape_b = RuntimeEnvShape::custom_allocator_ptr(2, TermId::TY_PTR_VOID);
+    let key_a = MonoKey::new(fn_decl, args, intern_runtime_env_shape(shape_a.clone()));
+    let key_b = MonoKey::new(fn_decl, args, intern_runtime_env_shape(shape_b.clone()));
+
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let ua = lower_mono_unit_with_shape(&mut pt, key_a, &shape_a, body.as_ref(), &summary).unwrap();
+    let ub = lower_mono_unit_with_shape(&mut pt, key_b, &shape_b, body.as_ref(), &summary).unwrap();
+
+    let cfg = CguPlannerConfig::default();
+    let plan = plan_cgus(&fcu, &[ua.clone(), ub], &cfg);
+    assert_eq!(plan.abi_shared_dedup_count, 1);
+    assert_eq!(
+        plan.cgus[0].defined_symbols.len(),
+        1,
+        "ABI-shared alloc_a & alloc_b must emit ONE physical machine function in CGU"
+    );
+
+    // Atomic on-disk `.flobj` cache round-trip in a unique temp directory.
+    let tmp_dir =
+        std::env::temp_dir().join(format!("fcu_iir_cgu_cache_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let cache = CguDiskCache::new(&tmp_dir);
+    let cgu = &plan.cgus[0];
+    assert!(cache.lookup(cgu.cache_key, cgu.artifact_kind).is_none());
+
+    let mut sink = RecordingLlvmSink::new();
+    let mut emitter = IirToLlvmEmitter::new(&fcu, &mut sink);
+    let bytes = emitter
+        .emit_cgu(cgu, &[ua], &cfg.target.triple)
+        .expect("emit_cgu");
+    assert!(bytes.starts_with(b"FLOBJ\0"));
+
+    cache
+        .write_atomic(cgu.cache_key, cgu.artifact_kind, &bytes)
+        .expect("atomic write");
+    assert!(cache.lookup(cgu.cache_key, cgu.artifact_kind).is_some());
+    assert_eq!(
+        cache.read(cgu.cache_key, cgu.artifact_kind).unwrap(),
+        Some(bytes)
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn direct_llvm_emitter_attaches_certified_summary_attrs_and_emits_instructions() {
+    let fcu = Fcu::new(1);
+    let decl = reg_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "copy_disjoint",
+        "std.mem.copy_disjoint",
+        DeclKind::Function,
+        DeclAttrBits::INLINE_ALWAYS,
+    );
+    let eff_op = reg_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "trace",
+        "std.trace",
+        DeclKind::EffectOp,
+        DeclAttrBits::empty(),
+    );
+
+    let mut b = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        decl,
+        FunctionPhase::Runtime,
+        BodySafety::Verified,
+        BodyBoundary::Public,
+        span(0, 100),
+    );
+    let p_dst = b.push_param(
+        TypeRef::from_closed(TermId::TY_PTR_U8),
+        OptSymId::NONE,
+        false,
+    );
+    let p_src = b.push_param(
+        TypeRef::from_closed(TermId::TY_PTR_U8),
+        OptSymId::NONE,
+        false,
+    );
+
+    // Read *src, write *dst, fire a direct effect inside handler, and attach an elided check + cleanup drop!
+    let src_ref = b.emit_local(p_src, TypeRef::from_closed(TermId::TY_PTR_U8), span(5, 8));
+    let dst_ref = b.emit_local(p_dst, TypeRef::from_closed(TermId::TY_PTR_U8), span(10, 13));
+    let byte_val = b.emit_read_ptr(src_ref, TypeRef::from_closed(TermId::U8), span(15, 20));
+    let write_op = b.emit_write_ptr(
+        dst_ref,
+        byte_val,
+        TypeRef::from_closed(TermId::VOID),
+        span(21, 30),
+    );
+
+    let true_lit = b.emit_lit_bool(true, TypeRef::from_closed(TermId::BOOL), span(31, 35));
+    let elided_chk = b.emit_predicate(
+        PredicateKind::Check,
+        Some(PredicateRole::Assert),
+        true_lit,
+        TypeRef::from_closed(TermId::VOID),
+        span(31, 36),
+    );
+
+    let eff_req = b.emit_effect_request(
+        EffectOp {
+            declaration: eff_op,
+            arguments: ExtraSlice::EMPTY,
+        },
+        EffectAbi::Direct,
+        0,
+        TypeRef::from_closed(TermId::VOID),
+        &[],
+        TypeRef::from_closed(TermId::VOID),
+        span(40, 48),
+    );
+    let wild_pat = b.pat_wild(span(50, 51));
+    let unit_expr = b.emit_unit(TypeRef::from_closed(TermId::VOID), span(52, 54));
+    let eff_hdl = b.emit_effect_handle(
+        eff_req,
+        &[EffectHandlerInput {
+            operation: EffectOp {
+                declaration: eff_op,
+                arguments: ExtraSlice::EMPTY,
+            },
+            abi: EffectAbi::Direct,
+            fallback: None,
+            signature: TypeRef::from_closed(TermId::VOID),
+            arms: &[MatchArmRef {
+                pattern: wild_pat,
+                guard: ExprId::NONE,
+                body: unit_expr,
+            }],
+        }],
+        &[],
+        TypeRef::from_closed(TermId::VOID),
+        span(40, 60),
+    );
+    let root = b.emit_block(
+        &[write_op, elided_chk, eff_hdl],
+        byte_val,
+        TypeRef::from_closed(TermId::U8),
+        span(0, 70),
+    );
+    let body = b.finish(root);
+
+    // Encode certified `separated(0, 1)` + pointer attributes + elided check + cleanup site!
+    let param_words = encode_param_contracts(&ParamContractsSummary {
+        params: vec![
+            (
+                PointerParamAttrs::WRITEONLY
+                    | PointerParamAttrs::NONNULL
+                    | PointerParamAttrs::NO_CAPTURE,
+                AffineParamDisposition::BorrowMut,
+            ),
+            (
+                PointerParamAttrs::READONLY
+                    | PointerParamAttrs::NONNULL
+                    | PointerParamAttrs::NO_CAPTURE,
+                AffineParamDisposition::BorrowRead,
+            ),
+        ],
+        separated_pairs: vec![(0, 1)],
+    });
+    let elision_words = encode_flow_elisions(&[elided_chk.0]);
+    let cleanup_words = encode_cleanup_sites(&[SummaryCleanupSite {
+        body_expr_id: root.0,
+        action: CleanupActionKind::InvokeDrop,
+        local: p_src,
+        payload: TermId::TY_PTR_U8.0,
+    }]);
+
+    let sum_id = fcu.summaries.publish(&SummaryInput {
+        flags: VerifyFlags::EMPTY
+            .with(VerifyFlags::TERMINATES)
+            .with(VerifyFlags::NO_TRAP_OR_UNWIND)
+            .with(VerifyFlags::NO_FREE)
+            .with(VerifyFlags::NO_SYNC),
+        safety_level: SafetyLevel::Verified,
+        purity_tier: PurityTier::P3,
+        memory_effect: MemoryEffect::ArgMemReadWrite,
+        boundary: ContractBoundary::Public,
+        param_contracts: &param_words,
+        flow_elisions: &elision_words,
+        cleanup_sites: &cleanup_words,
+        ..SummaryInput::default()
+    });
+    let summary = *fcu.summaries.get(sum_id).unwrap();
+
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let unit = lower_mono_unit(&mut pt, MonoKey::monomorphic(decl), body.as_ref(), &summary)
+        .expect("lowering");
+
+    let mut sink = RecordingLlvmSink::new();
+    let mut emitter = IirToLlvmEmitter::new(&fcu, &mut sink);
+    emitter
+        .emit_unit(&unit, "x86_64-unknown-linux-gnu")
+        .expect("direct LLVM emission must succeed");
+
+    assert!(sink.module_ended);
+    let rec = sink.find_fn(&unit.symbol).expect("emitted function");
+
+    // Verify ALL certified LLVM function attributes from `FnVerificationSummary`!
+    assert!(rec.fn_attrs.contains(&LlvmFnAttr::NoUnwind));
+    assert!(rec.fn_attrs.contains(&LlvmFnAttr::WillReturn));
+    assert!(rec.fn_attrs.contains(&LlvmFnAttr::NoFree));
+    assert!(rec.fn_attrs.contains(&LlvmFnAttr::NoSync));
+    assert!(
+        rec.fn_attrs
+            .contains(&LlvmFnAttr::Memory(LlvmMemoryAttr::ArgMemReadWrite))
+    );
+    assert!(rec.fn_attrs.contains(&LlvmFnAttr::AlwaysInline));
+
+    // Verify `noalias` derived from `separated(0, 1)` + pointer attrs on BOTH parameters!
+    assert!(rec.param_attrs.contains(&(0, LlvmParamAttr::NoAlias)));
+    assert!(rec.param_attrs.contains(&(1, LlvmParamAttr::NoAlias)));
+    assert!(rec.param_attrs.contains(&(0, LlvmParamAttr::WriteOnly)));
+    assert!(rec.param_attrs.contains(&(1, LlvmParamAttr::ReadOnly)));
+    assert!(rec.param_attrs.contains(&(0, LlvmParamAttr::NonNull)));
+    assert!(rec.param_attrs.contains(&(1, LlvmParamAttr::NoCapture)));
+
+    // Verify emitted LLVM-C instruction stream contains EffectHandle/EffectRequest, DropCall,
+    // Load/Store, and ZERO Trap (because `elided_chk` was proven elided!).
+    let all_ops: Vec<&RecordedOp> = rec
+        .blocks
+        .iter()
+        .flat_map(|(_, _, ops)| ops.iter())
+        .collect();
+    assert!(all_ops.iter().any(|op| matches!(
+        op,
+        RecordedOp::EffectRequest {
+            abi: EffectAbi::Direct,
+            ..
+        }
+    )));
+    assert!(
+        all_ops
+            .iter()
+            .any(|op| matches!(op, RecordedOp::EffectHandleEnter { handler_count: 1 }))
+    );
+    assert!(
+        all_ops
+            .iter()
+            .any(|op| matches!(op, RecordedOp::Call { .. })),
+        "injected DropCall must emit a direct call to drop glue"
+    );
+    assert!(
+        !all_ops.iter().any(|op| matches!(op, RecordedOp::Trap)),
+        "elided CheckPredicate must NOT emit any LLVM trap!"
+    );
+
+    // Also verify `IirToLlvmEmitter::emit_unit` strictly blocks unverified/invalid IirUnits!
+    let mut bad_unit = unit;
+    bad_unit.return_ty = TypeRef::from_closed(fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &semantic_pool::TermKey::Hole {
+            index: 0,
+            sort: fcu::Sort::Type,
+        },
+    ));
+    let mut sink2 = RecordingLlvmSink::new();
+    let mut emitter2 = IirToLlvmEmitter::new(&fcu, &mut sink2);
+    let err = emitter2
+        .emit_unit(&bad_unit, "x86_64-unknown-linux-gnu")
+        .expect_err("emitter MUST reject invalid IirUnit");
+    assert!(matches!(err, EmitError::VerificationFailed(_)));
+}

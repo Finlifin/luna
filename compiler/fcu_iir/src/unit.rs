@@ -1,0 +1,2767 @@
+//! Compact flat-SoA per-`MonoKey` `IirUnit` (ZERO `iir::Package`!), certified
+//! `BehaviorAttributes` from `FnVerificationSummary`, `RuntimeEnvDeliveryPlan`,
+//! lowered cleanup sites, and Pod summary-extra codecs (`04-downstream-no-package.md` §3.1).
+//!
+//! Architectural invariants (`docs/compilation/iir-and-codegen.md`):
+//! - High-level concrete IR: does NOT require SSA; preserves structured loops, closures,
+//!   `CompactMatchPlan`, `BitSelection`, intrinsics, cleanup scopes, and strictly separate
+//!   error-transport (`ErrorWrap`/`ErrorElim`) vs algebraic-effect (`Effect*`) operations.
+//! - Every `IirUnit` is completely self-contained and handed independently to a CGU.
+//! - Content hash (`[u8; 32]` SHA-256) and external ABI hash (`[u8; 16]`) are computed
+//!   deterministically without thread/lane IDs to drive incremental `.flobj`/`.flbc` caching.
+
+use bitflags::bitflags;
+use body_ir::{
+    BitSelection, CompactMatchPlan, EffectAbi, ErrorConversion, FloatOp, IntegerOp,
+    IntrinsicBinding, LocalFlags, LocalIdx, MatchPlanIdx, PatternStore, PlaceField, SourceRange,
+    UnaryConvOp, unpack_flags24, unpack_sub, unpack2,
+};
+use fcu::{
+    ContractBoundary, DeclAttrBits, DeclFlags, DeclId, ExtraSlice, Fcu, FnVerificationSummary,
+    GlobalRuntimeId, MemoryEffect, ModuleId, OptDeclId, OptSymId, OptTermId, PackageId, PurityTier,
+    RuntimeEnvId, SafetyLevel, StackBoundKind, SymId, TermId, TypeRef, VerifyFlags,
+};
+use flurry_hash::Sha256;
+use smallvec::SmallVec;
+
+use crate::mono::{
+    DropGlueRoot, DynVtableKey, EnvSlotDeliveryKind, MonoKey, PhysicalCodegenKey,
+    hash_runtime_env_structural, hash_term_structural,
+};
+
+// ── Dense Instruction Handle ─────────────────────────────────────────────────
+
+/// Dense 0-based instruction index within a single [`IirUnit`].
+/// `IirId::NONE` (`u32::MAX`) represents an absent optional instruction.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IirId(pub u32);
+
+impl IirId {
+    pub const NONE: Self = Self(u32::MAX);
+
+    #[inline(always)]
+    pub const fn new(idx: u32) -> Self {
+        Self(idx)
+    }
+
+    #[inline(always)]
+    pub fn from_usize(idx: usize) -> Self {
+        let raw = u32::try_from(idx).expect("IirId index exceeds u32::MAX - 1");
+        assert!(raw != u32::MAX, "IirId index collides with IirId::NONE");
+        Self(raw)
+    }
+
+    #[inline(always)]
+    pub const fn is_none(self) -> bool {
+        self.0 == u32::MAX
+    }
+
+    #[inline(always)]
+    pub const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
+
+    #[inline(always)]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    #[inline(always)]
+    pub const fn to_option(self) -> Option<Self> {
+        if self.is_none() { None } else { Some(self) }
+    }
+
+    #[inline(always)]
+    pub const fn from_option(opt: Option<Self>) -> Self {
+        match opt {
+            Some(id) => id,
+            None => Self::NONE,
+        }
+    }
+}
+
+// ── RawIirOp (1-byte Pod) & Typed IirOp ──────────────────────────────────────
+
+/// 1-byte raw IIR instruction tag (all 256 bit patterns valid).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RawIirOp(pub u8);
+
+/// High-level concrete IIR opcode enum.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum IirOp {
+    // --- Constants, locals & globals ---
+    Unit = 0x00,
+    LitBool = 0x01,
+    LitChar = 0x02,
+    LitF16 = 0x03,
+    LitBf16 = 0x04,
+    LitF32 = 0x05,
+    LitF64 = 0x06,
+    LitI64 = 0x07,
+    LitU64 = 0x08,
+    LitStr = 0x09,
+    LitSym = 0x0A,
+    LitConstTerm = 0x0B,
+    Local = 0x0C,
+    FnRef = 0x0D,
+    StaticAddr = 0x0E,
+    ConstAddr = 0x0F,
+
+    // --- Structured control flow & bindings ---
+    Block = 0x10,
+    Let = 0x11,
+    LetPattern = 0x12,
+    AssignLocal = 0x13,
+    AssignPlace = 0x14,
+    If = 0x15,
+    Match = 0x16,
+    Loop = 0x17,
+    Break = 0x18,
+    Continue = 0x19,
+    Return = 0x1A,
+    Discard = 0x1B,
+    UnsafeScope = 0x1C,
+
+    // --- Calls, dynamic dispatch & intrinsics ---
+    CallDirect = 0x1D,
+    CallIndirect = 0x1E,
+    Intrinsic = 0x1F,
+    DynCast = 0x20,
+    DynCall = 0x21,
+
+    // --- Aggregates, fields & closures ---
+    Tuple = 0x22,
+    Array = 0x23,
+    Record = 0x24,
+    AnonRecord = 0x25,
+    VariantUnit = 0x26,
+    Variant = 0x27,
+    Field = 0x28,
+    AnonField = 0x29,
+    Closure = 0x2A,
+
+    // --- Scalar arithmetic, comparisons, logic & BitVec ---
+    IntNeg = 0x2B,
+    IntBinary = 0x2C,
+    FloatNeg = 0x2D,
+    FloatBinary = 0x2E,
+    ScalarCmp = 0x2F,
+    BitEq = 0x30,
+    Not = 0x31,
+    And = 0x32,
+    Or = 0x33,
+    UnaryConv = 0x34,
+    BitIndex = 0x35,
+    BitConcat = 0x36,
+    BitSlice = 0x37,
+    BitWindow = 0x38,
+    BitAssign = 0x39,
+    BitUpdate = 0x3A,
+    BitWritePtr = 0x3B,
+
+    // --- Runtime pointers ---
+    AddressOf = 0x3C,
+    ReadPtr = 0x3D,
+    WritePtr = 0x3E,
+    PtrField = 0x3F,
+    PtrAnonField = 0x40,
+
+    // --- Optional values (independent from Error & Effect!) ---
+    OptionalPresent = 0x41,
+    OptionalAbsent = 0x42,
+
+    // --- Error results (tagged value transport — strictly separate from Effects!) ---
+    ErrorWrap = 0x43,
+    ErrorElim = 0x44,
+
+    // --- Algebraic effects (direct / direct-passing / delimited continuation — strictly separate from Errors!) ---
+    EffectComputation = 0x45,
+    EffectRun = 0x46,
+    EffectRequest = 0x47,
+    EffectHandle = 0x48,
+    EffectResume = 0x49,
+
+    // --- Lowered verified cleanup / drop & runtime safety checks ---
+    CleanupScope = 0x4A,
+    DropCall = 0x4B,
+    DropTraitObject = 0x4C,
+    RuntimeCheck = 0x4D,
+    AbortOom = 0x4E,
+}
+
+impl IirOp {
+    #[inline(always)]
+    pub const fn raw(self) -> RawIirOp {
+        RawIirOp(self as u8)
+    }
+
+    #[inline]
+    pub const fn from_raw(raw: RawIirOp) -> Option<Self> {
+        match raw.0 {
+            0x00 => Some(Self::Unit),
+            0x01 => Some(Self::LitBool),
+            0x02 => Some(Self::LitChar),
+            0x03 => Some(Self::LitF16),
+            0x04 => Some(Self::LitBf16),
+            0x05 => Some(Self::LitF32),
+            0x06 => Some(Self::LitF64),
+            0x07 => Some(Self::LitI64),
+            0x08 => Some(Self::LitU64),
+            0x09 => Some(Self::LitStr),
+            0x0A => Some(Self::LitSym),
+            0x0B => Some(Self::LitConstTerm),
+            0x0C => Some(Self::Local),
+            0x0D => Some(Self::FnRef),
+            0x0E => Some(Self::StaticAddr),
+            0x0F => Some(Self::ConstAddr),
+            0x10 => Some(Self::Block),
+            0x11 => Some(Self::Let),
+            0x12 => Some(Self::LetPattern),
+            0x13 => Some(Self::AssignLocal),
+            0x14 => Some(Self::AssignPlace),
+            0x15 => Some(Self::If),
+            0x16 => Some(Self::Match),
+            0x17 => Some(Self::Loop),
+            0x18 => Some(Self::Break),
+            0x19 => Some(Self::Continue),
+            0x1A => Some(Self::Return),
+            0x1B => Some(Self::Discard),
+            0x1C => Some(Self::UnsafeScope),
+            0x1D => Some(Self::CallDirect),
+            0x1E => Some(Self::CallIndirect),
+            0x1F => Some(Self::Intrinsic),
+            0x20 => Some(Self::DynCast),
+            0x21 => Some(Self::DynCall),
+            0x22 => Some(Self::Tuple),
+            0x23 => Some(Self::Array),
+            0x24 => Some(Self::Record),
+            0x25 => Some(Self::AnonRecord),
+            0x26 => Some(Self::VariantUnit),
+            0x27 => Some(Self::Variant),
+            0x28 => Some(Self::Field),
+            0x29 => Some(Self::AnonField),
+            0x2A => Some(Self::Closure),
+            0x2B => Some(Self::IntNeg),
+            0x2C => Some(Self::IntBinary),
+            0x2D => Some(Self::FloatNeg),
+            0x2E => Some(Self::FloatBinary),
+            0x2F => Some(Self::ScalarCmp),
+            0x30 => Some(Self::BitEq),
+            0x31 => Some(Self::Not),
+            0x32 => Some(Self::And),
+            0x33 => Some(Self::Or),
+            0x34 => Some(Self::UnaryConv),
+            0x35 => Some(Self::BitIndex),
+            0x36 => Some(Self::BitConcat),
+            0x37 => Some(Self::BitSlice),
+            0x38 => Some(Self::BitWindow),
+            0x39 => Some(Self::BitAssign),
+            0x3A => Some(Self::BitUpdate),
+            0x3B => Some(Self::BitWritePtr),
+            0x3C => Some(Self::AddressOf),
+            0x3D => Some(Self::ReadPtr),
+            0x3E => Some(Self::WritePtr),
+            0x3F => Some(Self::PtrField),
+            0x40 => Some(Self::PtrAnonField),
+            0x41 => Some(Self::OptionalPresent),
+            0x42 => Some(Self::OptionalAbsent),
+            0x43 => Some(Self::ErrorWrap),
+            0x44 => Some(Self::ErrorElim),
+            0x45 => Some(Self::EffectComputation),
+            0x46 => Some(Self::EffectRun),
+            0x47 => Some(Self::EffectRequest),
+            0x48 => Some(Self::EffectHandle),
+            0x49 => Some(Self::EffectResume),
+            0x4A => Some(Self::CleanupScope),
+            0x4B => Some(Self::DropCall),
+            0x4C => Some(Self::DropTraitObject),
+            0x4D => Some(Self::RuntimeCheck),
+            0x4E => Some(Self::AbortOom),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn mnemonic(self) -> &'static str {
+        match self {
+            Self::Unit => "unit",
+            Self::LitBool => "lit-bool",
+            Self::LitChar => "lit-char",
+            Self::LitF16 => "lit-f16",
+            Self::LitBf16 => "lit-bf16",
+            Self::LitF32 => "lit-f32",
+            Self::LitF64 => "lit-f64",
+            Self::LitI64 => "lit-i64",
+            Self::LitU64 => "lit-u64",
+            Self::LitStr => "lit-str",
+            Self::LitSym => "lit-sym",
+            Self::LitConstTerm => "lit-const-term",
+            Self::Local => "local",
+            Self::FnRef => "fn-ref",
+            Self::StaticAddr => "static-addr",
+            Self::ConstAddr => "const-addr",
+            Self::Block => "block",
+            Self::Let => "let",
+            Self::LetPattern => "let-pattern",
+            Self::AssignLocal => "assign-local",
+            Self::AssignPlace => "assign-place",
+            Self::If => "if",
+            Self::Match => "match",
+            Self::Loop => "loop",
+            Self::Break => "break",
+            Self::Continue => "continue",
+            Self::Return => "return",
+            Self::Discard => "discard",
+            Self::UnsafeScope => "unsafe-scope",
+            Self::CallDirect => "call-direct",
+            Self::CallIndirect => "call-indirect",
+            Self::Intrinsic => "intrinsic",
+            Self::DynCast => "dyn-cast",
+            Self::DynCall => "dyn-call",
+            Self::Tuple => "tuple",
+            Self::Array => "array",
+            Self::Record => "record",
+            Self::AnonRecord => "anon-record",
+            Self::VariantUnit => "variant-unit",
+            Self::Variant => "variant",
+            Self::Field => "field",
+            Self::AnonField => "anon-field",
+            Self::Closure => "closure",
+            Self::IntNeg => "int-neg",
+            Self::IntBinary => "int-binary",
+            Self::FloatNeg => "float-neg",
+            Self::FloatBinary => "float-binary",
+            Self::ScalarCmp => "scalar-cmp",
+            Self::BitEq => "bit-eq",
+            Self::Not => "not",
+            Self::And => "and",
+            Self::Or => "or",
+            Self::UnaryConv => "unary-conv",
+            Self::BitIndex => "bit-index",
+            Self::BitConcat => "bit-concat",
+            Self::BitSlice => "bit-slice",
+            Self::BitWindow => "bit-window",
+            Self::BitAssign => "bit-assign",
+            Self::BitUpdate => "bit-update",
+            Self::BitWritePtr => "bit-write-ptr",
+            Self::AddressOf => "address-of",
+            Self::ReadPtr => "read-ptr",
+            Self::WritePtr => "write-ptr",
+            Self::PtrField => "ptr-field",
+            Self::PtrAnonField => "ptr-anon-field",
+            Self::OptionalPresent => "optional-present",
+            Self::OptionalAbsent => "optional-absent",
+            Self::ErrorWrap => "error-wrap",
+            Self::ErrorElim => "error-elim",
+            Self::EffectComputation => "effect-computation",
+            Self::EffectRun => "effect-run",
+            Self::EffectRequest => "effect-request",
+            Self::EffectHandle => "effect-handle",
+            Self::EffectResume => "effect-resume",
+            Self::CleanupScope => "cleanup-scope",
+            Self::DropCall => "drop-call",
+            Self::DropTraitObject => "drop-trait-object",
+            Self::RuntimeCheck => "runtime-check",
+            Self::AbortOom => "abort-oom",
+        }
+    }
+
+    #[inline]
+    pub const fn is_error_op(self) -> bool {
+        matches!(self, Self::ErrorWrap | Self::ErrorElim)
+    }
+
+    #[inline]
+    pub const fn is_effect_op(self) -> bool {
+        matches!(
+            self,
+            Self::EffectComputation
+                | Self::EffectRun
+                | Self::EffectRequest
+                | Self::EffectHandle
+                | Self::EffectResume
+        )
+    }
+
+    #[inline]
+    pub const fn is_raw_pointer_op(self) -> bool {
+        matches!(
+            self,
+            Self::ReadPtr
+                | Self::WritePtr
+                | Self::PtrField
+                | Self::PtrAnonField
+                | Self::BitWritePtr
+        )
+    }
+}
+
+/// Scalar comparison sub-opcode packed into `IirOp::ScalarCmp`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ScalarCmpOp {
+    Eq = 0,
+    Ne = 1,
+    Lt = 2,
+    Le = 3,
+    Gt = 4,
+    Ge = 5,
+}
+
+impl ScalarCmpOp {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Eq),
+            1 => Some(Self::Ne),
+            2 => Some(Self::Lt),
+            3 => Some(Self::Le),
+            4 => Some(Self::Gt),
+            5 => Some(Self::Ge),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn sexpr_name(self) -> &'static str {
+        match self {
+            Self::Eq => "eq",
+            Self::Ne => "ne",
+            Self::Lt => "lt",
+            Self::Le => "le",
+            Self::Gt => "gt",
+            Self::Ge => "ge",
+        }
+    }
+}
+
+/// Compact materialized view of a single instruction in an [`IirUnit`]'s SoA arrays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IirInst {
+    pub id: IirId,
+    pub op: IirOp,
+    pub data: u64,
+    pub ty: TypeRef,
+    pub span: SourceRange,
+}
+
+// ── Certified Behavior, Link Attrs & Parameter Contracts ─────────────────────
+
+/// Certified optimization & safety attributes carried straight from [`FnVerificationSummary`]
+/// into [`IirUnit`] with zero post-pass whole-program rescan!
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BehaviorAttributes {
+    pub flags: VerifyFlags,
+    pub safety_level: SafetyLevel,
+    pub purity_tier: PurityTier,
+    pub memory_effect: MemoryEffect,
+    pub boundary: ContractBoundary,
+    pub stack_bytes: u32,
+    pub stack_bound_kind: StackBoundKind,
+}
+
+impl BehaviorAttributes {
+    pub fn from_summary(summary: &FnVerificationSummary) -> Self {
+        Self {
+            flags: summary.flags,
+            safety_level: summary.safety_level_enum(),
+            purity_tier: summary.purity_tier_enum(),
+            memory_effect: summary.memory_effect_enum(),
+            boundary: summary.boundary_enum(),
+            stack_bytes: summary.stack_bytes,
+            stack_bound_kind: summary.stack_bound_kind_enum(),
+        }
+    }
+
+    #[inline]
+    pub const fn terminates(&self) -> bool {
+        self.flags.contains(VerifyFlags::TERMINATES)
+    }
+
+    #[inline]
+    pub const fn no_trap_or_unwind(&self) -> bool {
+        self.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND)
+    }
+
+    #[inline]
+    pub const fn no_free(&self) -> bool {
+        self.flags.contains(VerifyFlags::NO_FREE)
+    }
+
+    #[inline]
+    pub const fn no_sync(&self) -> bool {
+        self.flags.contains(VerifyFlags::NO_SYNC)
+    }
+
+    #[inline]
+    pub const fn may_abort_oom(&self) -> bool {
+        self.flags.contains(VerifyFlags::MAY_ABORT_OOM)
+    }
+
+    #[inline]
+    pub const fn has_non_direct_effect(&self) -> bool {
+        self.flags.contains(VerifyFlags::HAS_NON_DIRECT_EFFECT)
+    }
+
+    #[inline]
+    pub const fn is_unsafe(&self) -> bool {
+        self.flags.contains(VerifyFlags::IS_UNSAFE)
+            || matches!(self.safety_level, SafetyLevel::Unsafe)
+    }
+
+    #[inline]
+    pub const fn affine_once_verified(&self) -> bool {
+        self.flags.contains(VerifyFlags::AFFINE_ONCE_VERIFIED)
+    }
+}
+
+/// Calling convention for an [`IirUnit`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CallConv {
+    #[default]
+    FlurryFast = 0,
+    C = 1,
+}
+
+impl CallConv {
+    #[inline]
+    pub const fn sexpr_name(self) -> &'static str {
+        match self {
+            Self::FlurryFast => "fastcc",
+            Self::C => "ccc",
+        }
+    }
+}
+
+/// Inline hint lowered from `DeclAttrBits`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InlineHint {
+    #[default]
+    Default = 0,
+    Always = 1,
+    Never = 2,
+}
+
+impl InlineHint {
+    #[inline]
+    pub const fn sexpr_name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
+
+/// Linking & calling-convention metadata on an [`IirUnit`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FunctionLinkAttrs {
+    pub abi: CallConv,
+    pub inline_hint: InlineHint,
+    pub cold: bool,
+    pub no_mangle: bool,
+    pub export_c: bool,
+    pub is_test: bool,
+}
+
+impl FunctionLinkAttrs {
+    pub fn from_decl(flags: DeclFlags, attrs: DeclAttrBits, is_test: bool) -> Self {
+        let abi = if flags.contains(DeclFlags::C_ABI) || attrs.contains(DeclAttrBits::EXPORT_C) {
+            CallConv::C
+        } else {
+            CallConv::FlurryFast
+        };
+        let inline_hint = if attrs.contains(DeclAttrBits::INLINE_ALWAYS) {
+            InlineHint::Always
+        } else if attrs.contains(DeclAttrBits::INLINE_NEVER) {
+            InlineHint::Never
+        } else {
+            InlineHint::Default
+        };
+        Self {
+            abi,
+            inline_hint,
+            cold: attrs.contains(DeclAttrBits::COLD),
+            no_mangle: attrs.contains(DeclAttrBits::NO_MANGLE),
+            export_c: attrs.contains(DeclAttrBits::EXPORT_C),
+            is_test: is_test || attrs.contains(DeclAttrBits::TEST),
+        }
+    }
+}
+
+bitflags! {
+    /// Certified pointer parameter attributes derived from `FnVerificationSummary::param_contracts`.
+    /// Bit layout matches `fcu_verify::codec::PointerParamAttrs` 1-to-1.
+    #[repr(transparent)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct PointerParamAttrs: u32 {
+        const NOALIAS         = 1 << 0;
+        const READONLY        = 1 << 1;
+        const WRITEONLY       = 1 << 2;
+        const NO_CAPTURE      = 1 << 3;
+        const NONNULL         = 1 << 4;
+        const DEREFERENCEABLE = 1 << 5;
+    }
+}
+
+/// Affine ownership disposition of a parameter certified by `FnVerify`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AffineParamDisposition {
+    #[default]
+    Copy = 0,
+    Move = 1,
+    BorrowRead = 2,
+    BorrowMut = 3,
+}
+
+impl AffineParamDisposition {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Copy),
+            1 => Some(Self::Move),
+            2 => Some(Self::BorrowRead),
+            3 => Some(Self::BorrowMut),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn sexpr_name(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Move => "move",
+            Self::BorrowRead => "borrow-read",
+            Self::BorrowMut => "borrow-mut",
+        }
+    }
+}
+
+/// Concrete runtime parameter in an [`IirUnit`] (comptime parameters erased).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IirParam {
+    pub local: LocalIdx,
+    pub name: OptSymId,
+    pub ty: TypeRef,
+    pub ptr_attrs: PointerParamAttrs,
+    pub disposition: AffineParamDisposition,
+}
+
+/// Concrete runtime environment parameter in an [`IirUnit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IirEnvParam {
+    pub decl: DeclId,
+    pub hole_id: u32,
+    pub local: LocalIdx,
+    pub ty: TypeRef,
+    pub delivery_kind: EnvSlotDeliveryKind,
+    pub global_id: Option<GlobalRuntimeId>,
+}
+
+/// Concrete local metadata in an [`IirUnit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IirLocalMeta {
+    pub ty: TypeRef,
+    pub name: OptSymId,
+    pub flags: LocalFlags,
+    pub scope_depth: u16,
+}
+
+// ── RuntimeEnvDeliveryPlan ───────────────────────────────────────────────────
+
+/// How a runtime environment identity is physically materialized inside an [`IirUnit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EnvDeliverySource {
+    /// Delivered via physical `unit.env_params[env_param_idx]`.
+    EnvParam(u16),
+    /// Delivered via an in-scope local binding in `unit.locals[local]`.
+    LocalBinding(LocalIdx),
+    /// Delivered via a known global runtime singleton (static/const address).
+    GlobalSingleton(GlobalRuntimeId),
+    /// Delivered via `std.mem.DefaultAllocator.default` (zero-size static, eliminates `AllocErr`).
+    DefaultAllocatorZeroSize,
+    /// Derived from an earlier delivery entry via struct field offset.
+    FieldOf { base_entry: u32, field_index: u32 },
+}
+
+/// One resolved runtime-environment delivery binding inside [`RuntimeEnvDeliveryPlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RuntimeEnvDeliveryEntry {
+    pub hole_id: u32,
+    pub carrier_ty: TermId,
+    pub source: EnvDeliverySource,
+}
+
+/// Verified per-unit delivery plan mapping every runtime-dependent identity referenced by
+/// any `TypeRef::env` inside an [`IirUnit`] to a concrete runtime source.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct RuntimeEnvDeliveryPlan {
+    pub entries: Vec<RuntimeEnvDeliveryEntry>,
+    pub eliminates_alloc_err: bool,
+}
+
+impl RuntimeEnvDeliveryPlan {
+    pub fn find_by_hole(&self, hole_id: u32) -> Option<&RuntimeEnvDeliveryEntry> {
+        self.entries.iter().find(|e| e.hole_id == hole_id)
+    }
+
+    pub fn has_local(&self, local: LocalIdx) -> bool {
+        self.entries
+            .iter()
+            .any(|e| matches!(e.source, EnvDeliverySource::LocalBinding(l) if l == local))
+    }
+
+    pub fn has_global(&self, gid: GlobalRuntimeId) -> bool {
+        self.entries.iter().any(|e| match e.source {
+            EnvDeliverySource::GlobalSingleton(g) => g == gid,
+            EnvDeliverySource::DefaultAllocatorZeroSize => gid == GlobalRuntimeId(0),
+            _ => false,
+        })
+    }
+}
+
+// ── Summary Extra Slice Pod Codecs (Cleanup, Flow Elisions, Param Contracts, Callsite) ──
+
+/// Cleanup action tag encoded in `FnVerificationSummary::cleanup_sites`.
+/// Variants `0..=5` match `fcu_verify::codec::CleanupAction` 1-to-1!
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CleanupActionKind {
+    /// Unconditional destructor / `Drop::drop` invocation (`fcu_verify::CleanupAction::DropUnconditional = 0`).
+    InvokeDrop = 0,
+    /// Conditional drop guarded by dynamic drop flag (`fcu_verify::CleanupAction::DropConditional = 1`).
+    ConditionalDrop = 1,
+    /// Set dynamic drop flag to live (`fcu_verify::CleanupAction::SetDropFlag = 2`).
+    SetDropFlag = 2,
+    /// Clear dynamic drop flag after move (`fcu_verify::CleanupAction::ClearDropFlag = 3`).
+    ClearDropFlag = 3,
+    /// Drop remaining live fields of a partially moved aggregate (`fcu_verify::CleanupAction::DropPartialField = 4`).
+    DropPartialField = 4,
+    /// Unconditional LIFO scope-exit drop (`fcu_verify::CleanupAction::ScopeExitDrop = 5`).
+    ScopeExitDrop = 5,
+    /// Release resource without custom drop glue.
+    Release = 6,
+    /// Dynamic vtable drop on a trait object local.
+    DropTraitObject = 7,
+    /// Variant-switched enum cleanup.
+    SwitchVariant = 8,
+}
+
+impl CleanupActionKind {
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::InvokeDrop),
+            1 => Some(Self::ConditionalDrop),
+            2 => Some(Self::SetDropFlag),
+            3 => Some(Self::ClearDropFlag),
+            4 => Some(Self::DropPartialField),
+            5 => Some(Self::ScopeExitDrop),
+            6 => Some(Self::Release),
+            7 => Some(Self::DropTraitObject),
+            8 => Some(Self::SwitchVariant),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn sexpr_name(self) -> &'static str {
+        match self {
+            Self::InvokeDrop => "invoke-drop",
+            Self::ConditionalDrop => "conditional-drop",
+            Self::SetDropFlag => "set-drop-flag",
+            Self::ClearDropFlag => "clear-drop-flag",
+            Self::DropPartialField => "drop-partial-field",
+            Self::ScopeExitDrop => "scope-exit-drop",
+            Self::Release => "release",
+            Self::DropTraitObject => "drop-trait-object",
+            Self::SwitchVariant => "switch-variant",
+        }
+    }
+}
+
+/// Decoded cleanup site entry from `FnVerificationSummary::cleanup_sites` (4 `u32` words each).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SummaryCleanupSite {
+    /// `BodyIr` expression index (`ExprId.0`) where cleanup executes upon scope/expression exit.
+    pub body_expr_id: u32,
+    pub action: CleanupActionKind,
+    pub local: LocalIdx,
+    /// Concrete/generic `TermId` to drop (or trait/enum `DeclId.0` for `DropTraitObject`/`SwitchVariant`).
+    pub payload: u32,
+}
+
+/// Decoded cleanup plan matching `fcu_verify::codec::DecodedCleanupPlan` wire format:
+/// `[site_count, drop_glue_root_count, (expr_id, action, local, drop_ty)..., drop_glue_root_ty...]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SummaryCleanupPlan {
+    pub sites: Vec<SummaryCleanupSite>,
+    pub drop_glue_roots: Vec<TermId>,
+}
+
+/// Encode cleanup sites and optional `DropGlue(TermId)` roots into `summary_extra` `[u32]` words
+/// (100% wire-compatible with `fcu_verify::codec::encode_cleanup_plan`).
+pub fn encode_cleanup_plan(sites: &[SummaryCleanupSite], drop_glue_roots: &[TermId]) -> Vec<u32> {
+    if sites.is_empty() && drop_glue_roots.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(2 + sites.len() * 4 + drop_glue_roots.len());
+    out.push(sites.len() as u32);
+    out.push(drop_glue_roots.len() as u32);
+    for s in sites {
+        out.push(s.body_expr_id);
+        out.push(s.action as u32);
+        out.push(s.local.0);
+        out.push(s.payload);
+    }
+    for &ty in drop_glue_roots {
+        out.push(ty.0);
+    }
+    out
+}
+
+/// Convenience helper encoding cleanup sites with no separate trailing root list.
+pub fn encode_cleanup_sites(sites: &[SummaryCleanupSite]) -> Vec<u32> {
+    encode_cleanup_plan(sites, &[])
+}
+
+/// Decode cleanup plan (`sites` + `drop_glue_roots`) from `summary_extra` `[u32]` words
+/// (100% wire-compatible with `fcu_verify::codec::decode_cleanup_plan`).
+pub fn decode_cleanup_plan(words: &[u32]) -> SummaryCleanupPlan {
+    if words.len() < 2 {
+        return SummaryCleanupPlan::default();
+    }
+    let site_count = words[0] as usize;
+    let root_count = words[1] as usize;
+    let mut cursor = 2usize;
+    let mut sites = Vec::with_capacity(site_count);
+    for _ in 0..site_count {
+        if cursor + 4 > words.len() {
+            break;
+        }
+        if let Some(action) = CleanupActionKind::from_u8((words[cursor + 1] & 0xFF) as u8) {
+            sites.push(SummaryCleanupSite {
+                body_expr_id: words[cursor],
+                action,
+                local: LocalIdx(words[cursor + 2]),
+                payload: words[cursor + 3],
+            });
+        }
+        cursor += 4;
+    }
+    let mut drop_glue_roots = Vec::with_capacity(root_count);
+    for _ in 0..root_count {
+        if cursor >= words.len() {
+            break;
+        }
+        drop_glue_roots.push(TermId(words[cursor]));
+        cursor += 1;
+    }
+    SummaryCleanupPlan {
+        sites,
+        drop_glue_roots,
+    }
+}
+
+/// Decode cleanup sites from `summary_extra` `[u32]` words.
+pub fn decode_cleanup_sites(words: &[u32]) -> Vec<SummaryCleanupSite> {
+    decode_cleanup_plan(words).sites
+}
+
+/// Encode proven check-elision `BodyIr` `ExprId` indices into a compact `[u32]` bitset.
+pub fn encode_flow_elisions(elided_expr_ids: &[u32]) -> Vec<u32> {
+    let Some(&max_id) = elided_expr_ids.iter().max() else {
+        return Vec::new();
+    };
+    let word_count = (max_id as usize / 32) + 1;
+    let mut words = vec![0u32; word_count];
+    for &id in elided_expr_ids {
+        words[id as usize / 32] |= 1u32 << (id % 32);
+    }
+    words
+}
+
+/// Query whether `body_expr_id` has a proven check elision in `flow_elisions` bitset words.
+#[inline]
+pub fn is_flow_check_elided(flow_elisions: &[u32], body_expr_id: u32) -> bool {
+    let word_idx = (body_expr_id as usize) / 32;
+    let bit = body_expr_id % 32;
+    flow_elisions
+        .get(word_idx)
+        .is_some_and(|&w| ((w >> bit) & 1) != 0)
+}
+
+/// Decoded `FnVerificationSummary::param_contracts`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParamContractsSummary {
+    pub params: Vec<(PointerParamAttrs, AffineParamDisposition)>,
+    pub separated_pairs: Vec<(u16, u16)>,
+}
+
+/// Encode `ParamContractsSummary` into `summary_extra` `[u32]` words
+/// (100% wire-compatible with `fcu_verify::codec::encode_param_contracts`):
+/// `[param_count, sep_count, (param_index | (disp << 16), ptr_attrs_bits)..., ((a << 16) | b)...]`.
+pub fn encode_param_contracts(contracts: &ParamContractsSummary) -> Vec<u32> {
+    if contracts.params.is_empty() && contracts.separated_pairs.is_empty() {
+        return Vec::new();
+    }
+    let mut out =
+        Vec::with_capacity(2 + contracts.params.len() * 2 + contracts.separated_pairs.len());
+    out.push(contracts.params.len() as u32);
+    out.push(contracts.separated_pairs.len() as u32);
+    for (idx, &(attrs, disp)) in contracts.params.iter().enumerate() {
+        let w0 = (idx as u32 & 0xFFFF) | ((disp as u32) << 16);
+        let w1 = attrs.bits() & 0xFFFF;
+        out.push(w0);
+        out.push(w1);
+    }
+    for &(a, b) in &contracts.separated_pairs {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        out.push(((lo as u32) << 16) | (hi as u32));
+    }
+    out
+}
+
+/// Decode `ParamContractsSummary` from `summary_extra` `[u32]` words
+/// (100% wire-compatible with `fcu_verify::codec::decode_param_contracts`).
+pub fn decode_param_contracts(words: &[u32]) -> ParamContractsSummary {
+    if words.len() < 2 {
+        return ParamContractsSummary::default();
+    }
+    let param_count = words[0] as usize;
+    let sep_count = words[1] as usize;
+    let mut cursor = 2usize;
+    let mut params = Vec::with_capacity(param_count);
+    for _ in 0..param_count {
+        if cursor + 2 > words.len() {
+            break;
+        }
+        let w0 = words[cursor];
+        let w1 = words[cursor + 1];
+        let param_idx = (w0 & 0xFFFF) as usize;
+        let disp = AffineParamDisposition::from_u8(((w0 >> 16) & 0xFF) as u8)
+            .unwrap_or(AffineParamDisposition::Copy);
+        let attrs = PointerParamAttrs::from_bits_truncate(w1 & 0xFFFF);
+        if param_idx >= params.len() {
+            params.resize(
+                param_idx + 1,
+                (PointerParamAttrs::empty(), AffineParamDisposition::Copy),
+            );
+        }
+        params[param_idx] = (attrs, disp);
+        cursor += 2;
+    }
+    let mut separated_pairs = Vec::with_capacity(sep_count);
+    for _ in 0..sep_count {
+        if cursor >= words.len() {
+            break;
+        }
+        let w = words[cursor];
+        separated_pairs.push(((w >> 16) as u16, (w & 0xFFFF) as u16));
+        cursor += 1;
+    }
+    ParamContractsSummary {
+        params,
+        separated_pairs,
+    }
+}
+
+/// Per-callsite certified behavior override from `FnVerificationSummary::callsite_behaviors`
+/// (3 `u32` words each).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CallsiteBehaviorEntry {
+    pub body_expr_id: u32,
+    pub flags: VerifyFlags,
+    pub memory_effect: MemoryEffect,
+}
+
+pub fn encode_callsite_behaviors(entries: &[CallsiteBehaviorEntry]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(entries.len() * 3);
+    for e in entries {
+        out.push(e.body_expr_id);
+        out.push(e.flags.0);
+        out.push(e.memory_effect as u32);
+    }
+    out
+}
+
+pub fn decode_callsite_behaviors(words: &[u32]) -> Vec<CallsiteBehaviorEntry> {
+    let mut out = Vec::with_capacity(words.len() / 3);
+    for chunk in words.chunks_exact(3) {
+        out.push(CallsiteBehaviorEntry {
+            body_expr_id: chunk[0],
+            flags: VerifyFlags(chunk[1]),
+            memory_effect: MemoryEffect::from_u8(chunk[2] as u8).unwrap_or(MemoryEffect::Unknown),
+        });
+    }
+    out
+}
+
+/// Lowered cleanup site recorded on [`IirUnit`] (bound to concrete `IirId` and `DropGlueRoot`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LoweredCleanupSite {
+    pub scope_inst: IirId,
+    pub drop_inst: IirId,
+    pub action: CleanupActionKind,
+    pub local: LocalIdx,
+    pub drop_ty: OptTermId,
+    pub drop_glue_idx: Option<u32>,
+}
+
+// ── Decoded IIR Extra Views ──────────────────────────────────────────────────
+
+/// Decoded match arm inside `IirOp::Match` / `IirOp::ErrorElim` / `IirOp::EffectHandle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IirMatchArm {
+    pub pattern: body_ir::PatId,
+    pub guard: IirId,
+    pub body: IirId,
+}
+
+/// Decoded closure capture inside `IirOp::Closure`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IirCapture {
+    pub binding: LocalIdx,
+    pub ty: TypeRef,
+    pub initializer: IirId,
+}
+
+/// Decoded algebraic effect handler inside `IirOp::EffectHandle`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IirEffectHandler {
+    pub op_decl: DeclId,
+    pub op_args: ExtraSlice,
+    pub abi: EffectAbi,
+    pub fallback: Option<u32>,
+    pub signature: TypeRef,
+    pub arms: Vec<IirMatchArm>,
+}
+
+/// Decoded bit-selection step inside `IirOp::BitUpdate` / `IirOp::BitWritePtr`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IirBitSelection {
+    Static {
+        start: u32,
+        end: u32,
+    },
+    Index(IirId),
+    Window {
+        start: IirId,
+        end: IirId,
+        width: u32,
+    },
+}
+
+pub fn encode_iir_bit_selections(extra: &mut Vec<u32>, sels: &[IirBitSelection]) {
+    for sel in sels {
+        match *sel {
+            IirBitSelection::Static { start, end } => extra.extend_from_slice(&[0, start, end]),
+            IirBitSelection::Index(idx) => extra.extend_from_slice(&[1, idx.0]),
+            IirBitSelection::Window { start, end, width } => {
+                extra.extend_from_slice(&[2, start.0, end.0, width])
+            }
+        }
+    }
+}
+
+pub fn decode_iir_bit_selections(
+    extra: &[u32],
+    mut cursor: usize,
+    count: usize,
+) -> (Vec<IirBitSelection>, usize) {
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if cursor >= extra.len() {
+            break;
+        }
+        match extra[cursor] {
+            0 if cursor + 3 <= extra.len() => {
+                out.push(IirBitSelection::Static {
+                    start: extra[cursor + 1],
+                    end: extra[cursor + 2],
+                });
+                cursor += 3;
+            }
+            1 if cursor + 2 <= extra.len() => {
+                out.push(IirBitSelection::Index(IirId(extra[cursor + 1])));
+                cursor += 2;
+            }
+            2 if cursor + 4 <= extra.len() => {
+                out.push(IirBitSelection::Window {
+                    start: IirId(extra[cursor + 1]),
+                    end: IirId(extra[cursor + 2]),
+                    width: extra[cursor + 3],
+                });
+                cursor += 4;
+            }
+            _ => break,
+        }
+    }
+    (out, cursor)
+}
+
+/// Helper keeping `BitSelection` & `encode_bit_selections` cleanly referenced.
+pub fn convert_bit_selection(
+    sel: BitSelection,
+    mut map_expr: impl FnMut(body_ir::ExprId) -> IirId,
+) -> IirBitSelection {
+    match sel {
+        BitSelection::Static { start, end } => IirBitSelection::Static { start, end },
+        BitSelection::Index(e) => IirBitSelection::Index(map_expr(e)),
+        BitSelection::Window { start, end, width } => IirBitSelection::Window {
+            start: map_expr(start),
+            end: map_expr(end),
+            width,
+        },
+    }
+}
+
+/// Structured decoded view of an instruction's operands in [`IirUnit`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IirInstView {
+    Unit,
+    LitBool(bool),
+    LitChar(char),
+    LitF16(u16),
+    LitBf16(u16),
+    LitF32(u32),
+    LitF64(u64),
+    LitI64(i64),
+    LitU64(u64),
+    LitStr(SymId),
+    LitSym(SymId),
+    LitConstTerm(TermId),
+    Local(LocalIdx),
+    FnRef {
+        callee_idx: u32,
+    },
+    StaticAddr(DeclId),
+    ConstAddr {
+        decl: DeclId,
+        value: IirId,
+    },
+    Block {
+        stmts: SmallVec<[IirId; 8]>,
+        result: IirId,
+    },
+    Let {
+        binding: LocalIdx,
+        value: IirId,
+    },
+    LetPattern {
+        pattern: body_ir::PatId,
+        value: IirId,
+        guard: IirId,
+        otherwise: IirId,
+    },
+    AssignLocal {
+        root: LocalIdx,
+        value: IirId,
+    },
+    AssignPlace {
+        root: LocalIdx,
+        fields: SmallVec<[PlaceField; 4]>,
+        value: IirId,
+    },
+    If {
+        cond: IirId,
+        then_br: IirId,
+        else_br: IirId,
+    },
+    Match {
+        value: IirId,
+        match_plan: MatchPlanIdx,
+        arms: Vec<IirMatchArm>,
+    },
+    Loop {
+        label: LocalIdx,
+        body: IirId,
+    },
+    Break(LocalIdx),
+    Continue(LocalIdx),
+    Return(IirId),
+    Discard(IirId),
+    UnsafeScope(IirId),
+    CallDirect {
+        callee_idx: u32,
+        args: SmallVec<[IirId; 8]>,
+        env_args: SmallVec<[IirId; 2]>,
+        callsite_behavior_idx: Option<u32>,
+    },
+    CallIndirect {
+        callee: IirId,
+        args: SmallVec<[IirId; 8]>,
+        env_args: SmallVec<[IirId; 2]>,
+        callsite_behavior_idx: Option<u32>,
+    },
+    Intrinsic {
+        family: DeclId,
+        variant: u32,
+        binding: Option<IntrinsicBinding>,
+        inputs: SmallVec<[IirId; 4]>,
+    },
+    DynCast {
+        value: IirId,
+        vtable_idx: u32,
+        by_pointer: bool,
+        env_args: SmallVec<[IirId; 2]>,
+    },
+    DynCall {
+        receiver: IirId,
+        interface: DeclId,
+        member: DeclId,
+        by_value_receiver: bool,
+        args: SmallVec<[IirId; 8]>,
+    },
+    Tuple(SmallVec<[IirId; 4]>),
+    Array(SmallVec<[IirId; 4]>),
+    Record {
+        decl: DeclId,
+        fields: SmallVec<[IirId; 4]>,
+    },
+    AnonRecord(SmallVec<[IirId; 4]>),
+    VariantUnit {
+        decl: DeclId,
+        index: u32,
+    },
+    Variant {
+        decl: DeclId,
+        index: u32,
+        fields: SmallVec<[IirId; 4]>,
+    },
+    Field {
+        value: IirId,
+        decl: OptDeclId,
+        index: u32,
+    },
+    AnonField {
+        value: IirId,
+        index: u32,
+    },
+    Closure {
+        body: IirId,
+        params: SmallVec<[LocalIdx; 4]>,
+        captures: Vec<IirCapture>,
+    },
+    IntNeg(IirId),
+    IntBinary {
+        op: IntegerOp,
+        left: IirId,
+        right: IirId,
+    },
+    FloatNeg(IirId),
+    FloatBinary {
+        op: FloatOp,
+        left: IirId,
+        right: IirId,
+    },
+    ScalarCmp {
+        op: ScalarCmpOp,
+        left: IirId,
+        right: IirId,
+    },
+    BitEq(IirId, IirId),
+    Not(IirId),
+    And(IirId, IirId),
+    Or(IirId, IirId),
+    UnaryConv {
+        op: UnaryConvOp,
+        operand: IirId,
+    },
+    BitIndex(IirId, IirId),
+    BitConcat(IirId, IirId),
+    BitSlice {
+        value: IirId,
+        start: u32,
+        end: u32,
+    },
+    BitWindow {
+        value: IirId,
+        start: IirId,
+        end: IirId,
+    },
+    BitAssign {
+        root: LocalIdx,
+        fields: SmallVec<[PlaceField; 2]>,
+        storage_type: TypeRef,
+        start: u32,
+        end: u32,
+        value: IirId,
+    },
+    BitUpdate {
+        root: LocalIdx,
+        fields: SmallVec<[PlaceField; 2]>,
+        storage_type: TypeRef,
+        selections: Vec<IirBitSelection>,
+        value: IirId,
+    },
+    BitWritePtr {
+        pointer: IirId,
+        selections: Vec<IirBitSelection>,
+        value: IirId,
+    },
+    AddressOf(IirId),
+    ReadPtr(IirId),
+    WritePtr {
+        pointer: IirId,
+        value: IirId,
+    },
+    PtrField {
+        pointer: IirId,
+        decl: OptDeclId,
+        index: u32,
+    },
+    PtrAnonField {
+        pointer: IirId,
+        index: u32,
+    },
+    OptionalPresent(IirId),
+    OptionalAbsent,
+    ErrorWrap {
+        conversion: ErrorConversion,
+        value: IirId,
+    },
+    ErrorElim {
+        value: IirId,
+        match_plan: MatchPlanIdx,
+        arms: Vec<IirMatchArm>,
+    },
+    EffectComputation {
+        body: IirId,
+        effects: SmallVec<[(DeclId, ExtraSlice); 2]>,
+    },
+    EffectRun {
+        computation: IirId,
+        slots: SmallVec<[u32; 4]>,
+    },
+    EffectRequest {
+        op_decl: DeclId,
+        op_args: ExtraSlice,
+        abi: EffectAbi,
+        allowed_index: u32,
+        signature: TypeRef,
+        args: SmallVec<[IirId; 4]>,
+    },
+    EffectHandle {
+        computation: IirId,
+        handlers: Vec<IirEffectHandler>,
+        outer: SmallVec<[(DeclId, ExtraSlice); 2]>,
+    },
+    EffectResume(IirId),
+    CleanupScope {
+        body: IirId,
+        drops: SmallVec<[IirId; 4]>,
+    },
+    DropCall {
+        local: LocalIdx,
+        action: CleanupActionKind,
+        drop_ty: TermId,
+        drop_glue_idx: u32,
+    },
+    DropTraitObject {
+        local: LocalIdx,
+        interface: DeclId,
+    },
+    RuntimeCheck {
+        condition: IirId,
+    },
+    AbortOom,
+}
+
+// ── Self-Contained Per-MonoKey IirUnit (Zero iir::Package!) ──────────────────
+
+/// Concrete, verified high-level IR for ONE monomorphized function (`04-downstream-no-package.md` §3.1).
+///
+/// Replaces monolithic `iir::Package`: every reachable specialization is lowered, validated,
+/// content-hashed, and dispatched to a CGU independently.
+#[derive(Clone, Debug)]
+pub struct IirUnit {
+    pub key: MonoKey,
+    pub physical_key: PhysicalCodegenKey,
+    /// Owning package/module for deterministic module-scoped CGU partitioning.
+    pub owner_pkg: PackageId,
+    pub owner_module: ModuleId,
+    /// Deterministic cross-thread mangled symbol name.
+    pub symbol: String,
+    /// 256-bit deterministic SHA-256 content hash over canonical unit contents,
+    /// types, behavior attrs, callees, vtables, and statics.
+    pub content_hash: [u8; 32],
+    /// 128-bit external ABI & certified behavior hash used by caller CGU cache keys.
+    pub abi_signature_hash: [u8; 16],
+
+    // ── Concrete Completed ABI Signature ─────────────────────────────────────
+    pub params: Vec<IirParam>,
+    pub env_params: Vec<IirEnvParam>,
+    pub return_ty: TypeRef,
+    pub error_row: TermId,
+    pub effect_row: TermId,
+    pub env_delivery_plan: RuntimeEnvDeliveryPlan,
+
+    // ── Certified Behavior & Link Attrs (directly from FnVerificationSummary) ─
+    pub behavior: BehaviorAttributes,
+    pub separated_params: Vec<(u16, u16)>,
+    pub callsite_behaviors: Vec<CallsiteBehaviorEntry>,
+    pub link_attrs: FunctionLinkAttrs,
+    pub cleanup_sites: Vec<LoweredCleanupSite>,
+
+    // ── Flat SoA Instruction Stream ──────────────────────────────────────────
+    pub ops: Vec<RawIirOp>,
+    pub data: Vec<u64>,
+    pub tys: Vec<TypeRef>,
+    pub extra: Vec<u32>,
+    pub spans: Vec<SourceRange>,
+    pub locals: Vec<IirLocalMeta>,
+    pub patterns: PatternStore,
+    pub match_plans: Vec<CompactMatchPlan>,
+    pub root: IirId,
+
+    // ── Outgoing Transitive Codegen Dependencies ─────────────────────────────
+    pub callees: Vec<MonoKey>,
+    pub drop_glues: Vec<DropGlueRoot>,
+    pub vtables: Vec<DynVtableKey>,
+    pub nominals: Vec<TermId>,
+    pub statics: Vec<DeclId>,
+}
+
+impl IirUnit {
+    #[inline]
+    pub fn inst_count(&self) -> usize {
+        self.ops.len()
+    }
+
+    #[inline]
+    pub fn op(&self, id: IirId) -> Option<IirOp> {
+        self.ops.get(id.index()).copied().and_then(IirOp::from_raw)
+    }
+
+    #[inline]
+    pub fn ty(&self, id: IirId) -> TypeRef {
+        self.tys[id.index()]
+    }
+
+    #[inline]
+    pub fn span(&self, id: IirId) -> SourceRange {
+        self.spans[id.index()]
+    }
+
+    #[inline]
+    pub fn inst(&self, id: IirId) -> Option<IirInst> {
+        let idx = id.index();
+        let op = IirOp::from_raw(*self.ops.get(idx)?)?;
+        Some(IirInst {
+            id,
+            op,
+            data: self.data[idx],
+            ty: self.tys[idx],
+            span: self.spans[idx],
+        })
+    }
+
+    /// Push a raw instruction into the SoA columns and return its [`IirId`].
+    pub fn push_inst(&mut self, op: IirOp, data: u64, ty: TypeRef, span: SourceRange) -> IirId {
+        let id = IirId::from_usize(self.ops.len());
+        self.ops.push(op.raw());
+        self.data.push(data);
+        self.tys.push(ty);
+        self.spans.push(span);
+        id
+    }
+
+    /// Decode instruction `id` into a structured [`IirInstView`].
+    pub fn inst_view(&self, id: IirId) -> Option<IirInstView> {
+        let idx = id.index();
+        let op = IirOp::from_raw(*self.ops.get(idx)?)?;
+        let data = *self.data.get(idx)?;
+        let extra = &self.extra;
+
+        let view = match op {
+            IirOp::Unit => IirInstView::Unit,
+            IirOp::LitBool => IirInstView::LitBool(data != 0),
+            IirOp::LitChar => IirInstView::LitChar(char::from_u32(data as u32)?),
+            IirOp::LitF16 => IirInstView::LitF16(data as u16),
+            IirOp::LitBf16 => IirInstView::LitBf16(data as u16),
+            IirOp::LitF32 => IirInstView::LitF32(data as u32),
+            IirOp::LitF64 => IirInstView::LitF64(data),
+            IirOp::LitI64 => IirInstView::LitI64(data as i64),
+            IirOp::LitU64 => IirInstView::LitU64(data),
+            IirOp::LitStr => IirInstView::LitStr(SymId(data as u32)),
+            IirOp::LitSym => IirInstView::LitSym(SymId(data as u32)),
+            IirOp::LitConstTerm => IirInstView::LitConstTerm(TermId(data as u32)),
+            IirOp::Local => IirInstView::Local(LocalIdx(data as u32)),
+            IirOp::FnRef => IirInstView::FnRef {
+                callee_idx: data as u32,
+            },
+            IirOp::StaticAddr => IirInstView::StaticAddr(DeclId(data as u32)),
+            IirOp::ConstAddr => {
+                let (decl, val) = unpack2(data);
+                IirInstView::ConstAddr {
+                    decl: DeclId(decl),
+                    value: IirId(val),
+                }
+            }
+            IirOp::Block => {
+                let (res, idx) = unpack2(data);
+                let b = idx as usize;
+                let len = *extra.get(b)? as usize;
+                let stmts = extra
+                    .get(b + 1..b + 1 + len)?
+                    .iter()
+                    .copied()
+                    .map(IirId)
+                    .collect();
+                IirInstView::Block {
+                    stmts,
+                    result: IirId(res),
+                }
+            }
+            IirOp::Let => {
+                let (binding, value) = unpack2(data);
+                IirInstView::Let {
+                    binding: LocalIdx(binding),
+                    value: IirId(value),
+                }
+            }
+            IirOp::LetPattern => {
+                let (pat, idx) = unpack2(data);
+                let b = idx as usize;
+                let s = extra.get(b..b + 3)?;
+                IirInstView::LetPattern {
+                    pattern: body_ir::PatId(pat),
+                    value: IirId(s[0]),
+                    guard: IirId(s[1]),
+                    otherwise: IirId(s[2]),
+                }
+            }
+            IirOp::AssignLocal => {
+                let (root, value) = unpack2(data);
+                IirInstView::AssignLocal {
+                    root: LocalIdx(root),
+                    value: IirId(value),
+                }
+            }
+            IirOp::AssignPlace => {
+                let (value, idx) = unpack2(data);
+                let b = idx as usize;
+                let root = LocalIdx(*extra.get(b)?);
+                let flen = *extra.get(b + 1)? as usize;
+                let fields = extra
+                    .get(b + 2..b + 2 + flen * 2)?
+                    .chunks_exact(2)
+                    .map(|w| PlaceField {
+                        owner: body_ir::FieldOwner::from_raw(w[0]),
+                        index: w[1],
+                    })
+                    .collect();
+                IirInstView::AssignPlace {
+                    root,
+                    fields,
+                    value: IirId(value),
+                }
+            }
+            IirOp::If => {
+                let (cond, idx) = unpack2(data);
+                let b = idx as usize;
+                let s = extra.get(b..b + 2)?;
+                IirInstView::If {
+                    cond: IirId(cond),
+                    then_br: IirId(s[0]),
+                    else_br: IirId(s[1]),
+                }
+            }
+            IirOp::Match | IirOp::ErrorElim => {
+                let (val, idx) = unpack2(data);
+                let b = idx as usize;
+                let mp = MatchPlanIdx(*extra.get(b)?);
+                let alen = *extra.get(b + 1)? as usize;
+                let arms = extra
+                    .get(b + 2..b + 2 + alen * 3)?
+                    .chunks_exact(3)
+                    .map(|w| IirMatchArm {
+                        pattern: body_ir::PatId(w[0]),
+                        guard: IirId(w[1]),
+                        body: IirId(w[2]),
+                    })
+                    .collect();
+                if op == IirOp::ErrorElim {
+                    IirInstView::ErrorElim {
+                        value: IirId(val),
+                        match_plan: mp,
+                        arms,
+                    }
+                } else {
+                    IirInstView::Match {
+                        value: IirId(val),
+                        match_plan: mp,
+                        arms,
+                    }
+                }
+            }
+            IirOp::Loop => {
+                let (label, body) = unpack2(data);
+                IirInstView::Loop {
+                    label: LocalIdx(label),
+                    body: IirId(body),
+                }
+            }
+            IirOp::Break => IirInstView::Break(LocalIdx(data as u32)),
+            IirOp::Continue => IirInstView::Continue(LocalIdx(data as u32)),
+            IirOp::Return => IirInstView::Return(IirId(data as u32)),
+            IirOp::Discard => IirInstView::Discard(IirId(data as u32)),
+            IirOp::UnsafeScope => IirInstView::UnsafeScope(IirId(data as u32)),
+            IirOp::CallDirect | IirOp::CallIndirect => {
+                let (target, idx) = unpack2(data);
+                let b = idx as usize;
+                let alen = *extra.get(b)? as usize;
+                let elen = *extra.get(b + 1)? as usize;
+                let cs_raw = *extra.get(b + 2)?;
+                let cs_idx = (cs_raw != u32::MAX).then_some(cs_raw);
+                let a_start = b + 3;
+                let e_start = a_start + alen;
+                let args = extra
+                    .get(a_start..e_start)?
+                    .iter()
+                    .copied()
+                    .map(IirId)
+                    .collect();
+                let env_args = extra
+                    .get(e_start..e_start + elen)?
+                    .iter()
+                    .copied()
+                    .map(IirId)
+                    .collect();
+                if op == IirOp::CallDirect {
+                    IirInstView::CallDirect {
+                        callee_idx: target,
+                        args,
+                        env_args,
+                        callsite_behavior_idx: cs_idx,
+                    }
+                } else {
+                    IirInstView::CallIndirect {
+                        callee: IirId(target),
+                        args,
+                        env_args,
+                        callsite_behavior_idx: cs_idx,
+                    }
+                }
+            }
+            IirOp::Intrinsic => {
+                let (flags, op_id, idx) = unpack_flags24(data);
+                let b = idx as usize;
+                let family = DeclId(*extra.get(b)?);
+                let variant = *extra.get(b + 1)?;
+                let sig_term_raw = *extra.get(b + 2)?;
+                let ilen = *extra.get(b + 3)? as usize;
+                let inputs = extra
+                    .get(b + 4..b + 4 + ilen)?
+                    .iter()
+                    .copied()
+                    .map(IirId)
+                    .collect();
+                let binding = if (flags & 1) != 0 {
+                    let comptime = (flags & 2) != 0;
+                    let sig_kind = body_ir::IntrinsicSigKind::from_u8((flags >> 2) & 0x3)
+                        .unwrap_or(body_ir::IntrinsicSigKind::Concrete);
+                    Some(IntrinsicBinding {
+                        comptime,
+                        operation_id: op_id,
+                        sig_kind,
+                        sig_term: TermId(sig_term_raw),
+                    })
+                } else {
+                    None
+                };
+                IirInstView::Intrinsic {
+                    family,
+                    variant,
+                    binding,
+                    inputs,
+                }
+            }
+            IirOp::DynCast => {
+                let (val, idx) = unpack2(data);
+                let b = idx as usize;
+                let vtable_idx = *extra.get(b)?;
+                let by_pointer = *extra.get(b + 1)? != 0;
+                let elen = *extra.get(b + 2)? as usize;
+                let env_args = extra
+                    .get(b + 3..b + 3 + elen)?
+                    .iter()
+                    .copied()
+                    .map(IirId)
+                    .collect();
+                IirInstView::DynCast {
+                    value: IirId(val),
+                    vtable_idx,
+                    by_pointer,
+                    env_args,
+                }
+            }
+            IirOp::DynCall => {
+                let (recv, idx) = unpack2(data);
+                let b = idx as usize;
+                let interface = DeclId(*extra.get(b)?);
+                let member = DeclId(*extra.get(b + 1)?);
+                let by_value_receiver = *extra.get(b + 2)? != 0;
+                let alen = *extra.get(b + 3)? as usize;
+                let args = extra
+                    .get(b + 4..b + 4 + alen)?
+                    .iter()
+                    .copied()
+                    .map(IirId)
+                    .collect();
+                IirInstView::DynCall {
+                    receiver: IirId(recv),
+                    interface,
+                    member,
+                    by_value_receiver,
+                    args,
+                }
+            }
+            IirOp::Tuple | IirOp::Array | IirOp::AnonRecord => {
+                let (len, idx) = unpack2(data);
+                let b = idx as usize;
+                let items = extra
+                    .get(b..b + len as usize)?
+                    .iter()
+                    .copied()
+                    .map(IirId)
+                    .collect();
+                match op {
+                    IirOp::Tuple => IirInstView::Tuple(items),
+                    IirOp::Array => IirInstView::Array(items),
+                    _ => IirInstView::AnonRecord(items),
+                }
+            }
+            IirOp::Record => {
+                let (decl, idx) = unpack2(data);
+                let b = idx as usize;
+                let len = *extra.get(b)? as usize;
+                let fields = extra
+                    .get(b + 1..b + 1 + len)?
+                    .iter()
+                    .copied()
+                    .map(IirId)
+                    .collect();
+                IirInstView::Record {
+                    decl: DeclId(decl),
+                    fields,
+                }
+            }
+            IirOp::VariantUnit => {
+                let (decl, index) = unpack2(data);
+                IirInstView::VariantUnit {
+                    decl: DeclId(decl),
+                    index,
+                }
+            }
+            IirOp::Variant => {
+                let (decl, idx) = unpack2(data);
+                let b = idx as usize;
+                let index = *extra.get(b)?;
+                let len = *extra.get(b + 1)? as usize;
+                let fields = extra
+                    .get(b + 2..b + 2 + len)?
+                    .iter()
+                    .copied()
+                    .map(IirId)
+                    .collect();
+                IirInstView::Variant {
+                    decl: DeclId(decl),
+                    index,
+                    fields,
+                }
+            }
+            IirOp::Field => {
+                let (val, idx) = unpack2(data);
+                let b = idx as usize;
+                IirInstView::Field {
+                    value: IirId(val),
+                    decl: OptDeclId(*extra.get(b)?),
+                    index: *extra.get(b + 1)?,
+                }
+            }
+            IirOp::AnonField => {
+                let (val, index) = unpack2(data);
+                IirInstView::AnonField {
+                    value: IirId(val),
+                    index,
+                }
+            }
+            IirOp::Closure => {
+                let (body, idx) = unpack2(data);
+                let b = idx as usize;
+                let plen = *extra.get(b)? as usize;
+                let clen = *extra.get(b + 1)? as usize;
+                let p_start = b + 2;
+                let c_start = p_start + plen;
+                let params = extra
+                    .get(p_start..c_start)?
+                    .iter()
+                    .copied()
+                    .map(LocalIdx)
+                    .collect();
+                let captures = extra
+                    .get(c_start..c_start + clen * 4)?
+                    .chunks_exact(4)
+                    .map(|w| IirCapture {
+                        binding: LocalIdx(w[0]),
+                        ty: TypeRef {
+                            core: TermId(w[1]),
+                            env: RuntimeEnvId(w[2]),
+                        },
+                        initializer: IirId(w[3]),
+                    })
+                    .collect();
+                IirInstView::Closure {
+                    body: IirId(body),
+                    params,
+                    captures,
+                }
+            }
+            IirOp::IntNeg => IirInstView::IntNeg(IirId(data as u32)),
+            IirOp::IntBinary => {
+                let (sub, idx) = unpack_sub(data);
+                let b = idx as usize;
+                let op = IntegerOp::from_raw_op(body_ir::RawOp(body_ir::RawOp::INT_ADD.0 + sub))?;
+                IirInstView::IntBinary {
+                    op,
+                    left: IirId(*extra.get(b)?),
+                    right: IirId(*extra.get(b + 1)?),
+                }
+            }
+            IirOp::FloatNeg => IirInstView::FloatNeg(IirId(data as u32)),
+            IirOp::FloatBinary => {
+                let (sub, idx) = unpack_sub(data);
+                let b = idx as usize;
+                let op = FloatOp::from_raw_op(body_ir::RawOp(body_ir::RawOp::FLOAT_ADD.0 + sub))?;
+                IirInstView::FloatBinary {
+                    op,
+                    left: IirId(*extra.get(b)?),
+                    right: IirId(*extra.get(b + 1)?),
+                }
+            }
+            IirOp::ScalarCmp => {
+                let (sub, idx) = unpack_sub(data);
+                let b = idx as usize;
+                let op = ScalarCmpOp::from_u8(sub)?;
+                IirInstView::ScalarCmp {
+                    op,
+                    left: IirId(*extra.get(b)?),
+                    right: IirId(*extra.get(b + 1)?),
+                }
+            }
+            IirOp::BitEq => {
+                let (l, r) = unpack2(data);
+                IirInstView::BitEq(IirId(l), IirId(r))
+            }
+            IirOp::Not => IirInstView::Not(IirId(data as u32)),
+            IirOp::And => {
+                let (l, r) = unpack2(data);
+                IirInstView::And(IirId(l), IirId(r))
+            }
+            IirOp::Or => {
+                let (l, r) = unpack2(data);
+                IirInstView::Or(IirId(l), IirId(r))
+            }
+            IirOp::UnaryConv => {
+                let (sub, operand) = unpack_sub(data);
+                IirInstView::UnaryConv {
+                    op: UnaryConvOp::from_u8(sub)?,
+                    operand: IirId(operand),
+                }
+            }
+            IirOp::BitIndex => {
+                let (val, idx) = unpack2(data);
+                IirInstView::BitIndex(IirId(val), IirId(idx))
+            }
+            IirOp::BitConcat => {
+                let (l, r) = unpack2(data);
+                IirInstView::BitConcat(IirId(l), IirId(r))
+            }
+            IirOp::BitSlice => {
+                let (val, idx) = unpack2(data);
+                let b = idx as usize;
+                IirInstView::BitSlice {
+                    value: IirId(val),
+                    start: *extra.get(b)?,
+                    end: *extra.get(b + 1)?,
+                }
+            }
+            IirOp::BitWindow => {
+                let (val, idx) = unpack2(data);
+                let b = idx as usize;
+                IirInstView::BitWindow {
+                    value: IirId(val),
+                    start: IirId(*extra.get(b)?),
+                    end: IirId(*extra.get(b + 1)?),
+                }
+            }
+            IirOp::BitAssign => {
+                let (val, idx) = unpack2(data);
+                let b = idx as usize;
+                let storage_type = TypeRef {
+                    core: TermId(*extra.get(b)?),
+                    env: RuntimeEnvId(*extra.get(b + 1)?),
+                };
+                let start = *extra.get(b + 2)?;
+                let end = *extra.get(b + 3)?;
+                let root = LocalIdx(*extra.get(b + 4)?);
+                let flen = *extra.get(b + 5)? as usize;
+                let fields = extra
+                    .get(b + 6..b + 6 + flen * 2)?
+                    .chunks_exact(2)
+                    .map(|w| PlaceField {
+                        owner: body_ir::FieldOwner::from_raw(w[0]),
+                        index: w[1],
+                    })
+                    .collect();
+                IirInstView::BitAssign {
+                    root,
+                    fields,
+                    storage_type,
+                    start,
+                    end,
+                    value: IirId(val),
+                }
+            }
+            IirOp::BitUpdate => {
+                let (val, idx) = unpack2(data);
+                let b = idx as usize;
+                let storage_type = TypeRef {
+                    core: TermId(*extra.get(b)?),
+                    env: RuntimeEnvId(*extra.get(b + 1)?),
+                };
+                let root = LocalIdx(*extra.get(b + 2)?);
+                let flen = *extra.get(b + 3)? as usize;
+                let slen = *extra.get(b + 4)? as usize;
+                let f_start = b + 5;
+                let s_start = f_start + flen * 2;
+                let fields = extra
+                    .get(f_start..s_start)?
+                    .chunks_exact(2)
+                    .map(|w| PlaceField {
+                        owner: body_ir::FieldOwner::from_raw(w[0]),
+                        index: w[1],
+                    })
+                    .collect();
+                let (selections, _) = decode_iir_bit_selections(extra, s_start, slen);
+                IirInstView::BitUpdate {
+                    root,
+                    fields,
+                    storage_type,
+                    selections,
+                    value: IirId(val),
+                }
+            }
+            IirOp::BitWritePtr => {
+                let (ptr, idx) = unpack2(data);
+                let b = idx as usize;
+                let value = IirId(*extra.get(b)?);
+                let slen = *extra.get(b + 1)? as usize;
+                let (selections, _) = decode_iir_bit_selections(extra, b + 2, slen);
+                IirInstView::BitWritePtr {
+                    pointer: IirId(ptr),
+                    selections,
+                    value,
+                }
+            }
+            IirOp::AddressOf => IirInstView::AddressOf(IirId(data as u32)),
+            IirOp::ReadPtr => IirInstView::ReadPtr(IirId(data as u32)),
+            IirOp::WritePtr => {
+                let (ptr, val) = unpack2(data);
+                IirInstView::WritePtr {
+                    pointer: IirId(ptr),
+                    value: IirId(val),
+                }
+            }
+            IirOp::PtrField => {
+                let (ptr, idx) = unpack2(data);
+                let b = idx as usize;
+                IirInstView::PtrField {
+                    pointer: IirId(ptr),
+                    decl: OptDeclId(*extra.get(b)?),
+                    index: *extra.get(b + 1)?,
+                }
+            }
+            IirOp::PtrAnonField => {
+                let (ptr, index) = unpack2(data);
+                IirInstView::PtrAnonField {
+                    pointer: IirId(ptr),
+                    index,
+                }
+            }
+            IirOp::OptionalPresent => IirInstView::OptionalPresent(IirId(data as u32)),
+            IirOp::OptionalAbsent => IirInstView::OptionalAbsent,
+            IirOp::ErrorWrap => {
+                let (sub, val) = unpack_sub(data);
+                IirInstView::ErrorWrap {
+                    conversion: ErrorConversion::from_u8(sub)?,
+                    value: IirId(val),
+                }
+            }
+            IirOp::EffectComputation => {
+                let (body, idx) = unpack2(data);
+                let b = idx as usize;
+                let len = *extra.get(b)? as usize;
+                let effects = extra
+                    .get(b + 1..b + 1 + len * 3)?
+                    .chunks_exact(3)
+                    .map(|w| (DeclId(w[0]), ExtraSlice::new(w[1], w[2])))
+                    .collect();
+                IirInstView::EffectComputation {
+                    body: IirId(body),
+                    effects,
+                }
+            }
+            IirOp::EffectRun => {
+                let (comp, idx) = unpack2(data);
+                let b = idx as usize;
+                let len = *extra.get(b)? as usize;
+                let slots = extra.get(b + 1..b + 1 + len)?.iter().copied().collect();
+                IirInstView::EffectRun {
+                    computation: IirId(comp),
+                    slots,
+                }
+            }
+            IirOp::EffectRequest => {
+                let (abi_raw, allowed_index, idx) = unpack_flags24(data);
+                let abi = EffectAbi::from_u8(abi_raw)?;
+                let b = idx as usize;
+                let op_decl = DeclId(*extra.get(b)?);
+                let op_args = ExtraSlice::new(*extra.get(b + 1)?, *extra.get(b + 2)?);
+                let signature = TypeRef {
+                    core: TermId(*extra.get(b + 3)?),
+                    env: RuntimeEnvId(*extra.get(b + 4)?),
+                };
+                let alen = *extra.get(b + 5)? as usize;
+                let args = extra
+                    .get(b + 6..b + 6 + alen)?
+                    .iter()
+                    .copied()
+                    .map(IirId)
+                    .collect();
+                IirInstView::EffectRequest {
+                    op_decl,
+                    op_args,
+                    abi,
+                    allowed_index,
+                    signature,
+                    args,
+                }
+            }
+            IirOp::EffectHandle => {
+                let (comp, idx) = unpack2(data);
+                let b = idx as usize;
+                let hlen = *extra.get(b)? as usize;
+                let olen = *extra.get(b + 1)? as usize;
+                let h_offs = extra.get(b + 2..b + 2 + hlen)?;
+                let mut handlers = Vec::with_capacity(hlen);
+                for &off in h_offs {
+                    let hb = off as usize;
+                    let op_decl = DeclId(*extra.get(hb)?);
+                    let op_args = ExtraSlice::new(*extra.get(hb + 1)?, *extra.get(hb + 2)?);
+                    let abi = EffectAbi::from_u8(*extra.get(hb + 3)? as u8)?;
+                    let fb_raw = *extra.get(hb + 4)?;
+                    let fallback = (fb_raw != u32::MAX).then_some(fb_raw);
+                    let signature = TypeRef {
+                        core: TermId(*extra.get(hb + 5)?),
+                        env: RuntimeEnvId(*extra.get(hb + 6)?),
+                    };
+                    let alen = *extra.get(hb + 7)? as usize;
+                    let arms = extra
+                        .get(hb + 8..hb + 8 + alen * 3)?
+                        .chunks_exact(3)
+                        .map(|w| IirMatchArm {
+                            pattern: body_ir::PatId(w[0]),
+                            guard: IirId(w[1]),
+                            body: IirId(w[2]),
+                        })
+                        .collect();
+                    handlers.push(IirEffectHandler {
+                        op_decl,
+                        op_args,
+                        abi,
+                        fallback,
+                        signature,
+                        arms,
+                    });
+                }
+                let o_start = b + 2 + hlen;
+                let outer = extra
+                    .get(o_start..o_start + olen * 3)?
+                    .chunks_exact(3)
+                    .map(|w| (DeclId(w[0]), ExtraSlice::new(w[1], w[2])))
+                    .collect();
+                IirInstView::EffectHandle {
+                    computation: IirId(comp),
+                    handlers,
+                    outer,
+                }
+            }
+            IirOp::EffectResume => IirInstView::EffectResume(IirId(data as u32)),
+            IirOp::CleanupScope => {
+                let (body, idx) = unpack2(data);
+                let b = idx as usize;
+                let len = *extra.get(b)? as usize;
+                let drops = extra
+                    .get(b + 1..b + 1 + len)?
+                    .iter()
+                    .copied()
+                    .map(IirId)
+                    .collect();
+                IirInstView::CleanupScope {
+                    body: IirId(body),
+                    drops,
+                }
+            }
+            IirOp::DropCall => {
+                let (action_raw, idx) = unpack_sub(data);
+                let action = CleanupActionKind::from_u8(action_raw)?;
+                let b = idx as usize;
+                IirInstView::DropCall {
+                    local: LocalIdx(*extra.get(b)?),
+                    action,
+                    drop_ty: TermId(*extra.get(b + 1)?),
+                    drop_glue_idx: *extra.get(b + 2)?,
+                }
+            }
+            IirOp::DropTraitObject => {
+                let (local, iface) = unpack2(data);
+                IirInstView::DropTraitObject {
+                    local: LocalIdx(local),
+                    interface: DeclId(iface),
+                }
+            }
+            IirOp::RuntimeCheck => IirInstView::RuntimeCheck {
+                condition: IirId(data as u32),
+            },
+            IirOp::AbortOom => IirInstView::AbortOom,
+        };
+        Some(view)
+    }
+
+    /// Recompute the canonical 256-bit `content_hash` and 128-bit `abi_signature_hash`
+    /// deterministically (100% lane- and thread-independent).
+    pub fn recompute_hashes(&mut self, fcu: &Fcu) {
+        let pool = &fcu.pool;
+
+        // 1. External ABI + certified behavior hash (consumed by caller CGU cache keys).
+        let mut abi_h = Sha256::new();
+        abi_h.update(b"FLURRY_IIR_ABI_V1");
+        abi_h.update_str(&self.symbol);
+        abi_h.update_u8(self.link_attrs.abi as u8);
+        abi_h.update_u8(self.link_attrs.inline_hint as u8);
+        abi_h.update_bool(self.link_attrs.cold);
+        abi_h.update_bool(self.link_attrs.no_mangle);
+        abi_h.update_bool(self.link_attrs.export_c);
+        abi_h.update_u32(self.behavior.flags.0);
+        abi_h.update_u8(self.behavior.safety_level as u8);
+        abi_h.update_u8(self.behavior.purity_tier as u8);
+        abi_h.update_u8(self.behavior.memory_effect as u8);
+        abi_h.update_u8(self.behavior.boundary as u8);
+        abi_h.update_u32(self.behavior.stack_bytes);
+        abi_h.update_u8(self.behavior.stack_bound_kind as u8);
+        abi_h.update_u32(self.params.len() as u32);
+        for p in &self.params {
+            hash_term_structural(pool, p.ty.core, &mut abi_h);
+            hash_runtime_env_structural(pool, p.ty.env, &mut abi_h);
+            abi_h.update_u32(p.ptr_attrs.bits());
+            abi_h.update_u8(p.disposition as u8);
+        }
+        abi_h.update_u32(self.env_params.len() as u32);
+        for ep in &self.env_params {
+            abi_h.update_u32(ep.hole_id);
+            abi_h.update_u8(ep.delivery_kind as u8);
+            hash_term_structural(pool, ep.ty.core, &mut abi_h);
+        }
+        abi_h.update_u32(self.separated_params.len() as u32);
+        for &(a, b) in &self.separated_params {
+            abi_h.update_u32(a as u32);
+            abi_h.update_u32(b as u32);
+        }
+        hash_term_structural(pool, self.return_ty.core, &mut abi_h);
+        hash_runtime_env_structural(pool, self.return_ty.env, &mut abi_h);
+        hash_term_structural(pool, self.error_row, &mut abi_h);
+        hash_term_structural(pool, self.effect_row, &mut abi_h);
+        let abi_digest = abi_h.finalize();
+        self.abi_signature_hash.copy_from_slice(&abi_digest[..16]);
+
+        // 2. Full unit content hash (drives this CGU's .flobj/.flbc cache key).
+        let mut h = Sha256::new();
+        h.update(b"FLURRY_IIR_UNIT_V1");
+        h.update(&self.abi_signature_hash);
+        h.update_u32(self.owner_pkg.0 as u32);
+        h.update_u32(self.owner_module.0);
+        h.update_bool(self.link_attrs.is_test);
+        h.update_u32(self.root.0);
+
+        // Delivery plan
+        h.update_bool(self.env_delivery_plan.eliminates_alloc_err);
+        h.update_u32(self.env_delivery_plan.entries.len() as u32);
+        for e in &self.env_delivery_plan.entries {
+            h.update_u32(e.hole_id);
+            hash_term_structural(pool, e.carrier_ty, &mut h);
+            match e.source {
+                EnvDeliverySource::EnvParam(idx) => {
+                    h.update_u8(0);
+                    h.update_u32(idx as u32);
+                }
+                EnvDeliverySource::LocalBinding(l) => {
+                    h.update_u8(1);
+                    h.update_u32(l.0);
+                }
+                EnvDeliverySource::GlobalSingleton(g) => {
+                    h.update_u8(2);
+                    h.update_u32(g.0);
+                }
+                EnvDeliverySource::DefaultAllocatorZeroSize => {
+                    h.update_u8(3);
+                }
+                EnvDeliverySource::FieldOf {
+                    base_entry,
+                    field_index,
+                } => {
+                    h.update_u8(4);
+                    h.update_u32(base_entry);
+                    h.update_u32(field_index);
+                }
+            }
+        }
+
+        // Locals (lane-independent)
+        h.update_u32(self.locals.len() as u32);
+        for loc in &self.locals {
+            hash_term_structural(pool, loc.ty.core, &mut h);
+            hash_runtime_env_structural(pool, loc.ty.env, &mut h);
+            h.update_u32(loc.flags.bits() as u32);
+            h.update_u32(loc.scope_depth as u32);
+        }
+
+        // Instructions (100% structural hashing — never leaks lane-specific TermId/RuntimeEnvId/SymId bits!)
+        h.update_u32(self.ops.len() as u32);
+        for i in 0..self.ops.len() {
+            let id = IirId(i as u32);
+            let raw_op = self.ops[i];
+            h.update_u8(raw_op.0);
+            hash_term_structural(pool, self.tys[i].core, &mut h);
+            hash_runtime_env_structural(pool, self.tys[i].env, &mut h);
+            if let Some(view) = self.inst_view(id) {
+                hash_inst_view_structural(pool, &view, &mut h);
+            } else {
+                h.update_u64(self.data[i]);
+            }
+        }
+
+        // Callsite behaviors
+        h.update_u32(self.callsite_behaviors.len() as u32);
+        for cs in &self.callsite_behaviors {
+            h.update_u32(cs.body_expr_id);
+            h.update_u32(cs.flags.0);
+            h.update_u8(cs.memory_effect as u8);
+        }
+
+        // Outgoing dependencies (hashed structurally)
+        h.update_u32(self.callees.len() as u32);
+        for callee in &self.callees {
+            h.update_u32(callee.decl.0);
+            let args = pool.term_slice(callee.type_args);
+            h.update_u32(args.len() as u32);
+            for &a in &args {
+                hash_term_structural(pool, a, &mut h);
+            }
+            let shape = crate::mono::resolve_runtime_env_shape(callee.env_shape);
+            h.update_bool(shape.eliminates_alloc_err);
+            h.update_u32(shape.slots.len() as u32);
+            for s in &shape.slots {
+                h.update_u32(s.hole_id);
+                h.update_u8(s.kind as u8);
+            }
+        }
+
+        h.update_u32(self.drop_glues.len() as u32);
+        for dg in &self.drop_glues {
+            hash_term_structural(pool, dg.ty, &mut h);
+        }
+
+        h.update_u32(self.vtables.len() as u32);
+        for vt in &self.vtables {
+            h.update_u32(vt.interface.0);
+            hash_term_structural(pool, vt.subject_ty, &mut h);
+        }
+
+        h.update_u32(self.nominals.len() as u32);
+        for &nom in &self.nominals {
+            hash_term_structural(pool, nom, &mut h);
+        }
+
+        h.update_u32(self.statics.len() as u32);
+        for &st in &self.statics {
+            h.update_u32(st.0);
+        }
+
+        self.content_hash = h.finalize();
+    }
+}
+
+fn hash_inst_view_structural(pool: &fcu::SemanticPool, view: &IirInstView, h: &mut Sha256) {
+    match view {
+        IirInstView::Unit | IirInstView::OptionalAbsent | IirInstView::AbortOom => {}
+        IirInstView::LitBool(b) => h.update_bool(*b),
+        IirInstView::LitChar(c) => h.update_u32(*c as u32),
+        IirInstView::LitF16(b) | IirInstView::LitBf16(b) => h.update_u32(*b as u32),
+        IirInstView::LitF32(b) => h.update_u32(*b),
+        IirInstView::LitF64(b) | IirInstView::LitU64(b) => h.update_u64(*b),
+        IirInstView::LitI64(v) => h.update_u64(*v as u64),
+        IirInstView::LitStr(s) | IirInstView::LitSym(s) => h.update_str(pool.sym_str(*s)),
+        IirInstView::LitConstTerm(t) => hash_term_structural(pool, *t, h),
+        IirInstView::Local(l) | IirInstView::Break(l) | IirInstView::Continue(l) => {
+            h.update_u32(l.0)
+        }
+        IirInstView::FnRef { callee_idx } => h.update_u32(*callee_idx),
+        IirInstView::StaticAddr(d) => h.update_u32(d.0),
+        IirInstView::ConstAddr { decl, value } => {
+            h.update_u32(decl.0);
+            h.update_u32(value.0);
+        }
+        IirInstView::Block { stmts, result } => {
+            h.update_u32(stmts.len() as u32);
+            for s in stmts {
+                h.update_u32(s.0);
+            }
+            h.update_u32(result.0);
+        }
+        IirInstView::Let { binding, value }
+        | IirInstView::AssignLocal {
+            root: binding,
+            value,
+        } => {
+            h.update_u32(binding.0);
+            h.update_u32(value.0);
+        }
+        IirInstView::LetPattern {
+            pattern,
+            value,
+            guard,
+            otherwise,
+        } => {
+            h.update_u32(pattern.0);
+            h.update_u32(value.0);
+            h.update_u32(guard.0);
+            h.update_u32(otherwise.0);
+        }
+        IirInstView::AssignPlace {
+            root,
+            fields,
+            value,
+        } => {
+            h.update_u32(root.0);
+            h.update_u32(fields.len() as u32);
+            for f in fields {
+                h.update_u32(f.owner.to_raw());
+                h.update_u32(f.index);
+            }
+            h.update_u32(value.0);
+        }
+        IirInstView::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            h.update_u32(cond.0);
+            h.update_u32(then_br.0);
+            h.update_u32(else_br.0);
+        }
+        IirInstView::Match {
+            value,
+            match_plan,
+            arms,
+        }
+        | IirInstView::ErrorElim {
+            value,
+            match_plan,
+            arms,
+        } => {
+            h.update_u32(value.0);
+            h.update_u32(match_plan.0);
+            h.update_u32(arms.len() as u32);
+            for arm in arms {
+                h.update_u32(arm.pattern.0);
+                h.update_u32(arm.guard.0);
+                h.update_u32(arm.body.0);
+            }
+        }
+        IirInstView::Loop { label, body } => {
+            h.update_u32(label.0);
+            h.update_u32(body.0);
+        }
+        IirInstView::Return(e)
+        | IirInstView::Discard(e)
+        | IirInstView::UnsafeScope(e)
+        | IirInstView::IntNeg(e)
+        | IirInstView::FloatNeg(e)
+        | IirInstView::Not(e)
+        | IirInstView::AddressOf(e)
+        | IirInstView::ReadPtr(e)
+        | IirInstView::OptionalPresent(e)
+        | IirInstView::EffectResume(e)
+        | IirInstView::RuntimeCheck { condition: e } => h.update_u32(e.0),
+        IirInstView::CallDirect {
+            callee_idx,
+            args,
+            env_args,
+            callsite_behavior_idx,
+        } => {
+            h.update_u32(*callee_idx);
+            h.update_u32(args.len() as u32);
+            for a in args {
+                h.update_u32(a.0);
+            }
+            h.update_u32(env_args.len() as u32);
+            for e in env_args {
+                h.update_u32(e.0);
+            }
+            h.update_u32(callsite_behavior_idx.unwrap_or(u32::MAX));
+        }
+        IirInstView::CallIndirect {
+            callee,
+            args,
+            env_args,
+            callsite_behavior_idx,
+        } => {
+            h.update_u32(callee.0);
+            h.update_u32(args.len() as u32);
+            for a in args {
+                h.update_u32(a.0);
+            }
+            h.update_u32(env_args.len() as u32);
+            for e in env_args {
+                h.update_u32(e.0);
+            }
+            h.update_u32(callsite_behavior_idx.unwrap_or(u32::MAX));
+        }
+        IirInstView::Intrinsic {
+            family,
+            variant,
+            binding,
+            inputs,
+        } => {
+            h.update_u32(family.0);
+            h.update_u32(*variant);
+            if let Some(b) = binding {
+                h.update_bool(true);
+                h.update_bool(b.comptime);
+                h.update_u32(b.operation_id);
+                h.update_u8(b.sig_kind as u8);
+                hash_term_structural(pool, b.sig_term, h);
+            } else {
+                h.update_bool(false);
+            }
+            h.update_u32(inputs.len() as u32);
+            for i in inputs {
+                h.update_u32(i.0);
+            }
+        }
+        IirInstView::DynCast {
+            value,
+            vtable_idx,
+            by_pointer,
+            env_args,
+        } => {
+            h.update_u32(value.0);
+            h.update_u32(*vtable_idx);
+            h.update_bool(*by_pointer);
+            h.update_u32(env_args.len() as u32);
+            for e in env_args {
+                h.update_u32(e.0);
+            }
+        }
+        IirInstView::DynCall {
+            receiver,
+            interface,
+            member,
+            by_value_receiver,
+            args,
+        } => {
+            h.update_u32(receiver.0);
+            h.update_u32(interface.0);
+            h.update_u32(member.0);
+            h.update_bool(*by_value_receiver);
+            h.update_u32(args.len() as u32);
+            for a in args {
+                h.update_u32(a.0);
+            }
+        }
+        IirInstView::Tuple(items) | IirInstView::Array(items) | IirInstView::AnonRecord(items) => {
+            h.update_u32(items.len() as u32);
+            for it in items {
+                h.update_u32(it.0);
+            }
+        }
+        IirInstView::Record { decl, fields } => {
+            h.update_u32(decl.0);
+            h.update_u32(fields.len() as u32);
+            for f in fields {
+                h.update_u32(f.0);
+            }
+        }
+        IirInstView::VariantUnit { decl, index } => {
+            h.update_u32(decl.0);
+            h.update_u32(*index);
+        }
+        IirInstView::Variant {
+            decl,
+            index,
+            fields,
+        } => {
+            h.update_u32(decl.0);
+            h.update_u32(*index);
+            h.update_u32(fields.len() as u32);
+            for f in fields {
+                h.update_u32(f.0);
+            }
+        }
+        IirInstView::Field { value, decl, index }
+        | IirInstView::PtrField {
+            pointer: value,
+            decl,
+            index,
+        } => {
+            h.update_u32(value.0);
+            h.update_u32(decl.0);
+            h.update_u32(*index);
+        }
+        IirInstView::AnonField { value, index }
+        | IirInstView::PtrAnonField {
+            pointer: value,
+            index,
+        } => {
+            h.update_u32(value.0);
+            h.update_u32(*index);
+        }
+        IirInstView::Closure {
+            body,
+            params,
+            captures,
+        } => {
+            h.update_u32(body.0);
+            h.update_u32(params.len() as u32);
+            for p in params {
+                h.update_u32(p.0);
+            }
+            h.update_u32(captures.len() as u32);
+            for c in captures {
+                h.update_u32(c.binding.0);
+                hash_term_structural(pool, c.ty.core, h);
+                hash_runtime_env_structural(pool, c.ty.env, h);
+                h.update_u32(c.initializer.0);
+            }
+        }
+        IirInstView::IntBinary { op, left, right } => {
+            h.update_u8(*op as u8);
+            h.update_u32(left.0);
+            h.update_u32(right.0);
+        }
+        IirInstView::FloatBinary { op, left, right } => {
+            h.update_u8(*op as u8);
+            h.update_u32(left.0);
+            h.update_u32(right.0);
+        }
+        IirInstView::ScalarCmp { op, left, right } => {
+            h.update_u8(*op as u8);
+            h.update_u32(left.0);
+            h.update_u32(right.0);
+        }
+        IirInstView::BitEq(l, r)
+        | IirInstView::And(l, r)
+        | IirInstView::Or(l, r)
+        | IirInstView::BitIndex(l, r)
+        | IirInstView::BitConcat(l, r)
+        | IirInstView::WritePtr {
+            pointer: l,
+            value: r,
+        } => {
+            h.update_u32(l.0);
+            h.update_u32(r.0);
+        }
+        IirInstView::UnaryConv { op, operand } => {
+            h.update_u8(*op as u8);
+            h.update_u32(operand.0);
+        }
+        IirInstView::BitSlice { value, start, end } => {
+            h.update_u32(value.0);
+            h.update_u32(*start);
+            h.update_u32(*end);
+        }
+        IirInstView::BitWindow { value, start, end } => {
+            h.update_u32(value.0);
+            h.update_u32(start.0);
+            h.update_u32(end.0);
+        }
+        IirInstView::BitAssign {
+            root,
+            fields,
+            storage_type,
+            start,
+            end,
+            value,
+        } => {
+            h.update_u32(root.0);
+            h.update_u32(fields.len() as u32);
+            for f in fields {
+                h.update_u32(f.owner.to_raw());
+                h.update_u32(f.index);
+            }
+            hash_term_structural(pool, storage_type.core, h);
+            hash_runtime_env_structural(pool, storage_type.env, h);
+            h.update_u32(*start);
+            h.update_u32(*end);
+            h.update_u32(value.0);
+        }
+        IirInstView::BitUpdate {
+            root,
+            fields,
+            storage_type,
+            selections,
+            value,
+        } => {
+            h.update_u32(root.0);
+            h.update_u32(fields.len() as u32);
+            for f in fields {
+                h.update_u32(f.owner.to_raw());
+                h.update_u32(f.index);
+            }
+            hash_term_structural(pool, storage_type.core, h);
+            hash_runtime_env_structural(pool, storage_type.env, h);
+            hash_bit_selections(selections, h);
+            h.update_u32(value.0);
+        }
+        IirInstView::BitWritePtr {
+            pointer,
+            selections,
+            value,
+        } => {
+            h.update_u32(pointer.0);
+            hash_bit_selections(selections, h);
+            h.update_u32(value.0);
+        }
+        IirInstView::ErrorWrap { conversion, value } => {
+            h.update_u8(*conversion as u8);
+            h.update_u32(value.0);
+        }
+        IirInstView::EffectComputation { body, effects } => {
+            h.update_u32(body.0);
+            h.update_u32(effects.len() as u32);
+            for &(d, args) in effects {
+                h.update_u32(d.0);
+                for &t in &pool.term_slice(args) {
+                    hash_term_structural(pool, t, h);
+                }
+            }
+        }
+        IirInstView::EffectRun { computation, slots } => {
+            h.update_u32(computation.0);
+            h.update_u32(slots.len() as u32);
+            for &s in slots {
+                h.update_u32(s);
+            }
+        }
+        IirInstView::EffectRequest {
+            op_decl,
+            op_args,
+            abi,
+            allowed_index,
+            signature,
+            args,
+        } => {
+            h.update_u32(op_decl.0);
+            for &t in &pool.term_slice(*op_args) {
+                hash_term_structural(pool, t, h);
+            }
+            h.update_u8(*abi as u8);
+            h.update_u32(*allowed_index);
+            hash_term_structural(pool, signature.core, h);
+            hash_runtime_env_structural(pool, signature.env, h);
+            h.update_u32(args.len() as u32);
+            for a in args {
+                h.update_u32(a.0);
+            }
+        }
+        IirInstView::EffectHandle {
+            computation,
+            handlers,
+            outer,
+        } => {
+            h.update_u32(computation.0);
+            h.update_u32(handlers.len() as u32);
+            for hd in handlers {
+                h.update_u32(hd.op_decl.0);
+                h.update_u8(hd.abi as u8);
+                h.update_u32(hd.fallback.unwrap_or(u32::MAX));
+                hash_term_structural(pool, hd.signature.core, h);
+                hash_runtime_env_structural(pool, hd.signature.env, h);
+                h.update_u32(hd.arms.len() as u32);
+                for arm in &hd.arms {
+                    h.update_u32(arm.pattern.0);
+                    h.update_u32(arm.guard.0);
+                    h.update_u32(arm.body.0);
+                }
+            }
+            h.update_u32(outer.len() as u32);
+            for &(d, _) in outer {
+                h.update_u32(d.0);
+            }
+        }
+        IirInstView::CleanupScope { body, drops } => {
+            h.update_u32(body.0);
+            h.update_u32(drops.len() as u32);
+            for d in drops {
+                h.update_u32(d.0);
+            }
+        }
+        IirInstView::DropCall {
+            local,
+            action,
+            drop_ty,
+            drop_glue_idx,
+        } => {
+            h.update_u32(local.0);
+            h.update_u8(*action as u8);
+            hash_term_structural(pool, *drop_ty, h);
+            h.update_u32(*drop_glue_idx);
+        }
+        IirInstView::DropTraitObject { local, interface } => {
+            h.update_u32(local.0);
+            h.update_u32(interface.0);
+        }
+    }
+}
+
+fn hash_bit_selections(sels: &[IirBitSelection], h: &mut Sha256) {
+    h.update_u32(sels.len() as u32);
+    for sel in sels {
+        match *sel {
+            IirBitSelection::Static { start, end } => {
+                h.update_u8(0);
+                h.update_u32(start);
+                h.update_u32(end);
+            }
+            IirBitSelection::Index(idx) => {
+                h.update_u8(1);
+                h.update_u32(idx.0);
+            }
+            IirBitSelection::Window { start, end, width } => {
+                h.update_u8(2);
+                h.update_u32(start.0);
+                h.update_u32(end.0);
+                h.update_u32(width);
+            }
+        }
+    }
+}

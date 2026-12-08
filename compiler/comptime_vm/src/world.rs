@@ -1,0 +1,434 @@
+//! On-demand `ComptimeHost` trait and default [`FcuComptimeHost`] wired directly to
+//! `Fcu` + `PerThread<'fcu>` + `UnitExecutor` with automatic `DepGraph` edge recording
+//! (`03-body-ir-and-comptime.md` §三.4).
+
+use std::sync::Arc;
+
+use body_ir::BodyIr;
+use fcu::{
+    AliasDefData, AssociatedRecipeData, ConstValData, DeclAttrBits, DeclMeta, DeclSigData,
+    Dependee, Fcu, FileId, FnVerificationSummary, GeneratorData, ImplHeaderData, NominalHeaderData,
+    NominalLayoutData, PackageId, PerThread, SourceSpan, TraitHeaderData, TypeHeadKey,
+    TypeHeadKind, UnitExecutor, VerifyKey,
+};
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
+use semantic_pool::{
+    DeclId, GlobalRuntimeId, NormalFormRole, RawTag, SemanticPool, SymId, TargetData, TermData,
+    TermId, ThreadId,
+};
+
+use crate::bytecode::BytecodeCache;
+use crate::error::{VmError, VmResult};
+use crate::memo::MemoDepStore;
+
+/// Abstract on-demand semantic host consumed by [`crate::vm::ComptimeVm`].
+///
+/// Every cross-declaration read goes through `ensure_*` methods so `FcuComptimeHost`
+/// automatically invokes `PerThread::ensure_*` (single-flight + cycle detection) and
+/// records exact `DepGraph` `Dependee` edges.
+pub trait ComptimeHost {
+    fn pool(&self) -> &SemanticPool;
+
+    fn tid(&self) -> ThreadId;
+
+    fn fcu(&self) -> Option<&Fcu> {
+        None
+    }
+
+    fn target_data(&self) -> TargetData {
+        TargetData::x86_64()
+    }
+
+    /// Compact non-zero target layout fingerprint tag (e.g. pointer bits) used for
+    /// target-sensitive `MemoizedCall` entries.
+    fn target_tag(&self) -> u16 {
+        self.target_data().pointer_bits() as u16
+    }
+
+    /// Record a fine-grained `Dependee` edge (also used when replaying memoized deps).
+    fn record_dep(&mut self, dependee: Dependee);
+
+    fn ensure_decl_meta(&mut self, decl: DeclId) -> VmResult<DeclMeta>;
+
+    fn ensure_decl_sig(&mut self, decl: DeclId) -> VmResult<DeclSigData>;
+
+    fn ensure_decl_attrs(&mut self, decl: DeclId) -> VmResult<DeclAttrBits>;
+
+    fn ensure_comptime_body(&mut self, decl: DeclId) -> VmResult<Arc<BodyIr>>;
+
+    fn ensure_const_val(&mut self, decl: DeclId) -> VmResult<ConstValData>;
+
+    fn ensure_nominal_header(&mut self, decl: DeclId) -> VmResult<NominalHeaderData>;
+
+    fn ensure_nominal_layout(&mut self, decl: DeclId) -> VmResult<NominalLayoutData>;
+
+    fn ensure_alias_def(&mut self, decl: DeclId) -> VmResult<AliasDefData>;
+
+    fn ensure_trait_header(&mut self, decl: DeclId) -> VmResult<TraitHeaderData>;
+
+    fn ensure_impl_bucket(&mut self, trait_id: DeclId, head: TypeHeadKey) -> VmResult<Vec<DeclId>>;
+
+    fn ensure_impl_header(&mut self, impl_decl: DeclId) -> VmResult<ImplHeaderData>;
+
+    fn ensure_trait_assoc(&mut self, decl: DeclId) -> VmResult<AssociatedRecipeData>;
+
+    fn ensure_fn_verify(&mut self, decl: DeclId) -> VmResult<FnVerificationSummary>;
+
+    fn ensure_code_generator(&mut self, decl: DeclId) -> VmResult<GeneratorData>;
+
+    fn ensure_pattern_generator(&mut self, decl: DeclId) -> VmResult<GeneratorData>;
+
+    fn decl_path(&self, _decl: DeclId) -> Option<String> {
+        None
+    }
+
+    fn decl_reflection_span(&self, _decl: DeclId) -> Option<(FileId, SourceSpan)> {
+        None
+    }
+
+    fn normal_form_role(&mut self, _head: DeclId) -> Option<NormalFormRole> {
+        None
+    }
+
+    fn global_runtime_digest(&self, origin: GlobalRuntimeId) -> Option<[u8; 32]> {
+        self.pool().global_runtime_digest(origin)
+    }
+
+    fn read_build_config(&mut self, _pkg: PackageId, _key: SymId) -> Option<SymId> {
+        None
+    }
+
+    fn bytecode_cache(&self) -> Option<&BytecodeCache> {
+        None
+    }
+
+    fn memo_dep_store(&self) -> Option<&MemoDepStore> {
+        None
+    }
+
+    /// Resolve a trait method implementation `DeclId` for `(interface, member, subject)`.
+    fn resolve_trait_method(
+        &mut self,
+        interface: DeclId,
+        member: DeclId,
+        subject: TermId,
+    ) -> VmResult<Option<DeclId>> {
+        let head = type_head_key_for_term(self.pool(), subject);
+        let candidates = self.ensure_impl_bucket(interface, head)?;
+        let member_name = self.ensure_decl_meta(member).ok().map(|m| m.name);
+
+        for impl_decl in candidates {
+            let hdr = self.ensure_impl_header(impl_decl)?;
+            if hdr.trait_decl != interface {
+                continue;
+            }
+            if hdr.subject != subject && hdr.subject != TermId::ANY_TYPE {
+                continue;
+            }
+            let methods: Vec<u32> = self.pool().extra_slice(hdr.methods).to_vec();
+            for m_raw in methods {
+                let m_decl = DeclId(m_raw);
+                if m_decl == member {
+                    return Ok(Some(m_decl));
+                }
+                if let Some(expected_name) = member_name {
+                    if let Ok(meta) = self.ensure_decl_meta(m_decl) {
+                        if meta.name == expected_name {
+                            return Ok(Some(m_decl));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolve an associated value (`Op::AssociatedValue`) for `(interface, member, subject)`.
+    fn resolve_associated_value(
+        &mut self,
+        interface: DeclId,
+        member: DeclId,
+        subject: TermId,
+    ) -> VmResult<Option<AssociatedRecipeData>> {
+        let head = type_head_key_for_term(self.pool(), subject);
+        let candidates = self.ensure_impl_bucket(interface, head)?;
+        for impl_decl in candidates {
+            let hdr = self.ensure_impl_header(impl_decl)?;
+            if hdr.trait_decl != interface {
+                continue;
+            }
+            if hdr.subject != subject && hdr.subject != TermId::ANY_TYPE {
+                continue;
+            }
+            let recipes: Vec<u32> = self.pool().extra_slice(hdr.assoc_recipes).to_vec();
+            for r_raw in recipes {
+                let recipe_decl = DeclId(r_raw);
+                let recipe = self.ensure_trait_assoc(recipe_decl)?;
+                if recipe.member_decl == member {
+                    return Ok(Some(recipe));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Shared concurrent runtime services owned alongside an `Fcu` for `ComptimeVm` execution:
+/// Tier-1 compiled bytecode cache, transitive memo dependency store, and normal-form role table.
+pub struct ComptimeServices {
+    pub bytecode_cache: BytecodeCache,
+    pub memo_deps: MemoDepStore,
+    nf_roles: RwLock<FxHashMap<DeclId, NormalFormRole>>,
+}
+
+impl Default for ComptimeServices {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ComptimeServices {
+    pub fn new() -> Self {
+        Self {
+            bytecode_cache: BytecodeCache::new(),
+            memo_deps: MemoDepStore::new(),
+            nf_roles: RwLock::new(FxHashMap::default()),
+        }
+    }
+
+    pub fn register_normal_form_role(&self, head: DeclId, role: NormalFormRole) {
+        self.nf_roles.write().insert(head, role);
+    }
+
+    pub fn normal_form_role(&self, head: DeclId) -> Option<NormalFormRole> {
+        self.nf_roles.read().get(&head).copied()
+    }
+}
+
+/// Default production [`ComptimeHost`] wired directly into [`PerThread<'fcu>`] and [`UnitExecutor`].
+///
+/// Zero `nir::Package` construction, zero closure cloning, automatic `DepGraph` edge tracking!
+pub struct FcuComptimeHost<'pt, 'fcu, E: UnitExecutor> {
+    pub pt: &'pt mut PerThread<'fcu>,
+    pub exec: &'pt E,
+    pub services: Option<&'pt ComptimeServices>,
+    /// Optional local dependency tap used by [`crate::vm::ComptimeVm`] when recording
+    /// transitive `Dependee`s of a pure memoized call.
+    pub(crate) memo_dep_tap: Option<Vec<Dependee>>,
+}
+
+impl<'pt, 'fcu, E: UnitExecutor> FcuComptimeHost<'pt, 'fcu, E> {
+    pub fn new(pt: &'pt mut PerThread<'fcu>, exec: &'pt E) -> Self {
+        Self {
+            pt,
+            exec,
+            services: None,
+            memo_dep_tap: None,
+        }
+    }
+
+    pub fn with_services(
+        pt: &'pt mut PerThread<'fcu>,
+        exec: &'pt E,
+        services: &'pt ComptimeServices,
+    ) -> Self {
+        Self {
+            pt,
+            exec,
+            services: Some(services),
+            memo_dep_tap: None,
+        }
+    }
+
+    #[inline]
+    fn tap_dep(&mut self, dep: Dependee) {
+        if let Some(ref mut tap) = self.memo_dep_tap {
+            tap.push(dep);
+        }
+    }
+}
+
+impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
+    #[inline]
+    fn pool(&self) -> &SemanticPool {
+        &self.pt.fcu.pool
+    }
+
+    #[inline]
+    fn tid(&self) -> ThreadId {
+        self.pt.tid
+    }
+
+    #[inline]
+    fn fcu(&self) -> Option<&Fcu> {
+        Some(self.pt.fcu)
+    }
+
+    #[inline]
+    fn target_data(&self) -> TargetData {
+        TargetData::new(self.pt.fcu.target_pointer_bits).unwrap_or_else(|_| TargetData::x86_64())
+    }
+
+    #[inline]
+    fn record_dep(&mut self, dependee: Dependee) {
+        self.tap_dep(dependee);
+        self.pt.record_dep(dependee);
+    }
+
+    fn ensure_decl_meta(&mut self, decl: DeclId) -> VmResult<DeclMeta> {
+        self.pt
+            .fcu
+            .decls
+            .meta(decl)
+            .copied()
+            .ok_or(VmError::UnresolvedDecl(decl))
+    }
+
+    fn ensure_decl_sig(&mut self, decl: DeclId) -> VmResult<DeclSigData> {
+        self.tap_dep(Dependee::DeclSig(decl));
+        Ok(*self.pt.ensure_decl_sig(decl, self.exec)?)
+    }
+
+    fn ensure_decl_attrs(&mut self, decl: DeclId) -> VmResult<DeclAttrBits> {
+        self.tap_dep(Dependee::DeclSig(decl));
+        Ok(self.pt.ensure_decl_attrs(decl, self.exec)?)
+    }
+
+    fn ensure_comptime_body(&mut self, decl: DeclId) -> VmResult<Arc<BodyIr>> {
+        self.tap_dep(Dependee::SrcBodyHash(decl));
+        let handle = self.pt.ensure_comptime_body(decl, self.exec)?;
+        self.pt
+            .fcu
+            .body_store
+            .get(handle)
+            .ok_or(VmError::UnresolvedDecl(decl))
+    }
+
+    fn ensure_const_val(&mut self, decl: DeclId) -> VmResult<ConstValData> {
+        self.tap_dep(Dependee::ConstVal(decl));
+        Ok(self.pt.ensure_const_val(decl, self.exec)?)
+    }
+
+    fn ensure_nominal_header(&mut self, decl: DeclId) -> VmResult<NominalHeaderData> {
+        self.tap_dep(Dependee::NominalHeader(decl));
+        Ok(*self.pt.ensure_nominal_header(decl, self.exec)?)
+    }
+
+    fn ensure_nominal_layout(&mut self, decl: DeclId) -> VmResult<NominalLayoutData> {
+        self.tap_dep(Dependee::NominalLayout(decl));
+        Ok(*self.pt.ensure_nominal_layout(decl, self.exec)?)
+    }
+
+    fn ensure_alias_def(&mut self, decl: DeclId) -> VmResult<AliasDefData> {
+        self.tap_dep(Dependee::AliasDef(decl));
+        Ok(*self.pt.ensure_alias_def(decl, self.exec)?)
+    }
+
+    fn ensure_trait_header(&mut self, decl: DeclId) -> VmResult<TraitHeaderData> {
+        self.tap_dep(Dependee::TraitHeader(decl));
+        Ok(*self.pt.ensure_trait_header(decl, self.exec)?)
+    }
+
+    fn ensure_impl_bucket(&mut self, trait_id: DeclId, head: TypeHeadKey) -> VmResult<Vec<DeclId>> {
+        self.tap_dep(Dependee::ImplSet { trait_id, head });
+        self.tap_dep(Dependee::BlanketImplSet(trait_id));
+        Ok(self.pt.ensure_impl_bucket(trait_id, head, self.exec)?)
+    }
+
+    fn ensure_impl_header(&mut self, impl_decl: DeclId) -> VmResult<ImplHeaderData> {
+        Ok(*self.pt.ensure_impl_header(impl_decl, self.exec)?)
+    }
+
+    fn ensure_trait_assoc(&mut self, decl: DeclId) -> VmResult<AssociatedRecipeData> {
+        self.tap_dep(Dependee::TraitAssoc(decl));
+        Ok(*self.pt.ensure_trait_assoc(decl, self.exec)?)
+    }
+
+    fn ensure_fn_verify(&mut self, decl: DeclId) -> VmResult<FnVerificationSummary> {
+        self.tap_dep(Dependee::FnSummary(decl));
+        Ok(*self.pt.ensure_fn_verify(VerifyKey::Decl(decl), self.exec)?)
+    }
+
+    fn ensure_code_generator(&mut self, decl: DeclId) -> VmResult<GeneratorData> {
+        Ok(*self.pt.ensure_code_generator(decl, self.exec)?)
+    }
+
+    fn ensure_pattern_generator(&mut self, decl: DeclId) -> VmResult<GeneratorData> {
+        Ok(*self.pt.ensure_pattern_generator(decl, self.exec)?)
+    }
+
+    fn decl_path(&self, decl: DeclId) -> Option<String> {
+        self.pt.fcu.cold_meta.decl_path(decl).or_else(|| {
+            let meta = self.pt.fcu.decls.meta(decl)?;
+            Some(self.pt.fcu.pool.sym_str(meta.name).to_string())
+        })
+    }
+
+    fn decl_reflection_span(&self, decl: DeclId) -> Option<(FileId, SourceSpan)> {
+        self.pt.fcu.cold_meta.reflection_span(decl)
+    }
+
+    fn normal_form_role(&mut self, head: DeclId) -> Option<NormalFormRole> {
+        self.services.and_then(|s| s.normal_form_role(head))
+    }
+
+    fn read_build_config(&mut self, pkg: PackageId, key: SymId) -> Option<SymId> {
+        self.record_dep(Dependee::BuildConfigKey { pkg, key });
+        self.pt.fcu.build_config.read_and_record(pkg, key)
+    }
+
+    fn bytecode_cache(&self) -> Option<&BytecodeCache> {
+        self.services.map(|s| &s.bytecode_cache)
+    }
+
+    fn memo_dep_store(&self) -> Option<&MemoDepStore> {
+        self.services.map(|s| &s.memo_deps)
+    }
+}
+
+/// Extract the canonical [`TypeHeadKey`] of a `TermId` for `FrozenImplIndex` queries.
+///
+/// Zero special-casing for `Tuple` or `meta.List<Type>`: normal forms uniformly map to
+/// `TypeHeadKey::normal_form(head)`.
+pub fn type_head_key_for_term(pool: &SemanticPool, term: TermId) -> TypeHeadKey {
+    let (tag, data) = pool.term_header(term);
+    match tag {
+        RawTag::NOMINAL_NULLARY => TypeHeadKey::nominal(DeclId(data)),
+        RawTag::NOMINAL => match pool.view(term) {
+            TermData::Nominal { decl, .. } => TypeHeadKey::nominal(decl),
+            _ => TypeHeadKey::new(TypeHeadKind::Any, 0),
+        },
+        RawTag::NORMAL_FORM_TYPE | RawTag::NORMAL_FORM_VALUE | RawTag::NORMAL_FORM_RUNTIME => {
+            match pool.view(term) {
+                TermData::NormalForm { head, .. } => TypeHeadKey::normal_form(head),
+                _ => TypeHeadKey::new(TypeHeadKind::Any, 0),
+            }
+        }
+        RawTag::TRAIT_OBJ_NULLARY => TypeHeadKey::trait_object(DeclId(data)),
+        RawTag::TRAIT_OBJ => match pool.view(term) {
+            TermData::TraitObject { interface, .. } => TypeHeadKey::trait_object(interface),
+            _ => TypeHeadKey::new(TypeHeadKind::Any, 0),
+        },
+        RawTag::PRIMITIVE => TypeHeadKey::primitive(data),
+        RawTag::PRIMITIVE_BIT_VEC => TypeHeadKey::new(TypeHeadKind::PrimitiveBitVec, data),
+        RawTag::POINTER => TypeHeadKey::pointer(),
+        RawTag::OPTIONAL => TypeHeadKey::optional(),
+        RawTag::ERROR_RESULT | RawTag::DEFERRED_ERROR_RESULT => {
+            TypeHeadKey::new(TypeHeadKind::ErrorResult, 0)
+        }
+        RawTag::COMPUTATION => TypeHeadKey::new(TypeHeadKind::Computation, 0),
+        RawTag::TUPLE => TypeHeadKey::new(TypeHeadKind::Tuple, 0),
+        RawTag::RECORD => TypeHeadKey::new(TypeHeadKind::Record, 0),
+        RawTag::FUNCTION
+        | RawTag::COMPTIME_FUNCTION
+        | RawTag::UNSAFE_FUNCTION
+        | RawTag::PURE_FUNCTION
+        | RawTag::NF_FN_NO_COLLECTOR
+        | RawTag::NF_FN_COLLECTED => TypeHeadKey::new(TypeHeadKind::Function, 0),
+        RawTag::CLOSURE | RawTag::CONTEXTUAL_CLOSURE => TypeHeadKey::new(TypeHeadKind::Closure, 0),
+        RawTag::CODE_EXPR => TypeHeadKey::new(TypeHeadKind::CodeExpr, 0),
+        RawTag::CODE_PATTERN => TypeHeadKey::new(TypeHeadKind::CodePattern, 0),
+        _ => TypeHeadKey::new(TypeHeadKind::Any, 0),
+    }
+}

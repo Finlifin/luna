@@ -1,0 +1,1208 @@
+//! Comprehensive tests for per-`MonoKey` `BodyIr` → `IirUnit` lowering, ABI-shared
+//! `PhysicalCodegenKey` (`DefaultAllocator` zero-`AllocErr` split vs custom allocator sharing),
+//! error vs algebraic effect ABI separation, cleanup drop injection, and strict negative
+//! validation (`verify_iir_unit`).
+
+use body_ir::{
+    AnalUnitId, BitSelection, BodyIrBuilder, CaptureSpec, ContractBoundary as BodyBoundary,
+    EffectAbi, EffectHandlerInput, EffectOp, ErrorConversion, ExprId, FunctionPhase, IntegerOp,
+    IntrinsicBinding, IntrinsicSigKind, LocalFlags, LocalMeta, MatchArmRef, MatchPlanIdx, OptSymId,
+    PredicateKind, PredicateRole, SafetyLevel as BodySafety, SourceRange,
+};
+use fcu::{
+    ContractBoundary, DeclAttrBits, DeclFlags, DeclId, DeclKind, DeclMeta, DeclSigData, ExtraSlice,
+    Fcu, FileId, FnVerificationSummary, MemoryEffect, ModuleId, OptDeclId, PackageId, PurityTier,
+    SafetyLevel, Sort, StableDefHash128, SummaryInput, TermId, ThreadId, TypeRef, VerifyFlags,
+};
+use fcu_iir::{
+    AffineParamDisposition, CleanupActionKind, DropGlueRoot, EnvAbiKind, EnvDeliverySource,
+    IirInstView, IirOp, IirUnitDisplay, IirVerifyError, MonoKey, MonoWorklist,
+    ParamContractsSummary, PointerParamAttrs, RuntimeEnvShape, RuntimeEnvShapeId,
+    SummaryCleanupPlan, SummaryCleanupSite, decode_cleanup_plan, decode_param_contracts,
+    encode_cleanup_plan, encode_cleanup_sites, encode_flow_elisions, encode_param_contracts,
+    intern_runtime_env_shape, lower_mono_unit, lower_mono_unit_with_shape, verify_iir_unit,
+};
+use semantic_pool::{EffectOpRef, RuntimeAtom, TermKey};
+
+fn span(s: u32, e: u32) -> SourceRange {
+    SourceRange::new(s, e)
+}
+
+fn register_fn_decl(
+    fcu: &Fcu,
+    pkg: PackageId,
+    module: ModuleId,
+    name: &str,
+    path: &str,
+    kind: DeclKind,
+    attrs: DeclAttrBits,
+) -> DeclId {
+    let sym = fcu.pool.intern_sym(ThreadId::MAIN, name);
+    let mut stable = [0u8; 16];
+    let digest = flurry_hash::Sha256::digest(path.as_bytes());
+    stable.copy_from_slice(&digest[..16]);
+    let decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg,
+        kind,
+        boundary: ContractBoundary::Public,
+        file: FileId(0),
+        module,
+        flags: DeclFlags::IS_PUBLIC,
+        hir_item: 0,
+        name: sym,
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128(stable),
+    });
+    fcu.cold_meta.set_decl_path(decl, path.to_string());
+    fcu.decls.sigs.publish(
+        decl.0,
+        DeclSigData {
+            sig: TermId::VOID,
+            type_params: ExtraSlice::EMPTY,
+            normal_params: ExtraSlice::EMPTY,
+            param_domains: ExtraSlice::EMPTY,
+            capabilities: ExtraSlice::EMPTY,
+            requirements: ExtraSlice::EMPTY,
+            result_guarantees: ExtraSlice::EMPTY,
+            defaults: ExtraSlice::EMPTY,
+            lexical_plan_id: 0,
+            safety_level: SafetyLevel::Safe,
+            attrs,
+        },
+    );
+    decl
+}
+
+fn publish_summary(fcu: &Fcu, input: SummaryInput<'_>) -> FnVerificationSummary {
+    let id = fcu.summaries.publish(&input);
+    *fcu.summaries.get(id).expect("published summary")
+}
+
+#[test]
+fn loop_and_flow_check_elision_roundtrip() {
+    let fcu = Fcu::new(1);
+    let decl = register_fn_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "count_down",
+        "app.math.count_down",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+
+    let mut b = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        decl,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        span(0, 100),
+    );
+    let p_n = b.push_param(TypeRef::from_closed(TermId::U32), OptSymId::NONE, true);
+    let loop_lbl = b.push_local(LocalMeta::new(
+        TypeRef::from_closed(TermId::VOID),
+        OptSymId::NONE,
+        LocalFlags::LOOP_LABEL,
+        1,
+    ));
+
+    let cur = b.emit_local(p_n, TypeRef::from_closed(TermId::U32), span(10, 12));
+    let zero = b.emit_lit_u64(0, TypeRef::from_closed(TermId::U32), span(13, 14));
+    let is_zero = b.emit_int_binary(
+        IntegerOp::Equal,
+        cur,
+        zero,
+        TypeRef::from_closed(TermId::BOOL),
+        span(10, 14),
+    );
+    let brk = b.emit_break(loop_lbl, TypeRef::from_closed(TermId::NEVER), span(20, 25));
+
+    // Emit two Check predicates: first proven elided in flow_elisions, second retained!
+    let one = b.emit_lit_u64(1, TypeRef::from_closed(TermId::U32), span(30, 31));
+    let gt_zero = b.emit_int_binary(
+        IntegerOp::Greater,
+        cur,
+        zero,
+        TypeRef::from_closed(TermId::BOOL),
+        span(28, 32),
+    );
+    let elided_chk = b.emit_predicate(
+        PredicateKind::Check,
+        Some(PredicateRole::Assert),
+        gt_zero,
+        TypeRef::from_closed(TermId::VOID),
+        span(33, 40),
+    );
+    let kept_chk = b.emit_predicate(
+        PredicateKind::Check,
+        Some(PredicateRole::Assert),
+        gt_zero,
+        TypeRef::from_closed(TermId::VOID),
+        span(41, 48),
+    );
+    let dec = b.emit_int_binary(
+        IntegerOp::Subtract,
+        cur,
+        one,
+        TypeRef::from_closed(TermId::U32),
+        span(50, 55),
+    );
+    let upd = b.emit_assign(
+        p_n,
+        &[],
+        dec,
+        TypeRef::from_closed(TermId::VOID),
+        span(50, 56),
+    );
+    let step_blk = b.emit_block(
+        &[elided_chk, kept_chk, upd],
+        ExprId::NONE,
+        TypeRef::from_closed(TermId::VOID),
+        span(28, 60),
+    );
+    let branch = b.emit_if(
+        is_zero,
+        brk,
+        step_blk,
+        TypeRef::from_closed(TermId::VOID),
+        span(10, 62),
+    );
+    let lp = b.emit_loop(
+        loop_lbl,
+        branch,
+        TypeRef::from_closed(TermId::VOID),
+        span(5, 65),
+    );
+    let ret_val = b.emit_local(p_n, TypeRef::from_closed(TermId::U32), span(70, 72));
+    let root = b.emit_block(
+        &[lp],
+        ret_val,
+        TypeRef::from_closed(TermId::U32),
+        span(0, 80),
+    );
+    let body = b.finish(root);
+
+    let elisions = encode_flow_elisions(&[elided_chk.0]);
+    let summary = publish_summary(
+        &fcu,
+        SummaryInput {
+            flags: VerifyFlags::EMPTY
+                .with(VerifyFlags::IS_PURE)
+                .with(VerifyFlags::NO_FREE)
+                .with(VerifyFlags::NO_SYNC),
+            safety_level: SafetyLevel::Safe,
+            purity_tier: PurityTier::P4,
+            memory_effect: MemoryEffect::None,
+            boundary: ContractBoundary::Public,
+            flow_elisions: &elisions,
+            ..SummaryInput::default()
+        },
+    );
+
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let unit = lower_mono_unit(&mut pt, MonoKey::monomorphic(decl), body.as_ref(), &summary)
+        .expect("loop lowering must succeed");
+    verify_iir_unit(&fcu, &unit).expect("loop IirUnit must pass verification");
+
+    // Verify proven check became Discard, unelided check became RuntimeCheck!
+    let discard_count = unit
+        .ops
+        .iter()
+        .filter(|&&op| op == IirOp::Discard.raw())
+        .count();
+    let check_count = unit
+        .ops
+        .iter()
+        .filter(|&&op| op == IirOp::RuntimeCheck.raw())
+        .count();
+    assert_eq!(discard_count, 1, "elided check must lower to Discard");
+    assert_eq!(
+        check_count, 1,
+        "non-elided check must lower to RuntimeCheck"
+    );
+
+    // Verify deterministic S-expression dump contains balanced parens and loop structure.
+    let sexpr = IirUnitDisplay(&fcu, &unit).to_string();
+    assert!(sexpr.contains("(loop %1"));
+    assert!(sexpr.contains("(break %1)"));
+    assert!(sexpr.contains("(discard "));
+    assert!(sexpr.contains("(runtime-check "));
+    let opens = sexpr.chars().filter(|&c| c == '(').count();
+    let closes = sexpr.chars().filter(|&c| c == ')').count();
+    assert_eq!(opens, closes, "S-expression parens must be balanced");
+}
+
+#[test]
+fn closure_with_captures_lowers_and_verifies() {
+    let fcu = Fcu::new(1);
+    let decl = register_fn_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "make_adder",
+        "app.closures.make_adder",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+
+    let mut b = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        decl,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        span(0, 60),
+    );
+    let p_bias = b.push_param(TypeRef::from_closed(TermId::I32), OptSymId::NONE, false);
+    let p_input = b.push_local(LocalMeta::new(
+        TypeRef::from_closed(TermId::I32),
+        OptSymId::NONE,
+        LocalFlags::PARAM,
+        1,
+    ));
+    let cap_bias = b.push_local(LocalMeta::new(
+        TypeRef::from_closed(TermId::I32),
+        OptSymId::NONE,
+        LocalFlags::CAPTURE,
+        1,
+    ));
+
+    let e_in = b.emit_local(p_input, TypeRef::from_closed(TermId::I32), span(20, 25));
+    let e_cap = b.emit_local(cap_bias, TypeRef::from_closed(TermId::I32), span(28, 32));
+    let body_sum = b.emit_int_binary(
+        IntegerOp::Add,
+        e_in,
+        e_cap,
+        TypeRef::from_closed(TermId::I32),
+        span(20, 32),
+    );
+    let cap_init = b.emit_local(p_bias, TypeRef::from_closed(TermId::I32), span(10, 14));
+
+    let fn_sig = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Function {
+            params: &[semantic_pool::ParamSpec {
+                ty: TermId::I32,
+                sort: Sort::Runtime,
+            }],
+            result: TermId::I32,
+        },
+    );
+    let closure_ty = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Closure {
+            environment: &[TermId::I32],
+            signature: fn_sig,
+        },
+    );
+    let root = b.emit_closure(
+        &[p_input],
+        &[CaptureSpec {
+            binding: cap_bias,
+            ty: TypeRef::from_closed(TermId::I32),
+            initializer: cap_init,
+        }],
+        body_sum,
+        TypeRef::from_closed(closure_ty),
+        span(15, 35),
+    );
+    let body = b.finish(root);
+
+    let summary = publish_summary(
+        &fcu,
+        SummaryInput {
+            flags: VerifyFlags::EMPTY
+                .with(VerifyFlags::TERMINATES)
+                .with(VerifyFlags::NO_TRAP_OR_UNWIND),
+            ..SummaryInput::default()
+        },
+    );
+
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let unit = lower_mono_unit(&mut pt, MonoKey::monomorphic(decl), body.as_ref(), &summary)
+        .expect("closure lowering must succeed");
+    verify_iir_unit(&fcu, &unit).expect("closure IirUnit must verify");
+
+    match unit.inst_view(unit.root).expect("root view") {
+        IirInstView::Closure {
+            params, captures, ..
+        } => {
+            assert_eq!(params.len(), 1);
+            assert_eq!(captures.len(), 1);
+            assert_eq!(captures[0].binding, cap_bias);
+            assert_eq!(captures[0].ty.core, TermId::I32);
+        }
+        other => panic!("expected Closure root, got {other:?}"),
+    }
+}
+
+#[test]
+fn runtime_dependent_allocator_abi_sharing_vs_default_allocator_zero_alloc_err_split() {
+    let fcu = Fcu::new(1);
+    let alloc_err_decl = register_fn_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "AllocErr",
+        "std.mem.AllocErr",
+        DeclKind::Enum,
+        DeclAttrBits::empty(),
+    );
+    let vec_push_decl = register_fn_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "push",
+        "std.collections.Vec.push",
+        DeclKind::Method,
+        DeclAttrBits::empty(),
+    );
+
+    let alloc_err_ty = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: alloc_err_decl,
+            args: &[],
+        },
+    );
+    let hole_t = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Hole {
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+    let err_res_ty = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::ErrorResult {
+            errors: &[alloc_err_ty],
+            result: hole_t,
+        },
+    );
+    let bound_env = fcu
+        .pool
+        .intern_env(ThreadId::MAIN, &[RuntimeAtom::bound(0, 0)]);
+
+    // Build generic `Vec<T, quote .allocator>.push(val: T) -> !DecideAllocErr(allocator) T`
+    let mut b = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        vec_push_decl,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        span(0, 80),
+    );
+    let p_val = b.push_param(TypeRef::new(hole_t, bound_env), OptSymId::NONE, false);
+    let _p_alloc = b.push_env_param(
+        DeclId(99),
+        0,
+        TypeRef::from_closed(TermId::TY_PTR_VOID),
+        OptSymId::NONE,
+    );
+    let ok_val = b.emit_local(p_val, TypeRef::new(hole_t, bound_env), span(10, 15));
+    let ok_wrap = b.emit_error_convert(
+        ErrorConversion::Success,
+        ok_val,
+        TypeRef::new(err_res_ty, bound_env),
+        span(10, 16),
+    );
+    let err_val = b.emit_variant(
+        alloc_err_decl,
+        0,
+        &[],
+        TypeRef::from_closed(alloc_err_ty),
+        span(20, 30),
+    );
+    let err_wrap = b.emit_error_convert(
+        ErrorConversion::Failure,
+        err_val,
+        TypeRef::new(err_res_ty, bound_env),
+        span(20, 31),
+    );
+    let cond = b.emit_lit_bool(true, TypeRef::from_closed(TermId::BOOL), span(5, 9));
+    let root = b.emit_if(
+        cond,
+        ok_wrap,
+        err_wrap,
+        TypeRef::new(err_res_ty, bound_env),
+        span(5, 35),
+    );
+    let body = b.finish(root);
+
+    let summary = publish_summary(
+        &fcu,
+        SummaryInput {
+            flags: VerifyFlags::EMPTY.with(VerifyFlags::MAY_ABORT_OOM),
+            error_row: alloc_err_ty,
+            effect_row: TermId::EMPTY_ROW,
+            ..SummaryInput::default()
+        },
+    );
+
+    let args_u8 = fcu.pool.alloc_term_slice(ThreadId::MAIN, &[TermId::U8]);
+
+    // Case 1: Custom allocator A (logical_identity = 101)
+    let shape_a = RuntimeEnvShape::custom_allocator_ptr(101, TermId::TY_PTR_VOID);
+    let shape_a_id = intern_runtime_env_shape(shape_a.clone());
+    let key_a = MonoKey::new(vec_push_decl, args_u8, shape_a_id);
+
+    // Case 2: Distinct custom allocator B (logical_identity = 202)
+    let shape_b = RuntimeEnvShape::custom_allocator_ptr(202, TermId::TY_PTR_VOID);
+    let shape_b_id = intern_runtime_env_shape(shape_b.clone());
+    let key_b = MonoKey::new(vec_push_decl, args_u8, shape_b_id);
+
+    // Case 3: DefaultAllocator (zero-size static env, eliminates AllocErr -> `![] u8` = `u8`!)
+    let shape_default = RuntimeEnvShape::default_allocator(Some(alloc_err_ty));
+    let shape_def_id = intern_runtime_env_shape(shape_default.clone());
+    let key_default = MonoKey::new(vec_push_decl, args_u8, shape_def_id);
+
+    assert_ne!(
+        key_a, key_b,
+        "alloc_a and alloc_b must have distinct logical MonoKeys"
+    );
+    assert_ne!(key_a, key_default);
+
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let unit_a = lower_mono_unit_with_shape(&mut pt, key_a, &shape_a, body.as_ref(), &summary)
+        .expect("custom alloc_a lowering");
+    let unit_b = lower_mono_unit_with_shape(&mut pt, key_b, &shape_b, body.as_ref(), &summary)
+        .expect("custom alloc_b lowering");
+    let unit_def = lower_mono_unit_with_shape(
+        &mut pt,
+        key_default,
+        &shape_default,
+        body.as_ref(),
+        &summary,
+    )
+    .expect("DefaultAllocator lowering");
+
+    // 1. Custom alloc_a and alloc_b MUST share the EXACT SAME PhysicalCodegenKey & mangled symbol!
+    assert_eq!(
+        unit_a.physical_key.canonicalize(&fcu.pool),
+        unit_b.physical_key.canonicalize(&fcu.pool),
+        "custom alloc_a and alloc_b must share ONE compiled physical function!"
+    );
+    assert_eq!(unit_a.symbol, unit_b.symbol);
+    assert_eq!(
+        unit_a.physical_key.env_abi_kind,
+        EnvAbiKind::UniformEnvPointer {
+            count: 1,
+            has_alloc_err: true
+        }
+    );
+    assert_eq!(
+        unit_a.env_params.len(),
+        1,
+        "custom allocator passes 1 physical env pointer"
+    );
+    assert_eq!(
+        unit_a.error_row, alloc_err_ty,
+        "custom allocator retains AllocErr"
+    );
+
+    // 2. DefaultAllocator MUST have a DISTINCT PhysicalCodegenKey, ZERO physical env_params,
+    //    EMPTY error_row (`![] u8` -> `u8`), and lower OOM failure to `IirOp::AbortOom`!
+    assert_ne!(
+        unit_def.physical_key.canonicalize(&fcu.pool),
+        unit_a.physical_key.canonicalize(&fcu.pool),
+        "DefaultAllocator (![] T) MUST NOT share PhysicalCodegenKey with custom allocator (![AllocErr] T)!"
+    );
+    assert_ne!(unit_def.symbol, unit_a.symbol);
+    assert_eq!(
+        unit_def.physical_key.env_abi_kind,
+        EnvAbiKind::DefaultAllocatorZeroAllocErr
+    );
+    assert_eq!(
+        unit_def.env_params.len(),
+        0,
+        "DefaultAllocator must incur ZERO physical env parameter overhead"
+    );
+    assert_eq!(unit_def.error_row, TermId::EMPTY_ROW);
+    assert_eq!(unit_def.return_ty.core, TermId::U8);
+    assert!(
+        unit_def
+            .env_delivery_plan
+            .entries
+            .iter()
+            .any(|e| e.source == EnvDeliverySource::DefaultAllocatorZeroSize)
+    );
+    assert!(
+        unit_def.ops.iter().any(|&op| op == IirOp::AbortOom.raw()),
+        "DefaultAllocator OOM path must lower to IirOp::AbortOom"
+    );
+}
+
+#[test]
+fn error_handling_and_direct_effect_handling_preserve_strict_abi_separation() {
+    let fcu = Fcu::new(1);
+    let err_decl = register_fn_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "InputErr",
+        "app.InputErr",
+        DeclKind::Enum,
+        DeclAttrBits::empty(),
+    );
+    let eff_op_decl = register_fn_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "read_number",
+        "app.read_number",
+        DeclKind::EffectOp,
+        DeclAttrBits::empty(),
+    );
+    let fn_decl = register_fn_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "combined_demo",
+        "app.combined_demo",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+
+    let err_ty = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: err_decl,
+            args: &[],
+        },
+    );
+    let err_res_u32 = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::ErrorResult {
+            errors: &[err_ty],
+            result: TermId::U32,
+        },
+    );
+    let eff_comp_u32 = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Computation {
+            effects: &[EffectOpRef {
+                decl: eff_op_decl,
+                args: &[],
+            }],
+            result: TermId::U32,
+        },
+    );
+
+    let mut b = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        fn_decl,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        span(0, 120),
+    );
+    // 1. Direct algebraic effect request inside `expr# { read_number() => 7u32 }`
+    let eff_req = b.emit_effect_request(
+        EffectOp {
+            declaration: eff_op_decl,
+            arguments: ExtraSlice::EMPTY,
+        },
+        EffectAbi::Direct,
+        0,
+        TypeRef::from_closed(TermId::U32),
+        &[],
+        TypeRef::from_closed(TermId::U32),
+        span(10, 25),
+    );
+    let eff_comp = b.emit_effect_computation(
+        &[EffectOp {
+            declaration: eff_op_decl,
+            arguments: ExtraSlice::EMPTY,
+        }],
+        eff_req,
+        TypeRef::from_closed(eff_comp_u32),
+        span(10, 26),
+    );
+    let wild_pat = b.pat_wild(span(30, 31));
+    let seven = b.emit_lit_u64(7, TypeRef::from_closed(TermId::U32), span(35, 36));
+    let handled = b.emit_effect_handle(
+        eff_comp,
+        &[EffectHandlerInput {
+            operation: EffectOp {
+                declaration: eff_op_decl,
+                arguments: ExtraSlice::EMPTY,
+            },
+            abi: EffectAbi::Direct,
+            fallback: None,
+            signature: TypeRef::from_closed(TermId::U32),
+            arms: &[MatchArmRef {
+                pattern: wild_pat,
+                guard: ExprId::NONE,
+                body: seven,
+            }],
+        }],
+        &[],
+        TypeRef::from_closed(TermId::U32),
+        span(10, 40),
+    );
+
+    // 2. Error transport `ErrorConvert(Success)` + error elimination `expr! { ... }`
+    let wrapped = b.emit_error_convert(
+        ErrorConversion::Success,
+        handled,
+        TypeRef::from_closed(err_res_u32),
+        span(45, 55),
+    );
+    let ok_pat = b.pat_error_result(fcu::OptTermId::NONE, wild_pat, span(60, 65));
+    let err_pat = b.pat_error_result(err_ty.some(), wild_pat, span(70, 75));
+    let zero = b.emit_lit_u64(0, TypeRef::from_closed(TermId::U32), span(80, 81));
+    let root = b.emit_match(
+        wrapped,
+        MatchPlanIdx::NONE,
+        &[
+            MatchArmRef {
+                pattern: ok_pat,
+                guard: ExprId::NONE,
+                body: seven,
+            },
+            MatchArmRef {
+                pattern: err_pat,
+                guard: ExprId::NONE,
+                body: zero,
+            },
+        ],
+        TypeRef::from_closed(TermId::U32),
+        span(45, 90),
+    );
+    let body = b.finish(root);
+
+    let summary = publish_summary(
+        &fcu,
+        SummaryInput {
+            flags: VerifyFlags::EMPTY
+                .with(VerifyFlags::TERMINATES)
+                .with(VerifyFlags::NO_TRAP_OR_UNWIND),
+            error_row: TermId::EMPTY_ROW,
+            effect_row: TermId::EMPTY_ROW,
+            ..SummaryInput::default()
+        },
+    );
+
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let unit = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(fn_decl),
+        body.as_ref(),
+        &summary,
+    )
+    .expect("error + direct effect lowering must succeed");
+    verify_iir_unit(&fcu, &unit).expect("unit must pass strict ABI separation checks");
+
+    assert!(unit.ops.contains(&IirOp::EffectRequest.raw()));
+    assert!(unit.ops.contains(&IirOp::EffectHandle.raw()));
+    assert!(unit.ops.contains(&IirOp::ErrorWrap.raw()));
+    assert!(unit.ops.contains(&IirOp::ErrorElim.raw()));
+}
+
+#[test]
+fn cleanup_drop_injection_and_transitive_worklist_discovery() {
+    let fcu = Fcu::new(1);
+    let res_struct = register_fn_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "FileHandle",
+        "std.io.FileHandle",
+        DeclKind::Struct,
+        DeclAttrBits::empty(),
+    );
+    let helper_fn = register_fn_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "helper",
+        "app.helper",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+    let main_fn = register_fn_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "use_file",
+        "app.use_file",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+
+    let handle_ty = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: res_struct,
+            args: &[],
+        },
+    );
+
+    let mut b = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        main_fn,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        span(0, 100),
+    );
+    let loc_file = b.push_local(LocalMeta::new(
+        TypeRef::from_closed(handle_ty),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        0,
+    ));
+    let bv_loc = b.push_local(LocalMeta::new(
+        TypeRef::from_closed(TermId::BV8),
+        OptSymId::NONE,
+        LocalFlags::MUTABLE,
+        0,
+    ));
+
+    let callee_ref = b.emit_function(helper_fn, TypeRef::from_closed(TermId::VOID), span(5, 11));
+    let call_helper = b.emit_call_simple(
+        callee_ref,
+        &[],
+        TypeRef::from_closed(TermId::U32),
+        span(5, 13),
+    );
+
+    // Also include a BitUpdate with BitSelection + a concrete Intrinsic!
+    let bit_one = b.emit_lit_u64(1, TypeRef::from_closed(TermId::BV1), span(15, 16));
+    let bit_upd = b.emit_bit_update(
+        bv_loc,
+        &[],
+        TypeRef::from_closed(TermId::BV8),
+        &[BitSelection::Static { start: 0, end: 1 }],
+        bit_one,
+        TypeRef::from_closed(TermId::VOID),
+        span(15, 25),
+    );
+    let intr = b.emit_intrinsic(
+        DeclId(7),
+        1,
+        Some(IntrinsicBinding {
+            comptime: false,
+            operation_id: 42,
+            sig_kind: IntrinsicSigKind::Concrete,
+            sig_term: TermId::U32,
+        }),
+        &[call_helper],
+        TypeRef::from_closed(TermId::U32),
+        span(26, 40),
+    );
+    let root = b.emit_block(
+        &[bit_upd],
+        intr,
+        TypeRef::from_closed(TermId::U32),
+        span(0, 50),
+    );
+    let body = b.finish(root);
+
+    let cleanup_words = encode_cleanup_sites(&[SummaryCleanupSite {
+        body_expr_id: root.0,
+        action: CleanupActionKind::InvokeDrop,
+        local: loc_file,
+        payload: handle_ty.0,
+    }]);
+    let summary = publish_summary(
+        &fcu,
+        SummaryInput {
+            flags: VerifyFlags::EMPTY
+                .with(VerifyFlags::AFFINE_ONCE_VERIFIED)
+                .with(VerifyFlags::NEEDS_DROP_GLUE),
+            cleanup_sites: &cleanup_words,
+            ..SummaryInput::default()
+        },
+    );
+
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let unit = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(main_fn),
+        body.as_ref(),
+        &summary,
+    )
+    .expect("cleanup + bitvec + intrinsic lowering");
+    verify_iir_unit(&fcu, &unit).expect("unit must verify");
+
+    // Verify CleanupScope + DropCall injected and transitive MonoKey + DropGlueRoot collected!
+    assert_eq!(unit.cleanup_sites.len(), 1);
+    assert_eq!(unit.drop_glues.len(), 1);
+    assert_eq!(
+        unit.drop_glues[0],
+        DropGlueRoot::new(handle_ty, RuntimeEnvShapeId::EMPTY)
+    );
+    assert_eq!(unit.callees.len(), 1);
+    assert_eq!(unit.callees[0].decl, helper_fn);
+    assert!(unit.ops.contains(&IirOp::CleanupScope.raw()));
+    assert!(unit.ops.contains(&IirOp::DropCall.raw()));
+    assert!(unit.ops.contains(&IirOp::BitUpdate.raw()));
+    assert!(unit.ops.contains(&IirOp::Intrinsic.raw()));
+
+    // Feed discovered roots into MonoWorklist and verify deduplication!
+    let mut wl = MonoWorklist::new();
+    for &c in &unit.callees {
+        assert!(wl.enqueue_mono(&fcu.pool, c));
+        assert!(
+            !wl.enqueue_mono(&fcu.pool, c),
+            "duplicate callee must be deduplicated"
+        );
+    }
+    for &dg in &unit.drop_glues {
+        assert!(wl.record_drop_glue(&fcu.pool, dg));
+        assert!(!wl.record_drop_glue(&fcu.pool, dg));
+    }
+    assert_eq!(wl.pending_len(), 1);
+    assert_eq!(wl.drop_glues().len(), 1);
+}
+
+#[test]
+fn verify_iir_unit_rejects_unresolved_hole_pending_comptime_dangling_env_and_abi_violations() {
+    let fcu = Fcu::new(1);
+    let decl = register_fn_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "bad_fn",
+        "app.bad_fn",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+
+    // Start from a valid base IirUnit, then mutate copies to verify every negative rule!
+    let mut b = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        decl,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        span(0, 20),
+    );
+    let lit = b.emit_lit_u64(42, TypeRef::from_closed(TermId::U32), span(0, 2));
+    let body = b.finish(lit);
+    let summary = publish_summary(&fcu, SummaryInput::default());
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let valid_base = lower_mono_unit(&mut pt, MonoKey::monomorphic(decl), body.as_ref(), &summary)
+        .expect("valid base");
+
+    // 1. Unresolved Hole MUST be rejected!
+    let hole = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Hole {
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+    let mut bad_hole = valid_base.clone();
+    bad_hole.return_ty = TypeRef::from_closed(hole);
+    let errs = verify_iir_unit(&fcu, &bad_hole).expect_err("unresolved Hole must be rejected");
+    assert!(
+        errs.iter()
+            .any(|e| matches!(e, IirVerifyError::UnresolvedHole { index: 0, .. }))
+    );
+
+    // 2. Pending DeferredErrorResult MUST be rejected!
+    let pending_def_err = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::DeferredErrorResult {
+            errors: hole,
+            result: TermId::U32,
+        },
+    );
+    let mut bad_deferred = valid_base.clone();
+    bad_deferred.tys[0] = TypeRef::from_closed(pending_def_err);
+    let errs = verify_iir_unit(&fcu, &bad_deferred)
+        .expect_err("pending DeferredErrorResult must be rejected");
+    assert!(errs.iter().any(|e| matches!(
+        e,
+        IirVerifyError::PendingComptimeComputation {
+            kind: "DeferredErrorResult",
+            ..
+        }
+    )));
+
+    // 3. Pending ComptimeCall MUST be rejected!
+    let pending_call = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::ComptimeCall {
+            decl: DeclId(10),
+            ty: TermId::TYPE,
+            type_args: &[],
+            args: &[],
+        },
+    );
+    let mut bad_ct_call = valid_base.clone();
+    bad_ct_call.return_ty = TypeRef::from_closed(pending_call);
+    let errs =
+        verify_iir_unit(&fcu, &bad_ct_call).expect_err("pending ComptimeCall must be rejected");
+    assert!(errs.iter().any(|e| matches!(
+        e,
+        IirVerifyError::PendingComptimeComputation {
+            kind: "ComptimeCall",
+            ..
+        }
+    )));
+
+    // 4. Dangling RuntimeEnvId (referencing non-existent local slot 99) MUST be rejected!
+    let dangling_env = fcu
+        .pool
+        .intern_env(ThreadId::MAIN, &[RuntimeAtom::local(decl.0, 99)]);
+    let mut bad_env = valid_base.clone();
+    bad_env.tys[0] = TypeRef::new(TermId::U32, dangling_env);
+    let errs = verify_iir_unit(&fcu, &bad_env).expect_err("dangling RuntimeEnv must be rejected");
+    assert!(
+        errs.iter()
+            .any(|e| matches!(e, IirVerifyError::DanglingRuntimeEnv { .. }))
+    );
+
+    // 5. Invalid Break loop target (no enclosing Loop) MUST be rejected!
+    let mut bad_break = valid_base.clone();
+    let lbl = body_ir::LocalIdx(0);
+    bad_break.locals.push(fcu_iir::IirLocalMeta {
+        ty: TypeRef::from_closed(TermId::VOID),
+        name: OptSymId::NONE,
+        flags: LocalFlags::LOOP_LABEL,
+        scope_depth: 0,
+    });
+    let brk_id = bad_break.push_inst(
+        IirOp::Break,
+        lbl.0 as u64,
+        TypeRef::from_closed(TermId::NEVER),
+        span(1, 5),
+    );
+    bad_break.root = brk_id;
+    let errs =
+        verify_iir_unit(&fcu, &bad_break).expect_err("stray Break outside Loop must be rejected");
+    assert!(
+        errs.iter()
+            .any(|e| matches!(e, IirVerifyError::InvalidLoopTarget { .. }))
+    );
+
+    // 6. Error vs Effect ABI cross-contamination MUST be rejected!
+    let comp_ty = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Computation {
+            effects: &[EffectOpRef {
+                decl: DeclId(55),
+                args: &[],
+            }],
+            result: TermId::U32,
+        },
+    );
+    let mut bad_abi = valid_base.clone();
+    bad_abi.error_row = comp_ty;
+    let errs = verify_iir_unit(&fcu, &bad_abi)
+        .expect_err("Computation in error_row must be rejected as ABI contamination");
+    assert!(
+        errs.iter()
+            .any(|e| matches!(e, IirVerifyError::ErrorEffectAbiContamination { .. }))
+    );
+
+    // 7. Legitimate closed NormalForm (`Identity<u32>`) MUST be ACCEPTED (never unfolded or rejected)!
+    let nf_term = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::NormalForm {
+            head: DeclId(77),
+            sort: Sort::Type,
+            args: &[TermId::U32],
+        },
+    );
+    let mut valid_nf = valid_base;
+    valid_nf.return_ty = TypeRef::from_closed(nf_term);
+    verify_iir_unit(&fcu, &valid_nf)
+        .expect("closed NormalForm with concrete args MUST be accepted by verify_iir_unit");
+}
+
+#[test]
+fn fcu_verify_wire_codec_cleanup_plan_and_param_contracts_roundtrip() {
+    let fcu = Fcu::new(1);
+    let res_a = register_fn_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "OwnedBuf",
+        "std.mem.OwnedBuf",
+        DeclKind::Struct,
+        DeclAttrBits::empty(),
+    );
+    let res_b = register_fn_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "ExtraGuard",
+        "std.mem.ExtraGuard",
+        DeclKind::Struct,
+        DeclAttrBits::empty(),
+    );
+    let fn_decl = register_fn_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "transfer_buf",
+        "app.transfer_buf",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+
+    let ty_a = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: res_a,
+            args: &[],
+        },
+    );
+    let ty_b = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Nominal {
+            decl: res_b,
+            args: &[],
+        },
+    );
+
+    let mut b = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        fn_decl,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        span(0, 60),
+    );
+    let p0 = b.push_param(
+        TypeRef::from_closed(TermId::TY_PTR_U8),
+        OptSymId::NONE,
+        false,
+    );
+    let p1 = b.push_param(
+        TypeRef::from_closed(TermId::TY_PTR_U8),
+        OptSymId::NONE,
+        false,
+    );
+    let loc_buf = b.push_local(LocalMeta::new(
+        TypeRef::from_closed(ty_a),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        0,
+    ));
+    let _ = (p0, p1);
+    let root = b.emit_lit_u64(0, TypeRef::from_closed(TermId::U32), span(10, 11));
+    let body = b.finish(root);
+
+    // Encode `fcu_verify`-compatible cleanup plan with both sites and trailing `drop_glue_roots`
+    let plan = SummaryCleanupPlan {
+        sites: vec![
+            SummaryCleanupSite {
+                body_expr_id: root.0,
+                action: CleanupActionKind::ScopeExitDrop,
+                local: loc_buf,
+                payload: ty_a.0,
+            },
+            SummaryCleanupSite {
+                body_expr_id: root.0,
+                action: CleanupActionKind::ConditionalDrop,
+                local: loc_buf,
+                payload: ty_a.0,
+            },
+        ],
+        drop_glue_roots: vec![ty_b],
+    };
+    let cleanup_words = encode_cleanup_plan(&plan.sites, &plan.drop_glue_roots);
+    let decoded_plan = decode_cleanup_plan(&cleanup_words);
+    assert_eq!(decoded_plan, plan);
+
+    // Encode `fcu_verify`-compatible param contracts (with separated pair + pointer attrs)
+    let contracts = ParamContractsSummary {
+        params: vec![
+            (
+                PointerParamAttrs::NOALIAS
+                    | PointerParamAttrs::NO_CAPTURE
+                    | PointerParamAttrs::NONNULL
+                    | PointerParamAttrs::DEREFERENCEABLE,
+                AffineParamDisposition::BorrowRead,
+            ),
+            (
+                PointerParamAttrs::READONLY | PointerParamAttrs::NONNULL,
+                AffineParamDisposition::BorrowRead,
+            ),
+        ],
+        separated_pairs: vec![(0, 1)],
+    };
+    let param_words = encode_param_contracts(&contracts);
+    let decoded_contracts = decode_param_contracts(&param_words);
+    assert_eq!(decoded_contracts, contracts);
+
+    let summary = publish_summary(
+        &fcu,
+        SummaryInput {
+            flags: VerifyFlags::EMPTY
+                .with(VerifyFlags::AFFINE_ONCE_VERIFIED)
+                .with(VerifyFlags::NEEDS_DROP_GLUE)
+                .with(VerifyFlags::TERMINATES)
+                .with(VerifyFlags::NO_TRAP_OR_UNWIND),
+            cleanup_sites: &cleanup_words,
+            param_contracts: &param_words,
+            ..SummaryInput::default()
+        },
+    );
+
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let unit = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(fn_decl),
+        body.as_ref(),
+        &summary,
+    )
+    .expect("fcu_verify wire-format lowering must succeed");
+    verify_iir_unit(&fcu, &unit).expect("lowered unit must verify");
+
+    // Both the site drop type (`ty_a`) AND the explicit summary `drop_glue_root` (`ty_b`)
+    // must be registered on `unit.drop_glues`!
+    assert_eq!(unit.cleanup_sites.len(), 2);
+    assert!(
+        unit.drop_glues
+            .contains(&DropGlueRoot::new(ty_a, RuntimeEnvShapeId::EMPTY))
+    );
+    assert!(
+        unit.drop_glues
+            .contains(&DropGlueRoot::new(ty_b, RuntimeEnvShapeId::EMPTY))
+    );
+
+    // Param pointer attributes + `separated_pairs` must propagate onto `unit.params`!
+    assert!(
+        unit.params[0]
+            .ptr_attrs
+            .contains(PointerParamAttrs::NOALIAS)
+    );
+    assert!(
+        unit.params[0]
+            .ptr_attrs
+            .contains(PointerParamAttrs::NO_CAPTURE)
+    );
+    assert!(
+        unit.params[0]
+            .ptr_attrs
+            .contains(PointerParamAttrs::NONNULL)
+    );
+    assert!(
+        unit.params[0]
+            .ptr_attrs
+            .contains(PointerParamAttrs::DEREFERENCEABLE)
+    );
+    // Param 1 inherits NOALIAS from `separated_pairs: [(0, 1)]` as well as READONLY | NONNULL.
+    assert!(
+        unit.params[1]
+            .ptr_attrs
+            .contains(PointerParamAttrs::NOALIAS)
+    );
+    assert!(
+        unit.params[1]
+            .ptr_attrs
+            .contains(PointerParamAttrs::READONLY)
+    );
+    assert!(
+        unit.params[1]
+            .ptr_attrs
+            .contains(PointerParamAttrs::NONNULL)
+    );
+}

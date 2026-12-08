@@ -1,0 +1,52 @@
+//! Per-`MonoKey` `IirUnit` lowering, strict `iir-and-codegen.md` verification,
+//! deterministic module-scoped parallel CGU planning, content-addressed `.flobj`/`.flbc`
+//! caching, and direct LLVM-C builder emission — with ZERO `nir::Package` and ZERO `iir::Package`!
+//!
+//! Architecture authority:
+//! - `docs/compilation/fcu-architecture/00-overview-and-roadmap.md`
+//! - `docs/compilation/fcu-architecture/03-body-ir-and-comptime.md`
+//! - `docs/compilation/fcu-architecture/04-downstream-no-package.md` (§3)
+//! - `docs/compilation/iir-and-codegen.md`
+
+pub mod cgu;
+pub mod display;
+pub mod llvm_emit;
+pub mod lower;
+pub mod mono;
+pub mod unit;
+pub mod verify;
+
+// ── Top-Level Canonical Re-Exports ───────────────────────────────────────────
+
+pub use cgu::{
+    COMPILER_CODEGEN_ABI_VERSION, CguArtifactKind, CguCacheKey, CguDescriptor, CguDiskCache,
+    CguKind, CguPlan, CguPlannerConfig, ExternalSymbolAbi, LtoMode, OptimizationLevel,
+    TargetConfig, compute_cgu_cache_key, plan_cgus,
+};
+pub use display::{CguPlanDisplay, IirUnitDisplay, MonoKeyDisplay, PhysicalCodegenKeyDisplay};
+pub use llvm_emit::{
+    EmitError, IirToLlvmEmitter, LlvmBlockId, LlvmBuilderSink, LlvmCmpPred, LlvmFnAttr, LlvmFnId,
+    LlvmMemoryAttr, LlvmParamAttr, LlvmTypeDesc, LlvmTypeId, LlvmValId, RecordedFn, RecordedOp,
+    RecordingLlvmSink,
+};
+pub use lower::{lower_mono_unit, lower_mono_unit_with_shape};
+pub use mono::{
+    CanonicalPhysicalKey, DropGlueRoot, DynVtableKey, EnvAbiKind, EnvSlotDeliveryKind, MonoKey,
+    MonoOwner, MonoWorklist, PhysicalCodegenKey, RuntimeEnvShape, RuntimeEnvShapeId,
+    RuntimeEnvShapeRegistry, RuntimeEnvSlotSpec, compute_physical_codegen_key,
+    erase_pointer_abi_type, error_row_is_non_empty, hash_runtime_atom, hash_runtime_env_structural,
+    hash_term_structural, hash_term_u64, intern_runtime_env_shape, mangle_physical_symbol,
+    resolve_runtime_env_shape,
+};
+pub use unit::{
+    AffineParamDisposition, BehaviorAttributes, CallConv, CallsiteBehaviorEntry, CleanupActionKind,
+    EnvDeliverySource, FunctionLinkAttrs, IirBitSelection, IirCapture, IirEffectHandler,
+    IirEnvParam, IirId, IirInst, IirInstView, IirLocalMeta, IirMatchArm, IirOp, IirParam, IirUnit,
+    InlineHint, LoweredCleanupSite, ParamContractsSummary, PointerParamAttrs, RawIirOp,
+    RuntimeEnvDeliveryEntry, RuntimeEnvDeliveryPlan, ScalarCmpOp, SummaryCleanupPlan,
+    SummaryCleanupSite, convert_bit_selection, decode_callsite_behaviors, decode_cleanup_plan,
+    decode_cleanup_sites, decode_iir_bit_selections, decode_param_contracts,
+    encode_callsite_behaviors, encode_cleanup_plan, encode_cleanup_sites, encode_flow_elisions,
+    encode_iir_bit_selections, encode_param_contracts, is_flow_check_elided,
+};
+pub use verify::{IirVerifyError, verify_iir_unit, verify_iir_unit_and_emit};
