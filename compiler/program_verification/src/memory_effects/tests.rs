@@ -1370,3 +1370,30 @@ fn parallel_package_verification_preserves_deterministic_lowest_index_error() {
     let report = verify_package(&pkg, &mut limits).expect("clean package must pass in parallel");
     assert_eq!(report.summaries.len(), 16);
 }
+
+#[test]
+fn package_verification_budget_is_per_function_not_cumulative() {
+    let mut pkg = Package::default();
+    for i in 0u32..40 {
+        let p = loc(1, i + 1);
+        let body = expr(Term::Primitive(P::Void), K::Unit, sr(i * 10, i * 10 + 1));
+        let mut f = base_function(
+            decl(200 + i),
+            &format!("tiny_{i}"),
+            fn_sig(vec![ptr_i32()], Term::Primitive(P::Void)),
+            vec![p],
+            body,
+        );
+        f.interface.pure = true;
+        pkg.functions.push(f);
+    }
+
+    // A tight per-function step budget (enough for any single tiny function, but
+    // well below 40 * per-function cost) must still verify all 40 functions
+    // without exhausting a shared cumulative counter.
+    let mut limits = Limits::default();
+    limits.arithmetic.steps = 16;
+    let report = verify_package(&pkg, &mut limits)
+        .expect("per-function budget must not starve later functions in large packages");
+    assert_eq!(report.summaries.len(), 40);
+}

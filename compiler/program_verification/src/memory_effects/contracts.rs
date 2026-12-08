@@ -350,13 +350,29 @@ pub fn verify_package_incremental_with_param_names(
     let mut oracle = PackageOracle::new(package, parameter_names);
     let mut report = PackageReport::default();
 
+    let unit_steps = limits.arithmetic.steps;
+    let max_limbs = limits.arithmetic.max_limbs;
+    let max_terms = limits.max_terms;
+    let fresh_limits = || Limits {
+        arithmetic: comptime_runtime::Budget {
+            steps: unit_steps,
+            max_limbs,
+        },
+        max_terms,
+    };
+
     // 1. Pre-derive exported `spec fn` containment summaries within this package
     //    and make them available to all functions verified in this pass.
-    let containments = derive_spec_view_containments(package, &oracle, limits)?;
+    let mut spec_limits = fresh_limits();
+    let containments = derive_spec_view_containments(package, &oracle, &mut spec_limits)?;
     oracle.exported_containments = Arc::new(containments.clone());
     report.exported_containments = containments;
 
     // 2. Verify every runtime non-`spec` function body not in `verified_packages`.
+    //    Each function receives its own per-function step budget (`unit_steps`) so
+    //    large packages cannot exhaust a single shared counter and starve later
+    //    functions or trait-impl conformance checks, and sequential vs. parallel
+    //    verification enforce identical per-function bounds.
     let targets: Vec<&Function> = package
         .functions
         .iter()
@@ -369,7 +385,7 @@ pub fn verify_package_incremental_with_param_names(
 
     let jobs = crate::default_parallel_jobs();
     let use_parallel =
-        jobs > 1 && targets.len() >= 8 && limits.arithmetic.steps >= 500_000;
+        jobs > 1 && targets.len() >= 8 && unit_steps >= 500_000;
 
     if !use_parallel {
         let worker_oracle = WorkerOracle::new(&oracle);
@@ -380,7 +396,9 @@ pub fn verify_package_incremental_with_param_names(
                     .insert(function.declaration, (*existing).clone());
                 continue;
             }
-            let summary = verify_function_inner(package, &worker_oracle, function, limits)?;
+            let mut fn_limits = fresh_limits();
+            let summary =
+                verify_function_inner(package, &worker_oracle, function, &mut fn_limits)?;
             let summary = oracle.record_summary(summary);
             report
                 .summaries
@@ -413,10 +431,6 @@ pub fn verify_package_incremental_with_param_names(
 
         let results: Mutex<Vec<Option<Result<Arc<FunctionSummary>, Error>>>> =
             Mutex::new(vec![None; targets.len()]);
-        let total_spent = AtomicUsize::new(0);
-        let initial_steps = limits.arithmetic.steps;
-        let max_limbs = limits.arithmetic.max_limbs;
-        let max_terms = limits.max_terms;
         let oracle_ref = &oracle;
         let targets_ref = &targets;
 
@@ -427,26 +441,18 @@ pub fn verify_package_incremental_with_param_names(
             let worker_count = jobs.min(batch.len());
             if worker_count <= 1 {
                 let worker_oracle = WorkerOracle::new(oracle_ref);
-                let mut local_limits = Limits {
-                    arithmetic: comptime_runtime::Budget {
-                        steps: initial_steps,
-                        max_limbs,
-                    },
-                    max_terms,
-                };
                 let mut local_results = Vec::with_capacity(batch.len());
                 for &idx in batch {
                     let function = targets_ref[idx];
                     let res = if let Some(existing) = oracle_ref.summary_of(function.declaration) {
                         Ok(existing)
                     } else {
-                        verify_function_inner(package, &worker_oracle, function, &mut local_limits)
+                        let mut fn_limits = fresh_limits();
+                        verify_function_inner(package, &worker_oracle, function, &mut fn_limits)
                             .map(|summary| oracle_ref.record_summary(summary))
                     };
                     local_results.push((idx, res));
                 }
-                let spent = initial_steps.saturating_sub(local_limits.arithmetic.steps);
-                total_spent.fetch_add(spent, Ordering::Relaxed);
                 let mut guard = results.lock().expect("memory_effects results lock poisoned");
                 for (idx, res) in local_results {
                     guard[idx] = Some(res);
@@ -458,19 +464,11 @@ pub fn verify_package_incremental_with_param_names(
                 for _ in 0..worker_count {
                     let cursor = &cursor;
                     let results = &results;
-                    let total_spent = &total_spent;
                     std::thread::Builder::new()
                         .name("luna-mem-effects".into())
                         .stack_size(16 * 1024 * 1024)
                         .spawn_scoped(scope, move || {
                             let worker_oracle = WorkerOracle::new(oracle_ref);
-                            let mut local_limits = Limits {
-                                arithmetic: comptime_runtime::Budget {
-                                    steps: initial_steps,
-                                    max_limbs,
-                                },
-                                max_terms,
-                            };
                             let mut local_results = Vec::new();
                             loop {
                                 let pos = cursor.fetch_add(1, Ordering::Relaxed);
@@ -484,19 +482,17 @@ pub fn verify_package_incremental_with_param_names(
                                 {
                                     Ok(existing)
                                 } else {
+                                    let mut fn_limits = fresh_limits();
                                     verify_function_inner(
                                         package,
                                         &worker_oracle,
                                         function,
-                                        &mut local_limits,
+                                        &mut fn_limits,
                                     )
                                     .map(|summary| oracle_ref.record_summary(summary))
                                 };
                                 local_results.push((idx, res));
                             }
-                            let spent =
-                                initial_steps.saturating_sub(local_limits.arithmetic.steps);
-                            total_spent.fetch_add(spent, Ordering::Relaxed);
                             let mut guard =
                                 results.lock().expect("memory_effects results lock poisoned");
                             for (idx, res) in local_results {
@@ -511,9 +507,6 @@ pub fn verify_package_incremental_with_param_names(
         run_batch(&drop_indices);
         run_batch(&rest_indices);
 
-        let spent = total_spent.load(Ordering::Relaxed);
-        limits.arithmetic.steps = limits.arithmetic.steps.saturating_sub(spent);
-
         let slots = results
             .into_inner()
             .expect("memory_effects results lock poisoned");
@@ -526,7 +519,13 @@ pub fn verify_package_incremental_with_param_names(
     }
 
     // 3. Verify trait `impl` conformance for `outcomes` and `&r T` reachability.
-    verify_trait_impl_conformance(package, &oracle, verified_packages, limits)?;
+    let mut conformance_limits = fresh_limits();
+    verify_trait_impl_conformance(
+        package,
+        &oracle,
+        verified_packages,
+        &mut conformance_limits,
+    )?;
 
     Ok(report)
 }
@@ -1078,11 +1077,23 @@ fn verify_trait_impl_conformance(
         return Ok(());
     }
 
+    let unit_steps = limits.arithmetic.steps;
+    let max_limbs = limits.arithmetic.max_limbs;
+    let max_terms = limits.max_terms;
+    let fresh_limits = || Limits {
+        arithmetic: comptime_runtime::Budget {
+            steps: unit_steps,
+            max_limbs,
+        },
+        max_terms,
+    };
+
     let jobs = crate::default_parallel_jobs();
-    let use_parallel = jobs > 1 && items.len() >= 16 && limits.arithmetic.steps >= 500_000;
+    let use_parallel = jobs > 1 && items.len() >= 16 && unit_steps >= 500_000;
     if !use_parallel {
         let worker_oracle = WorkerOracle::new(oracle);
         for (imp, tr, trait_method, impl_fn) in items {
+            let mut item_limits = fresh_limits();
             verify_single_trait_impl_method(
                 package,
                 &worker_oracle,
@@ -1090,7 +1101,7 @@ fn verify_trait_impl_conformance(
                 tr,
                 trait_method,
                 impl_fn,
-                limits,
+                &mut item_limits,
             )?;
         }
         return Ok(());
@@ -1098,30 +1109,18 @@ fn verify_trait_impl_conformance(
 
     let worker_count = jobs.min(items.len());
     let cursor = AtomicUsize::new(0);
-    let total_spent = AtomicUsize::new(0);
     let errors: Mutex<Vec<(usize, Error)>> = Mutex::new(Vec::new());
-    let initial_steps = limits.arithmetic.steps;
-    let max_limbs = limits.arithmetic.max_limbs;
-    let max_terms = limits.max_terms;
     let items_ref = &items;
 
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
             let cursor = &cursor;
-            let total_spent = &total_spent;
             let errors = &errors;
             std::thread::Builder::new()
                 .name("luna-mem-effects-impl".into())
                 .stack_size(16 * 1024 * 1024)
                 .spawn_scoped(scope, move || {
                     let worker_oracle = WorkerOracle::new(oracle);
-                    let mut local_limits = Limits {
-                        arithmetic: comptime_runtime::Budget {
-                            steps: initial_steps,
-                            max_limbs,
-                        },
-                        max_terms,
-                    };
                     let mut local_errors = Vec::new();
                     loop {
                         let idx = cursor.fetch_add(1, Ordering::Relaxed);
@@ -1129,6 +1128,7 @@ fn verify_trait_impl_conformance(
                             break;
                         }
                         let (imp, tr, trait_method, impl_fn) = items_ref[idx];
+                        let mut item_limits = fresh_limits();
                         if let Err(err) = verify_single_trait_impl_method(
                             package,
                             &worker_oracle,
@@ -1136,13 +1136,11 @@ fn verify_trait_impl_conformance(
                             tr,
                             trait_method,
                             impl_fn,
-                            &mut local_limits,
+                            &mut item_limits,
                         ) {
                             local_errors.push((idx, err));
                         }
                     }
-                    let spent = initial_steps.saturating_sub(local_limits.arithmetic.steps);
-                    total_spent.fetch_add(spent, Ordering::Relaxed);
                     if !local_errors.is_empty() {
                         errors
                             .lock()
@@ -1153,9 +1151,6 @@ fn verify_trait_impl_conformance(
                 .expect("failed to spawn memory_effects impl conformance worker");
         }
     });
-
-    let spent = total_spent.load(Ordering::Relaxed);
-    limits.arithmetic.steps = limits.arithmetic.steps.saturating_sub(spent);
 
     let mut collected = errors
         .into_inner()
