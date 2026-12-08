@@ -710,6 +710,10 @@ mod imp {
             &self.lib_path
         }
 
+        pub(crate) fn is_multithreaded(&self) -> bool {
+            self.single_thread_lock.is_none()
+        }
+
         fn take_message(&self, ptr: *mut c_char) -> String {
             if ptr.is_null() {
                 return String::new();
@@ -976,8 +980,16 @@ mod imp {
             let mut err_msg: *mut c_char = null_mut();
             // SAFETY: `LLVMParseIRInContext` always takes ownership of `mem_buf`
             // and disposes it on both success and failure.
-            let parse_failed = unsafe {
-                (self.sym.parse_ir_in_context)(context.raw, mem_buf, &mut module_raw, &mut err_msg)
+            let parse_failed = {
+                let _t_parse = crate::timings::phase("llvm_capi_parse_ir");
+                unsafe {
+                    (self.sym.parse_ir_in_context)(
+                        context.raw,
+                        mem_buf,
+                        &mut module_raw,
+                        &mut err_msg,
+                    )
+                }
             };
             if parse_failed != 0 || module_raw.is_null() {
                 if !module_raw.is_null() {
@@ -1064,16 +1076,21 @@ mod imp {
             }
 
             // 6. Run New Pass Manager pipeline matching CLI `opt`.
+            // Note: `default<O1>`, `default<O2>`, and `default<O3>` already include
+            // `deadargelim`, and cold paths are already annotated with `cold noinline`
+            // + `!prof branch_weights` (making trailing `hotcoldsplit` pure overhead).
             let opts = PassBuilderOptionsGuard::new(self)?;
             unsafe { (self.sym.pass_builder_options_set_verify_each)(opts.raw, 0) };
             let pipeline = match optimization {
                 OptimizationLevel::O0 => c"default<O0>,deadargelim",
-                OptimizationLevel::O1 => c"default<O1>,deadargelim",
-                OptimizationLevel::O2 => c"default<O2>,deadargelim,hotcoldsplit",
-                OptimizationLevel::O3 => c"default<O3>,deadargelim,hotcoldsplit",
+                OptimizationLevel::O1 => c"default<O1>",
+                OptimizationLevel::O2 => c"default<O2>",
+                OptimizationLevel::O3 => c"default<O3>",
             };
-            let pass_err =
-                unsafe { (self.sym.run_passes)(owned.module, pipeline.as_ptr(), tm.raw, opts.raw) };
+            let pass_err = {
+                let _t_opt = crate::timings::phase("llvm_capi_opt_passes");
+                unsafe { (self.sym.run_passes)(owned.module, pipeline.as_ptr(), tm.raw, opts.raw) }
+            };
             if !pass_err.is_null() {
                 let msg = self.take_error(pass_err);
                 return Err(format!("LLVM optimization passes failed: {msg}"));
@@ -1173,14 +1190,17 @@ mod imp {
             };
             let mut err_msg: *mut c_char = null_mut();
             let mut out_buf: LLVMMemoryBufferRef = null_mut();
-            let failed = unsafe {
-                (self.sym.target_machine_emit_to_memory_buffer)(
-                    tm.raw,
-                    owned.module,
-                    file_type,
-                    &mut err_msg,
-                    &mut out_buf,
-                )
+            let failed = {
+                let _t_emit = crate::timings::phase("llvm_capi_emit_native");
+                unsafe {
+                    (self.sym.target_machine_emit_to_memory_buffer)(
+                        tm.raw,
+                        owned.module,
+                        file_type,
+                        &mut err_msg,
+                        &mut out_buf,
+                    )
+                }
             };
             if failed != 0 || out_buf.is_null() {
                 if !out_buf.is_null() {
@@ -1267,6 +1287,10 @@ mod imp {
         #[cfg(test)]
         pub(crate) fn library_path(&self) -> &Path {
             unreachable!()
+        }
+
+        pub(crate) fn is_multithreaded(&self) -> bool {
+            false
         }
 
         pub(crate) fn default_target_triple(&self) -> Result<String, String> {
