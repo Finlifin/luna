@@ -2,6 +2,8 @@
 
 > [!NOTE]
 > 本文承接[增量编译加速架构与语言局部性约束](incremental-architecture.md)，给出面向 CPU 缓存行、零拷贝 `mmap` 持久化与多核无锁并行的底层数据布局规范、Rust 安全落地约束及渐进式迁移路线。
+>
+> 面向最终终态、彻底淘汰 `nir::Package` 的实现级规格（`SemanticPool` / `Fcu` / `PerThread` / `UnitElab` / `BodyIr` / `ComptimeVm` / `FnVerify` / `IirUnit` / `.flimg`）见 [**FCU 架构总览与实施路线**](fcu-architecture/00-overview-and-roadmap.md)。
 
 ---
 

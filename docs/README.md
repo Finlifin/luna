@@ -176,6 +176,7 @@ Elaboration 与 comptime 共同推进检查和实例化；阶段产物保留各�
 | [增量查询与诊断](compilation/incremental-queries.md) | 查询粒度、失效、循环、结果与诊断恢复 |
 | [增量加速与语言约束](compilation/incremental-architecture.md) | 推拉混合、五级漏斗、`glob import`、两级孤儿规则与宏边界 |
 | [DOD 布局与并行化](compilation/dod-and-parallelism.md) | 64B 缓存行 SoA、`1+31` 句柄、同构 `mmap` 镜像与函数级并行 |
+| [FCU 架构总览与实施路线](compilation/fcu-architecture/00-overview-and-roadmap.md) | 淘汰 `nir::Package`、`SemanticPool`、`Fcu`/`PerThread`/`UnitElab`、`BodyIr`、直连 Comptime VM 与 20x 加速规格 |
 | [IIR 与代码交付](compilation/iir-and-codegen.md) | 高级操作、类型完成条件、后续转换与目标交付 |
 
 ## 程序合成
