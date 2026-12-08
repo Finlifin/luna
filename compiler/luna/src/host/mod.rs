@@ -300,9 +300,9 @@ pub(super) fn prepare_declaration_with_protocols_and_catalog(
             None,
         )
     })?;
-    let t_val = crate::timings::phase("host_prep_graph_validate");
-    executable.graph.validate(&mut steps)?;
-    std::mem::drop(t_val);
+    // `executable.graph` was already validated by `InstantiationSession::extend`
+    // inside `prepare_checked_source_with_scratch`; `certify_iir_package` only
+    // attaches behavior attributes that `Package::validate` does not inspect.
     Ok(Prepared {
         executable,
         attributes: arc_package.definition_attributes.clone(),
