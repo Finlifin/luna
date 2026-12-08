@@ -83,7 +83,7 @@ enum Work<'a> {
 /// are substituted structurally and are part of every cached instance key.
 /// Every query must use the same fixed cleanup policy; its selection evidence
 /// is part of this transaction, not a globally reusable property of the body.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Memo {
     completed: HashMap<Instance, bool>,
 }
@@ -91,6 +91,12 @@ pub(crate) struct Memo {
 impl Memo {
     pub(crate) fn clear(&mut self) {
         self.completed.clear();
+    }
+
+    pub(crate) fn merge_from(&mut self, other: Self) {
+        for (k, v) in other.completed {
+            self.completed.entry(k).or_insert(v);
+        }
     }
 }
 

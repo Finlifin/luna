@@ -291,6 +291,119 @@ struct ClosureScope {
     env_parameters: Vec<n::RuntimeEnvParameter>,
 }
 
+struct MaterializationIndexes {
+    functions: HashMap<Id, usize>,
+    quote_templates: HashMap<Id, usize>,
+    implementations: HashMap<Id, usize>,
+    traits: HashMap<Id, usize>,
+    structs: HashMap<Id, usize>,
+    enums: HashMap<Id, usize>,
+    newtypes: HashMap<Id, usize>,
+    statics: HashMap<Id, usize>,
+}
+
+impl MaterializationIndexes {
+    fn build(package: &n::Package) -> Self {
+        let mut functions = HashMap::with_capacity(package.functions.len());
+        for (idx, f) in package.functions.iter().enumerate() {
+            functions.entry(f.declaration).or_insert(idx);
+        }
+        let mut quote_templates = HashMap::with_capacity(package.quote_templates.len());
+        for (idx, f) in package.quote_templates.iter().enumerate() {
+            quote_templates.entry(f.declaration).or_insert(idx);
+        }
+        let mut implementations = HashMap::with_capacity(package.implementations.len());
+        for (idx, item) in package.implementations.iter().enumerate() {
+            implementations.entry(item.declaration).or_insert(idx);
+        }
+        let mut traits = HashMap::with_capacity(package.traits.len());
+        for (idx, item) in package.traits.iter().enumerate() {
+            traits.entry(item.declaration).or_insert(idx);
+        }
+        let mut structs = HashMap::with_capacity(package.structs.len());
+        for (idx, item) in package.structs.iter().enumerate() {
+            structs.entry(item.declaration).or_insert(idx);
+        }
+        let mut enums = HashMap::with_capacity(package.enums.len());
+        for (idx, item) in package.enums.iter().enumerate() {
+            enums.entry(item.declaration).or_insert(idx);
+        }
+        let mut newtypes = HashMap::with_capacity(package.newtypes.len());
+        for (idx, item) in package.newtypes.iter().enumerate() {
+            newtypes.entry(item.declaration).or_insert(idx);
+        }
+        let mut statics = HashMap::with_capacity(package.statics.len());
+        for (idx, item) in package.statics.iter().enumerate() {
+            statics.entry(item.declaration).or_insert(idx);
+        }
+        Self {
+            functions,
+            quote_templates,
+            implementations,
+            traits,
+            structs,
+            enums,
+            newtypes,
+            statics,
+        }
+    }
+
+    #[inline]
+    fn function<'a>(&self, package: &'a n::Package, id: Id) -> Option<&'a n::Function> {
+        self.functions.get(&id).and_then(|&idx| package.functions.get(idx))
+    }
+
+    #[inline]
+    fn function_or_quote<'a>(&self, package: &'a n::Package, id: Id) -> Option<&'a n::Function> {
+        self.functions
+            .get(&id)
+            .and_then(|&idx| package.functions.get(idx))
+            .or_else(|| {
+                self.quote_templates
+                    .get(&id)
+                    .and_then(|&idx| package.quote_templates.get(idx))
+            })
+    }
+
+    #[inline]
+    fn implementation<'a>(&self, package: &'a n::Package, id: Id) -> Option<&'a n::Implementation> {
+        self.implementations
+            .get(&id)
+            .and_then(|&idx| package.implementations.get(idx))
+    }
+
+    #[inline]
+    fn trait_def<'a>(&self, package: &'a n::Package, id: Id) -> Option<&'a n::Trait> {
+        self.traits.get(&id).and_then(|&idx| package.traits.get(idx))
+    }
+
+    #[inline]
+    fn struct_def<'a>(&self, package: &'a n::Package, id: Id) -> Option<&'a n::Struct> {
+        self.structs.get(&id).and_then(|&idx| package.structs.get(idx))
+    }
+
+    #[inline]
+    fn enum_def<'a>(&self, package: &'a n::Package, id: Id) -> Option<&'a n::Enum> {
+        self.enums.get(&id).and_then(|&idx| package.enums.get(idx))
+    }
+
+    #[inline]
+    fn newtype_def<'a>(
+        &self,
+        package: &'a n::Package,
+        id: Id,
+    ) -> Option<&'a nir::newtypes::Newtype> {
+        self.newtypes
+            .get(&id)
+            .and_then(|&idx| package.newtypes.get(idx))
+    }
+
+    #[inline]
+    fn static_def<'a>(&self, package: &'a n::Package, id: Id) -> Option<&'a n::Static> {
+        self.statics.get(&id).and_then(|&idx| package.statics.get(idx))
+    }
+}
+
 struct Builder<'a, 'e> {
     expansion: Option<&'e dyn Expansion>,
     quote_cursor: u32,
@@ -299,6 +412,7 @@ struct Builder<'a, 'e> {
     quote_sources: Vec<n::ExpansionSource>,
     retain_templates: bool,
     package: &'a n::Package,
+    indexes: std::sync::Arc<MaterializationIndexes>,
     world: DeclarationWorld<'a>,
     value_scope: input_admission::ValueScope,
     queue: VecDeque<Task>,
@@ -530,29 +644,22 @@ pub fn resolve_method_instance_in_source(
     fuel: &mut usize,
 ) -> Result<n::MethodInstance, String> {
     let mut selected = None;
-    let result = build(
+    let budget = Budget {
+        steps: *fuel,
+        ..Budget::default()
+    };
+    let result = build_metered(
         source,
-        Budget {
-            steps: *fuel,
-            ..Budget::default()
-        },
+        budget,
+        fuel,
         Roots::Method(callee, &mut selected),
         BTreeSet::new(),
         &[],
         None,
         None,
-    );
-    match result {
-        Ok(result) => {
-            *fuel = result.remaining;
-            selected.ok_or_else(|| "method selection produced no body identity".into())
-        }
-        Err(reason) => {
-            // Failed speculative selections cannot replenish their work budget.
-            *fuel = 0;
-            Err(reason)
-        }
-    }
+    )?;
+    *fuel = result.remaining;
+    selected.ok_or_else(|| "method selection produced no body identity".into())
 }
 
 /// Prepare an invocation-demanded method identity in the frozen source world.
@@ -578,6 +685,9 @@ impl<F: FnMut(&Term) -> Result<Term, String>> n::Rewriter for StagingAnnotationR
     type Error = String;
 
     fn ty(&mut self, ty: &mut Term) -> Result<(), String> {
+        if matches!(ty, Term::Primitive(_)) {
+            return Ok(());
+        }
         *ty = (self.0)(ty)?;
         Ok(())
     }
@@ -595,28 +705,22 @@ pub fn normalize_inline_annotations(
     function: &mut n::Function,
     fuel: &mut usize,
 ) -> Result<(), String> {
-    let result = build(
+    let budget = Budget {
+        steps: *fuel,
+        ..Budget::default()
+    };
+    let result = build_metered(
         DeclarationSource::Borrowed(package),
-        Budget {
-            steps: *fuel,
-            ..Budget::default()
-        },
+        budget,
+        fuel,
         Roots::Annotations(function),
         BTreeSet::new(),
         &[],
         None,
         None,
-    );
-    match result {
-        Ok(result) => {
-            *fuel = result.remaining;
-            Ok(())
-        }
-        Err(reason) => {
-            *fuel = 0;
-            Err(reason)
-        }
-    }
+    )?;
+    *fuel = result.remaining;
+    Ok(())
 }
 
 /// Select a quote body without enqueueing it as an executable function.
@@ -636,28 +740,22 @@ pub fn resolve_quote_method_instance_in_source(
     fuel: &mut usize,
 ) -> Result<n::MethodInstance, String> {
     let mut selected = None;
-    let result = build(
+    let budget = Budget {
+        steps: *fuel,
+        ..Budget::default()
+    };
+    let result = build_metered(
         source,
-        Budget {
-            steps: *fuel,
-            ..Budget::default()
-        },
+        budget,
+        fuel,
         Roots::QuoteMethod(callee, &mut selected),
         BTreeSet::new(),
         &[],
         None,
         None,
-    );
-    match result {
-        Ok(result) => {
-            *fuel = result.remaining;
-            selected.ok_or("quote selection produced no body identity".into())
-        }
-        Err(reason) => {
-            *fuel = 0;
-            Err(reason)
-        }
-    }
+    )?;
+    *fuel = result.remaining;
+    selected.ok_or("quote selection produced no body identity".into())
 }
 
 /// Private comptime snapshots may retain admitted rigid binder premises.
@@ -805,6 +903,165 @@ struct IncrementalIir<'a> {
     frozen_methods: Vec<n::Expr>,
     callable_identities: Vec<iir::CallableIdentity>,
     type_cores: nir::TypeInterner,
+    validated_counts: (usize, usize, usize, usize, usize, usize, usize, usize),
+}
+
+fn term_is_phase_certified(
+    term: &Term,
+    checked_declarations: &BTreeSet<nir::DeclarationId>,
+    checked_runtime_ids: &BTreeSet<nir::RuntimeId>,
+    checked_primitives: &BTreeSet<nir::Primitive>,
+    checked_structural: &[bool; 8],
+) -> bool {
+    for t in term.structural_terms() {
+        match t {
+            Term::Primitive(p) => {
+                if !checked_primitives.contains(p) {
+                    return false;
+                }
+            }
+            Term::Optional(_) => {
+                if !checked_structural[0] {
+                    return false;
+                }
+            }
+            Term::ErrorResult { .. } | Term::DeferredErrorResult { .. } => {
+                if !checked_structural[1] {
+                    return false;
+                }
+            }
+            Term::Pointer(_) => {
+                if !checked_structural[2] {
+                    return false;
+                }
+            }
+            Term::Tuple(_) => {
+                if !checked_structural[3] {
+                    return false;
+                }
+            }
+            Term::Record(_) => {
+                if !checked_structural[4] {
+                    return false;
+                }
+            }
+            Term::Function { .. }
+            | Term::ComptimeFunction(_)
+            | Term::NormalFormFunction(_, _)
+            | Term::UnsafeFunction(_)
+            | Term::PureFunction(_)
+            | Term::Closure { .. }
+            | Term::ContextualClosure { .. } => {
+                if !checked_structural[5] {
+                    return false;
+                }
+            }
+            Term::Lift(_) => {
+                if !checked_structural[6] {
+                    return false;
+                }
+            }
+            Term::Computation { effects, .. } => {
+                if !checked_structural[7] {
+                    return false;
+                }
+                for op in effects {
+                    if !checked_declarations.contains(&op.declaration) {
+                        return false;
+                    }
+                }
+            }
+            Term::Nominal { declaration, .. }
+            | Term::TraitObject {
+                interface: declaration,
+                ..
+            }
+            | Term::Rigid { declaration, .. }
+            | Term::NormalForm {
+                head: declaration, ..
+            }
+            | Term::FunctionValue { declaration, .. }
+            | Term::ClosureSnapshot {
+                factory: declaration,
+                ..
+            } => {
+                if !checked_declarations.contains(declaration) {
+                    return false;
+                }
+            }
+            Term::AssociatedType { origin, .. } => {
+                if !checked_declarations.contains(&origin.interface)
+                    || !checked_declarations.contains(&origin.member)
+                {
+                    return false;
+                }
+            }
+            Term::AssociatedValue(proj) => {
+                if !checked_declarations.contains(&proj.origin.interface)
+                    || !checked_declarations.contains(&proj.origin.member)
+                {
+                    return false;
+                }
+            }
+            Term::AssociatedTypeCall(call) => {
+                if !checked_declarations.contains(&call.origin.interface)
+                    || !checked_declarations.contains(&call.origin.member)
+                {
+                    return false;
+                }
+            }
+            Term::ComptimeCall(call) => {
+                if !checked_declarations.contains(&call.declaration) {
+                    return false;
+                }
+            }
+            Term::MethodValue(method) => {
+                if !checked_declarations.contains(&method.interface.declaration)
+                    || !checked_declarations.contains(&method.member)
+                {
+                    return false;
+                }
+            }
+            Term::Runtime(id) => {
+                if !checked_runtime_ids.contains(id) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn record_certified_term_shapes(
+    term: &Term,
+    checked_primitives: &mut BTreeSet<nir::Primitive>,
+    checked_structural: &mut [bool; 8],
+) {
+    for t in term.structural_terms() {
+        match t {
+            Term::Primitive(p) => {
+                checked_primitives.insert(*p);
+            }
+            Term::Optional(_) => checked_structural[0] = true,
+            Term::ErrorResult { .. } | Term::DeferredErrorResult { .. } => {
+                checked_structural[1] = true;
+            }
+            Term::Pointer(_) => checked_structural[2] = true,
+            Term::Tuple(_) => checked_structural[3] = true,
+            Term::Record(_) => checked_structural[4] = true,
+            Term::Function { .. }
+            | Term::ComptimeFunction(_)
+            | Term::NormalFormFunction(_, _)
+            | Term::UnsafeFunction(_)
+            | Term::PureFunction(_)
+            | Term::Closure { .. }
+            | Term::ContextualClosure { .. } => checked_structural[5] = true,
+            Term::Lift(_) => checked_structural[6] = true,
+            Term::Computation { .. } => checked_structural[7] = true,
+            _ => {}
+        }
+    }
 }
 
 /// Repeated graph construction in one immutable source. Only completed source
@@ -812,22 +1069,29 @@ struct IncrementalIir<'a> {
 /// monotonic incremental IIR state across prefix-growing requests.
 pub struct InstantiationSession<'a> {
     source: DeclarationSource<'a>,
+    indexes: std::sync::Arc<MaterializationIndexes>,
     phase_checked: bool,
     checked_declarations: BTreeSet<nir::DeclarationId>,
     checked_implementations: BTreeSet<nir::DeclarationId>,
     checked_runtime_ids: BTreeSet<nir::RuntimeId>,
+    checked_primitives: BTreeSet<nir::Primitive>,
+    checked_structural: [bool; 8],
     checked_global_deliveries: bool,
     incremental: Option<IncrementalIir<'a>>,
 }
 
 impl<'a> InstantiationSession<'a> {
     pub fn new(source: DeclarationSource<'a>) -> Self {
+        let indexes = std::sync::Arc::new(MaterializationIndexes::build(source.package()));
         Self {
             source,
+            indexes,
             phase_checked: false,
             checked_declarations: BTreeSet::new(),
             checked_implementations: BTreeSet::new(),
             checked_runtime_ids: BTreeSet::new(),
+            checked_primitives: BTreeSet::new(),
+            checked_structural: [false; 8],
             checked_global_deliveries: false,
             incremental: None,
         }
@@ -839,10 +1103,13 @@ impl<'a> InstantiationSession<'a> {
     pub fn clone_phase_state(&self) -> Self {
         Self {
             source: self.source,
+            indexes: std::sync::Arc::clone(&self.indexes),
             phase_checked: self.phase_checked,
             checked_declarations: self.checked_declarations.clone(),
             checked_implementations: self.checked_implementations.clone(),
             checked_runtime_ids: self.checked_runtime_ids.clone(),
+            checked_primitives: self.checked_primitives.clone(),
+            checked_structural: self.checked_structural,
             checked_global_deliveries: self.checked_global_deliveries,
             incremental: None,
         }
@@ -857,9 +1124,26 @@ impl<'a> InstantiationSession<'a> {
         fuel: &mut usize,
     ) -> Result<(), String> {
         if self.checked_global_deliveries
-            && types.is_empty()
             && roots.iter().all(|root| {
-                root.arguments.is_empty() && self.checked_declarations.contains(&root.declaration)
+                self.checked_declarations.contains(&root.declaration)
+                    && root.arguments.iter().all(|arg| {
+                        term_is_phase_certified(
+                            arg,
+                            &self.checked_declarations,
+                            &self.checked_runtime_ids,
+                            &self.checked_primitives,
+                            &self.checked_structural,
+                        )
+                    })
+            })
+            && types.iter().all(|ty| {
+                term_is_phase_certified(
+                    ty,
+                    &self.checked_declarations,
+                    &self.checked_runtime_ids,
+                    &self.checked_primitives,
+                    &self.checked_structural,
+                )
             })
             && runtime_bindings
                 .iter()
@@ -909,6 +1193,13 @@ impl<'a> InstantiationSession<'a> {
                 fuel,
             )
             .map_err(|e| format!("IIR input phase: {}", e.message))?;
+        for &term in &seed_terms {
+            record_certified_term_shapes(
+                term,
+                &mut self.checked_primitives,
+                &mut self.checked_structural,
+            );
+        }
         self.phase_checked = true;
         Ok(())
     }
@@ -1085,7 +1376,7 @@ impl<'a> InstantiationSession<'a> {
             .checked_sub(runtime_bindings.len())
             .ok_or("IIR runtime binding copy budget exhausted")?;
 
-        let (mut builder, new_roots, new_types, is_cold) = match prior {
+        let (mut builder, new_roots, new_types, is_cold, prev_counts) = match prior {
             Some(prev)
                 if prev.runtime_bindings == runtime_bindings
                     && roots.starts_with(&prev.roots)
@@ -1093,6 +1384,7 @@ impl<'a> InstantiationSession<'a> {
             {
                 let root_prefix = prev.roots.len();
                 let type_prefix = prev.type_roots.len();
+                let prev_counts = Some(prev.validated_counts);
                 let builder = Builder {
                     expansion: Some(expansion),
                     quote_cursor: prev.quote_cursor,
@@ -1101,6 +1393,7 @@ impl<'a> InstantiationSession<'a> {
                     quote_sources: prev.quote_sources,
                     retain_templates: false,
                     package,
+                    indexes: std::sync::Arc::clone(&self.indexes),
                     world: prev.world,
                     value_scope: prev.value_scope,
                     queue: VecDeque::new(),
@@ -1135,7 +1428,13 @@ impl<'a> InstantiationSession<'a> {
                     active_caller_env: None,
                     active_closure_scopes: Vec::new(),
                 };
-                (builder, &roots[root_prefix..], &types[type_prefix..], false)
+                (
+                    builder,
+                    &roots[root_prefix..],
+                    &types[type_prefix..],
+                    false,
+                    prev_counts,
+                )
             }
             _ => {
                 let world = source.world(&mut construction_budget, None)?;
@@ -1163,6 +1462,7 @@ impl<'a> InstantiationSession<'a> {
                     quote_sources: package.expansion_sources.as_slice().to_vec(),
                     retain_templates: false,
                     package,
+                    indexes: std::sync::Arc::clone(&self.indexes),
                     world,
                     value_scope,
                     queue: VecDeque::new(),
@@ -1197,7 +1497,7 @@ impl<'a> InstantiationSession<'a> {
                     active_caller_env: None,
                     active_closure_scopes: Vec::new(),
                 };
-                (builder, roots, types, true)
+                (builder, roots, types, true, None)
             }
         };
 
@@ -1241,7 +1541,22 @@ impl<'a> InstantiationSession<'a> {
         drain_queue(&mut builder)?;
 
         let mut publication_fuel = builder.fuel;
-        let functions = builder.instances.take().unwrap_or_default();
+        let mut functions = builder.instances.take().unwrap_or_default();
+        let source_world_pre = builder.world.scope();
+        let source_pkg_pre = source_world_pre
+            .published_snapshot()
+            .map_or(package, |snapshot| snapshot.package().as_ref());
+        let prev_fn_len = prev_counts.map_or(0, |c| c.1);
+        let prev_static_len = prev_counts.map_or(0, |c| c.4);
+        if prev_fn_len < functions.len() || prev_static_len < builder.statics.len() {
+            resolve_needs_drop_queries_slice(
+                &mut functions[prev_fn_len..],
+                &mut builder.statics[prev_static_len..],
+                &builder.nominals,
+                source_pkg_pre,
+                &mut publication_fuel,
+            )?;
+        }
         let templates = captured_templates::storage(
             &functions,
             &builder.frozen_methods,
@@ -1305,7 +1620,7 @@ impl<'a> InstantiationSession<'a> {
                 publication_fuel = usize::try_from(remaining).unwrap_or(usize::MAX);
             }
         }
-        let mut output = iir::Package {
+        let output = iir::Package {
             target: package.target,
             expansion_sources: builder.quote_sources.clone(),
             effect_contracts: builder.effect_contracts.clone(),
@@ -1327,9 +1642,20 @@ impl<'a> InstantiationSession<'a> {
             statics: builder.statics.clone(),
             layout_alignments: package.layout_alignments.clone(),
         };
-        resolve_needs_drop_queries(&mut output, source_pkg, &mut publication_fuel)?;
-        validate_materialized_bit_convert_safety(&output, source_pkg, &mut publication_fuel)?;
-        output.validate(&mut publication_fuel)?;
+        let current_counts = (
+            output.roots.len(),
+            output.functions.len(),
+            output.nominals.len(),
+            output.dispatch.len(),
+            output.statics.len(),
+            output.interfaces.len(),
+            output.dyn_vtables.len(),
+            output.templates.len(),
+        );
+        if prev_counts != Some(current_counts) {
+            validate_materialized_bit_convert_safety(&output, source_pkg, &mut publication_fuel)?;
+            output.validate(&mut publication_fuel)?;
+        }
         self.incremental = Some(IncrementalIir {
             roots: roots.to_vec(),
             type_roots: types.to_vec(),
@@ -1363,6 +1689,7 @@ impl<'a> InstantiationSession<'a> {
             frozen_methods: builder.frozen_methods,
             callable_identities: builder.callable_identities,
             type_cores: builder.type_cores,
+            validated_counts: current_counts,
         });
         budget.steps = publication_fuel;
         Ok(output)
@@ -1439,6 +1766,30 @@ fn build(
     context: Option<DispatchContext<'_>>,
     expansion: Option<&dyn Expansion>,
 ) -> Result<BuildResult, String> {
+    let mut remaining = budget.steps;
+    build_metered(
+        source,
+        budget,
+        &mut remaining,
+        roots,
+        runtime_bindings,
+        type_roots,
+        context,
+        expansion,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_metered(
+    source: DeclarationSource<'_>,
+    budget: Budget,
+    remaining_fuel: &mut usize,
+    roots: Roots<'_>,
+    runtime_bindings: BTreeSet<nir::RuntimeId>,
+    type_roots: &[nir::Term],
+    context: Option<DispatchContext<'_>>,
+    expansion: Option<&dyn Expansion>,
+) -> Result<BuildResult, String> {
     let package = source.package();
     let body_free_selection = matches!(roots, Roots::QuoteMethod(..));
     // NIR interpretation retains all unconditional concrete implementations.
@@ -1448,12 +1799,17 @@ fn build(
         roots,
         Roots::AllWithMethods(_) | Roots::Dispatch(_) | Roots::Invocation(_)
     );
-    let mut construction_budget = budget;
-    let world = source.world(
+    let mut construction_budget = Budget {
+        steps: *remaining_fuel,
+        ..budget
+    };
+    let world_res = source.world(
         &mut construction_budget,
         context.as_ref().map(|c| (c.types, c.assumptions)),
-    )?;
-    let mut input_fuel = construction_budget.steps;
+    );
+    *remaining_fuel = construction_budget.steps;
+    let world = world_res?;
+    let mut input_fuel = *remaining_fuel;
     let mut runtime_bindings = runtime_bindings;
     let before_runtime_bindings = runtime_bindings.len();
     runtime_bindings.extend(package.runtime_domains.keys().copied());
@@ -1461,23 +1817,39 @@ fn build(
         .len()
         .saturating_sub(before_runtime_bindings);
     if added_runtime_bindings > 0 {
-        input_fuel = input_fuel
-            .checked_sub(added_runtime_bindings)
-            .ok_or("materialization runtime binding budget exhausted")?;
+        match input_fuel.checked_sub(added_runtime_bindings) {
+            Some(next) => {
+                input_fuel = next;
+                *remaining_fuel = input_fuel;
+            }
+            None => {
+                *remaining_fuel = 0;
+                return Err("materialization runtime binding budget exhausted".into());
+            }
+        }
     }
-    let value_scope = input_admission::ValueScope::new(
+    let value_scope_res = input_admission::ValueScope::new(
         context.as_ref().map_or(&[], |c| c.value_parameters),
         &mut input_fuel,
-    )?;
+    );
+    *remaining_fuel = input_fuel;
+    let value_scope = value_scope_res?;
     let inline_effects = if matches!(roots, Roots::Iir(_)) {
-        input_fuel = input_fuel
-            .checked_sub(
-                package
-                    .effects
-                    .len()
-                    .saturating_add(package.expansion_sources.len()),
-            )
-            .ok_or("materialized inline effect index budget exhausted")?;
+        match input_fuel.checked_sub(
+            package
+                .effects
+                .len()
+                .saturating_add(package.expansion_sources.len()),
+        ) {
+            Some(next) => {
+                input_fuel = next;
+                *remaining_fuel = input_fuel;
+            }
+            None => {
+                *remaining_fuel = 0;
+                return Err("materialized inline effect index budget exhausted".into());
+            }
+        }
         package
             .effects
             .iter()
@@ -1505,6 +1877,7 @@ fn build(
                 | Roots::Invocation(_)
         ),
         package,
+        indexes: std::sync::Arc::new(MaterializationIndexes::build(package)),
         world,
         value_scope,
         queue: VecDeque::new(),
@@ -1539,182 +1912,186 @@ fn build(
         active_caller_env: None,
         active_closure_scopes: Vec::new(),
     };
-    for ty in type_roots {
-        let ty = builder.normalized_type(ty)?;
-        builder.queue.push_back(Task::Type(ty));
-    }
-    if let Roots::Annotations(function) = roots {
-        function.signature = builder.staging_type_view(&function.signature)?;
-        for env in &mut function.interface.env_parameters {
-            env.ty = builder.staging_type_view(&env.ty)?;
+    let build_outcome = (|| -> Result<(), String> {
+        for ty in type_roots {
+            let ty = builder.normalized_type(ty)?;
+            builder.queue.push_back(Task::Type(ty));
         }
-        for expression in std::iter::once(&mut function.body)
-            .chain(
-                function
-                    .interface
-                    .defaults
-                    .iter_mut()
-                    .map(|(_, value)| value),
-            )
-            .chain(&mut function.interface.preconditions)
-            .chain(&mut function.interface.postconditions)
-        {
-            expression.rewrite_with(&mut StagingAnnotationRewriter(|ty: &Term| {
-                builder.staging_type_view(ty)
-            }))?;
-        }
-    } else if let Roots::Dispatch(roots) | Roots::Invocation(roots) | Roots::Iir(roots) = roots {
-        for root in roots {
-            builder.tick(0)?;
-            for argument in root.arguments.iter() {
-                crate::associated::charge_projection_copy(argument, &mut builder.fuel)
-                    .map_err(|_| "dispatch root argument type budget exhausted".to_owned())?;
+        if let Roots::Annotations(function) = roots {
+            function.signature = builder.staging_type_view(&function.signature)?;
+            for env in &mut function.interface.env_parameters {
+                env.ty = builder.staging_type_view(&env.ty)?;
             }
-            builder
-                .queue
-                .push_back(Task::Function(root.declaration, root.arguments.to_vec()));
-        }
-    } else if let Roots::Method(callee, selected) | Roots::QuoteMethod(callee, selected) = roots {
-        let K::TraitMethod {
-            interface,
-            interface_arguments,
-            subject,
-            member,
-            method_arguments,
-        } = &callee.kind
-        else {
-            return Err("method selection requires a trait method expression".into());
-        };
-        let slot = builder.interface(
-            n::InterfaceInstance {
-                declaration: *interface,
-                arguments: interface_arguments.clone(),
-            },
-            subject.clone(),
-        )?;
-        let instance = builder.output[slot].interface_instance();
-        let subject = builder.output[slot].subject.clone();
-        let method =
-            builder.specialize_method(slot, &instance, &subject, *member, method_arguments)?;
-        if !body_free_selection {
-            builder
-                .queue
-                .push_back(Task::Function(method.body, method.arguments.clone()));
-        }
-        *selected = Some(method);
-    } else if matches!(roots, Roots::All | Roots::AllIncremental { .. }) {
-        let empty = BTreeSet::new();
-        let mut unused_recorded = None;
-        let (verified_upstream, seed, record_upstream, recorded, allow_partial_upstream) =
-            match roots {
-                Roots::All => (&empty, None, &empty, &mut unused_recorded, false),
-                Roots::AllIncremental {
-                    verified_upstream,
-                    seed,
-                    record_upstream,
-                    recorded,
-                    allow_partial_upstream,
-                } => (
-                    verified_upstream,
-                    seed,
-                    record_upstream,
-                    recorded,
-                    allow_partial_upstream,
-                ),
-                _ => unreachable!(),
-            };
-        run_package_grouped_dispatch_all(
-            &mut builder,
-            package,
-            verified_upstream,
-            seed,
-            record_upstream,
-            recorded,
-            allow_partial_upstream,
-        )?;
-    } else {
-        if let Roots::AllWithMethods(methods) = roots {
-            for method in methods {
+            for expression in std::iter::once(&mut function.body)
+                .chain(
+                    function
+                        .interface
+                        .defaults
+                        .iter_mut()
+                        .map(|(_, value)| value),
+                )
+                .chain(&mut function.interface.preconditions)
+                .chain(&mut function.interface.postconditions)
+            {
+                expression.rewrite_with(&mut StagingAnnotationRewriter(|ty: &Term| {
+                    builder.staging_type_view(ty)
+                }))?;
+            }
+        } else if let Roots::Dispatch(roots) | Roots::Invocation(roots) | Roots::Iir(roots) = roots {
+            for root in roots {
                 builder.tick(0)?;
-                for term in std::iter::once(&method.subject)
-                    .chain(&method.interface.arguments)
-                    .chain(&method.method_arguments)
-                {
-                    crate::associated::charge_projection_copy(term, &mut builder.fuel)?;
+                for argument in root.arguments.iter() {
+                    crate::associated::charge_projection_copy(argument, &mut builder.fuel)
+                        .map_err(|_| "dispatch root argument type budget exhausted".to_owned())?;
                 }
-                let slot = builder.interface(method.interface.clone(), method.subject.clone())?;
-                let interface = builder.output[slot].interface_instance();
-                let subject = builder.output[slot].subject.clone();
-                let selected = builder.specialize_method(
-                    slot,
-                    &interface,
-                    &subject,
-                    method.member,
-                    &method.method_arguments,
-                )?;
                 builder
                     .queue
-                    .push_back(Task::Function(selected.body, selected.arguments));
+                    .push_back(Task::Function(root.declaration, root.arguments.to_vec()));
             }
-        }
-        for function in &package.functions {
-            if function.type_parameters.is_empty() && function.requirements.is_empty() {
+        } else if let Roots::Method(callee, selected) | Roots::QuoteMethod(callee, selected) = roots {
+            let K::TraitMethod {
+                interface,
+                interface_arguments,
+                subject,
+                member,
+                method_arguments,
+            } = &callee.kind
+            else {
+                return Err("method selection requires a trait method expression".into());
+            };
+            let slot = builder.interface(
+                n::InterfaceInstance {
+                    declaration: *interface,
+                    arguments: interface_arguments.clone(),
+                },
+                subject.clone(),
+            )?;
+            let instance = builder.output[slot].interface_instance();
+            let subject = builder.output[slot].subject.clone();
+            let method =
+                builder.specialize_method(slot, &instance, &subject, *member, method_arguments)?;
+            if !body_free_selection {
                 builder
                     .queue
-                    .push_back(Task::Function(function.declaration, vec![]));
+                    .push_back(Task::Function(method.body, method.arguments.clone()));
             }
-        }
-    }
-    if retain_concrete_world {
-        for implementation in &package.implementations {
-            builder.tick(0)?;
-            if package.is_named_implementation(implementation.declaration) {
-                continue;
-            }
-            if let Some(interface) = implementation.interface {
-                if implementation.type_parameters.is_empty()
-                    && implementation.requirements.is_empty()
-                {
-                    for term in std::iter::once(&implementation.subject)
-                        .chain(&implementation.interface_arguments)
+            *selected = Some(method);
+        } else if matches!(roots, Roots::All | Roots::AllIncremental { .. }) {
+            let empty = BTreeSet::new();
+            let mut unused_recorded = None;
+            let (verified_upstream, seed, record_upstream, recorded, allow_partial_upstream) =
+                match roots {
+                    Roots::All => (&empty, None, &empty, &mut unused_recorded, false),
+                    Roots::AllIncremental {
+                        verified_upstream,
+                        seed,
+                        record_upstream,
+                        recorded,
+                        allow_partial_upstream,
+                    } => (
+                        verified_upstream,
+                        seed,
+                        record_upstream,
+                        recorded,
+                        allow_partial_upstream,
+                    ),
+                    _ => unreachable!(),
+                };
+            run_package_grouped_dispatch_all(
+                &mut builder,
+                package,
+                verified_upstream,
+                seed,
+                record_upstream,
+                recorded,
+                allow_partial_upstream,
+            )?;
+        } else {
+            if let Roots::AllWithMethods(methods) = roots {
+                for method in methods {
+                    builder.tick(0)?;
+                    for term in std::iter::once(&method.subject)
+                        .chain(&method.interface.arguments)
+                        .chain(&method.method_arguments)
                     {
                         crate::associated::charge_projection_copy(term, &mut builder.fuel)?;
                     }
-                    builder.queue.push_back(Task::Interface(
-                        n::InterfaceInstance {
-                            declaration: interface,
-                            arguments: implementation.interface_arguments.clone(),
-                        },
-                        implementation.subject.clone(),
-                    ));
+                    let slot = builder.interface(method.interface.clone(), method.subject.clone())?;
+                    let interface = builder.output[slot].interface_instance();
+                    let subject = builder.output[slot].subject.clone();
+                    let selected = builder.specialize_method(
+                        slot,
+                        &interface,
+                        &subject,
+                        method.member,
+                        &method.method_arguments,
+                    )?;
+                    builder
+                        .queue
+                        .push_back(Task::Function(selected.body, selected.arguments));
+                }
+            }
+            for function in &package.functions {
+                if function.type_parameters.is_empty() && function.requirements.is_empty() {
+                    builder
+                        .queue
+                        .push_back(Task::Function(function.declaration, vec![]));
                 }
             }
         }
-    }
-    if builder.instances.is_some() {
-        for (&id, expr) in &package.global_runtime_deliveries {
-            builder.tick(0)?;
-            let mut remaining = u64::try_from(builder.fuel).unwrap_or(u64::MAX);
-            nir::copy_budget::charge_expression(expr, &mut remaining).map_err(|reason| {
-                format!(
-                    "global runtime delivery copy budget exhausted: {}",
-                    fmt_copy_budget(reason)
-                )
-            })?;
-            builder.fuel = usize::try_from(remaining).unwrap_or(usize::MAX);
-            let mut expr = expr.clone();
-            builder.normalize_expression(&mut expr)?;
-            builder.expr(&expr, 0, false)?;
-            builder.global_runtime_deliveries.insert(id, expr);
+        if retain_concrete_world {
+            for implementation in &package.implementations {
+                builder.tick(0)?;
+                if package.is_named_implementation(implementation.declaration) {
+                    continue;
+                }
+                if let Some(interface) = implementation.interface {
+                    if implementation.type_parameters.is_empty()
+                        && implementation.requirements.is_empty()
+                    {
+                        for term in std::iter::once(&implementation.subject)
+                            .chain(&implementation.interface_arguments)
+                        {
+                            crate::associated::charge_projection_copy(term, &mut builder.fuel)?;
+                        }
+                        builder.queue.push_back(Task::Interface(
+                            n::InterfaceInstance {
+                                declaration: interface,
+                                arguments: implementation.interface_arguments.clone(),
+                            },
+                            implementation.subject.clone(),
+                        ));
+                    }
+                }
+            }
         }
-        for static_def in &package.statics {
-            builder.tick(0)?;
-            builder
-                .queue
-                .push_back(Task::Static(static_def.declaration));
+        if builder.instances.is_some() {
+            for (&id, expr) in &package.global_runtime_deliveries {
+                builder.tick(0)?;
+                let mut remaining = u64::try_from(builder.fuel).unwrap_or(u64::MAX);
+                nir::copy_budget::charge_expression(expr, &mut remaining).map_err(|reason| {
+                    format!(
+                        "global runtime delivery copy budget exhausted: {}",
+                        fmt_copy_budget(reason)
+                    )
+                })?;
+                builder.fuel = usize::try_from(remaining).unwrap_or(usize::MAX);
+                let mut expr = expr.clone();
+                builder.normalize_expression(&mut expr)?;
+                builder.expr(&expr, 0, false)?;
+                builder.global_runtime_deliveries.insert(id, expr);
+            }
+            for static_def in &package.statics {
+                builder.tick(0)?;
+                builder
+                    .queue
+                    .push_back(Task::Static(static_def.declaration));
+            }
         }
-    }
-    drain_queue(&mut builder)?;
+        drain_queue(&mut builder)
+    })();
+    *remaining_fuel = builder.fuel;
+    build_outcome?;
     Ok(BuildResult {
         published_source: builder.world.scope().published_snapshot().cloned(),
         dispatch: builder.output,
@@ -2249,10 +2626,8 @@ impl Builder<'_, '_> {
         }
         self.tick(0)?;
         let static_def = self
-            .package
-            .statics
-            .iter()
-            .find(|entry| entry.declaration == declaration)
+            .indexes
+            .static_def(self.package, declaration)
             .ok_or_else(|| {
                 let names = PackageSurfaceNames(self.package);
                 format!(
@@ -2342,10 +2717,8 @@ impl Builder<'_, '_> {
                 self.world.select_interface(&interface, &subject, budget)
             })?;
         let implementation = self
-            .package
-            .implementations
-            .iter()
-            .find(|i| i.declaration == id)
+            .indexes
+            .implementation(self.package, id)
             .ok_or("missing selected implementation")?;
         let implementation_substitution = nir::DeclarationSubstitution::bounded(
             &implementation.type_parameters,
@@ -2365,10 +2738,8 @@ impl Builder<'_, '_> {
             ));
         }
         let contract = self
-            .package
-            .traits
-            .iter()
-            .find(|t| t.declaration == interface.declaration)
+            .indexes
+            .trait_def(self.package, interface.declaration)
             .ok_or("missing dispatch interface")?;
         let parameters = contract.parameters_with_self();
         let parameter_domains = self.world.input_domains(&parameters, &mut self.fuel)?;
@@ -3505,35 +3876,80 @@ impl Builder<'_, '_> {
         }
         if !self.active_staged_inlines.is_empty() {
             if let K::Call { callee, .. } = &expression.kind {
-                if matches!(callee.kind, K::TraitMethod { .. })
+                if let K::TraitMethod {
+                    interface,
+                    interface_arguments,
+                    subject,
+                    member,
+                    method_arguments,
+                } = &callee.kind
                     && !Self::returns_staged_callable(&callee.ty)
                     && matches!(callee.ty.callable_signature(), Term::Function { parameters, .. }
                         if parameters.iter().all(|p| p.sort == nir::Sort::Runtime))
                 {
-                    let selected = resolve_method_instance_in_source(
-                        self.world.scope().declaration_source(),
-                        callee,
-                        &mut self.fuel,
+                    let instance = n::InterfaceInstance {
+                        declaration: *interface,
+                        arguments: interface_arguments.clone(),
+                    };
+                    let selected_subject = self.normalized_type(subject)?;
+                    let selected_args = self.normalized_interface_arguments(
+                        instance.declaration,
+                        &selected_subject,
+                        &instance.arguments,
                     )?;
-                    let template = self
-                        .package
-                        .functions
+                    let norm_instance = n::InterfaceInstance {
+                        declaration: instance.declaration,
+                        arguments: selected_args,
+                    };
+                    let (impl_id, impl_args) =
+                        query_budget::run(&mut self.fuel, self.budget, |budget| {
+                            self.world
+                                .select_interface(&norm_instance, &selected_subject, budget)
+                        })?;
+                    let trait_def = self
+                        .indexes
+                        .trait_def(self.package, norm_instance.declaration)
+                        .ok_or("missing selected inline interface")?;
+                    let method_contract = trait_def
+                        .methods
                         .iter()
-                        .find(|function| function.declaration == selected.body)
+                        .find(|m| m.declaration == *member)
+                        .ok_or("missing selected inline method contract")?;
+                    let implementation = self
+                        .indexes
+                        .implementation(self.package, impl_id)
+                        .ok_or("missing selected inline implementation")?;
+                    let body = implementation
+                        .methods
+                        .iter()
+                        .find(|(name, _)| name == &method_contract.name)
+                        .ok_or("missing selected inline method body")?
+                        .1;
+                    let template = self
+                        .indexes
+                        .function(self.package, body)
                         .ok_or("missing selected inline method body")?;
                     if !template.inline {
                         return Ok(true);
                     }
+                    let mut body_arguments = if method_contract.default == Some(body) {
+                        std::iter::once(selected_subject)
+                            .chain(norm_instance.arguments.into_iter())
+                            .collect::<Vec<_>>()
+                    } else {
+                        impl_args
+                    };
+                    body_arguments.extend(method_arguments.iter().cloned());
                     let mut bound = self.world.instantiate_function(
                         template,
-                        &selected.arguments,
+                        &body_arguments,
                         &mut self.fuel,
                     )?;
                     if bound.phase == n::FunctionPhase::Runtime {
                         let implicit = nir::program::implicit_runtime_env_parameters(
                             &self.package.runtime_domains,
                             &self.package.global_runtime_deliveries,
-                            &selected.arguments,
+                            &body_arguments,
                             &bound.interface.env_parameters,
                         )?;
                         bound.interface.env_parameters.extend(implicit);
@@ -3581,10 +3997,8 @@ impl Builder<'_, '_> {
                     let instance = self.output[slot].interface_instance();
                     let subject = self.output[slot].subject.clone();
                     let interface_contract = self
-                        .package
-                        .traits
-                        .iter()
-                        .find(|t| t.declaration == instance.declaration)
+                        .indexes
+                        .trait_def(self.package, instance.declaration)
                         .ok_or("missing selected staged interface")?;
                     let contract = interface_contract
                         .methods
@@ -3595,10 +4009,8 @@ impl Builder<'_, '_> {
                         return Err("dispatch method type argument count mismatch".into());
                     }
                     let implementation = self
-                        .package
-                        .implementations
-                        .iter()
-                        .find(|i| i.declaration == self.output[slot].implementation)
+                        .indexes
+                        .implementation(self.package, self.output[slot].implementation)
                         .ok_or("missing selected staged implementation")?;
                     let body = implementation
                         .methods
@@ -3621,11 +4033,8 @@ impl Builder<'_, '_> {
                         method_arguments: method_arguments.clone(),
                     };
                     let template = self
-                        .package
-                        .functions
-                        .iter()
-                        .chain(&self.package.quote_templates)
-                        .find(|f| f.declaration == body)
+                        .indexes
+                        .function_or_quote(self.package, body)
                         .ok_or("missing selected staged method body")?;
                     let parameters = interface_contract
                         .parameters_with_self()
@@ -3731,26 +4140,21 @@ impl Builder<'_, '_> {
             return Ok(true);
         };
         let (declaration, arguments) = match &callee.kind {
-            K::Function(id) => (*id, vec![]),
+            K::Function(id) => (*id, &[][..]),
             K::FunctionInstance {
                 declaration,
                 arguments,
-            } => (*declaration, arguments.clone()),
+            } => (*declaration, arguments.as_slice()),
             _ => return Ok(true),
         };
-        if self
-            .staged_functions
-            .contains_key(&OrderedFunctionKey::new(declaration, &arguments))
+        if !self.staged_functions.is_empty()
+            && self
+                .staged_functions
+                .contains_key(&OrderedFunctionKey::new(declaration, arguments))
         {
             return Ok(true);
         }
-        let Some(template) = self
-            .package
-            .functions
-            .iter()
-            .chain(&self.package.quote_templates)
-            .find(|f| f.declaration == declaration)
-        else {
+        let Some(template) = self.indexes.function_or_quote(self.package, declaration) else {
             return Ok(true);
         };
         let Term::Function { parameters, .. } = template.signature.callable_signature() else {
@@ -3777,6 +4181,7 @@ impl Builder<'_, '_> {
             if !staged_callback && (self.active_staged_inlines.is_empty() || !template.inline) {
                 return Ok(true);
             }
+            let arguments = arguments.to_vec();
             let mut bound =
                 self.world
                     .instantiate_function(template, &arguments, &mut self.fuel)?;
@@ -3807,6 +4212,7 @@ impl Builder<'_, '_> {
                 .expand_inline_instance(&bound, expression)
                 .map(|expanded| !expanded);
         }
+        let arguments = arguments.to_vec();
         // Declaration substitution closes the type inputs before staged evaluation.
         let mut template = self
             .world
@@ -4995,6 +5401,13 @@ impl Builder<'_, '_> {
     }
 
     fn normalized_type(&mut self, ty: &Term) -> Result<Term, String> {
+        if matches!(ty, Term::Primitive(_)) {
+            self.fuel = self
+                .fuel
+                .checked_sub(2)
+                .ok_or("associated type normalization budget exhausted")?;
+            return Ok(ty.clone());
+        }
         if self.instances.is_none() {
             return self
                 .world
@@ -5056,6 +5469,13 @@ impl Builder<'_, '_> {
     }
 
     fn staging_type_view(&mut self, ty: &Term) -> Result<Term, String> {
+        if matches!(ty, Term::Primitive(_)) {
+            self.fuel = self
+                .fuel
+                .checked_sub(1)
+                .ok_or("associated type normalization budget exhausted")?;
+            return Ok(ty.clone());
+        }
         // The annotation walker also visits complete interface identity inputs.
         if ty.sort() != nir::Sort::Type {
             // This walker also visits invocation identity inputs. Preserve
@@ -5297,11 +5717,27 @@ impl Builder<'_, '_> {
                 children.extend(arguments.iter().cloned());
                 let scope = self.world.scope().clone();
                 let package = scope.declaration_source().package();
-                if let Some(s) = package
-                    .structs
-                    .iter()
-                    .find(|s| s.declaration == *declaration)
-                {
+                let base_enum_count = self.package.enums.len();
+                let struct_hit = self.indexes.struct_def(package, *declaration);
+                let enum_hit = if struct_hit.is_none() {
+                    self.indexes.enum_def(package, *declaration).or_else(|| {
+                        if package.enums.len() > base_enum_count {
+                            package.enums[base_enum_count..]
+                                .iter()
+                                .find(|e| e.declaration == *declaration)
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                let newtype_hit = if struct_hit.is_none() && enum_hit.is_none() {
+                    self.indexes.newtype_def(package, *declaration)
+                } else {
+                    None
+                };
+                if let Some(s) = struct_hit {
                     if self.instances.is_some() {
                         self.world.with_admission_queries(|queries| {
                             nir::admit_declaration_inputs(
@@ -5377,8 +5813,7 @@ impl Builder<'_, '_> {
                             .push_back(Task::Interface(cap.interface_instance(), cap.subject));
                     }
                     children.extend(fields);
-                } else if let Some(e) = package.enums.iter().find(|e| e.declaration == *declaration)
-                {
+                } else if let Some(e) = enum_hit {
                     if self.instances.is_some() {
                         self.world.with_admission_queries(|queries| {
                             nir::admit_declaration_inputs(
@@ -5448,11 +5883,7 @@ impl Builder<'_, '_> {
                             .push_back(Task::Interface(cap.interface_instance(), cap.subject));
                     }
                     children.extend(fields);
-                } else if let Some(n) = package
-                    .newtypes
-                    .iter()
-                    .find(|n| n.declaration == *declaration)
-                {
+                } else if let Some(n) = newtype_hit {
                     // Dispatch preparation retains generic identities. Closed
                     // value admission belongs to concrete materialization, as
                     // for struct and enum; invocation checks scoped evidence.
@@ -6969,10 +7400,23 @@ fn resolve_needs_drop_queries(
     package: &n::Package,
     fuel: &mut usize,
 ) -> Result<(), String> {
-    let world = MaterializationLayoutWorld {
+    resolve_needs_drop_queries_slice(
+        &mut output.functions,
+        &mut output.statics,
+        &output.nominals,
         package,
-        nominals: &output.nominals,
-    };
+        fuel,
+    )
+}
+
+fn resolve_needs_drop_queries_slice(
+    functions: &mut [iir::FunctionInstance],
+    statics: &mut [n::Static],
+    nominals: &[iir::NominalInstance],
+    package: &n::Package,
+    fuel: &mut usize,
+) -> Result<(), String> {
+    let world = MaterializationLayoutWorld { package, nominals };
     let mut fold = |expr: &mut n::Expr, fuel: &mut usize| -> Result<(), String> {
         let K::TypeLayout {
             query: nir::TypeLayoutQuery::NeedsDrop,
@@ -6993,10 +7437,10 @@ fn resolve_needs_drop_queries(
             Err(err) => Err(err.to_string()),
         }
     };
-    for instance in &mut output.functions {
+    for instance in functions {
         iir::visit::expression_mut(&mut instance.function.body, fuel, &mut fold)?;
     }
-    for static_def in &mut output.statics {
+    for static_def in statics {
         if let Some(init) = &mut static_def.initializer {
             iir::visit::expression_mut(init, fuel, &mut fold)?;
         }
@@ -8032,6 +8476,63 @@ mod higher_order_nf_tests {
             InstantiationSession::new(DeclarationSource::Borrowed(&package))
                 .extend(&roots, &[], BTreeSet::new(), &mut exhausted, &NoExpansion)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn failed_speculative_method_resolution_preserves_unspent_fuel() {
+        let package = n::Package::default();
+        let non_method = n::Expr {
+            source: n::SourceRange { start: 0, end: 1 },
+            ty: Term::Primitive(Primitive::Bool),
+            kind: K::Literal(n::Literal::Bool(true)),
+        };
+        let initial_fuel = 100_000usize;
+        let mut fuel = initial_fuel;
+        let err = resolve_method_instance_in_source(
+            DeclarationSource::Borrowed(&package),
+            &non_method,
+            &mut fuel,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("method selection requires a trait method"),
+            "{err}"
+        );
+        assert!(
+            fuel > 0 && fuel <= initial_fuel,
+            "failed speculative method selection should retain unspent fuel, got {fuel}/{initial_fuel}"
+        );
+
+        let missing_method = n::Expr {
+            source: n::SourceRange { start: 0, end: 1 },
+            ty: Term::Primitive(Primitive::Bool),
+            kind: K::TraitMethod {
+                interface: Id {
+                    package: 1,
+                    local: 1,
+                },
+                interface_arguments: vec![],
+                member: Id {
+                    package: 1,
+                    local: 2,
+                },
+                subject: Term::Primitive(Primitive::I32),
+                method_arguments: vec![],
+            },
+        };
+        let mut fuel = initial_fuel;
+        assert!(
+            resolve_method_instance_in_source(
+                DeclarationSource::Borrowed(&package),
+                &missing_method,
+                &mut fuel,
+            )
+            .is_err()
+        );
+        assert!(
+            fuel > 0 && fuel < initial_fuel,
+            "failed trait method selection should deduct spent steps without zeroing unspent fuel, got {fuel}/{initial_fuel}"
         );
     }
 }

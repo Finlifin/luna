@@ -492,9 +492,9 @@ pub use access::{
 mod plan;
 
 pub use plan::{
-    AcquiredCleanup, CleanupPlan, CleanupReadFootprint, CleanupReader, CleanupSession, CleanupStep,
-    RequiredDropInstance, VariantCleanup, acquire_cleanup, plan_cleanup, plan_cleanup_with_memory,
-    plan_cleanup_with_variants,
+    AcquiredCleanup, CleanupCaches, CleanupPlan, CleanupReadFootprint, CleanupReader,
+    CleanupSession, CleanupStep, RequiredDropInstance, VariantCleanup, acquire_cleanup,
+    plan_cleanup, plan_cleanup_with_memory, plan_cleanup_with_variants,
 };
 
 fn drop_environment(

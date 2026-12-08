@@ -2585,7 +2585,7 @@ impl CachedReturnResult {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ReturnResultCache {
     entries: std::collections::HashMap<ReturnResultKey, CachedReturnResult>,
 }
@@ -2593,6 +2593,12 @@ pub(crate) struct ReturnResultCache {
 impl ReturnResultCache {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    pub(crate) fn merge_from(&mut self, other: Self) {
+        for (k, v) in other.entries {
+            self.entries.entry(k).or_insert(v);
+        }
     }
 
     #[cfg(test)]
@@ -2617,12 +2623,18 @@ impl ReturnResultCacheStorage<'_> {
 
 /// Package-scoped memoization for `ownership_shape`, preserving subtree depth
 /// limits and deducting bounded budget on cache hits while never caching errors.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct OwnershipShapeCache {
     entries: std::collections::HashMap<Term, (Shape, usize)>,
 }
 
 impl OwnershipShapeCache {
+    pub(crate) fn merge_from(&mut self, other: Self) {
+        for (k, v) in other.entries {
+            self.entries.entry(k).or_insert(v);
+        }
+    }
+
     pub(crate) fn shape(
         &mut self,
         package: &nir::program::Package,
@@ -2635,13 +2647,21 @@ impl OwnershipShapeCache {
 
 /// Package-scoped memoization for callable-value path and return-evidence scans
 /// over closed types.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct MoveLayoutCache {
     callable_paths: std::collections::HashMap<Term, Vec<Vec<usize>>>,
     return_evidence: std::collections::HashMap<Term, bool>,
 }
 
 impl MoveLayoutCache {
+    pub(crate) fn merge_from(&mut self, other: Self) {
+        for (k, v) in other.callable_paths {
+            self.callable_paths.entry(k).or_insert(v);
+        }
+        for (k, v) in other.return_evidence {
+            self.return_evidence.entry(k).or_insert(v);
+        }
+    }
     pub(crate) fn callable_value_paths(
         &mut self,
         package: Option<&Package>,
@@ -2730,6 +2750,7 @@ struct Analyzer<'a, F, G> {
     env_copy_types: std::collections::HashMap<Term, bool>,
     function_runtime_deliveries: &'a BTreeMap<nir::RuntimeId, Expr>,
     global_runtime_deliveries: Option<&'a BTreeMap<nir::RuntimeId, Expr>>,
+    cached_global_consts: Option<std::sync::Arc<BTreeMap<PlaceId, Term>>>,
     function_source: SourceRange,
     const_globals: BTreeMap<PlaceId, Term>,
     text_provenance: super::memory::TextProvenance,
@@ -6651,6 +6672,7 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
             Some(self.layout_cache.as_mut()),
             Some(self.move_layouts.as_mut()),
             Some(&mut child_cycle_hit),
+            self.cached_global_consts.as_ref(),
         )?;
         self.fuel = self
             .fuel
@@ -11944,8 +11966,8 @@ impl<'a, F: FnMut(&Term) -> Result<Delivery, String>, G: FnMut(&Term) -> Result<
                     ));
                 }
                 let definition = self
-                    .package
-                    .and_then(|p| p.structs.iter().find(|s| s.declaration == *declaration))
+                    .declarations
+                    .struct_by_id(*declaration)
                     .ok_or_else(|| {
                         error(source, "record pattern ownership requires package metadata")
                     })?;
@@ -16645,6 +16667,7 @@ fn analyze_with_shapes<'a>(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -16676,6 +16699,7 @@ fn analyze_with_shapes_and_borrowed_code<'a>(
     layout_cache: Option<&'a mut super::memory::TypeLayoutCache>,
     move_layouts: Option<&'a mut MoveLayoutCache>,
     return_cycle_hit: Option<&mut bool>,
+    cached_global_consts: Option<&std::sync::Arc<BTreeMap<PlaceId, Term>>>,
 ) -> Result<Report, Error> {
     stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
         analyze_with_shapes_and_borrowed_code_step(
@@ -16705,6 +16729,7 @@ fn analyze_with_shapes_and_borrowed_code<'a>(
             layout_cache,
             move_layouts,
             return_cycle_hit,
+            cached_global_consts,
         )
     })
 }
@@ -16737,6 +16762,7 @@ fn analyze_with_shapes_and_borrowed_code_step<'a>(
     layout_cache: Option<&'a mut super::memory::TypeLayoutCache>,
     move_layouts: Option<&'a mut MoveLayoutCache>,
     return_cycle_hit: Option<&mut bool>,
+    cached_global_consts: Option<&std::sync::Arc<BTreeMap<PlaceId, Term>>>,
 ) -> Result<Report, Error> {
     // Callers supply many distinct closure types. Keep the large recursive
     // analyzer shared instead of monomorphizing it for every policy closure.
@@ -16762,8 +16788,13 @@ fn analyze_with_shapes_and_borrowed_code_step<'a>(
     }
     let effective_global_deliveries = global_runtime_deliveries
         .or_else(|| package.map(|package| &package.global_runtime_deliveries));
-    let const_globals =
-        collect_const_globals(function, effective_global_deliveries, &mut fuel, source)?;
+    let const_globals = collect_const_globals(
+        function,
+        effective_global_deliveries,
+        cached_global_consts,
+        &mut fuel,
+        source,
+    )?;
     let declarations = declarations
         .unwrap_or_else(|| std::rc::Rc::new(super::declarations::Metadata::new(package)));
     let mut analyzer = Box::new(Analyzer {
@@ -16776,6 +16807,7 @@ fn analyze_with_shapes_and_borrowed_code_step<'a>(
         env_copy_types: std::collections::HashMap::new(),
         function_runtime_deliveries: &function.runtime_deliveries,
         global_runtime_deliveries,
+        cached_global_consts: cached_global_consts.cloned(),
         function_source: source,
         const_globals,
         text_provenance,
@@ -17458,6 +17490,7 @@ pub fn analyze_in_package_with_borrowed_code_and_text_context<'a>(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -17478,6 +17511,18 @@ pub fn analyze_in_package_with_session<'a, 's>(
 ) -> Result<Report, Error> {
     let package = session.package;
     let mut shape_fuel = fuel;
+    let effective_globals = session
+        .global_runtime_deliveries
+        .unwrap_or(&package.global_runtime_deliveries);
+    let cached_global_consts = if session.global_const_globals.is_none() {
+        let mut g_fuel = fuel;
+        let globals =
+            collect_global_delivery_consts(effective_globals, &mut g_fuel, function.body.source)?;
+        session.global_const_globals = Some(std::sync::Arc::new(globals));
+        session.global_const_globals.clone()
+    } else {
+        session.global_const_globals.clone()
+    };
     let ownership_shapes = &mut session.ownership_shapes;
     analyze_with_shapes_and_borrowed_code(
         Some(package),
@@ -17506,6 +17551,7 @@ pub fn analyze_in_package_with_session<'a, 's>(
         Some(&mut session.layout_cache),
         Some(&mut session.move_layouts),
         None,
+        cached_global_consts.as_ref(),
     )
 }
 
@@ -17560,16 +17606,58 @@ pub(crate) fn analyze_with_declarations<'a>(
         None,
         None,
         None,
+        None,
     )
+}
+
+fn collect_global_delivery_consts(
+    global_deliveries: &BTreeMap<nir::RuntimeId, Expr>,
+    fuel: &mut usize,
+    source: SourceRange,
+) -> Result<BTreeMap<PlaceId, Term>, Error> {
+    let mut consts: BTreeMap<PlaceId, Term> = BTreeMap::new();
+    let mut record = |node: &Expr, fuel: &mut usize| -> Result<(), String> {
+        if let K::ConstAddress { declaration, value } = &node.kind {
+            if !nir::free_bindings::collect(value, fuel)
+                .map_err(|e| e.to_string())?
+                .is_empty()
+            {
+                return Err("constant address retains free local bindings".into());
+            }
+            let id = crate::const_global_place(*declaration);
+            if let Some(existing) = consts.get(&id) {
+                if existing != &value.ty {
+                    return Err("conflicting constant address types for declaration".into());
+                }
+            } else {
+                consts.insert(id, value.ty.clone());
+            }
+        }
+        Ok(())
+    };
+    for expr in global_deliveries.values() {
+        nir::visit::expression(expr, fuel, &mut record).map_err(|e| {
+            if e == "resource budget exhausted" {
+                error(source, format!("Budget: {e}"))
+            } else {
+                error(source, e)
+            }
+        })?;
+    }
+    Ok(consts)
 }
 
 fn collect_const_globals(
     function: &Function,
     global_deliveries: Option<&BTreeMap<nir::RuntimeId, Expr>>,
+    cached_global_consts: Option<&std::sync::Arc<BTreeMap<PlaceId, Term>>>,
     fuel: &mut usize,
     source: SourceRange,
 ) -> Result<BTreeMap<PlaceId, Term>, Error> {
-    let mut consts: BTreeMap<PlaceId, Term> = BTreeMap::new();
+    let mut consts: BTreeMap<PlaceId, Term> = match cached_global_consts {
+        Some(cached) => (**cached).clone(),
+        None => BTreeMap::new(),
+    };
     let mut record = |node: &Expr, fuel: &mut usize| -> Result<(), String> {
         if let K::ConstAddress { declaration, value } = &node.kind {
             if !nir::free_bindings::collect(value, fuel)
@@ -17596,11 +17684,7 @@ fn collect_const_globals(
             error(source, e)
         }
     })?;
-    for expr in function
-        .runtime_deliveries
-        .values()
-        .chain(global_deliveries.into_iter().flat_map(|m| m.values()))
-    {
+    for expr in function.runtime_deliveries.values() {
         nir::visit::expression(expr, fuel, &mut record).map_err(|e| {
             if e == "resource budget exhausted" {
                 error(source, format!("Budget: {e}"))
@@ -17608,6 +17692,17 @@ fn collect_const_globals(
                 error(source, e)
             }
         })?;
+    }
+    if cached_global_consts.is_none() {
+        for expr in global_deliveries.into_iter().flat_map(|m| m.values()) {
+            nir::visit::expression(expr, fuel, &mut record).map_err(|e| {
+                if e == "resource budget exhausted" {
+                    error(source, format!("Budget: {e}"))
+                } else {
+                    error(source, e)
+                }
+            })?;
+        }
     }
     Ok(consts)
 }
@@ -21675,6 +21770,7 @@ mod env_parameter_frame_tests {
             global_runtime_deliveries: None,
             function_source: SourceRange { start: 0, end: 1 },
             const_globals: BTreeMap::new(),
+            cached_global_consts: None,
             text_provenance: crate::memory::TextProvenance::Unchecked,
             memory_summaries: SummaryCacheStorage::Owned(Default::default()),
             return_results: ReturnResultCacheStorage::Owned(Default::default()),

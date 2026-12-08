@@ -77,6 +77,8 @@ pub(crate) fn is_external_raw_place(id: PlaceId) -> bool {
 
 use type_resolution::{associated, capabilities, implementation, ptc};
 
+pub use declarations::{PackageLookupIndexes, RuntimeInstanceIndex};
+
 /// Reusable package-scoped verification caches retained across fixpoint rounds
 /// whose type declarations remain unchanged.
 #[derive(Default)]
@@ -88,6 +90,8 @@ pub struct SessionCaches {
     text_regions: memory::TextRegionCache,
     return_results: moves::ReturnResultCache,
     rejection: rejection::Memo,
+    package_indexes: PackageLookupIndexes,
+    global_const_globals: Option<std::sync::Arc<std::collections::BTreeMap<PlaceId, nir::Term>>>,
 }
 
 impl SessionCaches {
@@ -107,6 +111,50 @@ impl SessionCaches {
         self.rejection.clear();
         self.return_results.clear();
     }
+
+    pub fn summaries(&self) -> &memory::SummaryCache {
+        &self.summaries
+    }
+
+    pub fn merge_summaries_from(&mut self, other: memory::SummaryCache) {
+        self.summaries.merge_from(other);
+    }
+
+    pub fn clone_for_worker(&self) -> Self {
+        Self {
+            summaries: self.summaries.clone(),
+            layouts: self.layouts.clone(),
+            move_layouts: self.move_layouts.clone(),
+            ownership_shapes: self.ownership_shapes.clone(),
+            text_regions: Default::default(),
+            return_results: self.return_results.clone(),
+            rejection: self.rejection.clone(),
+            package_indexes: self.package_indexes.clone(),
+            global_const_globals: self.global_const_globals.clone(),
+        }
+    }
+
+    pub fn merge_worker_caches(&mut self, other: Self) {
+        self.summaries.merge_from(other.summaries);
+        self.layouts.merge_from(other.layouts);
+        self.move_layouts.merge_from(other.move_layouts);
+        self.ownership_shapes.merge_from(other.ownership_shapes);
+        self.return_results.merge_from(other.return_results);
+        self.rejection.merge_from(other.rejection);
+        if self.global_const_globals.is_none() {
+            self.global_const_globals = other.global_const_globals;
+        }
+    }
+
+    pub fn package_indexes(&self) -> &PackageLookupIndexes {
+        &self.package_indexes
+    }
+
+    pub fn global_const_globals(
+        &self,
+    ) -> Option<&std::sync::Arc<std::collections::BTreeMap<PlaceId, nir::Term>>> {
+        self.global_const_globals.as_ref()
+    }
 }
 
 /// Shared package-scoped verification caches for declaration metadata,
@@ -116,6 +164,8 @@ pub struct PackageSession<'a> {
     pub(crate) package: &'a nir::program::Package,
     pub(crate) global_runtime_deliveries:
         Option<&'a std::collections::BTreeMap<nir::RuntimeId, nir::program::Expr>>,
+    pub(crate) global_const_globals:
+        Option<std::sync::Arc<std::collections::BTreeMap<PlaceId, nir::Term>>>,
     pub(crate) declarations: std::rc::Rc<declarations::Metadata<'a>>,
     pub(crate) source: Option<::materialization::DeclarationSource<'a>>,
     pub(crate) methods: memory::MethodCallees,
@@ -133,6 +183,7 @@ impl<'a> PackageSession<'a> {
         Self {
             package,
             global_runtime_deliveries: None,
+            global_const_globals: None,
             declarations: std::rc::Rc::new(declarations::Metadata::new(Some(package))),
             source: None,
             methods: memory::MethodCallees::default(),
@@ -195,6 +246,45 @@ impl<'a> PackageSession<'a> {
         self
     }
 
+    pub fn with_shared_dispatch(mut self, methods: &memory::MethodCallees) -> Self {
+        self.methods = methods.with_preselected();
+        self
+    }
+
+    pub fn shared_dispatch(&self) -> memory::MethodCallees {
+        self.methods.with_preselected()
+    }
+
+    pub fn with_package_indexes(self, indexes: &PackageLookupIndexes) -> Self {
+        self.declarations.seed_package_indexes(indexes);
+        self
+    }
+
+    pub fn with_runtime_instance_index(self, index: &RuntimeInstanceIndex) -> Self {
+        self.declarations.seed_runtime_instance_index(index);
+        self
+    }
+
+    pub fn with_global_const_globals(
+        mut self,
+        consts: Option<std::sync::Arc<std::collections::BTreeMap<PlaceId, nir::Term>>>,
+    ) -> Self {
+        self.global_const_globals = consts;
+        self
+    }
+
+    pub fn warm_indexes(&self, fuel: &mut usize) {
+        self.declarations.warm_indexes(fuel);
+    }
+
+    pub fn export_package_indexes(&self) -> PackageLookupIndexes {
+        self.declarations.export_package_indexes()
+    }
+
+    pub fn export_runtime_instance_index(&self) -> RuntimeInstanceIndex {
+        self.declarations.export_runtime_instance_index()
+    }
+
     pub fn with_summaries(mut self, summaries: memory::SummaryCache) -> Self {
         self.summaries = summaries;
         self
@@ -205,6 +295,9 @@ impl<'a> PackageSession<'a> {
     }
 
     pub fn with_caches(mut self, caches: SessionCaches) -> Self {
+        self.declarations
+            .seed_package_indexes(&caches.package_indexes);
+        self.global_const_globals = caches.global_const_globals;
         self.summaries = caches.summaries;
         self.layout_cache = caches.layouts;
         self.move_layouts = caches.move_layouts;
@@ -217,6 +310,8 @@ impl<'a> PackageSession<'a> {
 
     pub fn into_caches(self) -> SessionCaches {
         SessionCaches {
+            package_indexes: self.declarations.export_package_indexes(),
+            global_const_globals: self.global_const_globals,
             summaries: self.summaries,
             layouts: self.layout_cache,
             move_layouts: self.move_layouts,

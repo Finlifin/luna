@@ -5,13 +5,39 @@ use nir::{
     program::{Function, FunctionPhase, Package},
     type_computations::Error,
 };
-use std::{borrow::Cow, cell::OnceCell, collections::BTreeMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::OnceCell,
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 #[derive(Clone, Copy)]
-enum SourceFunctionSlot {
+pub(crate) enum SourceFunctionSlot {
     Function(usize),
     QuoteTemplate(usize),
     Ambiguous,
+}
+
+/// Thread-safe (`Send + Sync`) package-level declaration indices that can be
+/// built once per immutable `Package` and shared via `Arc` across fixpoint
+/// rounds and parallel verification workers.
+#[derive(Clone, Default)]
+pub struct PackageLookupIndexes {
+    pub(crate) domains: Option<Arc<BTreeMap<DeclarationId, Term>>>,
+    pub(crate) sorts: Option<Arc<BTreeMap<DeclarationId, Sort>>>,
+    pub(crate) function_index: Option<Arc<BTreeMap<DeclarationId, usize>>>,
+    pub(crate) source_function_index: Option<Arc<BTreeMap<DeclarationId, SourceFunctionSlot>>>,
+    pub(crate) struct_index: Option<Arc<HashMap<DeclarationId, usize>>>,
+    pub(crate) enum_index: Option<Arc<HashMap<DeclarationId, usize>>>,
+    pub(crate) newtype_index: Option<Arc<HashMap<DeclarationId, usize>>>,
+    pub(crate) trait_index: Option<Arc<HashMap<DeclarationId, usize>>>,
+}
+
+/// Shareable index mapping each declaration id to its slots in a `runtime_instances` slice.
+#[derive(Clone, Default)]
+pub struct RuntimeInstanceIndex {
+    pub(crate) grouped: Arc<BTreeMap<DeclarationId, Vec<usize>>>,
 }
 
 pub(crate) fn is_budget_error(error: &str) -> bool {
@@ -26,6 +52,10 @@ pub(crate) struct Metadata<'a> {
     function_index: OnceCell<Arc<BTreeMap<DeclarationId, usize>>>,
     source_function_index: OnceCell<Arc<BTreeMap<DeclarationId, SourceFunctionSlot>>>,
     runtime_instance_index: OnceCell<Arc<BTreeMap<DeclarationId, Vec<usize>>>>,
+    struct_index: OnceCell<Arc<HashMap<DeclarationId, usize>>>,
+    enum_index: OnceCell<Arc<HashMap<DeclarationId, usize>>>,
+    newtype_index: OnceCell<Arc<HashMap<DeclarationId, usize>>>,
+    trait_index: OnceCell<Arc<HashMap<DeclarationId, usize>>>,
 }
 
 #[cfg(test)]
@@ -382,6 +412,10 @@ impl<'a> Metadata<'a> {
             function_index: OnceCell::new(),
             source_function_index: OnceCell::new(),
             runtime_instance_index: OnceCell::new(),
+            struct_index: OnceCell::new(),
+            enum_index: OnceCell::new(),
+            newtype_index: OnceCell::new(),
+            trait_index: OnceCell::new(),
         }
     }
 
@@ -397,7 +431,147 @@ impl<'a> Metadata<'a> {
             function_index: OnceCell::new(),
             source_function_index: OnceCell::new(),
             runtime_instance_index: OnceCell::new(),
+            struct_index: OnceCell::new(),
+            enum_index: OnceCell::new(),
+            newtype_index: OnceCell::new(),
+            trait_index: OnceCell::new(),
         }
+    }
+
+    pub(crate) fn seed_package_indexes(&self, indexes: &PackageLookupIndexes) {
+        if let Some(d) = &indexes.domains {
+            let _ = self.domains.set(Arc::clone(d));
+        }
+        if let Some(s) = &indexes.sorts {
+            let _ = self.sorts.set(Arc::clone(s));
+        }
+        if let Some(f) = &indexes.function_index {
+            let _ = self.function_index.set(Arc::clone(f));
+        }
+        if let Some(sf) = &indexes.source_function_index {
+            let _ = self.source_function_index.set(Arc::clone(sf));
+        }
+        if let Some(si) = &indexes.struct_index {
+            let _ = self.struct_index.set(Arc::clone(si));
+        }
+        if let Some(ei) = &indexes.enum_index {
+            let _ = self.enum_index.set(Arc::clone(ei));
+        }
+        if let Some(ni) = &indexes.newtype_index {
+            let _ = self.newtype_index.set(Arc::clone(ni));
+        }
+        if let Some(ti) = &indexes.trait_index {
+            let _ = self.trait_index.set(Arc::clone(ti));
+        }
+    }
+
+    pub(crate) fn export_package_indexes(&self) -> PackageLookupIndexes {
+        PackageLookupIndexes {
+            domains: self.domains.get().cloned(),
+            sorts: self.sorts.get().cloned(),
+            function_index: self.function_index.get().cloned(),
+            source_function_index: self.source_function_index.get().cloned(),
+            struct_index: self.struct_index.get().cloned(),
+            enum_index: self.enum_index.get().cloned(),
+            newtype_index: self.newtype_index.get().cloned(),
+            trait_index: self.trait_index.get().cloned(),
+        }
+    }
+
+    pub(crate) fn seed_runtime_instance_index(&self, index: &RuntimeInstanceIndex) {
+        let _ = self.runtime_instance_index.set(Arc::clone(&index.grouped));
+    }
+
+    pub(crate) fn export_runtime_instance_index(&self) -> RuntimeInstanceIndex {
+        let grouped = self.get_or_build_runtime_instance_index();
+        RuntimeInstanceIndex { grouped }
+    }
+
+    fn get_or_build_runtime_instance_index(&self) -> Arc<BTreeMap<DeclarationId, Vec<usize>>> {
+        if let Some(index) = self.runtime_instance_index.get() {
+            return Arc::clone(index);
+        }
+        let runtime_instances = self.runtime_instances();
+        let mut grouped: BTreeMap<DeclarationId, Vec<usize>> = BTreeMap::new();
+        for (slot, instance) in runtime_instances.iter().enumerate() {
+            grouped.entry(instance.declaration).or_default().push(slot);
+        }
+        let index = Arc::new(grouped);
+        let _ = self.runtime_instance_index.set(Arc::clone(&index));
+        index
+    }
+
+    fn get_or_build_source_function_index(
+        &self,
+        package: &Package,
+    ) -> Arc<BTreeMap<DeclarationId, SourceFunctionSlot>> {
+        if let Some(index) = self.source_function_index.get() {
+            return Arc::clone(index);
+        }
+        let mut definitions: BTreeMap<DeclarationId, SourceFunctionSlot> = BTreeMap::new();
+        for (slot, function) in package.functions.iter().enumerate() {
+            definitions
+                .entry(function.declaration)
+                .and_modify(|existing| *existing = SourceFunctionSlot::Ambiguous)
+                .or_insert(SourceFunctionSlot::Function(slot));
+        }
+        for (slot, function) in package.quote_templates.iter().enumerate() {
+            definitions
+                .entry(function.declaration)
+                .and_modify(|existing| *existing = SourceFunctionSlot::Ambiguous)
+                .or_insert(SourceFunctionSlot::QuoteTemplate(slot));
+        }
+        let index = Arc::new(definitions);
+        let _ = self.source_function_index.set(Arc::clone(&index));
+        index
+    }
+
+    pub(crate) fn struct_by_id(&self, id: DeclarationId) -> Option<&'a nir::program::Struct> {
+        let package = self.package?;
+        let index = self.struct_index.get_or_init(|| {
+            let mut map = HashMap::with_capacity(package.structs.len());
+            for (i, s) in package.structs.iter().enumerate() {
+                map.entry(s.declaration).or_insert(i);
+            }
+            Arc::new(map)
+        });
+        index.get(&id).map(|&i| &package.structs[i])
+    }
+
+    pub(crate) fn enum_by_id(&self, id: DeclarationId) -> Option<&'a nir::program::Enum> {
+        let package = self.package?;
+        let index = self.enum_index.get_or_init(|| {
+            let mut map = HashMap::with_capacity(package.enums.len());
+            for (i, e) in package.enums.iter().enumerate() {
+                map.entry(e.declaration).or_insert(i);
+            }
+            Arc::new(map)
+        });
+        index.get(&id).map(|&i| &package.enums[i])
+    }
+
+    pub(crate) fn newtype_by_id(&self, id: DeclarationId) -> Option<&'a nir::newtypes::Newtype> {
+        let package = self.package?;
+        let index = self.newtype_index.get_or_init(|| {
+            let mut map = HashMap::with_capacity(package.newtypes.len());
+            for (i, n) in package.newtypes.iter().enumerate() {
+                map.entry(n.declaration).or_insert(i);
+            }
+            Arc::new(map)
+        });
+        index.get(&id).map(|&i| &package.newtypes[i])
+    }
+
+    pub(crate) fn trait_by_id(&self, id: DeclarationId) -> Option<&'a nir::program::Trait> {
+        let package = self.package?;
+        let index = self.trait_index.get_or_init(|| {
+            let mut map = HashMap::with_capacity(package.traits.len());
+            for (i, t) in package.traits.iter().enumerate() {
+                map.entry(t.declaration).or_insert(i);
+            }
+            Arc::new(map)
+        });
+        index.get(&id).map(|&i| &package.traits[i])
     }
 
     pub(crate) fn runtime_instances(&self) -> &'a [nir::program::RuntimeInstance] {
@@ -491,14 +665,40 @@ impl<'a> Metadata<'a> {
         Ok(None)
     }
 
+    pub(crate) fn runtime_instance_unmetered(
+        &self,
+        declaration: DeclarationId,
+        arguments: &[Term],
+    ) -> Option<&'a nir::program::RuntimeInstance> {
+        let runtime_instances = self.runtime_instances();
+        if runtime_instances.is_empty() {
+            return None;
+        }
+        let index = self.get_or_build_runtime_instance_index();
+        let slots = index.get(&declaration)?;
+        slots
+            .iter()
+            .map(|&slot| &runtime_instances[slot])
+            .find(|instance| instance.arguments == arguments)
+    }
+
     pub(crate) fn runtime_instance_body_checked_unmetered(
         &self,
         declaration: DeclarationId,
         arguments: &[Term],
     ) -> Result<Option<&'a Function>, &'static str> {
-        let mut matches = self.runtime_instances().iter().filter(|instance| {
-            instance.declaration == declaration && instance.arguments == arguments
-        });
+        let runtime_instances = self.runtime_instances();
+        if runtime_instances.is_empty() {
+            return Ok(None);
+        }
+        let index = self.get_or_build_runtime_instance_index();
+        let Some(slots) = index.get(&declaration) else {
+            return Ok(None);
+        };
+        let mut matches = slots
+            .iter()
+            .map(|&slot| &runtime_instances[slot])
+            .filter(|instance| instance.arguments == arguments);
         if let Some(instance) = matches.next() {
             if matches.next().is_some()
                 || instance.function.declaration != declaration
@@ -526,15 +726,13 @@ impl<'a> Metadata<'a> {
             return Ok((instance, &[]));
         }
         let package = self.package.ok_or("unknown function")?;
-        let mut declarations = package
-            .functions
-            .iter()
-            .chain(&package.quote_templates)
-            .filter(|function| function.declaration == declaration);
-        let function = declarations.next().ok_or("unknown function")?;
-        if declarations.next().is_some() {
-            return Err("function declaration is ambiguous");
-        }
+        let index = self.get_or_build_source_function_index(package);
+        let function = match index.get(&declaration).copied() {
+            Some(SourceFunctionSlot::Function(slot)) => &package.functions[slot],
+            Some(SourceFunctionSlot::QuoteTemplate(slot)) => &package.quote_templates[slot],
+            Some(SourceFunctionSlot::Ambiguous) => return Err("function declaration is ambiguous"),
+            None => return Err("unknown function"),
+        };
         if function.type_parameters.len() != arguments.len() {
             return Err("function type arguments have incorrect arity");
         }

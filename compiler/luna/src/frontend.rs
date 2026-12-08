@@ -353,6 +353,7 @@ fn check_nir_package_arc(
         let next_pos = std::sync::atomic::AtomicUsize::new(0);
         let earliest_err_idx = std::sync::atomic::AtomicUsize::new(usize::MAX);
         let first_err: std::sync::Mutex<Option<(usize, String)>> = std::sync::Mutex::new(None);
+        let _outer_parallel = (worker_count > 1).then(crate::cleanup::enter_outer_parallel_scope);
         crate::package_cache::run_in_scoped_pool(worker_count, &|| {
             let mut checked_unconditional = std::collections::BTreeSet::new();
             let mut cleanup_scratch_package = None;
@@ -665,19 +666,6 @@ fn check_borrowed_or_higher_order_function<'a>(
             view
         };
 
-        let graph_roots: Vec<(&nir::program::Function, &[nir::Term])> = graph
-            .functions
-            .iter()
-            .map(|instance| (&instance.function, instance.key.arguments.as_ref()))
-            .collect();
-        let graph_has_text = elaboration::verification::memory::reachable_contains_str(
-            active_package,
-            &graph_roots,
-            &[],
-            &[],
-            &mut fuel,
-        )?;
-
         let dispatch_catalog;
         let dispatch_source = if std::ptr::eq(active_package, base_package) {
             context.source()
@@ -685,6 +673,20 @@ fn check_borrowed_or_higher_order_function<'a>(
             dispatch_catalog = elaboration::materialization::BorrowedCatalog::new(active_package);
             elaboration::materialization::DeclarationSource::Prepared(&dispatch_catalog)
         };
+        let graph_roots: Vec<(&nir::program::Function, &[nir::Term])> = graph
+            .functions
+            .iter()
+            .map(|instance| (&instance.function, instance.key.arguments.as_ref()))
+            .collect();
+        let graph_has_text = elaboration::verification::memory::reachable_contains_str_in_source(
+            active_package,
+            Some(dispatch_source),
+            &graph.dispatch,
+            &graph_roots,
+            &[],
+            &[],
+            &mut fuel,
+        )?;
         let mut verification_session =
             elaboration::verification::PackageSession::new(active_package)
                 .with_runtime_instances(&local_runtime_instances)
@@ -889,8 +891,10 @@ fn check_nir_function_directly(
     let mut fuel = budget.steps;
     let world = context.world();
 
-    let fn_has_text = elaboration::verification::memory::reachable_contains_str(
+    let fn_has_text = elaboration::verification::memory::reachable_contains_str_in_source(
         package,
+        Some(context.source()),
+        &package.dispatch_instances,
         &[(function, &[])],
         &[],
         &[],

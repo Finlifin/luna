@@ -402,7 +402,7 @@ pub(crate) fn borrowed_input_layout_in_scope(
 /// Package-scoped cache for structural memory layout queries over closed types.
 /// Failed or budget-exhausted lookups are never cached; cache hits continue
 /// deducting bounded work from `fuel` so exhausted budgets still fail closed.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct TypeLayoutCache {
     borrowed_layouts: HashMap<Term, Vec<BorrowedInputLeaf>>,
     pointer_layouts_unchecked: HashMap<Term, Vec<PointerInputLeaf>>,
@@ -419,6 +419,44 @@ pub struct TypeLayoutCache {
 }
 
 impl TypeLayoutCache {
+    pub(crate) fn merge_from(&mut self, other: Self) {
+        for (k, v) in other.borrowed_layouts {
+            self.borrowed_layouts.entry(k).or_insert(v);
+        }
+        for (k, v) in other.pointer_layouts_unchecked {
+            self.pointer_layouts_unchecked.entry(k).or_insert(v);
+        }
+        for (k, v) in other.pointer_layouts_verified {
+            self.pointer_layouts_verified.entry(k).or_insert(v);
+        }
+        for (k, v) in other.pointer_representations {
+            self.pointer_representations.entry(k).or_insert(v);
+        }
+        for (k, v) in other.readable_unchecked {
+            self.readable_unchecked.entry(k).or_insert(v);
+        }
+        for (k, v) in other.readable_verified {
+            self.readable_verified.entry(k).or_insert(v);
+        }
+        for (k, v) in other.copy_readable_unchecked {
+            self.copy_readable_unchecked.entry(k).or_insert(v);
+        }
+        for (k, v) in other.copy_readable_verified {
+            self.copy_readable_verified.entry(k).or_insert(v);
+        }
+        for (k, v) in other.owned_variants {
+            self.owned_variants.entry(k).or_insert(v);
+        }
+        for (k, v) in other.callable_paths_named {
+            self.callable_paths_named.entry(k).or_insert(v);
+        }
+        for (k, v) in other.callable_paths_all {
+            self.callable_paths_all.entry(k).or_insert(v);
+        }
+        for (k, v) in other.may_hold_text_or_callable {
+            self.may_hold_text_or_callable.entry(k).or_insert(v);
+        }
+    }
     pub fn borrowed_input_layout(
         &mut self,
         package: Option<&Package>,

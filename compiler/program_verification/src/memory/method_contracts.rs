@@ -74,7 +74,7 @@ pub fn infer_method_with_code_inputs(
     summary.may_run_cleanup |= round.used_external_cleanup && round.mutates_pointer_storage;
     finish_instance_summary(
         package,
-        &package.runtime_instances,
+        None,
         *declaration,
         arguments,
         &mut summary,

@@ -9228,6 +9228,26 @@ pub fn reachable_contains_str(
     extra_instances: &[iir::InstanceKey],
     fuel: &mut usize,
 ) -> Result<bool, String> {
+    reachable_contains_str_in_source(
+        package,
+        None,
+        &package.dispatch_instances,
+        roots,
+        extra_terms,
+        extra_instances,
+        fuel,
+    )
+}
+
+pub fn reachable_contains_str_in_source(
+    package: &Package,
+    source: Option<::materialization::DeclarationSource<'_>>,
+    dispatch: &[nir::program::DispatchInstance],
+    roots: &[(&Function, &[Term])],
+    extra_terms: &[Term],
+    extra_instances: &[iir::InstanceKey],
+    fuel: &mut usize,
+) -> Result<bool, String> {
     for term in extra_terms {
         if term_contains_str(Some(package), term, fuel)? {
             return Ok(true);
@@ -9235,10 +9255,10 @@ pub fn reachable_contains_str(
     }
     let mut visited = BTreeSet::new();
     let mut queue: Vec<iir::InstanceKey> = extra_instances.to_vec();
-    let mut methods = if package.dispatch_instances.is_empty() {
+    let mut methods = if dispatch.is_empty() {
         MethodCallees::default()
     } else {
-        MethodCallees::with_dispatch(&package.dispatch_instances)
+        MethodCallees::with_dispatch(dispatch)
     };
 
     let mut scan_fn = |function: &Function,
@@ -9291,7 +9311,7 @@ pub fn reachable_contains_str(
                             return Ok(());
                         }
                     }
-                    match methods.select(package, node, fuel) {
+                    match methods.select_in_source(package, source, node, fuel) {
                         Ok(Expr {
                             kind:
                                 K::FunctionInstance {
@@ -9965,6 +9985,7 @@ impl PartialOrd for MemoryInstance {
     }
 }
 
+#[derive(Clone)]
 struct CachedSummary {
     summary: std::sync::Arc<Summary>,
     dependencies: std::sync::Arc<BTreeSet<OrderedInstanceKey>>,
@@ -9972,12 +9993,17 @@ struct CachedSummary {
 
 /// Package-local completed context-free memory summaries. Failed or incomplete
 /// inference attempts never enter this cache.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SummaryCache {
     summaries: BTreeMap<(TextProvenance, OrderedInstanceKey), CachedSummary>,
 }
 
 impl SummaryCache {
+    pub fn merge_from(&mut self, other: Self) {
+        for (key, entry) in other.summaries {
+            self.summaries.entry(key).or_insert(entry);
+        }
+    }
     pub fn get(
         &self,
         provenance: TextProvenance,
@@ -10373,7 +10399,7 @@ type PreselectedMethodKey = (
 
 /// Package-local successful dispatch evidence. Runtime arguments and source
 /// locations do not select implementations; the full interface signature does.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct MethodCallees {
     entries: BTreeMap<MethodKey, Expr>,
     domains: Option<std::sync::Arc<BTreeMap<DeclarationId, Term>>>,
@@ -10382,7 +10408,7 @@ pub struct MethodCallees {
 }
 
 impl MethodCallees {
-    pub(crate) fn with_dispatch(dispatch: &[nir::program::DispatchInstance]) -> Self {
+    pub fn with_dispatch(dispatch: &[nir::program::DispatchInstance]) -> Self {
         let mut preselected = BTreeMap::new();
         for item in dispatch {
             for method in &item.methods {
@@ -10429,6 +10455,16 @@ impl MethodCallees {
         fuel: &mut usize,
     ) -> Result<Expr, String> {
         self.select_for(package, None, callee, fuel, false)
+    }
+
+    pub(crate) fn select_in_source(
+        &mut self,
+        package: &Package,
+        source: Option<::materialization::DeclarationSource<'_>>,
+        callee: &Expr,
+        fuel: &mut usize,
+    ) -> Result<Expr, String> {
+        self.select_for(package, source, callee, fuel, false)
     }
 
     /// Select only code identity for behavior analysis. The original interface
@@ -10613,10 +10649,14 @@ fn selected_method_callee_with_context(
     else {
         return Err("memory method selection requires a trait method".into());
     };
-    let contract = package
-        .traits
-        .iter()
-        .find(|definition| definition.declaration == *interface)
+    let trait_def = match declarations {
+        Some(meta) => meta.trait_by_id(*interface),
+        None => package
+            .traits
+            .iter()
+            .find(|definition| definition.declaration == *interface),
+    };
+    let contract = trait_def
         .and_then(|definition| {
             definition
                 .methods
@@ -11199,12 +11239,9 @@ fn infer_borrowed_context_with_full_context_inner<'cleanup, 'ctx, 'pkg>(
             }
         };
         let mut summary = result.map_err(failure)?;
-        let runtime_instances = declarations
-            .map(|meta| meta.runtime_instances())
-            .unwrap_or(&package.runtime_instances);
         finish_instance_summary(
             package,
-            runtime_instances,
+            declarations,
             key.instance.declaration,
             &key.instance.arguments,
             &mut summary,
@@ -11280,17 +11317,21 @@ fn infer_borrowed_context_with_full_context_inner<'cleanup, 'ctx, 'pkg>(
 // Import the same completed cleanup footprint for ordinary and composed calls.
 fn finish_instance_summary(
     package: &Package,
-    runtime_instances: &[nir::program::RuntimeInstance],
+    declarations: Option<&crate::declarations::Metadata<'_>>,
     declaration: DeclarationId,
     arguments: &[Term],
     summary: &mut Summary,
     fuel: &mut usize,
 ) -> Result<(), String> {
     summary.arguments = arguments.to_vec();
-    if let Some(instance) = runtime_instances
-        .iter()
-        .find(|instance| instance.declaration == declaration && instance.arguments == arguments)
-    {
+    let instance = match declarations {
+        Some(meta) => meta.runtime_instance_unmetered(declaration, arguments),
+        None => package
+            .runtime_instances
+            .iter()
+            .find(|instance| instance.declaration == declaration && instance.arguments == arguments),
+    };
+    if let Some(instance) = instance {
         for access in &instance.cleanup_accesses {
             let cost = access.through.iter().fold(
                 access

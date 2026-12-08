@@ -11,6 +11,7 @@ pub use behavior::{BehaviorAttributes, CallsiteBehavior, MemoryEffect, PointerPa
 
 use type_links::TypeLinks;
 
+pub mod runtime_erasure;
 pub mod staging;
 mod storage;
 pub mod template_storage;
@@ -708,7 +709,7 @@ impl Package {
                 ));
             }
         }
-        let mut validated_types = BTreeSet::<OrderedTerm>::new();
+        let mut validated_types = std::collections::HashSet::<Term>::new();
         let mut validated_closed_storage = BTreeSet::<OrderedTerm>::new();
         for identity in &self.callable_identities {
             let signature = identity.closed_signature()?;
@@ -832,7 +833,7 @@ impl Package {
         let validate_expr_node = |expr: &nir::program::Expr,
                                   phase: nir::program::FunctionPhase,
                                   direct_callees: &mut BTreeSet<usize>,
-                                  validated_types: &mut BTreeSet<OrderedTerm>,
+                                  validated_types: &mut std::collections::HashSet<Term>,
                                   fuel: &mut usize|
          -> Result<(), String> {
             if matches!(
@@ -1195,7 +1196,7 @@ impl Package {
     fn validate_expression_types_in(
         &self,
         links: &TypeLinks<'_>,
-        validated: &mut BTreeSet<OrderedTerm>,
+        validated: &mut std::collections::HashSet<Term>,
         expr: &nir::program::Expr,
         fuel: &mut usize,
     ) -> Result<(), String> {
@@ -1352,12 +1353,17 @@ impl Package {
     fn validate_type_cached(
         &self,
         links: &TypeLinks<'_>,
-        validated: &mut BTreeSet<OrderedTerm>,
+        validated: &mut std::collections::HashSet<Term>,
         ty: &Term,
         fuel: &mut usize,
     ) -> Result<(), String> {
-        let key = OrderedTerm(ty.clone());
-        if validated.contains(&key) {
+        if matches!(ty, Term::Primitive(_)) {
+            *fuel = fuel
+                .checked_sub(1)
+                .ok_or("IIR type validation budget exhausted")?;
+            return Ok(());
+        }
+        if validated.contains(ty) {
             *fuel = fuel
                 .checked_sub(1)
                 .ok_or("IIR type validation budget exhausted")?;
@@ -1365,7 +1371,7 @@ impl Package {
         }
         completed_type(ty, &self.runtime_bindings, fuel)?;
         links.validate(ty, fuel)?;
-        validated.insert(key);
+        validated.insert(ty.clone());
         Ok(())
     }
 
@@ -1391,7 +1397,12 @@ impl Package {
         fuel: &mut usize,
     ) -> Result<(), String> {
         let links = TypeLinks::new(self, fuel)?;
-        self.validate_expression_types_in(&links, &mut BTreeSet::new(), expr, fuel)
+        self.validate_expression_types_in(
+            &links,
+            &mut std::collections::HashSet::new(),
+            expr,
+            fuel,
+        )
     }
 }
 
@@ -1759,6 +1770,7 @@ mod validate_memo_tests {
             },
             behavior: None,
             callsite_behaviors: Vec::new(),
+            separated_params: Vec::new(),
         }
     }
 

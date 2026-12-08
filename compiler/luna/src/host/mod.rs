@@ -263,6 +263,7 @@ pub(super) fn prepare_declaration_with_protocols_and_catalog(
         steps,
         ..Default::default()
     };
+    let t_ctx = crate::timings::phase("host_prep_protocol_context");
     let arc_package = std::sync::Arc::new(package.into_owned());
     let snapshot = match prepared_catalog {
         Some(catalog) => elaboration::materialization::DeclarationSnapshot::from_prepared(
@@ -279,6 +280,7 @@ pub(super) fn prepare_declaration_with_protocols_and_catalog(
         Some(crate::resources::Selection::Identity(drop)),
         budget,
     )?;
+    std::mem::drop(t_ctx);
     let executable = crate::cleanup::prepare_checked_source(
         &context,
         iir::InstanceKey {
@@ -298,7 +300,9 @@ pub(super) fn prepare_declaration_with_protocols_and_catalog(
             None,
         )
     })?;
-    executable.graph.validate(&mut steps)?;
+    // `executable.graph` was already validated by `InstantiationSession::extend`
+    // inside `prepare_checked_source_with_scratch`; `certify_iir_package` only
+    // attaches behavior attributes that `Package::validate` does not inspect.
     Ok(Prepared {
         executable,
         attributes: arc_package.definition_attributes.clone(),
@@ -328,8 +332,11 @@ fn llvm_ir_prepared_with_entry_mode(
 ) -> Result<String, String> {
     let executable = &prepared.executable;
     let mut steps = host_budget(fuel)?;
-    executable.graph.validate(&mut steps)?;
+    let t_val = crate::timings::phase("llvm_prep_validate");
+    // `Prepared` is private-constructed and immutable; `executable.graph.validate`
+    // already ran when constructing `Prepared`.
     llvm::validate_cleanup(&executable.graph, &executable.schedule, &mut steps)?;
+    std::mem::drop(t_val);
     llvm::emit_with_entry_mode_and_contracts(
         &executable.graph,
         steps,
