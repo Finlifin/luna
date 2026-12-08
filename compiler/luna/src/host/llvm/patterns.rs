@@ -13,6 +13,15 @@ struct PendingThen {
 
 impl Emitter<'_> {
     fn accept(&mut self, condition: Value, failure: &str) -> Result<(), String> {
+        self.accept_with_prof(condition, failure, None)
+    }
+
+    fn accept_with_prof(
+        &mut self,
+        condition: Value,
+        failure: &str,
+        prof: Option<&str>,
+    ) -> Result<(), String> {
         if self.terminated {
             return Ok(());
         }
@@ -20,10 +29,17 @@ impl Emitter<'_> {
             return Err("host pattern condition is not bool".into());
         }
         let success = self.fresh();
-        self.line(format!(
-            "br i1 {}, label %{success}, label %{failure}",
-            condition.text
-        ));
+        if let Some(prof) = prof {
+            self.line(format!(
+                "br i1 {}, label %{success}, label %{failure}, {prof}",
+                condition.text
+            ));
+        } else {
+            self.line(format!(
+                "br i1 {}, label %{success}, label %{failure}",
+                condition.text
+            ));
+        }
         self.label(&success);
         Ok(())
     }
@@ -107,7 +123,12 @@ impl Emitter<'_> {
                     Ty::Bool,
                     format!("icmp eq i{tag_bits} {}, {index}", tag.text),
                 );
-                self.accept(condition, failure)?;
+                let prof = if index == 0 {
+                    Some(control::LIKELY)
+                } else {
+                    Some(control::UNLIKELY)
+                };
+                self.accept_with_prof(condition, failure, prof)?;
                 let payload = self.error_payload(value, index)?;
                 self.pattern(
                     inner,
@@ -484,6 +505,45 @@ impl Emitter<'_> {
         let value = self.expr(expression, depth)?;
         if self.terminated {
             return Ok(Value::unit());
+        }
+        // Fast path for irrefutable `let` patterns (no guard, no `else` branch):
+        // avoid emitting a dead `%failure: call void @llvm.trap(); unreachable` block
+        // that inflates IR size and falsely marks pure functions as trap-capable.
+        if guard.is_none() && otherwise.is_none() {
+            match pattern {
+                Pattern::Wild => {
+                    self.retain_pattern(source, &value, &Receipt::new())?;
+                    return Ok(Value::unit());
+                }
+                Pattern::Unit if value.ty == Ty::Unit => {
+                    self.retain_pattern(source, &value, &Receipt::new())?;
+                    return Ok(Value::unit());
+                }
+                Pattern::Binding { binding, inner }
+                    if matches!(**inner, Pattern::Wild)
+                        || (matches!(**inner, Pattern::Unit) && value.ty == Ty::Unit) =>
+                {
+                    self.bind(*binding, &value)?;
+                    let mut receipt = Receipt::new();
+                    let code = self.receipt_path(&[])?.to_string();
+                    receipt.insert(
+                        *binding,
+                        (
+                            Value {
+                                ty: Ty::Int(32, true),
+                                text: code,
+                            },
+                            Value {
+                                ty: Ty::Int(32, true),
+                                text: "0".into(),
+                            },
+                        ),
+                    );
+                    self.retain_pattern(source, &value, &receipt)?;
+                    return Ok(Value::unit());
+                }
+                _ => {}
+            }
         }
         let outer = self.locals.clone();
         let failure = self.fresh();

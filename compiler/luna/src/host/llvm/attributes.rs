@@ -3,6 +3,88 @@ use iir::{BehaviorAttributes, MemoryEffect, PointerParamAttrs};
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// User-supplied compilation hints (`^attrs.compilation.{inline_always,inline_never,cold}`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct CompilationHints {
+    pub inline_always: bool,
+    pub inline_never: bool,
+    pub cold: bool,
+}
+
+impl CompilationHints {
+    /// Format explicit LLVM function attribute tokens for user hints + automatic coldness.
+    /// Guarantees LLVM verifier soundness by never emitting both `alwaysinline` and `noinline`.
+    pub(super) fn format_inline_and_cold(&self, auto_cold: bool) -> String {
+        let mut tokens: Vec<&'static str> = Vec::new();
+        let is_cold = self.cold || auto_cold;
+        if is_cold {
+            tokens.push("cold");
+        }
+        if self.inline_always && !self.inline_never {
+            tokens.push("alwaysinline");
+        } else if self.inline_never || is_cold {
+            tokens.push("noinline");
+        }
+        if tokens.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", tokens.join(" "))
+        }
+    }
+}
+
+/// Inspect completed `__flurry_inline_always`, `__flurry_inline_never`, and `__flurry_cold`
+/// definition attributes directly from `DefinitionAttributes::lookup`.
+pub(super) fn query_compilation_hints(
+    attributes: &nir::program::DefinitionAttributes,
+    id: nir::DeclarationId,
+    fuel: &mut usize,
+) -> Result<CompilationHints, String> {
+    let mut hints = CompilationHints::default();
+    if attributes.is_empty() {
+        return Ok(hints);
+    }
+    let object = attributes
+        .lookup(id)
+        .map_err(|_| "compilation hint metadata is not available".to_owned())?;
+    let Some(nir::Term::NominalValue { fields, .. }) = object else {
+        return Ok(hints);
+    };
+    *fuel = fuel
+        .checked_sub(fields.len())
+        .ok_or_else(|| "compilation hint metadata budget exhausted".to_owned())?;
+    let mut seen_always = false;
+    let mut seen_never = false;
+    let mut seen_cold = false;
+    for entry in fields.iter().rev() {
+        let Some((Some(key), _, value)) = nir::objects::entry_parts(entry) else {
+            continue;
+        };
+        match key {
+            "__flurry_inline_always" if !seen_always => {
+                seen_always = true;
+                if let nir::Term::Bool(v) = value {
+                    hints.inline_always = *v;
+                }
+            }
+            "__flurry_inline_never" if !seen_never => {
+                seen_never = true;
+                if let nir::Term::Bool(v) = value {
+                    hints.inline_never = *v;
+                }
+            }
+            "__flurry_cold" if !seen_cold => {
+                seen_cold = true;
+                if let nir::Term::Bool(v) = value {
+                    hints.cold = *v;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(hints)
+}
+
 /// Structured machine-IR side-effect flags recorded directly during LLVM emission.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct EmittedBodyEffects {
@@ -246,6 +328,52 @@ mod tests {
             }
             .to_string(),
             "(emitted-body-effects (trap-or-unwind true) (volatile false) (external-or-indirect-call false))"
+        );
+    }
+
+    #[test]
+    fn compilation_hints_format_without_contradictory_inline_attrs() {
+        assert_eq!(CompilationHints::default().format_inline_and_cold(false), "");
+        assert_eq!(
+            CompilationHints::default().format_inline_and_cold(true),
+            " cold noinline"
+        );
+        assert_eq!(
+            CompilationHints {
+                inline_always: true,
+                inline_never: false,
+                cold: false,
+            }
+            .format_inline_and_cold(false),
+            " alwaysinline"
+        );
+        assert_eq!(
+            CompilationHints {
+                inline_always: false,
+                inline_never: true,
+                cold: false,
+            }
+            .format_inline_and_cold(false),
+            " noinline"
+        );
+        assert_eq!(
+            CompilationHints {
+                inline_always: false,
+                inline_never: false,
+                cold: true,
+            }
+            .format_inline_and_cold(false),
+            " cold noinline"
+        );
+        // Never emit both `alwaysinline` and `noinline` even when `cold` is combined with `inline_always`.
+        assert_eq!(
+            CompilationHints {
+                inline_always: true,
+                inline_never: false,
+                cold: true,
+            }
+            .format_inline_and_cold(true),
+            " cold alwaysinline"
         );
     }
 }

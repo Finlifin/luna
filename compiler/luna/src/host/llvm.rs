@@ -1263,6 +1263,8 @@ struct Emitter<'a> {
     lambdas: &'a BTreeMap<usize, usize>,
     template_identities: &'a callables::TemplateIdentities<'a>,
     locals: BTreeMap<LocalId, Slot>,
+    ssa_eligible: BTreeSet<LocalId>,
+    ssa_locals: BTreeMap<LocalId, Value>,
     live: BTreeMap<(LocalId, Vec<usize>), Slot>,
     temporaries: BTreeMap<(u32, u32), Slot>,
     temporary_live: BTreeMap<(u32, u32), Slot>,
@@ -1274,6 +1276,9 @@ struct Emitter<'a> {
     prologue: String,
     body: String,
     emitted_effects: attributes::EmittedBodyEffects,
+    has_control_escape: bool,
+    use_fastcc_scalar: bool,
+    scalar_promoted: Option<&'a BTreeSet<usize>>,
     target_triple: Option<Option<String>>,
     declarations: &'a mut BTreeSet<String>,
     text_constants: &'a mut strings::TextConstants,
@@ -1621,6 +1626,10 @@ impl Emitter<'_> {
     }
 
     fn bind(&mut self, id: LocalId, value: &Value) -> Result<(), String> {
+        if self.ssa_eligible.contains(&id) {
+            self.ssa_locals.insert(id, value.clone());
+            return Ok(());
+        }
         let slot = self.slot(value.ty.clone());
         self.store(&slot, value)?;
         self.locals.insert(id, slot);
@@ -1676,8 +1685,9 @@ impl Emitter<'_> {
         let good = self.fresh();
         let bad = self.fresh();
         self.line(format!(
-            "br i1 {}, label %{good}, label %{bad}",
-            condition.text
+            "br i1 {}, label %{good}, label %{bad}, {}",
+            condition.text,
+            control::LIKELY
         ));
         self.label(&bad);
         if let Some(source) = predicate {
@@ -1847,6 +1857,7 @@ impl Emitter<'_> {
             condition.text
         ));
         let outer = self.locals.clone();
+        let outer_ssa = self.ssa_locals.clone();
         self.label(&left);
         let v = self.expr_with_effects(yes, depth, selected)?;
         let a = !self.terminated;
@@ -1855,6 +1866,7 @@ impl Emitter<'_> {
             self.branch(&end);
         }
         self.locals = outer.clone();
+        self.ssa_locals = outer_ssa.clone();
         self.label(&right);
         let v = if let Some(no) = no {
             self.expr_with_effects(no, depth, selected)?
@@ -1867,6 +1879,7 @@ impl Emitter<'_> {
             self.branch(&end);
         }
         self.locals = outer;
+        self.ssa_locals = outer_ssa;
         if !a && !b {
             return Ok(Value::unit());
         }
@@ -2268,6 +2281,7 @@ impl Emitter<'_> {
             unreachable!()
         };
         let saved = self.locals.clone();
+        let saved_ssa = self.ssa_locals.clone();
         for statement in statements {
             self.expr(statement, depth)?;
         }
@@ -2280,6 +2294,7 @@ impl Emitter<'_> {
             self.cleanup_boundary(expr.source, iir::cleanup::Boundary::ScopeEnd)?;
         }
         self.locals = saved;
+        self.ssa_locals = saved_ssa;
         Ok(value)
     }
 
@@ -2460,20 +2475,38 @@ impl Emitter<'_> {
             return Err("host callee has no concrete function signature".into());
         };
         let mut values = vec![None; parameters.len()];
-        let caller = self.locals.clone();
+        let has_defaults = arguments.iter().any(|argument| argument.is_default);
+        let caller = has_defaults.then(|| self.locals.clone());
+        let caller_ssa = has_defaults.then(|| self.ssa_locals.clone());
         let mut frame = BTreeMap::new();
         for argument in arguments {
-            self.locals = caller.clone();
-            if argument.is_default {
-                self.locals.extend(frame.clone());
+            if let Some(caller_locals) = caller.as_ref() {
+                self.locals = caller_locals.clone();
+                if argument.is_default {
+                    self.locals.extend(frame.clone());
+                    self.ssa_locals.clear();
+                } else if let Some(saved_ssa) = caller_ssa.as_ref() {
+                    self.ssa_locals = saved_ssa.clone();
+                }
             }
             let value = if argument.is_default {
-                self.eval_default(expr.source, argument, frame.clone(), caller.clone(), depth)?
+                self.eval_default(
+                    expr.source,
+                    argument,
+                    frame.clone(),
+                    caller.clone().unwrap_or_default(),
+                    depth,
+                )?
             } else {
                 self.expr(&argument.value, depth)?
             };
             if self.terminated {
-                self.locals = caller;
+                if let Some(caller_locals) = caller {
+                    self.locals = caller_locals;
+                }
+                if let Some(saved_ssa) = caller_ssa {
+                    self.ssa_locals = saved_ssa;
+                }
                 return Ok(Value::unit());
             }
             self.retain_prepared_field(
@@ -2488,14 +2521,21 @@ impl Emitter<'_> {
             if cell.is_some() {
                 return Err("host duplicate call slot".into());
             }
-            if let Some(binding) = parameter_bindings.get(argument.parameter) {
+            if has_defaults
+                && let Some(binding) = parameter_bindings.get(argument.parameter)
+            {
                 let slot = self.slot(value.ty.clone());
                 self.store(&slot, &value)?;
                 frame.insert(*binding, slot);
             }
             *cell = Some(value);
         }
-        self.locals = caller;
+        if let Some(caller_locals) = caller {
+            self.locals = caller_locals;
+        }
+        if let Some(saved_ssa) = caller_ssa {
+            self.ssa_locals = saved_ssa;
+        }
         let mut env_values = Vec::with_capacity(env_arguments.len());
         for env_arg in env_arguments {
             let value = self.expr(env_arg, depth)?;
@@ -3154,6 +3194,11 @@ impl Emitter<'_> {
                 self.literal(literal, ty)
             }
             K::Local(id) => {
+                if let Some(value) = self.ssa_locals.get(id).cloned()
+                    && !self.is_volatile_type(&expr.ty)
+                {
+                    return Ok(value);
+                }
                 let mut slot = self
                     .locals
                     .get(id)
@@ -3501,6 +3546,9 @@ impl Emitter<'_> {
         }
         match &place.kind {
             K::Local(binding) => {
+                if let Some(value) = self.ssa_locals.get(binding) {
+                    return Ok(Some(value.clone()));
+                }
                 let Some(slot) = self.locals.get(binding).cloned() else {
                     return Ok(None);
                 };
@@ -4623,12 +4671,86 @@ fn emit_graph_unit(
     }
     // Addresses are only lookup keys during this invocation. Symbol numbers follow
     // deterministic traversal order, never pointer ordering or allocation addresses.
+    let optimize_inlining = emit_options.optimization != crate::host::OptimizationLevel::O0;
+    let use_fastcc_scalar = optimize_inlining;
+
+    // Compute bottom-up post-order over `graph.functions` when optimizing so
+    // leaf/callee functions are emitted and promoted to control-free scalar ABI
+    // before their callers.
+    let fn_order: Vec<usize> = if optimize_inlining && graph.functions.len() > 1 {
+        let mut decl_to_indices: BTreeMap<nir::DeclarationId, Vec<usize>> = BTreeMap::new();
+        for (idx, inst) in graph.functions.iter().enumerate() {
+            decl_to_indices
+                .entry(inst.function.declaration)
+                .or_default()
+                .push(idx);
+        }
+        let mut edges: Vec<Vec<usize>> = vec![Vec::new(); graph.functions.len()];
+        for (idx, inst) in graph.functions.iter().enumerate() {
+            let mut seen_decls: BTreeSet<nir::DeclarationId> = BTreeSet::new();
+            let mut walk_fuel = 100_000usize;
+            let _ = nir::visit::expressions(&inst.function, &mut walk_fuel, |node, _| {
+                match &node.kind {
+                    K::Function(decl)
+                    | K::FunctionInstance {
+                        declaration: decl, ..
+                    } => {
+                        if seen_decls.insert(*decl)
+                            && let Some(targets) = decl_to_indices.get(decl)
+                        {
+                            edges[idx].extend(targets.iter().copied());
+                        }
+                    }
+                    K::TraitMethod { member, .. } => {
+                        if seen_decls.insert(*member)
+                            && let Some(targets) = decl_to_indices.get(member)
+                        {
+                            edges[idx].extend(targets.iter().copied());
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            });
+        }
+        let n = graph.functions.len();
+        let mut state = vec![0u8; n];
+        let mut order = Vec::with_capacity(n);
+        for start in 0..n {
+            if state[start] != 0 {
+                continue;
+            }
+            let mut dfs: Vec<(usize, usize)> = vec![(start, 0)];
+            state[start] = 1;
+            while let Some((v, ei)) = dfs.last_mut() {
+                let v = *v;
+                if *ei < edges[v].len() {
+                    let w = edges[v][*ei];
+                    *ei += 1;
+                    if state[w] == 0 {
+                        state[w] = 1;
+                        dfs.push((w, 0));
+                    }
+                } else {
+                    state[v] = 2;
+                    order.push(v);
+                    dfs.pop();
+                }
+            }
+        }
+        order
+    } else {
+        (0..graph.functions.len()).collect()
+    };
+
     let mut bodies = Vec::with_capacity(graph.functions.len() + closure_nodes.len());
-    for (index, instance) in graph.functions.iter().enumerate() {
+    for index in fn_order {
+        let instance = &graph.functions[index];
         let f = &instance.function;
         let owner_package = f.declaration.package;
         bodies.push((
             format!("flurry_{symbol_prefix}{index}"),
+            Some(index),
             &f.signature,
             f.parameters.as_slice(),
             &f.body,
@@ -4646,6 +4768,7 @@ fn emit_graph_unit(
                 }
                 bodies.push((
                     format!("flurry_{symbol_prefix}{index}_scope_{scope_index}"),
+                    None,
                     &f.signature,
                     f.parameters.as_slice(),
                     &f.body,
@@ -4666,6 +4789,7 @@ fn emit_graph_unit(
         };
         bodies.push((
             format!("flurry_{symbol_prefix}lambda_{index}"),
+            None,
             node.ty.callable_signature(),
             parameters.as_slice(),
             body.as_ref(),
@@ -4678,6 +4802,7 @@ fn emit_graph_unit(
             for (scope_index, scope) in closures::schedules_for(graph, schedule, node, fuel)? {
                 bodies.push((
                     format!("flurry_{symbol_prefix}lambda_{index}_scope_{scope_index}"),
+                    None,
                     node.ty.callable_signature(),
                     parameters.as_slice(),
                     body.as_ref(),
@@ -4698,6 +4823,302 @@ fn emit_graph_unit(
         behavior: Option<iir::BehaviorAttributes>,
         effects: attributes::EmittedBodyEffects,
         has_simd_array_abi: bool,
+        is_scalar: bool,
+        never_returns: bool,
+        compilation_hints: attributes::CompilationHints,
+    }
+    struct DeferredScalarWrapper {
+        symbol: String,
+        wrapper_result: String,
+        result_ty: Ty,
+        arguments: String,
+        thunk_inline: &'static str,
+    }
+    fn compute_ssa_eligible(
+        graph: &iir::Package,
+        body: &Expr,
+        metadata: Option<&Function>,
+        bindings: &[LocalId],
+        parameters: &[nir::Parameter],
+        cleanup: Option<&iir::cleanup::FunctionSchedule>,
+        allow_params: bool,
+        fuel: &mut usize,
+    ) -> BTreeSet<LocalId> {
+        let mut bound_once: BTreeSet<LocalId> = BTreeSet::new();
+        let mut bound_multi: BTreeSet<LocalId> = BTreeSet::new();
+        let mut needs_slot: BTreeSet<LocalId> = BTreeSet::new();
+
+        for (id, param) in bindings.iter().zip(parameters) {
+            if !bound_once.insert(*id) {
+                bound_multi.insert(*id);
+            }
+            if !allow_params || graph.type_is_volatile(&param.ty, fuel) {
+                needs_slot.insert(*id);
+            }
+        }
+        if let Some(f) = metadata {
+            for env in &f.env_parameters {
+                if !bound_once.insert(env.binding) {
+                    bound_multi.insert(env.binding);
+                }
+                if !allow_params || graph.type_is_volatile(&env.ty, fuel) {
+                    needs_slot.insert(env.binding);
+                }
+            }
+            for snap in &f.entry_snapshots {
+                needs_slot.insert(snap.parameter);
+                needs_slot.insert(snap.binding);
+            }
+        }
+
+        fn mark_all_locals_in_expr(expr: &Expr, needs_slot: &mut BTreeSet<LocalId>) {
+            let mut b = 100_000usize;
+            let _ = nir::visit::expression(expr, &mut b, |n, _| {
+                if let K::Local(id) = n.kind {
+                    needs_slot.insert(id);
+                }
+                Ok(())
+            });
+        }
+
+        if let Some(sched) = cleanup {
+            // Note: `sched.copies` is static verification proof metadata, and `sched.transfers`
+            // only calls `set_live` which is a no-op unless the binding is in `sched.sites`
+            // (`Target::Local`). Only `pattern_transfers`, `pattern_orders`, and `sites`
+            // actually require stack slots in `self.locals`.
+            for t in &sched.pattern_transfers {
+                needs_slot.insert(t.binding);
+            }
+            for order in &sched.pattern_orders {
+                for alt in &order.alternatives {
+                    for &id in alt {
+                        needs_slot.insert(id);
+                    }
+                }
+            }
+            fn mark_step_envs(
+                steps: &[iir::cleanup::Step],
+                needs_slot: &mut BTreeSet<LocalId>,
+            ) {
+                for step in steps {
+                    match step {
+                        iir::cleanup::Step::Select { cases } => {
+                            for case in cases {
+                                mark_step_envs(&case.steps, needs_slot);
+                            }
+                        }
+                        iir::cleanup::Step::IfConstructed { steps, .. } => {
+                            mark_step_envs(steps, needs_slot);
+                        }
+                        iir::cleanup::Step::Switch { branches, .. } => {
+                            for b in branches {
+                                mark_step_envs(b, needs_slot);
+                            }
+                        }
+                        iir::cleanup::Step::Invoke { env_arguments, .. } => {
+                            for env_arg in env_arguments {
+                                mark_all_locals_in_expr(env_arg, needs_slot);
+                            }
+                        }
+                        iir::cleanup::Step::Release { .. }
+                        | iir::cleanup::Step::DropTraitObject { .. } => {}
+                    }
+                }
+            }
+            fn steps_have_drop(steps: &[iir::cleanup::Step]) -> bool {
+                steps.iter().any(|step| match step {
+                    iir::cleanup::Step::Invoke { .. }
+                    | iir::cleanup::Step::DropTraitObject { .. } => true,
+                    iir::cleanup::Step::IfConstructed { steps, .. } => steps_have_drop(steps),
+                    iir::cleanup::Step::Switch { branches, .. } => {
+                        branches.iter().any(|b| steps_have_drop(b))
+                    }
+                    iir::cleanup::Step::Select { cases } => {
+                        cases.iter().any(|c| steps_have_drop(&c.steps))
+                    }
+                    iir::cleanup::Step::Release { .. } => false,
+                })
+            }
+            for site in &sched.sites {
+                for action in &site.actions {
+                    if let iir::cleanup::Target::Local { binding, .. } = &action.target
+                        && steps_have_drop(&action.program.steps)
+                    {
+                        needs_slot.insert(*binding);
+                    }
+                    mark_step_envs(&action.program.steps, &mut needs_slot);
+                }
+            }
+            for discard in &sched.discards {
+                mark_step_envs(&discard.program.steps, &mut needs_slot);
+            }
+        }
+
+        fn mark_pattern(pat: &nir::program::Pattern, needs_slot: &mut BTreeSet<LocalId>) {
+            use nir::program::Pattern as Pat;
+            match pat {
+                Pat::Binding { binding, inner } | Pat::Observe { binding, inner } => {
+                    needs_slot.insert(*binding);
+                    mark_pattern(inner, needs_slot);
+                }
+                Pat::CodeEvidence { outputs } => {
+                    for (id, _) in outputs {
+                        needs_slot.insert(*id);
+                    }
+                }
+                Pat::Tuple(items)
+                | Pat::TypeTuple(items)
+                | Pat::Or(items)
+                | Pat::NominalType { fields: items, .. }
+                | Pat::AnonymousRecord { fields: items, .. }
+                | Pat::Record { fields: items, .. }
+                | Pat::Variant { fields: items, .. }
+                | Pat::NormalForm {
+                    arguments: items, ..
+                } => {
+                    for p in items {
+                        mark_pattern(p, needs_slot);
+                    }
+                }
+                Pat::OptionalPresent(inner) | Pat::ErrorResult { inner, .. } => {
+                    mark_pattern(inner, needs_slot);
+                }
+                Pat::Then { first, next, .. } => {
+                    mark_pattern(first, needs_slot);
+                    mark_pattern(next, needs_slot);
+                }
+                Pat::Guard { pattern, .. } => mark_pattern(pattern, needs_slot),
+                Pat::Remap { pattern, bindings } => {
+                    for (from, to) in bindings {
+                        needs_slot.insert(*from);
+                        needs_slot.insert(*to);
+                    }
+                    mark_pattern(pattern, needs_slot);
+                }
+                Pat::Wild | Pat::Unit | Pat::Literal(_) | Pat::OptionalAbsent => {}
+            }
+        }
+
+        let mut bail = false;
+        let mut walk_root = |root_expr: &Expr| {
+            let mut walk_fuel = 200_000usize;
+            if nir::visit::expression(root_expr, &mut walk_fuel, |node, _| {
+                match &node.kind {
+                    K::Closure { .. }
+                    | K::EffectHandle { .. }
+                    | K::EffectComputation { .. }
+                    | K::EffectRun { .. }
+                    | K::EffectRequest { .. }
+                    | K::EffectResume(_) => {
+                        bail = true;
+                    }
+                    K::Local(id) => {
+                        if graph.type_is_volatile(&node.ty, fuel) {
+                            needs_slot.insert(*id);
+                        }
+                    }
+                    K::Let { binding, value } => {
+                        if !bound_once.insert(*binding) {
+                            bound_multi.insert(*binding);
+                        }
+                        if graph.type_is_volatile(&value.ty, fuel) {
+                            needs_slot.insert(*binding);
+                        }
+                    }
+                    K::AddressOf(place) => {
+                        mark_all_locals_in_expr(place, &mut needs_slot);
+                    }
+                    K::Assign { place, .. } | K::BitAssign { place, .. } => {
+                        needs_slot.insert(place.root);
+                    }
+                    K::Field {
+                        value,
+                        declaration,
+                        index,
+                    } => {
+                        if graph.type_is_volatile(&node.ty, fuel)
+                            || graph.type_is_volatile(&value.ty, fuel)
+                            || graph
+                                .volatile_storage
+                                .is_field_volatile(*declaration, *index)
+                        {
+                            mark_all_locals_in_expr(value, &mut needs_slot);
+                        }
+                    }
+                    K::AnonymousField { value, .. } => {
+                        if graph.type_is_volatile(&node.ty, fuel)
+                            || graph.type_is_volatile(&value.ty, fuel)
+                        {
+                            mark_all_locals_in_expr(value, &mut needs_slot);
+                        }
+                    }
+                    K::Call {
+                        arguments,
+                        parameter_bindings,
+                        ..
+                    } => {
+                        if arguments.iter().any(|a| a.is_default) {
+                            for &b in parameter_bindings {
+                                needs_slot.insert(b);
+                            }
+                            for arg in arguments {
+                                if arg.is_default {
+                                    mark_all_locals_in_expr(&arg.value, &mut needs_slot);
+                                }
+                            }
+                        }
+                    }
+                    K::LetPattern {
+                        pattern,
+                        value,
+                        guard,
+                        otherwise,
+                    } => {
+                        if guard.is_none()
+                            && otherwise.is_none()
+                            && let nir::program::Pattern::Binding { binding, inner } = pattern
+                            && matches!(
+                                **inner,
+                                nir::program::Pattern::Wild | nir::program::Pattern::Unit
+                            )
+                        {
+                            if !bound_once.insert(*binding) {
+                                bound_multi.insert(*binding);
+                            }
+                            if graph.type_is_volatile(&value.ty, fuel) {
+                                needs_slot.insert(*binding);
+                            }
+                        } else {
+                            mark_pattern(pattern, &mut needs_slot);
+                        }
+                    }
+                    K::Match { arms, .. } => {
+                        for arm in arms {
+                            mark_pattern(&arm.pattern, &mut needs_slot);
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })
+            .is_err()
+            {
+                bail = true;
+            }
+        };
+        if let Some(f) = metadata {
+            for pre in &f.preconditions {
+                walk_root(pre);
+            }
+        }
+        walk_root(body);
+        if bail {
+            return BTreeSet::new();
+        }
+        bound_once
+            .into_iter()
+            .filter(|id| !bound_multi.contains(id) && !needs_slot.contains(id))
+            .collect()
     }
     fn is_simd_scalar_elem(ty: &Ty) -> bool {
         matches!(
@@ -4794,8 +5215,19 @@ fn emit_graph_unit(
         recursive
     }
     let mut emitted_bodies = Vec::with_capacity(bodies.len());
-    for (symbol, signature, bindings, body, instance_opt, closure, closure_scope, owner_package) in
-        bodies
+    let mut deferred_wrappers: Vec<DeferredScalarWrapper> = Vec::new();
+    let mut scalar_promoted: BTreeSet<usize> = BTreeSet::new();
+    for (
+        symbol,
+        primary_fn_index,
+        signature,
+        bindings,
+        body,
+        instance_opt,
+        closure,
+        closure_scope,
+        owner_package,
+    ) in bodies
     {
         let metadata = instance_opt.map(|inst| &inst.function);
         let Term::Function { parameters, result } = signature else {
@@ -4807,271 +5239,362 @@ fn emit_graph_unit(
         if bindings.len() != parameters.len() {
             return Err("host parameter frame mismatch".into());
         }
-        let fast = checked && instance_opt.is_some_and(control::scalar);
-        let mut e = Emitter {
-            graph,
-            cleanup: if let (Some(instance), Some(schedule)) = (instance_opt, schedule) {
-                if let Some(scope) = closure_scope {
-                    Some(scope)
-                } else {
-                    let scopes = cleanup::schedules_for(schedule, &instance.key, fuel)?;
-                    cleanup::canonical_scope(&scopes).map(|(_, scope)| scope)
-                }
-            } else if let (Some(node), Some(schedule)) = (closure, schedule) {
-                if let Some(scope) = closure_scope {
-                    Some(scope)
-                } else {
-                    closures::schedules_for(graph, schedule, node, fuel)?
-                        .first()
-                        .map(|(_, scope)| *scope)
-                }
-            } else {
-                None
-            },
-            schedules: schedule,
-            resource_unwinds: vec![],
-            checked,
-            function: metadata,
-            function_instance: instance_opt,
-            symbol_prefix,
-            closure_body: closure.map(|_| body.source),
-            failure_result: (checked && !fast).then(|| result.clone()),
-            effects: vec![],
-            effect_resume: None,
-            capturing_resume: None,
-            native_return: None,
-            loop_destinations: Default::default(),
-            outlined_return: None,
-            outlined_loops: BTreeMap::new(),
-            outlined_outer_locals: BTreeSet::new(),
-            lambdas: &lambdas,
-            template_identities: &template_identities,
-            locals: BTreeMap::new(),
-            live: BTreeMap::new(),
-            temporaries: BTreeMap::new(),
-            temporary_live: BTreeMap::new(),
-            prepared: BTreeMap::new(),
-            receipt_paths: vec![],
-            pattern_orders: BTreeMap::new(),
-            temporary_fields: BTreeMap::new(),
-            loops: BTreeMap::new(),
-            prologue: String::with_capacity(128),
-            body: String::with_capacity(512),
-            emitted_effects: attributes::EmittedBodyEffects::default(),
-            target_triple: resolved_target_triple.clone(),
-            declarations: &mut declarations,
-            text_constants: &mut text_constants,
-            attr_table: Some(attr_table),
-            bitvec_cache: if emit_options.optimization == crate::host::OptimizationLevel::O0 {
-                None
-            } else {
-                Some(bitvec_cache)
-            },
-            safety_contracts,
-            emit_assumes: emit_options.emit_assumes_for_package(owner_package),
-            serial: 0,
-            terminated: false,
-            fuel,
+        let compilation_hints = if let Some(inst) = instance_opt {
+            attributes::query_compilation_hints(
+                definition_attributes,
+                inst.function.declaration,
+                fuel,
+            )?
+        } else {
+            attributes::CompilationHints::default()
         };
-        // Every emitted checked named body needs its acquired resource frame.
-        // Context-dependent functions may be materialized by taking their
-        // address without ever acquiring a call-specific cleanup schedule.
-        // Missing evidence is not an empty (resource-free) cleanup program.
-        if checked && metadata.is_some() && e.cleanup.is_none() {
+        let cleanup_scope = if let (Some(instance), Some(schedule)) = (instance_opt, schedule) {
+            if let Some(scope) = closure_scope {
+                Some(scope)
+            } else {
+                let scopes = cleanup::schedules_for(schedule, &instance.key, fuel)?;
+                cleanup::canonical_scope(&scopes).map(|(_, scope)| scope)
+            }
+        } else if let (Some(node), Some(schedule)) = (closure, schedule) {
+            if let Some(scope) = closure_scope {
+                Some(scope)
+            } else {
+                closures::schedules_for(graph, schedule, node, fuel)?
+                    .first()
+                    .map(|(_, scope)| *scope)
+            }
+        } else {
+            None
+        };
+        if checked && metadata.is_some() && cleanup_scope.is_none() {
             return Err(format!(
                 "host checked body {symbol} has no acquired cleanup schedule"
             ));
         }
-        if checked {
-            let destinations = effects::control_destinations(body, e.fuel)?;
-            e.loop_destinations = destinations.loops;
-            if destinations.returns {
-                let token = e.control_token();
-                let value = e.slot(result.clone());
-                e.native_return = Some(effects::ReturnStorage { token, value });
-            }
-        }
-        let mut has_simd_array_abi = ty_contains_simd_array(&result);
-        let mut raw_inputs: Vec<(String, Option<usize>)> = Vec::new();
-        let mut extra_inputs = Vec::new();
-        if let Some(node) = closure {
-            e.bind_environment(node, &mut extra_inputs)?;
-            for item in extra_inputs.drain(..) {
-                raw_inputs.push((item, None));
-            }
-        }
-        for (i, (id, p)) in bindings.iter().zip(parameters).enumerate() {
-            if p.sort != Sort::Runtime {
-                return Err("host function retains staged inputs".into());
-            }
-            let ty = repr(graph, &p.ty, checked)?;
-            has_simd_array_abi |= ty_contains_simd_array(&ty);
-            if ty != Ty::Unit {
-                raw_inputs.push((
-                    format!("{} %arg{i}", ty.llvm()),
-                    (metadata.is_some() && ty == Ty::Pointer).then_some(i),
-                ));
-            }
-            e.bind(
-                *id,
-                &Value {
-                    ty,
-                    text: format!("%arg{i}"),
+        let ssa_eligible = if optimize_inlining && closure.is_none() && effect_row.is_empty() {
+            compute_ssa_eligible(
+                graph,
+                body,
+                metadata,
+                bindings,
+                parameters,
+                cleanup_scope,
+                optimize_inlining,
+                fuel,
+            )
+        } else {
+            BTreeSet::new()
+        };
+
+        let mut fast = checked
+            && (instance_opt.is_some_and(control::scalar)
+                || primary_fn_index.is_some_and(|idx| scalar_promoted.contains(&idx)));
+
+        let mut emit_body_once = |fast_mode: bool| -> Result<
+            (
+                Vec<(String, Option<usize>)>,
+                String,
+                String,
+                attributes::EmittedBodyEffects,
+                bool,
+                bool,
+                Option<Option<String>>,
+            ),
+            String,
+        > {
+            let mut e = Emitter {
+                graph,
+                cleanup: cleanup_scope,
+                schedules: schedule,
+                resource_unwinds: vec![],
+                checked,
+                function: metadata,
+                function_instance: instance_opt,
+                symbol_prefix,
+                closure_body: closure.map(|_| body.source),
+                failure_result: (checked && !fast_mode).then(|| result.clone()),
+                effects: vec![],
+                effect_resume: None,
+                capturing_resume: None,
+                native_return: None,
+                loop_destinations: Default::default(),
+                outlined_return: None,
+                outlined_loops: BTreeMap::new(),
+                outlined_outer_locals: BTreeSet::new(),
+                lambdas: &lambdas,
+                template_identities: &template_identities,
+                locals: BTreeMap::new(),
+                ssa_eligible: ssa_eligible.clone(),
+                ssa_locals: BTreeMap::new(),
+                live: BTreeMap::new(),
+                temporaries: BTreeMap::new(),
+                temporary_live: BTreeMap::new(),
+                prepared: BTreeMap::new(),
+                receipt_paths: vec![],
+                pattern_orders: BTreeMap::new(),
+                temporary_fields: BTreeMap::new(),
+                loops: BTreeMap::new(),
+                prologue: String::with_capacity(128),
+                body: String::with_capacity(512),
+                emitted_effects: attributes::EmittedBodyEffects::default(),
+                has_control_escape: false,
+                use_fastcc_scalar,
+                scalar_promoted: if optimize_inlining {
+                    Some(&scalar_promoted)
+                } else {
+                    None
                 },
-            )?;
-        }
-        if let Some(f) = metadata {
-            for (i, env) in f.env_parameters.iter().enumerate() {
-                let ty = repr(graph, &env.ty, checked)?;
+                target_triple: resolved_target_triple.clone(),
+                declarations: &mut declarations,
+                text_constants: &mut text_constants,
+                attr_table: Some(attr_table),
+                bitvec_cache: if emit_options.optimization == crate::host::OptimizationLevel::O0 {
+                    None
+                } else {
+                    Some(bitvec_cache)
+                },
+                safety_contracts,
+                emit_assumes: emit_options.emit_assumes_for_package(owner_package),
+                serial: 0,
+                terminated: false,
+                fuel,
+            };
+            if checked {
+                let destinations = effects::control_destinations(body, e.fuel)?;
+                e.loop_destinations = destinations.loops;
+                if destinations.returns {
+                    let token = e.control_token();
+                    let value = e.slot(result.clone());
+                    e.native_return = Some(effects::ReturnStorage { token, value });
+                }
+            }
+            let mut has_simd_array_abi = ty_contains_simd_array(&result);
+            let mut raw_inputs: Vec<(String, Option<usize>)> = Vec::new();
+            let mut extra_inputs = Vec::new();
+            if let Some(node) = closure {
+                e.bind_environment(node, &mut extra_inputs)?;
+                for item in extra_inputs.drain(..) {
+                    raw_inputs.push((item, None));
+                }
+            }
+            for (i, (id, p)) in bindings.iter().zip(parameters).enumerate() {
+                if p.sort != Sort::Runtime {
+                    return Err("host function retains staged inputs".into());
+                }
+                let ty = repr(graph, &p.ty, checked)?;
                 has_simd_array_abi |= ty_contains_simd_array(&ty);
                 if ty != Ty::Unit {
                     raw_inputs.push((
-                        format!("{} %env{i}", ty.llvm()),
-                        (ty == Ty::Pointer).then_some(parameters.len() + i),
+                        format!("{} %arg{i}", ty.llvm()),
+                        (metadata.is_some() && ty == Ty::Pointer).then_some(i),
                     ));
                 }
                 e.bind(
-                    env.binding,
+                    *id,
                     &Value {
                         ty,
-                        text: format!("%env{i}"),
+                        text: format!("%arg{i}"),
                     },
                 )?;
             }
-        } else if let Some(node) = closure {
-            let closure_envs = graph.closure_runtime_env_parameters(&node.ty)?;
-            for (i, env) in closure_envs.iter().enumerate() {
-                let ty = repr(graph, &env.ty, checked)?;
-                has_simd_array_abi |= ty_contains_simd_array(&ty);
-                if ty != Ty::Unit {
-                    raw_inputs.push((format!("{} %env{i}", ty.llvm()), None));
-                }
-                e.bind(
-                    env.binding,
-                    &Value {
-                        ty,
-                        text: format!("%env{i}"),
-                    },
-                )?;
-            }
-        }
-        if let (Some(_), Some(scope), Some(schedule)) = (closure, closure_scope, schedule) {
-            let ext_envs =
-                closures::scope_external_cleanup_env_slots(graph, schedule, scope, e.fuel)?;
-            for (i, (binding, term)) in ext_envs.into_iter().enumerate() {
-                let ty = repr(graph, &term, checked)?;
-                let align = matches!(ty, Ty::PackedRecord(_)).then_some(1);
-                raw_inputs.push((format!("ptr %ext_env{i}"), None));
-                e.locals
-                    .insert(binding, Slot::new(ty, format!("%ext_env{i}"), align));
-            }
-        }
-        e.bind_effect_parameters(&contracts, effect_row, &mut extra_inputs)?;
-        for item in extra_inputs {
-            raw_inputs.push((item, None));
-        }
-        if let Some(f) = metadata {
-            for snapshot in &f.entry_snapshots {
-                let slot = e
-                    .locals
-                    .get(&snapshot.parameter)
-                    .cloned()
-                    .ok_or("host entry snapshot target missing")?;
-                let value = e.load(&slot);
-                e.bind(snapshot.binding, &value)?;
-            }
-            for predicate in &f.preconditions {
-                if nir::program::is_spec_only_predicate(predicate, &mut 100_000).unwrap_or(false) {
-                    continue;
-                }
-                let value = e.expr(predicate, 0)?;
-                e.guard_with_diagnostic(
-                    &value,
-                    Some((predicate.source, iir::cleanup::Boundary::PredicateFailure)),
-                    Some(predicate.source),
-                )?;
-            }
-        }
-        let trap_unscoped_closure = checked
-            && closure_scope.is_none()
-            && matches!(
-                (closure, schedule),
-                (Some(node), Some(schedule))
-                    if closures::lambda_requires_external_cleanup_envs(
-                        graph, schedule, node, e.fuel
-                    )?
-            );
-        if trap_unscoped_closure {
-            e.emit_trap();
-            e.line("unreachable");
-            e.terminated = true;
-        } else {
-            let value = e.expr(body, 0)?;
-            if !e.terminated {
-                if never_returns {
-                    return Err("host Never function has a normal completion path".into());
-                }
-                if value.ty != result {
-                    return Err("host return representation mismatch".into());
-                }
-                e.ret(&value, None)?;
-            }
-        }
-        let base_behavior = instance_opt.and_then(|inst| inst.behavior.clone());
-        if let Some(inst) = instance_opt {
-            match definition_attributes
-                .effect_stack_strategy(inst.function.declaration, e.fuel)
-                .map_err(str::to_owned)?
-            {
-                Some(nir::program::EffectStackStrategy::InlineFrame) => {
-                    if e.body.contains("@flurry_cap_run_with_handlers(")
-                        || e.body.contains("@flurry_cap_run(")
-                    {
-                        return Err(format!(
-                            "function `{}` annotated with ^attrs.effects.stack_strategy(.inline_frame) cannot allocate a pooled capturing continuation stack",
-                            inst.function.name
+            if let Some(f) = metadata {
+                for (i, env) in f.env_parameters.iter().enumerate() {
+                    let ty = repr(graph, &env.ty, checked)?;
+                    has_simd_array_abi |= ty_contains_simd_array(&ty);
+                    if ty != Ty::Unit {
+                        raw_inputs.push((
+                            format!("{} %env{i}", ty.llvm()),
+                            (ty == Ty::Pointer).then_some(parameters.len() + i),
                         ));
                     }
+                    e.bind(
+                        env.binding,
+                        &Value {
+                            ty,
+                            text: format!("%env{i}"),
+                        },
+                    )?;
                 }
-                Some(nir::program::EffectStackStrategy::BoundedPool) => {
-                    if e.body.contains("@flurry_cap_run_with_handlers(") {
-                        e.body = e.body.replace(
-                            "@flurry_cap_run_with_handlers(",
-                            "@flurry_cap_run_bounded_with_handlers(",
-                        );
+            } else if let Some(node) = closure {
+                let closure_envs = graph.closure_runtime_env_parameters(&node.ty)?;
+                for (i, env) in closure_envs.iter().enumerate() {
+                    let ty = repr(graph, &env.ty, checked)?;
+                    has_simd_array_abi |= ty_contains_simd_array(&ty);
+                    if ty != Ty::Unit {
+                        raw_inputs.push((format!("{} %env{i}", ty.llvm()), None));
                     }
+                    e.bind(
+                        env.binding,
+                        &Value {
+                            ty,
+                            text: format!("%env{i}"),
+                        },
+                    )?;
                 }
-                Some(nir::program::EffectStackStrategy::GuardedPool) | None => {}
             }
+            if let (Some(_), Some(scope), Some(schedule)) = (closure, closure_scope, schedule) {
+                let ext_envs =
+                    closures::scope_external_cleanup_env_slots(graph, schedule, scope, e.fuel)?;
+                for (i, (binding, term)) in ext_envs.into_iter().enumerate() {
+                    let ty = repr(graph, &term, checked)?;
+                    let align = matches!(ty, Ty::PackedRecord(_)).then_some(1);
+                    raw_inputs.push((format!("ptr %ext_env{i}"), None));
+                    e.locals
+                        .insert(binding, Slot::new(ty, format!("%ext_env{i}"), align));
+                }
+            }
+            e.bind_effect_parameters(&contracts, effect_row, &mut extra_inputs)?;
+            for item in extra_inputs {
+                raw_inputs.push((item, None));
+            }
+            if let Some(f) = metadata {
+                for snapshot in &f.entry_snapshots {
+                    let slot = e
+                        .locals
+                        .get(&snapshot.parameter)
+                        .cloned()
+                        .ok_or("host entry snapshot target missing")?;
+                    let value = e.load(&slot);
+                    e.bind(snapshot.binding, &value)?;
+                }
+                for predicate in &f.preconditions {
+                    if nir::program::is_spec_only_predicate(predicate, &mut 100_000)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let value = e.expr(predicate, 0)?;
+                    e.guard_with_diagnostic(
+                        &value,
+                        Some((predicate.source, iir::cleanup::Boundary::PredicateFailure)),
+                        Some(predicate.source),
+                    )?;
+                }
+            }
+            let trap_unscoped_closure = checked
+                && closure_scope.is_none()
+                && matches!(
+                    (closure, schedule),
+                    (Some(node), Some(schedule))
+                        if closures::lambda_requires_external_cleanup_envs(
+                            graph, schedule, node, e.fuel
+                        )?
+                );
+            if trap_unscoped_closure {
+                e.emit_trap();
+                e.line("unreachable");
+                e.terminated = true;
+            } else {
+                let value = e.expr(body, 0)?;
+                if !e.terminated {
+                    if never_returns {
+                        return Err("host Never function has a normal completion path".into());
+                    }
+                    if value.ty != result {
+                        return Err("host return representation mismatch".into());
+                    }
+                    e.ret(&value, None)?;
+                }
+            }
+            if let Some(inst) = instance_opt {
+                match definition_attributes
+                    .effect_stack_strategy(inst.function.declaration, e.fuel)
+                    .map_err(str::to_owned)?
+                {
+                    Some(nir::program::EffectStackStrategy::InlineFrame) => {
+                        if e.body.contains("@flurry_cap_run_with_handlers(")
+                            || e.body.contains("@flurry_cap_run(")
+                        {
+                            return Err(format!(
+                                "function `{}` annotated with ^attrs.effects.stack_strategy(.inline_frame) cannot allocate a pooled capturing continuation stack",
+                                inst.function.name
+                            ));
+                        }
+                    }
+                    Some(nir::program::EffectStackStrategy::BoundedPool) => {
+                        if e.body.contains("@flurry_cap_run_with_handlers(") {
+                            e.body = e.body.replace(
+                                "@flurry_cap_run_with_handlers(",
+                                "@flurry_cap_run_bounded_with_handlers(",
+                            );
+                        }
+                    }
+                    Some(nir::program::EffectStackStrategy::GuardedPool) | None => {}
+                }
+            }
+            Ok((
+                raw_inputs,
+                e.prologue,
+                e.body,
+                e.emitted_effects,
+                e.has_control_escape,
+                has_simd_array_abi,
+                e.target_triple,
+            ))
+        };
+
+        let (
+            mut raw_inputs,
+            mut prologue,
+            mut body_ir,
+            mut emitted_effects,
+            has_control_escape,
+            mut has_simd_array_abi,
+            mut emitted_target_triple,
+        ) = emit_body_once(fast)?;
+
+        // Bottom-up machine-IR scalar promotion: if this optimized primary function
+        // never emits a non-null control escape, never calls a controlled callee, and
+        // never uses task/continuation runtime helpers, promote it to scalar ABI
+        // (raw `T` return instead of `{ T, ptr }`, eliminating sret spills and
+        // unfolded `phi { T, ptr }` checks at every direct call site).
+        if optimize_inlining
+            && checked
+            && !fast
+            && !never_returns
+            && effect_row.is_empty()
+            && !has_control_escape
+            && !body_ir.contains("@flurry_task_")
+            && !body_ir.contains("@flurry_cont_")
+            && !body_ir.contains("@flurry_cap_")
+            && let Some(fn_idx) = primary_fn_index
+        {
+            fast = true;
+            let re = emit_body_once(true)?;
+            raw_inputs = re.0;
+            prologue = re.1;
+            body_ir = re.2;
+            emitted_effects = re.3;
+            has_simd_array_abi = re.5;
+            emitted_target_triple = re.6;
+            scalar_promoted.insert(fn_idx);
         }
-        if resolved_target_triple.is_none() && e.target_triple.is_some() {
-            *resolved_target_triple = e.target_triple;
+
+        let base_behavior = instance_opt.and_then(|inst| inst.behavior.clone());
+        if resolved_target_triple.is_none() && emitted_target_triple.is_some() {
+            *resolved_target_triple = emitted_target_triple;
         }
         if checked {
             raw_inputs.push(("ptr %task".into(), None));
         }
         if fast {
-            // Stored and dynamically selected code pointers use the uniform ABI.
+            // Defer emission of the uniform-ABI wrapper thunk so unreferenced
+            // wrappers are elided before LLVM parses the module.
             let inputs: Vec<_> = raw_inputs.iter().map(|(input, _)| input.as_str()).collect();
             let arguments = inputs.join(", ");
             let wrapper_result = control::packet(&result).llvm();
-            let thunk_inline = if emit_options.optimization != crate::host::OptimizationLevel::O0 {
+            let thunk_inline = if optimize_inlining {
                 " alwaysinline"
             } else {
                 ""
             };
-            if result == Ty::Unit {
-                let _ = write!(
-                    &mut functions,
-                    "define internal {wrapper_result} @{symbol}({arguments}){thunk_inline} {{\nentry:\n  call void @{symbol}_scalar({arguments})\n  ret {wrapper_result} zeroinitializer\n}}\n\n"
-                );
-            } else {
-                let ty = result.llvm();
-                let _ = write!(
-                    &mut functions,
-                    "define internal {wrapper_result} @{symbol}({arguments}){thunk_inline} {{\nentry:\n  %value = call {ty} @{symbol}_scalar({arguments})\n  %result = insertvalue {wrapper_result} zeroinitializer, {ty} %value, 0\n  ret {wrapper_result} %result\n}}\n\n"
-                );
-            }
+            deferred_wrappers.push(DeferredScalarWrapper {
+                symbol: symbol.clone(),
+                wrapper_result,
+                result_ty: result.clone(),
+                arguments,
+                thunk_inline,
+            });
         }
         emitted_bodies.push(EmittedBody {
             symbol: if fast {
@@ -5085,11 +5608,14 @@ fn emit_graph_unit(
                 result.llvm()
             },
             inputs: raw_inputs,
-            prologue: e.prologue,
-            body: e.body,
+            prologue,
+            body: body_ir,
             behavior: base_behavior,
-            effects: e.emitted_effects,
+            effects: emitted_effects,
             has_simd_array_abi,
+            is_scalar: fast,
+            never_returns,
+            compilation_hints,
         });
     }
     // Layer 2 machine-IR soundness pass: strip unsafe attrs on any body or transitive
@@ -5172,7 +5698,6 @@ fn emit_graph_unit(
             break;
         }
     }
-    let optimize_inlining = emit_options.optimization != crate::host::OptimizationLevel::O0;
     for (i, b) in emitted_bodies.into_iter().enumerate() {
         let rendered_inputs: Vec<String> = b
             .inputs
@@ -5191,32 +5716,63 @@ fn emit_graph_unit(
                 }
             })
             .collect();
-        let inline_attr = if optimize_inlining && !is_recursive[i] {
-            let body_lines = b.body.bytes().filter(|&c| c == b'\n').count();
+        let has_normal_ret = b.body.lines().any(|line| {
+            let t = line.trim();
+            t.starts_with("ret ")
+                && !t.contains("inttoptr (i32 1 to ptr)")
+                && !t.contains("inttoptr (i32 2 to ptr)")
+        });
+        let auto_cold = optimize_inlining
+            && !b.compilation_hints.inline_always
+            && (b.never_returns
+                || (!has_normal_ret
+                    && (b.body.contains("@llvm.trap()")
+                        || b.body.contains("inttoptr (i32 1 to ptr)")
+                        || b.body.contains("inttoptr (i32 2 to ptr)")
+                        || b.body.contains("@flurry_panic_format"))));
+        let explicit_hints = b.compilation_hints.format_inline_and_cold(auto_cold);
+        let inline_attr = if !explicit_hints.is_empty() {
+            explicit_hints
+        } else if optimize_inlining && !is_recursive[i] {
+            let effective_lines = b
+                .body
+                .lines()
+                .filter(|line| {
+                    let t = line.trim();
+                    !t.is_empty() && !t.ends_with(':')
+                })
+                .count();
             let is_leaf =
                 all_direct_callees[i].is_empty() && !b.effects.has_external_or_indirect_call;
             let has_x86_vec = body_has_x86_or_vector_ir(&b.prologue, &b.body);
-            if (has_x86_vec && body_lines <= 120)
-                || (b.has_simd_array_abi && body_lines <= 120)
-                || (is_leaf && body_lines <= 32)
+            if (has_x86_vec && effective_lines <= 80)
+                || (b.has_simd_array_abi && effective_lines <= 80)
+                || (is_leaf && effective_lines <= 24)
             {
-                " alwaysinline"
-            } else if body_lines <= 80 && !b.effects.has_external_or_indirect_call {
-                " inlinehint"
+                " alwaysinline".to_string()
+            } else if ((b.is_scalar && effective_lines <= 64) || effective_lines <= 32)
+                && !b.effects.has_external_or_indirect_call
+            {
+                " inlinehint".to_string()
             } else {
-                ""
+                String::new()
             }
         } else {
-            ""
+            String::new()
         };
         let attr_suffix = b
             .behavior
             .as_ref()
             .and_then(|attrs| attr_table.intern(attrs))
             .map_or(String::new(), |id| format!(" #{id}"));
+        let cc = if b.is_scalar && use_fastcc_scalar {
+            "fastcc "
+        } else {
+            ""
+        };
         let _ = write!(
             &mut functions,
-            "define internal {} @{}({}){inline_attr}{attr_suffix} {{\nentry:\n{}{}}}\n\n",
+            "define internal {cc}{} @{}({}){inline_attr}{attr_suffix} {{\nentry:\n{}{}}}\n\n",
             b.result_llvm,
             b.symbol,
             rendered_inputs.join(", "),
@@ -5244,8 +5800,72 @@ fn emit_graph_unit(
         resolved_target_triple,
         safety_contracts,
         emit_options,
+        &scalar_promoted,
         fuel,
     )?;
+    // Emit only the `_scalar` uniform-ABI wrapper thunks that are actually referenced
+    // (root entry, foreign C exports, function pointers, indirect calls, or dyn vtables).
+    if !deferred_wrappers.is_empty() {
+        let mut referenced_symbols: BTreeSet<String> = BTreeSet::new();
+        referenced_symbols.insert(format!("flurry_{symbol_prefix}{root}"));
+        if !definition_attributes.is_empty() {
+            for (index, instance) in graph.functions.iter().enumerate() {
+                if definition_attributes
+                    .calling_convention(instance.function.declaration, fuel)
+                    .map_err(str::to_owned)?
+                    .is_some()
+                {
+                    referenced_symbols.insert(format!("flurry_{symbol_prefix}{index}"));
+                }
+            }
+        }
+        let mut rest = functions.as_str();
+        while let Some(pos) = rest.find("@flurry_") {
+            rest = &rest[pos + 1..];
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let sym = &rest[..end];
+            if !sym.ends_with("_scalar") {
+                referenced_symbols.insert(sym.to_string());
+            }
+        }
+        let cc = if use_fastcc_scalar { "fastcc " } else { "" };
+        let elide_unused_wrappers =
+            emit_options.optimization != crate::host::OptimizationLevel::O0;
+        for w in deferred_wrappers {
+            if elide_unused_wrappers && !referenced_symbols.contains(&w.symbol) {
+                continue;
+            }
+            if w.result_ty == Ty::Unit {
+                let _ = write!(
+                    &mut functions,
+                    "define internal {} @{}({}){} {{\nentry:\n  call {cc}void @{}_scalar({})\n  ret {} zeroinitializer\n}}\n\n",
+                    w.wrapper_result,
+                    w.symbol,
+                    w.arguments,
+                    w.thunk_inline,
+                    w.symbol,
+                    w.arguments,
+                    w.wrapper_result,
+                );
+            } else {
+                let ty = w.result_ty.llvm();
+                let _ = write!(
+                    &mut functions,
+                    "define internal {} @{}({}){} {{\nentry:\n  %value = call {cc}{ty} @{}_scalar({})\n  %result = insertvalue {} zeroinitializer, {ty} %value, 0\n  ret {} %result\n}}\n\n",
+                    w.wrapper_result,
+                    w.symbol,
+                    w.arguments,
+                    w.thunk_inline,
+                    w.symbol,
+                    w.arguments,
+                    w.wrapper_result,
+                    w.wrapper_result,
+                );
+            }
+        }
+    }
     let Term::Function { parameters, result } = &graph.functions[root].function.signature else {
         unreachable!()
     };
@@ -5491,12 +6111,26 @@ pub(super) fn emit_batched_tests(
     }
 
     let mut shared_declarations = BTreeSet::new();
+    let mut unit_local_declarations: Vec<Vec<String>> = Vec::with_capacity(active_indices.len());
     let mut est_functions_len = 0usize;
     let mut active_slots = Vec::with_capacity(active_indices.len());
     let mut included = Vec::with_capacity(active_indices.len());
     for (arg_idx, &p_idx) in active_indices.iter().enumerate() {
         let p = &pending[p_idx];
-        shared_declarations.extend(p.unit.declarations.iter().cloned());
+        let mut local_decls = Vec::new();
+        for decl in &p.unit.declarations {
+            // Declarations mentioning this unit's `t{slot}_` prefix (e.g. outlined
+            // effect handlers/closures or predicate diagnostics) belong only to this
+            // unit so parallel CGU splitting does not leak cross-unit symbols into
+            // sibling units or the dispatch module.
+            if decl.contains(&p.prefix) {
+                est_functions_len += decl.len() + 1;
+                local_decls.push(decl.clone());
+            } else {
+                shared_declarations.insert(decl.clone());
+            }
+        }
+        unit_local_declarations.push(local_decls);
         est_functions_len += p.unit.functions.len() + p.runner.len();
         active_slots.push(p.slot);
         included.push((arg_idx, p.input.index));
@@ -5536,14 +6170,32 @@ pub(super) fn emit_batched_tests(
         module.push_str(&declaration);
         module.push('\n');
     }
+    let emit_cgu_markers = active_indices.len() >= 2 && c_exports.is_empty();
     module.push_str(&shared_test_consts);
-    for &p_idx in &active_indices {
+    if emit_cgu_markers {
+        module.push_str("; flurry-cgu:header-end\n");
+    }
+    for (&p_idx, local_decls) in active_indices.iter().zip(&unit_local_declarations) {
         let p = &pending[p_idx];
+        if emit_cgu_markers {
+            use std::fmt::Write;
+            let _ = writeln!(&mut module, "; flurry-cgu:unit {}", p.slot);
+        }
+        for decl in local_decls {
+            module.push_str(decl);
+            module.push('\n');
+        }
         module.push_str(&p.unit.functions);
         module.push_str(&p.runner);
     }
+    if emit_cgu_markers {
+        module.push_str("; flurry-cgu:dispatch\n");
+    }
     module.push_str(&dispatch_main);
     module.push_str(&c_exports);
+    if emit_cgu_markers {
+        module.push_str("; flurry-cgu:attrs\n");
+    }
     module.push_str(&attr_defs);
 
     Ok(BatchedTestEmission {
@@ -6420,6 +7072,8 @@ mod layout_budget_tests {
                 lambdas,
                 template_identities,
                 locals: BTreeMap::new(),
+                ssa_eligible: BTreeSet::new(),
+                ssa_locals: BTreeMap::new(),
                 live: BTreeMap::new(),
                 temporaries: BTreeMap::new(),
                 temporary_live: BTreeMap::new(),
@@ -6431,6 +7085,9 @@ mod layout_budget_tests {
                 prologue: String::new(),
                 body: String::new(),
                 emitted_effects: attributes::EmittedBodyEffects::default(),
+                has_control_escape: false,
+                use_fastcc_scalar: false,
+                scalar_promoted: None,
                 target_triple: triple.map(|t| Some(t.to_owned())),
                 declarations,
                 text_constants,

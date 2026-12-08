@@ -493,6 +493,7 @@ impl Emitter<'_> {
             });
         }
         let caller = std::mem::replace(&mut self.locals, entry.locals.clone());
+        let caller_ssa = std::mem::take(&mut self.ssa_locals);
         let environment = std::mem::replace(&mut self.effects, entry.outer.clone());
         let loops = std::mem::replace(&mut self.loops, entry.loops.clone());
         let outcome = self.match_with_fallback(
@@ -510,6 +511,7 @@ impl Emitter<'_> {
         self.effects = environment;
         self.loops = loops;
         self.locals = caller;
+        self.ssa_locals = caller_ssa;
         if suspended {
             let frame = self
                 .resource_unwinds
@@ -933,6 +935,8 @@ impl Emitter<'_> {
             lambdas: self.lambdas,
             template_identities: self.template_identities,
             locals: BTreeMap::new(),
+            ssa_eligible: BTreeSet::new(),
+            ssa_locals: BTreeMap::new(),
             live: BTreeMap::new(),
             temporaries: BTreeMap::new(),
             temporary_live: BTreeMap::new(),
@@ -944,6 +948,9 @@ impl Emitter<'_> {
             prologue: String::new(),
             body: String::new(),
             emitted_effects: attributes::EmittedBodyEffects::default(),
+            has_control_escape: false,
+            use_fastcc_scalar: self.use_fastcc_scalar,
+            scalar_promoted: self.scalar_promoted,
             target_triple: self.target_triple.clone(),
             declarations: self.declarations,
             text_constants: self.text_constants,
@@ -1543,6 +1550,8 @@ impl Emitter<'_> {
             lambdas: self.lambdas,
             template_identities: self.template_identities,
             locals: BTreeMap::new(),
+            ssa_eligible: BTreeSet::new(),
+            ssa_locals: BTreeMap::new(),
             live: BTreeMap::new(),
             temporaries: BTreeMap::new(),
             temporary_live: BTreeMap::new(),
@@ -1554,6 +1563,9 @@ impl Emitter<'_> {
             prologue: String::new(),
             body: String::new(),
             emitted_effects: attributes::EmittedBodyEffects::default(),
+            has_control_escape: false,
+            use_fastcc_scalar: self.use_fastcc_scalar,
+            scalar_promoted: self.scalar_promoted,
             target_triple: self.target_triple.clone(),
             declarations: self.declarations,
             text_constants: self.text_constants,
@@ -1795,6 +1807,8 @@ impl Emitter<'_> {
             lambdas: self.lambdas,
             template_identities: self.template_identities,
             locals: BTreeMap::new(),
+            ssa_eligible: BTreeSet::new(),
+            ssa_locals: BTreeMap::new(),
             live: BTreeMap::new(),
             temporaries: BTreeMap::new(),
             temporary_live: BTreeMap::new(),
@@ -1806,6 +1820,9 @@ impl Emitter<'_> {
             prologue: String::new(),
             body: String::new(),
             emitted_effects: attributes::EmittedBodyEffects::default(),
+            has_control_escape: false,
+            use_fastcc_scalar: self.use_fastcc_scalar,
+            scalar_promoted: self.scalar_promoted,
             target_triple: self.target_triple.clone(),
             declarations: self.declarations,
             text_constants: self.text_constants,

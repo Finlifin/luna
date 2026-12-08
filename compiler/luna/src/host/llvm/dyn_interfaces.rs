@@ -89,6 +89,8 @@ fn make_emitter<'a>(
     target_triple: Option<Option<String>>,
     safety_contracts: Option<&'a nir::program::SafetyContracts>,
     emit_assumes: bool,
+    use_fastcc_scalar: bool,
+    scalar_promoted: Option<&'a BTreeSet<usize>>,
     fuel: &'a mut usize,
 ) -> Emitter<'a> {
     Emitter {
@@ -113,6 +115,8 @@ fn make_emitter<'a>(
         lambdas,
         template_identities,
         locals: BTreeMap::new(),
+        ssa_eligible: BTreeSet::new(),
+        ssa_locals: BTreeMap::new(),
         live: BTreeMap::new(),
         temporaries: BTreeMap::new(),
         temporary_live: BTreeMap::new(),
@@ -124,6 +128,9 @@ fn make_emitter<'a>(
         prologue: String::new(),
         body: String::new(),
         emitted_effects: attributes::EmittedBodyEffects::default(),
+        has_control_escape: false,
+        use_fastcc_scalar,
+        scalar_promoted,
         target_triple,
         declarations,
         text_constants,
@@ -154,8 +161,10 @@ pub(super) fn emit_dyn_vtables(
     target_triple: &mut Option<Option<String>>,
     safety_contracts: Option<&nir::program::SafetyContracts>,
     emit_options: &crate::host::HostEmitOptions,
+    scalar_promoted: &BTreeSet<usize>,
     fuel: &mut usize,
 ) -> Result<(), String> {
+    let use_fastcc_scalar = emit_options.optimization != crate::host::OptimizationLevel::O0;
     if graph.dyn_vtables.is_empty() {
         return Ok(());
     }
@@ -197,6 +206,8 @@ pub(super) fn emit_dyn_vtables(
             target_triple.clone(),
             safety_contracts,
             emit_options.emit_assumes_for_package(0),
+            use_fastcc_scalar,
+            Some(scalar_promoted),
             fuel,
         );
         if let Some(program) = cleanup_program
@@ -324,6 +335,8 @@ pub(super) fn emit_dyn_vtables(
                 target_triple.clone(),
                 safety_contracts,
                 emit_options.emit_assumes_for_package(f.declaration.package),
+                use_fastcc_scalar,
+                Some(scalar_promoted),
                 fuel,
             );
 

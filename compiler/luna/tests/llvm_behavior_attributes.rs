@@ -490,3 +490,89 @@ fn reloaded_pointer_and_unknown_memory_callee_preserve_mutations_under_o3() {
         assert_eq!(out.stdout, b"(unsigned-integer 140)\n");
     }
 }
+
+#[test]
+fn compilation_hint_attributes_emit_llvm_hints_and_reject_invalid_uses() {
+    let source = r#"
+        ^attrs.compilation.inline_always
+        fn hot_add(a: i64, b: i64) -> i64 {
+            a + b
+        }
+
+        ^attrs.compilation.inline_never
+        fn outlined_mul(a: i64, b: i64) -> i64 {
+            a * b
+        }
+
+        ^attrs.compilation.cold
+        fn cold_fallback(x: i64) -> i64 {
+            x - 1
+        }
+
+        fn run() -> i64 {
+            let a = hot_add(3, 4);
+            let b = outlined_mul(a, 5);
+            if b > 100 {
+                cold_fallback(b)
+            } else {
+                b
+            }
+        }
+    "#;
+
+    let case = NativeCase::new(source);
+    let ir = case.emit_llvm().expect("compilation hints IR should emit");
+    // `luna dump --emit llvm` runs `default<O0>`, whose `AlwaysInlinerPass` inlines
+    // `alwaysinline` internal callees (`hot_add` -> `flurry_2`) directly into `run`
+    // while keeping `noinline` (`outlined_mul`) and `cold noinline` (`cold_fallback`)
+    // out-of-line with their attribute groups.
+    assert!(
+        ir.contains("alwaysinline") || !ir.contains("call { i64, ptr } @flurry_2("),
+        "expected `hot_add` to carry `alwaysinline` or be always-inlined at O0:\n{ir}"
+    );
+    assert!(
+        ir.lines()
+            .any(|l| l.starts_with("attributes #") && l.contains("noinline") && !l.contains("cold")),
+        "expected `noinline` attribute group for `outlined_mul` in IR:\n{ir}"
+    );
+    assert!(
+        ir.lines()
+            .any(|l| l.starts_with("attributes #") && l.contains("cold") && l.contains("noinline")),
+        "expected `cold` + `noinline` attribute group for `cold_fallback` in IR:\n{ir}"
+    );
+    for opt in ["0", "3"] {
+        assert_success(&case.build(opt));
+        let out = case.run();
+        assert_success(&out);
+        assert_eq!(out.stdout, b"(signed-integer 35)\n");
+    }
+
+    let conflict_source = r#"
+        ^attrs.compilation.inline_always
+        ^attrs.compilation.inline_never
+        fn contradictory(x: i64) -> i64 { x }
+        fn run() -> i64 { contradictory(1) }
+    "#;
+    let conflict = NativeCase::new(conflict_source);
+    let err = conflict
+        .emit_llvm()
+        .expect_err("contradictory inline_always + inline_never must be rejected");
+    assert!(
+        err.contains("inline_always") && err.contains("inline_never"),
+        "expected diagnostic naming both attributes, got:\n{err}"
+    );
+
+    let bad_target_source = r#"
+        ^attrs.compilation.inline_always
+        struct NotAFunction { x: i64 }
+        fn run() -> i64 { 0 }
+    "#;
+    let bad_target = NativeCase::new(bad_target_source);
+    let err = bad_target
+        .emit_llvm()
+        .expect_err("inline_always on a struct must be rejected");
+    assert!(
+        err.contains("function"),
+        "expected diagnostic mentioning function target, got:\n{err}"
+    );
+}

@@ -1214,15 +1214,15 @@ impl Toolchain {
                 }
             }
         }
-        let split = match self.optimization {
-            OptimizationLevel::O2 | OptimizationLevel::O3 => ",hotcoldsplit",
-            _ => "",
+        let extra_passes = match self.optimization {
+            OptimizationLevel::O0 => ",deadargelim",
+            OptimizationLevel::O1 | OptimizationLevel::O2 | OptimizationLevel::O3 => "",
         };
         let mut args = Vec::new();
         self.append_target_flags(&mut args, &target.triple)?;
         args.extend([
             format!(
-                "-passes=default<{}>,deadargelim{split}",
+                "-passes=default<{}>{extra_passes}",
                 self.optimization.name()
             )
             .into(),
@@ -1406,33 +1406,84 @@ impl Toolchain {
 
     fn compile_executable_in(&self, ir: &str, work: &Workspace) -> Result<PathBuf, String> {
         let directory = self.directory()?;
-        let object = if let Some(capi) = self.in_process_engine(&directory) {
+        let objects: Vec<PathBuf> = if let Some(capi) = self.in_process_engine(&directory) {
             self.validate_target_options()?;
             let target = self.target_layout_in(&directory)?;
             let (cpu, attrs) = self.effective_capi_cpu_and_attrs(capi);
-            let obj_bytes = capi.object(
-                ir,
-                &target,
-                cpu.as_deref(),
-                attrs.as_deref(),
-                self.optimization,
-            )?;
-            let obj_path = work.0.join("module.o");
-            std::fs::write(&obj_path, obj_bytes)
-                .map_err(|e| format!("cannot write native object: {e}"))?;
-            obj_path
+            if capi.is_multithreaded()
+                && let Some(cgu_modules) = split_batched_cgu_modules(ir)
+            {
+                let max_threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(cgu_modules.len())
+                    .max(1);
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let results: std::sync::Mutex<Vec<(usize, Result<Vec<u8>, String>)>> =
+                    std::sync::Mutex::new(Vec::with_capacity(cgu_modules.len()));
+                let modules_ref = &cgu_modules;
+                let target_ref = &target;
+                let cpu_ref = cpu.as_deref();
+                let attrs_ref = attrs.as_deref();
+                let opt = self.optimization;
+                std::thread::scope(|s| {
+                    for _ in 0..max_threads {
+                        s.spawn(|| {
+                            loop {
+                                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                if idx >= modules_ref.len() {
+                                    break;
+                                }
+                                let res = capi.object(
+                                    &modules_ref[idx],
+                                    target_ref,
+                                    cpu_ref,
+                                    attrs_ref,
+                                    opt,
+                                );
+                                results.lock().unwrap().push((idx, res));
+                            }
+                        });
+                    }
+                });
+                let mut pairs = results.into_inner().unwrap();
+                pairs.sort_by_key(|(idx, _)| *idx);
+                let mut obj_paths = Vec::with_capacity(pairs.len());
+                for (idx, res) in pairs {
+                    let obj_bytes = res?;
+                    let obj_path = work.0.join(format!("cgu_{idx}.o"));
+                    std::fs::write(&obj_path, obj_bytes)
+                        .map_err(|e| format!("cannot write native object: {e}"))?;
+                    obj_paths.push(obj_path);
+                }
+                obj_paths
+            } else {
+                let obj_bytes = capi.object(
+                    ir,
+                    &target,
+                    cpu.as_deref(),
+                    attrs.as_deref(),
+                    self.optimization,
+                )?;
+                let obj_path = work.0.join("module.o");
+                std::fs::write(&obj_path, obj_bytes)
+                    .map_err(|e| format!("cannot write native object: {e}"))?;
+                vec![obj_path]
+            }
         } else {
-            self.compile_native_in_dir(&directory, ir, work, false)?
+            vec![self.compile_native_in_dir(&directory, ir, work, false)?]
         };
         let executable = work.0.join("program");
         let use_lld = self.linker == Path::new("cc") && cc_supports_lld();
         let build_args = |with_lld: bool| -> Vec<OsString> {
-            let mut args: Vec<OsString> = Vec::with_capacity(5);
+            let mut args: Vec<OsString> = Vec::with_capacity(objects.len() + 4);
             if with_lld {
                 args.push("-fuse-ld=lld".into());
             }
+            for object in &objects {
+                args.push(object.clone().into_os_string());
+            }
             args.extend([
-                object.clone().into_os_string(),
                 // LLVM may lower scalar math intrinsics to the host libm ABI.
                 "-lm".into(),
                 "-o".into(),
@@ -1458,6 +1509,100 @@ impl Toolchain {
         let executable = self.compile_executable_in(ir, &work)?;
         std::fs::read(executable).map_err(|e| format!("cannot read linked executable: {e}"))
     }
+}
+
+/// Split a batched native-test LLVM IR module marked with `; flurry-cgu:*` comments into
+/// independent per-test compilation units plus one tiny dispatch unit so libLLVM can
+/// optimize and codegen every test in parallel across CPU cores.
+fn split_batched_cgu_modules(ir: &str) -> Option<Vec<String>> {
+    let (header, rest) = ir.split_once("; flurry-cgu:header-end\n")?;
+    let (units_raw, tail) = rest.split_once("; flurry-cgu:dispatch\n")?;
+    let (dispatch, attrs) = tail.split_once("; flurry-cgu:attrs\n")?;
+
+    if header.contains("module asm ") {
+        return None;
+    }
+
+    // Build a declarations-only header for unit CGUs: keep all `internal`/`private`
+    // definitions (e.g. `output.ll`, `platform.ll`, `flurry_static_*`) and convert
+    // non-internal `define ...` (e.g. `flurry_task_*` in `task_context.ll`) to `declare ...`
+    // so only the dispatch CGU exports them. If any unexpected non-internal global
+    // definition appears in the header, conservatively fall back to single-module build.
+    let mut unit_header = String::with_capacity(header.len());
+    let mut skipping_fn_body = false;
+    for line in header.lines() {
+        if skipping_fn_body {
+            if line == "}" {
+                skipping_fn_body = false;
+            }
+            continue;
+        }
+        if line.starts_with("define ")
+            && !line.starts_with("define internal ")
+            && !line.starts_with("define private ")
+        {
+            let sig = line.strip_suffix(" {").unwrap_or(line);
+            unit_header.push_str("declare ");
+            unit_header.push_str(sig.strip_prefix("define ")?);
+            unit_header.push('\n');
+            skipping_fn_body = true;
+            continue;
+        }
+        if line.starts_with('@')
+            && !line.contains("= internal ")
+            && !line.contains("= private ")
+            && !line.contains("= external ")
+        {
+            return None;
+        }
+        unit_header.push_str(line);
+        unit_header.push('\n');
+    }
+
+    let mut units: Vec<(usize, &str)> = Vec::new();
+    let mut cursor = units_raw;
+    while let Some(after_marker) = cursor.strip_prefix("; flurry-cgu:unit ") {
+        let (slot_str, after_nl) = after_marker.split_once('\n')?;
+        let slot: usize = slot_str.trim().parse().ok()?;
+        let (body, next) = match after_nl.find("; flurry-cgu:unit ") {
+            Some(pos) => (&after_nl[..pos], &after_nl[pos..]),
+            None => (after_nl, ""),
+        };
+        units.push((slot, body));
+        cursor = next;
+    }
+    if units.len() < 2 {
+        return None;
+    }
+
+    let mut modules = Vec::with_capacity(units.len() + 1);
+    let mut dispatch_decls = String::new();
+    for (slot, body) in units {
+        use std::fmt::Write;
+        let _ = writeln!(dispatch_decls, "declare i32 @__flurry_test_{slot}()");
+        let internal_sig = format!("define internal i32 @__flurry_test_{slot}()");
+        let external_sig = format!("define i32 @__flurry_test_{slot}()");
+        if !body.contains(&internal_sig) {
+            return None;
+        }
+        let promoted_body = body.replacen(&internal_sig, &external_sig, 1);
+        let mut unit_mod =
+            String::with_capacity(unit_header.len() + promoted_body.len() + attrs.len() + 16);
+        unit_mod.push_str(&unit_header);
+        unit_mod.push_str(&promoted_body);
+        unit_mod.push_str(attrs);
+        modules.push(unit_mod);
+    }
+
+    let mut dispatch_mod =
+        String::with_capacity(header.len() + dispatch_decls.len() + dispatch.len() + attrs.len() + 16);
+    dispatch_mod.push_str(header);
+    dispatch_mod.push_str(&dispatch_decls);
+    dispatch_mod.push_str(dispatch);
+    dispatch_mod.push_str(attrs);
+    modules.push(dispatch_mod);
+
+    Some(modules)
 }
 
 fn insert_normalized_feature(
@@ -2725,5 +2870,58 @@ attributes #0 = { nounwind nosync nofree memory(none) }
         for handle in handles {
             handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn split_batched_cgu_modules_partitions_units_and_guards_module_asm() {
+        let batched = "\
+; header
+define void @flurry_task_init(ptr nonnull %task, ptr %pool) {
+entry:
+  ret void
+}
+define internal void @helper() {
+entry:
+  ret void
+}
+; flurry-cgu:header-end
+; flurry-cgu:unit 0
+define internal i32 @__flurry_test_0() {
+entry:
+  ret i32 0
+}
+; flurry-cgu:unit 1
+define internal i32 @__flurry_test_1() {
+entry:
+  ret i32 0
+}
+; flurry-cgu:dispatch
+define i32 @main(i32 %argc, ptr %argv) {
+entry:
+  %a = call i32 @__flurry_test_0()
+  %b = call i32 @__flurry_test_1()
+  %r = add i32 %a, %b
+  ret i32 %r
+}
+; flurry-cgu:attrs
+attributes #0 = { nounwind }
+";
+        let modules = split_batched_cgu_modules(batched).expect("should split into 3 CGUs");
+        assert_eq!(modules.len(), 3);
+        assert!(modules[0].contains("declare void @flurry_task_init(ptr nonnull %task, ptr %pool)"));
+        assert!(!modules[0].contains("define void @flurry_task_init"));
+        assert!(modules[0].contains("define i32 @__flurry_test_0()"));
+        assert!(modules[0].contains("attributes #0 = { nounwind }"));
+        assert!(modules[1].contains("define i32 @__flurry_test_1()"));
+        assert!(modules[2].contains("define void @flurry_task_init"));
+        assert!(modules[2].contains("declare i32 @__flurry_test_0()"));
+        assert!(modules[2].contains("declare i32 @__flurry_test_1()"));
+        assert!(modules[2].contains("define i32 @main("));
+
+        let with_asm = format!("module asm \"nop\"\n{batched}");
+        assert!(
+            split_batched_cgu_modules(&with_asm).is_none(),
+            "modules with global inline asm must fall back to single-CGU build"
+        );
     }
 }

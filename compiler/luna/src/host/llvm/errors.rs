@@ -43,6 +43,40 @@ impl Emitter<'_> {
                 text: "zeroinitializer".into(),
             });
         }
+        // SSA fast path: single-word integer/float payload matching exact word width
+        // avoids emitting a temporary stack alloca + store + GEP + load.
+        if layout.payload_size == layout.payload_align {
+            let word_bits = (layout.payload_align * 8) as u32;
+            match &branch_ty {
+                Ty::Int(bits, _) if *bits == word_bits => {
+                    return Ok(self.instruction(
+                        branch_ty,
+                        format!("extractvalue {} {}, 1, 0", value.ty.llvm(), value.text),
+                    ));
+                }
+                Ty::Float32 if word_bits == 32 => {
+                    let bits = self.instruction(
+                        Ty::Int(32, false),
+                        format!("extractvalue {} {}, 1, 0", value.ty.llvm(), value.text),
+                    );
+                    return Ok(self.instruction(
+                        Ty::Float32,
+                        format!("bitcast i32 {} to float", bits.text),
+                    ));
+                }
+                Ty::Float64 if word_bits == 64 => {
+                    let bits = self.instruction(
+                        Ty::Int(64, false),
+                        format!("extractvalue {} {}, 1, 0", value.ty.llvm(), value.text),
+                    );
+                    return Ok(self.instruction(
+                        Ty::Float64,
+                        format!("bitcast i64 {} to double", bits.text),
+                    ));
+                }
+                _ => {}
+            }
+        }
         let slot = self.slot(value.ty.clone());
         self.store(&slot, value)?;
         let payload_ptr = self.instruction(
@@ -77,6 +111,44 @@ impl Emitter<'_> {
                     ty.llvm()
                 ),
             ));
+        }
+        // SSA fast path: single-word integer/float payload matching exact word width.
+        if layout.payload_size == layout.payload_align {
+            let word_bits = (layout.payload_align * 8) as u32;
+            let raw_word = match &payload.ty {
+                Ty::Int(bits, _) if *bits == word_bits => Some(payload.text.clone()),
+                Ty::Float32 if word_bits == 32 => Some(
+                    self.instruction(
+                        Ty::Int(32, false),
+                        format!("bitcast float {} to i32", payload.text),
+                    )
+                    .text,
+                ),
+                Ty::Float64 if word_bits == 64 => Some(
+                    self.instruction(
+                        Ty::Int(64, false),
+                        format!("bitcast double {} to i64", payload.text),
+                    )
+                    .text,
+                ),
+                _ => None,
+            };
+            if let Some(word_text) = raw_word {
+                let ty_llvm = ty.llvm();
+                let with_tag = if index == 0 {
+                    "zeroinitializer".to_string()
+                } else {
+                    self.instruction(
+                        ty.clone(),
+                        format!("insertvalue {ty_llvm} zeroinitializer, i{tag_bits} {index}, 0"),
+                    )
+                    .text
+                };
+                return Ok(self.instruction(
+                    ty,
+                    format!("insertvalue {ty_llvm} {with_tag}, i{word_bits} {word_text}, 1, 0"),
+                ));
+            }
         }
         let slot = self.slot(ty.clone());
         self.store(
@@ -151,8 +223,13 @@ impl Emitter<'_> {
                         Ty::Bool,
                         format!("icmp eq i{src_tag_bits} {}, {index}", tag.text),
                     );
+                    let prof = if index == 0 {
+                        format!(", {}", control::LIKELY)
+                    } else {
+                        String::new()
+                    };
                     self.line(format!(
-                        "br i1 {}, label %{yes}, label %{next}",
+                        "br i1 {}, label %{yes}, label %{next}{prof}",
                         condition.text
                     ));
                     self.label(&yes);
@@ -348,6 +425,8 @@ mod tests {
                 lambdas: &lambdas,
                 template_identities: &template_identities,
                 locals: BTreeMap::new(),
+                ssa_eligible: BTreeSet::new(),
+                ssa_locals: BTreeMap::new(),
                 live: BTreeMap::new(),
                 temporaries: BTreeMap::new(),
                 temporary_live: BTreeMap::new(),
@@ -359,6 +438,9 @@ mod tests {
                 prologue: String::new(),
                 body: String::new(),
                 emitted_effects: attributes::EmittedBodyEffects::default(),
+                has_control_escape: false,
+                use_fastcc_scalar: false,
+                scalar_promoted: None,
                 target_triple: None,
                 declarations: &mut declarations,
                 text_constants: &mut strings::TextConstants::default(),
@@ -580,6 +662,8 @@ mod tests {
             lambdas: &lambdas,
             template_identities: &template_identities,
             locals: BTreeMap::new(),
+            ssa_eligible: BTreeSet::new(),
+            ssa_locals: BTreeMap::new(),
             live: BTreeMap::new(),
             temporaries: BTreeMap::new(),
             temporary_live: BTreeMap::new(),
@@ -591,6 +675,9 @@ mod tests {
             prologue: String::new(),
             body: String::new(),
             emitted_effects: attributes::EmittedBodyEffects::default(),
+            has_control_escape: false,
+            use_fastcc_scalar: false,
+            scalar_promoted: None,
             target_triple: None,
             declarations: &mut declarations,
             text_constants: &mut strings::TextConstants::default(),

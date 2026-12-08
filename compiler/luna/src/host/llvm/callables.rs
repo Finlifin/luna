@@ -203,6 +203,7 @@ pub(super) struct MethodFrame<'a> {
     source: nir::program::SourceRange,
     result_slot: usize,
     locals: BTreeMap<LocalId, Slot>,
+    ssa_locals: BTreeMap<LocalId, Value>,
     live: BTreeMap<(LocalId, Vec<usize>), Slot>,
 }
 
@@ -269,6 +270,7 @@ impl<'a> Emitter<'a> {
         // The interface is a distinct lexical frame, not an overlay on the
         // caller. Only prepared parameters and explicit snapshots are visible.
         let mut saved = std::mem::take(&mut self.locals);
+        let mut saved_ssa = std::mem::take(&mut self.ssa_locals);
         let mut saved_live = std::mem::take(&mut self.live);
         let result = (|| {
             for (binding, value) in contract.parameter_bindings.iter().zip(values) {
@@ -281,12 +283,16 @@ impl<'a> Emitter<'a> {
                 if !contract.parameter_bindings.contains(&snapshot.parameter) {
                     return Err("host method entry snapshot target missing".into());
                 }
-                let slot = self
-                    .locals
-                    .get(&snapshot.parameter)
-                    .cloned()
-                    .ok_or("host method entry snapshot target missing")?;
-                let value = self.load(&slot);
+                let value = if let Some(val) = self.ssa_locals.get(&snapshot.parameter).cloned() {
+                    val
+                } else {
+                    let slot = self
+                        .locals
+                        .get(&snapshot.parameter)
+                        .cloned()
+                        .ok_or("host method entry snapshot target missing")?;
+                    self.load(&slot)
+                };
                 self.bind(snapshot.binding, &value)?;
             }
             for predicate in &contract.program.preconditions {
@@ -295,6 +301,7 @@ impl<'a> Emitter<'a> {
                     return Err("host interface predicate did not produce a condition".into());
                 }
                 std::mem::swap(&mut self.locals, &mut saved);
+                std::mem::swap(&mut self.ssa_locals, &mut saved_ssa);
                 std::mem::swap(&mut self.live, &mut saved_live);
                 let guarded = self.guard_with_diagnostic(
                     &condition,
@@ -302,6 +309,7 @@ impl<'a> Emitter<'a> {
                     Some(predicate.source),
                 );
                 std::mem::swap(&mut self.locals, &mut saved);
+                std::mem::swap(&mut self.ssa_locals, &mut saved_ssa);
                 std::mem::swap(&mut self.live, &mut saved_live);
                 guarded?;
             }
@@ -310,10 +318,12 @@ impl<'a> Emitter<'a> {
                 source,
                 result_slot: values.len(),
                 locals: self.locals.clone(),
+                ssa_locals: self.ssa_locals.clone(),
                 live: self.live.clone(),
             }))
         })();
         self.locals = saved;
+        self.ssa_locals = saved_ssa;
         self.live = saved_live;
         result
     }
@@ -336,6 +346,7 @@ impl Emitter<'_> {
         // them for the produced result, until the interface accepts delivery.
         self.retain_prepared_field(frame.source, frame.result_slot, frame.source, value)?;
         let mut saved = std::mem::replace(&mut self.locals, frame.locals);
+        let mut saved_ssa = std::mem::replace(&mut self.ssa_locals, frame.ssa_locals);
         let mut saved_live = std::mem::replace(&mut self.live, frame.live);
         let result = (|| {
             if let Some(binding) = frame.contract.program.result_binding {
@@ -350,6 +361,7 @@ impl Emitter<'_> {
                 // caller-owned locals. Their binding IDs can coincide (e.g.
                 // recursive calls); never use the observation slots as owners.
                 std::mem::swap(&mut self.locals, &mut saved);
+                std::mem::swap(&mut self.ssa_locals, &mut saved_ssa);
                 std::mem::swap(&mut self.live, &mut saved_live);
                 let guarded = self.guard_with_diagnostic(
                     &condition,
@@ -360,6 +372,7 @@ impl Emitter<'_> {
                     Some(predicate.source),
                 );
                 std::mem::swap(&mut self.locals, &mut saved);
+                std::mem::swap(&mut self.ssa_locals, &mut saved_ssa);
                 std::mem::swap(&mut self.live, &mut saved_live);
                 guarded?;
             }
@@ -367,6 +380,7 @@ impl Emitter<'_> {
             Ok(())
         })();
         self.locals = saved;
+        self.ssa_locals = saved_ssa;
         self.live = saved_live;
         result
     }

@@ -376,6 +376,8 @@ impl Checker<'_, '_> {
             let quote_templates = quote_fn_template_flags(self.package, &selected, &mut budget)?;
             let stable_cases = stable_case_patterns(self.package, &selected, &mut budget)?;
             let intrinsic_enums = intrinsic_enum_markers(self.package, &selected, &mut budget)?;
+            let _compilation_hints =
+                compilation::compilation_hint_markers(self.package, &selected, &mut budget)?;
             for target in &selected {
                 for (key, value) in target.iter() {
                     if inspect_only {
@@ -402,6 +404,9 @@ impl Checker<'_, '_> {
                             | "__flurry_pattern_stable"
                             | "__flurry_intrinsic_enum"
                             | "__flurry_pipeline"
+                            | "__flurry_inline_always"
+                            | "__flurry_inline_never"
+                            | "__flurry_cold"
                     );
                     if is_official_flurry_key {
                         continue;

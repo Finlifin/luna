@@ -8,6 +8,8 @@ pub(super) const ABORT: &str = "inttoptr (i32 2 to ptr)";
 
 pub(super) const LIKELY: &str = "!prof !{!\"branch_weights\", i32 2000, i32 1}";
 
+pub(super) const UNLIKELY: &str = "!prof !{!\"branch_weights\", i32 1, i32 2000}";
+
 pub(super) fn packet(payload: &Ty) -> Ty {
     Ty::Record(std::sync::Arc::new(vec![payload.clone(), Ty::Pointer]))
 }
@@ -34,6 +36,7 @@ impl Emitter<'_> {
     pub(super) fn machine_return(&mut self, value: &Value, control: &str) {
         if control != "null" {
             self.emitted_effects.has_trap_or_unwind = true;
+            self.has_control_escape = true;
         }
         if self.failure_result.is_some() {
             if control != "null"
@@ -108,9 +111,15 @@ impl Emitter<'_> {
         let fast = self.checked
             && self
                 .direct_instance_index(target)
-                .and_then(|index| self.graph.functions.get(index))
-                .is_some_and(scalar);
+                .is_some_and(|index| {
+                    self.graph.functions.get(index).is_some_and(scalar)
+                        || (!target.contains("_scope_")
+                            && self.scalar_promoted.is_some_and(|set| set.contains(&index)))
+                });
         let controlled = self.checked && !fast;
+        if controlled {
+            self.has_control_escape = true;
+        }
         let ty = if controlled {
             packet(&payload)
         } else {
@@ -134,8 +143,16 @@ impl Emitter<'_> {
             || target == "@dprintf"
         {
             self.emitted_effects.has_external_or_indirect_call = true;
+            if !target.starts_with('@') || target.starts_with("@flurry_task_") {
+                self.has_control_escape = true;
+            }
         }
-        let call = format!("call {} {symbol}({args}){suffix}", ty.llvm());
+        let cc = if fast && self.use_fastcc_scalar {
+            "fastcc "
+        } else {
+            ""
+        };
+        let call = format!("call {cc}{} {symbol}({args}){suffix}", ty.llvm());
         if ty == Ty::Unit {
             self.line(call);
             return (Value::unit(), None);
