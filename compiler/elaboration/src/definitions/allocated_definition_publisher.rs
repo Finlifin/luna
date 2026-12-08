@@ -7,33 +7,43 @@ use comptime_interpretor::{
 use nir::{DeclarationId, program as n};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Fresh local declaration IDs owned by one source elaboration. Nested source
 /// checks and VM publishers reserve immediately; descriptors publish separately.
 #[derive(Clone)]
-pub struct DefinitionIdentities(Rc<Cell<u32>>);
+pub struct DefinitionIdentities(Arc<AtomicU32>);
 
 impl From<u32> for DefinitionIdentities {
     fn from(next: u32) -> Self {
-        Self(Rc::new(Cell::new(next)))
+        Self(Arc::new(AtomicU32::new(next)))
     }
 }
 
 impl DefinitionIdentities {
     pub fn next(&self) -> u32 {
-        self.0.get()
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Create an independent identity frontier starting from the current counter
+    /// value (used by parallel worker checkers so they never share an atomic
+    /// counter with the base checker or other workers).
+    pub(crate) fn fork_isolated(&self) -> Self {
+        Self::from(self.next())
     }
 
     pub(crate) fn reserve(&self) -> Option<u32> {
         let local = self.next();
-        self.0.set(local.checked_add(1)?);
+        let next = local.checked_add(1)?;
+        self.0.store(next, Ordering::Relaxed);
         Some(local)
     }
 
     pub(crate) fn advance(&self, delta: u32) -> Option<u32> {
         let local = self.next();
-        self.0.set(local.checked_add(delta)?);
+        let next = local.checked_add(delta)?;
+        self.0.store(next, Ordering::Relaxed);
         Some(local)
     }
 }

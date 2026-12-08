@@ -290,6 +290,12 @@ impl Checker<'_, '_> {
                 && matches!(&info.node.expect_item().kind, ItemKind::Trait(def) if def.comptime_only)
         });
         if !has_matching_attrs && !has_comptime_only_trait {
+            if matches!(range, world_cache::OwnerRange::Suffix(_)) {
+                // Prefix retained attribute demands in case the suffix had
+                // deferred definition attributes; with none in the suffix,
+                // release them now just like the non-retained path does.
+                self.attribute_demands = demands::Demands::default();
+            }
             return Ok(Vec::new());
         }
         let is_suffix = matches!(range, world_cache::OwnerRange::Suffix(_));
@@ -597,7 +603,7 @@ impl Checker<'_, '_> {
                     .enum_variants
                     .extend(member_frozen.enum_variants);
             } else {
-                self.member_attributes = member_frozen;
+                *self.member_attributes = member_frozen;
             }
         }
         Ok(attributes)

@@ -241,18 +241,44 @@ impl<'h> Root<'h> for CallInputs<'h> {
                     .method_instantiation_inputs(&site.callee, site.source.span)?
                     .map(|(_, arguments)| arguments)
                     .unwrap_or_default();
-                checker.check_ordinary_capabilities(
-                    owner,
-                    &type_arguments,
-                    prepared.binding.observations(),
-                    site.source.span,
-                )?;
-                checker.check_ordinary_type_requirements(
-                    owner,
-                    &type_arguments,
-                    prepared.binding.observations(),
-                    site.source.span,
-                )?;
+                if checker.deferring_signature_ordinary_requirements() {
+                    let check_caps = checker
+                        .capabilities
+                        .get(&owner)
+                        .is_some_and(|c| !c.is_empty());
+                    let check_reqs = checker
+                        .requirements
+                        .get(&owner)
+                        .is_some_and(|r| !r.is_empty());
+                    if check_caps || check_reqs {
+                        checker.check_formation_application(
+                            owner,
+                            FormationInputs {
+                                terms: type_arguments,
+                                deferred: BTreeSet::new(),
+                                environment: DeclarationBindings::default(),
+                                ordinary_inputs: prepared.binding.observations().to_vec(),
+                                ordinary_check_caps: check_caps,
+                                ordinary_check_reqs: check_reqs,
+                                ordinary_only: true,
+                            },
+                            site.source.span,
+                        )?;
+                    }
+                } else {
+                    checker.check_ordinary_capabilities(
+                        owner,
+                        &type_arguments,
+                        prepared.binding.observations(),
+                        site.source.span,
+                    )?;
+                    checker.check_ordinary_type_requirements(
+                        owner,
+                        &type_arguments,
+                        prepared.binding.observations(),
+                        site.source.span,
+                    )?;
+                }
             }
             for slot in 0..self.offset {
                 let receiver = prepared.producers.values[slot]

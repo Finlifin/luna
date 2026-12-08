@@ -33,19 +33,45 @@ impl InherentHead {
 #[derive(Default)]
 pub struct InherentIndex {
     index: Index,
-    heads: BTreeMap<DeclarationId, InherentHead>,
-    by_member: std::collections::HashMap<String, Vec<DeclarationId>>,
+    heads: super::CowArc<BTreeMap<DeclarationId, InherentHead>>,
+    by_member: super::CowArc<std::collections::HashMap<String, Vec<DeclarationId>>>,
 }
 
 impl InherentIndex {
+    pub fn fork_shared(&self) -> Self {
+        Self {
+            index: self.index.fork_shared(),
+            heads: self.heads.clone(),
+            by_member: self.by_member.clone(),
+        }
+    }
+
+    pub fn entries_unchanged_from(&self, base: &Self) -> bool {
+        self.index.entries_unchanged_from(&base.index)
+            && self.heads.ptr_eq(&base.heads)
+            && self.by_member.ptr_eq(&base.by_member)
+    }
+
+    pub fn parameter_domains_ptr_eq(&self, base: &Self) -> bool {
+        self.index.parameter_domains_ptr_eq(&base.index)
+    }
+
+    pub fn tables_unchanged_from(&self, base: &Self) -> bool {
+        self.entries_unchanged_from(base) && self.parameter_domains_ptr_eq(base)
+    }
+
+    pub fn truncate_runtime_domains_from(&mut self, min_local: u32) {
+        self.index.truncate_runtime_domains_from(min_local);
+    }
+
     pub fn for_builtin_packages(
         target: Option<nir::target::TargetData>,
         packages: impl IntoIterator<Item = u64>,
     ) -> Self {
         Self {
             index: Index::for_builtin_packages(target, packages),
-            heads: BTreeMap::new(),
-            by_member: std::collections::HashMap::new(),
+            heads: super::CowArc::default(),
+            by_member: super::CowArc::default(),
         }
     }
 
@@ -67,8 +93,8 @@ impl InherentIndex {
     pub fn for_target(target: Option<nir::target::TargetData>) -> Self {
         Self {
             index: Index::for_target(target),
-            heads: BTreeMap::new(),
-            by_member: std::collections::HashMap::new(),
+            heads: super::CowArc::default(),
+            by_member: super::CowArc::default(),
         }
     }
 

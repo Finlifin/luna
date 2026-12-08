@@ -2,7 +2,7 @@
 use super::*;
 
 impl Checker<'_, '_> {
-    fn early_inherent_index(&self) -> &EarlyInherentIndex {
+    pub(in crate::program) fn early_inherent_index(&self) -> &EarlyInherentIndex {
         self.early_inherent_index.get_or_init(|| {
             let mut inherent_const_impls: std::collections::HashMap<String, Vec<OwnerId>> =
                 std::collections::HashMap::new();

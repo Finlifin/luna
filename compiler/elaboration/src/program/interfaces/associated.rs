@@ -343,7 +343,7 @@ impl Checker<'_, '_> {
             self.required_steps = steps;
             (requested, subject) = view.map_err(|e| error(span, e.to_string()))?;
         }
-        if self.checked_traits.is_empty() && !self.interfaces_ready {
+        if !self.interfaces_ready && self.checked_traits.by_id(requested.declaration).is_none() {
             return self.declaration_associated_projection(subject, requested, name, span);
         }
         let Some(interface) = self.inherited_member_source(&subject, &requested, name, span)?

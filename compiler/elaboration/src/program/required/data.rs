@@ -26,7 +26,7 @@ pub(super) struct Reader<'a> {
     pub local_defs: Option<&'a LocalDefPreparer<'a>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::program) struct MemberSources {
     pub(super) owner: MemberDataSource,
     data_members: BTreeSet<DeclarationId>,

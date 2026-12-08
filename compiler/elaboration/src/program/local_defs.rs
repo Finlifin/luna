@@ -1176,7 +1176,7 @@ impl Checker<'_, '_> {
             saved_param_domains: self.implementation_index.parameter_domains().clone(),
             saved_runtime_domains: self.implementation_index.runtime_domains().clone(),
             saved_checked_impls_len: self.checked_implementations.len(),
-            saved_impl_positions: self.implementation_positions.clone(),
+            saved_impl_positions: (*self.implementation_positions).clone(),
             saved_generated_checkpoint: self.generated_functions.checkpoint(),
             saved_published_method_templates: Vec::new(),
             saved_interfaces_ready: self.interfaces_ready,
@@ -1267,7 +1267,7 @@ impl Checker<'_, '_> {
         self.context = guard.saved_context;
         self.checked_implementations
             .truncate(guard.saved_checked_impls_len);
-        self.implementation_positions = guard.saved_impl_positions;
+        *self.implementation_positions = guard.saved_impl_positions;
         self.generated_functions
             .rollback(guard.saved_generated_checkpoint);
         for id in guard.saved_published_method_templates {

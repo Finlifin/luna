@@ -337,6 +337,10 @@ impl<'h> Checker<'_, 'h> {
                             terms: terms.clone(),
                             deferred: deferred.clone(),
                             environment: DeclarationBindings::default(),
+                            ordinary_inputs: Vec::new(),
+                            ordinary_check_caps: false,
+                            ordinary_check_reqs: false,
+                            ordinary_only: false,
                         },
                         span,
                     )?;

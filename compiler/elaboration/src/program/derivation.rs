@@ -128,6 +128,7 @@ pub(super) fn expand<'h>(
     arena: &'h HirArena,
     resolved_defaults: &BTreeMap<(OwnerId, u32), OwnerId>,
     validated_deriver_attrs: &BTreeSet<OwnerId>,
+    skip_verified_unused: Option<(&BTreeMap<u32, u64>, &BTreeSet<u64>)>,
     fuel: &mut usize,
 ) -> Result<Package<'h>, Error> {
     expand_with_options(
@@ -135,6 +136,7 @@ pub(super) fn expand<'h>(
         arena,
         resolved_defaults,
         validated_deriver_attrs,
+        skip_verified_unused,
         fuel,
         false,
     )
@@ -145,6 +147,7 @@ pub(super) fn expand_with_options<'h>(
     arena: &'h HirArena,
     resolved_defaults: &BTreeMap<(OwnerId, u32), OwnerId>,
     validated_deriver_attrs: &BTreeSet<OwnerId>,
+    skip_verified_unused: Option<(&BTreeMap<u32, u64>, &BTreeSet<u64>)>,
     fuel: &mut usize,
     preserve_derivers: bool,
 ) -> Result<Package<'h>, Error> {
@@ -953,6 +956,11 @@ pub(super) fn expand_with_options<'h>(
                 )
             })?
             .pkg;
+        if let Some((package_identities, verified_upstream)) = skip_verified_unused
+            && verified_upstream.contains(&super::semantic_package(package_identities, pkg))
+        {
+            continue;
+        }
         let check_owner = batch.reserve().map_err(|e| error(span, e.to_string()))?;
         let check_identity = batch
             .reserve_identity(pkg, fuel)

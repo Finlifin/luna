@@ -110,7 +110,7 @@ impl Checker<'_, '_> {
             }
             let traits_ptr = std::sync::Arc::as_ptr(&self.checked_traits);
             let cached_hit = {
-                let mut cache = self.checked_implementations.filtered_required.borrow_mut();
+                let mut cache = self.checked_implementations.filtered_required.write().unwrap();
                 let pos = cache.iter().position(|entry| {
                     std::ptr::eq(entry.traits_weak.as_ptr(), traits_ptr)
                         && entry.traits_weak.strong_count() > 0
@@ -260,7 +260,7 @@ impl Checker<'_, '_> {
             let implementations = nir::SharedVec::from_vec(implementations);
             let targets_vec: Vec<DeclarationId> = targets.into_iter().collect();
             {
-                let mut cache = self.checked_implementations.filtered_required.borrow_mut();
+                let mut cache = self.checked_implementations.filtered_required.write().unwrap();
                 const MAX_FILTERED_CACHE: usize = 64;
                 if cache.len() >= MAX_FILTERED_CACHE {
                     cache.remove(0);

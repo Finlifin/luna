@@ -509,7 +509,7 @@ enum ArgFilter<'a> {
     First(Option<&'a KeyDiscriminant>),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SubjectBucket {
     no_args: BTreeSet<DeclarationId>,
     open_arg0: BTreeSet<DeclarationId>,
@@ -581,7 +581,7 @@ impl SubjectBucket {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct InterfaceBucket {
     open_subject: SubjectBucket,
     by_subject: BTreeMap<KeyDiscriminant, SubjectBucket>,
@@ -622,7 +622,7 @@ impl InterfaceBucket {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SlotArgBucket {
     no_args: Vec<usize>,
     open_arg0: Vec<usize>,
@@ -690,68 +690,194 @@ impl SlotArgBucket {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct CowArc<T>(std::sync::Arc<T>);
+
+impl<T: Default> Default for CowArc<T> {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(T::default()))
+    }
+}
+
+impl<T> Clone for CowArc<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl<T> CowArc<T> {
+    #[inline]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T> std::ops::Deref for CowArc<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Clone> std::ops::DerefMut for CowArc<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<'a, T> IntoIterator for &'a CowArc<T>
+where
+    &'a T: IntoIterator,
+{
+    type Item = <&'a T as IntoIterator>::Item;
+    type IntoIter = <&'a T as IntoIterator>::IntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        (&*self.0).into_iter()
+    }
+}
+
+impl<T, Idx> std::ops::Index<Idx> for CowArc<T>
+where
+    T: std::ops::Index<Idx>,
+{
+    type Output = T::Output;
+
+    #[inline]
+    fn index(&self, index: Idx) -> &Self::Output {
+        &self.0[index]
+    }
+}
+
+impl<T, Idx> std::ops::IndexMut<Idx> for CowArc<T>
+where
+    T: Clone + std::ops::IndexMut<Idx>,
+{
+    #[inline]
+    fn index_mut(&mut self, index: Idx) -> &mut Self::Output {
+        &mut std::sync::Arc::make_mut(&mut self.0)[index]
+    }
+}
+
 pub struct Index {
-    builtin_packages: BTreeSet<u64>,
-    pub(crate) parameter_domains: BTreeMap<DeclarationId, Term>,
+    pub(crate) builtin_packages: CowArc<BTreeSet<u64>>,
+    pub(crate) parameter_domains: CowArc<BTreeMap<DeclarationId, Term>>,
     pub(crate) runtime_domains: BTreeMap<nir::RuntimeId, Term>,
     pub(crate) nominal_layouts: nir::program::Package,
     identity: u64,
-    entries: BTreeMap<DeclarationId, Entry>,
-    contributions: BTreeSet<DeclarationId>,
-    buckets: BTreeMap<Option<DeclarationId>, InterfaceBucket>,
+    entries: CowArc<BTreeMap<DeclarationId, Entry>>,
+    contributions: CowArc<BTreeSet<DeclarationId>>,
+    buckets: CowArc<BTreeMap<Option<DeclarationId>, InterfaceBucket>>,
     /// Dense table mapping slot entry indices to anonymous implementation IDs.
-    slot_declarations: Vec<DeclarationId>,
+    slot_declarations: CowArc<Vec<DeclarationId>>,
     /// Double-keyed sharded `ImplSlot(TraitId, TypeHeadId)` lookup table for
     /// concrete anonymous trait implementations.
-    slots: BTreeMap<nir::ImplSlotKey, Vec<usize>>,
+    slots: CowArc<BTreeMap<nir::ImplSlotKey, Vec<usize>>>,
     /// Per-slot `arg0` sub-index for fast lookup within a concrete `ImplSlot`.
-    slot_arg_buckets: BTreeMap<nir::ImplSlotKey, SlotArgBucket>,
+    slot_arg_buckets: CowArc<BTreeMap<nir::ImplSlotKey, SlotArgBucket>>,
     /// Sharded `BlanketList(TraitId)` lookup table for blanket / unnarrowed
     /// anonymous trait implementations.
-    blankets: BTreeMap<DeclarationId, Vec<usize>>,
+    blankets: CowArc<BTreeMap<DeclarationId, Vec<usize>>>,
     /// Per-trait `arg0` sub-index for fast lookup within `BlanketList(TraitId)`.
-    blanket_arg_buckets: BTreeMap<DeclarationId, SlotArgBucket>,
+    blanket_arg_buckets: CowArc<BTreeMap<DeclarationId, SlotArgBucket>>,
     /// Supplemental indices of anonymous trait implementations whose subject is
     /// a `Term::NormalForm { sort: Sort::Type, .. }`, preserved for sound lookup
     /// against opaque normal-form heads without scanning unrelated concrete slots.
-    normal_form_slots: BTreeMap<DeclarationId, Vec<usize>>,
+    normal_form_slots: CowArc<BTreeMap<DeclarationId, Vec<usize>>>,
     /// Named implementations (`impl:name` / `derive:name`) excluded from global
     /// implicit `ImplSlot` / `BlanketList` lookup and global coherence overlap checks.
-    named_entries: BTreeMap<DeclarationId, NamedEntry>,
-    named_contributions: BTreeSet<DeclarationId>,
+    named_entries: CowArc<BTreeMap<DeclarationId, NamedEntry>>,
+    named_contributions: CowArc<BTreeSet<DeclarationId>>,
     /// Per-interface index of entries currently populated in only one phase
     /// (`[0]` = runtime-only entries lacking comptime, `[1]` = comptime-only
     /// entries lacking runtime) for O(1) phase-complement lookup in `insert_phase`.
-    single_phase_by_interface: [BTreeMap<DeclarationId, Vec<DeclarationId>>; 2],
+    single_phase_by_interface: CowArc<[BTreeMap<DeclarationId, Vec<DeclarationId>>; 2]>,
     revision: u64,
 }
 
 impl Default for Index {
     fn default() -> Self {
         Self {
-            builtin_packages: BTreeSet::new(),
-            parameter_domains: BTreeMap::new(),
+            builtin_packages: CowArc::default(),
+            parameter_domains: CowArc::default(),
             runtime_domains: BTreeMap::new(),
             nominal_layouts: Default::default(),
             identity: crate::fresh_identity(),
-            entries: BTreeMap::new(),
-            contributions: BTreeSet::new(),
-            buckets: BTreeMap::new(),
-            slot_declarations: Vec::new(),
-            slots: BTreeMap::new(),
-            slot_arg_buckets: BTreeMap::new(),
-            blankets: BTreeMap::new(),
-            blanket_arg_buckets: BTreeMap::new(),
-            normal_form_slots: BTreeMap::new(),
-            named_entries: BTreeMap::new(),
-            named_contributions: BTreeSet::new(),
-            single_phase_by_interface: [BTreeMap::new(), BTreeMap::new()],
+            entries: CowArc::default(),
+            contributions: CowArc::default(),
+            buckets: CowArc::default(),
+            slot_declarations: CowArc::default(),
+            slots: CowArc::default(),
+            slot_arg_buckets: CowArc::default(),
+            blankets: CowArc::default(),
+            blanket_arg_buckets: CowArc::default(),
+            normal_form_slots: CowArc::default(),
+            named_entries: CowArc::default(),
+            named_contributions: CowArc::default(),
+            single_phase_by_interface: CowArc::default(),
             revision: 0,
         }
     }
 }
 
 impl Index {
+    /// Fork an O(1) copy-on-write worker clone sharing all declaration tables
+    /// via `Arc` while assigning a fresh index identity for thread-local caches.
+    pub fn fork_shared(&self) -> Self {
+        Self {
+            builtin_packages: self.builtin_packages.clone(),
+            parameter_domains: self.parameter_domains.clone(),
+            runtime_domains: self.runtime_domains.clone(),
+            nominal_layouts: self.nominal_layouts.clone(),
+            identity: crate::fresh_identity(),
+            entries: self.entries.clone(),
+            contributions: self.contributions.clone(),
+            buckets: self.buckets.clone(),
+            slot_declarations: self.slot_declarations.clone(),
+            slots: self.slots.clone(),
+            slot_arg_buckets: self.slot_arg_buckets.clone(),
+            blankets: self.blankets.clone(),
+            blanket_arg_buckets: self.blanket_arg_buckets.clone(),
+            normal_form_slots: self.normal_form_slots.clone(),
+            named_entries: self.named_entries.clone(),
+            named_contributions: self.named_contributions.clone(),
+            single_phase_by_interface: self.single_phase_by_interface.clone(),
+            revision: self.revision,
+        }
+    }
+
+    /// Returns `true` iff none of the shared implementation entry tables were
+    /// mutated relative to `base`.
+    pub fn entries_unchanged_from(&self, base: &Self) -> bool {
+        self.entries.ptr_eq(&base.entries) && self.named_entries.ptr_eq(&base.named_entries)
+    }
+
+    /// Returns `true` iff `parameter_domains` still points to the same shared
+    /// allocation as `base`.
+    pub fn parameter_domains_ptr_eq(&self, base: &Self) -> bool {
+        self.parameter_domains.ptr_eq(&base.parameter_domains)
+    }
+
+    /// Returns `true` iff none of the shared declaration tables were mutated
+    /// relative to `base`.
+    pub fn tables_unchanged_from(&self, base: &Self) -> bool {
+        self.entries_unchanged_from(base) && self.parameter_domains_ptr_eq(base)
+    }
+
+    /// Remove worker-local runtime domains with `local >= min_local`, bumping
+    /// `revision` when any entry is removed so cached queries never observe stale domains.
+    pub fn truncate_runtime_domains_from(&mut self, min_local: u32) {
+        let before = self.runtime_domains.len();
+        self.runtime_domains.retain(|id, _| id.local < min_local);
+        if self.runtime_domains.len() != before {
+            self.revision += 1;
+        }
+    }
     /// Construct a declaration world with explicitly authorized builtin package
     /// identities. The grant is immutable for the lifetime of this index.
     pub fn for_builtin_packages(

@@ -1,22 +1,33 @@
 //! Immutable source topology, shared only within one checked HIR view.
 use super::*;
-use std::cell::OnceCell;
+use std::sync::{Arc, OnceLock};
 
 /// This is a source index, not a selected implementation or dependency result.
 /// Retaining the package borrow makes the indexed view explicit; expansion or
 /// another package must construct its own index even when owner IDs coincide.
 pub(in crate::program) struct SourceProtocolIndex<'a, 'h> {
     package: &'a hir::Package<'h>,
-    parents: OnceCell<BTreeMap<OwnerId, BTreeSet<OwnerId>>>,
-    trait_members: OnceCell<BTreeMap<OwnerId, OwnerId>>,
+    parents: Arc<OnceLock<BTreeMap<OwnerId, BTreeSet<OwnerId>>>>,
+    trait_members: Arc<OnceLock<BTreeMap<OwnerId, OwnerId>>>,
 }
 
 impl<'a, 'h> SourceProtocolIndex<'a, 'h> {
     pub(in crate::program) fn new(package: &'a hir::Package<'h>) -> Self {
         Self {
             package,
-            parents: OnceCell::new(),
-            trait_members: OnceCell::new(),
+            parents: Arc::new(OnceLock::new()),
+            trait_members: Arc::new(OnceLock::new()),
+        }
+    }
+
+    pub(in crate::program) fn rebind_package<'b>(
+        &self,
+        package: &'b hir::Package<'h>,
+    ) -> SourceProtocolIndex<'b, 'h> {
+        SourceProtocolIndex {
+            package,
+            parents: Arc::clone(&self.parents),
+            trait_members: Arc::clone(&self.trait_members),
         }
     }
 
@@ -39,9 +50,7 @@ impl<'a, 'h> SourceProtocolIndex<'a, 'h> {
                 }
             }
             // A failed scan never publishes an incomplete scope relation.
-            self.trait_members
-                .set(members)
-                .expect("source topology initialized once");
+            let _ = self.trait_members.set(members);
         }
         charge()?;
         Ok(self.trait_members.get().unwrap().get(&member).copied())
@@ -73,9 +82,7 @@ impl<'a, 'h> SourceProtocolIndex<'a, 'h> {
             }
             // Only a complete topology is reusable. An exhausted scan leaves
             // no partial index, and its consumed work is not rolled back.
-            self.parents
-                .set(parents)
-                .map_err(|_| error(span, "lexical protocol index was already initialized"))?;
+            let _ = self.parents.set(parents);
         }
         charge(fuel, span)?;
         Ok(self.parents.get().unwrap().get(&parent))

@@ -618,21 +618,21 @@ impl UpstreamDeclarationWorld {
             upstream_function_owners,
             refinements: checker.refinements.clone(),
             type_parameters: (*checker.type_parameters).clone(),
-            trait_parameter_types: checker.trait_parameter_types.clone(),
+            trait_parameter_types: (*checker.trait_parameter_types).clone(),
             parameter_domain_owners,
-            self_types: checker.self_types.clone(),
-            self_containers: checker.self_containers.clone(),
+            self_types: (*checker.self_types).clone(),
+            self_containers: (*checker.self_containers).clone(),
             trait_memberships,
-            signatures: checker.signatures.clone(),
-            interface_signatures: checker.interface_signatures.clone(),
-            signature_domains: checker.signature_domains.clone(),
-            normal_parameters: checker.normal_parameters.clone(),
-            lexical_input_domains: checker.lexical_input_domains.clone(),
+            signatures: (*checker.signatures).clone(),
+            interface_signatures: (*checker.interface_signatures).clone(),
+            signature_domains: (*checker.signature_domains).clone(),
+            normal_parameters: (*checker.normal_parameters).clone(),
+            lexical_input_domains: (*checker.lexical_input_domains).clone(),
             lexical_input_plans,
             callable_type_inputs,
-            requirements: checker.requirements.clone(),
-            result_guarantees: checker.result_guarantees.clone(),
-            capabilities: checker.capabilities.clone(),
+            requirements: (*checker.requirements).clone(),
+            result_guarantees: (*checker.result_guarantees).clone(),
+            capabilities: (*checker.capabilities).clone(),
             program_contract_indices,
             structs: (*checker.structs).clone(),
             enums: (*checker.enums).clone(),
@@ -643,23 +643,23 @@ impl UpstreamDeclarationWorld {
             completed_aliases,
             checked_alias_definitions: checker.checked_alias_definitions.clone(),
             abstract_alias_types: checker.abstract_alias_types.clone(),
-            alias_scopes: checker.alias_scopes.clone(),
-            alias_type_views: checker.alias_type_views.clone(),
-            constants: checker.constants.clone(),
-            defaults: checker.defaults.clone(),
+            alias_scopes: (*checker.alias_scopes).clone(),
+            alias_type_views: (*checker.alias_type_views).clone(),
+            constants: (*checker.constants).clone(),
+            defaults: (*checker.defaults).clone(),
             field_defaults,
             checked_traits: checker.checked_traits.to_vec(),
             checked_implementations: checker.checked_implementations.to_vec(),
-            named_implementations: checker.named_implementations.clone(),
-            associated_initializers: checker.associated_initializers.clone(),
-            implementation_relationships: checker.implementation_relationships.clone(),
+            named_implementations: (*checker.named_implementations).clone(),
+            associated_initializers: (*checker.associated_initializers).clone(),
+            implementation_relationships: (*checker.implementation_relationships).clone(),
             complementary_associated: checker.complementary_associated.clone(),
-            associated_definition_equations: checker.associated_definition_equations.clone(),
+            associated_definition_equations: (*checker.associated_definition_equations).clone(),
             observed_associated_types,
-            member_phases: checker.member_phases.clone(),
+            member_phases: (*checker.member_phases).clone(),
             inherited_pure_methods: checker.inherited_pure_methods.clone(),
             definition_attributes: checker.definition_attributes.clone(),
-            member_attributes: checker.member_attributes.clone(),
+            member_attributes: (*checker.member_attributes).clone(),
             packed_structs: checker.packed_structs.clone(),
             packed_struct_sources: checker.packed_struct_sources.clone(),
             volatile_storage: checker.volatile_storage.clone(),
@@ -677,9 +677,9 @@ impl UpstreamDeclarationWorld {
             open_functions,
             default_behavior_functions: checker.default_behavior_functions.clone(),
             closed_const_regions: checker.closed_const_regions.clone(),
-            code_generators: checker.code_generators.clone(),
-            pattern_generators: checker.pattern_generators.clone(),
-            data_consumers: checker.data_consumers.clone(),
+            code_generators: (*checker.code_generators).clone(),
+            pattern_generators: (*checker.pattern_generators).clone(),
+            data_consumers: (*checker.data_consumers).clone(),
             runtime_domains: checker.runtime_domains.clone(),
             global_runtime_origin_ids,
             global_runtime_deliveries: checker.global_runtime_deliveries.clone(),
@@ -941,17 +941,17 @@ impl UpstreamDeclarationWorld {
         }
         checker.refinements = self.refinements;
         checker.type_parameters = TypeParametersMap::from_map(self.type_parameters);
-        checker.trait_parameter_types = self.trait_parameter_types;
-        checker.parameter_domain_owners = self.parameter_domain_owners.into_iter().collect();
-        checker.self_types = self.self_types;
-        checker.self_containers = self.self_containers;
-        checker.trait_memberships = self.trait_memberships.into_iter().collect();
-        checker.signatures = self.signatures;
-        checker.interface_signatures = self.interface_signatures;
-        checker.signature_domains = self.signature_domains;
-        checker.normal_parameters = self.normal_parameters;
-        checker.lexical_input_domains = self.lexical_input_domains;
-        checker.lexical_input_plans = self
+        *checker.trait_parameter_types = self.trait_parameter_types;
+        *checker.parameter_domain_owners = self.parameter_domain_owners.into_iter().collect();
+        *checker.self_types = self.self_types;
+        *checker.self_containers = self.self_containers;
+        *checker.trait_memberships = self.trait_memberships.into_iter().collect();
+        *checker.signatures = self.signatures;
+        *checker.interface_signatures = self.interface_signatures;
+        *checker.signature_domains = self.signature_domains;
+        *checker.normal_parameters = self.normal_parameters;
+        *checker.lexical_input_domains = self.lexical_input_domains;
+        *checker.lexical_input_plans = self
             .lexical_input_plans
             .into_iter()
             .map(|(owner, parts)| {
@@ -980,9 +980,9 @@ impl UpstreamDeclarationWorld {
             checker.program_postconditions.insert(owner, Vec::new());
             checker.program_decreases.insert(owner, Vec::new());
         }
-        checker.requirements = self.requirements;
-        checker.result_guarantees = self.result_guarantees;
-        checker.capabilities = self.capabilities;
+        *checker.requirements = self.requirements;
+        *checker.result_guarantees = self.result_guarantees;
+        *checker.capabilities = self.capabilities;
         for (owner, req_idx, post_idx, dec_idx, outcome_idx) in self.program_contract_indices {
             let item = checker
                 .package
@@ -1055,19 +1055,19 @@ impl UpstreamDeclarationWorld {
             .collect();
         checker.checked_alias_definitions = self.checked_alias_definitions;
         checker.abstract_alias_types = self.abstract_alias_types;
-        checker.alias_scopes = self.alias_scopes;
-        checker.alias_type_views = self.alias_type_views;
-        checker.constants = self.constants;
-        checker.defaults = self.defaults;
+        *checker.alias_scopes = self.alias_scopes;
+        *checker.alias_type_views = self.alias_type_views;
+        *checker.constants = self.constants;
+        *checker.defaults = self.defaults;
         for (hir_id, expr) in self.field_defaults {
             checker.field_defaults.insert(hir_id, expr);
         }
 
         // Hydrate attributes, layout, storage, reflection, and flags.
-        checker.member_phases = self.member_phases;
+        *checker.member_phases = self.member_phases;
         checker.inherited_pure_methods = self.inherited_pure_methods;
         checker.definition_attributes = self.definition_attributes;
-        checker.member_attributes = self.member_attributes;
+        *checker.member_attributes = self.member_attributes;
         checker.packed_structs = self.packed_structs;
         checker.packed_struct_sources = self.packed_struct_sources;
         checker.bit_packed_validation_ready = true;
@@ -1085,18 +1085,18 @@ impl UpstreamDeclarationWorld {
         checker.reflection_spans = self.reflection_spans;
 
         // Hydrate interfaces, implementations, and indices.
-        checker.implementation_positions = self
+        *checker.implementation_positions = self
             .checked_implementations
             .iter()
             .enumerate()
             .map(|(idx, imp)| (imp.declaration, idx))
             .collect();
         *checker.checked_implementations = self.checked_implementations;
-        checker.named_implementations = self.named_implementations;
-        checker.associated_initializers = self.associated_initializers;
-        checker.implementation_relationships = self.implementation_relationships;
+        *checker.named_implementations = self.named_implementations;
+        *checker.associated_initializers = self.associated_initializers;
+        *checker.implementation_relationships = self.implementation_relationships;
         checker.complementary_associated = self.complementary_associated;
-        checker.associated_definition_equations = self.associated_definition_equations;
+        *checker.associated_definition_equations = self.associated_definition_equations;
 
         // Reconnect `ObservedAssociatedTypes` `ProgramIdentity` weak pointers.
         if !self.observed_associated_types.is_empty() {
@@ -1355,7 +1355,7 @@ impl UpstreamDeclarationWorld {
                 );
             }
         }
-        checker.member_sources = required::MemberSources::capture(checker)?;
+        *checker.member_sources = required::MemberSources::capture(checker)?;
         checker.interfaces_ready = true;
         checker.bit_packed_validation_ready = true;
 
@@ -1402,7 +1402,7 @@ impl UpstreamDeclarationWorld {
         checker.safety_contracts = self.safety_contracts;
         checker.contract_boundaries = self.contract_boundaries;
         checker.ordinary_behavior_functions = self.ordinary_behavior_functions;
-        checker.checked_runtime_functions = self
+        *checker.checked_runtime_functions = self
             .checked_runtime_functions
             .into_iter()
             .map(|(owner, func)| (owner, Arc::new(func)))
@@ -1411,9 +1411,9 @@ impl UpstreamDeclarationWorld {
         checker.published_local_implementations = self.published_local_implementations;
         checker.published_local_method_templates = self.published_local_method_templates;
         checker.tracked_build_keys = self.tracked_build_keys;
-        checker.code_generators = self.code_generators;
-        checker.pattern_generators = self.pattern_generators;
-        checker.data_consumers = self.data_consumers;
+        *checker.code_generators = self.code_generators;
+        *checker.pattern_generators = self.pattern_generators;
+        *checker.data_consumers = self.data_consumers;
         checker.context = checker.nominal_context();
         checker.signature_owner = None;
         Ok(self.upstream_function_owners)

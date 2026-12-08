@@ -488,6 +488,10 @@ impl Checker<'_, '_> {
                                 terms: terms.clone(),
                                 deferred,
                                 environment: DeclarationBindings::default(),
+                                ordinary_inputs: Vec::new(),
+                                ordinary_check_caps: false,
+                                ordinary_check_reqs: false,
+                                ordinary_only: false,
                             },
                             expr.span,
                         )?;

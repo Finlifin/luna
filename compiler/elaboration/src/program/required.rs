@@ -33,6 +33,7 @@ pub(super) enum RootKind {
     CallableInputs,
 }
 
+#[derive(Clone)]
 pub(super) struct CachedRequiredFunction {
     signature: Term,
     type_parameters: Vec<DeclarationId>,
@@ -57,13 +58,13 @@ pub(super) struct RequiredWorldEpoch {
     observed_assoc_len: usize,
     formed_nullary_len: usize,
     refinements_len: usize,
-    def_attrs_len: usize,
+    def_attrs_sig: (u8, usize, usize),
     member_attrs_len: (usize, usize),
     volatile_len: (usize, usize),
     layout_align_len: (usize, usize),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RequiredHashBuildHasher;
 
 impl std::hash::BuildHasher for RequiredHashBuildHasher {
@@ -94,23 +95,90 @@ impl std::hash::Hash for AlphaMemoKey {
     }
 }
 
+#[derive(Clone)]
 struct PreWorldMemoEntry {
     result: (Value, Term),
     steps_spent: u64,
 }
 
 #[derive(Default)]
-pub(super) struct PreWorldPureMemo {
+pub(super) struct SharedPreWorldMemo {
     epoch: RequiredWorldEpoch,
     entries: std::collections::HashMap<AlphaMemoKey, PreWorldMemoEntry, RequiredHashBuildHasher>,
 }
 
-impl PreWorldPureMemo {
-    fn get(&self, epoch: RequiredWorldEpoch, key: &AlphaMemoKey) -> Option<&PreWorldMemoEntry> {
-        if self.epoch != epoch {
-            return None;
+impl SharedPreWorldMemo {
+    pub(super) fn from_local(local: &PreWorldPureMemo) -> Self {
+        Self {
+            epoch: local.epoch,
+            entries: local.entries.clone(),
         }
-        self.entries.get(key)
+    }
+
+    pub(super) fn merge_into_local(&self, local: &mut PreWorldPureMemo) {
+        if self.entries.is_empty() {
+            return;
+        }
+        if local.epoch != self.epoch {
+            local.entries.clear();
+            local.epoch = self.epoch;
+        }
+        for (key, entry) in &self.entries {
+            if local.entries.len() >= 16_384 {
+                break;
+            }
+            local
+                .entries
+                .entry(key.clone())
+                .or_insert_with(|| entry.clone());
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PreWorldPureMemo {
+    epoch: RequiredWorldEpoch,
+    entries: std::collections::HashMap<AlphaMemoKey, PreWorldMemoEntry, RequiredHashBuildHasher>,
+    shared: Option<std::sync::Arc<std::sync::RwLock<SharedPreWorldMemo>>>,
+}
+
+impl PreWorldPureMemo {
+    pub(super) fn with_shared(
+        shared: std::sync::Arc<std::sync::RwLock<SharedPreWorldMemo>>,
+    ) -> Self {
+        Self {
+            epoch: RequiredWorldEpoch::default(),
+            entries: std::collections::HashMap::with_hasher(RequiredHashBuildHasher),
+            shared: Some(shared),
+        }
+    }
+
+    pub(super) fn clear_local(&mut self) {
+        self.entries.clear();
+    }
+
+    fn get(&mut self, epoch: RequiredWorldEpoch, key: &AlphaMemoKey) -> Option<PreWorldMemoEntry> {
+        if self.epoch == epoch
+            && let Some(entry) = self.entries.get(key)
+        {
+            return Some(entry.clone());
+        }
+        if let Some(shared) = &self.shared
+            && let Ok(guard) = shared.read()
+            && guard.epoch == epoch
+            && let Some(entry) = guard.entries.get(key)
+        {
+            let cloned = entry.clone();
+            if self.epoch != epoch {
+                self.entries.clear();
+                self.epoch = epoch;
+            }
+            if self.entries.len() < 16_384 {
+                self.entries.insert(key.clone(), cloned.clone());
+            }
+            return Some(cloned);
+        }
+        None
     }
 
     fn insert(
@@ -119,19 +187,30 @@ impl PreWorldPureMemo {
         key: AlphaMemoKey,
         result: (Value, Term),
         steps_spent: u64,
+        allow_shared: bool,
     ) {
         if self.epoch != epoch {
             self.entries.clear();
             self.epoch = epoch;
         }
+        let entry = PreWorldMemoEntry {
+            result,
+            steps_spent,
+        };
+        if allow_shared
+            && let Some(shared) = &self.shared
+            && let Ok(mut guard) = shared.write()
+        {
+            if guard.epoch != epoch {
+                guard.entries.clear();
+                guard.epoch = epoch;
+            }
+            if guard.entries.len() < 32_768 {
+                guard.entries.insert(key.clone(), entry.clone());
+            }
+        }
         if self.entries.len() < 16_384 {
-            self.entries.insert(
-                key,
-                PreWorldMemoEntry {
-                    result,
-                    steps_spent,
-                },
-            );
+            self.entries.insert(key, entry);
         }
     }
 }
@@ -627,12 +706,16 @@ impl Checker<'_, '_> {
                     })
             })
             .or_else(|| self.signature_domains.get(&owner).cloned());
+        let mut contract_scope = Vec::new();
         if let Some(domains) = domains {
             if let ItemKind::Fn(sig, _)
             | ItemKind::Case(sig, _)
             | ItemKind::FnDeclaration(sig)
             | ItemKind::Effect(sig, _) = &self.package.item(owner).unwrap().kind
             {
+                if !domains.is_empty() {
+                    contract_scope.push(domains.iter().map(|(sort, _)| *sort).collect());
+                }
                 for (index, (parameter, (sort, domain))) in
                     sig.params.iter().zip(domains).enumerate()
                 {
@@ -646,7 +729,16 @@ impl Checker<'_, '_> {
                 }
             }
         }
-        self.context = self.binder_context(owner);
+        let base = self.binder_context(owner);
+        self.context = if contract_scope.is_empty() {
+            base
+        } else {
+            let mut context = base.theory_in_scope(contract_scope);
+            for assumption in base.assumptions() {
+                context.assume(assumption.clone());
+            }
+            context
+        };
         let result = (|| {
             let clauses = match &self.package.item(owner).unwrap().kind {
                 ItemKind::Fn(sig, _)
@@ -1360,6 +1452,15 @@ enum PreparedOrCached<C> {
 
 impl Checker<'_, '_> {
     pub(super) fn required_world_epoch(&self) -> RequiredWorldEpoch {
+        let def_attrs_sig = match &self.definition_attributes {
+            n::DefinitionAttributes::Empty => (0, 0, 0),
+            n::DefinitionAttributes::Pending(arc) => {
+                (1, std::sync::Arc::as_ptr(arc) as usize, arc.len())
+            }
+            n::DefinitionAttributes::Frozen(arc) => {
+                (2, std::sync::Arc::as_ptr(arc) as usize, arc.len())
+            }
+        };
         RequiredWorldEpoch {
             interfaces_ready: self.interfaces_ready,
             structs_ver: self.structs.version(),
@@ -1372,7 +1473,7 @@ impl Checker<'_, '_> {
             observed_assoc_len: self.observed_associated_types.len(),
             formed_nullary_len: self.declared_theory.formed_nullary_nominals().len(),
             refinements_len: self.refinements.len(),
-            def_attrs_len: self.definition_attributes.len(),
+            def_attrs_sig,
             member_attrs_len: (
                 self.member_attributes.struct_fields.len(),
                 self.member_attributes.enum_variants.len(),
@@ -1507,7 +1608,7 @@ impl Checker<'_, '_> {
         )? {
             PreparedOrCached::Cached(result, ()) => Ok(result),
             PreparedOrCached::Prepared(prepared, pre_memo_candidate, ()) => {
-                let pure_and_closed = pre_memo_candidate.is_some()
+                let (pure_and_closed, share_l2) = if pre_memo_candidate.is_some()
                     && prepared.scope.scoped_parameters.is_empty()
                     && prepared.scope.abstract_parameters.is_empty()
                     && prepared.scope.abstract_value_parameters.is_empty()
@@ -1515,11 +1616,14 @@ impl Checker<'_, '_> {
                     && !self.attribute_demands.owns(
                         &self.definition_attributes,
                         &prepared.world.package().definition_attributes,
-                    )
-                    && {
-                        let pkg = prepared.world.package();
-                        is_pure_cacheable_package(pkg, prepared.entry, true)
-                    };
+                    ) {
+                    let pkg = prepared.world.package();
+                    let pure = is_pure_cacheable_package(pkg, prepared.entry, false);
+                    let no_gen = pure && is_pure_cacheable_package(pkg, prepared.entry, true);
+                    (pure, no_gen)
+                } else {
+                    (false, false)
+                };
                 let selected_values = if live.is_empty() {
                     Vec::new()
                 } else {
@@ -1548,7 +1652,7 @@ impl Checker<'_, '_> {
                 {
                     let steps_spent = steps_before.saturating_sub(self.required_steps);
                     self.pre_world_pure_memo
-                        .insert(epoch, key, published.clone(), steps_spent);
+                        .insert(epoch, key, published.clone(), steps_spent, share_l2);
                 }
                 Ok(published)
             }
@@ -2093,13 +2197,14 @@ impl Checker<'_, '_> {
                     &capture.inputs,
                     |id| live.iter().find(|(b, _, _)| *b == id).map(|(_, _, v)| v),
                     &result_type,
+                    None,
                 ) {
                     let epoch = self.required_world_epoch();
                     if let Some(hit) = self.pre_world_pure_memo.get(epoch, &key)
                         && self.required_steps >= hit.steps_spent
                     {
                         self.required_steps -= hit.steps_spent;
-                        let result = hit.result.clone();
+                        let result = hit.result;
                         let _t = crate::timings::detail("memo.pre_world_hit");
                         return Ok(PreparedOrCached::Cached(result, consumer));
                     }
@@ -2447,7 +2552,7 @@ impl Checker<'_, '_> {
                     .protocols
                     .builtin_implementation_packages
                     .clone(),
-                package_metadata: self.package_metadata.clone(),
+                package_metadata: (*self.package_metadata).clone(),
                 declaration_paths: self.declaration_paths().clone(),
                 refinements: self.refinements.clone(),
                 definition_identity_cursor: self.definition_identities.next(),
@@ -2465,7 +2570,7 @@ impl Checker<'_, '_> {
                 enums: self.enums.values_snapshot(),
                 statics: self.statics.values_snapshot(),
                 definition_attributes: self.definition_attributes.clone(),
-                member_attributes: self.member_attributes.clone(),
+                member_attributes: (*self.member_attributes).clone(),
                 volatile_storage: self.volatile_storage.clone(),
                 layout_alignments: self.layout_alignments.clone(),
                 runtime_domains: self
@@ -3800,6 +3905,44 @@ thread_local! {
     static REQUIRED_MEMO_CACHE: RefCell<RequiredMemoState> = RefCell::new(RequiredMemoState::new());
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct SharedRequiredKey {
+    scope: Scope,
+    query: QueryId,
+    key: AlphaMemoKey,
+}
+
+impl std::hash::Hash for SharedRequiredKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.scope.definitions.hash(state);
+        self.scope.protocols.hash(state);
+        self.scope.target.hash(state);
+        self.query.hash(state);
+        self.key.hash(state);
+    }
+}
+
+struct SharedRequiredEntry {
+    result: (Value, Term),
+    steps_spent: u64,
+}
+
+static SHARED_REQUIRED_MEMO: std::sync::OnceLock<
+    std::sync::RwLock<
+        std::collections::HashMap<SharedRequiredKey, SharedRequiredEntry, RequiredHashBuildHasher>,
+    >,
+> = std::sync::OnceLock::new();
+
+fn shared_required_memo() -> &'static std::sync::RwLock<
+    std::collections::HashMap<SharedRequiredKey, SharedRequiredEntry, RequiredHashBuildHasher>,
+> {
+    SHARED_REQUIRED_MEMO.get_or_init(|| {
+        std::sync::RwLock::new(std::collections::HashMap::with_hasher(
+            RequiredHashBuildHasher,
+        ))
+    })
+}
+
 fn is_safe_memo_key_term(term: &Term, depth: usize) -> bool {
     if depth >= 64 {
         return false;
@@ -4022,6 +4165,43 @@ fn diagnose_impure_package(package: &n::Package) -> String {
                             stack.push(v);
                             continue;
                         }
+                        K::Call {
+                            callee,
+                            arguments,
+                            env_arguments,
+                            ..
+                        } => {
+                            let callee_ok = match &callee.kind {
+                                K::Function(id)
+                                | K::FunctionInstance {
+                                    declaration: id, ..
+                                } => package.functions.iter().any(|fun| {
+                                    fun.declaration == *id
+                                        && fun.phase == n::FunctionPhase::Comptime
+                                }),
+                                K::TraitMethod { .. } => true,
+                                K::ComptimeFunctionInstance {
+                                    declaration,
+                                    inputs,
+                                } if inputs.observations.is_empty() => {
+                                    package.functions.iter().any(|fun| {
+                                        fun.declaration == *declaration
+                                            && fun.phase == n::FunctionPhase::Comptime
+                                    })
+                                }
+                                _ => false,
+                            };
+                            if callee_ok {
+                                stack.extend(env_arguments.iter().rev());
+                                stack.extend(arguments.iter().rev().map(|a| &a.value));
+                                if let K::ComptimeFunctionInstance { inputs, .. } = &callee.kind {
+                                    stack.extend(inputs.arguments.iter().rev());
+                                    stack.extend(inputs.statements.iter().rev());
+                                }
+                                continue;
+                            }
+                            return format!("{}:{tag}", f.name);
+                        }
                         _ => return format!("{}:{tag}", f.name),
                     }
                 }
@@ -4037,6 +4217,7 @@ fn diagnose_alpha_key_failure<'a>(
     inputs: &[(n::LocalId, Term, Option<Term>)],
     live_lookup: impl Fn(n::LocalId) -> Option<&'a Value>,
     result_type: &Term,
+    package: Option<&n::Package>,
 ) -> String {
     if !is_safe_memo_key_term(result_type, 0) {
         let s = format!("{result_type:?}");
@@ -4056,13 +4237,14 @@ fn diagnose_alpha_key_failure<'a>(
             }
             None => {
                 if let Some(live_val) = live_lookup(*local) {
-                    let s = format!("{live_val:?}");
-                    let tag = s.split(&['(', '{', ' '][..]).next().unwrap_or("?");
-                    if matches!(
+                    if let Value::Storage(_) = live_val {
+                        if expr_mutates_local(expr, *local, package) {
+                            return "live_val:Storage(mutated)".into();
+                        }
+                    } else if matches!(
                         live_val,
                         Value::Code(_)
                             | Value::Pointer(_)
-                            | Value::Storage(_)
                             | Value::ComptimeReference(_)
                             | Value::Description(_)
                             | Value::TypeParameter(_)
@@ -4071,6 +4253,8 @@ fn diagnose_alpha_key_failure<'a>(
                             | Value::RuntimeTraitMethod(_)
                             | Value::Closure(_)
                     ) {
+                        let s = format!("{live_val:?}");
+                        let tag = s.split(&['(', '{', ' '][..]).next().unwrap_or("?");
                         return format!("live_val:{tag}");
                     }
                 } else {
@@ -4128,7 +4312,6 @@ fn is_pure_cacheable_expr_inner(
             | K::BuildEnum(_)
             | K::PublishLocalDef { .. }
             | K::BuildMetadata { .. }
-            | K::DefinitionAttributes(_)
             | K::AssociatedValue { .. }
             | K::EffectResume(_)
             | K::EffectHandle { .. }
@@ -4152,6 +4335,17 @@ fn is_pure_cacheable_expr_inner(
                 if require_pure_flag {
                     return false;
                 }
+            }
+            K::DefinitionAttributes(value) => {
+                if require_pure_flag
+                    || matches!(
+                        package.definition_attributes,
+                        n::DefinitionAttributes::Pending(_)
+                    )
+                {
+                    return false;
+                }
+                stack.push(value);
             }
             K::Call {
                 callee,
@@ -4955,10 +5149,25 @@ fn expr_mentions_local(root: &n::Expr, target: n::LocalId) -> bool {
     found || res.is_err()
 }
 
-fn expr_mutates_local(root: &n::Expr, target: n::LocalId) -> bool {
-    let mut fuel = 4096usize;
+fn expr_mutates_local(root: &n::Expr, target: n::LocalId, package: Option<&n::Package>) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut fuel = 8192usize;
+    expr_mutates_local_inner(root, target, package, &mut visited, &mut fuel, 0)
+}
+
+fn expr_mutates_local_inner(
+    root: &n::Expr,
+    target: n::LocalId,
+    package: Option<&n::Package>,
+    visited: &mut BTreeSet<(DeclarationId, usize)>,
+    fuel: &mut usize,
+    depth: usize,
+) -> bool {
+    if depth >= 16 {
+        return true;
+    }
     let mut mutated = false;
-    let res = nir::visit::expression_checked(root, &mut fuel, |sub, _| {
+    let res = nir::visit::expression_checked(root, fuel, |sub, fuel| {
         if mutated {
             return Ok(());
         }
@@ -4973,12 +5182,57 @@ fn expr_mutates_local(root: &n::Expr, target: n::LocalId) -> bool {
             n::ExprKind::AddressOf(inner) if expr_mentions_local(inner, target) => {
                 mutated = true;
             }
-            n::ExprKind::Call { arguments, .. } => {
-                if arguments.iter().any(|arg| {
-                    arg.passing == n::ArgumentPassing::ComptimeReference
+            n::ExprKind::Call {
+                callee, arguments, ..
+            } => {
+                let callee_decl = match &callee.kind {
+                    n::ExprKind::Function(id)
+                    | n::ExprKind::FunctionInstance {
+                        declaration: id, ..
+                    }
+                    | n::ExprKind::ComptimeFunctionInstance {
+                        declaration: id, ..
+                    } => Some(*id),
+                    _ => None,
+                };
+                for arg in arguments {
+                    if arg.passing == n::ArgumentPassing::ComptimeReference
                         && expr_mentions_local(&arg.value, target)
-                }) {
-                    mutated = true;
+                    {
+                        let safe_read_only = package
+                            .zip(callee_decl)
+                            .and_then(|(pkg, decl)| {
+                                pkg.functions
+                                    .iter()
+                                    .find(|f| f.declaration == decl)
+                                    .and_then(|f| {
+                                        f.parameters
+                                            .get(arg.parameter)
+                                            .map(|param| (decl, f, *param))
+                                    })
+                            })
+                            .is_some_and(|(decl, callee_fn, param_local)| {
+                                if !visited.insert((decl, arg.parameter)) {
+                                    // Cycle guard: assume no new mutation along recursive cycle;
+                                    // any direct mutation in the cycle is still caught.
+                                    return true;
+                                }
+                                let sub_mutates = expr_mutates_local_inner(
+                                    &callee_fn.body,
+                                    param_local,
+                                    package,
+                                    visited,
+                                    fuel,
+                                    depth + 1,
+                                );
+                                visited.remove(&(decl, arg.parameter));
+                                !sub_mutates
+                            });
+                        if !safe_read_only {
+                            mutated = true;
+                            break;
+                        }
+                    }
                 }
             }
             n::ExprKind::Closure { captures, .. } => {
@@ -4999,6 +5253,7 @@ fn build_alpha_memo_key<'a>(
     inputs: &[(n::LocalId, Term, Option<Term>)],
     live_lookup: impl Fn(n::LocalId) -> Option<&'a Value>,
     result_type: &Term,
+    package: Option<&n::Package>,
 ) -> Option<AlphaMemoKey> {
     use n::ExprKind as K;
 
@@ -5173,7 +5428,7 @@ fn build_alpha_memo_key<'a>(
                     self.push_term(ty)?;
                     self.ops.push(u32::from(value.is_some()));
                     if let Some(inner) = value {
-                        self.write_pure_value(inner, depth + 1, false)?;
+                        self.write_pure_value(inner, depth + 1, allow_storage)?;
                     }
                     Some(())
                 }
@@ -5187,13 +5442,13 @@ fn build_alpha_memo_key<'a>(
                             self.ops.push(*idx as u32);
                         }
                     }
-                    self.write_pure_value(value, depth + 1, false)
+                    self.write_pure_value(value, depth + 1, allow_storage)
                 }
                 Value::Tuple(items) => {
                     self.ops.push(19);
                     self.ops.push(items.len() as u32);
                     for item in items {
-                        self.write_pure_value(item, depth + 1, false)?;
+                        self.write_pure_value(item, depth + 1, allow_storage)?;
                     }
                     Some(())
                 }
@@ -5202,7 +5457,7 @@ fn build_alpha_memo_key<'a>(
                     self.push_term(ty)?;
                     self.ops.push(values.len() as u32);
                     for item in values {
-                        self.write_pure_value(item, depth + 1, false)?;
+                        self.write_pure_value(item, depth + 1, allow_storage)?;
                     }
                     Some(())
                 }
@@ -5211,7 +5466,7 @@ fn build_alpha_memo_key<'a>(
                     self.push_term(ty)?;
                     self.ops.push(values.len() as u32);
                     for item in values.iter() {
-                        self.write_pure_value(item, depth + 1, false)?;
+                        self.write_pure_value(item, depth + 1, allow_storage)?;
                     }
                     Some(())
                 }
@@ -5220,7 +5475,7 @@ fn build_alpha_memo_key<'a>(
                     self.ops.push(fields.len() as u32);
                     for (name, field) in fields {
                         self.push_str(name);
-                        self.write_pure_value(field, depth + 1, false)?;
+                        self.write_pure_value(field, depth + 1, allow_storage)?;
                     }
                     Some(())
                 }
@@ -5237,7 +5492,7 @@ fn build_alpha_memo_key<'a>(
                     }
                     self.ops.push(fields.len() as u32);
                     for field in fields {
-                        self.write_pure_value(field, depth + 1, false)?;
+                        self.write_pure_value(field, depth + 1, allow_storage)?;
                     }
                     Some(())
                 }
@@ -5256,14 +5511,14 @@ fn build_alpha_memo_key<'a>(
                     }
                     self.ops.push(fields.len() as u32);
                     for field in fields {
-                        self.write_pure_value(field, depth + 1, false)?;
+                        self.write_pure_value(field, depth + 1, allow_storage)?;
                     }
                     Some(())
                 }
                 Value::Newtype { ty, value } => {
                     self.ops.push(25);
                     self.push_term(ty)?;
-                    self.write_pure_value(value, depth + 1, false)
+                    self.write_pure_value(value, depth + 1, allow_storage)
                 }
                 Value::Function(decl) => {
                     self.ops.push(26);
@@ -5291,24 +5546,24 @@ fn build_alpha_memo_key<'a>(
                             comptime_runtime::object::Entry::Value(ov) => {
                                 self.ops.push(0);
                                 self.push_term(&ov.ty)?;
-                                self.write_pure_value(&ov.value, depth + 1, false)?;
+                                self.write_pure_value(&ov.value, depth + 1, allow_storage)?;
                             }
                             comptime_runtime::object::Entry::Property { key, value: ov } => {
                                 self.ops.push(1);
                                 self.push_str(key);
                                 self.push_term(&ov.ty)?;
-                                self.write_pure_value(&ov.value, depth + 1, false)?;
+                                self.write_pure_value(&ov.value, depth + 1, allow_storage)?;
                             }
                         }
                     }
                     Some(())
                 }
                 Value::Storage(storage) if allow_storage => {
-                    let mut fuel = 1024u64;
+                    let mut fuel = 16_384u64;
                     let mut ok = false;
-                    let _ = storage.inspect_owned(&mut fuel, 32, |inner, _| {
+                    let _ = storage.inspect_owned(&mut fuel, 64, |inner, _| {
                         self.ops.push(29);
-                        ok = self.write_pure_value(inner, depth + 1, false).is_some();
+                        ok = self.write_pure_value(inner, depth + 1, true).is_some();
                     });
                     ok.then_some(())
                 }
@@ -6487,6 +6742,11 @@ fn build_alpha_memo_key<'a>(
                     self.push_term(&expr.ty)?;
                     self.write_expr(v, depth + 1)
                 }
+                K::DefinitionAttributes(v) => {
+                    self.ops.push(123);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
                 K::EnumVariantAttributes(v) => {
                     self.ops.push(108);
                     self.push_term(&expr.ty)?;
@@ -6635,8 +6895,7 @@ fn build_alpha_memo_key<'a>(
             }
             None => {
                 let live_val = live_lookup(local)?;
-                let allow_storage =
-                    matches!(live_val, Value::Storage(_)) && !expr_mutates_local(expr, local);
+                let allow_storage = !expr_mutates_local(expr, local, package);
                 builder.ops.push(0x4C49_5645);
                 builder.ops.push(alpha_id);
                 builder.write_pure_value(live_val, 0, allow_storage)?;
@@ -6716,6 +6975,7 @@ fn try_memoize_pure_invocation(
             &prepared.inputs,
             live_lookup,
             &prepared.result_type,
+            Some(package),
         ) else {
             let _t = crate::timings::detail("memo.reject_alpha_key");
             crate::timings::count(|| {
@@ -6724,6 +6984,7 @@ fn try_memoize_pure_invocation(
                     &prepared.inputs,
                     live_lookup,
                     &prepared.result_type,
+                    Some(package),
                 );
                 format!("alpha_fail:{reason}")
             });
@@ -6755,16 +7016,32 @@ fn try_memoize_pure_invocation(
         let state_ref = &mut *state;
         let _ = state_ref.cache_for_scope(scope);
         let cache = &mut state_ref.caches[0];
+        let shared_key = SharedRequiredKey {
+            scope,
+            query,
+            key: key.clone(),
+        };
         let outcome = cache.query_pure_admitted(
             query,
             vec![key],
             &mut context,
             &mut state_ref.protocol,
             |_, context| {
+                if let Ok(guard) = shared_required_memo().read()
+                    && let Some(entry) = guard.get(&shared_key)
+                {
+                    let spent = usize::try_from(entry.steps_spent).unwrap_or(usize::MAX);
+                    if context.remaining() >= spent {
+                        let _ = context.spend::<Error>(spent);
+                        let _t = crate::timings::detail("memo.shared_l2_hit");
+                        return Ok((entry.result.clone(), true));
+                    }
+                }
                 let prepared = pending_prepared
                     .take()
                     .expect("pure memo miss invokes prepared once");
                 let _t = crate::timings::detail("memo.cache_miss_invoke");
+                let remaining_before = context.remaining();
                 let evaluated = context
                     .with_allowance(usize::MAX, |remaining| {
                         let mut eval_steps = *remaining as u64;
@@ -6780,8 +7057,21 @@ fn try_memoize_pure_invocation(
                         result
                     })
                     .map_err(comptime_executor::Error::Evaluation)?;
+                let steps_spent = remaining_before.saturating_sub(context.remaining()) as u64;
                 let (result, definitions) = evaluated;
                 let publish = definitions.is_empty() && is_exportable_memo_result(&result.0);
+                if publish && let Ok(mut guard) = shared_required_memo().write() {
+                    if guard.len() >= 32_768 {
+                        guard.clear();
+                    }
+                    guard.insert(
+                        shared_key.clone(),
+                        SharedRequiredEntry {
+                            result: result.clone(),
+                            steps_spent,
+                        },
+                    );
+                }
                 if !definitions.is_empty() {
                     published_out = Some(definitions);
                 }
@@ -7072,6 +7362,96 @@ mod memoization_tests {
                 .iter()
                 .any(|f| !is_pure_cacheable_expr(&f.body, &attr_helper_pkg))
         );
+        // Frozen definition attributes are pure & cacheable for package memoization;
+        // Pending definition attributes remain rejected so live attribute suppliers run.
+        let mut frozen_attr_pkg = attr_helper_pkg.clone();
+        frozen_attr_pkg.definition_attributes =
+            n::DefinitionAttributes::Frozen(std::sync::Arc::new(BTreeMap::new()));
+        assert!(is_pure_cacheable_package(&frozen_attr_pkg, entry, false));
+        let mut pending_attr_pkg = attr_helper_pkg.clone();
+        pending_attr_pkg.definition_attributes =
+            n::DefinitionAttributes::Pending(std::sync::Arc::new(BTreeSet::from([id(10)])));
+        assert!(!is_pure_cacheable_package(&pending_attr_pkg, entry, false));
+
+        // Read-only Storage passed via ComptimeReference to a non-mutating comptime helper
+        // produces a valid alpha memo key, whereas a mutating helper is conservatively rejected.
+        let recv_param = n::LocalId { owner: 2, index: 0 };
+        let read_only_helper = fn_decl(
+            id(20),
+            true,
+            n::Expr {
+                source: src1,
+                ty: Term::Primitive(P::Bool),
+                kind: K::Local(recv_param),
+            },
+        );
+        let mut read_only_helper = read_only_helper;
+        read_only_helper.interface.parameters = vec![recv_param];
+        let mut mutating_helper = fn_decl(
+            id(21),
+            false,
+            n::Expr {
+                source: src1,
+                ty: Term::Primitive(P::Void),
+                kind: K::Assign {
+                    place: n::Place {
+                        root: recv_param,
+                        fields: vec![],
+                    },
+                    value: Box::new(n::Expr {
+                        source: src1,
+                        ty: Term::Primitive(P::Bool),
+                        kind: K::Literal(Literal::Bool(false)),
+                    }),
+                },
+            },
+        );
+        mutating_helper.interface.parameters = vec![recv_param];
+        let helper_pkg = n::Package {
+            functions: vec![read_only_helper, mutating_helper].into(),
+            ..Default::default()
+        };
+        let storage_local = n::LocalId { owner: 3, index: 0 };
+        let make_ref_call = |callee_id| n::Expr {
+            source: src1,
+            ty: Term::Primitive(P::Bool),
+            kind: K::Call {
+                parameter_bindings: vec![recv_param],
+                callee: Box::new(n::Expr {
+                    source: src1,
+                    ty: Term::Function {
+                        parameters: vec![nir::Parameter {
+                            sort: Sort::ComptimeValue,
+                            ty: Term::Primitive(P::Bool),
+                        }],
+                        result: Box::new(Term::Primitive(P::Bool)),
+                    }
+                    .with_comptime_phase(true),
+                    kind: K::Function(callee_id),
+                }),
+                arguments: vec![n::CallArgument {
+                    passing: n::ArgumentPassing::ComptimeReference,
+                    parameter: 0,
+                    value: n::Expr {
+                        source: src1,
+                        ty: Term::Primitive(P::Bool),
+                        kind: K::Local(storage_local),
+                    },
+                    is_default: false,
+                }],
+                env_arguments: vec![],
+            },
+        };
+        assert!(!expr_mutates_local(
+            &make_ref_call(id(20)),
+            storage_local,
+            Some(&helper_pkg),
+        ));
+        assert!(expr_mutates_local(
+            &make_ref_call(id(21)),
+            storage_local,
+            Some(&helper_pkg),
+        ));
         let _ = Sort::Type;
     }
 }

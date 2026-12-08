@@ -133,11 +133,36 @@ impl Checker<'_, '_> {
                     Some(scope) => self.binder_context(*scope),
                     None => self.nominal_context(),
                 };
+                let saved_owner = std::mem::replace(&mut self.signature_owner, *scope);
                 let caller = std::mem::replace(&mut self.context, context);
-                let checked = self.check_formation_requirements(*target, arguments, *span);
+                let checked = (|| {
+                    if !arguments.ordinary_only {
+                        self.check_formation_requirements(*target, arguments, *span)?;
+                    }
+                    if arguments.ordinary_check_caps {
+                        self.check_ordinary_capabilities(
+                            *target,
+                            &arguments.terms,
+                            &arguments.ordinary_inputs,
+                            *span,
+                        )?;
+                    }
+                    if arguments.ordinary_check_reqs {
+                        self.check_ordinary_type_requirements(
+                            *target,
+                            &arguments.terms,
+                            &arguments.ordinary_inputs,
+                            *span,
+                        )?;
+                    }
+                    Ok(())
+                })();
                 self.context = caller;
+                self.signature_owner = saved_owner;
                 checked?;
-                self.validate_bit_packed_type_application(*target, &arguments.terms, *span)?;
+                if !arguments.ordinary_only {
+                    self.validate_bit_packed_type_application(*target, &arguments.terms, *span)?;
+                }
             }
         } else {
             self.signature_type_uses.extend(uses.iter().cloned());

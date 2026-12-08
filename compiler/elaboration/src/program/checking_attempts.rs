@@ -121,8 +121,27 @@ impl UndoMatchPlans {
         self.log.len()
     }
 
+    /// Returns the final entry for every match plan written since `log_pos`.
+    /// Because `match_plans` is write-only during elaboration, replaying these
+    /// writes in deterministic source order matches sequential execution exactly.
+    pub(super) fn written_entries_since(&self, log_pos: usize) -> Vec<(n::MatchPlanKey, n::MatchPlan)> {
+        if log_pos >= self.log.len() {
+            return Vec::new();
+        }
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for (key, _) in &self.log[log_pos..] {
+            if seen.insert(*key)
+                && let Some(plan) = self.inner.plans.get(key)
+            {
+                out.push((*key, plan.clone()));
+            }
+        }
+        out
+    }
+
     /// Returns newly inserted match plans since `log_pos`, or `None` if any
-    /// existing key was overwritten.
+    /// key that already existed prior to `log_pos` was overwritten.
     pub(super) fn new_entries_since(&self, log_pos: usize) -> Option<Vec<(n::MatchPlanKey, n::MatchPlan)>> {
         if log_pos >= self.log.len() {
             return Some(Vec::new());
@@ -130,12 +149,13 @@ impl UndoMatchPlans {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
         for (key, old) in &self.log[log_pos..] {
-            if old.is_some() {
-                return None;
-            }
             if seen.insert(*key) {
-                let plan = self.inner.plans.get(key)?.clone();
-                out.push((*key, plan));
+                if old.is_some() {
+                    return None;
+                }
+                if let Some(plan) = self.inner.plans.get(key) {
+                    out.push((*key, plan.clone()));
+                }
             }
         }
         Some(out)
@@ -227,6 +247,40 @@ impl<K: Ord + Clone, V> UndoBTreeMap<K, V> {
         self.inner
     }
 
+    pub(super) fn clone_unlogged(&self) -> Self
+    where
+        V: Clone,
+    {
+        Self {
+            inner: self.inner.clone(),
+            depth: 0,
+            log: Vec::new(),
+        }
+    }
+
+    pub(super) fn log_len(&self) -> usize {
+        self.log.len()
+    }
+
+    pub(super) fn new_entries_since(&self, log_pos: usize) -> Vec<(K, V)>
+    where
+        V: Clone,
+    {
+        if log_pos >= self.log.len() {
+            return Vec::new();
+        }
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for (key, _) in &self.log[log_pos..] {
+            if seen.insert(key.clone())
+                && let Some(val) = self.inner.get(key)
+            {
+                out.push((key.clone(), val.clone()));
+            }
+        }
+        out
+    }
+
     pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
         let old = if self.depth > 0 {
             let old = self.inner.insert(key.clone(), value);
@@ -303,6 +357,25 @@ impl<K: Ord + Clone> UndoBTreeSet<K> {
         Self::default()
     }
 
+    pub(super) fn clone_unlogged(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            depth: 0,
+            log: Vec::new(),
+        }
+    }
+
+    pub(super) fn log_len(&self) -> usize {
+        self.log.len()
+    }
+
+    pub(super) fn new_entries_since(&self, log_pos: usize) -> Vec<K> {
+        if log_pos >= self.log.len() {
+            return Vec::new();
+        }
+        self.log[log_pos..].to_vec()
+    }
+
     pub(super) fn insert(&mut self, key: K) -> bool {
         let inserted = if self.depth > 0 {
             if self.inner.insert(key.clone()) {
@@ -373,6 +446,25 @@ impl<K> Default for UndoHashSet<K> {
 impl<K: Eq + std::hash::Hash + Clone> UndoHashSet<K> {
     pub(super) fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn clone_unlogged(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            depth: 0,
+            log: Vec::new(),
+        }
+    }
+
+    pub(super) fn log_len(&self) -> usize {
+        self.log.len()
+    }
+
+    pub(super) fn new_entries_since(&self, log_pos: usize) -> Vec<K> {
+        if log_pos >= self.log.len() {
+            return Vec::new();
+        }
+        self.log[log_pos..].to_vec()
     }
 
     pub(super) fn insert(&mut self, key: K) -> bool {
