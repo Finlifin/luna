@@ -235,6 +235,43 @@ pub(super) fn type_may_hold_text_or_callable(
         }
         visiting.push(ty.clone());
         let outcome = (|| {
+            match ty {
+                Term::VariantFieldType {
+                    subject,
+                    variant,
+                    field,
+                } => {
+                    if let (Term::Integer(v), Term::Integer(f)) =
+                        (variant.as_ref(), field.as_ref())
+                        && let (Some(vi), Some(fi)) = (
+                            v.to_i128().ok().and_then(|n| usize::try_from(n).ok()),
+                            f.to_i128().ok().and_then(|n| usize::try_from(n).ok()),
+                        )
+                    {
+                        match owned_variant_fields(Some(package), subject, fuel) {
+                            Ok(variants) => {
+                                if let Some(field_ty) = variants.get(vi).and_then(|fs| fs.get(fi)) {
+                                    return walk(
+                                        package,
+                                        field_ty,
+                                        fuel,
+                                        depth + 1,
+                                        visiting,
+                                        clean_false,
+                                    );
+                                }
+                            }
+                            Err(error) if error.contains("exhausted") => return Err(error),
+                            Err(_) => {}
+                        }
+                    }
+                    return walk(package, subject, fuel, depth + 1, visiting, clean_false);
+                }
+                Term::FieldType { subject, .. } => {
+                    return walk(package, subject, fuel, depth + 1, visiting, clean_false);
+                }
+                _ => {}
+            }
             match pointer_representation(Some(package), ty, fuel) {
                 Ok(Some((_, pointee))) => {
                     return walk(package, &pointee, fuel, depth + 1, visiting, clean_false);
@@ -3061,12 +3098,56 @@ impl Query<'_, '_, '_, '_, '_, '_> {
                         .and_then(Option::as_ref)
                         .is_some_and(|targets| !targets.is_empty());
                     if !has_known_target {
-                        return Err("text descriptor pointer target is unknown".into());
+                        return Err(self.unknown_descriptor_target_error(
+                            "borrowed_parameter_call",
+                            None,
+                            None,
+                            &format!("param={parameter}, input_fields={input_fields:?}"),
+                        ));
                     }
                 }
             }
         }
         Ok(translated)
+    }
+
+    pub(super) fn unknown_descriptor_target_error(
+        &self,
+        site: &str,
+        span: Option<nir::program::SourceRange>,
+        ty: Option<&Term>,
+        extra: &str,
+    ) -> String {
+        let fn_info = self
+            .current
+            .as_ref()
+            .map(|key| {
+                let decl = key.instance.declaration;
+                let name = self
+                    .package
+                    .functions
+                    .iter()
+                    .find(|f| f.declaration == decl)
+                    .map(|f| f.name.as_str())
+                    .unwrap_or("<unknown>");
+                format!("{name} ({decl})")
+            })
+            .unwrap_or_else(|| "<none>".into());
+        let span_info = span
+            .map(|s| format!("{}..{}", s.start, s.end))
+            .unwrap_or_else(|| "<none>".into());
+        let ty_info = ty
+            .map(|t| format!("{t}"))
+            .unwrap_or_else(|| "<none>".into());
+        if extra.is_empty() {
+            format!(
+                "text descriptor pointer target is unknown (site={site}, fn={fn_info}, span={span_info}, ty={ty_info})"
+            )
+        } else {
+            format!(
+                "text descriptor pointer target is unknown (site={site}, fn={fn_info}, span={span_info}, ty={ty_info}, {extra})"
+            )
+        }
     }
 
     fn locals_copy(&mut self, locals: &Locals) -> Result<Locals, String> {
