@@ -11,6 +11,7 @@ pub use behavior::{BehaviorAttributes, CallsiteBehavior, MemoryEffect, PointerPa
 
 use type_links::TypeLinks;
 
+pub mod runtime_erasure;
 pub mod staging;
 mod storage;
 pub mod template_storage;

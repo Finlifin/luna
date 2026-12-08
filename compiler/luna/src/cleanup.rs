@@ -3246,6 +3246,45 @@ fn prepare_source_impl<'a>(
                 order.get(&item.instance).copied().unwrap_or(usize::MAX)
             });
             let (_, _, mut graph) = cached_graph.take().unwrap();
+            let t_erase = crate::timings::phase("host_prep_runtime_id_erasure");
+            let mut dyn_pinned = Vec::new();
+            fn collect_dyn_invoke_methods(
+                steps: &[iir::cleanup::Step],
+                out: &mut Vec<iir::InstanceKey>,
+            ) {
+                for step in steps {
+                    match step {
+                        iir::cleanup::Step::Invoke { method, .. } => out.push(method.clone()),
+                        iir::cleanup::Step::IfConstructed { steps, .. } => {
+                            collect_dyn_invoke_methods(steps, out);
+                        }
+                        iir::cleanup::Step::Switch { branches, .. } => {
+                            for branch in branches {
+                                collect_dyn_invoke_methods(branch, out);
+                            }
+                        }
+                        iir::cleanup::Step::Select { cases } => {
+                            for case in cases {
+                                collect_dyn_invoke_methods(&case.steps, out);
+                            }
+                        }
+                        iir::cleanup::Step::Release { .. }
+                        | iir::cleanup::Step::DropTraitObject { .. } => {}
+                    }
+                }
+            }
+            for dc in &dyn_cleanups {
+                collect_dyn_invoke_methods(&dc.program.steps, &mut dyn_pinned);
+            }
+            let mut erase_fuel = (*fuel).max(250_000).min(10_000_000);
+            let _ = iir::runtime_erasure::erase_runtime_id_monomorphizations(
+                &mut graph,
+                Some(&mut schedule),
+                Some(&entry),
+                &dyn_pinned,
+                &mut erase_fuel,
+            )?;
+            drop(t_erase);
             let t_cert = crate::timings::phase("host_prep_certify_behavior");
             let mut cert_fuel = (*fuel).max(250_000).min(2_000_000);
             elaboration::verification::behavior::certify_iir_package(
