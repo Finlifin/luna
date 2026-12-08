@@ -502,7 +502,19 @@ impl Emitter<'_> {
         otherwise: Option<&Expr>,
         depth: usize,
     ) -> Result<Value, String> {
-        let value = self.expr(expression, depth)?;
+        let is_nan_oblivious_binding = guard.is_none()
+            && otherwise.is_none()
+            && matches!(
+                pattern,
+                Pattern::Binding { binding, inner }
+                    if matches!(**inner, Pattern::Wild)
+                        && self.nan_oblivious_locals.contains(binding)
+            );
+        let value = if is_nan_oblivious_binding {
+            self.expr_for_nan_oblivious_consumer(expression, depth)?
+        } else {
+            self.expr(expression, depth)?
+        };
         if self.terminated {
             return Ok(Value::unit());
         }

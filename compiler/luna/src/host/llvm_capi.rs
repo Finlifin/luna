@@ -963,12 +963,34 @@ mod imp {
         ) -> Result<(OwnedModule<'a>, TargetMachineGuard<'a>), String> {
             let _timing = crate::timings::phase("llvm_capi_parse_opt");
             let context = ContextGuard::new(self)?;
+            // Prepend the target datalayout before parsing when the input IR
+            // omits it so LLParser materializes exact target ABI alignments on
+            // unannotated loads, stores, and allocas (instead of defaulting
+            // `i64` to 32-bit `align 4` under an empty fallback DataLayout).
+            // Never override an explicit header so conflicting inputs are still
+            // caught and rejected below.
+            let has_explicit_datalayout = ir
+                .lines()
+                .any(|line| line.trim_start().starts_with("target datalayout"));
+            let stamped_ir: std::borrow::Cow<'_, str> =
+                if !has_explicit_datalayout && !target.data_layout.is_empty() {
+                    let mut buf = String::with_capacity(
+                        ir.len() + target.data_layout.len() + 32,
+                    );
+                    buf.push_str("target datalayout = \"");
+                    buf.push_str(&target.data_layout);
+                    buf.push_str("\"\n");
+                    buf.push_str(ir);
+                    std::borrow::Cow::Owned(buf)
+                } else {
+                    std::borrow::Cow::Borrowed(ir)
+                };
             // Constant deterministic buffer name so `source_filename` is stable
             // across runs and `optimized_ir` is strictly idempotent.
             let mem_buf = unsafe {
                 (self.sym.create_memory_buffer_copy)(
-                    ir.as_ptr().cast(),
-                    ir.len(),
+                    stamped_ir.as_ptr().cast(),
+                    stamped_ir.len(),
                     c"module.ll".as_ptr(),
                 )
             };

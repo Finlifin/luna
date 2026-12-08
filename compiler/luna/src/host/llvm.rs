@@ -1265,6 +1265,8 @@ struct Emitter<'a> {
     locals: BTreeMap<LocalId, Slot>,
     ssa_eligible: BTreeSet<LocalId>,
     ssa_locals: BTreeMap<LocalId, Value>,
+    nan_oblivious_locals: BTreeSet<LocalId>,
+    unnormalized_float_node: Option<usize>,
     live: BTreeMap<(LocalId, Vec<usize>), Slot>,
     temporaries: BTreeMap<(u32, u32), Slot>,
     temporary_live: BTreeMap<(u32, u32), Slot>,
@@ -1277,6 +1279,8 @@ struct Emitter<'a> {
     body: String,
     emitted_effects: attributes::EmittedBodyEffects,
     has_control_escape: bool,
+    has_normal_return: bool,
+    unified_return: Option<control::UnifiedReturn>,
     use_fastcc_scalar: bool,
     scalar_promoted: Option<&'a BTreeSet<usize>>,
     target_triple: Option<Option<String>>,
@@ -1736,13 +1740,18 @@ impl Emitter<'_> {
             .collect::<String>();
         self.declarations
             .insert("declare i32 @dprintf(i32, ptr, ...)".into());
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
         let name = format!(
-            "flurry_{}predicate_message{}",
+            "flurry_{}predicate_message_{hash:016x}_{}",
             self.symbol_prefix,
-            self.declarations.len()
+            bytes.len()
         );
         self.declarations.insert(format!(
-            "@{name} = private constant [{} x i8] c\"{encoded}\\00\"",
+            "@{name} = private unnamed_addr constant [{} x i8] c\"{encoded}\\00\"",
             bytes.len() + 1
         ));
         self.emitted_effects.has_external_or_indirect_call = true;
@@ -2164,7 +2173,9 @@ impl Emitter<'_> {
             | K::EnsurePredicate(_)
             | K::CheckPredicate(_) => self.inner_control(expr, depth),
             K::And(..) | K::Or(..) | K::Not(_) => self.inner_logic(expr, depth),
-            K::FloatBinary { op, left, right } => self.inner_float_binary(*op, left, right, depth),
+            K::FloatBinary { op, left, right } => {
+                self.inner_float_binary(expr as *const Expr as usize, *op, left, right, depth)
+            }
             K::IntegerBinary { .. }
             | K::FloatNegate(_)
             | K::IntegerNegate(_)
@@ -2299,8 +2310,31 @@ impl Emitter<'_> {
     }
 
     #[inline(never)]
+    pub(super) fn expr_for_nan_oblivious_consumer(
+        &mut self,
+        expr: &Expr,
+        depth: usize,
+    ) -> Result<Value, String> {
+        let prev = self.unnormalized_float_node;
+        if matches!(expr.kind, K::FloatBinary { .. })
+            && matches!(expr.ty, Term::Primitive(P::F16 | P::F32 | P::F64))
+        {
+            self.unnormalized_float_node = Some(expr as *const Expr as usize);
+        } else {
+            self.unnormalized_float_node = None;
+        }
+        let result = self.expr(expr, depth);
+        self.unnormalized_float_node = prev;
+        result
+    }
+
+    #[inline(never)]
     fn inner_let(&mut self, binding: LocalId, value: &Expr, depth: usize) -> Result<Value, String> {
-        let value = self.expr(value, depth)?;
+        let value = if self.nan_oblivious_locals.contains(&binding) {
+            self.expr_for_nan_oblivious_consumer(value, depth)?
+        } else {
+            self.expr(value, depth)?
+        };
         if !self.terminated {
             self.bind(binding, &value)?;
         }
@@ -3631,13 +3665,16 @@ impl Emitter<'_> {
     #[inline(never)]
     fn inner_float_binary(
         &mut self,
+        expr_ptr: usize,
         op: nir::program::FloatOp,
         left: &Expr,
         right: &Expr,
         depth: usize,
     ) -> Result<Value, String> {
-        let a = self.expr(left, depth)?;
-        let b = self.expr(right, depth)?;
+        let canonicalize = self.unnormalized_float_node != Some(expr_ptr);
+        self.unnormalized_float_node = None;
+        let a = self.expr_for_nan_oblivious_consumer(left, depth)?;
+        let b = self.expr_for_nan_oblivious_consumer(right, depth)?;
         if self.terminated {
             return Ok(Value::unit());
         }
@@ -3663,6 +3700,9 @@ impl Emitter<'_> {
             a.ty.clone(),
             format!("{operation} {} {}, {}", a.ty.llvm(), a.text, b.text),
         );
+        if !canonicalize {
+            return Ok(value);
+        }
         // Match the reference evaluator's deterministic arithmetic NaN;
         // literal bits and unary sign changes retain their payloads.
         let nan = self.instruction(
@@ -3760,8 +3800,17 @@ impl Emitter<'_> {
             | K::ScalarLessEqual(a, b)
             | K::ScalarGreater(a, b)
             | K::ScalarGreaterEqual(a, b) => {
-                let a = self.expr(a, depth)?;
-                let b = self.expr(b, depth)?;
+                let is_ieee_float = matches!(a.ty, Term::Primitive(P::F16 | P::F32 | P::F64));
+                let a = if is_ieee_float {
+                    self.expr_for_nan_oblivious_consumer(a, depth)?
+                } else {
+                    self.expr(a, depth)?
+                };
+                let b = if is_ieee_float {
+                    self.expr_for_nan_oblivious_consumer(b, depth)?
+                } else {
+                    self.expr(b, depth)?
+                };
                 if self.terminated {
                     return Ok(Value::unit());
                 }
@@ -4674,110 +4723,269 @@ fn emit_graph_unit(
     let optimize_inlining = emit_options.optimization != crate::host::OptimizationLevel::O0;
     let use_fastcc_scalar = optimize_inlining;
 
-    // Compute bottom-up post-order over `graph.functions` when optimizing so
-    // leaf/callee functions are emitted and promoted to control-free scalar ABI
-    // before their callers.
-    let fn_order: Vec<usize> = if optimize_inlining && graph.functions.len() > 1 {
+    // Compute bottom-up Tarjan SCCs over `graph.functions` when optimizing so
+    // leaf/callee functions (including trait methods and `Drop` cleanups) are
+    // emitted and promoted to control-free scalar ABI before their callers, and
+    // self-/mutually-recursive control-free SCCs can be promoted together.
+    let (fn_sccs, recursive_fn_indices): (Vec<Vec<usize>>, BTreeSet<usize>) =
+        if optimize_inlining && graph.functions.len() > 1 {
         let mut decl_to_indices: BTreeMap<nir::DeclarationId, Vec<usize>> = BTreeMap::new();
+        let mut exact_key_to_index: std::collections::HashMap<
+            (nir::DeclarationId, &[Term]),
+            usize,
+        > = std::collections::HashMap::with_capacity(graph.functions.len());
         for (idx, inst) in graph.functions.iter().enumerate() {
             decl_to_indices
                 .entry(inst.function.declaration)
                 .or_default()
                 .push(idx);
+            exact_key_to_index.insert((inst.key.declaration, inst.key.arguments.as_ref()), idx);
+        }
+        let mut trait_member_bodies: BTreeMap<nir::DeclarationId, Vec<nir::DeclarationId>> =
+            BTreeMap::new();
+        for dispatch in &graph.dispatch {
+            for method in &dispatch.methods {
+                let bodies = trait_member_bodies.entry(method.member).or_default();
+                if !bodies.contains(&method.body) {
+                    bodies.push(method.body);
+                }
+            }
+        }
+        fn collect_cleanup_invokes(
+            steps: &[iir::cleanup::Step],
+            exact_key_to_index: &std::collections::HashMap<(nir::DeclarationId, &[Term]), usize>,
+            decl_to_indices: &BTreeMap<nir::DeclarationId, Vec<usize>>,
+            out: &mut Vec<usize>,
+        ) {
+            for step in steps {
+                match step {
+                    iir::cleanup::Step::Invoke { method, .. } => {
+                        if let Some(&target) = exact_key_to_index
+                            .get(&(method.declaration, method.arguments.as_ref()))
+                        {
+                            out.push(target);
+                        } else if let Some(targets) = decl_to_indices.get(&method.declaration) {
+                            out.extend(targets.iter().copied());
+                        }
+                    }
+                    iir::cleanup::Step::IfConstructed { steps, .. } => {
+                        collect_cleanup_invokes(steps, exact_key_to_index, decl_to_indices, out);
+                    }
+                    iir::cleanup::Step::Switch { branches, .. } => {
+                        for branch in branches {
+                            collect_cleanup_invokes(
+                                branch,
+                                exact_key_to_index,
+                                decl_to_indices,
+                                out,
+                            );
+                        }
+                    }
+                    iir::cleanup::Step::Select { cases } => {
+                        for case in cases {
+                            collect_cleanup_invokes(
+                                &case.steps,
+                                exact_key_to_index,
+                                decl_to_indices,
+                                out,
+                            );
+                        }
+                    }
+                    iir::cleanup::Step::Release { .. }
+                    | iir::cleanup::Step::DropTraitObject { .. } => {}
+                }
+            }
         }
         let mut edges: Vec<Vec<usize>> = vec![Vec::new(); graph.functions.len()];
         for (idx, inst) in graph.functions.iter().enumerate() {
-            let mut seen_decls: BTreeSet<nir::DeclarationId> = BTreeSet::new();
             let mut walk_fuel = 100_000usize;
             let _ = nir::visit::expressions(&inst.function, &mut walk_fuel, |node, _| {
                 match &node.kind {
-                    K::Function(decl)
-                    | K::FunctionInstance {
-                        declaration: decl, ..
+                    K::Function(decl) => {
+                        if let Some(&target) = exact_key_to_index.get(&(*decl, &[][..])) {
+                            edges[idx].push(target);
+                        } else if let Some(targets) = decl_to_indices.get(decl) {
+                            edges[idx].extend(targets.iter().copied());
+                        }
+                    }
+                    K::FunctionInstance {
+                        declaration: decl,
+                        arguments,
                     } => {
-                        if seen_decls.insert(*decl)
-                            && let Some(targets) = decl_to_indices.get(decl)
+                        if let Some(&target) =
+                            exact_key_to_index.get(&(*decl, arguments.as_slice()))
                         {
+                            edges[idx].push(target);
+                        } else if let Some(targets) = decl_to_indices.get(decl) {
                             edges[idx].extend(targets.iter().copied());
                         }
                     }
                     K::TraitMethod { member, .. } => {
-                        if seen_decls.insert(*member)
-                            && let Some(targets) = decl_to_indices.get(member)
-                        {
+                        if let Some(targets) = decl_to_indices.get(member) {
                             edges[idx].extend(targets.iter().copied());
+                        }
+                        if let Some(body_decls) = trait_member_bodies.get(member) {
+                            for body_decl in body_decls {
+                                if let Some(targets) = decl_to_indices.get(body_decl) {
+                                    edges[idx].extend(targets.iter().copied());
+                                }
+                            }
                         }
                     }
                     _ => {}
                 }
                 Ok(())
             });
+            if let Some(schedule) = schedule {
+                if let Ok(scopes) = cleanup::schedules_for(schedule, &inst.key, fuel) {
+                    for (_, scope) in scopes {
+                        for site in &scope.sites {
+                            for action in &site.actions {
+                                collect_cleanup_invokes(
+                                    &action.program.steps,
+                                    &exact_key_to_index,
+                                    &decl_to_indices,
+                                    &mut edges[idx],
+                                );
+                            }
+                        }
+                        for discard in &scope.discards {
+                            collect_cleanup_invokes(
+                                &discard.program.steps,
+                                &exact_key_to_index,
+                                &decl_to_indices,
+                                &mut edges[idx],
+                            );
+                        }
+                    }
+                }
+            }
+            edges[idx].sort_unstable();
+            edges[idx].dedup();
         }
+        // Iterative Tarjan's SCC algorithm yields SCCs in strict reverse
+        // topological order (every callee SCC precedes every caller SCC).
         let n = graph.functions.len();
-        let mut state = vec![0u8; n];
-        let mut order = Vec::with_capacity(n);
+        let mut index_of = vec![usize::MAX; n];
+        let mut lowlink = vec![0usize; n];
+        let mut on_stack = vec![false; n];
+        let mut tarjan_stack: Vec<usize> = Vec::with_capacity(n);
+        let mut next_index = 0usize;
+        let mut sccs: Vec<Vec<usize>> = Vec::with_capacity(n);
         for start in 0..n {
-            if state[start] != 0 {
+            if index_of[start] != usize::MAX {
                 continue;
             }
             let mut dfs: Vec<(usize, usize)> = vec![(start, 0)];
-            state[start] = 1;
+            index_of[start] = next_index;
+            lowlink[start] = next_index;
+            next_index += 1;
+            tarjan_stack.push(start);
+            on_stack[start] = true;
             while let Some((v, ei)) = dfs.last_mut() {
                 let v = *v;
                 if *ei < edges[v].len() {
                     let w = edges[v][*ei];
                     *ei += 1;
-                    if state[w] == 0 {
-                        state[w] = 1;
+                    if index_of[w] == usize::MAX {
+                        index_of[w] = next_index;
+                        lowlink[w] = next_index;
+                        next_index += 1;
+                        tarjan_stack.push(w);
+                        on_stack[w] = true;
                         dfs.push((w, 0));
+                    } else if on_stack[w] {
+                        lowlink[v] = lowlink[v].min(index_of[w]);
                     }
                 } else {
-                    state[v] = 2;
-                    order.push(v);
                     dfs.pop();
+                    if let Some(&(parent, _)) = dfs.last() {
+                        lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                    }
+                    if lowlink[v] == index_of[v] {
+                        let mut comp = Vec::new();
+                        while let Some(w) = tarjan_stack.pop() {
+                            on_stack[w] = false;
+                            comp.push(w);
+                            if w == v {
+                                break;
+                            }
+                        }
+                        sccs.push(comp);
+                    }
                 }
             }
         }
-        order
+        let mut recursive = BTreeSet::new();
+        for scc in &sccs {
+            if scc.len() > 1 || scc.first().is_some_and(|&v| edges[v].contains(&v)) {
+                recursive.extend(scc.iter().copied());
+            }
+        }
+        (sccs, recursive)
     } else {
-        (0..graph.functions.len()).collect()
+        ((0..graph.functions.len()).map(|i| vec![i]).collect(), BTreeSet::new())
     };
 
-    let mut bodies = Vec::with_capacity(graph.functions.len() + closure_nodes.len());
-    for index in fn_order {
-        let instance = &graph.functions[index];
-        let f = &instance.function;
-        let owner_package = f.declaration.package;
-        bodies.push((
-            format!("flurry_{symbol_prefix}{index}"),
-            Some(index),
-            &f.signature,
-            f.parameters.as_slice(),
-            &f.body,
-            Some(instance),
-            None,
-            None,
-            owner_package,
-        ));
-        if let Some(schedule) = schedule {
-            let scopes = cleanup::schedules_for(schedule, &instance.key, fuel)?;
-            let canonical = cleanup::canonical_scope(&scopes).map(|(index, _)| index);
-            for (scope_index, scope) in scopes {
-                if Some(scope_index) == canonical {
-                    continue;
+    type BodyItem<'b> = (
+        String,
+        Option<usize>,
+        &'b Term,
+        &'b [LocalId],
+        &'b Expr,
+        Option<&'b iir::FunctionInstance>,
+        Option<&'b Expr>,
+        Option<&'b iir::cleanup::FunctionSchedule>,
+        u64,
+    );
+    enum EmissionGroup<'b> {
+        PrimaryScc(Vec<BodyItem<'b>>),
+        Single(BodyItem<'b>),
+    }
+    let mut emission_groups: Vec<EmissionGroup<'_>> =
+        Vec::with_capacity(fn_sccs.len() + closure_nodes.len());
+    for scc in fn_sccs {
+        let mut primary_items = Vec::with_capacity(scc.len());
+        let mut secondary_items = Vec::new();
+        for index in scc {
+            let instance = &graph.functions[index];
+            let f = &instance.function;
+            let owner_package = f.declaration.package;
+            primary_items.push((
+                format!("flurry_{symbol_prefix}{index}"),
+                Some(index),
+                &f.signature,
+                f.parameters.as_slice(),
+                &f.body,
+                Some(instance),
+                None,
+                None,
+                owner_package,
+            ));
+            if let Some(schedule) = schedule {
+                let scopes = cleanup::schedules_for(schedule, &instance.key, fuel)?;
+                let canonical = cleanup::canonical_scope(&scopes).map(|(index, _)| index);
+                for (scope_index, scope) in scopes {
+                    if Some(scope_index) == canonical {
+                        continue;
+                    }
+                    secondary_items.push((
+                        format!("flurry_{symbol_prefix}{index}_scope_{scope_index}"),
+                        None,
+                        &f.signature,
+                        f.parameters.as_slice(),
+                        &f.body,
+                        Some(instance),
+                        None,
+                        Some(scope),
+                        owner_package,
+                    ));
                 }
-                bodies.push((
-                    format!("flurry_{symbol_prefix}{index}_scope_{scope_index}"),
-                    None,
-                    &f.signature,
-                    f.parameters.as_slice(),
-                    &f.body,
-                    Some(instance),
-                    None,
-                    Some(scope),
-                    owner_package,
-                ));
             }
+        }
+        emission_groups.push(EmissionGroup::PrimaryScc(primary_items));
+        for item in secondary_items {
+            emission_groups.push(EmissionGroup::Single(item));
         }
     }
     for (index, (node, owner_package)) in closure_nodes.into_iter().enumerate() {
@@ -4787,7 +4995,7 @@ fn emit_graph_unit(
         else {
             unreachable!()
         };
-        bodies.push((
+        emission_groups.push(EmissionGroup::Single((
             format!("flurry_{symbol_prefix}lambda_{index}"),
             None,
             node.ty.callable_signature(),
@@ -4797,10 +5005,10 @@ fn emit_graph_unit(
             Some(node),
             None,
             owner_package,
-        ));
+        )));
         if let Some(schedule) = schedule {
             for (scope_index, scope) in closures::schedules_for(graph, schedule, node, fuel)? {
-                bodies.push((
+                emission_groups.push(EmissionGroup::Single((
                     format!("flurry_{symbol_prefix}lambda_{index}_scope_{scope_index}"),
                     None,
                     node.ty.callable_signature(),
@@ -4810,14 +5018,14 @@ fn emit_graph_unit(
                     Some(node),
                     Some(scope),
                     owner_package,
-                ));
+                )));
             }
         }
     }
     struct EmittedBody {
         symbol: String,
         result_llvm: String,
-        inputs: Vec<(String, Option<usize>)>,
+        inputs: Vec<(String, Option<usize>, Option<attributes::PointerLayoutHint>)>,
         prologue: String,
         body: String,
         behavior: Option<iir::BehaviorAttributes>,
@@ -4825,6 +5033,7 @@ fn emit_graph_unit(
         has_simd_array_abi: bool,
         is_scalar: bool,
         never_returns: bool,
+        has_normal_return: bool,
         compilation_hints: attributes::CompilationHints,
     }
     struct DeferredScalarWrapper {
@@ -5214,23 +5423,137 @@ fn emit_graph_unit(
         }
         recursive
     }
-    let mut emitted_bodies = Vec::with_capacity(bodies.len());
+    fn compute_nan_oblivious_locals(
+        body: &Expr,
+        metadata: Option<&Function>,
+        ssa_eligible: &BTreeSet<LocalId>,
+    ) -> BTreeSet<LocalId> {
+        if ssa_eligible.is_empty() {
+            return BTreeSet::new();
+        }
+        let is_ieee_float = |ty: &Term| matches!(ty, Term::Primitive(P::F16 | P::F32 | P::F64));
+        let mut candidates: BTreeSet<LocalId> = BTreeSet::new();
+        let mut total_uses: BTreeMap<LocalId, usize> = BTreeMap::new();
+        let mut safe_uses: BTreeMap<LocalId, usize> = BTreeMap::new();
+        let mut bail = false;
+        let mut walk = |root: &Expr| {
+            let mut walk_fuel = 200_000usize;
+            if nir::visit::expression(root, &mut walk_fuel, |node, _| {
+                match &node.kind {
+                    K::Local(id) => {
+                        *total_uses.entry(*id).or_insert(0) += 1;
+                    }
+                    K::Let { binding, value } => {
+                        if ssa_eligible.contains(binding)
+                            && matches!(value.kind, K::FloatBinary { .. })
+                            && is_ieee_float(&value.ty)
+                        {
+                            candidates.insert(*binding);
+                        }
+                    }
+                    K::LetPattern {
+                        pattern: nir::program::Pattern::Binding { binding, inner },
+                        value,
+                        guard: None,
+                        otherwise: None,
+                    } if matches!(**inner, nir::program::Pattern::Wild) => {
+                        if ssa_eligible.contains(binding)
+                            && matches!(value.kind, K::FloatBinary { .. })
+                            && is_ieee_float(&value.ty)
+                        {
+                            candidates.insert(*binding);
+                        }
+                    }
+                    K::FloatBinary { left, right, .. }
+                    | K::ScalarEqual(left, right)
+                    | K::ScalarLess(left, right)
+                    | K::ScalarLessEqual(left, right)
+                    | K::ScalarGreater(left, right)
+                    | K::ScalarGreaterEqual(left, right) => {
+                        if let K::Local(id) = left.kind
+                            && is_ieee_float(&left.ty)
+                        {
+                            *safe_uses.entry(id).or_insert(0) += 1;
+                        }
+                        if let K::Local(id) = right.kind
+                            && is_ieee_float(&right.ty)
+                        {
+                            *safe_uses.entry(id).or_insert(0) += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })
+            .is_err()
+            {
+                bail = true;
+            }
+        };
+        if let Some(f) = metadata {
+            for pre in &f.preconditions {
+                walk(pre);
+            }
+            for post in &f.postconditions {
+                walk(post);
+            }
+            for (_, def) in &f.defaults {
+                walk(def);
+            }
+        }
+        walk(body);
+        if bail || candidates.is_empty() {
+            return BTreeSet::new();
+        }
+        candidates
+            .into_iter()
+            .filter(|id| {
+                let total = total_uses.get(id).copied().unwrap_or(0);
+                let safe = safe_uses.get(id).copied().unwrap_or(0);
+                total == safe
+            })
+            .collect()
+    }
+    let pointer_bits = graph.target.map_or(64, |t| t.pointer_bits());
+    let mut emitted_bodies = Vec::with_capacity(graph.functions.len() + emission_groups.len());
     let mut deferred_wrappers: Vec<DeferredScalarWrapper> = Vec::new();
     let mut scalar_promoted: BTreeSet<usize> = BTreeSet::new();
-    for (
-        symbol,
-        primary_fn_index,
-        signature,
-        bindings,
-        body,
-        instance_opt,
-        closure,
-        closure_scope,
-        owner_package,
-    ) in bodies
-    {
+
+    struct EmittedAttempt {
+        symbol: String,
+        result: Ty,
+        raw_inputs: Vec<(String, Option<usize>, Option<attributes::PointerLayoutHint>)>,
+        prologue: String,
+        body_ir: String,
+        emitted_effects: attributes::EmittedBodyEffects,
+        has_control_escape: bool,
+        has_normal_return: bool,
+        has_simd_array_abi: bool,
+        emitted_target_triple: Option<Option<String>>,
+        base_behavior: Option<iir::BehaviorAttributes>,
+        never_returns: bool,
+        compilation_hints: attributes::CompilationHints,
+        fast: bool,
+    }
+
+    let mut emit_body_item = |item: &BodyItem<'_>,
+                              fast_mode: bool,
+                              promoted: &BTreeSet<usize>,
+                              resolved_target: &Option<Option<String>>|
+     -> Result<EmittedAttempt, String> {
+        let (
+            symbol,
+            primary_fn_index,
+            signature,
+            bindings,
+            body,
+            instance_opt,
+            closure,
+            closure_scope,
+            owner_package,
+        ) = item;
         let metadata = instance_opt.map(|inst| &inst.function);
-        let Term::Function { parameters, result } = signature else {
+        let Term::Function { parameters, result } = *signature else {
             return Err("host function signature is not concrete".into());
         };
         let (effect_row, logical_result) = effects::row_result(result);
@@ -5239,7 +5562,7 @@ fn emit_graph_unit(
         if bindings.len() != parameters.len() {
             return Err("host parameter frame mismatch".into());
         }
-        let compilation_hints = if let Some(inst) = instance_opt {
+        let compilation_hints = if let Some(inst) = *instance_opt {
             attributes::query_compilation_hints(
                 definition_attributes,
                 inst.function.declaration,
@@ -5248,15 +5571,15 @@ fn emit_graph_unit(
         } else {
             attributes::CompilationHints::default()
         };
-        let cleanup_scope = if let (Some(instance), Some(schedule)) = (instance_opt, schedule) {
-            if let Some(scope) = closure_scope {
+        let cleanup_scope = if let (Some(instance), Some(schedule)) = (*instance_opt, schedule) {
+            if let Some(scope) = *closure_scope {
                 Some(scope)
             } else {
                 let scopes = cleanup::schedules_for(schedule, &instance.key, fuel)?;
                 cleanup::canonical_scope(&scopes).map(|(_, scope)| scope)
             }
-        } else if let (Some(node), Some(schedule)) = (closure, schedule) {
-            if let Some(scope) = closure_scope {
+        } else if let (Some(node), Some(schedule)) = (*closure, schedule) {
+            if let Some(scope) = *closure_scope {
                 Some(scope)
             } else {
                 closures::schedules_for(graph, schedule, node, fuel)?
@@ -5285,338 +5608,454 @@ fn emit_graph_unit(
         } else {
             BTreeSet::new()
         };
+        let nan_oblivious_locals = if optimize_inlining {
+            compute_nan_oblivious_locals(body, metadata, &ssa_eligible)
+        } else {
+            BTreeSet::new()
+        };
 
-        let mut fast = checked
-            && (instance_opt.is_some_and(control::scalar)
-                || primary_fn_index.is_some_and(|idx| scalar_promoted.contains(&idx)));
+        let machine_ret_ty = if checked && !fast_mode {
+            control::packet(&result)
+        } else {
+            result.clone()
+        };
+        let is_recursive_fn = primary_fn_index
+            .is_some_and(|idx| recursive_fn_indices.contains(&idx));
+        let unified_return = if optimize_inlining
+            && !never_returns
+            && !is_recursive_fn
+            && control::is_aggregate_llvm_ty(&machine_ret_ty)
+        {
+            Some(control::UnifiedReturn::new(machine_ret_ty))
+        } else {
+            None
+        };
 
-        let mut emit_body_once = |fast_mode: bool| -> Result<
-            (
-                Vec<(String, Option<usize>)>,
-                String,
-                String,
-                attributes::EmittedBodyEffects,
-                bool,
-                bool,
-                Option<Option<String>>,
-            ),
-            String,
-        > {
-            let mut e = Emitter {
-                graph,
-                cleanup: cleanup_scope,
-                schedules: schedule,
-                resource_unwinds: vec![],
-                checked,
-                function: metadata,
-                function_instance: instance_opt,
-                symbol_prefix,
-                closure_body: closure.map(|_| body.source),
-                failure_result: (checked && !fast_mode).then(|| result.clone()),
-                effects: vec![],
-                effect_resume: None,
-                capturing_resume: None,
-                native_return: None,
-                loop_destinations: Default::default(),
-                outlined_return: None,
-                outlined_loops: BTreeMap::new(),
-                outlined_outer_locals: BTreeSet::new(),
-                lambdas: &lambdas,
-                template_identities: &template_identities,
-                locals: BTreeMap::new(),
-                ssa_eligible: ssa_eligible.clone(),
-                ssa_locals: BTreeMap::new(),
-                live: BTreeMap::new(),
-                temporaries: BTreeMap::new(),
-                temporary_live: BTreeMap::new(),
-                prepared: BTreeMap::new(),
-                receipt_paths: vec![],
-                pattern_orders: BTreeMap::new(),
-                temporary_fields: BTreeMap::new(),
-                loops: BTreeMap::new(),
-                prologue: String::with_capacity(128),
-                body: String::with_capacity(512),
-                emitted_effects: attributes::EmittedBodyEffects::default(),
-                has_control_escape: false,
-                use_fastcc_scalar,
-                scalar_promoted: if optimize_inlining {
-                    Some(&scalar_promoted)
-                } else {
-                    None
+        let mut e = Emitter {
+            graph,
+            cleanup: cleanup_scope,
+            schedules: schedule,
+            resource_unwinds: vec![],
+            checked,
+            function: metadata,
+            function_instance: *instance_opt,
+            symbol_prefix,
+            closure_body: closure.map(|_| body.source),
+            failure_result: (checked && !fast_mode).then(|| result.clone()),
+            effects: vec![],
+            effect_resume: None,
+            capturing_resume: None,
+            native_return: None,
+            loop_destinations: Default::default(),
+            outlined_return: None,
+            outlined_loops: BTreeMap::new(),
+            outlined_outer_locals: BTreeSet::new(),
+            lambdas: &lambdas,
+            template_identities: &template_identities,
+            locals: BTreeMap::new(),
+            ssa_eligible,
+            ssa_locals: BTreeMap::new(),
+            nan_oblivious_locals,
+            unnormalized_float_node: None,
+            live: BTreeMap::new(),
+            temporaries: BTreeMap::new(),
+            temporary_live: BTreeMap::new(),
+            prepared: BTreeMap::new(),
+            receipt_paths: vec![],
+            pattern_orders: BTreeMap::new(),
+            temporary_fields: BTreeMap::new(),
+            loops: BTreeMap::new(),
+            prologue: String::with_capacity(128),
+            body: String::with_capacity(512),
+            emitted_effects: attributes::EmittedBodyEffects::default(),
+            has_control_escape: false,
+            has_normal_return: false,
+            unified_return,
+            use_fastcc_scalar,
+            scalar_promoted: if optimize_inlining {
+                Some(promoted)
+            } else {
+                None
+            },
+            target_triple: resolved_target.clone(),
+            declarations: &mut declarations,
+            text_constants: &mut text_constants,
+            attr_table: Some(attr_table),
+            bitvec_cache: if emit_options.optimization == crate::host::OptimizationLevel::O0 {
+                None
+            } else {
+                Some(bitvec_cache)
+            },
+            safety_contracts,
+            emit_assumes: emit_options.emit_assumes_for_package(*owner_package),
+            serial: 0,
+            terminated: false,
+            fuel,
+        };
+        if checked {
+            let destinations = effects::control_destinations(body, e.fuel)?;
+            e.loop_destinations = destinations.loops;
+            if destinations.returns {
+                let token = e.control_token();
+                let value = e.slot(result.clone());
+                e.native_return = Some(effects::ReturnStorage { token, value });
+            }
+        }
+        let mut has_simd_array_abi = ty_contains_simd_array(&result);
+        let mut raw_inputs: Vec<(String, Option<usize>, Option<attributes::PointerLayoutHint>)> =
+            Vec::new();
+        let mut extra_inputs = Vec::new();
+        if let Some(node) = *closure {
+            e.bind_environment(node, &mut extra_inputs)?;
+            for item in extra_inputs.drain(..) {
+                raw_inputs.push((item, None, None));
+            }
+        }
+        for (i, (id, p)) in bindings.iter().zip(parameters).enumerate() {
+            if p.sort != Sort::Runtime {
+                return Err("host function retains staged inputs".into());
+            }
+            let ty = repr(graph, &p.ty, checked)?;
+            has_simd_array_abi |= ty_contains_simd_array(&ty);
+            if ty != Ty::Unit {
+                raw_inputs.push((
+                    format!("{} %arg{i}", ty.llvm()),
+                    (metadata.is_some() && ty == Ty::Pointer).then_some(i),
+                    None,
+                ));
+            }
+            e.bind(
+                *id,
+                &Value {
+                    ty,
+                    text: format!("%arg{i}"),
                 },
-                target_triple: resolved_target_triple.clone(),
-                declarations: &mut declarations,
-                text_constants: &mut text_constants,
-                attr_table: Some(attr_table),
-                bitvec_cache: if emit_options.optimization == crate::host::OptimizationLevel::O0 {
-                    None
-                } else {
-                    Some(bitvec_cache)
-                },
-                safety_contracts,
-                emit_assumes: emit_options.emit_assumes_for_package(owner_package),
-                serial: 0,
-                terminated: false,
-                fuel,
+            )?;
+        }
+        let env_layout_hint = |env_ty: &Term, fuel: &mut usize| -> Option<attributes::PointerLayoutHint> {
+            let Term::Pointer(inner) = env_ty else {
+                return None;
             };
-            if checked {
-                let destinations = effects::control_destinations(body, e.fuel)?;
-                e.loop_destinations = destinations.loops;
-                if destinations.returns {
-                    let token = e.control_token();
-                    let value = e.slot(result.clone());
-                    e.native_return = Some(effects::ReturnStorage { token, value });
-                }
-            }
-            let mut has_simd_array_abi = ty_contains_simd_array(&result);
-            let mut raw_inputs: Vec<(String, Option<usize>)> = Vec::new();
-            let mut extra_inputs = Vec::new();
-            if let Some(node) = closure {
-                e.bind_environment(node, &mut extra_inputs)?;
-                for item in extra_inputs.drain(..) {
-                    raw_inputs.push((item, None));
-                }
-            }
-            for (i, (id, p)) in bindings.iter().zip(parameters).enumerate() {
-                if p.sort != Sort::Runtime {
-                    return Err("host function retains staged inputs".into());
-                }
-                let ty = repr(graph, &p.ty, checked)?;
+            let inner_ty = repr(graph, inner, checked).ok()?;
+            let layout = inner_ty.storage_layout_at(pointer_bits, 0, fuel).ok()?;
+            Some(attributes::PointerLayoutHint {
+                guaranteed_nonnull: true,
+                align: (layout.align > 1).then_some(layout.align),
+                deref_bytes: (layout.size > 0).then_some(layout.size),
+            })
+        };
+        if let Some(f) = metadata {
+            for (i, env) in f.env_parameters.iter().enumerate() {
+                let ty = repr(graph, &env.ty, checked)?;
                 has_simd_array_abi |= ty_contains_simd_array(&ty);
                 if ty != Ty::Unit {
+                    let hint = if optimize_inlining && ty == Ty::Pointer {
+                        env_layout_hint(&env.ty, e.fuel)
+                    } else {
+                        None
+                    };
                     raw_inputs.push((
-                        format!("{} %arg{i}", ty.llvm()),
-                        (metadata.is_some() && ty == Ty::Pointer).then_some(i),
+                        format!("{} %env{i}", ty.llvm()),
+                        (ty == Ty::Pointer).then_some(parameters.len() + i),
+                        hint,
                     ));
                 }
                 e.bind(
-                    *id,
+                    env.binding,
                     &Value {
                         ty,
-                        text: format!("%arg{i}"),
+                        text: format!("%env{i}"),
                     },
                 )?;
             }
-            if let Some(f) = metadata {
-                for (i, env) in f.env_parameters.iter().enumerate() {
-                    let ty = repr(graph, &env.ty, checked)?;
-                    has_simd_array_abi |= ty_contains_simd_array(&ty);
-                    if ty != Ty::Unit {
-                        raw_inputs.push((
-                            format!("{} %env{i}", ty.llvm()),
-                            (ty == Ty::Pointer).then_some(parameters.len() + i),
+        } else if let Some(node) = *closure {
+            let closure_envs = graph.closure_runtime_env_parameters(&node.ty)?;
+            for (i, env) in closure_envs.iter().enumerate() {
+                let ty = repr(graph, &env.ty, checked)?;
+                has_simd_array_abi |= ty_contains_simd_array(&ty);
+                if ty != Ty::Unit {
+                    let hint = if optimize_inlining && ty == Ty::Pointer {
+                        env_layout_hint(&env.ty, e.fuel)
+                    } else {
+                        None
+                    };
+                    raw_inputs.push((format!("{} %env{i}", ty.llvm()), None, hint));
+                }
+                e.bind(
+                    env.binding,
+                    &Value {
+                        ty,
+                        text: format!("%env{i}"),
+                    },
+                )?;
+            }
+        }
+        if let (Some(_), Some(scope), Some(schedule)) = (*closure, *closure_scope, schedule) {
+            let ext_envs =
+                closures::scope_external_cleanup_env_slots(graph, schedule, scope, e.fuel)?;
+            for (i, (binding, term)) in ext_envs.into_iter().enumerate() {
+                let ty = repr(graph, &term, checked)?;
+                let align = matches!(ty, Ty::PackedRecord(_)).then_some(1);
+                raw_inputs.push((format!("ptr %ext_env{i}"), None, None));
+                e.locals
+                    .insert(binding, Slot::new(ty, format!("%ext_env{i}"), align));
+            }
+        }
+        e.bind_effect_parameters(&contracts, effect_row, &mut extra_inputs)?;
+        for item in extra_inputs {
+            raw_inputs.push((item, None, None));
+        }
+        if let Some(f) = metadata {
+            for snapshot in &f.entry_snapshots {
+                let slot = e
+                    .locals
+                    .get(&snapshot.parameter)
+                    .cloned()
+                    .ok_or("host entry snapshot target missing")?;
+                let value = e.load(&slot);
+                e.bind(snapshot.binding, &value)?;
+            }
+            for predicate in &f.preconditions {
+                if nir::program::is_spec_only_predicate(predicate, &mut 100_000).unwrap_or(false) {
+                    continue;
+                }
+                let value = e.expr(predicate, 0)?;
+                e.guard_with_diagnostic(
+                    &value,
+                    Some((predicate.source, iir::cleanup::Boundary::PredicateFailure)),
+                    Some(predicate.source),
+                )?;
+            }
+        }
+        let trap_unscoped_closure = checked
+            && closure_scope.is_none()
+            && matches!(
+                (*closure, schedule),
+                (Some(node), Some(schedule))
+                    if closures::lambda_requires_external_cleanup_envs(
+                        graph, schedule, node, e.fuel
+                    )?
+            );
+        if trap_unscoped_closure {
+            e.emit_trap();
+            e.line("unreachable");
+            e.terminated = true;
+        } else {
+            let value = e.expr(body, 0)?;
+            if !e.terminated {
+                if never_returns {
+                    return Err("host Never function has a normal completion path".into());
+                }
+                if value.ty != result {
+                    return Err("host return representation mismatch".into());
+                }
+                e.ret(&value, None)?;
+            }
+        }
+        e.emit_unified_return_epilogue();
+        if let Some(inst) = *instance_opt {
+            match definition_attributes
+                .effect_stack_strategy(inst.function.declaration, e.fuel)
+                .map_err(str::to_owned)?
+            {
+                Some(nir::program::EffectStackStrategy::InlineFrame) => {
+                    if e.body.contains("@flurry_cap_run_with_handlers(")
+                        || e.body.contains("@flurry_cap_run(")
+                    {
+                        return Err(format!(
+                            "function `{}` annotated with ^attrs.effects.stack_strategy(.inline_frame) cannot allocate a pooled capturing continuation stack",
+                            inst.function.name
                         ));
                     }
-                    e.bind(
-                        env.binding,
-                        &Value {
-                            ty,
-                            text: format!("%env{i}"),
-                        },
-                    )?;
                 }
-            } else if let Some(node) = closure {
-                let closure_envs = graph.closure_runtime_env_parameters(&node.ty)?;
-                for (i, env) in closure_envs.iter().enumerate() {
-                    let ty = repr(graph, &env.ty, checked)?;
-                    has_simd_array_abi |= ty_contains_simd_array(&ty);
-                    if ty != Ty::Unit {
-                        raw_inputs.push((format!("{} %env{i}", ty.llvm()), None));
+                Some(nir::program::EffectStackStrategy::BoundedPool) => {
+                    if e.body.contains("@flurry_cap_run_with_handlers(") {
+                        e.body = e.body.replace(
+                            "@flurry_cap_run_with_handlers(",
+                            "@flurry_cap_run_bounded_with_handlers(",
+                        );
                     }
-                    e.bind(
-                        env.binding,
-                        &Value {
-                            ty,
-                            text: format!("%env{i}"),
-                        },
-                    )?;
                 }
+                Some(nir::program::EffectStackStrategy::GuardedPool) | None => {}
             }
-            if let (Some(_), Some(scope), Some(schedule)) = (closure, closure_scope, schedule) {
-                let ext_envs =
-                    closures::scope_external_cleanup_env_slots(graph, schedule, scope, e.fuel)?;
-                for (i, (binding, term)) in ext_envs.into_iter().enumerate() {
-                    let ty = repr(graph, &term, checked)?;
-                    let align = matches!(ty, Ty::PackedRecord(_)).then_some(1);
-                    raw_inputs.push((format!("ptr %ext_env{i}"), None));
-                    e.locals
-                        .insert(binding, Slot::new(ty, format!("%ext_env{i}"), align));
-                }
-            }
-            e.bind_effect_parameters(&contracts, effect_row, &mut extra_inputs)?;
-            for item in extra_inputs {
-                raw_inputs.push((item, None));
-            }
-            if let Some(f) = metadata {
-                for snapshot in &f.entry_snapshots {
-                    let slot = e
-                        .locals
-                        .get(&snapshot.parameter)
-                        .cloned()
-                        .ok_or("host entry snapshot target missing")?;
-                    let value = e.load(&slot);
-                    e.bind(snapshot.binding, &value)?;
-                }
-                for predicate in &f.preconditions {
-                    if nir::program::is_spec_only_predicate(predicate, &mut 100_000)
-                        .unwrap_or(false)
-                    {
-                        continue;
-                    }
-                    let value = e.expr(predicate, 0)?;
-                    e.guard_with_diagnostic(
-                        &value,
-                        Some((predicate.source, iir::cleanup::Boundary::PredicateFailure)),
-                        Some(predicate.source),
-                    )?;
-                }
-            }
-            let trap_unscoped_closure = checked
-                && closure_scope.is_none()
-                && matches!(
-                    (closure, schedule),
-                    (Some(node), Some(schedule))
-                        if closures::lambda_requires_external_cleanup_envs(
-                            graph, schedule, node, e.fuel
-                        )?
-                );
-            if trap_unscoped_closure {
-                e.emit_trap();
-                e.line("unreachable");
-                e.terminated = true;
-            } else {
-                let value = e.expr(body, 0)?;
-                if !e.terminated {
-                    if never_returns {
-                        return Err("host Never function has a normal completion path".into());
-                    }
-                    if value.ty != result {
-                        return Err("host return representation mismatch".into());
-                    }
-                    e.ret(&value, None)?;
-                }
-            }
-            if let Some(inst) = instance_opt {
-                match definition_attributes
-                    .effect_stack_strategy(inst.function.declaration, e.fuel)
-                    .map_err(str::to_owned)?
-                {
-                    Some(nir::program::EffectStackStrategy::InlineFrame) => {
-                        if e.body.contains("@flurry_cap_run_with_handlers(")
-                            || e.body.contains("@flurry_cap_run(")
-                        {
-                            return Err(format!(
-                                "function `{}` annotated with ^attrs.effects.stack_strategy(.inline_frame) cannot allocate a pooled capturing continuation stack",
-                                inst.function.name
-                            ));
-                        }
-                    }
-                    Some(nir::program::EffectStackStrategy::BoundedPool) => {
-                        if e.body.contains("@flurry_cap_run_with_handlers(") {
-                            e.body = e.body.replace(
-                                "@flurry_cap_run_with_handlers(",
-                                "@flurry_cap_run_bounded_with_handlers(",
-                            );
-                        }
-                    }
-                    Some(nir::program::EffectStackStrategy::GuardedPool) | None => {}
-                }
-            }
-            Ok((
-                raw_inputs,
-                e.prologue,
-                e.body,
-                e.emitted_effects,
-                e.has_control_escape,
-                has_simd_array_abi,
-                e.target_triple,
-            ))
-        };
-
-        let (
-            mut raw_inputs,
-            mut prologue,
-            mut body_ir,
-            mut emitted_effects,
-            has_control_escape,
-            mut has_simd_array_abi,
-            mut emitted_target_triple,
-        ) = emit_body_once(fast)?;
-
-        // Bottom-up machine-IR scalar promotion: if this optimized primary function
-        // never emits a non-null control escape, never calls a controlled callee, and
-        // never uses task/continuation runtime helpers, promote it to scalar ABI
-        // (raw `T` return instead of `{ T, ptr }`, eliminating sret spills and
-        // unfolded `phi { T, ptr }` checks at every direct call site).
-        if optimize_inlining
-            && checked
-            && !fast
-            && !never_returns
-            && effect_row.is_empty()
-            && !has_control_escape
-            && !body_ir.contains("@flurry_task_")
-            && !body_ir.contains("@flurry_cont_")
-            && !body_ir.contains("@flurry_cap_")
-            && let Some(fn_idx) = primary_fn_index
-        {
-            fast = true;
-            let re = emit_body_once(true)?;
-            raw_inputs = re.0;
-            prologue = re.1;
-            body_ir = re.2;
-            emitted_effects = re.3;
-            has_simd_array_abi = re.5;
-            emitted_target_triple = re.6;
-            scalar_promoted.insert(fn_idx);
         }
+        Ok(EmittedAttempt {
+            symbol: symbol.clone(),
+            result,
+            raw_inputs,
+            prologue: e.prologue,
+            body_ir: e.body,
+            emitted_effects: e.emitted_effects,
+            has_control_escape: e.has_control_escape,
+            has_normal_return: e.has_normal_return,
+            has_simd_array_abi,
+            emitted_target_triple: e.target_triple,
+            base_behavior: instance_opt.and_then(|inst| inst.behavior.clone()),
+            never_returns,
+            compilation_hints,
+            fast: fast_mode,
+        })
+    };
 
-        let base_behavior = instance_opt.and_then(|inst| inst.behavior.clone());
-        if resolved_target_triple.is_none() && emitted_target_triple.is_some() {
-            *resolved_target_triple = emitted_target_triple;
+    let commit_attempt = |mut attempt: EmittedAttempt,
+                          resolved_target_triple: &mut Option<Option<String>>,
+                          deferred_wrappers: &mut Vec<DeferredScalarWrapper>,
+                          emitted_bodies: &mut Vec<EmittedBody>| {
+        if resolved_target_triple.is_none() && attempt.emitted_target_triple.is_some() {
+            *resolved_target_triple = attempt.emitted_target_triple;
         }
         if checked {
-            raw_inputs.push(("ptr %task".into(), None));
+            attempt.raw_inputs.push(("ptr %task".into(), None, None));
         }
-        if fast {
-            // Defer emission of the uniform-ABI wrapper thunk so unreferenced
-            // wrappers are elided before LLVM parses the module.
-            let inputs: Vec<_> = raw_inputs.iter().map(|(input, _)| input.as_str()).collect();
+        if attempt.fast {
+            let inputs: Vec<_> = attempt
+                .raw_inputs
+                .iter()
+                .map(|(input, _, _)| input.as_str())
+                .collect();
             let arguments = inputs.join(", ");
-            let wrapper_result = control::packet(&result).llvm();
+            let wrapper_result = control::packet(&attempt.result).llvm();
             let thunk_inline = if optimize_inlining {
                 " alwaysinline"
             } else {
                 ""
             };
             deferred_wrappers.push(DeferredScalarWrapper {
-                symbol: symbol.clone(),
+                symbol: attempt.symbol.clone(),
                 wrapper_result,
-                result_ty: result.clone(),
+                result_ty: attempt.result.clone(),
                 arguments,
                 thunk_inline,
             });
         }
         emitted_bodies.push(EmittedBody {
-            symbol: if fast {
-                format!("{symbol}_scalar")
+            symbol: if attempt.fast {
+                format!("{}_scalar", attempt.symbol)
             } else {
-                symbol
+                attempt.symbol
             },
-            result_llvm: if checked && !fast {
-                control::packet(&result).llvm()
+            result_llvm: if checked && !attempt.fast {
+                control::packet(&attempt.result).llvm()
             } else {
-                result.llvm()
+                attempt.result.llvm()
             },
-            inputs: raw_inputs,
-            prologue,
-            body: body_ir,
-            behavior: base_behavior,
-            effects: emitted_effects,
-            has_simd_array_abi,
-            is_scalar: fast,
-            never_returns,
-            compilation_hints,
+            inputs: attempt.raw_inputs,
+            prologue: attempt.prologue,
+            body: attempt.body_ir,
+            behavior: attempt.base_behavior,
+            effects: attempt.emitted_effects,
+            has_simd_array_abi: attempt.has_simd_array_abi,
+            is_scalar: attempt.fast,
+            never_returns: attempt.never_returns,
+            has_normal_return: attempt.has_normal_return,
+            compilation_hints: attempt.compilation_hints,
         });
+    };
+
+    let is_attempt_control_free = |a: &EmittedAttempt| -> bool {
+        !a.has_control_escape
+            && !a.body_ir.contains("@flurry_task_")
+            && !a.body_ir.contains("@flurry_cont_")
+            && !a.body_ir.contains("@flurry_cap_")
+    };
+
+    for group in emission_groups {
+        match group {
+            EmissionGroup::Single(item) => {
+                let fast = checked && item.5.is_some_and(control::scalar);
+                let attempt =
+                    emit_body_item(&item, fast, &scalar_promoted, resolved_target_triple)?;
+                commit_attempt(
+                    attempt,
+                    resolved_target_triple,
+                    &mut deferred_wrappers,
+                    &mut emitted_bodies,
+                );
+            }
+            EmissionGroup::PrimaryScc(items) => {
+                let can_try_scc_scalar = optimize_inlining
+                    && checked
+                    && items.iter().all(|item| {
+                        let Term::Function { result, .. } = item.2 else {
+                            return false;
+                        };
+                        let (effect_row, logical_result) = effects::row_result(result);
+                        effect_row.is_empty() && *logical_result != Term::Primitive(P::Never)
+                    });
+                let tentative: Vec<usize> = if can_try_scc_scalar {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            let fn_idx = item.1?;
+                            let already_scalar = item.5.is_some_and(control::scalar)
+                                || scalar_promoted.contains(&fn_idx);
+                            (!already_scalar).then_some(fn_idx)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if !tentative.is_empty() {
+                    for &fn_idx in &tentative {
+                        scalar_promoted.insert(fn_idx);
+                    }
+                    let mut attempts = Vec::with_capacity(items.len());
+                    let mut all_control_free = true;
+                    for item in &items {
+                        let attempt =
+                            emit_body_item(item, true, &scalar_promoted, resolved_target_triple)?;
+                        if !is_attempt_control_free(&attempt) {
+                            all_control_free = false;
+                            break;
+                        }
+                        attempts.push(attempt);
+                    }
+                    if all_control_free {
+                        for attempt in attempts {
+                            commit_attempt(
+                                attempt,
+                                resolved_target_triple,
+                                &mut deferred_wrappers,
+                                &mut emitted_bodies,
+                            );
+                        }
+                    } else {
+                        for &fn_idx in &tentative {
+                            scalar_promoted.remove(&fn_idx);
+                        }
+                        for item in &items {
+                            let fast = checked && item.5.is_some_and(control::scalar);
+                            let attempt = emit_body_item(
+                                item,
+                                fast,
+                                &scalar_promoted,
+                                resolved_target_triple,
+                            )?;
+                            commit_attempt(
+                                attempt,
+                                resolved_target_triple,
+                                &mut deferred_wrappers,
+                                &mut emitted_bodies,
+                            );
+                        }
+                    }
+                } else {
+                    for item in &items {
+                        let fast = checked
+                            && (item.5.is_some_and(control::scalar)
+                                || item.1.is_some_and(|idx| scalar_promoted.contains(&idx)));
+                        let attempt =
+                            emit_body_item(item, fast, &scalar_promoted, resolved_target_triple)?;
+                        commit_attempt(
+                            attempt,
+                            resolved_target_triple,
+                            &mut deferred_wrappers,
+                            &mut emitted_bodies,
+                        );
+                    }
+                }
+            }
+        }
     }
     // Layer 2 machine-IR soundness pass: strip unsafe attrs on any body or transitive
     // callee that emitted a trap or accessed volatile memory.
@@ -5702,30 +6141,24 @@ fn emit_graph_unit(
         let rendered_inputs: Vec<String> = b
             .inputs
             .iter()
-            .map(|(decl, slot_opt)| {
-                if let (Some(slot), Some(attrs)) = (slot_opt, b.behavior.as_ref())
-                    && let Some(param_attrs) = attrs.pointer_params.get(*slot)
-                    && let Some(rest) = decl.strip_prefix("ptr ")
-                {
-                    format!(
-                        "{} {rest}",
-                        attributes::format_pointer_param(Some(param_attrs))
-                    )
-                } else {
-                    decl.clone()
+            .map(|(decl, slot_opt, layout_hint)| {
+                if let Some(rest) = decl.strip_prefix("ptr ") {
+                    let param_attrs = slot_opt
+                        .and_then(|slot| b.behavior.as_ref()?.pointer_params.get(slot));
+                    if param_attrs.is_some() || layout_hint.is_some() {
+                        return format!(
+                            "{} {rest}",
+                            attributes::format_pointer_param_with_layout(param_attrs, *layout_hint)
+                        );
+                    }
                 }
+                decl.clone()
             })
             .collect();
-        let has_normal_ret = b.body.lines().any(|line| {
-            let t = line.trim();
-            t.starts_with("ret ")
-                && !t.contains("inttoptr (i32 1 to ptr)")
-                && !t.contains("inttoptr (i32 2 to ptr)")
-        });
         let auto_cold = optimize_inlining
             && !b.compilation_hints.inline_always
             && (b.never_returns
-                || (!has_normal_ret
+                || (!b.has_normal_return
                     && (b.body.contains("@llvm.trap()")
                         || b.body.contains("inttoptr (i32 1 to ptr)")
                         || b.body.contains("inttoptr (i32 2 to ptr)")
@@ -7074,6 +7507,8 @@ mod layout_budget_tests {
                 locals: BTreeMap::new(),
                 ssa_eligible: BTreeSet::new(),
                 ssa_locals: BTreeMap::new(),
+                nan_oblivious_locals: BTreeSet::new(),
+                unnormalized_float_node: None,
                 live: BTreeMap::new(),
                 temporaries: BTreeMap::new(),
                 temporary_live: BTreeMap::new(),
@@ -7086,6 +7521,8 @@ mod layout_budget_tests {
                 body: String::new(),
                 emitted_effects: attributes::EmittedBodyEffects::default(),
                 has_control_escape: false,
+                has_normal_return: false,
+                unified_return: None,
                 use_fastcc_scalar: false,
                 scalar_promoted: None,
                 target_triple: triple.map(|t| Some(t.to_owned())),
