@@ -311,7 +311,7 @@ static ESC_CHAR_LUT: Array<u8, 128> = [
      0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,
 ];
 
-^attrs.compilation.cold
+^attrs.compilation.inline_always
 unsafe fn write_single_escape_raw(dst: usize, b: u8) -> usize {
     let lut = builtin.mem.ptr_addr(ESC_CHAR_LUT.ref);
     let esc = builtin.mem.raw_read<u8>(lut.wrapping_add(b.as(usize)));
@@ -419,7 +419,6 @@ pub unsafe fn find_byte_fast(src: usize, len: usize, needle: u8) -> usize {
     len
 }
 
-^attrs.compilation.cold
 unsafe fn write_quoted_escaped_simd_long(dst: usize, src: usize, len: usize) -> usize {
     builtin.mem.raw_write<u8>(dst, 34u8);
     let body_written = simd.bytes.write_escaped_copy_fast(dst.wrapping_add(1usize), src, len);
@@ -428,22 +427,27 @@ unsafe fn write_quoted_escaped_simd_long(dst: usize, src: usize, len: usize) -> 
     end_pos.wrapping_add(1usize)
 }
 
-^attrs.compilation.cold
 unsafe fn write_quoted_escaped_scalar_slow(dst: usize, src: usize, len: usize) -> usize {
     builtin.mem.raw_write<u8>(dst, 34u8);
-    var sp = src;
-    let s_end = src.wrapping_add(len);
+    var pos: usize = 0usize;
     var dp = dst.wrapping_add(1usize);
-    while sp < s_end {
-        let b = builtin.mem.raw_read<u8>(sp);
-        if b >= 32u8 and b != 34u8 and b != 92u8 {
-            builtin.mem.raw_write<u8>(dp, b);
-            dp = dp.wrapping_add(1usize);
-        } else {
+    while pos < len {
+        let clean = find_json_escape_fast(src.wrapping_add(pos), len.wrapping_sub(pos));
+        if clean > 0usize {
+            if clean <= 64usize {
+                simd.bytes.copy_bytes_short_64(dp, src.wrapping_add(pos), clean);
+            } else {
+                builtin.mem.copy_bytes_nonoverlapping(dp, src.wrapping_add(pos), clean);
+            }
+            dp = dp.wrapping_add(clean);
+            pos = pos.wrapping_add(clean);
+        }
+        if pos < len {
+            let b = builtin.mem.raw_read<u8>(src.wrapping_add(pos));
             let esc_n = write_single_escape_raw(dp, b);
             dp = dp.wrapping_add(esc_n);
+            pos = pos.wrapping_add(1usize);
         }
-        sp = sp.wrapping_add(1usize);
     }
     builtin.mem.raw_write<u8>(dp, 34u8);
     dp.wrapping_add(1usize).wrapping_sub(dst)
@@ -751,7 +755,6 @@ impl JsonRawSink {
         self.cur.* = self.cur.*.wrapping_add(written);
     }
 
-    ^attrs.compilation.cold
     unsafe fn try_write_escaped_long_body(*self, src: usize, len: usize) -> bool {
         let chunk = if len > 4096usize { 4096usize } else { len };
         var pos: usize = 0usize;
@@ -781,8 +784,18 @@ impl JsonRawSink {
         true
     }
 
-    ^attrs.compilation.cold
+    ^attrs.compilation.inline_never
     unsafe fn try_write_escaped_long(*self, src: usize, len: usize) -> bool {
+        if len <= 1024usize {
+            let need = len.wrapping_mul(6usize).wrapping_add(66usize);
+            let dst = self.try_ensure(need);
+            if dst == 0usize {
+                return false;
+            }
+            let written = write_quoted_escaped_simd_long(dst, src, len);
+            self.cur.* = dst.wrapping_add(written);
+            return true;
+        }
         let dst0 = self.try_ensure(len.wrapping_add(66usize));
         if dst0 == 0usize {
             return false;
@@ -799,6 +812,50 @@ impl JsonRawSink {
         builtin.mem.raw_write<u8>(end_dst, 34u8);
         self.advance(1usize);
         true
+    }
+
+    ^attrs.compilation.inline_never
+    unsafe fn finish_escaped_short_mask_64(*self, cur: usize, src: usize, len: usize, active_in: u64) {
+        var active = active_in;
+        let first_pos: usize = inline if simd.x86.has_bmi1() {
+            simd.x86.tzcnt64(active)'bitvec[0..32].as(u32).as(usize)
+        } else {
+            active.trailing_zeros().as(usize)
+        };
+        active = inline if simd.x86.has_bmi1() {
+            simd.x86.blsr64(active)
+        } else {
+            builtin.math.bit_and(active, active.wrapping_sub(1u64))
+        };
+        var dp = cur.wrapping_add(1usize).wrapping_add(first_pos);
+        dp = dp.wrapping_add(write_single_escape_raw(dp, builtin.mem.raw_read<u8>(src.wrapping_add(first_pos))));
+        var last = first_pos.wrapping_add(1usize);
+        while active != 0u64 {
+            let epos: usize = inline if simd.x86.has_bmi1() {
+                simd.x86.tzcnt64(active)'bitvec[0..32].as(u32).as(usize)
+            } else {
+                active.trailing_zeros().as(usize)
+            };
+            active = inline if simd.x86.has_bmi1() {
+                simd.x86.blsr64(active)
+            } else {
+                builtin.math.bit_and(active, active.wrapping_sub(1u64))
+            };
+            let span = epos.wrapping_sub(last);
+            if span > 0usize {
+                simd.bytes.copy_bytes_short_64(dp, src.wrapping_add(last), span);
+                dp = dp.wrapping_add(span);
+            }
+            dp = dp.wrapping_add(write_single_escape_raw(dp, builtin.mem.raw_read<u8>(src.wrapping_add(epos))));
+            last = epos.wrapping_add(1usize);
+        }
+        let tail = len.wrapping_sub(last);
+        if tail > 0usize {
+            simd.bytes.copy_bytes_short_64(dp, src.wrapping_add(last), tail);
+            dp = dp.wrapping_add(tail);
+        }
+        builtin.mem.raw_write<u8>(dp, 34u8);
+        self.cur.* = dp.wrapping_add(1usize);
     }
 
     pub unsafe fn try_write_escaped_fast(*self, src: usize, len: usize) -> bool {
@@ -821,7 +878,8 @@ impl JsonRawSink {
         }
         inline if simd.x86.has_avx512bw() {
             let cur = self.cur.*;
-            if self.end.*.wrapping_sub(cur) >= 66usize
+            let spare = self.end.*.wrapping_sub(cur);
+            if spare >= 66usize
                 and builtin.math.bit_and(src, 4095usize) <= 4032usize
             {
                 let v = X86.avx512.loadu_512'intrinsic(src).as(Array<u8, 64>);
@@ -838,9 +896,14 @@ impl JsonRawSink {
                     X86.avx512.vpcmpltu8_mask'intrinsic(v, v_ctrl).as(u64),
                 );
                 let mask = 1u64.wrapping_shl(len.as(u64)'bitvec[0..32].as(u32)).wrapping_sub(1u64);
-                if builtin.math.bit_and(m, mask) == 0u64 {
+                let active = builtin.math.bit_and(m, mask);
+                if active == 0u64 {
                     builtin.mem.raw_write<u8>(cur.wrapping_add(1usize).wrapping_add(len), 34u8);
                     self.cur.* = cur.wrapping_add(len).wrapping_add(2usize);
+                    return true;
+                }
+                if spare >= len.wrapping_mul(6usize).wrapping_add(16usize) {
+                    self.finish_escaped_short_mask_64(cur, src, len, active);
                     return true;
                 }
             }
