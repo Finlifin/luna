@@ -680,6 +680,7 @@ fn prepare_source_impl<'a>(
                 if cached_roots == &roots && cached_types == &source_types
         );
         if graph_changed {
+            let _t_mat = crate::timings::phase("host_prep_materialize");
             let graph = elaboration::materialization::extend_with_types_in_session(
                 instantiation,
                 &roots,
@@ -691,6 +692,7 @@ fn prepare_source_impl<'a>(
         }
         let graph = &cached_graph.as_ref().unwrap().2;
         if graph_changed {
+            let _t_scan = crate::timings::phase("host_prep_graph_scan");
             let active_enums = owned_layouts
                 .as_ref()
                 .map_or(&package.enums, |view| &view.enums);
@@ -850,6 +852,7 @@ fn prepare_source_impl<'a>(
         let mut cleanup_changed = false;
         let mut changed_cleanup_keys = std::collections::BTreeSet::new();
         let mut round_affected = std::collections::BTreeSet::new();
+        let t_overlay = crate::timings::phase("host_prep_runtime_overlay");
         if graph_changed || local_runtime_instances.len() != graph.functions.len() {
             local_runtime_instances = graph
                 .functions
@@ -898,6 +901,8 @@ fn prepare_source_impl<'a>(
             .with_dispatch(&graph.dispatch)
             .with_global_runtime_deliveries(&graph.global_runtime_deliveries)
             .with_caches(std::mem::take(&mut retained_caches));
+        drop(t_overlay);
+        let t_text = crate::timings::phase("host_prep_text_regions");
         let text_provenance = if graph_has_text {
             for root in &roots {
                 let ordered_root =
@@ -915,6 +920,7 @@ fn prepare_source_impl<'a>(
         } else {
             elaboration::verification::memory::TextProvenance::Unchecked
         };
+        drop(t_text);
         let mut cleanup_session = match items.get(intrinsic::LangItem::Drop) {
             Some(intrinsic::LangItemDef::UserDef(protocol)) => Some(
                 verification_session
@@ -939,13 +945,14 @@ fn prepare_source_impl<'a>(
             }
             // Higher-order bodies are verified against each call's concrete
             // inputs below, never published as an unconditional root schedule.
+            let t_ho = crate::timings::phase("host_prep_ho_check");
             let env_parameter_types = instance
                 .function
                 .env_parameters
                 .iter()
                 .map(|env| env.ty.clone())
                 .collect::<Vec<_>>();
-            if !verification_session
+            let is_ho = !verification_session
                 .callable_parameter_paths(
                     &instance.function.signature,
                     fuel,
@@ -960,8 +967,9 @@ fn prepare_source_impl<'a>(
                         fuel,
                     )
                     .map_err(|error| error.to_string())?
-                    .is_empty()
-            {
+                    .is_empty();
+            drop(t_ho);
+            if is_ho {
                 if instance.key == entry {
                     return Err("higher-order entry requires callable input context".into());
                 }
@@ -1007,6 +1015,7 @@ fn prepare_source_impl<'a>(
                 if !fields.is_empty() {
                     // Moving an aggregate need not borrow its pointees. Try an
                     // unconditional plan before demanding field validity.
+                    let t_spec = crate::timings::phase("host_prep_speculative_cleanup");
                     let allowance = (*fuel / 2).min(4096);
                     let (result, missing) = crate::protocols::analyze_cleanup_in_session(
                         &mut verification_session,
@@ -1025,6 +1034,7 @@ fn prepare_source_impl<'a>(
                         &[],
                         text_provenance,
                     );
+                    drop(t_spec);
                     if register_missing_roots(
                         missing,
                         initial_roots_len,
@@ -1046,6 +1056,7 @@ fn prepare_source_impl<'a>(
                     // Non-entry pointer calls are checked by the caller's memory
                     // analysis. Only supported, initialization-preserving body
                     // footprints justify these conditional parameter roots.
+                    let t_mem = crate::timings::phase("host_prep_infer_memory");
                     let footprint = match verification_session.infer_memory(
                         instance.key.declaration,
                         &instance.key.arguments,
@@ -1059,6 +1070,7 @@ fn prepare_source_impl<'a>(
                             if reason
                                 .contains("dynamic call requires a richer memory contract") =>
                         {
+                            drop(t_mem);
                             *fuel = fuel
                                 .checked_sub(schedule.borrowed_callable_functions.len() + 1)
                                 .ok_or("borrowed callable schedule budget exhausted")?;
@@ -1073,6 +1085,7 @@ fn prepare_source_impl<'a>(
                             return Err(format!("borrowed helper {}: {reason}", function.name));
                         }
                     };
+                    drop(t_mem);
                     if &footprint.signature != function.signature.callable_signature() {
                         return Err(
                             "borrowed helper signature disagrees with memory footprint".into()
@@ -1083,6 +1096,7 @@ fn prepare_source_impl<'a>(
             let report = if let Some(report) = independent_report {
                 report
             } else {
+                let t_an = crate::timings::phase("host_prep_analyze_cleanup");
                 let (result, missing) = crate::protocols::analyze_cleanup_in_session(
                     &mut verification_session,
                     cleanup_session.as_mut(),
@@ -1100,6 +1114,7 @@ fn prepare_source_impl<'a>(
                     &[],
                     text_provenance,
                 );
+                drop(t_an);
                 if register_missing_roots(missing, initial_roots_len, &mut roots, &mut receivers)? {
                     deferred = true;
                     continue 'instances;
@@ -1119,6 +1134,7 @@ fn prepare_source_impl<'a>(
                 Vec<moves::EffectResultInput>,
                 Vec<moves::BorrowedCode>,
             )> = vec![];
+            let t_scopes = crate::timings::phase("host_prep_scopes_lower");
             while let Some((context, scope, report, observations)) = scopes.pop_front() {
                 let footprint_key = if context.is_empty() {
                     Some(&instance.key)
@@ -2132,6 +2148,7 @@ fn prepare_source_impl<'a>(
                     pattern_orders,
                 });
             }
+            drop(t_scopes);
             scheduled_roots.insert(ordered_instance_key);
         }
         if deferred_nested {
@@ -2188,6 +2205,7 @@ fn prepare_source_impl<'a>(
             continue;
         }
         if previous == (roots.len(), types.len()) {
+            let t_dyn = crate::timings::phase("host_prep_dyn_cleanups");
             let dyn_cleanups = collect_dyn_cleanups(
                 package,
                 graph,
@@ -2198,6 +2216,7 @@ fn prepare_source_impl<'a>(
                 &mut types,
                 fuel,
             )?;
+            drop(t_dyn);
             if previous != (roots.len(), types.len()) {
                 drop(cleanup_session);
                 retained_caches = verification_session.into_caches();
@@ -2209,6 +2228,7 @@ fn prepare_source_impl<'a>(
             // these proofs while dependencies grow provides no reusable evidence.
             // Include higher-order bodies even if they have no root schedule.
             if validate_contracts {
+                let _t_contracts = crate::timings::phase("host_prep_residual_contracts");
                 for instance in &graph.functions {
                     let mut contract_limits = elaboration::verification::Limits::default();
                     contract_limits.arithmetic.steps = *fuel;
@@ -2252,12 +2272,14 @@ fn prepare_source_impl<'a>(
             drop(cleanup_session);
             drop(verification_session);
             let (_, _, mut graph) = cached_graph.take().unwrap();
+            let t_cert = crate::timings::phase("host_prep_certify_behavior");
             let mut cert_fuel = (*fuel).max(250_000).min(2_000_000);
             elaboration::verification::behavior::certify_iir_package(
                 &mut graph,
                 Some(&schedule),
                 &mut cert_fuel,
             );
+            drop(t_cert);
             return Ok(Executable {
                 entry,
                 graph,

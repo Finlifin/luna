@@ -530,29 +530,22 @@ pub fn resolve_method_instance_in_source(
     fuel: &mut usize,
 ) -> Result<n::MethodInstance, String> {
     let mut selected = None;
-    let result = build(
+    let budget = Budget {
+        steps: *fuel,
+        ..Budget::default()
+    };
+    let result = build_metered(
         source,
-        Budget {
-            steps: *fuel,
-            ..Budget::default()
-        },
+        budget,
+        fuel,
         Roots::Method(callee, &mut selected),
         BTreeSet::new(),
         &[],
         None,
         None,
-    );
-    match result {
-        Ok(result) => {
-            *fuel = result.remaining;
-            selected.ok_or_else(|| "method selection produced no body identity".into())
-        }
-        Err(reason) => {
-            // Failed speculative selections cannot replenish their work budget.
-            *fuel = 0;
-            Err(reason)
-        }
-    }
+    )?;
+    *fuel = result.remaining;
+    selected.ok_or_else(|| "method selection produced no body identity".into())
 }
 
 /// Prepare an invocation-demanded method identity in the frozen source world.
@@ -595,28 +588,22 @@ pub fn normalize_inline_annotations(
     function: &mut n::Function,
     fuel: &mut usize,
 ) -> Result<(), String> {
-    let result = build(
+    let budget = Budget {
+        steps: *fuel,
+        ..Budget::default()
+    };
+    let result = build_metered(
         DeclarationSource::Borrowed(package),
-        Budget {
-            steps: *fuel,
-            ..Budget::default()
-        },
+        budget,
+        fuel,
         Roots::Annotations(function),
         BTreeSet::new(),
         &[],
         None,
         None,
-    );
-    match result {
-        Ok(result) => {
-            *fuel = result.remaining;
-            Ok(())
-        }
-        Err(reason) => {
-            *fuel = 0;
-            Err(reason)
-        }
-    }
+    )?;
+    *fuel = result.remaining;
+    Ok(())
 }
 
 /// Select a quote body without enqueueing it as an executable function.
@@ -636,28 +623,22 @@ pub fn resolve_quote_method_instance_in_source(
     fuel: &mut usize,
 ) -> Result<n::MethodInstance, String> {
     let mut selected = None;
-    let result = build(
+    let budget = Budget {
+        steps: *fuel,
+        ..Budget::default()
+    };
+    let result = build_metered(
         source,
-        Budget {
-            steps: *fuel,
-            ..Budget::default()
-        },
+        budget,
+        fuel,
         Roots::QuoteMethod(callee, &mut selected),
         BTreeSet::new(),
         &[],
         None,
         None,
-    );
-    match result {
-        Ok(result) => {
-            *fuel = result.remaining;
-            selected.ok_or("quote selection produced no body identity".into())
-        }
-        Err(reason) => {
-            *fuel = 0;
-            Err(reason)
-        }
-    }
+    )?;
+    *fuel = result.remaining;
+    selected.ok_or("quote selection produced no body identity".into())
 }
 
 /// Private comptime snapshots may retain admitted rigid binder premises.
@@ -1439,6 +1420,30 @@ fn build(
     context: Option<DispatchContext<'_>>,
     expansion: Option<&dyn Expansion>,
 ) -> Result<BuildResult, String> {
+    let mut remaining = budget.steps;
+    build_metered(
+        source,
+        budget,
+        &mut remaining,
+        roots,
+        runtime_bindings,
+        type_roots,
+        context,
+        expansion,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_metered(
+    source: DeclarationSource<'_>,
+    budget: Budget,
+    remaining_fuel: &mut usize,
+    roots: Roots<'_>,
+    runtime_bindings: BTreeSet<nir::RuntimeId>,
+    type_roots: &[nir::Term],
+    context: Option<DispatchContext<'_>>,
+    expansion: Option<&dyn Expansion>,
+) -> Result<BuildResult, String> {
     let package = source.package();
     let body_free_selection = matches!(roots, Roots::QuoteMethod(..));
     // NIR interpretation retains all unconditional concrete implementations.
@@ -1448,12 +1453,17 @@ fn build(
         roots,
         Roots::AllWithMethods(_) | Roots::Dispatch(_) | Roots::Invocation(_)
     );
-    let mut construction_budget = budget;
-    let world = source.world(
+    let mut construction_budget = Budget {
+        steps: *remaining_fuel,
+        ..budget
+    };
+    let world_res = source.world(
         &mut construction_budget,
         context.as_ref().map(|c| (c.types, c.assumptions)),
-    )?;
-    let mut input_fuel = construction_budget.steps;
+    );
+    *remaining_fuel = construction_budget.steps;
+    let world = world_res?;
+    let mut input_fuel = *remaining_fuel;
     let mut runtime_bindings = runtime_bindings;
     let before_runtime_bindings = runtime_bindings.len();
     runtime_bindings.extend(package.runtime_domains.keys().copied());
@@ -1461,23 +1471,39 @@ fn build(
         .len()
         .saturating_sub(before_runtime_bindings);
     if added_runtime_bindings > 0 {
-        input_fuel = input_fuel
-            .checked_sub(added_runtime_bindings)
-            .ok_or("materialization runtime binding budget exhausted")?;
+        match input_fuel.checked_sub(added_runtime_bindings) {
+            Some(next) => {
+                input_fuel = next;
+                *remaining_fuel = input_fuel;
+            }
+            None => {
+                *remaining_fuel = 0;
+                return Err("materialization runtime binding budget exhausted".into());
+            }
+        }
     }
-    let value_scope = input_admission::ValueScope::new(
+    let value_scope_res = input_admission::ValueScope::new(
         context.as_ref().map_or(&[], |c| c.value_parameters),
         &mut input_fuel,
-    )?;
+    );
+    *remaining_fuel = input_fuel;
+    let value_scope = value_scope_res?;
     let inline_effects = if matches!(roots, Roots::Iir(_)) {
-        input_fuel = input_fuel
-            .checked_sub(
-                package
-                    .effects
-                    .len()
-                    .saturating_add(package.expansion_sources.len()),
-            )
-            .ok_or("materialized inline effect index budget exhausted")?;
+        match input_fuel.checked_sub(
+            package
+                .effects
+                .len()
+                .saturating_add(package.expansion_sources.len()),
+        ) {
+            Some(next) => {
+                input_fuel = next;
+                *remaining_fuel = input_fuel;
+            }
+            None => {
+                *remaining_fuel = 0;
+                return Err("materialized inline effect index budget exhausted".into());
+            }
+        }
         package
             .effects
             .iter()
@@ -1539,182 +1565,186 @@ fn build(
         active_caller_env: None,
         active_closure_scopes: Vec::new(),
     };
-    for ty in type_roots {
-        let ty = builder.normalized_type(ty)?;
-        builder.queue.push_back(Task::Type(ty));
-    }
-    if let Roots::Annotations(function) = roots {
-        function.signature = builder.staging_type_view(&function.signature)?;
-        for env in &mut function.interface.env_parameters {
-            env.ty = builder.staging_type_view(&env.ty)?;
+    let build_outcome = (|| -> Result<(), String> {
+        for ty in type_roots {
+            let ty = builder.normalized_type(ty)?;
+            builder.queue.push_back(Task::Type(ty));
         }
-        for expression in std::iter::once(&mut function.body)
-            .chain(
-                function
-                    .interface
-                    .defaults
-                    .iter_mut()
-                    .map(|(_, value)| value),
-            )
-            .chain(&mut function.interface.preconditions)
-            .chain(&mut function.interface.postconditions)
-        {
-            expression.rewrite_with(&mut StagingAnnotationRewriter(|ty: &Term| {
-                builder.staging_type_view(ty)
-            }))?;
-        }
-    } else if let Roots::Dispatch(roots) | Roots::Invocation(roots) | Roots::Iir(roots) = roots {
-        for root in roots {
-            builder.tick(0)?;
-            for argument in root.arguments.iter() {
-                crate::associated::charge_projection_copy(argument, &mut builder.fuel)
-                    .map_err(|_| "dispatch root argument type budget exhausted".to_owned())?;
+        if let Roots::Annotations(function) = roots {
+            function.signature = builder.staging_type_view(&function.signature)?;
+            for env in &mut function.interface.env_parameters {
+                env.ty = builder.staging_type_view(&env.ty)?;
             }
-            builder
-                .queue
-                .push_back(Task::Function(root.declaration, root.arguments.to_vec()));
-        }
-    } else if let Roots::Method(callee, selected) | Roots::QuoteMethod(callee, selected) = roots {
-        let K::TraitMethod {
-            interface,
-            interface_arguments,
-            subject,
-            member,
-            method_arguments,
-        } = &callee.kind
-        else {
-            return Err("method selection requires a trait method expression".into());
-        };
-        let slot = builder.interface(
-            n::InterfaceInstance {
-                declaration: *interface,
-                arguments: interface_arguments.clone(),
-            },
-            subject.clone(),
-        )?;
-        let instance = builder.output[slot].interface_instance();
-        let subject = builder.output[slot].subject.clone();
-        let method =
-            builder.specialize_method(slot, &instance, &subject, *member, method_arguments)?;
-        if !body_free_selection {
-            builder
-                .queue
-                .push_back(Task::Function(method.body, method.arguments.clone()));
-        }
-        *selected = Some(method);
-    } else if matches!(roots, Roots::All | Roots::AllIncremental { .. }) {
-        let empty = BTreeSet::new();
-        let mut unused_recorded = None;
-        let (verified_upstream, seed, record_upstream, recorded, allow_partial_upstream) =
-            match roots {
-                Roots::All => (&empty, None, &empty, &mut unused_recorded, false),
-                Roots::AllIncremental {
-                    verified_upstream,
-                    seed,
-                    record_upstream,
-                    recorded,
-                    allow_partial_upstream,
-                } => (
-                    verified_upstream,
-                    seed,
-                    record_upstream,
-                    recorded,
-                    allow_partial_upstream,
-                ),
-                _ => unreachable!(),
-            };
-        run_package_grouped_dispatch_all(
-            &mut builder,
-            package,
-            verified_upstream,
-            seed,
-            record_upstream,
-            recorded,
-            allow_partial_upstream,
-        )?;
-    } else {
-        if let Roots::AllWithMethods(methods) = roots {
-            for method in methods {
+            for expression in std::iter::once(&mut function.body)
+                .chain(
+                    function
+                        .interface
+                        .defaults
+                        .iter_mut()
+                        .map(|(_, value)| value),
+                )
+                .chain(&mut function.interface.preconditions)
+                .chain(&mut function.interface.postconditions)
+            {
+                expression.rewrite_with(&mut StagingAnnotationRewriter(|ty: &Term| {
+                    builder.staging_type_view(ty)
+                }))?;
+            }
+        } else if let Roots::Dispatch(roots) | Roots::Invocation(roots) | Roots::Iir(roots) = roots {
+            for root in roots {
                 builder.tick(0)?;
-                for term in std::iter::once(&method.subject)
-                    .chain(&method.interface.arguments)
-                    .chain(&method.method_arguments)
-                {
-                    crate::associated::charge_projection_copy(term, &mut builder.fuel)?;
+                for argument in root.arguments.iter() {
+                    crate::associated::charge_projection_copy(argument, &mut builder.fuel)
+                        .map_err(|_| "dispatch root argument type budget exhausted".to_owned())?;
                 }
-                let slot = builder.interface(method.interface.clone(), method.subject.clone())?;
-                let interface = builder.output[slot].interface_instance();
-                let subject = builder.output[slot].subject.clone();
-                let selected = builder.specialize_method(
-                    slot,
-                    &interface,
-                    &subject,
-                    method.member,
-                    &method.method_arguments,
-                )?;
                 builder
                     .queue
-                    .push_back(Task::Function(selected.body, selected.arguments));
+                    .push_back(Task::Function(root.declaration, root.arguments.to_vec()));
             }
-        }
-        for function in &package.functions {
-            if function.type_parameters.is_empty() && function.requirements.is_empty() {
+        } else if let Roots::Method(callee, selected) | Roots::QuoteMethod(callee, selected) = roots {
+            let K::TraitMethod {
+                interface,
+                interface_arguments,
+                subject,
+                member,
+                method_arguments,
+            } = &callee.kind
+            else {
+                return Err("method selection requires a trait method expression".into());
+            };
+            let slot = builder.interface(
+                n::InterfaceInstance {
+                    declaration: *interface,
+                    arguments: interface_arguments.clone(),
+                },
+                subject.clone(),
+            )?;
+            let instance = builder.output[slot].interface_instance();
+            let subject = builder.output[slot].subject.clone();
+            let method =
+                builder.specialize_method(slot, &instance, &subject, *member, method_arguments)?;
+            if !body_free_selection {
                 builder
                     .queue
-                    .push_back(Task::Function(function.declaration, vec![]));
+                    .push_back(Task::Function(method.body, method.arguments.clone()));
             }
-        }
-    }
-    if retain_concrete_world {
-        for implementation in &package.implementations {
-            builder.tick(0)?;
-            if package.is_named_implementation(implementation.declaration) {
-                continue;
-            }
-            if let Some(interface) = implementation.interface {
-                if implementation.type_parameters.is_empty()
-                    && implementation.requirements.is_empty()
-                {
-                    for term in std::iter::once(&implementation.subject)
-                        .chain(&implementation.interface_arguments)
+            *selected = Some(method);
+        } else if matches!(roots, Roots::All | Roots::AllIncremental { .. }) {
+            let empty = BTreeSet::new();
+            let mut unused_recorded = None;
+            let (verified_upstream, seed, record_upstream, recorded, allow_partial_upstream) =
+                match roots {
+                    Roots::All => (&empty, None, &empty, &mut unused_recorded, false),
+                    Roots::AllIncremental {
+                        verified_upstream,
+                        seed,
+                        record_upstream,
+                        recorded,
+                        allow_partial_upstream,
+                    } => (
+                        verified_upstream,
+                        seed,
+                        record_upstream,
+                        recorded,
+                        allow_partial_upstream,
+                    ),
+                    _ => unreachable!(),
+                };
+            run_package_grouped_dispatch_all(
+                &mut builder,
+                package,
+                verified_upstream,
+                seed,
+                record_upstream,
+                recorded,
+                allow_partial_upstream,
+            )?;
+        } else {
+            if let Roots::AllWithMethods(methods) = roots {
+                for method in methods {
+                    builder.tick(0)?;
+                    for term in std::iter::once(&method.subject)
+                        .chain(&method.interface.arguments)
+                        .chain(&method.method_arguments)
                     {
                         crate::associated::charge_projection_copy(term, &mut builder.fuel)?;
                     }
-                    builder.queue.push_back(Task::Interface(
-                        n::InterfaceInstance {
-                            declaration: interface,
-                            arguments: implementation.interface_arguments.clone(),
-                        },
-                        implementation.subject.clone(),
-                    ));
+                    let slot = builder.interface(method.interface.clone(), method.subject.clone())?;
+                    let interface = builder.output[slot].interface_instance();
+                    let subject = builder.output[slot].subject.clone();
+                    let selected = builder.specialize_method(
+                        slot,
+                        &interface,
+                        &subject,
+                        method.member,
+                        &method.method_arguments,
+                    )?;
+                    builder
+                        .queue
+                        .push_back(Task::Function(selected.body, selected.arguments));
+                }
+            }
+            for function in &package.functions {
+                if function.type_parameters.is_empty() && function.requirements.is_empty() {
+                    builder
+                        .queue
+                        .push_back(Task::Function(function.declaration, vec![]));
                 }
             }
         }
-    }
-    if builder.instances.is_some() {
-        for (&id, expr) in &package.global_runtime_deliveries {
-            builder.tick(0)?;
-            let mut remaining = u64::try_from(builder.fuel).unwrap_or(u64::MAX);
-            nir::copy_budget::charge_expression(expr, &mut remaining).map_err(|reason| {
-                format!(
-                    "global runtime delivery copy budget exhausted: {}",
-                    fmt_copy_budget(reason)
-                )
-            })?;
-            builder.fuel = usize::try_from(remaining).unwrap_or(usize::MAX);
-            let mut expr = expr.clone();
-            builder.normalize_expression(&mut expr)?;
-            builder.expr(&expr, 0, false)?;
-            builder.global_runtime_deliveries.insert(id, expr);
+        if retain_concrete_world {
+            for implementation in &package.implementations {
+                builder.tick(0)?;
+                if package.is_named_implementation(implementation.declaration) {
+                    continue;
+                }
+                if let Some(interface) = implementation.interface {
+                    if implementation.type_parameters.is_empty()
+                        && implementation.requirements.is_empty()
+                    {
+                        for term in std::iter::once(&implementation.subject)
+                            .chain(&implementation.interface_arguments)
+                        {
+                            crate::associated::charge_projection_copy(term, &mut builder.fuel)?;
+                        }
+                        builder.queue.push_back(Task::Interface(
+                            n::InterfaceInstance {
+                                declaration: interface,
+                                arguments: implementation.interface_arguments.clone(),
+                            },
+                            implementation.subject.clone(),
+                        ));
+                    }
+                }
+            }
         }
-        for static_def in &package.statics {
-            builder.tick(0)?;
-            builder
-                .queue
-                .push_back(Task::Static(static_def.declaration));
+        if builder.instances.is_some() {
+            for (&id, expr) in &package.global_runtime_deliveries {
+                builder.tick(0)?;
+                let mut remaining = u64::try_from(builder.fuel).unwrap_or(u64::MAX);
+                nir::copy_budget::charge_expression(expr, &mut remaining).map_err(|reason| {
+                    format!(
+                        "global runtime delivery copy budget exhausted: {}",
+                        fmt_copy_budget(reason)
+                    )
+                })?;
+                builder.fuel = usize::try_from(remaining).unwrap_or(usize::MAX);
+                let mut expr = expr.clone();
+                builder.normalize_expression(&mut expr)?;
+                builder.expr(&expr, 0, false)?;
+                builder.global_runtime_deliveries.insert(id, expr);
+            }
+            for static_def in &package.statics {
+                builder.tick(0)?;
+                builder
+                    .queue
+                    .push_back(Task::Static(static_def.declaration));
+            }
         }
-    }
-    drain_queue(&mut builder)?;
+        drain_queue(&mut builder)
+    })();
+    *remaining_fuel = builder.fuel;
+    build_outcome?;
     Ok(BuildResult {
         published_source: builder.world.scope().published_snapshot().cloned(),
         dispatch: builder.output,
@@ -8032,6 +8062,63 @@ mod higher_order_nf_tests {
             InstantiationSession::new(DeclarationSource::Borrowed(&package))
                 .extend(&roots, &[], BTreeSet::new(), &mut exhausted, &NoExpansion)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn failed_speculative_method_resolution_preserves_unspent_fuel() {
+        let package = n::Package::default();
+        let non_method = n::Expr {
+            source: n::SourceRange { start: 0, end: 1 },
+            ty: Term::Primitive(Primitive::Bool),
+            kind: K::Literal(n::Literal::Bool(true)),
+        };
+        let initial_fuel = 100_000usize;
+        let mut fuel = initial_fuel;
+        let err = resolve_method_instance_in_source(
+            DeclarationSource::Borrowed(&package),
+            &non_method,
+            &mut fuel,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("method selection requires a trait method"),
+            "{err}"
+        );
+        assert!(
+            fuel > 0 && fuel <= initial_fuel,
+            "failed speculative method selection should retain unspent fuel, got {fuel}/{initial_fuel}"
+        );
+
+        let missing_method = n::Expr {
+            source: n::SourceRange { start: 0, end: 1 },
+            ty: Term::Primitive(Primitive::Bool),
+            kind: K::TraitMethod {
+                interface: Id {
+                    package: 1,
+                    local: 1,
+                },
+                interface_arguments: vec![],
+                member: Id {
+                    package: 1,
+                    local: 2,
+                },
+                subject: Term::Primitive(Primitive::I32),
+                method_arguments: vec![],
+            },
+        };
+        let mut fuel = initial_fuel;
+        assert!(
+            resolve_method_instance_in_source(
+                DeclarationSource::Borrowed(&package),
+                &missing_method,
+                &mut fuel,
+            )
+            .is_err()
+        );
+        assert!(
+            fuel > 0 && fuel < initial_fuel,
+            "failed trait method selection should deduct spent steps without zeroing unspent fuel, got {fuel}/{initial_fuel}"
         );
     }
 }
