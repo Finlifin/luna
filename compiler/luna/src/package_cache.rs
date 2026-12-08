@@ -58,6 +58,8 @@ const ELABORATED_BASE_KEY_DOMAIN_V1: &[u8] = b"flurry-elaborated-base-v1";
 
 const VERIFIED_CHECK_KEY_DOMAIN_V1: &[u8] = b"flurry-verified-check-v1";
 
+const UPSTREAM_NO_TESTS_KEY_DOMAIN_V1: &[u8] = b"flurry-upstream-no-tests-v1";
+
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -2851,10 +2853,10 @@ pub struct CachedUpstreamProtocols {
 }
 
 impl CachedUpstreamProtocols {
-    const SINGLE_DECL_COUNT: usize = 58;
+    const SINGLE_DECL_COUNT: usize = 61;
 
     pub fn from_protocols(p: &elaboration::program::Protocols) -> Self {
-        let single_decls = vec![
+        let single_decls: [Option<nir::DeclarationId>; Self::SINGLE_DECL_COUNT] = [
             p.clone,
             p.copy,
             p.default_trait,
@@ -2917,6 +2919,7 @@ impl CachedUpstreamProtocols {
             p.manually_drop_storage,
             p.as_cell,
         ];
+        let single_decls = single_decls.to_vec();
         debug_assert_eq!(single_decls.len(), Self::SINGLE_DECL_COUNT);
         Self {
             dispatch_fuel: p.dispatch_fuel,
@@ -3006,6 +3009,7 @@ impl CachedUpstreamProtocols {
         p.maybe_uninit_storage = next();
         p.manually_drop_storage = next();
         p.as_cell = next();
+        debug_assert!(it.next().is_none(), "single_decls length out of sync with apply_to");
         p.arithmetic = self.arithmetic;
         p.compound_arithmetic = self.compound_arithmetic;
         p.comptime_compound_arithmetic = self.comptime_compound_arithmetic;
@@ -3417,6 +3421,17 @@ pub fn global_elaborated_cache()
 // ---------------------------------------------------------------------------
 // Stage 4 AST Hash Cache & Stage 5 Resolved Export Snapshot Codecs
 // ---------------------------------------------------------------------------
+
+/// Derive a domain-separated upstream snapshot key when upstream `test` /
+/// `test use` blocks are omitted before resolution and elaboration.
+pub fn derive_no_tests_upstream_key(base: PackageSnapshotKey) -> PackageSnapshotKey {
+    let mut hasher = Sha256::new();
+    hasher.update_str(
+        std::str::from_utf8(UPSTREAM_NO_TESTS_KEY_DOMAIN_V1).expect("ASCII domain tag"),
+    );
+    hasher.update(&base.0);
+    PackageSnapshotKey(hasher.finalize())
+}
 
 /// Derive a domain-separated `.flpkg` key for [`ArtifactKind::ResolvedBase`].
 pub fn derive_resolved_base_key(base: PackageSnapshotKey) -> PackageSnapshotKey {
@@ -3994,5 +4009,54 @@ mod tests {
         };
         run_in_scoped_pool(2, &follow_up);
         assert_eq!(sum.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn cached_upstream_protocols_roundtrip_preserves_all_single_decls() {
+        let mut protocols = elaboration::program::Protocols::default();
+        let decl = |local| {
+            Some(nir::DeclarationId {
+                package: 1,
+                local,
+            })
+        };
+        protocols.dispatch_fuel = Some(42_000);
+        protocols.clone = decl(1);
+        protocols.copy = decl(2);
+        protocols.drop = decl(3);
+        protocols.maybe_uninit_storage = decl(59);
+        protocols.manually_drop_storage = decl(60);
+        protocols.as_cell = decl(61);
+        protocols.arithmetic[0] = decl(70);
+        protocols.comptime_arithmetic[6] = decl(76);
+
+        let cached = CachedUpstreamProtocols::from_protocols(&protocols);
+        assert_eq!(cached.single_decls.len(), CachedUpstreamProtocols::SINGLE_DECL_COUNT);
+
+        let cert = VerifiedUpstreamCertificate {
+            upstream_identities: vec![1, 2],
+            resolved_protocols: Some(cached),
+        };
+        let encoded = encode_verified_upstream(&cert);
+        let decoded = decode_verified_upstream(&encoded).expect("decode verified upstream");
+        assert_eq!(decoded, cert);
+
+        let mut restored = elaboration::program::Protocols::default();
+        assert!(
+            decoded
+                .resolved_protocols
+                .as_ref()
+                .expect("cached protocols present")
+                .apply_to(&mut restored)
+        );
+        assert_eq!(restored.dispatch_fuel, protocols.dispatch_fuel);
+        assert_eq!(restored.clone, protocols.clone);
+        assert_eq!(restored.copy, protocols.copy);
+        assert_eq!(restored.drop, protocols.drop);
+        assert_eq!(restored.maybe_uninit_storage, protocols.maybe_uninit_storage);
+        assert_eq!(restored.manually_drop_storage, protocols.manually_drop_storage);
+        assert_eq!(restored.as_cell, protocols.as_cell);
+        assert_eq!(restored.arithmetic, protocols.arithmetic);
+        assert_eq!(restored.comptime_arithmetic, protocols.comptime_arithmetic);
     }
 }

@@ -9,8 +9,9 @@ use crate::package_cache::{
     VerifiedUpstreamCertificate, compute_parsed_package_key_from_hashes,
     compute_upstream_key_with_preloaded, compute_upstream_key_with_preloaded_digests,
     decode_parsed_package, decode_verified_check, decode_verified_upstream,
-    derive_elaborated_base_key, derive_hir_base_key, derive_resolved_base_key,
-    derive_resolved_export_key, derive_stage4_ast_key, derive_verified_check_key,
+    derive_elaborated_base_key, derive_hir_base_key, derive_no_tests_upstream_key,
+    derive_resolved_base_key, derive_resolved_export_key, derive_stage4_ast_key,
+    derive_verified_check_key,
     encode_parsed_package, encode_resolved_export_snapshot, encode_selectors_tag,
     encode_stage4_ast_cache, encode_verified_check, encode_verified_upstream,
     global_elaborated_cache, global_hir_base_cache, global_parsed_cache,
@@ -1786,6 +1787,10 @@ fn compile_packages_core(
     } else {
         0
     };
+    let strip_upstream_tests = emit == Emit::Nir
+        && reordered_packages
+        && upstream_count > 0
+        && (reachable_upstream_only || check_primary_identity.is_some());
     let mut pre_scanned_upstream_macros = false;
     let mut early_upstream_key: Option<PackageSnapshotKey> = None;
     let mut preloaded_resolved_base: Option<resolve::PackageSetBase> = None;
@@ -1841,7 +1846,7 @@ fn compile_packages_core(
         if any_upstream_macro {
             pre_scanned_upstream_macros = true;
         } else {
-            let key = compute_upstream_key_with_preloaded_digests(
+            let base_key = compute_upstream_key_with_preloaded_digests(
                 &UpstreamKeyInputs {
                     all_packages: packages,
                     upstream_ids: &partition.upstream,
@@ -1859,6 +1864,11 @@ fn compile_packages_core(
                 Some(&preloaded_for_key),
                 &mut package_source_digests,
             )?;
+            let key = if strip_upstream_tests {
+                derive_no_tests_upstream_key(base_key)
+            } else {
+                base_key
+            };
             early_upstream_key = Some(key);
             if jobs > 1 {
                 let resolved_key = derive_resolved_base_key(key);
@@ -2753,6 +2763,46 @@ fn compile_packages_core(
         ));
     }
 
+    if strip_upstream_tests && !skip_upstream_parse {
+        for (_, vfs) in &mut inputs[..upstream_count] {
+            let file_ids: Vec<vfs::FileId> = vfs.files().map(|(id, _)| id).collect();
+            for file_id in file_ids {
+                if vfs.get_ast(file_id).is_none() {
+                    let source_file = vfs.file(file_id).source_file.clone();
+                    if source_file
+                        .src
+                        .as_deref()
+                        .is_some_and(|src| src.contains("test"))
+                    {
+                        let mut macro_budget = macro_expander::MacroBudget::default();
+                        if let Ok((expanded, lex_errors)) = macro_expander::expand_source_file(
+                            &session.source_map,
+                            &source_file,
+                            &mut macro_budget,
+                        ) && lex_errors.is_empty()
+                        {
+                            let mut parser = parse::parser::Parser::new(
+                                &session.source_map,
+                                expanded.tokens,
+                                expanded.symbols,
+                                expanded.start_pos,
+                            );
+                            if parser.parse(&instance.diag_ctx) && !instance.diag_ctx.has_errors() {
+                                let ast = parser.finalize();
+                                if ast.validate_structure().is_ok() {
+                                    vfs.set_ast(file_id, ast);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(ast) = vfs.get_ast_mut(file_id) {
+                    strip_test_items_from_ast(ast);
+                }
+            }
+        }
+    }
+
     let mut references: Vec<_> = inputs.iter_mut().map(|(id, vfs)| (*id, vfs)).collect();
     let mut upstream_def_count = None;
     let _t_resolve = crate::timings::phase("resolve");
@@ -3218,7 +3268,7 @@ fn compile_packages_core(
         let upstream_key = match early_upstream_key {
             Some(key) => key,
             None => {
-                let (key, _) = compute_upstream_key_with_preloaded(
+                let (base_key, _) = compute_upstream_key_with_preloaded(
                     &UpstreamKeyInputs {
                         all_packages: packages,
                         upstream_ids: &partition.upstream,
@@ -3235,7 +3285,11 @@ fn compile_packages_core(
                     Some(&boundaries),
                     Some(&preloaded_for_key),
                 )?;
-                key
+                if strip_upstream_tests {
+                    derive_no_tests_upstream_key(base_key)
+                } else {
+                    base_key
+                }
             }
         };
         upstream_cache_key = Some(upstream_key);
@@ -3533,6 +3587,92 @@ fn compile_packages_core(
         CoreArtifact::Driver(Artifact::Nir(nir), driver_catalog),
         protocols,
     ))
+}
+
+/// Strip `test { ... }` (`TestDef`) and `test use ...` (`TestTemplateInstance`)
+/// items in-place from an upstream package AST while leaving `template test`
+/// (`TestTemplateDef`) and all other items intact.
+fn strip_test_items_from_ast(ast: &mut parse::ast::Ast) {
+    use parse::ast::{NodeIndex, NodeKind};
+
+    fn unwrap_item(ast: &parse::ast::Ast, mut item: NodeIndex) -> NodeIndex {
+        loop {
+            match ast.get_node_kind(item) {
+                Some(NodeKind::Pub | NodeKind::Private) => {
+                    let Some(&inner) = ast.get_children(item).first() else {
+                        return item;
+                    };
+                    item = inner;
+                }
+                Some(NodeKind::Attribute | NodeKind::AttributeSetTrue) => {
+                    let Some(&inner) = ast.get_children(item).get(1) else {
+                        return item;
+                    };
+                    item = inner;
+                }
+                _ => return item,
+            }
+        }
+    }
+
+    fn push_block_list(ast: &parse::ast::Ast, node: NodeIndex, slot: usize, out: &mut Vec<NodeIndex>) {
+        if let Some(&body) = ast.get_children(node).get(slot)
+            && ast.get_node_kind(body) == Some(NodeKind::Block)
+            && let Some(&items_handle) = ast.get_children(body).first()
+        {
+            out.push(items_handle);
+        }
+    }
+
+    fn strip_item_list(ast: &mut parse::ast::Ast, list_handle: NodeIndex) {
+        let Some(slice) = ast.get_multi_child_slice(list_handle) else {
+            return;
+        };
+        let count = slice.len();
+        if count == 0 {
+            return;
+        }
+        let mut kept: Vec<NodeIndex> = Vec::with_capacity(count);
+        let mut nested_lists: Vec<NodeIndex> = Vec::new();
+        let mut removed_any = false;
+        for &item in slice {
+            let inner = unwrap_item(ast, item);
+            match ast.get_node_kind(inner) {
+                Some(NodeKind::TestDef | NodeKind::TestTemplateInstance) => {
+                    removed_any = true;
+                    continue;
+                }
+                Some(NodeKind::ModuleDef) => push_block_list(ast, inner, 1, &mut nested_lists),
+                Some(
+                    NodeKind::StructDef
+                    | NodeKind::EnumDef
+                    | NodeKind::EffectEnumDef
+                    | NodeKind::UnionDef
+                    | NodeKind::ImplDef,
+                ) => push_block_list(ast, inner, 2, &mut nested_lists),
+                Some(NodeKind::TraitDef | NodeKind::NamedImplDef | NodeKind::ImplTraitDef) => {
+                    push_block_list(ast, inner, 3, &mut nested_lists);
+                }
+                Some(NodeKind::NamedImplTraitDef) => {
+                    push_block_list(ast, inner, 4, &mut nested_lists);
+                }
+                _ => {}
+            }
+            kept.push(item);
+        }
+        if removed_any {
+            let start = list_handle as usize;
+            ast.children[start] = kept.len() as NodeIndex;
+            ast.children[start + 1..start + 1 + kept.len()].copy_from_slice(&kept);
+        }
+        for nested in nested_lists {
+            strip_item_list(ast, nested);
+        }
+    }
+
+    if let Some(&root_items) = ast.get_children(ast.root).first() {
+        strip_item_list(ast, root_items);
+    }
 }
 
 /// Restores caller-specified package order across NIR item vectors after
@@ -3852,5 +3992,107 @@ impl std::fmt::Display for DiscoveryChange {
             f.write_str(")")?;
         }
         f.write_str(")")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_test_blocks_are_skipped_while_primary_tests_remain() {
+        let dir = std::env::temp_dir().join(format!(
+            "luna-upstream-tests-skip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let up_dir = dir.join("up");
+        let app_dir = dir.join("app");
+        std::fs::create_dir_all(&up_dir).unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let up_lib = up_dir.join("lib.fl");
+        let app_main = app_dir.join("main.fl");
+
+        // Upstream defines an ordinary helper plus top-level and nested-module
+        // `test` blocks whose bodies would fail elaboration if not stripped.
+        std::fs::write(
+            &up_lib,
+            r#"
+            typealias bool = .bool'builtin;
+            pub fn answer() -> bool { true }
+            test upstream_top_level { let bad: bool = 123; }
+            mod nested {
+                test upstream_nested { let bad2: bool = 456; }
+            }
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            &app_main,
+            r#"
+            typealias bool = .bool'builtin;
+            pub fn main() -> bool { up.answer() }
+            test primary_kept { let _ = up.answer(); }
+            "#,
+        )
+        .unwrap();
+
+        let packages = vec![
+            SourcePackage {
+                resolution_id: 0,
+                identity: 0,
+                name: "app".into(),
+                entry: app_main,
+            },
+            SourcePackage {
+                resolution_id: 1,
+                identity: 1,
+                name: "up".into(),
+                entry: up_lib,
+            },
+        ];
+        let deps = vec![resolve::DependencyEdge {
+            requester: 0,
+            alias: "up".into(),
+            provider: 1,
+        }];
+        let mut inc = IncrementalConfig::default();
+        inc.no_cache = true;
+        let (artifact, _, _) =
+            compile_observed_with_preludes_and_macro_selectors_and_incremental_with_catalog(
+                &packages,
+                &deps,
+                0,
+                None,
+                Emit::Nir,
+                None,
+                &Default::default(),
+                Default::default(),
+                None,
+                None,
+                None,
+                &[],
+                None,
+                &inc,
+                &[],
+                true,
+            )
+            .expect("upstream tests should be skipped when reachable_upstream_only=true");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let Artifact::Nir(nir) = artifact else {
+            panic!("expected NIR artifact");
+        };
+        assert_eq!(nir.tests.len(), 1, "only primary package test should remain");
+        assert_eq!(nir.tests[0].package, 0);
+        assert!(
+            nir.functions
+                .iter()
+                .all(|f| !f.name.contains("upstream_top_level")
+                    && !f.name.contains("upstream_nested"))
+        );
     }
 }
