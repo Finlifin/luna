@@ -211,7 +211,7 @@ fn queue_limits_and_new_facts_invalidate_old_scope_evidence() {
     let Some(State::Solved(Outcome::Entailed(proof))) = engine.state(first) else {
         panic!("proof")
     };
-    assert_eq!(proof.assumptions, vec![F::True]);
+    assert_eq!(*proof.assumptions, vec![F::True]);
 }
 
 #[test]

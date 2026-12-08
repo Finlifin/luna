@@ -198,6 +198,8 @@ impl Search<'_> {
         Ok(false)
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) fn error_result_congruent(
         &mut self,
         left: usize,

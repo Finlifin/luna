@@ -956,11 +956,14 @@ impl Index {
         structs.sort_by_key(|d| d.declaration);
         enums.sort_by_key(|d| d.declaration);
         newtypes.sort_by_key(|d| d.declaration);
-        if self
-            .nominal_layouts
-            .structs
-            .iter()
-            .eq(structs.iter().copied())
+        if self.nominal_layouts.structs.len() == structs.len()
+            && self.nominal_layouts.enums.len() == enums.len()
+            && self.nominal_layouts.newtypes.len() == newtypes.len()
+            && self
+                .nominal_layouts
+                .structs
+                .iter()
+                .eq(structs.iter().copied())
             && self.nominal_layouts.enums.iter().eq(enums.iter().copied())
             && self
                 .nominal_layouts
@@ -1582,6 +1585,36 @@ impl Index {
                 bucket.visit(subject_disc.as_ref(), ArgFilter::Any, &mut |id| {
                     check_candidate(*id, remaining)
                 })?;
+            }
+        }
+        candidates.sort_unstable();
+        let declarations = candidates.into_iter().map(|(_, id)| id).collect();
+        Ok(Candidates {
+            identity: self.identity,
+            declarations,
+            revision: self.revision,
+            fixed_interface,
+        })
+    }
+
+    pub(crate) fn candidates_from_ids_metered(
+        &self,
+        ids: &[DeclarationId],
+        subject: &Term,
+        fixed_interface: bool,
+        budget: &mut Budget,
+    ) -> Result<Candidates, Error> {
+        let max_depth = budget.max_depth;
+        let remaining = &mut budget.steps;
+        let subject_key = Key::with_fuel(subject, remaining, max_depth)?;
+        let mut candidates = Vec::with_capacity(ids.len().min(8));
+        for &id in ids {
+            spend(remaining)?;
+            let Some(entry) = self.entries.get(&id) else {
+                continue;
+            };
+            if entry.key.compatible(&subject_key, remaining)? {
+                candidates.push((std::cmp::Reverse(entry.precision), id));
             }
         }
         candidates.sort_unstable();

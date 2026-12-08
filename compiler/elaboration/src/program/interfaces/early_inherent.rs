@@ -2,27 +2,101 @@
 use super::*;
 
 impl Checker<'_, '_> {
-    pub(super) fn early_inherent_name_available(&self, name: &str) -> bool {
-        self.package.owners().any(|(owner, info)| {
-            if self.comptime_fn_local_owners.contains(&owner) {
-                return false;
+    fn early_inherent_index(&self) -> &EarlyInherentIndex {
+        self.early_inherent_index.get_or_init(|| {
+            let mut inherent_const_impls: std::collections::HashMap<String, Vec<OwnerId>> =
+                std::collections::HashMap::new();
+            let mut inherent_method_containers: std::collections::HashMap<String, Vec<OwnerId>> =
+                std::collections::HashMap::new();
+            let mut unnamed_trait_impls = Vec::new();
+            for (owner, info) in self.package.owners() {
+                if self.comptime_fn_local_owners.contains(&owner) {
+                    continue;
+                }
+                match &info.node.expect_item().kind {
+                    ItemKind::Impl(def) => {
+                        if def.trait_ref.is_none() {
+                            for &member in &def.items {
+                                let Some(member_item) = self.package.item(member) else {
+                                    continue;
+                                };
+                                match member_item.kind {
+                                    ItemKind::Const(..) => {
+                                        let list = inherent_const_impls
+                                            .entry(member_item.ident.name.as_str().to_string())
+                                            .or_default();
+                                        if list.last() != Some(&owner) {
+                                            list.push(owner);
+                                        }
+                                    }
+                                    ItemKind::Fn(..)
+                                    | ItemKind::Case(..)
+                                    | ItemKind::FnDeclaration(_) => {
+                                        let list = inherent_method_containers
+                                            .entry(member_item.ident.name.as_str().to_string())
+                                            .or_default();
+                                        if list.last() != Some(&owner) {
+                                            list.push(owner);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        } else if self.package.impl_name(owner).is_none() {
+                            unnamed_trait_impls.push(owner);
+                        }
+                    }
+                    ItemKind::Struct(def) => {
+                        for &member in &def.nested_items {
+                            let Some(member_item) = self.package.item(member) else {
+                                continue;
+                            };
+                            if matches!(
+                                member_item.kind,
+                                ItemKind::Fn(..) | ItemKind::Case(..) | ItemKind::FnDeclaration(_)
+                            ) {
+                                let list = inherent_method_containers
+                                    .entry(member_item.ident.name.as_str().to_string())
+                                    .or_default();
+                                if list.last() != Some(&owner) {
+                                    list.push(owner);
+                                }
+                            }
+                        }
+                    }
+                    ItemKind::Enum(def) => {
+                        for &member in &def.nested_items {
+                            let Some(member_item) = self.package.item(member) else {
+                                continue;
+                            };
+                            if matches!(
+                                member_item.kind,
+                                ItemKind::Fn(..) | ItemKind::Case(..) | ItemKind::FnDeclaration(_)
+                            ) {
+                                let list = inherent_method_containers
+                                    .entry(member_item.ident.name.as_str().to_string())
+                                    .or_default();
+                                if list.last() != Some(&owner) {
+                                    list.push(owner);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
-            let members = match &info.node.expect_item().kind {
-                ItemKind::Impl(def) if def.trait_ref.is_none() => &def.items,
-                ItemKind::Struct(def) => &def.nested_items,
-                ItemKind::Enum(def) => &def.nested_items,
-                _ => return false,
-            };
-            members.iter().any(|member| {
-                self.package.item(*member).is_some_and(|item| {
-                    item.ident.name.as_str() == name
-                        && matches!(
-                            item.kind,
-                            ItemKind::Fn(..) | ItemKind::Case(..) | ItemKind::FnDeclaration(_)
-                        )
-                })
-            })
+            EarlyInherentIndex {
+                inherent_const_impls,
+                inherent_method_containers,
+                unnamed_trait_impls,
+            }
         })
+    }
+
+    pub(super) fn early_inherent_name_available(&self, name: &str) -> bool {
+        self.early_inherent_index()
+            .inherent_method_containers
+            .contains_key(name)
     }
 
     pub(super) fn early_inherent_method(
@@ -88,15 +162,18 @@ impl Checker<'_, '_> {
         let mut comptime_only_impls = BTreeSet::new();
         // Enumerate all source declarations for this name. An incomplete world
         // must never silently choose the first currently available candidate.
-        for (owner, info) in self.package.owners() {
-            if self.comptime_fn_local_owners.contains(&owner) {
-                continue;
-            }
+        let matching_owners: Vec<OwnerId> = self
+            .early_inherent_index()
+            .inherent_method_containers
+            .get(name)
+            .cloned()
+            .unwrap_or_default();
+        for owner in matching_owners {
             self.required_steps = self
                 .required_steps
                 .checked_sub(1)
                 .ok_or_else(|| error(span, "inherent method preparation budget exhausted"))?;
-            let item = info.node.expect_item();
+            let item = self.package.item(owner).unwrap();
             let candidates = match &item.kind {
                 ItemKind::Impl(def) if def.trait_ref.is_none() => &def.items,
                 ItemKind::Struct(def) => &def.nested_items,
@@ -314,21 +391,12 @@ impl Checker<'_, '_> {
         name: &str,
         span: Span,
     ) -> Result<Option<n::Expr>, Error> {
-        let has_candidate = self.package.owners().any(|(owner, info)| {
-            if self.comptime_fn_local_owners.contains(&owner) {
-                return false;
-            }
-            let ItemKind::Impl(def) = &info.node.expect_item().kind else {
-                return false;
-            };
-            def.trait_ref.is_none()
-                && def.items.iter().any(|member| {
-                    self.package.item(*member).is_some_and(|item| {
-                        item.ident.name.as_str() == name && matches!(item.kind, ItemKind::Const(..))
-                    })
-                })
-        });
-        if !has_candidate {
+        let _t = crate::timings::detail("inner.inherent_constant");
+        if !self
+            .early_inherent_index()
+            .inherent_const_impls
+            .contains_key(name)
+        {
             return Ok(None);
         }
         let guard_key = format!("const:{name}");
@@ -366,17 +434,17 @@ impl Checker<'_, '_> {
         );
         let mut members: BTreeMap<DeclarationId, (OwnerId, OwnerId)> = BTreeMap::new();
         let mut comptime_only_impls = BTreeSet::new();
-        for (owner, info) in self.package.owners() {
-            if self.comptime_fn_local_owners.contains(&owner) {
-                continue;
-            }
-            let item = info.node.expect_item();
+        let matching_impls: Vec<OwnerId> = self
+            .early_inherent_index()
+            .inherent_const_impls
+            .get(name)
+            .cloned()
+            .unwrap_or_default();
+        for owner in matching_impls {
+            let item = self.package.item(owner).unwrap();
             let ItemKind::Impl(def) = &item.kind else {
                 continue;
             };
-            if def.trait_ref.is_some() {
-                continue;
-            }
             let named = def
                 .items
                 .iter()
@@ -630,14 +698,9 @@ impl Checker<'_, '_> {
         let mut needs_trait_world = BTreeSet::new();
         let mut impl_count = 0usize;
 
-        for (owner, info) in self.package.owners() {
-            if self.comptime_fn_local_owners.contains(&owner) {
-                continue;
-            }
-            if self.package.impl_name(owner).is_some() {
-                continue;
-            }
-            let item = info.node.expect_item();
+        let candidate_impls = self.early_inherent_index().unnamed_trait_impls.clone();
+        for owner in candidate_impls {
+            let item = self.package.item(owner).unwrap();
             let ItemKind::Impl(def) = &item.kind else {
                 continue;
             };

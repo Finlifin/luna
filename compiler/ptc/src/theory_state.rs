@@ -324,18 +324,10 @@ impl Search<'_> {
                 }
             }
             let next_summary = if type_changed {
-                // Building roots, dependency vectors and a first dirty frontier
-                // costs at least four passes. Small catalogs are cheaper to scan.
-                let count = self.terms.nodes.len();
-                let pair_count = count.saturating_mul(count.saturating_sub(1)) / 2;
-                let baseline = if state.layers.is_empty() || pair_count <= count.saturating_mul(4) {
-                    None
-                } else {
-                    charge(&mut self.steps, count)?;
-                    Some((0..count).map(|id| state.classes.root(id)).collect())
-                };
+                let incremental = (!state.layers.is_empty() && state.summary.is_some())
+                    .then_some(&state.pending);
                 let Some(summary) =
-                    self.type_theory_with_classes(assignment, &mut state.classes, baseline)?
+                    self.type_theory_with_classes(assignment, &mut state.classes, incremental)?
                 else {
                     return Ok(Check::Conflict);
                 };

@@ -235,11 +235,15 @@ impl Checker<'_, '_> {
                 self.ensure_contract(owner, span)?;
                 continue;
             }
-            let function = self.required_function(owner, span)?;
-            let found = Discovery::Required(&self.implementation_index, &self.member_sources)
-                .function_references(&function, &mut self.required_steps)
-                .map_err(|failure| error(span, failure.to_string()))?;
-            work.extend(found, &mut self.required_steps, span)?;
+            let (function, cached_refs) = self.required_function_with_refs(owner, span)?;
+            if let Some(found) = cached_refs {
+                work.extend(found, &mut self.required_steps, span)?;
+            } else {
+                let found = Discovery::Required(&self.implementation_index, &self.member_sources)
+                    .function_references(&function, &mut self.required_steps)
+                    .map_err(|failure| error(span, failure.to_string()))?;
+                work.extend(found, &mut self.required_steps, span)?;
+            }
             functions.push(function);
         }
         Ok(SourceClosure {

@@ -154,7 +154,27 @@ impl Index {
         );
         index.set_normal_form_metadata(package.normal_forms.clone());
         index.set_normal_form_results(package.normal_form_results.clone());
-        index.sync_nominal_layouts(&package.structs, &package.enums, &package.newtypes);
+        let structs_sorted = package
+            .structs
+            .windows(2)
+            .all(|w| w[0].declaration <= w[1].declaration);
+        let enums_sorted = package
+            .enums
+            .windows(2)
+            .all(|w| w[0].declaration <= w[1].declaration);
+        let newtypes_sorted = package
+            .newtypes
+            .windows(2)
+            .all(|w| w[0].declaration <= w[1].declaration);
+        if structs_sorted && enums_sorted && newtypes_sorted {
+            index.set_nominal_layouts(
+                package.structs.clone(),
+                package.enums.clone(),
+                package.newtypes.clone(),
+            );
+        } else {
+            index.sync_nominal_layouts(&package.structs, &package.enums, &package.newtypes);
+        }
         for implementation in &package.implementations {
             construction::spend(&mut budget.steps, 1)?;
             // Completed inherent impls belong to member lookup, not trait

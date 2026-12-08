@@ -5,18 +5,21 @@ use super::{Classes, Terms, UnknownReason};
 #[cfg(test)]
 mod row_tests;
 
+#[allow(dead_code)]
 pub(super) struct Agenda {
     parents: Vec<Vec<usize>>,
     roots: Vec<usize>,
     dirty: Vec<bool>,
     rows: Vec<usize>,
 }
+#[allow(dead_code)]
 fn charge(fuel: &mut usize, work: usize) -> Result<(), UnknownReason> {
     *fuel = fuel
         .checked_sub(work)
         .ok_or(UnknownReason::BudgetExhausted)?;
     Ok(())
 }
+#[allow(dead_code)]
 impl Agenda {
     pub fn new(terms: &Terms, roots: Vec<usize>, fuel: &mut usize) -> Result<Self, UnknownReason> {
         charge(fuel, roots.len())?;

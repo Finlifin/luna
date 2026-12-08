@@ -68,6 +68,46 @@ impl GeneratedFunctions {
         &self.bodies[start..]
     }
 
+    pub(super) fn bodies_slice(&self) -> &[n::Function] {
+        &self.bodies
+    }
+
+    pub(super) fn reservations_since(
+        &self,
+        start: usize,
+    ) -> &[(Arc<InstanceKey>, nir::function_parameters::Declaration)] {
+        &self.reservations[start..]
+    }
+
+    pub(super) fn replay_bundle(
+        &mut self,
+        reservations: &[(Arc<InstanceKey>, nir::function_parameters::Declaration)],
+        bodies: &[n::Function],
+    ) -> bool {
+        for (key, inputs) in reservations {
+            if self.instances.contains_key(key)
+                || self.checking.contains_key(&inputs.declaration)
+                || self.positions.contains_key(&inputs.declaration)
+            {
+                return false;
+            }
+        }
+        for function in bodies {
+            if self.positions.contains_key(&function.declaration) {
+                return false;
+            }
+        }
+        for (key, inputs) in reservations {
+            let slot = self.reservations.len();
+            self.instances.insert(Arc::clone(key), slot);
+            self.reservations.push((Arc::clone(key), inputs.clone()));
+        }
+        for function in bodies {
+            self.publish(function.clone());
+        }
+        true
+    }
+
     pub(super) fn restore_hydrated(&mut self, next: u32, bodies: Vec<n::Function>) {
         self.next = next;
         for body in bodies {
@@ -175,6 +215,11 @@ impl GeneratedFunctions {
     // Nested successes belong to their enclosing attempt. Identities already
     // issued may occur in diagnostics or retained work and are never recycled.
     pub(super) fn rollback(&mut self, checkpoint: Checkpoint) {
+        if self.reservations.len() > checkpoint.reservations {
+            let dropped = self.reservations.len() - checkpoint.reservations;
+            crate::timings::count(|| format!("gen_fn_rollback_entries:{dropped}"));
+            let _t = crate::timings::detail("open.rollback_nonempty");
+        }
         for function in self.bodies.drain(checkpoint.bodies..) {
             self.positions.remove(&function.declaration);
         }

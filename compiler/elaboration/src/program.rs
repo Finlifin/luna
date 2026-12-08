@@ -1010,6 +1010,7 @@ fn elaborate_with_attributes_incremental(
     ),
     Error,
 > {
+    let _root_timing = crate::timings::root_scope();
     let mode = if inspect_attributes {
         ElaborationMode::InspectAttributes
     } else {
@@ -1050,7 +1051,10 @@ fn elaborate_in_mode(
         .any(|(_, feature)| feature == "function template expansion")
     {
         let arena = hir::HirArena::new();
-        let expanded = function_templates::expand(package, &arena)?;
+        let expanded = {
+            let _t = crate::timings::phase("01.function_templates_expand");
+            function_templates::expand(package, &arena)?
+        };
         return elaborate_in_mode(
             &expanded,
             package_identities,
@@ -1164,6 +1168,7 @@ fn elaborate_in_mode(
                 false
             };
             if !reused_upstream_derivations && (has_unselected_derive || has_derivation_attrs) {
+                let _t = crate::timings::phase("02.derivation_resolve_defaults");
                 elaborate_in_mode(
                     package,
                     package_identities,
@@ -1181,14 +1186,17 @@ fn elaborate_in_mode(
             let mut expand_fuel = usize::try_from(*invocation_steps)
                 .unwrap_or(usize::MAX)
                 .min(4_000_000);
-            let expanded = derivation::expand(
-                package,
-                &arena,
-                &resolved_defaults,
-                &validated_deriver_attrs,
-                &mut expand_fuel,
-            )
-            .map_err(|failure| derivation::with_context(package, failure))?;
+            let expanded = {
+                let _t = crate::timings::phase("03.derivation_expand");
+                derivation::expand(
+                    package,
+                    &arena,
+                    &resolved_defaults,
+                    &validated_deriver_attrs,
+                    &mut expand_fuel,
+                )
+                .map_err(|failure| derivation::with_context(package, failure))?
+            };
             let mut full_result = elaborate_in_mode(
                 &expanded,
                 package_identities,
@@ -1256,15 +1264,17 @@ fn elaborate_in_mode(
             ));
         }
     }
-    let source_declarations = source_declarations::SourceDeclarations::new(
-        package,
-        package_identities,
-        invocation_steps,
-    )?;
-    let (definition_attributes, attribute_demands) =
-        attributes::index_suppliers(package, package_identities, invocation_steps)?;
-    let package_metadata = build_package_metadata(package, package_identities, protocols)?;
-    let mut checker = Box::new(Checker {
+    let mut checker = {
+        let _t = crate::timings::phase("04.checker_init");
+        let source_declarations = source_declarations::SourceDeclarations::new(
+            package,
+            package_identities,
+            invocation_steps,
+        )?;
+        let (definition_attributes, attribute_demands) =
+            attributes::index_suppliers(package, package_identities, invocation_steps)?;
+        let package_metadata = build_package_metadata(package, package_identities, protocols)?;
+        Box::new(Checker {
         declared_theory: source_declarations.nominal_context.clone(),
         source_declarations,
         package_metadata,
@@ -1340,18 +1350,18 @@ fn elaborate_in_mode(
         packed_struct_sources: BTreeMap::new(),
         bit_packed_validation_ready: false,
         validated_bit_packed_instances: std::collections::HashSet::new(),
-        warned_bit_packed_instances: std::collections::HashSet::new(),
-        warned_unreachable_match_arms: BTreeSet::new(),
+        warned_bit_packed_instances: checking_attempts::UndoHashSet::new(),
+        warned_unreachable_match_arms: checking_attempts::UndoBTreeSet::new(),
         warnings: Vec::new(),
         volatile_storage: n::VolatileStorage::default(),
         layout_alignments: n::LayoutAlignments::default(),
-        match_plans: n::MatchPlans::default(),
+        match_plans: checking_attempts::UndoMatchPlans::default(),
         active_body_declaration: None,
         active_implicit_call_site: None,
-        list_pattern_infos: BTreeMap::new(),
-        range_pattern_infos: BTreeMap::new(),
-        bitvec_pattern_infos: BTreeMap::new(),
-        case_pattern_infos: BTreeMap::new(),
+        list_pattern_infos: checking_attempts::UndoBTreeMap::new(),
+        range_pattern_infos: checking_attempts::UndoBTreeMap::new(),
+        bitvec_pattern_infos: checking_attempts::UndoBTreeMap::new(),
+        case_pattern_infos: checking_attempts::UndoBTreeMap::new(),
         pattern_stable_cases: BTreeSet::new(),
         intrinsic_enums: BTreeSet::new(),
         direct_passing_effects: BTreeMap::new(),
@@ -1546,7 +1556,12 @@ fn elaborate_in_mode(
         incremental_jobs: incremental.jobs,
         flow_verified_required_functions: BTreeSet::new(),
         checked_required_functions: std::collections::HashMap::new(),
-    });
+        pre_world_pure_memo: required::PreWorldPureMemo::default(),
+        open_instance_stash: std::collections::HashMap::new(),
+        open_instance_stash_epoch: required::RequiredWorldEpoch::default(),
+        early_inherent_index: std::cell::OnceCell::new(),
+        })
+    };
     // Account even on unwinding, then preserve the original panic. Candidate
     // state remains private; this does not recover or reuse a panicking checker.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1588,6 +1603,7 @@ fn elaborate_declaration_phase<'a, 'h>(
 ) -> Result<DeclarationPhaseResult<'h>, Error> {
     let is_suffix = matches!(range, world_cache::OwnerRange::Suffix(_));
     let is_prefix = matches!(range, world_cache::OwnerRange::Prefix(_));
+    let _t_telescopes = crate::timings::phase("10.decl.telescopes_and_self_types");
     // Register all declaration telescopes before interpreting interface arguments.
     for (owner, info) in package.owners() {
         if !range.contains(owner) || checker.comptime_fn_local_owners.contains(&owner) {
@@ -1881,11 +1897,13 @@ fn elaborate_declaration_phase<'a, 'h>(
             }
         }
     }
+    drop(_t_telescopes);
     if let ElaborationMode::ResolveDerivationDefaults {
         resolved_defaults,
         validated_deriver_attrs,
     } = mode
     {
+        let _t_resolve = crate::timings::phase("10b.decl.resolve_derivation_defaults");
         checker.signature_owner = None;
         checker.context = checker.nominal_context();
         checker.resolve_derivation_defaults(resolved_defaults, validated_deriver_attrs)?;
@@ -1898,6 +1916,7 @@ fn elaborate_declaration_phase<'a, 'h>(
             }),
         });
     }
+    let _t_iface_sigs = crate::timings::phase("11.decl.interface_sigs_and_contracts");
     // Interface selection must not wait for unrelated aliases or ordinary
     // signatures that themselves invoke an interface. Prepare just the world
     // declarations and their method contracts; their nominal/head dependencies
@@ -1932,6 +1951,7 @@ fn elaborate_declaration_phase<'a, 'h>(
             checker.ensure_contract(owner, info.node.expect_item().span)?;
         }
     }
+    drop(_t_iface_sigs);
     checker.signature_owner = None;
     checker.context = checker.nominal_context();
     let inspect_attributes = match mode {
@@ -1939,8 +1959,10 @@ fn elaborate_declaration_phase<'a, 'h>(
         ElaborationMode::Full => false,
         ElaborationMode::ResolveDerivationDefaults { .. } => unreachable!(),
     };
-    let prepared_attributes =
-        checker.prepare_phase_attributes_in_range(inspect_attributes, range)?;
+    let prepared_attributes = {
+        let _t = crate::timings::phase("12.decl.prepare_phase_attributes");
+        checker.prepare_phase_attributes_in_range(inspect_attributes, range)?
+    };
     if inspect_attributes
         && package
             .pending_semantics
@@ -1977,6 +1999,7 @@ fn elaborate_declaration_phase<'a, 'h>(
                 }
         });
     if need_interfaces {
+        let _t = crate::timings::phase("13.decl.check_interfaces");
         *checker.checked_implementations =
             checker.check_interfaces_in_range(&incremental.verified_upstream_packages, range)?;
         checker.implementation_positions = checker
@@ -2028,6 +2051,7 @@ fn elaborate_declaration_phase<'a, 'h>(
         checker.complete_trait_program_contracts_in_range(range)?;
     }
     if !skip_upstream_protocol_validations {
+        let _t = crate::timings::phase("14.decl.protocol_validations");
         if let Some(id) = checker.protocols.splice {
             let span = checker
                 .source_declarations
@@ -2236,31 +2260,35 @@ fn elaborate_declaration_phase<'a, 'h>(
             .map_err(|reason| error(rustc_span::DUMMY_SP, reason))?;
         }
     }
-    checker.finish_signature_refinements()?;
-    checker.associated_signature_values.clear();
-    if need_interfaces {
-        checker.complete_associated_values_in_range(range)?;
-    }
-    checker.finish_pending_const_addresses()?;
-    for (owner, info) in package.owners() {
-        if !range.contains(owner) || checker.comptime_fn_local_owners.contains(&owner) {
-            continue;
+    {
+        let _t = crate::timings::phase("15.decl.refinements_assoc_defaults");
+        checker.finish_signature_refinements()?;
+        checker.associated_signature_values.clear();
+        if need_interfaces {
+            checker.complete_associated_values_in_range(range)?;
         }
-        if matches!(
-            info.node.expect_item().kind,
-            ItemKind::Trait(_)
-                | ItemKind::Struct(_)
-                | ItemKind::Enum(_)
-                | ItemKind::Newtype(..)
-                | ItemKind::TypeAlias(..)
-        ) {
-            checker.check_type_defaults(owner)?;
+        checker.finish_pending_const_addresses()?;
+        for (owner, info) in package.owners() {
+            if !range.contains(owner) || checker.comptime_fn_local_owners.contains(&owner) {
+                continue;
+            }
+            if matches!(
+                info.node.expect_item().kind,
+                ItemKind::Trait(_)
+                    | ItemKind::Struct(_)
+                    | ItemKind::Enum(_)
+                    | ItemKind::Newtype(..)
+                    | ItemKind::TypeAlias(..)
+            ) {
+                checker.check_type_defaults(owner)?;
+            }
         }
     }
     let mut functions = Vec::new();
     let mut phase_added_structs = false;
     let mut phase_added_enums = false;
     let mut phase_added_nominals_or_nf = false;
+    let _t_decl_items = crate::timings::phase("16.decl.signatures_nominals_consts");
     for (owner, info) in package.owners() {
         if !range.contains(owner) || checker.comptime_fn_local_owners.contains(&owner) {
             continue;
@@ -2404,6 +2432,8 @@ fn elaborate_declaration_phase<'a, 'h>(
     // Formation obligations are delayed, not assumed: declarations may refer
     // forward to other constrained types. Contract operands themselves must be
     // well formed without assuming the contract they are defining.
+    drop(_t_decl_items);
+    let _t_contracts = crate::timings::phase("17.decl.finish_contracts");
     checker.signature_owner = None;
     checker.checking_contract = true;
     for (owner, info) in package.owners() {
@@ -2463,9 +2493,11 @@ fn elaborate_declaration_phase<'a, 'h>(
         }
         checker.requirements.insert(owner, requirements);
     }
+    drop(_t_contracts);
     checker.checking_contract = false;
     checker.signature_owner = None;
     checker.context = checker.nominal_context();
+    let _t_cycles = crate::timings::phase("18.decl.cycles_and_bit_packed");
     if !is_suffix || phase_added_nominals_or_nf {
         checker.check_struct_cycles(range)?;
     }
@@ -2493,9 +2525,11 @@ fn elaborate_declaration_phase<'a, 'h>(
             }
         }
     }
+    drop(_t_cycles);
     // Resolve formation only after the complete concrete implementation world
     // exists. Contract operands may use binder capabilities, not their own
     // unproved requires predicates.
+    let _t_formation = crate::timings::phase("19.decl.formation_requirements");
     let drained_pending = if is_prefix {
         std::mem::take(checker.pending_type_uses.as_mut().unwrap())
     } else {
@@ -2569,8 +2603,10 @@ fn elaborate_declaration_phase<'a, 'h>(
             }
         }
     }
+    drop(_t_formation);
     checker.context = checker.nominal_context();
     checker.signature_owner = None;
+    let _t_defaults = crate::timings::phase("20.decl.defaults_checking");
     // Definition-scope default checking precedes body checking. Only earlier
     // parameters are available; no caller-local lookup or evaluation occurs.
     for (owner, info) in package.owners() {
@@ -2674,6 +2710,7 @@ fn elaborate_candidate<'a, 'h>(
             });
 
         let upstream_functions = if can_hydrate_world {
+            let _t = crate::timings::phase("05.world_hydrate");
             let cache = incremental
                 .cached_upstream_bodies
                 .as_ref()
@@ -2717,6 +2754,7 @@ fn elaborate_candidate<'a, 'h>(
             if !incremental.record_upstream_packages.is_empty()
                 && incremental.record_upstream_packages == incremental.upstream_packages
             {
+                let _t = crate::timings::phase("06.world_capture");
                 let up_fn_owners = phase_a.functions.iter().map(|(o, _, _)| *o).collect();
                 recorded_world = world_cache::UpstreamDeclarationWorld::capture(
                     checker,
@@ -2828,22 +2866,34 @@ fn elaborate_candidate<'a, 'h>(
     }
     let mut body_recorder = (!incremental.record_upstream_packages.is_empty())
         .then(|| incremental::UpstreamBodyRecorder::new(checker));
-    for owner in checker.open_functions.keys().copied().collect::<Vec<_>>() {
-        let decl_id = declaration(package, package_identities, owner);
-        if incremental::try_reuse_open_definition(checker, incremental, owner, decl_id) {
-            continue;
-        }
-        let pending = body_recorder.as_ref().and_then(|recorder| {
-            (incremental
-                .record_upstream_packages
-                .contains(&decl_id.package)
-                && checker.source_declarations.owner(decl_id) == Some(owner))
-            .then(|| recorder.begin_open(checker, owner, decl_id))
-            .flatten()
-        });
-        checker.check_open_definition(owner)?;
-        if let (Some(recorder), Some(pending)) = (body_recorder.as_mut(), pending) {
-            recorder.finish_open(checker, pending);
+    {
+        let _t = crate::timings::phase("30.body.open_functions");
+        for owner in checker.open_functions.keys().copied().collect::<Vec<_>>() {
+            let decl_id = declaration(package, package_identities, owner);
+            if incremental::try_reuse_open_definition(checker, incremental, owner, decl_id) {
+                continue;
+            }
+            let pending = body_recorder.as_ref().and_then(|recorder| {
+                (incremental
+                    .record_upstream_packages
+                    .contains(&decl_id.package)
+                    && checker.source_declarations.owner(decl_id) == Some(owner))
+                .then(|| recorder.begin_open(checker, owner, decl_id))
+                .flatten()
+            });
+            let fn_start = crate::timings::slow_fns_enabled().then(std::time::Instant::now);
+            checker.check_open_definition(owner)?;
+            if let Some(start) = fn_start {
+                let name = checker
+                    .declaration_paths()
+                    .get(&decl_id)
+                    .map(|p| format!("{}.{}", p.modules.join("."), p.name))
+                    .unwrap_or_else(|| format!("{decl_id}"));
+                crate::timings::record_fn_time("open", name, start.elapsed());
+            }
+            if let (Some(recorder), Some(pending)) = (body_recorder.as_mut(), pending) {
+                recorder.finish_open(checker, pending);
+            }
         }
     }
     for owner in checker.open_functions.keys().copied().collect::<Vec<_>>() {
@@ -2940,6 +2990,7 @@ fn elaborate_candidate<'a, 'h>(
             }
         }
     }
+    let _t_generators = crate::timings::phase("31.body.generators_and_quote_arms");
     for owner in checker
         .pattern_generators
         .keys()
@@ -3035,6 +3086,8 @@ fn elaborate_candidate<'a, 'h>(
     }
     checker.check_all_quote_fn_arms()?;
     checker.check_all_pattern_functions()?;
+    drop(_t_generators);
+    let _t_source_fns = crate::timings::phase("32.body.source_functions");
     let mut deferred_upstream = BTreeMap::new();
     for (owner, item, sig) in functions {
         if checker.open_functions.contains_key(&owner) {
@@ -3110,12 +3163,21 @@ fn elaborate_candidate<'a, 'h>(
                 sig.modifiers.is_spec,
             )
         });
+        let fn_start = crate::timings::slow_fns_enabled().then(std::time::Instant::now);
         let function = checker.check_source_function(
             owner,
             signature,
             function_bodies::SourceBody::Package,
             item.span,
         )?;
+        if let Some(start) = fn_start {
+            let name = checker
+                .declaration_paths()
+                .get(&decl_id)
+                .map(|p| format!("{}.{}", p.modules.join("."), p.name))
+                .unwrap_or_else(|| format!("{decl_id}"));
+            crate::timings::record_fn_time("source", name, start.elapsed());
+        }
         let shared_function = if is_plain_runtime || pending.is_some() {
             let shared = std::sync::Arc::new(function.clone());
             if !sig.modifiers.is_spec && is_plain_runtime {
@@ -3146,6 +3208,8 @@ fn elaborate_candidate<'a, 'h>(
             output.functions.push(function);
         }
     }
+    drop(_t_source_fns);
+    let _t_post_assemble = crate::timings::phase("40.post.record_and_assemble");
     let mut recorded_bodies = body_recorder.map(|recorder| {
         let mut bodies = recorder.bodies;
         bodies.item_hashes = incremental::compute_package_item_hashes(package, package_identities);
@@ -3337,7 +3401,9 @@ fn elaborate_candidate<'a, 'h>(
             }
         }
     }
+    drop(_t_post_assemble);
     let mut reachability_state = if !deferred_upstream.is_empty() {
+        let _t = crate::timings::phase("41.post.hydrate_reachable");
         let state = reachability::hydrate_initial_reachable_upstream(
             checker,
             &mut output,
@@ -3353,17 +3419,20 @@ fn elaborate_candidate<'a, 'h>(
         None
     };
     output.expansion_sources = std::mem::take(&mut checker.expansion_sources).into();
-    output.match_plans = std::mem::take(&mut checker.match_plans);
+    output.match_plans = std::mem::take(&mut checker.match_plans).into_plans();
     output.safety_contracts = std::mem::take(&mut checker.safety_contracts);
     output.contract_boundaries = std::mem::take(&mut checker.contract_boundaries);
-    let inherit_result = if verified_upstream.implementations.is_empty() {
-        crate::verification::contracts::inherit(&mut output, &mut checker.next_temporary_binding)
-    } else {
-        crate::verification::contracts::inherit_incremental_skip_proofs(
-            &mut output,
-            &mut checker.next_temporary_binding,
-            &verified_upstream,
-        )
+    let inherit_result = {
+        let _t = crate::timings::phase("42.post.contracts_inherit");
+        if verified_upstream.implementations.is_empty() {
+            crate::verification::contracts::inherit(&mut output, &mut checker.next_temporary_binding)
+        } else {
+            crate::verification::contracts::inherit_incremental_skip_proofs(
+                &mut output,
+                &mut checker.next_temporary_binding,
+                &verified_upstream,
+            )
+        }
     };
     inherit_result.map_err(|mut failure| {
         failure.source = failure
@@ -3438,6 +3507,7 @@ fn elaborate_candidate<'a, 'h>(
         .as_deref()
         .unwrap_or(&checker.pending_predicate_stability);
     if !default_obligations.is_empty() || !predicate_obligations.is_empty() {
+        let _t = crate::timings::phase("43.post.purity_defaults_predicates");
         purity::with_definition_bodies(
             &mut output,
             &mut checker.ordinary_behavior_functions,
@@ -3452,15 +3522,18 @@ fn elaborate_candidate<'a, 'h>(
             },
         )?;
     }
-    cmtt::expand_quote_functions(
-        &mut output,
-        package,
-        package_identities,
-        &checker.protocols,
-        &verified_upstream,
-        &mut checker.next_temporary_binding,
-        &mut checker.required_steps,
-    )?;
+    {
+        let _t = crate::timings::phase("44.post.cmtt_expand_quote");
+        cmtt::expand_quote_functions(
+            &mut output,
+            package,
+            package_identities,
+            &checker.protocols,
+            &verified_upstream,
+            &mut checker.next_temporary_binding,
+            &mut checker.required_steps,
+        )?;
+    }
     if !incremental.verified_upstream_packages.is_empty() {
         for template in &output.quote_templates {
             if incremental
@@ -3519,50 +3592,54 @@ fn elaborate_candidate<'a, 'h>(
     output.definition_identity_cursor = checker.definition_identities.next();
     output.observed_associated_types =
         std::sync::Arc::new(std::mem::take(&mut checker.observed_associated_types));
-    let mut prepared_catalog = if !had_published_local_impls {
-        let mut index = std::mem::take(&mut checker.implementation_index);
-        index.set_normal_form_metadata(output.normal_forms.clone());
-        index.set_normal_form_results(output.normal_form_results.clone());
-        index.sync_nominal_layouts(&output.structs, &output.enums, &output.newtypes);
-        let mut domain_steps = usize::MAX / 4;
-        if let Ok(domains) = output.declaration_parameter_domains_checked(&mut domain_steps) {
-            let mut ok = true;
-            for (&id, domain) in &domains {
-                if !index.parameter_domains().contains_key(&id)
-                    && index.register_parameter_domain(id, domain.clone()).is_err()
-                {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                for (&runtime, domain) in &output.runtime_domains {
-                    if index
-                        .register_runtime_domain(runtime, domain.clone())
-                        .is_err()
+    let mut prepared_catalog = {
+        let _t = crate::timings::phase("45.post.prepared_catalog");
+        if !had_published_local_impls {
+            let mut index = std::mem::take(&mut checker.implementation_index);
+            index.set_normal_form_metadata(output.normal_forms.clone());
+            index.set_normal_form_results(output.normal_form_results.clone());
+            index.sync_nominal_layouts(&output.structs, &output.enums, &output.newtypes);
+            let mut domain_steps = usize::MAX / 4;
+            if let Ok(domains) = output.declaration_parameter_domains_checked(&mut domain_steps) {
+                let mut ok = true;
+                for (&id, domain) in &domains {
+                    if !index.parameter_domains().contains_key(&id)
+                        && index.register_parameter_domain(id, domain.clone()).is_err()
                     {
                         ok = false;
                         break;
                     }
                 }
-            }
-            if ok {
-                crate::materialization::PreparedCatalog::from_index(std::sync::Arc::new(index))
-                    .with_parameter_domains(std::sync::Arc::new(domains))
+                if ok {
+                    for (&runtime, domain) in &output.runtime_domains {
+                        if index
+                            .register_runtime_domain(runtime, domain.clone())
+                            .is_err()
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    crate::materialization::PreparedCatalog::from_index(std::sync::Arc::new(index))
+                        .with_parameter_domains(std::sync::Arc::new(domains))
+                } else {
+                    crate::materialization::PreparedCatalog::default()
+                }
             } else {
                 crate::materialization::PreparedCatalog::default()
             }
         } else {
             crate::materialization::PreparedCatalog::default()
         }
-    } else {
-        crate::materialization::PreparedCatalog::default()
     };
     if output
         .implementations
         .iter()
         .any(|i| !i.type_parameters.is_empty() || !i.requirements.is_empty())
     {
+        let _t = crate::timings::phase("46.post.dispatch_instances");
         let default_dispatch_fuel = crate::ptc::Budget::default()
             .steps
             .saturating_add(output.functions.len().saturating_mul(1_000))
@@ -3647,6 +3724,7 @@ fn elaborate_candidate<'a, 'h>(
     // Ordinary behavior witnesses cover all inline branches but are not
     // executable artifacts: their comptime inputs remain abstract.
     if !inspect_attributes {
+        let _t = crate::timings::phase("47.post.purity_runtime_promises");
         purity::with_definition_bodies(
             &mut output,
             &mut checker.ordinary_behavior_functions,
@@ -3675,16 +3753,19 @@ fn elaborate_candidate<'a, 'h>(
             },
         )?;
     }
-    let flow_result = match incremental.jobs {
-        Some(jobs) => crate::verification::flow::validate_machine_operations_with_jobs(
-            &output,
-            &verified_upstream,
-            jobs,
-        ),
-        None => crate::verification::flow::validate_machine_operations_incremental(
-            &output,
-            &verified_upstream,
-        ),
+    let flow_result = {
+        let _t = crate::timings::phase("48.post.flow_validate_machine_ops");
+        match incremental.jobs {
+            Some(jobs) => crate::verification::flow::validate_machine_operations_with_jobs(
+                &output,
+                &verified_upstream,
+                jobs,
+            ),
+            None => crate::verification::flow::validate_machine_operations_incremental(
+                &output,
+                &verified_upstream,
+            ),
+        }
     };
     flow_result.map_err(|mut failure| {
         failure.source = failure
@@ -3705,6 +3786,7 @@ fn elaborate_candidate<'a, 'h>(
         }
     })?;
     if !inspect_attributes {
+        let _t = crate::timings::phase("49.post.memory_effects_verify");
         let mut param_names: BTreeMap<DeclarationId, Vec<String>> = BTreeMap::new();
         for (owner, info) in checker.package.owners() {
             let sig = match &info.node.expect_item().kind {
@@ -3760,11 +3842,14 @@ fn elaborate_candidate<'a, 'h>(
             }
         })?;
     }
-    delivered_types::admit(
-        &checker.delivered_types,
-        &output,
-        &mut checker.required_steps,
-    )?;
+    {
+        let _t = crate::timings::phase("50.post.delivered_types_admit");
+        delivered_types::admit(
+            &checker.delivered_types,
+            &output,
+            &mut checker.required_steps,
+        )?;
+    }
     let warnings = std::mem::take(&mut checker.warnings);
     Ok((
         output,
@@ -5420,18 +5505,21 @@ struct Checker<'a, 'h> {
     packed_struct_sources: BTreeMap<OwnerId, n::SourceRange>,
     bit_packed_validation_ready: bool,
     validated_bit_packed_instances: std::collections::HashSet<(DeclarationId, Vec<Term>)>,
-    warned_bit_packed_instances: std::collections::HashSet<(DeclarationId, Vec<Term>)>,
-    warned_unreachable_match_arms: BTreeSet<(Option<DeclarationId>, n::SourceRange)>,
+    warned_bit_packed_instances: checking_attempts::UndoHashSet<(DeclarationId, Vec<Term>)>,
+    warned_unreachable_match_arms:
+        checking_attempts::UndoBTreeSet<(Option<DeclarationId>, n::SourceRange)>,
     warnings: Vec<Warning>,
     volatile_storage: n::VolatileStorage,
     layout_alignments: n::LayoutAlignments,
-    match_plans: n::MatchPlans,
+    match_plans: checking_attempts::UndoMatchPlans,
     active_body_declaration: Option<DeclarationId>,
     active_implicit_call_site: Option<comptime_interpretor::ImplicitCallSite>,
-    list_pattern_infos: BTreeMap<n::LocalId, crate::automata::ListPatternInfo>,
-    range_pattern_infos: BTreeMap<n::LocalId, crate::automata::RangePatternInfo>,
-    bitvec_pattern_infos: BTreeMap<n::LocalId, crate::automata::BitVecPatternInfo>,
-    case_pattern_infos: BTreeMap<n::LocalId, crate::automata::CasePatternInfo>,
+    list_pattern_infos: checking_attempts::UndoBTreeMap<n::LocalId, crate::automata::ListPatternInfo>,
+    range_pattern_infos:
+        checking_attempts::UndoBTreeMap<n::LocalId, crate::automata::RangePatternInfo>,
+    bitvec_pattern_infos:
+        checking_attempts::UndoBTreeMap<n::LocalId, crate::automata::BitVecPatternInfo>,
+    case_pattern_infos: checking_attempts::UndoBTreeMap<n::LocalId, crate::automata::CasePatternInfo>,
     pattern_stable_cases: BTreeSet<OwnerId>,
     intrinsic_enums: BTreeSet<OwnerId>,
     direct_passing_effects: BTreeMap<OwnerId, bool>,
@@ -5646,6 +5734,39 @@ struct Checker<'a, 'h> {
     flow_verified_required_functions: BTreeSet<DeclarationId>,
     checked_required_functions:
         std::collections::HashMap<(OwnerId, bool, bool), required::CachedRequiredFunction>,
+    pre_world_pure_memo: required::PreWorldPureMemo,
+    open_instance_stash:
+        std::collections::HashMap<std::sync::Arc<generated_functions::InstanceKey>, StashedOpenBundle>,
+    open_instance_stash_epoch: required::RequiredWorldEpoch,
+    early_inherent_index: std::cell::OnceCell<EarlyInherentIndex>,
+}
+
+pub(super) struct StashedOpenBundle {
+    pub(super) root_id: DeclarationId,
+    pub(super) base_bodies_len: usize,
+    pub(super) base_last_decl: Option<DeclarationId>,
+    pub(super) reservations: Vec<(
+        std::sync::Arc<generated_functions::InstanceKey>,
+        nir::function_parameters::Declaration,
+    )>,
+    pub(super) bodies: Vec<n::Function>,
+    pub(super) safety_levels: Vec<(DeclarationId, n::SafetyLevel)>,
+    pub(super) safety_decreases: Vec<(DeclarationId, Vec<n::Expr>)>,
+    pub(super) match_plans: Vec<(n::MatchPlanKey, n::MatchPlan)>,
+    pub(super) steps_spent: u64,
+}
+
+pub(super) struct EarlyInherentIndex {
+    pub(super) inherent_const_impls: std::collections::HashMap<String, Vec<OwnerId>>,
+    pub(super) inherent_method_containers: std::collections::HashMap<String, Vec<OwnerId>>,
+    pub(super) unnamed_trait_impls: Vec<OwnerId>,
+}
+
+static NEXT_TRACKED_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+fn next_tracked_version() -> u64 {
+    NEXT_TRACKED_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Map wrapper that caches a `SharedVec<V>` snapshot of its values in sorted
@@ -5653,6 +5774,7 @@ struct Checker<'a, 'h> {
 pub(super) struct TrackedMap<K, V> {
     map: BTreeMap<K, V>,
     values_snapshot: std::cell::RefCell<Option<nir::SharedVec<V>>>,
+    version: u64,
 }
 
 impl<K, V> Default for TrackedMap<K, V> {
@@ -5660,7 +5782,15 @@ impl<K, V> Default for TrackedMap<K, V> {
         Self {
             map: BTreeMap::new(),
             values_snapshot: std::cell::RefCell::new(None),
+            version: next_tracked_version(),
         }
+    }
+}
+
+impl<K, V> TrackedMap<K, V> {
+    #[inline]
+    pub(super) fn version(&self) -> u64 {
+        self.version
     }
 }
 
@@ -5677,6 +5807,7 @@ impl<K, V> std::ops::DerefMut for TrackedMap<K, V> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         *self.values_snapshot.get_mut() = None;
+        self.version = next_tracked_version();
         &mut self.map
     }
 }
@@ -5711,11 +5842,29 @@ pub(super) struct FilteredRequiredEntry {
 /// Implementation list wrapper that caches the method- and initializer-stripped
 /// `SharedVec<n::Implementation>` snapshot for required-world captures and
 /// automatically invalidates it on any `DerefMut` access.
-#[derive(Default)]
 pub(super) struct TrackedImplementations {
     items: Vec<n::Implementation>,
     base_required: std::cell::RefCell<Option<(nir::SharedVec<n::Implementation>, usize)>>,
     pub(super) filtered_required: std::cell::RefCell<Vec<FilteredRequiredEntry>>,
+    version: u64,
+}
+
+impl Default for TrackedImplementations {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            base_required: std::cell::RefCell::new(None),
+            filtered_required: std::cell::RefCell::new(Vec::new()),
+            version: next_tracked_version(),
+        }
+    }
+}
+
+impl TrackedImplementations {
+    #[inline]
+    pub(super) fn version(&self) -> u64 {
+        self.version
+    }
 }
 
 impl std::ops::Deref for TrackedImplementations {
@@ -5732,6 +5881,7 @@ impl std::ops::DerefMut for TrackedImplementations {
     fn deref_mut(&mut self) -> &mut Self::Target {
         *self.base_required.get_mut() = None;
         self.filtered_required.get_mut().clear();
+        self.version = next_tracked_version();
         &mut self.items
     }
 }
@@ -8126,14 +8276,13 @@ impl Checker<'_, '_> {
                         && implementation.methods.iter().any(|(_, body_id)| {
                             self.source_declarations.owner(*body_id) == Some(owner)
                         })
-                }) || self.checked_traits.iter().any(|trait_def| {
-                    trait_def.declaration == splice_id
-                        && trait_def.methods.iter().any(|method| {
-                            method
-                                .default
-                                .and_then(|body_id| self.source_declarations.owner(body_id))
-                                == Some(owner)
-                        })
+                }) || self.checked_traits.by_id(splice_id).is_some_and(|trait_def| {
+                    trait_def.methods.iter().any(|method| {
+                        method
+                            .default
+                            .and_then(|body_id| self.source_declarations.owner(body_id))
+                            == Some(owner)
+                    })
                 })
             };
             match &callee.kind {
@@ -9710,14 +9859,25 @@ impl Checker<'_, '_> {
         inputs: &FormationInputs,
         span: Span,
     ) -> Result<(), Error> {
+        let _t = crate::timings::detail("body.check_formation");
         let arguments = &inputs.terms;
         let requirements = self
             .requirements
             .get(&owner)
             .ok_or_else(|| error(span, "function requirements await definition elaboration"))?;
+        let is_normal = self.normal_parameters.contains_key(&owner);
+        if requirements.is_empty() && !is_normal {
+            return self.check_capabilities_in_environment(
+                owner,
+                arguments,
+                &inputs.environment,
+                &inputs.deferred,
+                span,
+            );
+        }
         // A normal head has a mixed Type/value telescope. Its capability
         // indices must use the same complete substitution as other predicates.
-        let normal_capabilities: Vec<_> = if self.normal_parameters.contains_key(&owner) {
+        let normal_capabilities: Vec<_> = if is_normal {
             self.capabilities
                 .get(&owner)
                 .into_iter()
@@ -9733,6 +9893,7 @@ impl Checker<'_, '_> {
             .chain(&normal_capabilities)
             .rev()
             .collect();
+        let mut cached_substitution: Option<nir::DeclarationSubstitution> = None;
         while let Some(requirement) = work.pop() {
             if let n::TypePredicate::And(parts) = requirement {
                 work.extend(parts.iter().rev());
@@ -9792,26 +9953,32 @@ impl Checker<'_, '_> {
             }
             let requirement =
                 self.instantiate_formation_environment(requirement, &inputs.environment, span)?;
-            let declarations: Vec<_> = if let Some(parameters) = self.normal_parameters.get(&owner)
-            {
-                parameters.iter().map(|(id, _, _)| *id).collect()
-            } else {
-                self.declaration_binders(owner)
-                    .iter()
-                    .map(|p| p.declaration)
-                    .collect()
+            let substitution = match cached_substitution.as_ref() {
+                Some(sub) => sub,
+                None => {
+                    let declarations: Vec<_> =
+                        if let Some(parameters) = self.normal_parameters.get(&owner) {
+                            parameters.iter().map(|(id, _, _)| *id).collect()
+                        } else {
+                            self.declaration_binders(owner)
+                                .iter()
+                                .map(|p| p.declaration)
+                                .collect()
+                        };
+                    let domains: Vec<_> = declarations
+                        .iter()
+                        .map(|id| self.trait_input_domain(*id).unwrap_or_else(|| p(P::Type)))
+                        .collect();
+                    let sub = nir::DeclarationSubstitution::new(
+                        &declarations,
+                        &domains,
+                        arguments,
+                        self.context.scope(),
+                    )
+                    .map_err(|e| error(span, e.to_string()))?;
+                    cached_substitution.insert(sub)
+                }
             };
-            let domains: Vec<_> = declarations
-                .iter()
-                .map(|id| self.trait_input_domain(*id).unwrap_or_else(|| p(P::Type)))
-                .collect();
-            let substitution = nir::DeclarationSubstitution::new(
-                &declarations,
-                &domains,
-                arguments,
-                self.context.scope(),
-            )
-            .map_err(|e| error(span, e.to_string()))?;
             let instantiated = substitution
                 .instantiate_predicate(&requirement)
                 .map_err(|e| error(span, e.to_string()))?;

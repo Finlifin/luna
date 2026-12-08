@@ -1159,11 +1159,14 @@ impl Checker<'_, '_> {
         let Some(subject) = self.self_types.get(&owner).cloned() else {
             return Ok(None);
         };
-        let Some(parent) = self.package.owners().find_map(|(candidate, info)| {
-            match &info.node.expect_item().kind {
-                ItemKind::Trait(def) if def.items.contains(&owner) => Some(candidate),
-                _ => None,
-            }
+        let Some(parent) = self.trait_memberships.get(&owner).and_then(|parents| {
+            parents.iter().copied().find(|&candidate| {
+                candidate != owner
+                    && matches!(
+                        self.package.item(candidate).map(|i| &i.kind),
+                        Some(ItemKind::Trait(def)) if def.items.contains(&owner)
+                    )
+            })
         }) else {
             return Ok(None);
         };

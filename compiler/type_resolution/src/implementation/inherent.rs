@@ -34,6 +34,7 @@ impl InherentHead {
 pub struct InherentIndex {
     index: Index,
     heads: BTreeMap<DeclarationId, InherentHead>,
+    by_member: std::collections::HashMap<String, Vec<DeclarationId>>,
 }
 
 impl InherentIndex {
@@ -44,6 +45,7 @@ impl InherentIndex {
         Self {
             index: Index::for_builtin_packages(target, packages),
             heads: BTreeMap::new(),
+            by_member: std::collections::HashMap::new(),
         }
     }
 
@@ -66,6 +68,7 @@ impl InherentIndex {
         Self {
             index: Index::for_target(target),
             heads: BTreeMap::new(),
+            by_member: std::collections::HashMap::new(),
         }
     }
 
@@ -137,6 +140,12 @@ impl InherentIndex {
                 ..budget
             },
         )?;
+        for member in &head.members {
+            self.by_member
+                .entry(member.clone())
+                .or_default()
+                .push(head.declaration);
+        }
         self.heads.insert(head.declaration, head);
         Ok(())
     }
@@ -190,19 +199,39 @@ impl InherentIndex {
             Budget,
         ) -> (TypeAssessment, Applicability),
     ) -> Result<TypeResolution, Error> {
-        self.index.resolve_in_domain_with_search_budget(
-            None,
-            &[],
+        let mut remaining_budget = budget;
+        let candidates = if let Some(ids) = self.by_member.get(name) {
+            let mut search_budget = Budget {
+                steps: remaining_budget.steps / 2,
+                max_depth: remaining_budget.max_depth,
+            };
+            let reserved = search_budget.steps;
+            let searched =
+                self.index
+                    .candidates_from_ids_metered(ids, subject, true, &mut search_budget);
+            remaining_budget.steps = remaining_budget
+                .steps
+                .saturating_sub(reserved - search_budget.steps);
+            searched?
+        } else {
+            let mut search_budget = Budget {
+                steps: remaining_budget.steps / 2,
+                max_depth: remaining_budget.max_depth,
+            };
+            let reserved = search_budget.steps;
+            let searched =
+                self.index
+                    .candidates_from_ids_metered(&[], subject, true, &mut search_budget);
+            remaining_budget.steps = remaining_budget
+                .steps
+                .saturating_sub(reserved - search_budget.steps);
+            searched?
+        };
+        self.index.resolve_candidates_with_search_budget(
+            candidates,
             subject,
             context,
-            &mut { budget },
-            |candidates| {
-                candidates
-                    .declarations
-                    .retain(|id| self.heads[id].members.contains(name));
-                // A member name fixes this domain without inventing a trait.
-                candidates.fixed_interface = true;
-            },
+            &mut remaining_budget,
             |head, allowance| {
                 let matched = head.match_subject_types_with_domains_metered(
                     subject,

@@ -60,7 +60,7 @@ fn lexical_witnesses_replay_and_reject_missing_corrupt_or_out_of_scope_bindings(
         );
     }
     let mut bad_scope = witness.clone();
-    bad_scope.scope.pop();
+    std::sync::Arc::make_mut(&mut bad_scope.scope).pop();
     assert_eq!(
         context.verify_witness(&bad_scope, Budget::default()),
         Err(ProofError::Invalid)

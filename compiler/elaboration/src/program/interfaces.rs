@@ -670,11 +670,14 @@ impl Checker<'_, '_> {
         {
             return Ok(None);
         }
-        let Some(parent) = self.package.owners().find_map(|(candidate, info)| {
-            match &info.node.expect_item().kind {
-                ItemKind::Trait(def) if def.items.contains(&owner) => Some(candidate),
-                _ => None,
-            }
+        let Some(parent) = self.trait_memberships.get(&owner).and_then(|parents| {
+            parents.iter().copied().find(|&candidate| {
+                candidate != owner
+                    && matches!(
+                        self.package.item(candidate).map(|i| &i.kind),
+                        Some(ItemKind::Trait(def)) if def.items.contains(&owner)
+                    )
+            })
         }) else {
             return Ok(None);
         };
@@ -3709,10 +3712,9 @@ impl Checker<'_, '_> {
             // obtain their callable behavior from their value type. Leave them
             // to ordinary projection/call elaboration, without demanding a
             // method body or recovering declaration-side call metadata.
-            if self.checked_traits.iter().any(|contract| {
-                contract.declaration == interface.declaration
-                    && contract.associated.iter().any(|member| member.name == name)
-            }) {
+            if self.checked_traits.by_id(interface.declaration).is_some_and(
+                |contract| contract.associated.iter().any(|member| member.name == name),
+            ) {
                 return Ok(None);
             }
             match self.symbolic_interface_evidence(&subject, interface) {
@@ -4094,11 +4096,11 @@ impl Checker<'_, '_> {
                 "effect operation requires effect request elaboration; it is not an ordinary function",
             ));
         }
-        if self.checked_traits.iter().any(|interface| {
-            interface.methods.iter().any(|method| {
-                method.declaration == declaration(self.package, &self.package_identities, owner)
-            })
-        }) {
+        if self
+            .checked_traits
+            .method(declaration(self.package, &self.package_identities, owner))
+            .is_some()
+        {
             return Err(error(
                 span,
                 "trait method requires a selected implementation",
@@ -4114,6 +4116,7 @@ impl Checker<'_, '_> {
         inputs: &[Option<Term>],
         span: Span,
     ) -> Result<(), Error> {
+        let _t = crate::timings::detail("body.check_capabilities");
         let Some(requirements) = self.capabilities.get(&owner) else {
             return Ok(());
         };

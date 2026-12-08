@@ -2396,7 +2396,7 @@ impl Index {
         context: &Context,
         budget: &mut Budget,
         restrict: impl FnOnce(&mut Candidates),
-        mut assess: impl FnMut(&ImplementationHead, &mut Budget) -> (TypeAssessment, Applicability),
+        assess: impl FnMut(&ImplementationHead, &mut Budget) -> (TypeAssessment, Applicability),
     ) -> Result<TypeResolution, Error> {
         let mut search_budget = Budget {
             steps: budget.steps / 2,
@@ -2407,6 +2407,17 @@ impl Index {
         budget.steps = budget.steps.saturating_sub(reserved - search_budget.steps);
         let mut candidates = searched?;
         restrict(&mut candidates);
+        self.resolve_candidates_with_search_budget(candidates, subject, context, budget, assess)
+    }
+
+    pub(in crate::implementation) fn resolve_candidates_with_search_budget(
+        &self,
+        candidates: Candidates,
+        subject: &Term,
+        context: &Context,
+        budget: &mut Budget,
+        mut assess: impl FnMut(&ImplementationHead, &mut Budget) -> (TypeAssessment, Applicability),
+    ) -> Result<TypeResolution, Error> {
         // The structural index deliberately retains opaque candidates. Prove
         // closed-head exclusions before dividing fuel among unresolved heads;
         // unrelated scalar implementations must not consume inference slots.

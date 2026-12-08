@@ -6,6 +6,7 @@
 //! congruence. Abstract satisfiability is never itself a source witness.
 mod boolean;
 mod conflicts;
+#[cfg(test)]
 mod congruence;
 
 use conflicts::Conflict;
@@ -429,12 +430,30 @@ fn term_has_bound_or_hole(root: &Term) -> bool {
     false
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AssumptionsBudget {
+    cost: usize,
+    max_depth: usize,
+    valid: bool,
+}
+
+impl Default for AssumptionsBudget {
+    fn default() -> Self {
+        Self {
+            cost: 0,
+            max_depth: 0,
+            valid: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Context {
     // Branches share immutable snapshots. Each mutation detaches only its own
     // component; no candidate may add authority or premises to another branch.
     scope: Arc<Vec<Vec<Sort>>>,
     assumptions: Arc<Vec<Formula>>,
+    assumptions_budget: AssumptionsBudget,
     theory: DeclarationTheory,
     disallow_synthetic_nominals: bool,
 }
@@ -496,9 +515,9 @@ pub enum Outcome {
 
 #[derive(Clone, Debug)]
 pub struct Proof {
-    pub scope: Vec<Vec<Sort>>,
+    pub scope: Arc<Vec<Vec<Sort>>>,
     // Proofs own their support. There is no cross-context learned fact cache.
-    pub assumptions: Vec<Formula>,
+    pub assumptions: Arc<Vec<Formula>>,
     pub goal: Formula,
     pub constructors: ConstructorContracts,
     pub tree: ProofTree,
@@ -565,7 +584,7 @@ impl fmt::Display for TypeBinder {
 #[derive(Clone, Debug)]
 pub struct Witness {
     pub applications: Vec<TypeApplication>,
-    pub scope: Vec<Vec<Sort>>,
+    pub scope: Arc<Vec<Vec<Sort>>>,
     pub constructors: ConstructorContracts,
     pub types: BTreeMap<DeclarationId, Term>,
     pub bound_types: BTreeMap<TypeBinder, Term>,
@@ -573,7 +592,7 @@ pub struct Witness {
     pub bound_runtimes: BTreeMap<TypeBinder, Term>,
     pub integers: BTreeMap<DeclarationId, i128>,
     pub synthetic_nominals: BTreeMap<DeclarationId, nir::NominalKind>,
-    pub assumptions: Vec<Formula>,
+    pub assumptions: Arc<Vec<Formula>>,
     pub goal: Formula,
 }
 
@@ -613,6 +632,7 @@ impl Context {
         Self {
             scope: Arc::new(scope),
             assumptions: Arc::default(),
+            assumptions_budget: Default::default(),
             theory: self.theory.clone(),
             disallow_synthetic_nominals: self.disallow_synthetic_nominals,
         }
@@ -890,7 +910,10 @@ impl Context {
                     return Err(ProofError::BudgetExhausted);
                 }
             }
-            if proof.scope != *self.scope || proof.assumptions != *self.assumptions {
+            if (!Arc::ptr_eq(&proof.scope, &self.scope) && *proof.scope != *self.scope)
+                || (!Arc::ptr_eq(&proof.assumptions, &self.assumptions)
+                    && *proof.assumptions != *self.assumptions)
+            {
                 return Err(ProofError::Invalid);
             }
             self.theory
@@ -899,9 +922,12 @@ impl Context {
             let mut formulas = (*self.assumptions).clone();
             formulas.push(proof.goal.clone().negate());
             let raw_formula = Formula::And(formulas);
-            let formula =
+            let formula = if self.theory.predicate_rules.is_empty() {
+                raw_formula
+            } else {
                 predicate_call::unfold_formula(&raw_formula, &self.theory, &self.scope, &mut steps)
-                    .map_err(|_| ProofError::BudgetExhausted)?;
+                    .map_err(|_| ProofError::BudgetExhausted)?
+            };
             let mut atoms = Vec::new();
             let mut terms = Terms::default();
             collect_in_theory(
@@ -957,7 +983,7 @@ impl Context {
         for formula in self
             .assumptions
             .iter()
-            .chain(&witness.assumptions)
+            .chain(witness.assumptions.iter())
             .chain(std::iter::once(&witness.goal))
         {
             visit_input_terms(Input::Formula(formula), limit, fuel, |term| {
@@ -1027,7 +1053,10 @@ impl Context {
             return Err(ProofError::BudgetExhausted);
         }
         *fuel -= witness.integers.len();
-        if witness.scope != *self.scope || witness.assumptions != *self.assumptions {
+        if (!Arc::ptr_eq(&witness.scope, &self.scope) && *witness.scope != *self.scope)
+            || (!Arc::ptr_eq(&witness.assumptions, &self.assumptions)
+                && *witness.assumptions != *self.assumptions)
+        {
             return Err(ProofError::Invalid);
         }
         self.theory
@@ -1268,6 +1297,14 @@ impl Context {
     }
 
     pub fn assume(&mut self, fact: Formula) {
+        if self.assumptions_budget.valid {
+            if let Some((cost, depth)) = measure_formula_budget(&fact, 256) {
+                self.assumptions_budget.cost = self.assumptions_budget.cost.saturating_add(cost);
+                self.assumptions_budget.max_depth = self.assumptions_budget.max_depth.max(depth);
+            } else {
+                self.assumptions_budget.valid = false;
+            }
+        }
         Arc::make_mut(&mut self.assumptions).push(fact);
     }
 
@@ -1379,6 +1416,16 @@ impl Context {
 
     fn check_input_budget(&self, goal: Input<'_>, budget: &mut Budget) -> bool {
         let limit = budget.max_depth.min(256);
+        if self.assumptions.is_empty() {
+            return within_input_limits(goal, limit, &mut budget.steps);
+        }
+        if self.assumptions_budget.valid
+            && self.assumptions_budget.max_depth < limit
+            && budget.steps >= self.assumptions_budget.cost
+        {
+            budget.steps -= self.assumptions_budget.cost;
+            return within_input_limits(goal, limit, &mut budget.steps);
+        }
         self.assumptions
             .iter()
             .all(|formula| within_limits(formula, limit, &mut budget.steps))
@@ -1389,21 +1436,26 @@ impl Context {
         let max_depth = budget.max_depth.min(256);
         let mut atoms = Vec::new();
         let mut terms = Terms::default();
-        let mut formulas = (*self.assumptions).clone();
+        let mut formulas = Vec::with_capacity(self.assumptions.len() + 1);
+        formulas.extend(self.assumptions.iter().cloned());
         formulas.push(goal.clone().negate());
         let raw_residual = Formula::And(formulas);
-        let residual = match predicate_call::unfold_formula(
-            &raw_residual,
-            &self.theory,
-            &self.scope,
-            &mut budget.steps,
-        ) {
-            Ok(expanded) => expanded,
-            Err(reason) => {
-                return Outcome::Unknown {
-                    reason,
-                    residual: goal,
-                };
+        let residual = if self.theory.predicate_rules.is_empty() {
+            raw_residual
+        } else {
+            match predicate_call::unfold_formula(
+                &raw_residual,
+                &self.theory,
+                &self.scope,
+                &mut budget.steps,
+            ) {
+                Ok(expanded) => expanded,
+                Err(reason) => {
+                    return Outcome::Unknown {
+                        reason,
+                        residual: goal,
+                    };
+                }
             }
         };
         if let Err(message) = collect_in_theory(
@@ -1438,15 +1490,15 @@ impl Context {
         let mut assignment = vec![None; atoms.len()];
         let outcome = match search.solve(&mut assignment, 0) {
             SearchResult::Unsat(conflict) => Outcome::Entailed(Proof {
-                scope: (*self.scope).clone(),
-                assumptions: (*self.assumptions).clone(),
+                scope: Arc::clone(&self.scope),
+                assumptions: Arc::clone(&self.assumptions),
                 goal,
                 constructors: self.theory.constructors.clone(),
                 tree: conflict.tree,
             }),
             SearchResult::Model(model) => Outcome::NotEntailed(Witness {
                 applications: model.applications,
-                scope: (*self.scope).clone(),
+                scope: Arc::clone(&self.scope),
                 constructors: self.theory.constructors.clone(),
                 types: model.types,
                 bound_types: model.bound_types,
@@ -1454,7 +1506,7 @@ impl Context {
                 bound_runtimes: model.bound_runtimes,
                 integers: model.integers,
                 synthetic_nominals: model.synthetic_nominals,
-                assumptions: (*self.assumptions).clone(),
+                assumptions: Arc::clone(&self.assumptions),
                 goal,
             }),
             SearchResult::Unknown(reason) => Outcome::Unknown {
@@ -1482,14 +1534,39 @@ pub fn within_limits(formula: &Formula, limit: usize, fuel: &mut usize) -> bool 
     within_input_limits(Input::Formula(formula), limit, fuel)
 }
 
+fn measure_formula_budget(formula: &Formula, limit: usize) -> Option<(usize, usize)> {
+    const MAX_PRECOMPUTE_FUEL: usize = 65_536;
+    let mut fuel = MAX_PRECOMPUTE_FUEL;
+    let mut max_depth = 0usize;
+    visit_input_terms_inner(
+        Input::Formula(formula),
+        limit,
+        &mut fuel,
+        Some(&mut max_depth),
+        |_| Ok(()),
+    )
+    .ok()?;
+    Some((MAX_PRECOMPUTE_FUEL - fuel, max_depth))
+}
+
 fn within_input_limits(input: Input<'_>, limit: usize, fuel: &mut usize) -> bool {
-    visit_input_terms(input, limit, fuel, |_| Ok(())).is_ok()
+    visit_input_terms_inner(input, limit, fuel, None, |_| Ok(())).is_ok()
 }
 
 fn visit_input_terms(
     input: Input<'_>,
     limit: usize,
     fuel: &mut usize,
+    visit: impl FnMut(&Term) -> Result<(), ProofError>,
+) -> Result<(), ProofError> {
+    visit_input_terms_inner(input, limit, fuel, None, visit)
+}
+
+fn visit_input_terms_inner(
+    input: Input<'_>,
+    limit: usize,
+    fuel: &mut usize,
+    mut max_depth_out: Option<&mut usize>,
     mut visit: impl FnMut(&Term) -> Result<(), ProofError>,
 ) -> Result<(), ProofError> {
     use nir::program::TypePredicate as P;
@@ -1497,6 +1574,11 @@ fn visit_input_terms(
     while let Some((input, depth)) = pending.pop() {
         if depth >= limit || *fuel == 0 {
             return Err(ProofError::BudgetExhausted);
+        }
+        if let Some(max_d) = max_depth_out.as_deref_mut()
+            && depth > *max_d
+        {
+            *max_d = depth;
         }
         *fuel -= 1;
         // Pending roots already require at least one step each. Check width
@@ -1709,6 +1791,12 @@ struct Terms {
     nodes: Vec<Term>,
     ids: HashMap<Term, usize>,
     children: Vec<Vec<usize>>,
+    parents: Vec<Vec<usize>>,
+    error_results: Vec<usize>,
+    computations: Vec<usize>,
+    field_types: Vec<usize>,
+    tuple_appends: Vec<usize>,
+    normal_forms: Vec<usize>,
 }
 
 impl Terms {
@@ -1728,12 +1816,26 @@ impl Terms {
             self.ids.insert(term.clone(), id);
             return id;
         }
-        let children = subterms(term)
+        let children: Vec<usize> = subterms(term)
             .into_iter()
             .map(|child| self.insert(child))
             .collect();
         let id = self.nodes.len();
+        match term {
+            Term::ErrorResult { .. } => self.error_results.push(id),
+            Term::Computation { .. } => self.computations.push(id),
+            Term::FieldType { .. } => self.field_types.push(id),
+            Term::TupleAppend { .. } => self.tuple_appends.push(id),
+            Term::NormalForm {
+                sort: Sort::Type, ..
+            } => self.normal_forms.push(id),
+            _ => {}
+        }
         self.nodes.push(term.clone());
+        self.parents.push(Vec::new());
+        for &child in &children {
+            self.parents[child].push(id);
+        }
         self.children.push(children);
         self.ids.insert(term.clone(), id);
         id
@@ -2914,6 +3016,72 @@ fn same_congruent_head(a: &Term, b: &Term, context: &Context) -> bool {
     matches!((a, b), (Term::NormalForm { head: a, sort: sa, arguments: aa }, Term::NormalForm { head: b, sort: sb, arguments: ab }) if a == b && sa == sb && aa.len() == ab.len() && context.theory.constructors.congruence_heads.contains(a))
 }
 
+fn congruence_tag(term: &Term, context: &Context) -> Option<u8> {
+    match term {
+        Term::FunctionValue { .. } => Some(1),
+        Term::ClosureValue { .. } => Some(2),
+        Term::MethodValue(_) => Some(3),
+        Term::OptionalValue { .. } => Some(4),
+        Term::ErrorValue { .. } => Some(5),
+        Term::Computation { .. } => Some(6),
+        Term::AssociatedType { .. } => Some(7),
+        Term::AssociatedValue(_) => Some(8),
+        Term::CodeExpr(_) => Some(9),
+        Term::CodePattern(_) => Some(10),
+        Term::AssociatedTypeCall(_) => Some(11),
+        Term::ComptimeCall(_) => Some(12),
+        Term::DeferredErrorResult { .. } => Some(13),
+        Term::FieldType { .. } => Some(14),
+        Term::VariantFieldType { .. } => Some(15),
+        Term::TupleAppend { .. } => Some(16),
+        Term::NominalValue { .. } => Some(17),
+        Term::Record(_) => Some(18),
+        Term::RecordValue(_) => Some(19),
+        Term::ListConcat { .. } => Some(20),
+        Term::TupleValue(_) => Some(21),
+        Term::Optional(_) => Some(22),
+        Term::Pointer(_) => Some(23),
+        Term::Lift(_) => Some(24),
+        Term::ComptimeFunction(_) => Some(25),
+        Term::NormalFormFunction(..) => Some(26),
+        Term::UnsafeFunction(_) => Some(27),
+        Term::PureFunction(_) => Some(28),
+        Term::Tuple(_) => Some(29),
+        Term::Function { .. } if !has_bound(term) => Some(30),
+        Term::Closure { .. } => Some(31),
+        Term::Nominal { .. } => Some(32),
+        Term::TraitObject { .. } => Some(33),
+        Term::NormalForm { head, .. }
+            if context.theory.constructors.congruence_heads.contains(head) =>
+        {
+            Some(34)
+        }
+        _ => None,
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ChildRoots {
+    Inline(u8, [usize; 4]),
+    Heap(Vec<usize>),
+}
+
+impl ChildRoots {
+    #[inline]
+    fn from_children(children: &[usize], classes: &Classes) -> Self {
+        let len = children.len();
+        if len <= 4 {
+            let mut arr = [0usize; 4];
+            for (slot, &child) in arr.iter_mut().zip(children) {
+                *slot = classes.root(child);
+            }
+            Self::Inline(len as u8, arr)
+        } else {
+            Self::Heap(children.iter().map(|&c| classes.root(c)).collect())
+        }
+    }
+}
+
 struct Search<'a> {
     boolean: Option<boolean::Circuit>,
     theory_state: Option<theory_state::State>,
@@ -3102,144 +3270,560 @@ impl Search<'_> {
         }))
     }
 
+    /// Check two nodes known to belong to the same equivalence class for
+    /// contradictions and apply constructor injectivity merges.
+    /// Returns `Ok(None)` on contradiction, or `Ok(Some(merged_roots))` on success.
+    fn check_same_class_pair(
+        &mut self,
+        a: usize,
+        b: usize,
+        assignment: &[Option<bool>],
+        classes: &mut Classes,
+        merged_roots: &mut Vec<usize>,
+    ) -> Result<bool, UnknownReason> {
+        self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+        let ta = &self.terms.nodes[a];
+        let tb = &self.terms.nodes[b];
+        if self.context.distinct_outer_types(ta, tb) {
+            return Ok(false);
+        }
+        if ta.sort() == Sort::Runtime
+            && tb.sort() == Sort::Runtime
+            && value_indices::distinct(ta, tb, &mut self.steps)?
+        {
+            return Ok(false);
+        }
+        if self.error_result_distinct(a, b, classes, assignment)? {
+            return Ok(false);
+        }
+        if self.computation_distinct(a, b, classes, assignment)? {
+            return Ok(false);
+        }
+        if let (Some(ha), Some(hb)) = (
+            constructor_in_context(self.context, ta),
+            constructor_in_context(self.context, tb),
+        ) {
+            if ha != hb {
+                return Ok(false);
+            }
+            if let (Some((_, domain_a, elements_a)), Some((_, domain_b, elements_b))) = (
+                tuple_normal_elements(self.context, ta),
+                tuple_normal_elements(self.context, tb),
+            ) {
+                if let (Some(&da), Some(&db)) =
+                    (self.terms.ids.get(domain_a), self.terms.ids.get(domain_b))
+                    && classes.merge(da, db)
+                {
+                    merged_roots.push(classes.root(da));
+                }
+                for (ea, eb) in elements_a.iter().zip(elements_b) {
+                    if let (Some(&ca), Some(&cb)) = (self.terms.ids.get(ea), self.terms.ids.get(eb))
+                        && classes.merge(ca, cb)
+                    {
+                        merged_roots.push(classes.root(ca));
+                    }
+                }
+            } else if !matches!(ha, Head::Nominal(..))
+                || matches!(ha, Head::Nominal(head, _) if self.context.is_nominal_constructor(head))
+            {
+                // Retained immutable indices are part of a nominal
+                // type's identity, not program-state predicates.
+                if let (
+                    Term::Nominal {
+                        arguments: left, ..
+                    }
+                    | Term::NormalForm {
+                        arguments: left, ..
+                    },
+                    Term::Nominal {
+                        arguments: right, ..
+                    }
+                    | Term::NormalForm {
+                        arguments: right, ..
+                    },
+                ) = (ta, tb)
+                {
+                    for (left, right) in left.iter().zip(right) {
+                        if value_indices::distinct(left, right, &mut self.steps)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                for (&ca, &cb) in self.terms.children[a].iter().zip(&self.terms.children[b]) {
+                    if classes.merge(ca, cb) {
+                        merged_roots.push(classes.root(ca));
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn type_theory_with_classes(
         &mut self,
         assignment: &[Option<bool>],
         classes: &mut Classes,
-        baseline: Option<Vec<usize>>,
+        incremental_pending: Option<&BTreeSet<usize>>,
     ) -> Result<Option<TypeSummary>, UnknownReason> {
-        let mut agenda = if let Some(roots) = baseline {
-            Some(congruence::Agenda::new(self.terms, roots, &mut self.steps)?)
-        } else {
-            None
-        };
-        for (atom, value) in self.atoms.iter().zip(assignment) {
-            if let Atom::TypeEqual(atom) = atom {
-                if *value == Some(true) {
-                    classes.merge(self.terms.ids[&atom.0], self.terms.ids[&atom.1]);
+        let tuple_normals: Vec<usize> = self
+            .terms
+            .normal_forms
+            .iter()
+            .copied()
+            .filter(|&id| tuple_normal_elements(self.context, &self.terms.nodes[id]).is_some())
+            .collect();
+        let mut any_merged = false;
+
+        if let Some(pending) = incremental_pending {
+            // Incremental warm closure on an already-saturated `classes`:
+            // only inspect newly merged classes and their affected parents.
+            let mut dirty_roots = BTreeSet::new();
+            let mut all_merged_roots = BTreeSet::new();
+            let mut has_new_diseq = false;
+            for &index in pending {
+                if let Atom::TypeEqual(atom) = &self.atoms[index] {
+                    if assignment[index] == Some(true) {
+                        let a = self.terms.ids[&atom.0];
+                        let b = self.terms.ids[&atom.1];
+                        if classes.merge(a, b) {
+                            let r = classes.root(a);
+                            dirty_roots.insert(r);
+                            all_merged_roots.insert(r);
+                            any_merged = true;
+                        }
+                    } else if assignment[index] == Some(false) {
+                        has_new_diseq = true;
+                    }
                 }
             }
-        }
-        if let Some(agenda) = &mut agenda {
-            agenda.refresh(classes, &mut self.steps)?;
-        }
-        loop {
-            let mut changed = false;
-            let pairs = agenda.as_ref().map_or_else(
-                || congruence::Pairs::all(self.terms.nodes.len()),
-                |agenda| agenda.pairs(),
-            );
-            for (a, b) in pairs {
-                self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
-                let (ta, tb) = (&self.terms.nodes[a], &self.terms.nodes[b]);
-                if classes.root(a) == classes.root(b) {
-                    if self.context.distinct_outer_types(ta, tb) {
-                        return Ok(None);
-                    }
-                    if ta.sort() == Sort::Runtime
-                        && tb.sort() == Sort::Runtime
-                        && value_indices::distinct(ta, tb, &mut self.steps)?
-                    {
-                        return Ok(None);
-                    }
-                    if self.error_result_distinct(a, b, &classes, assignment)? {
-                        return Ok(None);
-                    }
-                    if self.computation_distinct(a, b, &classes, assignment)? {
-                        return Ok(None);
-                    }
-                    if let (Some(ha), Some(hb)) = (
-                        constructor_in_context(self.context, ta),
-                        constructor_in_context(self.context, tb),
-                    ) {
-                        if ha != hb {
-                            return Ok(None);
+            if has_new_diseq
+                && (!self.terms.error_results.is_empty() || !self.terms.computations.is_empty())
+            {
+                for &id in &self.terms.error_results {
+                    dirty_roots.insert(classes.root(id));
+                }
+                for &id in &self.terms.computations {
+                    dirty_roots.insert(classes.root(id));
+                }
+            }
+            let mut first_iter = true;
+            let mut sig_entries: Vec<(u8, ChildRoots, usize)> = Vec::new();
+            let mut new_merges = Vec::new();
+            let mut dirty_parents = BTreeSet::new();
+            while !dirty_roots.is_empty() || (first_iter && !self.terms.computations.is_empty()) {
+                first_iter = false;
+                new_merges.clear();
+                dirty_parents.clear();
+                for &root in &dirty_roots {
+                    let members = classes.ordered_members(root, &mut self.steps)?;
+                    for &m in &members {
+                        for &p in &self.terms.parents[m] {
+                            dirty_parents.insert(p);
                         }
-                        if let (Some((_, domain_a, elements_a)), Some((_, domain_b, elements_b))) = (
-                            tuple_normal_elements(self.context, ta),
-                            tuple_normal_elements(self.context, tb),
-                        ) {
-                            if let (Some(&da), Some(&db)) =
-                                (self.terms.ids.get(domain_a), self.terms.ids.get(domain_b))
-                            {
-                                changed |= classes.merge(da, db);
+                    }
+                    for i in 0..members.len() {
+                        let b = members[i];
+                        for &a in &members[(i + 1)..] {
+                            if !self.check_same_class_pair(
+                                a,
+                                b,
+                                assignment,
+                                classes,
+                                &mut new_merges,
+                            )? {
+                                return Ok(None);
                             }
-                            for (ea, eb) in elements_a.iter().zip(elements_b) {
-                                if let (Some(&ca), Some(&cb)) =
-                                    (self.terms.ids.get(ea), self.terms.ids.get(eb))
-                                {
-                                    changed |= classes.merge(ca, cb);
+                        }
+                    }
+                }
+                if !dirty_roots.is_empty() && tuple_normals.len() >= 2 {
+                    for i in 0..tuple_normals.len() {
+                        let b = tuple_normals[i];
+                        for &a in &tuple_normals[(i + 1)..] {
+                            if classes.root(a) == classes.root(b) {
+                                continue;
+                            }
+                            self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                            let (ta, tb) = (&self.terms.nodes[a], &self.terms.nodes[b]);
+                            if let (
+                                Some((ha, domain_a, elements_a)),
+                                Some((hb, domain_b, elements_b)),
+                            ) = (
+                                tuple_normal_elements(self.context, ta),
+                                tuple_normal_elements(self.context, tb),
+                            ) && ha == hb
+                                && matches!(
+                                    (self.terms.ids.get(domain_a), self.terms.ids.get(domain_b)),
+                                    (Some(&da), Some(&db)) if classes.root(da) == classes.root(db)
+                                )
+                                && elements_a.len() == elements_b.len()
+                                && elements_a.iter().zip(elements_b).all(|(ea, eb)| {
+                                    matches!(
+                                        (self.terms.ids.get(ea), self.terms.ids.get(eb)),
+                                        (Some(&ca), Some(&cb)) if classes.root(ca) == classes.root(cb)
+                                    )
+                                })
+                                && classes.merge(a, b)
+                            {
+                                new_merges.push(classes.root(a));
+                            }
+                        }
+                    }
+                }
+                if dirty_parents.len() >= 2 {
+                    sig_entries.clear();
+                    for &id in &dirty_parents {
+                        if !self.terms.children[id].is_empty()
+                            && let Some(tag) = congruence_tag(&self.terms.nodes[id], self.context)
+                        {
+                            self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                            sig_entries.push((
+                                tag,
+                                ChildRoots::from_children(&self.terms.children[id], classes),
+                                id,
+                            ));
+                        }
+                    }
+                    sig_entries.sort_unstable();
+                    let mut run_start = 0;
+                    while run_start < sig_entries.len() {
+                        let mut run_end = run_start + 1;
+                        while run_end < sig_entries.len()
+                            && sig_entries[run_end].0 == sig_entries[run_start].0
+                            && sig_entries[run_end].1 == sig_entries[run_start].1
+                        {
+                            run_end += 1;
+                        }
+                        if run_end - run_start >= 2 {
+                            for i in run_start..run_end {
+                                let b = sig_entries[i].2;
+                                for entry in &sig_entries[(i + 1)..run_end] {
+                                    let a = entry.2;
+                                    if classes.root(a) == classes.root(b) {
+                                        continue;
+                                    }
+                                    self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                                    if same_congruent_head(
+                                        &self.terms.nodes[a],
+                                        &self.terms.nodes[b],
+                                        self.context,
+                                    ) && classes.merge(a, b)
+                                    {
+                                        new_merges.push(classes.root(a));
+                                    }
                                 }
                             }
-                        } else {
-                            // Nominal argument injectivity needs its own declaration contract.
-                            if !matches!(ha, Head::Nominal(..))
-                                || matches!(ha, Head::Nominal(head, _) if self.context.is_nominal_constructor(head))
-                            {
-                                // Retained immutable indices are part of a nominal
-                                // type's identity, not program-state predicates.
-                                if let (
-                                    Term::Nominal {
-                                        arguments: left, ..
+                        }
+                        run_start = run_end;
+                    }
+                }
+                if !dirty_roots.is_empty() && !self.terms.error_results.is_empty() {
+                    let mut seen_error_views: BTreeMap<(BTreeSet<usize>, usize), usize> =
+                        BTreeMap::new();
+                    for &a in &self.terms.error_results {
+                        self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                        if let Some((labels, res_root)) = self.error_result_view(a, classes)? {
+                            if labels.is_empty() {
+                                if classes.root(a) != res_root && classes.merge(a, res_root) {
+                                    new_merges.push(classes.root(a));
+                                }
+                            } else {
+                                match seen_error_views.entry((labels, res_root)) {
+                                    std::collections::btree_map::Entry::Vacant(slot) => {
+                                        slot.insert(a);
                                     }
-                                    | Term::NormalForm {
-                                        arguments: left, ..
-                                    },
-                                    Term::Nominal {
-                                        arguments: right, ..
-                                    }
-                                    | Term::NormalForm {
-                                        arguments: right, ..
-                                    },
-                                ) = (ta, tb)
-                                {
-                                    for (left, right) in left.iter().zip(right) {
-                                        if value_indices::distinct(left, right, &mut self.steps)? {
-                                            return Ok(None);
+                                    std::collections::btree_map::Entry::Occupied(slot) => {
+                                        let prev = *slot.get();
+                                        if classes.root(a) != classes.root(prev)
+                                            && classes.merge(a, prev)
+                                        {
+                                            new_merges.push(classes.root(a));
                                         }
                                     }
                                 }
-                                for (&ca, &cb) in
-                                    self.terms.children[a].iter().zip(&self.terms.children[b])
+                            }
+                        }
+                    }
+                }
+                if !self.terms.computations.is_empty() {
+                    for &a in &self.terms.computations {
+                        self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                        if let Some((ops, res_root)) = self.computation_view(a, classes)?
+                            && ops.is_empty()
+                            && classes.root(a) != res_root
+                            && classes.merge(a, res_root)
+                        {
+                            new_merges.push(classes.root(a));
+                        }
+                    }
+                    if self.terms.computations.len() >= 2 {
+                        for i in 0..self.terms.computations.len() {
+                            let b = self.terms.computations[i];
+                            for &a in &self.terms.computations[(i + 1)..] {
+                                if classes.root(a) == classes.root(b) {
+                                    continue;
+                                }
+                                self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                                if self.computation_congruent(a, b, classes, assignment)?
+                                    && classes.merge(a, b)
                                 {
-                                    changed |= classes.merge(ca, cb);
+                                    new_merges.push(classes.root(a));
                                 }
                             }
                         }
                     }
-                } else if let (Some((ha, domain_a, elements_a)), Some((hb, domain_b, elements_b))) = (
-                    tuple_normal_elements(self.context, ta),
-                    tuple_normal_elements(self.context, tb),
-                ) && ha == hb
-                    && matches!(
-                        (self.terms.ids.get(domain_a), self.terms.ids.get(domain_b)),
-                        (Some(&da), Some(&db)) if classes.root(da) == classes.root(db)
-                    )
-                    && elements_a.len() == elements_b.len()
-                    && elements_a.iter().zip(elements_b).all(|(ea, eb)| {
-                        matches!(
-                            (self.terms.ids.get(ea), self.terms.ids.get(eb)),
-                            (Some(&ca), Some(&cb)) if classes.root(ca) == classes.root(cb)
-                        )
-                    })
-                {
-                    changed |= classes.merge(a, b);
-                } else if same_congruent_head(ta, tb, self.context)
-                    && self.terms.children[a]
-                        .iter()
-                        .zip(&self.terms.children[b])
-                        .all(|(&a, &b)| classes.root(a) == classes.root(b))
-                {
-                    changed |= classes.merge(a, b);
-                } else if self.error_result_congruent(a, b, &classes)? {
-                    changed |= classes.merge(a, b);
-                } else if self.computation_congruent(a, b, &classes, assignment)? {
-                    changed |= classes.merge(a, b);
+                }
+                if !dirty_roots.is_empty() {
+                    for &id in &self.terms.field_types {
+                        if let Term::FieldType { subject, field } = &self.terms.nodes[id] {
+                            let subj_root = classes.root(self.terms.ids[subject]);
+                            let field_root = classes.root(self.terms.ids[field]);
+                            for ty_id in classes.ordered_members(subj_root, &mut self.steps)? {
+                                for f_id in classes.ordered_members(field_root, &mut self.steps)? {
+                                    if let Term::Symbol(name) = &self.terms.nodes[f_id]
+                                        && let Some(resolved) = has_field::resolve_field_type(
+                                            &self.context.theory,
+                                            &self.terms.nodes[ty_id],
+                                            name.as_ref(),
+                                        )
+                                        && let Some(&resolved_id) = self.terms.ids.get(&resolved)
+                                        && classes.merge(id, resolved_id)
+                                    {
+                                        new_merges.push(classes.root(id));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for &id in &self.terms.tuple_appends {
+                        if let Term::TupleAppend { tuple, element } = &self.terms.nodes[id] {
+                            let tuple_root = classes.root(self.terms.ids[tuple]);
+                            for tup_id in classes.ordered_members(tuple_root, &mut self.steps)? {
+                                let candidate = match &self.terms.nodes[tup_id] {
+                                    Term::Primitive(Primitive::Void) | Term::Unit => {
+                                        Some(Term::Tuple(vec![(**element).clone()]))
+                                    }
+                                    Term::Tuple(items) => {
+                                        let mut next = items.clone();
+                                        next.push((**element).clone());
+                                        Some(Term::Tuple(next))
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(candidate) = candidate
+                                    && let Some(&cand_id) = self.terms.ids.get(&candidate)
+                                    && classes.merge(id, cand_id)
+                                {
+                                    new_merges.push(classes.root(id));
+                                }
+                            }
+                        }
+                    }
+                }
+                dirty_roots.clear();
+                for root in new_merges.drain(..) {
+                    let r = classes.root(root);
+                    dirty_roots.insert(r);
+                    all_merged_roots.insert(r);
+                    any_merged = true;
                 }
             }
-            for id in 0..self.terms.nodes.len() {
-                match &self.terms.nodes[id] {
-                    Term::FieldType { subject, field } => {
+            if any_merged && self.has_structural_type_cycle_from(classes, &all_merged_roots)? {
+                return Ok(None);
+            }
+        } else {
+            for (atom, value) in self.atoms.iter().zip(assignment) {
+                if let Atom::TypeEqual(atom) = atom {
+                    if *value == Some(true) {
+                        classes.merge(self.terms.ids[&atom.0], self.terms.ids[&atom.1]);
+                    }
+                }
+            }
+            let n = self.terms.nodes.len();
+            let mut congruent_nodes = Vec::new();
+            for id in 0..n {
+                if !self.terms.children[id].is_empty()
+                    && let Some(tag) = congruence_tag(&self.terms.nodes[id], self.context)
+                {
+                    congruent_nodes.push((tag, id));
+                }
+            }
+            let mut class_head = vec![usize::MAX; n];
+            let mut class_next = vec![usize::MAX; n];
+            let mut multi_roots = Vec::new();
+            let mut class_members = Vec::new();
+            let mut sig_entries: Vec<(u8, ChildRoots, usize)> =
+                Vec::with_capacity(congruent_nodes.len());
+            let mut merged_roots = Vec::new();
+            loop {
+                let mut changed = false;
+                class_head.fill(usize::MAX);
+                multi_roots.clear();
+                for id in 0..n {
+                    self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                    let r = classes.root(id);
+                    let prev = class_head[r];
+                    if prev != usize::MAX && class_next[prev] == usize::MAX {
+                        multi_roots.push(r);
+                    }
+                    class_next[id] = prev;
+                    class_head[r] = id;
+                }
+                for &root in &multi_roots {
+                    class_members.clear();
+                    let mut cur = class_head[root];
+                    while cur != usize::MAX {
+                        class_members.push(cur);
+                        cur = class_next[cur];
+                    }
+                    class_members.reverse();
+                    for i in 0..class_members.len() {
+                        let b = class_members[i];
+                        for &a in &class_members[(i + 1)..] {
+                            merged_roots.clear();
+                            if !self.check_same_class_pair(
+                                a,
+                                b,
+                                assignment,
+                                classes,
+                                &mut merged_roots,
+                            )? {
+                                return Ok(None);
+                            }
+                            if !merged_roots.is_empty() {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if tuple_normals.len() >= 2 {
+                    for i in 0..tuple_normals.len() {
+                        let b = tuple_normals[i];
+                        for &a in &tuple_normals[(i + 1)..] {
+                            if classes.root(a) == classes.root(b) {
+                                continue;
+                            }
+                            self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                            let (ta, tb) = (&self.terms.nodes[a], &self.terms.nodes[b]);
+                            if let (
+                                Some((ha, domain_a, elements_a)),
+                                Some((hb, domain_b, elements_b)),
+                            ) = (
+                                tuple_normal_elements(self.context, ta),
+                                tuple_normal_elements(self.context, tb),
+                            ) && ha == hb
+                                && matches!(
+                                    (self.terms.ids.get(domain_a), self.terms.ids.get(domain_b)),
+                                    (Some(&da), Some(&db)) if classes.root(da) == classes.root(db)
+                                )
+                                && elements_a.len() == elements_b.len()
+                                && elements_a.iter().zip(elements_b).all(|(ea, eb)| {
+                                    matches!(
+                                        (self.terms.ids.get(ea), self.terms.ids.get(eb)),
+                                        (Some(&ca), Some(&cb)) if classes.root(ca) == classes.root(cb)
+                                    )
+                                })
+                            {
+                                changed |= classes.merge(a, b);
+                            }
+                        }
+                    }
+                }
+                if congruent_nodes.len() >= 2 {
+                    sig_entries.clear();
+                    for &(tag, id) in &congruent_nodes {
+                        self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                        sig_entries.push((
+                            tag,
+                            ChildRoots::from_children(&self.terms.children[id], classes),
+                            id,
+                        ));
+                    }
+                    sig_entries.sort_unstable();
+                    let mut run_start = 0;
+                    while run_start < sig_entries.len() {
+                        let mut run_end = run_start + 1;
+                        while run_end < sig_entries.len()
+                            && sig_entries[run_end].0 == sig_entries[run_start].0
+                            && sig_entries[run_end].1 == sig_entries[run_start].1
+                        {
+                            run_end += 1;
+                        }
+                        if run_end - run_start >= 2 {
+                            for i in run_start..run_end {
+                                let b = sig_entries[i].2;
+                                for entry in &sig_entries[(i + 1)..run_end] {
+                                    let a = entry.2;
+                                    if classes.root(a) == classes.root(b) {
+                                        continue;
+                                    }
+                                    self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                                    if same_congruent_head(
+                                        &self.terms.nodes[a],
+                                        &self.terms.nodes[b],
+                                        self.context,
+                                    ) {
+                                        changed |= classes.merge(a, b);
+                                    }
+                                }
+                            }
+                        }
+                        run_start = run_end;
+                    }
+                }
+                if !self.terms.error_results.is_empty() {
+                    let mut seen_error_views: BTreeMap<(BTreeSet<usize>, usize), usize> =
+                        BTreeMap::new();
+                    for &a in &self.terms.error_results {
+                        self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                        if let Some((labels, res_root)) = self.error_result_view(a, classes)? {
+                            if labels.is_empty() {
+                                if classes.root(a) != res_root {
+                                    changed |= classes.merge(a, res_root);
+                                }
+                            } else {
+                                match seen_error_views.entry((labels, res_root)) {
+                                    std::collections::btree_map::Entry::Vacant(slot) => {
+                                        slot.insert(a);
+                                    }
+                                    std::collections::btree_map::Entry::Occupied(slot) => {
+                                        let prev = *slot.get();
+                                        if classes.root(a) != classes.root(prev) {
+                                            changed |= classes.merge(a, prev);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !self.terms.computations.is_empty() {
+                    for &a in &self.terms.computations {
+                        self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                        if let Some((ops, res_root)) = self.computation_view(a, classes)?
+                            && ops.is_empty()
+                            && classes.root(a) != res_root
+                        {
+                            changed |= classes.merge(a, res_root);
+                        }
+                    }
+                    if self.terms.computations.len() >= 2 {
+                        for i in 0..self.terms.computations.len() {
+                            let b = self.terms.computations[i];
+                            for &a in &self.terms.computations[(i + 1)..] {
+                                if classes.root(a) == classes.root(b) {
+                                    continue;
+                                }
+                                self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                                if self.computation_congruent(a, b, classes, assignment)? {
+                                    changed |= classes.merge(a, b);
+                                }
+                            }
+                        }
+                    }
+                }
+                for &id in &self.terms.field_types {
+                    if let Term::FieldType { subject, field } = &self.terms.nodes[id] {
                         let subj_root = classes.root(self.terms.ids[subject]);
                         let field_root = classes.root(self.terms.ids[field]);
                         for ty_id in classes.ordered_members(subj_root, &mut self.steps)? {
@@ -3257,7 +3841,9 @@ impl Search<'_> {
                             }
                         }
                     }
-                    Term::TupleAppend { tuple, element } => {
+                }
+                for &id in &self.terms.tuple_appends {
+                    if let Term::TupleAppend { tuple, element } = &self.terms.nodes[id] {
                         let tuple_root = classes.root(self.terms.ids[tuple]);
                         for tup_id in classes.ordered_members(tuple_root, &mut self.steps)? {
                             let candidate = match &self.terms.nodes[tup_id] {
@@ -3278,18 +3864,14 @@ impl Search<'_> {
                             }
                         }
                     }
-                    _ => {}
+                }
+                if !changed {
+                    break;
                 }
             }
-            if !changed {
-                break;
+            if !multi_roots.is_empty() && self.has_structural_type_cycle(classes)? {
+                return Ok(None);
             }
-            if let Some(agenda) = &mut agenda {
-                agenda.refresh(classes, &mut self.steps)?;
-            }
-        }
-        if self.has_structural_type_cycle(classes)? {
-            return Ok(None);
         }
         for (atom, value) in self.atoms.iter().zip(assignment) {
             if let Atom::TypeEqual(atom) = atom {
@@ -3550,6 +4132,66 @@ impl Search<'_> {
 
     /// Reject finite-tree occurs cycles (e.g. `R == *R` or `A == *B /\ B == *A`)
     /// among `Sort::Type` equivalence-class roots using a metered iterative DFS.
+    /// Incremental acyclicity check starting only from newly merged roots:
+    /// if the previous equivalence graph was acyclic, any newly formed cycle
+    /// must pass through at least one root in `seeds`.
+    fn has_structural_type_cycle_from(
+        &mut self,
+        classes: &Classes,
+        seeds: &BTreeSet<usize>,
+    ) -> Result<bool, UnknownReason> {
+        let mut state: BTreeMap<usize, u8> = BTreeMap::new();
+        let mut outgoing_cache: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        for &seed in seeds {
+            let start = classes.root(seed);
+            if state.get(&start).copied().unwrap_or(0) != 0 {
+                continue;
+            }
+            state.insert(start, 1);
+            stack.push((start, 0));
+            while let Some((node, edge_index)) = stack.last_mut() {
+                let node = *node;
+                if !outgoing_cache.contains_key(&node) {
+                    let members = classes.ordered_members(node, &mut self.steps)?;
+                    let mut edges = Vec::new();
+                    for member in members {
+                        for &child in strict_structural_children(self.context, self.terms, member) {
+                            self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                            if self.terms.nodes[child].sort() != Sort::Type {
+                                continue;
+                            }
+                            let to = classes.root(child);
+                            if to == node {
+                                return Ok(true);
+                            }
+                            edges.push(to);
+                        }
+                    }
+                    outgoing_cache.insert(node, edges);
+                }
+                let edges = &outgoing_cache[&node];
+                if *edge_index < edges.len() {
+                    let next = edges[*edge_index];
+                    *edge_index += 1;
+                    self.tick().map_err(|()| UnknownReason::BudgetExhausted)?;
+                    match state.get(&next).copied().unwrap_or(0) {
+                        1 => return Ok(true),
+                        0 => {
+                            state.insert(next, 1);
+                            stack.push((next, 0));
+                        }
+                        _ => {}
+                    }
+                } else {
+                    state.insert(node, 2);
+                    stack.pop();
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn has_structural_type_cycle(&mut self, classes: &Classes) -> Result<bool, UnknownReason> {
         let count = self.terms.nodes.len();
         let mut outgoing: Vec<Vec<usize>> = Vec::new();
@@ -4430,7 +5072,7 @@ impl fmt::Display for Outcome {
             Self::Entailed(proof) => proof.fmt(f),
             Self::NotEntailed(witness) => {
                 f.write_str("(not-entailed (assumptions")?;
-                for fact in &witness.assumptions {
+                for fact in witness.assumptions.iter() {
                     write!(f, " {fact}")?;
                 }
                 f.write_str(") (bindings")?;
@@ -4500,7 +5142,7 @@ impl fmt::Display for Proof {
         let proof = self;
 
         f.write_str("(entailed (assumptions")?;
-        for fact in &proof.assumptions {
+        for fact in proof.assumptions.iter() {
             write!(f, " {fact}")?;
         }
         write!(f, ") (goal {}) {}", proof.goal, proof.constructors)?;
