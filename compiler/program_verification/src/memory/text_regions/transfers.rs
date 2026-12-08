@@ -171,7 +171,12 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             if !self.type_may_hold_text_or_callable(&expr.ty)? {
                 return Ok(Some(Regions::new()));
             }
-            return Err("text descriptor pointer target is unknown".into());
+            return Err(self.unknown_descriptor_target_error(
+                "pointer_field",
+                Some(expr.source),
+                Some(&expr.ty),
+                &format!("pointer_ty={}, index={index}", pointer.ty),
+            ));
         };
         for (root, mut path) in std::mem::take(target) {
             charge(self.fuel, path.len().saturating_add(1))?;
@@ -204,7 +209,12 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             if !self.type_may_hold_text_or_callable(&expr.ty)? {
                 return Ok(Some(Regions::new()));
             }
-            return Err("text descriptor pointer target is unknown".into());
+            return Err(self.unknown_descriptor_target_error(
+                "read_pointer",
+                Some(expr.source),
+                Some(&expr.ty),
+                &format!("pointer_ty={}", pointer.ty),
+            ));
         };
         let mut result = None;
         for (root, path) in targets {
@@ -255,7 +265,17 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             {
                 return Ok(empty);
             }
-            return Err("text descriptor pointer target is unknown".into());
+            return Err(self.unknown_descriptor_target_error(
+                "write_pointer",
+                Some(expr.source),
+                Some(&value.ty),
+                &format!(
+                    "text_n={}, code_n={}, places_n={}",
+                    value_regions.text.len(),
+                    value_regions.code.len(),
+                    value_regions.places.len()
+                ),
+            ));
         };
         for (root, path) in targets {
             if let DescriptorRoot::Local(id) = root {
@@ -1390,7 +1410,12 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             if !self.type_may_hold_text_or_callable(&expr.ty)? {
                 return Ok(Some(Regions::new()));
             }
-            return Err("text descriptor pointer target is unknown".into());
+            return Err(self.unknown_descriptor_target_error(
+                "ptr_read_intrinsic",
+                Some(expr.source),
+                Some(&expr.ty),
+                &format!("input0_ty={}", inputs[0].ty),
+            ));
         };
         let mut result = None;
         for (root, path) in targets {
@@ -1437,7 +1462,12 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             {
                 return Ok(Some(Regions::new()));
             }
-            return Err("text descriptor pointer target is unknown".into());
+            return Err(self.unknown_descriptor_target_error(
+                "ptr_write_intrinsic",
+                Some(inputs[0].source),
+                Some(&inputs[1].ty),
+                &format!("input0_ty={}", inputs[0].ty),
+            ));
         };
         for (root, path) in targets {
             if let DescriptorRoot::Local(id) = root {
@@ -1840,7 +1870,12 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             if !self.type_may_hold_text_or_callable(&expr.ty)? {
                 return Ok(Some(Regions::new()));
             }
-            return Err("text descriptor pointer target is unknown".into());
+            return Err(self.unknown_descriptor_target_error(
+                "field_ptr",
+                Some(expr.source),
+                Some(&expr.ty),
+                &format!("pointer_ty={}", pointer.ty),
+            ));
         };
         let Term::Pointer(pointee) = strip_computation(&pointer.ty) else {
             if !self.type_may_hold_text_or_callable(&expr.ty)? {
@@ -2007,7 +2042,12 @@ impl Query<'_, '_, '_, '_, '_, '_> {
             if !self.type_may_hold_text_or_callable(&expr.ty)? {
                 return Ok(Some(Regions::new()));
             }
-            return Err("text descriptor pointer target is unknown".into());
+            return Err(self.unknown_descriptor_target_error(
+                "variant_field_ptr",
+                Some(expr.source),
+                Some(&expr.ty),
+                &format!("pointer_ty={}", pointer.ty),
+            ));
         };
         let const_v = resolve_constant_usize(variant, locals);
         let const_f = resolve_constant_usize(field, locals);

@@ -614,7 +614,7 @@ pub struct Budget {
 
 impl Budget {
     /// Default VM action allowance, shared with the public comptime command.
-    pub const DEFAULT_STEPS: u64 = 500_000_000;
+    pub const DEFAULT_STEPS: u64 = 5_000_000_000;
 }
 
 impl Default for Budget {

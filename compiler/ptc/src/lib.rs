@@ -450,7 +450,7 @@ pub struct Budget {
 impl Default for Budget {
     fn default() -> Self {
         Self {
-            steps: 1_000_000,
+            steps: 10_000_000,
             max_depth: 128,
         }
     }
