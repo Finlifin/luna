@@ -8,10 +8,12 @@ use fast_num.{
     parse_i32_raw,
     parse_i64_fast_inline,
     parse_i64_raw,
+    parse_u32_fast_inline,
     parse_u32_raw,
     parse_u64_fast_inline,
     parse_u64_raw,
     str_raw_addr,
+    write_f64_finite_raw,
     write_f64_raw,
     write_i32_raw,
     write_i64_raw,
@@ -37,6 +39,7 @@ use writer.{
     sink_write_u32,
     sink_write_u64,
     sink_write_word_u64,
+    swar_escape_mask,
 }
 
 {-
@@ -59,6 +62,15 @@ pub trait JsonEncode {
 
     fn is_json_null(*self) -> bool {
         false
+    }
+
+    {-
+        Zero-`sret` fixed-budget raw scalar writer into `p` (caller ensures >= 32B
+        spare): returns `1..=32` bytes written, `0usize` if the type needs general
+        `encode_json`, or `usize_max()` on invalid value (e.g. non-finite float).
+    -}
+    unsafe fn try_encode_raw_unchecked(*self, _p: usize) -> usize {
+        0usize
     }
 }
 
@@ -97,6 +109,7 @@ where
     requires not Type.predicates.is_pointer(T),
     requires T :- Serialize<.json>,
 {
+    ^attrs.compilation.inline_always
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void
     where
         W :- ByteWriter,
@@ -187,6 +200,12 @@ impl JsonEncode for void {
     fn is_json_null(*self) -> bool {
         true
     }
+
+    ^attrs.compilation.inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
+        builtin.mem.raw_write_unaligned<u32>(p, 0x6C6C756Eu32);
+        4usize
+    }
 }
 
 impl JsonEncode for bool {
@@ -200,6 +219,17 @@ impl JsonEncode for bool {
             sink_write_word_u64(out, 0x65736C6166u64, 5usize)!;
         }
     }
+
+    ^attrs.compilation.inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
+        if self.* {
+            builtin.mem.raw_write_unaligned<u32>(p, 0x65757274u32);
+            4usize
+        } else {
+            builtin.mem.raw_write_unaligned<u64>(p, 0x65736C6166u64);
+            5usize
+        }
+    }
 }
 
 impl JsonEncode for i8 {
@@ -208,6 +238,11 @@ impl JsonEncode for i8 {
         W :- ByteWriter,
     {
         sink_write_i32(out, self.*.as(i32))!;
+    }
+
+    ^attrs.compilation.inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
+        write_i32_raw(p, self.*.as(i32))
     }
 }
 
@@ -218,6 +253,11 @@ impl JsonEncode for i16 {
     {
         sink_write_i32(out, self.*.as(i32))!;
     }
+
+    ^attrs.compilation.inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
+        write_i32_raw(p, self.*.as(i32))
+    }
 }
 
 impl JsonEncode for i32 {
@@ -226,6 +266,11 @@ impl JsonEncode for i32 {
         W :- ByteWriter,
     {
         sink_write_i32(out, self.*)!;
+    }
+
+    ^attrs.compilation.inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
+        write_i32_raw(p, self.*)
     }
 }
 
@@ -236,6 +281,11 @@ impl JsonEncode for i64 {
     {
         sink_write_i64(out, self.*)!;
     }
+
+    ^attrs.compilation.inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
+        write_i64_raw(p, self.*)
+    }
 }
 
 impl JsonEncode for isize {
@@ -244,6 +294,11 @@ impl JsonEncode for isize {
         W :- ByteWriter,
     {
         sink_write_i64(out, self.*.as(i64))!;
+    }
+
+    ^attrs.compilation.inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
+        write_i64_raw(p, self.*.as(i64))
     }
 }
 
@@ -254,6 +309,11 @@ impl JsonEncode for u8 {
     {
         sink_write_u32(out, self.*.as(u32))!;
     }
+
+    ^attrs.compilation.inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
+        write_u32_raw(p, self.*.as(u32))
+    }
 }
 
 impl JsonEncode for u16 {
@@ -262,6 +322,11 @@ impl JsonEncode for u16 {
         W :- ByteWriter,
     {
         sink_write_u32(out, self.*.as(u32))!;
+    }
+
+    ^attrs.compilation.inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
+        write_u32_raw(p, self.*.as(u32))
     }
 }
 
@@ -272,6 +337,11 @@ impl JsonEncode for u32 {
     {
         sink_write_u32(out, self.*)!;
     }
+
+    ^attrs.compilation.inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
+        write_u32_raw(p, self.*)
+    }
 }
 
 impl JsonEncode for u64 {
@@ -281,6 +351,11 @@ impl JsonEncode for u64 {
     {
         sink_write_u64(out, self.*)!;
     }
+
+    ^attrs.compilation.inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
+        write_u64_raw(p, self.*)
+    }
 }
 
 impl JsonEncode for usize {
@@ -289,6 +364,11 @@ impl JsonEncode for usize {
         W :- ByteWriter,
     {
         sink_write_u64(out, self.*.as(u64))!;
+    }
+
+    ^attrs.compilation.inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
+        write_u64_raw(p, self.*.as(u64))
     }
 }
 
@@ -303,6 +383,12 @@ impl JsonEncode for f32 {
         }
         sink_write_f64(out, v)!;
     }
+
+    ^attrs.compilation.inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
+        let n = write_f64_finite_raw(p, self.*.as(f64));
+        if n == 0usize { builtin.mem.usize_max() } else { n }
+    }
 }
 
 impl JsonEncode for f64 {
@@ -314,6 +400,12 @@ impl JsonEncode for f64 {
             return error SerializeErr.InvalidValue;
         }
         sink_write_f64(out, self.*)!;
+    }
+
+    ^attrs.compilation.inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
+        let n = write_f64_finite_raw(p, self.*);
+        if n == 0usize { builtin.mem.usize_max() } else { n }
     }
 }
 
@@ -576,6 +668,34 @@ where
                 return true;
             }
         },
+        Type.predicates.eq(T, f64) => {
+            let dst0 = sink_ensure_spare(out, len.wrapping_mul(26usize).wrapping_add(8usize))!;
+            if dst0 != 0usize {
+                unsafe {
+                    var p = dst0;
+                    builtin.mem.raw_write<u8>(p, 91u8);
+                    p = p.wrapping_add(1usize);
+                    var i: usize = 0usize;
+                    while i < len {
+                        if i > 0usize {
+                            builtin.mem.raw_write<u8>(p, 44u8);
+                            p = p.wrapping_add(1usize);
+                        }
+                        let v = builtin.mem.raw_read<f64>(base.wrapping_add(i.wrapping_shl(3u32)));
+                        let n_sc = write_f64_finite_raw(p, v);
+                        if n_sc == 0usize {
+                            return error SerializeErr.InvalidValue;
+                        }
+                        p = p.wrapping_add(n_sc);
+                        i = i.wrapping_add(1usize);
+                    }
+                    builtin.mem.raw_write<u8>(p, 93u8);
+                    p = p.wrapping_add(1usize);
+                    sink_advance(out, p.wrapping_sub(dst0));
+                }
+                return true;
+            }
+        },
         else => {},
     }
     false
@@ -630,11 +750,11 @@ where
         }
         sink_write_byte(out, 91u8)!;
         let base = self.as_addr();
-        let first_ptr = unsafe { builtin.mem.raw_ptr<T>(base) };
-        first_ptr.encode_json(out)!;
-        var i: usize = 1usize;
+        var i: usize = 0usize;
         while i < len {
-            sink_write_byte(out, 44u8)!;
+            if i != 0usize {
+                sink_write_byte(out, 44u8)!;
+            }
             let elem_ptr = unsafe { builtin.mem.raw_ptr<T>(base.wrapping_add(i.wrapping_mul(stride))) };
             elem_ptr.encode_json(out)!;
             i = i.wrapping_add(1usize);
@@ -783,13 +903,7 @@ impl JsonDecode for u32 {
     }
 
     fn try_decode_inline(p: usize, e: usize, out_addr: usize) -> usize {
-        var v: u64 = 0u64;
-        let next_p = unsafe { parse_u64_fast_inline(p, e, v.ref) };
-        if next_p != 0usize and v <= 4294967295u64 {
-            unsafe { builtin.mem.raw_write<u32>(out_addr, v'bitvec[0..32].as(u32)); }
-            return next_p;
-        }
-        0usize
+        unsafe { parse_u32_fast_inline(p, e, builtin.mem.raw_ptr<u32>(out_addr)) }
     }
 }
 
@@ -858,6 +972,11 @@ impl JsonDecode for char {
     }
 }
 
+^attrs.compilation.cold
+fn abort_oom_cold() -> NoReturn {
+    builtin.control.runtime_abort()
+}
+
 fn try_decode_string_inline_alloc(p: usize, e: usize, out_addr: usize) -> usize
 where
     A: Type,
@@ -890,7 +1009,7 @@ where
         v! => v,
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
-                builtin.control.runtime_abort()
+                abort_oom_cold()
             } else {
                 return 0usize;
             }
@@ -1341,6 +1460,67 @@ where
     items
 }
 
+^attrs.compilation.inline_always
+unsafe fn decode_int_array_u32_elems(base: usize, dst_in: usize, rem_in: u64, m_minus: u64) {
+    var dst = dst_in;
+    var rem = rem_in;
+    var start: usize = 0usize;
+    while rem != 0u64 {
+        let delim: usize = inline if simd.x86.has_bmi1() {
+            simd.x86.tzcnt64(rem)'bitvec[0..32].as(u32).as(usize)
+        } else {
+            rem.trailing_zeros().as(usize)
+        };
+        rem = inline if simd.x86.has_bmi1() {
+            simd.x86.blsr64(rem)
+        } else {
+            builtin.math.bit_and(rem, rem.wrapping_sub(1u64))
+        };
+        let is_neg = builtin.math.bit_and(m_minus.wrapping_shr(start'bitvec[0..32].as(u32)), 1u64) != 0u64;
+        let dstart = start.wrapping_add(if is_neg { 1usize } else { 0usize });
+        let nd = delim.wrapping_sub(dstart)'bitvec[0..32].as(u32);
+        let w32 = builtin.mem.raw_read_unaligned<u32>(base.wrapping_add(dstart));
+        let sub32 = builtin.math.bit_xor(w32, 0x30303030u32).wrapping_shl(32u32.wrapping_sub(nd.wrapping_shl(3u32)));
+        let u0 = builtin.math.bit_and(sub32.wrapping_mul(2561u32).wrapping_shr(8u32), 0x00FF00FFu32);
+        let acc = u0.wrapping_mul(6553601u32).wrapping_shr(16u32).as(u64);
+        let v: i64 = if is_neg { 0u64.wrapping_sub(acc)'bitvec.as(i64) } else { acc'bitvec.as(i64) };
+        builtin.mem.raw_write<i64>(dst, v);
+        dst = dst.wrapping_add(8usize);
+        start = delim.wrapping_add(1usize);
+    }
+}
+
+^attrs.compilation.cold
+unsafe fn decode_int_array_u64_elems(base: usize, dst_in: usize, rem_in: u64, m_minus: u64) {
+    var dst = dst_in;
+    var rem = rem_in;
+    var start: usize = 0usize;
+    while rem != 0u64 {
+        let delim: usize = inline if simd.x86.has_bmi1() {
+            simd.x86.tzcnt64(rem)'bitvec[0..32].as(u32).as(usize)
+        } else {
+            rem.trailing_zeros().as(usize)
+        };
+        rem = inline if simd.x86.has_bmi1() {
+            simd.x86.blsr64(rem)
+        } else {
+            builtin.math.bit_and(rem, rem.wrapping_sub(1u64))
+        };
+        let is_neg = builtin.math.bit_and(m_minus.wrapping_shr(start'bitvec[0..32].as(u32)), 1u64) != 0u64;
+        let dstart = start.wrapping_add(if is_neg { 1usize } else { 0usize });
+        let nd = delim.wrapping_sub(dstart)'bitvec[0..32].as(u32);
+        let w64 = builtin.mem.raw_read_unaligned<u64>(base.wrapping_add(dstart));
+        let sub64 = builtin.math.bit_xor(w64, 0x3030303030303030u64).wrapping_shl(64u32.wrapping_sub(nd.wrapping_shl(3u32)));
+        let u0 = builtin.math.bit_and(sub64.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
+        let u1 = builtin.math.bit_and(u0.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
+        let acc = u1.wrapping_mul(42949672960001u64).wrapping_shr(32u32);
+        let v: i64 = if is_neg { 0u64.wrapping_sub(acc)'bitvec.as(i64) } else { acc'bitvec.as(i64) };
+        builtin.mem.raw_write<i64>(dst, v);
+        dst = dst.wrapping_add(8usize);
+        start = delim.wrapping_add(1usize);
+    }
+}
+
 fn try_decode_vec_i64_inline_alloc(p0: usize, e: usize, out_addr: usize) -> usize
 where
     A: Type,
@@ -1368,64 +1548,17 @@ where
             vec! => vec,
             error _ => {
                 inline if Id<alloc> == Id<DefaultAllocator.default> {
-                    builtin.control.runtime_abort()
+                    abort_oom_cold()
                 } else {
                     return 0usize;
                 }
             },
         };
-        var dst = exact.ref.as_addr();
-        var rem = m_delim;
-        var start: usize = 0usize;
+        let dst = exact.ref.as_addr();
         if builtin.math.bit_and(scan, 256u64) != 0u64 {
-            while rem != 0u64 {
-                let delim: usize = inline if simd.x86.has_bmi1() {
-                    unsafe { simd.x86.tzcnt64(rem)'bitvec[0..32].as(u32).as(usize) }
-                } else {
-                    rem.trailing_zeros().as(usize)
-                };
-                rem = inline if simd.x86.has_bmi1() {
-                    unsafe { simd.x86.blsr64(rem) }
-                } else {
-                    builtin.math.bit_and(rem, rem.wrapping_sub(1u64))
-                };
-                let is_neg = builtin.math.bit_and(m_minus.wrapping_shr(start'bitvec[0..32].as(u32)), 1u64) != 0u64;
-                let dstart = start.wrapping_add(if is_neg { 1usize } else { 0usize });
-                let nd = delim.wrapping_sub(dstart)'bitvec[0..32].as(u32);
-                let w32 = unsafe { builtin.mem.raw_read_unaligned<u32>(base.wrapping_add(dstart)) };
-                let sub32 = builtin.math.bit_xor(w32, 0x30303030u32).wrapping_shl(32u32.wrapping_sub(nd.wrapping_shl(3u32)));
-                let u0 = builtin.math.bit_and(sub32.wrapping_mul(2561u32).wrapping_shr(8u32), 0x00FF00FFu32);
-                let acc = u0.wrapping_mul(6553601u32).wrapping_shr(16u32).as(u64);
-                let v: i64 = if is_neg { 0u64.wrapping_sub(acc)'bitvec.as(i64) } else { acc'bitvec.as(i64) };
-                unsafe { builtin.mem.raw_write<i64>(dst, v); }
-                dst = dst.wrapping_add(8usize);
-                start = delim.wrapping_add(1usize);
-            }
+            unsafe { decode_int_array_u32_elems(base, dst, m_delim, m_minus); }
         } else {
-            while rem != 0u64 {
-                let delim: usize = inline if simd.x86.has_bmi1() {
-                    unsafe { simd.x86.tzcnt64(rem)'bitvec[0..32].as(u32).as(usize) }
-                } else {
-                    rem.trailing_zeros().as(usize)
-                };
-                rem = inline if simd.x86.has_bmi1() {
-                    unsafe { simd.x86.blsr64(rem) }
-                } else {
-                    builtin.math.bit_and(rem, rem.wrapping_sub(1u64))
-                };
-                let is_neg = builtin.math.bit_and(m_minus.wrapping_shr(start'bitvec[0..32].as(u32)), 1u64) != 0u64;
-                let dstart = start.wrapping_add(if is_neg { 1usize } else { 0usize });
-                let nd = delim.wrapping_sub(dstart)'bitvec[0..32].as(u32);
-                let w64 = unsafe { builtin.mem.raw_read_unaligned<u64>(base.wrapping_add(dstart)) };
-                let sub64 = builtin.math.bit_xor(w64, 0x3030303030303030u64).wrapping_shl(64u32.wrapping_sub(nd.wrapping_shl(3u32)));
-                let u0 = builtin.math.bit_and(sub64.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
-                let u1 = builtin.math.bit_and(u0.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
-                let acc = u1.wrapping_mul(42949672960001u64).wrapping_shr(32u32);
-                let v: i64 = if is_neg { 0u64.wrapping_sub(acc)'bitvec.as(i64) } else { acc'bitvec.as(i64) };
-                unsafe { builtin.mem.raw_write<i64>(dst, v); }
-                dst = dst.wrapping_add(8usize);
-                start = delim.wrapping_add(1usize);
-            }
+            unsafe { decode_int_array_u64_elems(base, dst, m_delim, m_minus); }
         }
         unsafe {
             exact.ref.set_len(count);

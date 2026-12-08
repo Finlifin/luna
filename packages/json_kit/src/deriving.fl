@@ -1,7 +1,7 @@
 use builtin.fmt.ByteWriter;
 use codec.{JsonDecode, JsonEncode}
 use dom.write_escaped_json_str;
-use fast_num.{str_raw_addr, write_f64_raw, write_i32_raw, write_i64_raw, write_u32_raw, write_u64_raw}
+use fast_num.{str_raw_addr, write_f64_finite_raw, write_f64_raw, write_i32_raw, write_i64_raw, write_u32_raw, write_u64_raw}
 use meta;
 use reader.{
     JsonCursorAlloc,
@@ -315,10 +315,6 @@ pub pure comptime fn struct_can_swar_fast(
     true
 }
 
--- ============================================================================
--- Unchecked raw-buffer scalar writer for fixed-budget struct fast path
--- ============================================================================
-
 pub fn try_encode_fixed_scalar(
     fp: *T,
     p_ref: *usize,
@@ -328,19 +324,19 @@ where
 {
     inline when {
         Type.predicates.eq(T, f64) => {
-            let v = unsafe { builtin.mem.ptr_cast<T, f64>(fp).* };
-            if not builtin.math.isfinite(v) {
+            let n = unsafe { write_f64_finite_raw(p_ref.*, builtin.mem.ptr_cast<T, f64>(fp).*) };
+            if n == 0usize {
                 return error SerializeErr.InvalidValue;
             }
-            p_ref.* = p_ref.*.wrapping_add(unsafe { write_f64_raw(p_ref.*, v) });
+            p_ref.* = p_ref.*.wrapping_add(n);
             true
         },
         Type.predicates.eq(T, f32) => {
-            let v = unsafe { builtin.mem.ptr_cast<T, f32>(fp).* }.as(f64);
-            if not builtin.math.isfinite(v) {
+            let n = unsafe { write_f64_finite_raw(p_ref.*, builtin.mem.ptr_cast<T, f32>(fp).*.as(f64)) };
+            if n == 0usize {
                 return error SerializeErr.InvalidValue;
             }
-            p_ref.* = p_ref.*.wrapping_add(unsafe { write_f64_raw(p_ref.*, v) });
+            p_ref.* = p_ref.*.wrapping_add(n);
             true
         },
         Type.predicates.eq(T, u64) => {
@@ -988,6 +984,7 @@ pub fn match_prefix_p3(
     true
 }
 
+^attrs.compilation.inline_always
 pub fn batch_key_p1_exact(p: usize, e: usize, word0: u64) -> usize {
     if e.wrapping_sub(p) < 8usize or unsafe { builtin.mem.raw_read_unaligned<u64>(p) } != word0 {
         return 0usize;
@@ -995,6 +992,7 @@ pub fn batch_key_p1_exact(p: usize, e: usize, word0: u64) -> usize {
     p.wrapping_add(8usize)
 }
 
+^attrs.compilation.inline_always
 pub fn batch_key_p1(p: usize, e: usize, word0: u64, mask0: u64, total_sz: usize) -> usize {
     if e.wrapping_sub(p) < 8usize
         or builtin.math.bit_and(unsafe { builtin.mem.raw_read_unaligned<u64>(p) }, mask0) != word0
@@ -1004,6 +1002,7 @@ pub fn batch_key_p1(p: usize, e: usize, word0: u64, mask0: u64, total_sz: usize)
     p.wrapping_add(total_sz)
 }
 
+^attrs.compilation.inline_always
 pub fn batch_key_p2(p: usize, e: usize, word0: u64, word1: u64, mask1: u64, total_sz: usize) -> usize {
     if e.wrapping_sub(p) < 16usize
         or unsafe { builtin.mem.raw_read_unaligned<u64>(p) } != word0
@@ -1014,6 +1013,7 @@ pub fn batch_key_p2(p: usize, e: usize, word0: u64, word1: u64, mask1: u64, tota
     p.wrapping_add(total_sz)
 }
 
+^attrs.compilation.inline_always
 pub fn batch_key_p3(
     p: usize,
     e: usize,
@@ -1368,6 +1368,7 @@ pub unsafe fn field_drop_in_place(out: *T) where T: Type {
     builtin.mem.drop_in_place<T>(out);
 }
 
+^attrs.compilation.cold
 pub fn begin_object_after_lbrace(reader: *JsonRawReader) -> !DeserializeErr ?RawKeySpan {
     reader.skip_ws();
     let p = reader.position();
@@ -1397,6 +1398,7 @@ pub struct EnumHeaderRaw {
 
 derive Clone, Copy, Eq for EnumHeaderRaw;
 
+^attrs.compilation.cold
 pub fn scan_adjacent_header_raw(
     reader: *JsonRawReader,
     tag_key: str,
@@ -1443,6 +1445,7 @@ pub fn scan_adjacent_header_raw(
     }
 }
 
+^attrs.compilation.cold
 pub fn scan_internal_header_raw(
     reader: *JsonRawReader,
     tag_key: str,
@@ -1480,6 +1483,7 @@ pub fn scan_internal_header_raw(
     }
 }
 
+^attrs.compilation.cold
 pub fn scan_external_header_raw(reader: *JsonRawReader) -> !DeserializeErr EnumHeaderRaw {
     var p = reader.position();
     let e = reader.end_addr();
@@ -1616,11 +1620,17 @@ pub derive fn without_allocation for Serialize<.json> {
                                     },
                                 }
                                 if sink_is_raw<W>() {
-                                    let is_fixed = try_encode_fixed_scalar(fp, p.ref)!;
-                                    if not is_fixed {
+                                    let n_sc = unsafe { fp.try_encode_raw_unchecked(p) };
+                                    if n_sc > 0usize {
+                                        if n_sc == builtin.mem.usize_max() {
+                                            return error SerializeErr.InvalidValue;
+                                        }
+                                        p = p.wrapping_add(n_sc);
+                                    } else {
                                         unsafe { sink_set_cur(writer, p); }
                                         fp.encode_json(writer)!;
-                                        p = sink_ensure_spare(writer, upfront_budget)!;
+                                        const rem_budget: usize = struct_max_fixed_budget_from(field_names, field_attrs, i + 1);
+                                        p = sink_ensure_spare(writer, rem_budget)!;
                                     }
                                 } else {
                                     fp.encode_json(writer)!;
