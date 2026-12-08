@@ -311,6 +311,7 @@ static ESC_CHAR_LUT: Array<u8, 128> = [
      0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,  0u8,
 ];
 
+^attrs.compilation.cold
 unsafe fn write_single_escape_raw(dst: usize, b: u8) -> usize {
     let lut = builtin.mem.ptr_addr(ESC_CHAR_LUT.ref);
     let esc = builtin.mem.raw_read<u8>(lut.wrapping_add(b.as(usize)));
@@ -331,6 +332,7 @@ unsafe fn write_single_escape_raw(dst: usize, b: u8) -> usize {
     UTF-8 bytes >= 0x80 are guaranteed untouched (`~w` clears bit 7).
     When nonzero, `cttz(mask) >> 3` is mathematically the exact first escape lane.
 -}
+^attrs.compilation.inline_always
 pub pure fn swar_escape_mask(w: u64) -> u64 {
     let inv_w = builtin.math.bit_xor(w, 0xFFFFFFFFFFFFFFFFu64);
     let lo_ctrl = builtin.math.bit_and(
@@ -417,6 +419,7 @@ pub unsafe fn find_byte_fast(src: usize, len: usize, needle: u8) -> usize {
     len
 }
 
+^attrs.compilation.cold
 unsafe fn write_quoted_escaped_simd_long(dst: usize, src: usize, len: usize) -> usize {
     builtin.mem.raw_write<u8>(dst, 34u8);
     let body_written = simd.bytes.write_escaped_copy_fast(dst.wrapping_add(1usize), src, len);
@@ -425,6 +428,7 @@ unsafe fn write_quoted_escaped_simd_long(dst: usize, src: usize, len: usize) -> 
     end_pos.wrapping_add(1usize)
 }
 
+^attrs.compilation.cold
 unsafe fn write_quoted_escaped_scalar_slow(dst: usize, src: usize, len: usize) -> usize {
     builtin.mem.raw_write<u8>(dst, 34u8);
     var sp = src;
@@ -593,6 +597,7 @@ struct RawVecHeader {
     raw_cap: usize,
 }
 
+^attrs.compilation.cold
 fn grow_vec_with_alloc(sink: *JsonRawSink, additional: usize) -> u8
 where
     A: Type,
@@ -697,6 +702,7 @@ impl JsonRawSink {
         unsafe { vec.set_len(written); }
     }
 
+    ^attrs.compilation.cold
     fn grow_slow(*self, additional: usize) -> u8 {
         let kind = self.alloc_kind.*;
         if kind == 0u8 {
@@ -720,6 +726,7 @@ impl JsonRawSink {
         2u8
     }
 
+    ^attrs.compilation.cold
     pub fn grow_and_get(*self, additional: usize) -> usize {
         let rc = self.grow_slow(additional);
         if rc != 0u8 {
@@ -730,6 +737,7 @@ impl JsonRawSink {
     }
 
     {- Returns raw destination address with `additional` spare bytes, or `0usize` on error (recording `last_err`). -}
+    ^attrs.compilation.inline_always
     pub fn try_ensure(*self, additional: usize) -> usize {
         let cur = self.cur.*;
         if self.end.*.wrapping_sub(cur) >= additional {
@@ -738,10 +746,12 @@ impl JsonRawSink {
         self.grow_and_get(additional)
     }
 
+    ^attrs.compilation.inline_always
     pub unsafe fn advance(*self, written: usize) {
         self.cur.* = self.cur.*.wrapping_add(written);
     }
 
+    ^attrs.compilation.cold
     unsafe fn try_write_escaped_long_body(*self, src: usize, len: usize) -> bool {
         let chunk = if len > 4096usize { 4096usize } else { len };
         var pos: usize = 0usize;
@@ -771,6 +781,7 @@ impl JsonRawSink {
         true
     }
 
+    ^attrs.compilation.cold
     unsafe fn try_write_escaped_long(*self, src: usize, len: usize) -> bool {
         let dst0 = self.try_ensure(len.wrapping_add(66usize));
         if dst0 == 0usize {
@@ -919,6 +930,7 @@ impl ByteWriter for JsonRawSink {
 -- Comptime-Dispatched Zero-Overhead Sink Operations for ANY `W :- ByteWriter`
 -- ============================================================================
 
+^attrs.compilation.cold
 fn sink_report_oom(out: *W) -> !W.as(ByteWriter).Err usize
 where
     W :- ByteWriter,
@@ -927,6 +939,7 @@ where
     0usize
 }
 
+^attrs.compilation.cold
 fn sink_grow_and_check(out: *W, additional: usize) -> !W.as(ByteWriter).Err usize
 where
     W :- ByteWriter,
@@ -943,6 +956,7 @@ where
     }
 }
 
+^attrs.compilation.inline_always
 pub fn sink_ensure_spare(out: *W, additional: usize) -> !W.as(ByteWriter).Err usize
 where
     W :- ByteWriter,
@@ -959,6 +973,7 @@ where
     }
 }
 
+^attrs.compilation.inline_always
 pub unsafe fn sink_advance(out: *W, written: usize)
 where
     W :- ByteWriter,
@@ -969,6 +984,7 @@ where
     }
 }
 
+^attrs.compilation.inline_always
 pub unsafe fn sink_set_cur(out: *W, new_cur: usize)
 where
     W :- ByteWriter,
@@ -979,6 +995,7 @@ where
     }
 }
 
+^attrs.compilation.inline_always
 pub pure fn sink_is_raw() -> bool
 where
     W :- ByteWriter,
@@ -990,6 +1007,7 @@ where
     }
 }
 
+^attrs.compilation.inline_always
 pub unsafe fn sink_write_key_word_p(
     out: *W,
     p_ref: *usize,
@@ -1009,6 +1027,7 @@ where
     }
 }
 
+^attrs.compilation.inline_always
 pub unsafe fn sink_write_key_words2_p(
     out: *W,
     p_ref: *usize,
@@ -1032,6 +1051,7 @@ where
     }
 }
 
+^attrs.compilation.inline_always
 pub unsafe fn sink_finish_byte_p(
     out: *W,
     p: usize,
@@ -1049,6 +1069,7 @@ where
     }
 }
 
+^attrs.compilation.inline_always
 pub fn sink_write_byte(out: *W, byte: u8) -> !W.as(ByteWriter).Err void
 where
     W :- ByteWriter,
@@ -1070,6 +1091,7 @@ where
     }
 }
 
+^attrs.compilation.inline_always
 pub fn sink_write_word_u64(out: *W, word: u64, count: usize) -> !W.as(ByteWriter).Err void
 where
     W :- ByteWriter,
@@ -1092,6 +1114,7 @@ where
     }
 }
 
+^attrs.compilation.inline_always
 pub fn sink_write_words2(out: *W, w0: u64, w1: u64, total_len: usize) -> !W.as(ByteWriter).Err void
 where
     W :- ByteWriter,
@@ -1246,6 +1269,7 @@ where
     }
 }
 
+^attrs.compilation.inline_always
 pub fn sink_write_f64(out: *W, v: f64) -> !W.as(ByteWriter).Err void
 where
     W :- ByteWriter,

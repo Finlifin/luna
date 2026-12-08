@@ -29,12 +29,14 @@ pub use deriving.{
     without_allocation,
 }
 pub use dom.{
+    JsonBorrowedDoc,
     JsonDoc,
     JsonEntry,
     JsonNode,
     JsonNodeId,
     JsonSpan,
     parse_json,
+    parse_json_borrowed,
     write_escaped_json_str,
 }
 pub use errors.JsonErr;
@@ -757,4 +759,83 @@ test json_zero_copy_borrowed_json_str {
     expect(esc.note.ref.is_owned());
     expect(esc.note.ref.equals_str("line1\nline2 A"));
     expect(arena.ref.total_allocated() > 0usize);
+}
+
+test json_borrowed_dom_zero_copy_and_escapes {
+    -- Unescaped JSON: zero bytes written to unescape_slab!
+    let clean = "{\"id\":42,\"user\":\"alice\",\"tags\":[1,2,-3],\"active\":true,\"ratio\":1.25,\"empty\":null}";
+    let doc = parse_json_borrowed(clean)! { _ => fail() };
+    let root = doc.ref.root_id();
+    expect(doc.ref.unescape_slab_len() == 0usize);
+    expect(doc.ref.object_len(root) matches 6usize?);
+
+    let id_node = doc.ref.get_field(root, "id") match { v? => v, null => fail() };
+    expect(doc.ref.as_i64(id_node) matches 42i64?);
+
+    let user_node = doc.ref.get_field(root, "user") match { v? => v, null => fail() };
+    let user_s = doc.ref.as_str(user_node) match { v? => v, null => fail() };
+    expect(user_s == "alice");
+
+    let tag1 = doc.ref.pointer("/tags/2")! { _ => fail() } match { v? => v, null => fail() };
+    expect(doc.ref.as_i64(tag1) matches -3i64?);
+
+    let active = doc.ref.pointer("/active")! { _ => fail() } match { v? => v, null => fail() };
+    expect(doc.ref.as_bool(active) matches true?);
+
+    let ratio = doc.ref.pointer("/ratio")! { _ => fail() } match { v? => v, null => fail() };
+    let rv = doc.ref.as_f64(ratio) match { v? => v, null => fail() };
+    expect(rv == 1.25);
+
+    let empty = doc.ref.pointer("/empty")! { _ => fail() } match { v? => v, null => fail() };
+    expect(doc.ref.is_null(empty));
+
+    -- Round-trip compact serialization
+    let emitted = doc.ref.to_compact_json_string()! { _ => fail() };
+    expect(emitted.ref.equals_str(clean));
+
+    -- Escaped keys and string values lazily populate unescape_slab (including surrogate pairs!)
+    let escaped = "{\"a\\nb\":\"hello\\t\\\"world\\\" \\u0041\\uD83D\\uDE00\",\"clean\":\"ok\"}";
+    let edoc = parse_json_borrowed(escaped)! { _ => fail() };
+    expect(edoc.ref.unescape_slab_len() > 0usize);
+    let eroot = edoc.ref.root_id();
+    let v1 = edoc.ref.get_field(eroot, "a\nb") match { v? => v, null => fail() };
+    let s1 = edoc.ref.as_str(v1) match { v? => v, null => fail() };
+    expect(s1 == "hello\t\"world\" A😀");
+    let v2 = edoc.ref.get_field(eroot, "clean") match { v? => v, null => fail() };
+    let s2 = edoc.ref.as_str(v2) match { v? => v, null => fail() };
+    expect(s2 == "ok");
+
+    -- Custom ArenaAllocator works with zero AllocErr handling when using DefaultAllocator
+    var arena = ArenaAllocator.new();
+    let adoc = parse_json_borrowed<.A = ArenaAllocator, .allocator = arena.ref>(clean)! { _ => fail() };
+    expect(adoc.ref.unescape_slab_len() == 0usize);
+    let auser = adoc.ref.pointer("/user")! { _ => fail() } match { v? => v, null => fail() };
+    let auser_s = adoc.ref.as_str(auser) match { v? => v, null => fail() };
+    expect(auser_s == "alice");
+
+    -- Strict RFC 8259 rejections
+    expect(parse_json_borrowed("01").contains_err(JsonErr.InvalidNumber));
+    expect(parse_json_borrowed("\"bad\x{01}ctrl\"").contains_err(JsonErr.ControlCharInString));
+    expect(parse_json_borrowed("\"\\uD800\"").contains_err(JsonErr.InvalidSurrogate));
+    expect(parse_json_borrowed("{\"a\":1} trailing").contains_err(JsonErr.TrailingCharacters));
+
+    -- High-precision 9-17 digit Schubfach & Vec<f64> single-ensure serialization round-trip
+    var fvec = Vec<f64>.new();
+    fvec.ref.push(3.141592653589793)! { _ => fail() };
+    fvec.ref.push(0.12345678901234568)! { _ => fail() };
+    fvec.ref.push(1234567890.1234567)! { _ => fail() };
+    fvec.ref.push(-0.00012345678901234568)! { _ => fail() };
+    fvec.ref.push(1.0e20)! { _ => fail() };
+    fvec.ref.push(-0.0)! { _ => fail() };
+    fvec.ref.push(37.7749)! { _ => fail() };
+    let fjson = to_json_string(fvec.ref)! { _ => fail() };
+    let fback = from_json_str<Vec<f64>>(fjson.ref.as_str())! { _ => fail() };
+    expect(fback.ref.len() == fvec.ref.len());
+    var fi: usize = 0usize;
+    while fi < fvec.ref.len() {
+        let a = fvec.ref.get(fi) match { v? => v, null => fail() };
+        let b = fback.ref.get(fi) match { v? => v, null => fail() };
+        expect(a.to_bits() == b.to_bits());
+        fi = fi.wrapping_add(1usize);
+    }
 }

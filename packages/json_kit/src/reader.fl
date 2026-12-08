@@ -217,6 +217,7 @@ pub struct JsonRawReader {
 
 derive Clone, Copy for JsonRawReader;
 
+^attrs.compilation.cold
 unsafe fn parse_hex4_raw(p: usize, end: usize) -> !DeserializeErr u32 {
     if end.wrapping_sub(p) < 4usize {
         return error DeserializeErr.SyntaxError;
@@ -243,6 +244,7 @@ unsafe fn parse_hex4_raw(p: usize, end: usize) -> !DeserializeErr u32 {
         .wrapping_add(d3)
 }
 
+^attrs.compilation.cold
 unsafe fn skip_string_body_raw(start: usize, end: usize) -> !DeserializeErr usize {
     var p = start;
     while p < end {
@@ -284,6 +286,7 @@ unsafe fn skip_string_body_raw(start: usize, end: usize) -> !DeserializeErr usiz
     error DeserializeErr.UnexpectedEof
 }
 
+^attrs.compilation.cold
 unsafe fn skip_number_raw(start: usize, end: usize) -> !DeserializeErr usize {
     var p = start;
     if p < end and builtin.mem.raw_read<u8>(p) == 45u8 {
@@ -611,30 +614,36 @@ impl JsonRawReader {
         }
     }
 
+    ^attrs.compilation.inline_always
     pub fn set_batch(*self, dst: usize, limit: usize) {
         self.batch_dst.* = dst;
         self.batch_limit.* = limit;
         self.batch_written.* = 0usize;
     }
 
+    ^attrs.compilation.inline_always
     pub fn clear_batch(*self) {
         self.batch_dst.* = 0usize;
         self.batch_limit.* = 0usize;
         self.batch_written.* = 0usize;
     }
 
+    ^attrs.compilation.inline_always
     pub fn batch_dst(*self) -> usize {
         self.batch_dst.*
     }
 
+    ^attrs.compilation.inline_always
     pub fn batch_limit(*self) -> usize {
         self.batch_limit.*
     }
 
+    ^attrs.compilation.inline_always
     pub fn set_batch_written(*self, written: usize) {
         self.batch_written.* = written;
     }
 
+    ^attrs.compilation.inline_always
     pub fn take_batch_written(*self) -> usize {
         let w = self.batch_written.*;
         self.batch_written.* = 0usize;
@@ -642,26 +651,32 @@ impl JsonRawReader {
         w
     }
 
+    ^attrs.compilation.inline_always
     pub fn position(*self) -> usize {
         self.pos.*
     }
 
+    ^attrs.compilation.inline_always
     pub fn set_position(*self, pos: usize) {
         self.pos.* = pos;
     }
 
+    ^attrs.compilation.inline_always
     pub fn end_addr(*self) -> usize {
         self.end.*
     }
 
+    ^attrs.compilation.inline_always
     pub fn base_addr(*self) -> usize {
         self.base.*
     }
 
+    ^attrs.compilation.inline_always
     pub fn remaining_len(*self) -> usize {
         self.end.*.wrapping_sub(self.pos.*)
     }
 
+    ^attrs.compilation.cold
     fn skip_ws_slow(*self, p: usize, e: usize) {
         var cur = p.wrapping_add(1usize);
         -- Fast inline scalar check for 1-16 spaces (avoids vzeroupper on short ws)
@@ -681,6 +696,7 @@ impl JsonRawReader {
         self.pos.* = cur;
     }
 
+    ^attrs.compilation.inline_always
     pub fn skip_ws(*self) {
         let p = self.pos.*;
         let e = self.end.*;
@@ -891,6 +907,7 @@ impl JsonRawReader {
         error DeserializeErr.TypeMismatch
     }
 
+    ^attrs.compilation.cold
     fn read_u64_slow(*self) -> !DeserializeErr u64 {
         self.skip_ws();
         let (v, next_p) = unsafe { parse_u64_raw(self.pos.*, self.end.*) }!;
@@ -908,6 +925,7 @@ impl JsonRawReader {
         self.read_u64_slow()
     }
 
+    ^attrs.compilation.cold
     fn read_i64_slow(*self) -> !DeserializeErr i64 {
         self.skip_ws();
         let (v, next_p) = unsafe { parse_i64_raw(self.pos.*, self.end.*) }!;
@@ -1016,6 +1034,7 @@ impl JsonRawReader {
         v
     }
 
+    ^attrs.compilation.cold
     fn read_f64_slow(*self) -> !DeserializeErr f64 {
         self.skip_ws();
         let (v, next_p) = unsafe { parse_f64_raw(self.pos.*, self.end.*) }!;
@@ -1247,6 +1266,7 @@ impl JsonRawReader {
         RawKeySpan.new(start, after_quote.wrapping_sub(1usize).wrapping_sub(start), true)
     }
 
+    ^attrs.compilation.cold
     pub fn key_equals(*self, key: RawKeySpan, expected: str) -> !DeserializeErr bool {
         if not key.has_escape {
             let exp_len = expected.len();
@@ -1283,6 +1303,7 @@ impl JsonRawReader {
         key
     }
 
+    ^attrs.compilation.cold
     pub fn next_object_key(*self) -> !DeserializeErr ?RawKeySpan {
         self.skip_ws();
         let p = self.pos.*;
@@ -1303,6 +1324,7 @@ impl JsonRawReader {
         error DeserializeErr.SyntaxError
     }
 
+    ^attrs.compilation.cold
     pub fn skip_value(*self, depth: usize, max_depth: usize) -> !DeserializeErr void {
         self.skip_ws();
         let p = self.pos.*;
