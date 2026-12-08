@@ -233,7 +233,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 static OUTER_PARALLEL_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) struct OuterParallelScope;
+pub(crate) struct OuterParallelScope {
+    _verification_guard: elaboration::verification::OuterParallelGuard,
+}
 
 impl Drop for OuterParallelScope {
     fn drop(&mut self) {
@@ -246,7 +248,9 @@ impl Drop for OuterParallelScope {
 /// oversubscribing threads.
 pub(crate) fn enter_outer_parallel_scope() -> OuterParallelScope {
     OUTER_PARALLEL_WORKERS.fetch_add(1, Ordering::AcqRel);
-    OuterParallelScope
+    OuterParallelScope {
+        _verification_guard: elaboration::verification::enter_outer_parallel_scope(),
+    }
 }
 
 fn default_cleanup_parallel_jobs() -> usize {
@@ -256,6 +260,127 @@ fn default_cleanup_parallel_jobs() -> usize {
     std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(16)
+}
+
+fn cleanup_timings_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LUNA_CLEANUP_TIMINGS")
+            .ok()
+            .is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+    })
+}
+
+/// Zero-clone base + worker-delta `Copy` classification cache for parallel
+/// cleanup verification levels.
+#[derive(Clone, Default)]
+struct CopyCache {
+    base: Option<std::sync::Arc<std::collections::HashMap<nir::Term, moves::Delivery>>>,
+    local: std::collections::HashMap<nir::Term, moves::Delivery>,
+}
+
+impl CopyCache {
+    fn clear(&mut self) {
+        self.base = None;
+        self.local.clear();
+    }
+
+    fn freeze_base(&mut self) {
+        if self.local.is_empty() {
+            return;
+        }
+        let base = self
+            .base
+            .get_or_insert_with(|| std::sync::Arc::new(std::collections::HashMap::new()));
+        let map = std::sync::Arc::make_mut(base);
+        map.reserve(self.local.len());
+        for (k, v) in self.local.drain() {
+            map.insert(k, v);
+        }
+    }
+
+    fn fork_for_worker(&self) -> Self {
+        Self {
+            base: self.base.clone(),
+            local: std::collections::HashMap::new(),
+        }
+    }
+
+    fn merge_delta(&mut self, other: Self) {
+        let Self { base, local } = other;
+        drop(base);
+        for (k, v) in local {
+            self.local.entry(k).or_insert(v);
+        }
+    }
+
+    fn get_or_classify(
+        &mut self,
+        package: &Package,
+        world: &World<'_>,
+        items: &intrinsic::LangItems,
+        ty: &nir::Term,
+        budget: Budget,
+    ) -> Result<moves::Delivery, String> {
+        if let Some(delivery) = self
+            .local
+            .get(ty)
+            .or_else(|| self.base.as_ref().and_then(|b| b.get(ty)))
+        {
+            return Ok(delivery.clone());
+        }
+        let delivery = crate::protocols::copy_delivery(package, world, items, ty, budget)?;
+        self.local.insert(ty.clone(), delivery.clone());
+        Ok(delivery)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_cleanup_with_copy_cache<'a>(
+    session: &mut elaboration::verification::PackageSession<'a>,
+    cleanup: Option<&mut drop::CleanupSession<'a, '_>>,
+    copy_cache: &mut CopyCache,
+    world: &World<'_>,
+    items: &intrinsic::LangItems,
+    function: &nir::program::Function,
+    fuel: usize,
+    query_budget: Budget,
+    borrows: &[(usize, nir::Term)],
+    callables: &[moves::CallableParameter],
+    enums: &[moves::EnumParameter],
+    effects: Vec<moves::EffectResultInput>,
+    fields: &[moves::BorrowedField],
+    borrowed: &[moves::BorrowedCode],
+    text_provenance: elaboration::verification::memory::TextProvenance,
+) -> (
+    Result<moves::Report, moves::Error>,
+    Vec<drop::RequiredDropInstance>,
+) {
+    let Some(cleanup) = cleanup else {
+        return (
+            Err(moves::Error {
+                source: function.body.source,
+                reason: "Drop language item is not bound to a source trait".into(),
+            }),
+            vec![],
+        );
+    };
+    let package = session.package();
+    let result = moves::analyze_in_package_with_session(
+        session,
+        function,
+        |ty| copy_cache.get_or_classify(package, world, items, ty, query_budget),
+        fuel,
+        Some(&mut *cleanup),
+        borrows,
+        callables,
+        enums,
+        effects,
+        fields,
+        borrowed,
+        text_provenance,
+    );
+    (result, cleanup.take_missing_runtime_instances())
 }
 
 fn term_contains_str(ty: &nir::Term, fuel: &mut usize) -> Result<bool, String> {
@@ -949,10 +1074,7 @@ fn analyze_single_instance<'a, 'w>(
     budget: Budget,
     verification_session: &mut elaboration::verification::PackageSession<'a>,
     mut cleanup_session: Option<&mut drop::CleanupSession<'a, 'w>>,
-    copy_cache: &mut std::collections::BTreeMap<
-        elaboration::verification::memory::OrderedTerm,
-        moves::Delivery,
-    >,
+    copy_cache: &mut CopyCache,
     fuel: &mut usize,
     record_subtimings: bool,
 ) -> Result<InstanceOutcome, String> {
@@ -1025,13 +1147,41 @@ fn analyze_single_instance<'a, 'w>(
             }
         }
         fields = field_borrows(verification_session, function, text_provenance, fuel)?;
+        let mut precomputed_memory: Option<Result<elaboration::verification::memory::Summary, String>> =
+            None;
+        let mut skip_speculative = false;
         if !fields.is_empty() {
+            // Check the fast memory footprint first (~0.01ms): if the body
+            // provably accesses a borrowed pointer field in `fields`, a
+            // speculative pass with `fields = &[]` is guaranteed to fail and
+            // can be skipped cleanly without losing precision for pass-through
+            // functions that never dereference their pointer fields.
+            let t_mem =
+                record_subtimings.then(|| crate::timings::phase("host_prep_infer_memory"));
+            let mem_res = verification_session.infer_memory(
+                instance.key.declaration,
+                &instance.key.arguments,
+                text_provenance,
+                fuel,
+            );
+            drop(t_mem);
+            if let Ok(ref footprint) = mem_res {
+                skip_speculative = footprint.accesses.iter().any(|access| {
+                    fields.iter().any(|f| {
+                        f.parameter == access.target.parameter
+                            && f.fields == access.target.input_fields
+                    })
+                });
+            }
+            precomputed_memory = Some(mem_res);
+        }
+        if !fields.is_empty() && !skip_speculative {
             // Moving an aggregate need not borrow its pointees. Try an
             // unconditional plan before demanding field validity.
             let t_spec = record_subtimings
                 .then(|| crate::timings::phase("host_prep_speculative_cleanup"));
             let allowance = (*fuel / 2).min(4096);
-            let (result, missing) = crate::protocols::analyze_cleanup_in_session(
+            let (result, missing) = analyze_cleanup_with_copy_cache(
                 verification_session,
                 cleanup_session.as_deref_mut(),
                 copy_cache,
@@ -1068,21 +1218,28 @@ fn analyze_single_instance<'a, 'w>(
             // Non-entry pointer calls are checked by the caller's memory
             // analysis. Only supported, initialization-preserving body
             // footprints justify these conditional parameter roots.
-            let t_mem =
-                record_subtimings.then(|| crate::timings::phase("host_prep_infer_memory"));
-            let footprint = match verification_session.infer_memory(
-                instance.key.declaration,
-                &instance.key.arguments,
-                text_provenance,
-                fuel,
-            ) {
+            let mem_res = match precomputed_memory {
+                Some(res) => res,
+                None => {
+                    let t_mem =
+                        record_subtimings.then(|| crate::timings::phase("host_prep_infer_memory"));
+                    let res = verification_session.infer_memory(
+                        instance.key.declaration,
+                        &instance.key.arguments,
+                        text_provenance,
+                        fuel,
+                    );
+                    drop(t_mem);
+                    res
+                }
+            };
+            let footprint = match mem_res {
                 Ok(footprint) => footprint,
                 // Like owned callbacks, borrowed callbacks need each
                 // invocation's code premises, never a root schedule.
                 Err(reason)
                     if reason.contains("dynamic call requires a richer memory contract") =>
                 {
-                    drop(t_mem);
                     *fuel = fuel
                         .checked_sub(1)
                         .ok_or("borrowed callable schedule budget exhausted")?;
@@ -1094,7 +1251,6 @@ fn analyze_single_instance<'a, 'w>(
                     return Err(format!("borrowed helper {}: {reason}", function.name));
                 }
             };
-            drop(t_mem);
             if &footprint.signature != function.signature.callable_signature() {
                 return Err("borrowed helper signature disagrees with memory footprint".into());
             }
@@ -1105,7 +1261,7 @@ fn analyze_single_instance<'a, 'w>(
     } else {
         let t_an =
             record_subtimings.then(|| crate::timings::phase("host_prep_analyze_cleanup"));
-        let (result, missing) = crate::protocols::analyze_cleanup_in_session(
+        let (result, missing) = analyze_cleanup_with_copy_cache(
             verification_session,
             cleanup_session.as_deref_mut(),
             copy_cache,
@@ -1132,6 +1288,18 @@ fn analyze_single_instance<'a, 'w>(
         }
         result.map_err(|e| e.to_string())?
     };
+    if cleanup_session.is_some() {
+        let _ = moves::seed_return_result_in_session(
+            verification_session,
+            instance.key.declaration,
+            &instance.key.arguments,
+            text_provenance,
+            true,
+            function,
+            &report,
+            fuel,
+        );
+    }
     if report.borrowed_parameters != borrows || report.borrowed_fields != fields {
         return Err("cleanup report disagrees with borrowed entry premises".into());
     }
@@ -1522,7 +1690,7 @@ fn analyze_single_instance<'a, 'w>(
                 let effects = moves::copy_effect_inputs(&call.effects, fuel, call.source)
                     .map_err(|e| e.to_string())?;
                 let allowance = (*fuel / 2).min(4096);
-                let (result, missing) = crate::protocols::analyze_cleanup_in_session(
+                let (result, missing) = analyze_cleanup_with_copy_cache(
                     verification_session,
                     cleanup_session.as_deref_mut(),
                     copy_cache,
@@ -1587,7 +1755,7 @@ fn analyze_single_instance<'a, 'w>(
             } else {
                 let effects = moves::copy_effect_inputs(&call.effects, fuel, call.source)
                     .map_err(|e| e.to_string())?;
-                let (result, missing) = crate::protocols::analyze_cleanup_in_session(
+                let (result, missing) = analyze_cleanup_with_copy_cache(
                     verification_session,
                     cleanup_session.as_deref_mut(),
                     copy_cache,
@@ -2297,7 +2465,9 @@ fn prepare_source_impl<'a>(
     let mut graph_has_text = false;
     let mut retained_caches = elaboration::verification::SessionCaches::default();
     let mut retained_cleanup_caches = drop::CleanupCaches::default();
-    let mut copy_cache = std::collections::BTreeMap::new();
+    let mut copy_cache = CopyCache::default();
+    let mut fn_weights: std::collections::HashMap<iir::InstanceKey, usize> =
+        std::collections::HashMap::new();
     let mut cached_graph: Option<(Vec<iir::InstanceKey>, Vec<nir::Term>, iir::Package)> = None;
     let mut nominal_types_in_graph: std::collections::HashSet<nir::Term> =
         std::collections::HashSet::new();
@@ -2387,6 +2557,7 @@ fn prepare_source_impl<'a>(
                 retained_cleanup_caches = Default::default();
                 verified_text_roots.clear();
                 validated_instances.clear();
+                fn_weights.clear();
                 instance_deps.clear();
                 schedule_deps.clear();
                 scheduled_roots.clear();
@@ -2473,7 +2644,9 @@ fn prepare_source_impl<'a>(
                 let mut deps = InstanceDeps::default();
                 let mut direct_callee_ptrs: std::collections::HashSet<usize> =
                     std::collections::HashSet::new();
+                let mut expr_nodes = 0usize;
                 nir::visit::expressions(&instance.function, fuel, |expr, fuel| {
+                    expr_nodes += 1;
                     graph.validate_cleanup_control_expr(expr, fuel)?;
                     nir::type_computations::charge_term(&expr.ty, fuel)
                         .map_err(|e| e.to_string())?;
@@ -2560,6 +2733,7 @@ fn prepare_source_impl<'a>(
                     Ok(())
                 })?;
                 instance_deps.insert(ordered_key, deps);
+                fn_weights.insert(instance.key.clone(), expr_nodes);
             }
         }
         let t_overlay = crate::timings::phase("host_prep_runtime_overlay");
@@ -2678,8 +2852,10 @@ fn prepare_source_impl<'a>(
             std::collections::BTreeMap::new();
 
         let levels = build_topo_levels(graph, &instance_deps, &schedule_deps, &receivers_map);
-        for level in &levels {
-            let pending: Vec<usize> = level
+        let log_cleanup_timings = cleanup_timings_enabled();
+        let mut slow_fn_samples: Vec<(std::time::Duration, usize, String)> = Vec::new();
+        for (level_idx, level) in levels.iter().enumerate() {
+            let mut pending: Vec<usize> = level
                 .iter()
                 .copied()
                 .filter(|&idx| {
@@ -2689,13 +2865,37 @@ fn prepare_source_impl<'a>(
             if pending.is_empty() {
                 continue;
             }
+            // LPT scheduling: dispatch heaviest functions first to minimize level
+            // tail straggler latency.
+            pending.sort_unstable_by(|&a, &b| {
+                let wa = fn_weights.get(&graph.functions[a].key).copied().unwrap_or(1);
+                let wb = fn_weights.get(&graph.functions[b].key).copied().unwrap_or(1);
+                wb.cmp(&wa).then_with(|| a.cmp(&b))
+            });
+            let total_weight: usize = pending
+                .iter()
+                .map(|&idx| {
+                    fn_weights
+                        .get(&graph.functions[idx].key)
+                        .copied()
+                        .unwrap_or(1)
+                })
+                .sum();
 
             let outcomes: Vec<(usize, InstanceOutcome)> = if parallel_jobs > 1
                 && pending.len() >= 2
+                && total_weight >= 96
                 && *fuel >= 1_000_000
             {
                 let _t_par = crate::timings::phase("host_prep_parallel_level");
-                let worker_count = pending.len().min(parallel_jobs);
+                let t_setup = crate::timings::phase("host_prep_par_setup");
+                let level_start = log_cleanup_timings.then(std::time::Instant::now);
+                retained_caches.freeze_for_workers();
+                retained_cleanup_caches.freeze_for_workers();
+                copy_cache.freeze_base();
+                let worker_count = (total_weight / 48)
+                    .clamp(2, parallel_jobs)
+                    .min(pending.len());
                 let next_pos = std::sync::atomic::AtomicUsize::new(0);
                 let start_fuel = *fuel;
                 let local_rt_ref = local_runtime_instances.as_slice();
@@ -2706,16 +2906,16 @@ fn prepare_source_impl<'a>(
                 let base_copy_cache = &copy_cache;
                 let entry_ref = &entry;
                 let pending_ref = &pending;
+                drop(t_setup);
 
+                let t_work = crate::timings::phase("host_prep_par_work");
                 let worker_results: Vec<(
                     Vec<(usize, Result<InstanceOutcome, String>)>,
                     usize,
                     elaboration::verification::SessionCaches,
                     Option<drop::CleanupCaches>,
-                    std::collections::BTreeMap<
-                        elaboration::verification::memory::OrderedTerm,
-                        moves::Delivery,
-                    >,
+                    CopyCache,
+                    Vec<(std::time::Duration, usize, String)>,
                 )> = std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(worker_count);
                     for _ in 0..worker_count {
@@ -2738,11 +2938,12 @@ fn prepare_source_impl<'a>(
                                         .cleanup_session(world, protocol, budget)
                                         .require_runtime_instances()
                                         .with_text_provenance(text_provenance)
-                                        .with_caches(base_cleanup_caches.clone())
+                                        .with_caches(base_cleanup_caches.fork_for_worker())
                                 });
-                                let mut worker_copy = base_copy_cache.clone();
+                                let mut worker_copy = base_copy_cache.fork_for_worker();
                                 let mut local_fuel = start_fuel;
                                 let mut local_out = Vec::new();
+                                let mut local_slow = Vec::new();
                                 loop {
                                     let pos =
                                         next_pos.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2750,6 +2951,8 @@ fn prepare_source_impl<'a>(
                                         break;
                                     }
                                     let idx = pending_ref[pos];
+                                    let fn_start =
+                                        log_cleanup_timings.then(std::time::Instant::now);
                                     let res = analyze_single_instance(
                                         &graph.functions[idx],
                                         entry_ref,
@@ -2767,6 +2970,16 @@ fn prepare_source_impl<'a>(
                                         &mut local_fuel,
                                         false,
                                     );
+                                    if let Some(st) = fn_start {
+                                        let dur = st.elapsed();
+                                        if dur.as_millis() >= 10 {
+                                            local_slow.push((
+                                                dur,
+                                                level_idx,
+                                                graph.functions[idx].function.name.clone(),
+                                            ));
+                                        }
+                                    }
                                     local_out.push((pos, res));
                                 }
                                 let spent = start_fuel.saturating_sub(local_fuel);
@@ -2778,6 +2991,7 @@ fn prepare_source_impl<'a>(
                                     exported_session,
                                     exported_cleanup,
                                     worker_copy,
+                                    local_slow,
                                 )
                             })
                             .expect("failed to spawn cleanup verification worker");
@@ -2788,19 +3002,20 @@ fn prepare_source_impl<'a>(
                         .map(|h| h.join().expect("cleanup verification worker panicked"))
                         .collect()
                 });
+                drop(t_work);
 
+                let t_merge = crate::timings::phase("host_prep_par_merge");
                 let mut flat_results: Vec<(usize, Result<InstanceOutcome, String>)> =
                     Vec::with_capacity(pending.len());
                 let mut total_spent: usize = 0;
-                for (w_out, spent, w_caches, w_cleanup, w_copy) in worker_results {
+                for (w_out, spent, w_caches, w_cleanup, w_copy, w_slow) in worker_results {
                     total_spent = total_spent.saturating_add(spent);
                     retained_caches.merge_worker_caches(w_caches);
                     if let Some(c) = w_cleanup {
-                        retained_cleanup_caches.merge_from(c);
+                        retained_cleanup_caches.merge_worker_delta(c);
                     }
-                    for (k, v) in w_copy {
-                        copy_cache.entry(k).or_insert(v);
-                    }
+                    copy_cache.merge_delta(w_copy);
+                    slow_fn_samples.extend(w_slow);
                     flat_results.extend(w_out);
                 }
                 flat_results.sort_unstable_by_key(|(pos, _)| *pos);
@@ -2812,6 +3027,16 @@ fn prepare_source_impl<'a>(
                 *fuel = fuel
                     .checked_sub(total_spent)
                     .ok_or("source cleanup function budget exhausted")?;
+                drop(t_merge);
+                if let Some(st) = level_start {
+                    let ms = st.elapsed().as_secs_f64() * 1000.0;
+                    if ms >= 15.0 {
+                        eprintln!(
+                            "[cleanup] level {level_idx}: {ms:.1} ms (pending={}, workers={worker_count}, weight={total_weight})",
+                            pending.len()
+                        );
+                    }
+                }
                 ok_outcomes
             } else {
                 let mut verification_session =
@@ -3022,6 +3247,20 @@ fn prepare_source_impl<'a>(
                 }
                 retain_caches_for_changed(&mut retained_caches, &level_changed_keys);
                 retained_cleanup_caches.retain_unaffected(&changed_set);
+            }
+        }
+        if log_cleanup_timings && !slow_fn_samples.is_empty() {
+            slow_fn_samples.sort_by(|a, b| b.0.cmp(&a.0));
+            eprintln!(
+                "[cleanup] round summary: {} levels, deferred={deferred}, deferred_nested={deferred_nested}, updated_epochs={}",
+                levels.len(),
+                updated_epochs.len()
+            );
+            for (dur, lvl, name) in slow_fn_samples.iter().take(15) {
+                eprintln!(
+                    "  [cleanup-fn] {:7.1} ms  L{lvl:<2} {name}",
+                    dur.as_secs_f64() * 1000.0
+                );
             }
         }
 
