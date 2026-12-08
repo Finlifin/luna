@@ -916,6 +916,7 @@ fn run_native_report_filtered_cow(
             let runnable_ref = &runnable;
             let context_ref = &context;
             let base_session_ref = &base_session;
+            let _outer_parallel = crate::cleanup::enter_outer_parallel_scope();
             crate::package_cache::run_in_scoped_pool(prep_workers, &|| {
                 let mut scratch_package = None;
                 let mut local_session = base_session_ref.clone_phase_state();

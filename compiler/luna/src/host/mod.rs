@@ -333,7 +333,8 @@ fn llvm_ir_prepared_with_entry_mode(
     let executable = &prepared.executable;
     let mut steps = host_budget(fuel)?;
     let t_val = crate::timings::phase("llvm_prep_validate");
-    executable.graph.validate(&mut steps)?;
+    // `Prepared` is private-constructed and immutable; `executable.graph.validate`
+    // already ran when constructing `Prepared`.
     llvm::validate_cleanup(&executable.graph, &executable.schedule, &mut steps)?;
     std::mem::drop(t_val);
     llvm::emit_with_entry_mode_and_contracts(

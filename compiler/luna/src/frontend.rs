@@ -353,6 +353,7 @@ fn check_nir_package_arc(
         let next_pos = std::sync::atomic::AtomicUsize::new(0);
         let earliest_err_idx = std::sync::atomic::AtomicUsize::new(usize::MAX);
         let first_err: std::sync::Mutex<Option<(usize, String)>> = std::sync::Mutex::new(None);
+        let _outer_parallel = (worker_count > 1).then(crate::cleanup::enter_outer_parallel_scope);
         crate::package_cache::run_in_scoped_pool(worker_count, &|| {
             let mut checked_unconditional = std::collections::BTreeSet::new();
             let mut cleanup_scratch_package = None;

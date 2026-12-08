@@ -264,7 +264,7 @@ pub struct Site {
     pub actions: Vec<Action>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ContextKey {
     EffectHandler {
         installation: nir::program::SourceRange,

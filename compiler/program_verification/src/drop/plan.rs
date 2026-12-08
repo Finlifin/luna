@@ -346,6 +346,15 @@ fn step(fuel: &mut usize, depth: usize) -> Result<(), String> {
 }
 
 fn layout(package: &Package, ty: &Term, fuel: &mut usize) -> Result<Layout<Term>, String> {
+    layout_in(package, None, ty, fuel)
+}
+
+fn layout_in(
+    package: &Package,
+    declarations: Option<&crate::declarations::Metadata<'_>>,
+    ty: &Term,
+    fuel: &mut usize,
+) -> Result<Layout<Term>, String> {
     crate::memory::bound_type(ty, fuel)?;
     if let Some(fields) = nir::normal_forms::tuple_fields(Some(package), ty) {
         return Ok(Layout::Fields(fields.to_vec()));
@@ -371,29 +380,35 @@ fn layout(package: &Package, ty: &Term, fuel: &mut usize) -> Result<Layout<Term>
             declaration,
             arguments,
         } => {
-            if let Some(definition) = package
-                .structs
-                .iter()
-                .find(|s| s.declaration == *declaration)
-            {
+            let struct_def = match declarations {
+                Some(meta) => meta.struct_by_id(*declaration),
+                None => package
+                    .structs
+                    .iter()
+                    .find(|s| s.declaration == *declaration),
+            };
+            if let Some(definition) = struct_def {
                 Ok(Layout::Fields(
                     definition
                         .instantiate_stored_fields(arguments, &[], fuel)
                         .map_err(|error| error.to_string())?,
                 ))
-            } else if let Some(definition) =
-                package.enums.iter().find(|e| e.declaration == *declaration)
-            {
+            } else if let Some(definition) = match declarations {
+                Some(meta) => meta.enum_by_id(*declaration),
+                None => package.enums.iter().find(|e| e.declaration == *declaration),
+            } {
                 Ok(Layout::Variants(
                     definition
                         .instantiate_variant_fields(arguments, &[], fuel)
                         .map_err(|error| error.to_string())?,
                 ))
-            } else if let Some(definition) = package
-                .newtypes
-                .iter()
-                .find(|n| n.declaration == *declaration)
-            {
+            } else if let Some(definition) = match declarations {
+                Some(meta) => meta.newtype_by_id(*declaration),
+                None => package
+                    .newtypes
+                    .iter()
+                    .find(|n| n.declaration == *declaration),
+            } {
                 // Private representation responsibility; this does not expose a
                 // source field or inherit the representation's Drop impl.
                 Ok(Layout::Fields(vec![
@@ -803,7 +818,12 @@ impl Planner<'_, '_> {
             return Err("cleanup binding assumptions changed".into());
         }
         if !same_layout(
-            &layout(self.package, &binding.ty, self.fuel)?,
+            &layout_in(
+                self.package,
+                self.access_context.as_ref().map(|ctx| ctx.declarations),
+                &binding.ty,
+                self.fuel,
+            )?,
             &binding.layout,
         ) {
             return Err("acquired cleanup field layout changed".into());
@@ -1224,6 +1244,74 @@ struct ActiveCleanupQuery {
 /// Captured choices for one immutable program/implementation environment.
 /// Field moves reuse their parent's captured subtree. This arena contains no
 /// runtime environment values and cannot cross implementation worlds.
+/// Reusable `CleanupSession` caches retained across fixpoint rounds and seeded
+/// into parallel verification workers while the package's type definitions and
+/// Drop world remain immutable.
+#[derive(Clone, Default)]
+pub struct CleanupCaches {
+    bindings: Vec<std::sync::Arc<AcquiredCleanup>>,
+    binding_paths: std::collections::HashMap<Term, (usize, Vec<usize>)>,
+    trivial_layouts: std::collections::HashMap<Term, bool>,
+    verified_drops: std::collections::HashSet<(Term, DeclarationId, DeclarationId)>,
+    summaries: crate::memory::SummaryCache,
+    read_footprints: std::collections::HashMap<Term, Option<CleanupReadFootprint>>,
+    memory_inert_types: std::collections::HashMap<Term, bool>,
+    nonrejecting_types: std::collections::HashSet<Term>,
+}
+
+impl CleanupCaches {
+    /// Retain entries unaffected by updates to `changed` runtime instances.
+    /// Drop selections, layout bindings, trivial classifications, and Drop
+    /// verification depend only on immutable type declarations and the Drop
+    /// world, so they stay warm across rounds.
+    pub fn retain_unaffected(&mut self, changed: &std::collections::HashSet<iir::InstanceKey>) {
+        self.summaries.retain_unaffected(changed);
+        if !changed.is_empty() {
+            self.read_footprints.clear();
+            self.memory_inert_types.clear();
+            self.nonrejecting_types.clear();
+        }
+    }
+
+    /// Reset footprint proofs that may become provable once newly materialized
+    /// runtime Drop instances enter the graph, while preserving Drop selections.
+    pub fn on_graph_extended(&mut self) {
+        self.read_footprints.clear();
+        self.memory_inert_types.clear();
+        self.nonrejecting_types.clear();
+    }
+
+    /// Merge completed caches from a parallel worker operating on the same
+    /// immutable package/world snapshot.
+    pub fn merge_from(&mut self, other: Self) {
+        let mut root_remap: Vec<Option<usize>> = vec![None; other.bindings.len()];
+        for (ty, (root_idx, path)) in other.binding_paths {
+            if !self.binding_paths.contains_key(&ty) {
+                if let Some(binding) = other.bindings.get(root_idx) {
+                    let new_idx = *root_remap[root_idx].get_or_insert_with(|| {
+                        let idx = self.bindings.len();
+                        self.bindings.push(std::sync::Arc::clone(binding));
+                        idx
+                    });
+                    self.binding_paths.insert(ty, (new_idx, path));
+                }
+            }
+        }
+        for (ty, trivial) in other.trivial_layouts {
+            self.trivial_layouts.entry(ty).or_insert(trivial);
+        }
+        self.verified_drops.extend(other.verified_drops);
+        self.summaries.merge_from(other.summaries);
+        for (ty, fp) in other.read_footprints {
+            self.read_footprints.entry(ty).or_insert(fp);
+        }
+        for (ty, inert) in other.memory_inert_types {
+            self.memory_inert_types.entry(ty).or_insert(inert);
+        }
+        self.nonrejecting_types.extend(other.nonrejecting_types);
+    }
+}
+
 pub struct CleanupSession<'a, 'w> {
     declarations: std::rc::Rc<crate::declarations::Metadata<'a>>,
     source: Option<::materialization::DeclarationSource<'a>>,
@@ -1234,7 +1322,7 @@ pub struct CleanupSession<'a, 'w> {
     world: &'a World<'w>,
     protocol: DeclarationId,
     budget: Budget,
-    bindings: Vec<AcquiredCleanup>,
+    bindings: Vec<std::sync::Arc<AcquiredCleanup>>,
     // Paths refer only to immutable acquired trees, never runtime positions.
     binding_paths: std::collections::HashMap<Term, (usize, Vec<usize>)>,
     // Completed yes/no answers about immutable acquired layouts. A custom
@@ -1320,6 +1408,31 @@ impl<'a, 'w> CleanupSession<'a, 'w> {
         }
     }
 
+    pub fn with_caches(mut self, caches: CleanupCaches) -> Self {
+        self.bindings = caches.bindings;
+        self.binding_paths = caches.binding_paths;
+        self.trivial_layouts = caches.trivial_layouts;
+        self.verified_drops = caches.verified_drops;
+        self.summaries = caches.summaries;
+        self.read_footprints = caches.read_footprints;
+        self.memory_inert_types = caches.memory_inert_types;
+        self.nonrejecting_types = caches.nonrejecting_types;
+        self
+    }
+
+    pub fn into_caches(self) -> CleanupCaches {
+        CleanupCaches {
+            bindings: self.bindings,
+            binding_paths: self.binding_paths,
+            trivial_layouts: self.trivial_layouts,
+            verified_drops: self.verified_drops,
+            summaries: self.summaries,
+            read_footprints: self.read_footprints,
+            memory_inert_types: self.memory_inert_types,
+            nonrejecting_types: self.nonrejecting_types,
+        }
+    }
+
     pub fn require_runtime_instances(mut self) -> Self {
         self.require_runtime_instances = true;
         self
@@ -1369,6 +1482,7 @@ impl<'a, 'w> CleanupSession<'a, 'w> {
         #[allow(clippy::too_many_arguments)]
         fn populate_pointers(
             package: &Package,
+            declarations: &crate::declarations::Metadata<'_>,
             shape_cache: &mut crate::moves::OwnershipShapeCache,
             state: &mut State,
             types: &mut BTreeMap<crate::PlaceId, Term>,
@@ -1415,6 +1529,7 @@ impl<'a, 'w> CleanupSession<'a, 'w> {
                     let mut inner_path = Vec::new();
                     populate_pointers(
                         package,
+                        declarations,
                         shape_cache,
                         state,
                         types,
@@ -1431,13 +1546,14 @@ impl<'a, 'w> CleanupSession<'a, 'w> {
                 }
                 return Ok(());
             }
-            match layout(package, current_ty, fuel)? {
+            match layout_in(package, Some(declarations), current_ty, fuel)? {
                 Layout::Atomic | Layout::Variants(_) => {}
                 Layout::Fields(fields) => {
                     for (index, field_ty) in fields.iter().enumerate() {
                         path.push(index);
                         populate_pointers(
                             package,
+                            declarations,
                             shape_cache,
                             state,
                             types,
@@ -1460,6 +1576,7 @@ impl<'a, 'w> CleanupSession<'a, 'w> {
         let mut root_path = Vec::new();
         populate_pointers(
             package,
+            self.declarations.as_ref(),
             &mut shape_cache,
             &mut state,
             &mut types,
@@ -1516,7 +1633,7 @@ impl<'a, 'w> CleanupSession<'a, 'w> {
     }
 
     fn find_in_bindings<'b>(
-        bindings: &'b [AcquiredCleanup],
+        bindings: &'b [std::sync::Arc<AcquiredCleanup>],
         binding_paths: &std::collections::HashMap<Term, (usize, Vec<usize>)>,
         ty: &Term,
         fuel: &mut usize,
@@ -1526,7 +1643,7 @@ impl<'a, 'w> CleanupSession<'a, 'w> {
         let Some((root, path)) = binding_paths.get(ty) else {
             return Ok(None);
         };
-        let mut binding = &bindings[*root];
+        let mut binding: &'b AcquiredCleanup = bindings[*root].as_ref();
         let mut indices = path.iter();
         while let Some(index) = indices.next() {
             step(fuel, 0)?;
@@ -1815,7 +1932,7 @@ impl crate::moves::CleanupPolicy for CleanupSession<'_, '_> {
             let mut paths = vec![];
             index(&binding, &mut vec![], &mut paths, fuel, 0)?;
             let root = self.bindings.len();
-            self.bindings.push(binding);
+            self.bindings.push(std::sync::Arc::new(binding));
             for (ty, path) in paths {
                 self.binding_paths.entry(ty).or_insert((root, path));
             }
