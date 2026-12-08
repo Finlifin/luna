@@ -26,6 +26,7 @@ impl LoopTarget {
 pub(super) struct LocalFrame<'a> {
     cleanup: Option<&'a iir::cleanup::FunctionSchedule>,
     pub(super) locals: BTreeMap<LocalId, Slot>,
+    ssa_locals: BTreeMap<LocalId, Value>,
     live: BTreeMap<(LocalId, Vec<usize>), Slot>,
     temporaries: BTreeMap<(u32, u32), Slot>,
     temporary_live: BTreeMap<(u32, u32), Slot>,
@@ -227,6 +228,7 @@ impl<'a> Emitter<'a> {
         LocalFrame {
             cleanup: self.cleanup.take(),
             locals: std::mem::take(&mut self.locals),
+            ssa_locals: std::mem::take(&mut self.ssa_locals),
             live: std::mem::take(&mut self.live),
             temporaries: std::mem::take(&mut self.temporaries),
             temporary_live: std::mem::take(&mut self.temporary_live),
@@ -239,6 +241,7 @@ impl<'a> Emitter<'a> {
     pub(super) fn restore_local_frame(&mut self, state: LocalFrame<'a>) {
         self.cleanup = state.cleanup;
         self.locals = state.locals;
+        self.ssa_locals = state.ssa_locals;
         self.live = state.live;
         self.temporaries = state.temporaries;
         self.temporary_live = state.temporary_live;

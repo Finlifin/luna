@@ -2181,6 +2181,49 @@ impl Emitter<'_> {
                         let Ty::Int(tag_bits, false) = tag.ty else {
                             return Err("host DAG error tag must be unsigned integer".into());
                         };
+                        // Fast 2-way branch when there is a single error target (the common `!` case):
+                        // emit `icmp eq i{tag_bits} %tag, 0` + `br i1` with strong happy-path branch
+                        // weights so LLVM keeps the success path straight-line.
+                        if cases.is_empty()
+                            && let Some(def) = default_err
+                        {
+                            let is_ok = self.instruction(
+                                Ty::Bool,
+                                format!("icmp eq i{tag_bits} {}, 0", tag.text),
+                            );
+                            self.line(format!(
+                                "br i1 {}, label %{}, label %{}, {}",
+                                is_ok.text,
+                                node_bbs[on_ok.0],
+                                node_bbs[def.0],
+                                control::LIKELY
+                            ));
+                            self.terminated = true;
+                            return Ok(());
+                        }
+                        if default_err.is_none()
+                            && cases.len() == 1
+                            && let Some((_, target)) = cases.iter().next()
+                        {
+                            let is_ok = self.instruction(
+                                Ty::Bool,
+                                format!("icmp eq i{tag_bits} {}, 0", tag.text),
+                            );
+                            self.line(format!(
+                                "br i1 {}, label %{}, label %{}, {}",
+                                is_ok.text,
+                                node_bbs[on_ok.0],
+                                node_bbs[target.0],
+                                control::LIKELY
+                            ));
+                            self.terminated = true;
+                            return Ok(());
+                        }
+                        let mut weights = String::from("!prof !{!\"branch_weights\", i32 1, i32 2000");
+                        for _ in 0..cases.len() {
+                            weights.push_str(", i32 1");
+                        }
+                        weights.push('}');
                         let default_bb = match default_err {
                             Some(def) => node_bbs[def.0].clone(),
                             None => {
@@ -2197,7 +2240,7 @@ impl Emitter<'_> {
                                     ));
                                 }
                                 self.line(format!(
-                                    "switch i{tag_bits} {}, label %{unreach_bb} [\n    {}\n  ]",
+                                    "switch i{tag_bits} {}, label %{unreach_bb} [\n    {}\n  ], {weights}",
                                     tag.text,
                                     table.join("\n    ")
                                 ));
@@ -2216,7 +2259,7 @@ impl Emitter<'_> {
                             table.push(format!("i{tag_bits} {idx}, label %{}", node_bbs[target.0]));
                         }
                         self.line(format!(
-                            "switch i{tag_bits} {}, label %{default_bb} [\n    {}\n  ]",
+                            "switch i{tag_bits} {}, label %{default_bb} [\n    {}\n  ], {weights}",
                             tag.text,
                             table.join("\n    ")
                         ));
