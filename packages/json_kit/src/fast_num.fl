@@ -1168,9 +1168,8 @@ unsafe fn write_8digits_with_dot(dst: usize, w: u64, dp: usize) {
 }
 
 ^attrs.compilation.cold
-unsafe fn write_f64_schubfach(dst: usize, p_in: usize, abs_bits: u64) -> usize {
+unsafe fn write_f64_format_dec(dst: usize, p_in: usize, raw_sig: u64, raw_exp: i32) -> usize {
     let p = p_in;
-    let (raw_sig, raw_exp) = schubfach_to_dec(abs_bits);
     var sig = raw_sig;
     var exp10 = raw_exp;
 
@@ -1386,6 +1385,11 @@ unsafe fn write_f64_schubfach(dst: usize, p_in: usize, abs_bits: u64) -> usize {
     write_sci_exp(cur, dec_pos.wrapping_sub(1i32)).wrapping_sub(dst)
 }
 
+unsafe fn write_f64_schubfach(dst: usize, p_in: usize, abs_bits: u64) -> usize {
+    let (raw_sig, raw_exp) = schubfach_to_dec(abs_bits);
+    write_f64_format_dec(dst, p_in, raw_sig, raw_exp)
+}
+
 {-
     Inlined, branchless, zero-call hot Schubfach formatter for regular normal floats
     in `[1e-4, 1e4)` whose shortest decimal has 16..17 non-trailing-zero digits
@@ -1509,14 +1513,13 @@ unsafe fn write_f64_schubfach_regular_inlined(
         }
     }
 
-    write_f64_schubfach(dst, p, abs_bits)
+    write_f64_format_dec(dst, p, sig, exp10)
 }
 
 {-
     Non-cold out-of-line wrapper around `write_f64_schubfach_regular_inlined` for
-    `write_f64_finite_raw` (keeps derived multi-field struct loops like `geo_ser`
-    tiny and spill-free while giving `Vec<f64>` / `canada_geo typed_ser` hot O3
-    branchless Schubfach codegen instead of cold `-Oz` fallback).
+    `write_f64_finite_raw` and `write_f64_raw_compact` (keeps general DOM and
+    derived multi-field struct loops tiny and spill-free).
 -}
 unsafe fn write_f64_schubfach_regular_hot(
     dst: usize,
@@ -1596,6 +1599,112 @@ pub unsafe fn write_f64_raw(dst: usize, v: f64) -> usize {
         }
         if raw_frac != 0u64 {
             return write_f64_schubfach_regular_inlined(dst, p, abs_bits, raw_exp, c, adj);
+        }
+        return write_f64_schubfach(dst, p, abs_bits);
+    }
+
+    if abs_bits == 0u64 {
+        builtin.mem.raw_write_unaligned<u16>(p, 0x2E30u16);
+        builtin.mem.raw_write<u8>(p.wrapping_add(2usize), 48u8);
+        return p.wrapping_add(3usize).wrapping_sub(dst);
+    }
+
+    write_f64_schubfach(dst, p, abs_bits)
+}
+
+{-
+    Direct-Schubfach variant of `write_f64_raw` for full-precision float loops
+    (e.g. `emit_pair_array_fast`): skips the 1..4 decimal fixed-point trial and
+    goes straight to inlined branchless 15..17-digit Schubfach (still 100%
+    IEEE-754 shortest round-trip for ALL finite floats via `write_f64_format_dec`).
+-}
+^attrs.compilation.inline_always
+pub unsafe fn write_f64_raw_schubfach(dst: usize, v: f64) -> usize {
+    let bits = v.to_bits();
+    let abs_bits = builtin.math.bit_and(bits, 0x7FFFFFFFFFFFFFFFu64);
+    builtin.mem.raw_write<u8>(dst, 45u8);
+    let p = dst.wrapping_add(bits.wrapping_shr(63u32).as(usize));
+    if abs_bits >= 0x3F1A36E2EB1C432Du64 and abs_bits < 0x40C3880000000000u64 {
+        let raw_exp = abs_bits.wrapping_shr(52u32)'bitvec[0..32].as(u32);
+        let raw_frac = builtin.math.bit_and(abs_bits, 0x000FFFFFFFFFFFFFu64);
+        if raw_frac != 0u64 {
+            let c = builtin.math.bit_or(0x0010000000000000u64, raw_frac);
+            let adj = builtin.math.bit_and(c, 1u64);
+            return write_f64_schubfach_regular_inlined(dst, p, abs_bits, raw_exp, c, adj);
+        }
+        return write_f64_schubfach(dst, p, abs_bits);
+    }
+    if abs_bits == 0u64 {
+        builtin.mem.raw_write_unaligned<u16>(p, 0x2E30u16);
+        builtin.mem.raw_write<u8>(p.wrapping_add(2usize), 48u8);
+        return p.wrapping_add(3usize).wrapping_sub(dst);
+    }
+    write_f64_schubfach(dst, p, abs_bits)
+}
+
+{-
+    Compact-code variant of `write_f64_raw` for register-constrained hot loops
+    (e.g. general DOM serializer `emit_compact_raw_iter`): keeps the tiny 1..4
+    decimal fixed-point path inlined and calls out-of-line hot Schubfach for
+    longer floats so the caller stays spill-free.
+-}
+^attrs.compilation.inline_always
+pub unsafe fn write_f64_raw_compact(dst: usize, v: f64) -> usize {
+    let bits = v.to_bits();
+    let abs_bits = builtin.math.bit_and(bits, 0x7FFFFFFFFFFFFFFFu64);
+    builtin.mem.raw_write<u8>(dst, 45u8);
+    var p = dst.wrapping_add(bits.wrapping_shr(63u32).as(usize));
+
+    if abs_bits >= 0x3F1A36E2EB1C432Du64 and abs_bits < 0x40C3880000000000u64 {
+        let raw_exp = abs_bits.wrapping_shr(52u32)'bitvec[0..32].as(u32);
+        let raw_frac = builtin.math.bit_and(abs_bits, 0x000FFFFFFFFFFFFFu64);
+        let c = builtin.math.bit_or(0x0010000000000000u64, raw_frac);
+        let s = 1072u32.wrapping_sub(raw_exp);
+        let c2_625 = c.wrapping_mul(1250u64);
+        let adj = builtin.math.bit_and(c, 1u64);
+        let hi = c2_625.wrapping_add(625u64).wrapping_sub(adj);
+        let lo = c2_625.wrapping_sub(626u64.wrapping_sub(adj));
+        let n64 = hi.wrapping_shr(s);
+        if n64 > lo.wrapping_shr(s) {
+            let n = n64'bitvec[0..32].as(u32);
+            let int_part = n.as(u64).wrapping_mul(0xD1B71759u64).wrapping_shr(45u32)'bitvec[0..32].as(u32);
+            let frac_part = n.wrapping_sub(int_part.wrapping_mul(10000u32));
+
+            let ih = int_part.wrapping_mul(5243u32).wrapping_shr(19u32);
+            let il = int_part.wrapping_sub(ih.wrapping_mul(100u32));
+            let int4 = builtin.math.bit_or(
+                digits_100_u16_at(ih).as(u32),
+                digits_100_u16_at(il).as(u32).wrapping_shl(16u32),
+            );
+            let lead_bytes = builtin.math.bit_or(
+                builtin.math.bit_xor(int4, 0x30303030u32),
+                0x01000000u32,
+            ).trailing_zeros().wrapping_shr(3u32);
+            let int_len = 4usize.wrapping_sub(lead_bytes.as(usize));
+            let int_shifted = int4.wrapping_shr(lead_bytes.wrapping_shl(3u32)).as(u64);
+            let int_dot = builtin.math.bit_or(
+                int_shifted,
+                46u64.wrapping_shl(int_len.as(u64)'bitvec[0..32].as(u32).wrapping_shl(3u32)),
+            );
+            builtin.mem.raw_write_unaligned<u64>(p, int_dot);
+            p = p.wrapping_add(int_len).wrapping_add(1usize);
+
+            let fh = frac_part.wrapping_mul(5243u32).wrapping_shr(19u32);
+            let fl = frac_part.wrapping_sub(fh.wrapping_mul(100u32));
+            let frac4 = builtin.math.bit_or(
+                digits_100_u16_at(fh).as(u32),
+                digits_100_u16_at(fl).as(u32).wrapping_shl(16u32),
+            );
+            let trail_bytes = builtin.math.bit_or(
+                builtin.math.bit_xor(frac4, 0x30303030u32),
+                1u32,
+            ).leading_zeros().wrapping_shr(3u32);
+            let frac_len = 4usize.wrapping_sub(trail_bytes.as(usize));
+            builtin.mem.raw_write_unaligned<u32>(p, frac4);
+            return p.wrapping_add(frac_len).wrapping_sub(dst);
+        }
+        if raw_frac != 0u64 {
+            return write_f64_schubfach_regular_hot(dst, p, abs_bits, raw_exp, c, adj);
         }
         return write_f64_schubfach(dst, p, abs_bits);
     }
