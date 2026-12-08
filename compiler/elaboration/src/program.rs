@@ -5805,6 +5805,7 @@ pub(super) struct StashedOpenBundle {
     pub(super) bodies: Vec<n::Function>,
     pub(super) safety_levels: Vec<(DeclarationId, n::SafetyLevel)>,
     pub(super) safety_decreases: Vec<(DeclarationId, Vec<n::Expr>)>,
+    pub(super) contract_boundaries: Vec<(DeclarationId, n::ContractBoundary)>,
     pub(super) match_plans: Vec<(n::MatchPlanKey, n::MatchPlan)>,
     pub(super) steps_spent: u64,
 }

@@ -671,6 +671,168 @@ impl Checker<'_, '_> {
             self.contract_boundaries.insert(decl_id, boundary);
         }
     }
+
+    /// For a specialized instance or ordinary behavior check of an open
+    /// trait-implementation method, inherit omitted `outcomes` and `&r T`
+    /// return reachability from the trait method contract, substituting `Self`,
+    /// interface arguments, specialized/rigid declaration parameters, and
+    /// parameter `LocalId`s.
+    pub(super) fn inherit_open_trait_memory_contracts(
+        &mut self,
+        owner: OwnerId,
+        sig: &hir::FnSig<'_>,
+        outcomes: &mut Option<n::OutcomeContract>,
+        result_reachability: &mut Vec<n::ReachabilityTarget>,
+        span: Span,
+    ) -> Result<(), Error> {
+        if outcomes.is_some() && !result_reachability.is_empty() {
+            return Ok(());
+        }
+        let Some(&parent) = self.self_containers.get(&owner) else {
+            return Ok(());
+        };
+        let original = declaration(self.package, &self.package_identities, parent);
+        let impl_decl = self
+            .implementation_relationships
+            .get(&original)
+            .copied()
+            .unwrap_or(original);
+        let Some(implementation) = self
+            .checked_implementations
+            .iter()
+            .find(|i| i.declaration == impl_decl)
+        else {
+            return Ok(());
+        };
+        let Some(interface_id) = implementation.interface else {
+            return Ok(());
+        };
+        let Some(trait_def) = self.checked_traits.by_id(interface_id) else {
+            return Ok(());
+        };
+        let Some(item) = self.package.item(owner) else {
+            return Ok(());
+        };
+        let method_name = item.ident.name.as_str();
+        let is_comptime = sig.modifiers.is_comptime;
+        let Some(method) = trait_def.methods.iter().find(|m| {
+            m.name == method_name && m.signature.is_comptime_callable() == is_comptime
+        }) else {
+            return Ok(());
+        };
+        if method.program.outcomes.is_none() && method.program.result_reachability.is_empty() {
+            return Ok(());
+        }
+        let owner_type_params = self
+            .type_parameters
+            .get(&owner)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if owner_type_params.len() < implementation.type_parameters.len() {
+            return Ok(());
+        }
+        let param_domains_map = self.implementation_index.parameter_domains();
+        let domain_of = |id: &DeclarationId| -> Term {
+            param_domains_map
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| p(P::Type))
+        };
+        let resolve_param = |id: &DeclarationId| -> Term {
+            if let Some(value) = self.alias_substitution.get(id) {
+                return value.clone();
+            }
+            Term::Rigid {
+                declaration: *id,
+                sort: param_domains_map
+                    .get(id)
+                    .map_or(Sort::Type, Sort::of_comptime_domain),
+            }
+        };
+        let prefix = &owner_type_params[..implementation.type_parameters.len()];
+        let prefix_inputs: Vec<Term> = prefix.iter().map(&resolve_param).collect();
+        let owner_domains: Vec<Term> = implementation
+            .type_parameters
+            .iter()
+            .map(&domain_of)
+            .collect();
+        let mut fuel = usize::try_from(self.required_steps).unwrap_or(usize::MAX);
+        let owner_subst = nir::DeclarationSubstitution::bounded(
+            &implementation.type_parameters,
+            &owner_domains,
+            &prefix_inputs,
+            &[],
+            &mut fuel,
+        )
+        .map_err(|e| error(span, e.to_string()))?;
+
+        let mut method_arguments = Vec::with_capacity(
+            1 + implementation.interface_arguments.len() + method.type_parameters.len(),
+        );
+        method_arguments.push(
+            owner_subst
+                .instantiate_bounded(&implementation.subject, &mut fuel)
+                .map_err(|e| error(span, e.to_string()))?,
+        );
+        for arg in &implementation.interface_arguments {
+            method_arguments.push(
+                owner_subst
+                    .instantiate_bounded(arg, &mut fuel)
+                    .map_err(|e| error(span, e.to_string()))?,
+            );
+        }
+        for id in &owner_type_params[implementation.type_parameters.len()..] {
+            method_arguments.push(resolve_param(id));
+        }
+        let parameter_ids: Vec<DeclarationId> = trait_def
+            .parameters_with_self()
+            .into_iter()
+            .chain(method.type_parameters.iter().copied())
+            .collect();
+        if parameter_ids.len() != method_arguments.len() {
+            return Ok(());
+        }
+        let parameter_domains: Vec<Term> = parameter_ids.iter().map(&domain_of).collect();
+        let frames = self.call_input_frames();
+        let mut contract = method
+            .program
+            .instantiate_declaration_parameters(
+                &parameter_ids,
+                &parameter_domains,
+                &method_arguments,
+                &frames,
+                &mut fuel,
+            )
+            .map_err(|e| error(span, e.to_string()))?;
+
+        if method.parameter_bindings.len() != sig.params.len() {
+            return Ok(());
+        }
+        let bindings: BTreeMap<n::LocalId, n::LocalId> = method
+            .parameter_bindings
+            .iter()
+            .copied()
+            .zip(sig.params.iter().map(|parameter| local(parameter.hir_id)))
+            .collect();
+
+        if outcomes.is_none()
+            && let Some(mut trait_outcomes) = contract.outcomes.take()
+        {
+            for expr in trait_outcomes.expressions_mut() {
+                nir::contracts::remap_predicate_metered(expr, &bindings, &mut fuel)
+                    .map_err(|e| error(span, e))?;
+            }
+            *outcomes = Some(trait_outcomes);
+        }
+        if result_reachability.is_empty() && !contract.result_reachability.is_empty() {
+            for target in &mut contract.result_reachability {
+                nir::contracts::remap_predicate_metered(&mut target.view, &bindings, &mut fuel)
+                    .map_err(|e| error(span, e))?;
+            }
+            *result_reachability = contract.result_reachability;
+        }
+        Ok(())
+    }
 }
 
 fn is_cell_addressable_place(expr: &n::Expr) -> bool {

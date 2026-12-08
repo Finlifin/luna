@@ -1130,9 +1130,31 @@ impl Attempt {
             self.diagnostics.restore(checker);
             checker.pattern_quote_pending = self.pattern_pending;
             checker.quote_holes = self.quote_holes;
+            let mut rolled_back_decls = Vec::new();
+            for func in checker
+                .generated_functions
+                .bodies_since(self.generated_functions.bodies_count())
+            {
+                if func.declaration.package == u64::MAX - 1 {
+                    rolled_back_decls.push(func.declaration);
+                }
+            }
+            for (_, decl) in checker
+                .generated_functions
+                .reservations_since(self.generated_functions.reservations_count())
+            {
+                if decl.declaration.package == u64::MAX - 1 {
+                    rolled_back_decls.push(decl.declaration);
+                }
+            }
             checker
                 .generated_functions
                 .rollback(self.generated_functions);
+            for decl in rolled_back_decls {
+                checker.contract_boundaries.remove(&decl);
+                checker.safety_contracts.levels.remove(&decl);
+                checker.safety_contracts.decreases.remove(&decl);
+            }
             self.storage.restore(checker, self.span)?;
         } else {
             self.retained.commit(checker);

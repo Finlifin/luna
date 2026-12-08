@@ -318,3 +318,74 @@ fn rejects_spec_fn_call_in_runtime_code() {
         "expected runtime spec call rejection, got: {err}"
     );
 }
+
+#[test]
+fn open_trait_method_inherits_outcomes_and_auto_splice_stays_pure() {
+    let source = r#"
+        struct Addr {
+            raw: Array<u16, 8>,
+            pub const ZERO: Addr = Addr { raw: [0, 0, 0, 0, 0, 0, 0, 0] };
+        }
+
+        pub trait PureOpen {
+            spec fn op_effect() -> MemoryEffect {
+                empty_effect()
+            }
+            fn run(comptime tag: u8, x: i64) -> i64
+            where
+                outcomes Self.as(PureOpen).op_effect();
+        }
+
+        struct ImplA {}
+        impl PureOpen for ImplA {
+            fn run(comptime tag: u8, x: i64) -> i64 {
+                x + tag.as(i64)
+            }
+        }
+
+        pure fn use_const_and_open(flag: bool, x: i64) -> i64 {
+            if flag {
+                let a = Addr.ZERO;
+                let _ = a;
+                return 0;
+            }
+            ImplA.as(PureOpen).run(7u8, x)
+        }
+
+        pub fn main() -> i32 {
+            let _ = use_const_and_open(false, 1);
+            0i32
+        }
+    "#;
+    sysroot::compile(source).expect("pure fn calling auto-splice and open trait method inheriting empty_effect should compile");
+
+    let impure_override = r#"
+        pub trait OpenEff {
+            spec fn op_effect() -> MemoryEffect {
+                empty_effect()
+            }
+            fn run(comptime tag: u8, x: i64) -> i64
+            where
+                outcomes Self.as(OpenEff).op_effect();
+        }
+
+        struct ImpureImpl {}
+        impl OpenEff for ImpureImpl {
+            spec fn op_effect() -> MemoryEffect {
+                system()
+            }
+            fn run(comptime tag: u8, x: i64) -> i64 {
+                x + tag.as(i64)
+            }
+        }
+
+        pure fn bad_pure(x: i64) -> i64 {
+            ImpureImpl.as(OpenEff).run(1u8, x)
+        }
+    "#;
+    let err = sysroot::compile(impure_override).unwrap_err();
+    assert!(
+        err.contains("E7301") || err.contains("system()"),
+        "expected E7301 when open trait impl overrides op_effect() to system(), got: {err}"
+    );
+}

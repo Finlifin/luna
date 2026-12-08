@@ -2946,8 +2946,16 @@ impl Checker<'_, '_> {
                     if !decreases.is_empty() {
                         this.safety_contracts.decreases.insert(decl_id, decreases);
                     }
-                    let outcomes = this.program_outcomes(owner)?;
-                    let result_reachability = this.elaborate_reachability_targets(sig.return_ty)?;
+                    let mut outcomes = this.program_outcomes(owner)?;
+                    let mut result_reachability =
+                        this.elaborate_reachability_targets(sig.return_ty)?;
+                    this.inherit_open_trait_memory_contracts(
+                        owner,
+                        sig,
+                        &mut outcomes,
+                        &mut result_reachability,
+                        item.span,
+                    )?;
                     this.record_contract_boundary(owner, decl_id);
                     this.ordinary_behavior_functions.push(n::Function {
                         interface: nir::program::FunctionDeclaration {
@@ -11236,12 +11244,16 @@ impl Checker<'_, '_> {
                         if replayed {
                             let safety_levels = bundle.safety_levels.clone();
                             let safety_decreases = bundle.safety_decreases.clone();
+                            let contract_boundaries = bundle.contract_boundaries.clone();
                             let match_plans = bundle.match_plans.clone();
                             for (decl, level) in safety_levels {
                                 self.safety_contracts.levels.insert(decl, level);
                             }
                             for (decl, decreases) in safety_decreases {
                                 self.safety_contracts.decreases.insert(decl, decreases);
+                            }
+                            for (decl, boundary) in contract_boundaries {
+                                self.contract_boundaries.insert(decl, boundary);
                             }
                             for (mp_key, plan) in match_plans {
                                 self.match_plans.insert(mp_key, plan);
@@ -11488,8 +11500,15 @@ impl Checker<'_, '_> {
                 this.program_postconditions(owner, result_binding, result)?;
             let (result_type_binder, result_guarantees) =
                 this.specialized_open_result_guarantees(owner, symbols, span)?;
-            let outcomes = this.program_outcomes(owner)?;
-            let result_reachability = this.elaborate_reachability_targets(sig.return_ty)?;
+            let mut outcomes = this.program_outcomes(owner)?;
+            let mut result_reachability = this.elaborate_reachability_targets(sig.return_ty)?;
+            this.inherit_open_trait_memory_contracts(
+                owner,
+                sig,
+                &mut outcomes,
+                &mut result_reachability,
+                span,
+            )?;
             this.record_contract_boundary(owner, id);
             let interface = n::FunctionDeclaration {
                 source: source(item.span),
@@ -11671,7 +11690,7 @@ impl Checker<'_, '_> {
                                     bodies: bodies.clone(),
                                     safety_levels: safety_levels.clone(),
                                     safety_decreases: safety_decreases.clone(),
-                                    contract_boundaries,
+                                    contract_boundaries: contract_boundaries.clone(),
                                     match_plans: match_plans.clone(),
                                     temp_binding_base: temp_binding_start,
                                     temp_binding_delta: self
@@ -11693,6 +11712,7 @@ impl Checker<'_, '_> {
                                 bodies,
                                 safety_levels,
                                 safety_decreases,
+                                contract_boundaries,
                                 match_plans,
                                 steps_spent,
                             },
@@ -11712,6 +11732,14 @@ impl Checker<'_, '_> {
             }
             Err(failure) => {
                 self.generated_functions.rollback(checkpoint);
+                self.contract_boundaries
+                    .retain(|decl, _| !(decl.package == u64::MAX - 1 && decl.local >= id.local));
+                self.safety_contracts
+                    .levels
+                    .retain(|decl, _| !(decl.package == u64::MAX - 1 && decl.local >= id.local));
+                self.safety_contracts
+                    .decreases
+                    .retain(|decl, _| !(decl.package == u64::MAX - 1 && decl.local >= id.local));
                 Err(failure)
             }
         }

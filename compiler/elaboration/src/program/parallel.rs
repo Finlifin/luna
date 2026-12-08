@@ -2816,10 +2816,10 @@ fn merge_delta_into_main(
 
     // 9. Merge match plans, safety contracts, warnings, pattern infos, delivered types, stability.
     for (mut key, mut plan) in delta.added_match_plans {
-        // Skip match plans belonging to deduplicated (already-existing) generated functions.
+        // Skip match plans belonging to deduplicated or rolled-back generated functions.
         if let Some(f) = key.function
             && f.package == u64::MAX - 1
-            && decl_remap.contains_key(&f)
+            && f.local >= cursors.gen_next
             && !newly_created_old_ids.contains(&f)
         {
             continue;
@@ -2830,7 +2830,7 @@ fn merge_delta_into_main(
     }
     for (mut decl, level) in delta.added_safety_levels {
         if decl.package == u64::MAX - 1
-            && decl_remap.contains_key(&decl)
+            && decl.local >= cursors.gen_next
             && !newly_created_old_ids.contains(&decl)
         {
             continue;
@@ -2840,7 +2840,7 @@ fn merge_delta_into_main(
     }
     for (mut decl, mut decs) in delta.added_safety_decreases {
         if decl.package == u64::MAX - 1
-            && decl_remap.contains_key(&decl)
+            && decl.local >= cursors.gen_next
             && !newly_created_old_ids.contains(&decl)
         {
             continue;
@@ -2879,7 +2879,7 @@ fn merge_delta_into_main(
     }
     for (mut decl, boundary) in delta.added_contract_boundaries {
         if decl.package == u64::MAX - 1
-            && decl_remap.contains_key(&decl)
+            && decl.local >= cursors.gen_next
             && !newly_created_old_ids.contains(&decl)
         {
             continue;

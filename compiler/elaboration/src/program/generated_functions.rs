@@ -16,6 +16,16 @@ pub(super) struct Checkpoint {
     bodies: usize,
 }
 
+impl Checkpoint {
+    pub(super) fn reservations_count(self) -> usize {
+        self.reservations
+    }
+
+    pub(super) fn bodies_count(self) -> usize {
+        self.bodies
+    }
+}
+
 impl std::fmt::Display for Checkpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
