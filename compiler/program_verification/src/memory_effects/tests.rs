@@ -1316,3 +1316,57 @@ fn max_eval_depth_propagates_budget_exceeded_instead_of_silent_skip() {
         "expected E7309 BudgetExceeded beyond MAX_EVAL_DEPTH, got: {err}"
     );
 }
+
+#[test]
+fn parallel_package_verification_preserves_deterministic_lowest_index_error() {
+    let mut pkg = Package::default();
+    for i in 0u32..16 {
+        let p = loc(1, i + 1);
+        let is_bad = i == 4 || i == 12;
+        let body = if is_bad {
+            expr(
+                Term::Primitive(P::Void),
+                K::WritePointer {
+                    pointer: Box::new(expr(ptr_i32(), K::Local(p), sr(i * 10 + 1, i * 10 + 2))),
+                    value: Box::new(expr(
+                        Term::Primitive(P::I32),
+                        K::Literal(Literal::Integer("1".into())),
+                        sr(i * 10 + 3, i * 10 + 4),
+                    )),
+                },
+                sr(i * 10 + 1, i * 10 + 5),
+            )
+        } else {
+            expr(Term::Primitive(P::Void), K::Unit, sr(i * 10, i * 10 + 1))
+        };
+        let mut f = base_function(
+            decl(100 + i),
+            &format!("fn_{i}"),
+            fn_sig(vec![ptr_i32()], Term::Primitive(P::Void)),
+            vec![p],
+            body,
+        );
+        f.interface.pure = true;
+        pkg.functions.push(f);
+    }
+
+    for _ in 0..4 {
+        let mut limits = Limits::default();
+        limits.arithmetic.steps = 2_000_000;
+        let err = verify_package(&pkg, &mut limits).unwrap_err();
+        assert!(
+            err.message.contains("fn_4"),
+            "parallel verification must deterministically report lowest-index error (fn_4), got: {}",
+            err.message
+        );
+    }
+
+    // Clear the two pure violations and verify parallel verification succeeds with all 16 summaries.
+    for idx in [4usize, 12] {
+        pkg.functions[idx].interface.pure = false;
+    }
+    let mut limits = Limits::default();
+    limits.arithmetic.steps = 2_000_000;
+    let report = verify_package(&pkg, &mut limits).expect("clean package must pass in parallel");
+    assert_eq!(report.summaries.len(), 16);
+}

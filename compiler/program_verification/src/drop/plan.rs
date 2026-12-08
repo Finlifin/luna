@@ -1241,6 +1241,17 @@ struct ActiveCleanupQuery {
     provisional: bool,
 }
 
+#[derive(Clone, Default)]
+struct CleanupCacheBase {
+    bindings: Vec<std::sync::Arc<AcquiredCleanup>>,
+    binding_paths: std::collections::HashMap<Term, (usize, Vec<usize>)>,
+    trivial_layouts: std::collections::HashMap<Term, bool>,
+    verified_drops: std::collections::HashSet<(Term, DeclarationId, DeclarationId)>,
+    read_footprints: std::collections::HashMap<Term, Option<CleanupReadFootprint>>,
+    memory_inert_types: std::collections::HashMap<Term, bool>,
+    nonrejecting_types: std::collections::HashSet<Term>,
+}
+
 /// Captured choices for one immutable program/implementation environment.
 /// Field moves reuse their parent's captured subtree. This arena contains no
 /// runtime environment values and cannot cross implementation worlds.
@@ -1249,6 +1260,7 @@ struct ActiveCleanupQuery {
 /// Drop world remain immutable.
 #[derive(Clone, Default)]
 pub struct CleanupCaches {
+    base: Option<std::sync::Arc<CleanupCacheBase>>,
     bindings: Vec<std::sync::Arc<AcquiredCleanup>>,
     binding_paths: std::collections::HashMap<Term, (usize, Vec<usize>)>,
     trivial_layouts: std::collections::HashMap<Term, bool>,
@@ -1260,33 +1272,79 @@ pub struct CleanupCaches {
 }
 
 impl CleanupCaches {
-    /// Retain entries unaffected by updates to `changed` runtime instances.
-    /// Drop selections, layout bindings, trivial classifications, and Drop
-    /// verification depend only on immutable type declarations and the Drop
-    /// world, so they stay warm across rounds.
-    pub fn retain_unaffected(&mut self, changed: &std::collections::HashSet<iir::InstanceKey>) {
-        self.summaries.retain_unaffected(changed);
-        if !changed.is_empty() {
-            self.read_footprints.clear();
-            self.memory_inert_types.clear();
-            self.nonrejecting_types.clear();
+    /// Compact local entries into the shared immutable base so parallel workers
+    /// fork in O(1) via `Arc::clone`.
+    pub fn freeze_for_workers(&mut self) {
+        self.summaries.freeze_base();
+        let has_local = !self.bindings.is_empty()
+            || !self.binding_paths.is_empty()
+            || !self.trivial_layouts.is_empty()
+            || !self.verified_drops.is_empty()
+            || !self.read_footprints.is_empty()
+            || !self.memory_inert_types.is_empty()
+            || !self.nonrejecting_types.is_empty();
+        if !has_local {
+            return;
+        }
+        let base_arc = self
+            .base
+            .get_or_insert_with(|| std::sync::Arc::new(CleanupCacheBase::default()));
+        let base = std::sync::Arc::make_mut(base_arc);
+        let mut root_remap: Vec<Option<usize>> = vec![None; self.bindings.len()];
+        for (ty, (root_idx, path)) in self.binding_paths.drain() {
+            if !base.binding_paths.contains_key(&ty) {
+                if let Some(binding) = self.bindings.get(root_idx) {
+                    let new_idx = *root_remap[root_idx].get_or_insert_with(|| {
+                        let idx = base.bindings.len();
+                        base.bindings.push(std::sync::Arc::clone(binding));
+                        idx
+                    });
+                    base.binding_paths.insert(ty, (new_idx, path));
+                }
+            }
+        }
+        self.bindings.clear();
+        for (ty, trivial) in self.trivial_layouts.drain() {
+            base.trivial_layouts.entry(ty).or_insert(trivial);
+        }
+        base.verified_drops.extend(self.verified_drops.drain());
+        for (ty, fp) in self.read_footprints.drain() {
+            base.read_footprints.entry(ty).or_insert(fp);
+        }
+        for (ty, inert) in self.memory_inert_types.drain() {
+            base.memory_inert_types.entry(ty).or_insert(inert);
+        }
+        base.nonrejecting_types
+            .extend(self.nonrejecting_types.drain());
+    }
+
+    /// O(1) worker fork sharing the immutable base with empty local delta maps.
+    pub fn fork_for_worker(&self) -> Self {
+        Self {
+            base: self.base.clone(),
+            bindings: Vec::new(),
+            binding_paths: std::collections::HashMap::new(),
+            trivial_layouts: std::collections::HashMap::new(),
+            verified_drops: std::collections::HashSet::new(),
+            summaries: self.summaries.fork_for_worker(),
+            read_footprints: std::collections::HashMap::new(),
+            memory_inert_types: std::collections::HashMap::new(),
+            nonrejecting_types: std::collections::HashSet::new(),
         }
     }
 
-    /// Reset footprint proofs that may become provable once newly materialized
-    /// runtime Drop instances enter the graph, while preserving Drop selections.
-    pub fn on_graph_extended(&mut self) {
-        self.read_footprints.clear();
-        self.memory_inert_types.clear();
-        self.nonrejecting_types.clear();
-    }
-
-    /// Merge completed caches from a parallel worker operating on the same
-    /// immutable package/world snapshot.
-    pub fn merge_from(&mut self, other: Self) {
+    /// Merge only a forked worker's newly computed local deltas.
+    pub fn merge_worker_delta(&mut self, mut other: Self) {
+        other.base = None;
+        self.summaries.merge_delta(other.summaries);
         let mut root_remap: Vec<Option<usize>> = vec![None; other.bindings.len()];
         for (ty, (root_idx, path)) in other.binding_paths {
-            if !self.binding_paths.contains_key(&ty) {
+            let exists = self.binding_paths.contains_key(&ty)
+                || self
+                    .base
+                    .as_ref()
+                    .is_some_and(|b| b.binding_paths.contains_key(&ty));
+            if !exists {
                 if let Some(binding) = other.bindings.get(root_idx) {
                     let new_idx = *root_remap[root_idx].get_or_insert_with(|| {
                         let idx = self.bindings.len();
@@ -1298,17 +1356,89 @@ impl CleanupCaches {
             }
         }
         for (ty, trivial) in other.trivial_layouts {
-            self.trivial_layouts.entry(ty).or_insert(trivial);
+            if self
+                .base
+                .as_ref()
+                .is_none_or(|b| !b.trivial_layouts.contains_key(&ty))
+            {
+                self.trivial_layouts.entry(ty).or_insert(trivial);
+            }
         }
-        self.verified_drops.extend(other.verified_drops);
-        self.summaries.merge_from(other.summaries);
+        for key in other.verified_drops {
+            if self
+                .base
+                .as_ref()
+                .is_none_or(|b| !b.verified_drops.contains(&key))
+            {
+                self.verified_drops.insert(key);
+            }
+        }
         for (ty, fp) in other.read_footprints {
-            self.read_footprints.entry(ty).or_insert(fp);
+            if self
+                .base
+                .as_ref()
+                .is_none_or(|b| !b.read_footprints.contains_key(&ty))
+            {
+                self.read_footprints.entry(ty).or_insert(fp);
+            }
         }
         for (ty, inert) in other.memory_inert_types {
-            self.memory_inert_types.entry(ty).or_insert(inert);
+            if self
+                .base
+                .as_ref()
+                .is_none_or(|b| !b.memory_inert_types.contains_key(&ty))
+            {
+                self.memory_inert_types.entry(ty).or_insert(inert);
+            }
         }
-        self.nonrejecting_types.extend(other.nonrejecting_types);
+        for ty in other.nonrejecting_types {
+            if self
+                .base
+                .as_ref()
+                .is_none_or(|b| !b.nonrejecting_types.contains(&ty))
+            {
+                self.nonrejecting_types.insert(ty);
+            }
+        }
+    }
+
+    /// Retain entries unaffected by updates to `changed` runtime instances.
+    /// Drop selections, layout bindings, trivial classifications, and Drop
+    /// verification depend only on immutable type declarations and the Drop
+    /// world, so they stay warm across rounds.
+    pub fn retain_unaffected(&mut self, changed: &std::collections::HashSet<iir::InstanceKey>) {
+        self.summaries.retain_unaffected(changed);
+        if !changed.is_empty() {
+            self.read_footprints.clear();
+            self.memory_inert_types.clear();
+            self.nonrejecting_types.clear();
+            if let Some(base_arc) = self.base.as_mut() {
+                let base = std::sync::Arc::make_mut(base_arc);
+                base.read_footprints.clear();
+                base.memory_inert_types.clear();
+                base.nonrejecting_types.clear();
+            }
+        }
+    }
+
+    /// Reset footprint proofs that may become provable once newly materialized
+    /// runtime Drop instances enter the graph, while preserving Drop selections.
+    pub fn on_graph_extended(&mut self) {
+        self.read_footprints.clear();
+        self.memory_inert_types.clear();
+        self.nonrejecting_types.clear();
+        if let Some(base_arc) = self.base.as_mut() {
+            let base = std::sync::Arc::make_mut(base_arc);
+            base.read_footprints.clear();
+            base.memory_inert_types.clear();
+            base.nonrejecting_types.clear();
+        }
+    }
+
+    /// Merge completed caches from a parallel worker operating on the same
+    /// immutable package/world snapshot.
+    pub fn merge_from(&mut self, other: Self) {
+        self.merge_worker_delta(other);
     }
 }
 
@@ -1322,6 +1452,7 @@ pub struct CleanupSession<'a, 'w> {
     world: &'a World<'w>,
     protocol: DeclarationId,
     budget: Budget,
+    cache_base: Option<std::sync::Arc<CleanupCacheBase>>,
     bindings: Vec<std::sync::Arc<AcquiredCleanup>>,
     // Paths refer only to immutable acquired trees, never runtime positions.
     binding_paths: std::collections::HashMap<Term, (usize, Vec<usize>)>,
@@ -1393,6 +1524,7 @@ impl<'a, 'w> CleanupSession<'a, 'w> {
             world,
             protocol,
             budget,
+            cache_base: None,
             bindings: vec![],
             binding_paths: Default::default(),
             trivial_layouts: Default::default(),
@@ -1409,6 +1541,7 @@ impl<'a, 'w> CleanupSession<'a, 'w> {
     }
 
     pub fn with_caches(mut self, caches: CleanupCaches) -> Self {
+        self.cache_base = caches.base;
         self.bindings = caches.bindings;
         self.binding_paths = caches.binding_paths;
         self.trivial_layouts = caches.trivial_layouts;
@@ -1422,6 +1555,7 @@ impl<'a, 'w> CleanupSession<'a, 'w> {
 
     pub fn into_caches(self) -> CleanupCaches {
         CleanupCaches {
+            base: self.cache_base,
             bindings: self.bindings,
             binding_paths: self.binding_paths,
             trivial_layouts: self.trivial_layouts,
@@ -1629,21 +1763,34 @@ impl<'a, 'w> CleanupSession<'a, 'w> {
         ty: &Term,
         fuel: &mut usize,
     ) -> Result<Option<&'b AcquiredCleanup>, String> {
-        Self::find_in_bindings(&self.bindings, &self.binding_paths, ty, fuel)
+        Self::find_in_bindings_with_base(
+            &self.bindings,
+            &self.binding_paths,
+            self.cache_base.as_deref(),
+            ty,
+            fuel,
+        )
     }
 
-    fn find_in_bindings<'b>(
+    fn find_in_bindings_with_base<'b>(
         bindings: &'b [std::sync::Arc<AcquiredCleanup>],
         binding_paths: &std::collections::HashMap<Term, (usize, Vec<usize>)>,
+        base: Option<&'b CleanupCacheBase>,
         ty: &Term,
         fuel: &mut usize,
     ) -> Result<Option<&'b AcquiredCleanup>, String> {
         crate::memory::bound_type(ty, fuel)?;
         step(fuel, 0)?;
-        let Some((root, path)) = binding_paths.get(ty) else {
+        let (table, root, path) = if let Some((root, path)) = binding_paths.get(ty) {
+            (bindings, *root, path)
+        } else if let Some(base) = base
+            && let Some((root, path)) = base.binding_paths.get(ty)
+        {
+            (base.bindings.as_slice(), *root, path)
+        } else {
             return Ok(None);
         };
-        let mut binding: &'b AcquiredCleanup = bindings[*root].as_ref();
+        let mut binding: &'b AcquiredCleanup = table[root].as_ref();
         let mut indices = path.iter();
         while let Some(index) = indices.next() {
             step(fuel, 0)?;
@@ -1669,7 +1816,11 @@ impl crate::moves::CleanupPolicy for CleanupSession<'_, '_> {
 
     fn is_trivial(&mut self, ty: &Term, fuel: &mut usize) -> Result<bool, String> {
         crate::memory::bound_type(ty, fuel)?;
-        if let Some(trivial) = self.trivial_layouts.get(ty) {
+        if let Some(trivial) = self
+            .trivial_layouts
+            .get(ty)
+            .or_else(|| self.cache_base.as_ref().and_then(|b| b.trivial_layouts.get(ty)))
+        {
             return Ok(*trivial);
         }
         self.acquire(ty, fuel)?;
@@ -1685,7 +1836,11 @@ impl crate::moves::CleanupPolicy for CleanupSession<'_, '_> {
 
     fn is_memory_inert(&mut self, ty: &Term, fuel: &mut usize) -> Result<bool, String> {
         crate::memory::bound_type(ty, fuel)?;
-        if let Some(&inert) = self.memory_inert_types.get(ty) {
+        if let Some(&inert) = self.memory_inert_types.get(ty).or_else(|| {
+            self.cache_base
+                .as_ref()
+                .and_then(|b| b.memory_inert_types.get(ty))
+        }) {
             return Ok(inert);
         }
         for active in &self.memory_inert_stack {
@@ -1773,7 +1928,12 @@ impl crate::moves::CleanupPolicy for CleanupSession<'_, '_> {
 
     fn may_reject(&mut self, ty: &Term, fuel: &mut usize) -> Result<bool, String> {
         crate::memory::bound_type(ty, fuel)?;
-        if self.nonrejecting_types.contains(ty) {
+        if self.nonrejecting_types.contains(ty)
+            || self
+                .cache_base
+                .as_ref()
+                .is_some_and(|b| b.nonrejecting_types.contains(ty))
+        {
             return Ok(false);
         }
         for active in &self.rejection_stack {
@@ -1962,13 +2122,20 @@ impl crate::moves::CleanupPolicy for CleanupSession<'_, '_> {
         fuel: &mut usize,
     ) -> Result<CleanupPlan, String> {
         let package = self.package()?;
-        let binding = Self::find_in_bindings(&self.bindings, &self.binding_paths, ty, fuel)?
-            .ok_or("cleanup responsibility has no acquired binding")?;
+        let binding = Self::find_in_bindings_with_base(
+            &self.bindings,
+            &self.binding_paths,
+            self.cache_base.as_deref(),
+            ty,
+            fuel,
+        )?
+        .ok_or("cleanup responsibility has no acquired binding")?;
         let access_context = super::access::AccessContext {
             declarations: self.declarations.as_ref(),
             source: self.source,
             methods: &mut self.methods,
             summaries: &mut self.summaries,
+            verified_drops_base: self.cache_base.as_ref().map(|b| &b.verified_drops),
             verified_drops: &mut self.verified_drops,
             text_provenance: self.text_provenance,
         };

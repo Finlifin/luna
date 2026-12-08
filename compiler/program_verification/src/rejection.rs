@@ -85,17 +85,69 @@ enum Work<'a> {
 /// is part of this transaction, not a globally reusable property of the body.
 #[derive(Clone, Default)]
 pub(crate) struct Memo {
+    base: Option<Arc<HashMap<Instance, bool>>>,
     completed: HashMap<Instance, bool>,
 }
 
 impl Memo {
+    pub(crate) fn freeze_base(&mut self) {
+        if self.completed.is_empty() {
+            return;
+        }
+        let base = self.base.get_or_insert_with(|| Arc::new(HashMap::new()));
+        let map = Arc::make_mut(base);
+        map.reserve(self.completed.len());
+        for (k, v) in self.completed.drain() {
+            map.insert(k, v);
+        }
+    }
+
+    pub(crate) fn fork_for_worker(&self) -> Self {
+        Self {
+            base: self.base.clone(),
+            completed: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn merge_delta(&mut self, other: Self) {
+        let Self { base, completed } = other;
+        drop(base);
+        for (k, v) in completed {
+            self.completed.entry(k).or_insert(v);
+        }
+    }
+
+    fn get(&self, key: &Instance) -> Option<bool> {
+        self.completed
+            .get(key)
+            .copied()
+            .or_else(|| self.base.as_ref().and_then(|b| b.get(key).copied()))
+    }
+
     pub(crate) fn clear(&mut self) {
+        self.base = None;
         self.completed.clear();
     }
 
     pub(crate) fn merge_from(&mut self, other: Self) {
-        for (k, v) in other.completed {
-            self.completed.entry(k).or_insert(v);
+        let Self { base, completed } = other;
+        if let Some(other_base) = base {
+            let same = self
+                .base
+                .as_ref()
+                .is_some_and(|mine| Arc::ptr_eq(mine, &other_base));
+            if !same {
+                for (k, v) in other_base.iter() {
+                    if self.get(k).is_none() {
+                        self.completed.insert(k.clone(), *v);
+                    }
+                }
+            }
+        }
+        for (k, v) in completed {
+            if self.get(&k).is_none() {
+                self.completed.insert(k, v);
+            }
         }
     }
 }
@@ -215,8 +267,8 @@ impl<'a> Cache<'a> {
         if self.package.is_none() {
             return Ok(true);
         }
-        if let Some(result) = self.memo.as_ref().completed.get(&root) {
-            return Ok(*result);
+        if let Some(result) = self.memo.as_ref().get(&root) {
+            return Ok(result);
         }
         let Some(definitions) = self.declarations.function_index(fuel)? else {
             return Ok(true);
@@ -224,7 +276,7 @@ impl<'a> Cache<'a> {
         let (result, visited) = scan(
             &self.declarations,
             &definitions,
-            &self.memo.as_ref().completed,
+            self.memo.as_ref(),
             root.clone(),
             fuel,
             cleanup,
@@ -257,7 +309,7 @@ fn cleanup_rejection(
 fn scan<'a>(
     declarations: &super::declarations::Metadata<'a>,
     definitions: &BTreeMap<DeclarationId, usize>,
-    completed: &HashMap<Instance, bool>,
+    completed: &Memo,
     root: Instance,
     fuel: &mut usize,
     cleanup: &mut dyn FnMut(&Term, &mut usize) -> Result<bool, String>,
@@ -274,7 +326,7 @@ fn scan<'a>(
                     continue;
                 }
                 if let Some(rejects) = completed.get(&id) {
-                    if *rejects {
+                    if rejects {
                         return Ok((true, visited));
                     }
                     continue;

@@ -118,6 +118,8 @@ pub(super) struct AccessContext<'a> {
     pub source: Option<::materialization::DeclarationSource<'a>>,
     pub methods: &'a mut memory::MethodCallees,
     pub summaries: &'a mut memory::SummaryCache,
+    pub verified_drops_base:
+        Option<&'a std::collections::HashSet<(Term, DeclarationId, DeclarationId)>>,
     pub verified_drops: &'a mut std::collections::HashSet<(Term, DeclarationId, DeclarationId)>,
     pub text_provenance: memory::TextProvenance,
 }
@@ -166,9 +168,12 @@ pub(super) fn check_access_with_context(
         selected.implementation,
         selected.method.body,
     );
-    let verified = context
-        .as_deref()
-        .is_some_and(|ctx| ctx.verified_drops.contains(&drop_key));
+    let verified = context.as_deref().is_some_and(|ctx| {
+        ctx.verified_drops.contains(&drop_key)
+            || ctx
+                .verified_drops_base
+                .is_some_and(|base| base.contains(&drop_key))
+    });
     if verified {
         memory::bound_type(&selected.subject, fuel)?;
     } else {

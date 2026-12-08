@@ -399,11 +399,8 @@ pub(crate) fn borrowed_input_layout_in_scope(
     Ok(output)
 }
 
-/// Package-scoped cache for structural memory layout queries over closed types.
-/// Failed or budget-exhausted lookups are never cached; cache hits continue
-/// deducting bounded work from `fuel` so exhausted budgets still fail closed.
 #[derive(Clone, Default)]
-pub struct TypeLayoutCache {
+struct TypeLayoutMaps {
     borrowed_layouts: HashMap<Term, Vec<BorrowedInputLeaf>>,
     pointer_layouts_unchecked: HashMap<Term, Vec<PointerInputLeaf>>,
     pointer_layouts_verified: HashMap<Term, Vec<PointerInputLeaf>>,
@@ -418,44 +415,106 @@ pub struct TypeLayoutCache {
     may_hold_text_or_callable: HashMap<Term, bool>,
 }
 
+impl TypeLayoutMaps {
+    fn is_empty(&self) -> bool {
+        self.borrowed_layouts.is_empty()
+            && self.pointer_layouts_unchecked.is_empty()
+            && self.pointer_layouts_verified.is_empty()
+            && self.pointer_representations.is_empty()
+            && self.readable_unchecked.is_empty()
+            && self.readable_verified.is_empty()
+            && self.copy_readable_unchecked.is_empty()
+            && self.copy_readable_verified.is_empty()
+            && self.owned_variants.is_empty()
+            && self.callable_paths_named.is_empty()
+            && self.callable_paths_all.is_empty()
+            && self.may_hold_text_or_callable.is_empty()
+    }
+
+    fn drain_into(&mut self, dst: &mut Self) {
+        for (k, v) in self.borrowed_layouts.drain() {
+            dst.borrowed_layouts.entry(k).or_insert(v);
+        }
+        for (k, v) in self.pointer_layouts_unchecked.drain() {
+            dst.pointer_layouts_unchecked.entry(k).or_insert(v);
+        }
+        for (k, v) in self.pointer_layouts_verified.drain() {
+            dst.pointer_layouts_verified.entry(k).or_insert(v);
+        }
+        for (k, v) in self.pointer_representations.drain() {
+            dst.pointer_representations.entry(k).or_insert(v);
+        }
+        for (k, v) in self.readable_unchecked.drain() {
+            dst.readable_unchecked.entry(k).or_insert(v);
+        }
+        for (k, v) in self.readable_verified.drain() {
+            dst.readable_verified.entry(k).or_insert(v);
+        }
+        for (k, v) in self.copy_readable_unchecked.drain() {
+            dst.copy_readable_unchecked.entry(k).or_insert(v);
+        }
+        for (k, v) in self.copy_readable_verified.drain() {
+            dst.copy_readable_verified.entry(k).or_insert(v);
+        }
+        for (k, v) in self.owned_variants.drain() {
+            dst.owned_variants.entry(k).or_insert(v);
+        }
+        for (k, v) in self.callable_paths_named.drain() {
+            dst.callable_paths_named.entry(k).or_insert(v);
+        }
+        for (k, v) in self.callable_paths_all.drain() {
+            dst.callable_paths_all.entry(k).or_insert(v);
+        }
+        for (k, v) in self.may_hold_text_or_callable.drain() {
+            dst.may_hold_text_or_callable.entry(k).or_insert(v);
+        }
+    }
+}
+
+/// Package-scoped cache for structural memory layout queries over closed types.
+/// Failed or budget-exhausted lookups are never cached; cache hits continue
+/// deducting bounded work from `fuel` so exhausted budgets still fail closed.
+#[derive(Clone, Default)]
+pub struct TypeLayoutCache {
+    base: Option<std::sync::Arc<TypeLayoutMaps>>,
+    local: TypeLayoutMaps,
+}
+
 impl TypeLayoutCache {
-    pub(crate) fn merge_from(&mut self, other: Self) {
-        for (k, v) in other.borrowed_layouts {
-            self.borrowed_layouts.entry(k).or_insert(v);
+    pub(crate) fn freeze_base(&mut self) {
+        if self.local.is_empty() {
+            return;
         }
-        for (k, v) in other.pointer_layouts_unchecked {
-            self.pointer_layouts_unchecked.entry(k).or_insert(v);
+        let base = self
+            .base
+            .get_or_insert_with(|| std::sync::Arc::new(TypeLayoutMaps::default()));
+        self.local.drain_into(std::sync::Arc::make_mut(base));
+    }
+
+    pub(crate) fn fork_for_worker(&self) -> Self {
+        Self {
+            base: self.base.clone(),
+            local: TypeLayoutMaps::default(),
         }
-        for (k, v) in other.pointer_layouts_verified {
-            self.pointer_layouts_verified.entry(k).or_insert(v);
+    }
+
+    pub(crate) fn merge_delta(&mut self, mut other: Self) {
+        other.base = None;
+        other.local.drain_into(&mut self.local);
+    }
+
+    pub(crate) fn merge_from(&mut self, mut other: Self) {
+        if let Some(other_base) = other.base.take() {
+            let same = self
+                .base
+                .as_ref()
+                .is_some_and(|mine| std::sync::Arc::ptr_eq(mine, &other_base));
+            if !same {
+                let mut cloned = (*other_base).clone();
+                cloned.drain_into(&mut self.local);
+            }
         }
-        for (k, v) in other.pointer_representations {
-            self.pointer_representations.entry(k).or_insert(v);
-        }
-        for (k, v) in other.readable_unchecked {
-            self.readable_unchecked.entry(k).or_insert(v);
-        }
-        for (k, v) in other.readable_verified {
-            self.readable_verified.entry(k).or_insert(v);
-        }
-        for (k, v) in other.copy_readable_unchecked {
-            self.copy_readable_unchecked.entry(k).or_insert(v);
-        }
-        for (k, v) in other.copy_readable_verified {
-            self.copy_readable_verified.entry(k).or_insert(v);
-        }
-        for (k, v) in other.owned_variants {
-            self.owned_variants.entry(k).or_insert(v);
-        }
-        for (k, v) in other.callable_paths_named {
-            self.callable_paths_named.entry(k).or_insert(v);
-        }
-        for (k, v) in other.callable_paths_all {
-            self.callable_paths_all.entry(k).or_insert(v);
-        }
-        for (k, v) in other.may_hold_text_or_callable {
-            self.may_hold_text_or_callable.entry(k).or_insert(v);
-        }
+        other.local.drain_into(&mut self.local);
     }
     pub fn borrowed_input_layout(
         &mut self,
@@ -476,14 +535,19 @@ impl TypeLayoutCache {
         if !scope.is_empty() {
             return borrowed_input_layout_in_scope(package, ty, scope, fuel);
         }
-        if let Some(cached) = self.borrowed_layouts.get(ty) {
+        if let Some(cached) = self
+            .local
+            .borrowed_layouts
+            .get(ty)
+            .or_else(|| self.base.as_ref().and_then(|b| b.borrowed_layouts.get(ty)))
+        {
             *fuel = fuel
                 .checked_sub(cached.len().saturating_add(1))
                 .ok_or("input pointer layout budget exhausted")?;
             return Ok(cached.clone());
         }
         let result = borrowed_input_layout(package, ty, fuel)?;
-        self.borrowed_layouts.insert(ty.clone(), result.clone());
+        self.local.borrowed_layouts.insert(ty.clone(), result.clone());
         Ok(result)
     }
 
@@ -508,11 +572,21 @@ impl TypeLayoutCache {
         if !scope.is_empty() {
             return pointer_input_layout_in_scope(package, ty, provenance, scope, fuel);
         }
-        let cache = match provenance {
-            TextProvenance::Unchecked => &self.pointer_layouts_unchecked,
-            TextProvenance::VerifiedByRegionAnalysis => &self.pointer_layouts_verified,
+        let cached = match provenance {
+            TextProvenance::Unchecked => self.local.pointer_layouts_unchecked.get(ty).or_else(|| {
+                self.base
+                    .as_ref()
+                    .and_then(|b| b.pointer_layouts_unchecked.get(ty))
+            }),
+            TextProvenance::VerifiedByRegionAnalysis => {
+                self.local.pointer_layouts_verified.get(ty).or_else(|| {
+                    self.base
+                        .as_ref()
+                        .and_then(|b| b.pointer_layouts_verified.get(ty))
+                })
+            }
         };
-        if let Some(cached) = cache.get(ty) {
+        if let Some(cached) = cached {
             *fuel = fuel
                 .checked_sub(cached.len().saturating_add(1))
                 .ok_or("input pointer layout budget exhausted")?;
@@ -521,8 +595,8 @@ impl TypeLayoutCache {
         let leaves = self.borrowed_input_layout(package, ty, fuel)?;
         let result = filter_borrowed_leaves(leaves, provenance)?;
         let cache = match provenance {
-            TextProvenance::Unchecked => &mut self.pointer_layouts_unchecked,
-            TextProvenance::VerifiedByRegionAnalysis => &mut self.pointer_layouts_verified,
+            TextProvenance::Unchecked => &mut self.local.pointer_layouts_unchecked,
+            TextProvenance::VerifiedByRegionAnalysis => &mut self.local.pointer_layouts_verified,
         };
         cache.insert(ty.clone(), result.clone());
         Ok(result)
@@ -547,19 +621,26 @@ impl TypeLayoutCache {
         if !scope.is_empty() {
             return super::pointer_representation_in_scope(package, ty, scope, fuel);
         }
-        if let Some(cached) = self.pointer_representations.get(ty) {
+        if let Some(cached) = self.local.pointer_representations.get(ty).or_else(|| {
+            self.base
+                .as_ref()
+                .and_then(|b| b.pointer_representations.get(ty))
+        }) {
             *fuel = fuel
                 .checked_sub(1)
                 .ok_or("pointer representation budget exhausted")?;
             return Ok(cached.clone());
         }
         let result = pointer_representation(package, ty, fuel)?;
-        self.pointer_representations
+        self.local
+            .pointer_representations
             .insert(ty.clone(), result.clone());
         Ok(result)
     }
 
     fn cached_bool_query(
+        base_unchecked: Option<&HashMap<Term, bool>>,
+        base_verified: Option<&HashMap<Term, bool>>,
         unchecked: &mut HashMap<Term, bool>,
         verified: &mut HashMap<Term, bool>,
         package: Option<&Package>,
@@ -578,11 +659,15 @@ impl TypeLayoutCache {
         if !scope.is_empty() {
             return compute(package, ty, provenance, scope, fuel);
         }
-        let cache = match provenance {
-            TextProvenance::Unchecked => &mut *unchecked,
-            TextProvenance::VerifiedByRegionAnalysis => &mut *verified,
+        let cached = match provenance {
+            TextProvenance::Unchecked => unchecked
+                .get(ty)
+                .or_else(|| base_unchecked.and_then(|b| b.get(ty))),
+            TextProvenance::VerifiedByRegionAnalysis => verified
+                .get(ty)
+                .or_else(|| base_verified.and_then(|b| b.get(ty))),
         };
-        if let Some(&cached) = cache.get(ty) {
+        if let Some(&cached) = cached {
             *fuel = fuel
                 .checked_sub(1)
                 .ok_or("read representation budget exhausted")?;
@@ -616,8 +701,10 @@ impl TypeLayoutCache {
         fuel: &mut usize,
     ) -> Result<bool, String> {
         Self::cached_bool_query(
-            &mut self.readable_unchecked,
-            &mut self.readable_verified,
+            self.base.as_ref().map(|b| &b.readable_unchecked),
+            self.base.as_ref().map(|b| &b.readable_verified),
+            &mut self.local.readable_unchecked,
+            &mut self.local.readable_verified,
             package,
             ty,
             provenance,
@@ -646,8 +733,10 @@ impl TypeLayoutCache {
         fuel: &mut usize,
     ) -> Result<bool, String> {
         Self::cached_bool_query(
-            &mut self.copy_readable_unchecked,
-            &mut self.copy_readable_verified,
+            self.base.as_ref().map(|b| &b.copy_readable_unchecked),
+            self.base.as_ref().map(|b| &b.copy_readable_verified),
+            &mut self.local.copy_readable_unchecked,
+            &mut self.local.copy_readable_verified,
             package,
             ty,
             provenance,
@@ -676,14 +765,19 @@ impl TypeLayoutCache {
         if !scope.is_empty() {
             return super::owned_variant_fields_in_scope(package, ty, scope, fuel);
         }
-        if let Some(cached) = self.owned_variants.get(ty) {
+        if let Some(cached) = self
+            .local
+            .owned_variants
+            .get(ty)
+            .or_else(|| self.base.as_ref().and_then(|b| b.owned_variants.get(ty)))
+        {
             *fuel = fuel
                 .checked_sub(cached.len().saturating_add(1))
                 .ok_or("memory variant lookup budget exhausted")?;
             return Ok(cached.clone());
         }
         let result = owned_variant_fields(package, ty, fuel)?;
-        self.owned_variants.insert(ty.clone(), result.clone());
+        self.local.owned_variants.insert(ty.clone(), result.clone());
         Ok(result)
     }
 
@@ -716,12 +810,20 @@ impl TypeLayoutCache {
             .into_keys()
             .collect());
         }
-        let cache = if include_closures {
-            &self.callable_paths_all
+        let cached = if include_closures {
+            self.local.callable_paths_all.get(ty).or_else(|| {
+                self.base
+                    .as_ref()
+                    .and_then(|b| b.callable_paths_all.get(ty))
+            })
         } else {
-            &self.callable_paths_named
+            self.local.callable_paths_named.get(ty).or_else(|| {
+                self.base
+                    .as_ref()
+                    .and_then(|b| b.callable_paths_named.get(ty))
+            })
         };
-        if let Some(cached) = cache.get(ty) {
+        if let Some(cached) = cached {
             *fuel = fuel
                 .checked_sub(cached.len().saturating_add(1))
                 .ok_or("memory callable result layout budget exhausted")?;
@@ -732,9 +834,9 @@ impl TypeLayoutCache {
                 .into_keys()
                 .collect();
         let cache = if include_closures {
-            &mut self.callable_paths_all
+            &mut self.local.callable_paths_all
         } else {
-            &mut self.callable_paths_named
+            &mut self.local.callable_paths_named
         };
         cache.insert(ty.clone(), paths.clone());
         Ok(paths)
@@ -821,14 +923,20 @@ impl TypeLayoutCache {
         ty: &Term,
         fuel: &mut usize,
     ) -> Result<bool, String> {
-        if let Some(&cached) = self.may_hold_text_or_callable.get(ty) {
+        if let Some(&cached) = self.local.may_hold_text_or_callable.get(ty).or_else(|| {
+            self.base
+                .as_ref()
+                .and_then(|b| b.may_hold_text_or_callable.get(ty))
+        }) {
             *fuel = fuel
                 .checked_sub(1)
                 .ok_or("text region inference budget exhausted")?;
             return Ok(cached);
         }
         let result = super::text_regions::type_may_hold_text_or_callable(package, ty, fuel)?;
-        self.may_hold_text_or_callable.insert(ty.clone(), result);
+        self.local
+            .may_hold_text_or_callable
+            .insert(ty.clone(), result);
         Ok(result)
     }
 }

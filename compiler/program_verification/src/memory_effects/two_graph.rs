@@ -1188,6 +1188,12 @@ pub struct AnalyzerIndex<'a> {
     pub trait_methods_by_id:
         BTreeMap<(DeclarationId, DeclarationId), &'a nir::program::MethodContract>,
     pub drop_impls_by_nominal: BTreeMap<DeclarationId, DeclarationId>,
+    pub structs_by_id: std::collections::HashMap<DeclarationId, &'a nir::program::Struct>,
+    pub enums_by_id: std::collections::HashMap<DeclarationId, &'a nir::program::Enum>,
+    pub newtypes_by_id: std::collections::HashMap<DeclarationId, &'a nir::newtypes::Newtype>,
+    pub impls_by_interface:
+        std::collections::HashMap<DeclarationId, Vec<&'a nir::program::Implementation>>,
+    pub method_decls: std::collections::HashSet<DeclarationId>,
 }
 
 impl<'a> AnalyzerIndex<'a> {
@@ -1205,7 +1211,19 @@ impl<'a> AnalyzerIndex<'a> {
             .map(|t| t.declaration);
         let mut as_cell_nominals = BTreeSet::new();
         let mut drop_impls_by_nominal = BTreeMap::new();
+        let mut impls_by_interface: std::collections::HashMap<
+            DeclarationId,
+            Vec<&'a nir::program::Implementation>,
+        > = std::collections::HashMap::new();
+        let mut method_decls: std::collections::HashSet<DeclarationId> =
+            package.method_links.iter().map(|m| m.declaration).collect();
         for imp in &package.implementations {
+            if let Some(interface) = imp.interface {
+                impls_by_interface.entry(interface).or_default().push(imp);
+            }
+            for &(_, body_id) in &imp.methods {
+                method_decls.insert(body_id);
+            }
             if let Some(as_cell_id) = as_cell_trait
                 && imp.interface == Some(as_cell_id)
                 && let Term::Nominal { declaration, .. } = &imp.subject
@@ -1233,6 +1251,18 @@ impl<'a> AnalyzerIndex<'a> {
                 trait_methods_by_id.insert((tr.declaration, method.declaration), method);
             }
         }
+        let mut structs_by_id = std::collections::HashMap::with_capacity(package.structs.len());
+        for s in &package.structs {
+            structs_by_id.entry(s.declaration).or_insert(s);
+        }
+        let mut enums_by_id = std::collections::HashMap::with_capacity(package.enums.len());
+        for e in &package.enums {
+            enums_by_id.entry(e.declaration).or_insert(e);
+        }
+        let mut newtypes_by_id = std::collections::HashMap::with_capacity(package.newtypes.len());
+        for n in &package.newtypes {
+            newtypes_by_id.entry(n.declaration).or_insert(n);
+        }
         Self {
             enum_decls,
             drop_trait,
@@ -1241,6 +1271,11 @@ impl<'a> AnalyzerIndex<'a> {
             functions_by_id,
             trait_methods_by_id,
             drop_impls_by_nominal,
+            structs_by_id,
+            enums_by_id,
+            newtypes_by_id,
+            impls_by_interface,
+            method_decls,
         }
     }
 }
@@ -1384,22 +1419,21 @@ impl<'a> Analyzer<'a> {
         if matches!(resolved_subject, Term::Rigid { .. }) {
             return None;
         }
-        for imp in &self.package.implementations {
-            if imp.interface != Some(interface) {
-                continue;
-            }
-            if terms_same_concrete_head(&imp.subject, resolved_subject)
-                && let Some((_, body_id)) = imp
-                    .methods
-                    .iter()
-                    .find(|(name, _)| *name == trait_method.name)
-            {
-                if let Some(func) = self.index.functions_by_id.get(body_id).copied() {
-                    let is_default = trait_method.default == Some(*body_id);
-                    return Some((func, is_default));
+        if let Some(impls) = self.index.impls_by_interface.get(&interface) {
+            for &imp in impls {
+                if terms_same_concrete_head(&imp.subject, resolved_subject)
+                    && let Some((_, body_id)) = imp
+                        .methods
+                        .iter()
+                        .find(|(name, _)| *name == trait_method.name)
+                {
+                    if let Some(func) = self.index.functions_by_id.get(body_id).copied() {
+                        let is_default = trait_method.default == Some(*body_id);
+                        return Some((func, is_default));
+                    }
+                    // Concrete impl overrode this method, so never fall back to the trait default.
+                    return None;
                 }
-                // Concrete impl overrode this method, so never fall back to the trait default.
-                return None;
             }
         }
         if let Some(default_id) = trait_method.default
@@ -1482,24 +1516,14 @@ impl<'a> Analyzer<'a> {
                 if self.index.as_cell_nominals.contains(declaration) {
                     return true;
                 }
-                if let Some(st) = self
-                    .package
-                    .structs
-                    .iter()
-                    .find(|s| s.declaration == *declaration)
-                {
+                if let Some(st) = self.index.structs_by_id.get(declaration).copied() {
                     if st.fields.iter().any(|(_, field_ty)| {
                         self.is_pointer_or_view_type_inner(field_ty, depth + 1)
                     }) {
                         return true;
                     }
                 }
-                if let Some(en) = self
-                    .package
-                    .enums
-                    .iter()
-                    .find(|e| e.declaration == *declaration)
-                {
+                if let Some(en) = self.index.enums_by_id.get(declaration).copied() {
                     if en.variants.iter().any(|v| {
                         v.fields
                             .iter()
@@ -1508,11 +1532,7 @@ impl<'a> Analyzer<'a> {
                         return true;
                     }
                 }
-                if let Some(nt) = self
-                    .package
-                    .newtypes
-                    .iter()
-                    .find(|n| n.declaration == *declaration)
+                if let Some(nt) = self.index.newtypes_by_id.get(declaration).copied()
                     && self.is_pointer_or_view_type_inner(&nt.representation, depth + 1)
                 {
                     return true;
@@ -1585,35 +1605,20 @@ impl<'a> Analyzer<'a> {
                 {
                     return false;
                 }
-                if let Some(st) = self
-                    .package
-                    .structs
-                    .iter()
-                    .find(|s| s.declaration == *declaration)
-                {
+                if let Some(st) = self.index.structs_by_id.get(declaration).copied() {
                     return st
                         .fields
                         .iter()
                         .all(|(_, f)| self.type_contains_no_views_inner(f, depth + 1));
                 }
-                if let Some(en) = self
-                    .package
-                    .enums
-                    .iter()
-                    .find(|e| e.declaration == *declaration)
-                {
+                if let Some(en) = self.index.enums_by_id.get(declaration).copied() {
                     return en.variants.iter().all(|v| {
                         v.fields
                             .iter()
                             .all(|f| self.type_contains_no_views_inner(f, depth + 1))
                     });
                 }
-                if let Some(nt) = self
-                    .package
-                    .newtypes
-                    .iter()
-                    .find(|n| n.declaration == *declaration)
-                {
+                if let Some(nt) = self.index.newtypes_by_id.get(declaration).copied() {
                     return self.type_contains_no_views_inner(&nt.representation, depth + 1);
                 }
                 false
@@ -1651,11 +1656,7 @@ impl<'a> Analyzer<'a> {
                 {
                     return true;
                 }
-                if let Some(st) = self
-                    .package
-                    .structs
-                    .iter()
-                    .find(|s| s.declaration == *declaration)
+                if let Some(st) = self.index.structs_by_id.get(declaration).copied()
                     && st.fields.iter().any(|(_, field_ty)| {
                         !matches!(field_ty, Term::Rigid { .. })
                             && self.type_can_store_value_type(field_ty, value_ty, depth + 1)
@@ -1663,11 +1664,7 @@ impl<'a> Analyzer<'a> {
                 {
                     return true;
                 }
-                if let Some(en) = self
-                    .package
-                    .enums
-                    .iter()
-                    .find(|e| e.declaration == *declaration)
+                if let Some(en) = self.index.enums_by_id.get(declaration).copied()
                     && en.variants.iter().any(|v| {
                         v.fields.iter().any(|field_ty| {
                             !matches!(field_ty, Term::Rigid { .. })
@@ -1677,11 +1674,7 @@ impl<'a> Analyzer<'a> {
                 {
                     return true;
                 }
-                if let Some(nt) = self
-                    .package
-                    .newtypes
-                    .iter()
-                    .find(|n| n.declaration == *declaration)
+                if let Some(nt) = self.index.newtypes_by_id.get(declaration).copied()
                     && !matches!(nt.representation, Term::Rigid { .. })
                     && self.type_can_store_value_type(&nt.representation, value_ty, depth + 1)
                 {
@@ -1719,16 +1712,7 @@ impl<'a> Analyzer<'a> {
             }
             _ => vec![],
         };
-        let is_method = self
-            .package
-            .method_links
-            .iter()
-            .any(|m| m.declaration == function.declaration)
-            || self.package.implementations.iter().any(|imp| {
-                imp.methods
-                    .iter()
-                    .any(|(_, id)| *id == function.declaration)
-            });
+        let is_method = self.index.method_decls.contains(&function.declaration);
 
         for (idx, &local) in function.parameters.iter().enumerate() {
             let idx_u32 = idx as u32;
@@ -3479,10 +3463,9 @@ impl<'a> Analyzer<'a> {
                 fields,
             } => {
                 let name = self
-                    .package
-                    .structs
-                    .iter()
-                    .find(|s| s.declaration == *declaration)
+                    .index
+                    .structs_by_id
+                    .get(declaration)
                     .map(|s| s.name.as_str())
                     .unwrap_or("");
                 match (name, fields.as_slice()) {
