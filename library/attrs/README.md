@@ -16,6 +16,7 @@
 - `attrs.macros.ast(variadic)`、`attrs.macros.peg(grammar)`、`attrs.macros.macro3` 与 `attrs.macros.macro4` 声明宏处理器的输入模式，展开器读取顶层的 `__flurry_macro_kind` 及对应参数。
 - `attrs.compilation.intrinsic_enum`：产生 `{ __flurry_intrinsic_enum: true }`，标记由编译器提供表示的内置枚举，仅可附着在 `enum` 声明上。
 - `attrs.compilation.pipeline`：产生 `{ __flurry_pipeline: true }`，标记编译管线回调函数，仅可附着在 `comptime fn` 声明上。
+- `attrs.compilation.inline_always`、`attrs.compilation.inline_never` 与 `attrs.compilation.cold`：分别产生 `{ __flurry_inline_always: true }`、`{ __flurry_inline_never: true }` 与 `{ __flurry_cold: true }`，为运行时函数提供内联与冷路径提示（分别对应 LLVM `alwaysinline`、`noinline` 与 `cold noinline`）；`inline_always` 与 `inline_never` 不能同时为真。
 - `attrs.effects.direct_passing`：产生 `{ __flurry_direct_passing: true }`，供直接传递效应声明检查消费。
 - `attrs.effects.stack_strategy(mode)`：产生 `{ __flurry_effect_strategy: mode }`（`.bounded_pool` | `.guarded_pool` | `.inline_frame`），用于声明效应栈策略并由 elaboration 校验。
 - 除 `__flurry_*` 保留前缀外，定义与成员均开放承载普通域属性对象，按顶层 key 合并保留，不再要求所有用户／Tier-2 域属性都经 `attrs.metadata(...)` 包装。
