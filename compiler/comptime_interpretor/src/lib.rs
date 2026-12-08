@@ -1138,7 +1138,7 @@ struct ResolvingBaseIndexes {
     binders_fuel: usize,
 }
 
-const MAX_RESOLVING_BASE_CACHE: usize = 32;
+const MAX_RESOLVING_BASE_CACHE: usize = 128;
 
 thread_local! {
     static RESOLVING_BASE_CACHE: std::cell::RefCell<Vec<(ResolvingBaseKey, Arc<ResolvingBaseIndexes>)>> =
@@ -1268,7 +1268,7 @@ impl<'a> Interpreter<'a> {
                 })?
             }
         };
-        let cached_resolving = if positions.is_none() && !closed_dispatch {
+        let cached_resolving = if positions.is_none() {
             lookup_resolving_base(package)
         } else {
             None
@@ -1477,9 +1477,10 @@ impl<'a> Interpreter<'a> {
                 })?;
             concrete_validation_fuel = cached.concrete_validation_fuel;
         }
-        let skip_impl_loop = cached_resolving
-            .as_ref()
-            .is_some_and(|c| !c.has_any_trait_methods && !c.has_any_impl_methods);
+        let skip_impl_loop = !closed_dispatch
+            && cached_resolving
+                .as_ref()
+                .is_some_and(|c| !c.has_any_trait_methods && !c.has_any_impl_methods);
         if !skip_impl_loop {
             for implementation in &package.implementations {
                 if cached_resolving.is_none()
@@ -1940,7 +1941,7 @@ impl<'a> Interpreter<'a> {
                     binders_fuel,
                 )
             };
-        if positions.is_none() && !closed_dispatch && cached_resolving.is_none() {
+        if positions.is_none() && cached_resolving.is_none() {
             store_resolving_base(
                 package,
                 Arc::new(ResolvingBaseIndexes {
