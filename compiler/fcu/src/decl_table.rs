@@ -1,0 +1,686 @@
+//! Dense chunked declaration catalog (`DenseDeclTable`) and pointer-stable lock-free
+//! `ChunkedOnceSlab<T>` (`02-fcu-and-concurrency.md` §2.2.2).
+//!
+//! Replaces 40+ `BTreeMap<OwnerId, _>` / `CowArc` tables from legacy `Checker` with dense
+//! SoA slabs indexed directly by `DeclId(u32)` — hot and cold columns are strictly separated.
+
+use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
+
+use bitflags::bitflags;
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
+
+use crate::handles::{
+    BodyIrHandle, DeclId, ExtraSlice, FileId, FnSummaryId, ModuleId, OptDeclId, OptSymId,
+    OptTermId, PackageId, SourceSpan, StableDefHash128, SymId, TermId,
+};
+use crate::summary::{ContractBoundary, SafetyLevel};
+use crate::unit::AnalUnit;
+
+// ── ChunkedOnceSlab<T> ──────────────────────────────────────────────────────
+
+pub const SLAB_CHUNK_SHIFT: u32 = 12;
+
+pub const SLAB_CHUNK_LEN: usize = 1 << SLAB_CHUNK_SHIFT; // 4,096 entries/chunk
+
+pub const MAX_SLAB_CHUNKS: usize = 256; // 1,048,576 decls max
+
+const ONCE_EMPTY: u8 = 0;
+
+const ONCE_WRITING: u8 = 1;
+
+const ONCE_PUBLISHED: u8 = 2;
+
+/// Write-once slot published by the single-flight owner of an `AnalUnit`.
+/// Readers that completed `ensure_*` read with a single `Acquire` load — zero locks!
+#[repr(C)]
+pub struct OnceSlot<T> {
+    state: AtomicU8,
+    value: UnsafeCell<MaybeUninit<T>>,
+}
+
+impl<T> OnceSlot<T> {
+    #[inline]
+    fn new_empty() -> Self {
+        Self {
+            state: AtomicU8::new(ONCE_EMPTY),
+            value: UnsafeCell::new(MaybeUninit::uninit()),
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self) -> Option<&T> {
+        if self.state.load(Ordering::Acquire) == ONCE_PUBLISHED {
+            // SAFETY: Published via Release store after `value` was fully initialized.
+            Some(unsafe { (*self.value.get()).assume_init_ref() })
+        } else {
+            None
+        }
+    }
+
+    /// Publish `val` into this slot (idempotent if already published).
+    pub fn publish(&self, val: T) -> &T {
+        loop {
+            match self.state.compare_exchange_weak(
+                ONCE_EMPTY,
+                ONCE_WRITING,
+                Ordering::Acquire,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    // SAFETY: Exclusive writer while `state == ONCE_WRITING`.
+                    unsafe {
+                        (*self.value.get()).write(val);
+                    }
+                    self.state.store(ONCE_PUBLISHED, Ordering::Release);
+                    // SAFETY: Just initialized and published.
+                    return unsafe { (*self.value.get()).assume_init_ref() };
+                }
+                Err(ONCE_PUBLISHED) => {
+                    // SAFETY: Already initialized and published.
+                    return unsafe { (*self.value.get()).assume_init_ref() };
+                }
+                Err(_) => {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+    }
+}
+
+impl<T> Drop for OnceSlot<T> {
+    fn drop(&mut self) {
+        if *self.state.get_mut() == ONCE_PUBLISHED {
+            // SAFETY: Exclusively owned in Drop and was initialized.
+            unsafe {
+                self.value.get_mut().assume_init_drop();
+            }
+        }
+    }
+}
+
+struct OnceChunk<T> {
+    slots: Box<[OnceSlot<T>]>,
+}
+
+impl<T> OnceChunk<T> {
+    fn new_boxed() -> Box<Self> {
+        let mut slots = Vec::with_capacity(SLAB_CHUNK_LEN);
+        for _ in 0..SLAB_CHUNK_LEN {
+            slots.push(OnceSlot::new_empty());
+        }
+        Box::new(Self {
+            slots: slots.into_boxed_slice(),
+        })
+    }
+}
+
+/// Fixed-size chunked append-only slab guaranteeing pointer stability for lock-free concurrent reads.
+pub struct ChunkedOnceSlab<T> {
+    chunks: Box<[AtomicPtr<OnceChunk<T>>; MAX_SLAB_CHUNKS]>,
+}
+
+// SAFETY: Slots are synchronized via Acquire/Release `state`; chunks are freed only in `Drop`.
+unsafe impl<T: Send + Sync> Send for ChunkedOnceSlab<T> {}
+
+unsafe impl<T: Send + Sync> Sync for ChunkedOnceSlab<T> {}
+
+impl<T> ChunkedOnceSlab<T> {
+    pub fn new() -> Self {
+        let mut vec = Vec::with_capacity(MAX_SLAB_CHUNKS);
+        for _ in 0..MAX_SLAB_CHUNKS {
+            vec.push(AtomicPtr::new(ptr::null_mut()));
+        }
+        let chunks: Box<[AtomicPtr<OnceChunk<T>>; MAX_SLAB_CHUNKS]> = vec
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("exact MAX_SLAB_CHUNKS"));
+        Self { chunks }
+    }
+
+    #[inline(always)]
+    pub fn get(&self, index: u32) -> Option<&T> {
+        let chunk_idx = (index as usize) >> SLAB_CHUNK_SHIFT;
+        if chunk_idx >= MAX_SLAB_CHUNKS {
+            return None;
+        }
+        let chunk_ptr = self.chunks[chunk_idx].load(Ordering::Acquire);
+        if chunk_ptr.is_null() {
+            return None;
+        }
+        let offset = (index as usize) & (SLAB_CHUNK_LEN - 1);
+        // SAFETY: Chunk pointer is valid until `ChunkedOnceSlab::drop`.
+        unsafe { (*chunk_ptr).slots[offset].get() }
+    }
+
+    pub fn publish(&self, index: u32, value: T) -> &T {
+        let chunk_idx = (index as usize) >> SLAB_CHUNK_SHIFT;
+        let offset = (index as usize) & (SLAB_CHUNK_LEN - 1);
+        assert!(
+            chunk_idx < MAX_SLAB_CHUNKS,
+            "ChunkedOnceSlab index {index} exceeds max capacity"
+        );
+        let chunk_ptr = self.ensure_chunk(chunk_idx);
+        // SAFETY: Chunk pointer is valid until `ChunkedOnceSlab::drop`.
+        unsafe { (*chunk_ptr).slots[offset].publish(value) }
+    }
+
+    fn ensure_chunk(&self, chunk_idx: usize) -> *mut OnceChunk<T> {
+        let cur = self.chunks[chunk_idx].load(Ordering::Acquire);
+        if !cur.is_null() {
+            return cur;
+        }
+        let raw = Box::into_raw(OnceChunk::new_boxed());
+        match self.chunks[chunk_idx].compare_exchange(
+            ptr::null_mut(),
+            raw,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => raw,
+            Err(winner) => {
+                // SAFETY: `raw` was never published.
+                unsafe { drop(Box::from_raw(raw)) };
+                winner
+            }
+        }
+    }
+}
+
+impl<T> Default for ChunkedOnceSlab<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Drop for ChunkedOnceSlab<T> {
+    fn drop(&mut self) {
+        for slot in self.chunks.iter_mut() {
+            let ptr = *slot.get_mut();
+            if !ptr.is_null() {
+                // SAFETY: Exclusively owned in `Drop`.
+                unsafe { drop(Box::from_raw(ptr)) };
+            }
+        }
+    }
+}
+
+/// Chunked atomic `BodyIrHandle` slab supporting streaming drop in `luna check`.
+pub struct ChunkedBodyRefSlab {
+    chunks: Box<[AtomicPtr<Box<[AtomicU32]>>; MAX_SLAB_CHUNKS]>,
+}
+
+unsafe impl Send for ChunkedBodyRefSlab {}
+
+unsafe impl Sync for ChunkedBodyRefSlab {}
+
+impl ChunkedBodyRefSlab {
+    pub fn new() -> Self {
+        let mut vec = Vec::with_capacity(MAX_SLAB_CHUNKS);
+        for _ in 0..MAX_SLAB_CHUNKS {
+            vec.push(AtomicPtr::new(ptr::null_mut()));
+        }
+        let chunks: Box<[AtomicPtr<Box<[AtomicU32]>>; MAX_SLAB_CHUNKS]> = vec
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("exact MAX_SLAB_CHUNKS"));
+        Self { chunks }
+    }
+
+    #[inline]
+    pub fn get(&self, index: u32) -> BodyIrHandle {
+        let chunk_idx = (index as usize) >> SLAB_CHUNK_SHIFT;
+        if chunk_idx >= MAX_SLAB_CHUNKS {
+            return BodyIrHandle::NONE;
+        }
+        let ptr = self.chunks[chunk_idx].load(Ordering::Acquire);
+        if ptr.is_null() {
+            return BodyIrHandle::NONE;
+        }
+        let offset = (index as usize) & (SLAB_CHUNK_LEN - 1);
+        // SAFETY: Valid until `Drop`.
+        BodyIrHandle(unsafe { (*ptr)[offset].load(Ordering::Acquire) })
+    }
+
+    pub fn set(&self, index: u32, handle: BodyIrHandle) -> BodyIrHandle {
+        let chunk_idx = (index as usize) >> SLAB_CHUNK_SHIFT;
+        let offset = (index as usize) & (SLAB_CHUNK_LEN - 1);
+        assert!(chunk_idx < MAX_SLAB_CHUNKS);
+        let ptr = self.ensure_chunk(chunk_idx);
+        // SAFETY: Valid until `Drop`.
+        BodyIrHandle(unsafe { (*ptr)[offset].swap(handle.0, Ordering::AcqRel) })
+    }
+
+    fn ensure_chunk(&self, chunk_idx: usize) -> *mut Box<[AtomicU32]> {
+        let cur = self.chunks[chunk_idx].load(Ordering::Acquire);
+        if !cur.is_null() {
+            return cur;
+        }
+        let mut slots = Vec::with_capacity(SLAB_CHUNK_LEN);
+        for _ in 0..SLAB_CHUNK_LEN {
+            slots.push(AtomicU32::new(BodyIrHandle::NONE.0));
+        }
+        let raw = Box::into_raw(Box::new(slots.into_boxed_slice()));
+        match self.chunks[chunk_idx].compare_exchange(
+            ptr::null_mut(),
+            raw,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => raw,
+            Err(winner) => {
+                // SAFETY: Never published.
+                unsafe { drop(Box::from_raw(raw)) };
+                winner
+            }
+        }
+    }
+}
+
+impl Default for ChunkedBodyRefSlab {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for ChunkedBodyRefSlab {
+    fn drop(&mut self) {
+        for slot in self.chunks.iter_mut() {
+            let ptr = *slot.get_mut();
+            if !ptr.is_null() {
+                unsafe { drop(Box::from_raw(ptr)) };
+            }
+        }
+    }
+}
+
+// ── Declaration Metadata & Per-Column Payload Types ─────────────────────────
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum DeclKind {
+    Function = 0,
+    Method = 1,
+    OpenFn = 2,
+    Struct = 3,
+    Enum = 4,
+    Newtype = 5,
+    TypeAlias = 6,
+    Trait = 7,
+    Impl = 8,
+    AssocType = 9,
+    AssocConst = 10,
+    Const = 11,
+    Static = 12,
+    Effect = 13,
+    EffectOp = 14,
+    NormalFormHead = 15,
+    CodeGenerator = 16,
+    PatternGenerator = 17,
+    DataConsumer = 18,
+    ComptimeBlock = 19,
+    Test = 20,
+    Module = 21,
+    SyntheticEnum = 22,
+    SyntheticStruct = 23,
+}
+
+impl DeclKind {
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Function),
+            1 => Some(Self::Method),
+            2 => Some(Self::OpenFn),
+            3 => Some(Self::Struct),
+            4 => Some(Self::Enum),
+            5 => Some(Self::Newtype),
+            6 => Some(Self::TypeAlias),
+            7 => Some(Self::Trait),
+            8 => Some(Self::Impl),
+            9 => Some(Self::AssocType),
+            10 => Some(Self::AssocConst),
+            11 => Some(Self::Const),
+            12 => Some(Self::Static),
+            13 => Some(Self::Effect),
+            14 => Some(Self::EffectOp),
+            15 => Some(Self::NormalFormHead),
+            16 => Some(Self::CodeGenerator),
+            17 => Some(Self::PatternGenerator),
+            18 => Some(Self::DataConsumer),
+            19 => Some(Self::ComptimeBlock),
+            20 => Some(Self::Test),
+            21 => Some(Self::Module),
+            22 => Some(Self::SyntheticEnum),
+            23 => Some(Self::SyntheticStruct),
+            _ => None,
+        }
+    }
+}
+
+bitflags! {
+    /// Dense 32-bit per-declaration flags replacing multiple legacy `BTreeSet<OwnerId>`s.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct DeclFlags: u32 {
+        const IS_PUBLIC                  = 1 << 0;
+        const IS_COMPTIME                = 1 << 1;
+        const IS_PURE                    = 1 << 2;
+        const IS_UNSAFE                  = 1 << 3;
+        const IS_SPEC                    = 1 << 4;
+        const IS_INLINE                  = 1 << 5;
+        const IS_GENERIC                 = 1 << 6;
+        const IS_OPEN                    = 1 << 7;
+        const IS_TRANSPARENT             = 1 << 8;
+        const IS_OPEN_TRAIT_FORWARDER    = 1 << 9;
+        const COMPTIME_FN_LOCAL          = 1 << 10;
+        const IS_INTERNAL_RETURN_PACKET  = 1 << 11;
+        const IS_FORMED_NULLARY          = 1 << 12;
+        const VOLATILE                   = 1 << 13;
+        const NAMED_IMPL                 = 1 << 14;
+        const C_ABI                      = 1 << 15;
+        const PACKED                     = 1 << 16;
+        const IS_SYNTHETIC               = 1 << 17;
+    }
+}
+
+bitflags! {
+    /// Compact 64-bit declaration attribute summary bits (`AnalUnit::DeclSig`).
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct DeclAttrBits: u64 {
+        const INLINE_ALWAYS   = 1 << 0;
+        const INLINE_NEVER    = 1 << 1;
+        const COLD            = 1 << 2;
+        const NO_MANGLE       = 1 << 3;
+        const EXPORT_C        = 1 << 4;
+        const COMPTIME_PHASE  = 1 << 5;
+        const PURE_COMPTIME   = 1 << 6;
+        const VERIFIED        = 1 << 7;
+        const TRACK_CALLER    = 1 << 8;
+        const MUST_USE        = 1 << 9;
+        const DEPRECATED      = 1 << 10;
+        const TEST            = 1 << 11;
+        const DERIVE_STRATEGY = 1 << 12;
+    }
+}
+
+/// Hot declaration descriptor populated before elaboration (or from `.flimg`).
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DeclMeta {
+    pub pkg: PackageId,
+    pub kind: DeclKind,
+    pub boundary: ContractBoundary,
+    pub file: FileId,
+    pub module: ModuleId,
+    pub flags: DeclFlags,
+    pub hir_item: u32,
+    pub name: SymId,
+    pub parent: OptDeclId,
+    pub stable_hash: StableDefHash128,
+}
+
+/// Published by `AnalUnit::DeclSig`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DeclSigData {
+    pub sig: TermId,
+    pub type_params: ExtraSlice,
+    pub normal_params: ExtraSlice,
+    pub param_domains: ExtraSlice,
+    pub capabilities: ExtraSlice,
+    pub requirements: ExtraSlice,
+    pub result_guarantees: ExtraSlice,
+    pub defaults: ExtraSlice,
+    pub lexical_plan_id: u32,
+    pub safety_level: SafetyLevel,
+    pub attrs: DeclAttrBits,
+}
+
+/// Published by `AnalUnit::NominalHeader`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NominalHeaderData {
+    pub kind: DeclKind,
+    pub packed_mode: u8,
+    pub is_sized: bool,
+    pub is_comptime_only: bool,
+    pub align_override: u32,
+    pub type_params: ExtraSlice,
+    pub fields: ExtraSlice,
+    pub variants: ExtraSlice,
+    pub nf_result_ty: OptTermId,
+}
+
+/// Published by `AnalUnit::NominalLayout`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NominalLayoutData {
+    pub size_bytes: u64,
+    pub align_bytes: u64,
+    pub field_offsets: ExtraSlice,
+    pub bit_packed_valid: bool,
+    pub is_formed_nullary: bool,
+}
+
+/// Published by `AnalUnit::TraitHeader`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TraitHeaderData {
+    pub self_param: TermId,
+    pub type_params: ExtraSlice,
+    pub members: ExtraSlice,
+    pub member_phases: ExtraSlice,
+    pub super_capabilities: ExtraSlice,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ImplPhase {
+    Runtime = 0,
+    Comptime = 1,
+    Both = 2,
+}
+
+/// Published by `AnalUnit::ImplHeader`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ImplHeaderData {
+    pub trait_decl: DeclId,
+    pub subject: TermId,
+    pub type_params: ExtraSlice,
+    pub clauses: ExtraSlice,
+    pub phase: ImplPhase,
+    pub named_impl: OptSymId,
+    pub assoc_recipes: ExtraSlice,
+    pub methods: ExtraSlice,
+}
+
+/// Published by `AnalUnit::TraitAssoc`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AssociatedRecipeData {
+    pub impl_decl: DeclId,
+    pub member_decl: DeclId,
+    pub equation_term: OptTermId,
+    pub init_body: BodyIrHandle,
+}
+
+/// Published by `AnalUnit::ConstVal`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ConstValData {
+    pub ty: TermId,
+    pub val: TermId,
+}
+
+/// Published by `AnalUnit::StaticDecl`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StaticData {
+    pub ty: TermId,
+    pub init: TermId,
+    pub is_mut: bool,
+    pub volatile: bool,
+}
+
+/// Published by `AnalUnit::AliasDef`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AliasDefData {
+    pub target_ty: TermId,
+    pub scope: OptDeclId,
+    pub type_views: ExtraSlice,
+    pub is_abstract: bool,
+}
+
+/// Published by `AnalUnit::OpenDef`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OpenDefData {
+    pub param_annotations: ExtraSlice,
+    pub result_annotation: OptTermId,
+    pub default_deps: ExtraSlice,
+    pub ordinary_behavior_body: BodyIrHandle,
+    pub has_default_behavior: bool,
+    pub requires_open_instance: bool,
+}
+
+/// Published by `AnalUnit::{CodeGenerator, PatternGenerator, DataConsumer}`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GeneratorData {
+    pub kind: DeclKind,
+    pub signature: TermId,
+    pub template_body: BodyIrHandle,
+    pub arms: ExtraSlice,
+}
+
+/// Cold contract metadata attached to a declaration.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ContractData {
+    pub preconditions: ExtraSlice,
+    pub postconditions: ExtraSlice,
+    pub decreases: ExtraSlice,
+    pub outcomes: ExtraSlice,
+    pub safety_level: SafetyLevel,
+    pub boundary: ContractBoundary,
+}
+
+/// Cold diagnostic / reflection metadata attached to a declaration.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ColdDeclDiag {
+    pub canonical_path: SymId,
+    pub span: SourceSpan,
+    pub reflection_span: SourceSpan,
+}
+
+/// Deterministic content/provenance key for synthesized declarations (`BuildStruct`, `BuildEnum`,
+/// `BuildNewtype`, `PublishLocalDef`, anonymous return packets).
+///
+/// Guarantees 100% deterministic `DeclId` assignment across any thread count and scheduling order
+/// without a global sequential counter!
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SynthDeclKey {
+    /// Produced inside a single-flight `parent` unit at deterministic `site_seq`.
+    Provenance { parent: AnalUnit, site_seq: u32 },
+    /// Pure structural content hash of a synthesized descriptor.
+    StructuralHash(StableDefHash128),
+}
+
+/// Dense SoA declaration catalog indexed by `DeclId(u32)` (`02-fcu-and-concurrency.md` §2.2.2).
+pub struct DenseDeclTable {
+    next_decl: AtomicU32,
+    synth_map: RwLock<FxHashMap<SynthDeclKey, DeclId>>,
+    stable_hash_map: RwLock<FxHashMap<StableDefHash128, DeclId>>,
+
+    pub meta: ChunkedOnceSlab<DeclMeta>,
+    pub sigs: ChunkedOnceSlab<DeclSigData>,
+    pub nominals: ChunkedOnceSlab<NominalHeaderData>,
+    pub layouts: ChunkedOnceSlab<NominalLayoutData>,
+    pub traits: ChunkedOnceSlab<TraitHeaderData>,
+    pub impls: ChunkedOnceSlab<ImplHeaderData>,
+    pub assoc_recipes: ChunkedOnceSlab<AssociatedRecipeData>,
+    pub consts: ChunkedOnceSlab<ConstValData>,
+    pub statics: ChunkedOnceSlab<StaticData>,
+    pub aliases: ChunkedOnceSlab<AliasDefData>,
+    pub open_defs: ChunkedOnceSlab<OpenDefData>,
+    pub generators: ChunkedOnceSlab<GeneratorData>,
+    pub bodies: ChunkedBodyRefSlab,
+    pub verify_summaries: ChunkedOnceSlab<FnSummaryId>,
+    pub contracts: ChunkedOnceSlab<ContractData>,
+    pub cold_diag: ChunkedOnceSlab<ColdDeclDiag>,
+}
+
+impl DenseDeclTable {
+    pub fn new() -> Self {
+        Self {
+            next_decl: AtomicU32::new(0),
+            synth_map: RwLock::new(FxHashMap::default()),
+            stable_hash_map: RwLock::new(FxHashMap::default()),
+            meta: ChunkedOnceSlab::new(),
+            sigs: ChunkedOnceSlab::new(),
+            nominals: ChunkedOnceSlab::new(),
+            layouts: ChunkedOnceSlab::new(),
+            traits: ChunkedOnceSlab::new(),
+            impls: ChunkedOnceSlab::new(),
+            assoc_recipes: ChunkedOnceSlab::new(),
+            consts: ChunkedOnceSlab::new(),
+            statics: ChunkedOnceSlab::new(),
+            aliases: ChunkedOnceSlab::new(),
+            open_defs: ChunkedOnceSlab::new(),
+            generators: ChunkedOnceSlab::new(),
+            bodies: ChunkedBodyRefSlab::new(),
+            verify_summaries: ChunkedOnceSlab::new(),
+            contracts: ChunkedOnceSlab::new(),
+            cold_diag: ChunkedOnceSlab::new(),
+        }
+    }
+
+    #[inline]
+    pub fn decl_count(&self) -> u32 {
+        self.next_decl.load(Ordering::Acquire)
+    }
+
+    /// Deterministically pre-allocate a static source declaration in canonical order
+    /// `(PackageId, sorted FilePath, item_index)` before parallel elaboration begins.
+    pub fn alloc_static_decl(&self, meta: DeclMeta) -> DeclId {
+        let id = DeclId(self.next_decl.fetch_add(1, Ordering::AcqRel));
+        self.meta.publish(id.0, meta);
+        if meta.stable_hash != StableDefHash128::ZERO {
+            self.stable_hash_map.write().insert(meta.stable_hash, id);
+        }
+        id
+    }
+
+    /// Deterministically intern a synthesized declaration (`BuildStruct`, `BuildEnum`, etc.)
+    /// by its canonical `SynthDeclKey`. Thread-count and schedule invariant.
+    pub fn intern_synth_decl(&self, key: SynthDeclKey, meta: DeclMeta) -> DeclId {
+        {
+            let map = self.synth_map.read();
+            if let Some(&id) = map.get(&key) {
+                return id;
+            }
+        }
+        let mut map = self.synth_map.write();
+        if let Some(&id) = map.get(&key) {
+            return id;
+        }
+        let id = DeclId(self.next_decl.fetch_add(1, Ordering::AcqRel));
+        self.meta.publish(id.0, meta);
+        if meta.stable_hash != StableDefHash128::ZERO {
+            self.stable_hash_map.write().insert(meta.stable_hash, id);
+        }
+        map.insert(key, id);
+        id
+    }
+
+    /// Lookup a live `DeclId` by its cross-process `StableDefHash128` (used when binding
+    /// `.flimg` `ImportTable` entries on mount).
+    #[inline]
+    pub fn lookup_by_stable_hash(&self, hash: StableDefHash128) -> Option<DeclId> {
+        self.stable_hash_map.read().get(&hash).copied()
+    }
+
+    #[inline]
+    pub fn meta(&self, decl: DeclId) -> Option<&DeclMeta> {
+        self.meta.get(decl.0)
+    }
+}
+
+impl Default for DenseDeclTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}

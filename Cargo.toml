@@ -13,6 +13,10 @@ members = [
     "compiler/resolve",
     "compiler/hir",
     "compiler/ast_lowering",
+    # FCU / SemanticPool / BodyIr core (replacing nir::Package):
+    "compiler/semantic_pool",
+    "compiler/body_ir",
+    "compiler/fcu",
     # Query / type / interface layer:
     "compiler/query",
     "compiler/middle",

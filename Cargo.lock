@@ -101,6 +101,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "body_ir"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.9.4",
+ "pattern_automata",
+ "rustc-hash",
+ "semantic_pool",
+ "smallvec",
+]
+
+[[package]]
 name = "cc"
 version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -287,6 +298,23 @@ name = "fastrand"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37909eebbb50d72f9059c3b6d82c0463f2ff062c9e95845c43a6c9c0355411be"
+
+[[package]]
+name = "fcu"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.9.4",
+ "body_ir",
+ "flurry_hash",
+ "hir",
+ "libc",
+ "parking_lot",
+ "rustc-hash",
+ "rustc_span",
+ "semantic_pool",
+ "smallvec",
+ "symbol",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -859,6 +887,17 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "semantic_pool"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.9.4",
+ "flurry_hash",
+ "parking_lot",
+ "rustc-hash",
+ "smallvec",
+]
 
 [[package]]
 name = "sha-1"

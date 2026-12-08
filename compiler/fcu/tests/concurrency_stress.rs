@@ -1,0 +1,497 @@
+//! Multi-threaded stress tests, single-flight contention, cross-thread cycle detection,
+//! panic poisoning, and `threads = 1` vs `threads = 8` determinism tests for `fcu`.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
+
+use fcu::{
+    AnalUnit, ContractBoundary, DeclFlags, DeclId, DeclKind, DeclMeta, DisplayWithFcu, ElabError,
+    ElabResult, Fcu, FileId, FnSummaryId, MemoryEffect, ModuleId, OpenInstanceKey, OptDeclId,
+    PackageId, PerThread, PurityTier, SafetyLevel, Severity, SourceSpan, StableDefHash128,
+    StackBoundKind, SummaryInput, SymId, SynthDeclKey, TermId, ThreadId, VerifyFlags, VerifyKey,
+    WeightedUnit,
+};
+
+#[test]
+fn single_flight_16_threads_1000_tasks_10_units_computed_exactly_once() {
+    const NUM_THREADS: usize = 16;
+    const NUM_UNITS: usize = 10;
+    const NUM_TASKS: usize = 1000;
+
+    let fcu = Arc::new(Fcu::new(NUM_THREADS));
+    let exec_counts: Arc<[AtomicUsize; NUM_UNITS]> =
+        Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+    let barrier = Arc::new(Barrier::new(NUM_THREADS));
+
+    let exec_counts_ref = exec_counts.clone();
+    let executor = move |_pt: &mut PerThread<'_>, unit: AnalUnit| -> ElabResult<u32> {
+        let idx = unit.id as usize;
+        // Brief yield to maximize contention window while InProgress.
+        std::thread::yield_now();
+        exec_counts_ref[idx].fetch_add(1, Ordering::SeqCst);
+        Ok(1000 + unit.id)
+    };
+
+    let tasks_per_thread = NUM_TASKS / NUM_THREADS;
+    let remainder = NUM_TASKS % NUM_THREADS;
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(NUM_THREADS);
+        for tid in 0..NUM_THREADS {
+            let fcu = fcu.clone();
+            let barrier = barrier.clone();
+            let exec_ref = &executor;
+            let my_tasks = tasks_per_thread + usize::from(tid < remainder);
+            handles.push(s.spawn(move || {
+                let mut pt = fcu.per_thread(ThreadId(tid as u16));
+                barrier.wait();
+                for t in 0..my_tasks {
+                    let target_id = ((tid * 7 + t) % NUM_UNITS) as u32;
+                    let unit = AnalUnit::const_val(DeclId(target_id));
+                    let handle = pt.drive_unit(unit, exec_ref).expect("unit must succeed");
+                    assert_eq!(handle, 1000 + target_id);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread must not panic");
+        }
+    });
+
+    for (i, count) in exec_counts.iter().enumerate() {
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1,
+            "unit {i} must be computed EXACTLY ONCE under 16-thread contention"
+        );
+    }
+}
+
+#[test]
+fn cross_thread_three_way_cycle_a_b_c_a_detected_deterministically_without_deadlock() {
+    // 3 threads claim ConstVal(10), ConstVal(20), ConstVal(30) simultaneously,
+    // wait at a barrier so all 3 slots are InProgress owned by distinct threads,
+    // then request 10 -> 20 -> 30 -> 10.
+    // Must NEVER deadlock, must rotate cycle to min = ConstVal(10), and emit ONE diagnostic!
+    let fcu = Arc::new(Fcu::new(4));
+    let barrier = Arc::new(Barrier::new(3));
+
+    let u_a = AnalUnit::const_val(DeclId(10));
+    let u_b = AnalUnit::const_val(DeclId(20));
+    let u_c = AnalUnit::const_val(DeclId(30));
+
+    let barrier_ref = barrier.clone();
+    let executor = move |pt: &mut PerThread<'_>, unit: AnalUnit| -> ElabResult<u32> {
+        // Wait until all 3 threads hold ownership of their respective units.
+        barrier_ref.wait();
+        let next = if unit == u_a {
+            u_b
+        } else if unit == u_b {
+            u_c
+        } else if unit == u_c {
+            u_a
+        } else {
+            return Ok(0);
+        };
+        pt.drive_unit(next, &|_: &mut PerThread<'_>, _: AnalUnit| {
+            unreachable!("all 3 units already claimed")
+        })
+    };
+
+    let results: Vec<ElabResult<u32>> = std::thread::scope(|s| {
+        let units = [u_a, u_b, u_c];
+        let mut handles = Vec::new();
+        for (idx, &start_unit) in units.iter().enumerate() {
+            let fcu = fcu.clone();
+            let exec_ref = &executor;
+            handles.push(s.spawn(move || {
+                let mut pt = fcu.per_thread(ThreadId(idx as u16));
+                pt.drive_unit(start_unit, exec_ref)
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    // At least one thread must observe the canonicalized Cycle([u_a, u_b, u_c]);
+    // all threads must terminate cleanly with an Err (zero deadlock!).
+    let mut saw_canonical_cycle = false;
+    for res in &results {
+        match res {
+            Err(ElabError::Cycle(cycle)) => {
+                assert_eq!(
+                    cycle,
+                    &vec![u_a, u_b, u_c],
+                    "detected cycle must rotate deterministically to min(AnalUnit) = u_a"
+                );
+                saw_canonical_cycle = true;
+            }
+            Err(ElabError::Failed(_)) | Err(ElabError::TransitiveFail) => {}
+            other => panic!("unexpected result in A->B->C->A cycle test: {other:?}"),
+        }
+    }
+    assert!(
+        saw_canonical_cycle,
+        "must detect canonical A->B->C->A cycle"
+    );
+
+    // Exactly ONE deduplicated cycle diagnostic attached to u_min = u_a!
+    let diags = fcu.diags.sorted_diagnostics();
+    assert_eq!(
+        diags.len(),
+        1,
+        "expected exactly ONE cycle diagnostic, got {diags:?}"
+    );
+    assert_eq!(diags[0].unit, u_a);
+    assert_eq!(diags[0].code, Some(9001));
+    assert!(
+        diags[0]
+            .message
+            .contains("(const-val 10) -> (const-val 20) -> (const-val 30) -> (const-val 10)")
+    );
+}
+
+#[test]
+fn unwind_in_flight_guard_poisons_slot_and_wakes_all_waiters() {
+    let fcu = Arc::new(Fcu::new(6));
+    let entered = Arc::new(Barrier::new(2));
+    let target = AnalUnit::decl_sig(DeclId(42));
+
+    let entered_clone = entered.clone();
+    let fcu_owner = fcu.clone();
+    let owner_thread = std::thread::spawn(move || {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut pt = fcu_owner.per_thread(ThreadId(0));
+            let _ = pt.drive_unit(target, &|_: &mut PerThread<'_>, _: AnalUnit| {
+                entered_clone.wait();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                panic!("simulated ICE inside unit provider");
+            });
+        }));
+        assert!(res.is_err());
+    });
+
+    // Wait until owner holds the slot InProgress, then launch 4 waiters.
+    entered.wait();
+    let waiter_results: Vec<ElabResult<u32>> = std::thread::scope(|s| {
+        let mut hs = Vec::new();
+        for tid in 1..=4u16 {
+            let fcu = fcu.clone();
+            hs.push(s.spawn(move || {
+                let mut pt = fcu.per_thread(ThreadId(tid));
+                pt.drive_unit(target, &|_: &mut PerThread<'_>, _: AnalUnit| Ok(999))
+            }));
+        }
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    owner_thread.join().unwrap();
+
+    for res in waiter_results {
+        assert_eq!(res, Err(ElabError::Poisoned));
+    }
+}
+
+fn run_deterministic_workload(num_threads: usize) -> (String, Vec<[u8; 16]>, Vec<String>) {
+    let fcu = Fcu::new(num_threads);
+    const N: u32 = 48;
+
+    // Pre-allocate static declarations deterministically.
+    for i in 0..N {
+        fcu.decls.alloc_static_decl(DeclMeta {
+            pkg: PackageId(0),
+            kind: DeclKind::Function,
+            boundary: if i % 3 == 0 {
+                ContractBoundary::Public
+            } else {
+                ContractBoundary::Private
+            },
+            file: FileId(i % 4),
+            module: ModuleId(0),
+            flags: DeclFlags::IS_PUBLIC,
+            hir_item: i,
+            name: SymId(i),
+            parent: OptDeclId::NONE,
+            stable_hash: StableDefHash128::from_u128(1000 + i as u128),
+        });
+    }
+
+    let roots: Vec<WeightedUnit> = (0..N)
+        .map(|i| {
+            WeightedUnit::new(
+                AnalUnit::fn_verify(VerifyKey::Decl(DeclId(i))),
+                (i * 37) % 100,
+            )
+        })
+        .collect();
+
+    let executor = |pt: &mut PerThread<'_>, unit: AnalUnit| -> ElabResult<u32> {
+        let mut bump = pt.lease_bump();
+        let _tmp = bump.alloc_slice_copy(&[unit.id, unit.id.wrapping_mul(3), 7]);
+
+        match unit.kind {
+            fcu::AnalUnitKind::DeclSig => {
+                // Emit a deterministic warning for every 5th decl.
+                if unit.id % 5 == 0 {
+                    pt.fcu.diags.emit(
+                        unit,
+                        FileId(unit.id % 4),
+                        SourceSpan::new(unit.id * 10, unit.id * 10 + 5),
+                        Severity::Warning,
+                        Some(2001),
+                        format!("sig warning for decl {}", unit.id),
+                    );
+                }
+                Ok(unit.id)
+            }
+            fcu::AnalUnitKind::FnVerify => {
+                let d = DeclId(unit.id);
+                // Demand own DeclSig and neighbor DeclSig to exercise cross-unit single-flight.
+                let _ = pt.drive_unit(
+                    AnalUnit::decl_sig(d),
+                    &|p: &mut PerThread<'_>, u: AnalUnit| {
+                        if u.id % 5 == 0 {
+                            p.fcu.diags.emit(
+                                u,
+                                FileId(u.id % 4),
+                                SourceSpan::new(u.id * 10, u.id * 10 + 5),
+                                Severity::Warning,
+                                Some(2001),
+                                format!("sig warning for decl {}", u.id),
+                            );
+                        }
+                        Ok(u.id)
+                    },
+                )?;
+
+                // Synthesize a deterministic child decl & intern a canonical OpenInstanceKey.
+                let _synth = pt.fcu.decls.intern_synth_decl(
+                    SynthDeclKey::Provenance {
+                        parent: unit,
+                        site_seq: 0,
+                    },
+                    DeclMeta {
+                        pkg: PackageId(0),
+                        kind: DeclKind::SyntheticEnum,
+                        boundary: ContractBoundary::Private,
+                        file: FileId(unit.id % 4),
+                        module: ModuleId(0),
+                        flags: DeclFlags::IS_SYNTHETIC,
+                        hir_item: u32::MAX,
+                        name: SymId(0),
+                        parent: OptDeclId::NONE,
+                        stable_hash: StableDefHash128::ZERO,
+                    },
+                );
+                let _inst = pt.fcu.open_instances.get_or_intern(OpenInstanceKey {
+                    owner: DeclId(unit.id % 6),
+                    decl_inputs: fcu::ExtraSlice { start: 0, len: 0 },
+                    ordinary_inputs: fcu::ExtraSlice { start: 0, len: 0 },
+                    signature: TermId(unit.id % 8),
+                    hole_domains: fcu::ExtraSlice { start: 0, len: 0 },
+                });
+
+                if unit.id % 7 == 0 {
+                    pt.fcu.diags.emit(
+                        unit,
+                        FileId(unit.id % 4),
+                        SourceSpan::new(unit.id * 10 + 2, unit.id * 10 + 8),
+                        Severity::Error,
+                        Some(7301),
+                        format!("verify diagnostic on decl {}", unit.id),
+                    );
+                }
+
+                let sid = pt.fcu.summaries.publish(&SummaryInput {
+                    flags: VerifyFlags(VerifyFlags::TERMINATES | VerifyFlags::AFFINE_ONCE_VERIFIED),
+                    safety_level: SafetyLevel::Safe,
+                    purity_tier: PurityTier::P4,
+                    memory_effect: MemoryEffect::ArgMemRead,
+                    boundary: ContractBoundary::Public,
+                    stack_bytes: 64 + unit.id * 8,
+                    stack_bound_kind: StackBoundKind::ExactBounded,
+                    error_row: TermId(0),
+                    effect_row: TermId(0),
+                    footprint: &[unit.id, unit.id + 1],
+                    reachability: &[],
+                    param_contracts: &[1, 2],
+                    cleanup_sites: &[],
+                    flow_elisions: &[unit.id % 4],
+                    text_regions: &[],
+                    callsite_behaviors: &[],
+                });
+                pt.fcu.decls.verify_summaries.publish(d.0, sid);
+                Ok(sid.0)
+            }
+            _ => Ok(0),
+        }
+    };
+
+    let _stats = fcu.run_units(roots, &executor);
+
+    let sorted_diags = fcu.diags.render_sorted_sexpr();
+    let mut hashes = Vec::with_capacity(N as usize);
+    let mut sexprs = Vec::with_capacity(N as usize);
+    for i in 0..N {
+        let sid: FnSummaryId = *fcu
+            .decls
+            .verify_summaries
+            .get(i)
+            .expect("summary published");
+        let summary = fcu.summaries.get(sid).expect("summary exists");
+        hashes.push(summary.summary_hash);
+        sexprs.push(DisplayWithFcu(&fcu, summary).to_string());
+    }
+    (sorted_diags, hashes, sexprs)
+}
+
+#[test]
+fn determinism_threads_1_vs_threads_8_bit_identical() {
+    let (diags_1, hashes_1, sexprs_1) = run_deterministic_workload(1);
+    let (diags_8, hashes_8, sexprs_8) = run_deterministic_workload(8);
+
+    assert_eq!(
+        diags_1, diags_8,
+        "threads=1 and threads=8 must produce bit-identical sorted diagnostics"
+    );
+    assert_eq!(
+        hashes_1, hashes_8,
+        "threads=1 and threads=8 must produce bit-identical FnVerificationSummary hashes"
+    );
+    assert_eq!(
+        sexprs_1, sexprs_8,
+        "threads=1 and threads=8 must produce bit-identical S-expression summary dumps"
+    );
+}
+
+#[test]
+fn open_instance_table_deduplicates_across_worker_pool_lanes() {
+    let fcu = Fcu::new(4);
+    let slice_t0 = fcu
+        .pool
+        .alloc_term_slice(ThreadId(0), &[TermId::U8, TermId::BOOL]);
+    let slice_t1 = fcu
+        .pool
+        .alloc_term_slice(ThreadId(1), &[TermId::U8, TermId::BOOL]);
+    assert_ne!(
+        slice_t0.start, slice_t1.start,
+        "different worker lanes have distinct raw offsets"
+    );
+
+    let key_t0 = OpenInstanceKey {
+        owner: DeclId(7),
+        decl_inputs: slice_t0,
+        ordinary_inputs: fcu::ExtraSlice::EMPTY,
+        signature: TermId::VOID,
+        hole_domains: fcu::ExtraSlice::EMPTY,
+    };
+    let key_t1 = OpenInstanceKey {
+        owner: DeclId(7),
+        decl_inputs: slice_t1,
+        ordinary_inputs: fcu::ExtraSlice::EMPTY,
+        signature: TermId::VOID,
+        hole_domains: fcu::ExtraSlice::EMPTY,
+    };
+
+    let id0 = fcu.open_instances.get_or_intern_in(&fcu.pool, key_t0);
+    let id1 = fcu.open_instances.get_or_intern_in(&fcu.pool, key_t1);
+    assert_eq!(
+        id0, id1,
+        "identical canonical OpenInstanceKeys from different worker lanes must map to one OpenInstanceId"
+    );
+    assert_eq!(fcu.open_instances.len(), 1);
+}
+
+#[test]
+fn bump_slab_lease_resets_on_drop_and_frozen_indices_lookup_via_swisstable() {
+    let fcu = Fcu::new(2);
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+
+    let retained_first = {
+        let mut lease = pt.lease_bump();
+        let data = lease.alloc_slice_copy(&[1u64, 2, 3, 4, 5]);
+        assert_eq!(data, &[1, 2, 3, 4, 5]);
+        assert!(lease.used_bytes() >= 40);
+        lease.retained_bytes()
+    };
+    // Leasing again reuses the reset slab with cursor at 0 and identical retained backing.
+    {
+        let lease = pt.lease_bump();
+        assert_eq!(lease.used_bytes(), 0);
+        assert_eq!(lease.retained_bytes(), retained_first);
+    }
+
+    // Exercise FrozenImplIndex & FrozenInherentIndex SwissTable build + freeze + O(1) lookup.
+    let head = fcu::TypeHeadKey::nominal(DeclId(55));
+    fcu.impl_index
+        .publish_bucket(DeclId(1), head, vec![DeclId(100), DeclId(101)]);
+    fcu.impl_index
+        .publish_blankets(DeclId(1), vec![DeclId(200)]);
+    fcu.impl_index.freeze();
+    assert_eq!(
+        fcu.impl_index.lookup_bucket(DeclId(1), head),
+        vec![DeclId(100), DeclId(101)]
+    );
+    assert_eq!(fcu.impl_index.lookup_blankets(DeclId(1)), vec![DeclId(200)]);
+
+    let push_sym = fcu.pool.intern_sym(ThreadId::MAIN, "push");
+    fcu.inherent_index.insert(head, push_sym, DeclId(300));
+    fcu.inherent_index.freeze();
+    assert_eq!(fcu.inherent_index.lookup(head, push_sym), vec![DeclId(300)]);
+}
+
+#[test]
+fn chase_lev_deque_concurrent_push_pop_steal_no_loss_or_duplication() {
+    const TOTAL: usize = 2000;
+    let deque = Arc::new(fcu::ChaseLevDeque::new(64));
+    let seen: Arc<[AtomicUsize; TOTAL]> = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
+
+    std::thread::scope(|s| {
+        // 4 thief threads concurrently stealing FIFO while owner pushes & pops LIFO.
+        let done_pushing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut thieves = Vec::new();
+        for _ in 0..4 {
+            let d = deque.clone();
+            let seen = seen.clone();
+            let done = done_pushing.clone();
+            thieves.push(s.spawn(move || {
+                loop {
+                    match d.steal() {
+                        fcu::StealOutcome::Success(u) => {
+                            seen[u.id as usize].fetch_add(1, Ordering::Relaxed);
+                        }
+                        fcu::StealOutcome::Retry => std::thread::yield_now(),
+                        fcu::StealOutcome::Empty => {
+                            if done.load(Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+            }));
+        }
+
+        for i in 0..TOTAL {
+            deque.push(AnalUnit::fn_body(DeclId(i as u32)));
+            if i % 3 == 0 {
+                if let Some(u) = deque.pop() {
+                    seen[u.id as usize].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        while let Some(u) = deque.pop() {
+            seen[u.id as usize].fetch_add(1, Ordering::Relaxed);
+        }
+        done_pushing.store(true, Ordering::Release);
+        for t in thieves {
+            t.join().unwrap();
+        }
+    });
+
+    for (i, c) in seen.iter().enumerate() {
+        assert_eq!(
+            c.load(Ordering::SeqCst),
+            1,
+            "Chase-Lev deque item {i} must be processed exactly once"
+        );
+    }
+}

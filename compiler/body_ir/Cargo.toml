@@ -1,0 +1,11 @@
+[package]
+name = "body_ir"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bitflags = "2.9.4"
+pattern_automata = { path = "../pattern_automata" }
+rustc-hash = "1.1.0"
+semantic_pool = { path = "../semantic_pool" }
+smallvec = "1.15.1"

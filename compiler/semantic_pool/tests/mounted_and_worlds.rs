@@ -1,0 +1,502 @@
+//! Tests for zero-copy mounted read-only `.flimg` lanes (`lane 128..=254`),
+//! `LayoutWorld`, `TypeIdWorld`, `PtcWorld`, and `InferenceArena`.
+
+use rustc_hash::FxHashMap;
+use semantic_pool::*;
+
+#[test]
+fn mounted_readonly_lane_zero_copy_lookup_and_dedup() {
+    // Build a synthetic read-only `.flimg` image on lane 128 containing:
+    // - symbol `"JsonDoc"`
+    // - nullary nominal `JsonDoc` (DeclId(500))
+    // - parameterized nominal `Vec<JsonDoc>` (DeclId(501)) referencing the local DiskTermId
+    // - an imported term and a structural remap entry
+    let mut b = MountedImageBuilder::new(0);
+    assert_eq!(b.lane(), MMAP_LANE_BASE);
+
+    let (_disk_sym, mounted_sym) = b.push_sym("JsonDoc");
+    assert_eq!(mounted_sym.lane(), MMAP_LANE_BASE);
+
+    // Compute exact deterministic hashes matching SemanticPool's hash scheme.
+    let mut h_doc = StableHasher::new(hash::domains::TERM);
+    h_doc.write_u8(RawTag::NOMINAL_NULLARY.0);
+    h_doc.write_u32(500);
+    let hash_doc = h_doc.finish();
+
+    let (disk_doc, mounted_doc) = b.push_anchored_term(RawTag::NOMINAL_NULLARY, 500, &[], hash_doc);
+    assert!(mounted_doc.is_mounted());
+    assert_eq!(mounted_doc.lane(), MMAP_LANE_BASE);
+
+    let mut h_vec_doc = StableHasher::new(hash::domains::TERM);
+    h_vec_doc.write_u8(RawTag::NOMINAL.0);
+    h_vec_doc.write_u32(501);
+    h_vec_doc.write_u32(1);
+    h_vec_doc.write_u64(hash_doc);
+    let hash_vec_doc = h_vec_doc.finish();
+
+    let (_disk_vec_doc, mounted_vec_doc) =
+        b.push_anchored_term(RawTag::NOMINAL, 0, &[501, 1, disk_doc.0], hash_vec_doc);
+
+    // Also test mounted `RuntimeEnvId`, `add_term_import`, `add_sym_import`, `add_decl_import`.
+    let imp_term = b.add_term_import(TermId::TY_PTR_U8);
+    let imp_sym = b.add_sym_import(SymId::EMPTY);
+    let imp_decl = b.add_decl_import(DeclId(999));
+    let mut env_h = StableHasher::new(hash::domains::RUNTIME_ENV);
+    env_h.write_u64(1);
+    env_h.write_u32(3); // Local
+    env_h.write_u32(42);
+    env_h.write_u32(7);
+    let (_disk_env, mounted_env) = b.push_env(
+        &[3, 42, 7],
+        1,
+        RuntimeEnvFlags::HAS_LOCAL.bits(),
+        env_h.finish(),
+    );
+
+    let img = b.finish();
+    assert_eq!(img.resolve_disk_term(imp_term), TermId::TY_PTR_U8);
+    assert_eq!(img.resolve_disk_sym(imp_sym), SymId::EMPTY);
+    assert_eq!(img.resolve_disk_decl(imp_decl), DeclId(999));
+
+    let pool = SemanticPool::with_mounted_images(4, vec![img]);
+    let tid = ThreadId::MAIN;
+
+    // Mounted RuntimeEnvId deduplicates directly to lane 128!
+    assert_eq!(
+        pool.intern_env(tid, &[RuntimeAtom::local(42, 7)]),
+        mounted_env
+    );
+    assert_eq!(
+        pool.env_atoms(mounted_env).as_slice(),
+        &[RuntimeAtom::local(42, 7)]
+    );
+
+    // 1. Direct read of mounted handles works through the exact same read path!
+    assert_eq!(pool.sym_str(mounted_sym), "JsonDoc");
+    assert_eq!(
+        pool.view(mounted_doc),
+        TermData::Nominal {
+            decl: DeclId(500),
+            args: smallvec::SmallVec::new(),
+        }
+    );
+    assert_eq!(
+        pool.view(mounted_vec_doc),
+        TermData::Nominal {
+            decl: DeclId(501),
+            args: smallvec::smallvec![mounted_doc],
+        }
+    );
+
+    // 2. Dynamic interning deduplicates directly to the mounted read-only lane!
+    assert_eq!(pool.intern_sym(tid, "JsonDoc"), mounted_sym);
+    let interned_doc = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: DeclId(500),
+            args: &[],
+        },
+    );
+    assert_eq!(interned_doc, mounted_doc);
+
+    let interned_vec_doc = pool.intern_term(
+        ThreadId(2),
+        &TermKey::Nominal {
+            decl: DeclId(501),
+            args: &[interned_doc],
+        },
+    );
+    assert_eq!(interned_vec_doc, mounted_vec_doc);
+
+    // S-expression display must match a purely dynamic pool byte-for-byte.
+    let dyn_pool = SemanticPool::new();
+    let d_doc = dyn_pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: DeclId(500),
+            args: &[],
+        },
+    );
+    let d_vec = dyn_pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: DeclId(501),
+            args: &[d_doc],
+        },
+    );
+    assert_eq!(
+        format!("{}", TermDisplay(&pool, mounted_vec_doc)),
+        format!("{}", TermDisplay(&dyn_pool, d_vec))
+    );
+    assert_eq!(
+        pool.stable_hash(mounted_vec_doc),
+        dyn_pool.stable_hash(d_vec)
+    );
+}
+
+// ── Test World Implementing LayoutWorld + TypeIdWorld ────────────────────────
+
+struct MockWorld<'a> {
+    pool: &'a SemanticPool,
+    target: Option<TargetData>,
+    nf_roles: FxHashMap<DeclId, NormalFormRole>,
+    nominal_kinds: FxHashMap<DeclId, NominalKind>,
+    nominal_layouts: FxHashMap<TermId, NominalLayoutIds>,
+    struct_infos: FxHashMap<TermId, ConcreteStructInfoIds>,
+    field_indices: FxHashMap<(TermId, SymId), usize>,
+    packages: FxHashMap<PackageId, PackageMetadata>,
+    paths: FxHashMap<DeclId, (PackageId, Vec<SymId>)>,
+    global_digests: FxHashMap<GlobalRuntimeId, [u8; 32]>,
+    drop_nominals: FxHashMap<TermId, bool>,
+}
+
+impl LayoutWorld for MockWorld<'_> {
+    fn pool(&self) -> &SemanticPool {
+        self.pool
+    }
+
+    fn target(&self) -> Option<TargetData> {
+        self.target
+    }
+
+    fn normal_form_role(&mut self, head: DeclId) -> Option<NormalFormRole> {
+        self.nf_roles.get(&head).copied()
+    }
+
+    fn nominal_implements_drop(
+        &mut self,
+        ty: TermId,
+        _fuel: &mut usize,
+    ) -> Result<Option<bool>, LayoutError> {
+        Ok(self.drop_nominals.get(&ty).copied())
+    }
+
+    fn nominal_kind(&mut self, decl: DeclId) -> Option<NominalKind> {
+        self.nominal_kinds.get(&decl).copied()
+    }
+
+    fn nominal_layout(
+        &mut self,
+        ty: TermId,
+        _fuel: &mut usize,
+    ) -> Result<Option<NominalLayoutIds>, LayoutError> {
+        Ok(self.nominal_layouts.get(&ty).cloned())
+    }
+
+    fn nominal_field_index(
+        &mut self,
+        ty: TermId,
+        field: SymId,
+        _fuel: &mut usize,
+    ) -> Result<FieldLookup, LayoutError> {
+        Ok(match self.field_indices.get(&(ty, field)) {
+            Some(&idx) => FieldLookup::Index(idx),
+            None => FieldLookup::NotFound,
+        })
+    }
+}
+
+impl TypeIdWorld for MockWorld<'_> {
+    fn package_metadata(&self, pkg: PackageId) -> Option<&PackageMetadata> {
+        self.packages.get(&pkg)
+    }
+
+    fn declaration_path(&self, decl: DeclId) -> Option<CanonicalPathRef<'_>> {
+        self.paths.get(&decl).map(|(pkg, segs)| CanonicalPathRef {
+            package: *pkg,
+            segments: segs.as_slice(),
+        })
+    }
+
+    fn stable_since_attr(&mut self, _decl: DeclId) -> Result<Option<SymId>, TypeIdError> {
+        Ok(None)
+    }
+
+    fn global_runtime_origin_digest(&mut self, origin: GlobalRuntimeId) -> Option<[u8; 32]> {
+        self.global_digests.get(&origin).copied()
+    }
+
+    fn concrete_struct_info(
+        &mut self,
+        ty: TermId,
+        _fuel: &mut usize,
+    ) -> Result<Option<ConcreteStructInfoIds>, LayoutError> {
+        Ok(self.struct_infos.get(&ty).cloned())
+    }
+
+    fn concrete_enum_info(
+        &mut self,
+        _ty: TermId,
+        _fuel: &mut usize,
+    ) -> Result<Option<ConcreteEnumInfoIds>, LayoutError> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn layout_and_type_id_kernels_without_nir_package() {
+    let pool = SemanticPool::new();
+    let tid = ThreadId::MAIN;
+
+    let pkg_std = PackageId(1);
+    let s_node = pool.intern_sym(tid, "Node");
+    let s_val = pool.intern_sym(tid, "val");
+    let s_next = pool.intern_sym(tid, "next");
+    let s_vec = pool.intern_sym(tid, "Vec");
+
+    let node_decl = DeclId(10);
+    let cyc_decl = DeclId(11);
+    let vec_decl = DeclId(12);
+    let tuple_decl = DeclId(13);
+    let list_decl = DeclId(14);
+    let array_decl = DeclId(15);
+
+    let node_ty = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: node_decl,
+            args: &[],
+        },
+    );
+    let ptr_node = pool.intern_term(tid, &TermKey::Pointer(node_ty));
+    let opt_ptr_node = pool.intern_term(tid, &TermKey::Optional(ptr_node));
+
+    let cyc_ty = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: cyc_decl,
+            args: &[],
+        },
+    );
+
+    let default_alloc = GlobalRuntimeId(0);
+    let default_alloc_term = pool.intern_term(tid, &TermKey::RuntimeGlobal(default_alloc));
+    let vec_default = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: vec_decl,
+            args: &[TermId::U8, default_alloc_term],
+        },
+    );
+
+    let mut world = MockWorld {
+        pool: &pool,
+        target: Some(TargetData::x86_64()),
+        nf_roles: FxHashMap::from_iter([
+            (tuple_decl, NormalFormRole::Tuple),
+            (list_decl, NormalFormRole::List),
+            (array_decl, NormalFormRole::Array),
+        ]),
+        nominal_kinds: FxHashMap::from_iter([
+            (node_decl, NominalKind::Struct),
+            (cyc_decl, NominalKind::Struct),
+            (vec_decl, NominalKind::Struct),
+        ]),
+        nominal_layouts: FxHashMap::from_iter([
+            (
+                node_ty,
+                NominalLayoutIds::Struct(smallvec::smallvec![TermId::U8, opt_ptr_node]),
+            ),
+            (
+                cyc_ty,
+                NominalLayoutIds::Struct(smallvec::smallvec![cyc_ty]),
+            ),
+            (
+                vec_default,
+                NominalLayoutIds::Struct(smallvec::smallvec![
+                    TermId::TY_PTR_U8,
+                    TermId::USIZE,
+                    TermId::USIZE
+                ]),
+            ),
+        ]),
+        struct_infos: FxHashMap::from_iter([
+            (
+                node_ty,
+                ConcreteStructInfoIds {
+                    packed: PackedMode::None,
+                    fields: smallvec::smallvec![(s_val, TermId::U8), (s_next, opt_ptr_node)],
+                },
+            ),
+            (
+                vec_default,
+                ConcreteStructInfoIds {
+                    packed: PackedMode::None,
+                    fields: smallvec::smallvec![
+                        (s_val, TermId::TY_PTR_U8),
+                        (s_next, TermId::USIZE)
+                    ],
+                },
+            ),
+        ]),
+        field_indices: FxHashMap::from_iter([((node_ty, s_val), 0), ((node_ty, s_next), 1)]),
+        packages: FxHashMap::from_iter([(
+            pkg_std,
+            PackageMetadata {
+                name: "std".into(),
+                version: "0.1.0".into(),
+            },
+        )]),
+        paths: FxHashMap::from_iter([
+            (node_decl, (pkg_std, vec![s_node])),
+            (vec_decl, (pkg_std, vec![s_vec])),
+        ]),
+        global_digests: FxHashMap::from_iter([(
+            default_alloc,
+            content_sha256(b"std.mem.DefaultAllocator.default"),
+        )]),
+        drop_nominals: FxHashMap::from_iter([(vec_default, true)]),
+    };
+
+    let mut fuel = 10_000;
+
+    // Niche optimization: `?*Node` fits in 8 bytes (null pointer niche)!
+    let opt_ptr_l = compute_layout_and_niche(&mut world, opt_ptr_node, &mut fuel).unwrap();
+    assert_eq!(opt_ptr_l.layout, TypeLayout { size: 8, align: 8 });
+    assert!(opt_ptr_l.niche.is_none());
+
+    // `struct Node { val: u8, next: ?*Node }` -> 16 bytes, align 8, field `next` at offset 8.
+    let node_l = compute_layout(&mut world, node_ty, &mut fuel).unwrap();
+    assert_eq!(node_l, TypeLayout { size: 16, align: 8 });
+    assert_eq!(
+        compute_field_offset(&mut world, node_ty, s_val, &mut fuel).unwrap(),
+        0
+    );
+    assert_eq!(
+        compute_field_offset(&mut world, node_ty, s_next, &mut fuel).unwrap(),
+        8
+    );
+
+    // By-value cycle rejected cleanly.
+    assert_eq!(
+        compute_layout(&mut world, cyc_ty, &mut fuel),
+        Err(LayoutError::Cycle(cyc_ty))
+    );
+
+    // Comptime-only rejected cleanly.
+    assert_eq!(
+        compute_layout(&mut world, TermId::TYPE, &mut fuel),
+        Err(LayoutError::ComptimeOnly(TermId::TYPE))
+    );
+
+    // Role-based Tuple NF (`Tuple<meta.List<Type>[u8, u64]>`) layout without name special-casing!
+    let list_of_type = pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: list_decl,
+            sort: Sort::Type,
+            args: &[TermId::TYPE],
+        },
+    );
+    let list_val = pool.intern_term(
+        tid,
+        &TermKey::ValNominal {
+            ty: list_of_type,
+            variant: None,
+            fields: &[TermId::U8, TermId::U64],
+        },
+    );
+    let tuple_nf = pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: tuple_decl,
+            sort: Sort::Type,
+            args: &[list_val],
+        },
+    );
+    assert_eq!(
+        compute_layout(&mut world, tuple_nf, &mut fuel).unwrap(),
+        TypeLayout { size: 16, align: 8 }
+    );
+
+    // Array NF (`Array<u16, 5>`) -> 10 bytes, align 2.
+    let arr_ty = pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: array_decl,
+            sort: Sort::Type,
+            args: &[TermId::U16, pool.intern_term(tid, &TermKey::ValIntI32(5))],
+        },
+    );
+    assert_eq!(
+        compute_layout(&mut world, arr_ty, &mut fuel).unwrap(),
+        TypeLayout { size: 10, align: 2 }
+    );
+
+    // `needs_drop`: Vec needs drop, Node does not.
+    assert!(compute_needs_drop(&mut world, vec_default, &mut fuel).unwrap());
+    assert!(!compute_needs_drop(&mut world, node_ty, &mut fuel).unwrap());
+
+    // `type_id`: recursive pointer graph terminates deterministically!
+    let id_node = compute_type_id(&mut world, TypeRef::from_closed(node_ty), &mut fuel).unwrap();
+    let id_node2 = compute_type_id(&mut world, TypeRef::from_closed(node_ty), &mut fuel).unwrap();
+    assert_eq!(id_node, id_node2);
+
+    // `type_id` succeeds for DefaultAllocator container (`RuntimeGlobal`) and differs from Node.
+    let id_vec = compute_type_id(&mut world, TypeRef::from_closed(vec_default), &mut fuel).unwrap();
+    assert_ne!(id_vec, id_node);
+
+    // `type_id` STRICTLY REJECTS any non-empty `TypeRef.env` (local runtime dependency)!
+    let local_env = pool.intern_env(tid, &[RuntimeAtom::local(1, 0)]);
+    let err = compute_type_id(&mut world, TypeRef::new(vec_default, local_env), &mut fuel);
+    assert_eq!(err, Err(TypeIdError::NonGlobalRuntimeOrigin(local_env)));
+}
+
+#[test]
+fn inference_arena_checkpoint_rollback_and_freeze_barrier() {
+    let pool = SemanticPool::new();
+    let tid = ThreadId::MAIN;
+    let mut bump = BumpArena::new();
+
+    {
+        let mut infer = InferenceArena::new(&bump);
+        let m0 = infer.fresh_meta(Sort::Type, false);
+        let m1 = infer.fresh_meta(Sort::Type, true);
+        let t_m0 = infer.meta_term(m0);
+        let t_m1 = infer.meta_term(m1);
+
+        // Speculative trial + rollback restores unassigned state with zero clones.
+        let cp = infer.checkpoint();
+        let t_i32 = infer.frozen(TypeRef::from_closed(TermId::I32));
+        infer.assign(m0, t_i32).unwrap();
+        assert_eq!(infer.assigned(m0), Some(t_i32));
+        infer.rollback(cp);
+        assert_eq!(infer.assigned(m0), None);
+
+        // Freezing an unresolved meta returns `Err(Unresolved)` without polluting `pool`.
+        let before = pool.stats().dynamic_terms;
+        let b0 = pool.intern_term(
+            tid,
+            &TermKey::Bound {
+                depth: 0,
+                index: 0,
+                sort: Sort::Type,
+            },
+        );
+        let template = pool.intern_term(tid, &TermKey::Optional(b0));
+        let inst = infer.instantiate(template, RuntimeEnvId::EMPTY, &[t_m0]);
+        assert_eq!(
+            infer.freeze(&pool, tid, inst),
+            Err(InferenceError::Unresolved(m0))
+        );
+        assert_eq!(pool.stats().dynamic_terms, before + 2); // only `b0` and `template`
+
+        // Cycle detection in meta assignments.
+        let cp_cyc = infer.checkpoint();
+        infer.assign(m0, t_m1).unwrap();
+        infer.assign(m1, t_m0).unwrap();
+        assert_eq!(
+            infer.freeze(&pool, tid, t_m0),
+            Err(InferenceError::Cycle(m0))
+        );
+        infer.rollback(cp_cyc);
+
+        // Assign m0 := u8, freeze produces canonical `?u8` (`TermId::TY_OPT_U8`).
+        let t_u8 = infer.frozen(TypeRef::from_closed(TermId::U8));
+        infer.assign(m0, t_u8).unwrap();
+        let frozen = infer.freeze(&pool, tid, inst).unwrap();
+        assert_eq!(frozen, TypeRef::from_closed(TermId::TY_OPT_U8));
+    }
+
+    bump.reset();
+}

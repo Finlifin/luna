@@ -1,0 +1,1245 @@
+//! Core `Fcu` concurrent & frozen tables:
+//! - Fixed-seed `SwissTable` (16-byte control-byte group probing, zero-copy `mmap` compatible)
+//! - `PackageTable` & `ModuleTree` (with 6-builtin-package impl exemption & named `ExportSlot`s)
+//! - `HirStore` (per-file immutable `Arc<FileHir>` / `.flimg` backing — zero whole-world `hir::Package` merge!)
+//! - `FrozenImplIndex` & `FrozenInherentIndex`
+//! - `OpenInstanceTable` (64-way sharded content-addressed `OpenInstanceKey -> OpenInstanceId`)
+//! - `BodyStore` (integrated with `BodyIrBudget` streaming drop!)
+//! - `ComptimeMemoTable`, `GlobalRuntimeOrigins`, `RefinementPool`, `Protocols`,
+//!   `BuildConfigTracker`, and `ColdMetaStore`.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+use bitflags::bitflags;
+use body_ir::{BodyIr, BodyIrBudget};
+use parking_lot::{Mutex, RwLock};
+use rustc_hash::{FxHashMap, FxHashSet};
+use semantic_pool::{OpenInstanceKey, SemanticPool};
+use smallvec::SmallVec;
+
+use crate::decl_table::ChunkedOnceSlab;
+use crate::flimg::MappedFlimg;
+use crate::handles::{
+    BodyIrHandle, BucketId, DeclId, ExtraSlice, FileId, GlobalRuntimeId, ModuleId, OpenInstanceId,
+    PackageId, SourceSpan, SymId, TermId, TypeHeadKey,
+};
+use crate::hash::{hash_u64_pair, stable_hash64};
+
+// ── Fixed-Seed Open-Addressed SwissTable (16-Byte Group Probing) ────────────
+
+pub const SWISS_GROUP_WIDTH: usize = 16;
+
+pub const SWISS_CTRL_EMPTY: u8 = 0x80;
+
+pub const SWISS_CTRL_DELETED: u8 = 0xFE;
+
+#[inline(always)]
+pub const fn swiss_h1(hash: u64) -> usize {
+    (hash >> 7) as usize
+}
+
+#[inline(always)]
+pub const fn swiss_h2(hash: u64) -> u8 {
+    (hash & 0x7F) as u8
+}
+
+/// Pure SWAR 16-byte group match for a target control byte (`h2` or `SWISS_CTRL_EMPTY`).
+/// Works identically across all targets with zero unsafe SIMD assumptions and compiles to
+/// optimal vector/SWAR instructions.
+#[inline(always)]
+pub fn swiss_match_group(ctrl: &[u8], group_offset: usize, byte: u8) -> u16 {
+    let mut mask = 0u16;
+    let slice = &ctrl[group_offset..group_offset + SWISS_GROUP_WIDTH];
+    let mut i = 0usize;
+    while i < SWISS_GROUP_WIDTH {
+        if slice[i] == byte {
+            mask |= 1u16 << i;
+        }
+        i += 1;
+    }
+    mask
+}
+
+/// Probe a read-only SwissTable control array (`ctrl.len() == cap + 16`, `cap` power of 2)
+/// using a fixed-seed `hash`. Calls `matches(slot_idx)` for every H2 candidate; returns the
+/// first matching `slot_idx`.
+#[inline]
+pub fn probe_swiss_ctrl<F>(ctrl: &[u8], capacity: usize, hash: u64, mut matches: F) -> Option<usize>
+where
+    F: FnMut(usize) -> bool,
+{
+    if capacity == 0 || !capacity.is_power_of_two() || ctrl.len() < capacity + SWISS_GROUP_WIDTH {
+        return None;
+    }
+    let mask = capacity - 1;
+    let tag = swiss_h2(hash);
+    let mut pos = swiss_h1(hash) & mask;
+    let mut step = 0usize;
+
+    loop {
+        let mut candidates = swiss_match_group(ctrl, pos, tag);
+        while candidates != 0 {
+            let bit = candidates.trailing_zeros() as usize;
+            let slot = (pos + bit) & mask;
+            if matches(slot) {
+                return Some(slot);
+            }
+            candidates &= candidates - 1;
+        }
+        if swiss_match_group(ctrl, pos, SWISS_CTRL_EMPTY) != 0 {
+            return None;
+        }
+        step += SWISS_GROUP_WIDTH;
+        pos = (pos + step) & mask;
+        if step >= capacity {
+            return None;
+        }
+    }
+}
+
+/// Build control bytes (`cap + 16` with tail mirror) and parallel slot storage for a static
+/// fixed-seed SwissTable (`load factor <= 75%`, power-of-two capacity `>= 16`).
+pub fn build_static_swiss_table<T: Copy>(
+    items: &[(u64, T)],
+    empty_slot: T,
+) -> (Vec<u8>, Vec<T>, usize) {
+    if items.is_empty() {
+        return (vec![SWISS_CTRL_EMPTY; SWISS_GROUP_WIDTH], Vec::new(), 0);
+    }
+    let min_cap = ((items.len() * 4) / 3 + 1).max(SWISS_GROUP_WIDTH);
+    let cap = min_cap.next_power_of_two();
+    let mask = cap - 1;
+
+    let mut ctrl = vec![SWISS_CTRL_EMPTY; cap + SWISS_GROUP_WIDTH];
+    let mut slots = vec![empty_slot; cap];
+
+    for &(hash, val) in items {
+        let tag = swiss_h2(hash);
+        let mut pos = swiss_h1(hash) & mask;
+        loop {
+            let empty_mask = swiss_match_group(&ctrl, pos, SWISS_CTRL_EMPTY);
+            if empty_mask != 0 {
+                let bit = empty_mask.trailing_zeros() as usize;
+                let slot = (pos + bit) & mask;
+                ctrl[slot] = tag;
+                if slot < SWISS_GROUP_WIDTH {
+                    ctrl[cap + slot] = tag;
+                }
+                slots[slot] = val;
+                break;
+            }
+            pos = (pos + SWISS_GROUP_WIDTH) & mask;
+        }
+    }
+
+    (ctrl, slots, cap)
+}
+
+/// In-memory frozen SwissTable with fixed-seed hashing for O(1) lock-free reads.
+pub struct FrozenSwissTable<K: Copy + Eq, V: Copy> {
+    ctrl: Box<[u8]>,
+    entries: Box<[(K, V)]>,
+    capacity: usize,
+}
+
+impl<K: Copy + Eq, V: Copy> FrozenSwissTable<K, V> {
+    pub fn empty() -> Self {
+        Self {
+            ctrl: vec![SWISS_CTRL_EMPTY; SWISS_GROUP_WIDTH].into_boxed_slice(),
+            entries: Box::new([]),
+            capacity: 0,
+        }
+    }
+
+    pub fn build(items: &[(u64, K, V)], empty_entry: (K, V)) -> Self {
+        let keyed: Vec<(u64, (K, V))> = items.iter().map(|&(h, k, v)| (h, (k, v))).collect();
+        let (ctrl, entries, capacity) = build_static_swiss_table(&keyed, empty_entry);
+        Self {
+            ctrl: ctrl.into_boxed_slice(),
+            entries: entries.into_boxed_slice(),
+            capacity,
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, hash: u64, key: K) -> Option<V> {
+        let idx = probe_swiss_ctrl(&self.ctrl, self.capacity, hash, |slot| {
+            self.entries[slot].0 == key
+        })?;
+        Some(self.entries[idx].1)
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+}
+
+// ── PackageTable ────────────────────────────────────────────────────────────
+
+bitflags! {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+    pub struct PackageFlags: u32 {
+        /// True for the 6 builtin packages (`builtin`, `meta`, `build`, `attrs`, `std`, `verification`),
+        /// granting builtin-type `impl` exemption without extending it to user packages.
+        const BUILTIN_IMPL_EXEMPT = 1 << 0;
+        /// Upstream immutable package (backed by `.flimg` mmap when cached).
+        const IS_UPSTREAM         = 1 << 1;
+        /// Primary package being compiled/checked.
+        const IS_PRIMARY          = 1 << 2;
+        /// Prelude is auto-imported into dependents (true for all builtins except `std`).
+        const AUTO_PRELUDE        = 1 << 3;
+    }
+}
+
+pub struct PackageEntry {
+    pub id: PackageId,
+    pub name: SymId,
+    pub semantic_id: u64,
+    pub flags: PackageFlags,
+    pub merkle_key: [u8; 32],
+    pub root_module: ModuleId,
+    pub tests: Box<[DeclId]>,
+    pub mounted_flimg: Option<Arc<MappedFlimg>>,
+}
+
+/// Dense package catalog indexed by topological `PackageId(u16)`.
+pub struct PackageTable {
+    entries: RwLock<Vec<PackageEntry>>,
+}
+
+impl PackageTable {
+    pub fn new() -> Self {
+        Self {
+            entries: RwLock::new(Vec::new()),
+        }
+    }
+
+    pub fn push_package(&self, mut entry: PackageEntry) -> PackageId {
+        let mut entries = self.entries.write();
+        let id = PackageId(entries.len() as u16);
+        entry.id = id;
+        entries.push(entry);
+        id
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.read().len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.read().is_empty()
+    }
+
+    pub fn is_builtin_impl_exempt(&self, pkg: PackageId) -> bool {
+        self.entries
+            .read()
+            .get(pkg.0 as usize)
+            .map(|p| p.flags.contains(PackageFlags::BUILTIN_IMPL_EXEMPT))
+            .unwrap_or(false)
+    }
+
+    pub fn package_semantic_id(&self, pkg: PackageId) -> Option<u64> {
+        self.entries
+            .read()
+            .get(pkg.0 as usize)
+            .map(|p| p.semantic_id)
+    }
+
+    pub fn pkg_tests(&self, pkg: PackageId) -> Vec<DeclId> {
+        self.entries
+            .read()
+            .get(pkg.0 as usize)
+            .map(|p| p.tests.to_vec())
+            .unwrap_or_default()
+    }
+
+    pub fn mounted_flimg(&self, pkg: PackageId) -> Option<Arc<MappedFlimg>> {
+        self.entries
+            .read()
+            .get(pkg.0 as usize)
+            .and_then(|p| p.mounted_flimg.clone())
+    }
+
+    pub fn attach_flimg(&self, pkg: PackageId, flimg: Arc<MappedFlimg>) {
+        if let Some(entry) = self.entries.write().get_mut(pkg.0 as usize) {
+            entry.mounted_flimg = Some(flimg);
+        }
+    }
+}
+
+impl Default for PackageTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ── ModuleTree ──────────────────────────────────────────────────────────────
+
+pub struct ModuleEntry {
+    pub id: ModuleId,
+    pub pkg: PackageId,
+    pub parent: Option<ModuleId>,
+    pub is_pkg_root: bool,
+    pub name: SymId,
+    /// Point-to-point export slots (`ExportSlot(Module, Name)`), including named `impl:name` / `derive:name`.
+    pub exports: RwLock<FxHashMap<SymId, DeclId>>,
+    /// Isolated set of exported traits for dot-method resolution.
+    pub exported_traits: RwLock<SmallVec<[DeclId; 8]>>,
+}
+
+pub struct ModuleTree {
+    modules: RwLock<Vec<Arc<ModuleEntry>>>,
+}
+
+impl ModuleTree {
+    pub fn new() -> Self {
+        Self {
+            modules: RwLock::new(Vec::new()),
+        }
+    }
+
+    pub fn add_module(
+        &self,
+        pkg: PackageId,
+        parent: Option<ModuleId>,
+        is_pkg_root: bool,
+        name: SymId,
+    ) -> ModuleId {
+        let mut mods = self.modules.write();
+        let id = ModuleId(mods.len() as u32);
+        mods.push(Arc::new(ModuleEntry {
+            id,
+            pkg,
+            parent,
+            is_pkg_root,
+            name,
+            exports: RwLock::new(FxHashMap::default()),
+            exported_traits: RwLock::new(SmallVec::new()),
+        }));
+        id
+    }
+
+    pub fn insert_export(&self, module: ModuleId, name: SymId, decl: DeclId) {
+        if let Some(m) = self.modules.read().get(module.0 as usize) {
+            m.exports.write().insert(name, decl);
+        }
+    }
+
+    pub fn lookup_export(&self, module: ModuleId, name: SymId) -> Option<DeclId> {
+        let m = self.modules.read().get(module.0 as usize)?.clone();
+        let found = m.exports.read().get(&name).copied();
+        found
+    }
+
+    pub fn add_exported_trait(&self, module: ModuleId, trait_decl: DeclId) {
+        if let Some(m) = self.modules.read().get(module.0 as usize) {
+            let mut traits = m.exported_traits.write();
+            if !traits.contains(&trait_decl) {
+                traits.push(trait_decl);
+            }
+        }
+    }
+
+    pub fn exported_traits(&self, module: ModuleId) -> Vec<DeclId> {
+        self.modules
+            .read()
+            .get(module.0 as usize)
+            .map(|m| m.exported_traits.read().to_vec())
+            .unwrap_or_default()
+    }
+
+    pub fn is_pkg_root(&self, module: ModuleId) -> bool {
+        self.modules
+            .read()
+            .get(module.0 as usize)
+            .map(|m| m.is_pkg_root)
+            .unwrap_or(false)
+    }
+
+    pub fn parent(&self, module: ModuleId) -> Option<ModuleId> {
+        self.modules
+            .read()
+            .get(module.0 as usize)
+            .and_then(|m| m.parent)
+    }
+}
+
+impl Default for ModuleTree {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ── HirStore (Per-File Immutable `Arc<FileHir>` / `.flimg` — Zero Whole-World Merge) ─
+
+/// Compact item header stored inside a per-file immutable `FileHir`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FileHirItem {
+    pub decl_id: DeclId,
+    pub header_hash: [u8; 16],
+    pub body_hash: [u8; 16],
+    pub span: SourceSpan,
+    pub body_weight: u32,
+}
+
+/// Backing representation for a single source file's HIR.
+pub enum FileHirBacking {
+    /// Source-lowered per-file HIR payload (immutable once constructed, strictly `Send + Sync`).
+    InMemory {
+        items: Box<[FileHirItem]>,
+        /// Raw serialized/arena bytes for on-demand item & body access.
+        raw_payload: Box<[u8]>,
+    },
+    /// Closed upstream package backed directly by a zero-copy `.flimg` `mmap` (zero HIR RAM!).
+    MappedFlimg {
+        flimg: Arc<MappedFlimg>,
+        local_decl_start: u32,
+        local_decl_count: u32,
+    },
+}
+
+/// Self-contained, immutable, `Send + Sync` per-file HIR unit (`02-fcu-and-concurrency.md` §2.2.1).
+pub struct FileHir {
+    pub file_id: FileId,
+    pub pkg: PackageId,
+    pub module: ModuleId,
+    pub path: SymId,
+    pub backing: FileHirBacking,
+}
+
+impl FileHir {
+    pub fn item_count(&self) -> usize {
+        match &self.backing {
+            FileHirBacking::InMemory { items, .. } => items.len(),
+            FileHirBacking::MappedFlimg {
+                local_decl_count, ..
+            } => *local_decl_count as usize,
+        }
+    }
+
+    pub fn item(&self, local_idx: u32) -> Option<FileHirItem> {
+        match &self.backing {
+            FileHirBacking::InMemory { items, .. } => items.get(local_idx as usize).copied(),
+            FileHirBacking::MappedFlimg { .. } => None,
+        }
+    }
+}
+
+/// Append-only chunk for comptime-synthesized HIR items (`derive`, `BuildStruct`, etc.).
+pub struct GeneratedHirChunk {
+    pub origin_unit: crate::unit::AnalUnit,
+    pub decl_id: DeclId,
+    pub payload: Box<[u8]>,
+}
+
+/// Per-file / per-package immutable HIR store eliminating whole-world `hir::Package` merge.
+pub struct HirStore {
+    files: RwLock<Vec<Arc<FileHir>>>,
+    generated_chunks: ChunkedOnceSlab<GeneratedHirChunk>,
+    next_generated: AtomicU32,
+    /// Lightweight syntactic impl head pre-index `(TraitDeclId, TypeHeadKey) -> candidate impl DeclIds`
+    /// populated during Stage 5 HIR lowering so `ensure_impl_bucket` only elaborates matching impls.
+    syntactic_impl_heads: RwLock<FxHashMap<(DeclId, TypeHeadKey), SmallVec<[DeclId; 4]>>>,
+    syntactic_blanket_impls: RwLock<FxHashMap<DeclId, SmallVec<[DeclId; 4]>>>,
+}
+
+impl HirStore {
+    pub fn new() -> Self {
+        Self {
+            files: RwLock::new(Vec::new()),
+            generated_chunks: ChunkedOnceSlab::new(),
+            next_generated: AtomicU32::new(0),
+            syntactic_impl_heads: RwLock::new(FxHashMap::default()),
+            syntactic_blanket_impls: RwLock::new(FxHashMap::default()),
+        }
+    }
+
+    pub fn add_file(&self, file: Arc<FileHir>) -> FileId {
+        let mut files = self.files.write();
+        let id = FileId(files.len() as u32);
+        files.push(file);
+        id
+    }
+
+    pub fn file(&self, file: FileId) -> Option<Arc<FileHir>> {
+        self.files.read().get(file.0 as usize).cloned()
+    }
+
+    pub fn file_count(&self) -> usize {
+        self.files.read().len()
+    }
+
+    pub fn push_generated(&self, chunk: GeneratedHirChunk) -> u32 {
+        let idx = self.next_generated.fetch_add(1, Ordering::AcqRel);
+        self.generated_chunks.publish(idx, chunk);
+        idx
+    }
+
+    pub fn generated(&self, idx: u32) -> Option<&GeneratedHirChunk> {
+        self.generated_chunks.get(idx)
+    }
+
+    pub fn register_syntactic_impl_head(
+        &self,
+        trait_id: DeclId,
+        head: TypeHeadKey,
+        impl_decl: DeclId,
+    ) {
+        let mut map = self.syntactic_impl_heads.write();
+        let list = map.entry((trait_id, head)).or_default();
+        if !list.contains(&impl_decl) {
+            list.push(impl_decl);
+        }
+    }
+
+    pub fn syntactic_impl_candidates(&self, trait_id: DeclId, head: TypeHeadKey) -> Vec<DeclId> {
+        self.syntactic_impl_heads
+            .read()
+            .get(&(trait_id, head))
+            .map(|v| v.to_vec())
+            .unwrap_or_default()
+    }
+
+    pub fn register_syntactic_blanket_impl(&self, trait_id: DeclId, impl_decl: DeclId) {
+        let mut map = self.syntactic_blanket_impls.write();
+        let list = map.entry(trait_id).or_default();
+        if !list.contains(&impl_decl) {
+            list.push(impl_decl);
+        }
+    }
+
+    pub fn syntactic_blanket_candidates(&self, trait_id: DeclId) -> Vec<DeclId> {
+        self.syntactic_blanket_impls
+            .read()
+            .get(&trait_id)
+            .map(|v| v.to_vec())
+            .unwrap_or_default()
+    }
+}
+
+impl Default for HirStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ── FrozenImplIndex & FrozenInherentIndex ───────────────────────────────────
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ImplBucketKey {
+    pub trait_id: DeclId,
+    pub head: TypeHeadKey,
+}
+
+impl ImplBucketKey {
+    #[inline]
+    pub fn stable_hash(self) -> u64 {
+        hash_u64_pair(self.trait_id.0 as u64, self.head.pack_u64())
+    }
+}
+
+/// Demand-populated & freeze-capable head-indexed trait impl catalog (`02-fcu-and-concurrency.md` §2.2.3).
+///
+/// Named `impl:name` / `derive:name` NEVER enter `FrozenImplIndex`; they live in `ModuleTree::exports`.
+pub struct FrozenImplIndex {
+    bucket_ids: RwLock<FxHashMap<ImplBucketKey, BucketId>>,
+    bucket_keys: RwLock<Vec<ImplBucketKey>>,
+    /// Demand-published buckets (used during incremental/on-demand elaboration).
+    dynamic_buckets: RwLock<FxHashMap<ImplBucketKey, Box<[DeclId]>>>,
+    /// Optional frozen fixed-seed SwissTable mapping `ImplBucketKey -> (start, len)` into `frozen_decls`.
+    frozen_table: RwLock<FrozenSwissTable<ImplBucketKey, (u32, u32)>>,
+    frozen_decls: RwLock<Box<[DeclId]>>,
+    /// Per-trait blanket impl lists.
+    blankets: RwLock<FxHashMap<DeclId, Box<[DeclId]>>>,
+}
+
+impl FrozenImplIndex {
+    pub fn new() -> Self {
+        Self {
+            bucket_ids: RwLock::new(FxHashMap::default()),
+            bucket_keys: RwLock::new(Vec::new()),
+            dynamic_buckets: RwLock::new(FxHashMap::default()),
+            frozen_table: RwLock::new(FrozenSwissTable::empty()),
+            frozen_decls: RwLock::new(Box::new([])),
+            blankets: RwLock::new(FxHashMap::default()),
+        }
+    }
+
+    pub fn get_or_alloc_bucket_id(&self, trait_id: DeclId, head: TypeHeadKey) -> BucketId {
+        let key = ImplBucketKey { trait_id, head };
+        {
+            let map = self.bucket_ids.read();
+            if let Some(&id) = map.get(&key) {
+                return id;
+            }
+        }
+        let mut map = self.bucket_ids.write();
+        if let Some(&id) = map.get(&key) {
+            return id;
+        }
+        let mut keys = self.bucket_keys.write();
+        let id = BucketId(keys.len() as u32);
+        keys.push(key);
+        map.insert(key, id);
+        id
+    }
+
+    pub fn bucket_key(&self, id: BucketId) -> Option<ImplBucketKey> {
+        self.bucket_keys.read().get(id.0 as usize).copied()
+    }
+
+    pub fn publish_bucket(&self, trait_id: DeclId, head: TypeHeadKey, impls: Vec<DeclId>) {
+        let key = ImplBucketKey { trait_id, head };
+        self.dynamic_buckets
+            .write()
+            .insert(key, impls.into_boxed_slice());
+    }
+
+    pub fn publish_blankets(&self, trait_id: DeclId, impls: Vec<DeclId>) {
+        self.blankets
+            .write()
+            .insert(trait_id, impls.into_boxed_slice());
+    }
+
+    /// Freeze all currently published buckets into a fixed-seed SwissTable for zero-lock fast lookup.
+    pub fn freeze(&self) {
+        let dyn_map = self.dynamic_buckets.read();
+        let mut flat_decls = Vec::new();
+        let mut entries = Vec::with_capacity(dyn_map.len());
+        for (&key, slice) in dyn_map.iter() {
+            let start = flat_decls.len() as u32;
+            flat_decls.extend_from_slice(slice);
+            entries.push((key.stable_hash(), key, (start, slice.len() as u32)));
+        }
+        let empty = (
+            ImplBucketKey {
+                trait_id: DeclId(u32::MAX),
+                head: TypeHeadKey::new(crate::handles::TypeHeadKind::Any, u32::MAX),
+            },
+            (0, 0),
+        );
+        *self.frozen_decls.write() = flat_decls.into_boxed_slice();
+        *self.frozen_table.write() = FrozenSwissTable::build(&entries, empty);
+    }
+
+    pub fn lookup_bucket(&self, trait_id: DeclId, head: TypeHeadKey) -> Vec<DeclId> {
+        let key = ImplBucketKey { trait_id, head };
+        let table = self.frozen_table.read();
+        if table.capacity() > 0 {
+            if let Some((start, len)) = table.get(key.stable_hash(), key) {
+                let decls = self.frozen_decls.read();
+                let s = start as usize;
+                let e = s + len as usize;
+                if e <= decls.len() {
+                    return decls[s..e].to_vec();
+                }
+            }
+        }
+        drop(table);
+        self.dynamic_buckets
+            .read()
+            .get(&key)
+            .map(|s| s.to_vec())
+            .unwrap_or_default()
+    }
+
+    pub fn lookup_blankets(&self, trait_id: DeclId) -> Vec<DeclId> {
+        self.blankets
+            .read()
+            .get(&trait_id)
+            .map(|s| s.to_vec())
+            .unwrap_or_default()
+    }
+}
+
+impl Default for FrozenImplIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct InherentBucketKey {
+    pub head: TypeHeadKey,
+    pub name: SymId,
+}
+
+impl InherentBucketKey {
+    #[inline]
+    pub fn stable_hash(self) -> u64 {
+        hash_u64_pair(self.head.pack_u64(), self.name.0 as u64)
+    }
+}
+
+/// Head-indexed inherent method/const index keyed by `(TypeHeadKey, SymId)`.
+pub struct FrozenInherentIndex {
+    dynamic: RwLock<FxHashMap<InherentBucketKey, SmallVec<[DeclId; 2]>>>,
+    frozen_table: RwLock<FrozenSwissTable<InherentBucketKey, (u32, u32)>>,
+    frozen_decls: RwLock<Box<[DeclId]>>,
+}
+
+impl FrozenInherentIndex {
+    pub fn new() -> Self {
+        Self {
+            dynamic: RwLock::new(FxHashMap::default()),
+            frozen_table: RwLock::new(FrozenSwissTable::empty()),
+            frozen_decls: RwLock::new(Box::new([])),
+        }
+    }
+
+    pub fn insert(&self, head: TypeHeadKey, name: SymId, decl: DeclId) {
+        let key = InherentBucketKey { head, name };
+        let mut map = self.dynamic.write();
+        let list = map.entry(key).or_default();
+        if !list.contains(&decl) {
+            list.push(decl);
+        }
+    }
+
+    pub fn freeze(&self) {
+        let dyn_map = self.dynamic.read();
+        let mut flat = Vec::new();
+        let mut entries = Vec::with_capacity(dyn_map.len());
+        for (&key, list) in dyn_map.iter() {
+            let start = flat.len() as u32;
+            flat.extend_from_slice(list);
+            entries.push((key.stable_hash(), key, (start, list.len() as u32)));
+        }
+        let empty = (
+            InherentBucketKey {
+                head: TypeHeadKey::new(crate::handles::TypeHeadKind::Any, u32::MAX),
+                name: SymId(u32::MAX),
+            },
+            (0, 0),
+        );
+        *self.frozen_decls.write() = flat.into_boxed_slice();
+        *self.frozen_table.write() = FrozenSwissTable::build(&entries, empty);
+    }
+
+    pub fn lookup(&self, head: TypeHeadKey, name: SymId) -> Vec<DeclId> {
+        let key = InherentBucketKey { head, name };
+        let table = self.frozen_table.read();
+        if table.capacity() > 0 {
+            if let Some((start, len)) = table.get(key.stable_hash(), key) {
+                let decls = self.frozen_decls.read();
+                let s = start as usize;
+                let e = s + len as usize;
+                if e <= decls.len() {
+                    return decls[s..e].to_vec();
+                }
+            }
+        }
+        drop(table);
+        self.dynamic
+            .read()
+            .get(&key)
+            .map(|v| v.to_vec())
+            .unwrap_or_default()
+    }
+}
+
+impl Default for FrozenInherentIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ── OpenInstanceTable (64-Way Sharded Content-Addressed Open Specializations) ─
+
+const OPEN_SHARDS: usize = 64;
+
+/// Content-addressed canonical open-function specialization table (`01` §5.2 & `02` §2.2.4).
+///
+/// Maps Hole-canonical `OpenInstanceKey` -> `OpenInstanceId(u32)` across 64 sharded buckets
+/// with zero global sequential `GeneratedFunctions::next` merge/remap overhead!
+/// Structural comparison uses `SemanticPool` slice contents so distinct worker lanes'
+/// `ExtraSlice`s for identical argument lists deduplicate to the exact same `OpenInstanceId`.
+pub struct OpenInstanceTable {
+    shards: Box<[RwLock<Vec<(u64, OpenInstanceKey, OpenInstanceId)>>]>,
+    next_id: AtomicU32,
+    keys: ChunkedOnceSlab<OpenInstanceKey>,
+}
+
+impl OpenInstanceTable {
+    pub fn new() -> Self {
+        let mut shards = Vec::with_capacity(OPEN_SHARDS);
+        for _ in 0..OPEN_SHARDS {
+            shards.push(RwLock::new(Vec::new()));
+        }
+        Self {
+            shards: shards.into_boxed_slice(),
+            next_id: AtomicU32::new(0),
+            keys: ChunkedOnceSlab::new(),
+        }
+    }
+
+    #[inline]
+    fn raw_key_hash(key: &OpenInstanceKey) -> u64 {
+        let bytes = [
+            key.owner.0,
+            key.decl_inputs.start,
+            key.decl_inputs.len,
+            key.ordinary_inputs.start,
+            key.ordinary_inputs.len,
+            key.signature.0,
+            key.hole_domains.start,
+            key.hole_domains.len,
+        ];
+        let mut raw = [0u8; 32];
+        for (i, &w) in bytes.iter().enumerate() {
+            raw[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        stable_hash64(0x4f50_454e_494e_5354, &raw)
+    }
+
+    #[inline]
+    fn structural_eq(pool: &SemanticPool, a: &OpenInstanceKey, b: &OpenInstanceKey) -> bool {
+        a.owner == b.owner
+            && a.signature == b.signature
+            && a.decl_inputs.len == b.decl_inputs.len
+            && a.ordinary_inputs.len == b.ordinary_inputs.len
+            && a.hole_domains.len == b.hole_domains.len
+            && pool.extra_slice(a.decl_inputs) == pool.extra_slice(b.decl_inputs)
+            && pool.extra_slice(a.ordinary_inputs) == pool.extra_slice(b.ordinary_inputs)
+            && pool.extra_slice(a.hole_domains) == pool.extra_slice(b.hole_domains)
+    }
+
+    /// Lane-independent content-addressed interning using `SemanticPool` for structural
+    /// hashing and equality across worker lanes.
+    pub fn get_or_intern_in(&self, pool: &SemanticPool, key: OpenInstanceKey) -> OpenInstanceId {
+        let hash = key.stable_hash(pool);
+        let shard_idx = (hash as usize) & (OPEN_SHARDS - 1);
+        {
+            let shard = self.shards[shard_idx].read();
+            for &(h, ref existing, id) in shard.iter() {
+                if h == hash && Self::structural_eq(pool, existing, &key) {
+                    return id;
+                }
+            }
+        }
+        let mut shard = self.shards[shard_idx].write();
+        for &(h, ref existing, id) in shard.iter() {
+            if h == hash && Self::structural_eq(pool, existing, &key) {
+                return id;
+            }
+        }
+        let id = OpenInstanceId(self.next_id.fetch_add(1, Ordering::AcqRel));
+        self.keys.publish(id.0, key);
+        shard.push((hash, key, id));
+        id
+    }
+
+    /// Direct content-addressed interning when `ExtraSlice`s are empty or already canonical.
+    pub fn get_or_intern(&self, key: OpenInstanceKey) -> OpenInstanceId {
+        let hash = Self::raw_key_hash(&key);
+        let shard_idx = (hash as usize) & (OPEN_SHARDS - 1);
+        {
+            let shard = self.shards[shard_idx].read();
+            for &(h, ref existing, id) in shard.iter() {
+                if h == hash && *existing == key {
+                    return id;
+                }
+            }
+        }
+        let mut shard = self.shards[shard_idx].write();
+        for &(h, ref existing, id) in shard.iter() {
+            if h == hash && *existing == key {
+                return id;
+            }
+        }
+        let id = OpenInstanceId(self.next_id.fetch_add(1, Ordering::AcqRel));
+        self.keys.publish(id.0, key);
+        shard.push((hash, key, id));
+        id
+    }
+
+    #[inline]
+    pub fn key(&self, id: OpenInstanceId) -> Option<&OpenInstanceKey> {
+        self.keys.get(id.0)
+    }
+
+    #[inline]
+    pub fn len(&self) -> u32 {
+        self.next_id.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Default for OpenInstanceTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ── BodyStore with `BodyIrBudget` Streaming Drop ────────────────────────────
+
+struct BodySlot {
+    body: RwLock<Option<Arc<BodyIr>>>,
+    tracked_bytes: AtomicUsize,
+}
+
+impl BodySlot {
+    fn new(body: Arc<BodyIr>, tracked_bytes: usize) -> Self {
+        Self {
+            body: RwLock::new(Some(body)),
+            tracked_bytes: AtomicUsize::new(tracked_bytes),
+        }
+    }
+}
+
+/// Concurrent `BodyIr` store integrated with `BodyIrBudget` streaming drop (`03` §7.2 & `04` §2.4).
+///
+/// In `luna check`, opaque function bodies are dropped immediately after `FnVerify` succeeds,
+/// keeping peak `BodyIr` RSS bounded to O(`num_threads`).
+pub struct BodyStore {
+    slots: ChunkedOnceSlab<BodySlot>,
+    next_handle: AtomicU32,
+    pub budget: BodyIrBudget,
+    live_count: AtomicUsize,
+    dropped_count: AtomicUsize,
+}
+
+impl BodyStore {
+    /// Default 64 MiB in-flight `BodyIr` budget (matching `03-body-ir-and-comptime.md` §7.2).
+    pub const DEFAULT_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+    pub fn new(max_budget_bytes: usize) -> Self {
+        Self {
+            slots: ChunkedOnceSlab::new(),
+            next_handle: AtomicU32::new(0),
+            budget: BodyIrBudget::new(max_budget_bytes),
+            live_count: AtomicUsize::new(0),
+            dropped_count: AtomicUsize::new(0),
+        }
+    }
+
+    /// Insert a finalized `BodyIr` into the store and account its memory against `BodyIrBudget`.
+    pub fn insert(&self, body: Arc<BodyIr>) -> BodyIrHandle {
+        let bytes = body.approx_bytes();
+        self.budget.record_push(bytes);
+        let handle = BodyIrHandle(self.next_handle.fetch_add(1, Ordering::AcqRel));
+        self.slots.publish(handle.0, BodySlot::new(body, bytes));
+        self.live_count.fetch_add(1, Ordering::Relaxed);
+        handle
+    }
+
+    /// Borrow a live `Arc<BodyIr>` by handle. Returns `None` if already dropped or invalid.
+    #[inline]
+    pub fn get(&self, handle: BodyIrHandle) -> Option<Arc<BodyIr>> {
+        if !handle.is_live() {
+            return None;
+        }
+        self.slots.get(handle.0)?.body.read().clone()
+    }
+
+    /// Streaming release of an opaque `BodyIr` (called immediately post-`FnVerify` in `luna check`
+    /// or post-CGU emission in `luna build`). Releases bytes back to `BodyIrBudget` immediately!
+    pub fn drop_body(&self, handle: BodyIrHandle) -> bool {
+        if !handle.is_live() {
+            return false;
+        }
+        let Some(slot) = self.slots.get(handle.0) else {
+            return false;
+        };
+        let taken = slot.body.write().take();
+        if taken.is_some() {
+            let bytes = slot.tracked_bytes.swap(0, Ordering::AcqRel);
+            if bytes > 0 {
+                self.budget.release(bytes);
+            }
+            self.live_count.fetch_sub(1, Ordering::Relaxed);
+            self.dropped_count.fetch_add(1, Ordering::Relaxed);
+            drop(taken);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn live_count(&self) -> usize {
+        self.live_count.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn dropped_count(&self) -> usize {
+        self.dropped_count.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn in_flight_bytes(&self) -> usize {
+        self.budget.in_flight_bytes()
+    }
+
+    #[inline]
+    pub fn is_over_budget(&self) -> bool {
+        self.budget.is_over_budget()
+    }
+}
+
+impl Default for BodyStore {
+    fn default() -> Self {
+        Self::new(Self::DEFAULT_BUDGET_BYTES)
+    }
+}
+
+// ── Supporting Fcu Sub-Tables ───────────────────────────────────────────────
+
+/// Key for cross-thread pure comptime function / alias memoization.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct ComptimeMemoKey {
+    pub func: DeclId,
+    pub args: ExtraSlice,
+    pub target_tag: u16,
+}
+
+/// 64-way sharded pure comptime memoization table (`02` §2.2 & `03` §3).
+pub struct ComptimeMemoTable {
+    shards: Box<[RwLock<FxHashMap<ComptimeMemoKey, TermId>>]>,
+}
+
+impl ComptimeMemoTable {
+    pub fn new() -> Self {
+        let mut shards = Vec::with_capacity(OPEN_SHARDS);
+        for _ in 0..OPEN_SHARDS {
+            shards.push(RwLock::new(FxHashMap::default()));
+        }
+        Self {
+            shards: shards.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn shard_for(key: ComptimeMemoKey) -> usize {
+        let h = hash_u64_pair(
+            ((key.func.0 as u64) << 16) | (key.target_tag as u64),
+            ((key.args.start as u64) << 32) | (key.args.len as u64),
+        );
+        (h as usize) & (OPEN_SHARDS - 1)
+    }
+
+    #[inline]
+    pub fn get(&self, key: ComptimeMemoKey) -> Option<TermId> {
+        self.shards[Self::shard_for(key)].read().get(&key).copied()
+    }
+
+    #[inline]
+    pub fn insert(&self, key: ComptimeMemoKey, value: TermId) {
+        self.shards[Self::shard_for(key)].write().insert(key, value);
+    }
+}
+
+impl Default for ComptimeMemoTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Content-addressed global runtime origin identity (`&STATIC`, `&CONST`, `DefaultAllocator.default`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum GlobalRuntimeOrigin {
+    StaticAddr(DeclId),
+    ConstAddr { decl: DeclId, ty: TermId },
+    DefaultAllocator,
+}
+
+/// Content-addressed registry mapping canonical global runtime origins to `GlobalRuntimeId`.
+pub struct GlobalRuntimeOrigins {
+    map: RwLock<FxHashMap<GlobalRuntimeOrigin, GlobalRuntimeId>>,
+    origins: ChunkedOnceSlab<GlobalRuntimeOrigin>,
+    next_id: AtomicU32,
+}
+
+impl GlobalRuntimeOrigins {
+    pub fn new() -> Self {
+        let table = Self {
+            map: RwLock::new(FxHashMap::default()),
+            origins: ChunkedOnceSlab::new(),
+            next_id: AtomicU32::new(0),
+        };
+        // Pre-intern `DefaultAllocator` at deterministic `GlobalRuntimeId(0)`.
+        let _ = table.get_or_intern(GlobalRuntimeOrigin::DefaultAllocator);
+        table
+    }
+
+    pub fn get_or_intern(&self, origin: GlobalRuntimeOrigin) -> GlobalRuntimeId {
+        if let Some(&id) = self.map.read().get(&origin) {
+            return id;
+        }
+        let mut map = self.map.write();
+        if let Some(&id) = map.get(&origin) {
+            return id;
+        }
+        let id = GlobalRuntimeId(self.next_id.fetch_add(1, Ordering::AcqRel));
+        self.origins.publish(id.0, origin);
+        map.insert(origin, id);
+        id
+    }
+
+    #[inline]
+    pub fn origin(&self, id: GlobalRuntimeId) -> Option<GlobalRuntimeOrigin> {
+        self.origins.get(id.0).copied()
+    }
+}
+
+impl Default for GlobalRuntimeOrigins {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Sharded refinement predicate interner.
+pub struct RefinementPool {
+    predicates: RwLock<FxHashMap<TermId, u32>>,
+    list: ChunkedOnceSlab<TermId>,
+    next_id: AtomicU32,
+}
+
+impl RefinementPool {
+    pub fn new() -> Self {
+        Self {
+            predicates: RwLock::new(FxHashMap::default()),
+            list: ChunkedOnceSlab::new(),
+            next_id: AtomicU32::new(0),
+        }
+    }
+
+    pub fn intern(&self, pred: TermId) -> u32 {
+        if let Some(&id) = self.predicates.read().get(&pred) {
+            return id;
+        }
+        let mut map = self.predicates.write();
+        if let Some(&id) = map.get(&pred) {
+            return id;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::AcqRel);
+        self.list.publish(id, pred);
+        map.insert(pred, id);
+        id
+    }
+
+    #[inline]
+    pub fn get(&self, id: u32) -> Option<TermId> {
+        self.list.get(id).copied()
+    }
+}
+
+impl Default for RefinementPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Immutable language-item and protocol bindings resolved during `Fcu` initialization.
+#[derive(Clone, Debug, Default)]
+pub struct Protocols {
+    pub copy_trait: Option<DeclId>,
+    pub drop_trait: Option<DeclId>,
+    pub once_trait: Option<DeclId>,
+    pub default_allocator_decl: Option<DeclId>,
+    pub runtime_abort_fn: Option<DeclId>,
+    pub builtin_implementation_packages: BTreeSet<PackageId>,
+}
+
+/// Concurrent tracker of `build.*` config keys read per `PackageId`.
+pub struct BuildConfigTracker {
+    values: RwLock<FxHashMap<(PackageId, SymId), SymId>>,
+    observed: Mutex<FxHashSet<(PackageId, SymId)>>,
+}
+
+impl BuildConfigTracker {
+    pub fn new() -> Self {
+        Self {
+            values: RwLock::new(FxHashMap::default()),
+            observed: Mutex::new(FxHashSet::default()),
+        }
+    }
+
+    pub fn set(&self, pkg: PackageId, key: SymId, value: SymId) {
+        self.values.write().insert((pkg, key), value);
+    }
+
+    pub fn read_and_record(&self, pkg: PackageId, key: SymId) -> Option<SymId> {
+        self.observed.lock().insert((pkg, key));
+        self.values.read().get(&(pkg, key)).copied()
+    }
+
+    pub fn observed_keys(&self) -> Vec<(PackageId, SymId)> {
+        self.observed.lock().iter().copied().collect()
+    }
+}
+
+impl Default for BuildConfigTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Cold metadata store (declaration canonical paths, reflection spans, expansion provenance).
+/// Never touched on hot elaboration or verification paths!
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpansionRecord {
+    pub origin_file: FileId,
+    pub call_span: SourceSpan,
+    pub macro_decl: DeclId,
+}
+
+pub struct ColdMetaStore {
+    decl_paths: RwLock<FxHashMap<DeclId, String>>,
+    reflection_spans: RwLock<FxHashMap<DeclId, (FileId, SourceSpan)>>,
+    expansions: RwLock<Vec<ExpansionRecord>>,
+}
+
+impl ColdMetaStore {
+    pub fn new() -> Self {
+        Self {
+            decl_paths: RwLock::new(FxHashMap::default()),
+            reflection_spans: RwLock::new(FxHashMap::default()),
+            expansions: RwLock::new(Vec::new()),
+        }
+    }
+
+    pub fn set_decl_path(&self, decl: DeclId, path: String) {
+        self.decl_paths.write().insert(decl, path);
+    }
+
+    pub fn decl_path(&self, decl: DeclId) -> Option<String> {
+        self.decl_paths.read().get(&decl).cloned()
+    }
+
+    pub fn set_reflection_span(&self, decl: DeclId, file: FileId, span: SourceSpan) {
+        self.reflection_spans.write().insert(decl, (file, span));
+    }
+
+    pub fn reflection_span(&self, decl: DeclId) -> Option<(FileId, SourceSpan)> {
+        self.reflection_spans.read().get(&decl).copied()
+    }
+
+    pub fn push_expansion(&self, rec: ExpansionRecord) -> u32 {
+        let mut exps = self.expansions.write();
+        let idx = exps.len() as u32;
+        exps.push(rec);
+        idx
+    }
+
+    pub fn expansion(&self, idx: u32) -> Option<ExpansionRecord> {
+        self.expansions.read().get(idx as usize).cloned()
+    }
+}
+
+impl Default for ColdMetaStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
