@@ -1,0 +1,62 @@
+//! FCU-native stack-local [`UnitElab<'pt, 'fcu, 'bump>`], 100% unit-local [`LocalUndoLog`],
+//! per-file HIR ingestion, and single-flight demand-driven HIR -> `Fcu` / `BodyIr` / `FnVerify`
+//! elaborator replacing legacy `compiler/elaboration`'s `Checker`, `parallel.rs`, `world_cache.rs`,
+//! `incremental.rs`, and `required.rs`.
+//!
+//! Architecture authority:
+//! - `docs/compilation/fcu-architecture/00-overview-and-roadmap.md`
+//! - `docs/compilation/fcu-architecture/01-semantic-pool.md`
+//! - `docs/compilation/fcu-architecture/02-fcu-and-concurrency.md`
+//! - `docs/compilation/fcu-architecture/03-body-ir-and-comptime.md`
+//! - `AGENTS.md` §5
+
+pub mod cmtt_elab;
+pub mod executor;
+pub mod exprs;
+pub mod hir_repr;
+pub mod ingest;
+pub mod locals;
+pub mod nominals;
+pub mod open_fn;
+pub mod patterns;
+pub mod pipeline;
+pub mod sigs;
+pub mod undo;
+pub mod unit_elab;
+
+// ── Top-Level Canonical Re-Exports ──────────────────────────────────────────
+
+pub use cmtt_elab::{bind_local_code_handle, elaborate_code_quote, elaborate_code_splice};
+pub use executor::FcuElabExecutor;
+pub use exprs::{decide_alloc_err_for_call, elaborate_body_in_unit, elaborate_expr};
+pub use hir_repr::{
+    OWNED_FILE_HIR_MAGIC, OWNED_FILE_HIR_VERSION, OwnedBodyId, OwnedExprId, OwnedFileHir,
+    OwnedItem, OwnedItemKind, OwnedPatId, decode_owned_file_hir, encode_owned_file_hir,
+    hash_owned_item,
+};
+pub use ingest::{
+    BUILTIN_IMPL_EXEMPT_PACKAGES, HirFileInput, IngestReport, PackageInput, PackageSource,
+    default_package_flags, ingest_packages, ingest_single_hir_package,
+    is_builtin_impl_exempt_package, notify_decl_source_change,
+};
+pub use locals::{
+    LocalExtra, LocalSlot, LocalSlotFlags, LocalTable, NO_COLD_EXTRA, NO_HIR_LOCAL, NO_INFER_TY,
+};
+pub use nominals::{FcuLayoutWorld, elaborate_nominal_header, elaborate_nominal_layout};
+pub use open_fn::{
+    apply_decide_alloc_err, canonicalize_and_intern_open_instance, elaborate_open_instance,
+    ensure_open_instance_for_call, has_local_runtime_env, is_default_allocator_term,
+    make_runtime_dependent_type_ref,
+};
+pub use patterns::{ElabPattern, compile_match_plan, elaborate_pattern};
+pub use pipeline::{
+    ElabReport, collect_package_check_roots, collect_published_summaries, elaborate_and_check_fcu,
+    elaborate_and_check_fcu_with_executor, recheck_dirty_with_early_cutoff,
+};
+pub use sigs::{
+    TypeEvalScope, elaborate_alias_def, elaborate_decl_sig, elaborate_impl_bucket,
+    elaborate_impl_header, elaborate_open_def, elaborate_trait_assoc, elaborate_trait_header,
+    eval_type_expr,
+};
+pub use undo::{AttemptMode, LocalUndoLog, UndoCheckpoint, UndoOp, UnitBudgets, UnitModalFlags};
+pub use unit_elab::{CaptureFrame, ControlFrame, EffectFrame, OccurrenceFact, UnitElab};

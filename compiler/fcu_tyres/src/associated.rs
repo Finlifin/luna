@@ -1,0 +1,561 @@
+//! Associated type & associated value projection (`Self.Item`, `Self.as(Trait).Assoc`)
+//! via `pt.ensure_trait_assoc(...)` with recursive normalization, cycle detection, and
+//! full `RuntimeEnvId` preservation.
+//!
+//! Enforces `AGENTS.md` §5:
+//! - NEVER unfolds `NormalForm` heads during projection or normalization.
+//! - Preserves `TypeRef { core, env }` across projected equations.
+//! - Records `Dependee::TraitAssoc(recipe_decl)` via `PerThread::ensure_trait_assoc`.
+
+use fcu::{
+    AssociatedRecipeData, DeclId, Dependee, ElabError, PerThread, TermId, TypeRef, UnitExecutor,
+};
+use semantic_pool::{BumpArena, InferenceArena, MetaId, TermData, TermKey, subst_term};
+use smallvec::SmallVec;
+
+use crate::capabilities::CapabilityEnv;
+use crate::codec::decode_decl_slice;
+use crate::error::{Budget, QueryPhase};
+use crate::impl_select::{ImplQueryContext, ImplSelection, select_impl, select_impl_driving};
+use crate::ptc_bridge::PtcOracle;
+use crate::unify::contains_rigid;
+
+/// Query for projecting `subject.as(trait_id<trait_args>).member`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AssocQuery {
+    pub subject: TypeRef,
+    pub trait_id: DeclId,
+    pub member: DeclId,
+    pub trait_args: SmallVec<[TermId; 4]>,
+    pub phase: QueryPhase,
+}
+
+impl AssocQuery {
+    #[inline]
+    pub fn new(
+        subject: TypeRef,
+        trait_id: DeclId,
+        member: DeclId,
+        trait_args: SmallVec<[TermId; 4]>,
+        phase: QueryPhase,
+    ) -> Self {
+        Self {
+            subject,
+            trait_id,
+            member,
+            trait_args,
+            phase,
+        }
+    }
+}
+
+/// Result of an associated type or associated value projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssocResolution {
+    /// Projected cleanly to a canonical `TypeRef` via `impl_decl` (or a default/premise).
+    Resolved {
+        value: TypeRef,
+        impl_decl: Option<DeclId>,
+        subst_args: SmallVec<[TypeRef; 4]>,
+    },
+    /// Legal unreduced residual `AssociatedType` / `AssociatedValue` (e.g. rigid `T.as(Iter).Item`).
+    Residual(TypeRef),
+    /// Projection is pending unresolved inference metas.
+    Pending(SmallVec<[MetaId; 4]>),
+    /// Ambiguous impl selection (`COHERENCE_OVERLAP`).
+    Ambiguous {
+        trait_id: DeclId,
+        candidates: SmallVec<[DeclId; 4]>,
+    },
+    /// Selected impl does not define `member` (or no matching impl exists for a concrete subject).
+    NotFound,
+    /// Cyclic associated type projection detected.
+    Cycle,
+    /// Deterministic fuel exhausted.
+    BudgetExhausted,
+    /// Single-flight elaboration error from `pt.ensure_trait_assoc(...)`.
+    ElabError(ElabError),
+}
+
+/// Fetch `AssociatedRecipeData` for `recipe_decl`, driving single-flight `pt.ensure_trait_assoc`
+/// when an executor is provided, or reading directly from `fcu.decls.assoc_recipes` while still
+/// recording `Dependee::TraitAssoc(recipe_decl)` on `PerThread`.
+fn fetch_assoc_recipe<E: UnitExecutor>(
+    pt: &mut PerThread<'_>,
+    exec: Option<&E>,
+    recipe_decl: DeclId,
+) -> Result<Option<AssociatedRecipeData>, ElabError> {
+    pt.record_dep(Dependee::TraitAssoc(recipe_decl));
+    if let Some(ex) = exec {
+        let recipe = pt.ensure_trait_assoc(recipe_decl, ex)?;
+        return Ok(Some(*recipe));
+    }
+    Ok(pt.fcu.decls.assoc_recipes.get(recipe_decl.0).copied())
+}
+
+/// Project an associated type (`Self.Item` / `Self.as(Trait).Item`) in one step.
+pub fn project_associated_type<E: UnitExecutor>(
+    pt: &mut PerThread<'_>,
+    exec: Option<&E>,
+    qctx: &ImplQueryContext<'_>,
+    caps: &CapabilityEnv,
+    query: &AssocQuery,
+    ptc: &mut dyn PtcOracle,
+    budget: &mut Budget,
+) -> AssocResolution {
+    project_associated_inner(pt, exec, qctx, caps, query, false, ptc, budget)
+}
+
+/// Project an associated constant/value (`Self.as(Trait).ASSOC_VAL`) in one step.
+pub fn project_associated_value<E: UnitExecutor>(
+    pt: &mut PerThread<'_>,
+    exec: Option<&E>,
+    qctx: &ImplQueryContext<'_>,
+    caps: &CapabilityEnv,
+    query: &AssocQuery,
+    ptc: &mut dyn PtcOracle,
+    budget: &mut Budget,
+) -> AssocResolution {
+    project_associated_inner(pt, exec, qctx, caps, query, true, ptc, budget)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_associated_inner<E: UnitExecutor>(
+    pt: &mut PerThread<'_>,
+    exec: Option<&E>,
+    qctx: &ImplQueryContext<'_>,
+    caps: &CapabilityEnv,
+    query: &AssocQuery,
+    is_value: bool,
+    ptc: &mut dyn PtcOracle,
+    budget: &mut Budget,
+) -> AssocResolution {
+    if budget.charge(1).is_err() {
+        return AssocResolution::BudgetExhausted;
+    }
+
+    let bump = BumpArena::new();
+    let mut arena = InferenceArena::new(&bump);
+    let subj_inf = arena.frozen(query.subject);
+    let arg_infs: SmallVec<[_; 4]> = query
+        .trait_args
+        .iter()
+        .map(|&a| arena.frozen(TypeRef::new(a, query.subject.env)))
+        .collect();
+
+    let sel = if let Some(ex) = exec {
+        select_impl_driving(
+            pt,
+            ex,
+            &mut arena,
+            qctx,
+            caps,
+            query.trait_id,
+            subj_inf,
+            &arg_infs,
+            query.phase,
+            ptc,
+            budget,
+        )
+    } else {
+        select_impl(
+            pt,
+            &mut arena,
+            qctx,
+            caps,
+            query.trait_id,
+            subj_inf,
+            &arg_infs,
+            query.phase,
+            ptc,
+            budget,
+        )
+    };
+
+    match sel {
+        ImplSelection::Selected(selected) => {
+            let Some(hdr) = pt.fcu.decls.impls.get(selected.impl_decl.0).copied() else {
+                return AssocResolution::NotFound;
+            };
+            let recipe_decls = decode_decl_slice(&pt.fcu.pool, hdr.assoc_recipes);
+            for recipe_decl in recipe_decls {
+                let recipe = match fetch_assoc_recipe(pt, exec, recipe_decl) {
+                    Ok(Some(r)) => r,
+                    Ok(None) => continue,
+                    Err(e) => return AssocResolution::ElabError(e),
+                };
+                if recipe.member_decl == query.member {
+                    let Some(eq_term) = recipe.equation_term.get() else {
+                        // Recipe has only an un-evaluated initializer body (`init_body`).
+                        return AssocResolution::Residual(make_assoc_residual(pt, query, is_value));
+                    };
+                    let core_args: SmallVec<[TermId; 4]> =
+                        selected.subst_args.iter().map(|tr| tr.core).collect();
+                    let projected_core = if core_args.is_empty() {
+                        eq_term
+                    } else {
+                        subst_term(&pt.fcu.pool, pt.tid, eq_term, 0, &core_args)
+                    };
+                    // Preserve subject runtime env if any substitution arg or subject had one.
+                    let projected_env = selected
+                        .subst_args
+                        .iter()
+                        .find(|tr| tr.env != fcu::RuntimeEnvId::EMPTY)
+                        .map(|tr| tr.env)
+                        .unwrap_or(query.subject.env);
+                    return AssocResolution::Resolved {
+                        value: TypeRef::new(projected_core, projected_env),
+                        impl_decl: Some(selected.impl_decl),
+                        subst_args: selected.subst_args,
+                    };
+                }
+            }
+            AssocResolution::NotFound
+        }
+        ImplSelection::Pending { blocked_on, .. } => AssocResolution::Pending(blocked_on),
+        ImplSelection::Ambiguous {
+            trait_id,
+            candidates,
+            ..
+        } => AssocResolution::Ambiguous {
+            trait_id,
+            candidates,
+        },
+        ImplSelection::BudgetExhausted => AssocResolution::BudgetExhausted,
+        ImplSelection::ElabError(e) => AssocResolution::ElabError(e),
+        ImplSelection::NotFound | ImplSelection::MissingPhase { .. } => {
+            // If subject contains a rigid generic parameter (e.g. `T.as(Iter).Item`),
+            // retaining the canonical residual `AssociatedType` / `AssociatedValue` is legal!
+            if contains_rigid(&pt.fcu.pool, query.subject.core).is_some() {
+                AssocResolution::Residual(make_assoc_residual(pt, query, is_value))
+            } else {
+                AssocResolution::NotFound
+            }
+        }
+    }
+}
+
+fn make_assoc_residual(pt: &PerThread<'_>, query: &AssocQuery, is_value: bool) -> TypeRef {
+    let core = if is_value {
+        pt.fcu.pool.intern_term(
+            pt.tid,
+            &TermKey::AssociatedValue {
+                interface: query.trait_id,
+                member: query.member,
+                subject: query.subject.core,
+                args: &query.trait_args,
+            },
+        )
+    } else {
+        pt.fcu.pool.intern_term(
+            pt.tid,
+            &TermKey::AssociatedType {
+                interface: query.trait_id,
+                member: query.member,
+                subject: query.subject.core,
+                args: &query.trait_args,
+            },
+        )
+    };
+    TypeRef::new(core, query.subject.env)
+}
+
+/// Recursively normalize all `AssociatedType` / `AssociatedValue` projections inside `ty_ref`,
+/// with cycle detection and metered fuel budget. NEVER unfolds `NormalForm` heads!
+#[allow(clippy::too_many_arguments)]
+pub fn normalize_associated_types<E: UnitExecutor>(
+    pt: &mut PerThread<'_>,
+    exec: Option<&E>,
+    qctx: &ImplQueryContext<'_>,
+    caps: &CapabilityEnv,
+    ty_ref: TypeRef,
+    phase: QueryPhase,
+    ptc: &mut dyn PtcOracle,
+    budget: &mut Budget,
+) -> Result<TypeRef, AssocResolution> {
+    let mut active: SmallVec<[AssocQuery; 8]> = SmallVec::new();
+    normalize_inner(
+        pt,
+        exec,
+        qctx,
+        caps,
+        ty_ref,
+        phase,
+        &mut active,
+        0,
+        ptc,
+        budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn normalize_inner<E: UnitExecutor>(
+    pt: &mut PerThread<'_>,
+    exec: Option<&E>,
+    qctx: &ImplQueryContext<'_>,
+    caps: &CapabilityEnv,
+    ty_ref: TypeRef,
+    phase: QueryPhase,
+    active: &mut SmallVec<[AssocQuery; 8]>,
+    depth: usize,
+    ptc: &mut dyn PtcOracle,
+    budget: &mut Budget,
+) -> Result<TypeRef, AssocResolution> {
+    if budget.tick(depth).is_err() {
+        return Err(AssocResolution::BudgetExhausted);
+    }
+
+    match pt.fcu.pool.view(ty_ref.core) {
+        TermData::AssociatedType {
+            interface,
+            member,
+            subject,
+            args,
+        } => {
+            let norm_subj = normalize_inner(
+                pt,
+                exec,
+                qctx,
+                caps,
+                TypeRef::new(subject, ty_ref.env),
+                phase,
+                active,
+                depth + 1,
+                ptc,
+                budget,
+            )?;
+            let mut norm_args: SmallVec<[TermId; 4]> = SmallVec::with_capacity(args.len());
+            for a in args {
+                let na = normalize_inner(
+                    pt,
+                    exec,
+                    qctx,
+                    caps,
+                    TypeRef::new(a, ty_ref.env),
+                    phase,
+                    active,
+                    depth + 1,
+                    ptc,
+                    budget,
+                )?;
+                norm_args.push(na.core);
+            }
+            let query = AssocQuery {
+                subject: norm_subj,
+                trait_id: interface,
+                member,
+                trait_args: norm_args,
+                phase,
+            };
+            if active.contains(&query) {
+                return Err(AssocResolution::Cycle);
+            }
+            active.push(query.clone());
+            let step = project_associated_type(pt, exec, qctx, caps, &query, ptc, budget);
+            let res = match step {
+                AssocResolution::Resolved { value, .. } => normalize_inner(
+                    pt,
+                    exec,
+                    qctx,
+                    caps,
+                    value,
+                    phase,
+                    active,
+                    depth + 1,
+                    ptc,
+                    budget,
+                ),
+                AssocResolution::Residual(r) => Ok(r),
+                other => Err(other),
+            };
+            active.pop();
+            res
+        }
+
+        TermData::AssociatedValue {
+            interface,
+            member,
+            subject,
+            args,
+        } => {
+            let norm_subj = normalize_inner(
+                pt,
+                exec,
+                qctx,
+                caps,
+                TypeRef::new(subject, ty_ref.env),
+                phase,
+                active,
+                depth + 1,
+                ptc,
+                budget,
+            )?;
+            let mut norm_args: SmallVec<[TermId; 4]> = SmallVec::with_capacity(args.len());
+            for a in args {
+                let na = normalize_inner(
+                    pt,
+                    exec,
+                    qctx,
+                    caps,
+                    TypeRef::new(a, ty_ref.env),
+                    phase,
+                    active,
+                    depth + 1,
+                    ptc,
+                    budget,
+                )?;
+                norm_args.push(na.core);
+            }
+            let query = AssocQuery {
+                subject: norm_subj,
+                trait_id: interface,
+                member,
+                trait_args: norm_args,
+                phase,
+            };
+            if active.contains(&query) {
+                return Err(AssocResolution::Cycle);
+            }
+            active.push(query.clone());
+            let step = project_associated_value(pt, exec, qctx, caps, &query, ptc, budget);
+            let res = match step {
+                AssocResolution::Resolved { value, .. } => normalize_inner(
+                    pt,
+                    exec,
+                    qctx,
+                    caps,
+                    value,
+                    phase,
+                    active,
+                    depth + 1,
+                    ptc,
+                    budget,
+                ),
+                AssocResolution::Residual(r) => Ok(r),
+                other => Err(other),
+            };
+            active.pop();
+            res
+        }
+
+        TermData::Optional(inner) => {
+            let n = normalize_inner(
+                pt,
+                exec,
+                qctx,
+                caps,
+                TypeRef::new(inner, ty_ref.env),
+                phase,
+                active,
+                depth + 1,
+                ptc,
+                budget,
+            )?;
+            if n.core == inner && n.env == ty_ref.env {
+                Ok(ty_ref)
+            } else {
+                Ok(TypeRef::new(
+                    pt.fcu.pool.intern_term(pt.tid, &TermKey::Optional(n.core)),
+                    n.env,
+                ))
+            }
+        }
+
+        TermData::Pointer(inner) => {
+            let n = normalize_inner(
+                pt,
+                exec,
+                qctx,
+                caps,
+                TypeRef::new(inner, ty_ref.env),
+                phase,
+                active,
+                depth + 1,
+                ptc,
+                budget,
+            )?;
+            if n.core == inner && n.env == ty_ref.env {
+                Ok(ty_ref)
+            } else {
+                Ok(TypeRef::new(
+                    pt.fcu.pool.intern_term(pt.tid, &TermKey::Pointer(n.core)),
+                    n.env,
+                ))
+            }
+        }
+
+        TermData::Nominal { decl, args } => {
+            let mut new_args: SmallVec<[TermId; 4]> = SmallVec::with_capacity(args.len());
+            let mut changed = false;
+            for a in args {
+                let n = normalize_inner(
+                    pt,
+                    exec,
+                    qctx,
+                    caps,
+                    TypeRef::new(a, ty_ref.env),
+                    phase,
+                    active,
+                    depth + 1,
+                    ptc,
+                    budget,
+                )?;
+                if n.core != a {
+                    changed = true;
+                }
+                new_args.push(n.core);
+            }
+            if !changed {
+                Ok(ty_ref)
+            } else {
+                let core = pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::Nominal {
+                        decl,
+                        args: &new_args,
+                    },
+                );
+                Ok(TypeRef::new(core, ty_ref.env))
+            }
+        }
+
+        // NormalForm: normalize arguments ONLY, NEVER unfold head!
+        TermData::NormalForm { head, sort, args } => {
+            let mut new_args: SmallVec<[TermId; 4]> = SmallVec::with_capacity(args.len());
+            let mut changed = false;
+            for a in args {
+                let n = normalize_inner(
+                    pt,
+                    exec,
+                    qctx,
+                    caps,
+                    TypeRef::new(a, ty_ref.env),
+                    phase,
+                    active,
+                    depth + 1,
+                    ptc,
+                    budget,
+                )?;
+                if n.core != a {
+                    changed = true;
+                }
+                new_args.push(n.core);
+            }
+            if !changed {
+                Ok(ty_ref)
+            } else {
+                let core = pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::NormalForm {
+                        head,
+                        sort,
+                        args: &new_args,
+                    },
+                );
+                Ok(TypeRef::new(core, ty_ref.env))
+            }
+        }
+
+        _ => Ok(ty_ref),
+    }
+}

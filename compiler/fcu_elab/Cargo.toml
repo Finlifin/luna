@@ -1,0 +1,23 @@
+[package]
+name = "fcu_elab"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bitflags = "2.9.4"
+body_ir = { path = "../body_ir" }
+comptime_runtime = { path = "../comptime_runtime" }
+comptime_vm = { path = "../comptime_vm" }
+diagnostic = { path = "../diagnostic" }
+fcu = { path = "../fcu" }
+fcu_ptc = { path = "../fcu_ptc" }
+fcu_tyres = { path = "../fcu_tyres" }
+fcu_verify = { path = "../fcu_verify" }
+flurry_hash = { workspace = true }
+hir = { path = "../hir" }
+pattern_automata = { path = "../pattern_automata" }
+rustc-hash = "1.1.0"
+rustc_span = { workspace = true }
+semantic_pool = { path = "../semantic_pool" }
+smallvec = "1.15.1"
+symbol = { workspace = true }

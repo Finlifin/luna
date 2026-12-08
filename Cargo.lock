@@ -332,6 +332,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "fcu_elab"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.9.4",
+ "body_ir",
+ "comptime_runtime",
+ "comptime_vm",
+ "diagnostic",
+ "fcu",
+ "fcu_ptc",
+ "fcu_tyres",
+ "fcu_verify",
+ "flurry_hash",
+ "hir",
+ "pattern_automata",
+ "rustc-hash",
+ "rustc_span",
+ "semantic_pool",
+ "smallvec",
+ "symbol",
+]
+
+[[package]]
 name = "fcu_iir"
 version = "0.1.0"
 dependencies = [
@@ -343,6 +366,34 @@ dependencies = [
  "rustc-hash",
  "semantic_pool",
  "smallvec",
+]
+
+[[package]]
+name = "fcu_ptc"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.9.4",
+ "comptime_runtime",
+ "fcu",
+ "rustc-hash",
+ "semantic_pool",
+ "smallvec",
+]
+
+[[package]]
+name = "fcu_tyres"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.9.4",
+ "body_ir",
+ "fcu",
+ "fcu_ptc",
+ "hir",
+ "rustc-hash",
+ "rustc_span",
+ "semantic_pool",
+ "smallvec",
+ "symbol",
 ]
 
 [[package]]

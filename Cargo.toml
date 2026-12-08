@@ -20,6 +20,9 @@ members = [
     "compiler/comptime_vm",
     "compiler/fcu_verify",
     "compiler/fcu_iir",
+    "compiler/fcu_ptc",
+    "compiler/fcu_tyres",
+    "compiler/fcu_elab",
     # Query / type / interface layer:
     "compiler/query",
     "compiler/middle",

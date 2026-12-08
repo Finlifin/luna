@@ -1,0 +1,1005 @@
+//! Per-file HIR ingestion & upstream `.flimg` mounting directly into [`Fcu`]
+//! (`02-fcu-and-concurrency.md` §2.2.1–2.2.3).
+//!
+//! Guarantees:
+//! - **ZERO whole-world `hir::Package` merging**: every source file is lowered independently
+//!   into an immutable, `Send + Sync` per-file [`OwnedFileHir`] encoded directly into
+//!   `fcu.hir` (`FileHirBacking::InMemory`), while closed upstream packages mount directly
+//!   via `FileHirBacking::MappedFlimg` with zero HIR allocation.
+//! - **Deterministic `DeclId(u32)` pre-assignment** strictly ordered by
+//!   `(PackageId, sorted FilePath, item order)` before parallel elaboration begins.
+//! - **Head-indexed impl/inherent pre-indexing** (`FrozenImplIndex` / `FrozenInherentIndex` /
+//!   `HirStore` syntactic impl heads), `Protocols` (`Copy`/`Drop`/`Once`/`DefaultAllocator`/
+//!   `runtime_abort`/6 builtin-impl-exempt packages), and `ModuleTree` export slots (keeping
+//!   named `impl:name` out of `FrozenImplIndex`).
+//! - **Fine-grained `SrcHeaderHash` & `SrcBodyHash`** recording in `FileHirItem` and
+//!   `Fcu::deps` for `DepGraph` Early Cutoff.
+
+use std::sync::Arc;
+
+use fcu::{
+    ColdDeclDiag, ContractBoundary, DeclFlags, DeclId, DeclKind, DeclMeta, Dependee, Fcu, FileHir,
+    FileHirBacking, FileHirItem, FileId, MappedFlimg, ModuleId, OptDeclId, OutdatedKind,
+    PackageEntry, PackageFlags, PackageId, SectionId, StableDefHash128, SummaryInput, ThreadId,
+    TypeHeadKey, TypeHeadKind,
+};
+use flurry_hash::Sha256;
+use rustc_hash::FxHashMap;
+
+use crate::hir_repr::{
+    FileHirLowerer, OwnedExprId, OwnedExprKind, OwnedFileHir, OwnedItemKind, encode_owned_file_hir,
+    hash_owned_item, span_to_source_span,
+};
+
+/// The six builtin packages exempt from orphan rules for builtin types (`AGENTS.md` §3).
+pub const BUILTIN_IMPL_EXEMPT_PACKAGES: [&str; 6] =
+    ["builtin", "meta", "build", "attrs", "std", "verification"];
+
+/// Returns `true` iff `name` is one of the six builtin packages.
+#[inline]
+pub fn is_builtin_impl_exempt_package(name: &str) -> bool {
+    BUILTIN_IMPL_EXEMPT_PACKAGES.contains(&name)
+}
+
+/// Default `PackageFlags` inferred from a package name and whether it is primary/upstream.
+pub fn default_package_flags(name: &str, is_primary: bool, is_upstream: bool) -> PackageFlags {
+    let mut flags = PackageFlags::empty();
+    if is_builtin_impl_exempt_package(name) {
+        flags |= PackageFlags::BUILTIN_IMPL_EXEMPT;
+        // All builtin packages except `std` auto-import their prelude (`AGENTS.md` §5).
+        if name != "std" {
+            flags |= PackageFlags::AUTO_PRELUDE;
+        }
+    }
+    if is_primary {
+        flags |= PackageFlags::IS_PRIMARY;
+    }
+    if is_upstream {
+        flags |= PackageFlags::IS_UPSTREAM;
+    }
+    flags
+}
+
+/// One source file's lowered HIR ready for per-file ingestion (zero whole-world merge).
+pub struct HirFileInput<'a, 'hir> {
+    /// Canonical package-relative file path (used for deterministic sorting).
+    pub file_path: String,
+    /// Dotted module path relative to package root (empty or `"lib"`/`"main"` for pkg root).
+    pub module_path: Vec<String>,
+    /// Whether this file is the package root module (`lib.fl` / `main.fl`).
+    pub is_pkg_root: bool,
+    /// Per-file HIR package produced by `ast_lowering`.
+    pub hir: &'a hir::Package<'hir>,
+}
+
+/// One package's per-file HIR inputs (or a pre-built upstream `.flimg`).
+pub enum PackageSource<'a, 'hir> {
+    /// Source package composed of independent per-file HIR units.
+    SourceFiles { files: Vec<HirFileInput<'a, 'hir>> },
+    /// Closed upstream package backed by a zero-copy `mmap` `.flimg` image.
+    UpstreamFlimg {
+        flimg: Arc<MappedFlimg>,
+        /// Optional known exported names `(name, local_decl)` to mount into `ModuleTree`.
+        exports: Vec<(String, u32)>,
+    },
+}
+
+/// Top-level package ingestion descriptor (supplied in topological build order).
+pub struct PackageInput<'a, 'hir> {
+    pub name: String,
+    pub semantic_id: u64,
+    pub flags: PackageFlags,
+    pub merkle_key: [u8; 32],
+    pub source: PackageSource<'a, 'hir>,
+}
+
+/// Summary returned after ingesting packages into an [`Fcu`].
+#[derive(Clone, Debug, Default)]
+pub struct IngestReport {
+    pub packages: Vec<PackageId>,
+    pub files: Vec<FileId>,
+    pub decls: Vec<DeclId>,
+    pub def_to_decl: FxHashMap<(u32, u32), DeclId>,
+    pub name_to_decl: FxHashMap<(PackageId, String), DeclId>,
+}
+
+/// Ingest a topologically ordered list of packages (both `.flimg` upstream mounts and
+/// per-file source HIR packages) into `fcu`.
+///
+/// Deterministically assigns `DeclId(u32)` strictly by `(PackageId, sorted FilePath, item order)`
+/// and populates `PackageTable`, `ModuleTree`, `HirStore`, `DenseDeclTable`, `FrozenImplIndex`,
+/// `FrozenInherentIndex`, `Protocols`, and `DepGraph` source hashes.
+pub fn ingest_packages(fcu: &mut Fcu, inputs: Vec<PackageInput<'_, '_>>) -> IngestReport {
+    let mut report = IngestReport::default();
+    let mut global_def_to_decl: FxHashMap<(u32, u32), DeclId> = FxHashMap::default();
+    let mut deferred_files: Vec<PendingFile<'_, '_>> = Vec::new();
+
+    // Pass 1: Register packages, module trees, upstream `.flimg`s, and deterministically
+    // pre-allocate all `DeclId`s in `(PackageId, sorted FilePath, item order)` order.
+    for mut pkg_in in inputs {
+        let pkg_sym = fcu.pool.intern_sym(ThreadId::MAIN, &pkg_in.name);
+        let pkg_id_preview = PackageId(fcu.packages.len() as u16);
+        let root_mod = fcu.modules.add_module(pkg_id_preview, None, true, pkg_sym);
+
+        let mounted_flimg = match &pkg_in.source {
+            PackageSource::UpstreamFlimg { flimg, .. } => Some(Arc::clone(flimg)),
+            PackageSource::SourceFiles { .. } => None,
+        };
+
+        let pkg_id = fcu.packages.push_package(PackageEntry {
+            id: pkg_id_preview,
+            name: pkg_sym,
+            semantic_id: pkg_in.semantic_id,
+            flags: pkg_in.flags,
+            merkle_key: pkg_in.merkle_key,
+            root_module: root_mod,
+            tests: Box::new([]),
+            mounted_flimg,
+        });
+        debug_assert_eq!(pkg_id, pkg_id_preview);
+        report.packages.push(pkg_id);
+
+        if pkg_in.flags.contains(PackageFlags::BUILTIN_IMPL_EXEMPT) {
+            fcu.protocols.builtin_implementation_packages.insert(pkg_id);
+        }
+
+        match pkg_in.source {
+            PackageSource::UpstreamFlimg { flimg, exports } => {
+                mount_flimg_into_fcu(
+                    fcu,
+                    pkg_id,
+                    root_mod,
+                    &pkg_in.name,
+                    flimg,
+                    &exports,
+                    &mut report,
+                );
+            }
+            PackageSource::SourceFiles { mut files } => {
+                // Strict deterministic ordering by file_path within the package!
+                files.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+
+                let mut mod_cache: FxHashMap<Vec<String>, ModuleId> = FxHashMap::default();
+                mod_cache.insert(Vec::new(), root_mod);
+
+                for file_in in files {
+                    let mod_id = if file_in.is_pkg_root || file_in.module_path.is_empty() {
+                        root_mod
+                    } else {
+                        ensure_module_chain(
+                            fcu,
+                            pkg_id,
+                            root_mod,
+                            &file_in.module_path,
+                            &mut mod_cache,
+                        )
+                    };
+
+                    let file_id = FileId(fcu.hir.file_count() as u32);
+                    // Reserve placeholder slot in HirStore so `FileId` is dense and monotonic.
+                    let path_sym = fcu.pool.intern_sym(ThreadId::MAIN, &file_in.file_path);
+
+                    // Collect owners in deterministic canonical order (by LocalDefId raw index).
+                    let mut raw_owners: Vec<hir::OwnerId> =
+                        file_in.hir.owners().map(|(o, _)| o).collect();
+                    raw_owners.sort_by_key(|o| o.def_id.raw());
+
+                    // Build parent map (for impl/trait/struct/enum nested members).
+                    let mut owner_parent_raw: FxHashMap<u32, u32> = FxHashMap::default();
+                    for &ow in &raw_owners {
+                        if let Some(item) = file_in.hir.item(ow) {
+                            let children: &[hir::OwnerId] = match &item.kind {
+                                hir::ItemKind::Trait(t) => &t.items,
+                                hir::ItemKind::Impl(i) => &i.items,
+                                hir::ItemKind::Struct(s) => &s.nested_items,
+                                hir::ItemKind::Enum(e) => &e.nested_items,
+                                hir::ItemKind::EffectGroup(eg) => &eg.operations,
+                                _ => &[],
+                            };
+                            for &child in children {
+                                owner_parent_raw.insert(child.def_id.raw(), ow.def_id.raw());
+                            }
+                        }
+                    }
+
+                    // Pre-assign DeclIds for every owner in this file in item order!
+                    let mut local_owner_to_decl: FxHashMap<u32, DeclId> = FxHashMap::default();
+                    let mut ordered_owners: Vec<(hir::OwnerId, DeclId, Option<DeclId>)> =
+                        Vec::with_capacity(raw_owners.len());
+
+                    for (item_idx, &ow) in raw_owners.iter().enumerate() {
+                        let Some(item) = file_in.hir.item(ow) else {
+                            continue;
+                        };
+                        let name_str = item.ident.name.to_string();
+                        let name_sym = fcu.pool.intern_sym(ThreadId::MAIN, &name_str);
+                        let is_public = file_in.hir.is_public(ow);
+                        let is_named_impl = file_in.hir.impl_name(ow).is_some()
+                            || file_in.hir.derive_name(ow).is_some();
+                        let (kind, flags, boundary) = classify_hir_item(
+                            item,
+                            is_public,
+                            is_named_impl,
+                            owner_parent_raw.contains_key(&ow.def_id.raw()),
+                        );
+
+                        let parent_decl = owner_parent_raw
+                            .get(&ow.def_id.raw())
+                            .and_then(|p| local_owner_to_decl.get(p).copied());
+
+                        let canonical_path = format!("{}.{name_str}", pkg_in.name);
+                        let stable_hash = compute_stable_def_hash(
+                            pkg_in.semantic_id,
+                            &file_in.file_path,
+                            item_idx as u32,
+                            &canonical_path,
+                        );
+
+                        let meta = DeclMeta {
+                            pkg: pkg_id,
+                            kind,
+                            boundary,
+                            file: file_id,
+                            module: mod_id,
+                            flags,
+                            hir_item: item_idx as u32,
+                            name: name_sym,
+                            parent: parent_decl.map_or(OptDeclId::NONE, OptDeclId::some),
+                            stable_hash,
+                        };
+                        let decl_id = fcu.decls.alloc_static_decl(meta);
+                        let span = span_to_source_span(item.span);
+                        let path_sym_canon = fcu.pool.intern_sym(ThreadId::MAIN, &canonical_path);
+                        fcu.decls.cold_diag.publish(
+                            decl_id.0,
+                            ColdDeclDiag {
+                                canonical_path: path_sym_canon,
+                                span,
+                                reflection_span: span,
+                            },
+                        );
+                        fcu.cold_meta.set_decl_path(decl_id, canonical_path);
+                        fcu.cold_meta.set_reflection_span(decl_id, file_id, span);
+
+                        local_owner_to_decl.insert(ow.def_id.raw(), decl_id);
+                        if let Some(def_id) = file_in.hir.owner_definition(ow) {
+                            global_def_to_decl.insert((def_id.pkg, def_id.index), decl_id);
+                        }
+                        ordered_owners.push((ow, decl_id, parent_decl));
+                        report.decls.push(decl_id);
+                        report
+                            .name_to_decl
+                            .insert((pkg_id, name_str.clone()), decl_id);
+
+                        // Register module exports & named impls (NEVER put named impls into FrozenImplIndex!).
+                        if let Some(named) = file_in
+                            .hir
+                            .impl_name(ow)
+                            .or_else(|| file_in.hir.derive_name(ow))
+                        {
+                            let named_sym = fcu.pool.intern_sym(ThreadId::MAIN, &named.to_string());
+                            fcu.modules.insert_export(mod_id, named_sym, decl_id);
+                        } else if !matches!(kind, DeclKind::Impl | DeclKind::Module) {
+                            fcu.modules.insert_export(mod_id, name_sym, decl_id);
+                            if kind == DeclKind::Trait {
+                                fcu.modules.add_exported_trait(mod_id, decl_id);
+                            }
+                        }
+
+                        // Detect well-known language-item protocols automatically.
+                        register_protocol_if_match(fcu, &pkg_in.name, &name_str, kind, decl_id);
+                    }
+
+                    // Reserve the FileId slot in HirStore immediately so file IDs stay aligned.
+                    let reserved_id = fcu.hir.add_file(Arc::new(FileHir {
+                        file_id,
+                        pkg: pkg_id,
+                        module: mod_id,
+                        path: path_sym,
+                        backing: FileHirBacking::InMemory {
+                            items: Box::new([]),
+                            raw_payload: Box::new([]),
+                        },
+                    }));
+                    debug_assert_eq!(reserved_id, file_id);
+                    report.files.push(file_id);
+
+                    deferred_files.push(PendingFile {
+                        file_id,
+                        pkg: pkg_id,
+                        pkg_name: pkg_in.name.clone(),
+                        module: mod_id,
+                        file_path: file_in.file_path,
+                        hir: file_in.hir,
+                        ordered_owners,
+                    });
+                }
+            }
+        }
+        pkg_in.name.clear();
+    }
+
+    // Pass 2: Lower each per-file HIR into an immutable `OwnedFileHir` with complete cross-file
+    // `def_to_decl` mapping, compute `SrcHeaderHash` & `SrcBodyHash`, encode into `HirStore`,
+    // and populate syntactic impl/inherent head pre-indices!
+    //
+    // Note: `HirStore::add_file` is append-only; we replace the `fcu.hir` with freshly built
+    // finalized files via a clean `HirStore` swap on `&mut Fcu` so `FileId` indices are exact!
+    let mut new_files: Vec<Option<Arc<FileHir>>> = vec![None; fcu.hir.file_count()];
+    for i in 0..fcu.hir.file_count() {
+        new_files[i] = fcu.hir.file(FileId(i as u32));
+    }
+
+    let mut impl_heads: Vec<(DeclId, TypeHeadKey, DeclId)> = Vec::new();
+    let mut blanket_impls: Vec<(DeclId, DeclId)> = Vec::new();
+
+    for pf in deferred_files {
+        let owned = FileHirLowerer::lower(
+            pf.file_id,
+            pf.pkg,
+            pf.module,
+            pf.file_path.clone(),
+            pf.hir,
+            &pf.ordered_owners,
+            &global_def_to_decl,
+        );
+
+        let mut hir_items = Vec::with_capacity(owned.items.len());
+        for (item_idx, item) in owned.items.iter().enumerate() {
+            let (header_hash, body_hash, body_weight) = hash_owned_item(&owned, item);
+            let decl = item.decl_id;
+
+            // Record source fingerprints in DepGraph for Early Cutoff!
+            fcu.deps.set_fingerprint(
+                Dependee::SrcHeaderHash(decl),
+                u128::from_le_bytes(header_hash),
+            );
+            fcu.deps
+                .set_fingerprint(Dependee::SrcBodyHash(decl), u128::from_le_bytes(body_hash));
+
+            hir_items.push(FileHirItem {
+                decl_id: decl,
+                header_hash,
+                body_hash,
+                span: item.span,
+                body_weight,
+            });
+
+            // Syntactic head pre-index for anonymous impls and inherent impls!
+            if let OwnedItemKind::Impl(ref imp) = item.kind {
+                let is_named = owned.named_impls.contains_key(&(item_idx as u32));
+                let self_head =
+                    syntactic_type_head(&owned, imp.self_ty, &report.name_to_decl, pf.pkg);
+                if let Some(trait_expr) = imp.trait_ref {
+                    // Named `impl:name` NEVER enters `FrozenImplIndex`!
+                    if !is_named {
+                        if let Some(trait_decl) =
+                            resolve_syntactic_decl(&owned, trait_expr, &report.name_to_decl, pf.pkg)
+                        {
+                            if let Some(head) = self_head {
+                                impl_heads.push((trait_decl, head, decl));
+                            } else {
+                                blanket_impls.push((trait_decl, decl));
+                            }
+                        }
+                    }
+                } else if let Some(head) = self_head {
+                    // Inherent impl block: register each member into `FrozenInherentIndex`.
+                    for &member_decl in &imp.items {
+                        if let Some(member_meta) = fcu.decls.meta(member_decl) {
+                            fcu.inherent_index
+                                .insert(head, member_meta.name, member_decl);
+                        }
+                    }
+                }
+            }
+        }
+
+        let raw_payload = encode_owned_file_hir(&owned);
+        let path_sym = fcu.pool.intern_sym(ThreadId::MAIN, &pf.file_path);
+        new_files[pf.file_id.0 as usize] = Some(Arc::new(FileHir {
+            file_id: pf.file_id,
+            pkg: pf.pkg,
+            module: pf.module,
+            path: path_sym,
+            backing: FileHirBacking::InMemory {
+                items: hir_items.into_boxed_slice(),
+                raw_payload,
+            },
+        }));
+    }
+
+    // Reinstall finalized immutable files and syntactic impl heads into `fcu.hir`.
+    let finalized_store = fcu::HirStore::new();
+    for opt_file in new_files {
+        if let Some(file) = opt_file {
+            finalized_store.add_file(file);
+        }
+    }
+    for (trait_decl, head, impl_decl) in &impl_heads {
+        finalized_store.register_syntactic_impl_head(*trait_decl, *head, *impl_decl);
+    }
+    for (trait_decl, impl_decl) in &blanket_impls {
+        finalized_store.register_syntactic_blanket_impl(*trait_decl, *impl_decl);
+    }
+    fcu.hir = finalized_store;
+
+    // Pre-populate `FrozenImplIndex` buckets + freeze `FrozenInherentIndex` SwissTable.
+    let mut bucket_map: FxHashMap<(DeclId, TypeHeadKey), Vec<DeclId>> = FxHashMap::default();
+    for (trait_decl, head, impl_decl) in impl_heads {
+        bucket_map
+            .entry((trait_decl, head))
+            .or_default()
+            .push(impl_decl);
+    }
+    for ((trait_decl, head), mut impls) in bucket_map {
+        impls.sort();
+        impls.dedup();
+        fcu.impl_index.publish_bucket(trait_decl, head, impls);
+    }
+    let mut blanket_map: FxHashMap<DeclId, Vec<DeclId>> = FxHashMap::default();
+    for (trait_decl, impl_decl) in blanket_impls {
+        blanket_map.entry(trait_decl).or_default().push(impl_decl);
+    }
+    for (trait_decl, mut impls) in blanket_map {
+        impls.sort();
+        impls.dedup();
+        fcu.impl_index.publish_blankets(trait_decl, impls);
+    }
+    fcu.impl_index.freeze();
+    fcu.inherent_index.freeze();
+
+    report.def_to_decl = global_def_to_decl;
+    report
+}
+
+/// Convenience helper: ingest a single primary source file `hir::Package` into `fcu`.
+pub fn ingest_single_hir_package(
+    fcu: &mut Fcu,
+    pkg_name: &str,
+    file_path: &str,
+    hir: &hir::Package<'_>,
+) -> IngestReport {
+    let semantic_id = stable_pkg_semantic_id(pkg_name);
+    let flags = default_package_flags(pkg_name, true, false);
+    ingest_packages(
+        fcu,
+        vec![PackageInput {
+            name: pkg_name.to_string(),
+            semantic_id,
+            flags,
+            merkle_key: [0u8; 32],
+            source: PackageSource::SourceFiles {
+                files: vec![HirFileInput {
+                    file_path: file_path.to_string(),
+                    module_path: Vec::new(),
+                    is_pkg_root: true,
+                    hir,
+                }],
+            },
+        }],
+    )
+}
+
+/// Mount an upstream immutable `.flimg` package directly into `fcu` with ZERO HIR allocation!
+fn mount_flimg_into_fcu(
+    fcu: &mut Fcu,
+    pkg_id: PackageId,
+    root_mod: ModuleId,
+    pkg_name: &str,
+    flimg: Arc<MappedFlimg>,
+    exports: &[(String, u32)],
+    report: &mut IngestReport,
+) {
+    let local_decl_count = flimg.header().sections[SectionId::DeclTable as usize].elem_count;
+    let file_id = FileId(fcu.hir.file_count() as u32);
+    let path_sym = fcu
+        .pool
+        .intern_sym(ThreadId::MAIN, &format!("<flimg:{pkg_name}>"));
+
+    let mut decl_ids = Vec::with_capacity(local_decl_count as usize);
+    for local_idx in 0..local_decl_count {
+        let entry = flimg.decl_entry(local_idx).ok();
+        let (kind, flags, boundary, name_str, stable_hash) = if let Some(pod) = entry {
+            let k = DeclKind::from_u8(pod.kind).unwrap_or(DeclKind::Function);
+            let fl = DeclFlags::from_bits_truncate(pod.flags);
+            let bd = ContractBoundary::from_u8(pod.boundary).unwrap_or(ContractBoundary::Public);
+            let n = flimg
+                .string_at(pod.name_str_idx)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|_| format!("upstream_{local_idx}"));
+            (k, fl, bd, n, StableDefHash128(pod.header_hir_hash))
+        } else {
+            (
+                DeclKind::Function,
+                DeclFlags::IS_PUBLIC,
+                ContractBoundary::Public,
+                format!("upstream_{local_idx}"),
+                StableDefHash128::ZERO,
+            )
+        };
+
+        let name_sym = fcu.pool.intern_sym(ThreadId::MAIN, &name_str);
+        let decl_id = fcu.decls.alloc_static_decl(DeclMeta {
+            pkg: pkg_id,
+            kind,
+            boundary,
+            file: file_id,
+            module: root_mod,
+            flags,
+            hir_item: local_idx,
+            name: name_sym,
+            parent: OptDeclId::NONE,
+            stable_hash,
+        });
+
+        // Pre-mount published verification summaries directly from the `.flimg` mmap!
+        if let Ok(&summary) = flimg.fn_summary(local_idx) {
+            let sid = fcu.summaries.publish(&SummaryInput {
+                flags: summary.flags,
+                safety_level: summary.safety_level_enum(),
+                purity_tier: summary.purity_tier_enum(),
+                memory_effect: summary.memory_effect_enum(),
+                boundary: summary.boundary_enum(),
+                stack_bytes: summary.stack_bytes,
+                stack_bound_kind: summary.stack_bound_kind_enum(),
+                error_row: summary.error_row,
+                effect_row: summary.effect_row,
+                ..SummaryInput::default()
+            });
+            fcu.decls.verify_summaries.publish(decl_id.0, sid);
+            fcu.deps.set_fingerprint(
+                Dependee::FnSummary(decl_id),
+                u128::from_le_bytes(summary.summary_hash),
+            );
+        }
+
+        if let Ok(Some(path_str)) = flimg.cold_decl_path(local_idx) {
+            fcu.cold_meta.set_decl_path(decl_id, path_str.to_string());
+        } else {
+            fcu.cold_meta
+                .set_decl_path(decl_id, format!("{pkg_name}.{name_str}"));
+        }
+
+        register_protocol_if_match(fcu, pkg_name, &name_str, kind, decl_id);
+        fcu.modules.insert_export(root_mod, name_sym, decl_id);
+        report.decls.push(decl_id);
+        report.name_to_decl.insert((pkg_id, name_str), decl_id);
+        decl_ids.push(decl_id);
+    }
+
+    for (exp_name, local_decl) in exports {
+        if let Some(&decl_id) = decl_ids.get(*local_decl as usize) {
+            let sym = fcu.pool.intern_sym(ThreadId::MAIN, exp_name);
+            fcu.modules.insert_export(root_mod, sym, decl_id);
+        }
+    }
+
+    let first_decl = decl_ids.first().map_or(0, |d| d.0);
+    let _ = fcu.hir.add_file(Arc::new(FileHir {
+        file_id,
+        pkg: pkg_id,
+        module: root_mod,
+        path: path_sym,
+        backing: FileHirBacking::MappedFlimg {
+            flimg,
+            local_decl_start: first_decl,
+            local_decl_count,
+        },
+    }));
+    report.files.push(file_id);
+}
+
+/// Update an already-ingested declaration's source hashes (`SrcHeaderHash` / `SrcBodyHash`)
+/// after an incremental edit and mark only changed dependees as `Outdated` in `Fcu::deps`!
+///
+/// Returns `(header_changed, body_changed)` so callers can trigger `DepGraph` Early Cutoff.
+pub fn notify_decl_source_change(
+    fcu: &Fcu,
+    decl: DeclId,
+    new_header_hash: [u8; 16],
+    new_body_hash: [u8; 16],
+) -> (bool, bool) {
+    let new_h = u128::from_le_bytes(new_header_hash);
+    let new_b = u128::from_le_bytes(new_body_hash);
+
+    let header_changed = fcu.deps.fingerprint(Dependee::SrcHeaderHash(decl)) != Some(new_h);
+    let body_changed = fcu.deps.fingerprint(Dependee::SrcBodyHash(decl)) != Some(new_b);
+
+    if header_changed {
+        fcu.deps
+            .set_fingerprint(Dependee::SrcHeaderHash(decl), new_h);
+        fcu.deps.mark_dependee_outdated(
+            OutdatedKind::NotMarkedPo,
+            Dependee::SrcHeaderHash(decl),
+            &fcu.units,
+        );
+    }
+    if body_changed {
+        fcu.deps.set_fingerprint(Dependee::SrcBodyHash(decl), new_b);
+        fcu.deps.mark_dependee_outdated(
+            OutdatedKind::NotMarkedPo,
+            Dependee::SrcBodyHash(decl),
+            &fcu.units,
+        );
+    }
+    (header_changed, body_changed)
+}
+
+// ── Internal Ingestion Helpers ──────────────────────────────────────────────
+
+struct PendingFile<'a, 'hir> {
+    file_id: FileId,
+    pkg: PackageId,
+    #[allow(dead_code)]
+    pkg_name: String,
+    module: ModuleId,
+    file_path: String,
+    hir: &'a hir::Package<'hir>,
+    ordered_owners: Vec<(hir::OwnerId, DeclId, Option<DeclId>)>,
+}
+
+fn ensure_module_chain(
+    fcu: &Fcu,
+    pkg: PackageId,
+    root_mod: ModuleId,
+    segments: &[String],
+    cache: &mut FxHashMap<Vec<String>, ModuleId>,
+) -> ModuleId {
+    let mut cur_path = Vec::with_capacity(segments.len());
+    let mut parent = root_mod;
+    for seg in segments {
+        cur_path.push(seg.clone());
+        if let Some(&existing) = cache.get(&cur_path) {
+            parent = existing;
+        } else {
+            let sym = fcu.pool.intern_sym(ThreadId::MAIN, seg);
+            let m = fcu.modules.add_module(pkg, Some(parent), false, sym);
+            cache.insert(cur_path.clone(), m);
+            parent = m;
+        }
+    }
+    parent
+}
+
+fn classify_hir_item(
+    item: &hir::Item<'_>,
+    is_public: bool,
+    is_named_impl: bool,
+    has_parent: bool,
+) -> (DeclKind, DeclFlags, ContractBoundary) {
+    let mut flags = DeclFlags::empty();
+    if is_public {
+        flags |= DeclFlags::IS_PUBLIC;
+    }
+    if is_named_impl {
+        flags |= DeclFlags::NAMED_IMPL;
+    }
+
+    let mut boundary = if is_public {
+        ContractBoundary::Public
+    } else {
+        ContractBoundary::Private
+    };
+
+    let kind = match &item.kind {
+        hir::ItemKind::Fn(sig, _) => {
+            apply_fn_modifiers(&mut flags, &sig.modifiers, !sig.clause_params.is_empty());
+            if sig.modifiers.is_normal_form_head {
+                DeclKind::NormalFormHead
+            } else if sig.modifiers.is_test {
+                DeclKind::Test
+            } else if sig
+                .params
+                .iter()
+                .any(|p| matches!(p.ty.kind, hir::common::TyParamKind::Case(_)))
+            {
+                flags |= DeclFlags::IS_OPEN | DeclFlags::IS_TRANSPARENT;
+                DeclKind::OpenFn
+            } else if has_parent {
+                DeclKind::Method
+            } else {
+                DeclKind::Function
+            }
+        }
+        hir::ItemKind::FnDeclaration(sig) => {
+            apply_fn_modifiers(&mut flags, &sig.modifiers, !sig.clause_params.is_empty());
+            if has_parent {
+                boundary = ContractBoundary::TraitMethod;
+                DeclKind::Method
+            } else if sig.modifiers.is_normal_form_head {
+                DeclKind::NormalFormHead
+            } else {
+                DeclKind::Function
+            }
+        }
+        hir::ItemKind::Case(sig, _) => {
+            apply_fn_modifiers(&mut flags, &sig.modifiers, !sig.clause_params.is_empty());
+            boundary = ContractBoundary::CaseDef;
+            DeclKind::Function
+        }
+        hir::ItemKind::Effect(..) => DeclKind::EffectOp,
+        hir::ItemKind::EffectGroup(..) => DeclKind::Effect,
+        hir::ItemKind::Struct(s) => {
+            if !s.clause_params.is_empty() {
+                flags |= DeclFlags::IS_GENERIC;
+            }
+            DeclKind::Struct
+        }
+        hir::ItemKind::Enum(e) => {
+            if !e.clause_params.is_empty() {
+                flags |= DeclFlags::IS_GENERIC;
+            }
+            DeclKind::Enum
+        }
+        hir::ItemKind::Newtype(_, cp, _) => {
+            if !cp.is_empty() {
+                flags |= DeclFlags::IS_GENERIC;
+            }
+            DeclKind::Newtype
+        }
+        hir::ItemKind::TypeAlias(_, cp, _) => {
+            if !cp.is_empty() {
+                flags |= DeclFlags::IS_GENERIC;
+            }
+            DeclKind::TypeAlias
+        }
+        hir::ItemKind::Trait(t) => {
+            if t.comptime_only {
+                flags |= DeclFlags::IS_COMPTIME;
+            }
+            if !t.clause_params.is_empty() {
+                flags |= DeclFlags::IS_GENERIC;
+            }
+            DeclKind::Trait
+        }
+        hir::ItemKind::Impl(i) => {
+            if matches!(i.phase, hir::ImplementationPhase::Comptime) {
+                flags |= DeclFlags::IS_COMPTIME;
+            }
+            if !i.clause_params.is_empty() {
+                flags |= DeclFlags::IS_GENERIC;
+            }
+            DeclKind::Impl
+        }
+        hir::ItemKind::Associated(a) => {
+            if a.parameters.is_empty() {
+                DeclKind::AssocType
+            } else {
+                DeclKind::AssocConst
+            }
+        }
+        hir::ItemKind::Const(..) => {
+            flags |= DeclFlags::IS_COMPTIME;
+            DeclKind::Const
+        }
+        hir::ItemKind::Static(..) => DeclKind::Static,
+        hir::ItemKind::Mod(..) => DeclKind::Module,
+        hir::ItemKind::Deriver(..) => DeclKind::CodeGenerator,
+        _ => DeclKind::Function,
+    };
+
+    (kind, flags, boundary)
+}
+
+fn apply_fn_modifiers(flags: &mut DeclFlags, m: &hir::item::FnModifiers, has_clauses: bool) {
+    if m.is_comptime {
+        flags.insert(DeclFlags::IS_COMPTIME | DeclFlags::IS_TRANSPARENT);
+    }
+    if m.is_pure {
+        flags.insert(DeclFlags::IS_PURE);
+    }
+    if m.is_unsafe {
+        flags.insert(DeclFlags::IS_UNSAFE);
+    }
+    if m.is_spec {
+        flags.insert(DeclFlags::IS_SPEC);
+    }
+    if m.is_inline {
+        flags.insert(DeclFlags::IS_INLINE | DeclFlags::IS_TRANSPARENT);
+    }
+    if m.is_quote {
+        flags.insert(DeclFlags::IS_OPEN | DeclFlags::IS_TRANSPARENT);
+    }
+    if has_clauses {
+        flags.insert(DeclFlags::IS_GENERIC | DeclFlags::IS_TRANSPARENT);
+    }
+}
+
+fn register_protocol_if_match(
+    fcu: &mut Fcu,
+    pkg_name: &str,
+    name: &str,
+    kind: DeclKind,
+    decl: DeclId,
+) {
+    match (pkg_name, name, kind) {
+        ("builtin", "Copy", DeclKind::Trait) => fcu.protocols.copy_trait = Some(decl),
+        ("builtin", "Drop", DeclKind::Trait) => fcu.protocols.drop_trait = Some(decl),
+        ("builtin", "Once", DeclKind::Trait) => fcu.protocols.once_trait = Some(decl),
+        ("builtin", "runtime_abort", DeclKind::Function) => {
+            fcu.protocols.runtime_abort_fn = Some(decl);
+        }
+        ("std", "DefaultAllocator", _) => {
+            fcu.protocols.default_allocator_decl = Some(decl);
+        }
+        (_, "Copy", DeclKind::Trait) if fcu.protocols.copy_trait.is_none() => {
+            fcu.protocols.copy_trait = Some(decl);
+        }
+        (_, "Drop", DeclKind::Trait) if fcu.protocols.drop_trait.is_none() => {
+            fcu.protocols.drop_trait = Some(decl);
+        }
+        (_, "Once", DeclKind::Trait) if fcu.protocols.once_trait.is_none() => {
+            fcu.protocols.once_trait = Some(decl);
+        }
+        (_, "DefaultAllocator", _) if fcu.protocols.default_allocator_decl.is_none() => {
+            fcu.protocols.default_allocator_decl = Some(decl);
+        }
+        _ => {}
+    }
+}
+
+fn resolve_syntactic_decl(
+    file: &OwnedFileHir,
+    expr_id: OwnedExprId,
+    name_to_decl: &FxHashMap<(PackageId, String), DeclId>,
+    pkg: PackageId,
+) -> Option<DeclId> {
+    if expr_id.is_none() {
+        return None;
+    }
+    match &file.expr(expr_id).kind {
+        OwnedExprKind::ResolvedDef { def_id, .. } => file.resolve_def(def_id.0, def_id.1),
+        OwnedExprKind::Path { segments, res } => {
+            if let Some((p, i)) = res {
+                if let Some(d) = file.resolve_def(*p, *i) {
+                    return Some(d);
+                }
+            }
+            segments
+                .last()
+                .and_then(|s| name_to_decl.get(&(pkg, s.name.clone())).copied())
+        }
+        OwnedExprKind::UnresolvedIdent(n) => name_to_decl.get(&(pkg, n.clone())).copied(),
+        OwnedExprKind::Application(head, _) | OwnedExprKind::NFApplication(head, _) => {
+            resolve_syntactic_decl(file, *head, name_to_decl, pkg)
+        }
+        _ => None,
+    }
+}
+
+fn syntactic_type_head(
+    file: &OwnedFileHir,
+    expr_id: OwnedExprId,
+    name_to_decl: &FxHashMap<(PackageId, String), DeclId>,
+    pkg: PackageId,
+) -> Option<TypeHeadKey> {
+    if expr_id.is_none() {
+        return None;
+    }
+    match &file.expr(expr_id).kind {
+        OwnedExprKind::ResolvedClauseParam(..) => None, // blanket impl over generic param!
+        OwnedExprKind::TyPtr(_) => Some(TypeHeadKey::pointer()),
+        OwnedExprKind::TyOptional(_) => Some(TypeHeadKey::optional()),
+        OwnedExprKind::ErrorQualifiedType(..) => {
+            Some(TypeHeadKey::new(TypeHeadKind::ErrorResult, 0))
+        }
+        OwnedExprKind::EffectQualifiedType(..) => {
+            Some(TypeHeadKey::new(TypeHeadKind::Computation, 0))
+        }
+        OwnedExprKind::TyFn { .. } | OwnedExprKind::TyFnArrow(..) => {
+            Some(TypeHeadKey::new(TypeHeadKind::Function, 0))
+        }
+        OwnedExprKind::TyTraitObject(inner) => {
+            let iface = resolve_syntactic_decl(file, *inner, name_to_decl, pkg)?;
+            Some(TypeHeadKey::trait_object(iface))
+        }
+        OwnedExprKind::Builtin(b) => builtin_name_to_prim_head(b),
+        OwnedExprKind::UnresolvedIdent(n) => {
+            if let Some(prim) = builtin_name_to_prim_head(n) {
+                return Some(prim);
+            }
+            let d = name_to_decl.get(&(pkg, n.clone())).copied()?;
+            Some(TypeHeadKey::nominal(d))
+        }
+        OwnedExprKind::ResolvedDef { def_id, .. } => {
+            let d = file.resolve_def(def_id.0, def_id.1)?;
+            Some(TypeHeadKey::nominal(d))
+        }
+        OwnedExprKind::Path { segments, res } => {
+            if let Some((p, i)) = res {
+                if let Some(d) = file.resolve_def(*p, *i) {
+                    return Some(TypeHeadKey::nominal(d));
+                }
+            }
+            if let Some(last) = segments.last() {
+                if let Some(prim) = builtin_name_to_prim_head(&last.name) {
+                    return Some(prim);
+                }
+                if let Some(d) = name_to_decl.get(&(pkg, last.name.clone())).copied() {
+                    return Some(TypeHeadKey::nominal(d));
+                }
+            }
+            None
+        }
+        OwnedExprKind::Application(head, _) | OwnedExprKind::NFApplication(head, _) => {
+            syntactic_type_head(file, *head, name_to_decl, pkg)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn builtin_name_to_prim_head(name: &str) -> Option<TypeHeadKey> {
+    let prim = builtin_name_to_primitive(name)?;
+    match prim {
+        semantic_pool::Primitive::BitVec(w) => {
+            Some(TypeHeadKey::new(TypeHeadKind::PrimitiveBitVec, w))
+        }
+        other => other.fixed_id().map(TypeHeadKey::primitive),
+    }
+}
+
+/// Map a canonical builtin primitive spelling (e.g. `"u8"`, `"i32"`, `"bool"`, `"str"`)
+/// to its [`semantic_pool::Primitive`].
+pub fn builtin_name_to_primitive(name: &str) -> Option<semantic_pool::Primitive> {
+    use semantic_pool::Primitive as P;
+    Some(match name {
+        "Type" => P::Type,
+        "Object" => P::Object,
+        "bool" => P::Bool,
+        "char" => P::Char,
+        "str" => P::Str,
+        "Symbol" | "symbol" => P::Symbol,
+        "Integer" | "comptime_int" => P::Integer,
+        "Float" | "comptime_float" => P::Float,
+        "Unit" | "unit" => P::Unit,
+        "void" => P::Void,
+        "never" | "Never" => P::Never,
+        "Continuation" => P::Continuation,
+        "MemoryView" => P::MemoryView,
+        "MemoryEffect" => P::MemoryEffect,
+        "i8" => P::I8,
+        "i16" => P::I16,
+        "i32" => P::I32,
+        "i64" => P::I64,
+        "i128" => P::I128,
+        "u8" => P::U8,
+        "u16" => P::U16,
+        "u32" => P::U32,
+        "u64" => P::U64,
+        "u128" => P::U128,
+        "isize" => P::Isize,
+        "usize" => P::Usize,
+        "f16" => P::F16,
+        "bf16" => P::Bf16,
+        "f32" => P::F32,
+        "f64" => P::F64,
+        _ => return None,
+    })
+}
+
+pub fn compute_stable_def_hash(
+    pkg_semantic_id: u64,
+    file_path: &str,
+    item_index: u32,
+    canonical_path: &str,
+) -> StableDefHash128 {
+    let mut h = Sha256::new();
+    h.update(b"fcu-decl-stable-v1:");
+    h.update(&pkg_semantic_id.to_le_bytes());
+    h.update(file_path.as_bytes());
+    h.update(&item_index.to_le_bytes());
+    h.update(canonical_path.as_bytes());
+    let digest = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    StableDefHash128(out)
+}
+
+pub fn stable_pkg_semantic_id(name: &str) -> u64 {
+    let mut h = Sha256::new();
+    h.update(b"fcu-pkg-id-v1:");
+    h.update(name.as_bytes());
+    let d = h.finalize();
+    u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+}

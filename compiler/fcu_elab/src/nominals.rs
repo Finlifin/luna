@@ -1,0 +1,571 @@
+//! Nominal header (`Struct` / `Enum` / `Newtype`) and target-aware physical layout elaboration
+//! (`AnalUnitKind::NominalHeader` & `AnalUnitKind::NominalLayout`) directly over `Fcu` and
+//! `semantic_pool::compute_layout` / `bit_packed_struct_layout` (zero `nir::Package`!).
+
+use comptime_vm::{
+    SynthFieldSpec, SynthVariantSpec, decode_nominal_fields, decode_nominal_variants,
+    encode_synth_fields, encode_synth_variants,
+};
+use fcu::{
+    AnalUnit, DeclFlags, DeclId, DeclKind, Dependee, ElabError, ElabResult, ExtraSlice,
+    GlobalRuntimeOrigin, NominalHeaderData, NominalLayoutData, OptTermId, PerThread, Severity,
+    TermId,
+};
+use fcu_tyres::encode_param_decls;
+use semantic_pool::{
+    FieldLookup, GlobalRuntimeDescriptor, LayoutError, LayoutWorld, NominalKind, NominalLayoutIds,
+    NormalFormRole, PackedMode, SemanticPool, SymId, TargetData, TermData, TermKey, VariantShape,
+    bit_packed_struct_layout, compute_field_offset, compute_layout, subst_term,
+};
+use smallvec::SmallVec;
+
+use crate::executor::FcuElabExecutor;
+use crate::hir_repr::{OwnedItemKind, OwnedVariantKind};
+use crate::sigs::{TypeEvalScope, elaborate_clauses, eval_type_expr};
+
+/// Elaborate `AnalUnit::NominalHeader(decl)` and publish [`NominalHeaderData`] into `Fcu`.
+pub fn elaborate_nominal_header(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    decl: DeclId,
+) -> ElabResult<u32> {
+    if pt.fcu.decls.nominals.get(decl.0).is_some() {
+        return Ok(decl.0);
+    }
+
+    let Some((file, item)) = exec.load_decl_hir(pt.fcu, decl) else {
+        return Err(ElabError::MissingData(AnalUnit::nominal_header(decl)));
+    };
+
+    let item_idx = file.decl_to_item.get(&decl).copied().unwrap_or(0);
+    let (packed_mode, align_override) = parse_layout_attrs(&file, item_idx);
+
+    let self_term = pt
+        .fcu
+        .pool
+        .intern_term(pt.tid, &TermKey::Nominal { decl, args: &[] });
+    let mut scope = TypeEvalScope {
+        params: Vec::new(),
+        self_ty: Some(self_term),
+    };
+
+    let header = match &item.kind {
+        OwnedItemKind::Struct(s) => {
+            let (tparams, _) = elaborate_clauses(
+                exec,
+                pt,
+                &file,
+                decl,
+                &s.clause_params,
+                &s.clause_constraints,
+                &mut scope,
+            )?;
+            let mut fields = Vec::with_capacity(s.fields.len());
+            let mut has_comptime_only_field = false;
+            for f in &s.fields {
+                let name = pt.fcu.pool.intern_sym(pt.tid, &f.name);
+                let ty = eval_type_expr(exec, pt, &file, f.ty, &scope)?;
+                if is_comptime_only_term(&pt.fcu.pool, ty) {
+                    has_comptime_only_field = true;
+                }
+                fields.push(SynthFieldSpec { name, ty });
+            }
+            let fields_slice = encode_synth_fields(&pt.fcu.pool, pt.tid, &fields);
+
+            // Register `DefaultAllocator` global runtime singleton identity if this is it!
+            if pt.fcu.protocols.default_allocator_decl == Some(decl)
+                || item.name == "DefaultAllocator"
+            {
+                let gid = pt
+                    .fcu
+                    .runtime_origins
+                    .get_or_intern(GlobalRuntimeOrigin::DefaultAllocator);
+                let digest =
+                    flurry_hash::Sha256::digest(b"flurry:std.mem.DefaultAllocator.default");
+                let _ = pt
+                    .fcu
+                    .pool
+                    .register_global_runtime(GlobalRuntimeDescriptor {
+                        owner: decl,
+                        field_path: vec![0],
+                        digest,
+                        label: "std.mem.DefaultAllocator.default".to_string(),
+                    });
+                let _ = gid;
+            }
+
+            NominalHeaderData {
+                kind: DeclKind::Struct,
+                packed_mode: packed_mode as u8,
+                is_sized: true,
+                is_comptime_only: has_comptime_only_field,
+                align_override,
+                type_params: encode_param_decls(&pt.fcu.pool, pt.tid, &tparams),
+                fields: fields_slice,
+                variants: ExtraSlice::EMPTY,
+                nf_result_ty: OptTermId::NONE,
+            }
+        }
+        OwnedItemKind::Enum(e) => {
+            let (tparams, _) = elaborate_clauses(
+                exec,
+                pt,
+                &file,
+                decl,
+                &e.clause_params,
+                &e.clause_constraints,
+                &mut scope,
+            )?;
+            let mut variants = Vec::with_capacity(e.variants.len());
+            for v in &e.variants {
+                let vname = pt.fcu.pool.intern_sym(pt.tid, &v.name);
+                let (shape, fields) = match &v.kind {
+                    OwnedVariantKind::Unit
+                    | OwnedVariantKind::Const(_)
+                    | OwnedVariantKind::Pattern(_) => (VariantShape::Unit, Vec::new()),
+                    OwnedVariantKind::Tuple(exprs) => {
+                        let mut fs = Vec::with_capacity(exprs.len());
+                        for (idx, &ex) in exprs.iter().enumerate() {
+                            let fname = pt.fcu.pool.intern_sym(pt.tid, &idx.to_string());
+                            let fty = eval_type_expr(exec, pt, &file, ex, &scope)?;
+                            fs.push(SynthFieldSpec {
+                                name: fname,
+                                ty: fty,
+                            });
+                        }
+                        (VariantShape::Tuple, fs)
+                    }
+                    OwnedVariantKind::Struct(sfields) => {
+                        let mut fs = Vec::with_capacity(sfields.len());
+                        for f in sfields {
+                            let fname = pt.fcu.pool.intern_sym(pt.tid, &f.name);
+                            let fty = eval_type_expr(exec, pt, &file, f.ty, &scope)?;
+                            fs.push(SynthFieldSpec {
+                                name: fname,
+                                ty: fty,
+                            });
+                        }
+                        (VariantShape::Struct, fs)
+                    }
+                };
+                variants.push(SynthVariantSpec {
+                    name: vname,
+                    shape,
+                    fields: fields.into(),
+                });
+            }
+            let variants_slice = encode_synth_variants(&pt.fcu.pool, pt.tid, &variants);
+            NominalHeaderData {
+                kind: DeclKind::Enum,
+                packed_mode: packed_mode as u8,
+                is_sized: true,
+                is_comptime_only: e.is_intrinsic,
+                align_override,
+                type_params: encode_param_decls(&pt.fcu.pool, pt.tid, &tparams),
+                fields: ExtraSlice::EMPTY,
+                variants: variants_slice,
+                nf_result_ty: OptTermId::NONE,
+            }
+        }
+        OwnedItemKind::Newtype {
+            repr,
+            clause_params,
+            clause_constraints,
+        } => {
+            let (tparams, _) = elaborate_clauses(
+                exec,
+                pt,
+                &file,
+                decl,
+                clause_params,
+                clause_constraints,
+                &mut scope,
+            )?;
+            let inner_ty = eval_type_expr(exec, pt, &file, *repr, &scope)?;
+            let inner_name = pt.fcu.pool.intern_sym(pt.tid, "0");
+            let fields_slice = encode_synth_fields(
+                &pt.fcu.pool,
+                pt.tid,
+                &[SynthFieldSpec {
+                    name: inner_name,
+                    ty: inner_ty,
+                }],
+            );
+            NominalHeaderData {
+                kind: DeclKind::Newtype,
+                packed_mode: packed_mode as u8,
+                is_sized: true,
+                is_comptime_only: is_comptime_only_term(&pt.fcu.pool, inner_ty),
+                align_override,
+                type_params: encode_param_decls(&pt.fcu.pool, pt.tid, &tparams),
+                fields: fields_slice,
+                variants: ExtraSlice::EMPTY,
+                nf_result_ty: OptTermId::NONE,
+            }
+        }
+        _ => {
+            let kind = pt
+                .fcu
+                .decls
+                .meta(decl)
+                .map_or(DeclKind::NormalFormHead, |m| m.kind);
+            NominalHeaderData {
+                kind,
+                packed_mode: 0,
+                is_sized: true,
+                is_comptime_only: false,
+                align_override: 0,
+                type_params: ExtraSlice::EMPTY,
+                fields: ExtraSlice::EMPTY,
+                variants: ExtraSlice::EMPTY,
+                nf_result_ty: OptTermId::NONE,
+            }
+        }
+    };
+
+    pt.fcu.decls.nominals.publish(decl.0, header);
+
+    // Record `NominalHeader` fingerprint in `DepGraph` for Early Cutoff.
+    let fp = fingerprint_nominal_header(&pt.fcu.pool, &header);
+    pt.fcu
+        .deps
+        .set_fingerprint(Dependee::NominalHeader(decl), fp);
+
+    Ok(decl.0)
+}
+
+/// Elaborate `AnalUnit::NominalLayout(decl)` using [`semantic_pool::compute_layout`] and
+/// [`semantic_pool::bit_packed_struct_layout`] via [`FcuLayoutWorld`].
+pub fn elaborate_nominal_layout(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    decl: DeclId,
+) -> ElabResult<u32> {
+    if pt.fcu.decls.layouts.get(decl.0).is_some() {
+        return Ok(decl.0);
+    }
+
+    let hdr = *pt.ensure_nominal_header(decl, exec)?;
+    let is_nullary = hdr.type_params.is_empty();
+
+    // Generic / parameterized nominals compute concrete layout per instantiation site.
+    if !is_nullary {
+        let layout_data = NominalLayoutData {
+            size_bytes: 0,
+            align_bytes: 1,
+            field_offsets: ExtraSlice::EMPTY,
+            bit_packed_valid: true,
+            is_formed_nullary: false,
+        };
+        pt.fcu.decls.layouts.publish(decl.0, layout_data);
+        return Ok(decl.0);
+    }
+
+    let nom_ty = pt
+        .fcu
+        .pool
+        .intern_term(pt.tid, &TermKey::Nominal { decl, args: &[] });
+    let mut fuel = 10_000usize;
+    let mut world = FcuLayoutWorld { pt, exec };
+
+    let bit_packed_valid = true;
+    let mut field_offset_words: SmallVec<[u32; 16]> = SmallVec::new();
+
+    if hdr.packed_mode == PackedMode::Bit as u8 && hdr.kind == DeclKind::Struct {
+        let fields = decode_nominal_fields(&world.pt.fcu.pool, hdr.fields);
+        let field_tys: SmallVec<[TermId; 8]> = fields.iter().map(|f| f.ty).collect();
+        match bit_packed_struct_layout(&mut world, &field_tys, &mut fuel) {
+            Ok(bp) => {
+                for f in &bp.fields {
+                    field_offset_words.push(f.bit_offset as u32);
+                }
+            }
+            Err(err) => {
+                let file = world
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(decl)
+                    .map_or(fcu::FileId(0), |m| m.file);
+                let diag = world.pt.fcu.diags.emit(
+                    AnalUnit::nominal_layout(decl),
+                    file,
+                    fcu::SourceSpan::DUMMY,
+                    Severity::Error,
+                    Some(2101),
+                    format!("invalid bit-packed struct layout: {err:?}"),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
+    }
+
+    let (size_bytes, align_bytes) = match compute_layout(&mut world, nom_ty, &mut fuel) {
+        Ok(tl) => {
+            if hdr.kind == DeclKind::Struct && hdr.packed_mode != PackedMode::Bit as u8 {
+                let fields = decode_nominal_fields(&world.pt.fcu.pool, hdr.fields);
+                for f in &fields {
+                    if let Ok(off) = compute_field_offset(&mut world, nom_ty, f.name, &mut fuel) {
+                        field_offset_words.push(off as u32);
+                    }
+                }
+            }
+            (tl.size, tl.align.max(1))
+        }
+        Err(
+            LayoutError::Unsupported(_) | LayoutError::ComptimeOnly(_) | LayoutError::Unresolved(_),
+        ) => (0, 1),
+        Err(err) => {
+            let file = world
+                .pt
+                .fcu
+                .decls
+                .meta(decl)
+                .map_or(fcu::FileId(0), |m| m.file);
+            let diag = world.pt.fcu.diags.emit(
+                AnalUnit::nominal_layout(decl),
+                file,
+                fcu::SourceSpan::DUMMY,
+                Severity::Error,
+                Some(2102),
+                format!("layout computation failed: {err:?}"),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+    };
+
+    let offsets_slice = world
+        .pt
+        .fcu
+        .pool
+        .alloc_extra(world.pt.tid, &field_offset_words);
+
+    let layout_data = NominalLayoutData {
+        size_bytes,
+        align_bytes,
+        field_offsets: offsets_slice,
+        bit_packed_valid,
+        is_formed_nullary: true,
+    };
+    pt.fcu.decls.layouts.publish(decl.0, layout_data);
+
+    let mut h = flurry_hash::Sha256::new();
+    h.update(b"fcu-nominal-layout-v1:");
+    h.update(&size_bytes.to_le_bytes());
+    h.update(&align_bytes.to_le_bytes());
+    h.update(&[bit_packed_valid as u8]);
+    let d = h.finalize();
+    let fp = u128::from_le_bytes([
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13],
+        d[14], d[15],
+    ]);
+    pt.fcu
+        .deps
+        .set_fingerprint(Dependee::NominalLayout(decl), fp);
+
+    Ok(decl.0)
+}
+
+/// [`semantic_pool::LayoutWorld`] implementation directly over `Fcu` + `PerThread<'fcu>`
+/// (zero `nir::Package`, automatic `DepGraph` edge tracking via `pt.ensure_nominal_header`).
+pub struct FcuLayoutWorld<'a, 'fcu, 'e> {
+    pub pt: &'a mut PerThread<'fcu>,
+    pub exec: &'e FcuElabExecutor,
+}
+
+impl LayoutWorld for FcuLayoutWorld<'_, '_, '_> {
+    fn pool(&self) -> &SemanticPool {
+        &self.pt.fcu.pool
+    }
+
+    fn target(&self) -> Option<TargetData> {
+        TargetData::new(self.pt.fcu.target_pointer_bits).ok()
+    }
+
+    fn normal_form_role(&mut self, head: DeclId) -> Option<NormalFormRole> {
+        self.exec.comptime_services.normal_form_role(head)
+    }
+
+    fn declaration_alignment(&mut self, decl: DeclId) -> Option<u64> {
+        let hdr = self.pt.ensure_nominal_header(decl, self.exec).ok()?;
+        (hdr.align_override > 0).then_some(hdr.align_override as u64)
+    }
+
+    fn is_c_abi_nominal(&mut self, decl: DeclId) -> bool {
+        self.pt
+            .fcu
+            .decls
+            .meta(decl)
+            .is_some_and(|m| m.flags.contains(DeclFlags::C_ABI))
+    }
+
+    fn drop_trait(&mut self) -> Option<DeclId> {
+        self.pt.fcu.protocols.drop_trait
+    }
+
+    fn nominal_kind(&mut self, decl: DeclId) -> Option<NominalKind> {
+        let meta = self.pt.fcu.decls.meta(decl)?;
+        match meta.kind {
+            DeclKind::Struct | DeclKind::SyntheticStruct => Some(NominalKind::Struct),
+            DeclKind::Enum | DeclKind::SyntheticEnum => Some(NominalKind::Enum),
+            DeclKind::Newtype => Some(NominalKind::Newtype),
+            _ => None,
+        }
+    }
+
+    fn nominal_layout(
+        &mut self,
+        ty: TermId,
+        _fuel: &mut usize,
+    ) -> Result<Option<NominalLayoutIds>, LayoutError> {
+        let (decl, args) = match self.pt.fcu.pool.view(ty) {
+            TermData::Nominal { decl, args } => (decl, args),
+            _ => return Ok(None),
+        };
+        let Ok(hdr) = self.pt.ensure_nominal_header(decl, self.exec).copied() else {
+            return Ok(None);
+        };
+        if hdr.is_comptime_only {
+            return Err(LayoutError::ComptimeOnly(ty));
+        }
+        let pool = &self.pt.fcu.pool;
+        let tid = self.pt.tid;
+        match hdr.kind {
+            DeclKind::Struct | DeclKind::SyntheticStruct => {
+                let raw_fields = decode_nominal_fields(pool, hdr.fields);
+                let mut field_tys = SmallVec::<[TermId; 8]>::with_capacity(raw_fields.len());
+                for f in raw_fields {
+                    let fty = if args.is_empty() {
+                        f.ty
+                    } else {
+                        subst_term(pool, tid, f.ty, 0, &args)
+                    };
+                    field_tys.push(fty);
+                }
+                let ids = match hdr.packed_mode {
+                    1 => NominalLayoutIds::PackedStruct(field_tys),
+                    2 => NominalLayoutIds::BitPackedStruct(field_tys),
+                    _ => NominalLayoutIds::Struct(field_tys),
+                };
+                Ok(Some(ids))
+            }
+            DeclKind::Newtype => {
+                let raw_fields = decode_nominal_fields(pool, hdr.fields);
+                let Some(first) = raw_fields.first() else {
+                    return Ok(None);
+                };
+                let inner = if args.is_empty() {
+                    first.ty
+                } else {
+                    subst_term(pool, tid, first.ty, 0, &args)
+                };
+                Ok(Some(NominalLayoutIds::Newtype(inner)))
+            }
+            DeclKind::Enum | DeclKind::SyntheticEnum => {
+                let variants = decode_nominal_variants(pool, hdr.variants);
+                let all_unit = variants.iter().all(|v| v.fields.is_empty());
+                if all_unit {
+                    return Ok(Some(NominalLayoutIds::EnumUnit(variants.len())));
+                }
+                let mut payloads = Vec::with_capacity(variants.len());
+                for v in variants {
+                    let mut p = SmallVec::<[TermId; 4]>::with_capacity(v.fields.len());
+                    for f in v.fields {
+                        let fty = if args.is_empty() {
+                            f.ty
+                        } else {
+                            subst_term(pool, tid, f.ty, 0, &args)
+                        };
+                        p.push(fty);
+                    }
+                    payloads.push(p);
+                }
+                Ok(Some(NominalLayoutIds::EnumAggregate(payloads)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn nominal_field_index(
+        &mut self,
+        ty: TermId,
+        field: SymId,
+        _fuel: &mut usize,
+    ) -> Result<FieldLookup, LayoutError> {
+        let decl = match self.pt.fcu.pool.view(ty) {
+            TermData::Nominal { decl, .. } => decl,
+            _ => return Ok(FieldLookup::Unavailable),
+        };
+        let Ok(hdr) = self.pt.ensure_nominal_header(decl, self.exec).copied() else {
+            return Ok(FieldLookup::Unavailable);
+        };
+        let fields = decode_nominal_fields(&self.pt.fcu.pool, hdr.fields);
+        for (i, f) in fields.iter().enumerate() {
+            if f.name == field {
+                return Ok(FieldLookup::Index(i));
+            }
+        }
+        Ok(FieldLookup::NotFound)
+    }
+}
+
+fn parse_layout_attrs(file: &crate::hir_repr::OwnedFileHir, item_idx: u32) -> (PackedMode, u32) {
+    let mut mode = PackedMode::None;
+    let mut align_override = 0u32;
+    if let Some(attrs) = file.item_attrs.get(&item_idx) {
+        for a in attrs {
+            let s = a.expression.as_str();
+            if s.contains("packed.bit") {
+                mode = PackedMode::Bit;
+            } else if s.contains("packed.byte") || s.contains("packed") {
+                mode = PackedMode::Byte;
+            }
+            if let Some(rest) = s
+                .strip_prefix("attrs.align(")
+                .and_then(|r| r.strip_suffix(')'))
+            {
+                if let Ok(v) = rest.trim().parse::<u32>() {
+                    if v.is_power_of_two() {
+                        align_override = v;
+                    }
+                }
+            }
+        }
+    }
+    (mode, align_override)
+}
+
+fn is_comptime_only_term(pool: &SemanticPool, ty: TermId) -> bool {
+    match pool.view(ty) {
+        TermData::Primitive(p) => p.is_comptime_only(),
+        TermData::DomainMarker(_)
+        | TermData::ComptimeFunction(_)
+        | TermData::NormalFormFunction { .. }
+        | TermData::CodeExpr { .. }
+        | TermData::CodePattern { .. } => true,
+        _ => false,
+    }
+}
+
+fn fingerprint_nominal_header(pool: &SemanticPool, hdr: &NominalHeaderData) -> u128 {
+    let mut h = flurry_hash::Sha256::new();
+    h.update(b"fcu-nominal-hdr-v1:");
+    h.update(&[
+        hdr.kind as u8,
+        hdr.packed_mode,
+        hdr.is_sized as u8,
+        hdr.is_comptime_only as u8,
+    ]);
+    h.update(&hdr.align_override.to_le_bytes());
+    for &w in pool.extra_slice(hdr.fields) {
+        h.update(&w.to_le_bytes());
+    }
+    for &w in pool.extra_slice(hdr.variants) {
+        h.update(&w.to_le_bytes());
+    }
+    let d = h.finalize();
+    u128::from_le_bytes([
+        d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13],
+        d[14], d[15],
+    ])
+}

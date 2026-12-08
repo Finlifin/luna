@@ -1,0 +1,601 @@
+//! Coherence checking, overlap detection (`COHERENCE_OVERLAP`), orphan ownership rules,
+//! and 6-builtin-package impl exemption (`AGENTS.md` §3).
+//!
+//! Key guarantees:
+//! - Builtin packages (`PackageFlags::BUILTIN_IMPL_EXEMPT`: `builtin`, `meta`, `build`, `attrs`,
+//!   `std`, `verification`) may implement traits and inherent methods for compiler builtin types
+//!   without orphan violations. User packages do NOT receive this exemption.
+//! - Builtin exemption NEVER exempts duplicate or overlapping implementations!
+//! - Two implementations with equal structural precision that unify (e.g., `Pair<T, T>` and
+//!   `Pair<A, B>`, both precision 1) are rejected with `COHERENCE_OVERLAP`.
+//! - Two implementations with strictly ordered structural precision (e.g., `Sample<i32>` precision 2
+//!   vs `Sample<T>` precision 1) are legal Flurry specializations.
+//! - Separate phases (`ImplPhase::Runtime` vs `ImplPhase::Comptime`) of a two-phase trait do NOT
+//!   overlap.
+
+use fcu::{DeclFlags, DeclId, Fcu, ModuleId, PackageId, RuntimeEnvId, TermId, ThreadId, TypeRef};
+use semantic_pool::{BumpArena, InferTermId, InferenceArena, SemanticPool, TermData};
+use smallvec::SmallVec;
+
+use crate::codec::{decode_impl_clauses, decode_param_decls};
+use crate::error::{Budget, COHERENCE_OVERLAP_CODE, CoherenceConflict, OwnershipError, QueryPhase};
+use crate::matching::{compute_structural_precision, is_builtin_type_head, type_head_key_of_term};
+use crate::ptc_bridge::PtcOracle;
+use crate::unify::{UnifyOptions, freeze_type_ref, unify_with_ptc};
+
+/// Successful ownership justification for an `impl` or inherent `impl`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnershipResult {
+    /// The implemented trait is declared in the impl's own package.
+    LocalTrait(DeclId),
+    /// A covered nominal or trait-object type in the subject/args is declared in the impl's package.
+    LocalNominal(DeclId),
+    /// A normal-form type head is declared in the impl's package.
+    LocalNormalForm(DeclId),
+    /// One of the 6 builtin packages (`builtin`, `meta`, `build`, `attrs`, `std`, `verification`)
+    /// implementing on a compiler builtin type (`PackageFlags::BUILTIN_IMPL_EXEMPT`).
+    BuiltinExempt(PackageId),
+}
+
+/// Returns true if `pkg` is one of the 6 builtin packages granted builtin-type `impl` exemption.
+#[inline]
+pub fn is_builtin_impl_exempt_pkg(fcu: &Fcu, pkg: PackageId) -> bool {
+    fcu.packages.is_builtin_impl_exempt(pkg)
+        || fcu.protocols.builtin_implementation_packages.contains(&pkg)
+}
+
+/// Returns true if `term` refers to a compiler builtin type (primitive, pointer, optional, tuple,
+/// function, error result, computation, closure, record, code type, or a builtin-owned nominal/NF).
+pub fn is_builtin_target_type(fcu: &Fcu, term: TermId) -> bool {
+    if is_builtin_type_head(&fcu.pool, term) {
+        return true;
+    }
+    match fcu.pool.view(term) {
+        TermData::Nominal { decl, .. } | TermData::NormalForm { head: decl, .. } => fcu
+            .decls
+            .meta(decl)
+            .map(|m| is_builtin_impl_exempt_pkg(fcu, m.pkg))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Check orphan / ownership rules for a trait implementation `impl Trait<trait_args> for subject`.
+pub fn check_impl_ownership(
+    fcu: &Fcu,
+    impl_decl: DeclId,
+    trait_id: DeclId,
+    subject: TermId,
+    trait_args: &[TermId],
+) -> Result<OwnershipResult, OwnershipError> {
+    let Some(impl_meta) = fcu.decls.meta(impl_decl) else {
+        return Err(OwnershipError::OrphanViolation {
+            impl_pkg: PackageId(0),
+            trait_id,
+            subject_head: type_head_key_of_term(&fcu.pool, subject),
+        });
+    };
+    let impl_pkg = impl_meta.pkg;
+
+    // 1. Local trait always authorizes the implementation.
+    if let Some(trait_meta) = fcu.decls.meta(trait_id) {
+        if trait_meta.pkg == impl_pkg {
+            return Ok(OwnershipResult::LocalTrait(trait_id));
+        }
+    }
+
+    // 2. Six builtin packages (`PackageFlags::BUILTIN_IMPL_EXEMPT`) may implement any trait
+    //    for compiler builtin types without orphan restriction (`AGENTS.md` §3).
+    if is_builtin_impl_exempt_pkg(fcu, impl_pkg) && is_builtin_target_type(fcu, subject) {
+        return Ok(OwnershipResult::BuiltinExempt(impl_pkg));
+    }
+
+    // 3. Otherwise, search subject (then trait arguments) in preorder before any uncovered open param.
+    for &root in std::iter::once(&subject).chain(trait_args.iter()) {
+        match find_local_identity(fcu, root, impl_pkg)? {
+            Some(found) => return Ok(found),
+            None => {}
+        }
+    }
+
+    Err(OwnershipError::OrphanViolation {
+        impl_pkg,
+        trait_id,
+        subject_head: type_head_key_of_term(&fcu.pool, subject),
+    })
+}
+
+/// Check ownership for an inherent `impl subject { ... }`.
+///
+/// Inherent impls require the subject's own head to belong to the impl's package, unless the
+/// impl's package is one of the 6 builtin exempt packages implementing on a builtin type.
+pub fn check_inherent_ownership(
+    fcu: &Fcu,
+    impl_decl: DeclId,
+    subject: TermId,
+) -> Result<OwnershipResult, OwnershipError> {
+    let Some(impl_meta) = fcu.decls.meta(impl_decl) else {
+        return Err(OwnershipError::InherentRequiresLocalHead {
+            impl_pkg: PackageId(0),
+            subject_head: type_head_key_of_term(&fcu.pool, subject),
+        });
+    };
+    let impl_pkg = impl_meta.pkg;
+
+    if is_builtin_impl_exempt_pkg(fcu, impl_pkg) && is_builtin_target_type(fcu, subject) {
+        return Ok(OwnershipResult::BuiltinExempt(impl_pkg));
+    }
+
+    match fcu.pool.view(subject) {
+        TermData::Nominal { decl, .. } => {
+            if fcu.decls.meta(decl).is_some_and(|m| m.pkg == impl_pkg) {
+                return Ok(OwnershipResult::LocalNominal(decl));
+            }
+        }
+        TermData::NormalForm {
+            head,
+            sort: semantic_pool::Sort::Type,
+            ..
+        } => {
+            if fcu.decls.meta(head).is_some_and(|m| m.pkg == impl_pkg) {
+                return Ok(OwnershipResult::LocalNormalForm(head));
+            }
+        }
+        _ => {}
+    }
+
+    Err(OwnershipError::InherentRequiresLocalHead {
+        impl_pkg,
+        subject_head: type_head_key_of_term(&fcu.pool, subject),
+    })
+}
+
+/// Check non-root module-subtree locality for anonymous `impl` blocks (`02-fcu-and-concurrency.md` §2.2.3).
+///
+/// Named `impl:name` blocks and builtin-exempt packages on builtin types bypass this check.
+pub fn check_anonymous_subtree_locality(
+    fcu: &Fcu,
+    impl_decl: DeclId,
+    trait_id: DeclId,
+    subject: TermId,
+) -> Result<(), OwnershipError> {
+    let Some(impl_meta) = fcu.decls.meta(impl_decl) else {
+        return Ok(());
+    };
+    if impl_meta.flags.contains(DeclFlags::NAMED_IMPL) {
+        return Ok(());
+    }
+    if is_builtin_impl_exempt_pkg(fcu, impl_meta.pkg) && is_builtin_target_type(fcu, subject) {
+        return Ok(());
+    }
+
+    // Check trait module subtree.
+    if let Some(trait_meta) = fcu.decls.meta(trait_id) {
+        if trait_meta.pkg == impl_meta.pkg
+            && is_in_module_subtree(fcu, impl_meta.module, trait_meta.module)
+        {
+            return Ok(());
+        }
+    }
+
+    // Check local subject nominal/normal-form module subtree.
+    let subject_decl = match fcu.pool.view(subject) {
+        TermData::Nominal { decl, .. } | TermData::NormalForm { head: decl, .. } => Some(decl),
+        TermData::TraitObject { interface, .. } => Some(interface),
+        _ => None,
+    };
+    if let Some(s_decl) = subject_decl {
+        if let Some(s_meta) = fcu.decls.meta(s_decl) {
+            if s_meta.pkg == impl_meta.pkg
+                && is_in_module_subtree(fcu, impl_meta.module, s_meta.module)
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    Err(OwnershipError::AnonymousImplOutsideSubtree { impl_decl })
+}
+
+fn is_in_module_subtree(fcu: &Fcu, candidate: ModuleId, anchor: ModuleId) -> bool {
+    if candidate == anchor {
+        return true;
+    }
+    if fcu.modules.is_pkg_root(anchor) {
+        // Any submodule walking up to `anchor` is inside the package root subtree.
+        let mut cur = Some(candidate);
+        for _ in 0..256 {
+            let Some(m) = cur else { break };
+            if m == anchor {
+                return true;
+            }
+            cur = fcu.modules.parent(m);
+        }
+        return false;
+    }
+    let mut cur = fcu.modules.parent(candidate);
+    for _ in 0..256 {
+        let Some(m) = cur else { break };
+        if m == anchor {
+            return true;
+        }
+        cur = fcu.modules.parent(m);
+    }
+    false
+}
+
+fn find_local_identity(
+    fcu: &Fcu,
+    root: TermId,
+    impl_pkg: PackageId,
+) -> Result<Option<OwnershipResult>, OwnershipError> {
+    let mut stack: SmallVec<[TermId; 16]> = SmallVec::new();
+    stack.push(root);
+    let mut steps = 0usize;
+
+    while let Some(term) = stack.pop() {
+        steps += 1;
+        if steps > 4096 {
+            break;
+        }
+        match fcu.pool.view(term) {
+            TermData::Bound { .. } | TermData::Rigid { .. } => {
+                return Err(OwnershipError::OpenBeforeLocalIdentity { impl_pkg });
+            }
+            TermData::Nominal { decl, args } => {
+                if fcu.decls.meta(decl).is_some_and(|m| m.pkg == impl_pkg) {
+                    return Ok(Some(OwnershipResult::LocalNominal(decl)));
+                }
+                for a in args.into_iter().rev() {
+                    stack.push(a);
+                }
+            }
+            TermData::TraitObject { interface, args } => {
+                if fcu.decls.meta(interface).is_some_and(|m| m.pkg == impl_pkg) {
+                    return Ok(Some(OwnershipResult::LocalNominal(interface)));
+                }
+                for a in args.into_iter().rev() {
+                    stack.push(a);
+                }
+            }
+            TermData::NormalForm {
+                head,
+                sort: semantic_pool::Sort::Type,
+                args,
+            } => {
+                if fcu.decls.meta(head).is_some_and(|m| m.pkg == impl_pkg) {
+                    return Ok(Some(OwnershipResult::LocalNormalForm(head)));
+                }
+                for a in args.into_iter().rev() {
+                    stack.push(a);
+                }
+            }
+            TermData::Optional(a)
+            | TermData::Pointer(a)
+            | TermData::Lift(a)
+            | TermData::ComptimeFunction(a)
+            | TermData::UnsafeFunction(a)
+            | TermData::PureFunction(a)
+            | TermData::NormalFormFunction { inner: a, .. } => stack.push(a),
+            TermData::Tuple(items) => {
+                for a in items.into_iter().rev() {
+                    stack.push(a);
+                }
+            }
+            TermData::Record(fields) => {
+                for (_, ty) in fields.into_iter().rev() {
+                    stack.push(ty);
+                }
+            }
+            TermData::Function { params, result } => {
+                stack.push(result);
+                for p in params.into_iter().rev() {
+                    stack.push(p.ty);
+                }
+            }
+            TermData::ErrorResult { errors, result } => {
+                stack.push(result);
+                for e in errors.into_iter().rev() {
+                    stack.push(e);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+// ── Pairwise Bucket & Blanket Coherence Checking ────────────────────────────
+
+/// Outcome of comparing two implementations `(impl_a, impl_b)` for coherence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairAssessment {
+    /// Different traits or non-overlapping phases (`Runtime` vs `Comptime`).
+    SeparateDomain,
+    /// Heads cannot unify under any valid substitution.
+    Disjoint,
+    /// Heads unify, and one has strictly higher Flurry structural precision (legal specialization).
+    OrderedSpecialization {
+        more_specific: DeclId,
+        less_specific: DeclId,
+        high_precision: u32,
+        low_precision: u32,
+    },
+    /// Heads unify at IDENTICAL structural precision (`COHERENCE_OVERLAP`!).
+    Overlap {
+        impl_a: DeclId,
+        impl_b: DeclId,
+        precision: u32,
+        witness: Option<TypeRef>,
+    },
+}
+
+/// Complete coherence report for a set of implementations (e.g. an `(Trait, Head)` bucket + blankets).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CoherenceReport {
+    pub assessments: Vec<(DeclId, DeclId, PairAssessment)>,
+    pub conflicts: Vec<CoherenceConflict>,
+}
+
+impl CoherenceReport {
+    #[inline]
+    pub fn is_coherent(&self) -> bool {
+        self.conflicts.is_empty()
+    }
+}
+
+/// Check ownership and pairwise overlap coherence across all `impl_decls` (already published in
+/// `fcu.decls.impls`).
+///
+/// Builtin-exempt packages are still strictly checked for duplicate / equal-precision overlap!
+pub fn check_bucket_coherence(
+    fcu: &Fcu,
+    tid: ThreadId,
+    impl_decls: &[DeclId],
+    ptc: &mut dyn PtcOracle,
+    budget: &mut Budget,
+) -> CoherenceReport {
+    let mut report = CoherenceReport::default();
+    let pool = &fcu.pool;
+
+    // 1. Validate ownership for each impl declaration.
+    for &decl in impl_decls {
+        let Some(hdr) = fcu.decls.impls.get(decl.0) else {
+            continue;
+        };
+        let clauses = decode_impl_clauses(pool, hdr.clauses);
+        if let Err(error) =
+            check_impl_ownership(fcu, decl, hdr.trait_decl, hdr.subject, &clauses.trait_args)
+        {
+            report.conflicts.push(CoherenceConflict::Ownership {
+                impl_decl: decl,
+                error,
+            });
+        }
+    }
+
+    // 2. Pairwise overlap & specialization precision assessment inside a unit-local BumpArena.
+    let bump = BumpArena::new();
+    let mut arena = InferenceArena::new(&bump);
+
+    for i in 0..impl_decls.len() {
+        let decl_a = impl_decls[i];
+        let Some(hdr_a) = fcu.decls.impls.get(decl_a.0) else {
+            continue;
+        };
+        let params_a = decode_param_decls(pool, hdr_a.type_params);
+        let clauses_a = decode_impl_clauses(pool, hdr_a.clauses);
+        let prec_a = match compute_structural_precision(pool, hdr_a.subject, budget) {
+            Ok(p) => p.depth,
+            Err(_) => {
+                report.conflicts.push(CoherenceConflict::BudgetExhausted);
+                return report;
+            }
+        };
+
+        for &decl_b in &impl_decls[(i + 1)..] {
+            if decl_a == decl_b {
+                continue;
+            }
+            let Some(hdr_b) = fcu.decls.impls.get(decl_b.0) else {
+                continue;
+            };
+            if hdr_a.trait_decl != hdr_b.trait_decl
+                || !QueryPhase::phases_overlap(hdr_a.phase, hdr_b.phase)
+            {
+                report
+                    .assessments
+                    .push((decl_a, decl_b, PairAssessment::SeparateDomain));
+                continue;
+            }
+
+            let params_b = decode_param_decls(pool, hdr_b.type_params);
+            let clauses_b = decode_impl_clauses(pool, hdr_b.clauses);
+            if clauses_a.trait_args.len() != clauses_b.trait_args.len() {
+                report
+                    .assessments
+                    .push((decl_a, decl_b, PairAssessment::Disjoint));
+                continue;
+            }
+
+            let prec_b = match compute_structural_precision(pool, hdr_b.subject, budget) {
+                Ok(p) => p.depth,
+                Err(_) => {
+                    report.conflicts.push(CoherenceConflict::BudgetExhausted);
+                    return report;
+                }
+            };
+
+            let cp = arena.checkpoint();
+            let mut metas_a: SmallVec<[InferTermId; 4]> = SmallVec::with_capacity(params_a.len());
+            for p in &params_a {
+                let m = arena.fresh_meta(p.sort, false);
+                metas_a.push(arena.meta_term(m));
+            }
+            let mut metas_b: SmallVec<[InferTermId; 4]> = SmallVec::with_capacity(params_b.len());
+            for p in &params_b {
+                let m = arena.fresh_meta(p.sort, false);
+                metas_b.push(arena.meta_term(m));
+            }
+
+            let subj_a = if metas_a.is_empty() {
+                arena.frozen(TypeRef::from_closed(hdr_a.subject))
+            } else {
+                arena.instantiate(hdr_a.subject, RuntimeEnvId::EMPTY, &metas_a)
+            };
+            let subj_b = if metas_b.is_empty() {
+                arena.frozen(TypeRef::from_closed(hdr_b.subject))
+            } else {
+                arena.instantiate(hdr_b.subject, RuntimeEnvId::EMPTY, &metas_b)
+            };
+
+            let mut unified = unify_with_ptc(
+                &mut arena,
+                pool,
+                tid,
+                subj_a,
+                subj_b,
+                ptc,
+                UnifyOptions::default(),
+                budget,
+            )
+            .is_ok();
+
+            if unified {
+                for (&ta, &tb) in clauses_a.trait_args.iter().zip(clauses_b.trait_args.iter()) {
+                    let ia = if metas_a.is_empty() {
+                        arena.frozen(TypeRef::from_closed(ta))
+                    } else {
+                        arena.instantiate(ta, RuntimeEnvId::EMPTY, &metas_a)
+                    };
+                    let ib = if metas_b.is_empty() {
+                        arena.frozen(TypeRef::from_closed(tb))
+                    } else {
+                        arena.instantiate(tb, RuntimeEnvId::EMPTY, &metas_b)
+                    };
+                    if unify_with_ptc(
+                        &mut arena,
+                        pool,
+                        tid,
+                        ia,
+                        ib,
+                        ptc,
+                        UnifyOptions::default(),
+                        budget,
+                    )
+                    .is_err()
+                    {
+                        unified = false;
+                        break;
+                    }
+                }
+            }
+
+            let witness = if unified {
+                freeze_type_ref(&arena, pool, tid, subj_a).ok()
+            } else {
+                None
+            };
+            arena.rollback(cp);
+
+            if !unified {
+                report
+                    .assessments
+                    .push((decl_a, decl_b, PairAssessment::Disjoint));
+            } else if prec_a > prec_b {
+                report.assessments.push((
+                    decl_a,
+                    decl_b,
+                    PairAssessment::OrderedSpecialization {
+                        more_specific: decl_a,
+                        less_specific: decl_b,
+                        high_precision: prec_a,
+                        low_precision: prec_b,
+                    },
+                ));
+            } else if prec_b > prec_a {
+                report.assessments.push((
+                    decl_a,
+                    decl_b,
+                    PairAssessment::OrderedSpecialization {
+                        more_specific: decl_b,
+                        less_specific: decl_a,
+                        high_precision: prec_b,
+                        low_precision: prec_a,
+                    },
+                ));
+            } else {
+                report.assessments.push((
+                    decl_a,
+                    decl_b,
+                    PairAssessment::Overlap {
+                        impl_a: decl_a,
+                        impl_b: decl_b,
+                        precision: prec_a,
+                        witness,
+                    },
+                ));
+                report.conflicts.push(CoherenceConflict::Overlap {
+                    code: COHERENCE_OVERLAP_CODE,
+                    trait_id: hdr_a.trait_decl,
+                    impl_a: decl_a,
+                    impl_b: decl_b,
+                    precision: prec_a,
+                    witness,
+                });
+            }
+        }
+    }
+
+    report
+}
+
+/// Helper to check whether two `TermId` heads overlap structurally in `pool`.
+pub fn heads_overlap(
+    pool: &SemanticPool,
+    tid: ThreadId,
+    params_a: &[crate::codec::ParamDecl],
+    head_a: TermId,
+    params_b: &[crate::codec::ParamDecl],
+    head_b: TermId,
+    ptc: &mut dyn PtcOracle,
+    budget: &mut Budget,
+) -> bool {
+    let bump = BumpArena::new();
+    let mut arena = InferenceArena::new(&bump);
+    let ma: SmallVec<[InferTermId; 4]> = params_a
+        .iter()
+        .map(|p| {
+            let m = arena.fresh_meta(p.sort, false);
+            arena.meta_term(m)
+        })
+        .collect();
+    let mb: SmallVec<[InferTermId; 4]> = params_b
+        .iter()
+        .map(|p| {
+            let m = arena.fresh_meta(p.sort, false);
+            arena.meta_term(m)
+        })
+        .collect();
+    let ta = if ma.is_empty() {
+        arena.frozen(TypeRef::from_closed(head_a))
+    } else {
+        arena.instantiate(head_a, RuntimeEnvId::EMPTY, &ma)
+    };
+    let tb = if mb.is_empty() {
+        arena.frozen(TypeRef::from_closed(head_b))
+    } else {
+        arena.instantiate(head_b, RuntimeEnvId::EMPTY, &mb)
+    };
+    unify_with_ptc(
+        &mut arena,
+        pool,
+        tid,
+        ta,
+        tb,
+        ptc,
+        UnifyOptions::default(),
+        budget,
+    )
+    .is_ok()
+}

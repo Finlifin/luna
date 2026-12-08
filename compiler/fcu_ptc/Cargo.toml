@@ -1,0 +1,12 @@
+[package]
+name = "fcu_ptc"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bitflags = "2.9.4"
+comptime_runtime = { path = "../comptime_runtime" }
+fcu = { path = "../fcu" }
+rustc-hash = "1.1.0"
+semantic_pool = { path = "../semantic_pool" }
+smallvec = "1.15.1"

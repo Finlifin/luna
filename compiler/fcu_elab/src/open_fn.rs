@@ -1,0 +1,330 @@
+//! Hole-canonical `OpenInstanceKey` specialization & single-flight instantiation
+//! (`01-semantic-pool.md` §5.2, `02-fcu-and-concurrency.md` §2.2.4, `AGENTS.md` §5).
+//!
+//! Guarantees:
+//! - Call sites with distinct local runtime dependencies (`arena_a`, `arena_b`) alpha-canonicalize
+//!   both to `Hole(0, Runtime)` and share ONE content-addressed `OpenInstanceId` (>90% hit rate),
+//!   while preserving full `TypeRef { core, env }` distinction at each call site!
+//! - `DefaultAllocator.default` (`RuntimeGlobal(DEFAULT_ALLOC)`) is preserved VERBATIM (never
+//!   abstracted into a `Hole`), enabling `is_default_allocator(allocator) == true` and
+//!   `DecideAllocErr(allocator) == []` (zero-`AllocErr` paradigm).
+
+use std::sync::Arc;
+
+use body_ir::{ContractBoundary, FunctionPhase, SafetyLevel};
+use fcu::{
+    AnalUnit, BodyIrHandle, DeclId, ElabError, ElabResult, Fcu, GlobalRuntimeOrigin,
+    OpenInstanceId, OptSymId, PerThread, RuntimeEnvId, Sort, TermId, ThreadId, TypeRef,
+};
+use semantic_pool::{
+    CanonicalizedOpenInstance, OpenInstanceCanonicalizer, RuntimeAtom, TermData, TermKey,
+    subst_term,
+};
+use smallvec::SmallVec;
+
+use crate::executor::FcuElabExecutor;
+use crate::exprs::elaborate_body_in_unit;
+use crate::hir_repr::OwnedItemKind;
+use crate::unit_elab::UnitElab;
+
+/// Canonicalize an open-function or runtime-dependent call site into a content-addressed
+/// [`OpenInstanceId`] and call-site [`RuntimeEnvId`].
+///
+/// Distinct call-site allocators (`arena_a` vs `arena_b`) canonicalize to identical
+/// `OpenInstanceKey`s (`Hole(0, Runtime)`) and share a single `OpenInstanceId`, whereas
+/// `DefaultAllocator.default` stays `RuntimeGlobal` for zero-`AllocErr` specialization.
+pub fn canonicalize_and_intern_open_instance(
+    pt: &PerThread<'_>,
+    owner: DeclId,
+    decl_inputs: &[TypeRef],
+    ordinary_inputs: &[Option<TypeRef>],
+    signature: TypeRef,
+    domain_of: impl FnMut(RuntimeAtom) -> TypeRef,
+) -> (OpenInstanceId, CanonicalizedOpenInstance) {
+    let canon = OpenInstanceCanonicalizer::new(&pt.fcu.pool, pt.tid).canonicalize(
+        owner,
+        decl_inputs,
+        ordinary_inputs,
+        signature,
+        domain_of,
+    );
+    let id = pt
+        .fcu
+        .open_instances
+        .get_or_intern_in(&pt.fcu.pool, canon.key);
+    (id, canon)
+}
+
+/// Demand single-flight elaboration of an open-function specialization and return its `BodyIrHandle`.
+pub fn ensure_open_instance_for_call(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    owner: DeclId,
+    decl_inputs: &[TypeRef],
+    ordinary_inputs: &[Option<TypeRef>],
+    signature: TypeRef,
+    domain_of: impl FnMut(RuntimeAtom) -> TypeRef,
+) -> ElabResult<(OpenInstanceId, CanonicalizedOpenInstance, BodyIrHandle)> {
+    let (inst_id, canon) = canonicalize_and_intern_open_instance(
+        pt,
+        owner,
+        decl_inputs,
+        ordinary_inputs,
+        signature,
+        domain_of,
+    );
+    let handle = pt.ensure_open_instance(inst_id, exec)?;
+    Ok((inst_id, canon, handle))
+}
+
+/// Returns `true` iff `term` is the canonical global `std.mem.DefaultAllocator.default` singleton
+/// (`Id<allocator> == Id<DefaultAllocator.default>`).
+pub fn is_default_allocator_term(fcu: &Fcu, term: TermId) -> bool {
+    match fcu.pool.view(term) {
+        TermData::RuntimeGlobal(gid) => {
+            fcu.runtime_origins.origin(gid) == Some(GlobalRuntimeOrigin::DefaultAllocator)
+        }
+        _ => false,
+    }
+}
+
+/// Apply Flurry's `DecideAllocErr(allocator)` contract (`AGENTS.md` §5):
+/// - If `allocator` is `DefaultAllocator.default`: eliminates `AllocErr` (`![] result` => `result`).
+/// - Otherwise (custom allocator / `Hole(_, Runtime)`): preserves `![AllocErr]` alongside any
+///   existing domain error row in `result_ty`.
+pub fn apply_decide_alloc_err(
+    fcu: &Fcu,
+    tid: ThreadId,
+    allocator_term: TermId,
+    alloc_err_ty: TermId,
+    result_ty: TermId,
+) -> TermId {
+    if is_default_allocator_term(fcu, allocator_term) {
+        // Default allocator eliminates `AllocErr` (OOM aborts via `runtime_abort()`).
+        result_ty
+    } else {
+        // Custom allocator preserves `AllocErr` (SemanticPool flattens & deduplicates nested rows).
+        fcu.pool.intern_term(
+            tid,
+            &TermKey::ErrorResult {
+                errors: &[alloc_err_ty],
+                result: result_ty,
+            },
+        )
+    }
+}
+
+/// Construct a canonical `TypeRef` referencing a local runtime object (`arena`) as `Hole(0)`
+/// in `core` and `[RuntimeAtom::local(owner_unit, local_idx)]` in `env`.
+///
+/// Two containers with different local allocators (`arena_a` vs `arena_b`) share the exact
+/// same `core: TermId` while having distinct `env: RuntimeEnvId` (`ty_a != ty_b`)!
+pub fn make_runtime_dependent_type_ref(
+    fcu: &Fcu,
+    tid: ThreadId,
+    nominal_decl: DeclId,
+    type_args_before_alloc: &[TermId],
+    allocator_atom: RuntimeAtom,
+) -> TypeRef {
+    let pool = &fcu.pool;
+    match allocator_atom.as_entry() {
+        semantic_pool::RuntimeAtomKind::Global(gid) => {
+            // Global singletons (e.g. `DefaultAllocator.default`) embed directly into `core`
+            // with `env = RuntimeEnvId::EMPTY` (zero overhead!).
+            let gterm = pool.intern_term(tid, &TermKey::RuntimeGlobal(gid));
+            let mut args: SmallVec<[TermId; 8]> = SmallVec::from_slice(type_args_before_alloc);
+            args.push(gterm);
+            let core = pool.intern_term(
+                tid,
+                &TermKey::Nominal {
+                    decl: nominal_decl,
+                    args: &args,
+                },
+            );
+            TypeRef::from_closed(core)
+        }
+        _ => {
+            let hole = pool.intern_term(
+                tid,
+                &TermKey::Hole {
+                    index: 0,
+                    sort: Sort::Runtime,
+                },
+            );
+            let mut args: SmallVec<[TermId; 8]> = SmallVec::from_slice(type_args_before_alloc);
+            args.push(hole);
+            let core = pool.intern_term(
+                tid,
+                &TermKey::Nominal {
+                    decl: nominal_decl,
+                    args: &args,
+                },
+            );
+            let env = pool.intern_env(tid, &[allocator_atom]);
+            TypeRef::new(core, env)
+        }
+    }
+}
+
+/// Elaborate `AnalUnit::OpenInstance(inst_id)` once under single-flight semantics, producing
+/// a canonical specialized [`body_ir::BodyIr`] stored in `Fcu::body_store`.
+pub fn elaborate_open_instance(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    inst_id: OpenInstanceId,
+) -> ElabResult<u32> {
+    if let Some(existing) = exec.open_instance_body(inst_id) {
+        return Ok(existing.0);
+    }
+
+    let unit = AnalUnit::open_instance(inst_id);
+    let Some(key) = pt.fcu.open_instances.key(inst_id).copied() else {
+        return Err(ElabError::MissingData(unit));
+    };
+
+    let owner = key.owner;
+    let Some((file, item)) = exec.load_decl_hir(pt.fcu, owner) else {
+        return Err(ElabError::MissingData(unit));
+    };
+
+    let meta = pt.fcu.decls.meta(owner).copied();
+    let pkg = meta.map_or(file.pkg, |m| m.pkg);
+    let file_id = meta.map_or(file.file_id, |m| m.file);
+    let module = meta.map_or(file.module, |m| m.module);
+    let boundary = meta.map_or(ContractBoundary::Private, |m| match m.boundary {
+        fcu::ContractBoundary::Private => ContractBoundary::Private,
+        fcu::ContractBoundary::Public => ContractBoundary::Public,
+        fcu::ContractBoundary::CaseDef => ContractBoundary::CaseDef,
+        fcu::ContractBoundary::TraitMethod => ContractBoundary::TraitMethod,
+    });
+
+    let (fn_sig, body_id) = match &item.kind {
+        OwnedItemKind::Fn(sig, b) | OwnedItemKind::Case(sig, b) => (sig, *b),
+        _ => return Err(ElabError::MissingData(unit)),
+    };
+
+    let phase = if fn_sig.modifiers.is_comptime {
+        FunctionPhase::Comptime
+    } else {
+        FunctionPhase::Runtime
+    };
+    let safety = if fn_sig.modifiers.is_unsafe {
+        SafetyLevel::Unsafe
+    } else if fn_sig.modifiers.is_spec {
+        SafetyLevel::Spec
+    } else if fn_sig.modifiers.is_verified {
+        SafetyLevel::Verified
+    } else {
+        SafetyLevel::Safe
+    };
+
+    let decl_inputs = pt.fcu.pool.term_slice(key.decl_inputs);
+    let hole_domains = pt.fcu.pool.term_slice(key.hole_domains);
+
+    let inf_bump = semantic_pool::BumpArena::new();
+    let mut elab = UnitElab::new(
+        pt,
+        &inf_bump,
+        unit,
+        owner,
+        pkg,
+        file_id,
+        module,
+        phase,
+        safety,
+        boundary,
+        UnitElab::to_range(item.span),
+    );
+
+    // Bind clause parameters from the canonicalized `decl_inputs`.
+    for (idx, cp) in fn_sig.clause_params.iter().enumerate() {
+        let bound_term = decl_inputs.get(idx).copied().unwrap_or(TermId::ANY_TYPE);
+        let sym = elab.intern_sym(&cp.name);
+        elab.clause_scope
+            .push((sym, cp.def_id, bound_term, TermId::TYPE));
+    }
+
+    // Extract canonical signature parameter/return types from `key.signature` (already Hole-canonical!).
+    let (sig_params, sig_ret) = extract_fn_sig_parts(elab.pool(), key.signature);
+    elab.expected_return_ty = Some(TypeRef::from_closed(sig_ret));
+
+    // Allocate explicit function parameters first (matching BodyIr convention `[0..param_count)`).
+    if !body_id.is_none() {
+        let owned_body = file.body(body_id);
+        for (i, bp) in owned_body.params.iter().enumerate() {
+            let pty = sig_params.get(i).copied().unwrap_or(TermId::ANY_TYPE);
+            let pty_subst = if decl_inputs.is_empty() {
+                pty
+            } else {
+                subst_term(elab.pool(), elab.tid(), pty, 0, &decl_inputs)
+            };
+            let name_sym = elab.intern_sym(&bp.name);
+            let _ = elab.alloc_param(
+                TypeRef::from_closed(pty_subst),
+                false,
+                bp.local_id,
+                OptSymId::some(name_sym),
+            );
+        }
+    }
+
+    // Allocate canonical runtime env parameters `[param_count..param_count + hole_domains.len())`
+    // for each abstracted `Hole(i, Runtime)`!
+    for (hole_idx, &dom_ty) in hole_domains.iter().enumerate() {
+        let stripped_ty = match elab.pool().view(dom_ty) {
+            TermData::Lift(inner) => inner,
+            _ => dom_ty,
+        };
+        let name_sym = elab.intern_sym(&format!("env_hole_{hole_idx}"));
+        let atom = RuntimeAtom::bound(0, hole_idx as u32);
+        let _ = elab.alloc_env_param(
+            owner,
+            hole_idx as u32,
+            TypeRef::from_closed(stripped_ty),
+            crate::locals::NO_HIR_LOCAL,
+            OptSymId::some(name_sym),
+            atom,
+        );
+    }
+
+    // Elaborate the body directly into flat SoA `BodyIr`!
+    let root_expr = if !body_id.is_none() {
+        elaborate_body_in_unit(exec, &mut elab, &file, body_id)?
+    } else {
+        elab.emit_void_unit(item.span)
+    };
+
+    elab.flush_warnings();
+    let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
+    let body_ir = Arc::new(elab.body.finish(root_expr));
+    let handle = elab.pt.fcu.body_store.insert(body_ir);
+    exec.record_open_instance_body(inst_id, handle);
+
+    Ok(handle.0)
+}
+
+fn extract_fn_sig_parts(
+    pool: &semantic_pool::SemanticPool,
+    sig: TermId,
+) -> (SmallVec<[TermId; 8]>, TermId) {
+    let mut cur = sig;
+    loop {
+        match pool.view(cur) {
+            TermData::PureFunction(inner)
+            | TermData::UnsafeFunction(inner)
+            | TermData::ComptimeFunction(inner)
+            | TermData::NormalFormFunction { inner, .. } => cur = inner,
+            TermData::Function { params, result } => {
+                let ps = params.iter().map(|p| p.ty).collect();
+                return (ps, result);
+            }
+            _ => return (SmallVec::new(), cur),
+        }
+    }
+}
+
+/// Helper: check whether a `TypeRef` contains any non-empty runtime environment.
+#[inline]
+pub const fn has_local_runtime_env(tr: TypeRef) -> bool {
+    tr.env.0 != RuntimeEnvId::EMPTY.0
+}

@@ -1,0 +1,2088 @@
+//! Comprehensive integration & semantic tests for `fcu_tyres`:
+//! 1. Bidirectional sibling-argument lambda inference (`apply_first(|item| item + 1, 41i32)`)
+//!    preserving source evaluation order `[0, 1]`.
+//! 2. Rigid-parameter rejection (and PTC premise override via `fcu_ptc::LocalPtcStack`),
+//!    `NormalForm` head non-unfolding (`Identity<i32> != i32`), and `InferenceCheckpoint`
+//!    speculative rollback leaving zero leaked bindings.
+//! 3. `FrozenImplIndex` O(1) SwissTable selection, blanket fallback, uniform-depth precision
+//!    specialization (`Sample<i32>` > `Sample<T>`, while `Sample<?M>` stays `Pending`),
+//!    and equal-precision ambiguity rejection (`COHERENCE_OVERLAP` on `Pair<T, T>` vs `Pair<A, B>`).
+//! 4. Builtin-package impl exemption (`PackageFlags::BUILTIN_IMPL_EXEMPT`) vs user-package orphan
+//!    rejection, plus non-exempt duplicate overlap rejection in builtin packages.
+//! 5. Two-phase protocol trait (`^attrs.comptime_phase`) comptime/runtime selection & missing-phase
+//!    detection, plus `pure comptime trait` cross-source priority in comptime context.
+//! 6. `LocalImplOverlay`, `MountedNamedImpls`, and `DepGraph` `Dependee::ImplSet` / `BlanketImplSet`
+//!    / `InherentSet` / `TraitAssoc` edge recording on `PerThread`.
+//! 7. Runtime-dependent `quote .allocator` default (`DefaultAllocator.default` -> `RuntimeGlobal(0)`)
+//!    vs custom `arena_ref` (`TypeRef { core: Hole(0), env: [Local(..)] }`), `TypeRef` env
+//!    preservation, distinct runtime identity rejection, and `freeze_type_ref` rejecting metas.
+//! 8. Associated type projection (`Self.Item` via `pt.ensure_trait_assoc(...)`), recursive
+//!    normalization, rigid residuals, and `dyn Trait<args>` object-safety & vtable dispatch.
+
+use fcu::{
+    AnalUnit, AssociatedRecipeData, BodyIrHandle, ContractBoundary, DeclAttrBits, DeclFlags,
+    DeclId, DeclKind, DeclMeta, DeclSigData, Dependee, ElabResult, ExtraSlice, Fcu, FileId,
+    GlobalRuntimeId, GlobalRuntimeOrigin, ImplHeaderData, ImplPhase, ModuleId, OptDeclId, OptSymId,
+    OptTermId, PackageEntry, PackageFlags, PackageId, PerThread, SafetyLevel, StableDefHash128,
+    ThreadId, TraitHeaderData, TypeHeadKey, UnitExecutor,
+};
+use fcu_ptc::{FcuPtcWorld, LocalPtcStack};
+use fcu_tyres::*;
+use semantic_pool::{
+    BumpArena, InferenceArena, InferenceError, ParamSpec, RuntimeAtom, RuntimeEnvId, Sort, TermId,
+    TermKey, TypeRef,
+};
+use smallvec::SmallVec;
+
+// ── Test Fixture Helpers ────────────────────────────────────────────────────
+
+fn add_pkg(fcu: &Fcu, name: &str, flags: PackageFlags) -> (PackageId, ModuleId) {
+    let tid = ThreadId::MAIN;
+    let name_sym = fcu.pool.intern_sym(tid, name);
+    let pkg_id = fcu.packages.push_package(PackageEntry {
+        id: PackageId(0),
+        name: name_sym,
+        semantic_id: fcu.packages.len() as u64 + 1,
+        flags,
+        merkle_key: [0u8; 32],
+        root_module: ModuleId(0),
+        tests: Box::new([]),
+        mounted_flimg: None,
+    });
+    let root_mod = fcu.modules.add_module(pkg_id, None, true, name_sym);
+    (pkg_id, root_mod)
+}
+
+fn add_decl(
+    fcu: &Fcu,
+    pkg: PackageId,
+    module: ModuleId,
+    kind: DeclKind,
+    flags: DeclFlags,
+    name: &str,
+) -> DeclId {
+    let sym = fcu.pool.intern_sym(ThreadId::MAIN, name);
+    fcu.decls.alloc_static_decl(DeclMeta {
+        pkg,
+        kind,
+        boundary: ContractBoundary::Public,
+        file: FileId(0),
+        module,
+        flags,
+        hir_item: 0,
+        name: sym,
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128::ZERO,
+    })
+}
+
+fn empty_sig(sig: TermId, attrs: DeclAttrBits) -> DeclSigData {
+    DeclSigData {
+        sig,
+        type_params: ExtraSlice::EMPTY,
+        normal_params: ExtraSlice::EMPTY,
+        param_domains: ExtraSlice::EMPTY,
+        capabilities: ExtraSlice::EMPTY,
+        requirements: ExtraSlice::EMPTY,
+        result_guarantees: ExtraSlice::EMPTY,
+        defaults: ExtraSlice::EMPTY,
+        lexical_plan_id: 0,
+        safety_level: SafetyLevel::Safe,
+        attrs,
+    }
+}
+
+// ── Test 1: Bidirectional Sibling-Arg Lambda Inference (`apply_first`) ──────
+
+#[test]
+fn bidirectional_sibling_arg_lambda_inference_preserves_source_eval_order() {
+    let fcu = Fcu::new(1);
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let tid = pt.tid;
+    let pool = &pt.fcu.pool;
+
+    // Signature: `fn apply_first(function: fn(T) -> U, value: T) -> U where T, U`
+    // Outer clause frame (depth 0): 0 = T, 1 = U.
+    // Inside `TermKey::Function`, outer frame is at depth 1!
+    let bound_t_outer = pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+    let bound_u_outer = pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 1,
+            sort: Sort::Type,
+        },
+    );
+    let bound_t_in_fn = pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 1,
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+    let bound_u_in_fn = pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 1,
+            index: 1,
+            sort: Sort::Type,
+        },
+    );
+    let fn_t_to_u = pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &[ParamSpec {
+                ty: bound_t_in_fn,
+                sort: Sort::Type,
+            }],
+            result: bound_u_in_fn,
+        },
+    );
+
+    let sym_t = pool.intern_sym(tid, "T");
+    let sym_u = pool.intern_sym(tid, "U");
+    let sym_func = pool.intern_sym(tid, "function");
+    let sym_val = pool.intern_sym(tid, "value");
+
+    let scheme = CallScheme {
+        callee_decl: None,
+        clause_params: vec![
+            ClauseParamSpec {
+                name: sym_t,
+                sort: Sort::Type,
+                domain: TermId::TYPE,
+                kind: ClauseParamKind::Required,
+            },
+            ClauseParamSpec {
+                name: sym_u,
+                sort: Sort::Type,
+                domain: TermId::TYPE,
+                kind: ClauseParamKind::Required,
+            },
+        ],
+        value_params: vec![
+            CallParamSpec {
+                name: sym_func,
+                ty_template: fn_t_to_u,
+                sort: Sort::Type,
+                role: ParamRole::Positional,
+            },
+            CallParamSpec {
+                name: sym_val,
+                ty_template: bound_t_outer,
+                sort: Sort::Type,
+                role: ParamRole::Positional,
+            },
+        ],
+        return_ty_template: bound_u_outer,
+        requirements: vec![],
+        phase: QueryPhase::Runtime,
+    };
+
+    // Call: `apply_first(|item| item + 1, 41i32)`
+    let args = vec![
+        CallArg {
+            source_index: 0,
+            passing: ArgPassing::Positional,
+            kind: CallArgKind::DeferredLambda {
+                arity: 1,
+                param_annotations: SmallVec::from_elem(None, 1),
+                return_annotation: None,
+            },
+        },
+        CallArg {
+            source_index: 1,
+            passing: ArgPassing::Positional,
+            kind: CallArgKind::KnownType(TypeRef::from_closed(TermId::I32)),
+        },
+    ];
+
+    let bump = BumpArena::new();
+    let mut arena = InferenceArena::new(&bump);
+    let overlay = LocalImplOverlay::new();
+    let named = MountedNamedImpls::new();
+    let qctx = ImplQueryContext::new(&overlay, &named);
+    let caps = CapabilityEnv::new();
+    let mut ptc = NoPtcOracle;
+    let mut budget = Budget::default();
+
+    let mut observed_lambda_param = None;
+    let mut checker = FnLambdaChecker(
+        |src_idx: usize, param_tys: &[Option<TypeRef>], _ret_hint: Option<TypeRef>| {
+            assert_eq!(src_idx, 0);
+            // Later sibling `41i32` MUST have supplied `item: i32` before checking `|item| item + 1`!
+            let item_ty =
+                param_tys[0].expect("lambda param `item` must receive i32 from sibling arg");
+            observed_lambda_param = Some(item_ty);
+            // `item + 1` on `i32` yields `i32` (determines U := i32!).
+            Ok(item_ty)
+        },
+    );
+
+    let resolved = infer_call::<fn(&mut PerThread<'_>, AnalUnit) -> ElabResult<u32>>(
+        &mut pt,
+        None,
+        &mut arena,
+        &qctx,
+        &caps,
+        &scheme,
+        &[],
+        &args,
+        None,
+        &mut checker,
+        &mut ptc,
+        &mut budget,
+    )
+    .expect("bidirectional sibling-arg lambda call should resolve cleanly");
+
+    assert_eq!(
+        observed_lambda_param,
+        Some(TypeRef::from_closed(TermId::I32))
+    );
+    assert_eq!(
+        resolved.clause_args,
+        vec![
+            TypeRef::from_closed(TermId::I32),
+            TypeRef::from_closed(TermId::I32)
+        ]
+    );
+    assert_eq!(resolved.return_type, TypeRef::from_closed(TermId::I32));
+    // Runtime evaluation plan MUST preserve exact source order `[0, 1]`, NOT check order!
+    assert_eq!(
+        resolved.routing.eval_order,
+        vec![
+            EvalPlanStep {
+                source_index: 0,
+                target_param: 0,
+            },
+            EvalPlanStep {
+                source_index: 1,
+                target_param: 1,
+            },
+        ]
+    );
+}
+
+// ── Test 2: Rigid-Param Rejection, NormalForm Non-Unfolding & Checkpoint Rollback ─
+
+#[test]
+fn rigid_param_rejection_normal_form_non_unfolding_and_checkpoint_rollback() {
+    let fcu = Fcu::new(1);
+    let (pkg, root_mod) = add_pkg(&fcu, "app", PackageFlags::IS_PRIMARY);
+    let tid = ThreadId::MAIN;
+    let pool = &fcu.pool;
+
+    let rigid_t_decl = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::TypeAlias,
+        DeclFlags::empty(),
+        "T",
+    );
+    let rigid_u_decl = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::TypeAlias,
+        DeclFlags::empty(),
+        "U",
+    );
+    let id_nf_decl = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::NormalFormHead,
+        DeclFlags::empty(),
+        "Identity",
+    );
+
+    let rigid_t = pool.intern_term(
+        tid,
+        &TermKey::Rigid {
+            decl: rigid_t_decl,
+            sort: Sort::Type,
+        },
+    );
+    let rigid_u = pool.intern_term(
+        tid,
+        &TermKey::Rigid {
+            decl: rigid_u_decl,
+            sort: Sort::Type,
+        },
+    );
+    let identity_i32 = pool.intern_term(
+        tid,
+        &TermKey::NormalForm {
+            head: id_nf_decl,
+            sort: Sort::Type,
+            args: &[TermId::I32],
+        },
+    );
+
+    let bump = BumpArena::new();
+    let mut arena = InferenceArena::new(&bump);
+    let mut budget = Budget::default();
+
+    // 1. Rigid `T` MUST NOT unify with `i32` or another rigid `U` without a PTC premise!
+    let t_inf = arena.frozen(TypeRef::from_closed(rigid_t));
+    let u_inf = arena.frozen(TypeRef::from_closed(rigid_u));
+    let i32_inf = arena.frozen(TypeRef::from_closed(TermId::I32));
+    assert!(matches!(
+        unify(&mut arena, pool, tid, t_inf, i32_inf, &mut budget),
+        Err(UnifyError::RigidMismatch { rigid, .. }) if rigid == rigid_t_decl
+    ));
+    assert!(matches!(
+        unify(&mut arena, pool, tid, t_inf, u_inf, &mut budget),
+        Err(UnifyError::RigidMismatch { .. })
+    ));
+
+    // 2. With `fcu_ptc::LocalPtcStack` assuming `TypeEq(T, i32)`, PTC fallback proves equality!
+    let mut ptc_stack = LocalPtcStack::new();
+    ptc_stack.assume_type_eq(
+        TypeRef::from_closed(rigid_t),
+        TypeRef::from_closed(TermId::I32),
+    );
+    let mut ptc_world = FcuPtcWorld::new(&fcu);
+    let mut adapter = FcuPtcAdapter::with_fcu_world(&ptc_stack, &mut ptc_world, tid);
+    assert!(
+        unify_with_ptc(
+            &mut arena,
+            pool,
+            tid,
+            t_inf,
+            i32_inf,
+            &mut adapter,
+            UnifyOptions::default(),
+            &mut budget,
+        )
+        .is_ok()
+    );
+
+    // 3. NormalForm heads NEVER unfold: `Identity<i32> != i32`!
+    let id_inf = arena.frozen(TypeRef::from_closed(identity_i32));
+    assert!(matches!(
+        unify(&mut arena, pool, tid, id_inf, i32_inf, &mut budget),
+        Err(UnifyError::NormalFormMismatch { .. })
+    ));
+
+    // 4. Speculative `InferenceCheckpoint` rollback leaves ZERO leaked meta bindings!
+    let m1 = arena.fresh_meta(Sort::Type, false);
+    let m2 = arena.fresh_meta(Sort::Type, false);
+    let m1_t = arena.meta_term(m1);
+    let m2_t = arena.meta_term(m2);
+    let bool_inf = arena.frozen(TypeRef::from_closed(TermId::BOOL));
+
+    let cp = arena.checkpoint();
+    unify(&mut arena, pool, tid, m1_t, i32_inf, &mut budget).unwrap();
+    unify(&mut arena, pool, tid, m2_t, bool_inf, &mut budget).unwrap();
+    assert_eq!(
+        freeze_type_ref(&arena, pool, tid, m1_t).unwrap(),
+        TypeRef::from_closed(TermId::I32)
+    );
+    // Failed nested unification rolls back atomically too.
+    assert!(unify(&mut arena, pool, tid, m1_t, bool_inf, &mut budget).is_err());
+    // Now roll back the outer speculative trial completely!
+    arena.rollback(cp);
+    assert_eq!(arena.assigned(m1), None);
+    assert_eq!(arena.assigned(m2), None);
+    assert_eq!(
+        freeze_type_ref(&arena, pool, tid, m1_t),
+        Err(InferenceError::Unresolved(m1))
+    );
+}
+
+// ── Test 3: `FrozenImplIndex` SwissTable, Blanket, Specialization & Ambiguity ─
+
+#[test]
+fn frozen_impl_index_specialization_pending_blanket_and_coherence_overlap() {
+    let fcu = Fcu::new(1);
+    let (pkg, root_mod) = add_pkg(&fcu, "app", PackageFlags::IS_PRIMARY);
+    let tid = ThreadId::MAIN;
+    let pool = &fcu.pool;
+
+    let trait_describe = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "Describe",
+    );
+    let struct_sample = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "Sample",
+    );
+    let struct_pair = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "Pair",
+    );
+
+    let bound_0 = pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+    let bound_1 = pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 1,
+            sort: Sort::Type,
+        },
+    );
+
+    // `impl Describe for Sample<T>` (precision 1)
+    let sample_t = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: struct_sample,
+            args: &[bound_0],
+        },
+    );
+    let impl_sample_t = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_sample_t",
+    );
+    fcu.decls.impls.publish(
+        impl_sample_t.0,
+        ImplHeaderData {
+            trait_decl: trait_describe,
+            subject: sample_t,
+            type_params: encode_param_decls(pool, tid, &[ParamDecl::ty()]),
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+
+    // `impl Describe for Sample<i32>` (precision 2 — more specific!)
+    let sample_i32 = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: struct_sample,
+            args: &[TermId::I32],
+        },
+    );
+    let impl_sample_i32 = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_sample_i32",
+    );
+    fcu.decls.impls.publish(
+        impl_sample_i32.0,
+        ImplHeaderData {
+            trait_decl: trait_describe,
+            subject: sample_i32,
+            type_params: ExtraSlice::EMPTY,
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+
+    // Blanket `impl Describe for T` (precision 0)
+    let impl_blanket = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_blanket",
+    );
+    fcu.decls.impls.publish(
+        impl_blanket.0,
+        ImplHeaderData {
+            trait_decl: trait_describe,
+            subject: bound_0,
+            type_params: encode_param_decls(pool, tid, &[ParamDecl::ty()]),
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+
+    // Publish into `FrozenImplIndex` and freeze into O(1) SwissTable!
+    let sample_head = TypeHeadKey::nominal(struct_sample);
+    fcu.impl_index.publish_bucket(
+        trait_describe,
+        sample_head,
+        vec![impl_sample_t, impl_sample_i32],
+    );
+    fcu.impl_index
+        .publish_blankets(trait_describe, vec![impl_blanket]);
+    fcu.impl_index.freeze();
+
+    // Coherence check on `[impl_sample_t, impl_sample_i32, impl_blanket]` MUST be coherent (ordered precision 2 > 1 > 0)!
+    let mut no_ptc = NoPtcOracle;
+    let mut budget = Budget::default();
+    let coh = check_bucket_coherence(
+        &fcu,
+        tid,
+        &[impl_sample_t, impl_sample_i32, impl_blanket],
+        &mut no_ptc,
+        &mut budget,
+    );
+    assert!(
+        coh.is_coherent(),
+        "ordered specialization should be coherent: {:?}",
+        coh.conflicts
+    );
+
+    let mut pt = fcu.per_thread(tid);
+    let bump = BumpArena::new();
+    let mut arena = InferenceArena::new(&bump);
+    let overlay = LocalImplOverlay::new();
+    let named = MountedNamedImpls::new();
+    let qctx = ImplQueryContext::new(&overlay, &named);
+    let caps = CapabilityEnv::new();
+
+    // 1. `Sample<i32>` -> selects specialized `impl_sample_i32` (precision 2)!
+    let q_i32 = arena.frozen(TypeRef::from_closed(sample_i32));
+    match select_impl(
+        &mut pt,
+        &mut arena,
+        &qctx,
+        &caps,
+        trait_describe,
+        q_i32,
+        &[],
+        QueryPhase::Runtime,
+        &mut no_ptc,
+        &mut budget,
+    ) {
+        ImplSelection::Selected(s) => {
+            assert_eq!(s.impl_decl, impl_sample_i32);
+            assert_eq!(s.precision, 2);
+            assert_eq!(s.source, ImplSource::FrozenIndex);
+        }
+        other => panic!("expected impl_sample_i32, got {other:?}"),
+    }
+
+    // 2. `Sample<bool>` -> `impl_sample_i32` excluded, selects `impl_sample_t` (precision 1)!
+    let sample_bool = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: struct_sample,
+            args: &[TermId::BOOL],
+        },
+    );
+    let q_bool = arena.frozen(TypeRef::from_closed(sample_bool));
+    match select_impl(
+        &mut pt,
+        &mut arena,
+        &qctx,
+        &caps,
+        trait_describe,
+        q_bool,
+        &[],
+        QueryPhase::Runtime,
+        &mut no_ptc,
+        &mut budget,
+    ) {
+        ImplSelection::Selected(s) => {
+            assert_eq!(s.impl_decl, impl_sample_t);
+            assert_eq!(s.precision, 1);
+            assert_eq!(
+                s.subst_args.as_slice(),
+                &[TypeRef::from_closed(TermId::BOOL)]
+            );
+        }
+        other => panic!("expected impl_sample_t, got {other:?}"),
+    }
+
+    // 3. `Sample<?M>` -> MUST return `Pending` (MUST NOT commit broader `Sample<T>` while `Sample<i32>` is pending)!
+    let meta_m = arena.fresh_meta(Sort::Type, false);
+    let meta_m_term = arena.meta_term(meta_m);
+    let q_open = arena.instantiate(sample_t, RuntimeEnvId::EMPTY, &[meta_m_term]);
+    match select_impl(
+        &mut pt,
+        &mut arena,
+        &qctx,
+        &caps,
+        trait_describe,
+        q_open,
+        &[],
+        QueryPhase::Runtime,
+        &mut no_ptc,
+        &mut budget,
+    ) {
+        ImplSelection::Pending { blocked_on, .. } => {
+            assert!(blocked_on.contains(&meta_m));
+            // Verify meta_m was NOT mutated by the speculative trial!
+            assert_eq!(arena.assigned(meta_m), None);
+        }
+        other => panic!("expected Pending for Sample<?M>, got {other:?}"),
+    }
+
+    // 4. `u64` (no head bucket) -> falls back to blanket `impl_blanket` (precision 0)!
+    let q_u64 = arena.frozen(TypeRef::from_closed(TermId::U64));
+    match select_impl(
+        &mut pt,
+        &mut arena,
+        &qctx,
+        &caps,
+        trait_describe,
+        q_u64,
+        &[],
+        QueryPhase::Runtime,
+        &mut no_ptc,
+        &mut budget,
+    ) {
+        ImplSelection::Selected(s) => {
+            assert_eq!(s.impl_decl, impl_blanket);
+            assert_eq!(s.precision, 0);
+            assert_eq!(s.source, ImplSource::BlanketIndex);
+        }
+        other => panic!("expected blanket impl for u64, got {other:?}"),
+    }
+
+    // 5. Equal-precision overlap: `Pair<T, T>` vs `Pair<A, B>` (both precision 1) -> `COHERENCE_OVERLAP`!
+    let pair_tt = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: struct_pair,
+            args: &[bound_0, bound_0],
+        },
+    );
+    let pair_ab = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: struct_pair,
+            args: &[bound_0, bound_1],
+        },
+    );
+    assert_eq!(
+        compute_structural_precision(pool, pair_tt, &mut budget)
+            .unwrap()
+            .depth,
+        1
+    );
+    assert_eq!(
+        compute_structural_precision(pool, pair_ab, &mut budget)
+            .unwrap()
+            .depth,
+        1
+    );
+
+    let impl_pair_tt = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_pair_tt",
+    );
+    fcu.decls.impls.publish(
+        impl_pair_tt.0,
+        ImplHeaderData {
+            trait_decl: trait_describe,
+            subject: pair_tt,
+            type_params: encode_param_decls(pool, tid, &[ParamDecl::ty()]),
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    let impl_pair_ab = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_pair_ab",
+    );
+    fcu.decls.impls.publish(
+        impl_pair_ab.0,
+        ImplHeaderData {
+            trait_decl: trait_describe,
+            subject: pair_ab,
+            type_params: encode_param_decls(pool, tid, &[ParamDecl::ty(), ParamDecl::ty()]),
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+
+    let pair_coh = check_bucket_coherence(
+        &fcu,
+        tid,
+        &[impl_pair_tt, impl_pair_ab],
+        &mut no_ptc,
+        &mut budget,
+    );
+    assert!(!pair_coh.is_coherent());
+    assert!(matches!(
+        pair_coh.conflicts[0],
+        CoherenceConflict::Overlap {
+            code: COHERENCE_OVERLAP_CODE,
+            precision: 1,
+            ..
+        }
+    ));
+
+    // Selection on `Pair<i32, i32>` MUST also report `Ambiguous` with `COHERENCE_OVERLAP`!
+    fcu.impl_index.publish_bucket(
+        trait_describe,
+        TypeHeadKey::nominal(struct_pair),
+        vec![impl_pair_tt, impl_pair_ab],
+    );
+    fcu.impl_index.freeze();
+    let pair_i32_i32 = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: struct_pair,
+            args: &[TermId::I32, TermId::I32],
+        },
+    );
+    let q_pair = arena.frozen(TypeRef::from_closed(pair_i32_i32));
+    match select_impl(
+        &mut pt,
+        &mut arena,
+        &qctx,
+        &caps,
+        trait_describe,
+        q_pair,
+        &[],
+        QueryPhase::Runtime,
+        &mut no_ptc,
+        &mut budget,
+    ) {
+        ImplSelection::Ambiguous {
+            code,
+            precision: 1,
+            candidates,
+            ..
+        } => {
+            assert_eq!(code, COHERENCE_OVERLAP_CODE);
+            assert_eq!(candidates.len(), 2);
+        }
+        other => panic!("expected Ambiguous COHERENCE_OVERLAP, got {other:?}"),
+    }
+}
+
+// ── Test 4: Builtin-Package Impl Exemption & Orphan Rule ────────────────────
+
+#[test]
+fn builtin_package_impl_exemption_and_user_orphan_rejection() {
+    let fcu = Fcu::new(1);
+    let (pkg_builtin, mod_builtin) = add_pkg(
+        &fcu,
+        "builtin",
+        PackageFlags::BUILTIN_IMPL_EXEMPT | PackageFlags::AUTO_PRELUDE,
+    );
+    let (pkg_std, mod_std) = add_pkg(&fcu, "std", PackageFlags::BUILTIN_IMPL_EXEMPT);
+    let (pkg_user, mod_user) = add_pkg(&fcu, "user_app", PackageFlags::IS_PRIMARY);
+    let tid = ThreadId::MAIN;
+
+    // Foreign trait defined in `builtin`
+    let trait_eq = add_decl(
+        &fcu,
+        pkg_builtin,
+        mod_builtin,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "Eq",
+    );
+
+    // 1. `std` (one of the 6 builtin exempt packages) implementing `builtin.Eq` for builtin `i32` -> ALLOWED!
+    let impl_std_i32 = add_decl(
+        &fcu,
+        pkg_std,
+        mod_std,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "std_eq_i32",
+    );
+    assert_eq!(
+        check_impl_ownership(&fcu, impl_std_i32, trait_eq, TermId::I32, &[]),
+        Ok(OwnershipResult::BuiltinExempt(pkg_std))
+    );
+
+    // 2. `user_app` (NOT builtin-exempt) implementing `builtin.Eq` for `i32` -> ORPHAN VIOLATION!
+    let impl_user_i32 = add_decl(
+        &fcu,
+        pkg_user,
+        mod_user,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "user_eq_i32",
+    );
+    assert!(matches!(
+        check_impl_ownership(&fcu, impl_user_i32, trait_eq, TermId::I32, &[]),
+        Err(OwnershipError::OrphanViolation { impl_pkg, .. }) if impl_pkg == pkg_user
+    ));
+
+    // 3. Builtin exemption NEVER exempts duplicate/overlapping impls!
+    let impl_std_i32_dup = add_decl(
+        &fcu,
+        pkg_std,
+        mod_std,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "std_eq_i32_dup",
+    );
+    for d in [impl_std_i32, impl_std_i32_dup] {
+        fcu.decls.impls.publish(
+            d.0,
+            ImplHeaderData {
+                trait_decl: trait_eq,
+                subject: TermId::I32,
+                type_params: ExtraSlice::EMPTY,
+                clauses: ExtraSlice::EMPTY,
+                phase: ImplPhase::Runtime,
+                named_impl: OptSymId::NONE,
+                assoc_recipes: ExtraSlice::EMPTY,
+                methods: ExtraSlice::EMPTY,
+            },
+        );
+    }
+    let mut no_ptc = NoPtcOracle;
+    let mut budget = Budget::default();
+    let report = check_bucket_coherence(
+        &fcu,
+        tid,
+        &[impl_std_i32, impl_std_i32_dup],
+        &mut no_ptc,
+        &mut budget,
+    );
+    assert!(!report.is_coherent());
+    assert!(matches!(
+        report.conflicts[0],
+        CoherenceConflict::Overlap {
+            code: COHERENCE_OVERLAP_CODE,
+            ..
+        }
+    ));
+}
+
+// ── Test 5: Two-Phase Protocol Traits & `pure comptime trait` Priority ──────
+
+#[test]
+fn two_phase_protocol_trait_and_pure_comptime_trait_priority() {
+    let fcu = Fcu::new(1);
+    let (pkg, root_mod) = add_pkg(&fcu, "std", PackageFlags::BUILTIN_IMPL_EXEMPT);
+    let tid = ThreadId::MAIN;
+
+    // A. Single trait with `^attrs.comptime_phase`: separate Runtime and Comptime impls!
+    let trait_view = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "PatternView",
+    );
+    fcu.decls.sigs.publish(
+        trait_view.0,
+        empty_sig(TermId::TYPE, DeclAttrBits::COMPTIME_PHASE),
+    );
+
+    let impl_view_rt = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_view_rt",
+    );
+    fcu.decls.impls.publish(
+        impl_view_rt.0,
+        ImplHeaderData {
+            trait_decl: trait_view,
+            subject: TermId::STR,
+            type_params: ExtraSlice::EMPTY,
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    let impl_view_ct = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::IS_COMPTIME,
+        "impl_view_ct",
+    );
+    fcu.decls.impls.publish(
+        impl_view_ct.0,
+        ImplHeaderData {
+            trait_decl: trait_view,
+            subject: TermId::STR,
+            type_params: ExtraSlice::EMPTY,
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Comptime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+
+    let str_head = type_head_key_of_term(&fcu.pool, TermId::STR);
+    fcu.impl_index
+        .publish_bucket(trait_view, str_head, vec![impl_view_rt, impl_view_ct]);
+    fcu.impl_index.freeze();
+
+    // Runtime + Comptime impls on the SAME type do NOT overlap!
+    let mut no_ptc = NoPtcOracle;
+    let mut budget = Budget::default();
+    let coh = check_bucket_coherence(
+        &fcu,
+        tid,
+        &[impl_view_rt, impl_view_ct],
+        &mut no_ptc,
+        &mut budget,
+    );
+    assert!(coh.is_coherent());
+
+    let mut pt = fcu.per_thread(tid);
+    let bump = BumpArena::new();
+    let mut arena = InferenceArena::new(&bump);
+    let overlay = LocalImplOverlay::new();
+    let named = MountedNamedImpls::new();
+    let qctx = ImplQueryContext::new(&overlay, &named);
+    let caps = CapabilityEnv::new();
+    let q_str = arena.frozen(TypeRef::from_closed(TermId::STR));
+
+    // Runtime query selects `impl_view_rt`; Comptime query selects `impl_view_ct`!
+    match select_impl(
+        &mut pt,
+        &mut arena,
+        &qctx,
+        &caps,
+        trait_view,
+        q_str,
+        &[],
+        QueryPhase::Runtime,
+        &mut no_ptc,
+        &mut budget,
+    ) {
+        ImplSelection::Selected(s) => assert_eq!(s.impl_decl, impl_view_rt),
+        other => panic!("expected runtime phase impl, got {other:?}"),
+    }
+    match select_impl(
+        &mut pt,
+        &mut arena,
+        &qctx,
+        &caps,
+        trait_view,
+        q_str,
+        &[],
+        QueryPhase::Comptime,
+        &mut no_ptc,
+        &mut budget,
+    ) {
+        ImplSelection::Selected(s) => assert_eq!(s.impl_decl, impl_view_ct),
+        other => panic!("expected comptime phase impl, got {other:?}"),
+    }
+
+    // B. `pure comptime trait ComptimeEq` preferred over runtime `Eq` in comptime context!
+    let trait_eq_rt = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "Eq",
+    );
+    fcu.decls.sigs.publish(
+        trait_eq_rt.0,
+        empty_sig(TermId::TYPE, DeclAttrBits::empty()),
+    );
+    let trait_eq_ct = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Trait,
+        DeclFlags::IS_COMPTIME | DeclFlags::IS_PURE,
+        "ComptimeEq",
+    );
+    fcu.decls.sigs.publish(
+        trait_eq_ct.0,
+        empty_sig(TermId::TYPE, DeclAttrBits::PURE_COMPTIME),
+    );
+
+    let impl_eq_rt = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_eq_rt",
+    );
+    fcu.decls.impls.publish(
+        impl_eq_rt.0,
+        ImplHeaderData {
+            trait_decl: trait_eq_rt,
+            subject: TermId::STR,
+            type_params: ExtraSlice::EMPTY,
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Both,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    let impl_eq_ct = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::IS_COMPTIME,
+        "impl_eq_ct",
+    );
+    fcu.decls.impls.publish(
+        impl_eq_ct.0,
+        ImplHeaderData {
+            trait_decl: trait_eq_ct,
+            subject: TermId::STR,
+            type_params: ExtraSlice::EMPTY,
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Comptime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    fcu.impl_index
+        .publish_bucket(trait_eq_rt, str_head, vec![impl_eq_rt]);
+    fcu.impl_index
+        .publish_bucket(trait_eq_ct, str_head, vec![impl_eq_ct]);
+    fcu.impl_index.freeze();
+
+    // Comptime unqualified lookup prefers `ComptimeEq` over `Eq`!
+    match select_member_trait_source(
+        &mut pt,
+        &mut arena,
+        &qctx,
+        &caps,
+        &[trait_eq_rt, trait_eq_ct],
+        q_str,
+        QueryPhase::Comptime,
+        &mut no_ptc,
+        &mut budget,
+    ) {
+        MemberSourceSelection::Selected { trait_id, selected } => {
+            assert_eq!(trait_id, trait_eq_ct);
+            assert_eq!(selected.impl_decl, impl_eq_ct);
+        }
+        other => panic!("expected ComptimeEq priority in comptime phase, got {other:?}"),
+    }
+
+    // Runtime unqualified lookup selects `Eq` and ignores `ComptimeEq`!
+    match select_member_trait_source(
+        &mut pt,
+        &mut arena,
+        &qctx,
+        &caps,
+        &[trait_eq_rt, trait_eq_ct],
+        q_str,
+        QueryPhase::Runtime,
+        &mut no_ptc,
+        &mut budget,
+    ) {
+        MemberSourceSelection::Selected { trait_id, selected } => {
+            assert_eq!(trait_id, trait_eq_rt);
+            assert_eq!(selected.impl_decl, impl_eq_rt);
+        }
+        other => panic!("expected runtime Eq in runtime phase, got {other:?}"),
+    }
+}
+
+// ── Test 6: `DepGraph` `Dependee::ImplSet` / `BlanketImplSet` / `InherentSet` Recording ─
+
+#[test]
+fn dep_graph_records_impl_set_blanket_and_inherent_edges() {
+    let fcu = Fcu::new(1);
+    let (pkg, root_mod) = add_pkg(&fcu, "app", PackageFlags::IS_PRIMARY);
+    let tid = ThreadId::MAIN;
+
+    let trait_show = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "Show",
+    );
+    let fn_caller = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Function,
+        DeclFlags::empty(),
+        "caller",
+    );
+    let method_len = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Method,
+        DeclFlags::empty(),
+        "len",
+    );
+    let sym_len = fcu.pool.intern_sym(tid, "len");
+
+    let str_head = type_head_key_of_term(&fcu.pool, TermId::STR);
+    fcu.inherent_index.insert(str_head, sym_len, method_len);
+    fcu.inherent_index.freeze();
+
+    struct ProbeExec {
+        trait_show: DeclId,
+        sym_len: fcu::SymId,
+    }
+    impl UnitExecutor for ProbeExec {
+        fn execute_unit(&self, pt: &mut PerThread<'_>, _unit: AnalUnit) -> ElabResult<u32> {
+            let bump = BumpArena::new();
+            let mut arena = InferenceArena::new(&bump);
+            let overlay = LocalImplOverlay::new();
+            let named = MountedNamedImpls::new();
+            let qctx = ImplQueryContext::new(&overlay, &named);
+            let caps = CapabilityEnv::new();
+            let mut no_ptc = NoPtcOracle;
+            let mut budget = Budget::default();
+            let q_str = arena.frozen(TypeRef::from_closed(TermId::STR));
+
+            let _ = select_impl(
+                pt,
+                &mut arena,
+                &qctx,
+                &caps,
+                self.trait_show,
+                q_str,
+                &[],
+                QueryPhase::Runtime,
+                &mut no_ptc,
+                &mut budget,
+            );
+            let inherent = resolve_inherent_members(pt, &arena, q_str, self.sym_len);
+            assert_eq!(inherent.len(), 1);
+            Ok(0)
+        }
+    }
+
+    let exec = ProbeExec {
+        trait_show,
+        sym_len,
+    };
+    let caller_unit = AnalUnit::fn_body(fn_caller);
+    let mut pt = fcu.per_thread(tid);
+    pt.drive_unit(caller_unit, &exec).unwrap();
+
+    // Verify `DepGraph` recorded exact `ImplSet`, `BlanketImplSet`, and `InherentSet` edges!
+    let caller_slot = fcu.units.get_or_alloc(caller_unit);
+    let impl_dep = Dependee::ImplSet {
+        trait_id: trait_show,
+        head: str_head,
+    };
+    let blanket_dep = Dependee::BlanketImplSet(trait_show);
+    let inherent_dep = Dependee::InherentSet {
+        head: str_head,
+        name: sym_len,
+    };
+
+    assert!(fcu.deps.dependers_of(impl_dep).contains(&caller_slot));
+    assert!(fcu.deps.dependers_of(blanket_dep).contains(&caller_slot));
+    assert!(fcu.deps.dependers_of(inherent_dep).contains(&caller_slot));
+}
+
+// ── Test 7: Runtime-Dependent `quote .allocator` & `TypeRef` Env Preservation ─
+
+#[test]
+fn runtime_dependent_quote_allocator_default_vs_custom_and_freeze_barrier() {
+    let fcu = Fcu::new(1);
+    let (pkg_std, mod_std) = add_pkg(&fcu, "std", PackageFlags::BUILTIN_IMPL_EXEMPT);
+    let tid = ThreadId::MAIN;
+    let pool = &fcu.pool;
+
+    let default_alloc_global: GlobalRuntimeId = fcu
+        .runtime_origins
+        .get_or_intern(GlobalRuntimeOrigin::DefaultAllocator);
+    let struct_default_alloc = add_decl(
+        &fcu,
+        pkg_std,
+        mod_std,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "DefaultAllocator",
+    );
+    let struct_arena = add_decl(
+        &fcu,
+        pkg_std,
+        mod_std,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "ArenaAllocator",
+    );
+    let struct_vec = add_decl(
+        &fcu,
+        pkg_std,
+        mod_std,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "Vec",
+    );
+
+    let default_alloc_ty = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: struct_default_alloc,
+            args: &[],
+        },
+    );
+    let arena_ty = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: struct_arena,
+            args: &[],
+        },
+    );
+
+    let b_t = pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+    let b_a = pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 1,
+            sort: Sort::Type,
+        },
+    );
+    let b_alloc = pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 2,
+            sort: Sort::Runtime,
+        },
+    );
+    let lift_ptr_a = {
+        let ptr_a = pool.intern_term(tid, &TermKey::Pointer(b_a));
+        pool.intern_term(tid, &TermKey::Lift(ptr_a))
+    };
+    let vec_template = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: struct_vec,
+            args: &[b_t, b_a, b_alloc],
+        },
+    );
+
+    // `fn vec_new<T, .A: Type = DefaultAllocator, quote .allocator: lift *A = DefaultAllocator.default>(first: T) -> Vec<T, A, allocator>`
+    let sym_t = pool.intern_sym(tid, "T");
+    let sym_a = pool.intern_sym(tid, "A");
+    let sym_alloc = pool.intern_sym(tid, "allocator");
+    let sym_first = pool.intern_sym(tid, "first");
+
+    let scheme = CallScheme {
+        callee_decl: None,
+        clause_params: vec![
+            ClauseParamSpec {
+                name: sym_t,
+                sort: Sort::Type,
+                domain: TermId::TYPE,
+                kind: ClauseParamKind::Required,
+            },
+            ClauseParamSpec {
+                name: sym_a,
+                sort: Sort::Type,
+                domain: TermId::TYPE,
+                kind: ClauseParamKind::Optional {
+                    default_template: default_alloc_ty,
+                },
+            },
+            ClauseParamSpec {
+                name: sym_alloc,
+                sort: Sort::Runtime,
+                domain: lift_ptr_a,
+                kind: ClauseParamKind::QuoteRuntime {
+                    default_global: Some(default_alloc_global),
+                    default_template: None,
+                },
+            },
+        ],
+        value_params: vec![CallParamSpec {
+            name: sym_first,
+            ty_template: b_t,
+            sort: Sort::Type,
+            role: ParamRole::Positional,
+        }],
+        return_ty_template: vec_template,
+        requirements: vec![],
+        phase: QueryPhase::Runtime,
+    };
+
+    let mut pt = fcu.per_thread(tid);
+    let bump = BumpArena::new();
+    let mut arena = InferenceArena::new(&bump);
+    let overlay = LocalImplOverlay::new();
+    let named = MountedNamedImpls::new();
+    let qctx = ImplQueryContext::new(&overlay, &named);
+    let caps = CapabilityEnv::new();
+    let mut no_ptc = NoPtcOracle;
+    let mut no_lam = NoLambdaChecker;
+    let mut budget = Budget::default();
+
+    let call_args = vec![CallArg {
+        source_index: 0,
+        passing: ArgPassing::Positional,
+        kind: CallArgKind::KnownType(TypeRef::from_closed(TermId::U8)),
+    }];
+
+    // Case A: Default allocator (`vec_new(1u8)`) -> `RuntimeGlobal(0)`, `env == EMPTY`!
+    let res_default = infer_call::<fn(&mut PerThread<'_>, AnalUnit) -> ElabResult<u32>>(
+        &mut pt,
+        None,
+        &mut arena,
+        &qctx,
+        &caps,
+        &scheme,
+        &[],
+        &call_args,
+        None,
+        &mut no_lam,
+        &mut no_ptc,
+        &mut budget,
+    )
+    .expect("default allocator call should succeed");
+    assert_eq!(res_default.return_type.env, RuntimeEnvId::EMPTY);
+    assert!(contains_global_runtime(
+        pool,
+        res_default.return_type.core,
+        default_alloc_global
+    ));
+
+    // Case B: Custom local arena allocators `a1` and `a2` share the SAME `core` TermId,
+    //         preserve distinct `RuntimeEnvId`s, and MUST NOT unify with each other!
+    let arena1_ref = runtime_atom_to_type_ref(pool, tid, RuntimeAtom::local(42, 1));
+    let arena2_ref = runtime_atom_to_type_ref(pool, tid, RuntimeAtom::local(42, 2));
+
+    let res_a1 = infer_call::<fn(&mut PerThread<'_>, AnalUnit) -> ElabResult<u32>>(
+        &mut pt,
+        None,
+        &mut arena,
+        &qctx,
+        &caps,
+        &scheme,
+        &[
+            ExplicitClauseArg::Named {
+                name: sym_a,
+                value: TypeRef::from_closed(arena_ty),
+            },
+            ExplicitClauseArg::Named {
+                name: sym_alloc,
+                value: arena1_ref,
+            },
+        ],
+        &call_args,
+        None,
+        &mut no_lam,
+        &mut no_ptc,
+        &mut budget,
+    )
+    .expect("custom arena1 call should succeed");
+
+    let res_a2 = infer_call::<fn(&mut PerThread<'_>, AnalUnit) -> ElabResult<u32>>(
+        &mut pt,
+        None,
+        &mut arena,
+        &qctx,
+        &caps,
+        &scheme,
+        &[
+            ExplicitClauseArg::Named {
+                name: sym_a,
+                value: TypeRef::from_closed(arena_ty),
+            },
+            ExplicitClauseArg::Named {
+                name: sym_alloc,
+                value: arena2_ref,
+            },
+        ],
+        &call_args,
+        None,
+        &mut no_lam,
+        &mut no_ptc,
+        &mut budget,
+    )
+    .expect("custom arena2 call should succeed");
+
+    // Same holed `core`, DIFFERENT `env`!
+    assert_eq!(res_a1.return_type.core, res_a2.return_type.core);
+    assert_ne!(res_a1.return_type.env, RuntimeEnvId::EMPTY);
+    assert_ne!(res_a1.return_type.env, res_a2.return_type.env);
+    assert_ne!(res_a1.return_type, res_a2.return_type);
+
+    // Unifying `Vec<u8, Arena, a1>` with `Vec<u8, Arena, a2>` MUST fail with RuntimeIdentityMismatch!
+    let v1 = arena.frozen(res_a1.return_type);
+    let v2 = arena.frozen(res_a2.return_type);
+    assert!(matches!(
+        unify(&mut arena, pool, tid, v1, v2, &mut budget),
+        Err(UnifyError::RuntimeIdentityMismatch { .. })
+    ));
+
+    // Case C: `freeze_type_ref` rejects unresolved metas cleanly!
+    let unresolved_m = arena.fresh_meta(Sort::Type, false);
+    let m_term = arena.meta_term(unresolved_m);
+    let arena_ty_inf = arena.frozen(TypeRef::from_closed(arena_ty));
+    let arena1_inf = arena.frozen(arena1_ref);
+    let open_vec = arena.instantiate(
+        vec_template,
+        RuntimeEnvId::EMPTY,
+        &[m_term, arena_ty_inf, arena1_inf],
+    );
+    assert_eq!(
+        freeze_type_ref(&arena, pool, tid, open_vec),
+        Err(InferenceError::Unresolved(unresolved_m))
+    );
+}
+
+// ── Test 8: Associated Type Projection & `dyn Trait<args>` Vtable Dispatch ──
+
+#[test]
+fn associated_type_projection_and_dyn_trait_vtable_dispatch() {
+    let fcu = Fcu::new(1);
+    let (pkg, root_mod) = add_pkg(&fcu, "app", PackageFlags::IS_PRIMARY);
+    let tid = ThreadId::MAIN;
+    let pool = &fcu.pool;
+
+    // `trait Iter { type Item; fn next(*self) -> ?u8; }`
+    let trait_iter = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "Iter",
+    );
+    let assoc_item = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::AssocType,
+        DeclFlags::empty(),
+        "Item",
+    );
+    let method_next = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Method,
+        DeclFlags::empty(),
+        "next",
+    );
+    let struct_bytes = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "BytesIter",
+    );
+    let impl_bytes_iter = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "impl_bytes_iter",
+    );
+    let recipe_bytes_item = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::AssocType,
+        DeclFlags::empty(),
+        "BytesIter_Item",
+    );
+
+    let self_param = pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+    let ptr_self = pool.intern_term(tid, &TermKey::Pointer(self_param));
+    let next_sig = pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &[ParamSpec {
+                ty: ptr_self,
+                sort: Sort::Type,
+            }],
+            result: TermId::TY_OPT_U8,
+        },
+    );
+    fcu.decls
+        .sigs
+        .publish(method_next.0, empty_sig(next_sig, DeclAttrBits::empty()));
+    fcu.decls.traits.publish(
+        trait_iter.0,
+        TraitHeaderData {
+            self_param,
+            type_params: ExtraSlice::EMPTY,
+            members: encode_decl_slice(pool, tid, &[assoc_item, method_next]),
+            member_phases: encode_phase_slice(pool, tid, &[ImplPhase::Both, ImplPhase::Runtime]),
+            super_capabilities: ExtraSlice::EMPTY,
+        },
+    );
+
+    let bytes_ty = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: struct_bytes,
+            args: &[],
+        },
+    );
+    fcu.decls.impls.publish(
+        impl_bytes_iter.0,
+        ImplHeaderData {
+            trait_decl: trait_iter,
+            subject: bytes_ty,
+            type_params: ExtraSlice::EMPTY,
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: encode_decl_slice(pool, tid, &[recipe_bytes_item]),
+            methods: encode_decl_slice(pool, tid, &[method_next]),
+        },
+    );
+    fcu.impl_index.publish_bucket(
+        trait_iter,
+        TypeHeadKey::nominal(struct_bytes),
+        vec![impl_bytes_iter],
+    );
+    fcu.impl_index.freeze();
+
+    // Executor that publishes `AssociatedRecipeData` on demand via `pt.ensure_trait_assoc(...)`!
+    struct AssocExec {
+        recipe_decl: DeclId,
+        impl_decl: DeclId,
+        member_decl: DeclId,
+    }
+    impl UnitExecutor for AssocExec {
+        fn execute_unit(&self, pt: &mut PerThread<'_>, unit: AnalUnit) -> ElabResult<u32> {
+            if unit == AnalUnit::trait_assoc(self.recipe_decl) {
+                pt.fcu.decls.assoc_recipes.publish(
+                    self.recipe_decl.0,
+                    AssociatedRecipeData {
+                        impl_decl: self.impl_decl,
+                        member_decl: self.member_decl,
+                        equation_term: OptTermId::some(TermId::U8),
+                        init_body: BodyIrHandle::NONE,
+                    },
+                );
+                return Ok(0);
+            }
+            // Bucket/impl units are pre-populated above.
+            Ok(0)
+        }
+    }
+
+    let exec = AssocExec {
+        recipe_decl: recipe_bytes_item,
+        impl_decl: impl_bytes_iter,
+        member_decl: assoc_item,
+    };
+
+    let mut pt = fcu.per_thread(tid);
+    let overlay = LocalImplOverlay::new();
+    let named = MountedNamedImpls::new();
+    let qctx = ImplQueryContext::new(&overlay, &named);
+    let caps = CapabilityEnv::new();
+    let mut no_ptc = NoPtcOracle;
+    let mut budget = Budget::default();
+
+    // 1. Project `BytesIter.as(Iter).Item` -> `u8` via `pt.ensure_trait_assoc(...)`!
+    let query = AssocQuery::new(
+        TypeRef::from_closed(bytes_ty),
+        trait_iter,
+        assoc_item,
+        SmallVec::new(),
+        QueryPhase::Runtime,
+    );
+    match project_associated_type(
+        &mut pt,
+        Some(&exec),
+        &qctx,
+        &caps,
+        &query,
+        &mut no_ptc,
+        &mut budget,
+    ) {
+        AssocResolution::Resolved {
+            value, impl_decl, ..
+        } => {
+            assert_eq!(value, TypeRef::from_closed(TermId::U8));
+            assert_eq!(impl_decl, Some(impl_bytes_iter));
+        }
+        other => panic!("expected BytesIter.Item == u8, got {other:?}"),
+    }
+
+    // 2. Build `dyn Iter` vtable layout and resolve `next` dispatch slot!
+    let dyn_iter = pool.intern_term(
+        tid,
+        &TermKey::TraitObject {
+            interface: trait_iter,
+            args: &[],
+        },
+    );
+    let sym_next = pool.intern_sym(tid, "next");
+    let slot = resolve_dyn_method(
+        &mut pt,
+        Some(&exec),
+        TypeRef::from_closed(dyn_iter),
+        sym_next,
+    )
+    .expect("Iter should be object-safe")
+    .expect("next slot should exist");
+    assert_eq!(slot.slot_index, 0);
+    assert_eq!(slot.member_decl, method_next);
+
+    // 3. Verify `BytesIter -> dyn Iter` coercion!
+    let (vtable, cap_out) = verify_dyn_coercion(
+        &mut pt,
+        Some(&exec),
+        &qctx,
+        &caps,
+        TypeRef::from_closed(bytes_ty),
+        trait_iter,
+        &[],
+        &mut no_ptc,
+        &mut budget,
+    )
+    .expect("dyn coercion should validate vtable");
+    assert_eq!(vtable.slots.len(), 1);
+    assert!(
+        matches!(cap_out, CapabilityOutcome::Satisfied(CapabilityWitness::Impl { impl_decl, .. }) if impl_decl == impl_bytes_iter)
+    );
+
+    // 4. Verify non-object-safe traits (generic method / missing receiver) are rejected!
+    let bad_trait = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "NotObjSafe",
+    );
+    let bad_method = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Method,
+        DeclFlags::IS_GENERIC,
+        "generic_m",
+    );
+    fcu.decls
+        .sigs
+        .publish(bad_method.0, empty_sig(next_sig, DeclAttrBits::empty()));
+    fcu.decls.traits.publish(
+        bad_trait.0,
+        TraitHeaderData {
+            self_param,
+            type_params: ExtraSlice::EMPTY,
+            members: encode_decl_slice(pool, tid, &[bad_method]),
+            member_phases: encode_phase_slice(pool, tid, &[ImplPhase::Runtime]),
+            super_capabilities: ExtraSlice::EMPTY,
+        },
+    );
+    assert!(matches!(
+        build_vtable_layout(&mut pt, Some(&exec), bad_trait, &[]),
+        Err(ObjectSafetyError::GenericMethod { member, .. }) if member == bad_method
+    ));
+}
+
+// ── Test 9: LocalImplOverlay, MountedNamedImpls, Routing & Super-Trait Caps ─
+
+#[test]
+fn local_overlay_named_mounts_parameter_routing_and_super_trait_capabilities() {
+    let fcu = Fcu::new(1);
+    let (pkg, root_mod) = add_pkg(&fcu, "app", PackageFlags::IS_PRIMARY);
+    let tid = ThreadId::MAIN;
+    let pool = &fcu.pool;
+
+    // 1. `LocalImplOverlay` & `MountedNamedImpls` (via `ModuleTree::lookup_export`) without
+    //    mutating `Fcu::impl_index`!
+    let trait_fmt = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "Fmt",
+    );
+    let struct_tok = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "Token",
+    );
+    let tok_ty = pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: struct_tok,
+            args: &[],
+        },
+    );
+    let tok_head = TypeHeadKey::nominal(struct_tok);
+
+    let local_impl = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "local_fmt_tok",
+    );
+    fcu.decls.impls.publish(
+        local_impl.0,
+        ImplHeaderData {
+            trait_decl: trait_fmt,
+            subject: tok_ty,
+            type_params: ExtraSlice::EMPTY,
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::NONE,
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+
+    let named_sym = pool.intern_sym(tid, "hex_fmt");
+    let named_impl = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Impl,
+        DeclFlags::NAMED_IMPL,
+        "hex_fmt",
+    );
+    fcu.decls.impls.publish(
+        named_impl.0,
+        ImplHeaderData {
+            trait_decl: trait_fmt,
+            subject: tok_ty,
+            type_params: ExtraSlice::EMPTY,
+            clauses: ExtraSlice::EMPTY,
+            phase: ImplPhase::Runtime,
+            named_impl: OptSymId::some(named_sym),
+            assoc_recipes: ExtraSlice::EMPTY,
+            methods: ExtraSlice::EMPTY,
+        },
+    );
+    fcu.modules.insert_export(root_mod, named_sym, named_impl);
+
+    let mut pt = fcu.per_thread(tid);
+    let bump = BumpArena::new();
+    let mut arena = InferenceArena::new(&bump);
+    let q_tok = arena.frozen(TypeRef::from_closed(tok_ty));
+    let caps = CapabilityEnv::new();
+    let mut no_ptc = NoPtcOracle;
+    let mut budget = Budget::default();
+
+    // Empty overlay + empty named mounts -> NotFound (global FrozenImplIndex is untouched!).
+    let mut overlay = LocalImplOverlay::new();
+    let mut named = MountedNamedImpls::new();
+    let qctx_empty = ImplQueryContext::new(&overlay, &named);
+    assert_eq!(
+        select_impl(
+            &mut pt,
+            &mut arena,
+            &qctx_empty,
+            &caps,
+            trait_fmt,
+            q_tok,
+            &[],
+            QueryPhase::Runtime,
+            &mut no_ptc,
+            &mut budget
+        ),
+        ImplSelection::NotFound
+    );
+
+    // Push into `LocalImplOverlay` -> selected from `ImplSource::LocalOverlay`, then rollback!
+    let ov_cp = overlay.checkpoint();
+    overlay.push(trait_fmt, tok_head, local_impl);
+    let qctx_local = ImplQueryContext::new(&overlay, &named);
+    match select_impl(
+        &mut pt,
+        &mut arena,
+        &qctx_local,
+        &caps,
+        trait_fmt,
+        q_tok,
+        &[],
+        QueryPhase::Runtime,
+        &mut no_ptc,
+        &mut budget,
+    ) {
+        ImplSelection::Selected(s) => {
+            assert_eq!(s.impl_decl, local_impl);
+            assert_eq!(s.source, ImplSource::LocalOverlay);
+        }
+        other => panic!("expected LocalOverlay selection, got {other:?}"),
+    }
+    overlay.rollback(ov_cp);
+
+    // Mount named `impl:hex_fmt` from `ModuleTree` -> selected via `ImplSource::NamedMount`!
+    assert_eq!(
+        named.mount_from_module(&mut pt, root_mod, named_sym),
+        Some(named_impl)
+    );
+    let qctx_named = ImplQueryContext::new(&overlay, &named);
+    match select_impl(
+        &mut pt,
+        &mut arena,
+        &qctx_named,
+        &caps,
+        trait_fmt,
+        q_tok,
+        &[],
+        QueryPhase::Runtime,
+        &mut no_ptc,
+        &mut budget,
+    ) {
+        ImplSelection::Selected(s) => {
+            assert_eq!(s.impl_decl, named_impl);
+            assert_eq!(s.source, ImplSource::NamedMount(named_sym));
+        }
+        other => panic!("expected NamedMount selection, got {other:?}"),
+    }
+
+    // 2. Parameter routing: `implicit` + `post do` -> `ParamRole::Lambda` + generic variadic collector!
+    let s_head = pool.intern_sym(tid, "head");
+    let s_items = pool.intern_sym(tid, "items");
+    let s_action = pool.intern_sym(tid, "action");
+    let s_bias = pool.intern_sym(tid, "bias");
+
+    let params = vec![
+        CallParamSpec {
+            name: s_head,
+            ty_template: TermId::BOOL,
+            sort: Sort::Type,
+            role: ParamRole::Positional,
+        },
+        CallParamSpec {
+            name: s_items,
+            ty_template: TermId::TY_EMPTY_TUPLE,
+            sort: Sort::Type,
+            role: ParamRole::VariadicCollector {
+                collector_ty_template: TermId::TY_EMPTY_TUPLE,
+            },
+        },
+        CallParamSpec {
+            name: s_action,
+            ty_template: TermId::UNIT,
+            sort: Sort::Type,
+            role: ParamRole::Lambda,
+        },
+        CallParamSpec {
+            name: s_bias,
+            ty_template: TermId::I32,
+            sort: Sort::Type,
+            role: ParamRole::Implicit,
+        },
+    ];
+
+    let args = vec![
+        CallArg {
+            source_index: 0,
+            passing: ArgPassing::Positional,
+            kind: CallArgKind::KnownType(TypeRef::from_closed(TermId::BOOL)),
+        },
+        CallArg {
+            source_index: 1,
+            passing: ArgPassing::Positional,
+            kind: CallArgKind::KnownType(TypeRef::from_closed(TermId::U8)),
+        },
+        CallArg {
+            source_index: 2,
+            passing: ArgPassing::Named(s_bias),
+            kind: CallArgKind::KnownType(TypeRef::from_closed(TermId::I32)),
+        },
+        CallArg {
+            source_index: 3,
+            passing: ArgPassing::Positional,
+            kind: CallArgKind::KnownType(TypeRef::from_closed(TermId::U16)),
+        },
+        CallArg {
+            source_index: 4,
+            passing: ArgPassing::PostDo,
+            kind: CallArgKind::KnownType(TypeRef::from_closed(TermId::UNIT)),
+        },
+    ];
+
+    let plan = route_call_arguments(&params, &args).expect("routing should succeed");
+    assert_eq!(
+        plan.param_sources[0],
+        RoutedParamSource::Direct { source_index: 0 }
+    );
+    assert_eq!(
+        plan.param_sources[1],
+        RoutedParamSource::Collected {
+            source_indices: SmallVec::from_slice(&[1, 3])
+        }
+    );
+    assert_eq!(
+        plan.param_sources[2],
+        RoutedParamSource::Direct { source_index: 4 }
+    );
+    assert_eq!(
+        plan.param_sources[3],
+        RoutedParamSource::Direct { source_index: 2 }
+    );
+    // Source evaluation order MUST be strictly `[0, 1, 2, 3, 4]` even though `.bias` was interleaved!
+    let eval_src_indices: Vec<usize> = plan.eval_order.iter().map(|s| s.source_index).collect();
+    assert_eq!(eval_src_indices, vec![0, 1, 2, 3, 4]);
+
+    // Missing `implicit` parameter MUST be rejected (never falls back to lexical search)!
+    let missing_implicit_args: Vec<CallArg> =
+        args.into_iter().filter(|a| a.source_index != 2).collect();
+    assert_eq!(
+        route_call_arguments(&params, &missing_implicit_args),
+        Err(CallError::MissingImplicitArg(s_bias))
+    );
+
+    // 3. Super-trait capability closure: `requires T :- Ord` implies `T :- Eq`!
+    let trait_eq = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "Eq",
+    );
+    let trait_ord = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "Ord",
+    );
+    let self_b = pool.intern_term(
+        tid,
+        &TermKey::Bound {
+            depth: 0,
+            index: 0,
+            sort: Sort::Type,
+        },
+    );
+    fcu.decls.traits.publish(
+        trait_ord.0,
+        TraitHeaderData {
+            self_param: self_b,
+            type_params: ExtraSlice::EMPTY,
+            members: ExtraSlice::EMPTY,
+            member_phases: ExtraSlice::EMPTY,
+            super_capabilities: encode_clauses(
+                pool,
+                tid,
+                &[ClauseItem::TraitBound {
+                    subject: self_b,
+                    trait_id: trait_eq,
+                    trait_args: SmallVec::new(),
+                }],
+            ),
+        },
+    );
+
+    let rigid_t_decl = add_decl(
+        &fcu,
+        pkg,
+        root_mod,
+        DeclKind::TypeAlias,
+        DeclFlags::empty(),
+        "T_ord",
+    );
+    let rigid_t = pool.intern_term(
+        tid,
+        &TermKey::Rigid {
+            decl: rigid_t_decl,
+            sort: Sort::Type,
+        },
+    );
+    let mut cap_env = CapabilityEnv::new();
+    cap_env.push(TraitGoal::new(
+        TypeRef::from_closed(rigid_t),
+        trait_ord,
+        SmallVec::new(),
+        QueryPhase::Runtime,
+    ));
+
+    let eq_goal = TraitGoal::new(
+        TypeRef::from_closed(rigid_t),
+        trait_eq,
+        SmallVec::new(),
+        QueryPhase::Runtime,
+    );
+    let empty_overlay = LocalImplOverlay::new();
+    let empty_named = MountedNamedImpls::new();
+    let qctx_empty = ImplQueryContext::new(&empty_overlay, &empty_named);
+    let outcome = discharge_trait_goal::<fn(&mut PerThread<'_>, AnalUnit) -> ElabResult<u32>>(
+        &mut pt,
+        None,
+        &qctx_empty,
+        &cap_env,
+        &eq_goal,
+        &mut no_ptc,
+        &mut budget,
+    );
+    assert!(matches!(
+        outcome,
+        CapabilityOutcome::Satisfied(CapabilityWitness::Given {
+            assumption_index: 0,
+            via_super: Some(s),
+        }) if s == trait_ord
+    ));
+}
