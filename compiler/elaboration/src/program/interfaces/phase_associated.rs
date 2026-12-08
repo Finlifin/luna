@@ -86,9 +86,9 @@ impl Checker<'_, '_> {
                 merged.insert(key, recipe);
             }
         }
-        self.associated_initializers = merged;
+        *self.associated_initializers = merged;
         self.complementary_associated = alternatives;
-        self.implementation_relationships = relationships.clone();
+        *self.implementation_relationships = relationships.clone();
         Ok(())
     }
 

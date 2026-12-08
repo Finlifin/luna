@@ -8383,10 +8383,32 @@ impl Checker<'_, '_> {
                 self.instantiate_input_types(ty, &generic, &instance.type_arguments, expr.span)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        self.check_type_application(owner, &full_arguments, expr.span)?;
         let symbols = vec![None; sig.params.len()];
-        self.check_ordinary_capabilities(owner, &full_arguments, &symbols, expr.span)?;
-        self.check_ordinary_type_requirements(owner, &full_arguments, &symbols, expr.span)?;
+        if self.deferring_signature_ordinary_requirements() {
+            let check_caps = self.capabilities.get(&owner).is_some_and(|c| !c.is_empty());
+            let check_reqs = self.requirements.get(&owner).is_some_and(|r| !r.is_empty());
+            self.check_formation_application(
+                owner,
+                FormationInputs {
+                    terms: full_arguments,
+                    deferred: BTreeSet::new(),
+                    environment: DeclarationBindings::default(),
+                    ordinary_inputs: if check_caps || check_reqs {
+                        symbols
+                    } else {
+                        Vec::new()
+                    },
+                    ordinary_check_caps: check_caps,
+                    ordinary_check_reqs: check_reqs,
+                    ordinary_only: false,
+                },
+                expr.span,
+            )?;
+        } else {
+            self.check_type_application(owner, &full_arguments, expr.span)?;
+            self.check_ordinary_capabilities(owner, &full_arguments, &symbols, expr.span)?;
+            self.check_ordinary_type_requirements(owner, &full_arguments, &symbols, expr.span)?;
+        }
         Ok(D::Known(if diverges {
             p(P::Never)
         } else {
@@ -11232,6 +11254,30 @@ impl Checker<'_, '_> {
                 }
             }
         }
+        if self.interfaces_ready
+            && captures.is_empty()
+            && let Some(shared_cache) = self.shared_open_cache.clone()
+        {
+            let cached_bundle = shared_cache.read().ok().and_then(|guard| {
+                let epoch = self.required_world_epoch();
+                (guard.epoch == epoch)
+                    .then(|| guard.entries.get(&key).cloned())
+                    .flatten()
+            });
+            if let Some(bundle) = cached_bundle
+                && self.required_steps >= bundle.steps_spent
+            {
+                let (caller_requirements, caller_capabilities) = self
+                    .caller_signature_contract_in_scope(&std::collections::BTreeSet::new(), span)?;
+                if caller_requirements.is_empty()
+                    && caller_capabilities.is_empty()
+                    && let Ok(root_id) = parallel::replay_shared_open_bundle(self, &bundle, span)
+                {
+                    let _t = crate::timings::detail("open.shared_hit");
+                    return Ok(root_id);
+                }
+            }
+        }
         let _t_miss = crate::timings::detail("open.miss");
         let miss_start = crate::timings::slow_fns_enabled().then(std::time::Instant::now);
         crate::timings::count(|| {
@@ -11261,6 +11307,17 @@ impl Checker<'_, '_> {
         let pending_start = self.pending_type_uses.as_ref().map_or(0, Vec::len);
         let sig_start = self.signature_type_uses.len();
         let case_pat_start = self.case_pattern_infos.len();
+        let list_pat_start = self.list_pattern_infos.len();
+        let range_pat_start = self.range_pattern_infos.len();
+        let bitvec_pat_start = self.bitvec_pattern_infos.len();
+        let runtime_id_start = self.next_runtime_id;
+        let temp_binding_start = self.next_temporary_binding;
+        let exp_start = self.expansion_sources.len();
+        let def_id_start = self.definition_identities.next();
+        let delivered_start = self.delivered_types.len();
+        let stab_def_start = self.pending_default_stability.len();
+        let stab_pred_start = self.pending_predicate_stability.len();
+        let contract_bound_start = self.contract_boundaries.len();
         let steps_before = self.required_steps;
         let checkpoint = self.generated_functions.checkpoint();
         let id = self.generated_functions.fresh_identity(span)?;
@@ -11559,6 +11616,7 @@ impl Checker<'_, '_> {
                             .to_vec();
                         let mut safety_levels = Vec::new();
                         let mut safety_decreases = Vec::new();
+                        let mut contract_boundaries = Vec::new();
                         for func in &bodies {
                             if let Some(&level) =
                                 self.safety_contracts.levels.get(&func.declaration)
@@ -11570,6 +11628,60 @@ impl Checker<'_, '_> {
                             {
                                 safety_decreases.push((func.declaration, dec.clone()));
                             }
+                            if let Some(boundary) = self.contract_boundaries.get(&func.declaration)
+                            {
+                                contract_boundaries.push((func.declaration, boundary.clone()));
+                            }
+                        }
+                        let steps_spent = steps_before.saturating_sub(self.required_steps);
+                        if let Some(shared_cache) = &self.shared_open_cache
+                            && local_runtime_ids.is_empty()
+                            && self.next_runtime_id == runtime_id_start
+                            && self.definition_identities.next() == def_id_start
+                            && self.delivered_types.len() == delivered_start
+                            && self.pending_default_stability.len() == stab_def_start
+                            && self.pending_predicate_stability.len() == stab_pred_start
+                            && self.list_pattern_infos.len() == list_pat_start
+                            && self.range_pattern_infos.len() == range_pat_start
+                            && self.bitvec_pattern_infos.len() == bitvec_pat_start
+                            && self.contract_boundaries.len()
+                                == contract_bound_start + contract_boundaries.len()
+                            && let Ok(mut guard) = shared_cache.write()
+                            && guard.epoch == epoch
+                            && guard.entries.len() < 2048
+                            && !guard.entries.contains_key(&instance)
+                            && parallel::bundle_is_self_contained(
+                                &reservations,
+                                &bodies,
+                                guard.base_gen_next,
+                            )
+                        {
+                            let added_expansion_sources = if self.expansion_sources.len() > exp_start
+                            {
+                                self.expansion_sources[exp_start..].to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            guard.entries.insert(
+                                Arc::clone(&instance),
+                                Arc::new(parallel::SharedOpenBundle {
+                                    epoch,
+                                    root_id: id,
+                                    reservations: reservations.clone(),
+                                    bodies: bodies.clone(),
+                                    safety_levels: safety_levels.clone(),
+                                    safety_decreases: safety_decreases.clone(),
+                                    contract_boundaries,
+                                    match_plans: match_plans.clone(),
+                                    temp_binding_base: temp_binding_start,
+                                    temp_binding_delta: self
+                                        .next_temporary_binding
+                                        .saturating_sub(temp_binding_start),
+                                    expansion_sources_base: exp_start,
+                                    added_expansion_sources,
+                                    steps_spent,
+                                }),
+                            );
                         }
                         self.open_instance_stash.insert(
                             Arc::clone(&instance),
@@ -11582,7 +11694,7 @@ impl Checker<'_, '_> {
                                 safety_levels,
                                 safety_decreases,
                                 match_plans,
-                                steps_spent: steps_before.saturating_sub(self.required_steps),
+                                steps_spent,
                             },
                         );
                     }

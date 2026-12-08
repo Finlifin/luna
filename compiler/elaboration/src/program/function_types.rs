@@ -13,6 +13,7 @@ pub(super) fn phase(kind: &H<'_>) -> n::FunctionPhase {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct StagedParameter {
     pub(super) declaration: DeclarationId,
     pub(super) domain: Term,

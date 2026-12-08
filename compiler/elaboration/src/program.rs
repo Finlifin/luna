@@ -31,6 +31,7 @@ mod lexical_domains;
 mod local_defs;
 mod memory_specs;
 mod nominal_fields;
+mod parallel;
 mod scoped_operands;
 mod spreads;
 mod tactics;
@@ -985,6 +986,7 @@ pub fn expand_upstream_derivations<'h>(
         arena,
         &resolved_defaults,
         &validated_deriver_attrs,
+        None,
         &mut expand_fuel,
         true,
     )
@@ -1188,11 +1190,14 @@ fn elaborate_in_mode(
                 .min(4_000_000);
             let expanded = {
                 let _t = crate::timings::phase("03.derivation_expand");
+                let skip_verified_unused = (!incremental.verified_upstream_packages.is_empty())
+                    .then_some((package_identities, &incremental.verified_upstream_packages));
                 derivation::expand(
                     package,
                     &arena,
                     &resolved_defaults,
                     &validated_deriver_attrs,
+                    skip_verified_unused,
                     &mut expand_fuel,
                 )
                 .map_err(|failure| derivation::with_context(package, failure))?
@@ -1277,10 +1282,10 @@ fn elaborate_in_mode(
         Box::new(Checker {
         declared_theory: source_declarations.nominal_context.clone(),
         source_declarations,
-        package_metadata,
-        declaration_paths: std::cell::OnceCell::new(),
-        short_name_counts: std::cell::OnceCell::new(),
-        clause_param_names: std::cell::OnceCell::new(),
+        package_metadata: CowArc::new(package_metadata),
+        declaration_paths: std::sync::Arc::new(std::sync::OnceLock::new()),
+        short_name_counts: std::sync::Arc::new(std::sync::OnceLock::new()),
+        clause_param_names: std::sync::Arc::new(std::sync::OnceLock::new()),
         definition_identities: package
             .next_definition_index()
             .max(u32::try_from(package.num_defs()).unwrap_or(u32::MAX))
@@ -1293,19 +1298,21 @@ fn elaborate_in_mode(
         structural_result_context: None,
         package_identities: package_identities.clone(),
         package,
-        effect_parents: package
-            .owners()
-            .flat_map(|(owner, info)| match &info.node.expect_item().kind {
-                ItemKind::EffectGroup(group) => group
-                    .operations
-                    .iter()
-                    .map(|operation| (*operation, owner))
-                    .collect::<Vec<_>>(),
-                _ => Vec::new(),
-            })
-            .collect(),
-        signatures: BTreeMap::new(),
-        open_functions: BTreeMap::new(),
+        effect_parents: CowArc::new(
+            package
+                .owners()
+                .flat_map(|(owner, info)| match &info.node.expect_item().kind {
+                    ItemKind::EffectGroup(group) => group
+                        .operations
+                        .iter()
+                        .map(|operation| (*operation, owner))
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                })
+                .collect(),
+        ),
+        signatures: CowArc::default(),
+        open_functions: CowArc::default(),
         open_trait_forwarders: BTreeSet::new(),
         active_open_definitions: BTreeSet::new(),
         observing_call_results: BTreeSet::new(),
@@ -1314,7 +1321,7 @@ fn elaborate_in_mode(
         open_instance: None,
         open_instance_capabilities: None,
         generated_functions: Default::default(),
-        comptime_fn_local_owners: local_defs::collect_comptime_fn_local_owners(package),
+        comptime_fn_local_owners: CowArc::new(local_defs::collect_comptime_fn_local_owners(package)),
         local_type_bindings: BTreeMap::new(),
         local_def_template_bindings: BTreeMap::new(),
         local_def_clause_captures: BTreeMap::new(),
@@ -1340,12 +1347,12 @@ fn elaborate_in_mode(
         refinement_subjects: Vec::new(),
         pending_refinements: Vec::new(),
         executable_refinement_owner: None,
-        interface_signatures: BTreeMap::new(),
-        self_types: BTreeMap::new(),
-        self_containers: BTreeMap::new(),
-        trait_memberships: std::collections::HashMap::new(),
+        interface_signatures: CowArc::default(),
+        self_types: CowArc::default(),
+        self_containers: CowArc::default(),
+        trait_memberships: CowArc::default(),
         interfaces_ready: false,
-        member_phases: BTreeMap::new(),
+        member_phases: CowArc::default(),
         packed_structs: BTreeMap::new(),
         packed_struct_sources: BTreeMap::new(),
         bit_packed_validation_ready: false,
@@ -1374,7 +1381,7 @@ fn elaborate_in_mode(
         pattern_fn_arm_targets: BTreeMap::new(),
         internal_return_empty_replacements: BTreeMap::new(),
         definition_attributes,
-        member_attributes: Default::default(),
+        member_attributes: CowArc::default(),
         attribute_demands,
         allow_packed_pointer_projection: false,
         unsafe_depth: 0,
@@ -1383,38 +1390,38 @@ fn elaborate_in_mode(
         pending_contract_projections: Vec::new(),
         checked_traits: Default::default(),
         checked_implementations: TrackedImplementations::default(),
-        base_required_traits: std::cell::RefCell::new(None),
-        cached_normal_forms: std::cell::RefCell::new(None),
+        base_required_traits: std::sync::RwLock::new(None),
+        cached_normal_forms: std::sync::RwLock::new(None),
         observed_associated_types: Default::default(),
-        implementation_positions: BTreeMap::new(),
-        associated_initializers: BTreeMap::new(),
-        implementation_relationships: BTreeMap::new(),
+        implementation_positions: CowArc::default(),
+        associated_initializers: CowArc::default(),
+        implementation_relationships: CowArc::default(),
         complementary_associated: Vec::new(),
         active_associated_values: BTreeSet::new(),
         selected_associated_initializer: None,
         active_associated_signatures: BTreeSet::new(),
         declaration_projection_depth: 0,
-        associated_definition_equations: BTreeMap::new(),
-        associated_signature_values: BTreeMap::new(),
+        associated_definition_equations: CowArc::default(),
+        associated_signature_values: CowArc::default(),
         implementation_index: crate::implementation::Index::for_builtin_packages(
             target,
             protocols.builtin_implementation_packages.iter().copied(),
         ),
-        named_implementations: BTreeMap::new(),
+        named_implementations: CowArc::default(),
         mounted_named_impls: BTreeMap::new(),
         tracked_build_keys: BTreeSet::new(),
-        trait_parameter_types: BTreeMap::new(),
-        parameter_domain_owners: std::collections::HashMap::new(),
+        trait_parameter_types: CowArc::default(),
+        parameter_domain_owners: CowArc::default(),
         nominal_input_prefixes: BTreeMap::new(),
         inherent_index: crate::implementation::InherentIndex::for_builtin_packages(
             target,
             protocols.builtin_implementation_packages.iter().copied(),
         ),
         type_parameters: TypeParametersMap::default(),
-        normal_parameters: BTreeMap::new(),
+        normal_parameters: CowArc::default(),
         normal_input_prefixes: BTreeMap::new(),
-        lexical_input_domains: BTreeMap::new(),
-        lexical_input_plans: BTreeMap::new(),
+        lexical_input_domains: CowArc::default(),
+        lexical_input_plans: CowArc::default(),
         lexical_source_protocols: lexical_inputs::SourceProtocolIndex::new(package),
         lexical_dependency_steps: usize::try_from(default_elaboration_steps(
             package_identities.len(),
@@ -1425,26 +1432,26 @@ fn elaborate_in_mode(
         open_member_locals: BTreeSet::new(),
         open_pending_callables: BTreeMap::new(),
         pending_initializer: None,
-        signature_domains: BTreeMap::new(),
+        signature_domains: CowArc::default(),
         default_input_scope: None,
         default_input_owner: None,
-        requirements: BTreeMap::new(),
-        result_guarantees: BTreeMap::new(),
-        program_requirements: BTreeMap::new(),
-        program_postconditions: BTreeMap::new(),
-        program_decreases: BTreeMap::new(),
-        program_outcomes: BTreeMap::new(),
+        requirements: CowArc::default(),
+        result_guarantees: CowArc::default(),
+        program_requirements: CowArc::default(),
+        program_postconditions: CowArc::default(),
+        program_decreases: CowArc::default(),
+        program_outcomes: CowArc::default(),
         contract_boundaries: BTreeMap::new(),
         safety_contracts: n::SafetyContracts::default(),
         in_program_predicate: 0,
         in_spec_context: 0,
         spec_functions: BTreeMap::new(),
         active_spec_functions: BTreeSet::new(),
-        checked_runtime_functions: BTreeMap::new(),
+        checked_runtime_functions: CowArc::default(),
         active_source_bodies: BTreeSet::new(),
         old_scope: None,
         tactic_frame: None,
-        capabilities: BTreeMap::new(),
+        capabilities: CowArc::default(),
         pending_type_uses: Some(Vec::new()),
         signature_type_uses: Vec::new(),
         checking_contract: false,
@@ -1452,17 +1459,17 @@ fn elaborate_in_mode(
         signature_owner: None,
         open_definition_needs_instance: false,
         context: crate::ptc::Context::default(),
-        defaults: BTreeMap::new(),
+        defaults: CowArc::default(),
         locals: LocalBindings::default(),
         code_values: LocalBindings::default(),
         any_result_code_locals: BTreeSet::new(),
-        template_code_values: BTreeMap::new(),
+        template_code_values: CowArc::default(),
         pattern_codes: LocalBindings::default(),
         pattern_quote_pending: None,
-        pattern_generators: BTreeMap::new(),
-        code_generators: BTreeMap::new(),
+        pattern_generators: CowArc::default(),
+        code_generators: CowArc::default(),
         checking_constructor_operands: None,
-        data_consumers: BTreeMap::new(),
+        data_consumers: CowArc::default(),
         data_consumer_depth: 0,
         code_method_captures: BTreeMap::new(),
         code_method_targets: BTreeMap::new(),
@@ -1500,8 +1507,8 @@ fn elaborate_in_mode(
         forbidden_default_inputs: BTreeSet::new(),
         next_temporary_binding: 0,
         alias_expression_budget: 16_384,
-        alias_scopes: BTreeMap::new(),
-        constants: BTreeMap::new(),
+        alias_scopes: CowArc::default(),
+        constants: CowArc::default(),
         active_constants: BTreeSet::new(),
         active_nominals: BTreeSet::new(),
         active_required: BTreeSet::new(),
@@ -1513,7 +1520,7 @@ fn elaborate_in_mode(
         contract_uses: BTreeMap::new(),
         input_facts: Default::default(),
         required_steps: *invocation_steps,
-        member_sources: Default::default(),
+        member_sources: CowArc::default(),
         in_required_comptime: false,
         in_staged_input: false,
         preparing_inputs: None,
@@ -1533,7 +1540,7 @@ fn elaborate_in_mode(
         newtypes: TrackedMap::default(),
         alias_contracts: TrackedMap::default(),
         enums: TrackedMap::default(),
-        enum_sources: BTreeMap::new(),
+        enum_sources: CowArc::default(),
         field_defaults: SourceBindings::default(),
         active_defaults: BTreeSet::new(),
         immutable: BTreeSet::new(),
@@ -1549,17 +1556,18 @@ fn elaborate_in_mode(
         local_write_versions: BTreeMap::new(),
         active_env_parameters: BTreeMap::new(),
         local_type_views: LocalBindings::default(),
-        alias_type_views: BTreeMap::new(),
+        alias_type_views: CowArc::default(),
         reflection_spans: Default::default(),
-        verified_upstream_packages: incremental.verified_upstream_packages.clone(),
+        verified_upstream_packages: CowArc::new(incremental.verified_upstream_packages.clone()),
         cached_upstream_bodies: incremental.cached_upstream_bodies.clone(),
         incremental_jobs: incremental.jobs,
         flow_verified_required_functions: BTreeSet::new(),
-        checked_required_functions: std::collections::HashMap::new(),
+        checked_required_functions: CowArc::default(),
         pre_world_pure_memo: required::PreWorldPureMemo::default(),
         open_instance_stash: std::collections::HashMap::new(),
         open_instance_stash_epoch: required::RequiredWorldEpoch::default(),
-        early_inherent_index: std::cell::OnceCell::new(),
+        shared_open_cache: None,
+        early_inherent_index: std::sync::Arc::new(std::sync::OnceLock::new()),
         })
     };
     // Account even on unwinding, then preserve the original panic. Candidate
@@ -1603,6 +1611,17 @@ fn elaborate_declaration_phase<'a, 'h>(
 ) -> Result<DeclarationPhaseResult<'h>, Error> {
     let is_suffix = matches!(range, world_cache::OwnerRange::Suffix(_));
     let is_prefix = matches!(range, world_cache::OwnerRange::Prefix(_));
+    let saved_interfaces_ready = checker.interfaces_ready;
+    let saved_bit_packed_validation_ready = checker.bit_packed_validation_ready;
+    if is_suffix {
+        // Phases 10–12 register suffix telescopes, member signatures, and
+        // contracts before Phase 13 builds the suffix interface world. Running
+        // them with `interfaces_ready == true` from a hydrated upstream prefix
+        // would eagerly prove dependent input requirements (e.g. `FieldType`)
+        // before a suffix method's own contract has been registered.
+        checker.interfaces_ready = false;
+        checker.bit_packed_validation_ready = false;
+    }
     let _t_telescopes = crate::timings::phase("10.decl.telescopes_and_self_types");
     // Register all declaration telescopes before interpreting interface arguments.
     for (owner, info) in package.owners() {
@@ -2002,7 +2021,7 @@ fn elaborate_declaration_phase<'a, 'h>(
         let _t = crate::timings::phase("13.decl.check_interfaces");
         *checker.checked_implementations =
             checker.check_interfaces_in_range(&incremental.verified_upstream_packages, range)?;
-        checker.implementation_positions = checker
+        *checker.implementation_positions = checker
             .checked_implementations
             .iter()
             .enumerate()
@@ -2046,9 +2065,11 @@ fn elaborate_declaration_phase<'a, 'h>(
                 }
             }
         }
-        checker.member_sources = required::MemberSources::capture(checker)?;
+        *checker.member_sources = required::MemberSources::capture(checker)?;
         checker.interfaces_ready = true;
         checker.complete_trait_program_contracts_in_range(range)?;
+    } else if is_suffix {
+        checker.interfaces_ready = saved_interfaces_ready;
     }
     if !skip_upstream_protocol_validations {
         let _t = crate::timings::phase("14.decl.protocol_validations");
@@ -2503,6 +2524,8 @@ fn elaborate_declaration_phase<'a, 'h>(
     }
     if !is_suffix || phase_added_structs {
         checker.validate_bit_packed_structs_in_range(range)?;
+    } else {
+        checker.bit_packed_validation_ready = saved_bit_packed_validation_ready;
     }
     if !is_suffix || phase_added_enums {
         for ((id, _), _) in checker.protocols.host_bindings().chain(
@@ -2562,8 +2585,28 @@ fn elaborate_declaration_phase<'a, 'h>(
             Some(owner) => checker.binder_context(owner),
             None => checker.nominal_context(),
         };
-        checker.check_formation_requirements(target, &arguments, span)?;
-        checker.validate_bit_packed_type_application(target, &arguments.terms, span)?;
+        if !arguments.ordinary_only {
+            checker.check_formation_requirements(target, &arguments, span)?;
+        }
+        if arguments.ordinary_check_caps {
+            checker.check_ordinary_capabilities(
+                target,
+                &arguments.terms,
+                &arguments.ordinary_inputs,
+                span,
+            )?;
+        }
+        if arguments.ordinary_check_reqs {
+            checker.check_ordinary_type_requirements(
+                target,
+                &arguments.terms,
+                &arguments.ordinary_inputs,
+                span,
+            )?;
+        }
+        if !arguments.ordinary_only {
+            checker.validate_bit_packed_type_application(target, &arguments.terms, span)?;
+        }
     }
     // Early required invocations can see provisional layouts. Only now have
     // source contracts, including the formation of their operands, settled.
@@ -2807,7 +2850,7 @@ fn elaborate_candidate<'a, 'h>(
     output.target = target;
     output.builtin_implementation_packages =
         checker.protocols.builtin_implementation_packages.clone();
-    output.package_metadata = checker.package_metadata.clone();
+    output.package_metadata = (*checker.package_metadata).clone();
     output.declaration_paths = checker.declaration_paths().clone();
     for (owner, info) in package.owners() {
         if checker.comptime_fn_local_owners.contains(&owner) {
@@ -2866,33 +2909,43 @@ fn elaborate_candidate<'a, 'h>(
     }
     let mut body_recorder = (!incremental.record_upstream_packages.is_empty())
         .then(|| incremental::UpstreamBodyRecorder::new(checker));
+    let mut materialized_pkg: Option<hir::Package<'_>> = None;
     {
         let _t = crate::timings::phase("30.body.open_functions");
-        for owner in checker.open_functions.keys().copied().collect::<Vec<_>>() {
-            let decl_id = declaration(package, package_identities, owner);
-            if incremental::try_reuse_open_definition(checker, incremental, owner, decl_id) {
-                continue;
-            }
-            let pending = body_recorder.as_ref().and_then(|recorder| {
-                (incremental
-                    .record_upstream_packages
-                    .contains(&decl_id.package)
-                    && checker.source_declarations.owner(decl_id) == Some(owner))
-                .then(|| recorder.begin_open(checker, owner, decl_id))
-                .flatten()
-            });
-            let fn_start = crate::timings::slow_fns_enabled().then(std::time::Instant::now);
-            checker.check_open_definition(owner)?;
-            if let Some(start) = fn_start {
-                let name = checker
-                    .declaration_paths()
-                    .get(&decl_id)
-                    .map(|p| format!("{}.{}", p.modules.join("."), p.name))
-                    .unwrap_or_else(|| format!("{decl_id}"));
-                crate::timings::record_fn_time("open", name, start.elapsed());
-            }
-            if let (Some(recorder), Some(pending)) = (body_recorder.as_mut(), pending) {
-                recorder.finish_open(checker, pending);
+        if !parallel::elaborate_open_functions_parallel(
+            checker,
+            package,
+            package_identities,
+            incremental,
+            &mut body_recorder,
+            &mut materialized_pkg,
+        )? {
+            for owner in checker.open_functions.keys().copied().collect::<Vec<_>>() {
+                let decl_id = declaration(package, package_identities, owner);
+                if incremental::try_reuse_open_definition(checker, incremental, owner, decl_id) {
+                    continue;
+                }
+                let pending = body_recorder.as_ref().and_then(|recorder| {
+                    (incremental
+                        .record_upstream_packages
+                        .contains(&decl_id.package)
+                        && checker.source_declarations.owner(decl_id) == Some(owner))
+                    .then(|| recorder.begin_open(checker, owner, decl_id))
+                    .flatten()
+                });
+                let fn_start = crate::timings::slow_fns_enabled().then(std::time::Instant::now);
+                checker.check_open_definition(owner)?;
+                if let Some(start) = fn_start {
+                    let name = checker
+                        .declaration_paths()
+                        .get(&decl_id)
+                        .map(|p| format!("{}.{}", p.modules.join("."), p.name))
+                        .unwrap_or_else(|| format!("{decl_id}"));
+                    crate::timings::record_fn_time("open", name, start.elapsed());
+                }
+                if let (Some(recorder), Some(pending)) = (body_recorder.as_mut(), pending) {
+                    recorder.finish_open(checker, pending);
+                }
             }
         }
     }
@@ -3089,125 +3142,17 @@ fn elaborate_candidate<'a, 'h>(
     drop(_t_generators);
     let _t_source_fns = crate::timings::phase("32.body.source_functions");
     let mut deferred_upstream = BTreeMap::new();
-    for (owner, item, sig) in functions {
-        if checker.open_functions.contains_key(&owner) {
-            continue;
-        }
-        let decl_id = declaration(package, package_identities, owner);
-        let template_behavior = sig.modifiers.is_function_template;
-        let skip_non_pure_template = template_behavior && !sig.modifiers.is_pure;
-        let eligible_upstream_decl =
-            !skip_non_pure_template && checker.source_declarations.owner(decl_id) == Some(owner);
-        let is_plain_runtime =
-            !template_behavior && !sig.modifiers.is_comptime && !sig.modifiers.is_normal_form_head;
-        let should_record = body_recorder.is_some()
-            && eligible_upstream_decl
-            && incremental
-                .record_upstream_packages
-                .contains(&decl_id.package);
-        if sig.modifiers.is_spec
-            && let Some(cached) = checker.spec_functions.get(&owner).cloned()
-        {
-            output.functions.push(cached);
-            continue;
-        }
-        if is_plain_runtime
-            && let Some(cached) = checker.checked_runtime_functions.get(&owner)
-            && (!should_record
-                || body_recorder
-                    .as_ref()
-                    .is_some_and(|r| r.has_attempted_function(decl_id)))
-        {
-            output.functions.push((**cached).clone());
-            continue;
-        }
-        if incremental.check_only_reachable_upstream
-            && !template_behavior
-            && !sig.modifiers.is_quote
-            && !sig.modifiers.is_test_template
-            && !should_record
-            && incremental::try_defer_upstream_function(
-                checker,
-                incremental,
-                owner,
-                decl_id,
-                item.span,
-                sig.modifiers.is_spec,
-                is_plain_runtime,
-                eligible_upstream_decl,
-                &mut deferred_upstream,
-            )
-        {
-            continue;
-        }
-        if incremental::try_reuse_function(
-            checker,
-            &mut output,
-            incremental,
-            owner,
-            decl_id,
-            template_behavior,
-            sig.modifiers.is_spec,
-            is_plain_runtime,
-            eligible_upstream_decl,
-        ) {
-            continue;
-        }
-        let signature = checker.signatures[&owner].clone();
-        let pending = body_recorder.as_ref().filter(|_| should_record).map(|r| {
-            r.begin_function(
-                checker,
-                owner,
-                decl_id,
-                template_behavior,
-                sig.modifiers.is_spec,
-            )
-        });
-        let fn_start = crate::timings::slow_fns_enabled().then(std::time::Instant::now);
-        let function = checker.check_source_function(
-            owner,
-            signature,
-            function_bodies::SourceBody::Package,
-            item.span,
-        )?;
-        if let Some(start) = fn_start {
-            let name = checker
-                .declaration_paths()
-                .get(&decl_id)
-                .map(|p| format!("{}.{}", p.modules.join("."), p.name))
-                .unwrap_or_else(|| format!("{decl_id}"));
-            crate::timings::record_fn_time("source", name, start.elapsed());
-        }
-        let shared_function = if is_plain_runtime || pending.is_some() {
-            let shared = std::sync::Arc::new(function.clone());
-            if !sig.modifiers.is_spec && is_plain_runtime {
-                checker
-                    .checked_runtime_functions
-                    .entry(owner)
-                    .or_insert_with(|| std::sync::Arc::clone(&shared));
-            }
-            Some(shared)
-        } else {
-            None
-        };
-        if sig.modifiers.is_spec {
-            checker
-                .spec_functions
-                .entry(owner)
-                .or_insert_with(|| function.clone());
-        }
-        if let (Some(recorder), Some(pending)) = (body_recorder.as_mut(), pending) {
-            recorder.finish_function(checker, pending, shared_function.unwrap());
-        }
-        if skip_non_pure_template {
-            continue;
-        }
-        if template_behavior {
-            checker.ordinary_behavior_functions.push(function);
-        } else {
-            output.functions.push(function);
-        }
-    }
+    parallel::elaborate_source_functions_parallel(
+        checker,
+        &mut output,
+        package,
+        package_identities,
+        incremental,
+        &mut body_recorder,
+        &mut deferred_upstream,
+        functions,
+        &mut materialized_pkg,
+    )?;
     drop(_t_source_fns);
     let _t_post_assemble = crate::timings::phase("40.post.record_and_assemble");
     let mut recorded_bodies = body_recorder.map(|recorder| {
@@ -3364,7 +3309,7 @@ fn elaborate_candidate<'a, 'h>(
     );
     output.refinements = std::mem::take(&mut checker.refinements);
     output.definition_attributes = std::mem::take(&mut checker.definition_attributes);
-    output.member_attributes = std::mem::take(&mut checker.member_attributes);
+    output.member_attributes = std::mem::take(&mut *checker.member_attributes);
     output.volatile_storage = std::mem::take(&mut checker.volatile_storage);
     output.layout_alignments = std::mem::take(&mut checker.layout_alignments);
     let mut verified_upstream = crate::verification::flow::VerifiedUpstream::default();
@@ -5255,6 +5200,17 @@ struct FormationInputs {
     // Executable type constructors retain deferred contracts for invocation.
     deferred: BTreeSet<DeclarationId>,
     environment: DeclarationBindings<Term>,
+    // Ordinary call arguments whose dependent requirements/capabilities are
+    // deferred alongside signature formation until Phase 19.
+    ordinary_inputs: Vec<Option<Term>>,
+    // Whether the deferred ordinary inputs observed capabilities / requirements
+    // that were already registered at the call site.
+    ordinary_check_caps: bool,
+    ordinary_check_reqs: bool,
+    // When true, this deferred entry came from an ordinary call site that only
+    // checks ordinary capabilities/type requirements (not nominal/type-arg
+    // formation).
+    ordinary_only: bool,
 }
 
 impl FormationInputs {
@@ -5263,6 +5219,10 @@ impl FormationInputs {
             terms: terms.to_vec(),
             deferred: BTreeSet::new(),
             environment: DeclarationBindings::default(),
+            ordinary_inputs: Vec::new(),
+            ordinary_check_caps: false,
+            ordinary_check_reqs: false,
+            ordinary_only: false,
         }
     }
 }
@@ -5344,6 +5304,7 @@ struct LocalRuntimeDelivery {
     checked_epoch: Option<(n::LocalId, u64)>,
 }
 
+#[derive(Clone)]
 struct PendingConstAddress {
     id: nir::RuntimeId,
     declaration: DeclarationId,
@@ -5353,12 +5314,94 @@ struct PendingConstAddress {
     const_expr: n::Expr,
 }
 
+/// Copy-on-write `Arc` wrapper so large read-only declaration tables share
+/// memory across parallel worker `Checker`s with O(1) fork cost and zero
+/// overhead during single-threaded declaration phases (refcount == 1).
+#[derive(Debug)]
+pub(super) struct CowArc<T>(std::sync::Arc<T>);
+
+impl<T: Default> Default for CowArc<T> {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(T::default()))
+    }
+}
+
+impl<T> Clone for CowArc<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl<T> CowArc<T> {
+    #[inline]
+    pub(super) fn new(value: T) -> Self {
+        Self(std::sync::Arc::new(value))
+    }
+
+    #[inline]
+    pub(super) fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T> std::ops::Deref for CowArc<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Clone> std::ops::DerefMut for CowArc<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<'a, T> IntoIterator for &'a CowArc<T>
+where
+    &'a T: IntoIterator,
+{
+    type Item = <&'a T as IntoIterator>::Item;
+    type IntoIter = <&'a T as IntoIterator>::IntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        (&*self.0).into_iter()
+    }
+}
+
+impl<T, Idx> std::ops::Index<Idx> for CowArc<T>
+where
+    T: std::ops::Index<Idx>,
+{
+    type Output = T::Output;
+
+    #[inline]
+    fn index(&self, index: Idx) -> &Self::Output {
+        &self.0[index]
+    }
+}
+
+impl<T, Idx> std::ops::IndexMut<Idx> for CowArc<T>
+where
+    T: Clone + std::ops::IndexMut<Idx>,
+{
+    #[inline]
+    fn index_mut(&mut self, index: Idx) -> &mut Self::Output {
+        &mut std::sync::Arc::make_mut(&mut self.0)[index]
+    }
+}
+
 /// Owner -> type-parameter list paired with an O(log N) reverse membership
 /// multiset so `contains_declaration` never linearly scans all owners.
 #[derive(Clone, Default)]
 pub(super) struct TypeParametersMap {
-    by_owner: BTreeMap<OwnerId, Vec<DeclarationId>>,
-    counts: BTreeMap<DeclarationId, usize>,
+    by_owner: CowArc<BTreeMap<OwnerId, Vec<DeclarationId>>>,
+    counts: CowArc<BTreeMap<DeclarationId, usize>>,
 }
 
 impl TypeParametersMap {
@@ -5369,7 +5412,14 @@ impl TypeParametersMap {
                 *counts.entry(id).or_insert(0) += 1;
             }
         }
-        Self { by_owner, counts }
+        Self {
+            by_owner: CowArc::new(by_owner),
+            counts: CowArc::new(counts),
+        }
+    }
+
+    pub(super) fn ptr_eq(&self, other: &Self) -> bool {
+        self.by_owner.ptr_eq(&other.by_owner)
     }
 
     pub(super) fn insert(
@@ -5458,9 +5508,9 @@ struct Checker<'a, 'h> {
     structural_result_context: Option<(hir::HirId, crate::calls::InputContext)>,
     package_identities: BTreeMap<u32, u64>,
     package: &'a hir::Package<'h>,
-    effect_parents: BTreeMap<OwnerId, OwnerId>,
-    signatures: BTreeMap<OwnerId, Term>,
-    open_functions: BTreeMap<OwnerId, open_functions::Definition>,
+    effect_parents: CowArc<BTreeMap<OwnerId, OwnerId>>,
+    signatures: CowArc<BTreeMap<OwnerId, Term>>,
+    open_functions: CowArc<BTreeMap<OwnerId, open_functions::Definition>>,
     open_trait_forwarders: BTreeSet<OwnerId>,
     active_open_definitions: BTreeSet<OwnerId>,
     observing_call_results: BTreeSet<OwnerId>,
@@ -5469,7 +5519,7 @@ struct Checker<'a, 'h> {
     open_instance: Option<std::sync::Arc<generated_functions::InstanceKey>>,
     open_instance_capabilities: Option<Vec<n::TraitRequirement>>,
     generated_functions: generated_functions::GeneratedFunctions,
-    comptime_fn_local_owners: BTreeSet<OwnerId>,
+    comptime_fn_local_owners: CowArc<BTreeSet<OwnerId>>,
     local_type_bindings: BTreeMap<OwnerId, n::LocalId>,
     local_def_template_bindings: BTreeMap<n::LocalId, OwnerId>,
     local_def_clause_captures: BTreeMap<n::LocalId, DeclarationId>,
@@ -5495,12 +5545,12 @@ struct Checker<'a, 'h> {
     refinement_subjects: Vec<Term>,
     pending_refinements: Vec<refinements::Pending>,
     executable_refinement_owner: Option<OwnerId>,
-    interface_signatures: BTreeMap<OwnerId, Term>,
-    self_types: BTreeMap<OwnerId, Term>,
-    self_containers: BTreeMap<OwnerId, OwnerId>,
-    trait_memberships: std::collections::HashMap<OwnerId, Vec<OwnerId>>,
+    interface_signatures: CowArc<BTreeMap<OwnerId, Term>>,
+    self_types: CowArc<BTreeMap<OwnerId, Term>>,
+    self_containers: CowArc<BTreeMap<OwnerId, OwnerId>>,
+    trait_memberships: CowArc<std::collections::HashMap<OwnerId, Vec<OwnerId>>>,
     interfaces_ready: bool,
-    member_phases: BTreeMap<OwnerId, n::TraitPhase>,
+    member_phases: CowArc<BTreeMap<OwnerId, n::TraitPhase>>,
     packed_structs: BTreeMap<OwnerId, n::PackedMode>,
     packed_struct_sources: BTreeMap<OwnerId, n::SourceRange>,
     bit_packed_validation_ready: bool,
@@ -5532,7 +5582,7 @@ struct Checker<'a, 'h> {
     pattern_fn_arm_targets: BTreeMap<OwnerId, OwnerId>,
     internal_return_empty_replacements: BTreeMap<(u32, u32), DeclarationId>,
     definition_attributes: n::DefinitionAttributes,
-    member_attributes: n::MemberAttributes,
+    member_attributes: CowArc<n::MemberAttributes>,
     attribute_demands: attributes::Demands,
     allow_packed_pointer_projection: bool,
     unsafe_depth: usize,
@@ -5541,39 +5591,39 @@ struct Checker<'a, 'h> {
     pending_contract_projections: Vec<interfaces::PendingProjection>,
     checked_traits: std::sync::Arc<interfaces::CheckedTraits>,
     checked_implementations: TrackedImplementations,
-    base_required_traits: std::cell::RefCell<
+    base_required_traits: std::sync::RwLock<
         Option<(
             std::sync::Weak<interfaces::CheckedTraits>,
             nir::SharedVec<n::Trait>,
         )>,
     >,
-    cached_normal_forms: std::cell::RefCell<Option<nir::SharedVec<nir::normal_forms::Head>>>,
+    cached_normal_forms: std::sync::RwLock<Option<nir::SharedVec<nir::normal_forms::Head>>>,
     observed_associated_types: n::ObservedAssociatedTypes,
-    implementation_positions: BTreeMap<DeclarationId, usize>,
-    associated_initializers: BTreeMap<(DeclarationId, DeclarationId), interfaces::AssociatedRecipe>,
-    implementation_relationships: BTreeMap<DeclarationId, DeclarationId>,
+    implementation_positions: CowArc<BTreeMap<DeclarationId, usize>>,
+    associated_initializers: CowArc<BTreeMap<(DeclarationId, DeclarationId), interfaces::AssociatedRecipe>>,
+    implementation_relationships: CowArc<BTreeMap<DeclarationId, DeclarationId>>,
     complementary_associated: Vec<((DeclarationId, DeclarationId), interfaces::AssociatedRecipe)>,
     active_associated_values: BTreeSet<(DeclarationId, DeclarationId)>,
     selected_associated_initializer: Option<(DeclarationId, DeclarationId)>,
     active_associated_signatures: BTreeSet<OwnerId>,
     declaration_projection_depth: usize,
-    associated_definition_equations: BTreeMap<DeclarationId, Vec<(Term, Term)>>,
-    associated_signature_values: BTreeMap<OwnerId, n::Expr>,
+    associated_definition_equations: CowArc<BTreeMap<DeclarationId, Vec<(Term, Term)>>>,
+    associated_signature_values: CowArc<BTreeMap<OwnerId, n::Expr>>,
     implementation_index: crate::implementation::Index,
-    named_implementations: BTreeMap<DeclarationId, NamedImplInfo>,
+    named_implementations: CowArc<BTreeMap<DeclarationId, NamedImplInfo>>,
     mounted_named_impls: BTreeMap<DeclarationId, String>,
     tracked_build_keys: BTreeSet<String>,
-    trait_parameter_types: BTreeMap<OwnerId, Vec<Term>>,
-    parameter_domain_owners: std::collections::HashMap<DeclarationId, OwnerId>,
+    trait_parameter_types: CowArc<BTreeMap<OwnerId, Vec<Term>>>,
+    parameter_domain_owners: CowArc<std::collections::HashMap<DeclarationId, OwnerId>>,
     nominal_input_prefixes: BTreeMap<DeclarationId, Term>,
     inherent_index: crate::implementation::InherentIndex,
     type_parameters: TypeParametersMap,
-    normal_parameters: BTreeMap<OwnerId, Vec<(DeclarationId, n::LocalId, Term)>>,
+    normal_parameters: CowArc<BTreeMap<OwnerId, Vec<(DeclarationId, n::LocalId, Term)>>>,
     // Active signature prefixes are not completed head metadata and must never
     // be copied into required-invocation packages.
     normal_input_prefixes: BTreeMap<OwnerId, Vec<(DeclarationId, n::LocalId, Term)>>,
-    lexical_input_domains: BTreeMap<DeclarationId, Term>,
-    lexical_input_plans: BTreeMap<OwnerId, lexical_inputs::LexicalInputPlan>,
+    lexical_input_domains: CowArc<BTreeMap<DeclarationId, Term>>,
+    lexical_input_plans: CowArc<BTreeMap<OwnerId, lexical_inputs::LexicalInputPlan>>,
     lexical_source_protocols: lexical_inputs::SourceProtocolIndex<'a, 'h>,
     lexical_dependency_steps: usize,
     callable_type_inputs: BTreeMap<n::LocalId, Option<function_types::StagedParameter>>,
@@ -5585,26 +5635,26 @@ struct Checker<'a, 'h> {
     open_pending_callables: BTreeMap<n::LocalId, (usize, Option<Term>)>,
     // Active initializer observation. A checked domain can precede value formation.
     pending_initializer: Option<(OwnerId, bool)>,
-    signature_domains: BTreeMap<OwnerId, Vec<(Sort, Option<Term>)>>,
+    signature_domains: CowArc<BTreeMap<OwnerId, Vec<(Sort, Option<Term>)>>>,
     default_input_scope: Option<lexical_domains::RetainedDomains>,
     default_input_owner: Option<OwnerId>,
-    requirements: BTreeMap<OwnerId, Vec<n::TypePredicate>>,
-    result_guarantees: BTreeMap<OwnerId, (DeclarationId, Vec<n::TypePredicate>)>,
-    program_requirements: BTreeMap<OwnerId, Vec<&'h Expr<'h>>>,
-    program_postconditions: BTreeMap<OwnerId, Vec<&'h Expr<'h>>>,
-    program_decreases: BTreeMap<OwnerId, Vec<&'h Expr<'h>>>,
-    program_outcomes: BTreeMap<OwnerId, (hir::OutcomeExpr<'h>, Span)>,
+    requirements: CowArc<BTreeMap<OwnerId, Vec<n::TypePredicate>>>,
+    result_guarantees: CowArc<BTreeMap<OwnerId, (DeclarationId, Vec<n::TypePredicate>)>>,
+    program_requirements: CowArc<BTreeMap<OwnerId, Vec<&'h Expr<'h>>>>,
+    program_postconditions: CowArc<BTreeMap<OwnerId, Vec<&'h Expr<'h>>>>,
+    program_decreases: CowArc<BTreeMap<OwnerId, Vec<&'h Expr<'h>>>>,
+    program_outcomes: CowArc<BTreeMap<OwnerId, (hir::OutcomeExpr<'h>, Span)>>,
     contract_boundaries: BTreeMap<DeclarationId, n::ContractBoundary>,
     safety_contracts: n::SafetyContracts,
     in_program_predicate: usize,
     in_spec_context: usize,
     spec_functions: BTreeMap<OwnerId, n::Function>,
     active_spec_functions: BTreeSet<OwnerId>,
-    checked_runtime_functions: BTreeMap<OwnerId, std::sync::Arc<n::Function>>,
+    checked_runtime_functions: CowArc<BTreeMap<OwnerId, std::sync::Arc<n::Function>>>,
     active_source_bodies: BTreeSet<OwnerId>,
     old_scope: Option<OldScope>,
     tactic_frame: Option<(n::SourceRange, Vec<hir::HirId>, bool)>,
-    capabilities: BTreeMap<OwnerId, Vec<n::TraitRequirement>>,
+    capabilities: CowArc<BTreeMap<OwnerId, Vec<n::TraitRequirement>>>,
     pending_type_uses: Option<Vec<(Option<OwnerId>, bool, OwnerId, FormationInputs, Span)>>,
     signature_type_uses: Vec<(Option<OwnerId>, bool, OwnerId, FormationInputs, Span)>,
     checking_contract: bool,
@@ -5614,17 +5664,17 @@ struct Checker<'a, 'h> {
     signature_owner: Option<OwnerId>,
     open_definition_needs_instance: bool,
     context: crate::ptc::Context,
-    defaults: BTreeMap<OwnerId, Vec<Option<n::Expr>>>,
+    defaults: CowArc<BTreeMap<OwnerId, Vec<Option<n::Expr>>>>,
     locals: LocalBindings<Term>,
     code_values: LocalBindings<cmtt::ExpressionCode>,
     any_result_code_locals: BTreeSet<n::LocalId>,
-    template_code_values: BTreeMap<(u32, u32), std::sync::Arc<cmtt::ExpressionCode>>,
+    template_code_values: CowArc<BTreeMap<(u32, u32), std::sync::Arc<cmtt::ExpressionCode>>>,
     pattern_codes: LocalBindings<cmtt::patterns::PatternCode>,
     pattern_quote_pending: Option<bool>,
-    pattern_generators: BTreeMap<OwnerId, cmtt::patterns::PatternGenerator>,
-    code_generators: BTreeMap<OwnerId, cmtt::Generator>,
+    pattern_generators: CowArc<BTreeMap<OwnerId, cmtt::patterns::PatternGenerator>>,
+    code_generators: CowArc<BTreeMap<OwnerId, cmtt::Generator>>,
     checking_constructor_operands: Option<(OwnerId, SourceBindings<()>)>,
-    data_consumers: BTreeMap<OwnerId, cmtt::Generator<Term>>,
+    data_consumers: CowArc<BTreeMap<OwnerId, cmtt::Generator<Term>>>,
     data_consumer_depth: usize,
     // Invocation-local environments; recursive calls restore the previous entry.
     // The shared generator declaration cache always remains unspecialized.
@@ -5660,7 +5710,7 @@ struct Checker<'a, 'h> {
         std::collections::HashMap<aliases::Application, std::sync::Arc<CompletedType>>,
     checked_alias_definitions: BTreeSet<OwnerId>,
     abstract_alias_types: BTreeSet<DeclarationId>,
-    alias_scopes: BTreeMap<OwnerId, Option<OwnerId>>,
+    alias_scopes: CowArc<BTreeMap<OwnerId, Option<OwnerId>>>,
     alias_substitution: DeclarationBindings<Term>,
     alias_value_bindings: DeclarationBindings<n::LocalId>,
     // Local reads retain their values; annotations in a default template can
@@ -5672,7 +5722,7 @@ struct Checker<'a, 'h> {
     forbidden_default_inputs: BTreeSet<DeclarationId>,
     next_temporary_binding: u32,
     alias_expression_budget: usize,
-    constants: BTreeMap<OwnerId, n::Expr>,
+    constants: CowArc<BTreeMap<OwnerId, n::Expr>>,
     active_constants: BTreeSet<OwnerId>,
     active_nominals: BTreeSet<OwnerId>,
     active_required: BTreeSet<(n::LocalId, required::RootKind)>,
@@ -5684,7 +5734,7 @@ struct Checker<'a, 'h> {
         BTreeMap<(OwnerId, usize), Vec<(Option<OwnerId>, bool, OwnerId, FormationInputs, Span)>>,
     contract_uses: BTreeMap<OwnerId, Vec<(Option<OwnerId>, bool, OwnerId, FormationInputs, Span)>>,
     required_steps: u64,
-    member_sources: required::MemberSources,
+    member_sources: CowArc<required::MemberSources>,
     input_facts: input_facts::State,
     in_required_comptime: bool,
     in_staged_input: bool,
@@ -5705,7 +5755,7 @@ struct Checker<'a, 'h> {
     newtypes: TrackedMap<DeclarationId, nir::newtypes::Newtype>,
     alias_contracts: TrackedMap<DeclarationId, nir::type_aliases::Contract>,
     enums: TrackedMap<DeclarationId, n::Enum>,
-    enum_sources: BTreeMap<DeclarationId, Vec<&'h hir::item::Variant<'h>>>,
+    enum_sources: CowArc<BTreeMap<DeclarationId, Vec<&'h hir::item::Variant<'h>>>>,
     field_defaults: SourceBindings<n::Expr>,
     active_defaults: BTreeSet<(OwnerId, Option<usize>, usize)>,
     immutable: BTreeSet<n::LocalId>,
@@ -5720,27 +5770,30 @@ struct Checker<'a, 'h> {
     local_runtime_deliveries: BTreeMap<nir::RuntimeId, LocalRuntimeDelivery>,
     local_write_versions: BTreeMap<n::LocalId, u64>,
     active_env_parameters: BTreeMap<DeclarationId, (n::LocalId, Term)>,
-    package_metadata: BTreeMap<u64, n::PackageMetadata>,
-    declaration_paths:
-        std::cell::OnceCell<std::sync::Arc<BTreeMap<DeclarationId, n::CanonicalDeclarationPath>>>,
-    short_name_counts: std::cell::OnceCell<BTreeMap<String, usize>>,
-    clause_param_names: std::cell::OnceCell<BTreeMap<DeclarationId, (String, Span)>>,
+    package_metadata: CowArc<BTreeMap<u64, n::PackageMetadata>>,
+    declaration_paths: std::sync::Arc<
+        std::sync::OnceLock<std::sync::Arc<BTreeMap<DeclarationId, n::CanonicalDeclarationPath>>>,
+    >,
+    short_name_counts: std::sync::Arc<std::sync::OnceLock<BTreeMap<String, usize>>>,
+    clause_param_names: std::sync::Arc<std::sync::OnceLock<BTreeMap<DeclarationId, (String, Span)>>>,
     local_type_views: LocalBindings<Vec<Term>>,
-    alias_type_views: BTreeMap<OwnerId, Vec<Term>>,
+    alias_type_views: CowArc<BTreeMap<OwnerId, Vec<Term>>>,
     reflection_spans: n::ReflectionSpans,
-    verified_upstream_packages: BTreeSet<u64>,
+    verified_upstream_packages: CowArc<BTreeSet<u64>>,
     cached_upstream_bodies: Option<std::sync::Arc<incremental::CachedUpstreamBodies>>,
     incremental_jobs: Option<usize>,
     flow_verified_required_functions: BTreeSet<DeclarationId>,
     checked_required_functions:
-        std::collections::HashMap<(OwnerId, bool, bool), required::CachedRequiredFunction>,
+        CowArc<std::collections::HashMap<(OwnerId, bool, bool), required::CachedRequiredFunction>>,
     pre_world_pure_memo: required::PreWorldPureMemo,
     open_instance_stash:
         std::collections::HashMap<std::sync::Arc<generated_functions::InstanceKey>, StashedOpenBundle>,
     open_instance_stash_epoch: required::RequiredWorldEpoch,
-    early_inherent_index: std::cell::OnceCell<EarlyInherentIndex>,
+    shared_open_cache: Option<std::sync::Arc<std::sync::RwLock<parallel::SharedOpenCache>>>,
+    early_inherent_index: std::sync::Arc<std::sync::OnceLock<EarlyInherentIndex>>,
 }
 
+#[derive(Clone)]
 pub(super) struct StashedOpenBundle {
     pub(super) root_id: DeclarationId,
     pub(super) base_bodies_len: usize,
@@ -5772,16 +5825,16 @@ fn next_tracked_version() -> u64 {
 /// Map wrapper that caches a `SharedVec<V>` snapshot of its values in sorted
 /// key order and automatically invalidates the snapshot on any `DerefMut` access.
 pub(super) struct TrackedMap<K, V> {
-    map: BTreeMap<K, V>,
-    values_snapshot: std::cell::RefCell<Option<nir::SharedVec<V>>>,
+    map: std::sync::Arc<BTreeMap<K, V>>,
+    values_snapshot: std::sync::OnceLock<nir::SharedVec<V>>,
     version: u64,
 }
 
 impl<K, V> Default for TrackedMap<K, V> {
     fn default() -> Self {
         Self {
-            map: BTreeMap::new(),
-            values_snapshot: std::cell::RefCell::new(None),
+            map: std::sync::Arc::new(BTreeMap::new()),
+            values_snapshot: std::sync::OnceLock::new(),
             version: next_tracked_version(),
         }
     }
@@ -5791,6 +5844,23 @@ impl<K, V> TrackedMap<K, V> {
     #[inline]
     pub(super) fn version(&self) -> u64 {
         self.version
+    }
+
+    #[inline]
+    pub(super) fn map_ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.map, &other.map)
+    }
+
+    pub(super) fn fork_shared(&self) -> Self {
+        let values_snapshot = std::sync::OnceLock::new();
+        if let Some(existing) = self.values_snapshot.get() {
+            let _ = values_snapshot.set(existing.clone());
+        }
+        Self {
+            map: std::sync::Arc::clone(&self.map),
+            values_snapshot,
+            version: self.version,
+        }
     }
 }
 
@@ -5803,23 +5873,20 @@ impl<K, V> std::ops::Deref for TrackedMap<K, V> {
     }
 }
 
-impl<K, V> std::ops::DerefMut for TrackedMap<K, V> {
+impl<K: Clone, V: Clone> std::ops::DerefMut for TrackedMap<K, V> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        *self.values_snapshot.get_mut() = None;
+        self.values_snapshot.take();
         self.version = next_tracked_version();
-        &mut self.map
+        std::sync::Arc::make_mut(&mut self.map)
     }
 }
 
 impl<K, V: Clone> TrackedMap<K, V> {
     pub(super) fn values_snapshot(&self) -> nir::SharedVec<V> {
-        if let Some(existing) = self.values_snapshot.borrow().as_ref() {
-            return existing.clone();
-        }
-        let snapshot = nir::SharedVec::from_vec(self.map.values().cloned().collect());
-        *self.values_snapshot.borrow_mut() = Some(snapshot.clone());
-        snapshot
+        self.values_snapshot
+            .get_or_init(|| nir::SharedVec::from_vec(self.map.values().cloned().collect()))
+            .clone()
     }
 }
 
@@ -5843,18 +5910,18 @@ pub(super) struct FilteredRequiredEntry {
 /// `SharedVec<n::Implementation>` snapshot for required-world captures and
 /// automatically invalidates it on any `DerefMut` access.
 pub(super) struct TrackedImplementations {
-    items: Vec<n::Implementation>,
-    base_required: std::cell::RefCell<Option<(nir::SharedVec<n::Implementation>, usize)>>,
-    pub(super) filtered_required: std::cell::RefCell<Vec<FilteredRequiredEntry>>,
+    items: std::sync::Arc<Vec<n::Implementation>>,
+    base_required: std::sync::OnceLock<(nir::SharedVec<n::Implementation>, usize)>,
+    pub(super) filtered_required: std::sync::RwLock<Vec<FilteredRequiredEntry>>,
     version: u64,
 }
 
 impl Default for TrackedImplementations {
     fn default() -> Self {
         Self {
-            items: Vec::new(),
-            base_required: std::cell::RefCell::new(None),
-            filtered_required: std::cell::RefCell::new(Vec::new()),
+            items: std::sync::Arc::new(Vec::new()),
+            base_required: std::sync::OnceLock::new(),
+            filtered_required: std::sync::RwLock::new(Vec::new()),
             version: next_tracked_version(),
         }
     }
@@ -5864,6 +5931,24 @@ impl TrackedImplementations {
     #[inline]
     pub(super) fn version(&self) -> u64 {
         self.version
+    }
+
+    #[inline]
+    pub(super) fn items_ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.items, &other.items)
+    }
+
+    pub(super) fn fork_shared(&self) -> Self {
+        let base_required = std::sync::OnceLock::new();
+        if let Some(existing) = self.base_required.get() {
+            let _ = base_required.set(existing.clone());
+        }
+        Self {
+            items: std::sync::Arc::clone(&self.items),
+            base_required,
+            filtered_required: std::sync::RwLock::new(Vec::new()),
+            version: self.version,
+        }
     }
 }
 
@@ -5879,10 +5964,10 @@ impl std::ops::Deref for TrackedImplementations {
 impl std::ops::DerefMut for TrackedImplementations {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        *self.base_required.get_mut() = None;
-        self.filtered_required.get_mut().clear();
+        self.base_required.take();
+        self.filtered_required.get_mut().unwrap().clear();
         self.version = next_tracked_version();
-        &mut self.items
+        std::sync::Arc::make_mut(&mut self.items)
     }
 }
 
@@ -5904,48 +5989,49 @@ impl<'a> IntoIterator for &'a mut TrackedImplementations {
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        *self.base_required.get_mut() = None;
-        self.filtered_required.get_mut().clear();
-        self.items.iter_mut()
+        self.base_required.take();
+        self.filtered_required.get_mut().unwrap().clear();
+        self.version = next_tracked_version();
+        std::sync::Arc::make_mut(&mut self.items).iter_mut()
     }
 }
 
 impl TrackedImplementations {
     pub(super) fn base_required_snapshot(&self) -> (nir::SharedVec<n::Implementation>, usize) {
-        if let Some((existing, init_count)) = self.base_required.borrow().as_ref() {
-            return (existing.clone(), *init_count);
-        }
-        let mut init_count = 0usize;
-        let stripped = self
-            .items
-            .iter()
-            .map(|row| {
-                init_count = init_count.saturating_add(row.associated_initializers.len());
-                n::Implementation {
-                    declaration: row.declaration,
-                    interface: row.interface,
-                    phases: row.phases,
-                    interface_arguments: row.interface_arguments.clone(),
-                    type_parameters: row.type_parameters.clone(),
-                    parameter_types: row.parameter_types.clone(),
-                    requirements: row.requirements.clone(),
-                    capabilities: row.capabilities.clone(),
-                    subject: row.subject.clone(),
-                    associated: row.associated.clone(),
-                    associated_initializers: Vec::new(),
-                    methods: Vec::new(),
-                }
+        self.base_required
+            .get_or_init(|| {
+                let mut init_count = 0usize;
+                let stripped = self
+                    .items
+                    .iter()
+                    .map(|row| {
+                        init_count = init_count.saturating_add(row.associated_initializers.len());
+                        n::Implementation {
+                            declaration: row.declaration,
+                            interface: row.interface,
+                            phases: row.phases,
+                            interface_arguments: row.interface_arguments.clone(),
+                            type_parameters: row.type_parameters.clone(),
+                            parameter_types: row.parameter_types.clone(),
+                            requirements: row.requirements.clone(),
+                            capabilities: row.capabilities.clone(),
+                            subject: row.subject.clone(),
+                            associated: row.associated.clone(),
+                            associated_initializers: Vec::new(),
+                            methods: Vec::new(),
+                        }
+                    })
+                    .collect();
+                (nir::SharedVec::from_vec(stripped), init_count)
             })
-            .collect();
-        let snapshot = nir::SharedVec::from_vec(stripped);
-        *self.base_required.borrow_mut() = Some((snapshot.clone(), init_count));
-        (snapshot, init_count)
+            .clone()
     }
 }
 
 impl Checker<'_, '_> {
     pub(super) fn base_required_traits(&self) -> nir::SharedVec<n::Trait> {
-        if let Some((weak, snapshot)) = self.base_required_traits.borrow().as_ref()
+        if let Ok(guard) = self.base_required_traits.read()
+            && let Some((weak, snapshot)) = guard.as_ref()
             && std::ptr::eq(weak.as_ptr(), std::sync::Arc::as_ptr(&self.checked_traits))
             && weak.strong_count() > 0
         {
@@ -5969,10 +6055,12 @@ impl Checker<'_, '_> {
             })
             .collect();
         let snapshot = nir::SharedVec::from_vec(stripped);
-        *self.base_required_traits.borrow_mut() = Some((
-            std::sync::Arc::downgrade(&self.checked_traits),
-            snapshot.clone(),
-        ));
+        if let Ok(mut guard) = self.base_required_traits.write() {
+            *guard = Some((
+                std::sync::Arc::downgrade(&self.checked_traits),
+                snapshot.clone(),
+            ));
+        }
         snapshot
     }
 }
@@ -7201,6 +7289,20 @@ impl Checker<'_, '_> {
             );
             let mut annotations = Vec::new();
             for (parameter_index, parameter) in sig.params.iter().enumerate() {
+                if !annotations.is_empty() {
+                    let scope = vec![annotations.iter().map(|(sort, _)| *sort).collect()];
+                    let scoped = self.context.theory_in_scope(scope);
+                    let prev = std::mem::replace(&mut self.context, scoped);
+                    for assumption in prev.assumptions() {
+                        self.context.assume(assumption.clone());
+                    }
+                    self.assume_ready_signature_constraints(
+                        owner,
+                        sig.clause_constraints,
+                        &BTreeSet::new(),
+                        &mut assumed_constraints,
+                    )?;
+                }
                 self.ready_signature_capabilities_entries(
                     owner,
                     &mut pending_capabilities,
@@ -7437,6 +7539,20 @@ impl Checker<'_, '_> {
                     parameters.push(parameter_type);
                 }
             }
+            if !annotations.is_empty() {
+                let scope = vec![annotations.iter().map(|(sort, _)| *sort).collect()];
+                let scoped = self.context.theory_in_scope(scope);
+                let prev = std::mem::replace(&mut self.context, scoped);
+                for assumption in prev.assumptions() {
+                    self.context.assume(assumption.clone());
+                }
+            }
+            self.assume_ready_signature_constraints(
+                owner,
+                sig.clause_constraints,
+                &BTreeSet::new(),
+                &mut assumed_constraints,
+            )?;
             self.ready_signature_capabilities_entries(
                 owner,
                 &mut pending_capabilities,
@@ -9353,12 +9469,15 @@ impl Checker<'_, '_> {
                     continue;
                 }
                 let inputs = self.source_expression_inputs(owner, value)?;
-                if !self.checking_contract && inputs.declarations.is_empty() {
+                let has_parameter_scope = !self.context.scope().is_empty();
+                if !self.checking_contract
+                    && inputs.declarations.is_empty()
+                    && !(has_parameter_scope && !inputs.locals.is_empty())
+                {
                     continue;
                 }
-                // `self.context` here is the declaration/binder context, which has no
-                // De Bruijn scope for ordinary function parameters (`Term::Bound`).
-                // Only assume constraints whose locals resolve to bound-free terms.
+                // `self.context` can only assume bound ordinary-parameter facts
+                // once its De Bruijn parameter frame has been pushed into scope.
                 let has_bound = |term: &Term| {
                     term.structural_terms()
                         .any(|inner| matches!(inner, Term::Bound { .. }))
@@ -9368,20 +9487,26 @@ impl Checker<'_, '_> {
                     .iter()
                     .all(|id| !blocked_declarations.contains(id))
                     && inputs.locals.iter().all(|id| {
-                        self.input_facts.parameters.entry_identity(id).is_none()
-                            && (self
-                                .input_facts
-                                .types
-                                .get(id)
-                                .is_some_and(|term| !has_bound(term))
-                                || self
+                        if has_parameter_scope
+                            && self.input_facts.parameters.entry_identity(id).is_some()
+                        {
+                            true
+                        } else {
+                            self.input_facts.parameters.entry_identity(id).is_none()
+                                && (self
                                     .input_facts
-                                    .values
+                                    .types
                                     .get(id)
-                                    .is_some_and(|(term, _)| !has_bound(term))
-                                || (self.locals.contains_key(id)
-                                    && !self.input_facts.types.contains_key(id)
-                                    && !self.input_facts.values.contains_key(id)))
+                                    .is_some_and(|term| !has_bound(term))
+                                    || self
+                                        .input_facts
+                                        .values
+                                        .get(id)
+                                        .is_some_and(|(term, _)| !has_bound(term))
+                                    || (self.locals.contains_key(id)
+                                        && !self.input_facts.types.contains_key(id)
+                                        && !self.input_facts.values.contains_key(id)))
+                        }
                     });
                 if !ready {
                     continue;
@@ -9621,6 +9746,14 @@ impl Checker<'_, '_> {
         span: Span,
     ) -> Result<(), Error> {
         self.check_formation_application(owner, FormationInputs::ready(arguments), span)
+    }
+
+    pub(super) fn deferring_signature_ordinary_requirements(&self) -> bool {
+        self.pending_type_uses.is_some()
+            && !self.checking_contract
+            && self
+                .signature_owner
+                .is_some_and(|owner| self.active_signatures.contains(&owner))
     }
 
     fn check_formation_application(
@@ -11414,19 +11547,41 @@ impl Checker<'_, '_> {
             .map(|ty| inferred.instantiate(ty))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| error(expr.span, e.to_string()))?;
-        self.check_type_application(owner, &full_arguments, expr.span)?;
-        self.check_ordinary_capabilities(
-            owner,
-            &full_arguments,
-            call_binding.observations(),
-            expr.span,
-        )?;
-        self.check_ordinary_type_requirements(
-            owner,
-            &full_arguments,
-            call_binding.observations(),
-            expr.span,
-        )?;
+        if self.deferring_signature_ordinary_requirements() {
+            let check_caps = self.capabilities.get(&owner).is_some_and(|c| !c.is_empty());
+            let check_reqs = self.requirements.get(&owner).is_some_and(|r| !r.is_empty());
+            self.check_formation_application(
+                owner,
+                FormationInputs {
+                    terms: full_arguments.clone(),
+                    deferred: BTreeSet::new(),
+                    environment: DeclarationBindings::default(),
+                    ordinary_inputs: if check_caps || check_reqs {
+                        call_binding.observations().to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                    ordinary_check_caps: check_caps,
+                    ordinary_check_reqs: check_reqs,
+                    ordinary_only: false,
+                },
+                expr.span,
+            )?;
+        } else {
+            self.check_type_application(owner, &full_arguments, expr.span)?;
+            self.check_ordinary_capabilities(
+                owner,
+                &full_arguments,
+                call_binding.observations(),
+                expr.span,
+            )?;
+            self.check_ordinary_type_requirements(
+                owner,
+                &full_arguments,
+                call_binding.observations(),
+                expr.span,
+            )?;
+        }
         // Elaboration may visit delayed inputs later, but runtime evaluation
         // remains in the original source order and each expression occurs once.
         let mut arguments = Vec::new();

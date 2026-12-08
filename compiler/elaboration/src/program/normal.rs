@@ -1222,13 +1222,16 @@ impl Checker<'_, '_> {
             .keys()
             .filter_map(|owner| self.normal_form_head_metadata(*owner))
             .collect();
-        if let Some(cached) = self.cached_normal_forms.borrow().as_ref()
+        if let Ok(guard) = self.cached_normal_forms.read()
+            && let Some(cached) = guard.as_ref()
             && *cached == heads
         {
             return cached.clone();
         }
         let shared = nir::SharedVec::from_vec(heads);
-        *self.cached_normal_forms.borrow_mut() = Some(shared.clone());
+        if let Ok(mut guard) = self.cached_normal_forms.write() {
+            *guard = Some(shared.clone());
+        }
         shared
     }
 

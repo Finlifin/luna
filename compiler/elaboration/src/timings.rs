@@ -199,6 +199,48 @@ pub(crate) fn phase(name: &'static str) -> PhaseGuard {
     }
 }
 
+pub(crate) struct WorkerTimingsSnapshot {
+    phases: BTreeMap<&'static str, (Duration, u64)>,
+    slow_fns: Vec<(&'static str, String, Duration)>,
+    counters: BTreeMap<String, u64>,
+}
+
+pub(crate) fn take_worker_timings() -> WorkerTimingsSnapshot {
+    if !enabled() && !detail_enabled() && !slow_fns_enabled() {
+        return WorkerTimingsSnapshot {
+            phases: BTreeMap::new(),
+            slow_fns: Vec::new(),
+            counters: BTreeMap::new(),
+        };
+    }
+    STATE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        WorkerTimingsSnapshot {
+            phases: std::mem::take(&mut state.phases),
+            slow_fns: std::mem::take(&mut state.slow_fns),
+            counters: std::mem::take(&mut state.counters),
+        }
+    })
+}
+
+pub(crate) fn merge_worker_timings(snapshot: WorkerTimingsSnapshot) {
+    if snapshot.phases.is_empty() && snapshot.slow_fns.is_empty() && snapshot.counters.is_empty() {
+        return;
+    }
+    STATE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        for (name, (dur, count)) in snapshot.phases {
+            let entry = state.phases.entry(name).or_insert((Duration::ZERO, 0));
+            entry.0 += dur;
+            entry.1 += count;
+        }
+        state.slow_fns.extend(snapshot.slow_fns);
+        for (k, v) in snapshot.counters {
+            *state.counters.entry(k).or_insert(0) += v;
+        }
+    });
+}
+
 #[inline]
 pub(crate) fn detail(name: &'static str) -> PhaseGuard {
     if detail_enabled() {

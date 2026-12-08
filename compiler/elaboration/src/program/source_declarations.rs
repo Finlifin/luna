@@ -1,11 +1,11 @@
 //! Semantic declaration lookup bound to one immutable source package view.
 use super::*;
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 pub(super) struct SourceDeclarations<'a, 'h> {
     package: &'a hir::Package<'h>,
-    owners: BTreeMap<DeclarationId, OwnerId>,
-    case_names: HashSet<hir::common::Symbol>,
+    owners: Arc<BTreeMap<DeclarationId, OwnerId>>,
+    case_names: Arc<HashSet<hir::common::Symbol>>,
     pub(super) nominal_context: crate::ptc::Context,
 }
 
@@ -59,10 +59,19 @@ impl<'a, 'h> SourceDeclarations<'a, 'h> {
         }
         Ok(Self {
             package,
-            owners,
-            case_names,
+            owners: Arc::new(owners),
+            case_names: Arc::new(case_names),
             nominal_context,
         })
+    }
+
+    pub(super) fn rebind_package<'b>(&self, package: &'b hir::Package<'h>) -> SourceDeclarations<'b, 'h> {
+        SourceDeclarations {
+            package,
+            owners: Arc::clone(&self.owners),
+            case_names: Arc::clone(&self.case_names),
+            nominal_context: self.nominal_context.clone(),
+        }
     }
 
     pub(super) fn has_case_name(&self, name: hir::common::Symbol) -> bool {
@@ -81,7 +90,7 @@ impl<'a, 'h> SourceDeclarations<'a, 'h> {
 impl std::fmt::Display for SourceDeclarations<'_, '_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("(source-declarations")?;
-        for (identity, owner) in &self.owners {
+        for (identity, owner) in self.owners.iter() {
             write!(
                 f,
                 " (declaration {identity} (owner {}))",

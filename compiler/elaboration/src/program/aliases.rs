@@ -5,7 +5,7 @@ use super::*;
 /// Only the declaration's own arguments and its lexical suppliers distinguish
 /// completed applications. Caller locals and unrelated substitutions have no
 /// part in the identity of a published declaration result.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct Application {
     owner: OwnerId,
     arguments: Vec<Term>,
@@ -565,6 +565,10 @@ impl Checker<'_, '_> {
                 terms: terms.clone(),
                 deferred,
                 environment: DeclarationBindings::default(),
+                ordinary_inputs: Vec::new(),
+                ordinary_check_caps: false,
+                ordinary_check_reqs: false,
+                ordinary_only: false,
             },
             span,
         )?;

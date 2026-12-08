@@ -298,6 +298,7 @@ impl std::fmt::Display for TypeConditionScope {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Pending {
     pub owner: OwnerId,
     predicate: n::TypePredicate,

@@ -2,7 +2,7 @@
 use super::*;
 use std::{collections::HashMap, sync::Arc};
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct InstanceKey {
     pub owner: OwnerId,
     pub declaration_inputs: Vec<Term>,
@@ -37,6 +37,28 @@ pub(super) struct GeneratedFunctions {
 }
 
 impl GeneratedFunctions {
+    pub(super) fn fork_shared(&self) -> Self {
+        Self {
+            next: self.next,
+            instances: self.instances.clone(),
+            reservations: self.reservations.clone(),
+            checking: self.checking.clone(),
+            bodies: self.bodies.clone(),
+            positions: self.positions.clone(),
+        }
+    }
+
+    pub(super) fn reset_to_checkpoint(&mut self, checkpoint: Checkpoint, next: u32) {
+        for function in self.bodies.drain(checkpoint.bodies..) {
+            self.positions.remove(&function.declaration);
+        }
+        for (key, inputs) in self.reservations.drain(checkpoint.reservations..) {
+            self.checking.remove(&inputs.declaration);
+            self.instances.remove(&key);
+        }
+        self.next = next;
+    }
+
     pub(super) fn snapshot_counts(&self) -> (u32, usize, usize) {
         (self.next, self.bodies.len(), self.reservations.len())
     }

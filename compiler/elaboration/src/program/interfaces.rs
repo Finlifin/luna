@@ -960,13 +960,13 @@ impl Checker<'_, '_> {
         // implementation; keep this index private until all checks succeed.
         let mut headers = Vec::new();
         let mut relationships = if is_suffix {
-            self.implementation_relationships.clone()
+            (*self.implementation_relationships).clone()
         } else {
             BTreeMap::new()
         };
         let mut non_verified_relationships = BTreeSet::new();
         let mut named_implementations: BTreeMap<DeclarationId, NamedImplInfo> = if is_suffix {
-            self.named_implementations.clone()
+            (*self.named_implementations).clone()
         } else {
             BTreeMap::new()
         };
@@ -2790,13 +2790,13 @@ impl Checker<'_, '_> {
             )) => {
                 self.implementation_index = index;
                 self.inherent_index = inherent_index;
-                self.named_implementations = named_implementations;
+                *self.named_implementations = named_implementations;
                 self.mounted_named_impls = mounted_named_impls;
                 let previously_published =
                     self.published_local_implementations[upstream_published_local_len..].to_vec();
                 if !previously_published.is_empty() {
                     *self.checked_implementations = implementations;
-                    self.implementation_positions = self
+                    *self.implementation_positions = self
                         .checked_implementations
                         .iter()
                         .enumerate()
