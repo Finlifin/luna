@@ -429,12 +429,30 @@ fn term_has_bound_or_hole(root: &Term) -> bool {
     false
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AssumptionsBudget {
+    cost: usize,
+    max_depth: usize,
+    valid: bool,
+}
+
+impl Default for AssumptionsBudget {
+    fn default() -> Self {
+        Self {
+            cost: 0,
+            max_depth: 0,
+            valid: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Context {
     // Branches share immutable snapshots. Each mutation detaches only its own
     // component; no candidate may add authority or premises to another branch.
     scope: Arc<Vec<Vec<Sort>>>,
     assumptions: Arc<Vec<Formula>>,
+    assumptions_budget: AssumptionsBudget,
     theory: DeclarationTheory,
     disallow_synthetic_nominals: bool,
 }
@@ -496,9 +514,9 @@ pub enum Outcome {
 
 #[derive(Clone, Debug)]
 pub struct Proof {
-    pub scope: Vec<Vec<Sort>>,
+    pub scope: Arc<Vec<Vec<Sort>>>,
     // Proofs own their support. There is no cross-context learned fact cache.
-    pub assumptions: Vec<Formula>,
+    pub assumptions: Arc<Vec<Formula>>,
     pub goal: Formula,
     pub constructors: ConstructorContracts,
     pub tree: ProofTree,
@@ -565,7 +583,7 @@ impl fmt::Display for TypeBinder {
 #[derive(Clone, Debug)]
 pub struct Witness {
     pub applications: Vec<TypeApplication>,
-    pub scope: Vec<Vec<Sort>>,
+    pub scope: Arc<Vec<Vec<Sort>>>,
     pub constructors: ConstructorContracts,
     pub types: BTreeMap<DeclarationId, Term>,
     pub bound_types: BTreeMap<TypeBinder, Term>,
@@ -573,7 +591,7 @@ pub struct Witness {
     pub bound_runtimes: BTreeMap<TypeBinder, Term>,
     pub integers: BTreeMap<DeclarationId, i128>,
     pub synthetic_nominals: BTreeMap<DeclarationId, nir::NominalKind>,
-    pub assumptions: Vec<Formula>,
+    pub assumptions: Arc<Vec<Formula>>,
     pub goal: Formula,
 }
 
@@ -613,6 +631,7 @@ impl Context {
         Self {
             scope: Arc::new(scope),
             assumptions: Arc::default(),
+            assumptions_budget: Default::default(),
             theory: self.theory.clone(),
             disallow_synthetic_nominals: self.disallow_synthetic_nominals,
         }
@@ -890,7 +909,10 @@ impl Context {
                     return Err(ProofError::BudgetExhausted);
                 }
             }
-            if proof.scope != *self.scope || proof.assumptions != *self.assumptions {
+            if (!Arc::ptr_eq(&proof.scope, &self.scope) && *proof.scope != *self.scope)
+                || (!Arc::ptr_eq(&proof.assumptions, &self.assumptions)
+                    && *proof.assumptions != *self.assumptions)
+            {
                 return Err(ProofError::Invalid);
             }
             self.theory
@@ -899,9 +921,12 @@ impl Context {
             let mut formulas = (*self.assumptions).clone();
             formulas.push(proof.goal.clone().negate());
             let raw_formula = Formula::And(formulas);
-            let formula =
+            let formula = if self.theory.predicate_rules.is_empty() {
+                raw_formula
+            } else {
                 predicate_call::unfold_formula(&raw_formula, &self.theory, &self.scope, &mut steps)
-                    .map_err(|_| ProofError::BudgetExhausted)?;
+                    .map_err(|_| ProofError::BudgetExhausted)?
+            };
             let mut atoms = Vec::new();
             let mut terms = Terms::default();
             collect_in_theory(
@@ -957,7 +982,7 @@ impl Context {
         for formula in self
             .assumptions
             .iter()
-            .chain(&witness.assumptions)
+            .chain(witness.assumptions.iter())
             .chain(std::iter::once(&witness.goal))
         {
             visit_input_terms(Input::Formula(formula), limit, fuel, |term| {
@@ -1027,7 +1052,10 @@ impl Context {
             return Err(ProofError::BudgetExhausted);
         }
         *fuel -= witness.integers.len();
-        if witness.scope != *self.scope || witness.assumptions != *self.assumptions {
+        if (!Arc::ptr_eq(&witness.scope, &self.scope) && *witness.scope != *self.scope)
+            || (!Arc::ptr_eq(&witness.assumptions, &self.assumptions)
+                && *witness.assumptions != *self.assumptions)
+        {
             return Err(ProofError::Invalid);
         }
         self.theory
@@ -1268,6 +1296,14 @@ impl Context {
     }
 
     pub fn assume(&mut self, fact: Formula) {
+        if self.assumptions_budget.valid {
+            if let Some((cost, depth)) = measure_formula_budget(&fact, 256) {
+                self.assumptions_budget.cost = self.assumptions_budget.cost.saturating_add(cost);
+                self.assumptions_budget.max_depth = self.assumptions_budget.max_depth.max(depth);
+            } else {
+                self.assumptions_budget.valid = false;
+            }
+        }
         Arc::make_mut(&mut self.assumptions).push(fact);
     }
 
@@ -1379,6 +1415,16 @@ impl Context {
 
     fn check_input_budget(&self, goal: Input<'_>, budget: &mut Budget) -> bool {
         let limit = budget.max_depth.min(256);
+        if self.assumptions.is_empty() {
+            return within_input_limits(goal, limit, &mut budget.steps);
+        }
+        if self.assumptions_budget.valid
+            && self.assumptions_budget.max_depth < limit
+            && budget.steps >= self.assumptions_budget.cost
+        {
+            budget.steps -= self.assumptions_budget.cost;
+            return within_input_limits(goal, limit, &mut budget.steps);
+        }
         self.assumptions
             .iter()
             .all(|formula| within_limits(formula, limit, &mut budget.steps))
@@ -1389,21 +1435,26 @@ impl Context {
         let max_depth = budget.max_depth.min(256);
         let mut atoms = Vec::new();
         let mut terms = Terms::default();
-        let mut formulas = (*self.assumptions).clone();
+        let mut formulas = Vec::with_capacity(self.assumptions.len() + 1);
+        formulas.extend(self.assumptions.iter().cloned());
         formulas.push(goal.clone().negate());
         let raw_residual = Formula::And(formulas);
-        let residual = match predicate_call::unfold_formula(
-            &raw_residual,
-            &self.theory,
-            &self.scope,
-            &mut budget.steps,
-        ) {
-            Ok(expanded) => expanded,
-            Err(reason) => {
-                return Outcome::Unknown {
-                    reason,
-                    residual: goal,
-                };
+        let residual = if self.theory.predicate_rules.is_empty() {
+            raw_residual
+        } else {
+            match predicate_call::unfold_formula(
+                &raw_residual,
+                &self.theory,
+                &self.scope,
+                &mut budget.steps,
+            ) {
+                Ok(expanded) => expanded,
+                Err(reason) => {
+                    return Outcome::Unknown {
+                        reason,
+                        residual: goal,
+                    };
+                }
             }
         };
         if let Err(message) = collect_in_theory(
@@ -1438,15 +1489,15 @@ impl Context {
         let mut assignment = vec![None; atoms.len()];
         let outcome = match search.solve(&mut assignment, 0) {
             SearchResult::Unsat(conflict) => Outcome::Entailed(Proof {
-                scope: (*self.scope).clone(),
-                assumptions: (*self.assumptions).clone(),
+                scope: Arc::clone(&self.scope),
+                assumptions: Arc::clone(&self.assumptions),
                 goal,
                 constructors: self.theory.constructors.clone(),
                 tree: conflict.tree,
             }),
             SearchResult::Model(model) => Outcome::NotEntailed(Witness {
                 applications: model.applications,
-                scope: (*self.scope).clone(),
+                scope: Arc::clone(&self.scope),
                 constructors: self.theory.constructors.clone(),
                 types: model.types,
                 bound_types: model.bound_types,
@@ -1454,7 +1505,7 @@ impl Context {
                 bound_runtimes: model.bound_runtimes,
                 integers: model.integers,
                 synthetic_nominals: model.synthetic_nominals,
-                assumptions: (*self.assumptions).clone(),
+                assumptions: Arc::clone(&self.assumptions),
                 goal,
             }),
             SearchResult::Unknown(reason) => Outcome::Unknown {
@@ -1482,14 +1533,39 @@ pub fn within_limits(formula: &Formula, limit: usize, fuel: &mut usize) -> bool 
     within_input_limits(Input::Formula(formula), limit, fuel)
 }
 
+fn measure_formula_budget(formula: &Formula, limit: usize) -> Option<(usize, usize)> {
+    const MAX_PRECOMPUTE_FUEL: usize = 65_536;
+    let mut fuel = MAX_PRECOMPUTE_FUEL;
+    let mut max_depth = 0usize;
+    visit_input_terms_inner(
+        Input::Formula(formula),
+        limit,
+        &mut fuel,
+        Some(&mut max_depth),
+        |_| Ok(()),
+    )
+    .ok()?;
+    Some((MAX_PRECOMPUTE_FUEL - fuel, max_depth))
+}
+
 fn within_input_limits(input: Input<'_>, limit: usize, fuel: &mut usize) -> bool {
-    visit_input_terms(input, limit, fuel, |_| Ok(())).is_ok()
+    visit_input_terms_inner(input, limit, fuel, None, |_| Ok(())).is_ok()
 }
 
 fn visit_input_terms(
     input: Input<'_>,
     limit: usize,
     fuel: &mut usize,
+    visit: impl FnMut(&Term) -> Result<(), ProofError>,
+) -> Result<(), ProofError> {
+    visit_input_terms_inner(input, limit, fuel, None, visit)
+}
+
+fn visit_input_terms_inner(
+    input: Input<'_>,
+    limit: usize,
+    fuel: &mut usize,
+    mut max_depth_out: Option<&mut usize>,
     mut visit: impl FnMut(&Term) -> Result<(), ProofError>,
 ) -> Result<(), ProofError> {
     use nir::program::TypePredicate as P;
@@ -1497,6 +1573,11 @@ fn visit_input_terms(
     while let Some((input, depth)) = pending.pop() {
         if depth >= limit || *fuel == 0 {
             return Err(ProofError::BudgetExhausted);
+        }
+        if let Some(max_d) = max_depth_out.as_deref_mut()
+            && depth > *max_d
+        {
+            *max_d = depth;
         }
         *fuel -= 1;
         // Pending roots already require at least one step each. Check width
@@ -4430,7 +4511,7 @@ impl fmt::Display for Outcome {
             Self::Entailed(proof) => proof.fmt(f),
             Self::NotEntailed(witness) => {
                 f.write_str("(not-entailed (assumptions")?;
-                for fact in &witness.assumptions {
+                for fact in witness.assumptions.iter() {
                     write!(f, " {fact}")?;
                 }
                 f.write_str(") (bindings")?;
@@ -4500,7 +4581,7 @@ impl fmt::Display for Proof {
         let proof = self;
 
         f.write_str("(entailed (assumptions")?;
-        for fact in &proof.assumptions {
+        for fact in proof.assumptions.iter() {
             write!(f, " {fact}")?;
         }
         write!(f, ") (goal {}) {}", proof.goal, proof.constructors)?;

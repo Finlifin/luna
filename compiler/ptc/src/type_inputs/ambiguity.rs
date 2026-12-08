@@ -86,7 +86,7 @@ pub(super) fn alternative(
             return Err(UnknownReason::BudgetExhausted);
         }
     }
-    alternative.assumptions = problem.assumptions().to_vec();
+    alternative.assumptions = Arc::new(problem.assumptions().to_vec());
     problem
         .verify_witness_metered(&alternative, budget)
         .map_err(|error| match error {

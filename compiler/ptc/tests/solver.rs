@@ -1723,7 +1723,7 @@ fn scoped_structural_views_keep_outer_and_inner_frames_distinct() {
         Outcome::Entailed(_)
     ));
     let mut wrong = Context::with_scope(vec![vec![Sort::Type, Sort::Type]]);
-    for assumption in &proof.assumptions {
+    for assumption in proof.assumptions.iter() {
         wrong.assume(assumption.clone());
     }
     assert!(wrong.verify_proof(&proof, Budget::default()).is_err());
