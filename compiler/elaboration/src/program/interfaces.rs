@@ -3659,7 +3659,10 @@ impl Checker<'_, '_> {
     ) -> Result<Option<n::Expr>, Error> {
         if !self.interfaces_ready {
             if let Some(interface) = interface.as_ref() {
-                if self.checked_traits.by_id(interface.declaration).is_none() {
+                if self.in_required_comptime
+                    || self.in_staged_input
+                    || self.checked_traits.by_id(interface.declaration).is_none()
+                {
                     return self.early_trait_method(
                         subject,
                         interface.clone(),
