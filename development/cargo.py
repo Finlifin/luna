@@ -41,8 +41,27 @@ import sys
 import threading
 import tomllib
 
+def shared_cache_root(root: Path) -> Path:
+    git_entry = root / ".git"
+    if git_entry.is_file():
+        try:
+            proc = subprocess.run(
+                ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                cwd=root,
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+            common_dir = Path(proc.stdout.strip())
+            if common_dir.name == ".git" and common_dir.parent.is_dir():
+                return common_dir.parent.resolve()
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    return root
+
+
 ROOT = Path(__file__).resolve().parent.parent
-TARGET = ROOT / "target" / "cargo"
+TARGET = shared_cache_root(ROOT) / "target" / "cargo"
 MAX_CACHE = 128 * 1024**3
 MIN_CACHE = 64 * 1024**2
 MIN_FREE = 2 * 1024**3
