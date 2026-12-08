@@ -2158,7 +2158,7 @@ pub(super) fn hydrate_deferred_function(
         extra_indices.push(idx);
     }
     if sync_output_side_tables {
-        output.match_plans = checker.match_plans.clone();
+        output.match_plans = checker.match_plans.clone_plans();
         output.safety_contracts = checker.safety_contracts.clone();
         output.contract_boundaries = checker.contract_boundaries.clone();
     }

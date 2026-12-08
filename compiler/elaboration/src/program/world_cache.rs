@@ -691,7 +691,7 @@ impl UpstreamDeclarationWorld {
             expansion_sources: checker.expansion_sources.clone(),
             generated_functions_next: checker.generated_functions.next_identity(),
             generated_functions_bodies: checker.generated_functions.bodies_since(0).to_vec(),
-            match_plans: checker.match_plans.clone(),
+            match_plans: checker.match_plans.clone_plans(),
             safety_contracts: checker.safety_contracts.clone(),
             contract_boundaries: checker.contract_boundaries.clone(),
             ordinary_behavior_functions: checker.ordinary_behavior_functions.clone(),
@@ -1398,7 +1398,7 @@ impl UpstreamDeclarationWorld {
             self.generated_functions_next,
             self.generated_functions_bodies,
         );
-        checker.match_plans = self.match_plans;
+        checker.match_plans = checking_attempts::UndoMatchPlans::from_plans(self.match_plans);
         checker.safety_contracts = self.safety_contracts;
         checker.contract_boundaries = self.contract_boundaries;
         checker.ordinary_behavior_functions = self.ordinary_behavior_functions;

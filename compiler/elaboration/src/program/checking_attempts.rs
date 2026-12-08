@@ -79,6 +79,351 @@
 //!    their owning declaration guards.
 use super::*;
 
+/// O(1) checkpoint cursor for an undo-logged collection (`log_pos`, `saved_len`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct UndoCheckpoint {
+    log_pos: usize,
+    saved_len: usize,
+}
+
+/// Undo-logged wrapper around [`n::MatchPlans`] so `Attempt::begin` is O(1)
+/// and inserting a match plan inside an active attempt never triggers an
+/// O(|package|) `Arc::make_mut` clone of all previously compiled match DAGs.
+#[derive(Default)]
+pub(super) struct UndoMatchPlans {
+    inner: n::MatchPlans,
+    depth: usize,
+    log: Vec<(n::MatchPlanKey, Option<n::MatchPlan>)>,
+}
+
+impl UndoMatchPlans {
+    pub(super) fn from_plans(inner: n::MatchPlans) -> Self {
+        Self {
+            inner,
+            depth: 0,
+            log: Vec::new(),
+        }
+    }
+
+    pub(super) fn into_plans(self) -> n::MatchPlans {
+        self.inner
+    }
+
+    pub(super) fn clone_plans(&self) -> n::MatchPlans {
+        self.inner.clone()
+    }
+
+    pub(super) fn depth(&self) -> usize {
+        self.depth
+    }
+
+    pub(super) fn log_len(&self) -> usize {
+        self.log.len()
+    }
+
+    /// Returns newly inserted match plans since `log_pos`, or `None` if any
+    /// existing key was overwritten.
+    pub(super) fn new_entries_since(&self, log_pos: usize) -> Option<Vec<(n::MatchPlanKey, n::MatchPlan)>> {
+        if log_pos >= self.log.len() {
+            return Some(Vec::new());
+        }
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for (key, old) in &self.log[log_pos..] {
+            if old.is_some() {
+                return None;
+            }
+            if seen.insert(*key) {
+                let plan = self.inner.plans.get(key)?.clone();
+                out.push((*key, plan));
+            }
+        }
+        Some(out)
+    }
+
+    pub(super) fn insert(&mut self, key: n::MatchPlanKey, plan: n::MatchPlan) {
+        let old = self.inner.insert(key, plan);
+        if self.depth > 0 {
+            self.log.push((key, old));
+        }
+    }
+
+    pub(super) fn checkpoint(&mut self) -> UndoCheckpoint {
+        self.depth += 1;
+        UndoCheckpoint {
+            log_pos: self.log.len(),
+            saved_len: self.inner.len(),
+        }
+    }
+
+    pub(super) fn commit(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+        if self.depth == 0 {
+            self.log.clear();
+        }
+    }
+
+    pub(super) fn rollback(&mut self, cp: UndoCheckpoint) {
+        self.depth = self.depth.saturating_sub(1);
+        while self.log.len() > cp.log_pos {
+            let (key, old) = self.log.pop().unwrap();
+            let map = std::sync::Arc::make_mut(&mut self.inner.plans);
+            match old {
+                Some(prev) => {
+                    map.insert(key, prev);
+                }
+                None => {
+                    map.remove(&key);
+                }
+            }
+        }
+        if self.depth == 0 {
+            self.log.clear();
+        }
+    }
+}
+
+impl std::ops::Deref for UndoMatchPlans {
+    type Target = n::MatchPlans;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+/// Undo-logged `BTreeMap` for package-wide maps mutated rarely during checking
+/// attempts (`*_pattern_infos`), eliminating O(|package|) clones in `Attempt::begin`.
+pub(super) struct UndoBTreeMap<K, V> {
+    inner: BTreeMap<K, V>,
+    depth: usize,
+    log: Vec<(K, Option<V>)>,
+}
+
+impl<K, V> Default for UndoBTreeMap<K, V> {
+    fn default() -> Self {
+        Self {
+            inner: BTreeMap::new(),
+            depth: 0,
+            log: Vec::new(),
+        }
+    }
+}
+
+impl<K: Ord + Clone, V> UndoBTreeMap<K, V> {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn from_map(inner: BTreeMap<K, V>) -> Self {
+        Self {
+            inner,
+            depth: 0,
+            log: Vec::new(),
+        }
+    }
+
+    pub(super) fn into_map(self) -> BTreeMap<K, V> {
+        self.inner
+    }
+
+    pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let old = if self.depth > 0 {
+            let old = self.inner.insert(key.clone(), value);
+            self.log.push((key, old));
+            return None;
+        } else {
+            self.inner.insert(key, value)
+        };
+        old
+    }
+
+    pub(super) fn checkpoint(&mut self) -> UndoCheckpoint {
+        self.depth += 1;
+        UndoCheckpoint {
+            log_pos: self.log.len(),
+            saved_len: self.inner.len(),
+        }
+    }
+
+    pub(super) fn commit(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+        if self.depth == 0 {
+            self.log.clear();
+        }
+    }
+
+    pub(super) fn rollback(&mut self, cp: UndoCheckpoint) {
+        self.depth = self.depth.saturating_sub(1);
+        while self.log.len() > cp.log_pos {
+            let (key, old) = self.log.pop().unwrap();
+            match old {
+                Some(prev) => {
+                    self.inner.insert(key, prev);
+                }
+                None => {
+                    self.inner.remove(&key);
+                }
+            }
+        }
+        if self.depth == 0 {
+            self.log.clear();
+        }
+    }
+}
+
+impl<K, V> std::ops::Deref for UndoBTreeMap<K, V> {
+    type Target = BTreeMap<K, V>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+/// Undo-logged `BTreeSet` for monotonic warning deduplication sets.
+pub(super) struct UndoBTreeSet<K> {
+    inner: BTreeSet<K>,
+    depth: usize,
+    log: Vec<K>,
+}
+
+impl<K> Default for UndoBTreeSet<K> {
+    fn default() -> Self {
+        Self {
+            inner: BTreeSet::new(),
+            depth: 0,
+            log: Vec::new(),
+        }
+    }
+}
+
+impl<K: Ord + Clone> UndoBTreeSet<K> {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn insert(&mut self, key: K) -> bool {
+        let inserted = if self.depth > 0 {
+            if self.inner.insert(key.clone()) {
+                self.log.push(key);
+                true
+            } else {
+                false
+            }
+        } else {
+            self.inner.insert(key)
+        };
+        inserted
+    }
+
+    pub(super) fn checkpoint(&mut self) -> UndoCheckpoint {
+        self.depth += 1;
+        UndoCheckpoint {
+            log_pos: self.log.len(),
+            saved_len: self.inner.len(),
+        }
+    }
+
+    pub(super) fn commit(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+        if self.depth == 0 {
+            self.log.clear();
+        }
+    }
+
+    pub(super) fn rollback(&mut self, cp: UndoCheckpoint) {
+        self.depth = self.depth.saturating_sub(1);
+        while self.log.len() > cp.log_pos {
+            let key = self.log.pop().unwrap();
+            self.inner.remove(&key);
+        }
+        if self.depth == 0 {
+            self.log.clear();
+        }
+    }
+}
+
+impl<K> std::ops::Deref for UndoBTreeSet<K> {
+    type Target = BTreeSet<K>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+/// Undo-logged `HashSet` for monotonic warning deduplication sets.
+pub(super) struct UndoHashSet<K> {
+    inner: std::collections::HashSet<K>,
+    depth: usize,
+    log: Vec<K>,
+}
+
+impl<K> Default for UndoHashSet<K> {
+    fn default() -> Self {
+        Self {
+            inner: std::collections::HashSet::new(),
+            depth: 0,
+            log: Vec::new(),
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone> UndoHashSet<K> {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn insert(&mut self, key: K) -> bool {
+        if self.depth > 0 {
+            if self.inner.insert(key.clone()) {
+                self.log.push(key);
+                true
+            } else {
+                false
+            }
+        } else {
+            self.inner.insert(key)
+        }
+    }
+
+    pub(super) fn checkpoint(&mut self) -> UndoCheckpoint {
+        self.depth += 1;
+        UndoCheckpoint {
+            log_pos: self.log.len(),
+            saved_len: self.inner.len(),
+        }
+    }
+
+    pub(super) fn commit(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+        if self.depth == 0 {
+            self.log.clear();
+        }
+    }
+
+    pub(super) fn rollback(&mut self, cp: UndoCheckpoint) {
+        self.depth = self.depth.saturating_sub(1);
+        while self.log.len() > cp.log_pos {
+            let key = self.log.pop().unwrap();
+            self.inner.remove(&key);
+        }
+        if self.depth == 0 {
+            self.log.clear();
+        }
+    }
+}
+
+impl<K> std::ops::Deref for UndoHashSet<K> {
+    type Target = std::collections::HashSet<K>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Disposition {
     Commit,
@@ -254,23 +599,32 @@ impl CheckingModeSnapshot {
 /// branch.
 struct DiagnosticCheckpoint {
     warnings_len: usize,
-    warned_unreachable_match_arms: BTreeSet<(Option<DeclarationId>, n::SourceRange)>,
-    warned_bit_packed_instances: std::collections::HashSet<(DeclarationId, Vec<Term>)>,
+    warned_unreachable_match_arms: UndoCheckpoint,
+    warned_bit_packed_instances: UndoCheckpoint,
 }
 
 impl DiagnosticCheckpoint {
-    fn capture(checker: &Checker<'_, '_>) -> Self {
+    fn capture(checker: &mut Checker<'_, '_>) -> Self {
         Self {
             warnings_len: checker.warnings.len(),
-            warned_unreachable_match_arms: checker.warned_unreachable_match_arms.clone(),
-            warned_bit_packed_instances: checker.warned_bit_packed_instances.clone(),
+            warned_unreachable_match_arms: checker.warned_unreachable_match_arms.checkpoint(),
+            warned_bit_packed_instances: checker.warned_bit_packed_instances.checkpoint(),
         }
+    }
+
+    fn commit(self, checker: &mut Checker<'_, '_>) {
+        checker.warned_unreachable_match_arms.commit();
+        checker.warned_bit_packed_instances.commit();
     }
 
     fn restore(self, checker: &mut Checker<'_, '_>) {
         checker.warnings.truncate(self.warnings_len);
-        checker.warned_unreachable_match_arms = self.warned_unreachable_match_arms;
-        checker.warned_bit_packed_instances = self.warned_bit_packed_instances;
+        checker
+            .warned_unreachable_match_arms
+            .rollback(self.warned_unreachable_match_arms);
+        checker
+            .warned_bit_packed_instances
+            .rollback(self.warned_bit_packed_instances);
     }
 }
 
@@ -280,8 +634,8 @@ impl std::fmt::Display for DiagnosticCheckpoint {
             f,
             "(checking-diagnostics (warnings {}) (warned-unreachable {}) (warned-bit-packed {}))",
             self.warnings_len,
-            self.warned_unreachable_match_arms.len(),
-            self.warned_bit_packed_instances.len(),
+            self.warned_unreachable_match_arms.saved_len,
+            self.warned_bit_packed_instances.saved_len,
         )
     }
 }
@@ -515,19 +869,19 @@ struct RetainedCheckpoint {
     signature_type_uses_len: usize,
     pending_default_stability_len: usize,
     pending_predicate_stability_len: usize,
-    match_plans: n::MatchPlans,
+    match_plans: UndoCheckpoint,
     safety_predicate_roles: BTreeMap<n::SourceRange, n::PredicateRole>,
     safety_predicate_labels: BTreeMap<n::SourceRange, String>,
     pending_const_addresses_len: usize,
     pending_const_address_expectations_len: usize,
-    list_pattern_infos: BTreeMap<n::LocalId, crate::automata::ListPatternInfo>,
-    range_pattern_infos: BTreeMap<n::LocalId, crate::automata::RangePatternInfo>,
-    bitvec_pattern_infos: BTreeMap<n::LocalId, crate::automata::BitVecPatternInfo>,
-    case_pattern_infos: BTreeMap<n::LocalId, crate::automata::CasePatternInfo>,
+    list_pattern_infos: UndoCheckpoint,
+    range_pattern_infos: UndoCheckpoint,
+    bitvec_pattern_infos: UndoCheckpoint,
+    case_pattern_infos: UndoCheckpoint,
 }
 
 impl RetainedCheckpoint {
-    fn capture(checker: &Checker<'_, '_>) -> Self {
+    fn capture(checker: &mut Checker<'_, '_>) -> Self {
         Self {
             checking_constructor_operands: checker.checking_constructor_operands.clone(),
             operand_scope: checker.operand_scope.clone(),
@@ -539,18 +893,26 @@ impl RetainedCheckpoint {
             signature_type_uses_len: checker.signature_type_uses.len(),
             pending_default_stability_len: checker.pending_default_stability.len(),
             pending_predicate_stability_len: checker.pending_predicate_stability.len(),
-            match_plans: checker.match_plans.clone(),
+            match_plans: checker.match_plans.checkpoint(),
             safety_predicate_roles: checker.safety_contracts.predicate_roles.clone(),
             safety_predicate_labels: checker.safety_contracts.predicate_labels.clone(),
             pending_const_addresses_len: checker.pending_const_addresses.len(),
             pending_const_address_expectations_len: checker
                 .pending_const_address_expectations
                 .len(),
-            list_pattern_infos: checker.list_pattern_infos.clone(),
-            range_pattern_infos: checker.range_pattern_infos.clone(),
-            bitvec_pattern_infos: checker.bitvec_pattern_infos.clone(),
-            case_pattern_infos: checker.case_pattern_infos.clone(),
+            list_pattern_infos: checker.list_pattern_infos.checkpoint(),
+            range_pattern_infos: checker.range_pattern_infos.checkpoint(),
+            bitvec_pattern_infos: checker.bitvec_pattern_infos.checkpoint(),
+            case_pattern_infos: checker.case_pattern_infos.checkpoint(),
         }
+    }
+
+    fn commit(self, checker: &mut Checker<'_, '_>) {
+        checker.match_plans.commit();
+        checker.list_pattern_infos.commit();
+        checker.range_pattern_infos.commit();
+        checker.bitvec_pattern_infos.commit();
+        checker.case_pattern_infos.commit();
     }
 
     fn restore(self, checker: &mut Checker<'_, '_>) {
@@ -574,7 +936,7 @@ impl RetainedCheckpoint {
         checker.abstract_code_dependencies = self.abstract_code_dependencies;
         checker.local_runtime_origins = self.local_runtime_origins;
         checker.local_runtime_deliveries = self.local_runtime_deliveries;
-        checker.match_plans = self.match_plans;
+        checker.match_plans.rollback(self.match_plans);
         checker.safety_contracts.predicate_roles = self.safety_predicate_roles;
         checker.safety_contracts.predicate_labels = self.safety_predicate_labels;
         rollback_pending_const_addresses(
@@ -584,10 +946,14 @@ impl RetainedCheckpoint {
             self.pending_const_addresses_len,
             self.pending_const_address_expectations_len,
         );
-        checker.list_pattern_infos = self.list_pattern_infos;
-        checker.range_pattern_infos = self.range_pattern_infos;
-        checker.bitvec_pattern_infos = self.bitvec_pattern_infos;
-        checker.case_pattern_infos = self.case_pattern_infos;
+        checker.list_pattern_infos.rollback(self.list_pattern_infos);
+        checker
+            .range_pattern_infos
+            .rollback(self.range_pattern_infos);
+        checker
+            .bitvec_pattern_infos
+            .rollback(self.bitvec_pattern_infos);
+        checker.case_pattern_infos.rollback(self.case_pattern_infos);
     }
 }
 
@@ -618,6 +984,7 @@ impl Attempt {
     ) -> Result<Self, Error> {
         // Failures while acquiring storage must not change the active numeric
         // mode. Fuel already spent on a failed acquisition is not restored.
+        let _t = crate::timings::detail("attempt.begin");
         let storage = StorageCheckpoint::capture(checker, span)?;
         let lexical = LexicalCheckpoint::capture(checker);
         let retained = RetainedCheckpoint::capture(checker);
@@ -660,6 +1027,7 @@ impl Attempt {
         checker: &mut Checker<'_, '_>,
         result: Result<T, Error>,
     ) -> Result<T, Error> {
+        let _t = crate::timings::detail("attempt.finish");
         if self.disposition != Disposition::Commit || result.is_err() {
             self.lexical.restore(checker);
             self.mode.restore(checker);
@@ -674,6 +1042,9 @@ impl Attempt {
                 .generated_functions
                 .rollback(self.generated_functions);
             self.storage.restore(checker, self.span)?;
+        } else {
+            self.retained.commit(checker);
+            self.diagnostics.commit(checker);
         }
         result
     }
@@ -769,7 +1140,7 @@ impl std::fmt::Display for RetainedCheckpoint {
             self.signature_type_uses_len,
             self.pending_default_stability_len,
             self.pending_predicate_stability_len,
-            self.match_plans.len(),
+            self.match_plans.saved_len,
             self.safety_predicate_roles.len(),
             self.safety_predicate_labels.len(),
             self.pending_const_addresses_len,
@@ -911,15 +1282,15 @@ mod tests {
             signature_type_uses_len: 0,
             pending_default_stability_len: 0,
             pending_predicate_stability_len: 0,
-            match_plans: n::MatchPlans::default(),
+            match_plans: UndoCheckpoint::default(),
             safety_predicate_roles: BTreeMap::new(),
             safety_predicate_labels: BTreeMap::new(),
             pending_const_addresses_len: 0,
             pending_const_address_expectations_len: 0,
-            list_pattern_infos: BTreeMap::new(),
-            range_pattern_infos: BTreeMap::new(),
-            bitvec_pattern_infos: BTreeMap::new(),
-            case_pattern_infos: BTreeMap::new(),
+            list_pattern_infos: UndoCheckpoint::default(),
+            range_pattern_infos: UndoCheckpoint::default(),
+            bitvec_pattern_infos: UndoCheckpoint::default(),
+            case_pattern_infos: UndoCheckpoint::default(),
         };
         let attempt = Attempt {
             span: Span::default(),
@@ -928,8 +1299,8 @@ mod tests {
             retained,
             diagnostics: DiagnosticCheckpoint {
                 warnings_len: 0,
-                warned_unreachable_match_arms: BTreeSet::new(),
-                warned_bit_packed_instances: std::collections::HashSet::new(),
+                warned_unreachable_match_arms: UndoCheckpoint::default(),
+                warned_bit_packed_instances: UndoCheckpoint::default(),
             },
             mode: CheckingModeSnapshot {
                 flags: empty_flags(),

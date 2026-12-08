@@ -391,7 +391,7 @@ impl Checker<'_, '_> {
         name: &str,
         span: Span,
     ) -> Result<Option<n::Expr>, Error> {
-        let _t = crate::timings::phase("inner.inherent_constant");
+        let _t = crate::timings::detail("inner.inherent_constant");
         if !self
             .early_inherent_index()
             .inherent_const_impls

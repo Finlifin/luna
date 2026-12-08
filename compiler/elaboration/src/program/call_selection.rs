@@ -202,6 +202,7 @@ impl<'pkg, 'arena> Checker<'pkg, 'arena> {
         expected: Option<&Term>,
         partial: Option<&crate::calls::CallableContext>,
     ) -> Result<n::Expr, Error> {
+        let _t = crate::timings::detail("body.call");
         let result = self.with_call_operand_scope(expr, |checker| {
             checker.select_call(expr, callee, args, expected, partial)
         })?;

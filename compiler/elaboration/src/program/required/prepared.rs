@@ -74,12 +74,12 @@ impl RequiredWorld {
         let mut fuel = before;
         let result = (|| {
             let snapshot = {
-                let _t = crate::timings::phase("req.5_world_snapshot");
+                let _t = crate::timings::detail("req.5_world_snapshot");
                 DeclarationSnapshot::capture_for_data_owner(package, &mut fuel, owner)
                     .map_err(|failure| error(span, failure.to_string()))?
             };
             let phase = {
-                let _t = crate::timings::phase("req.6_world_phase_check");
+                let _t = crate::timings::detail("req.6_world_phase_check");
                 DeclarationSource::Snapshot(&snapshot)
                     .phase_inspection()
                     .check_package_with_evidence(&mut fuel)
@@ -89,7 +89,7 @@ impl RequiredWorld {
                 reason: flow::Reason::Phase(e.message),
             })
             .and_then(|phase| {
-                let _t = crate::timings::phase("req.7_world_flow_validate");
+                let _t = crate::timings::detail("req.7_world_flow_validate");
                 flow::validate_machine_operations_checked_with_jobs(&phase, verified, jobs)?;
                 Ok(phase)
             })

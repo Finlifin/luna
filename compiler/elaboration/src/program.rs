@@ -1350,18 +1350,18 @@ fn elaborate_in_mode(
         packed_struct_sources: BTreeMap::new(),
         bit_packed_validation_ready: false,
         validated_bit_packed_instances: std::collections::HashSet::new(),
-        warned_bit_packed_instances: std::collections::HashSet::new(),
-        warned_unreachable_match_arms: BTreeSet::new(),
+        warned_bit_packed_instances: checking_attempts::UndoHashSet::new(),
+        warned_unreachable_match_arms: checking_attempts::UndoBTreeSet::new(),
         warnings: Vec::new(),
         volatile_storage: n::VolatileStorage::default(),
         layout_alignments: n::LayoutAlignments::default(),
-        match_plans: n::MatchPlans::default(),
+        match_plans: checking_attempts::UndoMatchPlans::default(),
         active_body_declaration: None,
         active_implicit_call_site: None,
-        list_pattern_infos: BTreeMap::new(),
-        range_pattern_infos: BTreeMap::new(),
-        bitvec_pattern_infos: BTreeMap::new(),
-        case_pattern_infos: BTreeMap::new(),
+        list_pattern_infos: checking_attempts::UndoBTreeMap::new(),
+        range_pattern_infos: checking_attempts::UndoBTreeMap::new(),
+        bitvec_pattern_infos: checking_attempts::UndoBTreeMap::new(),
+        case_pattern_infos: checking_attempts::UndoBTreeMap::new(),
         pattern_stable_cases: BTreeSet::new(),
         intrinsic_enums: BTreeSet::new(),
         direct_passing_effects: BTreeMap::new(),
@@ -1557,6 +1557,8 @@ fn elaborate_in_mode(
         flow_verified_required_functions: BTreeSet::new(),
         checked_required_functions: std::collections::HashMap::new(),
         pre_world_pure_memo: required::PreWorldPureMemo::default(),
+        open_instance_stash: std::collections::HashMap::new(),
+        open_instance_stash_epoch: required::RequiredWorldEpoch::default(),
         early_inherent_index: std::cell::OnceCell::new(),
         })
     };
@@ -2879,7 +2881,16 @@ fn elaborate_candidate<'a, 'h>(
                 .then(|| recorder.begin_open(checker, owner, decl_id))
                 .flatten()
             });
+            let fn_start = crate::timings::slow_fns_enabled().then(std::time::Instant::now);
             checker.check_open_definition(owner)?;
+            if let Some(start) = fn_start {
+                let name = checker
+                    .declaration_paths()
+                    .get(&decl_id)
+                    .map(|p| format!("{}.{}", p.modules.join("."), p.name))
+                    .unwrap_or_else(|| format!("{decl_id}"));
+                crate::timings::record_fn_time("open", name, start.elapsed());
+            }
             if let (Some(recorder), Some(pending)) = (body_recorder.as_mut(), pending) {
                 recorder.finish_open(checker, pending);
             }
@@ -3152,12 +3163,21 @@ fn elaborate_candidate<'a, 'h>(
                 sig.modifiers.is_spec,
             )
         });
+        let fn_start = crate::timings::slow_fns_enabled().then(std::time::Instant::now);
         let function = checker.check_source_function(
             owner,
             signature,
             function_bodies::SourceBody::Package,
             item.span,
         )?;
+        if let Some(start) = fn_start {
+            let name = checker
+                .declaration_paths()
+                .get(&decl_id)
+                .map(|p| format!("{}.{}", p.modules.join("."), p.name))
+                .unwrap_or_else(|| format!("{decl_id}"));
+            crate::timings::record_fn_time("source", name, start.elapsed());
+        }
         let shared_function = if is_plain_runtime || pending.is_some() {
             let shared = std::sync::Arc::new(function.clone());
             if !sig.modifiers.is_spec && is_plain_runtime {
@@ -3399,7 +3419,7 @@ fn elaborate_candidate<'a, 'h>(
         None
     };
     output.expansion_sources = std::mem::take(&mut checker.expansion_sources).into();
-    output.match_plans = std::mem::take(&mut checker.match_plans);
+    output.match_plans = std::mem::take(&mut checker.match_plans).into_plans();
     output.safety_contracts = std::mem::take(&mut checker.safety_contracts);
     output.contract_boundaries = std::mem::take(&mut checker.contract_boundaries);
     let inherit_result = {
@@ -5485,18 +5505,21 @@ struct Checker<'a, 'h> {
     packed_struct_sources: BTreeMap<OwnerId, n::SourceRange>,
     bit_packed_validation_ready: bool,
     validated_bit_packed_instances: std::collections::HashSet<(DeclarationId, Vec<Term>)>,
-    warned_bit_packed_instances: std::collections::HashSet<(DeclarationId, Vec<Term>)>,
-    warned_unreachable_match_arms: BTreeSet<(Option<DeclarationId>, n::SourceRange)>,
+    warned_bit_packed_instances: checking_attempts::UndoHashSet<(DeclarationId, Vec<Term>)>,
+    warned_unreachable_match_arms:
+        checking_attempts::UndoBTreeSet<(Option<DeclarationId>, n::SourceRange)>,
     warnings: Vec<Warning>,
     volatile_storage: n::VolatileStorage,
     layout_alignments: n::LayoutAlignments,
-    match_plans: n::MatchPlans,
+    match_plans: checking_attempts::UndoMatchPlans,
     active_body_declaration: Option<DeclarationId>,
     active_implicit_call_site: Option<comptime_interpretor::ImplicitCallSite>,
-    list_pattern_infos: BTreeMap<n::LocalId, crate::automata::ListPatternInfo>,
-    range_pattern_infos: BTreeMap<n::LocalId, crate::automata::RangePatternInfo>,
-    bitvec_pattern_infos: BTreeMap<n::LocalId, crate::automata::BitVecPatternInfo>,
-    case_pattern_infos: BTreeMap<n::LocalId, crate::automata::CasePatternInfo>,
+    list_pattern_infos: checking_attempts::UndoBTreeMap<n::LocalId, crate::automata::ListPatternInfo>,
+    range_pattern_infos:
+        checking_attempts::UndoBTreeMap<n::LocalId, crate::automata::RangePatternInfo>,
+    bitvec_pattern_infos:
+        checking_attempts::UndoBTreeMap<n::LocalId, crate::automata::BitVecPatternInfo>,
+    case_pattern_infos: checking_attempts::UndoBTreeMap<n::LocalId, crate::automata::CasePatternInfo>,
     pattern_stable_cases: BTreeSet<OwnerId>,
     intrinsic_enums: BTreeSet<OwnerId>,
     direct_passing_effects: BTreeMap<OwnerId, bool>,
@@ -5712,7 +5735,25 @@ struct Checker<'a, 'h> {
     checked_required_functions:
         std::collections::HashMap<(OwnerId, bool, bool), required::CachedRequiredFunction>,
     pre_world_pure_memo: required::PreWorldPureMemo,
+    open_instance_stash:
+        std::collections::HashMap<std::sync::Arc<generated_functions::InstanceKey>, StashedOpenBundle>,
+    open_instance_stash_epoch: required::RequiredWorldEpoch,
     early_inherent_index: std::cell::OnceCell<EarlyInherentIndex>,
+}
+
+pub(super) struct StashedOpenBundle {
+    pub(super) root_id: DeclarationId,
+    pub(super) base_bodies_len: usize,
+    pub(super) base_last_decl: Option<DeclarationId>,
+    pub(super) reservations: Vec<(
+        std::sync::Arc<generated_functions::InstanceKey>,
+        nir::function_parameters::Declaration,
+    )>,
+    pub(super) bodies: Vec<n::Function>,
+    pub(super) safety_levels: Vec<(DeclarationId, n::SafetyLevel)>,
+    pub(super) safety_decreases: Vec<(DeclarationId, Vec<n::Expr>)>,
+    pub(super) match_plans: Vec<(n::MatchPlanKey, n::MatchPlan)>,
+    pub(super) steps_spent: u64,
 }
 
 pub(super) struct EarlyInherentIndex {
@@ -8235,14 +8276,13 @@ impl Checker<'_, '_> {
                         && implementation.methods.iter().any(|(_, body_id)| {
                             self.source_declarations.owner(*body_id) == Some(owner)
                         })
-                }) || self.checked_traits.iter().any(|trait_def| {
-                    trait_def.declaration == splice_id
-                        && trait_def.methods.iter().any(|method| {
-                            method
-                                .default
-                                .and_then(|body_id| self.source_declarations.owner(body_id))
-                                == Some(owner)
-                        })
+                }) || self.checked_traits.by_id(splice_id).is_some_and(|trait_def| {
+                    trait_def.methods.iter().any(|method| {
+                        method
+                            .default
+                            .and_then(|body_id| self.source_declarations.owner(body_id))
+                            == Some(owner)
+                    })
                 })
             };
             match &callee.kind {
@@ -9819,14 +9859,25 @@ impl Checker<'_, '_> {
         inputs: &FormationInputs,
         span: Span,
     ) -> Result<(), Error> {
+        let _t = crate::timings::detail("body.check_formation");
         let arguments = &inputs.terms;
         let requirements = self
             .requirements
             .get(&owner)
             .ok_or_else(|| error(span, "function requirements await definition elaboration"))?;
+        let is_normal = self.normal_parameters.contains_key(&owner);
+        if requirements.is_empty() && !is_normal {
+            return self.check_capabilities_in_environment(
+                owner,
+                arguments,
+                &inputs.environment,
+                &inputs.deferred,
+                span,
+            );
+        }
         // A normal head has a mixed Type/value telescope. Its capability
         // indices must use the same complete substitution as other predicates.
-        let normal_capabilities: Vec<_> = if self.normal_parameters.contains_key(&owner) {
+        let normal_capabilities: Vec<_> = if is_normal {
             self.capabilities
                 .get(&owner)
                 .into_iter()
@@ -9842,6 +9893,7 @@ impl Checker<'_, '_> {
             .chain(&normal_capabilities)
             .rev()
             .collect();
+        let mut cached_substitution: Option<nir::DeclarationSubstitution> = None;
         while let Some(requirement) = work.pop() {
             if let n::TypePredicate::And(parts) = requirement {
                 work.extend(parts.iter().rev());
@@ -9901,26 +9953,32 @@ impl Checker<'_, '_> {
             }
             let requirement =
                 self.instantiate_formation_environment(requirement, &inputs.environment, span)?;
-            let declarations: Vec<_> = if let Some(parameters) = self.normal_parameters.get(&owner)
-            {
-                parameters.iter().map(|(id, _, _)| *id).collect()
-            } else {
-                self.declaration_binders(owner)
-                    .iter()
-                    .map(|p| p.declaration)
-                    .collect()
+            let substitution = match cached_substitution.as_ref() {
+                Some(sub) => sub,
+                None => {
+                    let declarations: Vec<_> =
+                        if let Some(parameters) = self.normal_parameters.get(&owner) {
+                            parameters.iter().map(|(id, _, _)| *id).collect()
+                        } else {
+                            self.declaration_binders(owner)
+                                .iter()
+                                .map(|p| p.declaration)
+                                .collect()
+                        };
+                    let domains: Vec<_> = declarations
+                        .iter()
+                        .map(|id| self.trait_input_domain(*id).unwrap_or_else(|| p(P::Type)))
+                        .collect();
+                    let sub = nir::DeclarationSubstitution::new(
+                        &declarations,
+                        &domains,
+                        arguments,
+                        self.context.scope(),
+                    )
+                    .map_err(|e| error(span, e.to_string()))?;
+                    cached_substitution.insert(sub)
+                }
             };
-            let domains: Vec<_> = declarations
-                .iter()
-                .map(|id| self.trait_input_domain(*id).unwrap_or_else(|| p(P::Type)))
-                .collect();
-            let substitution = nir::DeclarationSubstitution::new(
-                &declarations,
-                &domains,
-                arguments,
-                self.context.scope(),
-            )
-            .map_err(|e| error(span, e.to_string()))?;
             let instantiated = substitution
                 .instantiate_predicate(&requirement)
                 .map_err(|e| error(span, e.to_string()))?;

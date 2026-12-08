@@ -1089,19 +1089,35 @@ impl Checker<'_, '_> {
         keep_decls: &BTreeSet<DeclarationId>,
         extra_owners: &BTreeSet<OwnerId>,
     ) -> Vec<nir::function_parameters::Declaration> {
+        self.function_parameter_metadata_for_owners(keep_decls, extra_owners, true)
+    }
+
+    pub(super) fn function_parameter_metadata_for_owners(
+        &self,
+        keep_decls: &BTreeSet<DeclarationId>,
+        extra_owners: &BTreeSet<OwnerId>,
+        include_context_owners: bool,
+    ) -> Vec<nir::function_parameters::Declaration> {
         let mut owners = BTreeSet::new();
         owners.extend(extra_owners.iter().copied());
-        if let Some(owner) = self.signature_owner {
-            owners.insert(owner);
-        }
-        owners.extend(self.active_signatures.iter().copied());
-        for id in self
-            .lexical_input_domains
-            .keys()
-            .chain(self.nominal_input_prefixes.keys())
-        {
-            if let Some(&owner) = self.parameter_domain_owners.get(id) {
+        if include_context_owners {
+            if let Some(owner) = self.signature_owner {
                 owners.insert(owner);
+            }
+            owners.extend(self.active_signatures.iter().copied());
+            for id in self
+                .lexical_input_domains
+                .keys()
+                .chain(self.nominal_input_prefixes.keys())
+            {
+                if let Some(&owner) = self.parameter_domain_owners.get(id) {
+                    owners.insert(owner);
+                }
+            }
+            for &local_owner in &self.comptime_fn_local_owners {
+                if self.type_parameters.contains_key(&local_owner) {
+                    owners.insert(local_owner);
+                }
             }
         }
         for &decl_id in keep_decls {
@@ -1109,11 +1125,11 @@ impl Checker<'_, '_> {
                 owners.insert(owner);
             }
         }
-        for &local_owner in &self.comptime_fn_local_owners {
-            if self.type_parameters.contains_key(&local_owner) {
-                owners.insert(local_owner);
-            }
-        }
+        let enclosing: Vec<OwnerId> = owners
+            .iter()
+            .filter_map(|owner| self.self_containers.get(owner).copied())
+            .collect();
+        owners.extend(enclosing);
         let has_lexical = !self.lexical_input_domains.is_empty();
         let has_nominal = !self.nominal_input_prefixes.is_empty();
         let mut result = Vec::with_capacity(owners.len());

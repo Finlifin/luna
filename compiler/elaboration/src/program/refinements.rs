@@ -3294,6 +3294,63 @@ impl Checker<'_, '_> {
             if newly_mutated.is_empty() {
                 return attempt.finish_checked(self, Ok(body));
             }
+            // A loop back-edge barrier only changes `local_write_versions` and
+            // invalidates `input_facts` for mutated outer bindings. If none of
+            // the mutated bindings held any entry `input_facts` and none were
+            // observed via a `LocalValue` runtime-dependency epoch (the only
+            // consumer of `local_write_versions`), re-elaborating the loop body
+            // would run with identical inputs and produce the exact same NIR.
+            let mut barrier_affects_loop = false;
+            for &binding in &newly_mutated {
+                if entry_input_facts.types.contains_key(&binding)
+                    || entry_input_facts.values.contains_key(&binding)
+                    || entry_input_facts.partial.contains_key(&binding)
+                    || entry_input_facts
+                        .specialized
+                        .iter()
+                        .any(|(s, _, _)| *s == binding)
+                    || (!staged
+                        && (entry_input_facts.parameters.entry_identity(&binding).is_some()
+                            || entry_input_facts
+                                .parameters
+                                .runtime_identity(&binding)
+                                .is_some()))
+                {
+                    barrier_affects_loop = true;
+                    break;
+                }
+                if !entry_input_facts.supplied.is_empty() {
+                    match entry_input_facts.supplied.lookup(
+                        binding,
+                        &mut self.required_steps,
+                        span,
+                    ) {
+                        Ok(Some((_, Some(_)))) => {
+                            barrier_affects_loop = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(failure) => return attempt.finish_checked(self, Err(failure)),
+                    }
+                }
+                if self
+                    .local_runtime_deliveries
+                    .values()
+                    .any(|entry| entry.checked_epoch.is_some_and(|(b, _)| b == binding))
+                    || self.local_runtime_origins.ids.keys().any(|origin| {
+                        matches!(
+                            origin,
+                            LocalRuntimeOrigin::LocalValue { binding: b, .. } if *b == binding
+                        )
+                    })
+                {
+                    barrier_affects_loop = true;
+                    break;
+                }
+            }
+            if !barrier_affects_loop {
+                return attempt.finish_checked(self, Ok(body));
+            }
             if pass + 1 == max_passes {
                 return attempt.finish_checked(
                     self,

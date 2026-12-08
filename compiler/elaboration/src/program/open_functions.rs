@@ -11168,6 +11168,7 @@ impl Checker<'_, '_> {
         captures: &[(nir::DeclarationParameter, Term)],
         span: Span,
     ) -> Result<DeclarationId, Error> {
+        let _t = crate::timings::detail("body.open_instantiate");
         let mut identity = Vec::new();
         for binder in self.declaration_binders(owner) {
             identity.push(
@@ -11184,13 +11185,83 @@ impl Checker<'_, '_> {
             signature,
         };
         if let Some(id) = self.generated_functions.instance(&key) {
+            let _t = crate::timings::detail("open.hit");
             return Ok(id);
         }
+        if self.interfaces_ready && captures.is_empty() && !self.open_instance_stash.is_empty() {
+            let epoch = self.required_world_epoch();
+            if self.open_instance_stash_epoch != epoch {
+                self.open_instance_stash.clear();
+                self.open_instance_stash_epoch = epoch;
+            } else if self.open_instance_stash.contains_key(&key) {
+                let (caller_requirements, caller_capabilities) =
+                    self.caller_signature_contract_in_scope(&std::collections::BTreeSet::new(), span)?;
+                if caller_requirements.is_empty() && caller_capabilities.is_empty() {
+                    let bodies_slice = self.generated_functions.bodies_slice();
+                    let can_replay = self.open_instance_stash.get(&key).is_some_and(|bundle| {
+                        self.required_steps >= bundle.steps_spent
+                            && bodies_slice.len() >= bundle.base_bodies_len
+                            && (bundle.base_bodies_len == 0
+                                || Some(bodies_slice[bundle.base_bodies_len - 1].declaration)
+                                    == bundle.base_last_decl)
+                    });
+                    if can_replay && let Some(bundle) = self.open_instance_stash.get(&key) {
+                        let root_id = bundle.root_id;
+                        let steps_spent = bundle.steps_spent;
+                        let replayed = self
+                            .generated_functions
+                            .replay_bundle(&bundle.reservations, &bundle.bodies);
+                        if replayed {
+                            let safety_levels = bundle.safety_levels.clone();
+                            let safety_decreases = bundle.safety_decreases.clone();
+                            let match_plans = bundle.match_plans.clone();
+                            for (decl, level) in safety_levels {
+                                self.safety_contracts.levels.insert(decl, level);
+                            }
+                            for (decl, decreases) in safety_decreases {
+                                self.safety_contracts.decreases.insert(decl, decreases);
+                            }
+                            for (mp_key, plan) in match_plans {
+                                self.match_plans.insert(mp_key, plan);
+                            }
+                            self.required_steps -= steps_spent;
+                            let _t = crate::timings::detail("open.stash_hit");
+                            return Ok(root_id);
+                        }
+                    }
+                }
+            }
+        }
+        let _t_miss = crate::timings::detail("open.miss");
+        let miss_start = crate::timings::slow_fns_enabled().then(std::time::Instant::now);
+        crate::timings::count(|| {
+            let decl_id = declaration(self.package, &self.package_identities, owner);
+            let name = self
+                .declaration_paths()
+                .get(&decl_id)
+                .map(|p| format!("{}.{}", p.modules.join("."), p.name))
+                .unwrap_or_else(|| format!("{decl_id}"));
+            format!("open_miss:{name}")
+        });
         if self.open_instantiation_depth >= 64 {
             return Err(error(span, "open function instantiation depth exhausted"));
         }
         let local_runtime_ids =
             self.open_instance_local_runtimes(owner, symbols, &key.signature, captures, span)?;
+        let res_start = self.generated_functions.reservations_len();
+        let bodies_start = self.generated_functions.bodies_len();
+        let base_last_decl = (bodies_start > 0)
+            .then(|| self.generated_functions.bodies_slice()[bodies_start - 1].declaration);
+        let stash_eligible_start =
+            self.interfaces_ready && self.open_instantiation_depth == 0 && self.match_plans.depth() > 0 && captures.is_empty();
+        let start_epoch = stash_eligible_start.then(|| self.required_world_epoch());
+        let mp_log_start = self.match_plans.log_len();
+        let warnings_start = self.warnings.len();
+        let local_impls_start = self.published_local_implementations.len();
+        let pending_start = self.pending_type_uses.as_ref().map_or(0, Vec::len);
+        let sig_start = self.signature_type_uses.len();
+        let case_pat_start = self.case_pattern_infos.len();
+        let steps_before = self.required_steps;
         let checkpoint = self.generated_functions.checkpoint();
         let id = self.generated_functions.fresh_identity(span)?;
         let instance = self.generated_functions.reserve(
@@ -11211,6 +11282,8 @@ impl Checker<'_, '_> {
             .collect();
         let (caller_requirements, caller_capabilities) =
             self.caller_signature_contract_in_scope(&capture_type_scope, span)?;
+        let caller_contract_empty =
+            caller_requirements.is_empty() && caller_capabilities.is_empty();
         self.open_instantiation_depth += 1;
         let body = self.in_open_function_scope(owner, Some(Arc::clone(&instance)), |this| {
             let signature = &instance.signature;
@@ -11461,6 +11534,68 @@ impl Checker<'_, '_> {
             Ok((body, runtime_deliveries)) => {
                 self.generated_functions
                     .finish_body(id, body, runtime_deliveries);
+                if let Some(epoch) = start_epoch
+                    && caller_contract_empty
+                    && self.required_world_epoch() == epoch
+                    && self.warnings.len() == warnings_start
+                    && self.published_local_implementations.len() == local_impls_start
+                    && self.pending_type_uses.as_ref().map_or(0, Vec::len) == pending_start
+                    && self.signature_type_uses.len() == sig_start
+                    && self.case_pattern_infos.len() == case_pat_start
+                    && let Some(match_plans) = self.match_plans.new_entries_since(mp_log_start)
+                {
+                    if self.open_instance_stash_epoch != epoch {
+                        self.open_instance_stash.clear();
+                        self.open_instance_stash_epoch = epoch;
+                    }
+                    if self.open_instance_stash.len() < 256 {
+                        let reservations = self
+                            .generated_functions
+                            .reservations_since(res_start)
+                            .to_vec();
+                        let bodies = self
+                            .generated_functions
+                            .bodies_since(bodies_start)
+                            .to_vec();
+                        let mut safety_levels = Vec::new();
+                        let mut safety_decreases = Vec::new();
+                        for func in &bodies {
+                            if let Some(&level) =
+                                self.safety_contracts.levels.get(&func.declaration)
+                            {
+                                safety_levels.push((func.declaration, level));
+                            }
+                            if let Some(dec) =
+                                self.safety_contracts.decreases.get(&func.declaration)
+                            {
+                                safety_decreases.push((func.declaration, dec.clone()));
+                            }
+                        }
+                        self.open_instance_stash.insert(
+                            Arc::clone(&instance),
+                            StashedOpenBundle {
+                                root_id: id,
+                                base_bodies_len: bodies_start,
+                                base_last_decl,
+                                reservations,
+                                bodies,
+                                safety_levels,
+                                safety_decreases,
+                                match_plans,
+                                steps_spent: steps_before.saturating_sub(self.required_steps),
+                            },
+                        );
+                    }
+                }
+                if let Some(start) = miss_start {
+                    let decl_id = declaration(self.package, &self.package_identities, owner);
+                    let name = self
+                        .declaration_paths()
+                        .get(&decl_id)
+                        .map(|p| format!("{}.{}", p.modules.join("."), p.name))
+                        .unwrap_or_else(|| format!("{decl_id}"));
+                    crate::timings::record_fn_time("inst", name, start.elapsed());
+                }
                 Ok(id)
             }
             Err(failure) => {

@@ -45,7 +45,7 @@ pub(super) struct CachedRequiredFunction {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-struct RequiredWorldEpoch {
+pub(super) struct RequiredWorldEpoch {
     interfaces_ready: bool,
     structs_ver: u64,
     enums_ver: u64,
@@ -56,6 +56,7 @@ struct RequiredWorldEpoch {
     traits_ptr: usize,
     observed_assoc_len: usize,
     formed_nullary_len: usize,
+    refinements_len: usize,
     def_attrs_len: usize,
     member_attrs_len: (usize, usize),
     volatile_len: (usize, usize),
@@ -79,7 +80,7 @@ struct AlphaMemoKey {
     ops: Vec<u32>,
     terms: Vec<Term>,
     strings: Vec<String>,
-    inputs: Vec<(u32, Term, Term)>,
+    inputs: Vec<(u32, Term, Option<Term>)>,
     result_type: Term,
 }
 
@@ -188,7 +189,7 @@ impl Invocation {
         self,
         checker: &mut Checker<'_, '_>,
     ) -> Result<CompletedInvocation, Error> {
-        let _t_exec = crate::timings::phase("inner.comptime_execute_total");
+        let _t_exec = crate::timings::detail("inner.comptime_execute_total");
         let mut steps = std::mem::take(&mut checker.required_steps);
         let span = self.span;
         let owner = checker.member_sources.owner.clone();
@@ -223,7 +224,7 @@ impl Invocation {
             }
         };
         let implicit_call_site = checker.active_implicit_call_site.clone();
-        let _t_vm = crate::timings::phase("inner.comptime_vm_miss");
+        let _t_vm = crate::timings::detail("inner.comptime_vm_miss");
         let checker = std::cell::RefCell::new(checker);
         let source_failure = std::cell::Cell::new(None);
         let lookup = |implementation, member, remaining: &mut u64| {
@@ -1358,7 +1359,7 @@ enum PreparedOrCached<C> {
 }
 
 impl Checker<'_, '_> {
-    fn required_world_epoch(&self) -> RequiredWorldEpoch {
+    pub(super) fn required_world_epoch(&self) -> RequiredWorldEpoch {
         RequiredWorldEpoch {
             interfaces_ready: self.interfaces_ready,
             structs_ver: self.structs.version(),
@@ -1370,6 +1371,7 @@ impl Checker<'_, '_> {
             traits_ptr: std::sync::Arc::as_ptr(&self.checked_traits) as usize,
             observed_assoc_len: self.observed_associated_types.len(),
             formed_nullary_len: self.declared_theory.formed_nullary_nominals().len(),
+            refinements_len: self.refinements.len(),
             def_attrs_len: self.definition_attributes.len(),
             member_attrs_len: (
                 self.member_attributes.struct_fields.len(),
@@ -1487,13 +1489,14 @@ impl Checker<'_, '_> {
         expected: Option<&Term>,
         checked: Option<n::Expr>,
         inputs: Vec<(n::LocalId, Term, Term)>,
+        live: Vec<(n::LocalId, Term, Value)>,
     ) -> Result<(Value, Term), Error> {
         match self.prepare_required_root_or_cached(
             expr,
             RootKind::Expression,
             inputs,
             false,
-            &[],
+            &live,
             true,
             |checker| {
                 checked
@@ -1515,15 +1518,23 @@ impl Checker<'_, '_> {
                     )
                     && {
                         let pkg = prepared.world.package();
-                        pkg.functions.iter().all(|f| {
-                            f.phase == n::FunctionPhase::Comptime
-                                && (f.declaration == prepared.entry
-                                    || (f.pure && f.declaration.package != u64::MAX - 1))
-                                && is_pure_cacheable_expr(&f.body, pkg)
-                        })
+                        is_pure_cacheable_package(pkg, prepared.entry, true)
                     };
+                let selected_values = if live.is_empty() {
+                    Vec::new()
+                } else {
+                    let selected: BTreeSet<_> = prepared
+                        .inputs
+                        .iter()
+                        .map(|(binding, _, _)| *binding)
+                        .collect();
+                    live.into_iter()
+                        .filter(|(binding, _, _)| selected.contains(binding))
+                        .map(|(binding, _, value)| (binding, value))
+                        .collect()
+                };
                 let completed = self
-                    .required_invocation(prepared, Vec::new(), expr.hir_id.owner, expr.span)
+                    .required_invocation(prepared, selected_values, expr.hir_id.owner, expr.span)
                     .execute(self)?;
                 let can_store = pure_and_closed
                     && completed.definitions.is_empty()
@@ -1551,7 +1562,7 @@ impl Checker<'_, '_> {
         checked: Option<n::Expr>,
         inputs: Vec<(n::LocalId, Term, Term)>,
     ) -> Result<(Value, Term), Error> {
-        self.evaluate_required_with_pre_memo(expr, expected, checked, inputs)
+        self.evaluate_required_with_pre_memo(expr, expected, checked, inputs, Vec::new())
     }
 
     pub(super) fn invoke_required_publishing(
@@ -1609,18 +1620,7 @@ impl Checker<'_, '_> {
         inputs: Vec<(n::LocalId, Term, Term)>,
         live: Vec<(n::LocalId, Term, Value)>,
     ) -> Result<(Value, Term), Error> {
-        if live.is_empty() {
-            return self.evaluate_required_with_pre_memo(source, None, Some(root), inputs);
-        }
-        let prepared = self.prepare_required_expression_with_live_inputs(
-            source,
-            None,
-            Some(root),
-            inputs,
-            false,
-            &live,
-        )?;
-        self.invoke_required_with_live_inputs(prepared, live, source)
+        self.evaluate_required_with_pre_memo(source, None, Some(root), inputs, live)
     }
 
     pub(super) fn required_expression_with_live_inputs(
@@ -1629,18 +1629,7 @@ impl Checker<'_, '_> {
         expected: Option<&Term>,
         live: Vec<(n::LocalId, Term, Value)>,
     ) -> Result<(Value, Term), Error> {
-        if live.is_empty() {
-            return self.evaluate_required_with_pre_memo(source, expected, None, Vec::new());
-        }
-        let prepared = self.prepare_required_expression_with_live_inputs(
-            source,
-            expected,
-            None,
-            Vec::new(),
-            false,
-            &live,
-        )?;
-        self.invoke_required_with_live_inputs(prepared, live, source)
+        self.evaluate_required_with_pre_memo(source, expected, None, Vec::new(), live)
     }
 
     pub(super) fn invoke_required_with_live_inputs(
@@ -1737,7 +1726,7 @@ impl Checker<'_, '_> {
         allow_pre_memo: bool,
         build: impl FnOnce(&mut Self) -> Result<(n::Expr, C), Error>,
     ) -> Result<PreparedOrCached<C>, Error> {
-        let _t_req = crate::timings::phase("inner.prepare_required_root");
+        let _t_req = crate::timings::detail("inner.prepare_required_root");
         let mut supplied: BTreeSet<_> = inputs.iter().map(|(binding, _, _)| *binding).collect();
         for (binding, _, _) in live {
             if !supplied.insert(*binding) {
@@ -1849,7 +1838,7 @@ impl Checker<'_, '_> {
                 inputs.push((binding, domain, value));
             }
             let (mut root, consumer) = {
-                let _t = crate::timings::phase("req.1_build_root");
+                let _t = crate::timings::detail("req.1_build_root");
                 build(self).map_err(|mut e| {
                     if e.message == "local binding is unavailable in this scope" {
                         e.message =
@@ -2086,11 +2075,11 @@ impl Checker<'_, '_> {
             let mut settled_sig_cursor = signature_start;
             if allow_pre_memo
                 && self.interfaces_ready
-                && live.is_empty()
                 && scoped_parameters.is_empty()
                 && abstract_value_parameters.is_empty()
                 && self.active_implicit_call_site.is_none()
                 && self.initializer_implementation().is_none()
+                && !self.attribute_demands.tracks_publications()
             {
                 let cur_pending = self.pending_type_uses.as_ref().map_or(0, Vec::len);
                 let cur_sig = self.signature_type_uses.len();
@@ -2102,6 +2091,7 @@ impl Checker<'_, '_> {
                 if let Some(key) = build_alpha_memo_key(
                     &capture.function.body,
                     &capture.inputs,
+                    |id| live.iter().find(|(b, _, _)| *b == id).map(|(_, _, v)| v),
                     &result_type,
                 ) {
                     let epoch = self.required_world_epoch();
@@ -2110,7 +2100,7 @@ impl Checker<'_, '_> {
                     {
                         self.required_steps -= hit.steps_spent;
                         let result = hit.result.clone();
-                        let _t = crate::timings::phase("memo.pre_world_hit");
+                        let _t = crate::timings::detail("memo.pre_world_hit");
                         return Ok(PreparedOrCached::Cached(result, consumer));
                     }
                     pre_memo_candidate = Some((key, epoch, self.required_steps));
@@ -2123,46 +2113,125 @@ impl Checker<'_, '_> {
             )?;
             let mut closure_roots = std::mem::take(&mut observed.code);
             let mut used_runtime_ids = BTreeSet::new();
+            let mut extra_param_owners = BTreeSet::new();
+            let include_context_owners = !self.interfaces_ready
+                || !self.active_signatures.is_empty()
+                || !self.lexical_input_domains.is_empty()
+                || !self.nominal_input_prefixes.is_empty();
+            let collect_rigids = !include_context_owners;
             for (_, ty, value) in &capture.inputs {
-                used_runtime_ids.extend(ty.runtime_dependencies());
+                collect_term_runtimes_and_rigids(
+                    ty,
+                    &mut used_runtime_ids,
+                    collect_rigids,
+                    &self.parameter_domain_owners,
+                    &mut extra_param_owners,
+                );
                 if let Some(val) = value {
-                    used_runtime_ids.extend(val.runtime_dependencies());
+                    collect_term_runtimes_and_rigids(
+                        val,
+                        &mut used_runtime_ids,
+                        collect_rigids,
+                        &self.parameter_domain_owners,
+                        &mut extra_param_owners,
+                    );
                 }
             }
-            used_runtime_ids.extend(capture.function.signature.runtime_dependencies());
-            let mut collect_expr_runtimes = |target_expr: &n::Expr,
-                                             ids: &mut BTreeSet<nir::RuntimeId>,
-                                             steps: &mut u64|
-             -> Result<(), Error> {
-                let before = usize::try_from(*steps).unwrap_or(usize::MAX);
-                let mut fuel = before;
-                let res = nir::visit::expression_checked(target_expr, &mut fuel, |sub, _| {
-                    ids.extend(sub.ty.runtime_dependencies());
-                    match &sub.kind {
-                        K::TypeValue(t) | K::ComptimeValue(t) | K::StagedValue(t) => {
-                            ids.extend(t.runtime_dependencies());
-                        }
-                        K::FunctionInstance { arguments, .. } => {
-                            for arg in arguments {
-                                ids.extend(arg.runtime_dependencies());
+            collect_term_runtimes_and_rigids(
+                &capture.function.signature,
+                &mut used_runtime_ids,
+                collect_rigids,
+                &self.parameter_domain_owners,
+                &mut extra_param_owners,
+            );
+            let collect_expr_runtimes =
+                |target_expr: &n::Expr,
+                 ids: &mut BTreeSet<nir::RuntimeId>,
+                 param_owners: &std::collections::HashMap<DeclarationId, OwnerId>,
+                 owners: &mut BTreeSet<OwnerId>,
+                 steps: &mut u64|
+                 -> Result<(), Error> {
+                    let before = usize::try_from(*steps).unwrap_or(usize::MAX);
+                    let mut fuel = before;
+                    let res = nir::visit::expression_checked(target_expr, &mut fuel, |sub, _| {
+                        collect_term_runtimes_and_rigids(
+                            &sub.ty,
+                            ids,
+                            collect_rigids,
+                            param_owners,
+                            owners,
+                        );
+                        match &sub.kind {
+                            K::TypeValue(t) | K::ComptimeValue(t) | K::StagedValue(t) => {
+                                collect_term_runtimes_and_rigids(
+                                    t,
+                                    ids,
+                                    collect_rigids,
+                                    param_owners,
+                                    owners,
+                                );
                             }
+                            K::FunctionInstance { arguments, .. } => {
+                                for arg in arguments {
+                                    collect_term_runtimes_and_rigids(
+                                        arg,
+                                        ids,
+                                        collect_rigids,
+                                        param_owners,
+                                        owners,
+                                    );
+                                }
+                            }
+                            K::TraitMethod {
+                                interface_arguments,
+                                subject,
+                                method_arguments,
+                                ..
+                            } if collect_rigids => {
+                                collect_rigid_param_owners(subject, param_owners, owners);
+                                for arg in interface_arguments.iter().chain(method_arguments) {
+                                    collect_rigid_param_owners(arg, param_owners, owners);
+                                }
+                            }
+                            K::AssociatedValue {
+                                interface, subject, ..
+                            } if collect_rigids => {
+                                collect_rigid_param_owners(subject, param_owners, owners);
+                                for arg in &interface.arguments {
+                                    collect_rigid_param_owners(arg, param_owners, owners);
+                                }
+                            }
+                            K::EffectRequest { signature, .. } => {
+                                collect_term_runtimes_and_rigids(
+                                    signature,
+                                    ids,
+                                    collect_rigids,
+                                    param_owners,
+                                    owners,
+                                );
+                            }
+                            K::BitUpdate { storage_type, .. }
+                            | K::BitAssign { storage_type, .. } => {
+                                collect_term_runtimes_and_rigids(
+                                    storage_type,
+                                    ids,
+                                    collect_rigids,
+                                    param_owners,
+                                    owners,
+                                );
+                            }
+                            _ => {}
                         }
-                        K::EffectRequest { signature, .. } => {
-                            ids.extend(signature.runtime_dependencies());
-                        }
-                        K::BitUpdate { storage_type, .. } | K::BitAssign { storage_type, .. } => {
-                            ids.extend(storage_type.runtime_dependencies());
-                        }
-                        _ => {}
-                    }
-                    Ok::<(), nir::visit::Error>(())
-                });
-                *steps = steps.saturating_sub((before - fuel) as u64);
-                res.map_err(|err| error(expr.span, err.to_string()))
-            };
+                        Ok::<(), nir::visit::Error>(())
+                    });
+                    *steps = steps.saturating_sub((before - fuel) as u64);
+                    res.map_err(|err| error(expr.span, err.to_string()))
+                };
             collect_expr_runtimes(
                 &capture.function.body,
                 &mut used_runtime_ids,
+                &self.parameter_domain_owners,
+                &mut extra_param_owners,
                 &mut self.required_steps,
             )?;
             let source_closure::SourceClosure {
@@ -2170,7 +2239,7 @@ impl Checker<'_, '_> {
                 mut runtime_function_identities,
                 mut retained,
             } = {
-                let _t = crate::timings::phase("req.2_source_closure");
+                let _t = crate::timings::detail("req.2_source_closure");
                 self.required_source_closure(closure_roots.clone(), expr.span)?
             };
             // Include transitive global runtime delivery origins referenced by the
@@ -2179,18 +2248,28 @@ impl Checker<'_, '_> {
             let mut extra_closure_added = false;
             loop {
                 for f in &functions {
-                    used_runtime_ids.extend(f.signature.runtime_dependencies());
+                    collect_term_runtimes_and_rigids(
+                        &f.signature,
+                        &mut used_runtime_ids,
+                        collect_rigids,
+                        &self.parameter_domain_owners,
+                        &mut extra_param_owners,
+                    );
                     for (&rid, delivery) in &f.runtime_deliveries {
                         used_runtime_ids.insert(rid);
                         collect_expr_runtimes(
                             delivery,
                             &mut used_runtime_ids,
+                            &self.parameter_domain_owners,
+                            &mut extra_param_owners,
                             &mut self.required_steps,
                         )?;
                     }
                     collect_expr_runtimes(
                         &f.body,
                         &mut used_runtime_ids,
+                        &self.parameter_domain_owners,
+                        &mut extra_param_owners,
                         &mut self.required_steps,
                     )?;
                 }
@@ -2208,6 +2287,8 @@ impl Checker<'_, '_> {
                         collect_expr_runtimes(
                             &delivery,
                             &mut used_runtime_ids,
+                            &self.parameter_domain_owners,
+                            &mut extra_param_owners,
                             &mut self.required_steps,
                         )?;
                         let refs =
@@ -2266,19 +2347,35 @@ impl Checker<'_, '_> {
                 implementations,
                 method_links,
             } = {
-                let _t = crate::timings::phase("req.3_trait_world");
+                let _t = crate::timings::detail("req.3_trait_world");
                 self.required_trait_world(&retained, expr.span)?
             };
-            let _t_pkg_build = crate::timings::phase("req.4_pkg_build_and_inherit");
+            let _t_pkg_build = crate::timings::detail("req.4_pkg_build_and_inherit");
             let normal_forms = self.normal_form_metadata();
             let mut keep_param_decls = BTreeSet::new();
-            let mut extra_param_owners = BTreeSet::new();
             for f in &functions {
                 keep_param_decls.insert(f.declaration);
                 for &tp in &f.interface.type_parameters {
                     if let Some(&owner) = self.parameter_domain_owners.get(&tp) {
                         extra_param_owners.insert(owner);
                     }
+                }
+            }
+            if !include_context_owners {
+                for &id in observed.types.iter().chain(observed.values.iter()) {
+                    if let Some(&owner) = self.parameter_domain_owners.get(&id) {
+                        extra_param_owners.insert(owner);
+                    }
+                }
+                for (id, domain) in &abstract_value_parameters {
+                    if let Some(&owner) = self.parameter_domain_owners.get(id) {
+                        extra_param_owners.insert(owner);
+                    }
+                    collect_rigid_param_owners(
+                        domain,
+                        &self.parameter_domain_owners,
+                        &mut extra_param_owners,
+                    );
                 }
             }
             for id in &runtime_function_identities {
@@ -2289,19 +2386,6 @@ impl Checker<'_, '_> {
             }
             for nf in &normal_forms {
                 keep_param_decls.insert(nf.declaration);
-            }
-            for t in &traits {
-                for m in &t.methods {
-                    keep_param_decls.insert(m.declaration);
-                    if let Some(default_id) = m.default {
-                        keep_param_decls.insert(default_id);
-                    }
-                }
-            }
-            for imp in &implementations {
-                for &(_, body) in &imp.methods {
-                    keep_param_decls.insert(body);
-                }
             }
             for dep in &retained {
                 match dep {
@@ -2316,23 +2400,45 @@ impl Checker<'_, '_> {
                     }
                 }
             }
-            if let Some(owner) = self.signature_owner
-                && let Some(&parent) = self.self_containers.get(&owner)
-            {
-                extra_param_owners.insert(parent);
-            }
             let function_parameters = intern_function_parameters(
-                self.function_parameter_metadata_for(&keep_param_decls, &extra_param_owners),
+                self.function_parameter_metadata_for_owners(
+                    &keep_param_decls,
+                    &extra_param_owners,
+                    include_context_owners,
+                ),
             );
-            let mut safety_contracts = self.safety_contracts.clone();
+            let mut safety_contracts = n::SafetyContracts::default();
+            let mut needs_predicate_meta = false;
             for func in &functions {
                 let id = func.interface.declaration;
+                if let Some(&level) = self.safety_contracts.levels.get(&id) {
+                    safety_contracts.levels.insert(id, level);
+                }
+                if let Some(decreases) = self.safety_contracts.decreases.get(&id) {
+                    safety_contracts.decreases.insert(id, decreases.clone());
+                }
                 if self
                     .source_declarations
                     .owner(id)
                     .is_some_and(|owner| self.is_spec_function(owner))
                 {
                     safety_contracts.levels.insert(id, n::SafetyLevel::Spec);
+                    needs_predicate_meta = true;
+                }
+                if !func.interface.preconditions.is_empty()
+                    || !func.interface.postconditions.is_empty()
+                {
+                    needs_predicate_meta = true;
+                }
+            }
+            if needs_predicate_meta {
+                if !self.safety_contracts.predicate_roles.is_empty() {
+                    safety_contracts.predicate_roles =
+                        self.safety_contracts.predicate_roles.clone();
+                }
+                if !self.safety_contracts.predicate_labels.is_empty() {
+                    safety_contracts.predicate_labels =
+                        self.safety_contracts.predicate_labels.clone();
                 }
             }
             let mut package = n::Package {
@@ -3788,13 +3894,225 @@ fn is_safe_memo_key_term(term: &Term, depth: usize) -> bool {
     }
 }
 
+fn collect_term_runtimes_and_rigids(
+    root: &Term,
+    runtime_ids: &mut BTreeSet<nir::RuntimeId>,
+    collect_rigids: bool,
+    param_owners: &std::collections::HashMap<DeclarationId, OwnerId>,
+    rigid_owners: &mut BTreeSet<OwnerId>,
+) {
+    let mut stack = vec![root];
+    while let Some(term) = stack.pop() {
+        match term {
+            Term::Runtime(id) => {
+                runtime_ids.insert(*id);
+            }
+            Term::Rigid { declaration, .. } if collect_rigids => {
+                if let Some(&owner) = param_owners.get(declaration) {
+                    rigid_owners.insert(owner);
+                }
+            }
+            _ => {}
+        }
+        let _ = term.visit_children::<std::convert::Infallible>(|child| {
+            stack.push(child);
+            Ok(())
+        });
+    }
+}
+
+fn collect_rigid_param_owners(
+    root: &Term,
+    param_owners: &std::collections::HashMap<DeclarationId, OwnerId>,
+    out: &mut BTreeSet<OwnerId>,
+) {
+    let mut stack = vec![root];
+    while let Some(term) = stack.pop() {
+        if let Term::Rigid { declaration, .. } = term
+            && let Some(&owner) = param_owners.get(declaration)
+        {
+            out.insert(owner);
+        }
+        let _ = term.visit_children::<std::convert::Infallible>(|child| {
+            stack.push(child);
+            Ok(())
+        });
+    }
+}
+
+fn push_nf_arg_exprs<'a>(arg: &'a n::NormalFormArgument, stack: &mut Vec<&'a n::Expr>) -> bool {
+    let mut nf_stack = vec![arg];
+    while let Some(current) = nf_stack.pop() {
+        match current {
+            n::NormalFormArgument::Value(e) | n::NormalFormArgument::ListSpread(e) => {
+                stack.push(e);
+            }
+            n::NormalFormArgument::List { items, .. }
+            | n::NormalFormArgument::Tuple { items, .. } => {
+                nf_stack.extend(items.iter());
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Verify that every function in the closed transitive `package.functions`
+/// closure is a comptime function whose body contains only purely functional
+/// operations (no definition building, diagnostics, attributes, traits, or
+/// intrinsics). Because every transitive callee body in `package.functions`
+/// is checked directly, non-`pure`-annotated comptime helpers whose transitive
+/// bodies are purely functional are soundly memoizable.
+fn diagnose_impure_package(package: &n::Package) -> String {
+    use n::ExprKind as K;
+    for f in &package.functions {
+        if f.phase != n::FunctionPhase::Comptime {
+            return format!("non_comptime_fn:{}", f.name);
+        }
+        if !is_pure_cacheable_expr_inner(&f.body, package, false) {
+            let mut stack = vec![&f.body];
+            let mut visited = 0usize;
+            while let Some(e) = stack.pop() {
+                visited += 1;
+                if visited > 2048 {
+                    return format!("too_large:{}", f.name);
+                }
+                if !is_pure_cacheable_expr_inner(e, package, false) {
+                    let tag = match &e.kind {
+                        K::Call { callee, .. } => {
+                            let ctag = match &callee.kind {
+                                K::Function(id) | K::FunctionInstance { declaration: id, .. } => {
+                                    format!("Call(fn:{id})")
+                                }
+                                other => {
+                                    let s = format!("{other:?}");
+                                    format!("Call({})", s.split(&['(', '{', ' '][..]).next().unwrap_or("?"))
+                                }
+                            };
+                            ctag
+                        }
+                        other => {
+                            let s = format!("{other:?}");
+                            s.split(&['(', '{', ' '][..]).next().unwrap_or("?").to_owned()
+                        }
+                    };
+                    // Recurse only into children of block/if/match/let/call to find the leaf culprit
+                    match &e.kind {
+                        K::Block { statements, result } | K::CallPreparation { statements, result } => {
+                            if let Some(r) = result {
+                                stack.push(r);
+                            }
+                            stack.extend(statements.iter().rev());
+                            continue;
+                        }
+                        K::If { condition, then_branch, else_branch } => {
+                            if let Some(eb) = else_branch { stack.push(eb); }
+                            stack.push(then_branch);
+                            stack.push(condition);
+                            continue;
+                        }
+                        K::Let { value, .. } => { stack.push(value); continue; }
+                        K::Loop { body, .. } => { stack.push(body); continue; }
+                        K::Match { value, arms } => {
+                            for arm in arms { stack.push(&arm.body); }
+                            stack.push(value);
+                            continue;
+                        }
+                        K::Return(Some(v)) | K::Discard(v) | K::Assign { value: v, .. } => {
+                            stack.push(v);
+                            continue;
+                        }
+                        _ => return format!("{}:{tag}", f.name),
+                    }
+                }
+            }
+            return format!("unknown:{}", f.name);
+        }
+    }
+    "none".into()
+}
+
+fn diagnose_alpha_key_failure<'a>(
+    expr: &n::Expr,
+    inputs: &[(n::LocalId, Term, Option<Term>)],
+    live_lookup: impl Fn(n::LocalId) -> Option<&'a Value>,
+    result_type: &Term,
+) -> String {
+    if !is_safe_memo_key_term(result_type, 0) {
+        let s = format!("{result_type:?}");
+        return format!("result_term:{}", s.split(&['(', '{', ' '][..]).next().unwrap_or("?"));
+    }
+    for (local, domain, value) in inputs {
+        if !is_safe_memo_key_term(domain, 0) {
+            let s = format!("{domain:?}");
+            return format!("input_domain:{}", s.split(&['(', '{', ' '][..]).next().unwrap_or("?"));
+        }
+        match value {
+            Some(v) => {
+                if !is_safe_memo_key_term(v, 0) {
+                    let s = format!("{v:?}");
+                    return format!("input_val:{}", s.split(&['(', '{', ' '][..]).next().unwrap_or("?"));
+                }
+            }
+            None => {
+                if let Some(live_val) = live_lookup(*local) {
+                    let s = format!("{live_val:?}");
+                    let tag = s.split(&['(', '{', ' '][..]).next().unwrap_or("?");
+                    if matches!(
+                        live_val,
+                        Value::Code(_)
+                            | Value::Pointer(_)
+                            | Value::Storage(_)
+                            | Value::ComptimeReference(_)
+                            | Value::Description(_)
+                            | Value::TypeParameter(_)
+                            | Value::AbstractValue { .. }
+                            | Value::IirCallable(_)
+                            | Value::RuntimeTraitMethod(_)
+                            | Value::Closure(_)
+                    ) {
+                        return format!("live_val:{tag}");
+                    }
+                } else {
+                    return "missing_live_input".into();
+                }
+            }
+        }
+    }
+    let s = format!("{:?}", expr.kind);
+    format!("expr:{}", s.split(&['(', '{', ' '][..]).next().unwrap_or("?"))
+}
+
+fn is_pure_cacheable_package(
+    package: &n::Package,
+    entry: DeclarationId,
+    exclude_generated: bool,
+) -> bool {
+    package.functions.iter().all(|f| {
+        f.phase == n::FunctionPhase::Comptime
+            && (!exclude_generated
+                || f.declaration == entry
+                || f.declaration.package != u64::MAX - 1)
+            && is_pure_cacheable_expr_inner(&f.body, package, false)
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_pure_cacheable_expr(root: &n::Expr, package: &n::Package) -> bool {
+    is_pure_cacheable_expr_inner(root, package, true)
+}
+
+fn is_pure_cacheable_expr_inner(
+    root: &n::Expr,
+    package: &n::Package,
+    require_pure_flag: bool,
+) -> bool {
     use n::ExprKind as K;
     let pure_fn = |id: DeclarationId| {
         package.functions.iter().any(|function| {
             function.declaration == id
-                && function.pure
                 && function.phase == n::FunctionPhase::Comptime
+                && (!require_pure_flag || function.pure)
         })
     };
     let mut stack = vec![root];
@@ -3812,7 +4130,6 @@ fn is_pure_cacheable_expr(root: &n::Expr, package: &n::Package) -> bool {
             | K::BuildMetadata { .. }
             | K::DefinitionAttributes(_)
             | K::AssociatedValue { .. }
-            | K::TraitMethod { .. }
             | K::EffectResume(_)
             | K::EffectHandle { .. }
             | K::EffectRun { .. }
@@ -3831,6 +4148,11 @@ fn is_pure_cacheable_expr(root: &n::Expr, package: &n::Package) -> bool {
             | K::StaticAddress(_)
             | K::EmitDiagnostic(_)
             | K::CompileError(_) => return false,
+            K::TraitMethod { .. } => {
+                if require_pure_flag {
+                    return false;
+                }
+            }
             K::Call {
                 callee,
                 arguments,
@@ -3842,6 +4164,19 @@ fn is_pure_cacheable_expr(root: &n::Expr, package: &n::Package) -> bool {
                     | K::FunctionInstance {
                         declaration: id, ..
                     } => pure_fn(*id),
+                    K::TraitMethod { .. } => !require_pure_flag,
+                    K::ComptimeFunctionInstance {
+                        declaration,
+                        inputs,
+                    } if !require_pure_flag && inputs.observations.is_empty() => {
+                        if pure_fn(*declaration) {
+                            stack.extend(inputs.statements.iter());
+                            stack.extend(inputs.arguments.iter());
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     _ => false,
                 };
                 if !allowed_callee {
@@ -4059,21 +4394,15 @@ fn is_pure_cacheable_expr(root: &n::Expr, package: &n::Package) -> bool {
                     stack.push(&prep.expression);
                 }
                 for arg in arguments {
-                    match arg {
-                        n::NormalFormArgument::Value(e) | n::NormalFormArgument::ListSpread(e) => {
-                            stack.push(e);
-                        }
-                        _ => return false,
+                    if !push_nf_arg_exprs(arg, &mut stack) {
+                        return false;
                     }
                 }
             }
             K::NormalFormType { arguments, .. } => {
                 for arg in arguments {
-                    match arg {
-                        n::NormalFormArgument::Value(e) | n::NormalFormArgument::ListSpread(e) => {
-                            stack.push(e);
-                        }
-                        _ => return false,
+                    if !push_nf_arg_exprs(arg, &mut stack) {
+                        return false;
                     }
                 }
             }
@@ -4082,11 +4411,8 @@ fn is_pure_cacheable_expr(root: &n::Expr, package: &n::Package) -> bool {
             } => {
                 stack.push(callee);
                 for arg in arguments {
-                    match arg {
-                        n::NormalFormArgument::Value(e) | n::NormalFormArgument::ListSpread(e) => {
-                            stack.push(e);
-                        }
-                        _ => return false,
+                    if !push_nf_arg_exprs(arg, &mut stack) {
+                        return false;
                     }
                 }
             }
@@ -4110,11 +4436,8 @@ fn is_pure_cacheable_expr(root: &n::Expr, package: &n::Package) -> bool {
                     stack.push(&prep.expression);
                 }
                 for arg in arguments {
-                    match arg {
-                        n::NormalFormArgument::Value(e) | n::NormalFormArgument::ListSpread(e) => {
-                            stack.push(e);
-                        }
-                        _ => return false,
+                    if !push_nf_arg_exprs(arg, &mut stack) {
+                        return false;
                     }
                 }
                 if let Some(body) = body {
@@ -4131,11 +4454,8 @@ fn is_pure_cacheable_expr(root: &n::Expr, package: &n::Package) -> bool {
                     stack.push(&prep.expression);
                 }
                 for arg in arguments {
-                    match arg {
-                        n::NormalFormArgument::Value(e) | n::NormalFormArgument::ListSpread(e) => {
-                            stack.push(e);
-                        }
-                        _ => return false,
+                    if !push_nf_arg_exprs(arg, &mut stack) {
+                        return false;
                     }
                 }
                 stack.push(body);
@@ -4623,10 +4943,61 @@ fn is_exportable_memo_result(value: &Value) -> bool {
     value.inspect_immutable(&mut fuel).is_ok()
 }
 
+fn expr_mentions_local(root: &n::Expr, target: n::LocalId) -> bool {
+    let mut fuel = 2048usize;
+    let mut found = false;
+    let res = nir::visit::expression_checked(root, &mut fuel, |sub, _| {
+        if matches!(sub.kind, n::ExprKind::Local(id) if id == target) {
+            found = true;
+        }
+        Ok::<(), nir::visit::Error>(())
+    });
+    found || res.is_err()
+}
+
+fn expr_mutates_local(root: &n::Expr, target: n::LocalId) -> bool {
+    let mut fuel = 4096usize;
+    let mut mutated = false;
+    let res = nir::visit::expression_checked(root, &mut fuel, |sub, _| {
+        if mutated {
+            return Ok(());
+        }
+        match &sub.kind {
+            n::ExprKind::Assign { place, .. }
+            | n::ExprKind::BitAssign { place, .. }
+            | n::ExprKind::BitUpdate { place, .. }
+                if place.root == target =>
+            {
+                mutated = true;
+            }
+            n::ExprKind::AddressOf(inner) if expr_mentions_local(inner, target) => {
+                mutated = true;
+            }
+            n::ExprKind::Call { arguments, .. } => {
+                if arguments.iter().any(|arg| {
+                    arg.passing == n::ArgumentPassing::ComptimeReference
+                        && expr_mentions_local(&arg.value, target)
+                }) {
+                    mutated = true;
+                }
+            }
+            n::ExprKind::Closure { captures, .. } => {
+                if captures.iter().any(|c| c.binding == target) {
+                    mutated = true;
+                }
+            }
+            _ => {}
+        }
+        Ok::<(), nir::visit::Error>(())
+    });
+    mutated || res.is_err()
+}
+
 #[allow(clippy::too_many_arguments)]
-fn build_alpha_memo_key(
+fn build_alpha_memo_key<'a>(
     expr: &n::Expr,
     inputs: &[(n::LocalId, Term, Option<Term>)],
+    live_lookup: impl Fn(n::LocalId) -> Option<&'a Value>,
     result_type: &Term,
 ) -> Option<AlphaMemoKey> {
     use n::ExprKind as K;
@@ -4676,8 +5047,508 @@ fn build_alpha_memo_key(
             self.strings.push(s.to_owned());
         }
 
+        fn write_place(&mut self, place: &n::Place) {
+            let root = self.alpha(place.root);
+            self.ops.push(root);
+            self.ops.push(place.fields.len() as u32);
+            for (owner, index) in &place.fields {
+                match owner {
+                    n::FieldOwner::Nominal(id) => {
+                        self.ops.push(1);
+                        self.push_decl(*id);
+                    }
+                    n::FieldOwner::Anonymous => {
+                        self.ops.push(0);
+                    }
+                }
+                self.ops.push(*index as u32);
+            }
+        }
+
+        fn write_pure_value(
+            &mut self,
+            value: &Value,
+            depth: usize,
+            allow_storage: bool,
+        ) -> Option<()> {
+            if depth >= 64 || self.ops.len() > 8192 {
+                return None;
+            }
+            match value {
+                Value::Unit => {
+                    self.ops.push(1);
+                    Some(())
+                }
+                Value::Bool(b) => {
+                    self.ops.push(2);
+                    self.ops.push(u32::from(*b));
+                    Some(())
+                }
+                Value::Char(c) => {
+                    self.ops.push(3);
+                    self.ops.push(*c as u32);
+                    Some(())
+                }
+                Value::SignedInteger(v) => {
+                    self.ops.push(4);
+                    let bits = *v as u128;
+                    self.push_u64(bits as u64);
+                    self.push_u64((bits >> 64) as u64);
+                    Some(())
+                }
+                Value::UnsignedInteger(v) => {
+                    self.ops.push(5);
+                    self.push_u64(*v as u64);
+                    self.push_u64((*v >> 64) as u64);
+                    Some(())
+                }
+                Value::Float16(v) => {
+                    self.ops.push(6);
+                    self.ops.push(u32::from(*v));
+                    Some(())
+                }
+                Value::BFloat16(v) => {
+                    self.ops.push(7);
+                    self.ops.push(u32::from(*v));
+                    Some(())
+                }
+                Value::Float32(v) => {
+                    self.ops.push(8);
+                    self.ops.push(*v);
+                    Some(())
+                }
+                Value::Float64(v) => {
+                    self.ops.push(9);
+                    self.push_u64(*v);
+                    Some(())
+                }
+                Value::Integer(int) => {
+                    self.ops.push(10);
+                    self.ops.push(u32::from(int.is_negative()));
+                    let limbs = int.limbs();
+                    self.ops.push(limbs.len() as u32);
+                    self.ops.extend_from_slice(limbs);
+                    Some(())
+                }
+                Value::BitVec(bv) => {
+                    self.ops.push(11);
+                    self.ops.push(bv.width() as u32);
+                    let words = bv.words();
+                    self.ops.push(words.len() as u32);
+                    self.ops.extend_from_slice(words);
+                    Some(())
+                }
+                Value::Float(dec) => {
+                    self.ops.push(12);
+                    self.ops.push(u32::from(dec.is_negative()));
+                    self.push_str(dec.digits());
+                    let exp = dec.exponent();
+                    self.ops.push(u32::from(exp.is_negative()));
+                    let limbs = exp.limbs();
+                    self.ops.push(limbs.len() as u32);
+                    self.ops.extend_from_slice(limbs);
+                    Some(())
+                }
+                Value::String(s) => {
+                    self.ops.push(13);
+                    self.push_str(s);
+                    Some(())
+                }
+                Value::Symbol(s) => {
+                    self.ops.push(14);
+                    self.push_str(s);
+                    Some(())
+                }
+                Value::Type(ty) => {
+                    self.ops.push(15);
+                    self.push_term(ty)
+                }
+                Value::NormalForm { term, ty } => {
+                    self.ops.push(16);
+                    self.push_term(term)?;
+                    self.push_term(ty)
+                }
+                Value::Optional { ty, value } => {
+                    self.ops.push(17);
+                    self.push_term(ty)?;
+                    self.ops.push(u32::from(value.is_some()));
+                    if let Some(inner) = value {
+                        self.write_pure_value(inner, depth + 1, false)?;
+                    }
+                    Some(())
+                }
+                Value::ErrorResult { ty, error, value } => {
+                    self.ops.push(18);
+                    self.push_term(ty)?;
+                    match error {
+                        None => self.ops.push(0),
+                        Some(idx) => {
+                            self.ops.push(1);
+                            self.ops.push(*idx as u32);
+                        }
+                    }
+                    self.write_pure_value(value, depth + 1, false)
+                }
+                Value::Tuple(items) => {
+                    self.ops.push(19);
+                    self.ops.push(items.len() as u32);
+                    for item in items {
+                        self.write_pure_value(item, depth + 1, false)?;
+                    }
+                    Some(())
+                }
+                Value::Array { ty, values } => {
+                    self.ops.push(20);
+                    self.push_term(ty)?;
+                    self.ops.push(values.len() as u32);
+                    for item in values {
+                        self.write_pure_value(item, depth + 1, false)?;
+                    }
+                    Some(())
+                }
+                Value::List { ty, values } => {
+                    self.ops.push(21);
+                    self.push_term(ty)?;
+                    self.ops.push(values.len() as u32);
+                    for item in values.iter() {
+                        self.write_pure_value(item, depth + 1, false)?;
+                    }
+                    Some(())
+                }
+                Value::AnonymousRecord(fields) => {
+                    self.ops.push(22);
+                    self.ops.push(fields.len() as u32);
+                    for (name, field) in fields {
+                        self.push_str(name);
+                        self.write_pure_value(field, depth + 1, false)?;
+                    }
+                    Some(())
+                }
+                Value::Record {
+                    arguments,
+                    declaration,
+                    fields,
+                } => {
+                    self.ops.push(23);
+                    self.push_decl(*declaration);
+                    self.ops.push(arguments.len() as u32);
+                    for arg in arguments {
+                        self.push_term(arg)?;
+                    }
+                    self.ops.push(fields.len() as u32);
+                    for field in fields {
+                        self.write_pure_value(field, depth + 1, false)?;
+                    }
+                    Some(())
+                }
+                Value::Variant {
+                    arguments,
+                    declaration,
+                    index,
+                    fields,
+                } => {
+                    self.ops.push(24);
+                    self.push_decl(*declaration);
+                    self.ops.push(*index as u32);
+                    self.ops.push(arguments.len() as u32);
+                    for arg in arguments {
+                        self.push_term(arg)?;
+                    }
+                    self.ops.push(fields.len() as u32);
+                    for field in fields {
+                        self.write_pure_value(field, depth + 1, false)?;
+                    }
+                    Some(())
+                }
+                Value::Newtype { ty, value } => {
+                    self.ops.push(25);
+                    self.push_term(ty)?;
+                    self.write_pure_value(value, depth + 1, false)
+                }
+                Value::Function(decl) => {
+                    self.ops.push(26);
+                    self.push_decl(*decl);
+                    Some(())
+                }
+                Value::FunctionInstance {
+                    declaration,
+                    arguments,
+                } => {
+                    self.ops.push(27);
+                    self.push_decl(*declaration);
+                    self.ops.push(arguments.len() as u32);
+                    for arg in arguments {
+                        self.push_term(arg)?;
+                    }
+                    Some(())
+                }
+                Value::Object(obj) => {
+                    self.ops.push(28);
+                    let entries = obj.entries();
+                    self.ops.push(entries.len() as u32);
+                    for entry in entries {
+                        match entry {
+                            comptime_runtime::object::Entry::Value(ov) => {
+                                self.ops.push(0);
+                                self.push_term(&ov.ty)?;
+                                self.write_pure_value(&ov.value, depth + 1, false)?;
+                            }
+                            comptime_runtime::object::Entry::Property { key, value: ov } => {
+                                self.ops.push(1);
+                                self.push_str(key);
+                                self.push_term(&ov.ty)?;
+                                self.write_pure_value(&ov.value, depth + 1, false)?;
+                            }
+                        }
+                    }
+                    Some(())
+                }
+                Value::Storage(storage) if allow_storage => {
+                    let mut fuel = 1024u64;
+                    let mut ok = false;
+                    let _ = storage.inspect_owned(&mut fuel, 32, |inner, _| {
+                        self.ops.push(29);
+                        ok = self.write_pure_value(inner, depth + 1, false).is_some();
+                    });
+                    ok.then_some(())
+                }
+                Value::Code(_)
+                | Value::Pointer(_)
+                | Value::Storage(_)
+                | Value::ComptimeReference(_)
+                | Value::Description(_)
+                | Value::TypeParameter(_)
+                | Value::AbstractValue { .. }
+                | Value::IirCallable(_)
+                | Value::RuntimeTraitMethod(_)
+                | Value::Closure(_) => None,
+            }
+        }
+
+        fn write_literal(&mut self, lit: &n::Literal) -> Option<()> {
+            match lit {
+                n::Literal::Bool(b) => {
+                    self.ops.push(1);
+                    self.ops.push(u32::from(*b));
+                }
+                n::Literal::Char(c) => {
+                    self.ops.push(2);
+                    self.ops.push(*c as u32);
+                }
+                n::Literal::SignedInteger(v) => {
+                    self.ops.push(3);
+                    let bits = *v as u128;
+                    self.push_u64(bits as u64);
+                    self.push_u64((bits >> 64) as u64);
+                }
+                n::Literal::UnsignedInteger(v) => {
+                    self.ops.push(4);
+                    self.push_u64(*v as u64);
+                    self.push_u64((*v >> 64) as u64);
+                }
+                n::Literal::Float16(v) => {
+                    self.ops.push(5);
+                    self.ops.push(u32::from(*v));
+                }
+                n::Literal::BFloat16(v) => {
+                    self.ops.push(6);
+                    self.ops.push(u32::from(*v));
+                }
+                n::Literal::Float32(v) => {
+                    self.ops.push(7);
+                    self.ops.push(*v);
+                }
+                n::Literal::Float64(v) => {
+                    self.ops.push(8);
+                    self.push_u64(*v);
+                }
+                n::Literal::String(s) => {
+                    self.ops.push(9);
+                    self.push_str(s);
+                }
+                n::Literal::Symbol(s) => {
+                    self.ops.push(10);
+                    self.push_str(s);
+                }
+                n::Literal::Integer(s) => {
+                    self.ops.push(11);
+                    self.push_str(s);
+                }
+                n::Literal::Float(s) => {
+                    self.ops.push(12);
+                    self.push_str(s);
+                }
+                n::Literal::BitVec { width, words } => {
+                    self.ops.push(13);
+                    self.ops.push(*width as u32);
+                    self.ops.push(words.len() as u32);
+                    self.ops.extend_from_slice(words);
+                }
+                _ => return None,
+            }
+            Some(())
+        }
+
+        fn write_pattern(&mut self, pat: &n::Pattern, depth: usize) -> Option<()> {
+            if depth >= 64 || self.ops.len() > 8192 {
+                return None;
+            }
+            match pat {
+                n::Pattern::Wild => {
+                    self.ops.push(1);
+                    Some(())
+                }
+                n::Pattern::Unit => {
+                    self.ops.push(2);
+                    Some(())
+                }
+                n::Pattern::OptionalAbsent => {
+                    self.ops.push(3);
+                    Some(())
+                }
+                n::Pattern::OptionalPresent(inner) => {
+                    self.ops.push(4);
+                    self.write_pattern(inner, depth + 1)
+                }
+                n::Pattern::Binding { binding, inner } => {
+                    self.ops.push(5);
+                    let a = self.alpha(*binding);
+                    self.ops.push(a);
+                    self.write_pattern(inner, depth + 1)
+                }
+                n::Pattern::Observe { binding, inner } => {
+                    self.ops.push(6);
+                    let a = self.alpha(*binding);
+                    self.ops.push(a);
+                    self.write_pattern(inner, depth + 1)
+                }
+                n::Pattern::Tuple(items) => {
+                    self.ops.push(7);
+                    self.ops.push(items.len() as u32);
+                    for item in items {
+                        self.write_pattern(item, depth + 1)?;
+                    }
+                    Some(())
+                }
+                n::Pattern::TypeTuple(items) => {
+                    self.ops.push(8);
+                    self.ops.push(items.len() as u32);
+                    for item in items {
+                        self.write_pattern(item, depth + 1)?;
+                    }
+                    Some(())
+                }
+                n::Pattern::Record {
+                    declaration,
+                    fields,
+                } => {
+                    self.ops.push(9);
+                    self.push_decl(*declaration);
+                    self.ops.push(fields.len() as u32);
+                    for f in fields {
+                        self.write_pattern(f, depth + 1)?;
+                    }
+                    Some(())
+                }
+                n::Pattern::AnonymousRecord { names, fields } => {
+                    self.ops.push(10);
+                    self.ops.push(names.len() as u32);
+                    for name in names {
+                        self.push_str(name);
+                    }
+                    self.ops.push(fields.len() as u32);
+                    for f in fields {
+                        self.write_pattern(f, depth + 1)?;
+                    }
+                    Some(())
+                }
+                n::Pattern::Variant {
+                    declaration,
+                    index,
+                    fields,
+                } => {
+                    self.ops.push(11);
+                    self.push_decl(*declaration);
+                    self.ops.push(*index as u32);
+                    self.ops.push(fields.len() as u32);
+                    for f in fields {
+                        self.write_pattern(f, depth + 1)?;
+                    }
+                    Some(())
+                }
+                n::Pattern::Literal(lit) => {
+                    self.ops.push(12);
+                    self.write_literal(lit)
+                }
+                n::Pattern::Or(items) => {
+                    self.ops.push(13);
+                    self.ops.push(items.len() as u32);
+                    for item in items {
+                        self.write_pattern(item, depth + 1)?;
+                    }
+                    Some(())
+                }
+                n::Pattern::ErrorResult { label, inner } => {
+                    self.ops.push(14);
+                    match label {
+                        None => self.ops.push(0),
+                        Some(ty) => {
+                            self.ops.push(1);
+                            self.push_term(ty)?;
+                        }
+                    }
+                    self.write_pattern(inner, depth + 1)
+                }
+                n::Pattern::Guard { pattern, condition } => {
+                    self.ops.push(15);
+                    self.write_pattern(pattern, depth + 1)?;
+                    self.write_expr(condition, depth + 1)
+                }
+                n::Pattern::NominalType {
+                    declaration,
+                    fields,
+                } => {
+                    self.ops.push(16);
+                    self.push_decl(*declaration);
+                    self.ops.push(fields.len() as u32);
+                    for f in fields {
+                        self.write_pattern(f, depth + 1)?;
+                    }
+                    Some(())
+                }
+                n::Pattern::NormalForm { head, arguments } => {
+                    self.ops.push(17);
+                    self.push_decl(*head);
+                    self.ops.push(arguments.len() as u32);
+                    for arg in arguments {
+                        self.write_pattern(arg, depth + 1)?;
+                    }
+                    Some(())
+                }
+                n::Pattern::Then { first, value, next } => {
+                    self.ops.push(18);
+                    self.write_pattern(first, depth + 1)?;
+                    self.write_expr(value, depth + 1)?;
+                    self.write_pattern(next, depth + 1)
+                }
+                n::Pattern::Remap { pattern, bindings } => {
+                    self.ops.push(19);
+                    self.write_pattern(pattern, depth + 1)?;
+                    self.ops.push(bindings.len() as u32);
+                    for &(from, to) in bindings {
+                        let a = self.alpha(from);
+                        let b = self.alpha(to);
+                        self.ops.push(a);
+                        self.ops.push(b);
+                    }
+                    Some(())
+                }
+                n::Pattern::CodeEvidence { .. } => None,
+            }
+        }
+
         fn push_nf_arg(&mut self, arg: &n::NormalFormArgument, depth: usize) -> Option<()> {
-            if depth >= 64 || self.ops.len() > 4096 {
+            if depth >= 64 || self.ops.len() > 8192 {
                 return None;
             }
             match arg {
@@ -4710,7 +5581,7 @@ fn build_alpha_memo_key(
         }
 
         fn write_expr(&mut self, expr: &n::Expr, depth: usize) -> Option<()> {
-            if depth >= 64 || self.ops.len() > 4096 {
+            if depth >= 64 || self.ops.len() > 8192 {
                 return None;
             }
             match &expr.kind {
@@ -4743,11 +5614,6 @@ fn build_alpha_memo_key(
                     arguments,
                     env_arguments,
                 } if env_arguments.is_empty() => {
-                    if let Some(first) = parameter_bindings.first()
-                        && parameter_bindings.iter().any(|b| b.owner != first.owner)
-                    {
-                        return None;
-                    }
                     self.ops.push(3);
                     self.push_term(&expr.ty)?;
                     self.ops.push(parameter_bindings.len() as u32);
@@ -5090,10 +5956,31 @@ fn build_alpha_memo_key(
                     order,
                     declaration,
                     arguments,
-                } if preparations.is_empty() && bindings.is_none() && order.is_none() => {
+                } if preparations.is_empty() => {
                     self.ops.push(41);
                     self.push_term(&expr.ty)?;
                     self.push_decl(*declaration);
+                    match bindings {
+                        None => self.ops.push(0),
+                        Some(bs) => {
+                            self.ops.push(1);
+                            self.ops.push(bs.len() as u32);
+                            for &b in bs {
+                                let a = self.alpha(b);
+                                self.ops.push(a);
+                            }
+                        }
+                    }
+                    match order {
+                        None => self.ops.push(0),
+                        Some(ord) => {
+                            self.ops.push(1);
+                            self.ops.push(ord.len() as u32);
+                            for &idx in ord {
+                                self.ops.push(idx as u32);
+                            }
+                        }
+                    }
                     self.ops.push(arguments.len() as u32);
                     for arg in arguments {
                         self.push_nf_arg(arg, depth + 1)?;
@@ -5160,6 +6047,559 @@ fn build_alpha_memo_key(
                     self.push_term(&expr.ty)?;
                     self.write_expr(operand, depth + 1)
                 }
+                K::And(l, r) => {
+                    self.ops.push(51);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(l, depth + 1)?;
+                    self.write_expr(r, depth + 1)
+                }
+                K::Or(l, r) => {
+                    self.ops.push(52);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(l, depth + 1)?;
+                    self.write_expr(r, depth + 1)
+                }
+                K::Object { names, fields } => {
+                    self.ops.push(53);
+                    self.push_term(&expr.ty)?;
+                    self.ops.push(names.len() as u32);
+                    for name in names {
+                        match name {
+                            None => self.ops.push(0),
+                            Some(s) => {
+                                self.ops.push(1);
+                                self.push_str(s);
+                            }
+                        }
+                    }
+                    self.ops.push(fields.len() as u32);
+                    for field in fields {
+                        self.write_expr(field, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::ObjectQuery { subject, query } => {
+                    self.ops.push(54);
+                    self.push_term(&expr.ty)?;
+                    let mut h = RequiredHashWriter::new();
+                    h.hash_value(query);
+                    self.push_u64(h.0);
+                    self.write_expr(subject, depth + 1)
+                }
+                K::ObjectEdit { subject, operation } => {
+                    self.ops.push(55);
+                    self.push_term(&expr.ty)?;
+                    let mut h = RequiredHashWriter::new();
+                    h.hash_value(operation);
+                    self.push_u64(h.0);
+                    self.write_expr(subject, depth + 1)
+                }
+                K::TextQuery { subject, query } => {
+                    self.ops.push(56);
+                    self.push_term(&expr.ty)?;
+                    let mut h = RequiredHashWriter::new();
+                    h.hash_value(query);
+                    self.push_u64(h.0);
+                    self.write_expr(subject, depth + 1)
+                }
+                K::Record {
+                    declaration,
+                    fields,
+                } => {
+                    self.ops.push(57);
+                    self.push_term(&expr.ty)?;
+                    self.push_decl(*declaration);
+                    self.ops.push(fields.len() as u32);
+                    for field in fields {
+                        self.write_expr(field, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::AnonymousRecord { fields } => {
+                    self.ops.push(58);
+                    self.push_term(&expr.ty)?;
+                    self.ops.push(fields.len() as u32);
+                    for field in fields {
+                        self.write_expr(field, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::Variant {
+                    declaration,
+                    index,
+                    fields,
+                } => {
+                    self.ops.push(59);
+                    self.push_term(&expr.ty)?;
+                    self.push_decl(*declaration);
+                    self.ops.push(*index as u32);
+                    self.ops.push(fields.len() as u32);
+                    for field in fields {
+                        self.write_expr(field, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::Field {
+                    value,
+                    declaration,
+                    index,
+                } => {
+                    self.ops.push(60);
+                    self.push_term(&expr.ty)?;
+                    self.push_decl(*declaration);
+                    self.ops.push(*index as u32);
+                    self.write_expr(value, depth + 1)
+                }
+                K::AnonymousField { value, name, index } => {
+                    self.ops.push(61);
+                    self.push_term(&expr.ty)?;
+                    self.push_str(name);
+                    self.ops.push(*index as u32);
+                    self.write_expr(value, depth + 1)
+                }
+                K::NamedField { value, name } => {
+                    self.ops.push(62);
+                    self.push_term(&expr.ty)?;
+                    self.push_str(name);
+                    self.write_expr(value, depth + 1)
+                }
+                K::TraitMethod {
+                    method_arguments,
+                    interface_arguments,
+                    interface,
+                    member,
+                    subject,
+                } => {
+                    self.ops.push(63);
+                    self.push_term(&expr.ty)?;
+                    self.push_decl(*interface);
+                    self.push_decl(*member);
+                    self.push_term(subject)?;
+                    self.ops.push(interface_arguments.len() as u32);
+                    for arg in interface_arguments {
+                        self.push_term(arg)?;
+                    }
+                    self.ops.push(method_arguments.len() as u32);
+                    for arg in method_arguments {
+                        self.push_term(arg)?;
+                    }
+                    Some(())
+                }
+                K::ListConcat(l, r) => {
+                    self.ops.push(64);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(l, depth + 1)?;
+                    self.write_expr(r, depth + 1)
+                }
+                K::TemplateEqual(l, r) => {
+                    self.ops.push(65);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(l, depth + 1)?;
+                    self.write_expr(r, depth + 1)
+                }
+                K::IntegerNegate(v) => {
+                    self.ops.push(66);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::FloatNegate(v) => {
+                    self.ops.push(67);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::FloatBinary { op, left, right } => {
+                    self.ops.push(68);
+                    self.push_term(&expr.ty)?;
+                    let mut h = RequiredHashWriter::new();
+                    h.hash_value(op);
+                    self.push_u64(h.0);
+                    self.write_expr(left, depth + 1)?;
+                    self.write_expr(right, depth + 1)
+                }
+                K::BitEqual(l, r) => {
+                    self.ops.push(69);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(l, depth + 1)?;
+                    self.write_expr(r, depth + 1)
+                }
+                K::BitConcat(l, r) => {
+                    self.ops.push(70);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(l, depth + 1)?;
+                    self.write_expr(r, depth + 1)
+                }
+                K::BitIndex(l, r) => {
+                    self.ops.push(71);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(l, depth + 1)?;
+                    self.write_expr(r, depth + 1)
+                }
+                K::BitSlice { value, start, end } => {
+                    self.ops.push(72);
+                    self.push_term(&expr.ty)?;
+                    self.ops.push(*start as u32);
+                    self.ops.push(*end as u32);
+                    self.write_expr(value, depth + 1)
+                }
+                K::BitWindow { value, start, end } => {
+                    self.ops.push(73);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(value, depth + 1)?;
+                    self.write_expr(start, depth + 1)?;
+                    self.write_expr(end, depth + 1)
+                }
+                K::BitConvert(v) => {
+                    self.ops.push(74);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::TakeBits(v) => {
+                    self.ops.push(75);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::Snapshot(v) => {
+                    self.ops.push(76);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::NewtypeConvert(v) => {
+                    self.ops.push(77);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::NewtypeRepresentation(v) => {
+                    self.ops.push(78);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::ErrorConvert { conversion, value } => {
+                    self.ops.push(79);
+                    self.push_term(&expr.ty)?;
+                    let mut h = RequiredHashWriter::new();
+                    h.hash_value(conversion);
+                    self.push_u64(h.0);
+                    self.write_expr(value, depth + 1)
+                }
+                K::IntegerRepresentation(v) => {
+                    self.ops.push(80);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::TryIntegerConvert(v) => {
+                    self.ops.push(81);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::PrimitiveConvert(v) => {
+                    self.ops.push(82);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::ComptimeIntegerConvert(v) => {
+                    self.ops.push(83);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::ComptimeFloatConvert(v) => {
+                    self.ops.push(84);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::RecordFieldTypes(v) => {
+                    self.ops.push(85);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::RecordFieldNames(v) => {
+                    self.ops.push(86);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::VariantFieldType {
+                    subject,
+                    variant,
+                    field,
+                } => {
+                    self.ops.push(87);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(subject, depth + 1)?;
+                    self.write_expr(variant, depth + 1)?;
+                    self.write_expr(field, depth + 1)
+                }
+                K::FieldValue { value, field } => {
+                    self.ops.push(88);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(value, depth + 1)?;
+                    self.write_expr(field, depth + 1)
+                }
+                K::ComptimeFieldEntry { value, field, ty } => {
+                    self.ops.push(89);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(value, depth + 1)?;
+                    self.write_expr(field, depth + 1)?;
+                    self.write_expr(ty, depth + 1)
+                }
+                K::ConstructStruct { fields } => {
+                    self.ops.push(90);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(fields, depth + 1)
+                }
+                K::ConstructEnum { variant, fields } => {
+                    self.ops.push(91);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(variant, depth + 1)?;
+                    self.write_expr(fields, depth + 1)
+                }
+                K::EnumVariantIndex(v) => {
+                    self.ops.push(92);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::ComptimeEnumVariantIndex(v) => {
+                    self.ops.push(93);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::ComptimeEnumVariantFieldValues(v) => {
+                    self.ops.push(94);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::Discard(v) => {
+                    self.ops.push(95);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::Return(opt) => {
+                    self.ops.push(96);
+                    self.push_term(&expr.ty)?;
+                    self.ops.push(u32::from(opt.is_some()));
+                    if let Some(v) = opt {
+                        self.write_expr(v, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::Loop { identity, body } => {
+                    self.ops.push(97);
+                    self.push_term(&expr.ty)?;
+                    let a = self.alpha(*identity);
+                    self.ops.push(a);
+                    self.write_expr(body, depth + 1)
+                }
+                K::Break(id) => {
+                    self.ops.push(98);
+                    self.push_term(&expr.ty)?;
+                    let a = self.alpha(*id);
+                    self.ops.push(a);
+                    Some(())
+                }
+                K::Continue(id) => {
+                    self.ops.push(99);
+                    self.push_term(&expr.ty)?;
+                    let a = self.alpha(*id);
+                    self.ops.push(a);
+                    Some(())
+                }
+                K::Assign { place, value } => {
+                    self.ops.push(100);
+                    self.push_term(&expr.ty)?;
+                    self.write_place(place);
+                    self.write_expr(value, depth + 1)
+                }
+                K::UnsafeScope(v) => {
+                    self.ops.push(101);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::FunctionType {
+                    comptime,
+                    comptime_parameters,
+                    parameters,
+                } => {
+                    self.ops.push(102);
+                    self.push_term(&expr.ty)?;
+                    self.ops.push(u32::from(*comptime));
+                    self.ops.push(comptime_parameters.len() as u32);
+                    for &c in comptime_parameters {
+                        self.ops.push(u32::from(c));
+                    }
+                    self.ops.push(parameters.len() as u32);
+                    for param in parameters {
+                        self.write_expr(param, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::FunctionResultType { signature, result } => {
+                    self.ops.push(103);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(signature, depth + 1)?;
+                    self.write_expr(result, depth + 1)
+                }
+                K::TraitObjectType {
+                    interface,
+                    arguments,
+                } => {
+                    self.ops.push(104);
+                    self.push_term(&expr.ty)?;
+                    self.push_decl(*interface);
+                    self.ops.push(arguments.len() as u32);
+                    for arg in arguments {
+                        self.write_expr(arg, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::ApplyNormalForm {
+                    callee,
+                    input_ids,
+                    arguments,
+                    plan,
+                } if plan.is_none() => {
+                    self.ops.push(105);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(callee, depth + 1)?;
+                    self.ops.push(input_ids.len() as u32);
+                    for id in input_ids {
+                        self.push_decl(*id);
+                    }
+                    self.ops.push(arguments.len() as u32);
+                    for arg in arguments {
+                        self.push_nf_arg(arg, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::PlannedFunctionInstance {
+                    declaration,
+                    arguments,
+                    plan,
+                } if plan.is_none() => {
+                    self.ops.push(106);
+                    self.push_term(&expr.ty)?;
+                    self.push_decl(*declaration);
+                    self.ops.push(arguments.len() as u32);
+                    for arg in arguments {
+                        self.push_nf_arg(arg, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::StructFieldAttributes(v) => {
+                    self.ops.push(107);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::EnumVariantAttributes(v) => {
+                    self.ops.push(108);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::StructFieldSpans(v) => {
+                    self.ops.push(109);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::RecordFieldSpans(v) => {
+                    self.ops.push(110);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::DeclarationSpan(v) => {
+                    self.ops.push(111);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::EnumVariantSpans(v) => {
+                    self.ops.push(112);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::EnumVariantFieldSpans(v) => {
+                    self.ops.push(113);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::ReflectCallable(v) => {
+                    self.ops.push(114);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::BoundedStackBytes(v) => {
+                    self.ops.push(115);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::ImplicitQuery { kind, operand } => {
+                    self.ops.push(116);
+                    self.push_term(&expr.ty)?;
+                    let mut h = RequiredHashWriter::new();
+                    h.hash_value(kind);
+                    self.push_u64(h.0);
+                    self.write_expr(operand, depth + 1)
+                }
+                K::RequirePredicate(v) => {
+                    self.ops.push(117);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::EnsurePredicate(v) => {
+                    self.ops.push(118);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::CheckPredicate(v) => {
+                    self.ops.push(119);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::LetPattern {
+                    pattern,
+                    value,
+                    guard,
+                    otherwise,
+                } => {
+                    self.ops.push(120);
+                    self.push_term(&expr.ty)?;
+                    self.write_pattern(pattern, depth + 1)?;
+                    self.write_expr(value, depth + 1)?;
+                    self.ops.push(u32::from(guard.is_some()));
+                    if let Some(g) = guard {
+                        self.write_expr(g, depth + 1)?;
+                    }
+                    self.ops.push(u32::from(otherwise.is_some()));
+                    if let Some(o) = otherwise {
+                        self.write_expr(o, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::Match { value, arms } => {
+                    self.ops.push(121);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(value, depth + 1)?;
+                    self.ops.push(arms.len() as u32);
+                    for arm in arms {
+                        self.write_pattern(&arm.pattern, depth + 1)?;
+                        self.ops.push(u32::from(arm.guard.is_some()));
+                        if let Some(g) = &arm.guard {
+                            self.write_expr(g, depth + 1)?;
+                        }
+                        self.write_expr(&arm.body, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::BitAssign {
+                    place,
+                    storage_type,
+                    start,
+                    end,
+                    value,
+                } => {
+                    self.ops.push(122);
+                    self.push_term(&expr.ty)?;
+                    self.write_place(place);
+                    self.push_term(storage_type)?;
+                    self.ops.push(*start as u32);
+                    self.ops.push(*end as u32);
+                    self.write_expr(value, depth + 1)
+                }
                 _ => None,
             }
         }
@@ -5173,16 +6613,37 @@ fn build_alpha_memo_key(
     };
     builder.write_expr(expr, 0)?;
 
-    let mut key_inputs = Vec::with_capacity(inputs.len());
+    let mut ordered_inputs: Vec<(u32, &Term, Option<&Term>, n::LocalId)> =
+        Vec::with_capacity(inputs.len());
     for (local, domain, value) in inputs {
-        let value = value.as_ref()?;
-        if !is_safe_memo_key_term(domain, 0) || !is_safe_memo_key_term(value, 0) {
+        let alpha_id = builder.alpha(*local);
+        ordered_inputs.push((alpha_id, domain, value.as_ref(), *local));
+    }
+    ordered_inputs.sort_by_key(|(id, _, _, _)| *id);
+
+    let mut key_inputs = Vec::with_capacity(ordered_inputs.len());
+    for (alpha_id, domain, value, local) in ordered_inputs {
+        if !is_safe_memo_key_term(domain, 0) {
             return None;
         }
-        let alpha_id = builder.alpha(*local);
-        key_inputs.push((alpha_id, domain.clone(), value.clone()));
+        match value {
+            Some(term) => {
+                if !is_safe_memo_key_term(term, 0) {
+                    return None;
+                }
+                key_inputs.push((alpha_id, domain.clone(), Some(term.clone())));
+            }
+            None => {
+                let live_val = live_lookup(local)?;
+                let allow_storage =
+                    matches!(live_val, Value::Storage(_)) && !expr_mutates_local(expr, local);
+                builder.ops.push(0x4C49_5645);
+                builder.ops.push(alpha_id);
+                builder.write_pure_value(live_val, 0, allow_storage)?;
+                key_inputs.push((alpha_id, domain.clone(), None));
+            }
+        }
     }
-    key_inputs.sort_by_key(|(id, _, _)| *id);
 
     Some(AlphaMemoKey {
         ops: builder.ops,
@@ -5207,19 +6668,16 @@ fn try_memoize_pure_invocation(
     Error,
 > {
     if supply_attributes
-        || !values.is_empty()
         || !prepared.scope.scoped_parameters.is_empty()
         || !prepared.scope.abstract_parameters.is_empty()
         || !prepared.scope.abstract_value_parameters.is_empty()
         || !prepared.scope.invocation_assumptions.is_empty()
     {
-        let _t = crate::timings::phase(if !prepared.scope.abstract_parameters.is_empty()
+        let _t = crate::timings::detail(if !prepared.scope.abstract_parameters.is_empty()
             || !prepared.scope.abstract_value_parameters.is_empty()
             || !prepared.scope.scoped_parameters.is_empty()
         {
             "memo.bypass_abstract_or_scoped"
-        } else if !values.is_empty() {
-            "memo.bypass_live_values"
         } else if supply_attributes {
             "memo.bypass_supply_attrs"
         } else {
@@ -5229,10 +6687,12 @@ fn try_memoize_pure_invocation(
     }
     let (query, key, scope) = {
         let package = prepared.world.package();
-        if package.functions.iter().any(|f| {
-            f.declaration != prepared.entry && (!f.pure || f.phase != n::FunctionPhase::Comptime)
-        }) {
-            let _t = crate::timings::phase("memo.reject_non_pure_fn");
+        if package
+            .functions
+            .iter()
+            .any(|f| f.declaration != prepared.entry && f.phase != n::FunctionPhase::Comptime)
+        {
+            let _t = crate::timings::detail("memo.reject_non_pure_fn");
             return Ok(Err(prepared));
         }
         let Some(entry_fn) = package
@@ -5242,22 +6702,35 @@ fn try_memoize_pure_invocation(
         else {
             return Ok(Err(prepared));
         };
-        if entry_fn.phase != n::FunctionPhase::Comptime
-            || package
-                .functions
-                .iter()
-                .any(|f| !is_pure_cacheable_expr(&f.body, package))
-        {
-            let _t = crate::timings::phase("memo.reject_impure_expr");
+        if !is_pure_cacheable_package(package, prepared.entry, false) {
+            let _t = crate::timings::detail("memo.reject_impure_expr");
+            crate::timings::count(|| {
+                let reason = diagnose_impure_package(package);
+                format!("impure:{reason}")
+            });
             return Ok(Err(prepared));
         }
-        let Some(key) = build_alpha_memo_key(&entry_fn.body, &prepared.inputs, &prepared.result_type)
-        else {
-            let _t = crate::timings::phase("memo.reject_alpha_key");
+        let live_lookup = |id: n::LocalId| values.iter().find(|(b, _)| *b == id).map(|(_, v)| v);
+        let Some(key) = build_alpha_memo_key(
+            &entry_fn.body,
+            &prepared.inputs,
+            live_lookup,
+            &prepared.result_type,
+        ) else {
+            let _t = crate::timings::detail("memo.reject_alpha_key");
+            crate::timings::count(|| {
+                let reason = diagnose_alpha_key_failure(
+                    &entry_fn.body,
+                    &prepared.inputs,
+                    live_lookup,
+                    &prepared.result_type,
+                );
+                format!("alpha_fail:{reason}")
+            });
             return Ok(Err(prepared));
         };
         let scope = {
-            let _t = crate::timings::phase("memo.scope_hash");
+            let _t = crate::timings::detail("memo.scope_hash");
             scope_for_required(package, prepared.entry, protocols)
         };
         let mut op_hash = RequiredHashWriter::new();
@@ -5291,12 +6764,12 @@ fn try_memoize_pure_invocation(
                 let prepared = pending_prepared
                     .take()
                     .expect("pure memo miss invokes prepared once");
-                let _t = crate::timings::phase("memo.cache_miss_invoke");
+                let _t = crate::timings::detail("memo.cache_miss_invoke");
                 let evaluated = context
                     .with_allowance(usize::MAX, |remaining| {
                         let mut eval_steps = *remaining as u64;
                         let result = prepared.invoke_publishing(
-                            Vec::new(),
+                            values.to_vec(),
                             &mut eval_steps,
                             span,
                             package_id,

@@ -590,9 +590,12 @@ impl Checker<'_, '_> {
                             tuple_pat
                         }
                     };
-                    collected_list_infos.extend(std::mem::take(&mut this.list_pattern_infos));
-                    collected_range_infos.extend(std::mem::take(&mut this.range_pattern_infos));
-                    collected_bitvec_infos.extend(std::mem::take(&mut this.bitvec_pattern_infos));
+                    collected_list_infos
+                        .extend(std::mem::take(&mut this.list_pattern_infos).into_map());
+                    collected_range_infos
+                        .extend(std::mem::take(&mut this.range_pattern_infos).into_map());
+                    collected_bitvec_infos
+                        .extend(std::mem::take(&mut this.bitvec_pattern_infos).into_map());
                     Ok((combined_pat, body))
                 })?;
 
@@ -649,9 +652,12 @@ impl Checker<'_, '_> {
         };
 
         let function = self.in_declaration_scope(base_owner, |this| {
-            this.list_pattern_infos = collected_list_infos;
-            this.range_pattern_infos = collected_range_infos;
-            this.bitvec_pattern_infos = collected_bitvec_infos;
+            this.list_pattern_infos =
+                checking_attempts::UndoBTreeMap::from_map(collected_list_infos);
+            this.range_pattern_infos =
+                checking_attempts::UndoBTreeMap::from_map(collected_range_infos);
+            this.bitvec_pattern_infos =
+                checking_attempts::UndoBTreeMap::from_map(collected_bitvec_infos);
 
             // OQ-6: Enforce strict pairwise disjointness across all collected package arms.
             for i in 0..checked_arms.len() {
