@@ -73,15 +73,26 @@ impl RequiredWorld {
         let before = usize::try_from(*steps).unwrap_or(usize::MAX);
         let mut fuel = before;
         let result = (|| {
-            let snapshot = DeclarationSnapshot::capture_for_data_owner(package, &mut fuel, owner)
-                .map_err(|failure| error(span, failure.to_string()))?;
-            let phase = DeclarationSource::Snapshot(&snapshot).phase_inspection()
-                .check_package_with_evidence(&mut fuel)
-                .map_err(|e| flow::Error { source: e.source, reason: flow::Reason::Phase(e.message) })
-                .and_then(|phase| {
-                    flow::validate_machine_operations_checked_with_jobs(&phase, verified, jobs)?;
-                    Ok(phase)
-                })
+            let snapshot = {
+                let _t = crate::timings::phase("req.5_world_snapshot");
+                DeclarationSnapshot::capture_for_data_owner(package, &mut fuel, owner)
+                    .map_err(|failure| error(span, failure.to_string()))?
+            };
+            let phase = {
+                let _t = crate::timings::phase("req.6_world_phase_check");
+                DeclarationSource::Snapshot(&snapshot)
+                    .phase_inspection()
+                    .check_package_with_evidence(&mut fuel)
+            }
+            .map_err(|e| flow::Error {
+                source: e.source,
+                reason: flow::Reason::Phase(e.message),
+            })
+            .and_then(|phase| {
+                let _t = crate::timings::phase("req.7_world_flow_validate");
+                flow::validate_machine_operations_checked_with_jobs(&phase, verified, jobs)?;
+                Ok(phase)
+            })
                 .map_err(|mut failure| {
                     failure.source = failure.source.original(expansions).unwrap_or(failure.source);
                     let message = match failure.reason {

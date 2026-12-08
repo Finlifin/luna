@@ -41,6 +41,98 @@ pub(super) struct CachedRequiredFunction {
     result_guarantees: Option<(DeclarationId, Vec<n::TypePredicate>)>,
     function: n::Function,
     pending_type_uses: Vec<(Option<OwnerId>, bool, OwnerId, FormationInputs, Span)>,
+    discovered_references: Option<(Vec<Dependency>, u64)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct RequiredWorldEpoch {
+    interfaces_ready: bool,
+    structs_ver: u64,
+    enums_ver: u64,
+    newtypes_ver: u64,
+    alias_contracts_ver: u64,
+    statics_ver: u64,
+    impls_ver: u64,
+    traits_ptr: usize,
+    observed_assoc_len: usize,
+    formed_nullary_len: usize,
+    def_attrs_len: usize,
+    member_attrs_len: (usize, usize),
+    volatile_len: (usize, usize),
+    layout_align_len: (usize, usize),
+}
+
+#[derive(Default)]
+struct RequiredHashBuildHasher;
+
+impl std::hash::BuildHasher for RequiredHashBuildHasher {
+    type Hasher = RequiredHashWriter;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        RequiredHashWriter::new()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct AlphaMemoKey {
+    ops: Vec<u32>,
+    terms: Vec<Term>,
+    strings: Vec<String>,
+    inputs: Vec<(u32, Term, Term)>,
+    result_type: Term,
+}
+
+impl std::hash::Hash for AlphaMemoKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.ops.hash(state);
+        self.terms.hash(state);
+        self.strings.hash(state);
+        self.inputs.hash(state);
+        self.result_type.hash(state);
+    }
+}
+
+struct PreWorldMemoEntry {
+    result: (Value, Term),
+    steps_spent: u64,
+}
+
+#[derive(Default)]
+pub(super) struct PreWorldPureMemo {
+    epoch: RequiredWorldEpoch,
+    entries: std::collections::HashMap<AlphaMemoKey, PreWorldMemoEntry, RequiredHashBuildHasher>,
+}
+
+impl PreWorldPureMemo {
+    fn get(&self, epoch: RequiredWorldEpoch, key: &AlphaMemoKey) -> Option<&PreWorldMemoEntry> {
+        if self.epoch != epoch {
+            return None;
+        }
+        self.entries.get(key)
+    }
+
+    fn insert(
+        &mut self,
+        epoch: RequiredWorldEpoch,
+        key: AlphaMemoKey,
+        result: (Value, Term),
+        steps_spent: u64,
+    ) {
+        if self.epoch != epoch {
+            self.entries.clear();
+            self.epoch = epoch;
+        }
+        if self.entries.len() < 16_384 {
+            self.entries.insert(
+                key,
+                PreWorldMemoEntry {
+                    result,
+                    steps_spent,
+                },
+            );
+        }
+    }
 }
 
 // Preparing code for the VM also checks unentered branches and callable bodies.
@@ -96,6 +188,7 @@ impl Invocation {
         self,
         checker: &mut Checker<'_, '_>,
     ) -> Result<CompletedInvocation, Error> {
+        let _t_exec = crate::timings::phase("inner.comptime_execute_total");
         let mut steps = std::mem::take(&mut checker.required_steps);
         let span = self.span;
         let owner = checker.member_sources.owner.clone();
@@ -130,6 +223,7 @@ impl Invocation {
             }
         };
         let implicit_call_site = checker.active_implicit_call_site.clone();
+        let _t_vm = crate::timings::phase("inner.comptime_vm_miss");
         let checker = std::cell::RefCell::new(checker);
         let source_failure = std::cell::Cell::new(None);
         let lookup = |implementation, member, remaining: &mut u64| {
@@ -1256,6 +1350,199 @@ impl Checker<'_, '_> {
     ) -> Result<(Value, Term), Error> {
         self.required_live_input(source, root, inputs, Vec::new())
     }
+}
+
+enum PreparedOrCached<C> {
+    Cached((Value, Term), C),
+    Prepared(PreparedRequired, Option<(AlphaMemoKey, RequiredWorldEpoch, u64)>, C),
+}
+
+impl Checker<'_, '_> {
+    fn required_world_epoch(&self) -> RequiredWorldEpoch {
+        RequiredWorldEpoch {
+            interfaces_ready: self.interfaces_ready,
+            structs_ver: self.structs.version(),
+            enums_ver: self.enums.version(),
+            newtypes_ver: self.newtypes.version(),
+            alias_contracts_ver: self.alias_contracts.version(),
+            statics_ver: self.statics.version(),
+            impls_ver: self.checked_implementations.version(),
+            traits_ptr: std::sync::Arc::as_ptr(&self.checked_traits) as usize,
+            observed_assoc_len: self.observed_associated_types.len(),
+            formed_nullary_len: self.declared_theory.formed_nullary_nominals().len(),
+            def_attrs_len: self.definition_attributes.len(),
+            member_attrs_len: (
+                self.member_attributes.struct_fields.len(),
+                self.member_attributes.enum_variants.len(),
+            ),
+            volatile_len: (
+                self.volatile_storage.declarations.len(),
+                self.volatile_storage.fields.len(),
+            ),
+            layout_align_len: (
+                self.layout_alignments.declarations.len(),
+                self.layout_alignments.fields.len(),
+            ),
+        }
+    }
+
+    fn settle_required_type_uses(
+        &mut self,
+        pending_start: usize,
+        signature_start: usize,
+    ) -> Result<(), Error> {
+        let pending_len = self.pending_type_uses.as_ref().map_or(0, Vec::len);
+        let sig_len = self.signature_type_uses.len();
+        if pending_len <= pending_start && sig_len <= signature_start {
+            return Ok(());
+        }
+        let uses: Vec<_> = self
+            .pending_type_uses
+            .as_ref()
+            .unwrap()[pending_start..]
+            .iter()
+            .cloned()
+            .chain(self.signature_type_uses[signature_start..].iter().cloned())
+            .collect();
+        let saved_context = self.context.clone();
+        let saved_owner = self.signature_owner;
+        let checked = (|| {
+            let mut queue = VecDeque::from(uses);
+            let mut contracts = BTreeSet::new();
+            let mut signature_cursor = self.signature_type_uses.len();
+            while let Some((scope, assume_requirements, owner, arguments, span)) =
+                queue.pop_front()
+            {
+                let staged_pending = scope.is_some_and(|scope| {
+                    self.active_signatures.contains(&scope)
+                        && self
+                            .package
+                            .item(scope)
+                            .is_some_and(|item| match &item.kind {
+                                ItemKind::Fn(sig, _)
+                                | ItemKind::Case(sig, _)
+                                | ItemKind::FnDeclaration(sig) => {
+                                    let ready =
+                                        self.signature_domains.get(&scope).map_or(0, Vec::len);
+                                    sig.params
+                                        .iter()
+                                        .skip(ready)
+                                        .any(|parameter| parameter.ty.is_comptime())
+                                }
+                                _ => false,
+                            })
+                });
+                let premise_owner = if assume_requirements && !staged_pending {
+                    scope
+                } else {
+                    None
+                };
+                for dependency in [Some(owner), premise_owner].into_iter().flatten() {
+                    if !matches!(
+                        self.package.item(dependency).map(|i| &i.kind),
+                        Some(ItemKind::Const(..))
+                    ) {
+                        self.ensure_contract(dependency, span)?;
+                        if contracts.insert(dependency) {
+                            queue.extend(
+                                self.contract_uses
+                                    .get(&dependency)
+                                    .into_iter()
+                                    .flatten()
+                                    .cloned(),
+                            );
+                        }
+                    }
+                }
+                queue.extend(self.signature_type_uses[signature_cursor..].iter().cloned());
+                signature_cursor = self.signature_type_uses.len();
+                if !self.interfaces_ready
+                    && premise_owner.is_none()
+                    && self.capabilities.get(&owner).is_some_and(|c| !c.is_empty())
+                {
+                    return Err(error(
+                        span,
+                        "required comptime evaluation is waiting for the trait implementation world",
+                    ));
+                }
+                self.signature_owner = scope;
+                self.context = match scope {
+                    Some(o) if premise_owner == Some(o) => self.definition_context(o),
+                    Some(o) => self.binder_context(o),
+                    None => self.nominal_context(),
+                };
+                self.check_formation_requirements(owner, &arguments, span)?;
+                self.validate_bit_packed_type_application(owner, &arguments.terms, span)?;
+            }
+            Ok(())
+        })();
+        self.context = saved_context;
+        self.signature_owner = saved_owner;
+        checked
+    }
+
+    fn evaluate_required_with_pre_memo(
+        &mut self,
+        expr: &Expr<'_>,
+        expected: Option<&Term>,
+        checked: Option<n::Expr>,
+        inputs: Vec<(n::LocalId, Term, Term)>,
+    ) -> Result<(Value, Term), Error> {
+        match self.prepare_required_root_or_cached(
+            expr,
+            RootKind::Expression,
+            inputs,
+            false,
+            &[],
+            true,
+            |checker| {
+                checked
+                    .map(Ok)
+                    .unwrap_or_else(|| checker.expr(expr, expected))
+                    .map(|root| (root, ()))
+            },
+        )? {
+            PreparedOrCached::Cached(result, ()) => Ok(result),
+            PreparedOrCached::Prepared(prepared, pre_memo_candidate, ()) => {
+                let pure_and_closed = pre_memo_candidate.is_some()
+                    && prepared.scope.scoped_parameters.is_empty()
+                    && prepared.scope.abstract_parameters.is_empty()
+                    && prepared.scope.abstract_value_parameters.is_empty()
+                    && prepared.scope.invocation_assumptions.is_empty()
+                    && !self.attribute_demands.owns(
+                        &self.definition_attributes,
+                        &prepared.world.package().definition_attributes,
+                    )
+                    && {
+                        let pkg = prepared.world.package();
+                        pkg.functions.iter().all(|f| {
+                            f.phase == n::FunctionPhase::Comptime
+                                && (f.declaration == prepared.entry
+                                    || (f.pure && f.declaration.package != u64::MAX - 1))
+                                && is_pure_cacheable_expr(&f.body, pkg)
+                        })
+                    };
+                let completed = self
+                    .required_invocation(prepared, Vec::new(), expr.hir_id.owner, expr.span)
+                    .execute(self)?;
+                let can_store = pure_and_closed
+                    && completed.definitions.is_empty()
+                    && completed.local_defs.is_empty()
+                    && completed.diagnostics.is_empty()
+                    && is_exportable_memo_result(&completed.result.0);
+                let published = completed.publish(self)?;
+                if can_store
+                    && let Some((key, epoch, steps_before)) = pre_memo_candidate
+                    && self.required_world_epoch() == epoch
+                {
+                    let steps_spent = steps_before.saturating_sub(self.required_steps);
+                    self.pre_world_pure_memo
+                        .insert(epoch, key, published.clone(), steps_spent);
+                }
+                Ok(published)
+            }
+        }
+    }
 
     fn required_expression_with_inputs(
         &mut self,
@@ -1264,8 +1551,7 @@ impl Checker<'_, '_> {
         checked: Option<n::Expr>,
         inputs: Vec<(n::LocalId, Term, Term)>,
     ) -> Result<(Value, Term), Error> {
-        let prepared = self.prepare_required_expression(expr, expected, checked, inputs, false)?;
-        self.invoke_required_publishing(prepared, Vec::new(), expr.hir_id.owner, expr.span)
+        self.evaluate_required_with_pre_memo(expr, expected, checked, inputs)
     }
 
     pub(super) fn invoke_required_publishing(
@@ -1323,6 +1609,9 @@ impl Checker<'_, '_> {
         inputs: Vec<(n::LocalId, Term, Term)>,
         live: Vec<(n::LocalId, Term, Value)>,
     ) -> Result<(Value, Term), Error> {
+        if live.is_empty() {
+            return self.evaluate_required_with_pre_memo(source, None, Some(root), inputs);
+        }
         let prepared = self.prepare_required_expression_with_live_inputs(
             source,
             None,
@@ -1340,6 +1629,9 @@ impl Checker<'_, '_> {
         expected: Option<&Term>,
         live: Vec<(n::LocalId, Term, Value)>,
     ) -> Result<(Value, Term), Error> {
+        if live.is_empty() {
+            return self.evaluate_required_with_pre_memo(source, expected, None, Vec::new());
+        }
         let prepared = self.prepare_required_expression_with_live_inputs(
             source,
             expected,
@@ -1420,6 +1712,32 @@ impl Checker<'_, '_> {
         live: &[(n::LocalId, Term, Value)],
         build: impl FnOnce(&mut Self) -> Result<(n::Expr, C), Error>,
     ) -> Result<(PreparedRequired, C), Error> {
+        match self.prepare_required_root_or_cached(
+            expr,
+            kind,
+            inputs,
+            defer_inputs,
+            live,
+            false,
+            build,
+        )? {
+            PreparedOrCached::Prepared(prepared, _, consumer) => Ok((prepared, consumer)),
+            PreparedOrCached::Cached(..) => unreachable!("pre-memo disabled"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_required_root_or_cached<C>(
+        &mut self,
+        expr: &Expr<'_>,
+        kind: RootKind,
+        inputs: Vec<(n::LocalId, Term, Term)>,
+        defer_inputs: bool,
+        live: &[(n::LocalId, Term, Value)],
+        allow_pre_memo: bool,
+        build: impl FnOnce(&mut Self) -> Result<(n::Expr, C), Error>,
+    ) -> Result<PreparedOrCached<C>, Error> {
+        let _t_req = crate::timings::phase("inner.prepare_required_root");
         let mut supplied: BTreeSet<_> = inputs.iter().map(|(binding, _, _)| *binding).collect();
         for (binding, _, _) in live {
             if !supplied.insert(*binding) {
@@ -1530,13 +1848,16 @@ impl Checker<'_, '_> {
                 supplied.insert(binding);
                 inputs.push((binding, domain, value));
             }
-            let (mut root, consumer) = build(self).map_err(|mut e| {
-                if e.message == "local binding is unavailable in this scope" {
-                    e.message =
-                        "required comptime input is not yet available in this definition".into();
-                }
-                e
-            })?;
+            let (mut root, consumer) = {
+                let _t = crate::timings::phase("req.1_build_root");
+                build(self).map_err(|mut e| {
+                    if e.message == "local binding is unavailable in this scope" {
+                        e.message =
+                            "required comptime input is not yet available in this definition".into();
+                    }
+                    e
+                })?
+            };
             if let Some((parameters, arguments)) = self.initializer_substitution() {
                 // The selected initializer specializes its entire invocation
                 // frame, including lexical value captures. Substituting only
@@ -1760,6 +2081,41 @@ impl Checker<'_, '_> {
                 }
             }
             let capture = self.capture_required_entry(root, inputs, live, expr.span)?;
+            let mut pre_memo_candidate = None;
+            let mut settled_pending_cursor = 0usize;
+            let mut settled_sig_cursor = signature_start;
+            if allow_pre_memo
+                && self.interfaces_ready
+                && live.is_empty()
+                && scoped_parameters.is_empty()
+                && abstract_value_parameters.is_empty()
+                && self.active_implicit_call_site.is_none()
+                && self.initializer_implementation().is_none()
+            {
+                let cur_pending = self.pending_type_uses.as_ref().map_or(0, Vec::len);
+                let cur_sig = self.signature_type_uses.len();
+                if cur_pending > 0 || cur_sig > signature_start {
+                    self.settle_required_type_uses(0, signature_start)?;
+                    settled_pending_cursor = self.pending_type_uses.as_ref().map_or(0, Vec::len);
+                    settled_sig_cursor = self.signature_type_uses.len();
+                }
+                if let Some(key) = build_alpha_memo_key(
+                    &capture.function.body,
+                    &capture.inputs,
+                    &result_type,
+                ) {
+                    let epoch = self.required_world_epoch();
+                    if let Some(hit) = self.pre_world_pure_memo.get(epoch, &key)
+                        && self.required_steps >= hit.steps_spent
+                    {
+                        self.required_steps -= hit.steps_spent;
+                        let result = hit.result.clone();
+                        let _t = crate::timings::phase("memo.pre_world_hit");
+                        return Ok(PreparedOrCached::Cached(result, consumer));
+                    }
+                    pre_memo_candidate = Some((key, epoch, self.required_steps));
+                }
+            }
             let mut observed = capture.observe(
                 Discovery::Required(&self.implementation_index, &self.member_sources),
                 &mut self.required_steps,
@@ -1813,7 +2169,10 @@ impl Checker<'_, '_> {
                 mut functions,
                 mut runtime_function_identities,
                 mut retained,
-            } = self.required_source_closure(closure_roots.clone(), expr.span)?;
+            } = {
+                let _t = crate::timings::phase("req.2_source_closure");
+                self.required_source_closure(closure_roots.clone(), expr.span)?
+            };
             // Include transitive global runtime delivery origins referenced by the
             // captured invocation and fold any dependencies they reference into closure_roots.
             let mut seen_deliveries = BTreeSet::new();
@@ -1888,95 +2247,7 @@ impl Checker<'_, '_> {
             let entry = function.declaration;
             // Signature formation may have produced obligations independently of
             // this expression's speculative queue. Settle both before execution.
-            let uses: Vec<_> = self
-                .pending_type_uses
-                .as_ref()
-                .unwrap()
-                .iter()
-                .cloned()
-                .chain(self.signature_type_uses[signature_start..].iter().cloned())
-                .collect();
-            let saved_context = self.context.clone();
-            let saved_owner = self.signature_owner;
-            let checked = (|| {
-                let mut queue = VecDeque::from(uses);
-                let mut contracts = BTreeSet::new();
-                let mut signature_cursor = self.signature_type_uses.len();
-                while let Some((scope, assume_requirements, owner, arguments, span)) =
-                    queue.pop_front()
-                {
-                    // Checking a contract operand uses only its binder facts.
-                    // Its enclosing contract is still being formed and is not
-                    // a prerequisite (nor an assumption available to itself).
-                    // Later staged binders may classify requires operands as
-                    // type propositions. Do not cache the enclosing contract
-                    // before those binders have entered its source telescope.
-                    let staged_pending = scope.is_some_and(|scope| {
-                        self.active_signatures.contains(&scope)
-                            && self
-                                .package
-                                .item(scope)
-                                .is_some_and(|item| match &item.kind {
-                                    ItemKind::Fn(sig, _)
-                                    | ItemKind::Case(sig, _)
-                                    | ItemKind::FnDeclaration(sig) => {
-                                        let ready =
-                                            self.signature_domains.get(&scope).map_or(0, Vec::len);
-                                        sig.params
-                                            .iter()
-                                            .skip(ready)
-                                            .any(|parameter| parameter.ty.is_comptime())
-                                    }
-                                    _ => false,
-                                })
-                    });
-                    let premise_owner = if assume_requirements && !staged_pending {
-                        scope
-                    } else {
-                        None
-                    };
-                    for dependency in [Some(owner), premise_owner].into_iter().flatten() {
-                        if !matches!(
-                            self.package.item(dependency).map(|i| &i.kind),
-                            Some(ItemKind::Const(..))
-                        ) {
-                            self.ensure_contract(dependency, span)?;
-                            if contracts.insert(dependency) {
-                                queue.extend(
-                                    self.contract_uses
-                                        .get(&dependency)
-                                        .into_iter()
-                                        .flatten()
-                                        .cloned(),
-                                );
-                            }
-                        }
-                    }
-                    queue.extend(self.signature_type_uses[signature_cursor..].iter().cloned());
-                    signature_cursor = self.signature_type_uses.len();
-                    if !self.interfaces_ready
-                        && premise_owner.is_none()
-                        && self.capabilities.get(&owner).is_some_and(|c| !c.is_empty())
-                    {
-                        return Err(error(
-                            span,
-                            "required comptime evaluation is waiting for the trait implementation world",
-                        ));
-                    }
-                    self.signature_owner = scope;
-                    self.context = match scope {
-                        Some(o) if premise_owner == Some(o) => self.definition_context(o),
-                        Some(o) => self.binder_context(o),
-                        None => self.nominal_context(),
-                    };
-                    self.check_formation_requirements(owner, &arguments, span)?;
-                    self.validate_bit_packed_type_application(owner, &arguments.terms, span)?;
-                }
-                Ok(())
-            })();
-            self.context = saved_context;
-            self.signature_owner = saved_owner;
-            checked?;
+            self.settle_required_type_uses(settled_pending_cursor, settled_sig_cursor)?;
             if !self.interfaces_ready
                 && self.pending_refinements.iter().any(|pending| {
                     let id = declaration(self.package, &self.package_identities, pending.owner);
@@ -1994,7 +2265,11 @@ impl Checker<'_, '_> {
                 traits,
                 implementations,
                 method_links,
-            } = self.required_trait_world(&retained, expr.span)?;
+            } = {
+                let _t = crate::timings::phase("req.3_trait_world");
+                self.required_trait_world(&retained, expr.span)?
+            };
+            let _t_pkg_build = crate::timings::phase("req.4_pkg_build_and_inherit");
             let normal_forms = self.normal_form_metadata();
             let mut keep_param_decls = BTreeSet::new();
             let mut extra_param_owners = BTreeSet::new();
@@ -2087,7 +2362,15 @@ impl Checker<'_, '_> {
                 member_attributes: self.member_attributes.clone(),
                 volatile_storage: self.volatile_storage.clone(),
                 layout_alignments: self.layout_alignments.clone(),
-                runtime_domains: self.runtime_domains.clone(),
+                runtime_domains: self
+                    .runtime_domains
+                    .iter()
+                    .filter(|(id, _)| {
+                        used_runtime_ids.contains(id)
+                            || self.global_runtime_deliveries.contains_key(id)
+                    })
+                    .map(|(id, ty)| (*id, ty.clone()))
+                    .collect(),
                 safety_contracts,
                 global_runtime_deliveries: self
                     .global_runtime_deliveries
@@ -2138,6 +2421,7 @@ impl Checker<'_, '_> {
             let jobs = self
                 .incremental_jobs
                 .unwrap_or_else(crate::verification::flow::default_verification_jobs);
+            drop(_t_pkg_build);
             let world = prepared::RequiredWorld::capture(
                 package,
                 &mut self.required_steps,
@@ -2319,7 +2603,11 @@ impl Checker<'_, '_> {
                         .is_some_and(|owner| self.active_signatures.contains(&owner)),
                 }),
             };
-            Ok((prepared, consumer))
+            Ok(PreparedOrCached::Prepared(
+                prepared,
+                pre_memo_candidate,
+                consumer,
+            ))
         })();
         let pending = std::mem::replace(&mut self.pending_type_uses, saved_pending).unwrap();
         if let Some(uses) = &mut self.pending_type_uses {
@@ -2345,6 +2633,15 @@ impl Checker<'_, '_> {
         owner: OwnerId,
         span: Span,
     ) -> Result<n::Function, Error> {
+        self.required_function_with_refs(owner, span)
+            .map(|(function, _)| function)
+    }
+
+    pub(super) fn required_function_with_refs(
+        &mut self,
+        owner: OwnerId,
+        span: Span,
+    ) -> Result<(n::Function, Option<Vec<Dependency>>), Error> {
         let item = self.package.item(owner).unwrap();
         let (is_pattern_fn, sig) = match &item.kind {
             ItemKind::Fn(sig, _) | ItemKind::Case(sig, _) => (false, sig),
@@ -2365,7 +2662,9 @@ impl Checker<'_, '_> {
             ));
         }
         if is_pattern_fn {
-            return self.check_and_cache_pattern_function(owner, span);
+            return self
+                .check_and_cache_pattern_function(owner, span)
+                .map(|f| (f, None));
         }
         self.ensure_signature(owner, span)?;
         self.ensure_contract(owner, span)?;
@@ -2378,19 +2677,26 @@ impl Checker<'_, '_> {
                     "required comptime function signature still needs invocation inputs",
                 )
             })?;
+        // A top-level or impl-member comptime function whose own/enclosing parameters
+        // and captures are not bound by the caller's temporary substitution maps is
+        // independent of unrelated caller substitutions (such as generic caller params).
+        let param_unbound = |id: &DeclarationId| {
+            !self.alias_substitution.contains_key(id)
+                && !self.alias_value_bindings.contains_key(id)
+                && !self.forbidden_default_inputs.contains(id)
+                && !self.normal_default_bindings.contains_key(id)
+        };
         let can_cache = !self.comptime_fn_local_owners.contains(&owner)
-            && self.alias_substitution.is_empty()
-            && self.alias_value_bindings.is_empty()
-            && self.forbidden_default_inputs.is_empty()
-            && (self.normal_default_bindings.is_empty()
-                || (!self.type_parameters.get(&owner).is_some_and(|params| {
-                    params
-                        .iter()
-                        .any(|id| self.normal_default_bindings.contains_key(id))
-                }) && !self
-                    .nominal_capture_ids(owner)
-                    .iter()
-                    .any(|id| self.normal_default_bindings.contains_key(id))));
+            && !self.package.lexical_parents.contains_key(&owner)
+            && self
+                .type_parameters
+                .get(&owner)
+                .is_none_or(|params| params.iter().all(param_unbound))
+            && self
+                .declaration_or_enclosing_impl_type_parameters(owner)
+                .iter()
+                .all(param_unbound)
+            && self.nominal_capture_ids(owner).iter().all(param_unbound);
         let cache_key = (owner, self.interfaces_ready, self.in_required_comptime);
         if can_cache
             && let Some(cached) = self.checked_required_functions.get(&cache_key)
@@ -2409,15 +2715,46 @@ impl Checker<'_, '_> {
             {
                 pending.extend(cached.pending_type_uses.iter().cloned());
             }
-            return Ok(cloned);
+            let cached_refs = if let Some((refs, cost)) = &cached.discovered_references {
+                self.required_steps = self.required_steps.checked_sub(*cost).ok_or_else(|| {
+                    error(span, "required comptime dependency discovery budget exhausted")
+                })?;
+                Some(refs.clone())
+            } else {
+                None
+            };
+            return Ok((cloned, cached_refs));
         }
         let pending_before = self.pending_type_uses.as_ref().map_or(0, Vec::len);
-        let checked = self.check_source_function(
-            owner,
-            signature.clone(),
-            function_bodies::SourceBody::Required,
-            span,
-        )?;
+        let checked = if can_cache
+            && (!self.alias_substitution.is_empty()
+                || !self.alias_value_bindings.is_empty()
+                || !self.normal_default_bindings.is_empty()
+                || !self.forbidden_default_inputs.is_empty())
+        {
+            let saved_alias_sub = std::mem::take(&mut self.alias_substitution);
+            let saved_alias_vals = std::mem::take(&mut self.alias_value_bindings);
+            let saved_normal_defaults = std::mem::take(&mut self.normal_default_bindings);
+            let saved_forbidden = std::mem::take(&mut self.forbidden_default_inputs);
+            let res = self.check_source_function(
+                owner,
+                signature.clone(),
+                function_bodies::SourceBody::Required,
+                span,
+            );
+            self.alias_substitution = saved_alias_sub;
+            self.alias_value_bindings = saved_alias_vals;
+            self.normal_default_bindings = saved_normal_defaults;
+            self.forbidden_default_inputs = saved_forbidden;
+            res?
+        } else {
+            self.check_source_function(
+                owner,
+                signature.clone(),
+                function_bodies::SourceBody::Required,
+                span,
+            )?
+        };
         if can_cache {
             let added_pending = self
                 .pending_type_uses
@@ -2430,6 +2767,19 @@ impl Checker<'_, '_> {
                     }
                 })
                 .unwrap_or_default();
+            let discovered_references = if self.interfaces_ready {
+                let steps_before = self.required_steps;
+                let found = Discovery::Required(&self.implementation_index, &self.member_sources)
+                    .function_references(&checked, &mut self.required_steps)
+                    .map_err(|failure| error(span, failure.to_string()))?;
+                let cost = steps_before.saturating_sub(self.required_steps);
+                Some((found.into_iter().collect::<Vec<_>>(), cost))
+            } else {
+                None
+            };
+            let ret_refs = discovered_references
+                .as_ref()
+                .map(|(refs, _)| refs.clone());
             let entry = CachedRequiredFunction {
                 signature,
                 type_parameters: self.type_parameters[&owner].clone(),
@@ -2438,10 +2788,12 @@ impl Checker<'_, '_> {
                 result_guarantees: self.result_guarantees.get(&owner).cloned(),
                 function: checked.clone(),
                 pending_type_uses: added_pending,
+                discovered_references,
             };
             self.checked_required_functions.insert(cache_key, entry);
+            return Ok((checked, ret_refs));
         }
-        Ok(checked)
+        Ok((checked, None))
     }
 
     fn retain_bounded_stack_targets(
@@ -3198,6 +3550,7 @@ impl std::hash::Hasher for RequiredHashWriter {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, PartialEq)]
 struct RequiredMemoKey {
     canonical_body: String,
@@ -3205,8 +3558,10 @@ struct RequiredMemoKey {
     result_type: Term,
 }
 
+#[cfg(test)]
 struct RequiredMemoProtocol;
 
+#[cfg(test)]
 impl KeyProtocol<RequiredMemoKey> for RequiredMemoProtocol {
     type Error = Error;
 
@@ -3253,13 +3608,54 @@ impl KeyProtocol<RequiredMemoKey> for RequiredMemoProtocol {
     }
 }
 
-const MAX_REQUIRED_MEMO_SCOPES: usize = 32;
+struct AlphaMemoProtocol;
 
-const REQUIRED_MEMO_SCOPE_CAPACITY: usize = 512;
+impl KeyProtocol<AlphaMemoKey> for AlphaMemoProtocol {
+    type Error = Error;
+
+    fn hash(
+        &mut self,
+        value: &AlphaMemoKey,
+        context: &mut Context,
+    ) -> Result<u64, comptime_executor::Error<Error>> {
+        let cost = value
+            .ops
+            .len()
+            .div_ceil(16)
+            .saturating_add(value.terms.len())
+            .saturating_add(value.inputs.len())
+            .saturating_add(1);
+        context.spend::<Error>(cost)?;
+        let mut writer = RequiredHashWriter::new();
+        writer.hash_value(value);
+        Ok(writer.0)
+    }
+
+    fn equivalent(
+        &mut self,
+        left: &AlphaMemoKey,
+        right: &AlphaMemoKey,
+        context: &mut Context,
+    ) -> Result<bool, comptime_executor::Error<Error>> {
+        let cost = left
+            .ops
+            .len()
+            .min(right.ops.len())
+            .div_ceil(16)
+            .saturating_add(left.inputs.len())
+            .saturating_add(1);
+        context.spend::<Error>(cost)?;
+        Ok(left == right)
+    }
+}
+
+const MAX_REQUIRED_MEMO_SCOPES: usize = 64;
+
+const REQUIRED_MEMO_SCOPE_CAPACITY: usize = 8192;
 
 struct RequiredMemoState {
-    caches: Vec<Cache<RequiredMemoKey, (Value, Term)>>,
-    protocol: RequiredMemoProtocol,
+    caches: Vec<Cache<AlphaMemoKey, (Value, Term)>>,
+    protocol: AlphaMemoProtocol,
     hits: usize,
     misses: usize,
     invalidations: usize,
@@ -3269,14 +3665,14 @@ impl RequiredMemoState {
     fn new() -> Self {
         Self {
             caches: Vec::new(),
-            protocol: RequiredMemoProtocol,
+            protocol: AlphaMemoProtocol,
             hits: 0,
             misses: 0,
             invalidations: 0,
         }
     }
 
-    fn cache_for_scope(&mut self, scope: Scope) -> &mut Cache<RequiredMemoKey, (Value, Term)> {
+    fn cache_for_scope(&mut self, scope: Scope) -> &mut Cache<AlphaMemoKey, (Value, Term)> {
         if let Some(pos) = self.caches.iter().position(|cache| cache.scope() == scope) {
             if pos > 0 {
                 let cache = self.caches.remove(pos);
@@ -3308,15 +3704,22 @@ fn is_safe_memo_key_term(term: &Term, depth: usize) -> bool {
         | Term::Bool(_)
         | Term::Char(_)
         | Term::Integer(_)
+        | Term::Float(_)
+        | Term::Float16(_)
+        | Term::BFloat16(_)
+        | Term::Float32(_)
+        | Term::Float64(_)
         | Term::BitVec(_)
         | Term::String(_)
         | Term::Symbol(_)
+        | Term::Runtime(_)
         | Term::ClosureContextType
         | Term::EffectRowType
         | Term::ErrorRowType
         | Term::ReachabilityType
         | Term::AnyType => true,
-        Term::Tuple(items) | Term::TupleValue(items) => items
+        Term::RuntimeField { base, .. } => is_safe_memo_key_term(base, depth + 1),
+        Term::Tuple(items) | Term::TupleValue(items) | Term::ClosureContextValue(items) => items
             .iter()
             .all(|item| is_safe_memo_key_term(item, depth + 1)),
         Term::Optional(inner)
@@ -3326,7 +3729,7 @@ fn is_safe_memo_key_term(term: &Term, depth: usize) -> bool {
         | Term::UnsafeFunction(inner)
         | Term::PureFunction(inner) => is_safe_memo_key_term(inner, depth + 1),
         Term::NormalFormFunction(inner, _) => is_safe_memo_key_term(inner, depth + 1),
-        Term::Record(fields) => fields
+        Term::Record(fields) | Term::RecordValue(fields) => fields
             .iter()
             .all(|(_, ty)| is_safe_memo_key_term(ty, depth + 1)),
         Term::Nominal { arguments, .. }
@@ -3334,6 +3737,41 @@ fn is_safe_memo_key_term(term: &Term, depth: usize) -> bool {
         | Term::TraitObject { arguments, .. } => arguments
             .iter()
             .all(|arg| is_safe_memo_key_term(arg, depth + 1)),
+        Term::NominalValue { ty, fields, .. } => {
+            is_safe_memo_key_term(ty, depth + 1)
+                && fields
+                    .iter()
+                    .all(|field| is_safe_memo_key_term(field, depth + 1))
+        }
+        Term::OptionalValue { ty, value } => {
+            is_safe_memo_key_term(ty, depth + 1)
+                && value
+                    .as_ref()
+                    .is_none_or(|v| is_safe_memo_key_term(v, depth + 1))
+        }
+        Term::ErrorValue { ty, label, value } => {
+            is_safe_memo_key_term(ty, depth + 1)
+                && label
+                    .as_ref()
+                    .is_none_or(|l| is_safe_memo_key_term(l, depth + 1))
+                && is_safe_memo_key_term(value, depth + 1)
+        }
+        Term::Closure {
+            environment,
+            signature,
+        } => {
+            environment
+                .iter()
+                .all(|e| is_safe_memo_key_term(e, depth + 1))
+                && is_safe_memo_key_term(signature, depth + 1)
+        }
+        Term::Computation { effects, result } => {
+            effects.iter().all(|op| {
+                op.arguments
+                    .iter()
+                    .all(|arg| is_safe_memo_key_term(arg, depth + 1))
+            }) && is_safe_memo_key_term(result, depth + 1)
+        }
         Term::Function { parameters, result } => {
             parameters
                 .iter()
@@ -3612,18 +4050,106 @@ fn is_pure_cacheable_expr(root: &n::Expr, package: &n::Package) -> bool {
             | K::OptionalAbsent
             | K::Break(_)
             | K::Continue(_) => {}
-            K::NormalFormType { .. }
-            | K::ApplyNormalForm { .. }
-            | K::ComptimeFunctionInstance { .. }
-            | K::PlannedFunctionInstance { .. }
-            | K::NominalType { .. }
-            | K::CheckTypeAlias { .. }
-            | K::WithTypeInputs { .. }
+            K::NominalType {
+                preparations,
+                arguments,
+                ..
+            } => {
+                for prep in preparations {
+                    stack.push(&prep.expression);
+                }
+                for arg in arguments {
+                    match arg {
+                        n::NormalFormArgument::Value(e) | n::NormalFormArgument::ListSpread(e) => {
+                            stack.push(e);
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            K::NormalFormType { arguments, .. } => {
+                for arg in arguments {
+                    match arg {
+                        n::NormalFormArgument::Value(e) | n::NormalFormArgument::ListSpread(e) => {
+                            stack.push(e);
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            K::ApplyNormalForm {
+                callee, arguments, ..
+            } => {
+                stack.push(callee);
+                for arg in arguments {
+                    match arg {
+                        n::NormalFormArgument::Value(e) | n::NormalFormArgument::ListSpread(e) => {
+                            stack.push(e);
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+            K::ComptimeFunctionInstance {
+                declaration,
+                inputs,
+            } => {
+                if !pure_fn(*declaration) {
+                    return false;
+                }
+                stack.extend(inputs.statements.iter());
+                stack.extend(inputs.arguments.iter());
+            }
+            K::CheckTypeAlias {
+                preparations,
+                arguments,
+                body,
+                ..
+            } => {
+                for prep in preparations {
+                    stack.push(&prep.expression);
+                }
+                for arg in arguments {
+                    match arg {
+                        n::NormalFormArgument::Value(e) | n::NormalFormArgument::ListSpread(e) => {
+                            stack.push(e);
+                        }
+                        _ => return false,
+                    }
+                }
+                if let Some(body) = body {
+                    stack.push(body);
+                }
+            }
+            K::WithTypeInputs {
+                preparations,
+                arguments,
+                body,
+                ..
+            } => {
+                for prep in preparations {
+                    stack.push(&prep.expression);
+                }
+                for arg in arguments {
+                    match arg {
+                        n::NormalFormArgument::Value(e) | n::NormalFormArgument::ListSpread(e) => {
+                            stack.push(e);
+                        }
+                        _ => return false,
+                    }
+                }
+                stack.push(body);
+            }
+            K::FunctionType { parameters, .. } | K::TraitObjectType { arguments: parameters, .. } => {
+                stack.extend(parameters.iter());
+            }
+            K::FunctionResultType { signature, result } => {
+                stack.push(signature);
+                stack.push(result);
+            }
+            K::PlannedFunctionInstance { .. }
             | K::Closure { .. }
-            | K::FunctionType { .. }
             | K::ClosureType { .. }
-            | K::TraitObjectType { .. }
-            | K::FunctionResultType { .. }
             | K::ImplicitQuery { .. }
             | K::MemoryCellView(_)
             | K::MemoryRefCellView { .. }
@@ -3641,6 +4167,7 @@ fn is_pure_cacheable_expr(root: &n::Expr, package: &n::Package) -> bool {
     true
 }
 
+#[cfg(test)]
 fn canonical_required_body(expr: &n::Expr) -> Option<String> {
     use n::ExprKind as K;
     use std::fmt::Write as _;
@@ -3933,7 +4460,6 @@ fn scope_for_required(
         static FN_PARAMS_HASH: std::cell::RefCell<Vec<(nir::SharedVecKey<nir::function_parameters::Declaration>, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let mut defs = RequiredHashWriter::new();
-    defs.u64(u64::from(package.definition_identity_cursor));
     defs.hash_value(&package.observed_associated_types);
     defs.hash_value(&package.formed_nullary_nominals);
     defs.hash_value(&package.refinements);
@@ -3961,8 +4487,11 @@ fn scope_for_required(
     }
     defs.hash_value(&package.statics);
     defs.hash_value(&package.definition_attributes);
+    defs.hash_value(&package.member_attributes);
     defs.hash_value(&package.volatile_storage);
     defs.hash_value(&package.layout_alignments);
+    defs.hash_value(&package.runtime_domains);
+    defs.hash_value(&package.global_runtime_deliveries);
     defs.hash_value(&package.package_metadata);
     defs.u64(cached_declaration_paths_hash(&package.declaration_paths));
 
@@ -4095,6 +4624,575 @@ fn is_exportable_memo_result(value: &Value) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn build_alpha_memo_key(
+    expr: &n::Expr,
+    inputs: &[(n::LocalId, Term, Option<Term>)],
+    result_type: &Term,
+) -> Option<AlphaMemoKey> {
+    use n::ExprKind as K;
+
+    if !is_safe_memo_key_term(result_type, 0) {
+        return None;
+    }
+
+    struct Builder {
+        locals: Vec<(n::LocalId, u32)>,
+        ops: Vec<u32>,
+        terms: Vec<Term>,
+        strings: Vec<String>,
+    }
+
+    impl Builder {
+        fn alpha(&mut self, id: n::LocalId) -> u32 {
+            if let Some(&(_, mapped)) = self.locals.iter().find(|(k, _)| *k == id) {
+                return mapped;
+            }
+            let next = self.locals.len() as u32;
+            self.locals.push((id, next));
+            next
+        }
+
+        fn push_decl(&mut self, id: DeclarationId) {
+            self.ops.push(id.package as u32);
+            self.ops.push((id.package >> 32) as u32);
+            self.ops.push(id.local);
+        }
+
+        fn push_u64(&mut self, v: u64) {
+            self.ops.push(v as u32);
+            self.ops.push((v >> 32) as u32);
+        }
+
+        fn push_term(&mut self, ty: &Term) -> Option<()> {
+            if !is_safe_memo_key_term(ty, 0) {
+                return None;
+            }
+            self.terms.push(ty.clone());
+            Some(())
+        }
+
+        fn push_str(&mut self, s: &str) {
+            self.ops.push(s.len() as u32);
+            self.strings.push(s.to_owned());
+        }
+
+        fn push_nf_arg(&mut self, arg: &n::NormalFormArgument, depth: usize) -> Option<()> {
+            if depth >= 64 || self.ops.len() > 4096 {
+                return None;
+            }
+            match arg {
+                n::NormalFormArgument::Value(e) => {
+                    self.ops.push(1);
+                    self.write_expr(e, depth + 1)
+                }
+                n::NormalFormArgument::ListSpread(e) => {
+                    self.ops.push(2);
+                    self.write_expr(e, depth + 1)
+                }
+                n::NormalFormArgument::List { items, .. } => {
+                    self.ops.push(3);
+                    self.ops.push(items.len() as u32);
+                    for item in items {
+                        self.push_nf_arg(item, depth + 1)?;
+                    }
+                    Some(())
+                }
+                n::NormalFormArgument::Tuple { items, .. } => {
+                    self.ops.push(4);
+                    self.ops.push(items.len() as u32);
+                    for item in items {
+                        self.push_nf_arg(item, depth + 1)?;
+                    }
+                    Some(())
+                }
+                _ => None,
+            }
+        }
+
+        fn write_expr(&mut self, expr: &n::Expr, depth: usize) -> Option<()> {
+            if depth >= 64 || self.ops.len() > 4096 {
+                return None;
+            }
+            match &expr.kind {
+                K::Block { statements, result } | K::CallPreparation { statements, result }
+                    if statements.is_empty() =>
+                {
+                    if let Some(inner) = result {
+                        return self.write_expr(inner, depth + 1);
+                    }
+                    self.ops.push(1);
+                    self.push_term(&expr.ty)?;
+                    Some(())
+                }
+                K::Block { statements, result } | K::CallPreparation { statements, result } => {
+                    self.ops.push(2);
+                    self.push_term(&expr.ty)?;
+                    self.ops.push(statements.len() as u32);
+                    for stmt in statements {
+                        self.write_expr(stmt, depth + 1)?;
+                    }
+                    self.ops.push(u32::from(result.is_some()));
+                    if let Some(inner) = result {
+                        self.write_expr(inner, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::Call {
+                    parameter_bindings,
+                    callee,
+                    arguments,
+                    env_arguments,
+                } if env_arguments.is_empty() => {
+                    if let Some(first) = parameter_bindings.first()
+                        && parameter_bindings.iter().any(|b| b.owner != first.owner)
+                    {
+                        return None;
+                    }
+                    self.ops.push(3);
+                    self.push_term(&expr.ty)?;
+                    self.ops.push(parameter_bindings.len() as u32);
+                    for &b in parameter_bindings {
+                        let a = self.alpha(b);
+                        self.ops.push(a);
+                    }
+                    self.write_expr(callee, depth + 1)?;
+                    self.ops.push(arguments.len() as u32);
+                    for arg in arguments {
+                        self.ops.push(arg.parameter as u32);
+                        self.ops.push(u32::from(arg.is_default));
+                        self.ops.push(match arg.passing {
+                            n::ArgumentPassing::Value => 0,
+                            n::ArgumentPassing::ComptimeReference => 1,
+                            n::ArgumentPassing::ComptimeReferenceNoRebind => 2,
+                        });
+                        self.write_expr(&arg.value, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::Function(id) => {
+                    self.ops.push(4);
+                    self.push_term(&expr.ty)?;
+                    self.push_decl(*id);
+                    Some(())
+                }
+                K::FunctionInstance {
+                    declaration,
+                    arguments,
+                } => {
+                    self.ops.push(5);
+                    self.push_term(&expr.ty)?;
+                    self.push_decl(*declaration);
+                    self.ops.push(arguments.len() as u32);
+                    for arg in arguments {
+                        self.push_term(arg)?;
+                    }
+                    Some(())
+                }
+                K::ComptimeFunctionInstance {
+                    declaration,
+                    inputs,
+                } if inputs.observations.is_empty() => {
+                    self.ops.push(6);
+                    self.push_term(&expr.ty)?;
+                    self.push_decl(*declaration);
+                    self.ops.push(inputs.statements.len() as u32);
+                    for stmt in &inputs.statements {
+                        self.write_expr(stmt, depth + 1)?;
+                    }
+                    self.ops.push(inputs.arguments.len() as u32);
+                    for arg in &inputs.arguments {
+                        self.write_expr(arg, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::Literal(lit) => {
+                    self.ops.push(7);
+                    self.push_term(&expr.ty)?;
+                    match lit {
+                        n::Literal::Bool(b) => {
+                            self.ops.push(1);
+                            self.ops.push(u32::from(*b));
+                        }
+                        n::Literal::Char(c) => {
+                            self.ops.push(2);
+                            self.ops.push(*c as u32);
+                        }
+                        n::Literal::SignedInteger(v) => {
+                            self.ops.push(3);
+                            let bits = *v as u128;
+                            self.push_u64(bits as u64);
+                            self.push_u64((bits >> 64) as u64);
+                        }
+                        n::Literal::UnsignedInteger(v) => {
+                            self.ops.push(4);
+                            self.push_u64(*v as u64);
+                            self.push_u64((*v >> 64) as u64);
+                        }
+                        n::Literal::Float16(v) => {
+                            self.ops.push(5);
+                            self.ops.push(u32::from(*v));
+                        }
+                        n::Literal::BFloat16(v) => {
+                            self.ops.push(6);
+                            self.ops.push(u32::from(*v));
+                        }
+                        n::Literal::Float32(v) => {
+                            self.ops.push(7);
+                            self.ops.push(*v);
+                        }
+                        n::Literal::Float64(v) => {
+                            self.ops.push(8);
+                            self.push_u64(*v);
+                        }
+                        n::Literal::String(s) => {
+                            self.ops.push(9);
+                            self.push_str(s);
+                        }
+                        n::Literal::Symbol(s) => {
+                            self.ops.push(10);
+                            self.push_str(s);
+                        }
+                        n::Literal::Integer(s) => {
+                            self.ops.push(11);
+                            self.push_str(s);
+                        }
+                        n::Literal::Float(s) => {
+                            self.ops.push(12);
+                            self.push_str(s);
+                        }
+                        n::Literal::BitVec { width, words } => {
+                            self.ops.push(13);
+                            self.ops.push(*width as u32);
+                            self.ops.push(words.len() as u32);
+                            self.ops.extend_from_slice(words);
+                        }
+                        _ => return None,
+                    }
+                    Some(())
+                }
+                K::TypeValue(ty) => {
+                    self.ops.push(8);
+                    self.push_term(&expr.ty)?;
+                    self.push_term(ty)?;
+                    Some(())
+                }
+                K::ComptimeValue(val) => {
+                    self.ops.push(9);
+                    self.push_term(&expr.ty)?;
+                    self.push_term(val)?;
+                    Some(())
+                }
+                K::Unit => {
+                    self.ops.push(10);
+                    self.push_term(&expr.ty)?;
+                    Some(())
+                }
+                K::OptionalAbsent => {
+                    self.ops.push(11);
+                    self.push_term(&expr.ty)?;
+                    Some(())
+                }
+                K::OptionalPresent(inner) => {
+                    self.ops.push(12);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(inner, depth + 1)
+                }
+                K::OptionalType(inner) => {
+                    self.ops.push(13);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(inner, depth + 1)
+                }
+                K::Local(local) => {
+                    self.ops.push(14);
+                    self.push_term(&expr.ty)?;
+                    let a = self.alpha(*local);
+                    self.ops.push(a);
+                    Some(())
+                }
+                K::Let { binding, value } => {
+                    self.ops.push(15);
+                    self.push_term(&expr.ty)?;
+                    let a = self.alpha(*binding);
+                    self.ops.push(a);
+                    self.write_expr(value, depth + 1)
+                }
+                K::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                } => {
+                    self.ops.push(16);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(condition, depth + 1)?;
+                    self.write_expr(then_branch, depth + 1)?;
+                    self.ops.push(u32::from(else_branch.is_some()));
+                    if let Some(else_branch) = else_branch {
+                        self.write_expr(else_branch, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::Tuple(items) => {
+                    self.ops.push(17);
+                    self.push_term(&expr.ty)?;
+                    self.ops.push(items.len() as u32);
+                    for item in items {
+                        self.write_expr(item, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::Array(items) => {
+                    self.ops.push(18);
+                    self.push_term(&expr.ty)?;
+                    self.ops.push(items.len() as u32);
+                    for item in items {
+                        self.write_expr(item, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::TypeList(items) => {
+                    self.ops.push(19);
+                    self.push_term(&expr.ty)?;
+                    self.ops.push(items.len() as u32);
+                    for item in items {
+                        self.write_expr(item, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::IntegerBinary { op, left, right } => {
+                    self.ops.push(20);
+                    self.push_term(&expr.ty)?;
+                    let mut h = RequiredHashWriter::new();
+                    h.hash_value(op);
+                    self.push_u64(h.0);
+                    self.write_expr(left, depth + 1)?;
+                    self.write_expr(right, depth + 1)
+                }
+                K::ScalarEqual(l, r) => {
+                    self.ops.push(21);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(l, depth + 1)?;
+                    self.write_expr(r, depth + 1)
+                }
+                K::ScalarLess(l, r) => {
+                    self.ops.push(22);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(l, depth + 1)?;
+                    self.write_expr(r, depth + 1)
+                }
+                K::ScalarGreater(l, r) => {
+                    self.ops.push(23);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(l, depth + 1)?;
+                    self.write_expr(r, depth + 1)
+                }
+                K::ScalarLessEqual(l, r) => {
+                    self.ops.push(24);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(l, depth + 1)?;
+                    self.write_expr(r, depth + 1)
+                }
+                K::ScalarGreaterEqual(l, r) => {
+                    self.ops.push(25);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(l, depth + 1)?;
+                    self.write_expr(r, depth + 1)
+                }
+                K::TypeEqual(l, r) => {
+                    self.ops.push(26);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(l, depth + 1)?;
+                    self.write_expr(r, depth + 1)
+                }
+                K::Not(v) => {
+                    self.ops.push(27);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(v, depth + 1)
+                }
+                K::TypeLayout { query, operand } => {
+                    self.ops.push(28);
+                    self.push_term(&expr.ty)?;
+                    let mut h = RequiredHashWriter::new();
+                    h.hash_value(query);
+                    self.push_u64(h.0);
+                    self.write_expr(operand, depth + 1)
+                }
+                K::TypeKind { kind, operand } => {
+                    self.ops.push(29);
+                    self.push_term(&expr.ty)?;
+                    let mut h = RequiredHashWriter::new();
+                    h.hash_value(kind);
+                    self.push_u64(h.0);
+                    self.write_expr(operand, depth + 1)
+                }
+                K::TypeQualified { qualifier, operand } => {
+                    self.ops.push(30);
+                    self.push_term(&expr.ty)?;
+                    let mut h = RequiredHashWriter::new();
+                    h.hash_value(qualifier);
+                    self.push_u64(h.0);
+                    self.write_expr(operand, depth + 1)
+                }
+                K::TypeNotSized { operand } => {
+                    self.ops.push(31);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(operand, depth + 1)
+                }
+                K::BitVecType(operand) => {
+                    self.ops.push(32);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(operand, depth + 1)
+                }
+                K::PointerType(operand) => {
+                    self.ops.push(33);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(operand, depth + 1)
+                }
+                K::TypeId(operand) => {
+                    self.ops.push(34);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(operand, depth + 1)
+                }
+                K::TypeName(operand) => {
+                    self.ops.push(35);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(operand, depth + 1)
+                }
+                K::ListLength(operand) => {
+                    self.ops.push(36);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(operand, depth + 1)
+                }
+                K::TypeListIndex(list, idx) => {
+                    self.ops.push(37);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(list, depth + 1)?;
+                    self.write_expr(idx, depth + 1)
+                }
+                K::TupleLen(operand) => {
+                    self.ops.push(38);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(operand, depth + 1)
+                }
+                K::TupleElem(operand) => {
+                    self.ops.push(39);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(operand, depth + 1)
+                }
+                K::TupleAppend { tuple, element } => {
+                    self.ops.push(40);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(tuple, depth + 1)?;
+                    self.write_expr(element, depth + 1)
+                }
+                K::NominalType {
+                    preparations,
+                    bindings,
+                    order,
+                    declaration,
+                    arguments,
+                } if preparations.is_empty() && bindings.is_none() && order.is_none() => {
+                    self.ops.push(41);
+                    self.push_term(&expr.ty)?;
+                    self.push_decl(*declaration);
+                    self.ops.push(arguments.len() as u32);
+                    for arg in arguments {
+                        self.push_nf_arg(arg, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::NormalFormType {
+                    head,
+                    arguments,
+                    plan,
+                } if plan.is_none() => {
+                    self.ops.push(42);
+                    self.push_term(&expr.ty)?;
+                    self.push_decl(*head);
+                    self.ops.push(arguments.len() as u32);
+                    for arg in arguments {
+                        self.push_nf_arg(arg, depth + 1)?;
+                    }
+                    Some(())
+                }
+                K::StructFieldTypes(operand) => {
+                    self.ops.push(43);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(operand, depth + 1)
+                }
+                K::StructFieldNames(operand) => {
+                    self.ops.push(44);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(operand, depth + 1)
+                }
+                K::TypeFieldType { subject, field } => {
+                    self.ops.push(45);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(subject, depth + 1)?;
+                    self.write_expr(field, depth + 1)
+                }
+                K::StructFieldType { subject, field } => {
+                    self.ops.push(46);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(subject, depth + 1)?;
+                    self.write_expr(field, depth + 1)
+                }
+                K::TypeHasField { subject, field } => {
+                    self.ops.push(47);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(subject, depth + 1)?;
+                    self.write_expr(field, depth + 1)
+                }
+                K::EnumStructure { subject, query } => {
+                    self.ops.push(48);
+                    self.push_term(&expr.ty)?;
+                    let mut h = RequiredHashWriter::new();
+                    h.hash_value(query);
+                    self.push_u64(h.0);
+                    self.write_expr(subject, depth + 1)
+                }
+                K::SymbolName(operand) => {
+                    self.ops.push(49);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(operand, depth + 1)
+                }
+                K::EnumName(operand) => {
+                    self.ops.push(50);
+                    self.push_term(&expr.ty)?;
+                    self.write_expr(operand, depth + 1)
+                }
+                _ => None,
+            }
+        }
+    }
+
+    let mut builder = Builder {
+        locals: Vec::with_capacity(inputs.len() + 4),
+        ops: Vec::with_capacity(32),
+        terms: Vec::with_capacity(8),
+        strings: Vec::new(),
+    };
+    builder.write_expr(expr, 0)?;
+
+    let mut key_inputs = Vec::with_capacity(inputs.len());
+    for (local, domain, value) in inputs {
+        let value = value.as_ref()?;
+        if !is_safe_memo_key_term(domain, 0) || !is_safe_memo_key_term(value, 0) {
+            return None;
+        }
+        let alpha_id = builder.alpha(*local);
+        key_inputs.push((alpha_id, domain.clone(), value.clone()));
+    }
+    key_inputs.sort_by_key(|(id, _, _)| *id);
+
+    Some(AlphaMemoKey {
+        ops: builder.ops,
+        terms: builder.terms,
+        strings: builder.strings,
+        inputs: key_inputs,
+        result_type: result_type.clone(),
+    })
+}
+
 fn try_memoize_pure_invocation(
     prepared: PreparedRequired,
     values: &[(n::LocalId, Value)],
@@ -4115,6 +5213,18 @@ fn try_memoize_pure_invocation(
         || !prepared.scope.abstract_value_parameters.is_empty()
         || !prepared.scope.invocation_assumptions.is_empty()
     {
+        let _t = crate::timings::phase(if !prepared.scope.abstract_parameters.is_empty()
+            || !prepared.scope.abstract_value_parameters.is_empty()
+            || !prepared.scope.scoped_parameters.is_empty()
+        {
+            "memo.bypass_abstract_or_scoped"
+        } else if !values.is_empty() {
+            "memo.bypass_live_values"
+        } else if supply_attributes {
+            "memo.bypass_supply_attrs"
+        } else {
+            "memo.bypass_assumptions"
+        });
         return Ok(Err(prepared));
     }
     let (query, key, scope) = {
@@ -4122,6 +5232,7 @@ fn try_memoize_pure_invocation(
         if package.functions.iter().any(|f| {
             f.declaration != prepared.entry && (!f.pure || f.phase != n::FunctionPhase::Comptime)
         }) {
+            let _t = crate::timings::phase("memo.reject_non_pure_fn");
             return Ok(Err(prepared));
         }
         let Some(entry_fn) = package
@@ -4137,36 +5248,24 @@ fn try_memoize_pure_invocation(
                 .iter()
                 .any(|f| !is_pure_cacheable_expr(&f.body, package))
         {
+            let _t = crate::timings::phase("memo.reject_impure_expr");
             return Ok(Err(prepared));
         }
-        let Some(canonical_body) = canonical_required_body(&entry_fn.body) else {
+        let Some(key) = build_alpha_memo_key(&entry_fn.body, &prepared.inputs, &prepared.result_type)
+        else {
+            let _t = crate::timings::phase("memo.reject_alpha_key");
             return Ok(Err(prepared));
         };
-        let mut key_inputs = Vec::with_capacity(prepared.inputs.len());
-        for (local, domain, value) in &prepared.inputs {
-            let Some(value) = value else {
-                return Ok(Err(prepared));
-            };
-            if !is_safe_memo_key_term(domain, 0) || !is_safe_memo_key_term(value, 0) {
-                return Ok(Err(prepared));
-            }
-            key_inputs.push((*local, domain.clone(), value.clone()));
-        }
-        if !is_safe_memo_key_term(&prepared.result_type, 0) {
-            return Ok(Err(prepared));
-        }
-        let scope = scope_for_required(package, prepared.entry, protocols);
+        let scope = {
+            let _t = crate::timings::phase("memo.scope_hash");
+            scope_for_required(package, prepared.entry, protocols)
+        };
         let mut op_hash = RequiredHashWriter::new();
-        op_hash.str(&canonical_body);
+        op_hash.hash_value(&key.ops);
         let query = QueryId {
-            package: package_id,
+            package: 0,
             declaration: prepared.entry.local,
             operation: op_hash.0 as u32,
-        };
-        let key = RequiredMemoKey {
-            canonical_body,
-            inputs: key_inputs,
-            result_type: prepared.result_type.clone(),
         };
         (query, key, scope)
     };
@@ -4192,6 +5291,7 @@ fn try_memoize_pure_invocation(
                 let prepared = pending_prepared
                     .take()
                     .expect("pure memo miss invokes prepared once");
+                let _t = crate::timings::phase("memo.cache_miss_invoke");
                 let evaluated = context
                     .with_allowance(usize::MAX, |remaining| {
                         let mut eval_steps = *remaining as u64;

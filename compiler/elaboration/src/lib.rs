@@ -6,6 +6,7 @@ pub use type_resolution::{associated, calls, capabilities, implementation, match
 pub mod definitions;
 pub mod materialization;
 pub mod program;
+pub(crate) mod timings;
 
 pub mod derivation;
 
