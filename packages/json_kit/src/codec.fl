@@ -21,6 +21,7 @@ use fast_num.{
 use reader.{JsonCursorAlloc, JsonRawReader}
 use scanner.JsonScanner;
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
+use simd;
 use std.mem.{AllocErr, Allocator, Box, DecideAllocErr, DefaultAllocator, Id}
 use std.prelude.*;
 use writer.{
@@ -864,11 +865,24 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    var len: usize = 0usize;
-    let next_p = unsafe { JsonRawReader.try_scan_clean_string_inline(p, e, len.ref) };
-    if next_p == 0usize {
+    if e.wrapping_sub(p) < 65usize or unsafe { builtin.mem.raw_read<u8>(p) } != 34u8 {
         return 0usize;
     }
+    let start = p.wrapping_add(1usize);
+    let m64 = unsafe { simd.bytes.find_json_escape_mask_64(start) };
+    if m64 == 0u64 {
+        return 0usize;
+    }
+    let len: usize = inline if simd.x86.has_bmi1() {
+        unsafe { simd.x86.tzcnt64(m64)'bitvec[0..32].as(u32).as(usize) }
+    } else {
+        m64.trailing_zeros().as(usize)
+    };
+    let hit = start.wrapping_add(len);
+    if unsafe { builtin.mem.raw_read<u8>(hit) } != 34u8 {
+        return 0usize;
+    }
+    let next_p = hit.wrapping_add(1usize);
     if len == 0usize {
         unsafe { builtin.mem.raw_write<String<.A = A, .allocator = alloc>>(out_addr, String<.A = A, .allocator = alloc>.new()); }
         return next_p;
@@ -884,7 +898,7 @@ where
         },
     };
     unsafe {
-        builtin.mem.copy_bytes_nonoverlapping(buf.ref.as_addr(), p.wrapping_add(1usize), len);
+        simd.bytes.copy_bytes_short_64(buf.ref.as_addr(), start, len);
         buf.ref.set_len(len);
         builtin.mem.raw_write<String<.A = A, .allocator = alloc>>(
             out_addr,
@@ -915,18 +929,30 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    var len: usize = 0usize;
-    let next_p = unsafe { JsonRawReader.try_scan_clean_string_inline(p, e, len.ref) };
-    if next_p == 0usize {
+    if e.wrapping_sub(p) < 65usize or unsafe { builtin.mem.raw_read<u8>(p) } != 34u8 {
+        return 0usize;
+    }
+    let start = p.wrapping_add(1usize);
+    let m64 = unsafe { simd.bytes.find_json_escape_mask_64(start) };
+    if m64 == 0u64 {
+        return 0usize;
+    }
+    let tz: usize = inline if simd.x86.has_bmi1() {
+        unsafe { simd.x86.tzcnt64(m64)'bitvec[0..32].as(u32).as(usize) }
+    } else {
+        m64.trailing_zeros().as(usize)
+    };
+    let hit = start.wrapping_add(tz);
+    if unsafe { builtin.mem.raw_read<u8>(hit) } != 34u8 {
         return 0usize;
     }
     unsafe {
         builtin.mem.raw_write<JsonStr<.A = A, .allocator = alloc>>(
             out_addr,
-            JsonStr<.A = A, .allocator = alloc>.from_borrowed_raw(p.wrapping_add(1usize), len),
+            JsonStr<.A = A, .allocator = alloc>.from_borrowed_raw(start, tz),
         );
     }
-    next_p
+    hit.wrapping_add(1usize)
 }
 
 impl JsonDecode for JsonStr<.A = A, .allocator = alloc>
@@ -1322,13 +1348,93 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    if p0 >= e or unsafe { builtin.mem.raw_read<u8>(p0) } != 91u8 {
+    if e.wrapping_sub(p0) < 72usize or unsafe { builtin.mem.raw_read<u8>(p0) } != 91u8 {
         return 0usize;
     }
-    var p = p0.wrapping_add(1usize);
-    if p >= e {
-        return 0usize;
+    let base = p0.wrapping_add(1usize);
+    inline if simd.x86.has_avx512bw() {
+        var m_delim: u64 = 0u64;
+        var m_minus: u64 = 0u64;
+        let scan = unsafe { simd.bytes.scan_int_array_64(base, m_delim.ref, m_minus.ref) };
+        if scan == 0u64 {
+            return 0usize;
+        }
+        if scan == 0x8000000000000000u64 {
+            unsafe { builtin.mem.raw_write<Vec<i64, .A = A, .allocator = alloc>>(out_addr, Vec<i64, .A = A, .allocator = alloc>.new()); }
+            return base.wrapping_add(1usize);
+        }
+        let end_off = builtin.math.bit_and(scan, 63u64)'bitvec[0..32].as(u32).as(usize);
+        let count = builtin.math.count_ones(m_delim)'bitvec[0..32].as(u32).as(usize);
+        var exact = Vec<i64, .A = A, .allocator = alloc>.with_capacity(count) match {
+            vec! => vec,
+            error _ => {
+                inline if Id<alloc> == Id<DefaultAllocator.default> {
+                    builtin.control.runtime_abort()
+                } else {
+                    return 0usize;
+                }
+            },
+        };
+        var dst = exact.ref.as_addr();
+        var rem = m_delim;
+        var start: usize = 0usize;
+        if builtin.math.bit_and(scan, 256u64) != 0u64 {
+            while rem != 0u64 {
+                let delim: usize = inline if simd.x86.has_bmi1() {
+                    unsafe { simd.x86.tzcnt64(rem)'bitvec[0..32].as(u32).as(usize) }
+                } else {
+                    rem.trailing_zeros().as(usize)
+                };
+                rem = inline if simd.x86.has_bmi1() {
+                    unsafe { simd.x86.blsr64(rem) }
+                } else {
+                    builtin.math.bit_and(rem, rem.wrapping_sub(1u64))
+                };
+                let is_neg = builtin.math.bit_and(m_minus.wrapping_shr(start'bitvec[0..32].as(u32)), 1u64) != 0u64;
+                let dstart = start.wrapping_add(if is_neg { 1usize } else { 0usize });
+                let nd = delim.wrapping_sub(dstart)'bitvec[0..32].as(u32);
+                let w32 = unsafe { builtin.mem.raw_read_unaligned<u32>(base.wrapping_add(dstart)) };
+                let sub32 = builtin.math.bit_xor(w32, 0x30303030u32).wrapping_shl(32u32.wrapping_sub(nd.wrapping_shl(3u32)));
+                let u0 = builtin.math.bit_and(sub32.wrapping_mul(2561u32).wrapping_shr(8u32), 0x00FF00FFu32);
+                let acc = u0.wrapping_mul(6553601u32).wrapping_shr(16u32).as(u64);
+                let v: i64 = if is_neg { 0u64.wrapping_sub(acc)'bitvec.as(i64) } else { acc'bitvec.as(i64) };
+                unsafe { builtin.mem.raw_write<i64>(dst, v); }
+                dst = dst.wrapping_add(8usize);
+                start = delim.wrapping_add(1usize);
+            }
+        } else {
+            while rem != 0u64 {
+                let delim: usize = inline if simd.x86.has_bmi1() {
+                    unsafe { simd.x86.tzcnt64(rem)'bitvec[0..32].as(u32).as(usize) }
+                } else {
+                    rem.trailing_zeros().as(usize)
+                };
+                rem = inline if simd.x86.has_bmi1() {
+                    unsafe { simd.x86.blsr64(rem) }
+                } else {
+                    builtin.math.bit_and(rem, rem.wrapping_sub(1u64))
+                };
+                let is_neg = builtin.math.bit_and(m_minus.wrapping_shr(start'bitvec[0..32].as(u32)), 1u64) != 0u64;
+                let dstart = start.wrapping_add(if is_neg { 1usize } else { 0usize });
+                let nd = delim.wrapping_sub(dstart)'bitvec[0..32].as(u32);
+                let w64 = unsafe { builtin.mem.raw_read_unaligned<u64>(base.wrapping_add(dstart)) };
+                let sub64 = builtin.math.bit_xor(w64, 0x3030303030303030u64).wrapping_shl(64u32.wrapping_sub(nd.wrapping_shl(3u32)));
+                let u0 = builtin.math.bit_and(sub64.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
+                let u1 = builtin.math.bit_and(u0.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
+                let acc = u1.wrapping_mul(42949672960001u64).wrapping_shr(32u32);
+                let v: i64 = if is_neg { 0u64.wrapping_sub(acc)'bitvec.as(i64) } else { acc'bitvec.as(i64) };
+                unsafe { builtin.mem.raw_write<i64>(dst, v); }
+                dst = dst.wrapping_add(8usize);
+                start = delim.wrapping_add(1usize);
+            }
+        }
+        unsafe {
+            exact.ref.set_len(count);
+            builtin.mem.raw_write<Vec<i64, .A = A, .allocator = alloc>>(out_addr, exact);
+        }
+        return base.wrapping_add(end_off).wrapping_add(1usize);
     }
+    var p = base;
     if unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
         unsafe { builtin.mem.raw_write<Vec<i64, .A = A, .allocator = alloc>>(out_addr, Vec<i64, .A = A, .allocator = alloc>.new()); }
         return p.wrapping_add(1usize);
@@ -1337,23 +1443,49 @@ where
     let stack_addr = unsafe { builtin.mem.ptr_addr<Array<i64, 16>>(stack_buf.ref.as_mut_ptr()) };
     var count: usize = 0usize;
     while count < 16usize {
-        var v: i64 = 0i64;
-        let np = unsafe { parse_i64_fast_inline(p, e, v.ref) };
-        if np == 0usize {
+        if e.wrapping_sub(p) < 8usize {
             return 0usize;
         }
+        let w0 = unsafe { builtin.mem.raw_read_unaligned<u64>(p) };
+        let neg = builtin.math.bit_and(w0, 0xFFu64) == 45u64;
+        let w = if neg { w0.wrapping_shr(8u32) } else { w0 };
+        let sub0 = builtin.math.bit_xor(w, 0x3030303030303030u64);
+        let non0 = builtin.math.bit_and(
+            builtin.math.bit_or(
+                builtin.math.bit_and(sub0, 0x7F7F7F7F7F7F7F7Fu64).wrapping_add(0x7676767676767676u64),
+                sub0,
+            ),
+            0x8080808080808080u64,
+        );
+        let tz = non0.trailing_zeros();
+        let nd0 = tz.wrapping_shr(3u32);
+        if nd0 == 0u32 or nd0 > 6u32 or (builtin.math.bit_and(w, 0xFFu64) == 48u64 and nd0 > 1u32) {
+            return 0usize;
+        }
+        let shift_bits = builtin.math.bit_and(tz, 56u32);
+        let sep = builtin.math.bit_and(w.wrapping_shr(shift_bits), 0xFFu64);
+        if sep != 44u64 and sep != 93u64 {
+            return 0usize;
+        }
+        let acc: u64 = if nd0 <= 4u32 {
+            let a32 = sub0'bitvec[0..32].as(u32).wrapping_shl(32u32.wrapping_sub(shift_bits));
+            let u0 = builtin.math.bit_and(a32.wrapping_mul(2561u32).wrapping_shr(8u32), 0x00FF00FFu32);
+            u0.wrapping_mul(6553601u32).wrapping_shr(16u32).as(u64)
+        } else {
+            let a0 = sub0.wrapping_shl(64u32.wrapping_sub(shift_bits));
+            let u0 = builtin.math.bit_and(a0.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
+            let u0b = builtin.math.bit_and(u0.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
+            u0b.wrapping_mul(42949672960001u64).wrapping_shr(32u32)
+        };
+        let v: i64 = if neg {
+            0u64.wrapping_sub(acc)'bitvec.as(i64)
+        } else {
+            acc'bitvec.as(i64)
+        };
         unsafe { builtin.mem.raw_write<i64>(stack_addr.wrapping_add(count.wrapping_shl(3u32)), v); }
         count = count.wrapping_add(1usize);
-        p = np;
-        if p >= e {
-            return 0usize;
-        }
-        let sep = unsafe { builtin.mem.raw_read<u8>(p) };
-        if sep == 44u8 {
-            p = p.wrapping_add(1usize);
-            continue;
-        }
-        if sep == 93u8 {
+        p = p.wrapping_add(nd0.as(usize)).wrapping_add(if neg { 2usize } else { 1usize });
+        if sep == 93u64 {
             var exact = Vec<i64, .A = A, .allocator = alloc>.with_capacity(count) match {
                 vec! => vec,
                 error _ => {
@@ -1365,9 +1497,165 @@ where
                 },
             };
             unsafe {
-                builtin.mem.copy_bytes_nonoverlapping(exact.ref.as_addr(), stack_addr, count.wrapping_shl(3u32));
+                simd.bytes.copy_bytes_short_64(exact.ref.as_addr(), stack_addr, count.wrapping_shl(3u32));
                 exact.ref.set_len(count);
                 builtin.mem.raw_write<Vec<i64, .A = A, .allocator = alloc>>(out_addr, exact);
+            }
+            return p;
+        }
+    }
+    0usize
+}
+
+fn try_decode_vec_u64_inline_alloc(p0: usize, e: usize, out_addr: usize) -> usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if e.wrapping_sub(p0) < 72usize or unsafe { builtin.mem.raw_read<u8>(p0) } != 91u8 {
+        return 0usize;
+    }
+    let base = p0.wrapping_add(1usize);
+    inline if simd.x86.has_avx512bw() {
+        var m_delim: u64 = 0u64;
+        var m_minus: u64 = 0u64;
+        let scan = unsafe { simd.bytes.scan_int_array_64(base, m_delim.ref, m_minus.ref) };
+        if scan == 0u64 or m_minus != 0u64 {
+            return 0usize;
+        }
+        if scan == 0x8000000000000000u64 {
+            unsafe { builtin.mem.raw_write<Vec<u64, .A = A, .allocator = alloc>>(out_addr, Vec<u64, .A = A, .allocator = alloc>.new()); }
+            return base.wrapping_add(1usize);
+        }
+        let end_off = builtin.math.bit_and(scan, 63u64)'bitvec[0..32].as(u32).as(usize);
+        let count = builtin.math.count_ones(m_delim)'bitvec[0..32].as(u32).as(usize);
+        var exact = Vec<u64, .A = A, .allocator = alloc>.with_capacity(count) match {
+            vec! => vec,
+            error _ => {
+                inline if Id<alloc> == Id<DefaultAllocator.default> {
+                    builtin.control.runtime_abort()
+                } else {
+                    return 0usize;
+                }
+            },
+        };
+        var dst = exact.ref.as_addr();
+        var rem = m_delim;
+        var start: usize = 0usize;
+        if builtin.math.bit_and(scan, 256u64) != 0u64 {
+            while rem != 0u64 {
+                let delim: usize = inline if simd.x86.has_bmi1() {
+                    unsafe { simd.x86.tzcnt64(rem)'bitvec[0..32].as(u32).as(usize) }
+                } else {
+                    rem.trailing_zeros().as(usize)
+                };
+                rem = inline if simd.x86.has_bmi1() {
+                    unsafe { simd.x86.blsr64(rem) }
+                } else {
+                    builtin.math.bit_and(rem, rem.wrapping_sub(1u64))
+                };
+                let nd = delim.wrapping_sub(start)'bitvec[0..32].as(u32);
+                let w32 = unsafe { builtin.mem.raw_read_unaligned<u32>(base.wrapping_add(start)) };
+                let sub32 = builtin.math.bit_xor(w32, 0x30303030u32).wrapping_shl(32u32.wrapping_sub(nd.wrapping_shl(3u32)));
+                let u0 = builtin.math.bit_and(sub32.wrapping_mul(2561u32).wrapping_shr(8u32), 0x00FF00FFu32);
+                let acc = u0.wrapping_mul(6553601u32).wrapping_shr(16u32).as(u64);
+                unsafe { builtin.mem.raw_write<u64>(dst, acc); }
+                dst = dst.wrapping_add(8usize);
+                start = delim.wrapping_add(1usize);
+            }
+        } else {
+            while rem != 0u64 {
+                let delim: usize = inline if simd.x86.has_bmi1() {
+                    unsafe { simd.x86.tzcnt64(rem)'bitvec[0..32].as(u32).as(usize) }
+                } else {
+                    rem.trailing_zeros().as(usize)
+                };
+                rem = inline if simd.x86.has_bmi1() {
+                    unsafe { simd.x86.blsr64(rem) }
+                } else {
+                    builtin.math.bit_and(rem, rem.wrapping_sub(1u64))
+                };
+                let nd = delim.wrapping_sub(start)'bitvec[0..32].as(u32);
+                let w64 = unsafe { builtin.mem.raw_read_unaligned<u64>(base.wrapping_add(start)) };
+                let sub64 = builtin.math.bit_xor(w64, 0x3030303030303030u64).wrapping_shl(64u32.wrapping_sub(nd.wrapping_shl(3u32)));
+                let u0 = builtin.math.bit_and(sub64.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
+                let u1 = builtin.math.bit_and(u0.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
+                let acc = u1.wrapping_mul(42949672960001u64).wrapping_shr(32u32);
+                unsafe { builtin.mem.raw_write<u64>(dst, acc); }
+                dst = dst.wrapping_add(8usize);
+                start = delim.wrapping_add(1usize);
+            }
+        }
+        unsafe {
+            exact.ref.set_len(count);
+            builtin.mem.raw_write<Vec<u64, .A = A, .allocator = alloc>>(out_addr, exact);
+        }
+        return base.wrapping_add(end_off).wrapping_add(1usize);
+    }
+    0usize
+}
+
+fn try_decode_vec_f64_inline_alloc(p0: usize, e: usize, out_addr: usize) -> usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if p0 >= e or unsafe { builtin.mem.raw_read<u8>(p0) } != 91u8 {
+        return 0usize;
+    }
+    var p = p0.wrapping_add(1usize);
+    if p >= e {
+        return 0usize;
+    }
+    if unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+        unsafe { builtin.mem.raw_write<Vec<f64, .A = A, .allocator = alloc>>(out_addr, Vec<f64, .A = A, .allocator = alloc>.new()); }
+        return p.wrapping_add(1usize);
+    }
+    var stack_buf = unsafe { builtin.mem.MaybeUninit<Array<f64, 16>>.uninit() };
+    let stack_addr = unsafe { builtin.mem.ptr_addr<Array<f64, 16>>(stack_buf.ref.as_mut_ptr()) };
+    var count: usize = 0usize;
+    while count < 16usize {
+        var v: f64 = 0.0;
+        let np = unsafe { parse_f64_fast_inline(p, e, v.ref) };
+        if np == 0usize {
+            return 0usize;
+        }
+        unsafe { builtin.mem.raw_write<f64>(stack_addr.wrapping_add(count.wrapping_shl(3u32)), v); }
+        count = count.wrapping_add(1usize);
+        p = np;
+        if p >= e {
+            return 0usize;
+        }
+        let sep = unsafe { builtin.mem.raw_read<u8>(p) };
+        if sep == 44u8 {
+            p = p.wrapping_add(1usize);
+            continue;
+        }
+        if sep == 93u8 {
+            var exact = Vec<f64, .A = A, .allocator = alloc>.with_capacity(count) match {
+                vec! => vec,
+                error _ => {
+                    inline if Id<alloc> == Id<DefaultAllocator.default> {
+                        builtin.control.runtime_abort()
+                    } else {
+                        return 0usize;
+                    }
+                },
+            };
+            let dst = exact.ref.as_addr();
+            var ci: usize = 0usize;
+            while ci < count {
+                let off = ci.wrapping_shl(3u32);
+                unsafe {
+                    builtin.mem.raw_write<f64>(dst.wrapping_add(off), builtin.mem.raw_read<f64>(stack_addr.wrapping_add(off)));
+                }
+                ci = ci.wrapping_add(1usize);
+            }
+            unsafe {
+                exact.ref.set_len(count);
+                builtin.mem.raw_write<Vec<f64, .A = A, .allocator = alloc>>(out_addr, exact);
             }
             return p.wrapping_add(1usize);
         }
@@ -1385,6 +1673,12 @@ where
 {
     inline if Type.predicates.eq(T, i64) {
         return try_decode_vec_i64_inline_alloc<A, alloc>(p0, e, out_addr);
+    }
+    inline if Type.predicates.eq(T, u64) {
+        return try_decode_vec_u64_inline_alloc<A, alloc>(p0, e, out_addr);
+    }
+    inline if Type.predicates.eq(T, f64) {
+        return try_decode_vec_f64_inline_alloc<A, alloc>(p0, e, out_addr);
     }
     0usize
 }

@@ -115,6 +115,7 @@ pub mod x86 {
 pub mod bytes {
     pub use bytes_impl.{
         classify_json_64,
+        copy_bytes_short_64,
         copy_json_clean_prefix,
         copy_until_json_escape,
         count_json_structure,
@@ -124,6 +125,7 @@ pub mod bytes {
         find_json_escape_mask_32,
         find_json_escape_mask_64,
         prefix_xor,
+        scan_int_array_64,
         simd_lane_bytes,
         skip_json_ws,
         validate_utf8,
@@ -152,6 +154,7 @@ pub use vec.{
 };
 pub use bytes_impl.{
     classify_json_64,
+    copy_bytes_short_64,
     copy_json_clean_prefix,
     copy_until_json_escape,
     count_json_structure,
@@ -161,6 +164,7 @@ pub use bytes_impl.{
     find_json_escape_mask_32,
     find_json_escape_mask_64,
     prefix_xor,
+    scan_int_array_64,
     simd_lane_bytes,
     skip_json_ws,
     validate_utf8,

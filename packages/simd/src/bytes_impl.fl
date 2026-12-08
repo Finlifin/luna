@@ -1181,3 +1181,203 @@ pub unsafe fn count_json_structure(addr: usize, len: usize) -> Tuple<usize, usiz
     let max_nodes = 1usize + max_obj_entries + max_arr_items;
     (max_nodes, max_obj_entries, max_arr_items, str_bytes)
 }
+
+-- ============================================================================
+-- Exact In-Bounds Short Copy (<= 64 bytes, zero `memcpy@plt` call overhead)
+-- ============================================================================
+
+-- Copies `len` bytes from `src` to `dst` using overlapping SIMD/register
+-- loads and stores strictly within `[0..len)` (never reads or writes out of
+-- bounds). For `len > 64`, delegates to `copy_bytes_nonoverlapping`.
+pub unsafe fn copy_bytes_short_64(dst: usize, src: usize, len: usize) {
+    if len == 0usize {
+        return;
+    }
+    if len > 64usize {
+        raw_mem.copy_bytes_nonoverlapping(dst, src, len);
+        return;
+    }
+    if len >= 32usize {
+        let tail = len.wrapping_sub(32usize);
+        inline when {
+            x86.has_avx2() => {
+                let v0 = X86.avx2.loadu_256'intrinsic(src).as(Array<u8, 32>);
+                let v1 = X86.avx2.loadu_256'intrinsic(src.wrapping_add(tail)).as(Array<u8, 32>);
+                let _ = X86.avx2.storeu_256'intrinsic(dst, v0);
+                let _ = X86.avx2.storeu_256'intrinsic(dst.wrapping_add(tail), v1);
+            },
+            x86.has_sse2() => {
+                let a0 = X86.sse2.loadu_128'intrinsic(src).as(Array<u8, 16>);
+                let a1 = X86.sse2.loadu_128'intrinsic(src.wrapping_add(16usize)).as(Array<u8, 16>);
+                let b0 = X86.sse2.loadu_128'intrinsic(src.wrapping_add(tail)).as(Array<u8, 16>);
+                let b1 = X86.sse2.loadu_128'intrinsic(src.wrapping_add(tail.wrapping_add(16usize))).as(Array<u8, 16>);
+                let _ = X86.sse2.storeu_128'intrinsic(dst, a0);
+                let _ = X86.sse2.storeu_128'intrinsic(dst.wrapping_add(16usize), a1);
+                let _ = X86.sse2.storeu_128'intrinsic(dst.wrapping_add(tail), b0);
+                let _ = X86.sse2.storeu_128'intrinsic(dst.wrapping_add(tail.wrapping_add(16usize)), b1);
+            },
+            else => {
+                raw_mem.copy_bytes_nonoverlapping(dst, src, len);
+            },
+        }
+        return;
+    }
+    if len >= 16usize {
+        let tail = len.wrapping_sub(16usize);
+        inline if x86.has_sse2() {
+            let v0 = X86.sse2.loadu_128'intrinsic(src).as(Array<u8, 16>);
+            let v1 = X86.sse2.loadu_128'intrinsic(src.wrapping_add(tail)).as(Array<u8, 16>);
+            let _ = X86.sse2.storeu_128'intrinsic(dst, v0);
+            let _ = X86.sse2.storeu_128'intrinsic(dst.wrapping_add(tail), v1);
+        } else {
+            let a0 = raw_mem.raw_read_unaligned<u64>(src);
+            let a1 = raw_mem.raw_read_unaligned<u64>(src.wrapping_add(8usize));
+            let b0 = raw_mem.raw_read_unaligned<u64>(src.wrapping_add(tail));
+            let b1 = raw_mem.raw_read_unaligned<u64>(src.wrapping_add(tail.wrapping_add(8usize)));
+            raw_mem.raw_write_unaligned<u64>(dst, a0);
+            raw_mem.raw_write_unaligned<u64>(dst.wrapping_add(8usize), a1);
+            raw_mem.raw_write_unaligned<u64>(dst.wrapping_add(tail), b0);
+            raw_mem.raw_write_unaligned<u64>(dst.wrapping_add(tail.wrapping_add(8usize)), b1);
+        }
+        return;
+    }
+    if len >= 8usize {
+        let tail = len.wrapping_sub(8usize);
+        let a0 = raw_mem.raw_read_unaligned<u64>(src);
+        let a1 = raw_mem.raw_read_unaligned<u64>(src.wrapping_add(tail));
+        raw_mem.raw_write_unaligned<u64>(dst, a0);
+        raw_mem.raw_write_unaligned<u64>(dst.wrapping_add(tail), a1);
+        return;
+    }
+    if len >= 4usize {
+        let tail = len.wrapping_sub(4usize);
+        let a0 = raw_mem.raw_read_unaligned<u32>(src);
+        let a1 = raw_mem.raw_read_unaligned<u32>(src.wrapping_add(tail));
+        raw_mem.raw_write_unaligned<u32>(dst, a0);
+        raw_mem.raw_write_unaligned<u32>(dst.wrapping_add(tail), a1);
+        return;
+    }
+    if len >= 2usize {
+        let tail = len.wrapping_sub(2usize);
+        let a0 = raw_mem.raw_read_unaligned<u16>(src);
+        let a1 = raw_mem.raw_read_unaligned<u16>(src.wrapping_add(tail));
+        raw_mem.raw_write_unaligned<u16>(dst, a0);
+        raw_mem.raw_write_unaligned<u16>(dst.wrapping_add(tail), a1);
+        return;
+    }
+    raw_mem.raw_write<u8>(dst, raw_mem.raw_read<u8>(src));
+}
+
+-- ============================================================================
+-- AVX-512 Whole-Array Integer Scanner (`scan_int_array_64`)
+-- ============================================================================
+
+-- Scans up to 64 bytes immediately following `[` for a compact JSON array of
+-- 1..8-digit integers (`-?[0-9]{1,8}` separated by `,`, terminated by `]`).
+-- Performs full RFC 8259 syntax validation (no empty elements, no trailing
+-- comma, no leading zeros like `00`/`01`/`-01`, no stray `-`, no whitespace
+-- or decimals) in branchless AVX-512 bitmasks.
+--
+-- Returns:
+-- - `0u64` if `]` is not found in 64 bytes, AVX-512BW is unavailable, or any
+--   element needs the general streaming parser (>8 digits, whitespace, error).
+-- - `0x8000_0000_0000_0000u64` if the array is empty (`]`).
+-- - Otherwise `end_off | (all_le4 << 8)` where `end_off` is in `1..63` and
+--   writes `out_delim.*` (bitmask of `,` and `]`) and `out_minus.*` (bitmask
+--   of `-` signs inside `[0..end_off)`).
+pub unsafe fn scan_int_array_64(addr: usize, out_delim: *u64, out_minus: *u64) -> u64 {
+    inline if x86.has_avx512bw() {
+        let v = X86.avx512.loadu_512'intrinsic(addr).as(Array<u8, 64>);
+        let m_rbrack = X86.avx512.vpcmpeqb_mask'intrinsic(
+            v,
+            X86.avx512.splat_epi8'intrinsic(0x5Du8).as(Array<u8, 64>),
+        ).as(u64);
+        if m_rbrack == 0u64 {
+            return 0u64;
+        }
+        let end_off_u64: u64 = inline if x86.has_bmi1() {
+            X86.bmi1.tzcnt64'intrinsic(m_rbrack).as(u64)
+        } else {
+            m_rbrack.trailing_zeros().as(u64)
+        };
+        if end_off_u64 == 0u64 {
+            return 0x8000000000000000u64;
+        }
+        let end_shift = end_off_u64'bitvec[0..32].as(u32);
+        let end_bit = 1u64.wrapping_shl(end_shift);
+        let in_mask = end_bit.wrapping_sub(1u64);
+        let v_sub0 = X86.avx512.vpsubb'intrinsic(
+            v,
+            X86.avx512.splat_epi8'intrinsic(0x30u8).as(Array<u8, 64>),
+        ).as(Array<u8, 64>);
+        let m_digit = math.bit_and(
+            X86.avx512.vpcmpltu8_mask'intrinsic(
+                v_sub0,
+                X86.avx512.splat_epi8'intrinsic(10u8).as(Array<u8, 64>),
+            ).as(u64),
+            in_mask,
+        );
+        let m_comma = math.bit_and(
+            X86.avx512.vpcmpeqb_mask'intrinsic(
+                v,
+                X86.avx512.splat_epi8'intrinsic(0x2Cu8).as(Array<u8, 64>),
+            ).as(u64),
+            in_mask,
+        );
+        let m_minus = math.bit_and(
+            X86.avx512.vpcmpeqb_mask'intrinsic(
+                v,
+                X86.avx512.splat_epi8'intrinsic(0x2Du8).as(Array<u8, 64>),
+            ).as(u64),
+            in_mask,
+        );
+        let m_zero = math.bit_and(
+            X86.avx512.vpcmpeqb_mask'intrinsic(
+                v,
+                X86.avx512.splat_epi8'intrinsic(0x30u8).as(Array<u8, 64>),
+            ).as(u64),
+            in_mask,
+        );
+
+        let m_delim = math.bit_or(m_comma, end_bit);
+        let m_elem_start = math.bit_or(m_comma.wrapping_shl(1u32), 1u64);
+        let not_elem_start = (not m_elem_start'bitvec).as(u64);
+        let not_digit = (not m_digit'bitvec).as(u64);
+        let not_minus = (not m_minus'bitvec).as(u64);
+        let m_num_start = math.bit_or(
+            math.bit_and(m_elem_start, not_minus),
+            m_minus.wrapping_shl(1u32),
+        );
+
+        let d2 = math.bit_and(m_digit, m_digit.wrapping_shr(1u32));
+        let d4 = math.bit_and(d2, d2.wrapping_shr(2u32));
+        let d8 = math.bit_and(d4, d4.wrapping_shr(4u32));
+
+        let bad_chars = math.bit_xor(math.bit_or(math.bit_or(m_digit, m_comma), m_minus), in_mask);
+        let bad_empty = math.bit_and(m_delim, m_elem_start);
+        let bad_minus_pos = math.bit_and(m_minus, not_elem_start);
+        let bad_minus_next = math.bit_and(m_minus.wrapping_shl(1u32), not_digit);
+        let bad_lead_zero = math.bit_and(math.bit_and(m_num_start, m_zero).wrapping_shl(1u32), m_digit);
+        let bad_len9 = math.bit_and(d8, d8.wrapping_shr(1u32));
+
+        let bad = math.bit_or(
+            math.bit_or(math.bit_or(bad_chars, bad_empty), math.bit_or(bad_minus_pos, bad_minus_next)),
+            math.bit_or(bad_lead_zero, bad_len9),
+        );
+        if bad != 0u64 {
+            return 0u64;
+        }
+        out_delim.* = m_delim;
+        out_minus.* = m_minus;
+        let all_le4_bit: u64 = if math.bit_and(d4, d4.wrapping_shr(1u32)) == 0u64 {
+            256u64
+        } else {
+            0u64
+        };
+        return math.bit_or(end_off_u64, all_le4_bit);
+    }
+    let _ = addr;
+    let _ = out_delim;
+    let _ = out_minus;
+    0u64
+}
