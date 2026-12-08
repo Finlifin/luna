@@ -421,6 +421,8 @@ struct Builder<'a, 'e> {
     generated_functions: BTreeMap<Id, n::Function>,
     recursive_factories: BTreeMap<OrderedInstanceKey, recursive_factories::Selection>,
     invocation_snapshot: Option<staged::Snapshot>,
+    staged_memo: staged::StagedMemoCache,
+    snapshot_preseed: Option<staged::OwnedSnapshotPreseed>,
     types: BTreeSet<OrderedTerm>,
     // Definition-side views may retain abstract projections. Never feed this
     // cache into strict normalization or publish it as completed IIR evidence.
@@ -883,6 +885,7 @@ struct IncrementalIir<'a> {
     generated_functions: BTreeMap<Id, n::Function>,
     recursive_factories: BTreeMap<OrderedInstanceKey, recursive_factories::Selection>,
     invocation_snapshot: Option<staged::Snapshot>,
+    staged_memo: staged::StagedMemoCache,
     types: BTreeSet<OrderedTerm>,
     staging_views: HashMap<Term, Term>,
     interfaces: BTreeMap<OrderedInterfaceSubject, usize>,
@@ -1353,6 +1356,8 @@ impl<'a> InstantiationSession<'a> {
         budget: &mut Budget,
         expansion: &dyn Expansion,
     ) -> Result<iir::Package, String> {
+        let mat_timings = staged::mat_timings_enabled();
+        let t_extend_start = mat_timings.then(std::time::Instant::now);
         let prior = self.incremental.take();
         let mut construction_budget = *budget;
         budget.steps = 0;
@@ -1364,6 +1369,7 @@ impl<'a> InstantiationSession<'a> {
             .ok_or("IIR phase evidence access budget exhausted")?;
         let mut runtime_bindings = runtime_bindings;
         runtime_bindings.extend(package.runtime_domains.keys().copied());
+        let t_phase = mat_timings.then(std::time::Instant::now);
         self.check_reachable_phase(
             package,
             roots,
@@ -1371,6 +1377,7 @@ impl<'a> InstantiationSession<'a> {
             &runtime_bindings,
             &mut construction_budget.steps,
         )?;
+        let phase_ms = t_phase.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
         construction_budget.steps = construction_budget
             .steps
             .checked_sub(runtime_bindings.len())
@@ -1402,6 +1409,8 @@ impl<'a> InstantiationSession<'a> {
                     generated_functions: prev.generated_functions,
                     recursive_factories: prev.recursive_factories,
                     invocation_snapshot: prev.invocation_snapshot,
+                    staged_memo: prev.staged_memo,
+                    snapshot_preseed: None,
                     types: prev.types,
                     staging_views: prev.staging_views,
                     interfaces: prev.interfaces,
@@ -1454,6 +1463,14 @@ impl<'a> InstantiationSession<'a> {
                     .filter(|effect| effect.inline && effect.abi == nir::effects::Abi::Direct)
                     .map(|effect| effect.declaration)
                     .collect();
+                let snapshot_preseed = (self.phase_checked && !self.checked_declarations.is_empty())
+                    .then(|| staged::OwnedSnapshotPreseed {
+                        declarations: self.checked_declarations.clone(),
+                        implementations: self.checked_implementations.clone(),
+                        runtime_ids: self.checked_runtime_ids.clone(),
+                        primitives: self.checked_primitives.clone(),
+                        structural: self.checked_structural,
+                    });
                 let builder = Builder {
                     expansion: Some(expansion),
                     quote_cursor: package.quote_identity_cursor,
@@ -1471,6 +1488,8 @@ impl<'a> InstantiationSession<'a> {
                     generated_functions: BTreeMap::new(),
                     recursive_factories: BTreeMap::new(),
                     invocation_snapshot: None,
+                    staged_memo: staged::StagedMemoCache::default(),
+                    snapshot_preseed,
                     types: BTreeSet::new(),
                     staging_views: HashMap::new(),
                     interfaces: BTreeMap::new(),
@@ -1538,7 +1557,10 @@ impl<'a> InstantiationSession<'a> {
                     .push_back(Task::Static(static_def.declaration));
             }
         }
+        let t_drain = mat_timings.then(std::time::Instant::now);
         drain_queue(&mut builder)?;
+        let drain_ms = t_drain.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+        let t_post = mat_timings.then(std::time::Instant::now);
 
         let mut publication_fuel = builder.fuel;
         let mut functions = builder.instances.take().unwrap_or_default();
@@ -1669,6 +1691,7 @@ impl<'a> InstantiationSession<'a> {
             generated_functions: builder.generated_functions,
             recursive_factories: builder.recursive_factories,
             invocation_snapshot: builder.invocation_snapshot,
+            staged_memo: builder.staged_memo,
             types: builder.types,
             staging_views: builder.staging_views,
             interfaces: builder.interfaces,
@@ -1691,6 +1714,16 @@ impl<'a> InstantiationSession<'a> {
             type_cores: builder.type_cores,
             validated_counts: current_counts,
         });
+        if let Some(t_start) = t_extend_start {
+            let total_ms = t_start.elapsed().as_secs_f64() * 1e3;
+            let post_ms = t_post.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1e3);
+            eprintln!(
+                "[mat:extend] cold={is_cold} total={total_ms:.1}ms phase={phase_ms:.1}ms drain={drain_ms:.1}ms post={post_ms:.1}ms fns={} (+{})",
+                output.functions.len(),
+                output.functions.len().saturating_sub(prev_fn_len),
+            );
+            staged::MAT_STATS.dump_and_reset(if is_cold { "cold" } else { "incr" });
+        }
         budget.steps = publication_fuel;
         Ok(output)
     }
@@ -1886,6 +1919,8 @@ fn build_metered(
         generated_functions: BTreeMap::new(),
         recursive_factories: BTreeMap::new(),
         invocation_snapshot: None,
+        staged_memo: staged::StagedMemoCache::default(),
+        snapshot_preseed: None,
         types: BTreeSet::new(),
         staging_views: HashMap::new(),
         interfaces: BTreeMap::new(),
@@ -3510,7 +3545,11 @@ impl Builder<'_, '_> {
                 &mut self.fuel,
             )?;
             if matches!(expr.kind, K::ComptimeValue(_)) {
-                *expr = self.invoke_staged_input(expr)?;
+                *expr = if let Some(fast) = self.try_fast_freeze_comptime_value(expr)? {
+                    fast
+                } else {
+                    self.invoke_staged_input(expr)?
+                };
             }
             if let K::Call {
                 callee, arguments, ..
@@ -3602,7 +3641,11 @@ impl Builder<'_, '_> {
                 // Selection can expose a completed captured input after the
                 // visitor has already handled the original node's kind.
                 if matches!(expr.kind, K::ComptimeValue(_)) {
-                    *expr = self.invoke_staged_input(expr)?;
+                    *expr = if let Some(fast) = self.try_fast_freeze_comptime_value(expr)? {
+                        fast
+                    } else {
+                        self.invoke_staged_input(expr)?
+                    };
                 }
             }
             *fuel = self.fuel;
@@ -5414,7 +5457,15 @@ impl Builder<'_, '_> {
                 .normalized_type(ty, self.budget, &mut self.fuel)
                 .map_err(Into::into);
         }
-        let mut host = staged::type_initializer_host(self.expansion, &mut self.invocation_snapshot);
+        let preseed = self
+            .snapshot_preseed
+            .as_ref()
+            .map(staged::OwnedSnapshotPreseed::as_ref);
+        let mut host = staged::type_initializer_host(
+            self.expansion,
+            &mut self.invocation_snapshot,
+            preseed,
+        );
         self.world
             .normalized_type_with_host(ty, self.budget, &mut self.fuel, Some(&mut host))
             .map_err(Into::into)
@@ -5440,8 +5491,15 @@ impl Builder<'_, '_> {
         };
         let world = self.world.capabilities();
         let view = if self.instances.is_some() {
-            let mut host =
-                staged::type_initializer_host(self.expansion, &mut self.invocation_snapshot);
+            let preseed = self
+                .snapshot_preseed
+                .as_ref()
+                .map(staged::OwnedSnapshotPreseed::as_ref);
+            let mut host = staged::type_initializer_host(
+                self.expansion,
+                &mut self.invocation_snapshot,
+                preseed,
+            );
             self.world
                 .scoped_type_with_host(term, &mut budget, &mut self.staging_views, &mut host)
         } else {

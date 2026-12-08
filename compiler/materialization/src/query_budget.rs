@@ -57,6 +57,8 @@ mod tests {
             generated_functions: BTreeMap::new(),
             recursive_factories: BTreeMap::new(),
             invocation_snapshot: None,
+            staged_memo: staged::StagedMemoCache::default(),
+            snapshot_preseed: None,
             types: BTreeSet::new(),
             staging_views: HashMap::new(),
             interfaces: BTreeMap::new(),

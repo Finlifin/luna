@@ -137,3 +137,83 @@ fn borrowed_capture_meters_unrelated_declarations_without_penalizing_shared_owne
     let retained = Snapshot::capture(DeclarationSource::Snapshot(&owner), &mut 1).unwrap();
     assert!(Arc::ptr_eq(owner.package(), retained.source.package()));
 }
+
+#[test]
+fn staged_memo_canonicalizes_alpha_locals_and_source_ranges() {
+    let boolean = Term::Primitive(nir::Primitive::Bool);
+    let void = Term::Primitive(nir::Primitive::Void);
+    let make_block = |owner: u32, index: u32, start: u32| {
+        let local = n::LocalId { owner, index };
+        n::Expr {
+            source: n::SourceRange {
+                start,
+                end: start + 10,
+            },
+            ty: boolean.clone(),
+            kind: K::Block {
+                statements: vec![n::Expr {
+                    source: n::SourceRange {
+                        start: start + 1,
+                        end: start + 5,
+                    },
+                    ty: void.clone(),
+                    kind: K::Let {
+                        binding: local,
+                        value: Box::new(n::Expr {
+                            source: n::SourceRange {
+                                start: start + 2,
+                                end: start + 4,
+                            },
+                            ty: boolean.clone(),
+                            kind: K::Literal(n::Literal::Bool(true)),
+                        }),
+                    },
+                }],
+                result: Some(Box::new(n::Expr {
+                    source: n::SourceRange {
+                        start: start + 6,
+                        end: start + 9,
+                    },
+                    ty: boolean.clone(),
+                    kind: K::Local(local),
+                })),
+            },
+        }
+    };
+
+    let a = make_block(1, 42, 100);
+    let b = make_block(9, 7, 500);
+    let key_a = canonicalize_expr_for_memo(&a).expect("closed block should canonicalize");
+    let key_b = canonicalize_expr_for_memo(&b).expect("alpha-equivalent block should canonicalize");
+    assert_eq!(key_a, key_b);
+
+    // Free local must never be memoized.
+    let free_local = n::Expr {
+        source: n::SourceRange { start: 0, end: 1 },
+        ty: boolean.clone(),
+        kind: K::Local(n::LocalId { owner: 1, index: 0 }),
+    };
+    assert!(canonicalize_expr_for_memo(&free_local).is_none());
+
+    // Source restamping updates root and child nodes.
+    let mut stamped = n::Expr {
+        source: n::SourceRange { start: 1, end: 2 },
+        ty: Term::Optional(Box::new(boolean.clone())),
+        kind: K::OptionalPresent(Box::new(n::Expr {
+            source: n::SourceRange { start: 3, end: 4 },
+            ty: boolean,
+            kind: K::Literal(n::Literal::Bool(false)),
+        })),
+    };
+    let target = n::SourceRange {
+        start: 77,
+        end: 88,
+    };
+    restamp_expr_source(&mut stamped, target);
+    assert_eq!(stamped.source, target);
+    if let K::OptionalPresent(inner) = &stamped.kind {
+        assert_eq!(inner.source, target);
+    } else {
+        panic!("expected OptionalPresent");
+    }
+}
