@@ -1,4 +1,5 @@
 use attrs.compilation.inline_always;
+use builtin.math;
 
 {-
     SWAR (SIMD Within A Register) 64-bit byte-lane helpers and comptime
@@ -24,7 +25,7 @@ pub pure fn has_zero_byte(w: u64) -> u64 {
 {- Returns high bit set in every byte lane of `w` that equals `needle`. -}
 ^inline_always
 pub pure fn has_byte(w: u64, needle: u8) -> u64 {
-    has_zero_byte(builtin.math.bit_xor(w, splat_u8_u64(needle)))
+    has_zero_byte(math.bit_xor(w, splat_u8_u64(needle)))
 }
 
 {- Returns high bit set in every ASCII byte lane (`< 0x80`) of `w` that is `< limit` (where `limit <= 0x80`). -}

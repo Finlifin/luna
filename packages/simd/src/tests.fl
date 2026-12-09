@@ -8,21 +8,26 @@
 -}
 use builtin.math;
 use builtin.mem as raw_mem;
-use bytes_impl as bytes;
-use mask.Mask;
 use std.prelude.*;
-use x86_impl as x86;
-use vec.{
+use std.simd;
+use std.simd.bytes;
+use std.simd.x86;
+use std.simd.{
+    Mask,
+    NativeMask,
+    NativeSimd,
     Simd,
+    f32x4,
     f64x2,
     f64x4,
     f64x8,
+    i32x16,
     i32x4,
     i32x8,
-    i32x16,
     i8x16,
     i8x32,
     i8x64,
+    u32x4,
     u64x2,
     u64x4,
     u64x8,
@@ -573,4 +578,231 @@ test simd_validate_utf8_256_unrolled {
     buf[257usize].* = 0xE4u8;
     buf[258usize].* = 65u8;
     check(not unsafe { bytes.validate_utf8(addr, 320usize) });
+}
+
+-- ============================================================================
+-- BitVec & BitVecUtil Deriver Tests (primitives + user packed bit struct)
+-- ============================================================================
+
+^attrs.packed.bit
+struct TestPacketHeader {
+    version: BitVec<4>,
+    flags: BitVec<4>,
+    length: BitVec<8>,
+}
+
+derive Copy, Clone, Eq, BitVecUtil for TestPacketHeader;
+
+test bitvec_util_primitives_and_packed_derive {
+    -- Dependent return types from comptime Range<Integer>:
+    -- 0..32 -> u32, 32..64 -> u32, 4..8 -> u8 (and sbits -> i8), 8..24 -> u16!
+    let word: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
+    let lo32: u32 = word.bits<0..32>();
+    let hi32: u32 = word.bits<32..64>();
+    let mid16: u16 = word.bits<16..32>();
+    let nib_u: u8 = word.bits<4..8>();
+    let nib_s: i8 = word.sbits<4..8>();
+    check(lo32 == 0xCAFE_BABEu32);
+    check(hi32 == 0xDEAD_BEEFu32);
+    check(mid16 == 0xCAFEu16);
+    check(nib_u == 0xBu8);
+    check(nib_s == -5i8);
+
+    -- Comptime low_bits<N> / high_bits<N> / immutable with_bits<lo..hi>
+    let low12: u16 = word.low_bits<12>();
+    let hi8: u8 = word.high_bits<8>();
+    check(low12 == 0xABEu16);
+    check(hi8 == 0xDEu8);
+    let patched = word.with_bits<16..32>(0x1234u16);
+    check(patched == 0xDEAD_BEEF_1234_BABEu64);
+
+    -- Single-bit queries & mutations
+    var m: u32 = 0u32;
+    m.set_bit(3usize);
+    m.set_bit(17usize);
+    check(m.bit(3usize));
+    check(m.bit(17usize));
+    check(not m.bit(4usize));
+    m.toggle_bit(3usize);
+    check(not m.bit(3usize));
+    m.clear_bit(17usize);
+    check(m == 0u32);
+    m.set_bits_range<8..16>(0x5Au8);
+    check(m.bits<8..16>() == 0x5Au8);
+
+    -- Bitwise algebra, BMI idioms, and static mask constructors
+    let a: u32 = 0b1100_1010u32;
+    let b: u32 = 0b1010_0110u32;
+    check(a.bit_and(b) == 0b1000_0010u32);
+    check(a.bit_or(b) == 0b1110_1110u32);
+    check(a.bit_xor(b) == 0b0110_1100u32);
+    check(a.andnot(b) == 0b0010_0100u32);
+    check(a.lowest_set_bit() == 0b0000_0010u32);
+    check(a.clear_lowest_bit() == 0b1100_1000u32);
+    check(u32.low_mask(5usize) == 0x1Fu32);
+    check(u32.high_mask(4usize) == 0xF000_0000u32);
+    check(u32.bit_mask(10usize) == 1024u32);
+    check(a.bit_select(0x0Fu32, b) == 0b1010_1010u32);
+
+    -- Zero-allocation set-bit iteration (forward + reverse + DoubleEndedIterator)
+    let bits_val: u16 = 0b0000_1010_0001_0010u16; -- bits 1, 4, 9, 11
+    var it = bits_val.set_bits();
+    check(it.exact_len() == 4usize);
+    check(it.next() matches 1usize?);
+    check(it.next_back() matches 11usize?);
+    check(it.next() matches 4usize?);
+    check(it.next_back() matches 9usize?);
+    check(it.next() matches null);
+
+    var rev_sum: usize = 0usize;
+    for idx in bits_val.set_bits_rev() {
+        rev_sum = rev_sum + idx;
+    }
+    check(rev_sum == 25usize);
+
+    -- IEEE-754 float bitfield extraction via BitVecUtil!
+    let neg_one: f32 = -1.0f32;
+    check(neg_one.bit(31usize));              -- sign bit = 1
+    check(neg_one.bits<23..31>() == 127u8);   -- exponent = 127
+    check(neg_one.bits<0..23>() == 0u32);     -- mantissa = 0
+
+    -- Inherent BitVec<W> methods
+    let bv8: BitVec<8> = 0b1011_0100;
+    check(bv8.count_ones() == 4u32);
+    check(bv8.first_set() matches 2usize?);
+    check(bv8.last_set() matches 7usize?);
+    check(bv8.lowest_bit().to_uint() == 0b0000_0100u8);
+    check(bv8.clear_lowest().to_uint() == 0b1011_0000u8);
+    check(BitVec<8>.low_mask(3usize).to_uint() == 0b0000_0111u8);
+
+    -- Derived BitVecUtil on a user `^attrs.packed.bit` struct!
+    let hdr = TestPacketHeader {
+        version: 4,
+        flags: 0xA,
+        length: 0x5C,
+    };
+    check(hdr.bits<0..4>() == 4u8);
+    check(hdr.bits<4..8>() == 0xAu8);
+    check(hdr.bits<8..16>() == 0x5Cu8);
+    check(hdr.bit(2usize));
+    let hdr2 = hdr.with_bits<8..16>(0xFFu8);
+    check(hdr2.bits<8..16>() == 0xFFu8);
+    check(hdr2.bits<0..4>() == 4u8);
+}
+
+test std_simd_operators_space_apply_and_ergonomics {
+    -- Arithmetic & compound-assign operators + Index/IndexMut
+    var a = i32x4.from_array([10i32, 20i32, 30i32, 40i32]);
+    let b = i32x4.from_array([1i32, 2i32, 3i32, 4i32]);
+    let sum = a + b;
+    let diff = a - b;
+    let prod = a * b;
+    let quot = a / b;
+    let rem = i32x4.from_array([10i32, 11i32, 12i32, 13i32]) % i32x4.splat(3i32);
+    let neg = -b;
+    check(sum[0].* == 11i32 and sum[3].* == 44i32);
+    check(diff[1].* == 18i32 and prod[2].* == 90i32);
+    check(quot[3].* == 10i32 and rem[1].* == 2i32 and neg[2].* == -3i32);
+    a += b;
+    check(a[0].* == 11i32 and a[3].* == 44i32);
+    a[1].* = 99i32;
+    check(a[1].* == 99i32);
+
+    -- SpaceApply on Mask<N> & Simd<T, N>:
+    --   m[i], not m, v[m], v[m, fallback_vec], v[m, scalar], v[bitvec]
+    let v = u32x4.from_array([10u32, 20u32, 30u32, 40u32]);
+    let fb = u32x4.from_array([1u32, 2u32, 3u32, 4u32]);
+    let m = v.gt_splat(15u32).bit_and(v.lt_splat(35u32)); -- lanes 1, 2
+    check(not m[0] and m[1] and m[2] and not m[3]);
+    let inv_m = not m;
+    check(inv_m[0] and not inv_m[1] and inv_m[3]);
+    check(m.to_bitmask() == 0b0110u8);
+    check(Mask<4>.from_bitvec(m.to_bitvec()) == m);
+
+    let zeroed = v[m];
+    check(zeroed[0].* == 0u32 and zeroed[1].* == 20u32 and zeroed[2].* == 30u32 and zeroed[3].* == 0u32);
+    let blended = v[m, fb];
+    check(blended[0].* == 1u32 and blended[1].* == 20u32 and blended[2].* == 30u32 and blended[3].* == 4u32);
+    let s_blended = v[m, 777u32];
+    check(s_blended[0].* == 777u32 and s_blended[1].* == 20u32 and s_blended[3].* == 777u32);
+    let bv4: BitVec<4> = 0b1001;
+    let bv_masked = v[bv4];
+    check(bv_masked[0].* == 10u32 and bv_masked[1].* == 0u32 and bv_masked[3].* == 40u32);
+
+    -- Mask range/first_n/prefix_xor/set_bits
+    check(Mask<8>.first_n(3usize).to_u8() == 0b0000_0111u8);
+    check(Mask<8>.range(2usize, 5usize).to_u8() == 0b0001_1100u8);
+    check(Mask<8>.from_bits(0b0010_0010u64).prefix_xor().to_u8() == 0b0001_1110u8);
+    var mask_lane_sum: usize = 0usize;
+    for lane in m.set_bits() {
+        mask_lane_sum = mask_lane_sum + lane;
+    }
+    check(mask_lane_sum == 3usize);
+
+    -- Hardware LUT Swizzle via SpaceApply `table[indices]`
+    let hex_lut = u8x16.from_array([
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+    ]);
+    let nibbles = u8x16.from_array([
+        0u8, 10u8, 15u8, 5u8, 12u8, 9u8, 1u8, 14u8,
+        2u8, 11u8, 3u8, 13u8, 4u8, 6u8, 7u8, 8u8,
+    ]);
+    let hex_chars = hex_lut[nibbles];
+    check(hex_chars[0].* == 48u8 and hex_chars[1].* == 65u8 and hex_chars[2].* == 70u8 and hex_chars[4].* == 67u8);
+
+    -- Predicated pointer I/O + slice I/O
+    var buf: Array<u32, 6> = [100u32, 200u32, 300u32, 0u32, 0u32, 0u32];
+    let loaded = unsafe { u32x4.load_masked(buf.as_ptr(), Mask<4>.first_n(3usize), u32x4.splat(99u32)) };
+    check(loaded[0].* == 100u32 and loaded[2].* == 300u32 and loaded[3].* == 99u32);
+    let doubled = loaded + loaded;
+    unsafe { doubled.store_masked(buf.as_mut_ptr(), Mask<4>.first_n(2usize)); }
+    check(buf[0].* == 200u32 and buf[1].* == 400u32 and buf[2].* == 300u32);
+
+    -- Compress / expand / reverse / rotate / interleave / cast / reductions / fma / dot
+    let (comp, cnt) = v.compress(m, 0u32);
+    check(cnt == 2usize and comp[0].* == 20u32 and comp[1].* == 30u32 and comp[2].* == 0u32);
+    let exp = comp.expand(Mask<4>.from_bits(0b1010u64), 5u32);
+    check(exp[0].* == 5u32 and exp[1].* == 20u32 and exp[2].* == 5u32 and exp[3].* == 30u32);
+    let rev = v.reverse_lanes();
+    check(rev[0].* == 40u32 and rev[3].* == 10u32);
+    let rot = v.rotate_lanes_left(1usize);
+    check(rot[0].* == 20u32 and rot[3].* == 10u32);
+    let ilo = v.interleave_lo(fb);
+    check(ilo[0].* == 10u32 and ilo[1].* == 1u32 and ilo[2].* == 20u32 and ilo[3].* == 2u32);
+    check(v.reduce_sum() == 100u32 and v.reduce_min() == 10u32 and v.reduce_max() == 40u32);
+
+    let fa = f64x4.from_array([1.0f64, 2.0f64, 3.0f64, 4.0f64]);
+    let fb_f = f64x4.from_array([2.0f64, 3.0f64, 4.0f64, 5.0f64]);
+    let fma_r = fa.fma(fb_f, f64x4.splat(1.0f64));
+    check(fma_r[0].* == 3.0f64 and fma_r[3].* == 21.0f64);
+    check(fa.dot(fb_f) == 40.0f64);
+    let cast_f32 = v.cast<f32>();
+    check(cast_f32[0].* == 10.0f32 and cast_f32[3].* == 40.0f32);
+
+    -- Classification helpers, NativeSimd, and safe bytes slice helpers
+    let chars = u8x16.from_array([
+        48u8, 57u8, 65u8, 90u8, 97u8, 122u8, 34u8, 92u8,
+        10u8, 32u8, 44u8, 58u8, 123u8, 125u8, 200u8, 0u8,
+    ]);
+    let digits = chars.in_range(48u8, 57u8);
+    check(digits.count_ones() == 2usize and digits[0] and digits[1]);
+    let esc = chars.is_any_of3(34u8, 92u8, 10u8);
+    check(esc.count_ones() == 3usize and esc[6] and esc[7] and esc[8]);
+    check(not chars.all_ascii() and chars.is_ascii().count_ones() == 15usize);
+
+    let nat = NativeSimd<u8>.splat(42u8);
+    check(nat[0].* == 42u8);
+
+    var sample_arr: Array<u8, 20> = [
+        104u8, 101u8, 108u8, 108u8, 111u8, 44u8, 32u8, 119u8, 111u8, 114u8,
+        108u8, 100u8, 33u8, 32u8, 104u8, 101u8, 108u8, 108u8, 111u8, 33u8,
+    ];
+    let sample = sample_arr.as_slice();
+    check(bytes.count_byte_slice(sample, 108u8) == 5usize);
+    check(bytes.all_ascii_slice(sample));
+    check(bytes.validate_utf8_slice(sample));
+    check(bytes.find_byte_slice(sample, 44u8) matches 5usize?);
+    let text = "hello, world! hello!";
+    check(unsafe { bytes.find_byte_ptr(text.ptr(), text.len(), 44u8) } == 5usize);
 }

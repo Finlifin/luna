@@ -4,6 +4,7 @@
   The prelude supplies default imports to other packages.
 -}
 use numeric.{
+    bitvec as numeric_bitvec,
     builtin_methods,
     char_methods,
     comparison,
@@ -183,7 +184,20 @@ pub use primitives.{
 };
 pub use protocols.staging.{Splice, splice_auto};
 
+pub use numeric_bitvec.{
+    BitIndexIter,
+    BitVecUtil,
+    RevBitIndexIter,
+    SignedIntForWidth,
+    SignedInteger,
+    UnsignedIntForWidth,
+    UnsignedInteger,
+};
+
 pub mod deriving {
+    pub mod bitvec_util {
+        pub use ..deriving_impl.bitvec_util.by_bitvec;
+    }
     pub mod clone {
         pub use ..deriving_impl.clone.by_fields;
     }
@@ -917,6 +931,15 @@ pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
         system,
         union_view,
         write,
+    };
+    pub use numeric_bitvec.{
+        BitIndexIter,
+        BitVecUtil,
+        RevBitIndexIter,
+        SignedIntForWidth,
+        SignedInteger,
+        UnsignedIntForWidth,
+        UnsignedInteger,
     };
     pub use primitives.{
         Any,

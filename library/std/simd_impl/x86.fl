@@ -6,8 +6,7 @@
     target ISA extension is enabled (typically guarded by `inline if` on the
     `has_*` helpers below) and any memory pointers satisfy alignment/bounds.
 -}
-use std.asm.X86;
-use std.prelude.*;
+use asm_impl.x86.X86;
 
 -- Compile-time x86-64 target & feature predicates.
 pub pure comptime fn is_x86_64() -> bool {

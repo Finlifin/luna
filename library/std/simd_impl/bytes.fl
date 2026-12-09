@@ -6,11 +6,12 @@
     wrapper calls passing `Array<u8, 16/32/64>` by value) so LLVM SROA/mem2reg
     keeps every vector purely in XMM/YMM/ZMM registers with zero stack spills.
 -}
+use asm_impl.x86.X86;
 use builtin.math;
 use builtin.mem as raw_mem;
-use std.asm.X86;
-use std.prelude.*;
-use x86_impl as x86;
+use simd_impl.backend;
+use simd_impl.vec.{NativeSimd, Simd};
+use simd_impl.x86;
 
 -- Reports the active compile-time SIMD vector width in bytes:
 -- 64 for AVX-512BW, 32 for AVX2, 16 for SSE2, 1 for portable scalar.
@@ -1393,4 +1394,108 @@ pub unsafe fn scan_int_array_64(addr: usize, out_delim: *u64, out_minus: *u64) -
     let _ = out_delim;
     let _ = out_minus;
     0u64
+}
+
+-- ============================================================================
+-- Pointer-First & Safe Slice Wrappers (No Raw `usize` Address Boilerplate)
+-- ============================================================================
+
+{- Pointer-based `memchr`: scans `ptr[0..len]` for `needle`, returning offset or `len`. -}
+pub unsafe fn find_byte_ptr(ptr: *u8, len: usize, needle: u8) -> usize {
+    find_byte(raw_mem.ptr_addr<u8>(ptr), len, needle)
+}
+
+{- Safe slice `memchr`: returns index of first occurrence of `needle`, or `null`. -}
+pub fn find_byte_slice(haystack: Slice<u8>, needle: u8) -> ?usize {
+    let len = haystack.len();
+    let idx = unsafe { find_byte(haystack.as_addr(), len, needle) };
+    if idx < len { idx } else { null }
+}
+
+{- Pointer-based JSON escape scan (`< 0x20`, `'"'`, `'\\'`). -}
+pub unsafe fn find_json_escape_ptr(ptr: *u8, len: usize) -> usize {
+    find_json_escape(raw_mem.ptr_addr<u8>(ptr), len)
+}
+
+{- Safe slice JSON escape scan: returns index of first byte needing escape, or `null`. -}
+pub fn find_json_escape_slice(haystack: Slice<u8>) -> ?usize {
+    let len = haystack.len();
+    let idx = unsafe { find_json_escape(haystack.as_addr(), len) };
+    if idx < len { idx } else { null }
+}
+
+{- Safe slice UTF-8 validation powered by SIMD ASCII fast-path + full RFC 3629 checks. -}
+pub fn validate_utf8_slice(bytes: Slice<u8>) -> bool {
+    unsafe { validate_utf8(bytes.as_addr(), bytes.len()) }
+}
+
+{- Safe slice check: true if all bytes are ASCII (`< 0x80`), using native-width `NativeSimd<u8>`. -}
+pub fn all_ascii_slice(bytes: Slice<u8>) -> bool {
+    const LANES: usize = backend.native_lanes<u8>();
+    let len = bytes.len();
+    let base = bytes.as_addr();
+    var i: usize = 0usize;
+    while i + LANES <= len {
+        let chunk = unsafe { NativeSimd<u8>.load_unaligned(base + i) };
+        if not chunk.all_ascii() {
+            return false;
+        }
+        i = i + LANES;
+    }
+    while i < len {
+        if unsafe { raw_mem.raw_read<u8>(base + i) } >= 0x80u8 {
+            return false;
+        }
+        i = i + 1usize;
+    }
+    true
+}
+
+{- Safe slice byte count (`needle` occurrences) powered by `NativeSimd<u8>.eq_splat`. -}
+pub fn count_byte_slice(bytes: Slice<u8>, needle: u8) -> usize {
+    const LANES: usize = backend.native_lanes<u8>();
+    let len = bytes.len();
+    let base = bytes.as_addr();
+    let v_needle = NativeSimd<u8>.splat(needle);
+    var total: usize = 0usize;
+    var i: usize = 0usize;
+    while i + LANES <= len {
+        let chunk = unsafe { NativeSimd<u8>.load_unaligned(base + i) };
+        total = total + chunk.eq(v_needle).count_ones();
+        i = i + LANES;
+    }
+    while i < len {
+        if unsafe { raw_mem.raw_read<u8>(base + i) } == needle {
+            total = total + 1usize;
+        }
+        i = i + 1usize;
+    }
+    total
+}
+
+{- Safe SIMD-accelerated byte slice equality. -}
+pub fn eq_bytes_slice(a: Slice<u8>, b: Slice<u8>) -> bool {
+    let len = a.len();
+    if len != b.len() {
+        return false;
+    }
+    const LANES: usize = backend.native_lanes<u8>();
+    let pa = a.as_addr();
+    let pb = b.as_addr();
+    var i: usize = 0usize;
+    while i + LANES <= len {
+        let va = unsafe { NativeSimd<u8>.load_unaligned(pa + i) };
+        let vb = unsafe { NativeSimd<u8>.load_unaligned(pb + i) };
+        if not va.eq(vb).all() {
+            return false;
+        }
+        i = i + LANES;
+    }
+    while i < len {
+        if unsafe { raw_mem.raw_read<u8>(pa + i) } != unsafe { raw_mem.raw_read<u8>(pb + i) } {
+            return false;
+        }
+        i = i + 1usize;
+    }
+    true
 }
