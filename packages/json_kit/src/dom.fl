@@ -504,8 +504,8 @@ unsafe fn emit_grow_sink(sink: *JsonRawSink, p_ref: *usize, p_end_ref: *usize, n
 -- 3-instruction 100% branchless JSON escape emitter (caller guarantees >= 8B writable at `dst`, b <= 0x5C).
 ^inline_always
 unsafe fn emit_one_escape_dom(dst: usize, b: u8, esc_lut: usize) -> usize {
-    let packed = builtin.mem.raw_read<u64>(esc_lut.wrapping_add(b.as(usize).wrapping_shl(3u32)));
-    builtin.mem.raw_write_unaligned<u64>(dst, packed);
+    let packed = builtin.mem.raw_ptr<u64>(esc_lut.wrapping_add(b.as(usize).wrapping_shl(3u32))).*;
+    builtin.mem.raw_ptr<u8>(dst).write_padding<u64>(0, packed, .aligned = false);
     packed.wrapping_shr(56u32).as(usize)
 }
 
@@ -513,10 +513,13 @@ unsafe fn emit_one_escape_dom(dst: usize, b: u8, esc_lut: usize) -> usize {
 -- Fast-paths `0..8` bytes with zero length branches via unconditional 8B copy!
 ^inline_always
 unsafe fn emit_copy_span_64(dst: usize, src: usize, len: usize) {
-    builtin.mem.raw_write_unaligned<u64>(dst, builtin.mem.raw_read_unaligned<u64>(src));
+    builtin.mem.raw_ptr<u8>(dst).write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src).read_padding<u64>(0, .aligned = false), .aligned = false);
     if len > 8usize {
         if len <= 16usize {
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(8usize), builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(8usize)));
+            builtin
+                .mem
+                .raw_ptr<u8>(dst.wrapping_add(8usize))
+                .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(8usize)).read_padding<u64>(0, .aligned = false), .aligned = false);
         } else {
             inline when {
                 simd.x86.has_avx512bw() => {
@@ -526,7 +529,15 @@ unsafe fn emit_copy_span_64(dst: usize, src: usize, len: usize) {
                 else => {
                     var i: usize = 8usize;
                     while i < len {
-                        builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(i), builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(i)));
+                        builtin
+                            .mem
+                            .raw_ptr<u8>(dst.wrapping_add(i))
+                            .write_padding<
+                                u64>(
+                                0,
+                                builtin.mem.read_padding<u8, u64>(builtin.mem.raw_ptr<u8>(src.wrapping_add(i)), 0, .aligned = false),
+                                .aligned = false,
+                            );
                         i = i.wrapping_add(8usize);
                     }
                 },
@@ -556,7 +567,7 @@ unsafe fn emit_str_slow_raw(
         return false while not emit_grow_sink(sink, p_ref, p_end_ref, need);
     }
     var dp = p_ref.*;
-    builtin.mem.raw_write<u8>(dp, 34u8);
+    builtin.mem.raw_ptr<u8>(dp).* = 34u8;
     dp = dp.wrapping_add(1usize);
     let esc_lut = builtin.mem.ptr_addr<u64>(DOM_ESC_U64_LUT.as_ptr());
     var pos: usize = 0usize;
@@ -595,7 +606,7 @@ unsafe fn emit_str_slow_raw(
                         m.trailing_zeros().as(usize)
                     }
                     dp = dp.wrapping_add(first);
-                    dp = dp.wrapping_add(emit_one_escape_dom(dp, builtin.mem.raw_read<u8>(c_src.wrapping_add(first)), esc_lut));
+                    dp = dp.wrapping_add(emit_one_escape_dom(dp, builtin.mem.raw_ptr<u8>(c_src.wrapping_add(first)).*, esc_lut));
                     var cur_off = first.wrapping_add(1usize);
                     m = inline if simd.x86.has_bmi1() { X86.bmi1.blsr64'intrinsic(m).as(u64) } else { builtin.math.bit_and(m, m.wrapping_sub(1u64)) }
                     while m != 0u64 {
@@ -612,7 +623,7 @@ unsafe fn emit_str_slow_raw(
                             copy_clean_span_small(dp, c_src.wrapping_add(cur_off), span, s_rem);
                         }
                         dp = dp.wrapping_add(span);
-                        dp = dp.wrapping_add(emit_one_escape_dom(dp, builtin.mem.raw_read<u8>(c_src.wrapping_add(nxt)), esc_lut));
+                        dp = dp.wrapping_add(emit_one_escape_dom(dp, builtin.mem.raw_ptr<u8>(c_src.wrapping_add(nxt)).*, esc_lut));
                         cur_off = nxt.wrapping_add(1usize);
                         m = inline if simd.x86.has_bmi1() {
                             X86.bmi1.blsr64'intrinsic(m).as(u64)
@@ -659,7 +670,7 @@ unsafe fn emit_str_slow_raw(
                             tm.trailing_zeros().as(usize)
                         }
                         dp = dp.wrapping_add(first);
-                        dp = dp.wrapping_add(emit_one_escape_dom(dp, builtin.mem.raw_read<u8>(c_src.wrapping_add(first)), esc_lut));
+                        dp = dp.wrapping_add(emit_one_escape_dom(dp, builtin.mem.raw_ptr<u8>(c_src.wrapping_add(first)).*, esc_lut));
                         var cur_off = first.wrapping_add(1usize);
                         tm = inline if simd.x86.has_bmi1() {
                             X86.bmi1.blsr64'intrinsic(tm).as(u64)
@@ -675,7 +686,7 @@ unsafe fn emit_str_slow_raw(
                             let span = nxt.wrapping_sub(cur_off);
                             emit_clean_copy_64(dp, c_src.wrapping_add(cur_off));
                             dp = dp.wrapping_add(span);
-                            dp = dp.wrapping_add(emit_one_escape_dom(dp, builtin.mem.raw_read<u8>(c_src.wrapping_add(nxt)), esc_lut));
+                            dp = dp.wrapping_add(emit_one_escape_dom(dp, builtin.mem.raw_ptr<u8>(c_src.wrapping_add(nxt)).*, esc_lut));
                             cur_off = nxt.wrapping_add(1usize);
                             tm = inline if simd.x86.has_bmi1() {
                                 X86.bmi1.blsr64'intrinsic(tm).as(u64)
@@ -696,8 +707,8 @@ unsafe fn emit_str_slow_raw(
 
     while pos.wrapping_add(8usize) <= len {
         let c_src = src.wrapping_add(pos);
-        let w = builtin.mem.raw_read_unaligned<u64>(c_src);
-        builtin.mem.raw_write_unaligned<u64>(dp, w);
+        let w = builtin.mem.raw_ptr<u8>(c_src).read_padding<u64>(0, .aligned = false);
+        builtin.mem.raw_ptr<u8>(dp).write_padding<u64>(0, w, .aligned = false);
         let m = swar_escape_mask(w);
         if m == 0u64 {
             dp = dp.wrapping_add(8usize);
@@ -706,13 +717,13 @@ unsafe fn emit_str_slow_raw(
         }
         let off = m.trailing_zeros().as(usize).wrapping_shr(3u32);
         dp = dp.wrapping_add(off);
-        dp = dp.wrapping_add(emit_one_escape_dom(dp, builtin.mem.raw_read<u8>(c_src.wrapping_add(off)), esc_lut));
+        dp = dp.wrapping_add(emit_one_escape_dom(dp, builtin.mem.raw_ptr<u8>(c_src.wrapping_add(off)).*, esc_lut));
         pos = pos.wrapping_add(off).wrapping_add(1usize);
     }
     while pos < len {
-        let b = builtin.mem.raw_read<u8>(src.wrapping_add(pos));
+        let b = builtin.mem.raw_ptr<u8>(src.wrapping_add(pos)).*;
         if b >= 32u8 and b != 34u8 and b != 92u8 {
-            builtin.mem.raw_write<u8>(dp, b);
+            builtin.mem.raw_ptr<u8>(dp).* = b;
             dp = dp.wrapping_add(1usize);
         } else {
             dp = dp.wrapping_add(emit_one_escape_dom(dp, b, esc_lut));
@@ -720,10 +731,10 @@ unsafe fn emit_str_slow_raw(
         pos = pos.wrapping_add(1usize);
     }
     if append_colon {
-        builtin.mem.raw_write_unaligned<u16>(dp, 0x3A22u16);
+        builtin.mem.raw_ptr<u8>(dp).write_padding<u16>(0, 0x3A22u16, .aligned = false);
         p_ref.* = dp.wrapping_add(2usize);
     } else {
-        builtin.mem.raw_write<u8>(dp, 34u8);
+        builtin.mem.raw_ptr<u8>(dp).* = 34u8;
         p_ref.* = dp.wrapping_add(1usize);
     }
     true
@@ -770,25 +781,25 @@ unsafe fn emit_root_leaf_raw(node: CompactNode, ctx: *EmitCtx, sink: *JsonRawSin
     let p = p_ref.*;
     if tag == TAG_BOOL {
         if node.payload != 0u64 {
-            builtin.mem.raw_write_unaligned<u32>(p, 0x65757274u32);
+            builtin.mem.raw_ptr<u8>(p).write_padding<u32>(0, 0x65757274u32, .aligned = false);
             p_ref.* = p.wrapping_add(4usize);
         } else {
-            builtin.mem.raw_write_unaligned<u64>(p, 0x65736C6166u64);
+            builtin.mem.raw_ptr<u8>(p).write_padding<u64>(0, 0x65736C6166u64, .aligned = false);
             p_ref.* = p.wrapping_add(5usize);
         }
         return EMIT_OK;
     }
     if tag == TAG_NULL {
-        builtin.mem.raw_write_unaligned<u32>(p, 0x6C6C756Eu32);
+        builtin.mem.raw_ptr<u8>(p).write_padding<u32>(0, 0x6C6C756Eu32, .aligned = false);
         p_ref.* = p.wrapping_add(4usize);
         return EMIT_OK;
     }
     if is_tag_array(tag) {
-        builtin.mem.raw_write_unaligned<u16>(p, 0x5D5Bu16);
+        builtin.mem.raw_ptr<u8>(p).write_padding<u16>(0, 0x5D5Bu16, .aligned = false);
         p_ref.* = p.wrapping_add(2usize);
         return EMIT_OK;
     }
-    builtin.mem.raw_write_unaligned<u16>(p, 0x7D7Bu16);
+    builtin.mem.raw_ptr<u8>(p).write_padding<u16>(0, 0x7D7Bu16, .aligned = false);
     p_ref.* = p.wrapping_add(2usize);
     EMIT_OK
 }
@@ -801,10 +812,10 @@ unsafe fn pack_8digits_u64(v: u64, d100_lut: *u16) -> u64 {
     let hlo = hi4.wrapping_sub(hhi.wrapping_mul(100));
     let lhi = lo4.wrapping_mul(5243).wrapping_shr(19);
     let llo = lo4.wrapping_sub(lhi.wrapping_mul(100));
-    let d0 = d100_lut.read_padding<u16>(hhi.as(usize).wrapping_shl(1));
-    let d1 = d100_lut.read_padding<u16>(hlo.as(usize).wrapping_shl(1));
-    let d2 = d100_lut.read_padding<u16>(lhi.as(usize).wrapping_shl(1));
-    let d3 = d100_lut.read_padding<u16>(llo.as(usize).wrapping_shl(1));
+    let d0 = d100_lut.read_padding<u16>(hhi.as(usize).wrapping_shl(1), .aligned = false);
+    let d1 = d100_lut.read_padding<u16>(hlo.as(usize).wrapping_shl(1), .aligned = false);
+    let d2 = d100_lut.read_padding<u16>(lhi.as(usize).wrapping_shl(1), .aligned = false);
+    let d3 = d100_lut.read_padding<u16>(llo.as(usize).wrapping_shl(1), .aligned = false);
     (d3'bitvec ++ d2'bitvec ++ d1'bitvec ++ d0'bitvec).as(u64)
 }
 
@@ -863,8 +874,8 @@ unsafe fn emit_num_array_fast(
     var first = true;
     if first_tag == TAG_FLOAT {
         while ip < ip_end {
-            let ci = builtin.mem.raw_read<u32>(ip).as(usize);
-            let cn = builtin.mem.raw_read<CompactNode>(nodes_base.wrapping_add(ci.wrapping_shl(4u32)));
+            let ci = builtin.mem.raw_ptr<u32>(ip).*.as(usize);
+            let cn = builtin.mem.raw_ptr<CompactNode>(nodes_base.wrapping_add(ci.wrapping_shl(4u32))).*;
             if cn.tag != TAG_FLOAT {
                 break;
             }
@@ -878,7 +889,7 @@ unsafe fn emit_num_array_fast(
                 p = gp;
                 p_end = ge;
             }
-            builtin.mem.raw_write<u8>(p, 44u8);
+            builtin.mem.raw_ptr<u8>(p).* = 44u8;
             p = p.wrapping_add(if first { 0usize } else { 1usize });
             first = false;
             p = p.wrapping_add(write_f64_raw(p, f));
@@ -886,8 +897,8 @@ unsafe fn emit_num_array_fast(
         }
     } else {
         while ip < ip_end {
-            let ci = builtin.mem.raw_read<u32>(ip).as(usize);
-            let cn = builtin.mem.raw_read<CompactNode>(nodes_base.wrapping_add(ci.wrapping_shl(4u32)));
+            let ci = builtin.mem.raw_ptr<u32>(ip).*.as(usize);
+            let cn = builtin.mem.raw_ptr<CompactNode>(nodes_base.wrapping_add(ci.wrapping_shl(4u32))).*;
             if cn.tag != TAG_INT {
                 break;
             }
@@ -900,7 +911,7 @@ unsafe fn emit_num_array_fast(
                 p = gp;
                 p_end = ge;
             }
-            builtin.mem.raw_write<u8>(p, 44u8);
+            builtin.mem.raw_ptr<u8>(p).* = 44u8;
             p = p.wrapping_add(if first { 0usize } else { 1usize });
             first = false;
             p = emit_int_fast_dom(p, cn.payload, d100_lut);
@@ -908,14 +919,14 @@ unsafe fn emit_num_array_fast(
         }
     }
     if ip >= ip_end {
-        builtin.mem.raw_write<u8>(p, 93u8);
+        builtin.mem.raw_ptr<u8>(p).* = 93u8;
         p_ref.* = p.wrapping_add(1usize);
         p_end_ref.* = p_end;
         ip_ref.* = ip;
         return EMIT_OK;
     }
     if not first {
-        builtin.mem.raw_write<u8>(p, 44u8);
+        builtin.mem.raw_ptr<u8>(p).* = 44u8;
         p = p.wrapping_add(1usize);
     }
     p_ref.* = p;
@@ -952,43 +963,43 @@ unsafe fn emit_pair_array_fast(
     }
     var first = true;
     while ip < ip_end {
-        let ci = builtin.mem.raw_read<u32>(ip).as(usize);
-        let cn = builtin.mem.raw_read<CompactNode>(nodes_base.wrapping_add(ci.wrapping_shl(4u32)));
+        let ci = builtin.mem.raw_ptr<u32>(ip).*.as(usize);
+        let cn = builtin.mem.raw_ptr<CompactNode>(nodes_base.wrapping_add(ci.wrapping_shl(4u32))).*;
         if cn.tag != TAG_ARRAY or cn.aux != 2u32 {
             break;
         }
         let pip = items_base.wrapping_add(cn.payload.as(usize).wrapping_shl(2u32));
-        let pi0 = builtin.mem.raw_read<u32>(pip).as(usize);
-        let pi1 = builtin.mem.raw_read<u32>(pip.wrapping_add(4usize)).as(usize);
-        let pn0 = builtin.mem.raw_read<CompactNode>(nodes_base.wrapping_add(pi0.wrapping_shl(4u32)));
-        let pn1 = builtin.mem.raw_read<CompactNode>(nodes_base.wrapping_add(pi1.wrapping_shl(4u32)));
+        let pi0 = builtin.mem.raw_ptr<u32>(pip).*.as(usize);
+        let pi1 = builtin.mem.raw_ptr<u32>(pip.wrapping_add(4usize)).*.as(usize);
+        let pn0 = builtin.mem.raw_ptr<CompactNode>(nodes_base.wrapping_add(pi0.wrapping_shl(4u32))).*;
+        let pn1 = builtin.mem.raw_ptr<CompactNode>(nodes_base.wrapping_add(pi1.wrapping_shl(4u32))).*;
         if pn0.tag != TAG_FLOAT or pn1.tag != TAG_FLOAT {
             break;
         }
         let f0 = f64.from_bits(pn0.payload);
         let f1 = f64.from_bits(pn1.payload);
-        builtin.mem.raw_write<u8>(p, 44u8);
+        builtin.mem.raw_ptr<u8>(p).* = 44u8;
         p = p.wrapping_add(if first { 0usize } else { 1usize });
         first = false;
-        builtin.mem.raw_write<u8>(p, 91u8);
+        builtin.mem.raw_ptr<u8>(p).* = 91u8;
         p = p.wrapping_add(1usize);
         p = p.wrapping_add(write_f64_raw_schubfach(p, f0));
-        builtin.mem.raw_write<u8>(p, 44u8);
+        builtin.mem.raw_ptr<u8>(p).* = 44u8;
         p = p.wrapping_add(1usize);
         p = p.wrapping_add(write_f64_raw_schubfach(p, f1));
-        builtin.mem.raw_write<u8>(p, 93u8);
+        builtin.mem.raw_ptr<u8>(p).* = 93u8;
         p = p.wrapping_add(1usize);
         ip = ip.wrapping_add(4usize);
     }
     if ip >= ip_end {
-        builtin.mem.raw_write<u8>(p, 93u8);
+        builtin.mem.raw_ptr<u8>(p).* = 93u8;
         p_ref.* = p.wrapping_add(1usize);
         p_end_ref.* = p_end;
         ip_ref.* = ip;
         return EMIT_OK;
     }
     if not first {
-        builtin.mem.raw_write<u8>(p, 44u8);
+        builtin.mem.raw_ptr<u8>(p).* = 44u8;
         p = p.wrapping_add(1usize);
     }
     p_ref.* = p;
@@ -1011,14 +1022,35 @@ unsafe fn emit_clean_copy_64(dst: usize, src: usize) {
             X86.avx2.storeu_256'intrinsic(dst.wrapping_add(32usize), v1);
         },
         else => {
-            builtin.mem.raw_write_unaligned<u64>(dst, builtin.mem.raw_read_unaligned<u64>(src));
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(8usize), builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(8usize)));
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(16usize), builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(16usize)));
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(24usize), builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(24usize)));
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(32usize), builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(32usize)));
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(40usize), builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(40usize)));
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(48usize), builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(48usize)));
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(56usize), builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(56usize)));
+            builtin.mem.raw_ptr<u8>(dst).write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src).read_padding<u64>(0, .aligned = false), .aligned = false);
+            builtin
+                .mem
+                .raw_ptr<u8>(dst.wrapping_add(8usize))
+                .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(8usize)).read_padding<u64>(0, .aligned = false), .aligned = false);
+            builtin
+                .mem
+                .raw_ptr<u8>(dst.wrapping_add(16usize))
+                .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(16usize)).read_padding<u64>(0, .aligned = false), .aligned = false);
+            builtin
+                .mem
+                .raw_ptr<u8>(dst.wrapping_add(24usize))
+                .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(24usize)).read_padding<u64>(0, .aligned = false), .aligned = false);
+            builtin
+                .mem
+                .raw_ptr<u8>(dst.wrapping_add(32usize))
+                .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(32usize)).read_padding<u64>(0, .aligned = false), .aligned = false);
+            builtin
+                .mem
+                .raw_ptr<u8>(dst.wrapping_add(40usize))
+                .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(40usize)).read_padding<u64>(0, .aligned = false), .aligned = false);
+            builtin
+                .mem
+                .raw_ptr<u8>(dst.wrapping_add(48usize))
+                .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(48usize)).read_padding<u64>(0, .aligned = false), .aligned = false);
+            builtin
+                .mem
+                .raw_ptr<u8>(dst.wrapping_add(56usize))
+                .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(56usize)).read_padding<u64>(0, .aligned = false), .aligned = false);
         },
     }
 }
@@ -1028,13 +1060,13 @@ unsafe fn emit_clean_copy_64(dst: usize, src: usize) {
 unsafe fn emit_clean_long_str_dom(sink: *JsonRawSink, p_ref: *usize, p_end_ref: *usize, src: usize, s_len: usize, append_colon: bool) -> u8 {
     var p = p_ref.*;
     if s_len <= 64usize {
-        builtin.mem.raw_write<u8>(p, 34u8);
+        builtin.mem.raw_ptr<u8>(p).* = 34u8;
         emit_clean_copy_64(p.wrapping_add(1usize), src);
         if append_colon {
-            builtin.mem.raw_write_unaligned<u16>(p.wrapping_add(1usize).wrapping_add(s_len), 0x3A22u16);
+            builtin.mem.raw_ptr<u8>(p.wrapping_add(1usize).wrapping_add(s_len)).write_padding<u16>(0, 0x3A22u16, .aligned = false);
             p_ref.* = p.wrapping_add(s_len).wrapping_add(3usize);
         } else {
-            builtin.mem.raw_write<u8>(p.wrapping_add(1usize).wrapping_add(s_len), 34u8);
+            builtin.mem.raw_ptr<u8>(p.wrapping_add(1usize).wrapping_add(s_len)).* = 34u8;
             p_ref.* = p.wrapping_add(s_len).wrapping_add(2usize);
         }
         return EMIT_OK;
@@ -1045,15 +1077,15 @@ unsafe fn emit_clean_long_str_dom(sink: *JsonRawSink, p_ref: *usize, p_end_ref: 
             return EMIT_OOM;
         }
     }
-    builtin.mem.raw_write<u8>(p, 34u8);
+    builtin.mem.raw_ptr<u8>(p).* = 34u8;
     if s_len > 0usize {
         builtin.mem.copy_bytes_nonoverlapping(p.wrapping_add(1usize), src, s_len);
     }
     if append_colon {
-        builtin.mem.raw_write_unaligned<u16>(p.wrapping_add(1usize).wrapping_add(s_len), 0x3A22u16);
+        builtin.mem.raw_ptr<u8>(p.wrapping_add(1usize).wrapping_add(s_len)).write_padding<u16>(0, 0x3A22u16, .aligned = false);
         p_ref.* = p.wrapping_add(s_len).wrapping_add(3usize);
     } else {
-        builtin.mem.raw_write<u8>(p.wrapping_add(1usize).wrapping_add(s_len), 34u8);
+        builtin.mem.raw_ptr<u8>(p.wrapping_add(1usize).wrapping_add(s_len)).* = 34u8;
         p_ref.* = p.wrapping_add(s_len).wrapping_add(2usize);
     }
     EMIT_OK
@@ -1067,8 +1099,11 @@ unsafe fn emit_clean_copy_16(dst: usize, src: usize) {
             X86.sse2.storeu_128'intrinsic(dst, v);
         },
         else => {
-            builtin.mem.raw_write_unaligned<u64>(dst, builtin.mem.raw_read_unaligned<u64>(src));
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(8usize), builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(8usize)));
+            builtin.mem.raw_ptr<u8>(dst).write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src).read_padding<u64>(0, .aligned = false), .aligned = false);
+            builtin
+                .mem
+                .raw_ptr<u8>(dst.wrapping_add(8usize))
+                .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(8usize)).read_padding<u64>(0, .aligned = false), .aligned = false);
         },
     }
 }
@@ -1081,10 +1116,19 @@ unsafe fn emit_clean_copy_32(dst: usize, src: usize) {
             X86.avx2.storeu_256'intrinsic(dst, v);
         },
         else => {
-            builtin.mem.raw_write_unaligned<u64>(dst, builtin.mem.raw_read_unaligned<u64>(src));
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(8usize), builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(8usize)));
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(16usize), builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(16usize)));
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(24usize), builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(24usize)));
+            builtin.mem.raw_ptr<u8>(dst).write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src).read_padding<u64>(0, .aligned = false), .aligned = false);
+            builtin
+                .mem
+                .raw_ptr<u8>(dst.wrapping_add(8usize))
+                .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(8usize)).read_padding<u64>(0, .aligned = false), .aligned = false);
+            builtin
+                .mem
+                .raw_ptr<u8>(dst.wrapping_add(16usize))
+                .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(16usize)).read_padding<u64>(0, .aligned = false), .aligned = false);
+            builtin
+                .mem
+                .raw_ptr<u8>(dst.wrapping_add(24usize))
+                .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(24usize)).read_padding<u64>(0, .aligned = false), .aligned = false);
         },
     }
 }
@@ -1094,7 +1138,7 @@ unsafe fn emit_clean_copy_32(dst: usize, src: usize) {
 unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSink, p_ref: *usize) -> u8 {
     var p = p_ref.*;
     let nodes_base = ctx.nodes_base.*;
-    let root = builtin.mem.raw_read<CompactNode>(nodes_base.wrapping_add(root_idx.wrapping_shl(4u32)));
+    let root = builtin.mem.raw_ptr<CompactNode>(nodes_base.wrapping_add(root_idx.wrapping_shl(4u32))).*;
     if (root.tag != TAG_ARRAY and root.tag != TAG_OBJECT) or root.aux == 0u32 {
         var pe = sink.end.*;
         let rc = emit_root_leaf_raw(root, ctx, sink, p.ref, pe.ref);
@@ -1130,7 +1174,7 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
         cur_ptr.wrapping_add(r_count.wrapping_shl(2u32))
     }
     var is_obj: usize = if root.tag == TAG_OBJECT { 1usize } else { 0usize }
-    builtin.mem.raw_write<u8>(p, if is_obj != 0usize { 123u8 } else { 91u8 });
+    builtin.mem.raw_ptr<u8>(p).* = if is_obj != 0usize { 123u8 } else { 91u8 }
     p = p.wrapping_add(1usize);
 
     while true {
@@ -1144,7 +1188,7 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
             }
             var val_idx: usize = 0usize;
             if is_obj != 0usize {
-                let entry = builtin.mem.raw_read<CompactEntry>(cur_ptr);
+                let entry = builtin.mem.raw_ptr<CompactEntry>(cur_ptr).*;
                 cur_ptr = cur_ptr.wrapping_add(12usize);
                 let k_src = slab_base.wrapping_add(entry.key_start.as(usize));
                 let raw_kl = entry.key_len;
@@ -1159,7 +1203,7 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
                 }
                 val_idx = entry.value_idx.as(usize);
             } else {
-                val_idx = builtin.mem.raw_read<u32>(cur_ptr).as(usize);
+                val_idx = builtin.mem.raw_ptr<u32>(cur_ptr).*.as(usize);
                 cur_ptr = cur_ptr.wrapping_add(4usize);
             }
             if ctx.p_end.*.wrapping_sub(p) < 64usize {
@@ -1168,7 +1212,7 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
                     return EMIT_OOM;
                 }
             }
-            let node = builtin.mem.raw_read<CompactNode>(nodes_base.wrapping_add(val_idx.wrapping_shl(4u32)));
+            let node = builtin.mem.raw_ptr<CompactNode>(nodes_base.wrapping_add(val_idx.wrapping_shl(4u32))).*;
             let tag = node.tag;
             if tag == TAG_OBJECT or tag == TAG_ARRAY {
                 if sp >= 256usize {
@@ -1176,10 +1220,8 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
                 }
                 builtin
                     .mem
-                    .raw_write<EmitFrame>(
-                        frames_base.wrapping_add(sp.wrapping_sub(1usize).wrapping_shl(4u32)),
-                        EmitFrame { cur_ptr: cur_ptr, end_and_kind: builtin.math.bit_or(end_ptr, is_obj) },
-                    );
+                    .raw_ptr<EmitFrame>(frames_base.wrapping_add(sp.wrapping_sub(1usize).wrapping_shl(4u32)))
+                    .write_ptr(EmitFrame { cur_ptr: cur_ptr, end_and_kind: builtin.math.bit_or(end_ptr, is_obj) });
                 sp = sp.wrapping_add(1usize);
                 let c_start = node.payload.as(usize);
                 let c_count = node.aux.as(usize);
@@ -1194,7 +1236,7 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
                 } else {
                     cur_ptr.wrapping_add(c_count.wrapping_shl(2u32))
                 }
-                builtin.mem.raw_write<u8>(p, if is_obj != 0usize { 123u8 } else { 91u8 });
+                builtin.mem.raw_ptr<u8>(p).* = if is_obj != 0usize { 123u8 } else { 91u8 }
                 p = p.wrapping_add(1usize);
                 descended = true;
                 break;
@@ -1215,17 +1257,17 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
                 p = p.wrapping_add(write_f64_raw_compact(p, f64.from_bits(node.payload)));
             } else if tag == TAG_BOOL {
                 let is_t = node.payload != 0u64;
-                builtin.mem.raw_write_unaligned<u64>(p, if is_t { 0x65757274u64 } else { 0x65736C6166u64 });
+                builtin.mem.raw_ptr<u8>(p).write_padding<u64>(0, if is_t { 0x65757274u64 } else { 0x65736C6166u64 }, .aligned = false);
                 p = p.wrapping_add(if is_t { 4usize } else { 5usize });
             } else if tag == TAG_NULL {
-                builtin.mem.raw_write_unaligned<u32>(p, 0x6C6C756Eu32);
+                builtin.mem.raw_ptr<u8>(p).write_padding<u32>(0, 0x6C6C756Eu32, .aligned = false);
                 p = p.wrapping_add(4usize);
             } else {
-                builtin.mem.raw_write_unaligned<u16>(p, if tag == TAG_EMPTY_ARRAY { 0x5D5Bu16 } else { 0x7D7Bu16 });
+                builtin.mem.raw_ptr<u8>(p).write_padding<u16>(0, if tag == TAG_EMPTY_ARRAY { 0x5D5Bu16 } else { 0x7D7Bu16 }, .aligned = false);
                 p = p.wrapping_add(2usize);
             }
             if cur_ptr < end_ptr {
-                builtin.mem.raw_write<u8>(p, 44u8);
+                builtin.mem.raw_ptr<u8>(p).* = 44u8;
                 p = p.wrapping_add(1usize);
             }
         }
@@ -1239,19 +1281,19 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
             }
         }
         while true {
-            builtin.mem.raw_write<u8>(p, if is_obj != 0usize { 125u8 } else { 93u8 });
+            builtin.mem.raw_ptr<u8>(p).* = if is_obj != 0usize { 125u8 } else { 93u8 }
             p = p.wrapping_add(1usize);
             sp = sp.wrapping_sub(1usize);
             if sp == 0usize {
                 p_ref.* = p;
                 return EMIT_OK;
             }
-            let pf = builtin.mem.raw_read<EmitFrame>(frames_base.wrapping_add(sp.wrapping_sub(1usize).wrapping_shl(4u32)));
+            let pf = builtin.mem.raw_ptr<EmitFrame>(frames_base.wrapping_add(sp.wrapping_sub(1usize).wrapping_shl(4u32))).*;
             cur_ptr = pf.cur_ptr;
             is_obj = builtin.math.bit_and(pf.end_and_kind, 1usize);
             end_ptr = builtin.math.bit_and(pf.end_and_kind, builtin.math.bit_xor(builtin.mem.usize_max(), 1usize));
             if cur_ptr < end_ptr {
-                builtin.mem.raw_write<u8>(p, 44u8);
+                builtin.mem.raw_ptr<u8>(p).* = 44u8;
                 p = p.wrapping_add(1usize);
                 break;
             }
@@ -1310,7 +1352,7 @@ unsafe fn emit_str_esc_ctx(ctx: *EmitCtx, p_in: usize, src: usize, len: usize, a
                 }
             }
             var dp = p;
-            builtin.mem.raw_write<u8>(dp, 34u8);
+            builtin.mem.raw_ptr<u8>(dp).* = 34u8;
             dp = dp.wrapping_add(1usize);
             let esc_lut = ctx.esc_lut.*;
             let v_ctrl = X86.avx512.splat_epi8'intrinsic(0x20u8).as(Array<u8, 64>);
@@ -1349,7 +1391,7 @@ unsafe fn emit_str_esc_ctx(ctx: *EmitCtx, p_in: usize, src: usize, len: usize, a
                         m.trailing_zeros().as(usize)
                     }
                     dp = dp.wrapping_add(first);
-                    dp = dp.wrapping_add(emit_one_escape_dom(dp, builtin.mem.raw_read<u8>(cur_src.wrapping_add(first)), esc_lut));
+                    dp = dp.wrapping_add(emit_one_escape_dom(dp, builtin.mem.raw_ptr<u8>(cur_src.wrapping_add(first)).*, esc_lut));
                     var cur_off = first.wrapping_add(1usize);
                     m = inline if simd.x86.has_bmi1() { X86.bmi1.blsr64'intrinsic(m).as(u64) } else { builtin.math.bit_and(m, m.wrapping_sub(1u64)) }
                     while m != 0u64 {
@@ -1361,7 +1403,7 @@ unsafe fn emit_str_esc_ctx(ctx: *EmitCtx, p_in: usize, src: usize, len: usize, a
                         let span = nxt.wrapping_sub(cur_off);
                         emit_clean_copy_64(dp, cur_src.wrapping_add(cur_off));
                         dp = dp.wrapping_add(span);
-                        dp = dp.wrapping_add(emit_one_escape_dom(dp, builtin.mem.raw_read<u8>(cur_src.wrapping_add(nxt)), esc_lut));
+                        dp = dp.wrapping_add(emit_one_escape_dom(dp, builtin.mem.raw_ptr<u8>(cur_src.wrapping_add(nxt)).*, esc_lut));
                         cur_off = nxt.wrapping_add(1usize);
                         m = inline if simd.x86.has_bmi1() {
                             X86.bmi1.blsr64'intrinsic(m).as(u64)
@@ -1376,7 +1418,7 @@ unsafe fn emit_str_esc_ctx(ctx: *EmitCtx, p_in: usize, src: usize, len: usize, a
                 cur_src = cur_src.wrapping_add(chunk_len);
                 rem = rem.wrapping_sub(chunk_len);
             }
-            builtin.mem.raw_write_unaligned<u16>(dp, 0x3A22u16);
+            builtin.mem.raw_ptr<u8>(dp).write_padding<u16>(0, 0x3A22u16, .aligned = false);
             dp.wrapping_add(if append_colon { 2usize } else { 1usize })
         },
         else => emit_str_slow_ctx(ctx, p_in, src, len, append_colon),
@@ -1430,7 +1472,7 @@ unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: usize, e_start: usize, e_count: u
             return 0usize;
         }
     }
-    builtin.mem.raw_write<u8>(p, 123u8);
+    builtin.mem.raw_ptr<u8>(p).* = 123u8;
     p = p.wrapping_add(1usize);
 
     let nodes_base = ctx.nodes_base.*;
@@ -1446,16 +1488,16 @@ unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: usize, e_start: usize, e_count: u
             }
         }
 
-        let entry = builtin.mem.raw_read<CompactEntry>(cur_ptr);
+        let entry = builtin.mem.raw_ptr<CompactEntry>(cur_ptr).*;
         cur_ptr = cur_ptr.wrapping_add(12usize);
         let k_src = slab_base.wrapping_add(entry.key_start.as(usize));
         let raw_kl = entry.key_len;
         if raw_kl < STR_NEEDS_ESC_BIT {
             let k_len = raw_kl.as(usize);
             if k_len <= 32usize {
-                builtin.mem.raw_write<u8>(p, 34u8);
+                builtin.mem.raw_ptr<u8>(p).* = 34u8;
                 emit_clean_copy_32(p.wrapping_add(1usize), k_src);
-                builtin.mem.raw_write_unaligned<u16>(p.wrapping_add(1usize).wrapping_add(k_len), 0x3A22u16);
+                builtin.mem.raw_ptr<u8>(p.wrapping_add(1usize).wrapping_add(k_len)).write_padding<u16>(0, 0x3A22u16, .aligned = false);
                 p = p.wrapping_add(k_len).wrapping_add(3usize);
             } else {
                 p = emit_clean_long_ctx(ctx, p, k_src, k_len, true);
@@ -1472,7 +1514,7 @@ unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: usize, e_start: usize, e_count: u
         }
 
         let val_idx = entry.value_idx.as(usize);
-        let node = builtin.mem.raw_read<CompactNode>(nodes_base.wrapping_add(val_idx.wrapping_shl(4u32)));
+        let node = builtin.mem.raw_ptr<CompactNode>(nodes_base.wrapping_add(val_idx.wrapping_shl(4u32))).*;
         let tag = node.tag;
 
         if tag == TAG_STRING {
@@ -1483,9 +1525,9 @@ unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: usize, e_start: usize, e_count: u
                 inline when {
                     simd.x86.has_avx512bw() => {
                         if s_len <= 64usize {
-                            builtin.mem.raw_write<u8>(p, 34u8);
+                            builtin.mem.raw_ptr<u8>(p).* = 34u8;
                             emit_clean_copy_64(p.wrapping_add(1usize), s_src);
-                            builtin.mem.raw_write<u8>(p.wrapping_add(1usize).wrapping_add(s_len), 34u8);
+                            builtin.mem.raw_ptr<u8>(p.wrapping_add(1usize).wrapping_add(s_len)).* = 34u8;
                             p = p.wrapping_add(s_len).wrapping_add(2usize);
                         } else {
                             p = emit_clean_long_ctx(ctx, p, s_src, s_len, false);
@@ -1496,15 +1538,15 @@ unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: usize, e_start: usize, e_count: u
                     },
                     else => {
                         if s_len <= 32usize {
-                            builtin.mem.raw_write<u8>(p, 34u8);
+                            builtin.mem.raw_ptr<u8>(p).* = 34u8;
                             emit_clean_copy_32(p.wrapping_add(1usize), s_src);
-                            builtin.mem.raw_write<u8>(p.wrapping_add(1usize).wrapping_add(s_len), 34u8);
+                            builtin.mem.raw_ptr<u8>(p.wrapping_add(1usize).wrapping_add(s_len)).* = 34u8;
                             p = p.wrapping_add(s_len).wrapping_add(2usize);
                         } else if s_len <= 64usize {
-                            builtin.mem.raw_write<u8>(p, 34u8);
+                            builtin.mem.raw_ptr<u8>(p).* = 34u8;
                             emit_clean_copy_32(p.wrapping_add(1usize), s_src);
                             emit_clean_copy_32(p.wrapping_add(33usize), s_src.wrapping_add(32usize));
-                            builtin.mem.raw_write<u8>(p.wrapping_add(1usize).wrapping_add(s_len), 34u8);
+                            builtin.mem.raw_ptr<u8>(p.wrapping_add(1usize).wrapping_add(s_len)).* = 34u8;
                             p = p.wrapping_add(s_len).wrapping_add(2usize);
                         } else {
                             p = emit_clean_long_ctx(ctx, p, s_src, s_len, false);
@@ -1527,8 +1569,8 @@ unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: usize, e_start: usize, e_count: u
             p = p.wrapping_add(write_f64_raw_compact(p, f64.from_bits(node.payload)));
         } else if builtin.math.bit_and(1u32.wrapping_shl(tag), 0x183u32) != 0u32 {
             let lit_idx = if tag == TAG_BOOL and node.payload != 0u64 { 2usize } else { tag.as(usize) }
-            let packed = builtin.mem.raw_read<u64>(ctx.lit_lut.*.wrapping_add(lit_idx.wrapping_shl(3u32)));
-            builtin.mem.raw_write_unaligned<u64>(p, packed);
+            let packed = builtin.mem.raw_ptr<u64>(ctx.lit_lut.*.wrapping_add(lit_idx.wrapping_shl(3u32))).*;
+            builtin.mem.raw_ptr<u8>(p).write_padding<u64>(0, packed, .aligned = false);
             p = p.wrapping_add(packed.wrapping_shr(56u32).as(usize));
         } else if tag == TAG_OBJECT {
             let rem = ctx.rem_depth.*;
@@ -1556,7 +1598,7 @@ unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: usize, e_start: usize, e_count: u
             }
         }
 
-        builtin.mem.raw_write<u8>(p, 44u8);
+        builtin.mem.raw_ptr<u8>(p).* = 44u8;
         p = p.wrapping_add(if cur_ptr < end_ptr { 1usize } else { 0usize });
     }
 
@@ -1566,7 +1608,7 @@ unsafe fn emit_object_rec(ctx: *EmitCtx, p_in: usize, e_start: usize, e_count: u
             return 0usize;
         }
     }
-    builtin.mem.raw_write<u8>(p, 125u8);
+    builtin.mem.raw_ptr<u8>(p).* = 125u8;
     p.wrapping_add(1usize)
 }
 
@@ -1578,7 +1620,7 @@ unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: usize, i_start: usize, i_count: us
             return 0usize;
         }
     }
-    builtin.mem.raw_write<u8>(p, 91u8);
+    builtin.mem.raw_ptr<u8>(p).* = 91u8;
     p = p.wrapping_add(1usize);
 
     let nodes_base = ctx.nodes_base.*;
@@ -1587,8 +1629,8 @@ unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: usize, i_start: usize, i_count: us
     let end_ptr = cur_ptr.wrapping_add(i_count.wrapping_shl(2u32));
 
     if i_count >= 4usize {
-        let ci0 = builtin.mem.raw_read<u32>(cur_ptr).as(usize);
-        let cn0 = builtin.mem.raw_read<CompactNode>(nodes_base.wrapping_add(ci0.wrapping_shl(4u32)));
+        let ci0 = builtin.mem.raw_ptr<u32>(cur_ptr).*.as(usize);
+        let cn0 = builtin.mem.raw_ptr<CompactNode>(nodes_base.wrapping_add(ci0.wrapping_shl(4u32))).*;
         if cn0.tag == TAG_FLOAT or cn0.tag == TAG_INT or (cn0.tag == TAG_ARRAY and cn0.aux == 2u32) {
             p = emit_array_special_ctx(ctx, p, cur_ptr, end_ptr, cn0.tag);
             if p == 0usize {
@@ -1610,9 +1652,9 @@ unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: usize, i_start: usize, i_count: us
             }
         }
 
-        let val_idx = builtin.mem.raw_read<u32>(cur_ptr).as(usize);
+        let val_idx = builtin.mem.raw_ptr<u32>(cur_ptr).*.as(usize);
         cur_ptr = cur_ptr.wrapping_add(4usize);
-        let node = builtin.mem.raw_read<CompactNode>(nodes_base.wrapping_add(val_idx.wrapping_shl(4u32)));
+        let node = builtin.mem.raw_ptr<CompactNode>(nodes_base.wrapping_add(val_idx.wrapping_shl(4u32))).*;
         let tag = node.tag;
 
         if tag == TAG_STRING {
@@ -1623,9 +1665,9 @@ unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: usize, i_start: usize, i_count: us
                 inline when {
                     simd.x86.has_avx512bw() => {
                         if s_len <= 64usize {
-                            builtin.mem.raw_write<u8>(p, 34u8);
+                            builtin.mem.raw_ptr<u8>(p).* = 34u8;
                             emit_clean_copy_64(p.wrapping_add(1usize), s_src);
-                            builtin.mem.raw_write<u8>(p.wrapping_add(1usize).wrapping_add(s_len), 34u8);
+                            builtin.mem.raw_ptr<u8>(p.wrapping_add(1usize).wrapping_add(s_len)).* = 34u8;
                             p = p.wrapping_add(s_len).wrapping_add(2usize);
                         } else {
                             p = emit_clean_long_ctx(ctx, p, s_src, s_len, false);
@@ -1636,15 +1678,15 @@ unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: usize, i_start: usize, i_count: us
                     },
                     else => {
                         if s_len <= 32usize {
-                            builtin.mem.raw_write<u8>(p, 34u8);
+                            builtin.mem.raw_ptr<u8>(p).* = 34u8;
                             emit_clean_copy_32(p.wrapping_add(1usize), s_src);
-                            builtin.mem.raw_write<u8>(p.wrapping_add(1usize).wrapping_add(s_len), 34u8);
+                            builtin.mem.raw_ptr<u8>(p.wrapping_add(1usize).wrapping_add(s_len)).* = 34u8;
                             p = p.wrapping_add(s_len).wrapping_add(2usize);
                         } else if s_len <= 64usize {
-                            builtin.mem.raw_write<u8>(p, 34u8);
+                            builtin.mem.raw_ptr<u8>(p).* = 34u8;
                             emit_clean_copy_32(p.wrapping_add(1usize), s_src);
                             emit_clean_copy_32(p.wrapping_add(33usize), s_src.wrapping_add(32usize));
-                            builtin.mem.raw_write<u8>(p.wrapping_add(1usize).wrapping_add(s_len), 34u8);
+                            builtin.mem.raw_ptr<u8>(p.wrapping_add(1usize).wrapping_add(s_len)).* = 34u8;
                             p = p.wrapping_add(s_len).wrapping_add(2usize);
                         } else {
                             p = emit_clean_long_ctx(ctx, p, s_src, s_len, false);
@@ -1677,8 +1719,8 @@ unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: usize, i_start: usize, i_count: us
             p = emit_int_fast_dom(p, node.payload, ctx.d100_lut.*);
         } else if builtin.math.bit_and(1u32.wrapping_shl(tag), 0x183u32) != 0u32 {
             let lit_idx = if tag == TAG_BOOL and node.payload != 0u64 { 2usize } else { tag.as(usize) }
-            let packed = builtin.mem.raw_read<u64>(ctx.lit_lut.*.wrapping_add(lit_idx.wrapping_shl(3u32)));
-            builtin.mem.raw_write_unaligned<u64>(p, packed);
+            let packed = builtin.mem.raw_ptr<u64>(ctx.lit_lut.*.wrapping_add(lit_idx.wrapping_shl(3u32))).*;
+            builtin.mem.raw_ptr<u8>(p).write_padding<u64>(0, packed, .aligned = false);
             p = p.wrapping_add(packed.wrapping_shr(56u32).as(usize));
         } else if tag == TAG_FLOAT {
             p = p.wrapping_add(write_f64_raw_compact(p, f64.from_bits(node.payload)));
@@ -1696,7 +1738,7 @@ unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: usize, i_start: usize, i_count: us
             }
         }
 
-        builtin.mem.raw_write<u8>(p, 44u8);
+        builtin.mem.raw_ptr<u8>(p).* = 44u8;
         p = p.wrapping_add(if cur_ptr < end_ptr { 1usize } else { 0usize });
     }
 
@@ -1706,12 +1748,12 @@ unsafe fn emit_array_rec(ctx: *EmitCtx, p_in: usize, i_start: usize, i_count: us
             return 0usize;
         }
     }
-    builtin.mem.raw_write<u8>(p, 93u8);
+    builtin.mem.raw_ptr<u8>(p).* = 93u8;
     p.wrapping_add(1usize)
 }
 
 unsafe fn emit_compact_raw_dispatch(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSink, p_ref: *usize) -> u8 {
-    let root = builtin.mem.raw_read<CompactNode>(ctx.nodes_base.*.wrapping_add(root_idx.wrapping_shl(4u32)));
+    let root = builtin.mem.raw_ptr<CompactNode>(ctx.nodes_base.*.wrapping_add(root_idx.wrapping_shl(4u32))).*;
     var p = p_ref.*;
     var p_end = sink.end.*;
     if (root.tag != TAG_ARRAY and root.tag != TAG_OBJECT) or root.aux == 0u32 {
@@ -2315,7 +2357,7 @@ derive Clone, Copy for ParseFrame;
 unsafe fn skip_ws_swar_dom(pos: usize, end: usize) -> usize {
     var p = pos;
     while end.wrapping_sub(p) >= 8usize {
-        let w = builtin.mem.raw_read_unaligned<u64>(p);
+        let w = builtin.mem.raw_ptr<u8>(p).read_padding<u64>(0, .aligned = false);
         let diff = builtin.math.bit_xor(w, 0x2020202020202020u64);
         if diff == 0u64 {
             p = p.wrapping_add(8usize);
@@ -2323,7 +2365,7 @@ unsafe fn skip_ws_swar_dom(pos: usize, end: usize) -> usize {
         }
         let tz: u64 = inline if simd.x86.has_bmi1() { X86.bmi1.tzcnt64'intrinsic(diff).as(u64) } else { diff.trailing_zeros().as(u64) }
         p = p.wrapping_add(tz.wrapping_shr(3u32).as(usize));
-        let nb = builtin.mem.raw_read<u8>(p);
+        let nb = builtin.mem.raw_ptr<u8>(p).*;
         return p while nb > 32u8;
         if nb == 10u8 or nb == 13u8 or nb == 9u8 {
             p = p.wrapping_add(1usize);
@@ -2332,7 +2374,7 @@ unsafe fn skip_ws_swar_dom(pos: usize, end: usize) -> usize {
         return p;
     }
     while p < end {
-        let b = builtin.mem.raw_read<u8>(p);
+        let b = builtin.mem.raw_ptr<u8>(p).*;
         return p while b > 32u8;
         return p while b != 32u8 and b != 10u8 and b != 13u8 and b != 9u8;
         p = p.wrapping_add(1usize);
@@ -2344,17 +2386,17 @@ unsafe fn skip_ws_swar_dom(pos: usize, end: usize) -> usize {
 unsafe fn skip_ws_dom(pos: usize, end: usize) -> usize {
     var p = pos;
     if p < end {
-        let b0 = builtin.mem.raw_read<u8>(p);
+        let b0 = builtin.mem.raw_ptr<u8>(p).*;
         return p while b0 > 32u8;
         if b0 == 32u8 {
             let p1 = p.wrapping_add(1usize);
-            return p1 while p1 < end and builtin.mem.raw_read<u8>(p1) > 32u8;
+            return p1 while p1 < end and builtin.mem.raw_ptr<u8>(p1).* > 32u8;
             p = p1;
         } else if b0 == 10u8 {
             p = p.wrapping_add(1usize);
         }
         if end.wrapping_sub(p) >= 8usize {
-            let w = builtin.mem.raw_read_unaligned<u64>(p);
+            let w = builtin.mem.raw_ptr<u8>(p).read_padding<u64>(0, .aligned = false);
             let diff = builtin.math.bit_xor(w, 0x2020202020202020u64);
             if diff != 0u64 {
                 let adv =
@@ -2362,12 +2404,12 @@ unsafe fn skip_ws_dom(pos: usize, end: usize) -> usize {
                         .wrapping_shr(3u32)
                         .as(usize);
                 p = p.wrapping_add(adv);
-                return p while builtin.mem.raw_read<u8>(p) > 32u8;
+                return p while builtin.mem.raw_ptr<u8>(p).* > 32u8;
                 return skip_ws_swar_dom(p, end);
             }
             p = p.wrapping_add(8usize);
             if end.wrapping_sub(p) >= 8usize {
-                let w2 = builtin.mem.raw_read_unaligned<u64>(p);
+                let w2 = builtin.mem.raw_ptr<u8>(p).read_padding<u64>(0, .aligned = false);
                 let diff2 = builtin.math.bit_xor(w2, 0x2020202020202020u64);
                 if diff2 != 0u64 {
                     let adv2 =
@@ -2375,7 +2417,7 @@ unsafe fn skip_ws_dom(pos: usize, end: usize) -> usize {
                             .wrapping_shr(3u32)
                             .as(usize);
                     p = p.wrapping_add(adv2);
-                    return p while builtin.mem.raw_read<u8>(p) > 32u8;
+                    return p while builtin.mem.raw_ptr<u8>(p).* > 32u8;
                     return skip_ws_swar_dom(p, end);
                 }
                 p = p.wrapping_add(8usize);
@@ -2389,10 +2431,10 @@ unsafe fn skip_ws_dom(pos: usize, end: usize) -> usize {
 unsafe fn parse_hex4_fast(p: usize, end: usize) -> u32 {
     return 0xFFFFFFFFu32 while end.wrapping_sub(p) < 4usize;
     let lut = builtin.mem.ptr_addr(DOM_HEX_LUT.ref);
-    let d0 = builtin.mem.raw_read<u8>(lut.wrapping_add(builtin.mem.raw_read<u8>(p).as(usize)));
-    let d1 = builtin.mem.raw_read<u8>(lut.wrapping_add(builtin.mem.raw_read<u8>(p.wrapping_add(1usize)).as(usize)));
-    let d2 = builtin.mem.raw_read<u8>(lut.wrapping_add(builtin.mem.raw_read<u8>(p.wrapping_add(2usize)).as(usize)));
-    let d3 = builtin.mem.raw_read<u8>(lut.wrapping_add(builtin.mem.raw_read<u8>(p.wrapping_add(3usize)).as(usize)));
+    let d0 = builtin.mem.raw_ptr<u8>(lut.wrapping_add(builtin.mem.raw_ptr<u8>(p).*.as(usize))).*;
+    let d1 = builtin.mem.raw_ptr<u8>(lut.wrapping_add(builtin.mem.raw_ptr<u8>(p.wrapping_add(1usize)).*.as(usize))).*;
+    let d2 = builtin.mem.raw_ptr<u8>(lut.wrapping_add(builtin.mem.raw_ptr<u8>(p.wrapping_add(2usize)).*.as(usize))).*;
+    let d3 = builtin.mem.raw_ptr<u8>(lut.wrapping_add(builtin.mem.raw_ptr<u8>(p.wrapping_add(3usize)).*.as(usize))).*;
     return 0xFFFFFFFFu32 while builtin.math.bit_or(builtin.math.bit_or(d0, d1), builtin.math.bit_or(d2, d3)) >= 16u8;
     d0.as(u32).wrapping_shl(12u32).wrapping_add(d1.as(u32).wrapping_shl(8u32)).wrapping_add(d2.as(u32).wrapping_shl(4u32)).wrapping_add(d3.as(u32))
 }
@@ -2400,7 +2442,7 @@ unsafe fn parse_hex4_fast(p: usize, end: usize) -> u32 {
 -- Branchless 1-load SWAR parser for 1..8 decimal digits.
 ^inline_always
 unsafe fn swar_scan_digits_8(p: usize, out_val: *u64) -> usize {
-    let w = builtin.mem.raw_read_unaligned<u64>(p);
+    let w = builtin.mem.raw_ptr<u8>(p).read_padding<u64>(0, .aligned = false);
     let sub = builtin.math.bit_xor(w, 0x3030303030303030u64);
     let non = builtin.math.bit_and(builtin.math.bit_or(sub.wrapping_add(0x7676767676767676u64), sub), 0x8080808080808080u64);
     let tz: u64 = inline if simd.x86.has_bmi1() { X86.bmi1.tzcnt64'intrinsic(non).as(u64) } else { non.trailing_zeros().as(u64) }
@@ -2429,10 +2471,10 @@ unsafe fn dom_scale_f64_bits(mant: u64, q: i32, neg: bool, pow10_f64_base: usize
             fm
         } else if q < 0i32 {
             let idx = 0i32.wrapping_sub(q)'bitvec.as(u32).as(usize);
-            fm / builtin.mem.raw_read<f64>(pow10_f64_base.wrapping_add(idx.wrapping_shl(3u32)))
+            fm / builtin.mem.raw_ptr<f64>(pow10_f64_base.wrapping_add(idx.wrapping_shl(3u32))).*
         } else {
             let idx = q'bitvec.as(u32).as(usize);
-            fm * builtin.mem.raw_read<f64>(pow10_f64_base.wrapping_add(idx.wrapping_shl(3u32)))
+            fm * builtin.mem.raw_ptr<f64>(pow10_f64_base.wrapping_add(idx.wrapping_shl(3u32))).*
         }
         let mbits = mag.to_bits();
         return if neg { builtin.math.bit_or(mbits, 0x8000000000000000u64) } else { mbits }
@@ -2445,11 +2487,11 @@ unsafe fn dom_scale_f64_bits(mant: u64, q: i32, neg: bool, pow10_f64_base: usize
 fn parse_num_fast_dom(p_in: usize, safe_end: usize, end: usize, pow10_f64_base: usize, out_tag: *u32, out_bits: *u64, out_p: *usize) -> u8 {
     return parse_number_slow_flat(p_in, end, out_tag, out_bits, out_p) while p_in >= safe_end;
     var p = p_in;
-    var b = unsafe { builtin.mem.raw_read<u8>(p) }
+    var b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
     let neg = b == 45u8;
     if neg {
         p = p.wrapping_add(1usize);
-        b = unsafe { builtin.mem.raw_read<u8>(p) }
+        b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
     }
     let d0 = b.wrapping_sub(48u8);
     return DOM_ERR_NUMBER while d0 > 9u8;
@@ -2458,7 +2500,7 @@ fn parse_num_fast_dom(p_in: usize, safe_end: usize, end: usize, pow10_f64_base: 
     var int_digits: usize = 0usize;
     if d0 == 0u8 {
         p = p.wrapping_add(1usize);
-        b = unsafe { builtin.mem.raw_read<u8>(p) }
+        b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         return DOM_ERR_NUMBER while b.wrapping_sub(48u8) <= 9u8;
     } else {
         var v1: u64 = 0u64;
@@ -2470,24 +2512,24 @@ fn parse_num_fast_dom(p_in: usize, safe_end: usize, end: usize, pow10_f64_base: 
             var v2: u64 = 0u64;
             let n2 = unsafe { swar_scan_digits_8(p, v2.ref) }
             if n2 > 0usize {
-                let p10 = unsafe { builtin.mem.raw_read<u64>(pow10_u64.wrapping_add(n2.wrapping_shl(3u32))) }
+                let p10 = unsafe { builtin.mem.raw_ptr<u64>(pow10_u64.wrapping_add(n2.wrapping_shl(3u32))).* }
                 mant = mant.wrapping_mul(p10).wrapping_add(v2);
                 int_digits = int_digits.wrapping_add(n2);
                 p = p.wrapping_add(n2);
                 if n2 == 8usize {
                     -- Up to 18 digits safely in u64; fall back for 19+
-                    var d = unsafe { builtin.mem.raw_read<u8>(p) }.wrapping_sub(48u8);
+                    var d = unsafe { builtin.mem.raw_ptr<u8>(p).* }.wrapping_sub(48u8);
                     while d <= 9u8 and int_digits < 18usize {
                         mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
                         int_digits = int_digits.wrapping_add(1usize);
                         p = p.wrapping_add(1usize);
-                        d = unsafe { builtin.mem.raw_read<u8>(p) }.wrapping_sub(48u8);
+                        d = unsafe { builtin.mem.raw_ptr<u8>(p).* }.wrapping_sub(48u8);
                     }
                     return parse_number_slow_flat(p_in, end, out_tag, out_bits, out_p) while d <= 9u8;
                 }
             }
         }
-        b = unsafe { builtin.mem.raw_read<u8>(p) }
+        b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
     }
 
     if b != 46u8 and b != 101u8 and b != 69u8 {
@@ -2504,7 +2546,7 @@ fn parse_num_fast_dom(p_in: usize, safe_end: usize, end: usize, pow10_f64_base: 
         let nf1 = unsafe { swar_scan_digits_8(p, f1.ref) }
         return DOM_ERR_NUMBER while nf1 == 0usize;
         if int_digits.wrapping_add(nf1) <= 18usize {
-            let p10_1 = unsafe { builtin.mem.raw_read<u64>(pow10_u64.wrapping_add(nf1.wrapping_shl(3u32))) }
+            let p10_1 = unsafe { builtin.mem.raw_ptr<u64>(pow10_u64.wrapping_add(nf1.wrapping_shl(3u32))).* }
             mant = mant.wrapping_mul(p10_1).wrapping_add(f1);
             frac_digits = nf1;
             p = p.wrapping_add(nf1);
@@ -2513,11 +2555,11 @@ fn parse_num_fast_dom(p_in: usize, safe_end: usize, end: usize, pow10_f64_base: 
                 let nf2 = unsafe { swar_scan_digits_8(p, f2.ref) }
                 if nf2 > 0usize {
                     if int_digits.wrapping_add(frac_digits).wrapping_add(nf2) <= 18usize {
-                        let p10_2 = unsafe { builtin.mem.raw_read<u64>(pow10_u64.wrapping_add(nf2.wrapping_shl(3u32))) }
+                        let p10_2 = unsafe { builtin.mem.raw_ptr<u64>(pow10_u64.wrapping_add(nf2.wrapping_shl(3u32))).* }
                         mant = mant.wrapping_mul(p10_2).wrapping_add(f2);
                         frac_digits = frac_digits.wrapping_add(nf2);
                         p = p.wrapping_add(nf2);
-                        if nf2 == 8usize and unsafe { builtin.mem.raw_read<u8>(p) }.wrapping_sub(48u8) <= 9u8 {
+                        if nf2 == 8usize and unsafe { builtin.mem.raw_ptr<u8>(p).* }.wrapping_sub(48u8) <= 9u8 {
                             return parse_number_slow_flat(p_in, end, out_tag, out_bits, out_p);
                         }
                     } else {
@@ -2528,31 +2570,31 @@ fn parse_num_fast_dom(p_in: usize, safe_end: usize, end: usize, pow10_f64_base: 
         } else {
             return parse_number_slow_flat(p_in, end, out_tag, out_bits, out_p);
         }
-        b = unsafe { builtin.mem.raw_read<u8>(p) }
+        b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
     }
 
     var dec_exp: i32 = 0i32.wrapping_sub(frac_digits.as(u64)'bitvec[0..32].as(i32));
     if b == 101u8 or b == 69u8 {
         p = p.wrapping_add(1usize);
-        var eb = unsafe { builtin.mem.raw_read<u8>(p) }
+        var eb = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         var exp_neg = false;
         if eb == 45u8 {
             exp_neg = true;
             p = p.wrapping_add(1usize);
-            eb = unsafe { builtin.mem.raw_read<u8>(p) }
+            eb = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         } else if eb == 43u8 {
             p = p.wrapping_add(1usize);
-            eb = unsafe { builtin.mem.raw_read<u8>(p) }
+            eb = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         }
         let e0 = eb.wrapping_sub(48u8);
         return DOM_ERR_NUMBER while e0 > 9u8;
         var ev: i32 = e0.as(i32);
         p = p.wrapping_add(1usize);
-        let e1 = unsafe { builtin.mem.raw_read<u8>(p) }.wrapping_sub(48u8);
+        let e1 = unsafe { builtin.mem.raw_ptr<u8>(p).* }.wrapping_sub(48u8);
         if e1 <= 9u8 {
             ev = ev.wrapping_mul(10i32).wrapping_add(e1.as(i32));
             p = p.wrapping_add(1usize);
-            if unsafe { builtin.mem.raw_read<u8>(p) }.wrapping_sub(48u8) <= 9u8 {
+            if unsafe { builtin.mem.raw_ptr<u8>(p).* }.wrapping_sub(48u8) <= 9u8 {
                 return parse_number_slow_flat(p_in, end, out_tag, out_bits, out_p);
             }
         }
@@ -2611,21 +2653,27 @@ unsafe fn write_utf8_cp_raw(sp: usize, slab_end: usize, cp: u32) -> usize {
 unsafe fn copy_clean_span_small(dst: usize, src: usize, len: usize, safe_rem: usize) {
     return while len == 0usize;
     if len <= 8usize and safe_rem >= 8usize {
-        builtin.mem.raw_write_unaligned<u64>(dst, builtin.mem.raw_read_unaligned<u64>(src));
+        builtin.mem.raw_ptr<u8>(dst).write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src).read_padding<u64>(0, .aligned = false), .aligned = false);
         return;
     }
     if len <= 16usize and safe_rem >= 16usize {
-        builtin.mem.raw_write_unaligned<u64>(dst, builtin.mem.raw_read_unaligned<u64>(src));
-        builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(8usize), builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(8usize)));
+        builtin.mem.raw_ptr<u8>(dst).write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src).read_padding<u64>(0, .aligned = false), .aligned = false);
+        builtin
+            .mem
+            .raw_ptr<u8>(dst.wrapping_add(8usize))
+            .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(8usize)).read_padding<u64>(0, .aligned = false), .aligned = false);
         return;
     }
     var i: usize = 0usize;
     while i.wrapping_add(8usize) <= len {
-        builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(i), builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(i)));
+        builtin
+            .mem
+            .raw_ptr<u8>(dst.wrapping_add(i))
+            .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(i)).read_padding<u64>(0, .aligned = false), .aligned = false);
         i = i.wrapping_add(8usize);
     }
     while i < len {
-        builtin.mem.raw_write<u8>(dst.wrapping_add(i), builtin.mem.raw_read<u8>(src.wrapping_add(i)));
+        builtin.mem.raw_ptr<u8>(dst.wrapping_add(i)).* = builtin.mem.raw_ptr<u8>(src.wrapping_add(i)).*;
         i = i.wrapping_add(1usize);
     }
 }
@@ -2650,21 +2698,21 @@ unsafe fn unescape_in_chunk_owned(chunk_p: usize, slab_p: usize, first_esc: usiz
     var re_esc = false;
     while true {
         let ep = chunk_p.wrapping_add(cur_off);
-        let esc = builtin.mem.raw_read<u8>(ep.wrapping_add(1usize));
-        let dec = builtin.mem.raw_read<u8>(unesc_lut.wrapping_add(esc.as(usize)));
+        let esc = builtin.mem.raw_ptr<u8>(ep.wrapping_add(1usize)).*;
+        let dec = builtin.mem.raw_ptr<u8>(unesc_lut.wrapping_add(esc.as(usize))).*;
         if dec != 0u8 {
             if dec != 47u8 {
                 re_esc = true;
             }
-            builtin.mem.raw_write<u8>(sp, dec);
+            builtin.mem.raw_ptr<u8>(sp).* = dec;
             sp = sp.wrapping_add(1usize);
             cur_off = cur_off.wrapping_add(2usize);
         } else if esc == 117u8 {
             let hp = ep.wrapping_add(2usize);
-            let h0 = builtin.mem.raw_read<u8>(hex_lut.wrapping_add(builtin.mem.raw_read<u8>(hp).as(usize)));
-            let h1 = builtin.mem.raw_read<u8>(hex_lut.wrapping_add(builtin.mem.raw_read<u8>(hp.wrapping_add(1usize)).as(usize)));
-            let h2 = builtin.mem.raw_read<u8>(hex_lut.wrapping_add(builtin.mem.raw_read<u8>(hp.wrapping_add(2usize)).as(usize)));
-            let h3 = builtin.mem.raw_read<u8>(hex_lut.wrapping_add(builtin.mem.raw_read<u8>(hp.wrapping_add(3usize)).as(usize)));
+            let h0 = builtin.mem.raw_ptr<u8>(hex_lut.wrapping_add(builtin.mem.raw_ptr<u8>(hp).*.as(usize))).*;
+            let h1 = builtin.mem.raw_ptr<u8>(hex_lut.wrapping_add(builtin.mem.raw_ptr<u8>(hp.wrapping_add(1usize)).*.as(usize))).*;
+            let h2 = builtin.mem.raw_ptr<u8>(hex_lut.wrapping_add(builtin.mem.raw_ptr<u8>(hp.wrapping_add(2usize)).*.as(usize))).*;
+            let h3 = builtin.mem.raw_ptr<u8>(hex_lut.wrapping_add(builtin.mem.raw_ptr<u8>(hp.wrapping_add(3usize)).*.as(usize))).*;
             return DOM_ERR_ESCAPE.wrapping_add(2u8) while builtin.math.bit_or(builtin.math.bit_or(h0, h1), builtin.math.bit_or(h2, h3)) >= 16u8;
             let u1 =
                 h0
@@ -2678,12 +2726,12 @@ unsafe fn unescape_in_chunk_owned(chunk_p: usize, slab_p: usize, first_esc: usiz
             var cp = u1;
             if u1 >= 0xD800u32 and u1 <= 0xDBFFu32 {
                 let sp2 = ep.wrapping_add(6usize);
-                return DOM_ERR_SURROGATE.wrapping_add(2u8) while builtin.mem.raw_read_unaligned<u16>(sp2) != 0x755Cu16;
+                return DOM_ERR_SURROGATE.wrapping_add(2u8) while builtin.mem.raw_ptr<u8>(sp2).read_padding<u16>(0, .aligned = false) != 0x755Cu16;
                 let hp2 = sp2.wrapping_add(2usize);
-                let g0 = builtin.mem.raw_read<u8>(hex_lut.wrapping_add(builtin.mem.raw_read<u8>(hp2).as(usize)));
-                let g1 = builtin.mem.raw_read<u8>(hex_lut.wrapping_add(builtin.mem.raw_read<u8>(hp2.wrapping_add(1usize)).as(usize)));
-                let g2 = builtin.mem.raw_read<u8>(hex_lut.wrapping_add(builtin.mem.raw_read<u8>(hp2.wrapping_add(2usize)).as(usize)));
-                let g3 = builtin.mem.raw_read<u8>(hex_lut.wrapping_add(builtin.mem.raw_read<u8>(hp2.wrapping_add(3usize)).as(usize)));
+                let g0 = builtin.mem.raw_ptr<u8>(hex_lut.wrapping_add(builtin.mem.raw_ptr<u8>(hp2).*.as(usize))).*;
+                let g1 = builtin.mem.raw_ptr<u8>(hex_lut.wrapping_add(builtin.mem.raw_ptr<u8>(hp2.wrapping_add(1usize)).*.as(usize))).*;
+                let g2 = builtin.mem.raw_ptr<u8>(hex_lut.wrapping_add(builtin.mem.raw_ptr<u8>(hp2.wrapping_add(2usize)).*.as(usize))).*;
+                let g3 = builtin.mem.raw_ptr<u8>(hex_lut.wrapping_add(builtin.mem.raw_ptr<u8>(hp2.wrapping_add(3usize)).*.as(usize))).*;
                 return DOM_ERR_ESCAPE.wrapping_add(2u8) while builtin.math.bit_or(builtin.math.bit_or(g0, g1), builtin.math.bit_or(g2, g3)) >= 16u8;
                 let u2 =
                     g0
@@ -2700,22 +2748,22 @@ unsafe fn unescape_in_chunk_owned(chunk_p: usize, slab_p: usize, first_esc: usiz
                 if cp < 32u32 or cp == 34u32 or cp == 92u32 {
                     re_esc = true;
                 }
-                builtin.mem.raw_write<u8>(sp, cp'bitvec[0..7].as(u8));
+                builtin.mem.raw_ptr<u8>(sp).* = cp'bitvec[0..7].as(u8);
                 sp = sp.wrapping_add(1usize);
             } else if cp <= 2047u32 {
-                builtin.mem.raw_write<u8>(sp, 192u8.wrapping_add(cp'bitvec[6..11].as(u8)));
-                builtin.mem.raw_write<u8>(sp.wrapping_add(1usize), 128u8.wrapping_add(cp'bitvec[0..6].as(u8)));
+                builtin.mem.raw_ptr<u8>(sp).* = 192u8.wrapping_add(cp'bitvec[6..11].as(u8));
+                builtin.mem.raw_ptr<u8>(sp.wrapping_add(1usize)).* = 128u8.wrapping_add(cp'bitvec[0..6].as(u8));
                 sp = sp.wrapping_add(2usize);
             } else if cp <= 65535u32 {
-                builtin.mem.raw_write<u8>(sp, 224u8.wrapping_add(cp'bitvec[12..16].as(u8)));
-                builtin.mem.raw_write<u8>(sp.wrapping_add(1usize), 128u8.wrapping_add(cp'bitvec[6..12].as(u8)));
-                builtin.mem.raw_write<u8>(sp.wrapping_add(2usize), 128u8.wrapping_add(cp'bitvec[0..6].as(u8)));
+                builtin.mem.raw_ptr<u8>(sp).* = 224u8.wrapping_add(cp'bitvec[12..16].as(u8));
+                builtin.mem.raw_ptr<u8>(sp.wrapping_add(1usize)).* = 128u8.wrapping_add(cp'bitvec[6..12].as(u8));
+                builtin.mem.raw_ptr<u8>(sp.wrapping_add(2usize)).* = 128u8.wrapping_add(cp'bitvec[0..6].as(u8));
                 sp = sp.wrapping_add(3usize);
             } else {
-                builtin.mem.raw_write<u8>(sp, 240u8.wrapping_add(cp'bitvec[18..21].as(u8)));
-                builtin.mem.raw_write<u8>(sp.wrapping_add(1usize), 128u8.wrapping_add(cp'bitvec[12..18].as(u8)));
-                builtin.mem.raw_write<u8>(sp.wrapping_add(2usize), 128u8.wrapping_add(cp'bitvec[6..12].as(u8)));
-                builtin.mem.raw_write<u8>(sp.wrapping_add(3usize), 128u8.wrapping_add(cp'bitvec[0..6].as(u8)));
+                builtin.mem.raw_ptr<u8>(sp).* = 240u8.wrapping_add(cp'bitvec[18..21].as(u8));
+                builtin.mem.raw_ptr<u8>(sp.wrapping_add(1usize)).* = 128u8.wrapping_add(cp'bitvec[12..18].as(u8));
+                builtin.mem.raw_ptr<u8>(sp.wrapping_add(2usize)).* = 128u8.wrapping_add(cp'bitvec[6..12].as(u8));
+                builtin.mem.raw_ptr<u8>(sp.wrapping_add(3usize)).* = 128u8.wrapping_add(cp'bitvec[0..6].as(u8));
                 sp = sp.wrapping_add(4usize);
             }
         } else {
@@ -2757,7 +2805,7 @@ unsafe fn unescape_in_chunk_owned(chunk_p: usize, slab_p: usize, first_esc: usiz
             cur_off = cur_off.wrapping_add(span);
             sp = sp.wrapping_add(span);
         }
-        let b = builtin.mem.raw_read<u8>(chunk_p.wrapping_add(cur_off));
+        let b = builtin.mem.raw_ptr<u8>(chunk_p.wrapping_add(cur_off)).*;
         if b == 34u8 {
             out_p.* = chunk_p.wrapping_add(cur_off).wrapping_add(1usize);
             out_sp.* = sp;
@@ -2790,18 +2838,32 @@ fn unescape_chunk_into_sink_borrowed(
         if first_esc > 0usize {
             if first_esc <= 8usize {
                 unsafe {
-                    builtin.mem.raw_write_unaligned<u64>(sp0, builtin.mem.raw_read_unaligned<u64>(chunk_p));
+                    builtin
+                        .mem
+                        .raw_ptr<u8>(sp0)
+                        .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(chunk_p).read_padding<u64>(0, .aligned = false), .aligned = false);
                 }
             } else if first_esc <= 16usize {
                 unsafe {
-                    builtin.mem.raw_write_unaligned<u64>(sp0, builtin.mem.raw_read_unaligned<u64>(chunk_p));
-                    builtin.mem.raw_write_unaligned<u64>(sp0.wrapping_add(8usize), builtin.mem.raw_read_unaligned<u64>(chunk_p.wrapping_add(8usize)));
+                    builtin
+                        .mem
+                        .raw_ptr<u8>(sp0)
+                        .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(chunk_p).read_padding<u64>(0, .aligned = false), .aligned = false);
+                    builtin
+                        .mem
+                        .raw_ptr<u8>(sp0.wrapping_add(8usize))
+                        .write_padding<
+                            u64>(0, builtin.mem.raw_ptr<u8>(chunk_p.wrapping_add(8usize)).read_padding<u64>(0, .aligned = false), .aligned = false);
                 }
             } else {
                 var ci: usize = 0usize;
                 while ci < first_esc {
                     unsafe {
-                        builtin.mem.raw_write_unaligned<u64>(sp0.wrapping_add(ci), builtin.mem.raw_read_unaligned<u64>(chunk_p.wrapping_add(ci)));
+                        builtin
+                            .mem
+                            .raw_ptr<u8>(sp0.wrapping_add(ci))
+                            .write_padding<
+                                u64>(0, builtin.mem.raw_ptr<u8>(chunk_p.wrapping_add(ci)).read_padding<u64>(0, .aligned = false), .aligned = false);
                     }
                     ci = ci.wrapping_add(8usize);
                 }
@@ -2900,7 +2962,7 @@ fn parse_string_slow_flat(p_ref: *usize, end: usize, slab_base: usize, slab_len_
                 sp = sp.wrapping_add(off0);
 
                 while true {
-                    let b = unsafe { builtin.mem.raw_read<u8>(p) }
+                    let b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
                     if b == 34u8 {
                         p_ref.* = p.wrapping_add(1usize);
                         let new_sl = sp.wrapping_sub(slab_base);
@@ -2919,15 +2981,15 @@ fn parse_string_slow_flat(p_ref: *usize, end: usize, slab_base: usize, slab_len_
                     -- b == '\\'
                     p = p.wrapping_add(1usize);
                     return DOM_ERR_ESCAPE while p >= end;
-                    let esc = unsafe { builtin.mem.raw_read<u8>(p) }
+                    let esc = unsafe { builtin.mem.raw_ptr<u8>(p).* }
                     p = p.wrapping_add(1usize);
-                    let dec = unsafe { builtin.mem.raw_read<u8>(unesc_lut.wrapping_add(esc.as(usize))) }
+                    let dec = unsafe { builtin.mem.raw_ptr<u8>(unesc_lut.wrapping_add(esc.as(usize))).* }
                     if dec != 0u8 {
                         if dec != 47u8 {
                             saw_esc = true;
                         }
                         unsafe {
-                            builtin.mem.raw_write<u8>(sp, dec);
+                            builtin.mem.raw_ptr<u8>(sp).* = dec;
                         }
                         sp = sp.wrapping_add(1usize);
                     } else if esc == 117u8 {
@@ -2941,7 +3003,10 @@ fn parse_string_slow_flat(p_ref: *usize, end: usize, slab_base: usize, slab_len_
                         }
                         var cp = u1;
                         if u1 >= 0xD800u32 and u1 <= 0xDBFFu32 {
-                            if end.wrapping_sub(p) < 6usize or unsafe { builtin.mem.raw_read_unaligned<u16>(p) } != 0x755Cu16 {
+                            if
+                                end.wrapping_sub(p) < 6usize
+                                    or unsafe { builtin.mem.raw_ptr<u8>(p).read_padding<u16>(0, .aligned = false) } != 0x755Cu16
+                            {
                                 return DOM_ERR_SURROGATE;
                             }
                             p = p.wrapping_add(2usize);
@@ -2999,9 +3064,9 @@ fn parse_string_slow_flat(p_ref: *usize, end: usize, slab_base: usize, slab_len_
     -- Tail (< 64B remaining in input or slab, or non-AVX-512)
     while p < end {
         while end.wrapping_sub(p) >= 8usize and slab_end.wrapping_sub(sp) >= 8usize {
-            let w = unsafe { builtin.mem.raw_read_unaligned<u64>(p) }
+            let w = unsafe { builtin.mem.raw_ptr<u8>(p).read_padding<u64>(0, .aligned = false) }
             unsafe {
-                builtin.mem.raw_write_unaligned<u64>(sp, w);
+                builtin.mem.raw_ptr<u8>(sp).write_padding<u64>(0, w, .aligned = false);
             }
             let m = swar_escape_mask(w);
             if m != 0u64 {
@@ -3015,13 +3080,13 @@ fn parse_string_slow_flat(p_ref: *usize, end: usize, slab_base: usize, slab_len_
         }
         if end.wrapping_sub(p) < 8usize or slab_end.wrapping_sub(sp) < 8usize {
             while p < end {
-                let b_sc = unsafe { builtin.mem.raw_read<u8>(p) }
+                let b_sc = unsafe { builtin.mem.raw_ptr<u8>(p).* }
                 break while b_sc < 32u8 or b_sc == 34u8 or b_sc == 92u8;
                 if sp >= slab_end {
                     return DOM_ERR_OVERFLOW;
                 }
                 unsafe {
-                    builtin.mem.raw_write<u8>(sp, b_sc);
+                    builtin.mem.raw_ptr<u8>(sp).* = b_sc;
                 }
                 p = p.wrapping_add(1usize);
                 sp = sp.wrapping_add(1usize);
@@ -3030,7 +3095,7 @@ fn parse_string_slow_flat(p_ref: *usize, end: usize, slab_base: usize, slab_len_
                 return DOM_ERR_EOF;
             }
         }
-        let b = unsafe { builtin.mem.raw_read<u8>(p) }
+        let b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         if b == 34u8 {
             p_ref.* = p.wrapping_add(1usize);
             let new_sl = sp.wrapping_sub(slab_base);
@@ -3051,9 +3116,9 @@ fn parse_string_slow_flat(p_ref: *usize, end: usize, slab_base: usize, slab_len_
         if p >= end {
             return DOM_ERR_ESCAPE;
         }
-        let esc = unsafe { builtin.mem.raw_read<u8>(p) }
+        let esc = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         p = p.wrapping_add(1usize);
-        let dec = unsafe { builtin.mem.raw_read<u8>(unesc_lut.wrapping_add(esc.as(usize))) }
+        let dec = unsafe { builtin.mem.raw_ptr<u8>(unesc_lut.wrapping_add(esc.as(usize))).* }
         if dec != 0u8 {
             if dec != 47u8 {
                 saw_esc = true;
@@ -3062,7 +3127,7 @@ fn parse_string_slow_flat(p_ref: *usize, end: usize, slab_base: usize, slab_len_
                 return DOM_ERR_OVERFLOW;
             }
             unsafe {
-                builtin.mem.raw_write<u8>(sp, dec);
+                builtin.mem.raw_ptr<u8>(sp).* = dec;
             }
             sp = sp.wrapping_add(1usize);
         } else if esc == 117u8 {
@@ -3076,7 +3141,7 @@ fn parse_string_slow_flat(p_ref: *usize, end: usize, slab_base: usize, slab_len_
             }
             var cp = u1;
             if u1 >= 0xD800u32 and u1 <= 0xDBFFu32 {
-                if end.wrapping_sub(p) < 6usize or unsafe { builtin.mem.raw_read_unaligned<u16>(p) } != 0x755Cu16 {
+                if end.wrapping_sub(p) < 6usize or unsafe { builtin.mem.raw_ptr<u8>(p).read_padding<u16>(0, .aligned = false) } != 0x755Cu16 {
                     return DOM_ERR_SURROGATE;
                 }
                 p = p.wrapping_add(2usize);
@@ -3128,8 +3193,15 @@ fn parse_borrowed_escape_into_sink(
     if prefix_len > 0usize {
         if prefix_len <= 16usize and end.wrapping_sub(prefix_start) >= 16usize {
             unsafe {
-                builtin.mem.raw_write_unaligned<u64>(sp, builtin.mem.raw_read_unaligned<u64>(prefix_start));
-                builtin.mem.raw_write_unaligned<u64>(sp.wrapping_add(8usize), builtin.mem.raw_read_unaligned<u64>(prefix_start.wrapping_add(8usize)));
+                builtin
+                    .mem
+                    .raw_ptr<u8>(sp)
+                    .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(prefix_start).read_padding<u64>(0, .aligned = false), .aligned = false);
+                builtin
+                    .mem
+                    .raw_ptr<u8>(sp.wrapping_add(8usize))
+                    .write_padding<
+                        u64>(0, builtin.mem.raw_ptr<u8>(prefix_start.wrapping_add(8usize)).read_padding<u64>(0, .aligned = false), .aligned = false);
             }
         } else if prefix_len <= 64usize and end.wrapping_sub(prefix_start) >= 64usize {
             inline when {
@@ -3204,7 +3276,7 @@ fn parse_borrowed_escape_into_sink(
                 sp = sp.wrapping_add(off0);
 
                 while true {
-                    let b = unsafe { builtin.mem.raw_read<u8>(p) }
+                    let b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
                     if b == 34u8 {
                         let dec_len = sp.wrapping_sub(slab_base).wrapping_sub(slab_start);
                         if dec_len > BORROWED_LEN_MASK.as(usize) {
@@ -3223,12 +3295,12 @@ fn parse_borrowed_escape_into_sink(
                     if p >= end {
                         return DOM_ERR_ESCAPE;
                     }
-                    let esc = unsafe { builtin.mem.raw_read<u8>(p) }
+                    let esc = unsafe { builtin.mem.raw_ptr<u8>(p).* }
                     p = p.wrapping_add(1usize);
-                    let dec = unsafe { builtin.mem.raw_read<u8>(unesc_lut.wrapping_add(esc.as(usize))) }
+                    let dec = unsafe { builtin.mem.raw_ptr<u8>(unesc_lut.wrapping_add(esc.as(usize))).* }
                     if dec != 0u8 {
                         unsafe {
-                            builtin.mem.raw_write<u8>(sp, dec);
+                            builtin.mem.raw_ptr<u8>(sp).* = dec;
                         }
                         sp = sp.wrapping_add(1usize);
                     } else if esc == 117u8 {
@@ -3242,7 +3314,10 @@ fn parse_borrowed_escape_into_sink(
                         }
                         var cp = u1;
                         if u1 >= 0xD800u32 and u1 <= 0xDBFFu32 {
-                            if end.wrapping_sub(p) < 6usize or unsafe { builtin.mem.raw_read_unaligned<u16>(p) } != 0x755Cu16 {
+                            if
+                                end.wrapping_sub(p) < 6usize
+                                    or unsafe { builtin.mem.raw_ptr<u8>(p).read_padding<u16>(0, .aligned = false) } != 0x755Cu16
+                            {
                                 return DOM_ERR_SURROGATE;
                             }
                             p = p.wrapping_add(2usize);
@@ -3306,9 +3381,9 @@ fn parse_borrowed_escape_into_sink(
             slab_end = sink.end.*;
         }
         while end.wrapping_sub(p) >= 8usize and slab_end.wrapping_sub(sp) >= 16usize {
-            let w = unsafe { builtin.mem.raw_read_unaligned<u64>(p) }
+            let w = unsafe { builtin.mem.raw_ptr<u8>(p).read_padding<u64>(0, .aligned = false) }
             unsafe {
-                builtin.mem.raw_write_unaligned<u64>(sp, w);
+                builtin.mem.raw_ptr<u8>(sp).write_padding<u64>(0, w, .aligned = false);
             }
             let m = swar_escape_mask(w);
             if m != 0u64 {
@@ -3325,12 +3400,12 @@ fn parse_borrowed_escape_into_sink(
         }
         if end.wrapping_sub(p) < 8usize {
             while p < end {
-                let b_sc = unsafe { builtin.mem.raw_read<u8>(p) }
+                let b_sc = unsafe { builtin.mem.raw_ptr<u8>(p).* }
                 if b_sc < 32u8 or b_sc == 34u8 or b_sc == 92u8 {
                     break;
                 }
                 unsafe {
-                    builtin.mem.raw_write<u8>(sp, b_sc);
+                    builtin.mem.raw_ptr<u8>(sp).* = b_sc;
                 }
                 p = p.wrapping_add(1usize);
                 sp = sp.wrapping_add(1usize);
@@ -3339,7 +3414,7 @@ fn parse_borrowed_escape_into_sink(
                 return DOM_ERR_EOF;
             }
         }
-        let b = unsafe { builtin.mem.raw_read<u8>(p) }
+        let b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         if b == 34u8 {
             let dec_len = sp.wrapping_sub(slab_base).wrapping_sub(slab_start);
             if dec_len > BORROWED_LEN_MASK.as(usize) {
@@ -3358,12 +3433,12 @@ fn parse_borrowed_escape_into_sink(
         if p >= end {
             return DOM_ERR_ESCAPE;
         }
-        let esc = unsafe { builtin.mem.raw_read<u8>(p) }
+        let esc = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         p = p.wrapping_add(1usize);
-        let dec = unsafe { builtin.mem.raw_read<u8>(unesc_lut.wrapping_add(esc.as(usize))) }
+        let dec = unsafe { builtin.mem.raw_ptr<u8>(unesc_lut.wrapping_add(esc.as(usize))).* }
         if dec != 0u8 {
             unsafe {
-                builtin.mem.raw_write<u8>(sp, dec);
+                builtin.mem.raw_ptr<u8>(sp).* = dec;
             }
             sp = sp.wrapping_add(1usize);
         } else if esc == 117u8 {
@@ -3377,7 +3452,7 @@ fn parse_borrowed_escape_into_sink(
             }
             var cp = u1;
             if u1 >= 0xD800u32 and u1 <= 0xDBFFu32 {
-                if end.wrapping_sub(p) < 6usize or unsafe { builtin.mem.raw_read_unaligned<u16>(p) } != 0x755Cu16 {
+                if end.wrapping_sub(p) < 6usize or unsafe { builtin.mem.raw_ptr<u8>(p).read_padding<u16>(0, .aligned = false) } != 0x755Cu16 {
                     return DOM_ERR_SURROGATE;
                 }
                 p = p.wrapping_add(2usize);
@@ -3417,7 +3492,7 @@ fn parse_borrowed_string_sink(p_ref: *usize, input_base: usize, end: usize, sink
                 m64.trailing_zeros().as(usize)
             }
             let hit = p.wrapping_add(off);
-            let b = unsafe { builtin.mem.raw_read<u8>(hit) }
+            let b = unsafe { builtin.mem.raw_ptr<u8>(hit).* }
             if b == 34u8 {
                 out_start.* = start.wrapping_sub(input_base).as(u64)'bitvec[0..32].as(u32);
                 out_len.* = off.as(u64)'bitvec[0..32].as(u32);
@@ -3438,7 +3513,7 @@ fn parse_borrowed_string_sink(p_ref: *usize, input_base: usize, end: usize, sink
         let adv = unsafe { simd.bytes.find_json_escape(p, end.wrapping_sub(p)) }
         p = p.wrapping_add(adv);
         return DOM_ERR_EOF while p >= end;
-        let b = unsafe { builtin.mem.raw_read<u8>(p) }
+        let b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         if b == 34u8 {
             let slen = p.wrapping_sub(start);
             return DOM_ERR_OVERFLOW while slen > BORROWED_LEN_MASK.as(usize);
@@ -3570,7 +3645,7 @@ fn parse_root_leaf_flat(b: u8, p_in: usize, end: usize, cur: *DomCursors) -> u8 
         node_payload = ss.as(u64);
         node_aux = slen;
     } else if b == 116u8 {
-        if end.wrapping_sub(p) >= 4usize and unsafe { builtin.mem.raw_read_unaligned<u32>(p) } == 0x65757274u32 {
+        if end.wrapping_sub(p) >= 4usize and unsafe { builtin.mem.raw_ptr<u8>(p).read_padding<u32>(0, .aligned = false) } == 0x65757274u32 {
             p = p.wrapping_add(4usize);
             node_tag = TAG_BOOL;
             node_payload = 1u64;
@@ -3580,8 +3655,8 @@ fn parse_root_leaf_flat(b: u8, p_in: usize, end: usize, cur: *DomCursors) -> u8 
     } else if b == 102u8 {
         if
             end.wrapping_sub(p) >= 5usize
-                and unsafe { builtin.mem.raw_read_unaligned<u32>(p) } == 0x736C6166u32
-                and unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(4usize)) } == 101u8
+                and unsafe { builtin.mem.raw_ptr<u8>(p).read_padding<u32>(0, .aligned = false) } == 0x736C6166u32
+                and unsafe { builtin.mem.raw_ptr<u8>(p.wrapping_add(4usize)).* } == 101u8
         {
             p = p.wrapping_add(5usize);
             node_tag = TAG_BOOL;
@@ -3590,7 +3665,7 @@ fn parse_root_leaf_flat(b: u8, p_in: usize, end: usize, cur: *DomCursors) -> u8 
             return DOM_ERR_TOKEN;
         }
     } else if b == 110u8 {
-        if end.wrapping_sub(p) >= 4usize and unsafe { builtin.mem.raw_read_unaligned<u32>(p) } == 0x6C6C756Eu32 {
+        if end.wrapping_sub(p) >= 4usize and unsafe { builtin.mem.raw_ptr<u8>(p).read_padding<u32>(0, .aligned = false) } == 0x6C6C756Eu32 {
             p = p.wrapping_add(4usize);
             node_tag = TAG_NULL;
             node_payload = 0u64;
@@ -3603,12 +3678,12 @@ fn parse_root_leaf_flat(b: u8, p_in: usize, end: usize, cur: *DomCursors) -> u8 
 
     return DOM_ERR_OVERFLOW while cur.nodes_len.* >= cur.nodes_cap.*;
     unsafe {
-        builtin.mem.raw_write<CompactNode>(cur.nodes_base.*, CompactNode { payload: node_payload, aux: node_aux, tag: node_tag });
+        builtin.mem.raw_ptr<CompactNode>(cur.nodes_base.*).write_ptr(CompactNode { payload: node_payload, aux: node_aux, tag: node_tag });
     }
     cur.nodes_len.* = 1usize;
     cur.root_idx.* = 0u32;
 
-    if p < end and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+    if p < end and unsafe { builtin.mem.raw_ptr<u8>(p).* } <= 32u8 {
         p = unsafe { skip_ws_dom(p, end) }
     }
     return DOM_ERR_TRAILING while p < end;
@@ -3645,17 +3720,27 @@ unsafe fn copy_entries_fast(dst: usize, src: usize, cnt: usize) {
             },
             else => {
                 while off.wrapping_add(8usize) <= bytes {
-                    builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(off), builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(off)));
+                    builtin
+                        .mem
+                        .raw_ptr<u8>(dst.wrapping_add(off))
+                        .write_padding<
+                            u64>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(off)).read_padding<u64>(0, .aligned = false), .aligned = false);
                     off = off.wrapping_add(8usize);
                 }
             },
         }
         if off.wrapping_add(8usize) <= bytes {
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(off), builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(off)));
+            builtin
+                .mem
+                .raw_ptr<u8>(dst.wrapping_add(off))
+                .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(off)).read_padding<u64>(0, .aligned = false), .aligned = false);
             off = off.wrapping_add(8usize);
         }
         if off < bytes {
-            builtin.mem.raw_write_unaligned<u32>(dst.wrapping_add(off), builtin.mem.raw_read_unaligned<u32>(src.wrapping_add(off)));
+            builtin
+                .mem
+                .raw_ptr<u8>(dst.wrapping_add(off))
+                .write_padding<u32>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(off)).read_padding<u32>(0, .aligned = false), .aligned = false);
         }
         return;
     }
@@ -3668,11 +3753,17 @@ unsafe fn copy_items_fast(dst: usize, src: usize, cnt: usize) {
     if bytes <= 64usize {
         var off: usize = 0usize;
         while off.wrapping_add(8usize) <= bytes {
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(off), builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(off)));
+            builtin
+                .mem
+                .raw_ptr<u8>(dst.wrapping_add(off))
+                .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(off)).read_padding<u64>(0, .aligned = false), .aligned = false);
             off = off.wrapping_add(8usize);
         }
         if off < bytes {
-            builtin.mem.raw_write_unaligned<u32>(dst.wrapping_add(off), builtin.mem.raw_read_unaligned<u32>(src.wrapping_add(off)));
+            builtin
+                .mem
+                .raw_ptr<u8>(dst.wrapping_add(off))
+                .write_padding<u32>(0, builtin.mem.raw_ptr<u8>(src.wrapping_add(off)).read_padding<u32>(0, .aligned = false), .aligned = false);
         }
         return;
     }
@@ -3683,7 +3774,7 @@ fn spill_direct_obj(sc: *DomScratch, heap_entries: *Vec<CompactEntry>, entries_b
     let df_idx = sc.direct_obj_frame.*;
     return DOM_ERR_OK while df_idx == NO_DIRECT_FRAME;
     let df_addr = sc.frames_base.*.wrapping_add(df_idx.wrapping_shl(4u32));
-    let df = unsafe { builtin.mem.raw_read<ParseFrame>(df_addr) }
+    let df = unsafe { builtin.mem.raw_ptr<ParseFrame>(df_addr).* }
     let old_start = df.start.as(usize);
     let cur_len = entries_len_ref.*;
     let cnt = cur_len.wrapping_sub(old_start);
@@ -3706,8 +3797,8 @@ fn spill_direct_obj(sc: *DomScratch, heap_entries: *Vec<CompactEntry>, entries_b
     unsafe {
         builtin
             .mem
-            .raw_write<ParseFrame>(
-                df_addr,
+            .raw_ptr<ParseFrame>(df_addr)
+            .write_ptr(
                 ParseFrame {
                     start: sc_len.as(u64)'bitvec[0..32].as(u32),
                     key_start: df.key_start,
@@ -3726,7 +3817,7 @@ fn spill_direct_arr(sc: *DomScratch, heap_items: *Vec<u32>, items_base: usize, i
     let df_idx = sc.direct_arr_frame.*;
     return DOM_ERR_OK while df_idx == NO_DIRECT_FRAME;
     let df_addr = sc.frames_base.*.wrapping_add(df_idx.wrapping_shl(4u32));
-    let df = unsafe { builtin.mem.raw_read<ParseFrame>(df_addr) }
+    let df = unsafe { builtin.mem.raw_ptr<ParseFrame>(df_addr).* }
     let old_start = df.start.as(usize);
     let cur_len = items_len_ref.*;
     let cnt = cur_len.wrapping_sub(old_start);
@@ -3745,8 +3836,8 @@ fn spill_direct_arr(sc: *DomScratch, heap_items: *Vec<u32>, items_base: usize, i
     unsafe {
         builtin
             .mem
-            .raw_write<ParseFrame>(
-                df_addr,
+            .raw_ptr<ParseFrame>(df_addr)
+            .write_ptr(
                 ParseFrame {
                     start: sc_len.as(u64)'bitvec[0..32].as(u32),
                     key_start: df.key_start,
@@ -3773,11 +3864,8 @@ fn push_sc_entry_cold(sc: *DomScratch, heap_entries: *Vec<CompactEntry>, k_start
     unsafe {
         builtin
             .mem
-            .raw_write<
-                CompactEntry>(
-                sc.entries_base.*.wrapping_add(len.wrapping_mul(12usize)),
-                CompactEntry { key_start: k_start, key_len: k_len, value_idx: val_idx },
-            );
+            .raw_ptr<CompactEntry>(sc.entries_base.*.wrapping_add(len.wrapping_mul(12usize)))
+            .write_ptr(CompactEntry { key_start: k_start, key_len: k_len, value_idx: val_idx });
     }
     sc.entries_len.* = len.wrapping_add(1usize);
     DOM_ERR_OK
@@ -3793,7 +3881,7 @@ fn push_sc_item_slow(sc: *DomScratch, heap_items: *Vec<u32>, val_idx: u32) -> u8
         sc.items_cap.* = heap_items.capacity();
     }
     unsafe {
-        builtin.mem.raw_write<u32>(sc.items_base.*.wrapping_add(len.wrapping_shl(2u32)), val_idx);
+        builtin.mem.raw_ptr<u32>(sc.items_base.*.wrapping_add(len.wrapping_shl(2u32))).* = val_idx;
     }
     sc.items_len.* = len.wrapping_add(1usize);
     DOM_ERR_OK
@@ -3801,7 +3889,7 @@ fn push_sc_item_slow(sc: *DomScratch, heap_items: *Vec<u32>, val_idx: u32) -> u8
 
 ^inline_always
 unsafe fn skip_ws_opt_dom(p: usize, end: usize) -> usize {
-    return p while p < end and builtin.mem.raw_read<u8>(p) > 32u8;
+    return p while p < end and builtin.mem.raw_ptr<u8>(p).* > 32u8;
     skip_ws_dom(p, end)
 }
 
@@ -3840,7 +3928,7 @@ unsafe fn try_scan_copy_str_fast(p: usize, slab_p: usize, mask_out: *u64) -> usi
             } else {
                 m.trailing_zeros().as(usize)
             }
-            let b = builtin.mem.raw_read<u8>(p.wrapping_add(off));
+            let b = builtin.mem.raw_ptr<u8>(p.wrapping_add(off)).*;
             return off while b == 34u8;
             return 64usize.wrapping_add(off) while b == 92u8;
             129usize
@@ -3873,12 +3961,12 @@ unsafe fn try_scan_copy_str_fast(p: usize, slab_p: usize, mask_out: *u64) -> usi
         },
         else => {
             mask_out.* = 0u64;
-            let w = builtin.mem.raw_read_unaligned<u64>(p);
-            builtin.mem.raw_write_unaligned<u64>(slab_p, w);
+            let w = builtin.mem.raw_ptr<u8>(p).read_padding<u64>(0, .aligned = false);
+            builtin.mem.raw_ptr<u8>(slab_p).write_padding<u64>(0, w, .aligned = false);
             let m = swar_escape_mask(w);
             if m != 0u64 {
                 let idx = m.trailing_zeros().as(usize).wrapping_shr(3u32);
-                return idx while builtin.mem.raw_read<u8>(p.wrapping_add(idx)) == 34u8;
+                return idx while builtin.mem.raw_ptr<u8>(p.wrapping_add(idx)).* == 34u8;
             }
             128usize
         },
@@ -3917,7 +4005,7 @@ unsafe fn try_scan_borrowed_str_fast(p: usize, mask_out: *u64) -> usize {
             } else {
                 m.trailing_zeros().as(usize)
             }
-            let b = builtin.mem.raw_read<u8>(p.wrapping_add(off));
+            let b = builtin.mem.raw_ptr<u8>(p.wrapping_add(off)).*;
             return off while b == 34u8;
             return 64usize.wrapping_add(off) while b == 92u8;
             129usize
@@ -3949,11 +4037,11 @@ unsafe fn try_scan_borrowed_str_fast(p: usize, mask_out: *u64) -> usize {
         },
         else => {
             mask_out.* = 0u64;
-            let w = builtin.mem.raw_read_unaligned<u64>(p);
+            let w = builtin.mem.raw_ptr<u8>(p).read_padding<u64>(0, .aligned = false);
             let m = swar_escape_mask(w);
             if m != 0u64 {
                 let idx = m.trailing_zeros().as(usize).wrapping_shr(3u32);
-                return idx while builtin.mem.raw_read<u8>(p.wrapping_add(idx)) == 34u8;
+                return idx while builtin.mem.raw_ptr<u8>(p.wrapping_add(idx)).* == 34u8;
             }
             128usize
         },
@@ -4024,9 +4112,12 @@ fn push_new_frame_helper(
 ) -> u8 {
     if cur_is_obj {
         let parent_addr = sc.frames_base.*.wrapping_add(sp.wrapping_sub(1usize).wrapping_shl(4u32));
-        let pf = unsafe { builtin.mem.raw_read<ParseFrame>(parent_addr) }
+        let pf = unsafe { builtin.mem.raw_ptr<ParseFrame>(parent_addr).* }
         unsafe {
-            builtin.mem.raw_write<ParseFrame>(parent_addr, ParseFrame { start: pf.start, key_start: k_start, key_len: k_len, flags: pf.flags });
+            builtin
+                .mem
+                .raw_ptr<ParseFrame>(parent_addr)
+                .write_ptr(ParseFrame { start: pf.start, key_start: k_start, key_len: k_len, flags: pf.flags });
         }
     }
     if sp >= sc.frames_cap.* {
@@ -4038,10 +4129,8 @@ fn push_new_frame_helper(
     unsafe {
         builtin
             .mem
-            .raw_write<ParseFrame>(
-                sc.frames_base.*.wrapping_add(sp.wrapping_shl(4u32)),
-                ParseFrame { start: new_start.as(u64)'bitvec[0..32].as(u32), key_start: 0u32, key_len: 0u32, flags: new_flags },
-            );
+            .raw_ptr<ParseFrame>(sc.frames_base.*.wrapping_add(sp.wrapping_shl(4u32)))
+            .write_ptr(ParseFrame { start: new_start.as(u64)'bitvec[0..32].as(u32), key_start: 0u32, key_len: 0u32, flags: new_flags });
     }
     DOM_ERR_OK
 }
@@ -4049,7 +4138,7 @@ fn push_new_frame_helper(
 ^inline_always
 fn parse_keyword_flat(b: u8, p: usize, end: usize, out_tag: *u32, out_payload: *u64, out_p: *usize) -> u8 {
     if b == 116u8 {
-        if end.wrapping_sub(p) < 4usize or unsafe { builtin.mem.raw_read_unaligned<u32>(p) } != 0x65757274u32 {
+        if end.wrapping_sub(p) < 4usize or unsafe { builtin.mem.raw_ptr<u8>(p).read_padding<u32>(0, .aligned = false) } != 0x65757274u32 {
             return DOM_ERR_TOKEN;
         }
         out_p.* = p.wrapping_add(4usize);
@@ -4060,8 +4149,8 @@ fn parse_keyword_flat(b: u8, p: usize, end: usize, out_tag: *u32, out_payload: *
     if b == 102u8 {
         if
             end.wrapping_sub(p) < 5usize
-                or unsafe { builtin.mem.raw_read_unaligned<u32>(p) } != 0x736C6166u32
-                or unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(4usize)) } != 101u8
+                or unsafe { builtin.mem.raw_ptr<u8>(p).read_padding<u32>(0, .aligned = false) } != 0x736C6166u32
+                or unsafe { builtin.mem.raw_ptr<u8>(p.wrapping_add(4usize)).* } != 101u8
         {
             return DOM_ERR_TOKEN;
         }
@@ -4071,7 +4160,7 @@ fn parse_keyword_flat(b: u8, p: usize, end: usize, out_tag: *u32, out_payload: *
         return DOM_ERR_OK;
     }
     if b == 110u8 {
-        if end.wrapping_sub(p) < 4usize or unsafe { builtin.mem.raw_read_unaligned<u32>(p) } != 0x6C6C756Eu32 {
+        if end.wrapping_sub(p) < 4usize or unsafe { builtin.mem.raw_ptr<u8>(p).read_padding<u32>(0, .aligned = false) } != 0x6C6C756Eu32 {
             return DOM_ERR_TOKEN;
         }
         out_p.* = p.wrapping_add(4usize);
@@ -4113,7 +4202,7 @@ fn open_container_flat(
         return DOM_ERR_EOF;
     }
     let close_ch: u8 = if is_new_obj { 125u8 } else { 93u8 }
-    if unsafe { builtin.mem.raw_read<u8>(p) } == close_ch {
+    if unsafe { builtin.mem.raw_ptr<u8>(p).* } == close_ch {
         p_ref.* = p.wrapping_add(1usize);
         out_empty.* = true;
         return DOM_ERR_OK;
@@ -4197,7 +4286,7 @@ fn close_container_flat(
             }
         }
         unsafe {
-            builtin.mem.raw_write<CompactNode>(nodes_base.wrapping_add(nl.wrapping_shl(4u32)), CompactNode.object_node(obj_start, obj_count));
+            builtin.mem.raw_ptr<CompactNode>(nodes_base.wrapping_add(nl.wrapping_shl(4u32))).write_ptr(CompactNode.object_node(obj_start, obj_count));
         }
     } else {
         var arr_start: usize = cur_start;
@@ -4212,7 +4301,7 @@ fn close_container_flat(
             }
         }
         unsafe {
-            builtin.mem.raw_write<CompactNode>(nodes_base.wrapping_add(nl.wrapping_shl(4u32)), CompactNode.array_node(arr_start, arr_count));
+            builtin.mem.raw_ptr<CompactNode>(nodes_base.wrapping_add(nl.wrapping_shl(4u32))).write_ptr(CompactNode.array_node(arr_start, arr_count));
         }
     }
     out_val_idx.* = nl.as(u64)'bitvec[0..32].as(u32);
@@ -4221,7 +4310,7 @@ fn close_container_flat(
     let new_sp = sp_ref.*.wrapping_sub(1usize);
     sp_ref.* = new_sp;
     if new_sp > 0usize {
-        let pf = unsafe { builtin.mem.raw_read<ParseFrame>(sc.frames_base.*.wrapping_add(new_sp.wrapping_sub(1usize).wrapping_shl(4u32))) }
+        let pf = unsafe { builtin.mem.raw_ptr<ParseFrame>(sc.frames_base.*.wrapping_add(new_sp.wrapping_sub(1usize).wrapping_shl(4u32))).* }
         cur_is_obj_ref.* = builtin.math.bit_and(pf.flags, 1u32) != 0u32;
         cur_direct_ref.* = builtin.math.bit_and(pf.flags, 2u32) != 0u32;
         cur_start_ref.* = pf.start.as(usize);
@@ -4261,7 +4350,7 @@ fn finish_obj_fast(cur: *DomCursors, p_after_brace: usize, node_p: usize, node_i
     let obj_start_ptr = cur.entries_base.*.wrapping_add(obj_start_idx.wrapping_mul(12usize));
     let obj_count = builtin.math.bit_and(entry_p.wrapping_sub(obj_start_ptr).wrapping_shr(2u32).wrapping_mul(0xAAAAAAABusize), 0xFFFFFFFFusize);
     unsafe {
-        builtin.mem.raw_write<CompactNode>(node_p, CompactNode.object_node(obj_start_idx, obj_count));
+        builtin.mem.raw_ptr<CompactNode>(node_p).write_ptr(CompactNode.object_node(obj_start_idx, obj_count));
     }
     cur.nodes_len.* = node_idx.as(usize).wrapping_add(1usize);
     cur.entries_len.* = obj_start_idx.wrapping_add(obj_count);
@@ -4276,7 +4365,7 @@ fn finish_obj_fast(cur: *DomCursors, p_after_brace: usize, node_p: usize, node_i
 fn parse_obj_sep_cold(p_in: usize, end: usize, out_p: *usize) -> u8 {
     var p = unsafe { skip_ws_opt_dom(p_in, end) }
     return DOM_ERR_EOF.wrapping_add(2u8) while p >= end;
-    let sep = unsafe { builtin.mem.raw_read<u8>(p) }
+    let sep = unsafe { builtin.mem.raw_ptr<u8>(p).* }
     if sep == 125u8 {
         out_p.* = p.wrapping_add(1usize);
         return 0u8;
@@ -4284,7 +4373,7 @@ fn parse_obj_sep_cold(p_in: usize, end: usize, out_p: *usize) -> u8 {
     return DOM_ERR_TOKEN.wrapping_add(2u8) while sep != 44u8;
     p = unsafe { skip_ws_opt_dom(p.wrapping_add(1usize), end) }
     return DOM_ERR_EOF.wrapping_add(2u8) while p >= end;
-    if unsafe { builtin.mem.raw_read<u8>(p) } == 34u8 {
+    if unsafe { builtin.mem.raw_ptr<u8>(p).* } == 34u8 {
         out_p.* = p.wrapping_add(1usize);
         return 1u8;
     }
@@ -4303,7 +4392,7 @@ fn finish_num_arr_fast(
     return DOM_ERR_OVERFLOW while node_p >= cur.nodes_end.*;
     let arr_count = item_p.wrapping_sub(arr_start_ptr).wrapping_shr(2u32);
     unsafe {
-        builtin.mem.raw_write<CompactNode>(node_p, CompactNode.array_node(arr_start_idx, arr_count));
+        builtin.mem.raw_ptr<CompactNode>(node_p).write_ptr(CompactNode.array_node(arr_start_idx, arr_count));
     }
     cur.nodes_len.* = node_idx.as(usize).wrapping_add(1usize);
     cur.items_len.* = arr_start_idx.wrapping_add(arr_count);
@@ -4336,7 +4425,7 @@ fn parse_num_array_tail_cold(
         if p >= end {
             return DOM_ERR_EOF;
         }
-        let b = unsafe { builtin.mem.raw_read<u8>(p) }
+        let b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         if b != 45u8 and b.wrapping_sub(48u8) > 9u8 {
             if b == 93u8 {
                 return DOM_ERR_TOKEN;
@@ -4355,8 +4444,8 @@ fn parse_num_array_tail_cold(
         }
         p = np_out;
         unsafe {
-            builtin.mem.raw_write<CompactNode>(node_p, CompactNode { payload: nb, aux: 0u32, tag: nt });
-            builtin.mem.raw_write<u32>(item_p, node_idx);
+            builtin.mem.raw_ptr<CompactNode>(node_p).write_ptr(CompactNode { payload: nb, aux: 0u32, tag: nt });
+            builtin.mem.raw_ptr<u32>(item_p).* = node_idx;
         }
         node_p = node_p.wrapping_add(16usize);
         item_p = item_p.wrapping_add(4usize);
@@ -4366,7 +4455,7 @@ fn parse_num_array_tail_cold(
         if p >= end {
             return DOM_ERR_EOF;
         }
-        let sep = unsafe { builtin.mem.raw_read<u8>(p) }
+        let sep = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         if sep == 44u8 {
             p = p.wrapping_add(1usize);
             continue;
@@ -4397,11 +4486,11 @@ fn parse_num_array_direct_fast(p_in: usize, p_open_in: usize, cur: *DomCursors, 
     while p < safe_end {
         return DOM_ERR_OVERFLOW while node_p >= nodes_end or item_p >= items_end;
         let p_start = p;
-        var b = unsafe { builtin.mem.raw_read<u8>(p) }
+        var b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         let neg = b == 45u8;
         if neg {
             p = p.wrapping_add(1usize);
-            b = unsafe { builtin.mem.raw_read<u8>(p) }
+            b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         }
         let d0 = b.wrapping_sub(48u8);
         if d0 > 9u8 {
@@ -4426,7 +4515,7 @@ fn parse_num_array_direct_fast(p_in: usize, p_open_in: usize, cur: *DomCursors, 
         var need_slow = false;
         if d0 == 0u8 {
             p = p.wrapping_add(1usize);
-            b = unsafe { builtin.mem.raw_read<u8>(p) }
+            b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
             if b.wrapping_sub(48u8) <= 9u8 {
                 return DOM_ERR_NUMBER;
             }
@@ -4440,7 +4529,7 @@ fn parse_num_array_direct_fast(p_in: usize, p_open_in: usize, cur: *DomCursors, 
                 var v2: u64 = 0u64;
                 let n2 = unsafe { swar_scan_digits_8(p, v2.ref) }
                 if n2 > 0usize {
-                    let p10 = unsafe { builtin.mem.raw_read<u64>(pow10_u64.wrapping_add(n2.wrapping_shl(3u32))) }
+                    let p10 = unsafe { builtin.mem.raw_ptr<u64>(pow10_u64.wrapping_add(n2.wrapping_shl(3u32))).* }
                     mant = mant.wrapping_mul(p10).wrapping_add(v2);
                     int_digits = int_digits.wrapping_add(n2);
                     p = p.wrapping_add(n2);
@@ -4449,7 +4538,7 @@ fn parse_num_array_direct_fast(p_in: usize, p_open_in: usize, cur: *DomCursors, 
                     }
                 }
             }
-            b = unsafe { builtin.mem.raw_read<u8>(p) }
+            b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         }
 
         var node_tag: u32 = TAG_INT;
@@ -4465,7 +4554,7 @@ fn parse_num_array_direct_fast(p_in: usize, p_open_in: usize, cur: *DomCursors, 
                 let nf1 = unsafe { swar_scan_digits_8(p, f1.ref) }
                 return DOM_ERR_NUMBER while nf1 == 0usize;
                 if int_digits.wrapping_add(nf1) <= 18usize {
-                    let p10_1 = unsafe { builtin.mem.raw_read<u64>(pow10_u64.wrapping_add(nf1.wrapping_shl(3u32))) }
+                    let p10_1 = unsafe { builtin.mem.raw_ptr<u64>(pow10_u64.wrapping_add(nf1.wrapping_shl(3u32))).* }
                     mant = mant.wrapping_mul(p10_1).wrapping_add(f1);
                     frac_digits = nf1;
                     p = p.wrapping_add(nf1);
@@ -4474,11 +4563,11 @@ fn parse_num_array_direct_fast(p_in: usize, p_open_in: usize, cur: *DomCursors, 
                         let nf2 = unsafe { swar_scan_digits_8(p, f2.ref) }
                         if nf2 > 0usize {
                             if int_digits.wrapping_add(frac_digits).wrapping_add(nf2) <= 18usize {
-                                let p10_2 = unsafe { builtin.mem.raw_read<u64>(pow10_u64.wrapping_add(nf2.wrapping_shl(3u32))) }
+                                let p10_2 = unsafe { builtin.mem.raw_ptr<u64>(pow10_u64.wrapping_add(nf2.wrapping_shl(3u32))).* }
                                 mant = mant.wrapping_mul(p10_2).wrapping_add(f2);
                                 frac_digits = frac_digits.wrapping_add(nf2);
                                 p = p.wrapping_add(nf2);
-                                if nf2 == 8usize and unsafe { builtin.mem.raw_read<u8>(p) }.wrapping_sub(48u8) <= 9u8 {
+                                if nf2 == 8usize and unsafe { builtin.mem.raw_ptr<u8>(p).* }.wrapping_sub(48u8) <= 9u8 {
                                     frac_ok = false;
                                 }
                             } else {
@@ -4490,22 +4579,22 @@ fn parse_num_array_direct_fast(p_in: usize, p_open_in: usize, cur: *DomCursors, 
                     frac_ok = false;
                 }
                 if frac_ok {
-                    b = unsafe { builtin.mem.raw_read<u8>(p) }
+                    b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
                 }
             }
 
             var dec_exp: i32 = 0i32.wrapping_sub(frac_digits.as(u64)'bitvec[0..32].as(i32));
             if frac_ok and (b == 101u8 or b == 69u8) {
                 p = p.wrapping_add(1usize);
-                var eb = unsafe { builtin.mem.raw_read<u8>(p) }
+                var eb = unsafe { builtin.mem.raw_ptr<u8>(p).* }
                 var exp_neg = false;
                 if eb == 45u8 {
                     exp_neg = true;
                     p = p.wrapping_add(1usize);
-                    eb = unsafe { builtin.mem.raw_read<u8>(p) }
+                    eb = unsafe { builtin.mem.raw_ptr<u8>(p).* }
                 } else if eb == 43u8 {
                     p = p.wrapping_add(1usize);
-                    eb = unsafe { builtin.mem.raw_read<u8>(p) }
+                    eb = unsafe { builtin.mem.raw_ptr<u8>(p).* }
                 }
                 let e0 = eb.wrapping_sub(48u8);
                 if e0 > 9u8 {
@@ -4513,17 +4602,17 @@ fn parse_num_array_direct_fast(p_in: usize, p_open_in: usize, cur: *DomCursors, 
                 }
                 var ev: i32 = e0.as(i32);
                 p = p.wrapping_add(1usize);
-                let e1 = unsafe { builtin.mem.raw_read<u8>(p) }.wrapping_sub(48u8);
+                let e1 = unsafe { builtin.mem.raw_ptr<u8>(p).* }.wrapping_sub(48u8);
                 if e1 <= 9u8 {
                     ev = ev.wrapping_mul(10i32).wrapping_add(e1.as(i32));
                     p = p.wrapping_add(1usize);
-                    if unsafe { builtin.mem.raw_read<u8>(p) }.wrapping_sub(48u8) <= 9u8 {
+                    if unsafe { builtin.mem.raw_ptr<u8>(p).* }.wrapping_sub(48u8) <= 9u8 {
                         frac_ok = false;
                     }
                 }
                 if frac_ok {
                     dec_exp = if exp_neg { dec_exp.wrapping_sub(ev) } else { dec_exp.wrapping_add(ev) }
-                    b = unsafe { builtin.mem.raw_read<u8>(p) }
+                    b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
                 }
             }
 
@@ -4548,13 +4637,13 @@ fn parse_num_array_direct_fast(p_in: usize, p_open_in: usize, cur: *DomCursors, 
                 if p >= cur.input_end.* {
                     return DOM_ERR_EOF;
                 }
-                b = unsafe { builtin.mem.raw_read<u8>(p) }
+                b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
             }
         }
 
         unsafe {
-            builtin.mem.raw_write<CompactNode>(node_p, CompactNode { payload: node_payload, aux: 0u32, tag: node_tag });
-            builtin.mem.raw_write<u32>(item_p, node_idx);
+            builtin.mem.raw_ptr<CompactNode>(node_p).write_ptr(CompactNode { payload: node_payload, aux: 0u32, tag: node_tag });
+            builtin.mem.raw_ptr<u32>(item_p).* = node_idx;
         }
         node_p = node_p.wrapping_add(16usize);
         item_p = item_p.wrapping_add(4usize);
@@ -4570,17 +4659,17 @@ fn parse_num_array_direct_fast(p_in: usize, p_open_in: usize, cur: *DomCursors, 
                 allow_arr_cont
                     and cur.obj_arr_dst_p.* < cur.obj_arr_dst_end.*
                     and p.wrapping_add(3usize) < safe_end
-                    and unsafe { builtin.mem.raw_read_unaligned<u16>(p.wrapping_add(1usize)) } == 0x5B2Cu16
+                    and unsafe { builtin.mem.raw_ptr<u8>(p.wrapping_add(1usize)).read_padding<u16>(0, .aligned = false) } == 0x5B2Cu16
             {
-                let nb1 = unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(3usize)) }
+                let nb1 = unsafe { builtin.mem.raw_ptr<u8>(p.wrapping_add(3usize)).* }
                 if nb1 == 45u8 or nb1.wrapping_sub(48u8) <= 9u8 {
                     if node_p >= nodes_end {
                         return DOM_ERR_OVERFLOW;
                     }
                     let acnt = item_p.wrapping_sub(arr_start_ptr).wrapping_shr(2u32);
                     unsafe {
-                        builtin.mem.raw_write<CompactNode>(node_p, CompactNode.array_node(arr_start_idx, acnt));
-                        builtin.mem.raw_write<u32>(cur.obj_arr_dst_p.*, node_idx);
+                        builtin.mem.raw_ptr<CompactNode>(node_p).write_ptr(CompactNode.array_node(arr_start_idx, acnt));
+                        builtin.mem.raw_ptr<u32>(cur.obj_arr_dst_p.*).* = node_idx;
                     }
                     cur.obj_arr_dst_p.* = cur.obj_arr_dst_p.*.wrapping_add(4usize);
                     node_p = node_p.wrapping_add(16usize);
@@ -4599,7 +4688,7 @@ fn parse_num_array_direct_fast(p_in: usize, p_open_in: usize, cur: *DomCursors, 
         if p >= cur.input_end.* {
             return DOM_ERR_EOF;
         }
-        let sep2 = unsafe { builtin.mem.raw_read<u8>(p) }
+        let sep2 = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         if sep2 == 44u8 {
             p = p.wrapping_add(1usize);
             continue;
@@ -4619,9 +4708,9 @@ fn parse_num_array_direct_fast(p_in: usize, p_open_in: usize, cur: *DomCursors, 
 ^inline_always
 unsafe fn skip_colon_ws_dom(p_ref: *usize, end: usize) -> u8 {
     var p = p_ref.*;
-    if p < end and builtin.mem.raw_read<u8>(p) == 58u8 {
+    if p < end and builtin.mem.raw_ptr<u8>(p).* == 58u8 {
         p = p.wrapping_add(1usize);
-        if p < end and builtin.mem.raw_read<u8>(p) <= 32u8 {
+        if p < end and builtin.mem.raw_ptr<u8>(p).* <= 32u8 {
             p = skip_ws_dom(p, end);
         }
         p_ref.* = p;
@@ -4631,7 +4720,7 @@ unsafe fn skip_colon_ws_dom(p_ref: *usize, end: usize) -> u8 {
     if p >= end {
         return DOM_ERR_EOF;
     }
-    if builtin.mem.raw_read<u8>(p) != 58u8 {
+    if builtin.mem.raw_ptr<u8>(p).* != 58u8 {
         return DOM_ERR_TOKEN;
     }
     p_ref.* = skip_ws_opt_dom(p.wrapping_add(1usize), end);
@@ -4643,29 +4732,29 @@ unsafe fn skip_colon_ws_dom(p_ref: *usize, end: usize) -> u8 {
 unsafe fn skip_nl_spaces_fast(p_in: usize, safe_end: usize, end: usize) -> usize {
     var p = p_in;
     if p < safe_end {
-        let b = builtin.mem.raw_read<u8>(p);
+        let b = builtin.mem.raw_ptr<u8>(p).*;
         if b > 32u8 {
             return p;
         }
         if b == 10u8 {
             p = p.wrapping_add(1usize);
-            let w0 = builtin.mem.raw_read_unaligned<u64>(p);
+            let w0 = builtin.mem.raw_ptr<u8>(p).read_padding<u64>(0, .aligned = false);
             let diff0 = builtin.math.bit_xor(w0, 0x2020202020202020u64);
             if diff0 != 0u64 {
                 let n0 = diff0.trailing_zeros().as(usize).wrapping_shr(3u32);
                 p = p.wrapping_add(n0);
-                if builtin.mem.raw_read<u8>(p) > 32u8 {
+                if builtin.mem.raw_ptr<u8>(p).* > 32u8 {
                     return p;
                 }
                 return skip_ws_dom(p, end);
             }
             p = p.wrapping_add(8usize);
-            let w1 = builtin.mem.raw_read_unaligned<u64>(p);
+            let w1 = builtin.mem.raw_ptr<u8>(p).read_padding<u64>(0, .aligned = false);
             let diff1 = builtin.math.bit_xor(w1, 0x2020202020202020u64);
             if diff1 != 0u64 {
                 let n1 = diff1.trailing_zeros().as(usize).wrapping_shr(3u32);
                 p = p.wrapping_add(n1);
-                if builtin.mem.raw_read<u8>(p) > 32u8 {
+                if builtin.mem.raw_ptr<u8>(p).* > 32u8 {
                     return p;
                 }
                 return skip_ws_dom(p, end);
@@ -4681,10 +4770,10 @@ unsafe fn skip_nl_spaces_fast(p_in: usize, safe_end: usize, end: usize) -> usize
 --          2 = pretty array-of-objects continuation (`next_p_out` past next `"`), 3 = fallback.
 ^inline_always
 unsafe fn parse_obj_sep_ws_fast(p: usize, safe_end: usize, end: usize, can_cont: bool, next_p_out: *usize) -> u8 {
-    let b = builtin.mem.raw_read<u8>(p);
+    let b = builtin.mem.raw_ptr<u8>(p).*;
     if b == 44u8 {
         let p_ws = skip_nl_spaces_fast(p.wrapping_add(1usize), safe_end, end);
-        if p_ws < safe_end and builtin.mem.raw_read<u8>(p_ws) == 34u8 {
+        if p_ws < safe_end and builtin.mem.raw_ptr<u8>(p_ws).* == 34u8 {
             next_p_out.* = p_ws.wrapping_add(1usize);
             return 1u8;
         }
@@ -4692,13 +4781,13 @@ unsafe fn parse_obj_sep_ws_fast(p: usize, safe_end: usize, end: usize, can_cont:
     }
     if b <= 32u8 {
         let p_ws = skip_nl_spaces_fast(p, safe_end, end);
-        if p_ws < end and builtin.mem.raw_read<u8>(p_ws) == 125u8 {
+        if p_ws < end and builtin.mem.raw_ptr<u8>(p_ws).* == 125u8 {
             let p_after = p_ws.wrapping_add(1usize);
-            if can_cont and p_after < safe_end and builtin.mem.raw_read<u8>(p_after) == 44u8 {
+            if can_cont and p_after < safe_end and builtin.mem.raw_ptr<u8>(p_after).* == 44u8 {
                 let p_o = skip_nl_spaces_fast(p_after.wrapping_add(1usize), safe_end, end);
-                if p_o < safe_end and builtin.mem.raw_read<u8>(p_o) == 123u8 {
+                if p_o < safe_end and builtin.mem.raw_ptr<u8>(p_o).* == 123u8 {
                     let p_k = skip_nl_spaces_fast(p_o.wrapping_add(1usize), safe_end, end);
-                    if p_k < safe_end and builtin.mem.raw_read<u8>(p_k) == 34u8 {
+                    if p_k < safe_end and builtin.mem.raw_ptr<u8>(p_k).* == 34u8 {
                         next_p_out.* = p_k.wrapping_add(1usize);
                         return 2u8;
                     }
@@ -4896,21 +4985,35 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                 -- 1. Ultra-low-latency short-key scan (<= 15B): 16B speculative copy + wrap-free LUT
                 inline if not borrowed {
                     unsafe {
-                        builtin.mem.raw_write_unaligned<u64>(slab_p, builtin.mem.raw_read_unaligned<u64>(p));
                         builtin
                             .mem
-                            .raw_write_unaligned<u64>(slab_p.wrapping_add(8usize), builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(8usize)));
+                            .raw_ptr<u8>(slab_p)
+                            .write_padding<
+                                u64>(0, builtin.mem.read_padding<u8, u64>(builtin.mem.raw_ptr<u8>(p), 0, .aligned = false), .aligned = false);
+                        builtin
+                            .mem
+                            .raw_ptr<u8>(slab_p.wrapping_add(8usize))
+                            .write_padding<
+                                u64>(
+                                0,
+                                builtin.mem.read_padding<u8, u64>(builtin.mem.raw_ptr<u8>(p.wrapping_add(8usize)), 0, .aligned = false),
+                                .aligned = false,
+                            );
                     }
                 }
                 var klen: usize = 0usize;
                 while
                     klen < 16usize
-                        and unsafe { builtin.mem.raw_read<u8>(clean_lut.wrapping_add(builtin.mem.raw_read<u8>(p.wrapping_add(klen)).as(usize))) }
+                        and unsafe { builtin.mem.raw_ptr<u8>(clean_lut.wrapping_add(builtin.mem.raw_ptr<u8>(p.wrapping_add(klen)).*.as(usize))).* }
                             != 0u8
                 {
                     klen = klen.wrapping_add(1usize);
                 }
-                if klen >= 16usize or unsafe { builtin.mem.raw_read_unaligned<u16>(p.wrapping_add(klen)) } != 0x3A22u16 {
+                if
+                    klen >= 16usize
+                        or unsafe { builtin.mem.read_padding<u8, u16>(builtin.mem.raw_ptr<u8>(p.wrapping_add(klen)), 0, .aligned = false) }
+                            != 0x3A22u16
+                {
                     let kchunk = unsafe { X86.avx512.loadu_512'intrinsic(p).as(Array<u8, 64>) }
                     inline if not borrowed {
                         unsafe {
@@ -4945,7 +5048,7 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                         }
                     }
                     klen = km.trailing_zeros().as(usize);
-                    if unsafe { builtin.mem.raw_read_unaligned<u16>(p.wrapping_add(klen)) } != 0x3A22u16 {
+                    if unsafe { builtin.mem.read_padding<u8, u16>(builtin.mem.raw_ptr<u8>(p.wrapping_add(klen)), 0, .aligned = false) } != 0x3A22u16 {
                         return inline if borrowed {
                             rollback_obj_borrowed_fast(
                                 cur,
@@ -4966,7 +5069,7 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                         builtin
                             .math
                             .bit_or((inline if borrowed { p } else { slab_p }).wrapping_sub(slab_base).as(u64), klen.as(u64).wrapping_shl(32u32));
-                    builtin.mem.raw_write_unaligned<u64>(entry_p, key_hdr);
+                    builtin.mem.raw_ptr<u8>(entry_p).write_padding<u64>(0, key_hdr, .aligned = false);
                 }
                 inline if not borrowed {
                     slab_p = slab_p.wrapping_add(klen);
@@ -4974,7 +5077,7 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                 p = p.wrapping_add(klen).wrapping_add(2usize);
 
                 -- 2. Read value byte
-                let b = unsafe { builtin.mem.raw_read<u8>(p) }
+                let b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
 
                 var node_tag: u32 = TAG_NULL;
                 var node_payload: u64 = 0u64;
@@ -4986,13 +5089,13 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                     let neg = b == 45u8;
                     var np = p.wrapping_add(if neg { 1usize } else { 0usize });
                     let np0 = np;
-                    let d0 = unsafe { builtin.mem.raw_read<u8>(np) }.wrapping_sub(48u8);
+                    let d0 = unsafe { builtin.mem.raw_ptr<u8>(np).* }.wrapping_sub(48u8);
                     if d0 > 9u8 {
                         return DOM_ERR_NUMBER;
                     }
                     var mant: u64 = d0.as(u64);
                     np = np.wrapping_add(1usize);
-                    var nb_ch = unsafe { builtin.mem.raw_read<u8>(np) }
+                    var nb_ch = unsafe { builtin.mem.raw_ptr<u8>(np).* }
                     var d = nb_ch.wrapping_sub(48u8);
                     if d <= 9u8 {
                         if d0 == 0u8 {
@@ -5002,15 +5105,15 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                         while d <= 9u8 and np < np_lim {
                             mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
                             np = np.wrapping_add(1usize);
-                            nb_ch = unsafe { builtin.mem.raw_read<u8>(np) }
+                            nb_ch = unsafe { builtin.mem.raw_ptr<u8>(np).* }
                             d = nb_ch.wrapping_sub(48u8);
                         }
                     }
-                    if nb_ch == 44u8 and unsafe { builtin.mem.raw_read<u8>(np.wrapping_add(1usize)) } == 34u8 {
+                    if nb_ch == 44u8 and unsafe { builtin.mem.raw_ptr<u8>(np.wrapping_add(1usize)).* } == 34u8 {
                         let pay = if neg { 0u64.wrapping_sub(mant) } else { mant }
                         unsafe {
-                            builtin.mem.raw_write<CompactNode>(node_p, CompactNode { payload: pay, aux: 0u32, tag: TAG_INT });
-                            builtin.mem.raw_write<u32>(entry_p.wrapping_add(8usize), node_idx);
+                            builtin.mem.raw_ptr<CompactNode>(node_p).write_ptr(CompactNode { payload: pay, aux: 0u32, tag: TAG_INT });
+                            builtin.mem.raw_ptr<u32>(entry_p.wrapping_add(8usize)).* = node_idx;
                         }
                         node_p = node_p.wrapping_add(16usize);
                         node_idx = node_idx.wrapping_add(1u32);
@@ -5026,25 +5129,25 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                     } else if nb_ch == 46u8 and np.wrapping_sub(np0) <= 14usize {
                         let fp_start = np.wrapping_add(1usize);
                         np = fp_start;
-                        nb_ch = unsafe { builtin.mem.raw_read<u8>(np) }
+                        nb_ch = unsafe { builtin.mem.raw_ptr<u8>(np).* }
                         d = nb_ch.wrapping_sub(48u8);
                         let dig_lim = np0.wrapping_add(16usize);
                         while d <= 9u8 and np < dig_lim {
                             mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
                             np = np.wrapping_add(1usize);
-                            nb_ch = unsafe { builtin.mem.raw_read<u8>(np) }
+                            nb_ch = unsafe { builtin.mem.raw_ptr<u8>(np).* }
                             d = nb_ch.wrapping_sub(48u8);
                         }
                         let nd_frac = np.wrapping_sub(fp_start);
                         if nd_frac > 0usize and d > 9u8 and nb_ch != 101u8 and nb_ch != 69u8 {
                             let f_mant = f64.from_bits(builtin.math.bit_or(0x4330000000000000u64, mant)) - 4503599627370496.0;
-                            let p10f = unsafe { builtin.mem.raw_read<f64>(cur.pow10_f64_base.*.wrapping_add(nd_frac.wrapping_shl(3u32))) }
+                            let p10f = unsafe { builtin.mem.raw_ptr<f64>(cur.pow10_f64_base.*.wrapping_add(nd_frac.wrapping_shl(3u32))).* }
                             let mag = f_mant / p10f;
                             let fbits = if neg { builtin.math.bit_or(mag.to_bits(), 0x8000000000000000u64) } else { mag.to_bits() }
-                            if nb_ch == 44u8 and unsafe { builtin.mem.raw_read<u8>(np.wrapping_add(1usize)) } == 34u8 {
+                            if nb_ch == 44u8 and unsafe { builtin.mem.raw_ptr<u8>(np.wrapping_add(1usize)).* } == 34u8 {
                                 unsafe {
-                                    builtin.mem.raw_write<CompactNode>(node_p, CompactNode { payload: fbits, aux: 0u32, tag: TAG_FLOAT });
-                                    builtin.mem.raw_write<u32>(entry_p.wrapping_add(8usize), node_idx);
+                                    builtin.mem.raw_ptr<CompactNode>(node_p).write_ptr(CompactNode { payload: fbits, aux: 0u32, tag: TAG_FLOAT });
+                                    builtin.mem.raw_ptr<u32>(entry_p.wrapping_add(8usize)).* = node_idx;
                                 }
                                 node_p = node_p.wrapping_add(16usize);
                                 node_idx = node_idx.wrapping_add(1u32);
@@ -5109,7 +5212,7 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                         } else {
                             sm.trailing_zeros().as(usize)
                         }
-                        let sb = unsafe { builtin.mem.raw_read<u8>(sp_in.wrapping_add(slen)) }
+                        let sb = unsafe { builtin.mem.raw_ptr<u8>(sp_in.wrapping_add(slen)).* }
                         if sb == 34u8 {
                             let s_off = (inline if borrowed { sp_in } else { slab_p }).wrapping_sub(slab_base).as(u64);
                             let s_len32 = slen.as(u64)'bitvec[0..32].as(u32);
@@ -5117,10 +5220,10 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                                 slab_p = slab_p.wrapping_add(slen);
                             }
                             let p_after_str = sp_in.wrapping_add(slen).wrapping_add(1usize);
-                            if unsafe { builtin.mem.raw_read_unaligned<u16>(p_after_str) } == 0x222Cu16 {
+                            if unsafe { builtin.mem.read_padding<u8, u16>(builtin.mem.raw_ptr<u8>(p_after_str), 0, .aligned = false) } == 0x222Cu16 {
                                 unsafe {
-                                    builtin.mem.raw_write<CompactNode>(node_p, CompactNode { payload: s_off, aux: s_len32, tag: TAG_STRING });
-                                    builtin.mem.raw_write<u32>(entry_p.wrapping_add(8usize), node_idx);
+                                    builtin.mem.raw_ptr<CompactNode>(node_p).write_ptr(CompactNode { payload: s_off, aux: s_len32, tag: TAG_STRING });
+                                    builtin.mem.raw_ptr<u32>(entry_p.wrapping_add(8usize)).* = node_idx;
                                 }
                                 node_p = node_p.wrapping_add(16usize);
                                 node_idx = node_idx.wrapping_add(1u32);
@@ -5162,7 +5265,7 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                         node_aux = aux_s;
                     }
                 } else if b == 116u8 {
-                    if unsafe { builtin.mem.raw_read_unaligned<u32>(p) } != 0x65757274u32 {
+                    if unsafe { builtin.mem.read_padding<u8, u32>(builtin.mem.raw_ptr<u8>(p), 0, .aligned = false) } != 0x65757274u32 {
                         return DOM_ERR_TOKEN;
                     }
                     p = p.wrapping_add(4usize);
@@ -5170,8 +5273,8 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                     node_payload = 1u64;
                 } else if b == 102u8 {
                     if
-                        unsafe { builtin.mem.raw_read_unaligned<u32>(p) } != 0x736C6166u32
-                            or unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(4usize)) } != 101u8
+                        unsafe { builtin.mem.read_padding<u8, u32>(builtin.mem.raw_ptr<u8>(p), 0, .aligned = false) } != 0x736C6166u32
+                            or unsafe { builtin.mem.raw_ptr<u8>(p.wrapping_add(4usize)).* } != 101u8
                     {
                         return DOM_ERR_TOKEN;
                     }
@@ -5179,22 +5282,22 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                     node_tag = TAG_BOOL;
                     node_payload = 0u64;
                 } else if b == 110u8 {
-                    if unsafe { builtin.mem.raw_read_unaligned<u32>(p) } != 0x6C6C756Eu32 {
+                    if unsafe { builtin.mem.read_padding<u8, u32>(builtin.mem.raw_ptr<u8>(p), 0, .aligned = false) } != 0x6C6C756Eu32 {
                         return DOM_ERR_TOKEN;
                     }
                     p = p.wrapping_add(4usize);
                     node_tag = TAG_NULL;
                     node_payload = 0u64;
-                } else if b == 123u8 and cur.max_depth_rem.* > 0usize and unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(1usize)) } == 125u8 {
+                } else if b == 123u8 and cur.max_depth_rem.* > 0usize and unsafe { builtin.mem.raw_ptr<u8>(p.wrapping_add(1usize)).* } == 125u8 {
                     p = p.wrapping_add(2usize);
                     node_tag = TAG_EMPTY_OBJECT;
                     node_payload = cur.entries_len.*.as(u64);
-                } else if b == 91u8 and cur.max_depth_rem.* > 0usize and unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(1usize)) } == 93u8 {
+                } else if b == 91u8 and cur.max_depth_rem.* > 0usize and unsafe { builtin.mem.raw_ptr<u8>(p.wrapping_add(1usize)).* } == 93u8 {
                     p = p.wrapping_add(2usize);
                     node_tag = TAG_EMPTY_ARRAY;
                     node_payload = cur.items_len.*.as(u64);
                 } else if b == 91u8 and cur.can_direct_arr.* and cur.max_depth_rem.* > 0usize {
-                    let b1 = unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(1usize)) }
+                    let b1 = unsafe { builtin.mem.raw_ptr<u8>(p.wrapping_add(1usize)).* }
                     if b1 == 45u8 or b1.wrapping_sub(48u8) <= 9u8 {
                         -- Inline fast integer-only array `[i0,i1,...]` (zero call / zero vzeroupper!)
                         let arr_sidx = cur.items_len.*;
@@ -5208,11 +5311,11 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                         let arr_nodes_end = cur.nodes_end.*;
                         let arr_items_end = cur.items_end.*;
                         while ap < arr_safe_end and node_p < arr_nodes_end and ip < arr_items_end {
-                            var ab = unsafe { builtin.mem.raw_read<u8>(ap) }
+                            var ab = unsafe { builtin.mem.raw_ptr<u8>(ap).* }
                             let aneg = ab == 45u8;
                             if aneg {
                                 ap = ap.wrapping_add(1usize);
-                                ab = unsafe { builtin.mem.raw_read<u8>(ap) }
+                                ab = unsafe { builtin.mem.raw_ptr<u8>(ap).* }
                             }
                             let ad0 = ab.wrapping_sub(48u8);
                             if ad0 > 9u8 {
@@ -5221,7 +5324,7 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                             var amant: u64 = ad0.as(u64);
                             let anp0 = ap;
                             ap = ap.wrapping_add(1usize);
-                            ab = unsafe { builtin.mem.raw_read<u8>(ap) }
+                            ab = unsafe { builtin.mem.raw_ptr<u8>(ap).* }
                             var ad = ab.wrapping_sub(48u8);
                             if ad <= 9u8 {
                                 if ad0 == 0u8 {
@@ -5231,15 +5334,15 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                                 while ad <= 9u8 and ap < alim {
                                     amant = amant.wrapping_mul(10u64).wrapping_add(ad.as(u64));
                                     ap = ap.wrapping_add(1usize);
-                                    ab = unsafe { builtin.mem.raw_read<u8>(ap) }
+                                    ab = unsafe { builtin.mem.raw_ptr<u8>(ap).* }
                                     ad = ab.wrapping_sub(48u8);
                                 }
                             }
                             if ab == 44u8 {
                                 let apay = if aneg { 0u64.wrapping_sub(amant) } else { amant }
                                 unsafe {
-                                    builtin.mem.raw_write<CompactNode>(node_p, CompactNode { payload: apay, aux: 0u32, tag: TAG_INT });
-                                    builtin.mem.raw_write<u32>(ip, node_idx);
+                                    builtin.mem.raw_ptr<CompactNode>(node_p).write_ptr(CompactNode { payload: apay, aux: 0u32, tag: TAG_INT });
+                                    builtin.mem.raw_ptr<u32>(ip).* = node_idx;
                                 }
                                 node_p = node_p.wrapping_add(16usize);
                                 ip = ip.wrapping_add(4usize);
@@ -5250,8 +5353,8 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                             if ab == 93u8 {
                                 let apay = if aneg { 0u64.wrapping_sub(amant) } else { amant }
                                 unsafe {
-                                    builtin.mem.raw_write<CompactNode>(node_p, CompactNode { payload: apay, aux: 0u32, tag: TAG_INT });
-                                    builtin.mem.raw_write<u32>(ip, node_idx);
+                                    builtin.mem.raw_ptr<CompactNode>(node_p).write_ptr(CompactNode { payload: apay, aux: 0u32, tag: TAG_INT });
+                                    builtin.mem.raw_ptr<u32>(ip).* = node_idx;
                                 }
                                 node_p = node_p.wrapping_add(16usize);
                                 ip = ip.wrapping_add(4usize);
@@ -5261,7 +5364,7 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                                 }
                                 let acnt = ip.wrapping_sub(arr_sptr).wrapping_shr(2u32);
                                 unsafe {
-                                    builtin.mem.raw_write<CompactNode>(node_p, CompactNode.array_node(arr_sidx, acnt));
+                                    builtin.mem.raw_ptr<CompactNode>(node_p).write_ptr(CompactNode.array_node(arr_sidx, acnt));
                                 }
                                 val_idx = node_idx;
                                 val_already_written = true;
@@ -5338,30 +5441,33 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                 -- 3. Commit node + entry value_idx directly (key_start & key_len already written!)
                 if not val_already_written {
                     unsafe {
-                        builtin.mem.raw_write<CompactNode>(node_p, CompactNode { payload: node_payload, aux: node_aux, tag: node_tag });
+                        builtin.mem.raw_ptr<CompactNode>(node_p).write_ptr(CompactNode { payload: node_payload, aux: node_aux, tag: node_tag });
                     }
                     node_p = node_p.wrapping_add(16usize);
                     node_idx = node_idx.wrapping_add(1u32);
                 }
                 unsafe {
-                    builtin.mem.raw_write<u32>(entry_p.wrapping_add(8usize), val_idx);
+                    builtin.mem.raw_ptr<u32>(entry_p.wrapping_add(8usize)).* = val_idx;
                 }
                 entry_p = entry_p.wrapping_add(12usize);
                 obj_count = obj_count.wrapping_add(1usize);
 
                 -- 4. Separator `,"` / `},{"` (array-of-objects continuation!) / `}` fast path
                 if p < cur.safe_end.* {
-                    if unsafe { builtin.mem.raw_read_unaligned<u16>(p) } == 0x222Cu16 {
+                    if unsafe { builtin.mem.read_padding<u8, u16>(builtin.mem.raw_ptr<u8>(p), 0, .aligned = false) } == 0x222Cu16 {
                         p = p.wrapping_add(2usize);
                         continue;
                     }
-                    if unsafe { builtin.mem.raw_read_unaligned<u32>(p) } == 0x227B2C7Du32 and cur.obj_arr_dst_p.* < cur.obj_arr_dst_end.* {
+                    if
+                        unsafe { builtin.mem.read_padding<u8, u32>(builtin.mem.raw_ptr<u8>(p), 0, .aligned = false) } == 0x227B2C7Du32
+                            and cur.obj_arr_dst_p.* < cur.obj_arr_dst_end.*
+                    {
                         if node_p >= cur.nodes_end.* {
                             return DOM_ERR_OVERFLOW;
                         }
                         unsafe {
-                            builtin.mem.raw_write<CompactNode>(node_p, CompactNode.object_node(obj_start_idx, obj_count));
-                            builtin.mem.raw_write<u32>(cur.obj_arr_dst_p.*, node_idx);
+                            builtin.mem.raw_ptr<CompactNode>(node_p).write_ptr(CompactNode.object_node(obj_start_idx, obj_count));
+                            builtin.mem.raw_ptr<u32>(cur.obj_arr_dst_p.*).* = node_idx;
                         }
                         cur.obj_arr_dst_p.* = cur.obj_arr_dst_p.*.wrapping_add(4usize);
                         node_p = node_p.wrapping_add(16usize);
@@ -5380,7 +5486,7 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
                         p = p.wrapping_add(4usize);
                         continue;
                     }
-                    if unsafe { builtin.mem.raw_read<u8>(p) } == 125u8 {
+                    if unsafe { builtin.mem.raw_ptr<u8>(p).* } == 125u8 {
                         return finish_obj_fast(
                             cur,
                             p.wrapping_add(1usize),
@@ -5557,16 +5663,13 @@ fn init_root_container_flat(rb: u8, p_ref: *usize, end: usize, cur: *DomCursors,
     return DOM_ERR_EOF.wrapping_add(1u8) while p >= end;
     let is_obj = rb == 123u8;
     let close_ch: u8 = if is_obj { 125u8 } else { 93u8 }
-    if unsafe { builtin.mem.raw_read<u8>(p) } == close_ch {
+    if unsafe { builtin.mem.raw_ptr<u8>(p).* } == close_ch {
         return DOM_ERR_OVERFLOW while cur.nodes_cap.* == 0usize;
         unsafe {
             builtin
                 .mem
-                .raw_write<
-                    CompactNode>(
-                    cur.nodes_base.*,
-                    if is_obj { CompactNode.object_node(0usize, 0usize) } else { CompactNode.array_node(0usize, 0usize) },
-                );
+                .raw_ptr<CompactNode>(cur.nodes_base.*)
+                .write_ptr(if is_obj { CompactNode.object_node(0usize, 0usize) } else { CompactNode.array_node(0usize, 0usize) });
         }
         cur.nodes_len.* = 1usize;
         cur.root_idx.* = 0u32;
@@ -5577,12 +5680,12 @@ fn init_root_container_flat(rb: u8, p_ref: *usize, end: usize, cur: *DomCursors,
     out_is_obj.* = is_obj;
     if is_obj {
         unsafe {
-            builtin.mem.raw_write<ParseFrame>(sc.frames_base.*, ParseFrame { start: 0u32, key_start: 0u32, key_len: 0u32, flags: 3u32 });
+            builtin.mem.raw_ptr<ParseFrame>(sc.frames_base.*).write_ptr(ParseFrame { start: 0u32, key_start: 0u32, key_len: 0u32, flags: 3u32 });
         }
         sc.direct_obj_frame.* = 0usize;
     } else {
         unsafe {
-            builtin.mem.raw_write<ParseFrame>(sc.frames_base.*, ParseFrame { start: 0u32, key_start: 0u32, key_len: 0u32, flags: 2u32 });
+            builtin.mem.raw_ptr<ParseFrame>(sc.frames_base.*).write_ptr(ParseFrame { start: 0u32, key_start: 0u32, key_len: 0u32, flags: 2u32 });
         }
         sc.direct_arr_frame.* = 0usize;
     }
@@ -5665,18 +5768,18 @@ unsafe fn parse_int_or_num_rec_dom(
 ) -> u8 {
     if p_in < safe_end {
         var p = p_in;
-        var b = builtin.mem.raw_read<u8>(p);
+        var b = builtin.mem.raw_ptr<u8>(p).*;
         let neg = b == 45u8;
         if neg {
             p = p.wrapping_add(1usize);
-            b = builtin.mem.raw_read<u8>(p);
+            b = builtin.mem.raw_ptr<u8>(p).*;
         }
         let np0 = p;
         let d0 = b.wrapping_sub(48u8);
         if d0 <= 9u8 {
             var val: u64 = d0.as(u64);
             p = p.wrapping_add(1usize);
-            b = builtin.mem.raw_read<u8>(p);
+            b = builtin.mem.raw_ptr<u8>(p).*;
             var d = b.wrapping_sub(48u8);
             if d <= 9u8 {
                 return DOM_ERR_NUMBER while d0 == 0u8;
@@ -5684,7 +5787,7 @@ unsafe fn parse_int_or_num_rec_dom(
                 while d <= 9u8 and p < lim {
                     val = val.wrapping_mul(10u64).wrapping_add(d.as(u64));
                     p = p.wrapping_add(1usize);
-                    b = builtin.mem.raw_read<u8>(p);
+                    b = builtin.mem.raw_ptr<u8>(p).*;
                     d = b.wrapping_sub(48u8);
                 }
             }
@@ -5702,19 +5805,19 @@ unsafe fn parse_int_or_num_rec_dom(
             if b == 46u8 and p.wrapping_sub(np0) <= 14usize {
                 let fp_start = p.wrapping_add(1usize);
                 p = fp_start;
-                b = builtin.mem.raw_read<u8>(p);
+                b = builtin.mem.raw_ptr<u8>(p).*;
                 d = b.wrapping_sub(48u8);
                 let dig_lim = np0.wrapping_add(16usize);
                 while d <= 9u8 and p < dig_lim {
                     val = val.wrapping_mul(10u64).wrapping_add(d.as(u64));
                     p = p.wrapping_add(1usize);
-                    b = builtin.mem.raw_read<u8>(p);
+                    b = builtin.mem.raw_ptr<u8>(p).*;
                     d = b.wrapping_sub(48u8);
                 }
                 let nd_frac = p.wrapping_sub(fp_start);
                 if nd_frac > 0usize and d > 9u8 and b != 101u8 and b != 69u8 {
                     let f_mant = f64.from_bits(builtin.math.bit_or(0x4330000000000000u64, val)) - 4503599627370496.0;
-                    let p10f = builtin.mem.raw_read<f64>(pow10_f64_base.wrapping_add(nd_frac.wrapping_shl(3u32)));
+                    let p10f = builtin.mem.raw_ptr<f64>(pow10_f64_base.wrapping_add(nd_frac.wrapping_shl(3u32))).*;
                     let mag = f_mant / p10f;
                     out_tag.* = TAG_FLOAT;
                     out_bits.* = if neg { builtin.math.bit_or(mag.to_bits(), 0x8000000000000000u64) } else { mag.to_bits() }
@@ -5739,23 +5842,29 @@ fn parse_rec_key_fast_owned(p_ref: *usize, slab_p_ref: *usize, cur: *DomCursors,
     var km: u64 = 0u64;
     if p < safe_end and slab_p < slab_safe_end {
         unsafe {
-            builtin.mem.raw_write_unaligned<u64>(slab_p, builtin.mem.raw_read_unaligned<u64>(p));
-            builtin.mem.raw_write_unaligned<u64>(slab_p.wrapping_add(8usize), builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(8usize)));
+            builtin
+                .mem
+                .raw_ptr<u8>(slab_p)
+                .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(p).read_padding<u64>(0, .aligned = false), .aligned = false);
+            builtin
+                .mem
+                .raw_ptr<u8>(slab_p.wrapping_add(8usize))
+                .write_padding<u64>(0, builtin.mem.raw_ptr<u8>(p.wrapping_add(8usize)).read_padding<u64>(0, .aligned = false), .aligned = false);
         }
         var kl_s: usize = 0usize;
         while
             kl_s < 16usize
-                and unsafe { builtin.mem.raw_read<u8>(clean_lut.wrapping_add(builtin.mem.raw_read<u8>(p.wrapping_add(kl_s)).as(usize))) } != 0u8
+                and unsafe { builtin.mem.raw_ptr<u8>(clean_lut.wrapping_add(builtin.mem.raw_ptr<u8>(p.wrapping_add(kl_s)).*.as(usize))).* } != 0u8
         {
             kl_s = kl_s.wrapping_add(1usize);
         }
-        if kl_s < 16usize and unsafe { builtin.mem.raw_read_unaligned<u16>(p.wrapping_add(kl_s)) } == 0x3A22u16 {
+        if kl_s < 16usize and unsafe { builtin.mem.raw_ptr<u8>(p.wrapping_add(kl_s)).read_padding<u16>(0, .aligned = false) } == 0x3A22u16 {
             let k_off = slab_p.wrapping_sub(slab_base).as(u64);
             out_key_hdr.* = builtin.math.bit_or(k_off, kl_s.as(u64).wrapping_shl(32u32));
             slab_p_ref.* = slab_p.wrapping_add(kl_s);
             p = p.wrapping_add(kl_s).wrapping_add(2usize);
-            p = p.wrapping_add(if unsafe { builtin.mem.raw_read<u8>(p) } == 32u8 { 1usize } else { 0usize });
-            if unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            p = p.wrapping_add(if unsafe { builtin.mem.raw_ptr<u8>(p).* } == 32u8 { 1usize } else { 0usize });
+            if unsafe { builtin.mem.raw_ptr<u8>(p).* } <= 32u8 {
                 p = unsafe { skip_ws_dom(p, end) }
             }
             p_ref.* = p;
@@ -5767,10 +5876,10 @@ fn parse_rec_key_fast_owned(p_ref: *usize, slab_p_ref: *usize, cur: *DomCursors,
             let k_off = slab_p.wrapping_sub(slab_base).as(u64);
             out_key_hdr.* = builtin.math.bit_or(k_off, klen.as(u64).wrapping_shl(32u32));
             slab_p_ref.* = slab_p.wrapping_add(klen);
-            if unsafe { builtin.mem.raw_read<u8>(p_after_q) } == 58u8 {
+            if unsafe { builtin.mem.raw_ptr<u8>(p_after_q).* } == 58u8 {
                 p = p_after_q.wrapping_add(1usize);
-                p = p.wrapping_add(if unsafe { builtin.mem.raw_read<u8>(p) } == 32u8 { 1usize } else { 0usize });
-                if unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+                p = p.wrapping_add(if unsafe { builtin.mem.raw_ptr<u8>(p).* } == 32u8 { 1usize } else { 0usize });
+                if unsafe { builtin.mem.raw_ptr<u8>(p).* } <= 32u8 {
                     p = unsafe { skip_ws_dom(p, end) }
                 }
                 p_ref.* = p;
@@ -5806,7 +5915,7 @@ fn parse_rec_key_fast_owned(p_ref: *usize, slab_p_ref: *usize, cur: *DomCursors,
 fn parse_rec_kw_fast(b: u8, p_in: usize, safe_end: usize, end: usize, out_tag: *u32, out_payload: *u64, out_p: *usize) -> u8 {
     if p_in < safe_end {
         if b == 116u8 {
-            if unsafe { builtin.mem.raw_read_unaligned<u32>(p_in) } != 0x65757274u32 {
+            if unsafe { builtin.mem.raw_ptr<u8>(p_in).read_padding<u32>(0, .aligned = false) } != 0x65757274u32 {
                 return DOM_ERR_TOKEN;
             }
             out_p.* = p_in.wrapping_add(4usize);
@@ -5816,8 +5925,8 @@ fn parse_rec_kw_fast(b: u8, p_in: usize, safe_end: usize, end: usize, out_tag: *
         }
         if b == 102u8 {
             if
-                unsafe { builtin.mem.raw_read_unaligned<u32>(p_in) } != 0x736C6166u32
-                    or unsafe { builtin.mem.raw_read<u8>(p_in.wrapping_add(4usize)) } != 101u8
+                unsafe { builtin.mem.raw_ptr<u8>(p_in).read_padding<u32>(0, .aligned = false) } != 0x736C6166u32
+                    or unsafe { builtin.mem.raw_ptr<u8>(p_in.wrapping_add(4usize)).* } != 101u8
             {
                 return DOM_ERR_TOKEN;
             }
@@ -5827,7 +5936,7 @@ fn parse_rec_kw_fast(b: u8, p_in: usize, safe_end: usize, end: usize, out_tag: *
             return DOM_ERR_OK;
         }
         if b == 110u8 {
-            if unsafe { builtin.mem.raw_read_unaligned<u32>(p_in) } != 0x6C6C756Eu32 {
+            if unsafe { builtin.mem.raw_ptr<u8>(p_in).read_padding<u32>(0, .aligned = false) } != 0x6C6C756Eu32 {
                 return DOM_ERR_TOKEN;
             }
             out_p.* = p_in.wrapping_add(4usize);
@@ -5860,14 +5969,17 @@ fn parse_object_rec(
     if p >= end {
         return DOM_ERR_EOF;
     }
-    let first_b = unsafe { builtin.mem.raw_read<u8>(p) }
+    let first_b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
     if first_b == 125u8 {
         let nl = cur.nodes_len.*;
         if nl >= cur.nodes_cap.* {
             return DOM_ERR_OVERFLOW;
         }
         unsafe {
-            builtin.mem.raw_write<CompactNode>(nodes_base.wrapping_add(nl.wrapping_shl(4u32)), CompactNode.object_node(cur.entries_len.*, 0usize));
+            builtin
+                .mem
+                .raw_ptr<CompactNode>(nodes_base.wrapping_add(nl.wrapping_shl(4u32)))
+                .write_ptr(CompactNode.object_node(cur.entries_len.*, 0usize));
         }
         cur.nodes_len.* = nl.wrapping_add(1usize);
         cur.val_idx_out.* = nl.as(u64)'bitvec[0..32].as(u32);
@@ -5905,7 +6017,7 @@ fn parse_object_rec(
             return DOM_ERR_OVERFLOW;
         }
 
-        let b = unsafe { builtin.mem.raw_read<u8>(p) }
+        let b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         var val_idx = node_idx;
         var val_written = false;
         var node_tag: u32 = TAG_NULL;
@@ -5934,14 +6046,14 @@ fn parse_object_rec(
                     let p_after_str = sp_in.wrapping_add(slen).wrapping_add(1usize);
                     if
                         p_after_str < safe_end
-                            and unsafe { builtin.mem.raw_read_unaligned<u16>(p_after_str) } == 0x222Cu16
+                            and unsafe { builtin.mem.read_padding<u8, u16>(builtin.mem.raw_ptr<u8>(p_after_str), 0, .aligned = false) } == 0x222Cu16
                             and cur_e < sc.entries_cap.*
                     {
                         let ep = sc.entries_base.*.wrapping_add(cur_e.wrapping_mul(12usize));
                         unsafe {
-                            builtin.mem.raw_write<CompactNode>(node_p, CompactNode { payload: s_off, aux: s_len32, tag: TAG_STRING });
-                            builtin.mem.raw_write_unaligned<u64>(ep, key_hdr);
-                            builtin.mem.raw_write<u32>(ep.wrapping_add(8usize), node_idx);
+                            builtin.mem.raw_ptr<CompactNode>(node_p).write_ptr(CompactNode { payload: s_off, aux: s_len32, tag: TAG_STRING });
+                            builtin.mem.raw_ptr<u8>(ep).write_padding<u64>(0, key_hdr, .aligned = false);
+                            builtin.mem.raw_ptr<u32>(ep.wrapping_add(8usize)).* = node_idx;
                         }
                         node_p = node_p.wrapping_add(16usize);
                         node_idx = node_idx.wrapping_add(1u32);
@@ -5997,7 +6109,7 @@ fn parse_object_rec(
             if rem == 0usize {
                 return if cur.can_direct_arr.* { DOM_ERR_HANDOFF } else { DOM_ERR_DEPTH }
             }
-            if p.wrapping_add(1usize) < end and unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(1usize)) } == 125u8 {
+            if p.wrapping_add(1usize) < end and unsafe { builtin.mem.raw_ptr<u8>(p.wrapping_add(1usize)).* } == 125u8 {
                 p = p.wrapping_add(2usize);
                 node_tag = TAG_EMPTY_OBJECT;
                 node_payload = cur.entries_len.*.as(u64);
@@ -6027,7 +6139,7 @@ fn parse_object_rec(
             if rem == 0usize {
                 return if cur.can_direct_arr.* { DOM_ERR_HANDOFF } else { DOM_ERR_DEPTH }
             }
-            if p.wrapping_add(1usize) < end and unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(1usize)) } == 93u8 {
+            if p.wrapping_add(1usize) < end and unsafe { builtin.mem.raw_ptr<u8>(p.wrapping_add(1usize)).* } == 93u8 {
                 p = p.wrapping_add(2usize);
                 node_tag = TAG_EMPTY_ARRAY;
                 node_payload = cur.items_len.*.as(u64);
@@ -6061,7 +6173,7 @@ fn parse_object_rec(
 
         if not val_written {
             unsafe {
-                builtin.mem.raw_write<CompactNode>(node_p, CompactNode { payload: node_payload, aux: node_aux, tag: node_tag });
+                builtin.mem.raw_ptr<CompactNode>(node_p).write_ptr(CompactNode { payload: node_payload, aux: node_aux, tag: node_tag });
             }
             node_p = node_p.wrapping_add(16usize);
             node_idx = node_idx.wrapping_add(1u32);
@@ -6069,8 +6181,8 @@ fn parse_object_rec(
         if cur_e < sc.entries_cap.* {
             let ep = sc.entries_base.*.wrapping_add(cur_e.wrapping_mul(12usize));
             unsafe {
-                builtin.mem.raw_write_unaligned<u64>(ep, key_hdr);
-                builtin.mem.raw_write<u32>(ep.wrapping_add(8usize), val_idx);
+                builtin.mem.raw_ptr<u8>(ep).write_padding<u64>(0, key_hdr, .aligned = false);
+                builtin.mem.raw_ptr<u32>(ep.wrapping_add(8usize)).* = val_idx;
             }
             cur_e = cur_e.wrapping_add(1usize);
         } else {
@@ -6085,11 +6197,11 @@ fn parse_object_rec(
         }
 
         if p < safe_end {
-            if unsafe { builtin.mem.raw_read_unaligned<u16>(p) } == 0x222Cu16 {
+            if unsafe { builtin.mem.read_padding<u8, u16>(builtin.mem.raw_ptr<u8>(p), 0, .aligned = false) } == 0x222Cu16 {
                 p = p.wrapping_add(2usize);
                 continue;
             }
-            if unsafe { builtin.mem.raw_read<u8>(p) } == 125u8 {
+            if unsafe { builtin.mem.raw_ptr<u8>(p).* } == 125u8 {
                 p = p.wrapping_add(1usize);
                 break;
             }
@@ -6131,7 +6243,7 @@ fn parse_object_rec(
             sc.entries_base.*.wrapping_add(start_e.wrapping_mul(12usize)),
             cnt,
         );
-        builtin.mem.raw_write<CompactNode>(node_p, CompactNode.object_node(e_start, cnt));
+        builtin.mem.raw_ptr<CompactNode>(node_p).write_ptr(CompactNode.object_node(e_start, cnt));
     }
     sc.entries_len.* = start_e;
     cur.entries_len.* = e_start.wrapping_add(cnt);
@@ -6209,14 +6321,17 @@ fn parse_array_rec(
     if p >= end {
         return DOM_ERR_EOF;
     }
-    let first_b = unsafe { builtin.mem.raw_read<u8>(p) }
+    let first_b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
     if first_b == 93u8 {
         let nl = cur.nodes_len.*;
         if nl >= cur.nodes_cap.* {
             return DOM_ERR_OVERFLOW;
         }
         unsafe {
-            builtin.mem.raw_write<CompactNode>(nodes_base.wrapping_add(nl.wrapping_shl(4u32)), CompactNode.array_node(cur.items_len.*, 0usize));
+            builtin
+                .mem
+                .raw_ptr<CompactNode>(nodes_base.wrapping_add(nl.wrapping_shl(4u32)))
+                .write_ptr(CompactNode.array_node(cur.items_len.*, 0usize));
         }
         cur.nodes_len.* = nl.wrapping_add(1usize);
         cur.val_idx_out.* = nl.as(u64)'bitvec[0..32].as(u32);
@@ -6248,7 +6363,7 @@ fn parse_array_rec(
         if node_p >= nodes_end {
             return DOM_ERR_OVERFLOW;
         }
-        let b = unsafe { builtin.mem.raw_read<u8>(p) }
+        let b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         var val_idx = node_idx;
         var val_written = false;
         var node_tag: u32 = TAG_NULL;
@@ -6261,13 +6376,13 @@ fn parse_array_rec(
                 return if cur.can_direct_arr.* { DOM_ERR_HANDOFF } else { DOM_ERR_DEPTH }
             }
             let p1 = p.wrapping_add(1usize);
-            if p1 < end and unsafe { builtin.mem.raw_read<u8>(p1) } == 125u8 {
+            if p1 < end and unsafe { builtin.mem.raw_ptr<u8>(p1).* } == 125u8 {
                 p = p.wrapping_add(2usize);
                 node_tag = TAG_EMPTY_OBJECT;
                 node_payload = cur.entries_len.*.as(u64);
             } else {
                 var did_flat = false;
-                if try_flat_obj and p1 < safe_end and unsafe { builtin.mem.raw_read<u8>(p1) } == 34u8 {
+                if try_flat_obj and p1 < safe_end and unsafe { builtin.mem.raw_ptr<u8>(p1).* } == 34u8 {
                     let fst = try_arr_flat_obj(borrowed, p1, cur, sc, rem, cur_i.ref, node_idx.ref, node_p.ref, slab_p.ref, p.ref, val_idx.ref);
                     if fst == 0u8 {
                         val_written = true;
@@ -6306,13 +6421,13 @@ fn parse_array_rec(
                 return if cur.can_direct_arr.* { DOM_ERR_HANDOFF } else { DOM_ERR_DEPTH }
             }
             let p1 = p.wrapping_add(1usize);
-            if p1 < end and unsafe { builtin.mem.raw_read<u8>(p1) } == 93u8 {
+            if p1 < end and unsafe { builtin.mem.raw_ptr<u8>(p1).* } == 93u8 {
                 p = p.wrapping_add(2usize);
                 node_tag = TAG_EMPTY_ARRAY;
                 node_payload = cur.items_len.*.as(u64);
             } else if
                 p1 < safe_end
-                    and (unsafe { builtin.mem.raw_read<u8>(p1) } == 45u8 or unsafe { builtin.mem.raw_read<u8>(p1) }.wrapping_sub(48u8) <= 9u8)
+                    and (unsafe { builtin.mem.raw_ptr<u8>(p1).* } == 45u8 or unsafe { builtin.mem.raw_ptr<u8>(p1).* }.wrapping_sub(48u8) <= 9u8)
             {
                 cur.nodes_len.* = node_idx.as(usize);
                 cur.obj_arr_dst_p.* = sc.items_base.*.wrapping_add(cur_i.wrapping_shl(2u32));
@@ -6440,14 +6555,14 @@ fn parse_array_rec(
 
         if not val_written {
             unsafe {
-                builtin.mem.raw_write<CompactNode>(node_p, CompactNode { payload: node_payload, aux: node_aux, tag: node_tag });
+                builtin.mem.raw_ptr<CompactNode>(node_p).write_ptr(CompactNode { payload: node_payload, aux: node_aux, tag: node_tag });
             }
             node_p = node_p.wrapping_add(16usize);
             node_idx = node_idx.wrapping_add(1u32);
         }
         if cur_i < sc.items_cap.* {
             unsafe {
-                builtin.mem.raw_write<u32>(sc.items_base.*.wrapping_add(cur_i.wrapping_shl(2u32)), val_idx);
+                builtin.mem.raw_ptr<u32>(sc.items_base.*.wrapping_add(cur_i.wrapping_shl(2u32))).* = val_idx;
             }
             cur_i = cur_i.wrapping_add(1usize);
         } else {
@@ -6462,7 +6577,7 @@ fn parse_array_rec(
         if p >= end {
             return DOM_ERR_EOF;
         }
-        var sb = unsafe { builtin.mem.raw_read<u8>(p) }
+        var sb = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         if sb == 44u8 {
             p = unsafe { skip_nl_spaces_fast(p.wrapping_add(1usize), safe_end, end) }
             continue;
@@ -6475,7 +6590,7 @@ fn parse_array_rec(
         if p >= end {
             return DOM_ERR_EOF;
         }
-        sb = unsafe { builtin.mem.raw_read<u8>(p) }
+        sb = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         if sb == 93u8 {
             p = p.wrapping_add(1usize);
             break;
@@ -6497,7 +6612,7 @@ fn parse_array_rec(
     }
     unsafe {
         copy_items_fast(cur.items_base.*.wrapping_add(i_start.wrapping_shl(2u32)), sc.items_base.*.wrapping_add(start_i.wrapping_shl(2u32)), cnt);
-        builtin.mem.raw_write<CompactNode>(node_p, CompactNode.array_node(i_start, cnt));
+        builtin.mem.raw_ptr<CompactNode>(node_p).write_ptr(CompactNode.array_node(i_start, cnt));
     }
     sc.items_len.* = start_i;
     cur.items_len.* = i_start.wrapping_add(cnt);
@@ -6524,7 +6639,7 @@ fn parse_dom_loop(
     if p >= end {
         return DOM_ERR_EOF;
     }
-    let rb = unsafe { builtin.mem.raw_read<u8>(p) }
+    let rb = unsafe { builtin.mem.raw_ptr<u8>(p).* }
     if rb != 123u8 and rb != 91u8 {
         return inline if borrowed {
             let sink = unsafe { builtin.mem.raw_ptr<JsonRawSink>(cur.sink_addr.*) }
@@ -6657,7 +6772,7 @@ fn parse_dom_loop_iter(
                 if p >= end {
                     return DOM_ERR_EOF;
                 }
-                if unsafe { builtin.mem.raw_read<u8>(p) } != 34u8 {
+                if unsafe { builtin.mem.raw_ptr<u8>(p).* } != 34u8 {
                     return DOM_ERR_TOKEN;
                 }
                 var tp_k = p.wrapping_add(1usize);
@@ -6688,7 +6803,7 @@ fn parse_dom_loop_iter(
             if p >= end {
                 return DOM_ERR_EOF;
             }
-            let b = unsafe { builtin.mem.raw_read<u8>(p) }
+            let b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
             var node_tag: u32 = TAG_NULL;
             var node_payload: u64 = 0u64;
             var node_aux: u32 = 0u32;
@@ -6732,7 +6847,7 @@ fn parse_dom_loop_iter(
                 if p1 >= end {
                     return DOM_ERR_EOF;
                 }
-                let b1 = unsafe { builtin.mem.raw_read<u8>(p1) }
+                let b1 = unsafe { builtin.mem.raw_ptr<u8>(p1).* }
                 if b1 == (if is_new_obj { 125u8 } else { 93u8 }) {
                     if sp >= max_depth {
                         return DOM_ERR_DEPTH;
@@ -6812,11 +6927,8 @@ fn parse_dom_loop_iter(
             unsafe {
                 builtin
                     .mem
-                    .raw_write<
-                        CompactNode>(
-                        nodes_base.wrapping_add(nodes_len.wrapping_shl(4u32)),
-                        CompactNode { payload: node_payload, aux: node_aux, tag: node_tag },
-                    );
+                    .raw_ptr<CompactNode>(nodes_base.wrapping_add(nodes_len.wrapping_shl(4u32)))
+                    .write_ptr(CompactNode { payload: node_payload, aux: node_aux, tag: node_tag });
             }
             nodes_len = nodes_len.wrapping_add(1usize);
         }
@@ -6829,11 +6941,8 @@ fn parse_dom_loop_iter(
                 unsafe {
                     builtin
                         .mem
-                        .raw_write<
-                            CompactEntry>(
-                            entries_base.wrapping_add(entries_len.wrapping_mul(12usize)),
-                            CompactEntry { key_start: k_start, key_len: k_len, value_idx: val_idx },
-                        );
+                        .raw_ptr<CompactEntry>(entries_base.wrapping_add(entries_len.wrapping_mul(12usize)))
+                        .write_ptr(CompactEntry { key_start: k_start, key_len: k_len, value_idx: val_idx });
                 }
                 entries_len = entries_len.wrapping_add(1usize);
             } else {
@@ -6846,7 +6955,7 @@ fn parse_dom_loop_iter(
             if p >= end {
                 return DOM_ERR_EOF;
             }
-            let sep = unsafe { builtin.mem.raw_read<u8>(p) }
+            let sep = unsafe { builtin.mem.raw_ptr<u8>(p).* }
             if sep == 44u8 {
                 p = unsafe { skip_ws_opt_dom(p.wrapping_add(1usize), end) }
                 closing = false;
@@ -6861,7 +6970,7 @@ fn parse_dom_loop_iter(
                     return DOM_ERR_OVERFLOW;
                 }
                 unsafe {
-                    builtin.mem.raw_write<u32>(items_base.wrapping_add(items_len.wrapping_shl(2u32)), val_idx);
+                    builtin.mem.raw_ptr<u32>(items_base.wrapping_add(items_len.wrapping_shl(2u32))).* = val_idx;
                 }
                 items_len = items_len.wrapping_add(1usize);
             } else {
@@ -6874,10 +6983,10 @@ fn parse_dom_loop_iter(
             if p >= end {
                 return DOM_ERR_EOF;
             }
-            let sep = unsafe { builtin.mem.raw_read<u8>(p) }
+            let sep = unsafe { builtin.mem.raw_ptr<u8>(p).* }
             if sep == 44u8 {
                 p = unsafe { skip_ws_opt_dom(p.wrapping_add(1usize), end) }
-                if p >= end or unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+                if p >= end or unsafe { builtin.mem.raw_ptr<u8>(p).* } == 93u8 {
                     return DOM_ERR_TOKEN;
                 }
                 closing = false;
@@ -7530,7 +7639,7 @@ fn parse_borrowed_root_leaf_sink(rb: u8, p_in: usize, base: usize, end: usize, c
     let ep = unsafe { skip_ws_opt_dom(p, end) }
     return DOM_ERR_TRAILING while ep < end;
     unsafe {
-        builtin.mem.raw_write<CompactNode>(cur.nodes_base.*, root_node);
+        builtin.mem.raw_ptr<CompactNode>(cur.nodes_base.*).write_ptr(root_node);
     }
     cur.nodes_len.* = 1usize;
     cur.root_idx.* = 0u32;
@@ -7605,16 +7714,16 @@ fn parse_rec_key_fast_borrowed(p_ref: *usize, cur: *DomCursors, sink: *JsonRawSi
         var kl_s: usize = 0usize;
         while
             kl_s < 16usize
-                and unsafe { builtin.mem.raw_read<u8>(clean_lut.wrapping_add(builtin.mem.raw_read<u8>(p.wrapping_add(kl_s)).as(usize))) } != 0u8
+                and unsafe { builtin.mem.raw_ptr<u8>(clean_lut.wrapping_add(builtin.mem.raw_ptr<u8>(p.wrapping_add(kl_s)).*.as(usize))).* } != 0u8
         {
             kl_s = kl_s.wrapping_add(1usize);
         }
-        if kl_s < 16usize and unsafe { builtin.mem.raw_read_unaligned<u16>(p.wrapping_add(kl_s)) } == 0x3A22u16 {
+        if kl_s < 16usize and unsafe { builtin.mem.raw_ptr<u8>(p.wrapping_add(kl_s)).read_padding<u16>(0, .aligned = false) } == 0x3A22u16 {
             let k_off = p.wrapping_sub(base).as(u64);
             out_key_hdr.* = builtin.math.bit_or(k_off, kl_s.as(u64).wrapping_shl(32u32));
             p = p.wrapping_add(kl_s).wrapping_add(2usize);
-            p = p.wrapping_add(if unsafe { builtin.mem.raw_read<u8>(p) } == 32u8 { 1usize } else { 0usize });
-            if unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+            p = p.wrapping_add(if unsafe { builtin.mem.raw_ptr<u8>(p).* } == 32u8 { 1usize } else { 0usize });
+            if unsafe { builtin.mem.raw_ptr<u8>(p).* } <= 32u8 {
                 p = unsafe { skip_ws_dom(p, end) }
             }
             p_ref.* = p;
@@ -7625,10 +7734,10 @@ fn parse_rec_key_fast_borrowed(p_ref: *usize, cur: *DomCursors, sink: *JsonRawSi
             let p_after_q = p.wrapping_add(klen).wrapping_add(1usize);
             let k_off = p.wrapping_sub(base).as(u64);
             out_key_hdr.* = builtin.math.bit_or(k_off, klen.as(u64).wrapping_shl(32u32));
-            if unsafe { builtin.mem.raw_read<u8>(p_after_q) } == 58u8 {
+            if unsafe { builtin.mem.raw_ptr<u8>(p_after_q).* } == 58u8 {
                 p = p_after_q.wrapping_add(1usize);
-                p = p.wrapping_add(if unsafe { builtin.mem.raw_read<u8>(p) } == 32u8 { 1usize } else { 0usize });
-                if unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+                p = p.wrapping_add(if unsafe { builtin.mem.raw_ptr<u8>(p).* } == 32u8 { 1usize } else { 0usize });
+                if unsafe { builtin.mem.raw_ptr<u8>(p).* } <= 32u8 {
                     p = unsafe { skip_ws_dom(p, end) }
                 }
                 p_ref.* = p;

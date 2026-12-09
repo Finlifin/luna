@@ -375,32 +375,31 @@ pub fn reader_match_swar_key(
     var p = reader.position();
     if need_comma {
         return false while p >= e;
-        let b = unsafe { builtin.mem.raw_read<u8>(p) }
-        if b != 44u8 {
-            return false while b > 32u8;
+        let b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
+        if b != 44 {
+            return false while b > 32;
             reader.skip_ws();
             p = reader.position();
-            if p >= e or unsafe { builtin.mem.raw_read<u8>(p) } != 44u8 {
-                return false;
-            }
+            return false while p >= e or unsafe { builtin.mem.raw_ptr<u8>(p).* } != 44;
         }
-        p = p.wrapping_add(1usize);
+        p = p.wrapping_add(1);
         reader.set_position(p);
     }
-    if p < e and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
+    if p < e and unsafe { builtin.mem.raw_ptr<u8>(p).* } <= 32 {
         reader.skip_ws();
         p = reader.position();
     }
-    let min_readable = word_count.wrapping_shl(3u32);
+    let min_readable = word_count.wrapping_shl(3);
     return false while e.wrapping_sub(p) < min_readable;
-    let a0 = unsafe { builtin.mem.raw_read_unaligned<u64>(p) }
-    return false while builtin.math.bit_and(a0, mask0) != word0;
-    if word_count >= 2usize {
-        let a1 = unsafe { builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(8usize)) }
-        return false while builtin.math.bit_and(a1, mask1) != word1;
-        if word_count >= 3usize {
-            let a2 = unsafe { builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(16usize)) }
-            return false while builtin.math.bit_and(a2, mask2) != word2;
+    let bp = unsafe { builtin.mem.raw_ptr<u8>(p) }
+    let a0 = unsafe { bp.read_padding<u64>(0, .aligned = false) }
+    return false while (a0'bitvec and mask0'bitvec).as(u64) != word0;
+    if word_count >= 2 {
+        let a1 = unsafe { bp.read_padding<u64>(8, .aligned = false) }
+        return false while (a1'bitvec and mask1'bitvec).as(u64) != word1;
+        if word_count >= 3 {
+            let a2 = unsafe { bp.read_padding<u64>(16, .aligned = false) }
+            return false while (a2'bitvec and mask2'bitvec).as(u64) != word2;
         }
     }
     reader.set_position(p.wrapping_add(total_len));
@@ -457,16 +456,16 @@ pub fn reader_try_consume_rbrace(reader: *JsonRawReader) -> bool {
     let e = reader.end_addr();
     var p = reader.position();
     if p < e {
-        let b = unsafe { builtin.mem.raw_read<u8>(p) }
-        if b == 125u8 {
-            reader.set_position(p.wrapping_add(1usize));
+        let b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
+        if b == 125 {
+            reader.set_position(p.wrapping_add(1));
             return true;
         }
-        return false while b > 32u8;
+        return false while b > 32;
         reader.skip_ws();
         p = reader.position();
-        if p < e and unsafe { builtin.mem.raw_read<u8>(p) } == 125u8 {
-            reader.set_position(p.wrapping_add(1usize));
+        if p < e and unsafe { builtin.mem.raw_ptr<u8>(p).* } == 125 {
+            reader.set_position(p.wrapping_add(1));
             return true;
         }
     }
@@ -736,30 +735,33 @@ where
 
 ^inline_always
 pub fn batch_key_p1_exact(p: usize, e: usize, word0: u64) -> usize {
-    return 0usize while e.wrapping_sub(p) < 8usize or unsafe { builtin.mem.raw_read_unaligned<u64>(p) } != word0;
-    p.wrapping_add(8usize)
+    return 0 while e.wrapping_sub(p) < 8 or unsafe { builtin.mem.raw_ptr<u8>(p).read_padding<u64>(0, .aligned = false) } != word0;
+    p.wrapping_add(8)
 }
 
 ^inline_always
 pub fn batch_key_p1(p: usize, e: usize, word0: u64, mask0: u64, total_sz: usize) -> usize {
-    return 0usize while e.wrapping_sub(p) < 8usize or builtin.math.bit_and(unsafe { builtin.mem.raw_read_unaligned<u64>(p) }, mask0) != word0;
+    return 0 while e.wrapping_sub(p) < 8
+        or (unsafe { builtin.mem.raw_ptr<u8>(p).read_padding<u64>(0, .aligned = false) }'bitvec and mask0'bitvec).as(u64) != word0;
     p.wrapping_add(total_sz)
 }
 
 ^inline_always
 pub fn batch_key_p2(p: usize, e: usize, word0: u64, word1: u64, mask1: u64, total_sz: usize) -> usize {
-    return 0usize while e.wrapping_sub(p) < 16usize
-        or unsafe { builtin.mem.raw_read_unaligned<u64>(p) } != word0
-        or builtin.math.bit_and(unsafe { builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(8usize)) }, mask1) != word1;
+    return 0 while e.wrapping_sub(p) < 16;
+    let bp = unsafe { builtin.mem.raw_ptr<u8>(p) }
+    return 0 while unsafe { bp.read_padding<u64>(0, .aligned = false) } != word0
+        or (unsafe { bp.read_padding<u64>(8, .aligned = false) }'bitvec and mask1'bitvec).as(u64) != word1;
     p.wrapping_add(total_sz)
 }
 
 ^inline_always
 pub fn batch_key_p3(p: usize, e: usize, word0: u64, word1: u64, word2: u64, mask2: u64, total_sz: usize) -> usize {
-    return 0usize while e.wrapping_sub(p) < 24usize
-        or unsafe { builtin.mem.raw_read_unaligned<u64>(p) } != word0
-        or unsafe { builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(8usize)) } != word1
-        or builtin.math.bit_and(unsafe { builtin.mem.raw_read_unaligned<u64>(p.wrapping_add(16usize)) }, mask2) != word2;
+    return 0 while e.wrapping_sub(p) < 24;
+    let bp = unsafe { builtin.mem.raw_ptr<u8>(p) }
+    return 0 while unsafe { bp.read_padding<u64>(0, .aligned = false) } != word0
+        or unsafe { bp.read_padding<u64>(8, .aligned = false) } != word1
+        or (unsafe { bp.read_padding<u64>(16, .aligned = false) }'bitvec and mask2'bitvec).as(u64) != word2;
     p.wrapping_add(total_sz)
 }
 
@@ -845,12 +847,12 @@ pub fn poll_next_object_key(reader: *JsonRawReader) -> !DeserializeErr ?RawKeySp
 
 ^inline_always
 pub fn compute_k0_exact(raw_key: RawKeySpan, fast_key: bool) -> u64 {
-    return 0u64 while not fast_key;
+    return 0 while not fast_key;
     let klen = raw_key.len;
-    return 0u64 while klen == 0usize;
-    let raw0 = unsafe { builtin.mem.raw_read_unaligned<u64>(raw_key.start) }
-    if klen < 8usize {
-        let sh = 8usize.wrapping_sub(klen).wrapping_shl(3u32)'bitvec[0..32].as(u32);
+    return 0 while klen == 0;
+    let raw0 = unsafe { builtin.mem.raw_ptr<u8>(raw_key.start).read_padding<u64>(0, .aligned = false) }
+    if klen < 8 {
+        let sh = 8usize.wrapping_sub(klen).wrapping_shl(3)'bitvec[0..32].as(u32);
         return raw0.wrapping_shl(sh).wrapping_shr(sh);
     }
     raw0
@@ -898,9 +900,9 @@ pub fn swar_key_eq_16(
 ) -> !DeserializeErr bool {
     if fast_key {
         return false while k0_exact != w0 or klen != wire_len_sz;
-        if e_end.wrapping_sub(raw_key.start) >= 16usize {
-            let a1 = unsafe { builtin.mem.raw_read_unaligned<u64>(raw_key.start.wrapping_add(8usize)) }
-            return builtin.math.bit_and(a1, m1) == w1;
+        if e_end.wrapping_sub(raw_key.start) >= 16 {
+            let a1 = unsafe { builtin.mem.raw_ptr<u8>(raw_key.start).read_padding<u64>(8, .aligned = false) }
+            return (a1'bitvec and m1'bitvec).as(u64) == w1;
         }
         return unsafe { builtin.mem.compare_bytes(raw_key.start, str_raw_addr(wire_key), wire_len_sz) == 0i32 }
     }
@@ -947,12 +949,13 @@ where
 {
     return false while not raw_key.has_escape and raw_key.len != wire_len;
     return false while not reader.key_equals(raw_key, wire_key)!;
-    return error DeserializeErr.DuplicateField while unsafe { builtin.mem.raw_read<bool>(present_addr.wrapping_add(idx_sz)) }
+    let slot_p = unsafe { builtin.mem.raw_ptr<bool>(present_addr).padding_add(idx_sz) }
+    return error DeserializeErr.DuplicateField while slot_p.*;
     let val = T.decode_json_raw(reader, next_depth, max_depth)!;
     unsafe {
         fptr.write_ptr(val);
-        builtin.mem.raw_write<bool>(present_addr.wrapping_add(idx_sz), true);
     }
+    slot_p.* = true;
     true
 }
 
@@ -961,12 +964,13 @@ where
     T: Type,
     requires T :- JsonDecode,
 {
-    return while unsafe { builtin.mem.raw_read<bool>(present_addr.wrapping_add(idx_sz)) }
+    let slot_p = unsafe { builtin.mem.raw_ptr<bool>(present_addr).padding_add(idx_sz) }
+    return while slot_p.*;
     let def = T.default_when_missing()!;
     unsafe {
         fptr.write_ptr(def);
-        builtin.mem.raw_write<bool>(present_addr.wrapping_add(idx_sz), true);
     }
+    slot_p.* = true;
 }
 
 pub fn field_drop_if_lt(fptr: *T, drop_idx: usize, init_count: usize) where T: Type {
@@ -1015,7 +1019,7 @@ where
 }
 
 pub fn field_drop_if_present(fptr: *T, present_addr: usize, idx_sz: usize) where T: Type {
-    if unsafe { builtin.mem.raw_read<bool>(present_addr.wrapping_add(idx_sz)) } {
+    if unsafe { builtin.mem.raw_ptr<bool>(present_addr).padding_add(idx_sz).* } {
         unsafe {
             builtin.mem.drop_in_place<T>(fptr);
         }
@@ -1138,7 +1142,7 @@ pub fn scan_external_header_raw(reader: *JsonRawReader) -> !DeserializeErr EnumH
         reader.set_position(p);
         return error DeserializeErr.UnexpectedEof;
     }
-    let b = unsafe { builtin.mem.raw_read<u8>(p) }
+    let b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
     if b == 123u8 {
         reader.set_position(p.wrapping_add(1usize));
         var ks: usize = 0usize;
@@ -1182,15 +1186,15 @@ pub fn tag_matches_swar(
         return false while tag.len != exp_len;
         return true while exp_len == 0usize;
         let avail = reader.end_addr().wrapping_sub(tag.start);
-        if nwords == 1usize and avail >= 8usize {
-            let a0 = unsafe { builtin.mem.raw_read_unaligned<u64>(tag.start) }
-            return builtin.math.bit_and(a0, m0) == w0;
+        let tp = unsafe { builtin.mem.raw_ptr<u8>(tag.start) }
+        if nwords == 1 and avail >= 8 {
+            let a0 = unsafe { tp.read_padding<u64>(0, .aligned = false) }
+            return (a0'bitvec and m0'bitvec).as(u64) == w0;
         }
-        if nwords == 2usize and avail >= 16usize {
-            let a0 = unsafe { builtin.mem.raw_read_unaligned<u64>(tag.start) }
-            return false while a0 != w0;
-            let a1 = unsafe { builtin.mem.raw_read_unaligned<u64>(tag.start.wrapping_add(8usize)) }
-            return builtin.math.bit_and(a1, m1) == w1;
+        if nwords == 2 and avail >= 16 {
+            return false while unsafe { tp.read_padding<u64>(0, .aligned = false) } != w0;
+            let a1 = unsafe { tp.read_padding<u64>(8, .aligned = false) }
+            return (a1'bitvec and m1'bitvec).as(u64) == w1;
         }
         return unsafe { builtin.mem.compare_bytes(tag.start, str_raw_addr(expected), exp_len) == 0i32 }
     }
@@ -1678,11 +1682,15 @@ pub derive fn from_json for Deserialize<.json> {
                             }
                         }
                     }
-                    if step_ok and p < e and unsafe { builtin.mem.raw_read<u8>(p) } == 125u8 {
-                        p = p.wrapping_add(1usize);
-                        if dst < batch_end and p.wrapping_add(1usize) < e and unsafe { builtin.mem.raw_read_unaligned<u16>(p) } == 0x7B2Cu16 {
+                    if step_ok and p < e and unsafe { builtin.mem.raw_ptr<u8>(p).* } == 125 {
+                        p = p.wrapping_add(1);
+                        if
+                            dst < batch_end
+                                and p.wrapping_add(1) < e
+                                and unsafe { builtin.mem.read_padding<u8, u16>(builtin.mem.raw_ptr<u8>(p), 0, .aligned = false) } == 0x7B2C
+                        {
                             dst = dst.wrapping_add(elem_stride);
-                            p = p.wrapping_add(1usize);
+                            p = p.wrapping_add(1);
                             continue;
                         }
                         have_ret = true;
@@ -1698,7 +1706,7 @@ pub derive fn from_json for Deserialize<.json> {
                             cursor_set_batch_count<A, allocator>(written);
                         }
                     }
-                    let value = unsafe { builtin.mem.raw_read<Self>(dst) }
+                    let value = unsafe { builtin.mem.read<Self>(builtin.mem.raw_ptr<Self>(dst)) }
                     reader.ref.set_position(p);
                     deserialize_finish_reader<A, allocator>(reader.ref)!;
                     return value;
@@ -1851,7 +1859,7 @@ pub derive fn from_json for Deserialize<.json> {
                             }
                         }
                     }
-                    let value = unsafe { builtin.mem.raw_read<Self>(dst) }
+                    let value = unsafe { builtin.mem.read<Self>(builtin.mem.raw_ptr<Self>(dst)) }
                     deserialize_finish_reader<A, allocator>(reader.ref)!;
                     value
                 } else {
@@ -1936,11 +1944,10 @@ pub derive fn from_json for Deserialize<.json> {
                                 const SKIP_SLOW: Any = comptime {
                                     inline if attr_is_skipped(field_attr) { '(field_write_default(fptr)) } else { '(()) }
                                 }
-                                if not unsafe { builtin.mem.raw_read<bool>(present_addr.wrapping_add(idx_sz)) } {
+                                let slot_p = unsafe { builtin.mem.raw_ptr<bool>(present_addr).padding_add(idx_sz) }
+                                if not slot_p.* {
                                     ~<SKIP_SLOW>;
-                                    unsafe {
-                                        builtin.mem.raw_write<bool>(present_addr.wrapping_add(idx_sz), true);
-                                    }
+                                    slot_p.* = true;
                                 }
                             }
                         } else {
@@ -1956,7 +1963,7 @@ pub derive fn from_json for Deserialize<.json> {
                             }
                         }
                     }
-                    let value = unsafe { builtin.mem.raw_read<Self>(dst) }
+                    let value = unsafe { builtin.mem.read<Self>(builtin.mem.raw_ptr<Self>(dst)) }
                     deserialize_finish_reader<A, allocator>(reader.ref)!;
                     value
                 }

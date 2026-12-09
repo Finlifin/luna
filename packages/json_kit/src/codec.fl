@@ -175,7 +175,7 @@ impl JsonEncode for void {
 
     ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
-        builtin.mem.raw_write_unaligned<u32>(p, 0x6C6C756Eu32);
+        builtin.mem.write_padding<u8, u32>(builtin.mem.raw_ptr<u8>(p), 0, 0x6C6C756E, .aligned = false);
         4usize
     }
 }
@@ -192,10 +192,10 @@ impl JsonEncode for bool {
     ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
         if self.* {
-            builtin.mem.raw_write_unaligned<u32>(p, 0x65757274u32);
+            builtin.mem.write_padding<u8, u32>(builtin.mem.raw_ptr<u8>(p), 0, 0x65757274, .aligned = false);
             4usize
         } else {
-            builtin.mem.raw_write_unaligned<u64>(p, 0x65736C6166u64);
+            builtin.mem.write_padding<u8, u64>(builtin.mem.raw_ptr<u8>(p), 0, 0x65736C6166, .aligned = false);
             5usize
         }
     }
@@ -487,25 +487,30 @@ fn encode_vec_numeric_fast(base: usize, len: usize, out: *W) -> ![SerializeErr, 
     return false while dst0 == 0usize;
     unsafe {
         var p = dst0;
-        builtin.mem.raw_write<u8>(p, 91u8);
-        p = p.wrapping_add(1usize);
-        var i: usize = 0usize;
+        builtin.mem.raw_ptr<u8>(p).* = 91;
+        p = p.wrapping_add(1);
+        var i: usize = 0;
         while i < len {
-            if i > 0usize {
-                builtin.mem.raw_write<u8>(p, 44u8);
-                p = p.wrapping_add(1usize);
+            if i > 0 {
+                builtin.mem.raw_ptr<u8>(p).* = 44;
+                p = p.wrapping_add(1);
             }
-            inline if T == f64 {
-                let n = write_f64_finite_raw(p, builtin.mem.raw_read<f64>(base.wrapping_add(i.wrapping_shl(3u32))));
-                return error SerializeErr.InvalidValue while n == 0usize;
-                p = p.wrapping_add(n);
-            } else {
-                p = p.wrapping_add(write_num_raw(p, builtin.mem.raw_read<T>(base.wrapping_add(i.wrapping_mul(Type.size_of(T))))));
+            inline when {
+                T == f64 => {
+                    let n = write_f64_finite_raw(p, builtin.mem.raw_ptr<f64>(base.wrapping_add(i.wrapping_shl(3))).*);
+                    return error SerializeErr.InvalidValue while n == 0;
+                    p = p.wrapping_add(n);
+                },
+                T == i64 => p = p.wrapping_add(write_num_raw(p, builtin.mem.raw_ptr<i64>(base.wrapping_add(i.wrapping_shl(3))).*)),
+                T == u64 => p = p.wrapping_add(write_num_raw(p, builtin.mem.raw_ptr<u64>(base.wrapping_add(i.wrapping_shl(3))).*)),
+                T == i32 => p = p.wrapping_add(write_num_raw(p, builtin.mem.raw_ptr<i32>(base.wrapping_add(i.wrapping_shl(2))).*)),
+                T == u32 => p = p.wrapping_add(write_num_raw(p, builtin.mem.raw_ptr<u32>(base.wrapping_add(i.wrapping_shl(2))).*)),
+                else => return false,
             }
-            i = i.wrapping_add(1usize);
+            i = i.wrapping_add(1);
         }
-        builtin.mem.raw_write<u8>(p, 93u8);
-        p = p.wrapping_add(1usize);
+        builtin.mem.raw_ptr<u8>(p).* = 93;
+        p = p.wrapping_add(1);
         sink_advance(out, p.wrapping_sub(dst0));
     }
     true
@@ -597,19 +602,19 @@ impl JsonDecode for bool {
 
     fn try_decode_inline(p: usize, e: usize, out_addr: usize) -> usize {
         let rem = e.wrapping_sub(p);
-        if rem >= 4usize and unsafe { builtin.mem.raw_read_unaligned<u32>(p) } == 0x65757274u32 {
+        if rem >= 4usize and unsafe { builtin.mem.raw_ptr<u8>(p).read_padding<u32>(0, .aligned = false) } == 0x65757274u32 {
             unsafe {
-                builtin.mem.raw_write<bool>(out_addr, true);
+                builtin.mem.raw_ptr<bool>(out_addr).* = true;
             }
             return p.wrapping_add(4usize);
         }
         if
             rem >= 5usize
-                and unsafe { builtin.mem.raw_read_unaligned<u32>(p) } == 0x736C6166u32
-                and unsafe { builtin.mem.raw_read<u8>(p.wrapping_add(4usize)) } == 101u8
+                and unsafe { builtin.mem.raw_ptr<u8>(p).read_padding<u32>(0, .aligned = false) } == 0x736C6166u32
+                and unsafe { builtin.mem.raw_ptr<u8>(p.wrapping_add(4usize)).* } == 101u8
         {
             unsafe {
-                builtin.mem.raw_write<bool>(out_addr, false);
+                builtin.mem.raw_ptr<bool>(out_addr).* = false;
             }
             return p.wrapping_add(5usize);
         }
@@ -647,7 +652,7 @@ impl JsonDecode for i32 {
         let next_p = unsafe { parse_i64_fast_inline(p, e, v.ref) }
         if next_p != 0usize and v >= -2147483648i64 and v <= 2147483647i64 {
             unsafe {
-                builtin.mem.raw_write<i32>(out_addr, v'bitvec[0..32].as(i32));
+                builtin.mem.raw_ptr<i32>(out_addr).* = v'bitvec[0..32].as(i32);
             }
             return next_p;
         }
@@ -675,7 +680,7 @@ impl JsonDecode for isize {
         let next_p = unsafe { parse_i64_fast_inline(p, e, v.ref) }
         if next_p != 0usize {
             unsafe {
-                builtin.mem.raw_write<isize>(out_addr, v.as(isize));
+                builtin.mem.raw_ptr<isize>(out_addr).* = v.as(isize);
             }
             return next_p;
         }
@@ -733,7 +738,7 @@ impl JsonDecode for usize {
         let next_p = unsafe { parse_u64_fast_inline(p, e, v.ref) }
         if next_p != 0usize {
             unsafe {
-                builtin.mem.raw_write<usize>(out_addr, v.as(usize));
+                builtin.mem.raw_ptr<usize>(out_addr).* = v.as(usize);
             }
             return next_p;
         }
@@ -789,7 +794,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    if e.wrapping_sub(p) < 65usize or unsafe { builtin.mem.raw_read<u8>(p) } != 34u8 {
+    if e.wrapping_sub(p) < 65usize or unsafe { builtin.mem.raw_ptr<u8>(p).* } != 34u8 {
         return 0usize;
     }
     let start = p.wrapping_add(1usize);
@@ -801,13 +806,13 @@ where
         m64.trailing_zeros().as(usize)
     }
     let hit = start.wrapping_add(len);
-    if unsafe { builtin.mem.raw_read<u8>(hit) } != 34u8 {
+    if unsafe { builtin.mem.raw_ptr<u8>(hit).* } != 34u8 {
         return 0usize;
     }
     let next_p = hit.wrapping_add(1usize);
     if len == 0usize {
         unsafe {
-            builtin.mem.raw_write<String<.A = A, .allocator = alloc>>(out_addr, String<.A = A, .allocator = alloc>.new());
+            builtin.mem.raw_ptr<String<.A = A, .allocator = alloc>>(out_addr).write_ptr(String<.A = A, .allocator = alloc>.new());
         }
         return next_p;
     }
@@ -824,7 +829,7 @@ where
     unsafe {
         simd.bytes.copy_bytes_short_64(buf.ref.as_addr(), start, len);
         buf.ref.set_len(len);
-        builtin.mem.raw_write<String<.A = A, .allocator = alloc>>(out_addr, String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf));
+        builtin.mem.raw_ptr<String<.A = A, .allocator = alloc>>(out_addr).write_ptr(String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf));
     }
     next_p
 }
@@ -850,7 +855,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    if e.wrapping_sub(p) < 65usize or unsafe { builtin.mem.raw_read<u8>(p) } != 34u8 {
+    if e.wrapping_sub(p) < 65usize or unsafe { builtin.mem.raw_ptr<u8>(p).* } != 34u8 {
         return 0usize;
     }
     let start = p.wrapping_add(1usize);
@@ -862,11 +867,14 @@ where
         m64.trailing_zeros().as(usize)
     }
     let hit = start.wrapping_add(tz);
-    if unsafe { builtin.mem.raw_read<u8>(hit) } != 34u8 {
+    if unsafe { builtin.mem.raw_ptr<u8>(hit).* } != 34u8 {
         return 0usize;
     }
     unsafe {
-        builtin.mem.raw_write<JsonStr<.A = A, .allocator = alloc>>(out_addr, JsonStr<.A = A, .allocator = alloc>.from_borrowed_raw(start, tz));
+        builtin
+            .mem
+            .raw_ptr<JsonStr<.A = A, .allocator = alloc>>(out_addr)
+            .write_ptr(JsonStr<.A = A, .allocator = alloc>.from_borrowed_raw(start, tz));
     }
     hit.wrapping_add(1usize)
 }
@@ -903,10 +911,10 @@ where
     }
 
     fn try_decode_inline(p: usize, e: usize, out_addr: usize) -> usize {
-        if e.wrapping_sub(p) >= 4usize and unsafe { builtin.mem.raw_read_unaligned<u32>(p) } == 0x6C6C756Eu32 {
+        if e.wrapping_sub(p) >= 4usize and unsafe { builtin.mem.raw_ptr<u8>(p).read_padding<u32>(0, .aligned = false) } == 0x6C6C756Eu32 {
             let none_val: ?T = null;
             unsafe {
-                builtin.mem.raw_write<?T>(out_addr, none_val);
+                builtin.mem.raw_ptr<?T>(out_addr).write_ptr(none_val);
             }
             return p.wrapping_add(4usize);
         }
@@ -917,7 +925,7 @@ where
             let val = unsafe { inner_uninit.ref.assume_init_read() }
             let some_val: ?T = val;
             unsafe {
-                builtin.mem.raw_write<?T>(out_addr, some_val);
+                builtin.mem.raw_ptr<?T>(out_addr).write_ptr(some_val);
             }
             return np;
         }
@@ -954,22 +962,22 @@ where
             next_p = sp;
         }
         unsafe {
-            builtin.mem.raw_write<i64>(stack_addr.wrapping_add(count.wrapping_shl(3u32)), v);
+            builtin.mem.raw_ptr<i64>(stack_addr.wrapping_add(count.wrapping_shl(3u32))).* = v;
         }
         count = count.wrapping_add(1usize);
         p = next_p;
         if p < e {
-            let sb = unsafe { builtin.mem.raw_read<u8>(p) }
+            let sb = unsafe { builtin.mem.raw_ptr<u8>(p).* }
             if sb == 44u8 {
                 p = p.wrapping_add(1usize);
                 if p < e {
-                    let nb = unsafe { builtin.mem.raw_read<u8>(p) }
+                    let nb = unsafe { builtin.mem.raw_ptr<u8>(p).* }
                     continue while nb > 32u8 and nb != 93u8;
                 }
                 reader.set_position(p);
                 reader.skip_ws();
                 p = reader.position();
-                if p >= e or unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+                if p >= e or unsafe { builtin.mem.raw_ptr<u8>(p).* } == 93u8 {
                     return error DeserializeErr.SyntaxError;
                 }
                 continue;
@@ -997,7 +1005,7 @@ where
         reader.skip_ws();
         p = reader.position();
         return error DeserializeErr.UnexpectedEof while p >= e;
-        let sep = unsafe { builtin.mem.raw_read<u8>(p) }
+        let sep = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         if sep == 93u8 {
             reader.set_position(p.wrapping_add(1usize));
             var exact = Vec<i64, .A = A, .allocator = alloc>.with_capacity(count) match {
@@ -1021,7 +1029,7 @@ where
             reader.set_position(p);
             reader.skip_ws();
             p = reader.position();
-            if p >= e or unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+            if p >= e or unsafe { builtin.mem.raw_ptr<u8>(p).* } == 93u8 {
                 return error DeserializeErr.SyntaxError;
             }
         } else {
@@ -1082,22 +1090,22 @@ where
             cap = items.ref.capacity();
         }
         unsafe {
-            builtin.mem.raw_write<i64>(base_ptr.wrapping_add(cur_len.wrapping_shl(3u32)), v);
+            builtin.mem.raw_ptr<i64>(base_ptr.wrapping_add(cur_len.wrapping_shl(3u32))).* = v;
         }
         cur_len = cur_len.wrapping_add(1usize);
         p = next_p;
         if p < e {
-            let sb = unsafe { builtin.mem.raw_read<u8>(p) }
+            let sb = unsafe { builtin.mem.raw_ptr<u8>(p).* }
             if sb == 44u8 {
                 p = p.wrapping_add(1usize);
                 if p < e {
-                    let nb = unsafe { builtin.mem.raw_read<u8>(p) }
+                    let nb = unsafe { builtin.mem.raw_ptr<u8>(p).* }
                     continue while nb > 32u8 and nb != 93u8;
                 }
                 reader.set_position(p);
                 reader.skip_ws();
                 p = reader.position();
-                if p >= e or unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+                if p >= e or unsafe { builtin.mem.raw_ptr<u8>(p).* } == 93u8 {
                     unsafe {
                         items.ref.set_len(cur_len);
                     }
@@ -1122,7 +1130,7 @@ where
             }
             return error DeserializeErr.UnexpectedEof;
         }
-        let sep = unsafe { builtin.mem.raw_read<u8>(p) }
+        let sep = unsafe { builtin.mem.raw_ptr<u8>(p).* }
         if sep == 93u8 {
             unsafe {
                 items.ref.set_len(cur_len);
@@ -1135,7 +1143,7 @@ where
             reader.set_position(p);
             reader.skip_ws();
             p = reader.position();
-            if p >= e or unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+            if p >= e or unsafe { builtin.mem.raw_ptr<u8>(p).* } == 93u8 {
                 unsafe {
                     items.ref.set_len(cur_len);
                 }
@@ -1173,15 +1181,15 @@ where
         while count < 16usize {
             let (v, next_p) = unsafe { parse_f64_raw(p, e) }.use(num_err_to_deserialize_err)!;
             unsafe {
-                builtin.mem.raw_write<f64>(stack_addr.wrapping_add(count.wrapping_shl(3u32)), v);
+                builtin.mem.raw_ptr<f64>(stack_addr.wrapping_add(count.wrapping_shl(3u32))).* = v;
             }
             count = count.wrapping_add(1usize);
             p = next_p;
             if p < e {
-                let sb = unsafe { builtin.mem.raw_read<u8>(p) }
+                let sb = unsafe { builtin.mem.raw_ptr<u8>(p).* }
                 if sb == 44u8 {
                     p = unsafe { skip_ws_ptr(p.wrapping_add(1usize), e) }
-                    if p >= e or unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+                    if p >= e or unsafe { builtin.mem.raw_ptr<u8>(p).* } == 93u8 {
                         return error DeserializeErr.SyntaxError;
                     }
                     continue;
@@ -1192,8 +1200,8 @@ where
                     let dst = exact.ref.as_addr();
                     unsafe {
                         if count == 2usize {
-                            builtin.mem.raw_write<f64>(dst, builtin.mem.raw_read<f64>(stack_addr));
-                            builtin.mem.raw_write<f64>(dst.wrapping_add(8usize), builtin.mem.raw_read<f64>(stack_addr.wrapping_add(8usize)));
+                            builtin.mem.raw_ptr<f64>(dst).* = builtin.mem.raw_ptr<f64>(stack_addr).*;
+                            builtin.mem.raw_ptr<f64>(dst.wrapping_add(8usize)).* = builtin.mem.raw_ptr<f64>(stack_addr.wrapping_add(8usize)).*;
                         } else {
                             builtin.mem.copy_bytes_nonoverlapping(dst, stack_addr, count.wrapping_shl(3u32));
                         }
@@ -1204,7 +1212,7 @@ where
             }
             p = unsafe { skip_ws_ptr(p, e) }
             return error DeserializeErr.UnexpectedEof while p >= e;
-            let sep = unsafe { builtin.mem.raw_read<u8>(p) }
+            let sep = unsafe { builtin.mem.raw_ptr<u8>(p).* }
             if sep == 93u8 {
                 reader.set_position(p.wrapping_add(1usize));
                 var exact = vec_with_cap_de<f64, A, alloc>(count)!;
@@ -1217,7 +1225,7 @@ where
             }
             return error DeserializeErr.SyntaxError while sep != 44u8;
             p = unsafe { skip_ws_ptr(p.wrapping_add(1usize), e) }
-            if p >= e or unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+            if p >= e or unsafe { builtin.mem.raw_ptr<u8>(p).* } == 93u8 {
                 return error DeserializeErr.SyntaxError;
             }
         }
@@ -1247,15 +1255,15 @@ where
                 cap = items.ref.capacity();
             }
             unsafe {
-                builtin.mem.raw_write<f64>(base_ptr.wrapping_add(cur_len.wrapping_shl(3u32)), v);
+                builtin.mem.raw_ptr<f64>(base_ptr.wrapping_add(cur_len.wrapping_shl(3u32))).* = v;
             }
             cur_len = cur_len.wrapping_add(1usize);
             p = next_p;
             if p < e {
-                let sb = unsafe { builtin.mem.raw_read<u8>(p) }
+                let sb = unsafe { builtin.mem.raw_ptr<u8>(p).* }
                 if sb == 44u8 {
                     p = unsafe { skip_ws_ptr(p.wrapping_add(1usize), e) }
-                    if p >= e or unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+                    if p >= e or unsafe { builtin.mem.raw_ptr<u8>(p).* } == 93u8 {
                         unsafe {
                             items.ref.set_len(cur_len);
                         }
@@ -1278,7 +1286,7 @@ where
                 }
                 return error DeserializeErr.UnexpectedEof;
             }
-            let sep = unsafe { builtin.mem.raw_read<u8>(p) }
+            let sep = unsafe { builtin.mem.raw_ptr<u8>(p).* }
             if sep == 93u8 {
                 unsafe {
                     items.ref.set_len(cur_len);
@@ -1293,7 +1301,7 @@ where
                 return error DeserializeErr.SyntaxError;
             }
             p = unsafe { skip_ws_ptr(p.wrapping_add(1usize), e) }
-            if p >= e or unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+            if p >= e or unsafe { builtin.mem.raw_ptr<u8>(p).* } == 93u8 {
                 unsafe {
                     items.ref.set_len(cur_len);
                 }
@@ -1316,20 +1324,20 @@ where
     var base_ptr = items.ref.as_addr();
     var cap = items.ref.capacity();
     unsafe {
-        builtin.mem.raw_write<f64>(base_ptr, v0);
+        builtin.mem.raw_ptr<f64>(base_ptr).* = v0;
     }
     var cur_len: usize = 1usize;
 
     while true {
         if p < e {
-            let sb = unsafe { builtin.mem.raw_read<u8>(p) }
+            let sb = unsafe { builtin.mem.raw_ptr<u8>(p).* }
             if sb == 44u8 {
                 p = p.wrapping_add(1usize);
                 if p < e {
-                    let nb = unsafe { builtin.mem.raw_read<u8>(p) }
+                    let nb = unsafe { builtin.mem.raw_ptr<u8>(p).* }
                     if nb <= 32u8 or nb == 93u8 {
                         p = unsafe { skip_ws_ptr(p, e) }
-                        if p >= e or unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+                        if p >= e or unsafe { builtin.mem.raw_ptr<u8>(p).* } == 93u8 {
                             unsafe {
                                 items.ref.set_len(cur_len);
                             }
@@ -1356,7 +1364,7 @@ where
                     }
                     return error DeserializeErr.UnexpectedEof;
                 }
-                let sep = unsafe { builtin.mem.raw_read<u8>(p) }
+                let sep = unsafe { builtin.mem.raw_ptr<u8>(p).* }
                 if sep == 93u8 {
                     unsafe {
                         items.ref.set_len(cur_len);
@@ -1371,7 +1379,7 @@ where
                     return error DeserializeErr.SyntaxError;
                 }
                 p = unsafe { skip_ws_ptr(p.wrapping_add(1usize), e) }
-                if p >= e or unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+                if p >= e or unsafe { builtin.mem.raw_ptr<u8>(p).* } == 93u8 {
                     unsafe {
                         items.ref.set_len(cur_len);
                     }
@@ -1409,7 +1417,7 @@ where
             cap = items.ref.capacity();
         }
         unsafe {
-            builtin.mem.raw_write<f64>(base_ptr.wrapping_add(cur_len.wrapping_shl(3u32)), v);
+            builtin.mem.raw_ptr<f64>(base_ptr.wrapping_add(cur_len.wrapping_shl(3u32))).* = v;
         }
         cur_len = cur_len.wrapping_add(1usize);
         p = next_p;
@@ -1435,12 +1443,12 @@ unsafe fn decode_int_array_u32_elems(base: usize, dst_in: usize, rem_in: u64, m_
         let is_neg = builtin.math.bit_and(m_minus.wrapping_shr(start'bitvec[0..32].as(u32)), 1u64) != 0u64;
         let dstart = start.wrapping_add(if is_neg { 1usize } else { 0usize });
         let nd = delim.wrapping_sub(dstart)'bitvec[0..32].as(u32);
-        let w32 = builtin.mem.raw_read_unaligned<u32>(base.wrapping_add(dstart));
+        let w32 = builtin.mem.raw_ptr<u8>(base.wrapping_add(dstart)).read_padding<u32>(0, .aligned = false);
         let sub32 = builtin.math.bit_xor(w32, 0x30303030u32).wrapping_shl(32u32.wrapping_sub(nd.wrapping_shl(3u32)));
         let u0 = builtin.math.bit_and(sub32.wrapping_mul(2561u32).wrapping_shr(8u32), 0x00FF00FFu32);
         let acc = u0.wrapping_mul(6553601u32).wrapping_shr(16u32).as(u64);
         let v: i64 = if is_neg { 0u64.wrapping_sub(acc)'bitvec.as(i64) } else { acc'bitvec.as(i64) }
-        builtin.mem.raw_write<i64>(dst, v);
+        builtin.mem.raw_ptr<i64>(dst).* = v;
         dst = dst.wrapping_add(8usize);
         start = delim.wrapping_add(1usize);
     }
@@ -1461,13 +1469,13 @@ unsafe fn decode_int_array_u64_elems(base: usize, dst_in: usize, rem_in: u64, m_
         let is_neg = builtin.math.bit_and(m_minus.wrapping_shr(start'bitvec[0..32].as(u32)), 1u64) != 0u64;
         let dstart = start.wrapping_add(if is_neg { 1usize } else { 0usize });
         let nd = delim.wrapping_sub(dstart)'bitvec[0..32].as(u32);
-        let w64 = builtin.mem.raw_read_unaligned<u64>(base.wrapping_add(dstart));
+        let w64 = builtin.mem.raw_ptr<u8>(base.wrapping_add(dstart)).read_padding<u64>(0, .aligned = false);
         let sub64 = builtin.math.bit_xor(w64, 0x3030303030303030u64).wrapping_shl(64u32.wrapping_sub(nd.wrapping_shl(3u32)));
         let u0 = builtin.math.bit_and(sub64.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
         let u1 = builtin.math.bit_and(u0.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
         let acc = u1.wrapping_mul(42949672960001u64).wrapping_shr(32u32);
         let v: i64 = if is_neg { 0u64.wrapping_sub(acc)'bitvec.as(i64) } else { acc'bitvec.as(i64) }
-        builtin.mem.raw_write<i64>(dst, v);
+        builtin.mem.raw_ptr<i64>(dst).* = v;
         dst = dst.wrapping_add(8usize);
         start = delim.wrapping_add(1usize);
     }
@@ -1480,7 +1488,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    if e.wrapping_sub(p0) < 72usize or unsafe { builtin.mem.raw_read<u8>(p0) } != 91u8 {
+    if e.wrapping_sub(p0) < 72usize or unsafe { builtin.mem.raw_ptr<u8>(p0).* } != 91u8 {
         return 0usize;
     }
     let base = p0.wrapping_add(1usize);
@@ -1491,7 +1499,7 @@ where
         return 0usize while scan == 0u64 or (not signed and m_minus != 0u64);
         if scan == 0x8000000000000000u64 {
             unsafe {
-                builtin.mem.raw_write<Vec<T, .A = A, .allocator = alloc>>(out_addr, Vec<T, .A = A, .allocator = alloc>.new());
+                builtin.mem.raw_ptr<Vec<T, .A = A, .allocator = alloc>>(out_addr).write_ptr(Vec<T, .A = A, .allocator = alloc>.new());
             }
             return base.wrapping_add(1usize);
         }
@@ -1520,15 +1528,15 @@ where
         }
         unsafe {
             exact.ref.set_len(count);
-            builtin.mem.raw_write<Vec<T, .A = A, .allocator = alloc>>(out_addr, exact);
+            builtin.mem.raw_ptr<Vec<T, .A = A, .allocator = alloc>>(out_addr).write_ptr(exact);
         }
         return base.wrapping_add(end_off).wrapping_add(1usize);
     }
     inline if signed {
         var p = base;
-        if unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+        if unsafe { builtin.mem.raw_ptr<u8>(p).* } == 93u8 {
             unsafe {
-                builtin.mem.raw_write<Vec<T, .A = A, .allocator = alloc>>(out_addr, Vec<T, .A = A, .allocator = alloc>.new());
+                builtin.mem.raw_ptr<Vec<T, .A = A, .allocator = alloc>>(out_addr).write_ptr(Vec<T, .A = A, .allocator = alloc>.new());
             }
             return p.wrapping_add(1usize);
         }
@@ -1537,7 +1545,7 @@ where
         var count: usize = 0usize;
         while count < 16usize {
             return 0usize while e.wrapping_sub(p) < 8usize;
-            let w0 = unsafe { builtin.mem.raw_read_unaligned<u64>(p) }
+            let w0 = unsafe { builtin.mem.read_padding<u8, u64>(builtin.mem.raw_ptr<u8>(p), 0, .aligned = false) }
             let neg = builtin.math.bit_and(w0, 0xFFu64) == 45u64;
             let w = if neg { w0.wrapping_shr(8u32) } else { w0 }
             let sub0 = builtin.math.bit_xor(w, 0x3030303030303030u64);
@@ -1566,7 +1574,7 @@ where
             }
             let v: i64 = if neg { 0u64.wrapping_sub(acc)'bitvec.as(i64) } else { acc'bitvec.as(i64) }
             unsafe {
-                builtin.mem.raw_write<i64>(stack_addr.wrapping_add(count.wrapping_shl(3u32)), v);
+                builtin.mem.raw_ptr<i64>(stack_addr.wrapping_add(count.wrapping_shl(3u32))).* = v;
             }
             count = count.wrapping_add(1usize);
             p = p.wrapping_add(nd0.as(usize)).wrapping_add(if neg { 2usize } else { 1usize });
@@ -1584,7 +1592,7 @@ where
                 unsafe {
                     simd.bytes.copy_bytes_short_64(exact.ref.as_addr(), stack_addr, count.wrapping_shl(3u32));
                     exact.ref.set_len(count);
-                    builtin.mem.raw_write<Vec<T, .A = A, .allocator = alloc>>(out_addr, exact);
+                    builtin.mem.raw_ptr<Vec<T, .A = A, .allocator = alloc>>(out_addr).write_ptr(exact);
                 }
                 return p;
             }
@@ -1599,14 +1607,14 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    if p0 >= e or unsafe { builtin.mem.raw_read<u8>(p0) } != 91u8 {
+    if p0 >= e or unsafe { builtin.mem.raw_ptr<u8>(p0).* } != 91u8 {
         return 0usize;
     }
     var p = p0.wrapping_add(1usize);
     return 0usize while p >= e;
-    if unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
+    if unsafe { builtin.mem.raw_ptr<u8>(p).* } == 93u8 {
         unsafe {
-            builtin.mem.raw_write<Vec<f64, .A = A, .allocator = alloc>>(out_addr, Vec<f64, .A = A, .allocator = alloc>.new());
+            builtin.mem.raw_ptr<Vec<f64, .A = A, .allocator = alloc>>(out_addr).write_ptr(Vec<f64, .A = A, .allocator = alloc>.new());
         }
         return p.wrapping_add(1usize);
     }
@@ -1618,7 +1626,7 @@ where
         error _ => return 0usize,
     }
     return 0usize while p1 >= e;
-    let sep0 = unsafe { builtin.mem.raw_read<u8>(p1) }
+    let sep0 = unsafe { builtin.mem.raw_ptr<u8>(p1).* }
     if sep0 == 44u8 {
         let q1 = p1.wrapping_add(1usize);
         let r1 = unsafe { parse_f64_raw(q1, e) }
@@ -1626,7 +1634,7 @@ where
             ok! => ok,
             error _ => return 0usize,
         }
-        if p2 < e and unsafe { builtin.mem.raw_read<u8>(p2) } == 93u8 {
+        if p2 < e and unsafe { builtin.mem.raw_ptr<u8>(p2).* } == 93u8 {
             var exact2 = Vec<f64, .A = A, .allocator = alloc>.with_capacity(2usize) match {
                 vec! => vec,
                 error _ => {
@@ -1639,10 +1647,10 @@ where
             }
             let dst = exact2.ref.as_addr();
             unsafe {
-                builtin.mem.raw_write<f64>(dst, v0);
-                builtin.mem.raw_write<f64>(dst.wrapping_add(8usize), v1);
+                builtin.mem.raw_ptr<f64>(dst).* = v0;
+                builtin.mem.raw_ptr<f64>(dst.wrapping_add(8usize)).* = v1;
                 exact2.ref.set_len(2usize);
-                builtin.mem.raw_write<Vec<f64, .A = A, .allocator = alloc>>(out_addr, exact2);
+                builtin.mem.raw_ptr<Vec<f64, .A = A, .allocator = alloc>>(out_addr).write_ptr(exact2);
             }
             return p2.wrapping_add(1usize);
         }
@@ -1660,9 +1668,9 @@ where
             },
         }
         unsafe {
-            builtin.mem.raw_write<f64>(exact1.ref.as_addr(), v0);
+            builtin.mem.raw_ptr<f64>(exact1.ref.as_addr()).* = v0;
             exact1.ref.set_len(1usize);
-            builtin.mem.raw_write<Vec<f64, .A = A, .allocator = alloc>>(out_addr, exact1);
+            builtin.mem.raw_ptr<Vec<f64, .A = A, .allocator = alloc>>(out_addr).write_ptr(exact1);
         }
         return p1.wrapping_add(1usize);
     }
@@ -1780,7 +1788,7 @@ where
         let p0 = unsafe { skip_ws_ptr(reader.position(), e) }
         reader.set_position(p0);
         return error DeserializeErr.UnexpectedEof while p0 >= e;
-        if unsafe { builtin.mem.raw_read<u8>(p0) } == 93u8 {
+        if unsafe { builtin.mem.raw_ptr<u8>(p0).* } == 93u8 {
             reader.set_position(p0.wrapping_add(1usize));
             return Vec<T, .A = A, .allocator = alloc>.new();
         }
@@ -1799,10 +1807,10 @@ where
 
         if depth > 0usize and stride != 0usize {
             let chk_p = unsafe { skip_ws_ptr(after_first, e) }
-            if chk_p < e and unsafe { builtin.mem.raw_read<u8>(chk_p) } == 93u8 {
+            if chk_p < e and unsafe { builtin.mem.raw_ptr<u8>(chk_p).* } == 93u8 {
                 var single = vec_with_cap_de<T, A, alloc>(1usize)!;
                 unsafe {
-                    builtin.mem.raw_write<T>(single.ref.as_addr(), first_elem);
+                    builtin.mem.raw_ptr<T>(single.ref.as_addr()).write_ptr(first_elem);
                     single.ref.set_len(1usize);
                 }
                 reader.set_position(chk_p.wrapping_add(1usize));
@@ -1829,7 +1837,7 @@ where
                     reader.set_position(sp);
                     return error DeserializeErr.UnexpectedEof;
                 }
-                let sep = unsafe { builtin.mem.raw_read<u8>(sp) }
+                let sep = unsafe { builtin.mem.raw_ptr<u8>(sp).* }
                 if sep == 93u8 {
                     reader.set_position(sp.wrapping_add(1usize));
                     break;
@@ -1840,7 +1848,7 @@ where
                 }
                 let np = unsafe { skip_ws_ptr(sp.wrapping_add(1usize), e) }
                 reader.set_position(np);
-                if np >= e or unsafe { builtin.mem.raw_read<u8>(np) } == 93u8 {
+                if np >= e or unsafe { builtin.mem.raw_ptr<u8>(np).* } == 93u8 {
                     return error DeserializeErr.SyntaxError;
                 }
                 let elem = T.decode_json_raw(reader, next_depth, max_depth)!;
@@ -1852,7 +1860,7 @@ where
         var base_ptr = items.ref.as_addr();
         var cap = items.ref.capacity();
         unsafe {
-            builtin.mem.raw_write<T>(base_ptr, first_elem);
+            builtin.mem.raw_ptr<T>(base_ptr).write_ptr(first_elem);
         }
         var cur_len: usize = 1usize;
 
@@ -1860,14 +1868,14 @@ where
             var sp = reader.position();
             var elem_p: usize = 0usize;
             if sp < e {
-                let sb = unsafe { builtin.mem.raw_read<u8>(sp) }
+                let sb = unsafe { builtin.mem.raw_ptr<u8>(sp).* }
                 if sb == 44u8 {
                     elem_p = sp.wrapping_add(1usize);
                     if elem_p < e {
-                        let nb = unsafe { builtin.mem.raw_read<u8>(elem_p) }
+                        let nb = unsafe { builtin.mem.raw_ptr<u8>(elem_p).* }
                         if nb <= 32u8 or nb == 93u8 {
                             elem_p = unsafe { skip_ws_ptr(elem_p, e) }
-                            if elem_p >= e or unsafe { builtin.mem.raw_read<u8>(elem_p) } == 93u8 {
+                            if elem_p >= e or unsafe { builtin.mem.raw_ptr<u8>(elem_p).* } == 93u8 {
                                 unsafe {
                                     items.ref.set_len(cur_len);
                                 }
@@ -1894,7 +1902,7 @@ where
                         }
                         return error DeserializeErr.UnexpectedEof;
                     }
-                    let sep = unsafe { builtin.mem.raw_read<u8>(sp) }
+                    let sep = unsafe { builtin.mem.raw_ptr<u8>(sp).* }
                     if sep == 93u8 {
                         unsafe {
                             items.ref.set_len(cur_len);
@@ -1909,7 +1917,7 @@ where
                         return error DeserializeErr.SyntaxError;
                     }
                     elem_p = unsafe { skip_ws_ptr(sp.wrapping_add(1usize), e) }
-                    if elem_p >= e or unsafe { builtin.mem.raw_read<u8>(elem_p) } == 93u8 {
+                    if elem_p >= e or unsafe { builtin.mem.raw_ptr<u8>(elem_p).* } == 93u8 {
                         unsafe {
                             items.ref.set_len(cur_len);
                         }
@@ -1956,7 +1964,7 @@ where
             let bw = reader.take_batch_written();
             cur_len = cur_len.wrapping_add(bw);
             unsafe {
-                builtin.mem.raw_write<T>(base_ptr.wrapping_add(cur_len.wrapping_mul(stride)), elem);
+                builtin.mem.raw_ptr<T>(base_ptr.wrapping_add(cur_len.wrapping_mul(stride))).write_ptr(elem);
             }
             cur_len = cur_len.wrapping_add(1usize);
         }

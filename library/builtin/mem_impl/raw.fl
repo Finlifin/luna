@@ -423,27 +423,24 @@ impl *T where T: Type {
         comptime Dst: Type,
         comptime .align: usize = Type.align_of(Dst),
     ) -> &self *Dst {
-        let addr = ptr_addr<T>(self);
-        let target_align = align;
-        if target_align > 1 {
-            assumes (addr % target_align) == 0;
-        }
-        raw_ptr<Dst>(addr)
+        let _align = align;
+        let addr = target.Memory.ptr_addr'intrinsic(self).as(usize);
+        target.Memory.raw_ptr'intrinsic(addr).as(*Dst)
     }
 
     ^attrs.compilation.inline_always
     pub unsafe fn padding_add(self, byte_offset: usize) -> &self *T {
-        raw_ptr<T>(math_ext.wrapping_add<usize>(ptr_addr<T>(self), byte_offset))
+        raw_ptr<T>(math_ext.wrapping_add<usize>(target.Memory.ptr_addr'intrinsic(self).as(usize), byte_offset))
     }
 
     ^attrs.compilation.inline_always
     pub unsafe fn padding_sub(self, byte_offset: usize) -> &self *T {
-        raw_ptr<T>(math_ext.wrapping_sub<usize>(ptr_addr<T>(self), byte_offset))
+        raw_ptr<T>(math_ext.wrapping_sub<usize>(target.Memory.ptr_addr'intrinsic(self).as(usize), byte_offset))
     }
 
     ^attrs.compilation.inline_always
     pub unsafe fn padding_offset(self, byte_offset: isize) -> &self *T {
-        raw_ptr<T>(math_ext.wrapping_add<usize>(ptr_addr<T>(self), byte_offset'bitvec.as(usize)))
+        raw_ptr<T>(math_ext.wrapping_add<usize>(target.Memory.ptr_addr'intrinsic(self).as(usize), byte_offset'bitvec.as(usize)))
     }
 
     ^attrs.compilation.inline_always
@@ -466,7 +463,7 @@ impl *T where T: Type {
 
     ^attrs.compilation.inline_always
     pub unsafe fn read_padding(self, byte_offset: usize, comptime .aligned: bool = true) -> U where U: Type {
-        let addr = math_ext.wrapping_add<usize>(ptr_addr<T>(self), byte_offset);
+        let addr = math_ext.wrapping_add<usize>(target.Memory.ptr_addr'intrinsic(self).as(usize), byte_offset);
         inline if aligned {
             raw_read<U>(addr)
         } else {
@@ -476,11 +473,11 @@ impl *T where T: Type {
 
     ^attrs.compilation.inline_always
     pub unsafe fn write_padding(self, byte_offset: usize, value: U, comptime .aligned: bool = true) where U: Type {
-        let addr = math_ext.wrapping_add<usize>(ptr_addr<T>(self), byte_offset);
+        let addr = math_ext.wrapping_add<usize>(target.Memory.ptr_addr'intrinsic(self).as(usize), byte_offset);
         inline if aligned {
-            raw_write<U>(addr, value);
+            target.Memory.raw_write'intrinsic(addr, value);
         } else {
-            raw_write_unaligned<U>(addr, value);
+            target.Memory.write_unaligned'intrinsic(addr, value);
         }
     }
 }
