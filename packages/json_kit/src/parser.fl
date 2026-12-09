@@ -14,37 +14,17 @@ use writer.find_byte_fast;
 -}
 pub fn parse_u16_hex4(raw: str, pos: u64) -> !JsonErr u32 {
     return error JsonErr.InvalidEscape while raw.byte_length().wrapping_sub(pos) < 4u64;
-    let b0? = raw.byte(pos) else {
-        return error JsonErr.InvalidEscape;
-    }
-    let b1? = raw.byte(pos.wrapping_add(1u64)) else {
-        return error JsonErr.InvalidEscape;
-    }
-    let b2? = raw.byte(pos.wrapping_add(2u64)) else {
-        return error JsonErr.InvalidEscape;
-    }
-    let b3? = raw.byte(pos.wrapping_add(3u64)) else {
-        return error JsonErr.InvalidEscape;
-    }
+    let b0? = raw.byte(pos) else { return error JsonErr.InvalidEscape; }
+    let b1? = raw.byte(pos.wrapping_add(1u64)) else { return error JsonErr.InvalidEscape; }
+    let b2? = raw.byte(pos.wrapping_add(2u64)) else { return error JsonErr.InvalidEscape; }
+    let b3? = raw.byte(pos.wrapping_add(3u64)) else { return error JsonErr.InvalidEscape; }
 
-    let d0? = decode_hex4_digit(b0) else {
-        return error JsonErr.InvalidEscape;
-    }
-    let d1? = decode_hex4_digit(b1) else {
-        return error JsonErr.InvalidEscape;
-    }
-    let d2? = decode_hex4_digit(b2) else {
-        return error JsonErr.InvalidEscape;
-    }
-    let d3? = decode_hex4_digit(b3) else {
-        return error JsonErr.InvalidEscape;
-    }
+    let d0? = decode_hex4_digit(b0) else { return error JsonErr.InvalidEscape; }
+    let d1? = decode_hex4_digit(b1) else { return error JsonErr.InvalidEscape; }
+    let d2? = decode_hex4_digit(b2) else { return error JsonErr.InvalidEscape; }
+    let d3? = decode_hex4_digit(b3) else { return error JsonErr.InvalidEscape; }
 
-    d0
-        .wrapping_shl(12u32)
-        .wrapping_add(d1.wrapping_shl(8u32))
-        .wrapping_add(d2.wrapping_shl(4u32))
-        .wrapping_add(d3)
+    d0.wrapping_shl(12u32).wrapping_add(d1.wrapping_shl(8u32)).wrapping_add(d2.wrapping_shl(4u32)).wrapping_add(d3)
 }
 
 pub fn push_utf8_codepoint(cp: u32, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
@@ -88,9 +68,7 @@ where
         }
         i = i.wrapping_add(1u64);
         return error JsonErr.InvalidEscape while i >= len;
-        let esc? = raw.byte(i) else {
-            return error JsonErr.InvalidEscape;
-        }
+        let esc? = raw.byte(i) else { return error JsonErr.InvalidEscape; }
         if esc == 34u8 {
             buf.ref.push(34u8)!;
             i = i.wrapping_add(1u64);
@@ -120,12 +98,8 @@ where
             i = i.wrapping_add(5u64);
             if u1 >= 55296u32 and u1 <= 56319u32 {
                 return error JsonErr.InvalidSurrogate while len.wrapping_sub(i) < 6u64;
-                let s0? = raw.byte(i) else {
-                    return error JsonErr.InvalidSurrogate;
-                }
-                let s1? = raw.byte(i.wrapping_add(1u64)) else {
-                    return error JsonErr.InvalidSurrogate;
-                }
+                let s0? = raw.byte(i) else { return error JsonErr.InvalidSurrogate; }
+                let s1? = raw.byte(i.wrapping_add(1u64)) else { return error JsonErr.InvalidSurrogate; }
                 return error JsonErr.InvalidSurrogate while s0 != 92u8 or s1 != 117u8;
                 let u2 = parse_u16_hex4(raw, i.wrapping_add(2u64))!;
                 return error JsonErr.InvalidSurrogate while u2 < 56320u32 or u2 > 57343u32;
@@ -144,9 +118,7 @@ where
         }
     }
 
-    unsafe {
-        String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf)
-    }
+    unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf) }
 }
 
 pub fn number_has_float_syntax(raw: str) -> bool {
@@ -163,9 +135,7 @@ pub fn number_has_float_syntax(raw: str) -> bool {
 fn match_expected_byte(expected: str, ei: *u64, b: u8) -> bool {
     let idx = ei.*;
     return false while idx >= expected.byte_length();
-    let eb? = expected.byte(idx) else {
-        return false;
-    }
+    let eb? = expected.byte(idx) else { return false; }
     return false while eb != b;
     ei.* = idx.wrapping_add(1u64);
     true
@@ -202,12 +172,7 @@ pub fn json_raw_str_equals(raw: str, expected: str) -> !JsonErr bool {
         let exp_len = expected.len();
         return false while raw_len != exp_len;
         return true while exp_len == 0usize;
-        return unsafe {
-            builtin
-                .mem
-                .compare_bytes(raw_addr, str_raw_addr(expected), exp_len)
-                == 0i32
-        }
+        return unsafe { builtin.mem.compare_bytes(raw_addr, str_raw_addr(expected), exp_len) == 0i32 }
     }
     let len = raw.byte_length();
     var ei: u64 = 0u64;
@@ -225,9 +190,7 @@ pub fn json_raw_str_equals(raw: str, expected: str) -> !JsonErr bool {
         }
         i = i.wrapping_add(1u64);
         return error JsonErr.InvalidEscape while i >= len;
-        let esc? = raw.byte(i) else {
-            return error JsonErr.InvalidEscape;
-        }
+        let esc? = raw.byte(i) else { return error JsonErr.InvalidEscape; }
         if esc == 34u8 {
             if matched {
                 matched = match_expected_byte(expected, ei.ref, 34u8);
@@ -273,12 +236,8 @@ pub fn json_raw_str_equals(raw: str, expected: str) -> !JsonErr bool {
             i = i.wrapping_add(5u64);
             if u1 >= 55296u32 and u1 <= 56319u32 {
                 return error JsonErr.InvalidSurrogate while len.wrapping_sub(i) < 6u64;
-                let s0? = raw.byte(i) else {
-                    return error JsonErr.InvalidSurrogate;
-                }
-                let s1? = raw.byte(i.wrapping_add(1u64)) else {
-                    return error JsonErr.InvalidSurrogate;
-                }
+                let s0? = raw.byte(i) else { return error JsonErr.InvalidSurrogate; }
+                let s1? = raw.byte(i.wrapping_add(1u64)) else { return error JsonErr.InvalidSurrogate; }
                 return error JsonErr.InvalidSurrogate while s0 != 92u8 or s1 != 117u8;
                 let u2 = parse_u16_hex4(raw, i.wrapping_add(2u64))!;
                 return error JsonErr.InvalidSurrogate while u2 < 56320u32 or u2 > 57343u32;

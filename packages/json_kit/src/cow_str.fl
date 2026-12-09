@@ -60,20 +60,12 @@ where
     }
 
     pub fn empty() -> Self {
-        JsonStr<.A = A, .allocator = alloc> {
-            raw_addr: 0usize,
-            raw_len: 0usize,
-            raw_cap: 0usize,
-        }
+        JsonStr<.A = A, .allocator = alloc> { raw_addr: 0usize, raw_len: 0usize, raw_cap: 0usize }
     }
 
     {- Constructs a zero-copy borrowed view over valid UTF-8 bytes at `addr[0..len]`. -}
     pub unsafe fn from_borrowed_raw(addr: usize, len: usize) -> Self {
-        JsonStr<.A = A, .allocator = alloc> {
-            raw_addr: if len == 0usize { 0usize } else { addr },
-            raw_len: len,
-            raw_cap: 0usize,
-        }
+        JsonStr<.A = A, .allocator = alloc> { raw_addr: if len == 0usize { 0usize } else { addr }, raw_len: len, raw_cap: 0usize }
     }
 
     {- Takes ownership of an existing `String` buffer without copying. -}
@@ -82,11 +74,7 @@ where
         let len = s.ref.len();
         let cap = s.ref.capacity();
         builtin.mem.forget(s);
-        JsonStr<.A = A, .allocator = alloc> {
-            raw_addr: addr,
-            raw_len: len,
-            raw_cap: cap,
-        }
+        JsonStr<.A = A, .allocator = alloc> { raw_addr: addr, raw_len: len, raw_cap: cap }
     }
 
     pub fn len(*self) -> usize {
@@ -113,23 +101,14 @@ where
         let len = self.raw_len.*;
         return "" while len == 0usize;
         let addr = self.raw_addr.*;
-        unsafe {
-            builtin
-                .mem
-                .borrow_str<u8>(builtin.mem.raw_ptr<u8>(addr), addr, len)
-        }
+        unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr<u8>(addr), addr, len) }
     }
 
     pub fn equals_str(*self, other: str) -> bool {
         let len = self.raw_len.*;
         return false while len != other.len();
         return true while len == 0usize;
-        unsafe {
-            builtin
-                .mem
-                .compare_bytes(self.raw_addr.*, str_raw_addr(other), len)
-                == 0i32
-        }
+        unsafe { builtin.mem.compare_bytes(self.raw_addr.*, str_raw_addr(other), len) == 0i32 }
     }
 
     fn to_owned_string_alloc(*self) -> !AllocErr String<.A = A, .allocator = alloc> {
@@ -137,9 +116,7 @@ where
         return String<.A = A, .allocator = alloc>.new() while len == 0usize;
         var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(len)!;
         unsafe {
-            builtin
-                .mem
-                .copy_bytes_nonoverlapping(buf.ref.as_addr(), self.raw_addr.*, len);
+            builtin.mem.copy_bytes_nonoverlapping(buf.ref.as_addr(), self.raw_addr.*, len);
             buf.ref.set_len(len);
             String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf)
         }
@@ -167,11 +144,6 @@ where
         let len = self.raw_len.*;
         return false while len != other.raw_len.*;
         return true while len == 0usize;
-        unsafe {
-            builtin
-                .mem
-                .compare_bytes(self.raw_addr.*, other.raw_addr.*, len)
-                == 0i32
-        }
+        unsafe { builtin.mem.compare_bytes(self.raw_addr.*, other.raw_addr.*, len) == 0i32 }
     }
 }

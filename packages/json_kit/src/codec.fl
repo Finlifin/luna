@@ -44,10 +44,7 @@ use writer.{
       `String`, `?T`, `Slice<T>`, `Vec<T>`, `Box<T>`, and `JsonDoc`.
 -}
 pub trait JsonEncode {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
 
     fn is_json_null(*self) -> bool {
         false
@@ -64,11 +61,7 @@ pub trait JsonEncode {
 }
 
 pub trait JsonDecode {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        depth: usize,
-        max_depth: usize,
-    ) -> !DeserializeErr Self;
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self;
 
     {-
         Zero-`sret` inlineable fast-path decoder directly into uninitialized
@@ -103,20 +96,12 @@ where
     requires T :- Serialize<.json>,
 {
     ^attrs.compilation.inline_always
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         self.as(Serialize<.json>).serialize_into(out)
     }
 }
 
-fn decode_custom_deserialize_fallback(
-    reader: *JsonRawReader,
-    saved_pos: usize,
-    depth: usize,
-    max_depth: usize,
-) -> !DeserializeErr T
+fn decode_custom_deserialize_fallback(reader: *JsonRawReader, saved_pos: usize, depth: usize, max_depth: usize) -> !DeserializeErr T
 where
     T: Type,
     requires not Type.predicates.is_pointer(T),
@@ -136,11 +121,7 @@ where
     requires not Type.predicates.is_pointer(T),
     requires T :- Deserialize<.json>,
 {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        depth: usize,
-        max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
         let b_dst = reader.batch_dst();
         let b_lim = reader.batch_limit();
         if b_dst != 0usize {
@@ -148,26 +129,15 @@ where
         }
         let end_addr = reader.end_addr();
         let saved_pos = unsafe { skip_ws_ptr(reader.position(), end_addr) }
-        let rem_slice = unsafe {
-            Slice<u8>.from_raw_parts(saved_pos, end_addr.wrapping_sub(saved_pos))
-        }
+        let rem_slice = unsafe { Slice<u8>.from_raw_parts(saved_pos, end_addr.wrapping_sub(saved_pos)) }
         var cursor = JsonCursorAlloc.new_batch(saved_pos, depth, max_depth, b_dst, b_lim);
-        let res_de: !DeserializeErr Self = T
-            .as(Deserialize<.json>)
-            .deserialize<.A = JsonCursorAlloc, .allocator = cursor.ref>(rem_slice)! {
+        let res_de: !DeserializeErr Self = T.as(Deserialize<.json>).deserialize<.A = JsonCursorAlloc, .allocator = cursor.ref>(rem_slice)! {
             AllocErr.OutOfMemory => return error DeserializeErr.AllocFailed,
             AllocErr.InvalidLayout => return error DeserializeErr.AllocFailed,
         }
         res_de match {
             val! => {
-                reader
-                    .set_position(
-                        if cursor.consumed {
-                            cursor.pos
-                        } else {
-                            end_addr
-                        },
-                    );
+                reader.set_position(if cursor.consumed { cursor.pos } else { end_addr });
                 if cursor.consumed and cursor.batch_count > 0usize {
                     reader.set_batch_written(cursor.batch_count);
                 }
@@ -194,10 +164,7 @@ where
 -- Precision 1 `JsonEncode` implementations using `JsonSink` + `fast_num` + SIMD
 -- ============================================================================
 impl JsonEncode for void {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         sink_write_word_u64(out, 0x6C6C756Eu64, 4usize)!;
     }
 
@@ -213,10 +180,7 @@ impl JsonEncode for void {
 }
 
 impl JsonEncode for bool {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         if self.* {
             sink_write_word_u64(out, 0x65757274u64, 4usize)!;
         } else {
@@ -237,10 +201,7 @@ impl JsonEncode for bool {
 }
 
 impl JsonEncode for i8 {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         sink_write_num(out, self.*)!;
     }
 
@@ -251,10 +212,7 @@ impl JsonEncode for i8 {
 }
 
 impl JsonEncode for i16 {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         sink_write_num(out, self.*)!;
     }
 
@@ -265,10 +223,7 @@ impl JsonEncode for i16 {
 }
 
 impl JsonEncode for i32 {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         sink_write_num(out, self.*)!;
     }
 
@@ -279,10 +234,7 @@ impl JsonEncode for i32 {
 }
 
 impl JsonEncode for i64 {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         sink_write_num(out, self.*)!;
     }
 
@@ -293,10 +245,7 @@ impl JsonEncode for i64 {
 }
 
 impl JsonEncode for isize {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         sink_write_num(out, self.*)!;
     }
 
@@ -307,10 +256,7 @@ impl JsonEncode for isize {
 }
 
 impl JsonEncode for u8 {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         sink_write_num(out, self.*)!;
     }
 
@@ -321,10 +267,7 @@ impl JsonEncode for u8 {
 }
 
 impl JsonEncode for u16 {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         sink_write_num(out, self.*)!;
     }
 
@@ -335,10 +278,7 @@ impl JsonEncode for u16 {
 }
 
 impl JsonEncode for u32 {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         sink_write_num(out, self.*)!;
     }
 
@@ -349,10 +289,7 @@ impl JsonEncode for u32 {
 }
 
 impl JsonEncode for u64 {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         sink_write_num(out, self.*)!;
     }
 
@@ -363,10 +300,7 @@ impl JsonEncode for u64 {
 }
 
 impl JsonEncode for usize {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         sink_write_num(out, self.*)!;
     }
 
@@ -377,10 +311,7 @@ impl JsonEncode for usize {
 }
 
 impl JsonEncode for f32 {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         let v = self.*.as(f64);
         return error SerializeErr.InvalidValue while not builtin.math.isfinite(v);
         sink_write_num(out, v)!;
@@ -389,19 +320,12 @@ impl JsonEncode for f32 {
     ^attrs.compilation.inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
         let n = write_f64_finite_raw(p, self.*.as(f64));
-        if n == 0usize {
-            builtin.mem.usize_max()
-        } else {
-            n
-        }
+        if n == 0usize { builtin.mem.usize_max() } else { n }
     }
 }
 
 impl JsonEncode for f64 {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         return error SerializeErr.InvalidValue while not builtin.math.isfinite(self.*);
         sink_write_num(out, self.*)!;
     }
@@ -409,11 +333,7 @@ impl JsonEncode for f64 {
     ^attrs.compilation.inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
         let n = write_f64_finite_raw(p, self.*);
-        if n == 0usize {
-            builtin.mem.usize_max()
-        } else {
-            n
-        }
+        if n == 0usize { builtin.mem.usize_max() } else { n }
     }
 }
 
@@ -427,10 +347,7 @@ fn hex_nibble_codec(n: u8) -> u8 {
 }
 
 impl JsonEncode for char {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         let cp = self.*.as(u32);
         sink_write_byte(out, 34u8)!;
         if cp == 34u32 {
@@ -472,10 +389,7 @@ impl JsonEncode for char {
 }
 
 impl JsonEncode for str {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         let s = self.*;
         unsafe { sink_write_escaped_bytes(out, str_raw_addr(s), s.len()) }!;
     }
@@ -487,13 +401,8 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
-        unsafe {
-            sink_write_escaped_bytes(out, self.as_bytes_addr(), self.len())
-        }!;
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        unsafe { sink_write_escaped_bytes(out, self.as_bytes_addr(), self.len()) }!;
     }
 }
 
@@ -503,13 +412,8 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
-        unsafe {
-            sink_write_escaped_bytes(out, self.as_bytes_addr(), self.len())
-        }!;
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+        unsafe { sink_write_escaped_bytes(out, self.as_bytes_addr(), self.len()) }!;
     }
 }
 
@@ -519,10 +423,7 @@ where
     requires not Type.predicates.is_error(T),
     requires T :- JsonEncode,
 {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         let taken = self.take();
         taken match {
             inner? => {
@@ -552,10 +453,7 @@ where
     T: Type,
     requires T :- Copy + JsonEncode,
 {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         let len = self.len();
         if len == 0usize {
             sink_write_word_u64(out, 0x5D5Bu64, 2usize)!;
@@ -577,11 +475,7 @@ where
     }
 }
 
-fn encode_vec_numeric_fast(
-    base: usize,
-    len: usize,
-    out: *W,
-) -> ![SerializeErr, W.as(ByteWriter).Err] bool where T: Type, W :- ByteWriter {
+fn encode_vec_numeric_fast(base: usize, len: usize, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] bool where T: Type, W :- ByteWriter {
     let max_per_elem: usize = inline when {
         Type.predicates.eq(T, i64) or Type.predicates.eq(T, u64) => 22usize,
         Type.predicates.eq(T, i32) or Type.predicates.eq(T, u32) => 12usize,
@@ -601,27 +495,11 @@ fn encode_vec_numeric_fast(
                 p = p.wrapping_add(1usize);
             }
             inline if Type.predicates.eq(T, f64) {
-                let n =
-                    write_f64_finite_raw(
-                        p,
-                        builtin
-                            .mem
-                            .raw_read<f64>(base.wrapping_add(i.wrapping_shl(3u32))),
-                    );
+                let n = write_f64_finite_raw(p, builtin.mem.raw_read<f64>(base.wrapping_add(i.wrapping_shl(3u32))));
                 return error SerializeErr.InvalidValue while n == 0usize;
                 p = p.wrapping_add(n);
             } else {
-                p =
-                    p
-                        .wrapping_add(
-                            write_num_raw(
-                                p,
-                                builtin
-                                    .mem
-                                    .raw_read<
-                                        T>(base.wrapping_add(i.wrapping_mul(Type.size_of(T)))),
-                            ),
-                        );
+                p = p.wrapping_add(write_num_raw(p, builtin.mem.raw_read<T>(base.wrapping_add(i.wrapping_mul(Type.size_of(T))))));
             }
             i = i.wrapping_add(1usize);
         }
@@ -650,10 +528,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         let len = self.len();
         if len == 0usize {
             sink_write_word_u64(out, 0x5D5Bu64, 2usize)!;
@@ -680,11 +555,7 @@ where
             if i != 0usize {
                 sink_write_byte(out, 44u8)!;
             }
-            let elem_ptr = unsafe {
-                builtin
-                    .mem
-                    .raw_ptr<T>(base.wrapping_add(i.wrapping_mul(stride)))
-            }
+            let elem_ptr = unsafe { builtin.mem.raw_ptr<T>(base.wrapping_add(i.wrapping_mul(stride))) }
             elem_ptr.encode_json(out)!;
             i = i.wrapping_add(1usize);
         }
@@ -700,10 +571,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn encode_json(
-        *self,
-        out: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         self.with_ref(|inner| inner.encode_json(out))
     }
 }
@@ -712,11 +580,7 @@ where
 -- Precision 1 `JsonDecode` implementations using single-pass `JsonRawReader`
 -- ============================================================================
 impl JsonDecode for void {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        _depth: usize,
-        _max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         reader.read_null()
     }
 
@@ -726,11 +590,7 @@ impl JsonDecode for void {
 }
 
 impl JsonDecode for bool {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        _depth: usize,
-        _max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         reader.read_bool()
     }
 
@@ -757,11 +617,7 @@ impl JsonDecode for bool {
 }
 
 impl JsonDecode for i8 {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        _depth: usize,
-        _max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         reader.read_num<i8>()
     }
 
@@ -771,11 +627,7 @@ impl JsonDecode for i8 {
 }
 
 impl JsonDecode for i16 {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        _depth: usize,
-        _max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         reader.read_num<i16>()
     }
 
@@ -785,11 +637,7 @@ impl JsonDecode for i16 {
 }
 
 impl JsonDecode for i32 {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        _depth: usize,
-        _max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         reader.read_num<i32>()
     }
 
@@ -798,9 +646,7 @@ impl JsonDecode for i32 {
         let next_p = unsafe { parse_i64_fast_inline(p, e, v.ref) }
         if next_p != 0usize and v >= -2147483648i64 and v <= 2147483647i64 {
             unsafe {
-                builtin
-                    .mem
-                    .raw_write<i32>(out_addr, v'bitvec[0..32].as(i32));
+                builtin.mem.raw_write<i32>(out_addr, v'bitvec[0..32].as(i32));
             }
             return next_p;
         }
@@ -809,27 +655,17 @@ impl JsonDecode for i32 {
 }
 
 impl JsonDecode for i64 {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        _depth: usize,
-        _max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         reader.read_num<i64>()
     }
 
     fn try_decode_inline(p: usize, e: usize, out_addr: usize) -> usize {
-        unsafe {
-            parse_i64_fast_inline(p, e, builtin.mem.raw_ptr<i64>(out_addr))
-        }
+        unsafe { parse_i64_fast_inline(p, e, builtin.mem.raw_ptr<i64>(out_addr)) }
     }
 }
 
 impl JsonDecode for isize {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        _depth: usize,
-        _max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         reader.read_num<isize>()
     }
 
@@ -847,11 +683,7 @@ impl JsonDecode for isize {
 }
 
 impl JsonDecode for u8 {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        _depth: usize,
-        _max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         reader.read_num<u8>()
     }
 
@@ -861,11 +693,7 @@ impl JsonDecode for u8 {
 }
 
 impl JsonDecode for u16 {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        _depth: usize,
-        _max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         reader.read_num<u16>()
     }
 
@@ -875,43 +703,27 @@ impl JsonDecode for u16 {
 }
 
 impl JsonDecode for u32 {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        _depth: usize,
-        _max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         reader.read_num<u32>()
     }
 
     fn try_decode_inline(p: usize, e: usize, out_addr: usize) -> usize {
-        unsafe {
-            parse_u32_fast_inline(p, e, builtin.mem.raw_ptr<u32>(out_addr))
-        }
+        unsafe { parse_u32_fast_inline(p, e, builtin.mem.raw_ptr<u32>(out_addr)) }
     }
 }
 
 impl JsonDecode for u64 {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        _depth: usize,
-        _max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         reader.read_num<u64>()
     }
 
     fn try_decode_inline(p: usize, e: usize, out_addr: usize) -> usize {
-        unsafe {
-            parse_u64_fast_inline(p, e, builtin.mem.raw_ptr<u64>(out_addr))
-        }
+        unsafe { parse_u64_fast_inline(p, e, builtin.mem.raw_ptr<u64>(out_addr)) }
     }
 }
 
 impl JsonDecode for usize {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        _depth: usize,
-        _max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         reader.read_num<usize>()
     }
 
@@ -929,27 +741,17 @@ impl JsonDecode for usize {
 }
 
 impl JsonDecode for f64 {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        _depth: usize,
-        _max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         reader.read_num<f64>()
     }
 
     fn try_decode_inline(p: usize, e: usize, out_addr: usize) -> usize {
-        unsafe {
-            parse_f64_fast_inline(p, e, builtin.mem.raw_ptr<f64>(out_addr))
-        }
+        unsafe { parse_f64_fast_inline(p, e, builtin.mem.raw_ptr<f64>(out_addr)) }
     }
 }
 
 impl JsonDecode for f32 {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        _depth: usize,
-        _max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         reader.read_num<f32>()
     }
 
@@ -959,11 +761,7 @@ impl JsonDecode for f32 {
 }
 
 impl JsonDecode for char {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        _depth: usize,
-        _max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         let s = reader.read_string_owned<DefaultAllocator, DefaultAllocator.default>()!;
         let text = s.ref.as_str();
         let (ch, next_pos) = builtin.text.decode_utf8_char(text, 0u64) match {
@@ -1008,12 +806,7 @@ where
     let next_p = hit.wrapping_add(1usize);
     if len == 0usize {
         unsafe {
-            builtin
-                .mem
-                .raw_write<
-                    String<
-                        .A = A,
-                        .allocator = alloc>>(out_addr, String<.A = A, .allocator = alloc>.new());
+            builtin.mem.raw_write<String<.A = A, .allocator = alloc>>(out_addr, String<.A = A, .allocator = alloc>.new());
         }
         return next_p;
     }
@@ -1028,16 +821,9 @@ where
         },
     }
     unsafe {
-        simd
-            .bytes
-            .copy_bytes_short_64(buf.ref.as_addr(), start, len);
+        simd.bytes.copy_bytes_short_64(buf.ref.as_addr(), start, len);
         buf.ref.set_len(len);
-        builtin
-            .mem
-            .raw_write<String<.A = A, .allocator = alloc>>(
-                out_addr,
-                String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf),
-            );
+        builtin.mem.raw_write<String<.A = A, .allocator = alloc>>(out_addr, String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf));
     }
     next_p
 }
@@ -1048,11 +834,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        _depth: usize,
-        _max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         reader.read_string_owned<A, alloc>()
     }
 
@@ -1083,12 +865,7 @@ where
         return 0usize;
     }
     unsafe {
-        builtin
-            .mem
-            .raw_write<JsonStr<.A = A, .allocator = alloc>>(
-                out_addr,
-                JsonStr<.A = A, .allocator = alloc>.from_borrowed_raw(start, tz),
-            );
+        builtin.mem.raw_write<JsonStr<.A = A, .allocator = alloc>>(out_addr, JsonStr<.A = A, .allocator = alloc>.from_borrowed_raw(start, tz));
     }
     hit.wrapping_add(1usize)
 }
@@ -1099,11 +876,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        _depth: usize,
-        _max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         reader.read_json_str<A, alloc>()
     }
 
@@ -1118,11 +891,7 @@ where
     requires not Type.predicates.is_error(T),
     requires T :- JsonDecode,
 {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        depth: usize,
-        max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
         if reader.batch_dst() != 0usize {
             reader.clear_batch();
         }
@@ -1133,10 +902,7 @@ where
     }
 
     fn try_decode_inline(p: usize, e: usize, out_addr: usize) -> usize {
-        if
-            e.wrapping_sub(p) >= 4usize
-                and unsafe { builtin.mem.raw_read_unaligned<u32>(p) } == 0x6C6C756Eu32
-        {
+        if e.wrapping_sub(p) >= 4usize and unsafe { builtin.mem.raw_read_unaligned<u32>(p) } == 0x6C6C756Eu32 {
             let none_val: ?T = null;
             unsafe {
                 builtin.mem.raw_write<?T>(out_addr, none_val);
@@ -1162,9 +928,7 @@ where
     }
 }
 
-fn decode_vec_i64_fast(
-    reader: *JsonRawReader,
-) -> !DeserializeErr Vec<i64, .A = A, .allocator = alloc>
+fn decode_vec_i64_fast(reader: *JsonRawReader) -> !DeserializeErr Vec<i64, .A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
@@ -1173,11 +937,7 @@ where
     -- Fast stack-buffered path for short integer arrays (<= 16 elements):
     -- zero capacity checks during parse + 1 exact-fit allocation at `]`.
     var stack_buf = unsafe { builtin.mem.MaybeUninit<Array<i64, 16>>.uninit() }
-    let stack_addr = unsafe {
-        builtin
-            .mem
-            .ptr_addr<Array<i64, 16>>(stack_buf.ref.as_mut_ptr())
-    }
+    let stack_addr = unsafe { builtin.mem.ptr_addr<Array<i64, 16>>(stack_buf.ref.as_mut_ptr()) }
     var count: usize = 0usize;
     let e = reader.end_addr();
     var p = reader.position();
@@ -1193,9 +953,7 @@ where
             next_p = sp;
         }
         unsafe {
-            builtin
-                .mem
-                .raw_write<i64>(stack_addr.wrapping_add(count.wrapping_shl(3u32)), v);
+            builtin.mem.raw_write<i64>(stack_addr.wrapping_add(count.wrapping_shl(3u32)), v);
         }
         count = count.wrapping_add(1usize);
         p = next_p;
@@ -1228,13 +986,7 @@ where
                     },
                 }
                 unsafe {
-                    builtin
-                        .mem
-                        .copy_bytes_nonoverlapping(
-                            exact.ref.as_addr(),
-                            stack_addr,
-                            count.wrapping_shl(3u32),
-                        );
+                    builtin.mem.copy_bytes_nonoverlapping(exact.ref.as_addr(), stack_addr, count.wrapping_shl(3u32));
                     exact.ref.set_len(count);
                 }
                 return exact;
@@ -1258,13 +1010,7 @@ where
                 },
             }
             unsafe {
-                builtin
-                    .mem
-                    .copy_bytes_nonoverlapping(
-                        exact.ref.as_addr(),
-                        stack_addr,
-                        count.wrapping_shl(3u32),
-                    );
+                builtin.mem.copy_bytes_nonoverlapping(exact.ref.as_addr(), stack_addr, count.wrapping_shl(3u32));
                 exact.ref.set_len(count);
             }
             return exact;
@@ -1296,9 +1042,7 @@ where
     var base_ptr = items.ref.as_addr();
     var cap = items.ref.capacity();
     unsafe {
-        builtin
-            .mem
-            .copy_bytes_nonoverlapping(base_ptr, stack_addr, 128usize);
+        builtin.mem.copy_bytes_nonoverlapping(base_ptr, stack_addr, 128usize);
     }
     var cur_len: usize = 16usize;
     while true {
@@ -1337,9 +1081,7 @@ where
             cap = items.ref.capacity();
         }
         unsafe {
-            builtin
-                .mem
-                .raw_write<i64>(base_ptr.wrapping_add(cur_len.wrapping_shl(3u32)), v);
+            builtin.mem.raw_write<i64>(base_ptr.wrapping_add(cur_len.wrapping_shl(3u32)), v);
         }
         cur_len = cur_len.wrapping_add(1usize);
         p = next_p;
@@ -1411,10 +1153,7 @@ where
     items
 }
 
-fn decode_vec_f64_fast(
-    reader: *JsonRawReader,
-    depth: usize,
-) -> !DeserializeErr Vec<f64, .A = A, .allocator = alloc>
+fn decode_vec_f64_fast(reader: *JsonRawReader, depth: usize) -> !DeserializeErr Vec<f64, .A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
@@ -1428,18 +1167,12 @@ where
         -- Exact-fit stack-buffered fast path for nested float arrays (e.g. [lon, lat], [x, y, z]):
         -- avoids 8x over-allocation on 2-3 element coordinate tuples!
         var stack_buf = unsafe { builtin.mem.MaybeUninit<Array<f64, 16>>.uninit() }
-        let stack_addr = unsafe {
-            builtin
-                .mem
-                .ptr_addr<Array<f64, 16>>(stack_buf.ref.as_mut_ptr())
-        }
+        let stack_addr = unsafe { builtin.mem.ptr_addr<Array<f64, 16>>(stack_buf.ref.as_mut_ptr()) }
         var count: usize = 0usize;
         while count < 16usize {
             let (v, next_p) = unsafe { parse_f64_raw(p, e) }!;
             unsafe {
-                builtin
-                    .mem
-                    .raw_write<f64>(stack_addr.wrapping_add(count.wrapping_shl(3u32)), v);
+                builtin.mem.raw_write<f64>(stack_addr.wrapping_add(count.wrapping_shl(3u32)), v);
             }
             count = count.wrapping_add(1usize);
             p = next_p;
@@ -1458,23 +1191,10 @@ where
                     let dst = exact.ref.as_addr();
                     unsafe {
                         if count == 2usize {
-                            builtin
-                                .mem
-                                .raw_write<f64>(dst, builtin.mem.raw_read<f64>(stack_addr));
-                            builtin
-                                .mem
-                                .raw_write<f64>(
-                                    dst.wrapping_add(8usize),
-                                    builtin.mem.raw_read<f64>(stack_addr.wrapping_add(8usize)),
-                                );
+                            builtin.mem.raw_write<f64>(dst, builtin.mem.raw_read<f64>(stack_addr));
+                            builtin.mem.raw_write<f64>(dst.wrapping_add(8usize), builtin.mem.raw_read<f64>(stack_addr.wrapping_add(8usize)));
                         } else {
-                            builtin
-                                .mem
-                                .copy_bytes_nonoverlapping(
-                                    dst,
-                                    stack_addr,
-                                    count.wrapping_shl(3u32),
-                                );
+                            builtin.mem.copy_bytes_nonoverlapping(dst, stack_addr, count.wrapping_shl(3u32));
                         }
                         exact.ref.set_len(count);
                     }
@@ -1489,9 +1209,7 @@ where
                 var exact = vec_with_cap_de<f64, A, alloc>(count)!;
                 let dst = exact.ref.as_addr();
                 unsafe {
-                    builtin
-                        .mem
-                        .copy_bytes_nonoverlapping(dst, stack_addr, count.wrapping_shl(3u32));
+                    builtin.mem.copy_bytes_nonoverlapping(dst, stack_addr, count.wrapping_shl(3u32));
                     exact.ref.set_len(count);
                 }
                 return exact;
@@ -1506,9 +1224,7 @@ where
         var base_ptr = items.ref.as_addr();
         var cap = items.ref.capacity();
         unsafe {
-            builtin
-                .mem
-                .copy_bytes_nonoverlapping(base_ptr, stack_addr, 128usize);
+            builtin.mem.copy_bytes_nonoverlapping(base_ptr, stack_addr, 128usize);
         }
         var cur_len: usize = 16usize;
         while true {
@@ -1530,9 +1246,7 @@ where
                 cap = items.ref.capacity();
             }
             unsafe {
-                builtin
-                    .mem
-                    .raw_write<f64>(base_ptr.wrapping_add(cur_len.wrapping_shl(3u32)), v);
+                builtin.mem.raw_write<f64>(base_ptr.wrapping_add(cur_len.wrapping_shl(3u32)), v);
             }
             cur_len = cur_len.wrapping_add(1usize);
             p = next_p;
@@ -1594,15 +1308,8 @@ where
     let (v0, next_p0) = unsafe { parse_f64_raw(p, e) }!;
     p = next_p0;
     let first_span = p.wrapping_sub(first_start).wrapping_add(1usize);
-    let est =
-        e
-            .wrapping_sub(first_start)
-            .checked_div(first_span)
-            .unwrap_or(16usize);
-    let padded =
-        est
-            .wrapping_add(est.wrapping_shr(4u32))
-            .wrapping_add(8usize);
+    let est = e.wrapping_sub(first_start).checked_div(first_span).unwrap_or(16usize);
+    let padded = est.wrapping_add(est.wrapping_shr(4u32)).wrapping_add(8usize);
     let init_cap = if padded < 16usize { 16usize } else { padded }
     var items = vec_with_cap_de<f64, A, alloc>(init_cap)!;
     var base_ptr = items.ref.as_addr();
@@ -1701,9 +1408,7 @@ where
             cap = items.ref.capacity();
         }
         unsafe {
-            builtin
-                .mem
-                .raw_write<f64>(base_ptr.wrapping_add(cur_len.wrapping_shl(3u32)), v);
+            builtin.mem.raw_write<f64>(base_ptr.wrapping_add(cur_len.wrapping_shl(3u32)), v);
         }
         cur_len = cur_len.wrapping_add(1usize);
         p = next_p;
@@ -1725,40 +1430,15 @@ unsafe fn decode_int_array_u32_elems(base: usize, dst_in: usize, rem_in: u64, m_
         } else {
             rem.trailing_zeros().as(usize)
         }
-        rem = inline if simd.x86.has_bmi1() {
-            simd.x86.blsr64(rem)
-        } else {
-            builtin.math.bit_and(rem, rem.wrapping_sub(1u64))
-        }
-        let is_neg =
-            builtin
-                .math
-                .bit_and(m_minus.wrapping_shr(start'bitvec[0..32].as(u32)), 1u64)
-                != 0u64;
+        rem = inline if simd.x86.has_bmi1() { simd.x86.blsr64(rem) } else { builtin.math.bit_and(rem, rem.wrapping_sub(1u64)) }
+        let is_neg = builtin.math.bit_and(m_minus.wrapping_shr(start'bitvec[0..32].as(u32)), 1u64) != 0u64;
         let dstart = start.wrapping_add(if is_neg { 1usize } else { 0usize });
         let nd = delim.wrapping_sub(dstart)'bitvec[0..32].as(u32);
-        let w32 =
-            builtin
-                .mem
-                .raw_read_unaligned<u32>(base.wrapping_add(dstart));
-        let sub32 =
-            builtin
-                .math
-                .bit_xor(w32, 0x30303030u32)
-                .wrapping_shl(32u32.wrapping_sub(nd.wrapping_shl(3u32)));
-        let u0 =
-            builtin
-                .math
-                .bit_and(
-                    sub32.wrapping_mul(2561u32).wrapping_shr(8u32),
-                    0x00FF00FFu32,
-                );
+        let w32 = builtin.mem.raw_read_unaligned<u32>(base.wrapping_add(dstart));
+        let sub32 = builtin.math.bit_xor(w32, 0x30303030u32).wrapping_shl(32u32.wrapping_sub(nd.wrapping_shl(3u32)));
+        let u0 = builtin.math.bit_and(sub32.wrapping_mul(2561u32).wrapping_shr(8u32), 0x00FF00FFu32);
         let acc = u0.wrapping_mul(6553601u32).wrapping_shr(16u32).as(u64);
-        let v: i64 = if is_neg {
-            0u64.wrapping_sub(acc)'bitvec.as(i64)
-        } else {
-            acc'bitvec.as(i64)
-        }
+        let v: i64 = if is_neg { 0u64.wrapping_sub(acc)'bitvec.as(i64) } else { acc'bitvec.as(i64) }
         builtin.mem.raw_write<i64>(dst, v);
         dst = dst.wrapping_add(8usize);
         start = delim.wrapping_add(1usize);
@@ -1776,59 +1456,23 @@ unsafe fn decode_int_array_u64_elems(base: usize, dst_in: usize, rem_in: u64, m_
         } else {
             rem.trailing_zeros().as(usize)
         }
-        rem = inline if simd.x86.has_bmi1() {
-            simd.x86.blsr64(rem)
-        } else {
-            builtin.math.bit_and(rem, rem.wrapping_sub(1u64))
-        }
-        let is_neg =
-            builtin
-                .math
-                .bit_and(m_minus.wrapping_shr(start'bitvec[0..32].as(u32)), 1u64)
-                != 0u64;
+        rem = inline if simd.x86.has_bmi1() { simd.x86.blsr64(rem) } else { builtin.math.bit_and(rem, rem.wrapping_sub(1u64)) }
+        let is_neg = builtin.math.bit_and(m_minus.wrapping_shr(start'bitvec[0..32].as(u32)), 1u64) != 0u64;
         let dstart = start.wrapping_add(if is_neg { 1usize } else { 0usize });
         let nd = delim.wrapping_sub(dstart)'bitvec[0..32].as(u32);
-        let w64 =
-            builtin
-                .mem
-                .raw_read_unaligned<u64>(base.wrapping_add(dstart));
-        let sub64 =
-            builtin
-                .math
-                .bit_xor(w64, 0x3030303030303030u64)
-                .wrapping_shl(64u32.wrapping_sub(nd.wrapping_shl(3u32)));
-        let u0 =
-            builtin
-                .math
-                .bit_and(
-                    sub64.wrapping_mul(2561u64).wrapping_shr(8u32),
-                    0x00FF00FF00FF00FFu64,
-                );
-        let u1 =
-            builtin
-                .math
-                .bit_and(
-                    u0.wrapping_mul(6553601u64).wrapping_shr(16u32),
-                    0x0000FFFF0000FFFFu64,
-                );
+        let w64 = builtin.mem.raw_read_unaligned<u64>(base.wrapping_add(dstart));
+        let sub64 = builtin.math.bit_xor(w64, 0x3030303030303030u64).wrapping_shl(64u32.wrapping_sub(nd.wrapping_shl(3u32)));
+        let u0 = builtin.math.bit_and(sub64.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
+        let u1 = builtin.math.bit_and(u0.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
         let acc = u1.wrapping_mul(42949672960001u64).wrapping_shr(32u32);
-        let v: i64 = if is_neg {
-            0u64.wrapping_sub(acc)'bitvec.as(i64)
-        } else {
-            acc'bitvec.as(i64)
-        }
+        let v: i64 = if is_neg { 0u64.wrapping_sub(acc)'bitvec.as(i64) } else { acc'bitvec.as(i64) }
         builtin.mem.raw_write<i64>(dst, v);
         dst = dst.wrapping_add(8usize);
         start = delim.wrapping_add(1usize);
     }
 }
 
-fn try_decode_vec_int64_inline_alloc(
-    comptime signed: bool,
-    p0: usize,
-    e: usize,
-    out_addr: usize,
-) -> usize
+fn try_decode_vec_int64_inline_alloc(comptime signed: bool, p0: usize, e: usize, out_addr: usize) -> usize
 where
     T: Type,
     A: Type,
@@ -1842,37 +1486,16 @@ where
     inline if simd.x86.has_avx512bw() {
         var m_delim: u64 = 0u64;
         var m_minus: u64 = 0u64;
-        let scan = unsafe {
-            simd.bytes.scan_int_array_64(base, m_delim.ref, m_minus.ref)
-        }
+        let scan = unsafe { simd.bytes.scan_int_array_64(base, m_delim.ref, m_minus.ref) }
         return 0usize while scan == 0u64 or (not signed and m_minus != 0u64);
         if scan == 0x8000000000000000u64 {
             unsafe {
-                builtin
-                    .mem
-                    .raw_write<
-                        Vec<
-                            T,
-                            .A = A,
-                            .allocator = alloc>>(
-                        out_addr,
-                        Vec<T, .A = A, .allocator = alloc>.new(),
-                    );
+                builtin.mem.raw_write<Vec<T, .A = A, .allocator = alloc>>(out_addr, Vec<T, .A = A, .allocator = alloc>.new());
             }
             return base.wrapping_add(1usize);
         }
-        let end_off =
-            builtin
-                .math
-                .bit_and(scan, 63u64)'bitvec[0..32]
-                .as(u32)
-                .as(usize);
-        let count =
-            builtin
-                .math
-                .count_ones(m_delim)'bitvec[0..32]
-                .as(u32)
-                .as(usize);
+        let end_off = builtin.math.bit_and(scan, 63u64)'bitvec[0..32].as(u32).as(usize);
+        let count = builtin.math.count_ones(m_delim)'bitvec[0..32].as(u32).as(usize);
         var exact = Vec<T, .A = A, .allocator = alloc>.with_capacity(count) match {
             vec! => vec,
             error _ => {
@@ -1896,9 +1519,7 @@ where
         }
         unsafe {
             exact.ref.set_len(count);
-            builtin
-                .mem
-                .raw_write<Vec<T, .A = A, .allocator = alloc>>(out_addr, exact);
+            builtin.mem.raw_write<Vec<T, .A = A, .allocator = alloc>>(out_addr, exact);
         }
         return base.wrapping_add(end_off).wrapping_add(1usize);
     }
@@ -1906,25 +1527,12 @@ where
         var p = base;
         if unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
             unsafe {
-                builtin
-                    .mem
-                    .raw_write<
-                        Vec<
-                            T,
-                            .A = A,
-                            .allocator = alloc>>(
-                        out_addr,
-                        Vec<T, .A = A, .allocator = alloc>.new(),
-                    );
+                builtin.mem.raw_write<Vec<T, .A = A, .allocator = alloc>>(out_addr, Vec<T, .A = A, .allocator = alloc>.new());
             }
             return p.wrapping_add(1usize);
         }
         var stack_buf = unsafe { builtin.mem.MaybeUninit<Array<i64, 16>>.uninit() }
-        let stack_addr = unsafe {
-            builtin
-                .mem
-                .ptr_addr<Array<i64, 16>>(stack_buf.ref.as_mut_ptr())
-        }
+        let stack_addr = unsafe { builtin.mem.ptr_addr<Array<i64, 16>>(stack_buf.ref.as_mut_ptr()) }
         var count: usize = 0usize;
         while count < 16usize {
             return 0usize while e.wrapping_sub(p) < 8usize;
@@ -1936,71 +1544,31 @@ where
                 builtin
                     .math
                     .bit_and(
-                        builtin
-                            .math
-                            .bit_or(
-                                builtin
-                                    .math
-                                    .bit_and(sub0, 0x7F7F7F7F7F7F7F7Fu64)
-                                    .wrapping_add(0x7676767676767676u64),
-                                sub0,
-                            ),
+                        builtin.math.bit_or(builtin.math.bit_and(sub0, 0x7F7F7F7F7F7F7F7Fu64).wrapping_add(0x7676767676767676u64), sub0),
                         0x8080808080808080u64,
                     );
             let tz = non0.trailing_zeros();
             let nd0 = tz.wrapping_shr(3u32);
-            return 0usize while nd0 == 0u32
-                or nd0 > 6u32
-                or (builtin.math.bit_and(w, 0xFFu64) == 48u64 and nd0 > 1u32);
+            return 0usize while nd0 == 0u32 or nd0 > 6u32 or (builtin.math.bit_and(w, 0xFFu64) == 48u64 and nd0 > 1u32);
             let shift_bits = builtin.math.bit_and(tz, 56u32);
             let sep = builtin.math.bit_and(w.wrapping_shr(shift_bits), 0xFFu64);
             return 0usize while sep != 44u64 and sep != 93u64;
             let acc: u64 = if nd0 <= 4u32 {
-                let a32 =
-                    sub0'bitvec[0..32]
-                        .as(u32)
-                        .wrapping_shl(32u32.wrapping_sub(shift_bits));
-                let u0 =
-                    builtin
-                        .math
-                        .bit_and(
-                            a32.wrapping_mul(2561u32).wrapping_shr(8u32),
-                            0x00FF00FFu32,
-                        );
+                let a32 = sub0'bitvec[0..32].as(u32).wrapping_shl(32u32.wrapping_sub(shift_bits));
+                let u0 = builtin.math.bit_and(a32.wrapping_mul(2561u32).wrapping_shr(8u32), 0x00FF00FFu32);
                 u0.wrapping_mul(6553601u32).wrapping_shr(16u32).as(u64)
             } else {
                 let a0 = sub0.wrapping_shl(64u32.wrapping_sub(shift_bits));
-                let u0 =
-                    builtin
-                        .math
-                        .bit_and(
-                            a0.wrapping_mul(2561u64).wrapping_shr(8u32),
-                            0x00FF00FF00FF00FFu64,
-                        );
-                let u0b =
-                    builtin
-                        .math
-                        .bit_and(
-                            u0.wrapping_mul(6553601u64).wrapping_shr(16u32),
-                            0x0000FFFF0000FFFFu64,
-                        );
+                let u0 = builtin.math.bit_and(a0.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
+                let u0b = builtin.math.bit_and(u0.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
                 u0b.wrapping_mul(42949672960001u64).wrapping_shr(32u32)
             }
-            let v: i64 = if neg {
-                0u64.wrapping_sub(acc)'bitvec.as(i64)
-            } else {
-                acc'bitvec.as(i64)
-            }
+            let v: i64 = if neg { 0u64.wrapping_sub(acc)'bitvec.as(i64) } else { acc'bitvec.as(i64) }
             unsafe {
-                builtin
-                    .mem
-                    .raw_write<i64>(stack_addr.wrapping_add(count.wrapping_shl(3u32)), v);
+                builtin.mem.raw_write<i64>(stack_addr.wrapping_add(count.wrapping_shl(3u32)), v);
             }
             count = count.wrapping_add(1usize);
-            p =
-                p
-                    .wrapping_add(nd0.as(usize))
-                    .wrapping_add(if neg { 2usize } else { 1usize });
+            p = p.wrapping_add(nd0.as(usize)).wrapping_add(if neg { 2usize } else { 1usize });
             if sep == 93u64 {
                 var exact = Vec<T, .A = A, .allocator = alloc>.with_capacity(count) match {
                     vec! => vec,
@@ -2013,17 +1581,9 @@ where
                     },
                 }
                 unsafe {
-                    simd
-                        .bytes
-                        .copy_bytes_short_64(
-                            exact.ref.as_addr(),
-                            stack_addr,
-                            count.wrapping_shl(3u32),
-                        );
+                    simd.bytes.copy_bytes_short_64(exact.ref.as_addr(), stack_addr, count.wrapping_shl(3u32));
                     exact.ref.set_len(count);
-                    builtin
-                        .mem
-                        .raw_write<Vec<T, .A = A, .allocator = alloc>>(out_addr, exact);
+                    builtin.mem.raw_write<Vec<T, .A = A, .allocator = alloc>>(out_addr, exact);
                 }
                 return p;
             }
@@ -2045,13 +1605,7 @@ where
     return 0usize while p >= e;
     if unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
         unsafe {
-            builtin
-                .mem
-                .raw_write<
-                    Vec<
-                        f64,
-                        .A = A,
-                        .allocator = alloc>>(out_addr, Vec<f64, .A = A, .allocator = alloc>.new());
+            builtin.mem.raw_write<Vec<f64, .A = A, .allocator = alloc>>(out_addr, Vec<f64, .A = A, .allocator = alloc>.new());
         }
         return p.wrapping_add(1usize);
     }
@@ -2087,9 +1641,7 @@ where
                 builtin.mem.raw_write<f64>(dst, v0);
                 builtin.mem.raw_write<f64>(dst.wrapping_add(8usize), v1);
                 exact2.ref.set_len(2usize);
-                builtin
-                    .mem
-                    .raw_write<Vec<f64, .A = A, .allocator = alloc>>(out_addr, exact2);
+                builtin.mem.raw_write<Vec<f64, .A = A, .allocator = alloc>>(out_addr, exact2);
             }
             return p2.wrapping_add(1usize);
         }
@@ -2109,9 +1661,7 @@ where
         unsafe {
             builtin.mem.raw_write<f64>(exact1.ref.as_addr(), v0);
             exact1.ref.set_len(1usize);
-            builtin
-                .mem
-                .raw_write<Vec<f64, .A = A, .allocator = alloc>>(out_addr, exact1);
+            builtin.mem.raw_write<Vec<f64, .A = A, .allocator = alloc>>(out_addr, exact1);
         }
         return p1.wrapping_add(1usize);
     }
@@ -2126,12 +1676,8 @@ where
     quote alloc: lift *A,
 {
     inline when {
-        Type
-            .predicates
-            .eq(T, i64) => try_decode_vec_int64_inline_alloc<i64, A, alloc>(true, p0, e, out_addr),
-        Type
-            .predicates
-            .eq(T, u64) => try_decode_vec_int64_inline_alloc<u64, A, alloc>(false, p0, e, out_addr),
+        Type.predicates.eq(T, i64) => try_decode_vec_int64_inline_alloc<i64, A, alloc>(true, p0, e, out_addr),
+        Type.predicates.eq(T, u64) => try_decode_vec_int64_inline_alloc<u64, A, alloc>(false, p0, e, out_addr),
         Type.predicates.eq(T, f64) => try_decode_vec_f64_inline_alloc<A, alloc>(p0, e, out_addr),
         else => 0usize,
     }
@@ -2221,11 +1767,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        depth: usize,
-        max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
         if reader.batch_dst() != 0usize {
             reader.clear_batch();
         }
@@ -2271,10 +1813,7 @@ where
         let init_cap = if depth == 0usize {
             let rem = e.wrapping_sub(first_start);
             let est = rem.checked_div(first_span).unwrap_or(16usize);
-            let padded =
-                est
-                    .wrapping_add(est.wrapping_shr(4u32))
-                    .wrapping_add(8usize);
+            let padded = est.wrapping_add(est.wrapping_shr(4u32)).wrapping_add(8usize);
             if padded < 16usize { 16usize } else { padded }
         } else {
             4usize
@@ -2392,11 +1931,7 @@ where
                 cap = items.ref.capacity();
             }
             let dst_addr = base_ptr.wrapping_add(cur_len.wrapping_mul(stride));
-            let np = if next_depth < max_depth {
-                T.try_decode_inline(elem_p, e, dst_addr)
-            } else {
-                0usize
-            }
+            let np = if next_depth < max_depth { T.try_decode_inline(elem_p, e, dst_addr) } else { 0usize }
             if np != 0usize {
                 reader.set_position(np);
                 cur_len = cur_len.wrapping_add(1usize);
@@ -2420,9 +1955,7 @@ where
             let bw = reader.take_batch_written();
             cur_len = cur_len.wrapping_add(bw);
             unsafe {
-                builtin
-                    .mem
-                    .raw_write<T>(base_ptr.wrapping_add(cur_len.wrapping_mul(stride)), elem);
+                builtin.mem.raw_write<T>(base_ptr.wrapping_add(cur_len.wrapping_mul(stride)), elem);
             }
             cur_len = cur_len.wrapping_add(1usize);
         }
@@ -2445,11 +1978,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        depth: usize,
-        max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
         reader.clear_batch();
         let inner = T.decode_json_raw(reader, depth, max_depth)!;
         box_new_de<T, A, alloc>(inner)
@@ -2466,11 +1995,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn decode_json_raw(
-        reader: *JsonRawReader,
-        depth: usize,
-        max_depth: usize,
-    ) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
         let (start, end) = reader.scan_raw_value_range(depth, max_depth)!;
         let raw_slice = unsafe { Slice<u8>.from_raw_parts(start, end.wrapping_sub(start)) }
         var s_copy = raw_slice;
@@ -2509,10 +2034,7 @@ where
     value.encode_json(out)
 }
 
-fn to_json_into_alloc(
-    value: *T,
-    buf: *Vec<u8, .A = A, .allocator = allocator>,
-) -> ![AllocErr, SerializeErr] void
+fn to_json_into_alloc(value: *T, buf: *Vec<u8, .A = A, .allocator = allocator>) -> ![AllocErr, SerializeErr] void
 where
     T: Type,
     requires T :- JsonEncode,
@@ -2534,10 +2056,7 @@ where
     Buffer-reusing zero-allocation-after-warmup JSON serialization into a
     caller-provided `Vec<u8>` (matches Rust `serde_json::to_writer` into reused buf).
 -}
-pub fn to_json_into(
-    value: *T,
-    buf: *Vec<u8, .A = A, .allocator = allocator>,
-) -> !DecideAllocErr(allocator) !SerializeErr void
+pub fn to_json_into(value: *T, buf: *Vec<u8, .A = A, .allocator = allocator>) -> !DecideAllocErr(allocator) !SerializeErr void
 where
     T: Type,
     requires T :- JsonEncode,
@@ -2555,10 +2074,7 @@ where
     }
 }
 
-fn to_json_vec_alloc(
-    value: *T,
-    initial_cap: usize,
-) -> ![AllocErr, SerializeErr] Vec<u8, .A = A, .allocator = allocator>
+fn to_json_vec_alloc(value: *T, initial_cap: usize) -> ![AllocErr, SerializeErr] Vec<u8, .A = A, .allocator = allocator>
 where
     T: Type,
     requires T :- JsonEncode,
@@ -2621,9 +2137,7 @@ where
 
     -- Sound: `JsonEncode` exclusively emits valid ASCII structural tokens, ASCII numbers,
     -- and UTF-8 bytes copied from valid `str`/`String`/`char` inputs.
-    unsafe {
-        String<.A = A, .allocator = allocator>.from_utf8_unchecked(buf)
-    }
+    unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(buf) }
 }
 
 pub fn from_json_str(input: str, .max_depth: usize = 64usize) -> !DeserializeErr T
