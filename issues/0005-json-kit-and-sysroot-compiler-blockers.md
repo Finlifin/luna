@@ -178,3 +178,13 @@ k
 原生编译准备阶段报错：
 `luna: error: cannot prepare resource-checked native compilation: cleanup site has no unique runtime boundary in object_key_impl (TemporaryEnd, 2 matches)`。
 拆分为 `let k = unsafe { self.read_key_colon_at(p, e) }!; let out: ?RawKeySpan = k; out` 后即可正常通过。
+
+---
+
+## 11. 调用基础类型上带 `comptime Dst: Type` 的 `pure fn try_to` 会污染下游包的 P3 调用图认证
+
+### 现象
+在 `library/builtin/numeric/builtin_methods.fl` 中为 `impl u64` / `impl i64` 定义 `pub pure fn try_to(self, comptime Dst: Type) -> ?Dst`（内部通过 `inline when { Dst == usize => ... }` 分发），当 `packages/fast_num` 调用 `v.try_to(usize)` 时，下游包中毫不相干的默认参数表达式报错：
+`Error: default expression requires P3 stability/termination evidence; call graph or operations could not be certified`
+指向 `quote .allocator: lift *A = DefaultAllocator.default`。
+改为非 staged 方法 `v.try_to_usize()` / `v.try_to_isize()` 后立即通过。

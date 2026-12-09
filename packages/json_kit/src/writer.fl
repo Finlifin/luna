@@ -36,10 +36,10 @@ pure fn hex_nibble_byte(n: u8) -> u8 {
 -- Comptime SWAR Key Framing & Packing Helpers (Glaze / Sonic-rs style)
 -- ============================================================================
 pub pure comptime fn str_needs_json_escape(s: str) -> bool {
-    let len = builtin.compiler.str_byte_length_comptime(s);
+    let len = s.byte_length();
     var i: u64 = 0;
     while i < len {
-        let b = builtin.compiler.str_byte_comptime(s, i) match {
+        let b = s.byte(i) match {
             v? => v,
             null => 0,
         }
@@ -83,7 +83,7 @@ pub pure comptime fn comptime_u64_to_usize(n: u64) -> usize {
 }
 
 pub pure comptime fn baked_key_len(wire_key: str, prefix_char: u8) -> u64 {
-    let klen = builtin.compiler.str_byte_length_comptime(wire_key);
+    let klen = wire_key.byte_length();
     if prefix_char == 0 { klen + 3 } else { klen + 4 }
 }
 
@@ -109,13 +109,13 @@ pub pure comptime fn baked_key_word_count(total_len: u64) -> Integer {
 }
 
 pure comptime fn baked_key_byte_at(wire_key: str, prefix_char: u8, pos: u64) -> u8 {
-    let klen = builtin.compiler.str_byte_length_comptime(wire_key);
+    let klen = wire_key.byte_length();
     if prefix_char != 0 {
         return prefix_char while pos == 0;
         return 34 while pos == 1;
         let ki = pos - 2;
         if ki < klen {
-            return builtin.compiler.str_byte_comptime(wire_key, ki) match {
+            return wire_key.byte(ki) match {
                 v? => v,
                 null => 0,
             }
@@ -127,7 +127,7 @@ pure comptime fn baked_key_byte_at(wire_key: str, prefix_char: u8, pos: u64) -> 
         return 34 while pos == 0;
         let ki = pos - 1;
         if ki < klen {
-            return builtin.compiler.str_byte_comptime(wire_key, ki) match {
+            return wire_key.byte(ki) match {
                 v? => v,
                 null => 0,
             }
@@ -222,11 +222,11 @@ pub pure comptime fn pack_baked_key_chunk_len(total_len: u64, word_idx: Integer)
 }
 
 pub pure comptime fn pack_quoted_str_len(s: str) -> u64 {
-    builtin.compiler.str_byte_length_comptime(s) + 2
+    s.byte_length() + 2
 }
 
 pub pure comptime fn pack_quoted_str_word(s: str, word_idx: Integer) -> u64 {
-    let klen = builtin.compiler.str_byte_length_comptime(s);
+    let klen = s.byte_length();
     let total = klen + 2;
     var start: u64 = 0;
     var w: Integer = 0;
@@ -243,7 +243,7 @@ pub pure comptime fn pack_quoted_str_word(s: str, word_idx: Integer) -> u64 {
             let b: u8 = if pos == 0 or pos == klen + 1 {
                 34
             } else {
-                builtin.compiler.str_byte_comptime(s, pos - 1) match {
+                s.byte(pos - 1) match {
                     v? => v,
                     null => 0,
                 }
@@ -259,7 +259,7 @@ pub pure comptime fn pack_quoted_str_word(s: str, word_idx: Integer) -> u64 {
 }
 
 pub pure comptime fn pack_raw_str_len(s: str) -> u64 {
-    builtin.compiler.str_byte_length_comptime(s)
+    s.byte_length()
 }
 
 pub pure comptime fn pack_raw_str_word(s: str, word_idx: Integer) -> u64 {

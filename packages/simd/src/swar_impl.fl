@@ -130,7 +130,7 @@ pub pure comptime fn pack_chunk_len(total_len: u64, word_idx: Integer) -> usize 
 
 {- Packs 8 bytes of `s` starting at `word_idx * 8` into a little-endian `u64`. -}
 pub pure comptime fn pack_str_word(s: str, word_idx: Integer) -> u64 {
-    let total = builtin.compiler.str_byte_length_comptime(s);
+    let total = s.byte_length();
     let start = word_start_u64(word_idx);
     var acc: u64 = 0;
     var mul: u64 = 1;
@@ -138,7 +138,7 @@ pub pure comptime fn pack_str_word(s: str, word_idx: Integer) -> u64 {
     while i < 8 {
         let pos = start + i;
         if pos < total {
-            let b: u8 = builtin.compiler.str_byte_comptime(s, pos) match {
+            let b: u8 = s.byte(pos) match {
                 v? => v,
                 null => 0,
             }

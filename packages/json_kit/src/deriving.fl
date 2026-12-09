@@ -145,15 +145,15 @@ pub pure comptime fn struct_max_fixed_budget_from(field_names: meta.List<Symbol>
 }
 
 pub pure comptime fn prefix_char_for(i: Integer, first: Integer) -> u8 {
-    if i == first { builtin.compiler.integer_to_u8(123) } else { builtin.compiler.integer_to_u8(44) }
+    if i == first { 123 } else { 44 }
 }
 
 pub pure comptime fn comptime_u8(n: Integer) -> u8 {
-    builtin.compiler.integer_to_u8(n)
+    n.to_u8()
 }
 
 pub pure comptime fn comptime_usize(n: Integer) -> usize {
-    builtin.compiler.integer_to_usize(n)
+    n.to_usize()
 }
 
 pub pure comptime fn comptime_bit_u64(idx: Integer) -> u64 {

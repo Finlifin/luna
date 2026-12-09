@@ -55,11 +55,11 @@ pure comptime fn gen_hex_val_list() -> meta.List<u8> {
     var i: Integer = 0;
     while i < 256 {
         let v: u8 = if i >= 48 and i <= 57 {
-            builtin.compiler.integer_to_u8(i - 48)
+            (i - 48).to_u8()
         } else if i >= 65 and i <= 70 {
-            builtin.compiler.integer_to_u8(i - 55)
+            (i - 55).to_u8()
         } else if i >= 97 and i <= 102 {
-            builtin.compiler.integer_to_u8(i - 87)
+            (i - 87).to_u8()
         } else {
             255
         }
@@ -157,16 +157,16 @@ pure comptime fn gen_esc_char_list() -> meta.List<u8> {
 pure comptime fn digits_row10(base: Integer) -> Array<u16, 10> {
     let hi = 48 + base.div_trunc(10);
     [
-        builtin.compiler.integer_to_u16(hi + 48 * 256),
-        builtin.compiler.integer_to_u16(hi + 49 * 256),
-        builtin.compiler.integer_to_u16(hi + 50 * 256),
-        builtin.compiler.integer_to_u16(hi + 51 * 256),
-        builtin.compiler.integer_to_u16(hi + 52 * 256),
-        builtin.compiler.integer_to_u16(hi + 53 * 256),
-        builtin.compiler.integer_to_u16(hi + 54 * 256),
-        builtin.compiler.integer_to_u16(hi + 55 * 256),
-        builtin.compiler.integer_to_u16(hi + 56 * 256),
-        builtin.compiler.integer_to_u16(hi + 57 * 256),
+        (hi + 48 * 256).to_u16(),
+        (hi + 49 * 256).to_u16(),
+        (hi + 50 * 256).to_u16(),
+        (hi + 51 * 256).to_u16(),
+        (hi + 52 * 256).to_u16(),
+        (hi + 53 * 256).to_u16(),
+        (hi + 54 * 256).to_u16(),
+        (hi + 55 * 256).to_u16(),
+        (hi + 56 * 256).to_u16(),
+        (hi + 57 * 256).to_u16(),
     ]
 }
 

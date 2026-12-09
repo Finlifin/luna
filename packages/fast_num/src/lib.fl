@@ -114,8 +114,8 @@ pure comptime fn gen_pow5_list(mode: Integer) -> meta.List<u64> {
             if val >= CT_POW2_127 {
                 val = val.div_trunc(2);
             }
-            neg_a.append(builtin.compiler.integer_to_u64(val.rem_trunc(CT_U64_BASE)));
-            neg_b.append(builtin.compiler.integer_to_u64(val.div_trunc(CT_U64_BASE)));
+            neg_a.append((val.rem_trunc(CT_U64_BASE).to_u64()));
+            neg_b.append((val.div_trunc(CT_U64_BASE).to_u64()));
         } else {
             let num = pow2.div_trunc(2) * CT_POW2_128;
             var val = num.div_trunc(p5) + 1;
@@ -123,9 +123,9 @@ pure comptime fn gen_pow5_list(mode: Integer) -> meta.List<u64> {
                 val = val.div_trunc(2);
             }
             if mode == 0 {
-                neg_a.append(builtin.compiler.integer_to_u64(val.div_trunc(CT_U64_BASE)));
+                neg_a.append((val.div_trunc(CT_U64_BASE).to_u64()));
             } else {
-                neg_a.append(builtin.compiler.integer_to_u64(val.rem_trunc(CT_U64_BASE)));
+                neg_a.append((val.rem_trunc(CT_U64_BASE).to_u64()));
             }
         }
         k = k + 1;
@@ -151,14 +151,14 @@ pure comptime fn gen_pow5_list(mode: Integer) -> meta.List<u64> {
         }
         if mode == 2 {
             let val = if pow2 <= CT_POW2_127 { p5 * CT_POW2_127.div_trunc(pow2) + 1 } else { p5.div_trunc(pow2.div_trunc(CT_POW2_127)) + 1 }
-            out.append(builtin.compiler.integer_to_u64(val.rem_trunc(CT_U64_BASE)));
-            out.append(builtin.compiler.integer_to_u64(val.div_trunc(CT_U64_BASE)));
+            out.append((val.rem_trunc(CT_U64_BASE).to_u64()));
+            out.append((val.div_trunc(CT_U64_BASE).to_u64()));
         } else {
             let val = if pow2 <= CT_POW2_128 { p5 * CT_POW2_128.div_trunc(pow2) } else { p5.div_trunc(pow2.div_trunc(CT_POW2_128)) }
             if mode == 0 {
-                out.append(builtin.compiler.integer_to_u64(val.div_trunc(CT_U64_BASE)));
+                out.append((val.div_trunc(CT_U64_BASE).to_u64()));
             } else {
-                out.append(builtin.compiler.integer_to_u64(val.rem_trunc(CT_U64_BASE)));
+                out.append((val.rem_trunc(CT_U64_BASE).to_u64()));
             }
         }
         q = q + 1;
@@ -228,16 +228,16 @@ unsafe fn pow10_f64_at(idx: usize) -> f64 {
 pure comptime fn digits_row10(base: Integer) -> Array<u16, 10> {
     let hi = 48 + base.div_trunc(10);
     [
-        builtin.compiler.integer_to_u16(hi + 48 * 256),
-        builtin.compiler.integer_to_u16(hi + 49 * 256),
-        builtin.compiler.integer_to_u16(hi + 50 * 256),
-        builtin.compiler.integer_to_u16(hi + 51 * 256),
-        builtin.compiler.integer_to_u16(hi + 52 * 256),
-        builtin.compiler.integer_to_u16(hi + 53 * 256),
-        builtin.compiler.integer_to_u16(hi + 54 * 256),
-        builtin.compiler.integer_to_u16(hi + 55 * 256),
-        builtin.compiler.integer_to_u16(hi + 56 * 256),
-        builtin.compiler.integer_to_u16(hi + 57 * 256),
+        (hi + 48 * 256).to_u16(),
+        (hi + 49 * 256).to_u16(),
+        (hi + 50 * 256).to_u16(),
+        (hi + 51 * 256).to_u16(),
+        (hi + 52 * 256).to_u16(),
+        (hi + 53 * 256).to_u16(),
+        (hi + 54 * 256).to_u16(),
+        (hi + 55 * 256).to_u16(),
+        (hi + 56 * 256).to_u16(),
+        (hi + 57 * 256).to_u16(),
     ]
 }
 
@@ -1314,13 +1314,13 @@ pub unsafe fn parse_int_raw(pos: usize, end: usize) -> !NumParseErr Tuple<T, usi
         },
         T == usize => {
             let (v, p) = parse_int64_core(false, pos, end)!;
-            let u? = builtin.compiler.try_u64_to_usize(v) else { return error NumParseErr.NumericOverflow; }
+            let u? = v.try_to_usize() else { return error NumParseErr.NumericOverflow; }
             builtin.mem.raw_write<usize>(dst, u);
             p
         },
         T == isize => {
             let (bits, p) = parse_int64_core(true, pos, end)!;
-            let s? = builtin.compiler.try_i64_to_isize(bits'bitvec.as(i64)) else { return error NumParseErr.NumericOverflow; }
+            let s? = bits'bitvec.as(i64).try_to_isize() else { return error NumParseErr.NumericOverflow; }
             builtin.mem.raw_write<isize>(dst, s);
             p
         },

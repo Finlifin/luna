@@ -4,6 +4,7 @@
   The prelude supplies default imports to other packages.
 -}
 use numeric.{
+    builtin_methods,
     char_methods,
     comparison,
     consts as math_consts,
