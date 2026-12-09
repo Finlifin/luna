@@ -449,18 +449,18 @@ impl *T where T: Type {
     ^attrs.compilation.inline_always
     pub unsafe fn read_ptr(self, comptime .aligned: bool = true) -> T {
         inline if aligned {
-            read<T>(self)
+            target.Memory.ptr_read'intrinsic(self).as(T)
         } else {
-            read_unaligned<T>(self)
+            target.Memory.read_unaligned'intrinsic(target.Memory.ptr_addr'intrinsic(self).as(usize)).as(T)
         }
     }
 
     ^attrs.compilation.inline_always
     pub unsafe fn write_ptr(self, value: T, comptime .aligned: bool = true) {
         inline if aligned {
-            write<T>(self, value);
+            target.Memory.ptr_write'intrinsic(self, value);
         } else {
-            write_unaligned<T>(self, value);
+            target.Memory.write_unaligned'intrinsic(target.Memory.ptr_addr'intrinsic(self).as(usize), value);
         }
     }
 
