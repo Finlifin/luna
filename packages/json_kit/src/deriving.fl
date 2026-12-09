@@ -1,3 +1,4 @@
+use attrs.compilation.{cold, inline_always}
 use builtin.fmt.ByteWriter;
 use codec.{JsonDecode, JsonEncode}
 use dom.write_escaped_json_str;
@@ -733,19 +734,19 @@ where
     }
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn batch_key_p1_exact(p: usize, e: usize, word0: u64) -> usize {
     return 0usize while e.wrapping_sub(p) < 8usize or unsafe { builtin.mem.raw_read_unaligned<u64>(p) } != word0;
     p.wrapping_add(8usize)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn batch_key_p1(p: usize, e: usize, word0: u64, mask0: u64, total_sz: usize) -> usize {
     return 0usize while e.wrapping_sub(p) < 8usize or builtin.math.bit_and(unsafe { builtin.mem.raw_read_unaligned<u64>(p) }, mask0) != word0;
     p.wrapping_add(total_sz)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn batch_key_p2(p: usize, e: usize, word0: u64, word1: u64, mask1: u64, total_sz: usize) -> usize {
     return 0usize while e.wrapping_sub(p) < 16usize
         or unsafe { builtin.mem.raw_read_unaligned<u64>(p) } != word0
@@ -753,7 +754,7 @@ pub fn batch_key_p2(p: usize, e: usize, word0: u64, word1: u64, mask1: u64, tota
     p.wrapping_add(total_sz)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn batch_key_p3(p: usize, e: usize, word0: u64, word1: u64, word2: u64, mask2: u64, total_sz: usize) -> usize {
     return 0usize while e.wrapping_sub(p) < 24usize
         or unsafe { builtin.mem.raw_read_unaligned<u64>(p) } != word0
@@ -770,7 +771,7 @@ where
     T.try_decode_inline(p, e, unsafe { builtin.mem.ptr_addr<T>(out) })
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn field_match_and_decode_mask(
     reader: *JsonRawReader,
     seen_mask: *u64,
@@ -799,7 +800,7 @@ where
     seen_mask.* = builtin.math.bit_or(seen_mask.*, bit);
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn field_fill_missing_mask(seen_mask: *u64, bit: u64, fptr: *T) -> !DeserializeErr void
 where
     T: Type,
@@ -813,7 +814,7 @@ where
     seen_mask.* = builtin.math.bit_or(seen_mask.*, bit);
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn field_drop_if_bit(fptr: *T, seen_mask: u64, bit: u64) where T: Type {
     if builtin.math.bit_and(seen_mask, bit) != 0u64 {
         unsafe {
@@ -822,7 +823,7 @@ pub fn field_drop_if_bit(fptr: *T, seen_mask: u64, bit: u64) where T: Type {
     }
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn poll_first_object_key(reader: *JsonRawReader) -> !DeserializeErr ?RawKeySpan {
     var ks: usize = 0usize;
     var kl: usize = 0usize;
@@ -832,7 +833,7 @@ pub fn poll_first_object_key(reader: *JsonRawReader) -> !DeserializeErr ?RawKeyS
     reader.first_object_key_after_lbrace()
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn poll_next_object_key(reader: *JsonRawReader) -> !DeserializeErr ?RawKeySpan {
     var ks: usize = 0usize;
     var kl: usize = 0usize;
@@ -842,7 +843,7 @@ pub fn poll_next_object_key(reader: *JsonRawReader) -> !DeserializeErr ?RawKeySp
     reader.next_object_key()
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn compute_k0_exact(raw_key: RawKeySpan, fast_key: bool) -> u64 {
     return 0u64 while not fast_key;
     let klen = raw_key.len;
@@ -855,19 +856,19 @@ pub fn compute_k0_exact(raw_key: RawKeySpan, fast_key: bool) -> u64 {
     raw0
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn swar_key_eq_0(fast_key: bool, klen: usize, reader: *JsonRawReader, raw_key: RawKeySpan, wire_key: str) -> !DeserializeErr bool {
     return klen == 0usize while fast_key;
     reader.key_equals(raw_key, wire_key)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn swar_key_eq_lt8(fast_key: bool, k0_exact: u64, w0: u64, reader: *JsonRawReader, raw_key: RawKeySpan, wire_key: str) -> !DeserializeErr bool {
     return k0_exact == w0 while fast_key;
     reader.key_equals(raw_key, wire_key)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn swar_key_eq_8(
     fast_key: bool,
     k0_exact: u64,
@@ -881,7 +882,7 @@ pub fn swar_key_eq_8(
     reader.key_equals(raw_key, wire_key)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn swar_key_eq_16(
     fast_key: bool,
     k0_exact: u64,
@@ -906,7 +907,7 @@ pub fn swar_key_eq_16(
     reader.key_equals(raw_key, wire_key)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn swar_key_eq_long(
     fast_key: bool,
     k0_exact: u64,
@@ -976,7 +977,7 @@ pub fn field_drop_if_lt(fptr: *T, drop_idx: usize, init_count: usize) where T: T
     }
 }
 
-^attrs.compilation.cold
+^cold
 pub fn drop_struct_fields_mask(addr: usize, mask: u64)
 where
     T: Type,
@@ -995,7 +996,7 @@ where
     }
 }
 
-^attrs.compilation.cold
+^cold
 pub fn drop_struct_fields_present(addr: usize, present_addr: usize)
 where
     T: Type,
@@ -1129,7 +1130,7 @@ pub fn scan_internal_header_raw(reader: *JsonRawReader, tag_key: str, next_depth
     EnumHeaderRaw { tag_span: tag_span, is_unit_external: false, has_content: true, payload_pos: obj_start, after_obj_pos: reader.position() }
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn scan_external_header_raw(reader: *JsonRawReader) -> !DeserializeErr EnumHeaderRaw {
     let e = reader.end_addr();
     let p = unsafe { skip_ws_ptr(reader.position(), e) }
@@ -1165,7 +1166,7 @@ pub fn scan_external_header_raw(reader: *JsonRawReader) -> !DeserializeErr EnumH
     error DeserializeErr.TypeMismatch
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn tag_matches_swar(
     reader: *JsonRawReader,
     tag: RawKeySpan,

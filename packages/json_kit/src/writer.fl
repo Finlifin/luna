@@ -1,3 +1,4 @@
+use attrs.compilation.{cold, inline_always, inline_never}
 use builtin.fmt.ByteWriter;
 use fast_num.{str_raw_addr, write_num_raw}
 use luts.ESC_CHAR_LUT;
@@ -266,7 +267,7 @@ pub pure comptime fn pack_raw_str_word(s: str, word_idx: Integer) -> u64 {
 }
 
 -- ============================================================================
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn write_single_escape_raw(dst: usize, b: u8) -> usize {
     let lut = builtin.mem.ptr_addr(ESC_CHAR_LUT.ref);
     let esc = builtin.mem.raw_read<u8>(lut.wrapping_add(b.as(usize)));
@@ -287,7 +288,7 @@ unsafe fn write_single_escape_raw(dst: usize, b: u8) -> usize {
     UTF-8 bytes >= 0x80 are guaranteed untouched (`~w` clears bit 7).
     When nonzero, `cttz(mask) >> 3` is mathematically the exact first escape lane.
 -}
-^attrs.compilation.inline_always
+^inline_always
 pub pure fn swar_escape_mask(w: u64) -> u64 {
     simd.swar.json_escape_mask(w)
 }
@@ -548,7 +549,7 @@ struct RawVecHeader {
     raw_cap: usize,
 }
 
-^attrs.compilation.cold
+^cold
 fn grow_vec_with_alloc(sink: *JsonRawSink, additional: usize) -> u8
 where
     A: Type,
@@ -647,7 +648,7 @@ impl JsonRawSink {
         }
     }
 
-    ^attrs.compilation.cold
+    ^cold
     fn grow_slow(*self, additional: usize) -> u8 {
         let kind = self.alloc_kind.*;
         return grow_vec_with_alloc<DefaultAllocator>(self, additional) while kind == 0u8;
@@ -659,7 +660,7 @@ impl JsonRawSink {
         2u8
     }
 
-    ^attrs.compilation.cold
+    ^cold
     pub fn grow_and_get(*self, additional: usize) -> usize {
         let rc = self.grow_slow(additional);
         if rc != 0u8 {
@@ -670,14 +671,14 @@ impl JsonRawSink {
     }
 
     {- Returns raw destination address with `additional` spare bytes, or `0usize` on error (recording `last_err`). -}
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn try_ensure(*self, additional: usize) -> usize {
         let cur = self.cur.*;
         return cur while self.end.*.wrapping_sub(cur) >= additional;
         self.grow_and_get(additional)
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub unsafe fn advance(*self, written: usize) {
         self.cur.* = self.cur.*.wrapping_add(written);
     }
@@ -705,7 +706,7 @@ impl JsonRawSink {
         true
     }
 
-    ^attrs.compilation.inline_never
+    ^inline_never
     unsafe fn try_write_escaped_long(*self, src: usize, len: usize) -> bool {
         if len <= 1024usize {
             let need = len.wrapping_mul(6usize).wrapping_add(66usize);
@@ -727,7 +728,7 @@ impl JsonRawSink {
         true
     }
 
-    ^attrs.compilation.inline_never
+    ^inline_never
     unsafe fn finish_escaped_short_mask_64(*self, cur: usize, src: usize, len: usize, active_in: u64) {
         var active = active_in;
         let first_pos: usize = inline if simd.x86.has_bmi1() {
@@ -817,7 +818,7 @@ impl JsonRawSink {
         true
     }
 
-    ^attrs.compilation.cold
+    ^cold
     fn take_alloc_err(*self) -> AllocErr {
         let rc = self.last_err.*;
         self.last_err.* = 0;
@@ -829,7 +830,7 @@ impl JsonRawSink {
 impl ByteWriter for JsonRawSink {
     assoc Err: Type = AllocErr;
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     fn write_byte(*self, byte: u8) -> !AllocErr void {
         return error self.take_alloc_err() while self.last_err.* != 0;
         let dst = self.try_ensure(1);
@@ -840,7 +841,7 @@ impl ByteWriter for JsonRawSink {
         }
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     ^attrs.experimental
     unsafe fn spare_capacity_ptr(*self, min_bytes: usize) -> !AllocErr ?*u8 {
         let dst = self.try_ensure(min_bytes);
@@ -848,7 +849,7 @@ impl ByteWriter for JsonRawSink {
         builtin.mem.raw_ptr<u8>(dst)
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     ^attrs.experimental
     unsafe fn advance_spare(*self, written: usize) -> void {
         self.advance(written);
@@ -879,7 +880,7 @@ impl ByteWriter for JsonRawSink {
 -- Uses `ByteWriter.{spare_capacity_ptr, advance_spare}` so both `JsonRawSink`
 -- and `Vec<u8>` (any allocator) share the direct buffer fast path.
 -- ============================================================================
-^attrs.compilation.inline_always
+^inline_always
 pub fn sink_ensure_spare(out: *W, additional: usize) -> !W.as(ByteWriter).Err usize where W :- ByteWriter {
     unsafe {
         let ptr? = out.spare_capacity_ptr(additional)! else { return 0; }
@@ -887,24 +888,24 @@ pub fn sink_ensure_spare(out: *W, additional: usize) -> !W.as(ByteWriter).Err us
     }
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub unsafe fn sink_advance(out: *W, written: usize) where W :- ByteWriter {
     out.advance_spare(written);
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub unsafe fn sink_set_cur(out: *W, new_cur: usize) where W :- ByteWriter {
     inline if W == JsonRawSink {
         out.cur.* = new_cur;
     }
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub pure fn sink_is_raw() -> bool where W :- ByteWriter {
     inline if W == JsonRawSink { true } else { false }
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub unsafe fn sink_write_key_word_p(out: *W, p_ref: *usize, word: u64, count: usize) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
     inline if W == JsonRawSink {
         let p = p_ref.*;
@@ -916,7 +917,7 @@ pub unsafe fn sink_write_key_word_p(out: *W, p_ref: *usize, word: u64, count: us
     }
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub unsafe fn sink_write_key_words2_p(
     out: *W,
     p_ref: *usize,
@@ -937,7 +938,7 @@ pub unsafe fn sink_write_key_words2_p(
     }
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub unsafe fn sink_finish_byte_p(out: *W, p: usize, byte: u8) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
     inline if W == JsonRawSink {
         builtin.mem.raw_write<u8>(p, byte);
@@ -947,12 +948,12 @@ pub unsafe fn sink_finish_byte_p(out: *W, p: usize, byte: u8) -> !W.as(ByteWrite
     }
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn sink_write_byte(out: *W, byte: u8) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
     out.write_byte(byte)!;
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn sink_write_word_u64(out: *W, word: u64, count: usize) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
     unsafe {
         out.spare_capacity_ptr(8)! match {
@@ -968,7 +969,7 @@ pub fn sink_write_word_u64(out: *W, word: u64, count: usize) -> !W.as(ByteWriter
     }
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn sink_write_words2(out: *W, w0: u64, w1: u64, total_len: usize) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
     unsafe {
         out.spare_capacity_ptr(16)! match {
@@ -1012,7 +1013,7 @@ pub unsafe fn sink_write_escaped_bytes(out: *W, src: usize, len: usize) -> !W.as
     }
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub fn sink_write_num(out: *W, v: T) -> !W.as(ByteWriter).Err void where W :- ByteWriter, T: Type {
     const spare: usize = inline when {
         T == u8 or T == u16 or T == u32 or T == i8 or T == i16 or T == i32 => 16,

@@ -1,3 +1,4 @@
+use attrs.compilation.{cold, inline_always, inline_never}
 use builtin.fmt.{ByteWriter, Display}
 use builtin.text.FromStr;
 use errors.JsonErr;
@@ -145,12 +146,12 @@ static DOM_CONST_LIT_U64: Array<u64, 9> =
 const STR_NEEDS_ESC_BIT: u32 = 0x80000000u32;
 const STR_LEN_MASK: u32 = 0x7FFFFFFFu32;
 
-^attrs.compilation.inline_always
+^inline_always
 pure fn is_tag_array(tag: u32) -> bool {
     tag == TAG_ARRAY or tag == TAG_EMPTY_ARRAY
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pure fn is_tag_object(tag: u32) -> bool {
     tag == TAG_OBJECT or tag == TAG_EMPTY_OBJECT
 }
@@ -477,7 +478,7 @@ struct EmitCtx {
     err: u8,
 }
 
-^attrs.compilation.cold
+^cold
 unsafe fn emit_grow_ctx(ctx: *EmitCtx, p_in: usize, need: usize) -> usize {
     let sink = builtin.mem.raw_ptr<JsonRawSink>(ctx.sink_addr.*);
     sink.cur.* = p_in;
@@ -490,7 +491,7 @@ unsafe fn emit_grow_ctx(ctx: *EmitCtx, p_in: usize, need: usize) -> usize {
     grown
 }
 
-^attrs.compilation.cold
+^cold
 unsafe fn emit_grow_sink(sink: *JsonRawSink, p_ref: *usize, p_end_ref: *usize, need: usize) -> bool {
     sink.cur.* = p_ref.*;
     let grown = sink.grow_and_get(need);
@@ -501,7 +502,7 @@ unsafe fn emit_grow_sink(sink: *JsonRawSink, p_ref: *usize, p_end_ref: *usize, n
 }
 
 -- 3-instruction 100% branchless JSON escape emitter (caller guarantees >= 8B writable at `dst`, b <= 0x5C).
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn emit_one_escape_dom(dst: usize, b: u8, esc_lut: usize) -> usize {
     let packed = builtin.mem.raw_read<u64>(esc_lut.wrapping_add(b.as(usize).wrapping_shl(3u32)));
     builtin.mem.raw_write_unaligned<u64>(dst, packed);
@@ -510,7 +511,7 @@ unsafe fn emit_one_escape_dom(dst: usize, b: u8, esc_lut: usize) -> usize {
 
 -- Copies `len` clean bytes from `src` to `dst` where `src` has >= 64B readable and `dst` has >= 64B writable.
 -- Fast-paths `0..8` bytes with zero length branches via unconditional 8B copy!
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn emit_copy_span_64(dst: usize, src: usize, len: usize) {
     builtin.mem.raw_write_unaligned<u64>(dst, builtin.mem.raw_read_unaligned<u64>(src));
     if len > 8usize {
@@ -728,8 +729,8 @@ unsafe fn emit_str_slow_raw(
     true
 }
 
-^attrs.compilation.cold
-^attrs.compilation.inline_never
+^cold
+^inline_never
 unsafe fn emit_root_leaf_raw(node: CompactNode, ctx: *EmitCtx, sink: *JsonRawSink, p_ref: *usize, p_end_ref: *usize) -> u8 {
     let tag = node.tag;
     if tag == TAG_INT {
@@ -792,7 +793,7 @@ unsafe fn emit_root_leaf_raw(node: CompactNode, ctx: *EmitCtx, sink: *JsonRawSin
     EMIT_OK
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn pack_8digits_u64(v: u64, d100_lut: *u16) -> u64 {
     let hi4 = v.wrapping_mul(109951163).wrapping_shr(40)'bitvec[0..32].as(u32);
     let lo4 = v'bitvec[0..32].as(u32).wrapping_sub(hi4.wrapping_mul(10000));
@@ -807,7 +808,7 @@ unsafe fn pack_8digits_u64(v: u64, d100_lut: *u16) -> u64 {
     (d3'bitvec ++ d2'bitvec ++ d1'bitvec ++ d0'bitvec).as(u64)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn write_8digits_trimmed(p: usize, w: u64) -> usize {
     let diff = (builtin.math.bit_xor(w, 0x3030303030303030)'bitvec or 0x0100000000000000u64'bitvec).as(u64);
     let lz_bytes: u32 = inline if simd.x86.has_bmi1() {
@@ -820,7 +821,7 @@ unsafe fn write_8digits_trimmed(p: usize, w: u64) -> usize {
 }
 
 -- Branchless 9..16-digit u64 emitter (`u >= 10^8`; covers Unix sec/ms timestamps & IDs with zero digit-width branches).
-^attrs.compilation.inline_never
+^inline_never
 unsafe fn emit_u64_large_dom(p_in: usize, u: u64, d100_lut: usize) -> usize {
     if u < 10000000000000000 {
         let lut = builtin.mem.raw_ptr<u16>(d100_lut);
@@ -834,7 +835,7 @@ unsafe fn emit_u64_large_dom(p_in: usize, u: u64, d100_lut: usize) -> usize {
 }
 
 -- 100% branchless integer emitter for `-99999999..99999999` (zero sign / `< 10` / `< 100` branches!).
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn emit_int_fast_dom(p_in: usize, payload: u64, d100_lut: usize) -> usize {
     let neg = payload'bitvec.as(i64) < 0;
     builtin.mem.raw_ptr<u8>(p_in).write_ptr(45);
@@ -845,7 +846,7 @@ unsafe fn emit_int_fast_dom(p_in: usize, payload: u64, d100_lut: usize) -> usize
 }
 
 -- Non-inlined fast emitter for homogeneous float/int arrays (keeps emit_compact_raw_iter register-clean!).
-^attrs.compilation.inline_never
+^inline_never
 unsafe fn emit_num_array_fast(
     sink: *JsonRawSink,
     p_ref: *usize,
@@ -925,7 +926,7 @@ unsafe fn emit_num_array_fast(
 
 -- Non-inlined fast emitter for arrays of 2-float pairs (`[[f0,f1],[f2,f3],...]`, e.g., GeoJSON rings,
 -- 2D geometry, time-series pairs). Keeps `emit_compact_raw_iter` compact & avoids EmitFrame thrash.
-^attrs.compilation.inline_never
+^inline_never
 unsafe fn emit_pair_array_fast(
     sink: *JsonRawSink,
     p_ref: *usize,
@@ -996,7 +997,7 @@ unsafe fn emit_pair_array_fast(
     255u8
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn emit_clean_copy_64(dst: usize, src: usize) {
     inline when {
         simd.x86.has_avx512bw() => {
@@ -1023,7 +1024,7 @@ unsafe fn emit_clean_copy_64(dst: usize, src: usize) {
 }
 
 -- Emits a parser-proven-clean string/key (bit 31 == 0) of length > 32B (trusted padded slab).
-^attrs.compilation.inline_never
+^inline_never
 unsafe fn emit_clean_long_str_dom(sink: *JsonRawSink, p_ref: *usize, p_end_ref: *usize, src: usize, s_len: usize, append_colon: bool) -> u8 {
     var p = p_ref.*;
     if s_len <= 64usize {
@@ -1058,7 +1059,7 @@ unsafe fn emit_clean_long_str_dom(sink: *JsonRawSink, p_ref: *usize, p_end_ref: 
     EMIT_OK
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn emit_clean_copy_16(dst: usize, src: usize) {
     inline when {
         simd.x86.has_sse2() => {
@@ -1072,7 +1073,7 @@ unsafe fn emit_clean_copy_16(dst: usize, src: usize) {
     }
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn emit_clean_copy_32(dst: usize, src: usize) {
     inline when {
         simd.x86.has_avx2() => {
@@ -1089,7 +1090,7 @@ unsafe fn emit_clean_copy_32(dst: usize, src: usize) {
 }
 
 -- Zero-bounds-check, zero-stack-spill compact DOM serializer for parser-validated (`trusted_padded`) `JsonDoc`.
-^attrs.compilation.inline_never
+^inline_never
 unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSink, p_ref: *usize) -> u8 {
     var p = p_ref.*;
     let nodes_base = ctx.nodes_base.*;
@@ -1262,7 +1263,7 @@ unsafe fn emit_compact_raw_iter(ctx: *EmitCtx, root_idx: usize, sink: *JsonRawSi
 -- Direct mutual-recursive compact DOM emitters (`rem_depth <= 48`, falling back to
 -- `emit_compact_raw_iter` for deeper nesting). 5-register ABI (`ctx, p, start, count, rem_depth` -> `p`),
 -- zero stack args, zero `cp`/`ce` stack frames, zero `is_obj`/`EmitFrame` overhead.
-^attrs.compilation.cold
+^cold
 unsafe fn emit_clean_long_ctx(ctx: *EmitCtx, p_in: usize, src: usize, s_len: usize, append_colon: bool) -> usize {
     let sink = builtin.mem.raw_ptr<JsonRawSink>(ctx.sink_addr.*);
     var cp = p_in;
@@ -1276,7 +1277,7 @@ unsafe fn emit_clean_long_ctx(ctx: *EmitCtx, p_in: usize, src: usize, s_len: usi
     cp
 }
 
-^attrs.compilation.inline_never
+^inline_never
 unsafe fn emit_str_slow_ctx(ctx: *EmitCtx, p_in: usize, src: usize, s_len: usize, append_colon: bool) -> usize {
     let sink = builtin.mem.raw_ptr<JsonRawSink>(ctx.sink_addr.*);
     var sp_p = p_in;
@@ -1296,7 +1297,7 @@ unsafe fn emit_str_slow_ctx(ctx: *EmitCtx, p_in: usize, src: usize, s_len: usize
 }
 
 -- Unified AVX-512 escaped string/key emitter for ALL lengths (eliminates `< 64` vs `>= 64` coin-flip branch!).
-^attrs.compilation.inline_never
+^inline_never
 unsafe fn emit_str_esc_ctx(ctx: *EmitCtx, p_in: usize, src: usize, len: usize, append_colon: bool) -> usize {
     inline when {
         simd.x86.has_avx512bw() => {
@@ -1382,7 +1383,7 @@ unsafe fn emit_str_esc_ctx(ctx: *EmitCtx, p_in: usize, src: usize, len: usize, a
     }
 }
 
-^attrs.compilation.inline_never
+^inline_never
 unsafe fn emit_array_special_ctx(ctx: *EmitCtx, p_in: usize, cur_ptr_in: usize, end_ptr: usize, first_tag: u32) -> usize {
     let sink = builtin.mem.raw_ptr<JsonRawSink>(ctx.sink_addr.*);
     var np = p_in;
@@ -1407,7 +1408,7 @@ unsafe fn emit_array_special_ctx(ctx: *EmitCtx, p_in: usize, cur_ptr_in: usize, 
     0usize
 }
 
-^attrs.compilation.cold
+^cold
 unsafe fn emit_depth_fallback_ctx(ctx: *EmitCtx, p_in: usize, val_idx: usize) -> usize {
     let sink = builtin.mem.raw_ptr<JsonRawSink>(ctx.sink_addr.*);
     sink.end.* = ctx.p_end.*;
@@ -2384,7 +2385,7 @@ unsafe fn skip_ws_dom(pos: usize, end: usize) -> usize {
     skip_ws_swar_dom(p, end)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn parse_hex4_fast(p: usize, end: usize) -> u32 {
     return 0xFFFFFFFFu32 while end.wrapping_sub(p) < 4usize;
     let lut = builtin.mem.ptr_addr(DOM_HEX_LUT.ref);
@@ -2397,7 +2398,7 @@ unsafe fn parse_hex4_fast(p: usize, end: usize) -> u32 {
 }
 
 -- Branchless 1-load SWAR parser for 1..8 decimal digits.
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn swar_scan_digits_8(p: usize, out_val: *u64) -> usize {
     let w = builtin.mem.raw_read_unaligned<u64>(p);
     let sub = builtin.math.bit_xor(w, 0x3030303030303030u64);
@@ -2415,7 +2416,7 @@ unsafe fn swar_scan_digits_8(p: usize, out_val: *u64) -> usize {
     nd_bits.wrapping_shr(3u32).as(usize)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn dom_scale_f64_bits(mant: u64, q: i32, neg: bool, pow10_f64_base: usize) -> u64 {
     if mant == 0u64 {
         return if neg { 0x8000000000000000u64 } else { 0u64 }
@@ -2440,7 +2441,7 @@ unsafe fn dom_scale_f64_bits(mant: u64, q: i32, neg: bool, pow10_f64_base: usize
 }
 
 -- Fast SWAR 8-digit + exact-53-bit + inline Eisel-Lemire DOM number parser.
-^attrs.compilation.inline_never
+^inline_never
 fn parse_num_fast_dom(p_in: usize, safe_end: usize, end: usize, pow10_f64_base: usize, out_tag: *u32, out_bits: *u64, out_p: *usize) -> u8 {
     return parse_number_slow_flat(p_in, end, out_tag, out_bits, out_p) while p_in >= safe_end;
     var p = p_in;
@@ -2600,13 +2601,13 @@ struct DomCursors {
     sink_addr: usize,
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn write_utf8_cp_raw(sp: usize, slab_end: usize, cp: u32) -> usize {
     return 0 while slab_end.wrapping_sub(sp) < 4;
     std.text.encode_utf8_raw(builtin.mem.raw_ptr<u8>(sp), cp)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn copy_clean_span_small(dst: usize, src: usize, len: usize, safe_rem: usize) {
     return while len == 0usize;
     if len <= 8usize and safe_rem >= 8usize {
@@ -2640,7 +2641,7 @@ unsafe fn copy_clean_span_small(dst: usize, src: usize, len: usize, safe_rem: us
 --   0u8      -> complete string ended with `"` inside this 64B chunk (`out_p` past `"`, `out_sp` past end)
 --   1u8      -> ran past byte 64 (partial output in `slab_p..out_sp`, continue slow from `out_p`)
 --   rc + 2u8 -> hard JSON error (`DOM_ERR_CTRL` / `DOM_ERR_ESCAPE` / `DOM_ERR_SURROGATE`)
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn unescape_in_chunk_owned(chunk_p: usize, slab_p: usize, first_esc: usize, m: u64, out_p: *usize, out_sp: *usize, needs_re_esc: *bool) -> u8 {
     let unesc_lut = builtin.mem.ptr_addr(DOM_UNESCAPE_LUT.ref);
     let hex_lut = builtin.mem.ptr_addr(DOM_HEX_LUT.ref);
@@ -2770,7 +2771,7 @@ unsafe fn unescape_in_chunk_owned(chunk_p: usize, slab_p: usize, first_esc: usiz
 }
 
 -- Pure-integer in-mask borrowed unescaper into `JsonRawSink` (zero AVX-512 reload, zero vzeroupper!).
-^attrs.compilation.inline_never
+^inline_never
 fn unescape_chunk_into_sink_borrowed(
     chunk_p: usize,
     first_esc: usize,
@@ -3403,7 +3404,7 @@ fn parse_borrowed_escape_into_sink(
 }
 
 -- Non-generic fast borrowed string scanner (zero-copy fast path, fast sink escape path).
-^attrs.compilation.inline_never
+^inline_never
 fn parse_borrowed_string_sink(p_ref: *usize, input_base: usize, end: usize, sink: *JsonRawSink, out_start: *u32, out_len: *u32) -> u8 {
     let start = p_ref.*;
     var p = start;
@@ -3457,7 +3458,7 @@ fn parse_borrowed_string_sink(p_ref: *usize, input_base: usize, end: usize, sink
     DOM_ERR_EOF
 }
 
-^attrs.compilation.cold
+^cold
 fn parse_number_slow_flat(p_in: usize, end: usize, out_tag: *u32, out_bits: *u64, out_p: *usize) -> u8 {
     let (is_float, bits, next_p) = unsafe { parse_json_number_dom(p_in, end) } match {
         ok! => ok,
@@ -3469,7 +3470,7 @@ fn parse_number_slow_flat(p_in: usize, end: usize, out_tag: *u32, out_bits: *u64
     DOM_ERR_OK
 }
 
-^attrs.compilation.cold
+^cold
 fn grow_scratch_items(heap: *Vec<u32>, cur_base: usize, cur_len: usize, need: usize) -> u8 {
     let min_cap = cur_len.wrapping_add(need);
     let target = if min_cap < 2048usize { 2048usize } else { min_cap.wrapping_shl(1u32) }
@@ -3495,7 +3496,7 @@ fn grow_scratch_items(heap: *Vec<u32>, cur_base: usize, cur_len: usize, need: us
     }
 }
 
-^attrs.compilation.cold
+^cold
 fn grow_scratch_entries(heap: *Vec<CompactEntry>, cur_base: usize, cur_len: usize, need: usize) -> u8 {
     let min_cap = cur_len.wrapping_add(need);
     let target = if min_cap < 256usize { 256usize } else { min_cap.wrapping_shl(1u32) }
@@ -3521,7 +3522,7 @@ fn grow_scratch_entries(heap: *Vec<CompactEntry>, cur_base: usize, cur_len: usiz
     }
 }
 
-^attrs.compilation.cold
+^cold
 fn grow_scratch_frames(heap: *Vec<ParseFrame>, cur_base: usize, cur_len: usize) -> u8 {
     let target = cur_len.wrapping_shl(1u32);
     if heap.capacity() == 0usize {
@@ -3544,7 +3545,7 @@ fn grow_scratch_frames(heap: *Vec<ParseFrame>, cur_base: usize, cur_len: usize) 
     }
 }
 
-^attrs.compilation.cold
+^cold
 fn parse_root_leaf_flat(b: u8, p_in: usize, end: usize, cur: *DomCursors) -> u8 {
     var p = p_in;
     var node_tag: u32 = TAG_NULL;
@@ -3629,7 +3630,7 @@ struct DomScratch {
 
 const NO_DIRECT_FRAME: usize = 1073741824usize;
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn copy_entries_fast(dst: usize, src: usize, cnt: usize) {
     let bytes = cnt.wrapping_mul(12usize);
     if bytes <= 192usize {
@@ -3661,7 +3662,7 @@ unsafe fn copy_entries_fast(dst: usize, src: usize, cnt: usize) {
     builtin.mem.copy_bytes_nonoverlapping(dst, src, bytes);
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn copy_items_fast(dst: usize, src: usize, cnt: usize) {
     let bytes = cnt.wrapping_shl(2u32);
     if bytes <= 64usize {
@@ -3760,7 +3761,7 @@ fn spill_direct_arr(sc: *DomScratch, heap_items: *Vec<u32>, items_base: usize, i
     DOM_ERR_OK
 }
 
-^attrs.compilation.inline_always
+^inline_always
 fn push_sc_entry_cold(sc: *DomScratch, heap_entries: *Vec<CompactEntry>, k_start: u32, k_len: u32, val_idx: u32) -> u8 {
     let len = sc.entries_len.*;
     if len >= sc.entries_cap.* {
@@ -3782,7 +3783,7 @@ fn push_sc_entry_cold(sc: *DomScratch, heap_entries: *Vec<CompactEntry>, k_start
     DOM_ERR_OK
 }
 
-^attrs.compilation.inline_always
+^inline_always
 fn push_sc_item_slow(sc: *DomScratch, heap_items: *Vec<u32>, val_idx: u32) -> u8 {
     let len = sc.items_len.*;
     if len >= sc.items_cap.* {
@@ -3798,7 +3799,7 @@ fn push_sc_item_slow(sc: *DomScratch, heap_items: *Vec<u32>, val_idx: u32) -> u8
     DOM_ERR_OK
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn skip_ws_opt_dom(p: usize, end: usize) -> usize {
     return p while p < end and builtin.mem.raw_read<u8>(p) > 32u8;
     skip_ws_dom(p, end)
@@ -3811,7 +3812,7 @@ unsafe fn skip_ws_opt_dom(p: usize, end: usize) -> usize {
 --   64..127 -> first escape `\` at offset `ret - 64` (clean prefix already copied to `slab_p`)
 --   128     -> >= 64 clean bytes (or non-AVX-512 fallback)
 --   129     -> illegal control byte `< 0x20`
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn try_scan_copy_str_fast(p: usize, slab_p: usize, mask_out: *u64) -> usize {
     inline when {
         simd.x86.has_avx512bw() => {
@@ -3889,7 +3890,7 @@ unsafe fn try_scan_copy_str_fast(p: usize, slab_p: usize, mask_out: *u64) -> usi
 --   64..127 -> first escape `\` at offset `ret - 64`
 --   128     -> >= 64 clean bytes (or non-AVX-512 fallback)
 --   129     -> illegal control byte `< 0x20`
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn try_scan_borrowed_str_fast(p: usize, mask_out: *u64) -> usize {
     inline when {
         simd.x86.has_avx512bw() => {
@@ -4045,7 +4046,7 @@ fn push_new_frame_helper(
     DOM_ERR_OK
 }
 
-^attrs.compilation.inline_always
+^inline_always
 fn parse_keyword_flat(b: u8, p: usize, end: usize, out_tag: *u32, out_payload: *u64, out_p: *usize) -> u8 {
     if b == 116u8 {
         if end.wrapping_sub(p) < 4usize or unsafe { builtin.mem.raw_read_unaligned<u32>(p) } != 0x65757274u32 {
@@ -4081,7 +4082,7 @@ fn parse_keyword_flat(b: u8, p: usize, end: usize, out_tag: *u32, out_payload: *
     DOM_ERR_TOKEN
 }
 
-^attrs.compilation.inline_always
+^inline_always
 fn open_container_flat(
     is_new_obj: bool,
     p_ref: *usize,
@@ -4156,7 +4157,7 @@ fn open_container_flat(
     DOM_ERR_OK
 }
 
-^attrs.compilation.inline_always
+^inline_always
 fn close_container_flat(
     cur_is_obj: bool,
     cur_direct: bool,
@@ -4230,7 +4231,7 @@ fn close_container_flat(
     DOM_ERR_OK
 }
 
-^attrs.compilation.cold
+^cold
 fn handoff_obj_fast(
     cur: *DomCursors,
     p_out: usize,
@@ -4615,7 +4616,7 @@ fn parse_num_array_direct_fast(p_in: usize, p_open_in: usize, cur: *DomCursors, 
 -- - Single-shot AVX-512 64B scan for string values & long keys (16..63B).
 -- - Inline pure-int array `[n0,n1,...]` loop (zero `vzeroupper` / call overhead!).
 -- - Direct `},{"` (`0x227B2C7Du32`) continuation across arrays of objects!
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn skip_colon_ws_dom(p_ref: *usize, end: usize) -> u8 {
     var p = p_ref.*;
     if p < end and builtin.mem.raw_read<u8>(p) == 58u8 {
@@ -4638,7 +4639,7 @@ unsafe fn skip_colon_ws_dom(p_ref: *usize, end: usize) -> u8 {
 }
 
 -- Inline SWAR newline + 1..16 space skipper for pretty-printed JSON (eliminates `skip_ws_dom` calls!).
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn skip_nl_spaces_fast(p_in: usize, safe_end: usize, end: usize) -> usize {
     var p = p_in;
     if p < safe_end {
@@ -4678,7 +4679,7 @@ unsafe fn skip_nl_spaces_fast(p_in: usize, safe_end: usize, end: usize) -> usize
 -- Inline helper for pretty-printed object separators (`,\n  "`, `\n  }`, `\n  },\n  {\n    "`).
 -- Returns: 0 = closed `}` (`next_p_out` past `}`), 1 = next key (`next_p_out` past `"`),
 --          2 = pretty array-of-objects continuation (`next_p_out` past next `"`), 3 = fallback.
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn parse_obj_sep_ws_fast(p: usize, safe_end: usize, end: usize, can_cont: bool, next_p_out: *usize) -> u8 {
     let b = builtin.mem.raw_read<u8>(p);
     if b == 44u8 {
@@ -4711,7 +4712,7 @@ unsafe fn parse_obj_sep_ws_fast(p: usize, safe_end: usize, end: usize, can_cont:
 }
 
 -- Fast helper for escaped / >= 64B string values inside `parse_direct_object_fast`.
-^attrs.compilation.inline_never
+^inline_never
 fn parse_obj_str_slow_owned(
     sp_in: usize,
     slab_p_ref: *usize,
@@ -4820,7 +4821,7 @@ fn parse_obj_str_slow_owned(
     DOM_ERR_OK
 }
 
-^attrs.compilation.cold
+^cold
 fn rollback_obj_fast(cur: *DomCursors, obj_p0: usize, obj_nl0: usize, obj_start_idx: usize, obj_il0: usize, obj_sl0: usize) -> u8 {
     cur.nodes_len.* = obj_nl0;
     cur.entries_len.* = obj_start_idx;
@@ -4830,7 +4831,7 @@ fn rollback_obj_fast(cur: *DomCursors, obj_p0: usize, obj_nl0: usize, obj_start_
     DOM_ERR_HANDOFF
 }
 
-^attrs.compilation.cold
+^cold
 fn rollback_obj_borrowed_fast(
     cur: *DomCursors,
     sink: *JsonRawSink,
@@ -5426,7 +5427,7 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: usize, cur: *DomCurso
 -- Returns `0u8` to `continue` (child frame pushed or waiting for next key),
 -- `1u8` if empty child container was materialized in `out_val_idx` (caller sets `closing = true; continue`),
 -- or `>= 2u8` error code (`rc - 2`).
-^attrs.compilation.inline_always
+^inline_always
 fn set_arr_cont_dst_fast(cur: *DomCursors, sc: *DomScratch, cur_is_obj: bool, cur_direct: bool, items_base: usize, items_len: usize) {
     if not cur_is_obj {
         if cur_direct {
@@ -5442,7 +5443,7 @@ fn set_arr_cont_dst_fast(cur: *DomCursors, sc: *DomScratch, cur_is_obj: bool, cu
     }
 }
 
-^attrs.compilation.inline_always
+^inline_always
 fn sync_arr_cont_dst_fast(cur: *DomCursors, sc: *DomScratch, cur_is_obj: bool, cur_direct: bool, items_base: usize, items_len_ref: *usize) {
     if not cur_is_obj {
         if cur_direct {
@@ -5522,7 +5523,7 @@ fn parse_str_dom_esc_or_slow(
     rc
 }
 
-^attrs.compilation.inline_always
+^inline_always
 fn parse_str_dom_general(
     p_ref: *usize,
     end: usize,
@@ -5589,7 +5590,7 @@ fn init_root_container_flat(rb: u8, p_ref: *usize, end: usize, cur: *DomCursors,
 }
 
 -- Slow/escaped/tail key helper for `parse_object_rec_owned` (works all the way to EOF & slab_end!).
-^attrs.compilation.inline_never
+^inline_never
 fn parse_rec_key_slow_owned(p_ref: *usize, slab_p_ref: *usize, k_esc_off: usize, km: u64, cur: *DomCursors, out_key_hdr: *u64) -> u8 {
     let p = p_ref.*;
     let slab_p = slab_p_ref.*;
@@ -5652,7 +5653,7 @@ fn parse_rec_key_slow_owned(p_ref: *usize, slab_p_ref: *usize, k_esc_off: usize,
 
 -- Inline fast 1..18-digit integer + exact <=15-digit Clinger float parser (zero call / zero SWAR
 -- overhead on common ints & short floats!); falls back to `parse_num_fast_dom` for exponents/long floats.
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn parse_int_or_num_rec_dom(
     p_in: usize,
     safe_end: usize,
@@ -5726,7 +5727,7 @@ unsafe fn parse_int_or_num_rec_dom(
     parse_num_fast_dom(p_in, safe_end, end, pow10_f64_base, out_tag, out_bits, out_p)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 fn parse_rec_key_fast_owned(p_ref: *usize, slab_p_ref: *usize, cur: *DomCursors, clean_lut: usize, out_key_hdr: *u64) -> u8 {
     var p = p_ref.*;
     var slab_p = slab_p_ref.*;
@@ -5801,7 +5802,7 @@ fn parse_rec_key_fast_owned(p_ref: *usize, slab_p_ref: *usize, cur: *DomCursors,
     parse_rec_key_slow_owned(p_ref, slab_p_ref, k_esc_off, km, cur, out_key_hdr)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 fn parse_rec_kw_fast(b: u8, p_in: usize, safe_end: usize, end: usize, out_tag: *u32, out_payload: *u64, out_p: *usize) -> u8 {
     if p_in < safe_end {
         if b == 116u8 {
@@ -6143,7 +6144,7 @@ fn parse_object_rec(
     DOM_ERR_OK
 }
 
-^attrs.compilation.inline_always
+^inline_always
 fn try_arr_flat_obj(
     comptime borrowed: bool,
     p1: usize,
@@ -6584,7 +6585,7 @@ fn parse_dom_loop(
     parse_dom_loop_iter(borrowed, p, rb, base, end, max_depth, cur, heap_items, heap_entries, heap_frames)
 }
 
-^attrs.compilation.cold
+^cold
 fn parse_dom_loop_iter(
     comptime borrowed: bool,
     p_in: usize,
@@ -6933,7 +6934,7 @@ fn parse_dom_loop_iter(
     DOM_ERR_OK
 }
 
-^attrs.compilation.cold
+^cold
 fn dom_code_to_err(code: u8) -> JsonErr {
     if code == DOM_ERR_EOF {
         JsonErr.UnexpectedEof
@@ -7490,7 +7491,7 @@ where
     - Cold escape path: only if `\` appears does it decode into `unescape_slab`
       and tag `out_len` with `BORROWED_SLAB_BIT`.
 -}
-^attrs.compilation.cold
+^cold
 fn parse_borrowed_root_leaf_sink(rb: u8, p_in: usize, base: usize, end: usize, cur: *DomCursors, sink: *JsonRawSink) -> u8 {
     return DOM_ERR_OVERFLOW while cur.nodes_cap.* == 0usize;
     var p = p_in;
@@ -7536,7 +7537,7 @@ fn parse_borrowed_root_leaf_sink(rb: u8, p_in: usize, base: usize, end: usize, c
     DOM_ERR_OK
 }
 
-^attrs.compilation.inline_always
+^inline_always
 fn parse_borrowed_str_fast_or_sink(p_ref: *usize, base: usize, end: usize, sink: *JsonRawSink, out_s: *u32, out_l: *u32) -> u8 {
     let s_in = p_ref.*;
     if end.wrapping_sub(s_in) >= 64usize {
@@ -7563,7 +7564,7 @@ fn parse_borrowed_str_fast_or_sink(p_ref: *usize, base: usize, end: usize, sink:
     parse_borrowed_string_sink(p_ref, base, end, sink, out_s, out_l)
 }
 
-^attrs.compilation.inline_never
+^inline_never
 fn parse_rec_key_slow_borrowed(p_ref: *usize, k_esc_off: usize, km: u64, cur: *DomCursors, sink: *JsonRawSink, out_key_hdr: *u64) -> u8 {
     let base = cur.slab_base.*;
     let end = cur.input_end.*;
@@ -7592,7 +7593,7 @@ fn parse_rec_key_slow_borrowed(p_ref: *usize, k_esc_off: usize, km: u64, cur: *D
     DOM_ERR_OK
 }
 
-^attrs.compilation.inline_always
+^inline_always
 fn parse_rec_key_fast_borrowed(p_ref: *usize, cur: *DomCursors, sink: *JsonRawSink, clean_lut: usize, out_key_hdr: *u64) -> u8 {
     var p = p_ref.*;
     let base = cur.slab_base.*;
@@ -7650,7 +7651,7 @@ fn parse_rec_key_fast_borrowed(p_ref: *usize, cur: *DomCursors, sink: *JsonRawSi
     parse_rec_key_slow_borrowed(p_ref, k_esc_off, km, cur, sink, out_key_hdr)
 }
 
-^attrs.compilation.inline_never
+^inline_never
 fn parse_rec_str_slow_borrowed(
     sp_in: usize,
     s_esc_off: usize,

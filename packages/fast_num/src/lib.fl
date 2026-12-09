@@ -1,3 +1,4 @@
+use attrs.compilation.{cold, inline_always}
 use meta;
 
 pub enum NumParseErr {
@@ -201,24 +202,24 @@ static POW10_F64: Array<f64, 23> =
     ];
 
 {- Zero-cost raw data pointer extraction from Flurry `str` (`{ ptr, i64 }`). -}
-^attrs.compilation.inline_always
+^inline_always
 pub fn str_raw_addr(text: str) -> usize {
     unsafe { builtin.mem.ptr_addr<u8>(text.ptr()) }
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn pow5_hi(idx: usize) -> u64 {
     let base = builtin.mem.ptr_addr(POW5_HI.ref);
     builtin.mem.raw_read<u64>(base.wrapping_add(idx.wrapping_shl(3u32)))
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn pow5_lo(idx: usize) -> u64 {
     let base = builtin.mem.ptr_addr(POW5_LO.ref);
     builtin.mem.raw_read<u64>(base.wrapping_add(idx.wrapping_shl(3u32)))
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn pow10_f64_at(idx: usize) -> f64 {
     let base = builtin.mem.ptr_addr<f64>(POW10_F64.as_ptr());
     builtin.mem.raw_read<f64>(base.wrapping_add(idx.wrapping_shl(3u32)))
@@ -256,7 +257,7 @@ static DIGITS_100_U16: Array<Array<u16, 10>, 10> =
 
 -- Branchless IEEE-754 magic bit-trick for exact `u64 -> f64` when `mant < 2^52`
 -- (covers every 1..15 decimal digit mantissa in 2 instructions).
-^attrs.compilation.inline_always
+^inline_always
 pure fn u64_to_f64_52(mant: u64) -> f64 {
     f64.from_bits(builtin.math.bit_or(0x4330000000000000u64, mant)) - 4503599627370496.0
 }
@@ -274,18 +275,18 @@ pub pure fn u64_to_f64_53(mant: u64) -> f64 {
 -- ============================================================================
 -- Jeaiii / 2-Digit LUT Direct Raw-Pointer Integer Formatting
 -- ============================================================================
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn digits_100_u16_at(idx: u32) -> u16 {
     let lut = builtin.mem.ptr_addr(DIGITS_100_U16.ref);
     builtin.mem.raw_read<u16>(lut.wrapping_add(idx.as(usize).wrapping_shl(1u32)))
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn write_2digits_u32(dst: usize, val: u32) {
     builtin.mem.raw_write_unaligned<u16>(dst, digits_100_u16_at(val));
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn write_4digits_fixed(dst: usize, val: u32) {
     let hi = val / 100;
     let lo = val.wrapping_sub(hi.wrapping_mul(100u32));
@@ -293,7 +294,7 @@ unsafe fn write_4digits_fixed(dst: usize, val: u32) {
     write_2digits_u32(dst.wrapping_add(2usize), lo);
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn write_8digits_fixed(dst: usize, val: u32) {
     let hi = val / 10000;
     let lo = val.wrapping_sub(hi.wrapping_mul(10000u32));
@@ -302,7 +303,7 @@ unsafe fn write_8digits_fixed(dst: usize, val: u32) {
 }
 
 {- Formats `v: u32` into `dst` (caller ensures >= 10 bytes writable). Returns bytes written. -}
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn write_u32_digits(dst: usize, v: u32) -> usize {
     if v < 100u32 {
         if v < 10u32 {
@@ -385,7 +386,7 @@ unsafe fn write_u64_digits(dst: usize, v: u64) -> usize {
 }
 
 {- Formats any integer or float scalar `v: T` into `dst`. Returns bytes written. -}
-^attrs.compilation.inline_always
+^inline_always
 pub unsafe fn write_num_raw(dst: usize, v: T) -> usize where T: Type {
     inline when {
         T == u8 => write_u32_digits(dst, v.as(u32)),
@@ -404,14 +405,14 @@ pub unsafe fn write_num_raw(dst: usize, v: T) -> usize where T: Type {
     }
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn write_i32_digits(dst: usize, x: i32) -> usize {
     return write_u32_digits(dst, x'bitvec.as(u32)) while x >= 0i32;
     builtin.mem.raw_write<u8>(dst, 45u8);
     1usize.wrapping_add(write_u32_digits(dst.wrapping_add(1usize), 0u32.wrapping_sub(x'bitvec.as(u32))))
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn write_i64_digits(dst: usize, x: i64) -> usize {
     return write_u64_digits(dst, x'bitvec.as(u64)) while x >= 0i64;
     builtin.mem.raw_write<u8>(dst, 45u8);
@@ -441,7 +442,7 @@ pure fn floor_log2_pow10(e: i32) -> i32 {
     prod.wrapping_shr(16u32)'bitvec[0..32].as(i32)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn schubfach_to_dec(bits: u64) -> Tuple<u64, i32> {
     let raw_exp: u64 = builtin.math.bit_and(bits.wrapping_shr(52u32), 0x7FFu64);
     let raw_frac: u64 = builtin.math.bit_and(bits, 0x000FFFFFFFFFFFFFu64);
@@ -543,7 +544,7 @@ unsafe fn schubfach_to_dec(bits: u64) -> Tuple<u64, i32> {
     Splits into 4 pairs of 2 digits and loads from L1-resident `DIGITS_100_U16`
     (200 bytes) directly into a single `u64` register (low register pressure).
 -}
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn format_8digits_u64(v32: u32) -> u64 {
     let hi4 = v32.as(u64).wrapping_mul(0xD1B71759u64).wrapping_shr(45u32)'bitvec[0..32].as(u32);
     let lo4 = v32.wrapping_sub(hi4.wrapping_mul(10000u32));
@@ -559,7 +560,7 @@ unsafe fn format_8digits_u64(v32: u32) -> u64 {
         )
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn write_sci_exp(cur_in: usize, sci_exp: i32) -> usize {
     var cur = cur_in;
     builtin.mem.raw_write<u8>(cur, 101u8);
@@ -585,7 +586,7 @@ unsafe fn write_sci_exp(cur_in: usize, sci_exp: i32) -> usize {
     cur.wrapping_add(3usize)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn write_8digits_with_dot(dst: usize, w: u64, dp: usize) {
     let sh = dp.wrapping_shl(3u32).as(u64)'bitvec[0..32].as(u32);
     let lo_mask = 1u64.wrapping_shl(sh).wrapping_sub(1u64);
@@ -601,7 +602,7 @@ unsafe fn write_8digits_with_dot(dst: usize, w: u64, dp: usize) {
     builtin.mem.raw_write<u8>(dst.wrapping_add(8usize), w.wrapping_shr(56u32)'bitvec[0..8].as(u8));
 }
 
-^attrs.compilation.cold
+^cold
 unsafe fn write_f64_format_dec(dst: usize, p_in: usize, raw_sig: u64, raw_exp: i32) -> usize {
     let p = p_in;
     var sig = raw_sig;
@@ -820,7 +821,7 @@ unsafe fn write_f64_schubfach(dst: usize, p_in: usize, abs_bits: u64) -> usize {
     (95%+ of full-precision IEEE-754 floats, e.g. `canada_geo`). Eliminates out-of-line
     call overhead and `vzeroupper` stalls in AVX-512 serialization loops (`dom_ser`).
 -}
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn write_f64_schubfach_regular_inlined(dst: usize, p: usize, abs_bits: u64, raw_exp: u32, c: u64, adj: u64) -> usize {
     let q: i32 = raw_exp'bitvec.as(i32).wrapping_sub(1075i32);
     let k: i32 = floor_log10_pow2(q);
@@ -943,7 +944,7 @@ unsafe fn write_f64_schubfach_regular_hot(dst: usize, p: usize, abs_bits: u64, r
     and cold out-of-line full Schubfach for all remaining finite floats.
     Returns bytes written.
 -}
-^attrs.compilation.cold
+^cold
 unsafe fn write_f64_finite_slow(dst: usize, p: usize, abs_bits: u64) -> usize {
     if abs_bits == 0u64 {
         builtin.mem.raw_write_unaligned<u16>(p, 0x2E30u16);
@@ -954,7 +955,7 @@ unsafe fn write_f64_finite_slow(dst: usize, p: usize, abs_bits: u64) -> usize {
     write_f64_schubfach(dst, p, abs_bits)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn write_f64_impl(comptime check_finite: bool, comptime try_fixed4: bool, comptime inline_schubfach: bool, dst: usize, v: f64) -> usize {
     let bits = v.to_bits();
     let abs_bits = builtin.math.bit_and(bits, 0x7FFFFFFFFFFFFFFFu64);
@@ -1018,22 +1019,22 @@ unsafe fn write_f64_impl(comptime check_finite: bool, comptime try_fixed4: bool,
     }
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub unsafe fn write_f64_raw(dst: usize, v: f64) -> usize {
     write_f64_impl(false, true, true, dst, v)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub unsafe fn write_f64_raw_schubfach(dst: usize, v: f64) -> usize {
     write_f64_impl(false, false, true, dst, v)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub unsafe fn write_f64_raw_compact(dst: usize, v: f64) -> usize {
     write_f64_impl(false, true, false, dst, v)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub unsafe fn write_f64_finite_raw(dst: usize, v: f64) -> usize {
     write_f64_impl(true, true, false, dst, v)
 }
@@ -1041,7 +1042,7 @@ pub unsafe fn write_f64_finite_raw(dst: usize, v: f64) -> usize {
 -- ============================================================================
 -- Lemire 8-Digit SWAR + Tight Raw-Pointer RFC 8259 Integer Parsing
 -- ============================================================================
-^attrs.compilation.inline_always
+^inline_always
 pure fn swar_try_parse_8digits(chunk: u64) -> ?u64 {
     let val = chunk.wrapping_sub(0x3030303030303030u64);
     let det = builtin.math.bit_and(builtin.math.bit_or(chunk.wrapping_add(0x4646464646464646u64), val), 0x8080808080808080u64);
@@ -1051,7 +1052,7 @@ pure fn swar_try_parse_8digits(chunk: u64) -> ?u64 {
     v2.wrapping_mul(42949672960001u64).wrapping_shr(32u32)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pure fn swar_try_parse_4digits(chunk: u32) -> ?u64 {
     let val = chunk.wrapping_sub(0x30303030u32);
     let det = builtin.math.bit_and(builtin.math.bit_or(chunk.wrapping_add(0x46464646u32), val), 0x80808080u32);
@@ -1064,7 +1065,7 @@ pure fn is_json_token_start(b: u8) -> bool {
     b == 34u8 or b == 123u8 or b == 91u8 or b == 116u8 or b == 102u8 or b == 110u8
 }
 
-^attrs.compilation.cold
+^cold
 unsafe fn skip_rest_of_number_check_float(pos: usize, end: usize) -> !NumParseErr Tuple<usize, bool> {
     var p = pos;
     var is_float = false;
@@ -1337,7 +1338,7 @@ const EISEL_LEMIRE_FAIL: u64 = 0x7FF8000000000000u64;
     Branchless 1..8 digit SWAR parser using BMI1 `tzcnt` (returns `(val, nd)` with `0 <= nd <= 8`).
     Caller guarantees `end - p >= 8`.
 -}
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn swar_digits_upto8(w: u64) -> Tuple<u64, usize> {
     let sub = builtin.math.bit_xor(w, 0x3030303030303030u64);
     let non = builtin.math.bit_and(builtin.math.bit_or(sub.wrapping_add(0x7676767676767676u64), sub), 0x8080808080808080u64);
@@ -1355,7 +1356,7 @@ unsafe fn swar_digits_upto8(w: u64) -> Tuple<u64, usize> {
     100% branchless 0..4 digit SWAR parser (returns `(val, nd)` with `0 <= nd <= 4`).
     Caller guarantees `end - p >= 4`.
 -}
-^attrs.compilation.inline_always
+^inline_always
 pure fn swar_digits_upto4(w: u32) -> Tuple<u64, usize> {
     let sub = builtin.math.bit_xor(w, 0x30303030u32);
     let non = builtin.math.bit_and(builtin.math.bit_or(sub.wrapping_add(0x76767676u32), sub), 0x80808080u32);
@@ -1373,7 +1374,7 @@ pure fn swar_digits_upto4(w: u32) -> Tuple<u64, usize> {
     halfway/subnormal/overflow cases (~0.04%). Lazily loads `POW5_LO` only when
     `(upper & 0x1FF) == 0x1FF` (~0.2% of floats).
 -}
-^attrs.compilation.inline_always
+^inline_always
 pub unsafe fn eisel_lemire_bits(w: u64, q: i32, neg: bool) -> u64 {
     let sign: u64 = if neg { 0x8000000000000000u64 } else { 0u64 }
     return sign while w == 0u64;
@@ -1424,7 +1425,7 @@ pub unsafe fn eisel_lemire_bits(w: u64, q: i32, neg: bool) -> u64 {
     builtin.math.bit_or(sign, builtin.math.bit_or(exp2'bitvec.as(u32).as(u64).wrapping_shl(52u32), builtin.math.bit_and(m, 0x000FFFFFFFFFFFFFu64)))
 }
 
-^attrs.compilation.cold
+^cold
 unsafe fn parse_f64_slow(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usize> {
     return error NumParseErr.UnexpectedEof while pos >= end;
     var p = pos;
@@ -1581,7 +1582,7 @@ unsafe fn parse_f64_slow(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usiz
     Eisel-Lemire. Returns `next_pos != 0` on success, or `0usize` to defer to the
     general path (integers, scientific notation, >6 int digits, >19 digits, EOF, errors).
 -}
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn try_parse_decimal_pext_bits(pos: usize, end: usize, out_bits: *u64) -> usize {
     return 0usize while end.wrapping_sub(pos) < 22usize;
     let w0 = builtin.mem.raw_read_unaligned<u64>(pos);
@@ -2141,7 +2142,7 @@ pub unsafe fn parse_json_number_dom(pos: usize, end: usize) -> !NumParseErr Tupl
 
 static POW10_U64_SMALL: Array<u64, 9> = [1u64, 10u64, 100u64, 1000u64, 10000u64, 100000u64, 1000000u64, 10000000u64, 100000000u64];
 
-^attrs.compilation.inline_always
+^inline_always
 pub unsafe fn pow10_u64_at(idx: usize) -> u64 {
     let base = builtin.mem.ptr_addr<u64>(POW10_U64_SMALL.as_ptr());
     builtin.mem.raw_read<u64>(base.wrapping_add(idx.wrapping_shl(3u32)))
@@ -2156,7 +2157,7 @@ pub unsafe fn pow10_u64_at(idx: usize) -> u64 {
     Returns `next_pos != 0` on success (writing parsed value to `out`), or
     `0usize` to defer to the full cold `parse_*_raw` validator/fallback.
 -}
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn parse_uint_fast_inline_core(comptime is_u32: bool, pos: usize, end: usize, out: *u64) -> usize {
     const min_rem: usize = inline if is_u32 { 9usize } else { 19usize }
     return 0usize while end.wrapping_sub(pos) < min_rem;
@@ -2192,12 +2193,12 @@ unsafe fn parse_uint_fast_inline_core(comptime is_u32: bool, pos: usize, end: us
     p
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub unsafe fn parse_u64_fast_inline(pos: usize, end: usize, out: *u64) -> usize {
     parse_uint_fast_inline_core(false, pos, end, out)
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub unsafe fn parse_u32_fast_inline(pos: usize, end: usize, out: *u32) -> usize {
     var acc: u64 = 0u64;
     let p = parse_uint_fast_inline_core(true, pos, end, acc.ref);
@@ -2206,7 +2207,7 @@ pub unsafe fn parse_u32_fast_inline(pos: usize, end: usize, out: *u32) -> usize 
     p
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub unsafe fn parse_i64_fast_inline(pos: usize, end: usize, out: *i64) -> usize {
     return 0usize while end.wrapping_sub(pos) < 10usize;
     let w_a = builtin.mem.raw_read_unaligned<u64>(pos);
@@ -2289,7 +2290,7 @@ unsafe fn parse_f64_long_after_w(p: usize, end: usize, neg: bool, sub: u64, dot_
     q
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub unsafe fn parse_f64_fast_inline(pos: usize, end: usize, out: *f64) -> usize {
     return 0usize while end.wrapping_sub(pos) < 10usize;
     let w0 = builtin.mem.raw_read_unaligned<u64>(pos);

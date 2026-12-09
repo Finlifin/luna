@@ -1,3 +1,4 @@
+use attrs.compilation.{cold, inline_always}
 use builtin.fmt.ByteWriter;
 use dom.{JsonDoc, parse_json}
 use errors.{JsonErr, json_err_to_deserialize_err, num_err_to_deserialize_err}
@@ -95,7 +96,7 @@ where
     requires not Type.predicates.is_pointer(T),
     requires T :- Serialize<.json>,
 {
-    ^attrs.compilation.inline_always
+    ^inline_always
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         self.as(Serialize<.json>).serialize_into(out)
     }
@@ -172,7 +173,7 @@ impl JsonEncode for void {
         true
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
         builtin.mem.raw_write_unaligned<u32>(p, 0x6C6C756Eu32);
         4usize
@@ -188,7 +189,7 @@ impl JsonEncode for bool {
         }
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
         if self.* {
             builtin.mem.raw_write_unaligned<u32>(p, 0x65757274u32);
@@ -205,7 +206,7 @@ impl JsonEncode for i8 {
         sink_write_num(out, self.*)!;
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
         write_num_raw(p, self.*)
     }
@@ -216,7 +217,7 @@ impl JsonEncode for i16 {
         sink_write_num(out, self.*)!;
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
         write_num_raw(p, self.*)
     }
@@ -227,7 +228,7 @@ impl JsonEncode for i32 {
         sink_write_num(out, self.*)!;
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
         write_num_raw(p, self.*)
     }
@@ -238,7 +239,7 @@ impl JsonEncode for i64 {
         sink_write_num(out, self.*)!;
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
         write_num_raw(p, self.*)
     }
@@ -249,7 +250,7 @@ impl JsonEncode for isize {
         sink_write_num(out, self.*)!;
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
         write_num_raw(p, self.*)
     }
@@ -260,7 +261,7 @@ impl JsonEncode for u8 {
         sink_write_num(out, self.*)!;
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
         write_num_raw(p, self.*)
     }
@@ -271,7 +272,7 @@ impl JsonEncode for u16 {
         sink_write_num(out, self.*)!;
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
         write_num_raw(p, self.*)
     }
@@ -282,7 +283,7 @@ impl JsonEncode for u32 {
         sink_write_num(out, self.*)!;
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
         write_num_raw(p, self.*)
     }
@@ -293,7 +294,7 @@ impl JsonEncode for u64 {
         sink_write_num(out, self.*)!;
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
         write_num_raw(p, self.*)
     }
@@ -304,7 +305,7 @@ impl JsonEncode for usize {
         sink_write_num(out, self.*)!;
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
         write_num_raw(p, self.*)
     }
@@ -317,7 +318,7 @@ impl JsonEncode for f32 {
         sink_write_num(out, v)!;
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
         let n = write_f64_finite_raw(p, self.*.as(f64));
         if n == 0usize { builtin.mem.usize_max() } else { n }
@@ -330,7 +331,7 @@ impl JsonEncode for f64 {
         sink_write_num(out, self.*)!;
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
         let n = write_f64_finite_raw(p, self.*);
         if n == 0usize { builtin.mem.usize_max() } else { n }
@@ -777,7 +778,7 @@ impl JsonDecode for char {
     }
 }
 
-^attrs.compilation.cold
+^cold
 fn abort_oom_cold() -> NoReturn {
     builtin.control.runtime_abort()
 }
@@ -1419,7 +1420,7 @@ where
     items
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn decode_int_array_u32_elems(base: usize, dst_in: usize, rem_in: u64, m_minus: u64) {
     var dst = dst_in;
     var rem = rem_in;
@@ -1445,7 +1446,7 @@ unsafe fn decode_int_array_u32_elems(base: usize, dst_in: usize, rem_in: u64, m_
     }
 }
 
-^attrs.compilation.cold
+^cold
 unsafe fn decode_int_array_u64_elems(base: usize, dst_in: usize, rem_in: u64, m_minus: u64) {
     var dst = dst_in;
     var rem = rem_in;

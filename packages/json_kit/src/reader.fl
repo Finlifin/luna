@@ -1,3 +1,4 @@
+use attrs.compilation.{cold, inline_always}
 use errors.{JsonErr, json_err_to_deserialize_err, num_err_to_deserialize_err}
 use fast_num.{parse_f32_raw, parse_f64_fast_inline, parse_f64_raw, parse_i64_fast_inline, parse_int_raw, parse_u64_fast_inline, str_raw_addr}
 use luts.{HEX_VAL_LUT, UNESC_CHAR_LUT}
@@ -146,7 +147,7 @@ pub struct JsonRawReader {
 
 derive Clone, Copy for JsonRawReader;
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn parse_hex4_fast(p: usize, end: usize) -> u32 {
     return 0xFFFFFFFFu32 while end.wrapping_sub(p) < 4usize;
     let lut = builtin.mem.ptr_addr(HEX_VAL_LUT.ref);
@@ -158,7 +159,7 @@ unsafe fn parse_hex4_fast(p: usize, end: usize) -> u32 {
     d0.as(u32).wrapping_shl(12u32).wrapping_add(d1.as(u32).wrapping_shl(8u32)).wrapping_add(d2.as(u32).wrapping_shl(4u32)).wrapping_add(d3.as(u32))
 }
 
-^attrs.compilation.cold
+^cold
 unsafe fn skip_ws_ptr_slow(p_in: usize, e: usize) -> usize {
     var cur = p_in;
     while e.wrapping_sub(cur) >= 8usize {
@@ -181,14 +182,14 @@ unsafe fn skip_ws_ptr_slow(p_in: usize, e: usize) -> usize {
     cur
 }
 
-^attrs.compilation.cold
+^cold
 unsafe fn skip_ws_ptr_rare(p: usize, e: usize) -> usize {
     let b0 = builtin.mem.raw_read<u8>(p);
     return skip_ws_ptr_slow(p.wrapping_add(1usize), e) while b0 == 13u8 or b0 == 9u8;
     p
 }
 
-^attrs.compilation.inline_always
+^inline_always
 pub unsafe fn skip_ws_ptr(p_in: usize, e: usize) -> usize {
     var p = p_in;
     return p while p >= e;
@@ -230,7 +231,7 @@ pub unsafe fn skip_ws_ptr(p_in: usize, e: usize) -> usize {
     skip_ws_ptr_slow(p, e)
 }
 
-^attrs.compilation.cold
+^cold
 unsafe fn scan_string_clean_end_short(start: usize, e: usize) -> usize {
     var cur = start;
     if e.wrapping_sub(cur) >= 32usize {
@@ -346,7 +347,7 @@ unsafe fn skip_number_raw(start: usize, end: usize) -> !DeserializeErr usize {
     p
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn write_utf8_cp_unchecked(dst: usize, cp: u32) -> usize {
     if cp <= 0x7Fu32 {
         builtin.mem.raw_write<u8>(dst, cp'bitvec[0..8].as(u8));
@@ -397,7 +398,7 @@ unsafe fn decode_unicode_escape_at(esc_p: usize, e: usize, dst: usize, out_writt
     next_abs
 }
 
-^attrs.compilation.cold
+^cold
 fn read_string_escaped_tail(
     reader: *JsonRawReader,
     buf: *Vec<u8, .A = A, .allocator = alloc>,
@@ -539,7 +540,7 @@ where
     error DeserializeErr.UnexpectedEof
 }
 
-^attrs.compilation.inline_always
+^inline_always
 unsafe fn unescape_chunk_64(p: usize, e: usize, base: usize, out_len_ref: *usize, unesc_lut: usize, done_pos_ref: *usize) -> !DeserializeErr usize {
     var out_len = out_len_ref.*;
     var m64 = simd.bytes.find_json_escape_mask_64(p);
@@ -695,7 +696,7 @@ where
     unsafe { String<.A = A, .allocator = alloc>.from_utf8_unchecked(buf) }
 }
 
-^attrs.compilation.inline_always
+^inline_always
 fn cttz_usize(m: u64) -> usize {
     inline if simd.x86.has_bmi1() { unsafe { simd.x86.tzcnt64(m) }'bitvec[0..32].as(u32).as(usize) } else { m.trailing_zeros().as(usize) }
 }
@@ -720,36 +721,36 @@ impl JsonRawReader {
         JsonRawReader { base: base, pos: base, end: base.wrapping_add(len), batch_dst: 0usize, batch_limit: 0usize, batch_written: 0usize }
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn set_batch(*self, dst: usize, limit: usize) {
         self.batch_dst.* = dst;
         self.batch_limit.* = limit;
         self.batch_written.* = 0usize;
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn clear_batch(*self) {
         self.batch_dst.* = 0usize;
         self.batch_limit.* = 0usize;
         self.batch_written.* = 0usize;
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn batch_dst(*self) -> usize {
         self.batch_dst.*
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn batch_limit(*self) -> usize {
         self.batch_limit.*
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn set_batch_written(*self, written: usize) {
         self.batch_written.* = written;
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn take_batch_written(*self) -> usize {
         let w = self.batch_written.*;
         self.batch_written.* = 0usize;
@@ -757,42 +758,42 @@ impl JsonRawReader {
         w
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn position(*self) -> usize {
         self.pos.*
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn set_position(*self, pos: usize) {
         self.pos.* = pos;
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn end_addr(*self) -> usize {
         self.end.*
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn base_addr(*self) -> usize {
         self.base.*
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn remaining_len(*self) -> usize {
         self.end.*.wrapping_sub(self.pos.*)
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn skip_ws(*self) {
         self.pos.* = unsafe { skip_ws_ptr(self.pos.*, self.end.*) }
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     fn advance(*self, n: usize) {
         self.pos.* = self.pos.*.wrapping_add(n);
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     fn skip_ws_cursor(*self) -> Tuple<*u8, usize> {
         let e = self.end.*;
         let p = unsafe { skip_ws_ptr(self.pos.*, e) }
@@ -806,7 +807,7 @@ impl JsonRawReader {
         p.*
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     fn expect_byte_ws(*self, expected: u8, type_mismatch: bool) -> !DeserializeErr void {
         let (p, rem) = self.skip_ws_cursor();
         return error DeserializeErr.UnexpectedEof while rem == 0;
@@ -817,32 +818,32 @@ impl JsonRawReader {
         if type_mismatch { error DeserializeErr.TypeMismatch } else { error DeserializeErr.SyntaxError }
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn expect_lbrace(*self) -> !DeserializeErr void {
         self.expect_byte_ws(123, true)
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn expect_rbrace(*self) -> !DeserializeErr void {
         self.expect_byte_ws(125, false)
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn expect_lbracket(*self) -> !DeserializeErr void {
         self.expect_byte_ws(91, true)
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn expect_rbracket(*self) -> !DeserializeErr void {
         self.expect_byte_ws(93, false)
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn expect_colon(*self) -> !DeserializeErr void {
         self.expect_byte_ws(58, false)
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn expect_comma(*self) -> !DeserializeErr void {
         self.expect_byte_ws(44, false)
     }
@@ -853,7 +854,7 @@ impl JsonRawReader {
         return error DeserializeErr.TrailingData while rem != 0;
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn try_consume_null(*self) -> bool {
         let (p, rem) = self.skip_ws_cursor();
         if rem >= 4 and unsafe { p.read_padding<u32>(0, .aligned = false) } == 0x6C6C756E {
@@ -946,7 +947,7 @@ impl JsonRawReader {
         Finds the address of the first byte `< 0x20`, `'"'`, or `'\\'` in `[start..end)`
         (or returns `end` if none).
     -}
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub unsafe fn scan_string_clean_end(start: usize, e: usize) -> usize {
         let rem = e.wrapping_sub(start);
         if rem >= 64 {
@@ -974,7 +975,7 @@ impl JsonRawReader {
         hit.wrapping_add(1)
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     fn scan_string_open(*self, type_mismatch: bool) -> !DeserializeErr Tuple<usize, usize, usize, u8> {
         let (p0, rem) = self.skip_ws_cursor();
         return error DeserializeErr.UnexpectedEof while rem == 0;
@@ -1053,7 +1054,7 @@ impl JsonRawReader {
         RawKeySpan.new(start, after_quote.wrapping_sub(1).wrapping_sub(start), true)
     }
 
-    ^attrs.compilation.cold
+    ^cold
     fn key_equals_escaped_slow(key: RawKeySpan, expected: str) -> !DeserializeErr bool {
         let raw_slice = unsafe { Slice<u8>.from_raw_parts(key.start, key.len) }
         var s_copy = raw_slice;
@@ -1076,7 +1077,7 @@ impl JsonRawReader {
         (which already points at `'"'`). Keeps `(p, e)` in registers and leaves
         `self.pos.*` pointing directly at the first byte of the field value!
     -}
-    ^attrs.compilation.inline_always
+    ^inline_always
     unsafe fn read_key_colon_at(*self, p0: usize, e: usize) -> !DeserializeErr RawKeySpan {
         let start = p0.wrapping_add(1);
         let hit = JsonRawReader.scan_string_clean_end(start, e);
@@ -1116,7 +1117,7 @@ impl JsonRawReader {
         self.first_object_key_after_lbrace()
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     unsafe fn try_scan_key_colon_fast(p0: usize, e: usize, out_start: *usize, out_len: *usize) -> usize {
         return 0 while e.wrapping_sub(p0) < 18;
         let start = p0.wrapping_add(1);
@@ -1148,7 +1149,7 @@ impl JsonRawReader {
         p
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     fn try_object_key_fast_impl(*self, comptime expect_comma: bool, out_start: *usize, out_len: *usize) -> i32 {
         let e = self.end.*;
         var p = unsafe { skip_ws_ptr(self.pos.*, e) }
@@ -1171,17 +1172,17 @@ impl JsonRawReader {
         1
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn try_first_object_key_fast(*self, out_start: *usize, out_len: *usize) -> i32 {
         self.try_object_key_fast_impl(false, out_start, out_len)
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     pub fn try_next_object_key_fast(*self, out_start: *usize, out_len: *usize) -> i32 {
         self.try_object_key_fast_impl(true, out_start, out_len)
     }
 
-    ^attrs.compilation.inline_always
+    ^inline_always
     fn object_key_impl(*self, expect_comma: bool) -> !DeserializeErr ?RawKeySpan {
         let (p, rem) = self.skip_ws_cursor();
         return error DeserializeErr.UnexpectedEof while rem == 0;

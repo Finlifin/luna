@@ -1,3 +1,5 @@
+use attrs.compilation.inline_always;
+
 {-
     SWAR (SIMD Within A Register) 64-bit byte-lane helpers and comptime
     little-endian word packers for zero-allocation literal prefix matching.
@@ -6,13 +8,13 @@ const ONES_64: u64 = 0x0101010101010101;
 const HIGHS_64: u64 = 0x8080808080808080;
 
 {- Broadcasts a single byte `b` across all 8 lanes of a `u64`. -}
-^attrs.compilation.inline_always
+^inline_always
 pub pure fn splat_u8_u64(b: u8) -> u64 {
     b.as(u64).wrapping_mul(ONES_64)
 }
 
 {- Returns high bit set in every byte lane of `w` that equals `0x00`. -}
-^attrs.compilation.inline_always
+^inline_always
 pub pure fn has_zero_byte(w: u64) -> u64 {
     let sub = w.wrapping_sub(ONES_64)'bitvec;
     let inv = not w'bitvec;
@@ -20,13 +22,13 @@ pub pure fn has_zero_byte(w: u64) -> u64 {
 }
 
 {- Returns high bit set in every byte lane of `w` that equals `needle`. -}
-^attrs.compilation.inline_always
+^inline_always
 pub pure fn has_byte(w: u64, needle: u8) -> u64 {
     has_zero_byte(builtin.math.bit_xor(w, splat_u8_u64(needle)))
 }
 
 {- Returns high bit set in every ASCII byte lane (`< 0x80`) of `w` that is `< limit` (where `limit <= 0x80`). -}
-^attrs.compilation.inline_always
+^inline_always
 pub pure fn has_byte_lt(w: u64, limit: u8) -> u64 {
     let sub = w.wrapping_sub(splat_u8_u64(limit))'bitvec;
     let inv = not w'bitvec;
@@ -38,7 +40,7 @@ pub pure fn has_byte_lt(w: u64, limit: u8) -> u64 {
     UTF-8 bytes >= 0x80 are untouched. When nonzero, `trailing_zeros() >> 3` is
     the exact index of the first lane needing escape.
 -}
-^attrs.compilation.inline_always
+^inline_always
 pub pure fn json_escape_mask(w: u64) -> u64 {
     (has_byte_lt(w, 0x20)'bitvec or has_byte(w, 0x22)'bitvec or has_byte(w, 0x5C)'bitvec).as(u64)
 }
