@@ -131,7 +131,6 @@ pub use builtin.{
     splice_auto,
     staging,
     str,
-    text,
     u128,
     u16,
     u32,
@@ -148,14 +147,15 @@ use fmt_impl.parse;
 use fs_impl.{file, metadata as fs_metadata};
 use hash_impl.{rapid as hash_rapid, sip};
 use io_impl.{buffered, errors, reader, scan as io_scan, vectored as io_vectored, writer}
-use mem_impl.{allocator, arena, boxed, layout, page, pool, scratch, slab}
+use mem_impl.{allocator, arena, boxed, cursor, layout, page, pool, scratch, slab}
 use net_impl.{addr as net_addr, socket as net_socket}
 use path_impl.path as path_mod;
 use platform.{linux as linux_impl, linux_net as linux_net_impl, unix as unix_impl}
 use process_impl.process as process_mod;
 use runtime_impl.{continuation as runtime_cont, stack_pool as runtime_pool, task as runtime_task}
-use string_impl.string as string_mod;
+use string_impl.{cow as string_cow, string as string_mod};
 use sync_impl.{atomics as sync_atomics, channel as sync_channel_impl, locks as sync_locks, marker as sync_marker, thread as sync_thread}
+use text_impl.encoding as text_encoding;
 use time_impl.{duration, errors as time_errors, instant as time_instant, system_time as time_system};
 
 pub mod asm {
@@ -487,6 +487,7 @@ pub mod mem {
     };
     pub use arena.{ArenaAllocator, ArenaMark, FixedBufferAllocator, FixedBufferMark}
     pub use boxed.Box;
+    pub use cursor.CursorAllocator;
     pub use page.{
         OS_PAGE_SIZE,
         PageAllocator,
@@ -561,7 +562,66 @@ pub mod hash {
 }
 
 pub mod string {
+    pub use string_cow.CowStr;
     pub use string_mod.{String, Utf8Err}
+}
+
+pub mod text {
+    pub use builtin.text.{
+        BytesIter,
+        CharIndicesIter,
+        CharsIter,
+        EncodeUtf16Err,
+        EncodeUtf8Err,
+        EscapeDebugIter,
+        EscapeDefaultIter,
+        EscapeUnicodeIter,
+        FromStr,
+        LinesIter,
+        MatchIndicesIter,
+        MatchesIter,
+        ParseBoolErr,
+        ParseCharErr,
+        ParseFloatErr,
+        ParseIntErr,
+        RMatchIndicesIter,
+        RMatchesIter,
+        RSplitIter,
+        RSplitNIter,
+        RSplitTerminatorIter,
+        SplitAsciiWhitespaceIter,
+        SplitInclusiveIter,
+        SplitIter,
+        SplitNIter,
+        SplitTerminatorIter,
+        SplitWhitespaceIter,
+        TextBytes,
+        ToLowercaseIter,
+        ToUppercaseIter,
+        Utf8Err,
+        decode_utf8_char,
+        decode_utf8_char_back,
+        from_utf8,
+        from_utf8_unchecked,
+        is_ascii_whitespace_byte,
+        is_unicode_whitespace,
+        parse_bf16,
+        parse_bool,
+        parse_char,
+        parse_f16,
+        parse_f32,
+        parse_f64,
+        parse_i128_radix,
+        parse_u128_radix,
+        validate_utf8,
+    };
+    pub use text_encoding.{
+        decode_hex4_digit,
+        decode_utf16_surrogate_pair,
+        encode_utf8_raw,
+        parse_hex4_bytes,
+        push_utf8_codepoint,
+    };
 }
 
 pub mod fmt {

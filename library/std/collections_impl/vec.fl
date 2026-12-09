@@ -1050,6 +1050,17 @@ where
     fn write_str(*self, text: str) -> !AllocErr void {
         self.extend_from_str(text)
     }
+
+    ^attrs.experimental
+    unsafe fn spare_capacity_ptr(*self, min_bytes: usize) -> !AllocErr ?*u8 {
+        self.reserve(min_bytes)!;
+        builtin.mem.raw_ptr<u8>(self.as_addr().wrapping_add(self.len()))
+    }
+
+    ^attrs.experimental
+    unsafe fn advance_spare(*self, written: usize) -> void {
+        self.set_len(self.len().wrapping_add(written));
+    }
 }
 
 impl Debug for Vec<T, .A = A, .allocator = alloc>
