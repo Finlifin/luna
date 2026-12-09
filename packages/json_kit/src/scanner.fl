@@ -1,5 +1,4 @@
 use errors.JsonErr;
-use fast_num.str_raw_addr;
 use luts.SCAN_CLASS_LUT;
 use simd;
 use std.prelude.*;
@@ -106,7 +105,7 @@ pub pure fn decode_hex4_digit(b: u8) -> ?u32 {
 pub struct JsonScanner {
     input: str,
     raw_bytes: ?Slice<u8>,
-    base_addr: usize,
+    base: *u8,
     pos: usize,
     len: usize,
 }
@@ -145,9 +144,8 @@ fn structural_kind_from_cls(cls: u8) -> JsonTokenKind {
     }
 }
 
-unsafe fn parse_hex4_scanner(p: usize, end: usize) -> !JsonErr u32 {
-    return error JsonErr.InvalidEscape while end.wrapping_sub(p) < 4;
-    let bp = builtin.mem.raw_ptr<u8>(p);
+unsafe fn parse_hex4_scanner(bp: *u8, rem: usize) -> !JsonErr u32 {
+    return error JsonErr.InvalidEscape while rem < 4;
     let d0? = decode_hex4_digit(bp.*) else { return error JsonErr.InvalidEscape; }
     let d1? = decode_hex4_digit(bp.padding_add(1).*) else { return error JsonErr.InvalidEscape; }
     let d2? = decode_hex4_digit(bp.padding_add(2).*) else { return error JsonErr.InvalidEscape; }
@@ -155,13 +153,13 @@ unsafe fn parse_hex4_scanner(p: usize, end: usize) -> !JsonErr u32 {
     d0.wrapping_shl(12).wrapping_add(d1.wrapping_shl(8)).wrapping_add(d2.wrapping_shl(4)).wrapping_add(d3)
 }
 
-unsafe fn validate_unicode_escape_scanner(u_pos: usize, end: usize) -> !JsonErr usize {
-    let u1 = parse_hex4_scanner(u_pos.wrapping_add(1), end)!;
-    var next = u_pos.wrapping_add(5);
+unsafe fn validate_unicode_escape_scanner(base: *u8, u_off: usize, len: usize) -> !JsonErr usize {
+    let u1 = parse_hex4_scanner(base.padding_add(u_off.wrapping_add(1)), len.wrapping_sub(u_off.wrapping_add(1)))!;
+    var next = u_off.wrapping_add(5);
     if u1 >= 0xD800 and u1 <= 0xDBFF {
-        let np = builtin.mem.raw_ptr<u8>(next);
-        return error JsonErr.InvalidSurrogate while end.wrapping_sub(next) < 6 or np.* != 92 or np.padding_add(1).* != 117;
-        let u2 = parse_hex4_scanner(next.wrapping_add(2), end)!;
+        let np = base.padding_add(next);
+        return error JsonErr.InvalidSurrogate while len.wrapping_sub(next) < 6 or np.* != 92 or np.padding_add(1).* != 117;
+        let u2 = parse_hex4_scanner(np.padding_add(2), len.wrapping_sub(next.wrapping_add(2)))!;
         return error JsonErr.InvalidSurrogate while u2 < 0xDC00 or u2 > 0xDFFF;
         next = next.wrapping_add(6);
     } else if u1 >= 0xDC00 and u1 <= 0xDFFF {
@@ -170,48 +168,47 @@ unsafe fn validate_unicode_escape_scanner(u_pos: usize, end: usize) -> !JsonErr 
     next
 }
 
-unsafe fn scan_string_end_simd(base: usize, start: usize, len: usize) -> !JsonErr usize {
-    var cur = base.wrapping_add(start);
-    let end = base.wrapping_add(len);
+unsafe fn scan_string_end_simd(base: *u8, start: usize, len: usize) -> !JsonErr usize {
+    var cur = start;
     while true {
-        while cur.wrapping_add(8) <= end {
-            let m = swar_escape_mask(builtin.mem.raw_ptr<u8>(cur).read_padding<u64>(0, .aligned = false));
+        while cur.wrapping_add(8) <= len {
+            let m = swar_escape_mask(base.padding_add(cur).read_padding<u64>(0, .aligned = false));
             if m != 0 {
                 cur = cur.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3));
-                let b = builtin.mem.raw_ptr<u8>(cur).*;
-                return cur.wrapping_sub(base) while b == 34;
+                let b = base.padding_add(cur).*;
+                return cur while b == 34;
                 return error JsonErr.ControlCharInString while b < 32;
 
                 -- Inline escape validation (`b == '\\'`)
                 cur = cur.wrapping_add(1);
-                return error JsonErr.UnexpectedEof while cur >= end;
-                let esc = builtin.mem.raw_ptr<u8>(cur).*;
+                return error JsonErr.UnexpectedEof while cur >= len;
+                let esc = base.padding_add(cur).*;
                 if esc == 34 or esc == 92 or esc == 110 or esc == 116 or esc == 114 or esc == 47 or esc == 98 or esc == 102 {
                     cur = cur.wrapping_add(1);
                     continue;
                 }
                 if esc == 117 {
-                    cur = validate_unicode_escape_scanner(cur, end)!;
+                    cur = validate_unicode_escape_scanner(base, cur, len)!;
                     continue;
                 }
                 return error JsonErr.InvalidEscape;
             }
             cur = cur.wrapping_add(8);
         }
-        while cur < end {
-            let b = builtin.mem.raw_ptr<u8>(cur).*;
-            return cur.wrapping_sub(base) while b == 34;
+        while cur < len {
+            let b = base.padding_add(cur).*;
+            return cur while b == 34;
             return error JsonErr.ControlCharInString while b < 32;
             if b == 92 {
                 cur = cur.wrapping_add(1);
-                return error JsonErr.UnexpectedEof while cur >= end;
-                let esc = builtin.mem.raw_ptr<u8>(cur).*;
+                return error JsonErr.UnexpectedEof while cur >= len;
+                let esc = base.padding_add(cur).*;
                 if esc == 34 or esc == 92 or esc == 110 or esc == 116 or esc == 114 or esc == 47 or esc == 98 or esc == 102 {
                     cur = cur.wrapping_add(1);
                     continue;
                 }
                 if esc == 117 {
-                    cur = validate_unicode_escape_scanner(cur, end)!;
+                    cur = validate_unicode_escape_scanner(base, cur, len)!;
                     continue;
                 }
                 return error JsonErr.InvalidEscape;
@@ -223,58 +220,57 @@ unsafe fn scan_string_end_simd(base: usize, start: usize, len: usize) -> !JsonEr
     error JsonErr.UnexpectedEof
 }
 
-unsafe fn scan_number_end_raw(base: usize, start: usize, len: usize) -> !JsonErr usize {
-    var cur = base.wrapping_add(start);
-    let end = base.wrapping_add(len);
-    if cur < end and builtin.mem.raw_ptr<u8>(cur).* == 45 {
+unsafe fn scan_number_end_raw(base: *u8, start: usize, len: usize) -> !JsonErr usize {
+    var cur = start;
+    if cur < len and base.padding_add(cur).* == 45 {
         cur = cur.wrapping_add(1);
     }
-    return error JsonErr.InvalidNumber while cur >= end;
-    let first = builtin.mem.raw_ptr<u8>(cur).*;
+    return error JsonErr.InvalidNumber while cur >= len;
+    let first = base.padding_add(cur).*;
     if first == 48 {
         cur = cur.wrapping_add(1);
-        return error JsonErr.InvalidNumber while cur < end and builtin.mem.raw_ptr<u8>(cur).*.wrapping_sub(48) <= 9;
+        return error JsonErr.InvalidNumber while cur < len and base.padding_add(cur).*.wrapping_sub(48) <= 9;
     } else if first.wrapping_sub(49) <= 8 {
         cur = cur.wrapping_add(1);
-        while cur < end and builtin.mem.raw_ptr<u8>(cur).*.wrapping_sub(48) <= 9 {
+        while cur < len and base.padding_add(cur).*.wrapping_sub(48) <= 9 {
             cur = cur.wrapping_add(1);
         }
     } else {
         return error JsonErr.InvalidNumber;
     }
 
-    if cur < end and builtin.mem.raw_ptr<u8>(cur).* == 46 {
+    if cur < len and base.padding_add(cur).* == 46 {
         cur = cur.wrapping_add(1);
-        return error JsonErr.InvalidNumber while cur >= end or builtin.mem.raw_ptr<u8>(cur).*.wrapping_sub(48) > 9;
+        return error JsonErr.InvalidNumber while cur >= len or base.padding_add(cur).*.wrapping_sub(48) > 9;
         cur = cur.wrapping_add(1);
-        while cur < end and builtin.mem.raw_ptr<u8>(cur).*.wrapping_sub(48) <= 9 {
+        while cur < len and base.padding_add(cur).*.wrapping_sub(48) <= 9 {
             cur = cur.wrapping_add(1);
         }
     }
 
-    if cur < end {
-        let eb = builtin.mem.raw_ptr<u8>(cur).*;
+    if cur < len {
+        let eb = base.padding_add(cur).*;
         if eb == 101 or eb == 69 {
             cur = cur.wrapping_add(1);
-            if cur < end {
-                let sb = builtin.mem.raw_ptr<u8>(cur).*;
+            if cur < len {
+                let sb = base.padding_add(cur).*;
                 if sb == 43 or sb == 45 {
                     cur = cur.wrapping_add(1);
                 }
             }
-            return error JsonErr.InvalidNumber while cur >= end or builtin.mem.raw_ptr<u8>(cur).*.wrapping_sub(48) > 9;
+            return error JsonErr.InvalidNumber while cur >= len or base.padding_add(cur).*.wrapping_sub(48) > 9;
             cur = cur.wrapping_add(1);
-            while cur < end and builtin.mem.raw_ptr<u8>(cur).*.wrapping_sub(48) <= 9 {
+            while cur < len and base.padding_add(cur).*.wrapping_sub(48) <= 9 {
                 cur = cur.wrapping_add(1);
             }
         }
     }
-    cur.wrapping_sub(base)
+    cur
 }
 
 impl JsonScanner {
     pub fn new(input: str) -> &input Self {
-        JsonScanner { input: input, raw_bytes: null, base_addr: str_raw_addr(input), pos: 0usize, len: input.len() }
+        JsonScanner { input: input, raw_bytes: null, base: input.ptr(), pos: 0, len: input.len() }
     }
 
     pub fn from_bytes(bytes: *Slice<u8>) -> &(bytes, bytes.*) !JsonErr Self {
@@ -282,7 +278,7 @@ impl JsonScanner {
             s! => s,
             error _ => return error JsonErr.InvalidUtf8,
         }
-        JsonScanner { input: text, raw_bytes: bytes.*, base_addr: bytes.as_addr(), pos: 0usize, len: bytes.len() }
+        JsonScanner { input: text, raw_bytes: bytes.*, base: bytes.ptr(), pos: 0, len: bytes.len() }
     }
 
     pub spec fn source(*self) -> MemoryView {
@@ -297,7 +293,11 @@ impl JsonScanner {
     }
 
     pub fn base_addr(*self) -> usize {
-        self.base_addr.*
+        unsafe { self.base.*.addr() }
+    }
+
+    pub fn base_ptr(*self) -> &self.source() *u8 {
+        self.base.*
     }
 
     pub fn total_len(*self) -> usize {
@@ -330,17 +330,16 @@ impl JsonScanner {
         self.len.*.wrapping_sub(self.pos.*).as(u64)
     }
 
-    fn skip_ws_slow(*self, base: usize, p: usize, len: usize) -> usize {
+    fn skip_ws_slow(*self, base: *u8, p: usize, len: usize) -> usize {
         var cur = p.wrapping_add(1);
         let lim = if len.wrapping_sub(cur) > 16 { cur.wrapping_add(16) } else { len }
-        let bp = unsafe { builtin.mem.raw_ptr<u8>(base) }
         while cur < lim {
-            let b = unsafe { bp.padding_add(cur).* }
+            let b = unsafe { base.padding_add(cur).* }
             return cur while b > 32 or (b != 32 and b != 10 and b != 13 and b != 9);
             cur = cur.wrapping_add(1);
         }
         if cur < len {
-            cur = unsafe { simd.bytes.skip_json_ws(base, cur, len) }
+            cur = unsafe { simd.bytes.skip_json_ws(base.addr(), cur, len) }
         }
         cur
     }
@@ -349,8 +348,8 @@ impl JsonScanner {
         let p = self.pos.*;
         let len = self.len.*;
         if p < len {
-            let base = self.base_addr.*;
-            let b = unsafe { builtin.mem.raw_ptr<u8>(base.wrapping_add(p)).* }
+            let base = self.base.*;
+            let b = unsafe { base.padding_add(p).* }
             return while b > 32;
             if b == 32 or b == 10 or b == 13 or b == 9 {
                 self.pos.* = self.skip_ws_slow(base, p, len);
@@ -361,12 +360,11 @@ impl JsonScanner {
     pub fn peek_byte(*self) -> ?u8 {
         let p = self.pos.*;
         return null while p >= self.len.*;
-        unsafe { builtin.mem.raw_ptr<u8>(self.base_addr.*.wrapping_add(p)).* }
+        unsafe { self.base.*.padding_add(p).* }
     }
 
     pub fn next_token_span(*self) -> !JsonErr JsonTokenSpan {
-        let base = self.base_addr.*;
-        let bp = unsafe { builtin.mem.raw_ptr<u8>(base) }
+        let bp = self.base.*;
         let len = self.len.*;
         var p = self.pos.*;
         return JsonTokenSpan.new(JsonTokenKind.eof, p.as(u64), 0) while p >= len;
@@ -375,7 +373,7 @@ impl JsonScanner {
         -- Fast zero-LUT-latency checks for the 3 hottest JSON tokens (72% of tokens!)
         if b == 34 {
             let content_start = p.wrapping_add(1);
-            let close = unsafe { scan_string_end_simd(base, content_start, len) }!;
+            let close = unsafe { scan_string_end_simd(bp, content_start, len) }!;
             self.pos.* = close.wrapping_add(1);
             return JsonTokenSpan.new(JsonTokenKind.string_raw, content_start.as(u64), close.wrapping_sub(content_start).as(u64));
         }
@@ -390,7 +388,7 @@ impl JsonScanner {
         let lut = unsafe { SCAN_CLASS_LUT.as_ptr().cast_ptr(u8) }
         var cls = unsafe { lut.padding_add(b.as(usize)).* }
         if cls == 9 {
-            p = self.skip_ws_slow(base, p, len);
+            p = self.skip_ws_slow(bp, p, len);
             if p >= len {
                 self.pos.* = p;
                 return JsonTokenSpan.new(JsonTokenKind.eof, p.as(u64), 0);
@@ -404,12 +402,12 @@ impl JsonScanner {
         }
         if cls == 6 {
             let content_start = p.wrapping_add(1);
-            let close = unsafe { scan_string_end_simd(base, content_start, len) }!;
+            let close = unsafe { scan_string_end_simd(bp, content_start, len) }!;
             self.pos.* = close.wrapping_add(1);
             return JsonTokenSpan.new(JsonTokenKind.string_raw, content_start.as(u64), close.wrapping_sub(content_start).as(u64));
         }
         if cls == 7 {
-            let end_p = unsafe { scan_number_end_raw(base, p, len) }!;
+            let end_p = unsafe { scan_number_end_raw(bp, p, len) }!;
             self.pos.* = end_p;
             return JsonTokenSpan.new(JsonTokenKind.number_raw, p.as(u64), end_p.wrapping_sub(p).as(u64));
         }
