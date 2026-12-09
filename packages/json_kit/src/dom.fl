@@ -2468,7 +2468,7 @@ unsafe fn dom_scale_f64_bits(mant: u64, q: i32, neg: bool, pow10_f64_base: usize
         return if neg { 0x8000000000000000u64 } else { 0u64 }
     }
     let bits = eisel_lemire_bits(mant, q, neg);
-    return bits while bits != 0xFFFFFFFFFFFFFFFFu64;
+    return bits while bits != 0x7FF8000000000000u64;
     if mant <= 9007199254740991u64 and q >= -22i32 and q <= 22i32 {
         let fm = u64_to_f64_53(mant);
         let mag = if q == 0i32 {
