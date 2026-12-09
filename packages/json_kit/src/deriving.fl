@@ -794,7 +794,7 @@ where
     }
     let val = T.decode_json_raw(reader, next_depth, max_depth)!;
     unsafe {
-        builtin.mem.write<T>(fptr, val);
+        fptr.write_ptr(val);
     }
     seen_mask.* = builtin.math.bit_or(seen_mask.*, bit);
 }
@@ -808,7 +808,7 @@ where
     return while builtin.math.bit_and(seen_mask.*, bit) != 0u64;
     let def = T.default_when_missing()!;
     unsafe {
-        builtin.mem.write<T>(fptr, def);
+        fptr.write_ptr(def);
     }
     seen_mask.* = builtin.math.bit_or(seen_mask.*, bit);
 }
@@ -949,7 +949,7 @@ where
     return error DeserializeErr.DuplicateField while unsafe { builtin.mem.raw_read<bool>(present_addr.wrapping_add(idx_sz)) }
     let val = T.decode_json_raw(reader, next_depth, max_depth)!;
     unsafe {
-        builtin.mem.write<T>(fptr, val);
+        fptr.write_ptr(val);
         builtin.mem.raw_write<bool>(present_addr.wrapping_add(idx_sz), true);
     }
     true
@@ -963,7 +963,7 @@ where
     return while unsafe { builtin.mem.raw_read<bool>(present_addr.wrapping_add(idx_sz)) }
     let def = T.default_when_missing()!;
     unsafe {
-        builtin.mem.write<T>(fptr, def);
+        fptr.write_ptr(def);
         builtin.mem.raw_write<bool>(present_addr.wrapping_add(idx_sz), true);
     }
 }
@@ -1027,7 +1027,7 @@ where
     requires T :- Default,
 {
     unsafe {
-        builtin.mem.write<T>(out, T.default());
+        out.write_ptr(T.default());
     }
 }
 
@@ -1038,7 +1038,7 @@ where
 {
     let d = T.default_when_missing()!;
     unsafe {
-        builtin.mem.write<T>(out, d);
+        out.write_ptr(d);
     }
 }
 
