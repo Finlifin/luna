@@ -416,6 +416,57 @@ pub unsafe fn write_padding(ptr: *T, byte_offset: usize, value: U, comptime .ali
     }
 }
 
+impl *T where T: Type {
+    ^attrs.compilation.inline_always
+    pub unsafe fn cast_ptr(
+        self,
+        comptime Dst: Type,
+        comptime .align: usize = Type.align_of(Dst),
+    ) -> &self *Dst {
+        let addr = ptr_addr<T>(self);
+        let target_align = align;
+        if target_align > 1 {
+            assumes (addr % target_align) == 0;
+        }
+        raw_ptr<Dst>(addr)
+    }
+
+    ^attrs.compilation.inline_always
+    pub unsafe fn padding_add(self, byte_offset: usize) -> &self *T {
+        padding_add<T>(self, byte_offset)
+    }
+
+    ^attrs.compilation.inline_always
+    pub unsafe fn padding_sub(self, byte_offset: usize) -> &self *T {
+        padding_sub<T>(self, byte_offset)
+    }
+
+    ^attrs.compilation.inline_always
+    pub unsafe fn padding_offset(self, byte_offset: isize) -> &self *T {
+        padding_offset<T>(self, byte_offset)
+    }
+
+    ^attrs.compilation.inline_always
+    pub unsafe fn read_ptr(self, comptime .aligned: bool = true) -> T {
+        read_ptr<T>(self, .aligned = aligned)
+    }
+
+    ^attrs.compilation.inline_always
+    pub unsafe fn write_ptr(self, value: T, comptime .aligned: bool = true) {
+        write_ptr<T>(self, value, .aligned = aligned);
+    }
+
+    ^attrs.compilation.inline_always
+    pub unsafe fn read_padding(self, byte_offset: usize, comptime .aligned: bool = true) -> U where U: Type {
+        read_padding<T, U>(self, byte_offset, .aligned = aligned)
+    }
+
+    ^attrs.compilation.inline_always
+    pub unsafe fn write_padding(self, byte_offset: usize, value: U, comptime .aligned: bool = true) where U: Type {
+        write_padding<T, U>(self, byte_offset, value, .aligned = aligned);
+    }
+}
+
 comptime fn check_transmute_size(src: Type, dst: Type) -> bool {
     if Type.size_of(src) != Type.size_of(dst) {
         compile_error("transmute requires Src and Dst to have identical byte sizes");
