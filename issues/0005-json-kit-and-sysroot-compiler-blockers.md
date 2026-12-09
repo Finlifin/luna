@@ -155,3 +155,26 @@ Flurry 正式语法仅定义 `inline if expr is do { ... }`，并未设计 `inli
 - 泛型 `impl HandleError` 中调用依赖 `T` 的编译期反射函数应延迟至具体实例化求值；
 - 在 `derive fn` 中多点复用同一 `.use(droper)!` 不应导致静态流验证预算呈指数级膨胀；
 - `inline when` 中形如 `T == u8 or T == u16 or T == u32` 的类型析取条件应支持分支内公共操作（如 `.as(u32)`）的类型检查与窄化。
+
+---
+
+## 9. `impl *T` 中带 `comptime` 参数的方法在具体调用点丢失返回类型 `T` 替换
+
+### 现象
+在 `impl *T where T: Type` 中定义 `pub unsafe fn read_ptr(self, comptime .aligned: bool = true) -> T`，当在 `*u8` 上调用 `bp.read_ptr()` 时，方法体内 `target.Memory.ptr_read'intrinsic(self).as(T)` 已解析为 `u8`，但返回类型仍保留刚性 `T`，报错：
+`[E6001] Error: type mismatch: expected T, found u8`。
+而在方法自身声明 `where U: Type` 的 `read_padding<U>(self, offset, comptime .aligned: bool = true) -> U` 则正常通过。
+
+---
+
+## 10. `let k: ?T = expr!;` 同时组合错误传播与可选提升时触发 `TemporaryEnd` 冲突
+
+### 现象
+在 `JsonRawReader.object_key_impl` 中写：
+```flurry
+let k: ?RawKeySpan = unsafe { self.read_key_colon_at(p, e) }!;
+k
+```
+原生编译准备阶段报错：
+`luna: error: cannot prepare resource-checked native compilation: cleanup site has no unique runtime boundary in object_key_impl (TemporaryEnd, 2 matches)`。
+拆分为 `let k = unsafe { self.read_key_colon_at(p, e) }!; let out: ?RawKeySpan = k; out` 后即可正常通过。
