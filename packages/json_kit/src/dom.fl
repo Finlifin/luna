@@ -792,73 +792,43 @@ unsafe fn emit_root_leaf_raw(node: CompactNode, ctx: *EmitCtx, sink: *JsonRawSin
     EMIT_OK
 }
 
+^attrs.compilation.inline_always
+unsafe fn pack_8digits_u64(v: u64, d100_lut: *u16) -> u64 {
+    let hi4 = v.wrapping_mul(109951163).wrapping_shr(40)'bitvec[0..32].as(u32);
+    let lo4 = v'bitvec[0..32].as(u32).wrapping_sub(hi4.wrapping_mul(10000));
+    let hhi = hi4.wrapping_mul(5243).wrapping_shr(19);
+    let hlo = hi4.wrapping_sub(hhi.wrapping_mul(100));
+    let lhi = lo4.wrapping_mul(5243).wrapping_shr(19);
+    let llo = lo4.wrapping_sub(lhi.wrapping_mul(100));
+    let d0 = d100_lut.read_padding<u16>(hhi.as(usize).wrapping_shl(1));
+    let d1 = d100_lut.read_padding<u16>(hlo.as(usize).wrapping_shl(1));
+    let d2 = d100_lut.read_padding<u16>(lhi.as(usize).wrapping_shl(1));
+    let d3 = d100_lut.read_padding<u16>(llo.as(usize).wrapping_shl(1));
+    (d3'bitvec ++ d2'bitvec ++ d1'bitvec ++ d0'bitvec).as(u64)
+}
+
+^attrs.compilation.inline_always
+unsafe fn write_8digits_trimmed(p: usize, w: u64) -> usize {
+    let diff = (builtin.math.bit_xor(w, 0x3030303030303030)'bitvec or 0x0100000000000000u64'bitvec).as(u64);
+    let lz_bytes: u32 = inline if simd.x86.has_bmi1() {
+        X86.bmi1.tzcnt64'intrinsic(diff).as(u64)'bitvec[0..32].as(u32).wrapping_shr(3)
+    } else {
+        diff.trailing_zeros().wrapping_shr(3)
+    }
+    builtin.mem.raw_ptr<u64>(p).write_ptr(w.wrapping_shr(lz_bytes.wrapping_shl(3)), .aligned = false);
+    p.wrapping_add(8usize.wrapping_sub(lz_bytes.as(usize)))
+}
+
 -- Branchless 9..16-digit u64 emitter (`u >= 10^8`; covers Unix sec/ms timestamps & IDs with zero digit-width branches).
 ^attrs.compilation.inline_never
 unsafe fn emit_u64_large_dom(p_in: usize, u: u64, d100_lut: usize) -> usize {
-    if u < 10000000000000000u64 {
-        -- Exact division by 10^8 for all u < 10^18: floor((u * ceil(2^90 / 10^8)) / 2^90)
-        let hi8 = u.as(u128).wrapping_mul(12379400392853802749u128).wrapping_shr(90u32)'bitvec[0..64].as(u64);
-        let lo8 = u.wrapping_sub(hi8.wrapping_mul(100000000u64));
-
-        -- High 1..8 digits (branchless leading-zero trim)
-        let h_hi4 = hi8.wrapping_mul(109951163u64).wrapping_shr(40u32)'bitvec[0..32].as(u32);
-        let h_lo4 = hi8'bitvec[0..32].as(u32).wrapping_sub(h_hi4.wrapping_mul(10000u32));
-        let h_hhi = h_hi4.wrapping_mul(5243u32).wrapping_shr(19u32);
-        let h_hlo = h_hi4.wrapping_sub(h_hhi.wrapping_mul(100u32));
-        let h_lhi = h_lo4.wrapping_mul(5243u32).wrapping_shr(19u32);
-        let h_llo = h_lo4.wrapping_sub(h_lhi.wrapping_mul(100u32));
-        let hw =
-            builtin
-                .math
-                .bit_or(
-                    builtin
-                        .math
-                        .bit_or(
-                            builtin.mem.raw_read<u16>(d100_lut.wrapping_add(h_hhi.as(usize).wrapping_shl(1u32))).as(u64),
-                            builtin.mem.raw_read<u16>(d100_lut.wrapping_add(h_hlo.as(usize).wrapping_shl(1u32))).as(u64).wrapping_shl(16u32),
-                        ),
-                    builtin
-                        .math
-                        .bit_or(
-                            builtin.mem.raw_read<u16>(d100_lut.wrapping_add(h_lhi.as(usize).wrapping_shl(1u32))).as(u64).wrapping_shl(32u32),
-                            builtin.mem.raw_read<u16>(d100_lut.wrapping_add(h_llo.as(usize).wrapping_shl(1u32))).as(u64).wrapping_shl(48u32),
-                        ),
-                );
-        let hdiff = builtin.math.bit_or(builtin.math.bit_xor(hw, 0x3030303030303030u64), 0x0100000000000000u64);
-        let hlz: u32 = inline if simd.x86.has_bmi1() {
-            X86.bmi1.tzcnt64'intrinsic(hdiff).as(u64)'bitvec[0..32].as(u32).wrapping_shr(3u32)
-        } else {
-            hdiff.trailing_zeros().wrapping_shr(3u32)
-        }
-        builtin.mem.raw_write_unaligned<u64>(p_in, hw.wrapping_shr(hlz.wrapping_shl(3u32)));
-        let p_mid = p_in.wrapping_add(8usize.wrapping_sub(hlz.as(usize)));
-
-        -- Low exact 8 digits (always 8 bytes, zero trim)
-        let l_hi4 = lo8.wrapping_mul(109951163u64).wrapping_shr(40u32)'bitvec[0..32].as(u32);
-        let l_lo4 = lo8'bitvec[0..32].as(u32).wrapping_sub(l_hi4.wrapping_mul(10000u32));
-        let l_hhi = l_hi4.wrapping_mul(5243u32).wrapping_shr(19u32);
-        let l_hlo = l_hi4.wrapping_sub(l_hhi.wrapping_mul(100u32));
-        let l_lhi = l_lo4.wrapping_mul(5243u32).wrapping_shr(19u32);
-        let l_llo = l_lo4.wrapping_sub(l_lhi.wrapping_mul(100u32));
-        let lw =
-            builtin
-                .math
-                .bit_or(
-                    builtin
-                        .math
-                        .bit_or(
-                            builtin.mem.raw_read<u16>(d100_lut.wrapping_add(l_hhi.as(usize).wrapping_shl(1u32))).as(u64),
-                            builtin.mem.raw_read<u16>(d100_lut.wrapping_add(l_hlo.as(usize).wrapping_shl(1u32))).as(u64).wrapping_shl(16u32),
-                        ),
-                    builtin
-                        .math
-                        .bit_or(
-                            builtin.mem.raw_read<u16>(d100_lut.wrapping_add(l_lhi.as(usize).wrapping_shl(1u32))).as(u64).wrapping_shl(32u32),
-                            builtin.mem.raw_read<u16>(d100_lut.wrapping_add(l_llo.as(usize).wrapping_shl(1u32))).as(u64).wrapping_shl(48u32),
-                        ),
-                );
-        builtin.mem.raw_write_unaligned<u64>(p_mid, lw);
-        return p_mid.wrapping_add(8usize);
+    if u < 10000000000000000 {
+        let lut = builtin.mem.raw_ptr<u16>(d100_lut);
+        let hi8 = u.as(u128).wrapping_mul(12379400392853802749).wrapping_shr(90)'bitvec[0..64].as(u64);
+        let lo8 = u.wrapping_sub(hi8.wrapping_mul(100000000));
+        let p_mid = write_8digits_trimmed(p_in, pack_8digits_u64(hi8, lut));
+        builtin.mem.raw_ptr<u64>(p_mid).write_ptr(pack_8digits_u64(lo8, lut), .aligned = false);
+        return p_mid.wrapping_add(8);
     }
     p_in.wrapping_add(write_num_raw(p_in, u))
 }
@@ -866,43 +836,11 @@ unsafe fn emit_u64_large_dom(p_in: usize, u: u64, d100_lut: usize) -> usize {
 -- 100% branchless integer emitter for `-99999999..99999999` (zero sign / `< 10` / `< 100` branches!).
 ^attrs.compilation.inline_always
 unsafe fn emit_int_fast_dom(p_in: usize, payload: u64, d100_lut: usize) -> usize {
-    let neg = payload'bitvec.as(i64) < 0i64;
-    builtin.mem.raw_write<u8>(p_in, 45u8);
-    let p = p_in.wrapping_add(if neg { 1usize } else { 0usize });
+    let neg = payload'bitvec.as(i64) < 0;
+    builtin.mem.raw_ptr<u8>(p_in).write_ptr(45);
+    let p = p_in.wrapping_add(if neg { 1 } else { 0 });
     let u = if neg { 0u64.wrapping_sub(payload) } else { payload }
-    if u < 100000000u64 {
-        let hi4 = u.wrapping_mul(109951163u64).wrapping_shr(40u32)'bitvec[0..32].as(u32);
-        let lo4 = u'bitvec[0..32].as(u32).wrapping_sub(hi4.wrapping_mul(10000u32));
-        let hhi = hi4.wrapping_mul(5243u32).wrapping_shr(19u32);
-        let hlo = hi4.wrapping_sub(hhi.wrapping_mul(100u32));
-        let lhi = lo4.wrapping_mul(5243u32).wrapping_shr(19u32);
-        let llo = lo4.wrapping_sub(lhi.wrapping_mul(100u32));
-        let w =
-            builtin
-                .math
-                .bit_or(
-                    builtin
-                        .math
-                        .bit_or(
-                            builtin.mem.raw_read<u16>(d100_lut.wrapping_add(hhi.as(usize).wrapping_shl(1u32))).as(u64),
-                            builtin.mem.raw_read<u16>(d100_lut.wrapping_add(hlo.as(usize).wrapping_shl(1u32))).as(u64).wrapping_shl(16u32),
-                        ),
-                    builtin
-                        .math
-                        .bit_or(
-                            builtin.mem.raw_read<u16>(d100_lut.wrapping_add(lhi.as(usize).wrapping_shl(1u32))).as(u64).wrapping_shl(32u32),
-                            builtin.mem.raw_read<u16>(d100_lut.wrapping_add(llo.as(usize).wrapping_shl(1u32))).as(u64).wrapping_shl(48u32),
-                        ),
-                );
-        let diff = builtin.math.bit_or(builtin.math.bit_xor(w, 0x3030303030303030u64), 0x0100000000000000u64);
-        let lz_bytes: u32 = inline if simd.x86.has_bmi1() {
-            X86.bmi1.tzcnt64'intrinsic(diff).as(u64)'bitvec[0..32].as(u32).wrapping_shr(3u32)
-        } else {
-            diff.trailing_zeros().wrapping_shr(3u32)
-        }
-        builtin.mem.raw_write_unaligned<u64>(p, w.wrapping_shr(lz_bytes.wrapping_shl(3u32)));
-        return p.wrapping_add(8usize.wrapping_sub(lz_bytes.as(usize)));
-    }
+    return write_8digits_trimmed(p, pack_8digits_u64(u, builtin.mem.raw_ptr<u16>(d100_lut))) while u < 100000000;
     emit_u64_large_dom(p, u, d100_lut)
 }
 
