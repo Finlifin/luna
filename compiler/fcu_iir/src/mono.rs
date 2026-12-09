@@ -270,7 +270,11 @@ impl RuntimeEnvShape {
             let hole_id = i as u32;
             match atom.as_entry() {
                 RuntimeAtomKind::Global(gid) => {
-                    if gid == GlobalRuntimeId(0) {
+                    let is_def = gid == GlobalRuntimeId(0)
+                        || pool
+                            .global_runtime_info(gid)
+                            .is_some_and(|d| d.label == "std.mem.DefaultAllocator.default");
+                    if is_def {
                         eliminates_alloc_err = true;
                         slots.push(RuntimeEnvSlotSpec::default_allocator(hole_id));
                     } else {
@@ -647,7 +651,7 @@ pub fn compute_physical_codegen_key(
     let has_alloc_err =
         !shape.eliminates_alloc_err && error_row_is_non_empty(pool, concrete_error_row);
     let env_abi_kind = shape.physical_abi_kind(pool, has_alloc_err);
-    let error_abi_hash = hash_term_u64(pool, concrete_error_row);
+    let error_abi_hash = hash_term_canonical_u64(fcu, concrete_error_row);
 
     PhysicalCodegenKey {
         decl: key.decl,
@@ -678,6 +682,498 @@ pub fn error_row_is_non_empty(pool: &SemanticPool, error_row: TermId) -> bool {
 }
 
 // ── Deterministic Cross-Thread Structural Hashing & Symbol Mangling ──────────
+
+/// Feed a `DeclId`-renumbering-invariant identifier for `decl` into `hasher`.
+pub fn hash_decl_canonical(fcu: &Fcu, decl: DeclId, hasher: &mut Sha256) {
+    if let Some(path) = fcu.cold_meta.decl_path(decl) {
+        hasher.update_u8(1);
+        hasher.update_str(&path);
+    } else if let Some(m) = fcu.decls.meta(decl) {
+        hasher.update_u8(2);
+        hasher.update(&m.stable_hash.0);
+    } else {
+        hasher.update_u8(0);
+        hasher.update_u32(decl.0);
+    }
+}
+
+/// Feed a `DeclId`-, `ModuleId`-, `SymId`-, and lane-invariant structural encoding of `term`
+/// into `hasher` so cold builds from source and warm builds mounting `.flimg` produce identical
+/// symbol names, `content_hash`es, and `CguCacheKey`s!
+pub fn hash_term_canonical(fcu: &Fcu, term: TermId, hasher: &mut Sha256) {
+    hash_term_canonical_inner(fcu, term, hasher, 0);
+}
+
+fn hash_term_canonical_inner(fcu: &Fcu, term: TermId, hasher: &mut Sha256, depth: u32) {
+    let pool = &fcu.pool;
+    if depth > 24 {
+        hasher.update_u8(0xFE);
+        return;
+    }
+    match pool.view(term) {
+        TermData::Nominal { decl, args } => {
+            hasher.update_u8(10);
+            hash_decl_canonical(fcu, decl, hasher);
+            hasher.update_u32(args.len() as u32);
+            for a in args {
+                hash_term_canonical_inner(fcu, a, hasher, depth + 1);
+            }
+        }
+        TermData::NormalForm { head, args, sort } => {
+            hasher.update_u8(11);
+            hash_decl_canonical(fcu, head, hasher);
+            hasher.update_u8(sort as u8);
+            hasher.update_u32(args.len() as u32);
+            for a in args {
+                hash_term_canonical_inner(fcu, a, hasher, depth + 1);
+            }
+        }
+        TermData::Tuple(items) => {
+            hasher.update_u8(12);
+            hasher.update_u32(items.len() as u32);
+            for it in items {
+                hash_term_canonical_inner(fcu, it, hasher, depth + 1);
+            }
+        }
+        TermData::Pointer(inner) => {
+            hasher.update_u8(13);
+            hash_term_canonical_inner(fcu, inner, hasher, depth + 1);
+        }
+        TermData::Optional(inner) => {
+            hasher.update_u8(14);
+            hash_term_canonical_inner(fcu, inner, hasher, depth + 1);
+        }
+        TermData::Lift(inner) => {
+            hasher.update_u8(15);
+            hash_term_canonical_inner(fcu, inner, hasher, depth + 1);
+        }
+        TermData::ErrorResult { errors, result } => {
+            hasher.update_u8(16);
+            let mut err_hashes: SmallVec<[u64; 4]> = errors
+                .into_iter()
+                .map(|e| hash_term_canonical_u64(fcu, e))
+                .collect();
+            err_hashes.sort_unstable();
+            hasher.update_u32(err_hashes.len() as u32);
+            for eh in err_hashes {
+                hasher.update_u64(eh);
+            }
+            hash_term_canonical_inner(fcu, result, hasher, depth + 1);
+        }
+        TermData::Computation { effects, result } => {
+            hasher.update_u8(17);
+            hasher.update_u32(effects.len() as u32);
+            for e in effects {
+                hash_decl_canonical(fcu, e.decl, hasher);
+                hasher.update_u32(e.args.len() as u32);
+                for a in e.args {
+                    hash_term_canonical_inner(fcu, a, hasher, depth + 1);
+                }
+            }
+            hash_term_canonical_inner(fcu, result, hasher, depth + 1);
+        }
+        TermData::Rigid { decl, sort } => {
+            hasher.update_u8(18);
+            hash_decl_canonical(fcu, decl, hasher);
+            hasher.update_u8(sort as u8);
+        }
+        TermData::ValFunction { decl, args } => {
+            hasher.update_u8(19);
+            hash_decl_canonical(fcu, decl, hasher);
+            hasher.update_u32(args.len() as u32);
+            for a in args {
+                hash_term_canonical_inner(fcu, a, hasher, depth + 1);
+            }
+        }
+        TermData::ValSymbol(s) => {
+            hasher.update_u8(20);
+            hasher.update_str(pool.sym_str(s));
+        }
+        TermData::ValString(s) => {
+            hasher.update_u8(21);
+            hasher.update_str(pool.sym_str(s));
+        }
+        TermData::ValTuple(items) => {
+            hasher.update_u8(22);
+            hasher.update_u32(items.len() as u32);
+            for it in items {
+                hash_term_canonical_inner(fcu, it, hasher, depth + 1);
+            }
+        }
+        TermData::ValNominal {
+            ty,
+            variant,
+            fields,
+        } => {
+            hasher.update_u8(23);
+            hash_term_canonical_inner(fcu, ty, hasher, depth + 1);
+            hasher.update_u32(variant.unwrap_or(u32::MAX));
+            hasher.update_u32(fields.len() as u32);
+            for f in fields {
+                hash_term_canonical_inner(fcu, f, hasher, depth + 1);
+            }
+        }
+        TermData::ValOptional { ty, value } => {
+            hasher.update_u8(25);
+            hash_term_canonical_inner(fcu, ty, hasher, depth + 1);
+            if let Some(v) = value {
+                hasher.update_u8(1);
+                hash_term_canonical_inner(fcu, v, hasher, depth + 1);
+            } else {
+                hasher.update_u8(0);
+            }
+        }
+        TermData::TraitObject { interface, args } => {
+            hasher.update_u8(26);
+            hash_decl_canonical(fcu, interface, hasher);
+            hasher.update_u32(args.len() as u32);
+            for a in args {
+                hash_term_canonical_inner(fcu, a, hasher, depth + 1);
+            }
+        }
+        TermData::Closure {
+            environment,
+            signature,
+        } => {
+            hasher.update_u8(27);
+            hasher.update_u32(environment.len() as u32);
+            for e in environment {
+                hash_term_canonical_inner(fcu, e, hasher, depth + 1);
+            }
+            hash_term_canonical_inner(fcu, signature, hasher, depth + 1);
+        }
+        TermData::Function { params, result, .. } => {
+            hasher.update_u8(28);
+            hasher.update_u32(params.len() as u32);
+            for p in params {
+                hash_term_canonical_inner(fcu, p.ty, hasher, depth + 1);
+            }
+            hash_term_canonical_inner(fcu, result, hasher, depth + 1);
+        }
+        TermData::PureFunction(inner) | TermData::UnsafeFunction(inner) => {
+            hasher.update_u8(29);
+            hash_term_canonical_inner(fcu, inner, hasher, depth + 1);
+        }
+        TermData::ComptimeCall {
+            decl,
+            ty,
+            type_args,
+            args,
+        } => {
+            hasher.update_u8(30);
+            hash_decl_canonical(fcu, decl, hasher);
+            hash_term_canonical_inner(fcu, ty, hasher, depth + 1);
+            hasher.update_u32(type_args.len() as u32);
+            for a in type_args {
+                hash_term_canonical_inner(fcu, a, hasher, depth + 1);
+            }
+            hasher.update_u32(args.len() as u32);
+            for a in args {
+                hash_term_canonical_inner(fcu, a, hasher, depth + 1);
+            }
+        }
+        TermData::RuntimeGlobal(gid) => {
+            hasher.update_u8(31);
+            hash_global_runtime_canonical(fcu, gid, hasher, depth + 1);
+        }
+        TermData::ValListConcat { ty, parts } => {
+            hasher.update_u8(32);
+            hash_term_canonical_inner(fcu, ty, hasher, depth + 1);
+            hasher.update_u32(parts.len() as u32);
+            for p in parts {
+                hash_term_canonical_inner(fcu, p, hasher, depth + 1);
+            }
+        }
+        TermData::Record(fields) => {
+            hasher.update_u8(33);
+            hasher.update_u32(fields.len() as u32);
+            for (s, t) in fields {
+                hasher.update_str(pool.sym_str(s));
+                hash_term_canonical_inner(fcu, t, hasher, depth + 1);
+            }
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            hasher.update_u8(34);
+            hash_term_canonical_inner(fcu, errors, hasher, depth + 1);
+            hash_term_canonical_inner(fcu, result, hasher, depth + 1);
+        }
+        TermData::ContextualClosure { context, signature } => {
+            hasher.update_u8(35);
+            hash_term_canonical_inner(fcu, context, hasher, depth + 1);
+            hash_term_canonical_inner(fcu, signature, hasher, depth + 1);
+        }
+        TermData::ClosureContextValue(items) => {
+            hasher.update_u8(36);
+            hasher.update_u32(items.len() as u32);
+            for it in items {
+                hash_term_canonical_inner(fcu, it, hasher, depth + 1);
+            }
+        }
+        TermData::FieldType { subject, field } => {
+            hasher.update_u8(37);
+            hash_term_canonical_inner(fcu, subject, hasher, depth + 1);
+            hash_term_canonical_inner(fcu, field, hasher, depth + 1);
+        }
+        TermData::VariantFieldType {
+            subject,
+            variant,
+            field,
+        } => {
+            hasher.update_u8(38);
+            hash_term_canonical_inner(fcu, subject, hasher, depth + 1);
+            hash_term_canonical_inner(fcu, variant, hasher, depth + 1);
+            hash_term_canonical_inner(fcu, field, hasher, depth + 1);
+        }
+        TermData::TupleAppend { tuple, element } => {
+            hasher.update_u8(39);
+            hash_term_canonical_inner(fcu, tuple, hasher, depth + 1);
+            hash_term_canonical_inner(fcu, element, hasher, depth + 1);
+        }
+        TermData::AssociatedType {
+            interface,
+            member,
+            subject,
+            args,
+        } => {
+            hasher.update_u8(40);
+            hash_decl_canonical(fcu, interface, hasher);
+            hash_decl_canonical(fcu, member, hasher);
+            hash_term_canonical_inner(fcu, subject, hasher, depth + 1);
+            hasher.update_u32(args.len() as u32);
+            for a in args {
+                hash_term_canonical_inner(fcu, a, hasher, depth + 1);
+            }
+        }
+        TermData::AssociatedValue {
+            interface,
+            member,
+            subject,
+            args,
+        } => {
+            hasher.update_u8(41);
+            hash_decl_canonical(fcu, interface, hasher);
+            hash_decl_canonical(fcu, member, hasher);
+            hash_term_canonical_inner(fcu, subject, hasher, depth + 1);
+            hasher.update_u32(args.len() as u32);
+            for a in args {
+                hash_term_canonical_inner(fcu, a, hasher, depth + 1);
+            }
+        }
+        TermData::AssociatedTypeCall {
+            interface,
+            member,
+            subject,
+            args,
+            call_args,
+        } => {
+            hasher.update_u8(42);
+            hash_decl_canonical(fcu, interface, hasher);
+            hash_decl_canonical(fcu, member, hasher);
+            hash_term_canonical_inner(fcu, subject, hasher, depth + 1);
+            hasher.update_u32(args.len() as u32);
+            for a in args {
+                hash_term_canonical_inner(fcu, a, hasher, depth + 1);
+            }
+            hasher.update_u32(call_args.len() as u32);
+            for a in call_args {
+                hash_term_canonical_inner(fcu, a, hasher, depth + 1);
+            }
+        }
+        TermData::ComptimeFunction(inner) => {
+            hasher.update_u8(43);
+            hash_term_canonical_inner(fcu, inner, hasher, depth + 1);
+        }
+        TermData::ValRecord(fields) => {
+            hasher.update_u8(44);
+            hasher.update_u32(fields.len() as u32);
+            for (s, t) in fields {
+                hasher.update_str(pool.sym_str(s));
+                hash_term_canonical_inner(fcu, t, hasher, depth + 1);
+            }
+        }
+        TermData::ValError { ty, label, value } => {
+            hasher.update_u8(45);
+            hash_term_canonical_inner(fcu, ty, hasher, depth + 1);
+            if let Some(l) = label {
+                hasher.update_u8(1);
+                hash_term_canonical_inner(fcu, l, hasher, depth + 1);
+            } else {
+                hasher.update_u8(0);
+            }
+            hash_term_canonical_inner(fcu, value, hasher, depth + 1);
+        }
+        TermData::ValMethod {
+            interface,
+            member,
+            subject,
+            interface_args,
+            method_args,
+        } => {
+            hasher.update_u8(46);
+            hash_decl_canonical(fcu, interface, hasher);
+            hash_decl_canonical(fcu, member, hasher);
+            hash_term_canonical_inner(fcu, subject, hasher, depth + 1);
+            hasher.update_u32(interface_args.len() as u32);
+            for a in interface_args {
+                hash_term_canonical_inner(fcu, a, hasher, depth + 1);
+            }
+            hasher.update_u32(method_args.len() as u32);
+            for a in method_args {
+                hash_term_canonical_inner(fcu, a, hasher, depth + 1);
+            }
+        }
+        TermData::ValClosureSnapshot { factory, args } => {
+            hasher.update_u8(47);
+            hash_decl_canonical(fcu, factory, hasher);
+            hasher.update_u32(args.len() as u32);
+            for a in args {
+                hash_term_canonical_inner(fcu, a, hasher, depth + 1);
+            }
+        }
+        TermData::NormalFormFunction {
+            inner,
+            collector_index,
+        } => {
+            hasher.update_u8(48);
+            hash_term_canonical_inner(fcu, inner, hasher, depth + 1);
+            hasher.update_u32(collector_index.unwrap_or(u32::MAX));
+        }
+        TermData::CodeExpr { context, result } => {
+            hasher.update_u8(49);
+            hasher.update_u32(context.len() as u32);
+            for (s, t) in context {
+                hasher.update_str(pool.sym_str(s));
+                hash_term_canonical_inner(fcu, t, hasher, depth + 1);
+            }
+            hash_term_canonical_inner(fcu, result, hasher, depth + 1);
+        }
+        TermData::CodePattern { subject, context } => {
+            hasher.update_u8(50);
+            hash_term_canonical_inner(fcu, subject, hasher, depth + 1);
+            hasher.update_u32(context.len() as u32);
+            for (s, t) in context {
+                hasher.update_str(pool.sym_str(s));
+                hash_term_canonical_inner(fcu, t, hasher, depth + 1);
+            }
+        }
+        TermData::RuntimeField { base, field_index } => {
+            hasher.update_u8(51);
+            hash_term_canonical_inner(fcu, base, hasher, depth + 1);
+            hasher.update_u32(field_index);
+        }
+        TermData::TypeCore { holes, body } => {
+            hasher.update_u8(52);
+            hasher.update_u32(holes.len() as u32);
+            for h in holes {
+                hash_term_canonical_inner(fcu, h.ty, hasher, depth + 1);
+            }
+            hash_term_canonical_inner(fcu, body, hasher, depth + 1);
+        }
+        TermData::ValClosure {
+            ty,
+            body_sexpr,
+            captures,
+        } => {
+            hasher.update_u8(53);
+            hash_term_canonical_inner(fcu, ty, hasher, depth + 1);
+            hasher.update_str(pool.sym_str(body_sexpr));
+            hasher.update_u32(captures.len() as u32);
+            for c in captures {
+                hash_term_canonical_inner(fcu, c, hasher, depth + 1);
+            }
+        }
+        _ => {
+            hasher.update_u8(1);
+            hasher.update_u64(pool.stable_hash(term));
+        }
+    }
+}
+
+/// Feed a `GlobalRuntimeId`-numbering-invariant identifier into `hasher`.
+fn hash_global_runtime_canonical(
+    fcu: &Fcu,
+    gid: fcu::GlobalRuntimeId,
+    hasher: &mut Sha256,
+    depth: u32,
+) {
+    if let Some(origin) = fcu.runtime_origins.origin(gid) {
+        match origin {
+            fcu::GlobalRuntimeOrigin::DefaultAllocator => {
+                hasher.update_u8(1);
+                return;
+            }
+            fcu::GlobalRuntimeOrigin::StaticAddr(d) => {
+                hasher.update_u8(2);
+                hash_decl_canonical(fcu, d, hasher);
+                return;
+            }
+            fcu::GlobalRuntimeOrigin::ConstAddr { decl, ty } => {
+                hasher.update_u8(3);
+                hash_decl_canonical(fcu, decl, hasher);
+                hash_term_canonical_inner(fcu, ty, hasher, depth + 1);
+                return;
+            }
+        }
+    }
+    if let Some(desc) = fcu.pool.global_runtime_info(gid) {
+        if desc.label == "std.mem.DefaultAllocator.default" {
+            hasher.update_u8(1);
+        } else {
+            hasher.update_u8(4);
+            hasher.update_str(&desc.label);
+            hash_decl_canonical(fcu, desc.owner, hasher);
+            hasher.update_u32(desc.field_path.len() as u32);
+            for &f in &desc.field_path {
+                hasher.update_u32(f);
+            }
+        }
+    } else {
+        hasher.update_u8(5);
+        hasher.update_u32(gid.0);
+    }
+}
+
+/// Canonical 64-bit structural digest of `term`, invariant to `DeclId`/`SymId`/lane numbering.
+pub fn hash_term_canonical_u64(fcu: &Fcu, term: TermId) -> u64 {
+    let mut h = Sha256::new();
+    hash_term_canonical(fcu, term, &mut h);
+    let d = h.finalize();
+    u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+}
+
+/// Feed a `DeclId`-invariant structural encoding of `env` into `hasher`.
+pub fn hash_runtime_env_canonical(fcu: &Fcu, env: RuntimeEnvId, hasher: &mut Sha256) {
+    if env.is_empty() {
+        hasher.update_u8(0);
+        return;
+    }
+    hasher.update_u8(1);
+    let atoms = fcu.pool.env_atoms(env);
+    hasher.update_u32(atoms.len() as u32);
+    for atom in atoms {
+        match atom.as_entry() {
+            semantic_pool::RuntimeAtomKind::Local { owner, slot } => {
+                hasher.update_u8(1);
+                hash_decl_canonical(fcu, DeclId(owner), hasher);
+                hasher.update_u32(slot);
+            }
+            semantic_pool::RuntimeAtomKind::Global(gid) => {
+                hasher.update_u8(2);
+                hash_global_runtime_canonical(fcu, gid, hasher, 0);
+            }
+            semantic_pool::RuntimeAtomKind::Rigid(d) => {
+                hasher.update_u8(3);
+                hash_decl_canonical(fcu, d, hasher);
+            }
+            _ => {
+                hasher.update_u8(4);
+                hasher.update_u32(atom.kind);
+                hasher.update_u32(atom.payload_a);
+                hasher.update_u32(atom.payload_b);
+            }
+        }
+    }
+}
 
 /// Feed a lane-independent structural encoding of `term` into `hasher`.
 /// Never hashes raw `TermId.0` or lane bits — guarantees identical digests across
@@ -762,19 +1258,23 @@ pub fn mangle_physical_symbol(fcu: &Fcu, pkey: &PhysicalCodegenKey) -> String {
     }
 
     let mut hasher = Sha256::new();
-    hasher.update(b"FLURRY_MANGLE_V1");
+    hasher.update(b"FLURRY_MANGLE_V2");
     hasher.update_str(&raw_name);
     if let Some(meta) = fcu.decls.meta(pkey.decl) {
         hasher.update(&meta.stable_hash.0);
         hasher.update_u32(meta.pkg.0 as u32);
-        hasher.update_u32(meta.module.0);
+        let mut root_mod = meta.module;
+        while let Some(p) = fcu.modules.parent(root_mod) {
+            root_mod = p;
+        }
+        hasher.update_u32(meta.module.0.saturating_sub(root_mod.0));
     } else {
         hasher.update_u32(pkey.decl.0);
     }
     let args = fcu.pool.term_slice(pkey.erased_abi_args);
     hasher.update_u32(args.len() as u32);
     for &arg in &args {
-        hash_term_structural(&fcu.pool, arg, &mut hasher);
+        hash_term_canonical(fcu, arg, &mut hasher);
     }
     match pkey.env_abi_kind {
         EnvAbiKind::Empty => hasher.update_u8(0),
@@ -823,6 +1323,26 @@ impl DropGlueRoot {
     pub const fn new(ty: TermId, env_shape: RuntimeEnvShapeId) -> Self {
         Self { ty, env_shape }
     }
+}
+
+/// Deterministic cross-CGU mangled symbol name for a concrete [`DropGlueRoot`].
+pub fn mangle_drop_glue_symbol(fcu: &Fcu, root: &DropGlueRoot) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"FLURRY_DROP_GLUE_V2");
+    hash_term_canonical(fcu, root.ty, &mut hasher);
+    let shape = resolve_runtime_env_shape(root.env_shape);
+    hasher.update_bool(shape.eliminates_alloc_err);
+    hasher.update_u32(shape.slots.len() as u32);
+    for s in &shape.slots {
+        hasher.update_u32(s.hole_id);
+        hasher.update_u8(s.kind as u8);
+        hash_term_canonical(fcu, s.carrier_ty, &mut hasher);
+        hasher.update_u32(s.base_slot);
+        hasher.update_u32(s.field_index);
+    }
+    let digest = hasher.finalize();
+    let hex = hex_encode(&digest);
+    format!("_FL_drop_glue_{}", &hex[..16])
 }
 
 /// Owning module provenance for a `MonoKey`, used by deterministic CGU partitioning.

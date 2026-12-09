@@ -671,28 +671,15 @@ pub fn eval_reflect_unary<H: ComptimeHost + ?Sized>(
             }),
         },
         ReflectUnaryOp::DefinitionAttributes => {
-            let TermData::Nominal { decl, .. } = host.pool().view(operand) else {
-                return Ok(host.pool().intern_term(
-                    tid,
-                    &TermKey::ValListConcat {
-                        ty: result_ty,
-                        parts: &[],
-                    },
-                ));
-            };
-            let bits = if is_staged_decl(decl) {
-                fcu::DeclAttrBits::empty()
-            } else {
-                host.ensure_decl_attrs(decl).unwrap_or_default()
-            };
-            let val = intern_usize_term(host.pool(), tid, bits.bits());
-            Ok(host.pool().intern_term(
-                tid,
-                &TermKey::ValListConcat {
-                    ty: result_ty,
-                    parts: &[val],
-                },
-            ))
+            if let TermData::Nominal { decl, .. } = host.pool().view(operand) {
+                if !is_staged_decl(decl) {
+                    let _ = host.ensure_nominal_header(decl);
+                    if let Some(obj) = host.decl_attr_object(decl) {
+                        return Ok(obj);
+                    }
+                }
+            }
+            Ok(host.pool().intern_term(tid, &TermKey::ValRecord(&[])))
         }
         ReflectUnaryOp::DeclarationSpan => {
             let span_pair = match host.pool().view(operand) {
@@ -986,7 +973,17 @@ pub fn eval_enum_structure<H: ComptimeHost + ?Sized>(
         EnumStructureQuery::VariantPaths | EnumStructureQuery::GroupPaths => {
             let mut out: SmallVec<[TermId; 8]> = SmallVec::with_capacity(variants.len());
             for v in &variants {
-                out.push(host.pool().intern_term(tid, &TermKey::ValSymbol(v.name)));
+                let sym_t = host.pool().intern_term(tid, &TermKey::ValSymbol(v.name));
+                // Each variant path is a `meta.List<Symbol>` (e.g. `[.SetId]`), so
+                // `enum_variant_paths` returns `meta.List<meta.List<Symbol>>`.
+                let path_list = host.pool().intern_term(
+                    tid,
+                    &TermKey::ValListConcat {
+                        ty: TermId::ANY_TYPE,
+                        parts: &[sym_t],
+                    },
+                );
+                out.push(path_list);
             }
             Ok(host.pool().intern_term(
                 tid,
@@ -1688,10 +1685,17 @@ pub(crate) fn flatten_list_term(
     out: &mut Vec<TermId>,
 ) -> VmResult<()> {
     match pool.view(term) {
-        TermData::ValListConcat { parts, .. } => {
+        TermData::ValListConcat {
+            ty: outer_ty,
+            parts,
+        } => {
             for p in parts {
                 match pool.view(p) {
-                    TermData::ValListConcat { .. } => flatten_list_term(pool, p, out)?,
+                    TermData::ValListConcat { ty: inner_ty, .. }
+                        if outer_ty != TermId::ANY_TYPE && inner_ty == outer_ty =>
+                    {
+                        flatten_list_term(pool, p, out)?
+                    }
                     _ => out.push(p),
                 }
             }
@@ -1699,6 +1703,14 @@ pub(crate) fn flatten_list_term(
         }
         TermData::ValTuple(items) => {
             out.extend(items);
+            Ok(())
+        }
+        TermData::ValNominal {
+            variant: None,
+            fields,
+            ..
+        } => {
+            out.extend(fields);
             Ok(())
         }
         other => Err(VmError::TypeMismatch {

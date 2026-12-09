@@ -20,7 +20,7 @@ use comptime_vm::{
     encode_synth_fields, encode_synth_variants,
 };
 use fcu::{
-    AliasDefData, AssociatedRecipeData, BodyIrHandle, ConstValData, ContractBoundary,
+    AliasDefData, AssociatedRecipeData, BodyIrHandle, ConstValData, ContractBoundary, ContractData,
     DISK_IMPORT_BIT, DeclAttrBits, DeclEntryPod, DeclFlags, DeclId, DeclKind, DeclMeta,
     DeclSigData, Dependee, ExtraSlice, Fcu, FileHir, FileHirBacking, FileId, FlimgBuilder,
     FlimgError, FnVerificationSummary, GlobalRuntimeOrigin, GlobalRuntimeOrigins, ImplHeaderData,
@@ -43,14 +43,20 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v2: full semantic metadata).
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_494E; // "FCU_FLIN"
+/// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v19: ContractData + full FnVerificationSummary slices in FSM3).
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4961; // "FCU_FLIa"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
-/// full semantic metadata table (`FSM1`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
+/// full semantic metadata table (`FSM3`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
 const PKG_SEMANTIC_META_BLOB_KEY: u32 = u32::MAX - 1;
 
-const PKG_SEMANTIC_META_MAGIC: [u8; 4] = *b"FSM1";
+/// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying demand-paged
+/// per-file `OwnedFileHir` payloads (`FHF1`) for upstream `build`/`test` monomorphization.
+const PKG_HIR_FILES_BLOB_KEY: u32 = u32::MAX - 2;
+
+const PKG_SEMANTIC_META_MAGIC: [u8; 4] = *b"FSM3";
+
+const PKG_HIR_FILES_MAGIC: [u8; 4] = *b"FHF1";
 
 const PRES_SIG_EXTRAS: u16 = 1 << 0;
 
@@ -69,6 +75,10 @@ const PRES_ASSOC: u16 = 1 << 6;
 const PRES_STATIC: u16 = 1 << 7;
 
 const PRES_OPEN_DEF: u16 = 1 << 8;
+
+const PRES_SUMMARY_EXTRAS: u16 = 1 << 9;
+
+const PRES_CONTRACT: u16 = 1 << 10;
 
 // ── TermSection Compact Codec Tags ──────────────────────────────────────────
 
@@ -1875,8 +1885,31 @@ struct RawOpenDefRec {
     default_deps: Vec<u32>,
 }
 
+struct RawSummaryExtrasRec {
+    error_row: u32,
+    effect_row: u32,
+    footprint: Vec<u32>,
+    reachability: Vec<u32>,
+    text_regions: Vec<u32>,
+    flow_elisions: Vec<u32>,
+    param_contracts: Vec<u32>,
+    callsite_behaviors: Vec<u32>,
+    cleanup_sites: Vec<(u32, u32, u32, u32)>,
+    drop_glue_roots: Vec<u32>,
+}
+
+struct RawContractRec {
+    preconditions: Vec<u32>,
+    postconditions: Vec<u32>,
+    decreases: Vec<u32>,
+    outcomes: Vec<u32>,
+    safety_level: u8,
+    boundary: u8,
+}
+
 struct RawDeclMetaRec {
     parent_disk: u32,
+    module_rel: u32,
     sig_extras: Option<RawSigExtras>,
     alias: Option<RawAliasRec>,
     nominal: Option<RawNominalRec>,
@@ -1886,6 +1919,8 @@ struct RawDeclMetaRec {
     assoc: Option<RawAssocRec>,
     static_data: Option<RawStaticRec>,
     open_def: Option<RawOpenDefRec>,
+    summary_extras: Option<RawSummaryExtrasRec>,
+    contract: Option<RawContractRec>,
 }
 
 fn decode_semantic_meta_blob(bytes: &[u8]) -> Result<Vec<RawDeclMetaRec>, FlimgError> {
@@ -1897,6 +1932,7 @@ fn decode_semantic_meta_blob(bytes: &[u8]) -> Result<Vec<RawDeclMetaRec>, FlimgE
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let parent_disk = r.get_u32()?;
+        let module_rel = r.get_u32()?;
         let mask = r.get_u16()?;
         let sig_extras = if (mask & PRES_SIG_EXTRAS) != 0 {
             Some(RawSigExtras {
@@ -2026,8 +2062,51 @@ fn decode_semantic_meta_blob(bytes: &[u8]) -> Result<Vec<RawDeclMetaRec>, FlimgE
         } else {
             None
         };
+        let summary_extras = if (mask & PRES_SUMMARY_EXTRAS) != 0 {
+            let error_row = r.get_u32()?;
+            let effect_row = r.get_u32()?;
+            let footprint = r.get_u32_vec()?;
+            let reachability = r.get_u32_vec()?;
+            let text_regions = r.get_u32_vec()?;
+            let flow_elisions = r.get_u32_vec()?;
+            let param_contracts = r.get_u32_vec()?;
+            let callsite_behaviors = r.get_u32_vec()?;
+            let clen = r.get_u32()? as usize;
+            let mut cleanup_sites = Vec::with_capacity(clen);
+            for _ in 0..clen {
+                cleanup_sites.push((r.get_u32()?, r.get_u32()?, r.get_u32()?, r.get_u32()?));
+            }
+            let drop_glue_roots = r.get_u32_vec()?;
+            Some(RawSummaryExtrasRec {
+                error_row,
+                effect_row,
+                footprint,
+                reachability,
+                text_regions,
+                flow_elisions,
+                param_contracts,
+                callsite_behaviors,
+                cleanup_sites,
+                drop_glue_roots,
+            })
+        } else {
+            None
+        };
+        let contract = if (mask & PRES_CONTRACT) != 0 {
+            Some(RawContractRec {
+                preconditions: r.get_u32_vec()?,
+                postconditions: r.get_u32_vec()?,
+                decreases: r.get_u32_vec()?,
+                outcomes: r.get_u32_vec()?,
+                safety_level: r.get_u8()?,
+                boundary: r.get_u8()?,
+            })
+        } else {
+            None
+        };
         out.push(RawDeclMetaRec {
             parent_disk,
+            module_rel,
             sig_extras,
             alias,
             nominal,
@@ -2037,6 +2116,8 @@ fn decode_semantic_meta_blob(bytes: &[u8]) -> Result<Vec<RawDeclMetaRec>, FlimgE
             assoc,
             static_data,
             open_def,
+            summary_extras,
+            contract,
         });
     }
     Ok(out)
@@ -2159,10 +2240,26 @@ pub fn export_package_to_flimg<S: std::hash::BuildHasher>(
     merkle_key: [u8; 32],
     decl_to_def: &std::collections::HashMap<DeclId, (u32, u32), S>,
 ) -> FlimgBuilder {
+    export_package_to_flimg_with_options(fcu, pkg_id, merkle_key, decl_to_def, false)
+}
+
+/// Build an immutable [`FlimgBuilder`] snapshot for `pkg_id`, optionally embedding demand-paged
+/// per-file `OwnedFileHir` payloads (`FLIMG_FLAG_HAS_BODIES`) for downstream `build`/`test`
+/// monomorphization without re-parsing upstream packages.
+pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
+    fcu: &Fcu,
+    pkg_id: PackageId,
+    merkle_key: [u8; 32],
+    decl_to_def: &std::collections::HashMap<DeclId, (u32, u32), S>,
+    include_bodies: bool,
+) -> FlimgBuilder {
     let semantic_id = fcu.packages.package_semantic_id(pkg_id).unwrap_or(0);
     let mut builder = FlimgBuilder::new(semantic_id, FLIMG_COMPILER_ABI_HASH);
     builder.target_pointer_bits = fcu.target_pointer_bits;
     builder.pkg_merkle_key = merkle_key;
+    if include_bodies {
+        builder.flags |= fcu::FLIMG_FLAG_HAS_BODIES;
+    }
 
     let total_decls = fcu.decls.decl_count();
     let mut pkg_decls: Vec<(DeclId, DeclMeta)> = Vec::new();
@@ -2180,6 +2277,17 @@ pub fn export_package_to_flimg<S: std::hash::BuildHasher>(
         local_decl_map.insert(decl, local_idx);
         pkg_decls.push((decl, meta));
     }
+
+    let pkg_root_mod = pkg_decls
+        .first()
+        .map(|&(_, m)| {
+            let mut r = m.module;
+            while let Some(p) = fcu.modules.parent(r) {
+                r = p;
+            }
+            r
+        })
+        .unwrap_or(fcu::ModuleId(0));
 
     // Encode signatures, constants, and full per-decl semantic metadata through a single
     // `TermFlimgEncoder` so every `TermId`, cross-package `DeclId`, and `SymId` is interned!
@@ -2212,6 +2320,8 @@ pub fn export_package_to_flimg<S: std::hash::BuildHasher>(
 
             let parent_disk = encoder.encode_opt_decl_ref(meta.parent);
             meta_blob.put_u32(parent_disk);
+            let mod_rel = meta.module.0.saturating_sub(pkg_root_mod.0);
+            meta_blob.put_u32(mod_rel);
 
             let alias_opt = fcu.decls.aliases.get(decl.0).copied();
             let nom_opt = fcu.decls.nominals.get(decl.0).copied();
@@ -2221,6 +2331,13 @@ pub fn export_package_to_flimg<S: std::hash::BuildHasher>(
             let assoc_opt = fcu.decls.assoc_recipes.get(decl.0).copied();
             let static_opt = fcu.decls.statics.get(decl.0).copied();
             let open_opt = fcu.decls.open_defs.get(decl.0).copied();
+            let summary_opt = fcu
+                .decls
+                .verify_summaries
+                .get(decl.0)
+                .and_then(|sid| fcu.summaries.get(*sid))
+                .copied();
+            let contract_opt = fcu.decls.contracts.get(decl.0).copied();
 
             let mut mask = 0u16;
             if sig_opt.is_some() {
@@ -2249,6 +2366,12 @@ pub fn export_package_to_flimg<S: std::hash::BuildHasher>(
             }
             if open_opt.is_some() {
                 mask |= PRES_OPEN_DEF;
+            }
+            if summary_opt.is_some() {
+                mask |= PRES_SUMMARY_EXTRAS;
+            }
+            if contract_opt.is_some() {
+                mask |= PRES_CONTRACT;
             }
             meta_blob.put_u16(mask);
 
@@ -2354,6 +2477,93 @@ pub fn export_package_to_flimg<S: std::hash::BuildHasher>(
                 meta_blob.put_term_slice(&mut encoder, od.param_annotations);
                 meta_blob.put_raw_u32_slice(&fcu.pool, od.default_deps);
             }
+            if let Some(sum) = summary_opt {
+                meta_blob.put_u32(encoder.encode_term(sum.error_row, 0));
+                meta_blob.put_u32(encoder.encode_term(sum.effect_row, 0));
+                for slice in [
+                    sum.footprint,
+                    sum.reachability,
+                    sum.text_regions,
+                    sum.flow_elisions,
+                    sum.param_contracts,
+                    sum.callsite_behaviors,
+                ] {
+                    let words = fcu.summaries.extra_slice(slice);
+                    meta_blob.put_u32(words.len() as u32);
+                    for &w in words {
+                        meta_blob.put_u32(w);
+                    }
+                }
+                let cplan =
+                    fcu_verify::decode_cleanup_plan(fcu.summaries.extra_slice(sum.cleanup_sites));
+                meta_blob.put_u32(cplan.sites.len() as u32);
+                for site in &cplan.sites {
+                    meta_blob.put_u32(site.expr_id);
+                    meta_blob.put_u32(site.action as u32);
+                    meta_blob.put_u32(site.local.0);
+                    meta_blob.put_u32(encoder.encode_term(site.drop_ty, 0));
+                }
+                meta_blob.put_u32(cplan.drop_glue_roots.len() as u32);
+                for &rty in &cplan.drop_glue_roots {
+                    meta_blob.put_u32(encoder.encode_term(rty, 0));
+                }
+            }
+            if let Some(c) = contract_opt {
+                meta_blob.put_raw_u32_slice(&fcu.pool, c.preconditions);
+                meta_blob.put_raw_u32_slice(&fcu.pool, c.postconditions);
+                meta_blob.put_raw_u32_slice(&fcu.pool, c.decreases);
+                meta_blob.put_raw_u32_slice(&fcu.pool, c.outcomes);
+                meta_blob.put_u8(c.safety_level as u8);
+                meta_blob.put_u8(c.boundary as u8);
+            }
+        }
+
+        // If `include_bodies`, embed compact per-file `OwnedFileHir` payloads + DeclId remap table
+        // under `PKG_HIR_FILES_BLOB_KEY` (`FHF1`) for demand-paged upstream monomorphization!
+        if include_bodies {
+            let mut hir_blob = BlobWriter::new();
+            hir_blob.buf.extend_from_slice(&PKG_HIR_FILES_MAGIC);
+            let mut pkg_file_payloads: Vec<(Vec<u8>, Vec<(u32, u32)>)> = Vec::new();
+            for raw_fid in 0..fcu.hir.file_count() {
+                let fid = FileId(raw_fid as u32);
+                let Some(fh) = fcu.hir.file(fid) else {
+                    continue;
+                };
+                if fh.pkg != pkg_id {
+                    continue;
+                }
+                if let FileHirBacking::InMemory { raw_payload, .. } = &fh.backing {
+                    if raw_payload.is_empty() {
+                        continue;
+                    }
+                    if let Ok(decoded) = crate::hir_repr::decode_owned_file_hir(raw_payload) {
+                        let mut refs = rustc_hash::FxHashSet::default();
+                        decoded.collect_referenced_decls(&mut refs);
+                        let mut sorted_refs: Vec<DeclId> = refs.into_iter().collect();
+                        sorted_refs.sort_by_key(|d| d.0);
+                        let mut remaps = Vec::with_capacity(sorted_refs.len());
+                        for orig_decl in sorted_refs {
+                            let disk_decl = encoder.encode_decl_ref(orig_decl);
+                            remaps.push((orig_decl.0, disk_decl));
+                        }
+                        pkg_file_payloads.push((raw_payload.as_ref().to_vec(), remaps));
+                    }
+                }
+            }
+            hir_blob.put_u32(pkg_file_payloads.len() as u32);
+            for (payload, remaps) in pkg_file_payloads {
+                hir_blob.put_u32(payload.len() as u32);
+                hir_blob.buf.extend_from_slice(&payload);
+                hir_blob.put_u32(remaps.len() as u32);
+                for (orig, disk) in remaps {
+                    hir_blob.put_u32(orig);
+                    hir_blob.put_u32(disk);
+                }
+            }
+            encoder
+                .builder
+                .body_blobs
+                .push((PKG_HIR_FILES_BLOB_KEY, 0, 0, hir_blob.buf));
         }
     }
 
@@ -2475,6 +2685,22 @@ pub fn mount_upstream_flimg(
         .pool
         .intern_sym(ThreadId::MAIN, &format!("<flimg:{name}>"));
 
+    // Restore package-local submodule `ModuleId`s so module-scoped CGU partitioning matches
+    // cold-from-source builds identically (`module_rel == 0` -> `root_mod`).
+    let max_mod_rel = meta_recs
+        .as_ref()
+        .and_then(|recs| recs.iter().map(|r| r.module_rel).max())
+        .unwrap_or(0);
+    let mut mod_table: Vec<fcu::ModuleId> = Vec::with_capacity(max_mod_rel as usize + 1);
+    mod_table.push(root_mod);
+    for m_rel in 1..=max_mod_rel {
+        let m_sym = fcu
+            .pool
+            .intern_sym(ThreadId::MAIN, &format!("{name}_m{m_rel}"));
+        let mid = fcu.modules.add_module(pkg_id, Some(root_mod), false, m_sym);
+        mod_table.push(mid);
+    }
+
     // Pass 1: Allocate all `DeclMeta`s (with accurate `parent` resolved via `open_and_bind_with_base`)
     // so intra-package `Nominal` / `ValFunction` / `Impl` / `Deriver` terms and parent links resolve!
     let mut decl_ids = Vec::with_capacity(local_decl_count as usize);
@@ -2496,6 +2722,11 @@ pub fn mount_upstream_flimg(
             .filter(|&p| p != u32::MAX)
             .map(|p| OptDeclId::some(flimg.resolve_disk_decl(p)))
             .unwrap_or(OptDeclId::NONE);
+        let decl_module = meta_recs
+            .as_ref()
+            .and_then(|recs| recs.get(local_idx as usize))
+            .and_then(|r| mod_table.get(r.module_rel as usize).copied())
+            .unwrap_or(root_mod);
 
         let name_sym = fcu.pool.intern_sym(ThreadId::MAIN, &name_str);
         let decl_id = fcu.decls.alloc_static_decl(DeclMeta {
@@ -2503,7 +2734,7 @@ pub fn mount_upstream_flimg(
             kind,
             boundary,
             file: file_id,
-            module: root_mod,
+            module: decl_module,
             flags: decl_flags,
             hir_item: local_idx,
             name: name_sym,
@@ -2946,10 +3177,105 @@ pub fn mount_upstream_flimg(
                     },
                 );
             }
+            if let Some(c) = &rec.contract {
+                let alloc_words = |pool: &SemanticPool, words: &[u32]| {
+                    if words.is_empty() {
+                        ExtraSlice::EMPTY
+                    } else {
+                        pool.alloc_extra(ThreadId::MAIN, words)
+                    }
+                };
+                let safety_level =
+                    SafetyLevel::from_u8(c.safety_level).unwrap_or(SafetyLevel::Safe);
+                let boundary =
+                    ContractBoundary::from_u8(c.boundary).unwrap_or(ContractBoundary::Private);
+                fcu.decls.contracts.publish(
+                    decl_id.0,
+                    ContractData {
+                        preconditions: alloc_words(&fcu.pool, &c.preconditions),
+                        postconditions: alloc_words(&fcu.pool, &c.postconditions),
+                        decreases: alloc_words(&fcu.pool, &c.decreases),
+                        outcomes: alloc_words(&fcu.pool, &c.outcomes),
+                        safety_level,
+                        boundary,
+                    },
+                );
+            }
         }
 
         if let Ok(&summary) = flimg.fn_summary(local_idx as u32) {
             if summary.summary_hash != [0u8; 16] || summary.flags.0 != 0 {
+                let (
+                    error_row,
+                    effect_row,
+                    footprint,
+                    reachability,
+                    text_regions,
+                    flow_elisions,
+                    param_contracts,
+                    callsite_behaviors,
+                    cleanup_sites,
+                ) = if let Some(se) = rec.and_then(|r| r.summary_extras.as_ref()) {
+                    let er = term_table
+                        .get(se.error_row as usize)
+                        .copied()
+                        .unwrap_or(TermId::EMPTY_ROW);
+                    let eff = term_table
+                        .get(se.effect_row as usize)
+                        .copied()
+                        .unwrap_or(TermId::EMPTY_ROW);
+                    let sites: Vec<fcu_verify::CleanupSite> = se
+                        .cleanup_sites
+                        .iter()
+                        .filter_map(|&(eid, act, loc, dty_idx)| {
+                            let action = fcu_verify::CleanupAction::from_u8((act & 0xFF) as u8)?;
+                            let drop_ty = term_table
+                                .get(dty_idx as usize)
+                                .copied()
+                                .unwrap_or(TermId::ANY_TYPE);
+                            Some(fcu_verify::CleanupSite {
+                                expr_id: eid,
+                                action,
+                                local: body_ir::LocalIdx(loc),
+                                drop_ty,
+                            })
+                        })
+                        .collect();
+                    let roots: Vec<TermId> = se
+                        .drop_glue_roots
+                        .iter()
+                        .map(|&idx| {
+                            term_table
+                                .get(idx as usize)
+                                .copied()
+                                .unwrap_or(TermId::ANY_TYPE)
+                        })
+                        .collect();
+                    let encoded_cleanup = fcu_verify::encode_cleanup_plan(&sites, &roots);
+                    (
+                        er,
+                        eff,
+                        se.footprint.clone(),
+                        se.reachability.clone(),
+                        se.text_regions.clone(),
+                        se.flow_elisions.clone(),
+                        se.param_contracts.clone(),
+                        se.callsite_behaviors.clone(),
+                        encoded_cleanup,
+                    )
+                } else {
+                    (
+                        TermId::EMPTY_ROW,
+                        TermId::EMPTY_ROW,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                };
                 let sid = fcu.summaries.publish(&SummaryInput {
                     flags: summary.flags,
                     safety_level: summary.safety_level_enum(),
@@ -2958,9 +3284,15 @@ pub fn mount_upstream_flimg(
                     boundary: summary.boundary_enum(),
                     stack_bytes: summary.stack_bytes,
                     stack_bound_kind: summary.stack_bound_kind_enum(),
-                    error_row: summary.error_row,
-                    effect_row: summary.effect_row,
-                    ..SummaryInput::default()
+                    error_row,
+                    effect_row,
+                    footprint: &footprint,
+                    reachability: &reachability,
+                    text_regions: &text_regions,
+                    flow_elisions: &flow_elisions,
+                    param_contracts: &param_contracts,
+                    callsite_behaviors: &callsite_behaviors,
+                    cleanup_sites: &cleanup_sites,
                 });
                 fcu.decls.verify_summaries.publish(decl_id.0, sid);
                 fcu.deps.set_fingerprint(
@@ -3004,4 +3336,54 @@ pub fn mount_upstream_flimg(
     report.files.push(file_id);
 
     Ok(pkg_id)
+}
+
+/// Demand-load and remap every embedded per-file [`crate::hir_repr::OwnedFileHir`] from a
+/// mounted `.flimg` package carrying [`fcu::FLIMG_FLAG_HAS_BODIES`], returning a map from
+/// current-session `DeclId` -> `Arc<OwnedFileHir>`.
+pub fn load_package_hir_files_from_flimg(
+    fcu: &Fcu,
+    pkg_id: PackageId,
+    flimg: &MappedFlimg,
+    file_id: FileId,
+) -> Option<FxHashMap<DeclId, Arc<crate::hir_repr::OwnedFileHir>>> {
+    if (flimg.header().flags & fcu::FLIMG_FLAG_HAS_BODIES) == 0 {
+        return None;
+    }
+    let bytes = flimg.body_ir_bytes(PKG_HIR_FILES_BLOB_KEY).ok()??;
+    if bytes.len() < 8 || &bytes[0..4] != &PKG_HIR_FILES_MAGIC {
+        return None;
+    }
+    let root_mod = fcu
+        .hir
+        .file(file_id)
+        .map(|f| f.module)
+        .unwrap_or(fcu::ModuleId(0));
+    let mut r = BlobReader::new(&bytes[4..]);
+    let file_count = r.get_u32().ok()? as usize;
+    let mut decl_to_file: FxHashMap<DeclId, Arc<crate::hir_repr::OwnedFileHir>> =
+        FxHashMap::default();
+    for _ in 0..file_count {
+        let payload_len = r.get_u32().ok()? as usize;
+        if r.pos + payload_len > r.bytes.len() {
+            return None;
+        }
+        let payload = &r.bytes[r.pos..r.pos + payload_len];
+        r.pos += payload_len;
+        let remap_len = r.get_u32().ok()? as usize;
+        let mut remap = FxHashMap::with_capacity_and_hasher(remap_len, Default::default());
+        for _ in 0..remap_len {
+            let orig = r.get_u32().ok()?;
+            let disk = r.get_u32().ok()?;
+            let resolved = flimg.resolve_disk_decl(disk);
+            remap.insert(DeclId(orig), resolved);
+        }
+        let mut decoded = crate::hir_repr::decode_owned_file_hir(payload).ok()?;
+        decoded.remap_decls(pkg_id, file_id, root_mod, &remap);
+        let arc = Arc::new(decoded);
+        for &d in arc.decl_to_item.keys() {
+            decl_to_file.insert(d, Arc::clone(&arc));
+        }
+    }
+    Some(decl_to_file)
 }

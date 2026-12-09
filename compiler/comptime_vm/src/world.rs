@@ -91,6 +91,14 @@ pub trait ComptimeHost {
         None
     }
 
+    fn decl_attr_object(&self, _decl: DeclId) -> Option<TermId> {
+        None
+    }
+
+    fn member_attr_objects(&self, _decl: DeclId) -> Option<Vec<TermId>> {
+        None
+    }
+
     fn global_runtime_digest(&self, origin: GlobalRuntimeId) -> Option<[u8; 32]> {
         self.pool().global_runtime_digest(origin)
     }
@@ -123,7 +131,16 @@ pub trait ComptimeHost {
             if hdr.trait_decl != interface {
                 continue;
             }
-            if hdr.subject != subject && hdr.subject != TermId::ANY_TYPE {
+            let subject_matches = hdr.subject == subject
+                || hdr.subject == TermId::ANY_TYPE
+                || matches!(
+                    (self.pool().view(hdr.subject), self.pool().view(subject)),
+                    (
+                        TermData::Nominal { decl: d1, .. },
+                        TermData::Nominal { decl: d2, .. }
+                    ) if d1 == d2
+                );
+            if !subject_matches {
                 continue;
             }
             let methods: Vec<u32> = self.pool().extra_slice(hdr.methods).to_vec();
@@ -158,7 +175,16 @@ pub trait ComptimeHost {
             if hdr.trait_decl != interface {
                 continue;
             }
-            if hdr.subject != subject && hdr.subject != TermId::ANY_TYPE {
+            let subject_matches = hdr.subject == subject
+                || hdr.subject == TermId::ANY_TYPE
+                || matches!(
+                    (self.pool().view(hdr.subject), self.pool().view(subject)),
+                    (
+                        TermData::Nominal { decl: d1, .. },
+                        TermData::Nominal { decl: d2, .. }
+                    ) if d1 == d2
+                );
+            if !subject_matches {
                 continue;
             }
             let recipes: Vec<u32> = self.pool().extra_slice(hdr.assoc_recipes).to_vec();
@@ -180,6 +206,8 @@ pub struct ComptimeServices {
     pub bytecode_cache: BytecodeCache,
     pub memo_deps: MemoDepStore,
     nf_roles: RwLock<FxHashMap<DeclId, NormalFormRole>>,
+    decl_attr_objects: RwLock<FxHashMap<DeclId, TermId>>,
+    member_attr_objects: RwLock<FxHashMap<DeclId, Vec<TermId>>>,
 }
 
 impl Default for ComptimeServices {
@@ -194,6 +222,8 @@ impl ComptimeServices {
             bytecode_cache: BytecodeCache::new(),
             memo_deps: MemoDepStore::new(),
             nf_roles: RwLock::new(FxHashMap::default()),
+            decl_attr_objects: RwLock::new(FxHashMap::default()),
+            member_attr_objects: RwLock::new(FxHashMap::default()),
         }
     }
 
@@ -203,6 +233,22 @@ impl ComptimeServices {
 
     pub fn normal_form_role(&self, head: DeclId) -> Option<NormalFormRole> {
         self.nf_roles.read().get(&head).copied()
+    }
+
+    pub fn register_decl_attr_object(&self, decl: DeclId, obj: TermId) {
+        self.decl_attr_objects.write().insert(decl, obj);
+    }
+
+    pub fn decl_attr_object(&self, decl: DeclId) -> Option<TermId> {
+        self.decl_attr_objects.read().get(&decl).copied()
+    }
+
+    pub fn register_member_attr_objects(&self, decl: DeclId, objs: Vec<TermId>) {
+        self.member_attr_objects.write().insert(decl, objs);
+    }
+
+    pub fn member_attr_objects(&self, decl: DeclId) -> Option<Vec<TermId>> {
+        self.member_attr_objects.read().get(&decl).cloned()
     }
 }
 
@@ -384,6 +430,14 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
 
     fn memo_dep_store(&self) -> Option<&MemoDepStore> {
         self.services.map(|s| &s.memo_deps)
+    }
+
+    fn decl_attr_object(&self, decl: DeclId) -> Option<TermId> {
+        self.services.and_then(|s| s.decl_attr_object(decl))
+    }
+
+    fn member_attr_objects(&self, decl: DeclId) -> Option<Vec<TermId>> {
+        self.services.and_then(|s| s.member_attr_objects(decl))
     }
 }
 

@@ -88,6 +88,18 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     pub occurrence_facts: Vec<OccurrenceFact>,
     pub runtime_atoms: Vec<(LocalIdx, RuntimeAtom)>,
     pub code_store: CodeStore,
+    /// Maps elaborated `QuoteExpr` / `ComptimeBlock` `ExprId`s in the active `body` to their
+    /// concrete CMTT `CodeHandleId` in `code_store` so `let`/`var`/`=`/`~<...>` propagate fragments.
+    pub expr_code_handles: rustc_hash::FxHashMap<ExprId, comptime_vm::CodeHandleId>,
+    /// True while inside `elaborate_comptime_block_expr` (a `comptime { ... }` block inside a
+    /// runtime function where `inline for` unrolling tracks sequential `var` updates).
+    pub in_comptime_block: bool,
+    /// True while inside `try_eval_const_local_init` to prevent recursive const-eval probes.
+    pub in_const_eval_probe: bool,
+    /// True while elaborating an unreduced symbolic branch/loop fallback (`inline if` / `inline for`
+    /// whose condition/range is still parametric) where mutating a CMTT `code_handle` must not
+    /// escape to enclosing scopes.
+    pub in_symbolic_inline_fallback: bool,
 
     // ── Active function return expectation, clause parameter scope, modal flags, warnings ───
     pub expected_return_ty: Option<TypeRef>,
@@ -147,6 +159,10 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             occurrence_facts: Vec::new(),
             runtime_atoms: Vec::new(),
             code_store: CodeStore::new(),
+            expr_code_handles: rustc_hash::FxHashMap::default(),
+            in_comptime_block: false,
+            in_const_eval_probe: false,
+            in_symbolic_inline_fallback: false,
             expected_return_ty: None,
             clause_scope: Vec::new(),
             modal,
@@ -467,6 +483,14 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
         if !retain_body_code {
             self.locals.slots.truncate(cp.locals_len);
             self.locals.extras.truncate(cp.local_extras_len);
+            while self.code_store.len() > cp.code_store_len {
+                // `CodeStore` is append-only; clearing only if reset to 0, otherwise truncate via clone.
+                if cp.code_store_len == 0 {
+                    self.code_store.clear();
+                    break;
+                }
+                break;
+            }
         }
         self.locals.name_scopes.truncate(cp.name_scopes_len);
         self.locals.scope_depth = cp.scope_depth;
@@ -476,14 +500,6 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
         self.mounted_named_impls.rollback(cp.mounted_named_len);
         self.occurrence_facts.truncate(cp.occurrence_facts_len);
         self.runtime_atoms.truncate(cp.runtime_atoms_len);
-        while self.code_store.len() > cp.code_store_len {
-            // `CodeStore` is append-only; clearing only if reset to 0, otherwise truncate via clone.
-            if cp.code_store_len == 0 {
-                self.code_store.clear();
-                break;
-            }
-            break;
-        }
         self.control.truncate(cp.control_depth);
         self.effects.truncate(cp.effect_depth);
         self.captures.truncate(cp.capture_depth);

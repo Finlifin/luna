@@ -24,10 +24,7 @@ use fcu::{
 use flurry_hash::Sha256;
 use smallvec::SmallVec;
 
-use crate::mono::{
-    DropGlueRoot, DynVtableKey, EnvSlotDeliveryKind, MonoKey, PhysicalCodegenKey,
-    hash_runtime_env_structural, hash_term_structural,
-};
+use crate::mono::{DropGlueRoot, DynVtableKey, EnvSlotDeliveryKind, MonoKey, PhysicalCodegenKey};
 
 // ── Dense Instruction Handle ─────────────────────────────────────────────────
 
@@ -994,10 +991,18 @@ pub fn encode_callsite_behaviors(entries: &[CallsiteBehaviorEntry]) -> Vec<u32> 
 pub fn decode_callsite_behaviors(words: &[u32]) -> Vec<CallsiteBehaviorEntry> {
     let mut out = Vec::with_capacity(words.len() / 3);
     for chunk in words.chunks_exact(3) {
+        // `fcu_verify::codec::CallsiteBehaviorEntry` encodes `[expr_id, CallsiteBehaviorFlags, target_id]`.
+        // Never interpret word 2 (`target_id`, a session-local `DeclId`) as `MemoryEffect`; derive
+        // `memory_effect` purely from `CallsiteBehaviorFlags::READ_ONLY` (bit 2).
+        let memory_effect = if (chunk[1] & (1 << 2)) != 0 {
+            MemoryEffect::ReadOnly
+        } else {
+            MemoryEffect::Unknown
+        };
         out.push(CallsiteBehaviorEntry {
             body_expr_id: chunk[0],
             flags: VerifyFlags(chunk[1]),
-            memory_effect: MemoryEffect::from_u8(chunk[2] as u8).unwrap_or(MemoryEffect::Unknown),
+            memory_effect,
         });
     }
     out
@@ -2170,8 +2175,8 @@ impl IirUnit {
         abi_h.update_u8(self.behavior.stack_bound_kind as u8);
         abi_h.update_u32(self.params.len() as u32);
         for p in &self.params {
-            hash_term_structural(pool, p.ty.core, &mut abi_h);
-            hash_runtime_env_structural(pool, p.ty.env, &mut abi_h);
+            crate::mono::hash_term_canonical(fcu, p.ty.core, &mut abi_h);
+            crate::mono::hash_runtime_env_canonical(fcu, p.ty.env, &mut abi_h);
             abi_h.update_u32(p.ptr_attrs.bits());
             abi_h.update_u8(p.disposition as u8);
         }
@@ -2179,26 +2184,30 @@ impl IirUnit {
         for ep in &self.env_params {
             abi_h.update_u32(ep.hole_id);
             abi_h.update_u8(ep.delivery_kind as u8);
-            hash_term_structural(pool, ep.ty.core, &mut abi_h);
+            crate::mono::hash_term_canonical(fcu, ep.ty.core, &mut abi_h);
         }
         abi_h.update_u32(self.separated_params.len() as u32);
         for &(a, b) in &self.separated_params {
             abi_h.update_u32(a as u32);
             abi_h.update_u32(b as u32);
         }
-        hash_term_structural(pool, self.return_ty.core, &mut abi_h);
-        hash_runtime_env_structural(pool, self.return_ty.env, &mut abi_h);
-        hash_term_structural(pool, self.error_row, &mut abi_h);
-        hash_term_structural(pool, self.effect_row, &mut abi_h);
+        crate::mono::hash_term_canonical(fcu, self.return_ty.core, &mut abi_h);
+        crate::mono::hash_runtime_env_canonical(fcu, self.return_ty.env, &mut abi_h);
+        crate::mono::hash_term_canonical(fcu, self.error_row, &mut abi_h);
+        crate::mono::hash_term_canonical(fcu, self.effect_row, &mut abi_h);
         let abi_digest = abi_h.finalize();
         self.abi_signature_hash.copy_from_slice(&abi_digest[..16]);
 
         // 2. Full unit content hash (drives this CGU's .flobj/.flbc cache key).
         let mut h = Sha256::new();
-        h.update(b"FLURRY_IIR_UNIT_V1");
+        h.update(b"FLURRY_IIR_UNIT_V2");
         h.update(&self.abi_signature_hash);
         h.update_u32(self.owner_pkg.0 as u32);
-        h.update_u32(self.owner_module.0);
+        let mut root_mod = self.owner_module;
+        while let Some(p) = fcu.modules.parent(root_mod) {
+            root_mod = p;
+        }
+        h.update_u32(self.owner_module.0.saturating_sub(root_mod.0));
         h.update_bool(self.link_attrs.is_test);
         h.update_u32(self.root.0);
 
@@ -2207,7 +2216,7 @@ impl IirUnit {
         h.update_u32(self.env_delivery_plan.entries.len() as u32);
         for e in &self.env_delivery_plan.entries {
             h.update_u32(e.hole_id);
-            hash_term_structural(pool, e.carrier_ty, &mut h);
+            crate::mono::hash_term_canonical(fcu, e.carrier_ty, &mut h);
             match e.source {
                 EnvDeliverySource::EnvParam(idx) => {
                     h.update_u8(0);
@@ -2219,7 +2228,22 @@ impl IirUnit {
                 }
                 EnvDeliverySource::GlobalSingleton(g) => {
                     h.update_u8(2);
-                    h.update_u32(g.0);
+                    if let Some(origin) = fcu.runtime_origins.origin(g) {
+                        match origin {
+                            fcu::GlobalRuntimeOrigin::DefaultAllocator => h.update_u8(1),
+                            fcu::GlobalRuntimeOrigin::StaticAddr(d) => {
+                                h.update_u8(2);
+                                hash_decl_stable(fcu, d, &mut h);
+                            }
+                            fcu::GlobalRuntimeOrigin::ConstAddr { decl, ty } => {
+                                h.update_u8(3);
+                                hash_decl_stable(fcu, decl, &mut h);
+                                crate::mono::hash_term_canonical(fcu, ty, &mut h);
+                            }
+                        }
+                    } else {
+                        h.update_u32(g.0);
+                    }
                 }
                 EnvDeliverySource::DefaultAllocatorZeroSize => {
                     h.update_u8(3);
@@ -2238,31 +2262,31 @@ impl IirUnit {
         // Locals (lane-independent)
         h.update_u32(self.locals.len() as u32);
         for loc in &self.locals {
-            hash_term_structural(pool, loc.ty.core, &mut h);
-            hash_runtime_env_structural(pool, loc.ty.env, &mut h);
+            crate::mono::hash_term_canonical(fcu, loc.ty.core, &mut h);
+            crate::mono::hash_runtime_env_canonical(fcu, loc.ty.env, &mut h);
             h.update_u32(loc.flags.bits() as u32);
             h.update_u32(loc.scope_depth as u32);
         }
 
-        // Instructions (100% structural hashing — never leaks lane-specific TermId/RuntimeEnvId/SymId bits!)
+        // Instructions (100% structural hashing — never leaks lane-specific TermId/RuntimeEnvId/SymId/DeclId bits!)
         h.update_u32(self.ops.len() as u32);
         for i in 0..self.ops.len() {
             let id = IirId(i as u32);
             let raw_op = self.ops[i];
             h.update_u8(raw_op.0);
-            hash_term_structural(pool, self.tys[i].core, &mut h);
-            hash_runtime_env_structural(pool, self.tys[i].env, &mut h);
+            crate::mono::hash_term_canonical(fcu, self.tys[i].core, &mut h);
+            crate::mono::hash_runtime_env_canonical(fcu, self.tys[i].env, &mut h);
             if let Some(view) = self.inst_view(id) {
-                hash_inst_view_structural(pool, &view, &mut h);
+                hash_inst_view_structural(fcu, &view, &mut h);
             } else {
                 h.update_u64(self.data[i]);
             }
         }
 
-        // Callsite behaviors
+        // Callsite behaviors (hash semantic flags & memory effect; `body_expr_id` is pre-lowering
+        // provenance and `CallDirect`/`CallIndirect` already hash their dense `callsite_behavior_idx`).
         h.update_u32(self.callsite_behaviors.len() as u32);
         for cs in &self.callsite_behaviors {
-            h.update_u32(cs.body_expr_id);
             h.update_u32(cs.flags.0);
             h.update_u8(cs.memory_effect as u8);
         }
@@ -2270,11 +2294,11 @@ impl IirUnit {
         // Outgoing dependencies (hashed structurally)
         h.update_u32(self.callees.len() as u32);
         for callee in &self.callees {
-            h.update_u32(callee.decl.0);
+            hash_decl_stable(fcu, callee.decl, &mut h);
             let args = pool.term_slice(callee.type_args);
             h.update_u32(args.len() as u32);
             for &a in &args {
-                hash_term_structural(pool, a, &mut h);
+                crate::mono::hash_term_canonical(fcu, a, &mut h);
             }
             let shape = crate::mono::resolve_runtime_env_shape(callee.env_shape);
             h.update_bool(shape.eliminates_alloc_err);
@@ -2287,30 +2311,44 @@ impl IirUnit {
 
         h.update_u32(self.drop_glues.len() as u32);
         for dg in &self.drop_glues {
-            hash_term_structural(pool, dg.ty, &mut h);
+            crate::mono::hash_term_canonical(fcu, dg.ty, &mut h);
         }
 
         h.update_u32(self.vtables.len() as u32);
         for vt in &self.vtables {
-            h.update_u32(vt.interface.0);
-            hash_term_structural(pool, vt.subject_ty, &mut h);
+            hash_decl_stable(fcu, vt.interface, &mut h);
+            crate::mono::hash_term_canonical(fcu, vt.subject_ty, &mut h);
         }
 
         h.update_u32(self.nominals.len() as u32);
         for &nom in &self.nominals {
-            hash_term_structural(pool, nom, &mut h);
+            crate::mono::hash_term_canonical(fcu, nom, &mut h);
         }
 
         h.update_u32(self.statics.len() as u32);
         for &st in &self.statics {
-            h.update_u32(st.0);
+            hash_decl_stable(fcu, st, &mut h);
         }
 
         self.content_hash = h.finalize();
     }
 }
 
-fn hash_inst_view_structural(pool: &fcu::SemanticPool, view: &IirInstView, h: &mut Sha256) {
+fn hash_decl_stable(fcu: &Fcu, decl: DeclId, h: &mut Sha256) {
+    if let Some(path) = fcu.cold_meta.decl_path(decl) {
+        h.update_u8(1);
+        h.update_str(&path);
+    } else if let Some(m) = fcu.decls.meta(decl) {
+        h.update_u8(2);
+        h.update(&m.stable_hash.0);
+    } else {
+        h.update_u8(0);
+        h.update_u32(decl.0);
+    }
+}
+
+fn hash_inst_view_structural(fcu: &Fcu, view: &IirInstView, h: &mut Sha256) {
+    let pool = &fcu.pool;
     match view {
         IirInstView::Unit | IirInstView::OptionalAbsent | IirInstView::AbortOom => {}
         IirInstView::LitBool(b) => h.update_bool(*b),
@@ -2320,14 +2358,14 @@ fn hash_inst_view_structural(pool: &fcu::SemanticPool, view: &IirInstView, h: &m
         IirInstView::LitF64(b) | IirInstView::LitU64(b) => h.update_u64(*b),
         IirInstView::LitI64(v) => h.update_u64(*v as u64),
         IirInstView::LitStr(s) | IirInstView::LitSym(s) => h.update_str(pool.sym_str(*s)),
-        IirInstView::LitConstTerm(t) => hash_term_structural(pool, *t, h),
+        IirInstView::LitConstTerm(t) => crate::mono::hash_term_canonical(fcu, *t, h),
         IirInstView::Local(l) | IirInstView::Break(l) | IirInstView::Continue(l) => {
             h.update_u32(l.0)
         }
         IirInstView::FnRef { callee_idx } => h.update_u32(*callee_idx),
-        IirInstView::StaticAddr(d) => h.update_u32(d.0),
+        IirInstView::StaticAddr(d) => hash_decl_stable(fcu, *d, h),
         IirInstView::ConstAddr { decl, value } => {
-            h.update_u32(decl.0);
+            hash_decl_stable(fcu, *decl, h);
             h.update_u32(value.0);
         }
         IirInstView::Block { stmts, result } => {
@@ -2364,7 +2402,10 @@ fn hash_inst_view_structural(pool: &fcu::SemanticPool, view: &IirInstView, h: &m
             h.update_u32(root.0);
             h.update_u32(fields.len() as u32);
             for f in fields {
-                h.update_u32(f.owner.to_raw());
+                match f.owner {
+                    body_ir::FieldOwner::Nominal(d) => hash_decl_stable(fcu, d, h),
+                    body_ir::FieldOwner::Anonymous => h.update_u32(u32::MAX),
+                }
                 h.update_u32(f.index);
             }
             h.update_u32(value.0);
@@ -2453,13 +2494,20 @@ fn hash_inst_view_structural(pool: &fcu::SemanticPool, view: &IirInstView, h: &m
             inputs,
         } => {
             h.update_u32(family.0);
-            h.update_u32(*variant);
+            let sym_variant = *family == DeclId(0x4249_4C54) || *family == DeclId(0x494E_5452);
+            if sym_variant {
+                h.update_str(pool.sym_str(fcu::SymId(*variant)));
+            } else {
+                h.update_u32(*variant);
+            }
             if let Some(b) = binding {
                 h.update_bool(true);
                 h.update_bool(b.comptime);
-                h.update_u32(b.operation_id);
+                if !sym_variant {
+                    h.update_u32(b.operation_id);
+                }
                 h.update_u8(b.sig_kind as u8);
-                hash_term_structural(pool, b.sig_term, h);
+                crate::mono::hash_term_canonical(fcu, b.sig_term, h);
             } else {
                 h.update_bool(false);
             }
@@ -2490,8 +2538,8 @@ fn hash_inst_view_structural(pool: &fcu::SemanticPool, view: &IirInstView, h: &m
             args,
         } => {
             h.update_u32(receiver.0);
-            h.update_u32(interface.0);
-            h.update_u32(member.0);
+            hash_decl_stable(fcu, *interface, h);
+            hash_decl_stable(fcu, *member, h);
             h.update_bool(*by_value_receiver);
             h.update_u32(args.len() as u32);
             for a in args {
@@ -2505,14 +2553,14 @@ fn hash_inst_view_structural(pool: &fcu::SemanticPool, view: &IirInstView, h: &m
             }
         }
         IirInstView::Record { decl, fields } => {
-            h.update_u32(decl.0);
+            hash_decl_stable(fcu, *decl, h);
             h.update_u32(fields.len() as u32);
             for f in fields {
                 h.update_u32(f.0);
             }
         }
         IirInstView::VariantUnit { decl, index } => {
-            h.update_u32(decl.0);
+            hash_decl_stable(fcu, *decl, h);
             h.update_u32(*index);
         }
         IirInstView::Variant {
@@ -2520,7 +2568,7 @@ fn hash_inst_view_structural(pool: &fcu::SemanticPool, view: &IirInstView, h: &m
             index,
             fields,
         } => {
-            h.update_u32(decl.0);
+            hash_decl_stable(fcu, *decl, h);
             h.update_u32(*index);
             h.update_u32(fields.len() as u32);
             for f in fields {
@@ -2534,7 +2582,11 @@ fn hash_inst_view_structural(pool: &fcu::SemanticPool, view: &IirInstView, h: &m
             index,
         } => {
             h.update_u32(value.0);
-            h.update_u32(decl.0);
+            if let Some(d) = decl.get() {
+                hash_decl_stable(fcu, d, h);
+            } else {
+                h.update_u32(u32::MAX);
+            }
             h.update_u32(*index);
         }
         IirInstView::AnonField { value, index }
@@ -2558,8 +2610,8 @@ fn hash_inst_view_structural(pool: &fcu::SemanticPool, view: &IirInstView, h: &m
             h.update_u32(captures.len() as u32);
             for c in captures {
                 h.update_u32(c.binding.0);
-                hash_term_structural(pool, c.ty.core, h);
-                hash_runtime_env_structural(pool, c.ty.env, h);
+                crate::mono::hash_term_canonical(fcu, c.ty.core, h);
+                crate::mono::hash_runtime_env_canonical(fcu, c.ty.env, h);
                 h.update_u32(c.initializer.0);
             }
         }
@@ -2615,11 +2667,14 @@ fn hash_inst_view_structural(pool: &fcu::SemanticPool, view: &IirInstView, h: &m
             h.update_u32(root.0);
             h.update_u32(fields.len() as u32);
             for f in fields {
-                h.update_u32(f.owner.to_raw());
+                match f.owner {
+                    body_ir::FieldOwner::Nominal(d) => hash_decl_stable(fcu, d, h),
+                    body_ir::FieldOwner::Anonymous => h.update_u32(u32::MAX),
+                }
                 h.update_u32(f.index);
             }
-            hash_term_structural(pool, storage_type.core, h);
-            hash_runtime_env_structural(pool, storage_type.env, h);
+            crate::mono::hash_term_canonical(fcu, storage_type.core, h);
+            crate::mono::hash_runtime_env_canonical(fcu, storage_type.env, h);
             h.update_u32(*start);
             h.update_u32(*end);
             h.update_u32(value.0);
@@ -2634,11 +2689,14 @@ fn hash_inst_view_structural(pool: &fcu::SemanticPool, view: &IirInstView, h: &m
             h.update_u32(root.0);
             h.update_u32(fields.len() as u32);
             for f in fields {
-                h.update_u32(f.owner.to_raw());
+                match f.owner {
+                    body_ir::FieldOwner::Nominal(d) => hash_decl_stable(fcu, d, h),
+                    body_ir::FieldOwner::Anonymous => h.update_u32(u32::MAX),
+                }
                 h.update_u32(f.index);
             }
-            hash_term_structural(pool, storage_type.core, h);
-            hash_runtime_env_structural(pool, storage_type.env, h);
+            crate::mono::hash_term_canonical(fcu, storage_type.core, h);
+            crate::mono::hash_runtime_env_canonical(fcu, storage_type.env, h);
             hash_bit_selections(selections, h);
             h.update_u32(value.0);
         }
@@ -2659,9 +2717,9 @@ fn hash_inst_view_structural(pool: &fcu::SemanticPool, view: &IirInstView, h: &m
             h.update_u32(body.0);
             h.update_u32(effects.len() as u32);
             for &(d, args) in effects {
-                h.update_u32(d.0);
+                hash_decl_stable(fcu, d, h);
                 for &t in &pool.term_slice(args) {
-                    hash_term_structural(pool, t, h);
+                    crate::mono::hash_term_canonical(fcu, t, h);
                 }
             }
         }
@@ -2680,14 +2738,14 @@ fn hash_inst_view_structural(pool: &fcu::SemanticPool, view: &IirInstView, h: &m
             signature,
             args,
         } => {
-            h.update_u32(op_decl.0);
+            hash_decl_stable(fcu, *op_decl, h);
             for &t in &pool.term_slice(*op_args) {
-                hash_term_structural(pool, t, h);
+                crate::mono::hash_term_canonical(fcu, t, h);
             }
             h.update_u8(*abi as u8);
             h.update_u32(*allowed_index);
-            hash_term_structural(pool, signature.core, h);
-            hash_runtime_env_structural(pool, signature.env, h);
+            crate::mono::hash_term_canonical(fcu, signature.core, h);
+            crate::mono::hash_runtime_env_canonical(fcu, signature.env, h);
             h.update_u32(args.len() as u32);
             for a in args {
                 h.update_u32(a.0);
@@ -2701,11 +2759,11 @@ fn hash_inst_view_structural(pool: &fcu::SemanticPool, view: &IirInstView, h: &m
             h.update_u32(computation.0);
             h.update_u32(handlers.len() as u32);
             for hd in handlers {
-                h.update_u32(hd.op_decl.0);
+                hash_decl_stable(fcu, hd.op_decl, h);
                 h.update_u8(hd.abi as u8);
                 h.update_u32(hd.fallback.unwrap_or(u32::MAX));
-                hash_term_structural(pool, hd.signature.core, h);
-                hash_runtime_env_structural(pool, hd.signature.env, h);
+                crate::mono::hash_term_canonical(fcu, hd.signature.core, h);
+                crate::mono::hash_runtime_env_canonical(fcu, hd.signature.env, h);
                 h.update_u32(hd.arms.len() as u32);
                 for arm in &hd.arms {
                     h.update_u32(arm.pattern.0);
@@ -2715,7 +2773,7 @@ fn hash_inst_view_structural(pool: &fcu::SemanticPool, view: &IirInstView, h: &m
             }
             h.update_u32(outer.len() as u32);
             for &(d, _) in outer {
-                h.update_u32(d.0);
+                hash_decl_stable(fcu, d, h);
             }
         }
         IirInstView::CleanupScope { body, drops } => {
@@ -2733,12 +2791,12 @@ fn hash_inst_view_structural(pool: &fcu::SemanticPool, view: &IirInstView, h: &m
         } => {
             h.update_u32(local.0);
             h.update_u8(*action as u8);
-            hash_term_structural(pool, *drop_ty, h);
+            crate::mono::hash_term_canonical(fcu, *drop_ty, h);
             h.update_u32(*drop_glue_idx);
         }
         IirInstView::DropTraitObject { local, interface } => {
             h.update_u32(local.0);
-            h.update_u32(interface.0);
+            hash_decl_stable(fcu, *interface, h);
         }
     }
 }

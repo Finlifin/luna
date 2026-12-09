@@ -712,6 +712,12 @@ pub fn eval_unary_conv(
                         .ok_or(VmError::IntegerOverflow)?;
                     Ok(pool.intern_term(tid, &TermKey::ValChar(code)))
                 }
+                TermData::Primitive(Primitive::Str) => {
+                    if let TermData::ValSymbol(sym) = pool.view(operand) {
+                        return Ok(pool.intern_term(tid, &TermKey::ValString(sym)));
+                    }
+                    Ok(operand)
+                }
                 _ => Ok(operand),
             }
         }
@@ -1297,7 +1303,10 @@ where
             } => match_pattern(
                 pool, tid, budget, patterns, inner_pat, inner, bindings, eval_expr,
             )?,
-            _ => false,
+            TermData::ValOptional { value: None, .. } => false,
+            _ => match_pattern(
+                pool, tid, budget, patterns, inner_pat, scrutinee, bindings, eval_expr,
+            )?,
         },
         PatView::Binding { local, inner } | PatView::Observe { local, inner } => {
             bindings.push((local, scrutinee));
@@ -1317,7 +1326,9 @@ where
             } => {
                 let tag_matches = match (label.get(), val_label) {
                     (None, None) => true,
-                    (Some(expected), Some(actual)) => expected == actual,
+                    (Some(expected), Some(actual)) => {
+                        expected == TermId::ANY_TYPE || expected == actual
+                    }
                     _ => false,
                 };
                 if tag_matches {

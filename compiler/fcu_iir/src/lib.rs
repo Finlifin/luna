@@ -26,8 +26,9 @@ pub use cgu::{
 pub use display::{CguPlanDisplay, IirUnitDisplay, MonoKeyDisplay, PhysicalCodegenKeyDisplay};
 pub use llvm_emit::{
     EmitError, IirToLlvmEmitter, LlvmBlockId, LlvmBuilderSink, LlvmCmpPred, LlvmFnAttr, LlvmFnId,
-    LlvmMemoryAttr, LlvmParamAttr, LlvmTypeDesc, LlvmTypeId, LlvmValId, RecordedFn, RecordedOp,
-    RecordingLlvmSink,
+    LlvmMemoryAttr, LlvmParamAttr, LlvmTypeDesc, LlvmTypeId, LlvmValId, PhysicalLlvmType,
+    RecordedFn, RecordedOp, RecordingLlvmSink, lower_term_to_physical_type,
+    physical_type_size_align,
 };
 pub use lower::{lower_mono_unit, lower_mono_unit_with_shape};
 pub use mono::{
@@ -35,8 +36,8 @@ pub use mono::{
     MonoOwner, MonoWorklist, PhysicalCodegenKey, RuntimeEnvShape, RuntimeEnvShapeId,
     RuntimeEnvShapeRegistry, RuntimeEnvSlotSpec, compute_physical_codegen_key,
     erase_pointer_abi_type, error_row_is_non_empty, hash_runtime_atom, hash_runtime_env_structural,
-    hash_term_structural, hash_term_u64, intern_runtime_env_shape, mangle_physical_symbol,
-    resolve_runtime_env_shape,
+    hash_term_structural, hash_term_u64, intern_runtime_env_shape, mangle_drop_glue_symbol,
+    mangle_physical_symbol, resolve_runtime_env_shape,
 };
 pub use unit::{
     AffineParamDisposition, BehaviorAttributes, CallConv, CallsiteBehaviorEntry, CleanupActionKind,

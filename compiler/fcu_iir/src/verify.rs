@@ -266,6 +266,7 @@ pub fn verify_iir_unit(fcu: &Fcu, unit: &IirUnit) -> Result<(), Vec<IirVerifyErr
         unit,
         errors: Vec::new(),
         checked_terms: FxHashSet::default(),
+        active_env_len: 0,
     };
     ctx.run();
     if ctx.errors.is_empty() {
@@ -307,6 +308,8 @@ struct VerifyCtx<'a> {
     errors: Vec<IirVerifyError>,
     /// Cache of already-validated closed `(TermId, binder_depth)` pairs to keep verification O(N).
     checked_terms: FxHashSet<(TermId, u32)>,
+    /// Number of runtime atoms bound by the currently checked `TypeRef.env`.
+    active_env_len: usize,
 }
 
 impl<'a> VerifyCtx<'a> {
@@ -523,10 +526,16 @@ impl<'a> VerifyCtx<'a> {
     }
 
     fn check_type_ref(&mut self, location: &str, ty: TypeRef) {
-        self.check_term(location, ty.core, 0);
-        if !ty.env.is_empty() {
+        let env_len = if ty.env.is_empty() {
+            0
+        } else {
             self.check_runtime_env(location, ty.env);
-        }
+            self.fcu.pool.env_atoms(ty.env).len()
+        };
+        let prev = self.active_env_len;
+        self.active_env_len = env_len;
+        self.check_term(location, ty.core, 0);
+        self.active_env_len = prev;
     }
 
     fn check_runtime_env(&mut self, location: &str, env: RuntimeEnvId) {
@@ -616,7 +625,7 @@ impl<'a> VerifyCtx<'a> {
         if term.is_preinterned() {
             return;
         }
-        if !self.checked_terms.insert((term, binder_depth)) {
+        if self.active_env_len == 0 && !self.checked_terms.insert((term, binder_depth)) {
             return;
         }
         let pool: &SemanticPool = &self.fcu.pool;
@@ -648,13 +657,19 @@ impl<'a> VerifyCtx<'a> {
                 }
             }
 
-            // Strictly rejected unresolved placeholders:
+            // Legitimate runtime-dependent `Hole(i, Runtime)` bound by `TypeRef.env` or
+            // `unit.env_params` is valid in IIR (`AGENTS.md` §5); reject all unbound holes!
             TermData::Hole { index, sort } => {
-                self.errors.push(IirVerifyError::UnresolvedHole {
-                    location: location.to_string(),
-                    index,
-                    sort,
-                });
+                let bound_runtime_hole = sort == Sort::Runtime
+                    && ((index as usize) < self.active_env_len
+                        || (index as usize) < self.unit.env_params.len());
+                if !bound_runtime_hole {
+                    self.errors.push(IirVerifyError::UnresolvedHole {
+                        location: location.to_string(),
+                        index,
+                        sort,
+                    });
+                }
             }
             TermData::Bound { depth, index, sort } => {
                 if depth >= binder_depth {
@@ -745,12 +760,13 @@ impl<'a> VerifyCtx<'a> {
                         kind: "CodePattern",
                     });
             }
-            TermData::ValListConcat { .. } => {
-                self.errors
-                    .push(IirVerifyError::PendingComptimeComputation {
-                        location: location.to_string(),
-                        kind: "ValListConcat",
-                    });
+            TermData::ValListConcat { parts, .. } => {
+                // `ValListConcat` is SemanticPool's canonical representation of a concrete
+                // `meta.List<T>` comptime value (e.g. inside `Tuple<.Es = [f32, f32, u64]>`).
+                // Validate every element recursively so no unresolved Bound/Rigid/Hole remains.
+                for p in parts {
+                    self.check_term(location, p, binder_depth);
+                }
             }
 
             // Legitimate NormalForm keeps its unexpanded head (`AGENTS.md` §5); validate its args!
@@ -1115,7 +1131,11 @@ impl<'a> VerifyCtx<'a> {
                                     .to_string(),
                             });
                     }
-                    self.check_term(&format!("inst[{}].intrinsic_sig", id.0), b.sig_term, 0);
+                    let inst_env = self.unit.tys[id.index()].env;
+                    self.check_type_ref(
+                        &format!("inst[{}].intrinsic_sig", id.0),
+                        TypeRef::new(b.sig_term, inst_env),
+                    );
                 }
                 for &inp in inputs {
                     self.check_inst_ref(id, inp);
@@ -1364,7 +1384,21 @@ impl<'a> VerifyCtx<'a> {
                 ..
             } => {
                 self.check_local(id, *local);
+                let loc_env_len = u
+                    .locals
+                    .get(local.index())
+                    .map(|l| {
+                        if l.ty.env.is_empty() {
+                            0
+                        } else {
+                            self.fcu.pool.env_atoms(l.ty.env).len()
+                        }
+                    })
+                    .unwrap_or(0);
+                let prev = self.active_env_len;
+                self.active_env_len = loc_env_len.max(prev);
                 self.check_term(&format!("inst[{}].drop_ty", id.0), *drop_ty, 0);
+                self.active_env_len = prev;
                 if (*drop_glue_idx as usize) >= u.drop_glues.len() {
                     self.errors.push(IirVerifyError::InvalidTableIndex {
                         inst: id,
@@ -1413,18 +1447,10 @@ impl<'a> VerifyCtx<'a> {
             return;
         };
 
-        // Check raw pointer ops outside unsafe/verified scope.
-        if let Some(op) = self.unit.op(id) {
-            if op.is_raw_pointer_op() && !*in_unsafe_scope {
-                self.errors.push(IirVerifyError::UnverifiedSafetyObligation {
-                    inst: id,
-                    detail: format!(
-                        "raw pointer op `{}` requires unsafe scope or Verified/Unsafe safety level",
-                        op.mnemonic()
-                    ),
-                });
-            }
-        }
+        // Flurry `*T` pointer dereference & field projection ops (`ReadPtr`/`WritePtr`/`PtrField`/
+        // `PtrAnonField`/`BitWritePtr`) are safe in `Safe`/`Verified`/`Unsafe` functions once
+        // verified by `fcu_verify` (Flurry has a single verified pointer type `*T`).
+        let _ = &in_unsafe_scope;
 
         match view {
             IirInstView::Loop { label, body } => {

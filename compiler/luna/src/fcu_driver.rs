@@ -19,21 +19,38 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
+use body_ir::{LocalIdx, SourceRange};
 use diagnostic::FlurryError;
-use fcu::{BodyIrHandle, DeclId, Fcu, FcuConfig, PackageId};
+use fcu::{
+    BodyIrHandle, DeclFlags, DeclId, DeclKind, Fcu, FcuConfig, FnVerificationSummary, ModuleId,
+    PackageId, PerThread, TermId, ThreadId, TypeRef,
+};
 use fcu_elab::{
     FLIMG_COMPILER_ABI_HASH, FcuElabExecutor, HirFileInput, IngestReport, PackageInput,
     PackageSource, collect_package_check_roots, default_package_flags,
-    elaborate_and_check_fcu_with_executor, export_package_to_flimg, ingest_packages_into,
-    mount_upstream_flimg,
+    elaborate_and_check_fcu_with_executor, export_package_to_flimg_with_options,
+    ingest_packages_into, mount_upstream_flimg,
+};
+use fcu_iir::{
+    BehaviorAttributes, CallConv, DropGlueRoot, EnvSlotDeliveryKind, FunctionLinkAttrs,
+    IirLocalMeta, IirOp, IirParam, IirUnit, LtoMode, MonoKey, MonoWorklist, OptimizationLevel,
+    RuntimeEnvShape, RuntimeEnvShapeId, ScalarCmpOp, compute_physical_codegen_key, lower_mono_unit,
+    mangle_drop_glue_symbol, plan_cgus, resolve_runtime_env_shape,
 };
 use flurry_hash::Sha256;
 use interface::{CompilerConfig, CompilerInstance, Session};
+use semantic_pool::{TermData, TermKey};
 
 use crate::frontend::{discover_sources_excluding, sysroot_package_may_depend_on};
+use crate::host::fcu_codegen::{
+    CguCodegenReport, FcuCodegenConfig, build_executable_from_iir,
+    build_test_suite_with_shared_libs,
+};
+use crate::host::llvm_capi_builder::LlvmBuilderEngine;
 use crate::package_cache::parallel_map_ordered;
 use crate::packages::SourcePackage;
 use crate::pkg::manifest::{ResolveOptions, resolve_graph_for_input};
@@ -91,6 +108,101 @@ impl FcuCheckReport {
     }
 }
 
+/// Options for pure-FCU native build (`build_path_fcu`) and test (`test_path_fcu`).
+#[derive(Clone, Debug)]
+pub struct FcuBuildOptions {
+    pub opt_level: OptimizationLevel,
+    pub lto_mode: LtoMode,
+    pub jobs: usize,
+    pub verify_modules: bool,
+}
+
+impl Default for FcuBuildOptions {
+    fn default() -> Self {
+        Self {
+            opt_level: OptimizationLevel::O0,
+            lto_mode: LtoMode::None,
+            jobs: 4,
+            verify_modules: true,
+        }
+    }
+}
+
+/// Telemetry and native artifact report returned by [`build_path_fcu`].
+#[derive(Clone, Debug)]
+pub struct FcuBuildReport {
+    pub entry_path: PathBuf,
+    pub output_path: PathBuf,
+    pub primary_package: String,
+    pub mono_units_count: usize,
+    pub drop_glue_units_count: usize,
+    pub cgu_count: usize,
+    pub codegen: CguCodegenReport,
+    pub frontend_ms: f64,
+    pub mono_lower_ms: f64,
+    pub codegen_and_link_ms: f64,
+    pub total_ms: f64,
+}
+
+/// Outcome of one natively executed Flurry `test` declaration in [`test_path_fcu`].
+#[derive(Clone, Debug)]
+pub struct FcuTestCaseResult {
+    pub name: String,
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: f64,
+}
+
+/// Full native test-execution and incremental CGU/shared-lib cache report returned by
+/// [`test_path_fcu`].
+#[derive(Clone, Debug)]
+pub struct FcuTestReport {
+    pub entry_path: PathBuf,
+    pub primary_package: String,
+    pub total_tests: usize,
+    pub passed_tests: usize,
+    pub failed_tests: usize,
+    pub cases: Vec<FcuTestCaseResult>,
+    pub mono_units_count: usize,
+    pub drop_glue_units_count: usize,
+    pub codegen: CguCodegenReport,
+    pub shared_lib_path: Option<PathBuf>,
+    pub shared_lib_reused: bool,
+    pub frontend_ms: f64,
+    pub mono_lower_ms: f64,
+    pub codegen_and_link_ms: f64,
+    pub run_tests_ms: f64,
+    pub total_ms: f64,
+}
+
+struct PreparedFcuSession {
+    fcu: Fcu,
+    exec: FcuElabExecutor,
+    primary_fcu_id: PackageId,
+    primary_package: String,
+    jobs: usize,
+    total_packages: usize,
+    mounted_flimg_packages: Vec<String>,
+    compiled_source_packages: Vec<String>,
+    written_flimg_paths: Vec<PathBuf>,
+    warm_resolve_hit: bool,
+    discover_ms: f64,
+    frontend_parse_ms: f64,
+    frontend_resolve_ms: f64,
+    frontend_hir_ms: f64,
+    ingest_and_mount_ms: f64,
+    elab_and_verify_ms: f64,
+    flimg_write_ms: f64,
+    roots_scheduled: usize,
+    primary_summaries_published: usize,
+    total_units_executed: u64,
+    total_fast_hits: u64,
+    error_count: usize,
+    diagnostics: Vec<String>,
+}
+
 /// Check a Flurry source file or package (`entry`) against `sysroot` using the pure FCU pipeline
 /// (`fcu_elab` + `fcu_verify` + `comptime_vm` + `fcu::flimg`, zero `nir::Package`), caching
 /// immutable per-package `.flimg` images under `<cache_dir>/flimg/`.
@@ -101,6 +213,72 @@ pub fn check_path_fcu(
     jobs: usize,
 ) -> Result<FcuCheckReport, String> {
     let t_total = Instant::now();
+    let sess = prepare_fcu_session(entry, sysroot, cache_dir, jobs, false)?;
+
+    // Capture streaming BodyIr telemetry before releasing remaining transparent bodies.
+    let live_bodies_after_verify = sess.fcu.body_store.live_count();
+
+    // Release any remaining cached transparent/generic/comptime `BodyIr` handles now that
+    // `check_path_fcu` is complete so `BodyIrBudget::in_flight_bytes() == 0`!
+    release_all_remaining_bodies(&sess.fcu);
+    let dropped_bodies = sess.fcu.body_store.dropped_count();
+    let in_flight_body_bytes = sess.fcu.body_store.in_flight_bytes();
+
+    // Also compute OpenInstance reuse / hit rate from fast-path unit hits & interned instances.
+    let open_instances_count = sess.fcu.open_instances.len();
+    let total_lookups = sess.total_units_executed + sess.total_fast_hits;
+    let open_instance_hit_rate = if total_lookups > 0 {
+        (sess.total_fast_hits as f64) / (total_lookups as f64)
+    } else {
+        0.0
+    };
+
+    let (vm_hwm_kib, vm_rss_kib) = read_proc_mem_kib();
+    let total_ms = elapsed_ms(t_total);
+
+    Ok(FcuCheckReport {
+        entry_path: entry.to_path_buf(),
+        primary_package: sess.primary_package,
+        jobs: sess.jobs,
+        total_packages: sess.total_packages,
+        mounted_flimg_packages: sess.mounted_flimg_packages,
+        compiled_source_packages: sess.compiled_source_packages,
+        written_flimg_paths: sess.written_flimg_paths,
+        warm_resolve_hit: sess.warm_resolve_hit,
+        discover_ms: sess.discover_ms,
+        frontend_parse_ms: sess.frontend_parse_ms,
+        frontend_resolve_ms: sess.frontend_resolve_ms,
+        frontend_hir_ms: sess.frontend_hir_ms,
+        ingest_and_mount_ms: sess.ingest_and_mount_ms,
+        elab_and_verify_ms: sess.elab_and_verify_ms,
+        flimg_write_ms: sess.flimg_write_ms,
+        total_ms,
+        roots_scheduled: sess.roots_scheduled,
+        summaries_published: sess.fcu.summaries.len() as usize,
+        primary_summaries_published: sess.primary_summaries_published,
+        decl_count: sess.fcu.decls.decl_count(),
+        live_bodies_after_verify,
+        dropped_bodies,
+        in_flight_body_bytes,
+        open_instances_count,
+        open_instance_hit_rate,
+        total_units_executed: sess.total_units_executed,
+        total_fast_hits: sess.total_fast_hits,
+        diagnostic_count: sess.diagnostics.len(),
+        error_count: sess.error_count,
+        diagnostics: sess.diagnostics,
+        vm_hwm_kib,
+        vm_rss_kib,
+    })
+}
+
+fn prepare_fcu_session(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    jobs: usize,
+    include_bodies: bool,
+) -> Result<PreparedFcuSession, String> {
     let effective_jobs = jobs.clamp(1, fcu::MAX_THREADS);
 
     if !intrinsic::sysroot::Sysroot::is_valid_minimal_dir(sysroot) {
@@ -110,7 +288,11 @@ pub fn check_path_fcu(
         ));
     }
 
-    let flimg_dir = cache_dir.join("flimg");
+    let flimg_dir = cache_dir.join(if include_bodies {
+        "flimg_build"
+    } else {
+        "flimg"
+    });
     let flimg_objects_dir = flimg_dir.join("objects");
     fs::create_dir_all(&flimg_objects_dir).map_err(|e| {
         format!(
@@ -569,10 +751,10 @@ pub fn check_path_fcu(
         decl_to_def.insert(decl_id, def_id);
     }
 
-    // ── Phase 6: Demand-Driven Parallel `fcu_elab` + `fcu_verify` (`check_mode = true`) ──
+    // ── Phase 6: Demand-Driven Parallel `fcu_elab` + `fcu_verify` ──────────────────────
     // And atomic `.flimg` emission for every freshly verified upstream package!
     let t_elab = Instant::now();
-    let exec = FcuElabExecutor::new(true);
+    let exec = FcuElabExecutor::new(!include_bodies);
 
     // Register well-known NormalFormRole bindings if present (generic — zero name special-casing
     // inside SemanticPool, purely driver-bound roles matching `AGENTS.md` §5).
@@ -623,8 +805,13 @@ pub fn check_path_fcu(
         // if this upstream package verified cleanly!
         if !rep.has_errors() {
             let t_w = Instant::now();
-            let mut builder =
-                export_package_to_flimg(&fcu, fcu_pkg_id, pkg_merkles[pkg_idx], &decl_to_def);
+            let mut builder = export_package_to_flimg_with_options(
+                &fcu,
+                fcu_pkg_id,
+                pkg_merkles[pkg_idx],
+                &decl_to_def,
+                include_bodies,
+            );
             let (obj_path, _digest) = builder
                 .write_content_addressed(&flimg_objects_dir)
                 .map_err(|e| {
@@ -655,25 +842,6 @@ pub fn check_path_fcu(
     let primary_summaries_published = count_package_summaries(&fcu, primary_fcu_id);
     let elab_and_verify_ms = (elapsed_ms(t_elab) - flimg_write_ms).max(0.0);
 
-    // Capture streaming BodyIr telemetry before releasing remaining transparent bodies.
-    let live_bodies_after_verify = fcu.body_store.live_count();
-    let dropped_bodies_during_verify = fcu.body_store.dropped_count();
-
-    // Release any remaining cached transparent/generic/comptime `BodyIr` handles now that
-    // `check_path_fcu` is complete so `BodyIrBudget::in_flight_bytes() == 0`!
-    release_all_remaining_bodies(&fcu);
-    let dropped_bodies = fcu.body_store.dropped_count();
-    let in_flight_body_bytes = fcu.body_store.in_flight_bytes();
-
-    // Also compute OpenInstance reuse / hit rate from fast-path unit hits & interned instances.
-    let open_instances_count = fcu.open_instances.len();
-    let total_lookups = total_units_executed + total_fast_hits;
-    let open_instance_hit_rate = if total_lookups > 0 {
-        (total_fast_hits as f64) / (total_lookups as f64)
-    } else {
-        0.0
-    };
-
     let sorted_diags = fcu.diags.sorted_diagnostics();
     let error_count = sorted_diags
         .iter()
@@ -702,13 +870,10 @@ pub fn check_path_fcu(
         })
         .collect();
 
-    let (vm_hwm_kib, vm_rss_kib) = read_proc_mem_kib();
-    let total_ms = elapsed_ms(t_total);
-
-    let _ = dropped_bodies_during_verify;
-
-    Ok(FcuCheckReport {
-        entry_path: entry.to_path_buf(),
+    Ok(PreparedFcuSession {
+        fcu,
+        exec,
+        primary_fcu_id,
         primary_package: graph.packages[primary_idx].name.clone(),
         jobs: effective_jobs,
         total_packages: graph.packages.len(),
@@ -723,24 +888,1524 @@ pub fn check_path_fcu(
         ingest_and_mount_ms,
         elab_and_verify_ms,
         flimg_write_ms,
-        total_ms,
         roots_scheduled: total_roots_scheduled,
-        summaries_published: fcu.summaries.len() as usize,
         primary_summaries_published,
-        decl_count: fcu.decls.decl_count(),
-        live_bodies_after_verify,
-        dropped_bodies,
-        in_flight_body_bytes,
-        open_instances_count,
-        open_instance_hit_rate,
         total_units_executed,
         total_fast_hits,
-        diagnostic_count: diagnostics.len(),
         error_count,
         diagnostics,
-        vm_hwm_kib,
-        vm_rss_kib,
     })
+}
+
+/// Build a native ELF executable for `entry` against `sysroot` using the pure-FCU pipeline
+/// (`fcu_elab` -> `fcu_verify` -> demand-driven `MonoWorklist` -> `fcu_iir` -> parallel
+/// `fcu_codegen` / `LlvmCapiBuilderSink` -> `ld.lld`/`cc`), with ZERO `nir::Package`,
+/// ZERO `iir::Package`, and ZERO textual `.ll`!
+pub fn build_path_fcu(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    output_path: &Path,
+    options: FcuBuildOptions,
+) -> Result<FcuBuildReport, String> {
+    let t_total = Instant::now();
+    let t_fe = Instant::now();
+    let sess = prepare_fcu_session(entry, sysroot, cache_dir, options.jobs, true)?;
+    let frontend_ms = elapsed_ms(t_fe);
+
+    if sess.error_count > 0 {
+        return Err(format!(
+            "FCU check failed with {} error(s) before build:\n{}",
+            sess.error_count,
+            sess.diagnostics.join("\n")
+        ));
+    }
+
+    let main_decl = find_primary_main_decl(&sess.fcu, sess.primary_fcu_id).ok_or_else(|| {
+        format!(
+            "no `main` function found in primary package `{}`",
+            sess.primary_package
+        )
+    })?;
+
+    let t_mono = Instant::now();
+    let main_key = MonoKey::monomorphic(main_decl);
+    let mut lowered = lower_reachable_mono_units(&sess.fcu, &sess.exec, &[main_key], false)?;
+
+    // Synthesize a C-ABI `extern "C" fn main() -> i32` wrapper if Flurry's `main` is mangled
+    // or uses FlurryFast calling convention or returns `void` / `!E T`.
+    let main_unit_idx = lowered
+        .units
+        .iter()
+        .position(|u| u.key.decl == main_decl && u.key.type_args.is_empty())
+        .ok_or_else(|| "lowered `main` unit missing after monomorphization".to_string())?;
+    let main_needs_wrapper = lowered.units[main_unit_idx].symbol != "main"
+        || lowered.units[main_unit_idx].link_attrs.abi != CallConv::C
+        || lowered.units[main_unit_idx].return_ty.core != TermId::I32;
+    if main_needs_wrapper {
+        let main_ret = lowered.units[main_unit_idx].return_ty;
+        let main_owner_pkg = lowered.units[main_unit_idx].owner_pkg;
+        let main_owner_mod = lowered.units[main_unit_idx].owner_module;
+        let wrapper = synthesize_c_main_wrapper(
+            &sess.fcu,
+            main_key,
+            main_ret,
+            main_owner_pkg,
+            main_owner_mod,
+            lowered.next_synth_decl_id(),
+        );
+        lowered.units.push(wrapper);
+    }
+    let mono_lower_ms = elapsed_ms(t_mono);
+
+    let t_cg = Instant::now();
+    let mut cg_cfg = FcuCodegenConfig {
+        opt_level: options.opt_level,
+        lto_mode: options.lto_mode,
+        jobs: options.jobs,
+        verify_modules: options.verify_modules,
+        ..FcuCodegenConfig::fast_debug(options.jobs)
+    };
+    if options.lto_mode == LtoMode::ThinLto {
+        cg_cfg.thinlto_cache_dir = Some(cache_dir.join("thinlto"));
+    }
+    let engine = LlvmBuilderEngine::load_for_toolchain(&cg_cfg.toolchain)?;
+    let planner_cfg = cg_cfg.planner_config(engine)?;
+    let cgu_plan = plan_cgus(&sess.fcu, &lowered.units, &planner_cfg);
+    let cgu_cache_dir = cache_dir.join("cgu");
+    let codegen = build_executable_from_iir(
+        &sess.fcu,
+        &lowered.units,
+        &cgu_plan,
+        &cgu_cache_dir,
+        output_path,
+        &cg_cfg,
+    )?;
+    let codegen_and_link_ms = elapsed_ms(t_cg);
+
+    Ok(FcuBuildReport {
+        entry_path: entry.to_path_buf(),
+        output_path: output_path.to_path_buf(),
+        primary_package: sess.primary_package,
+        mono_units_count: lowered.units.len(),
+        drop_glue_units_count: lowered.drop_glue_count,
+        cgu_count: cgu_plan.cgus.len(),
+        codegen,
+        frontend_ms,
+        mono_lower_ms,
+        codegen_and_link_ms,
+        total_ms: elapsed_ms(t_total),
+    })
+}
+
+/// Compile and natively execute all `test` declarations in the primary package of `entry`
+/// using the pure-FCU pipeline with shared-library `.so` + `.flobj` CGU caching across edits!
+pub fn test_path_fcu(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    output_dir: &Path,
+    options: FcuBuildOptions,
+) -> Result<FcuTestReport, String> {
+    let t_total = Instant::now();
+    let t_fe = Instant::now();
+    let sess = prepare_fcu_session(entry, sysroot, cache_dir, options.jobs, true)?;
+    let frontend_ms = elapsed_ms(t_fe);
+
+    if sess.error_count > 0 {
+        return Err(format!(
+            "FCU check failed with {} error(s) before test:\n{}",
+            sess.error_count,
+            sess.diagnostics.join("\n")
+        ));
+    }
+
+    let test_decls = collect_primary_test_decls(&sess.fcu, sess.primary_fcu_id);
+    if test_decls.is_empty() {
+        return Err(format!(
+            "no `test` declarations found in primary package `{}`",
+            sess.primary_package
+        ));
+    }
+
+    let t_mono = Instant::now();
+    let test_seeds: Vec<MonoKey> = test_decls
+        .iter()
+        .map(|&(d, _)| MonoKey::monomorphic(d))
+        .collect();
+    let mut lowered = lower_reachable_mono_units(&sess.fcu, &sess.exec, &test_seeds, true)?;
+
+    // Collect the exact lowered test return types in deterministic declaration order.
+    let mut test_entries: Vec<(String, MonoKey, TypeRef)> = Vec::with_capacity(test_decls.len());
+    for (decl, name) in &test_decls {
+        let key = MonoKey::monomorphic(*decl);
+        let ret_ty = lowered
+            .units
+            .iter()
+            .find(|u| u.key.decl == *decl && u.key.type_args.is_empty())
+            .map_or(TypeRef::from_closed(TermId::VOID), |u| u.return_ty);
+        test_entries.push((name.clone(), key, ret_ty));
+    }
+
+    // Synthesize ONE `CguKind::TestShard` C-ABI `main(argc: i32, argv: *u8) -> i32` dispatcher
+    // that runs test `i` when invoked with `i + 1` dummy arguments (`argc == i + 2`), or runs
+    // all tests when `argc <= 1`. Marking it `is_test = true` puts it in the TestShard CGU so
+    // ALL `LibraryModule` CGUs stay completely isolated in `libflurry_deps_<hash16>.so`!
+    let dispatcher = synthesize_test_dispatcher_main(
+        &sess.fcu,
+        &test_entries,
+        sess.primary_fcu_id,
+        ModuleId(0),
+        lowered.next_synth_decl_id(),
+    );
+    lowered.units.push(dispatcher);
+    let mono_lower_ms = elapsed_ms(t_mono);
+
+    let t_cg = Instant::now();
+    let cg_cfg = FcuCodegenConfig {
+        opt_level: options.opt_level,
+        lto_mode: options.lto_mode,
+        jobs: options.jobs,
+        verify_modules: options.verify_modules,
+        ..FcuCodegenConfig::fast_test(options.jobs)
+    };
+    let engine = LlvmBuilderEngine::load_for_toolchain(&cg_cfg.toolchain)?;
+    let mut planner_cfg = cg_cfg.planner_config(engine)?;
+    // Keep all primary-package tests + synthesized `main` dispatcher in one test shard so every
+    // library module stays in cached `.flobj` + `libflurry_deps_<hash16>.so` across test edits.
+    planner_cfg.tests_per_shard = test_entries.len().saturating_add(4);
+    let cgu_plan = plan_cgus(&sess.fcu, &lowered.units, &planner_cfg);
+    let cgu_cache_dir = cache_dir.join("cgu");
+    let link_res = build_test_suite_with_shared_libs(
+        &sess.fcu,
+        &lowered.units,
+        &cgu_plan,
+        &cgu_cache_dir,
+        output_dir,
+        &cg_cfg,
+        true,
+    )?;
+    let codegen_and_link_ms = elapsed_ms(t_cg);
+
+    let shard_exe = link_res
+        .test_shard_outputs
+        .first()
+        .map(|(_, p)| p.clone())
+        .ok_or_else(|| "test suite produced no linked test shard executable".to_string())?;
+
+    // Execute every test in its own subprocess for full trap/signal isolation (`assumes` / abort).
+    let t_run = Instant::now();
+    let mut cases = Vec::with_capacity(test_entries.len());
+    let mut passed_tests = 0usize;
+    let mut failed_tests = 0usize;
+    for (idx, (name, _, _)) in test_entries.iter().enumerate() {
+        let t_case = Instant::now();
+        let mut cmd = Command::new(&shard_exe);
+        // Pass `idx + 1` dummy args so `argc == (idx + 2) as i32`.
+        for _ in 0..=idx {
+            cmd.arg("t");
+        }
+        let output = cmd.output().map_err(|e| {
+            format!(
+                "failed to execute native test binary '{}' for test `{name}`: {e}",
+                shard_exe.display()
+            )
+        })?;
+        let passed = output.status.success();
+        if passed {
+            passed_tests += 1;
+        } else {
+            failed_tests += 1;
+        }
+        cases.push(FcuTestCaseResult {
+            name: name.clone(),
+            passed,
+            exit_code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            duration_ms: elapsed_ms(t_case),
+        });
+    }
+    let run_tests_ms = elapsed_ms(t_run);
+
+    Ok(FcuTestReport {
+        entry_path: entry.to_path_buf(),
+        primary_package: sess.primary_package,
+        total_tests: test_entries.len(),
+        passed_tests,
+        failed_tests,
+        cases,
+        mono_units_count: lowered.units.len(),
+        drop_glue_units_count: lowered.drop_glue_count,
+        codegen: link_res.codegen,
+        shared_lib_path: link_res.shared_lib_path,
+        shared_lib_reused: link_res.shared_lib_reused,
+        frontend_ms,
+        mono_lower_ms,
+        codegen_and_link_ms,
+        run_tests_ms,
+        total_ms: elapsed_ms(t_total),
+    })
+}
+
+// ── Demand-Driven MonoWorklist Lowering & Drop-Glue / Entrypoint Synthesis ──
+
+struct LoweredMonoBatch {
+    units: Vec<IirUnit>,
+    drop_glue_count: usize,
+    next_synth_id: u32,
+}
+
+impl LoweredMonoBatch {
+    fn next_synth_decl_id(&mut self) -> DeclId {
+        let id = DeclId(u32::MAX - 16 - self.next_synth_id);
+        self.next_synth_id += 1;
+        id
+    }
+}
+
+fn find_primary_main_decl(fcu: &Fcu, primary_pkg: PackageId) -> Option<DeclId> {
+    let mut fallback: Option<DeclId> = None;
+    for raw in 0..fcu.decls.decl_count() {
+        let decl = DeclId(raw);
+        let Some(meta) = fcu.decls.meta(decl) else {
+            continue;
+        };
+        if meta.pkg != primary_pkg || meta.kind != DeclKind::Function || meta.parent.is_some() {
+            continue;
+        }
+        if fcu.pool.sym_str(meta.name) == "main" {
+            if meta.module == ModuleId(0) {
+                return Some(decl);
+            }
+            if fallback.is_none() {
+                fallback = Some(decl);
+            }
+        }
+    }
+    fallback
+}
+
+fn collect_primary_test_decls(fcu: &Fcu, primary_pkg: PackageId) -> Vec<(DeclId, String)> {
+    let mut out = Vec::new();
+    for raw in 0..fcu.decls.decl_count() {
+        let decl = DeclId(raw);
+        let Some(meta) = fcu.decls.meta(decl) else {
+            continue;
+        };
+        if meta.pkg != primary_pkg || meta.kind != DeclKind::Test {
+            continue;
+        }
+        let name = fcu
+            .cold_meta
+            .decl_path(decl)
+            .unwrap_or_else(|| fcu.pool.sym_str(meta.name).to_string());
+        out.push((decl, name));
+    }
+    out
+}
+
+fn env_shape_is_default_allocator(shape_id: RuntimeEnvShapeId) -> bool {
+    if shape_id == RuntimeEnvShapeId::EMPTY || shape_id == RuntimeEnvShapeId::DEFAULT_ALLOCATOR {
+        return true;
+    }
+    let shape = resolve_runtime_env_shape(shape_id);
+    !shape.slots.iter().any(|s| {
+        matches!(
+            s.kind,
+            EnvSlotDeliveryKind::RuntimePointer | EnvSlotDeliveryKind::RuntimeValue
+        )
+    })
+}
+
+fn select_impl_for_mono(
+    pt: &mut PerThread<'_>,
+    exec: &FcuElabExecutor,
+    trait_decl: DeclId,
+    subject_ty: TermId,
+    trait_args: &[TermId],
+) -> Option<(DeclId, Vec<TermId>)> {
+    let bump = semantic_pool::BumpArena::new();
+    let mut inf = semantic_pool::InferenceArena::new(&bump);
+    let subj_inf = inf.frozen(TypeRef::from_closed(subject_ty));
+    let args_inf: Vec<semantic_pool::InferTermId> = trait_args
+        .iter()
+        .map(|&t| inf.frozen(TypeRef::from_closed(t)))
+        .collect();
+    let overlay = fcu_tyres::LocalImplOverlay::default();
+    let mounted = fcu_tyres::MountedNamedImpls::default();
+    let qctx = fcu_tyres::ImplQueryContext::new(&overlay, &mounted);
+    let caps = fcu_tyres::CapabilityEnv::new();
+    let mut ptc = fcu_tyres::NoPtcOracle;
+    let mut budget = fcu_tyres::Budget::default();
+    match fcu_tyres::select_impl_driving(
+        pt,
+        exec,
+        &mut inf,
+        &qctx,
+        &caps,
+        trait_decl,
+        subj_inf,
+        &args_inf,
+        fcu_tyres::QueryPhase::Runtime,
+        &mut ptc,
+        &mut budget,
+    ) {
+        fcu_tyres::ImplSelection::Selected(sel) => {
+            let subst: Vec<TermId> = sel.subst_args.iter().map(|tr| tr.core).collect();
+            Some((sel.impl_decl, subst))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_trait_method_target(
+    pt: &mut PerThread<'_>,
+    exec: &FcuElabExecutor,
+    trait_method_decl: DeclId,
+    type_args: &[TermId],
+) -> Option<(DeclId, Vec<TermId>)> {
+    let meta = pt.fcu.decls.meta(trait_method_decl)?;
+    let parent_trait = meta.parent.get()?;
+    let parent_meta = pt.fcu.decls.meta(parent_trait)?;
+    if parent_meta.kind != DeclKind::Trait {
+        return None;
+    }
+    let raw_subject_ty = type_args.first().copied()?;
+    let trait_param_count = pt
+        .ensure_trait_header(parent_trait, exec)
+        .ok()
+        .map(|hdr| pt.fcu.pool.extra_slice(hdr.type_params).len() / 4)
+        .unwrap_or(0);
+    let trait_args = if trait_param_count > 0 && type_args.len() >= 1 + trait_param_count {
+        &type_args[1..1 + trait_param_count]
+    } else if type_args.len() > 1 {
+        &type_args[1..]
+    } else {
+        &[]
+    };
+    // Unwrap `lift` / `*` wrappers (`quote alloc: lift *A`) when selecting concrete trait impls!
+    let mut subject_candidates: Vec<TermId> = vec![raw_subject_ty];
+    let mut cur_subj = raw_subject_ty;
+    for _ in 0..4 {
+        match pt.fcu.pool.view(cur_subj) {
+            TermData::Lift(inner) | TermData::Pointer(inner) => {
+                cur_subj = inner;
+                subject_candidates.push(cur_subj);
+            }
+            _ => break,
+        }
+    }
+    let mut selected = None;
+    for &cand in &subject_candidates {
+        let hit = if trait_param_count > 0 && !trait_args.is_empty() {
+            select_impl_for_mono(pt, exec, parent_trait, cand, trait_args)
+                .or_else(|| select_impl_for_mono(pt, exec, parent_trait, cand, &[]))
+        } else {
+            select_impl_for_mono(pt, exec, parent_trait, cand, &[])
+                .or_else(|| select_impl_for_mono(pt, exec, parent_trait, cand, trait_args))
+        };
+        if let Some((id, subst)) = hit {
+            selected = Some((cand, id, subst));
+            break;
+        }
+    }
+    let (subject_ty, impl_decl, impl_subst) = selected?;
+    let method_name = meta.name;
+
+    // Find matching method declared inside `impl_decl`.
+    let mut impl_method = None;
+    for raw in 0..pt.fcu.decls.decl_count() {
+        let d = DeclId(raw);
+        if let Some(m) = pt.fcu.decls.meta(d) {
+            if m.parent.get() == Some(impl_decl) && m.name == method_name {
+                impl_method = Some(d);
+                break;
+            }
+        }
+    }
+
+    // Build concrete clause args for the impl method directly from `SelectedImpl::subst_args`
+    // (handling `impl JsonDecode for ?T`, `impl DecodeTuple for DecodePair<DecodeSlot<H>, T>`,
+    // blanket impls, pointers, tuples, and nominals universally!), followed by method's own args.
+    let mut impl_type_args: Vec<TermId> = impl_subst;
+    if impl_type_args.is_empty() {
+        if let TermData::Nominal { args, .. } = pt.fcu.pool.view(subject_ty) {
+            impl_type_args.extend(args.into_iter());
+        }
+    }
+    if let Some(target_method) = impl_method {
+        if let Ok(sig) = pt.ensure_decl_sig(target_method, exec) {
+            let tparams = fcu_tyres::decode_param_decls(&pt.fcu.pool, sig.type_params);
+            let method_arg_base = 1 + trait_param_count;
+            let mut full_args = Vec::with_capacity(tparams.len() + type_args.len());
+            for (i, pd) in tparams.iter().enumerate() {
+                if let Some(&a) = impl_type_args.get(i) {
+                    full_args.push(a);
+                } else if let Some(&a) =
+                    type_args.get(method_arg_base + i.saturating_sub(impl_type_args.len()))
+                {
+                    full_args.push(a);
+                } else if pd.default_val != TermId::ANY_TYPE {
+                    let sub = semantic_pool::subst_term(
+                        &pt.fcu.pool,
+                        pt.tid,
+                        pd.default_val,
+                        0,
+                        &full_args,
+                    );
+                    full_args.push(sub);
+                }
+            }
+            // Preserve any trailing staged comptime/dependent arguments beyond method clauses.
+            let consumed_method_clauses = tparams.len().saturating_sub(impl_type_args.len());
+            let trailing_start = method_arg_base + consumed_method_clauses;
+            if trailing_start < type_args.len() {
+                full_args.extend_from_slice(&type_args[trailing_start..]);
+            }
+            return Some((target_method, full_args));
+        }
+        return Some((target_method, impl_type_args));
+    }
+
+    // Default trait method inherited from the trait itself: keep `trait_method_decl` and pass `type_args`.
+    Some((trait_method_decl, type_args.to_vec()))
+}
+
+fn lower_reachable_mono_units(
+    fcu: &Fcu,
+    exec: &FcuElabExecutor,
+    seeds: &[MonoKey],
+    mark_seeds_as_tests: bool,
+) -> Result<LoweredMonoBatch, String> {
+    let mut pt = PerThread::new(fcu, ThreadId(0));
+    let mut worklist = MonoWorklist::new();
+    let mut seed_decls: HashSet<DeclId> = HashSet::new();
+    for &seed in seeds {
+        worklist.enqueue_mono(&fcu.pool, seed);
+        if mark_seeds_as_tests {
+            seed_decls.insert(seed.decl);
+        }
+    }
+
+    let mut units: Vec<IirUnit> = Vec::new();
+    let mut synth_counter: u32 = 0;
+    let mut synthesized_drops: HashSet<(u64, RuntimeEnvShapeId)> = HashSet::new();
+    let mut drop_glue_count = 0usize;
+
+    loop {
+        let mut progressed = false;
+
+        while let Some(key) = worklist.pop_mono() {
+            progressed = true;
+            let orig_meta = fcu.decls.meta(key.decl).copied();
+            let orig_type_args: Vec<TermId> =
+                fcu.pool.term_slice(key.type_args).into_iter().collect();
+
+            // Resolve trait method calls (`Trait.method`) to their concrete `impl` method target!
+            let (target_decl, concrete_type_args, is_trait_redirect) =
+                if let Some((impl_method, impl_args)) =
+                    resolve_trait_method_target(&mut pt, exec, key.decl, &orig_type_args)
+                {
+                    (impl_method, impl_args, impl_method != key.decl)
+                } else {
+                    (key.decl, orig_type_args, false)
+                };
+
+            let target_meta = fcu.decls.meta(target_decl).copied().or(orig_meta);
+            let Some(meta) = target_meta else {
+                continue;
+            };
+
+            // Skip non-function declarations (types, consts, statics) and bodyless C-ABI externs.
+            if !matches!(
+                meta.kind,
+                DeclKind::Function | DeclKind::Method | DeclKind::Test | DeclKind::OpenFn
+            ) {
+                continue;
+            }
+            if meta.flags.contains(DeclFlags::C_ABI)
+                && exec
+                    .load_decl_hir(fcu, target_decl)
+                    .is_none_or(|(_, item)| {
+                        matches!(
+                            item.kind,
+                            fcu_elab::hir_repr::OwnedItemKind::FnDeclaration(_)
+                        )
+                    })
+            {
+                continue;
+            }
+
+            let is_default_alloc = env_shape_is_default_allocator(key.env_shape);
+            let use_cached_mono = !is_trait_redirect
+                && concrete_type_args.is_empty()
+                && key.env_shape == RuntimeEnvShapeId::EMPTY;
+
+            // Obtain concrete `BodyIr` and `FnVerificationSummary` for this specialization.
+            let (body_arc, summary) = if use_cached_mono {
+                let live_handle = fcu.decls.bodies.get(target_decl.0);
+                let body_opt = if live_handle.is_live() {
+                    fcu.body_store.get(live_handle)
+                } else {
+                    None
+                };
+                let body = match body_opt {
+                    Some(b) => b,
+                    None => match pt.drive_unit(fcu::AnalUnit::fn_body(target_decl), exec) {
+                        Ok(raw_h) => {
+                            let h = fcu::BodyIrHandle(raw_h);
+                            if h.is_live() {
+                                match fcu.body_store.get(h) {
+                                    Some(b) => b,
+                                    None => continue,
+                                }
+                            } else {
+                                continue; // bodyless extern / declaration
+                            }
+                        }
+                        Err(e) => {
+                            let path = fcu
+                                .cold_meta
+                                .decl_path(target_decl)
+                                .unwrap_or_else(|| format!("decl#{}", target_decl.0));
+                            return Err(format!(
+                                "failed to elaborate body of `{path}` during mono lowering: {e:?}"
+                            ));
+                        }
+                    },
+                };
+                let sum = fcu
+                    .decls
+                    .verify_summaries
+                    .get(target_decl.0)
+                    .and_then(|sid| fcu.summaries.get(*sid))
+                    .copied()
+                    .unwrap_or_else(|| {
+                        let sid = exec.verify_specialized_body(&mut pt, target_decl, &body);
+                        fcu.summaries
+                            .get(sid)
+                            .copied()
+                            .unwrap_or_else(FnVerificationSummary::zeroed)
+                    });
+                (body, sum)
+            } else {
+                let body = match exec.elaborate_specialized_fn_body(
+                    &mut pt,
+                    target_decl,
+                    &concrete_type_args,
+                    is_default_alloc,
+                ) {
+                    Ok(Some(b)) => b,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        let path = fcu
+                            .cold_meta
+                            .decl_path(target_decl)
+                            .unwrap_or_else(|| format!("decl#{}", target_decl.0));
+                        let diag_msg = if let fcu::ElabError::Failed(did) = e {
+                            fcu.diags
+                                .sorted_diagnostics()
+                                .into_iter()
+                                .rev()
+                                .find(|d| d.id == did)
+                                .map(|d| format!(" ({})", d.message))
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        return Err(format!(
+                            "failed to specialize `{path}` with {} type arg(s): {e:?}{diag_msg}",
+                            concrete_type_args.len()
+                        ));
+                    }
+                };
+                let sid = exec.verify_specialized_body(&mut pt, target_decl, &body);
+                let sum = fcu
+                    .summaries
+                    .get(sid)
+                    .copied()
+                    .unwrap_or_else(FnVerificationSummary::zeroed);
+                (body, sum)
+            };
+
+            // Skip comptime/normal-form/spec bodies if accidentally enqueued.
+            if matches!(
+                body_arc.header.phase(),
+                Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+            ) || body_arc.header.safety() == Some(body_ir::SafetyLevel::Spec)
+            {
+                continue;
+            }
+
+            let is_test_unit = meta.kind == DeclKind::Test || seed_decls.contains(&key.decl);
+            let lower_key = if is_trait_redirect {
+                let args_slice = if concrete_type_args.is_empty() {
+                    fcu::ExtraSlice::EMPTY
+                } else {
+                    fcu.pool.alloc_term_slice(pt.tid, &concrete_type_args)
+                };
+                MonoKey::new(target_decl, args_slice, key.env_shape)
+            } else {
+                key
+            };
+
+            let mut unit = lower_mono_unit(&mut pt, lower_key, (*body_arc).as_ref(), &summary)
+                .map_err(|diag_id| {
+                    let path = fcu
+                        .cold_meta
+                        .decl_path(target_decl)
+                        .unwrap_or_else(|| format!("decl#{}", target_decl.0));
+                    let msg = fcu
+                        .diags
+                        .sorted_diagnostics()
+                        .into_iter()
+                        .rev()
+                        .find(|d| d.id == diag_id)
+                        .map(|d| d.message)
+                        .unwrap_or_else(|| format!("diag#{}", diag_id.0));
+                    format!("fcu_iir lowering failed for `{path}`: {msg}")
+                })?;
+
+            // Ensure `is_test` flag matches owner so tests stay in `CguKind::TestShard`.
+            if is_test_unit {
+                unit.link_attrs.is_test = true;
+            }
+
+            // Rewrite trait-method callees in-place to their concrete `impl` method `MonoKey`s
+            // so `plan_cgus` and `CguSymbolResolver` link directly against the lowered `IirUnit`!
+            let mut callees_rewritten = false;
+            for callee in &mut unit.callees {
+                let c_args: Vec<TermId> =
+                    fcu.pool.term_slice(callee.type_args).into_iter().collect();
+                if let Some((impl_method, impl_args)) =
+                    resolve_trait_method_target(&mut pt, exec, callee.decl, &c_args)
+                {
+                    if impl_method != callee.decl {
+                        let args_slice = if impl_args.is_empty() {
+                            fcu::ExtraSlice::EMPTY
+                        } else {
+                            fcu.pool.alloc_term_slice(pt.tid, &impl_args)
+                        };
+                        *callee = MonoKey::new(impl_method, args_slice, callee.env_shape);
+                        callees_rewritten = true;
+                    }
+                }
+                worklist.enqueue_mono(&fcu.pool, *callee);
+            }
+            if callees_rewritten {
+                unit.recompute_hashes(fcu);
+            }
+            for &dg in &unit.drop_glues {
+                worklist.record_drop_glue(&fcu.pool, dg);
+            }
+            for &vt in &unit.vtables {
+                worklist.record_vtable(&fcu.pool, vt);
+            }
+            units.push(unit);
+        }
+
+        // Drain newly discovered `DropGlueRoot`s and synthesize their `_FL_drop_glue_<hex16>` units
+        // (which may enqueue `Drop.drop` callees and nested field `DropGlueRoot`s!).
+        let pending_drops: Vec<DropGlueRoot> = worklist.drop_glues().to_vec();
+        for root in pending_drops {
+            let th = fcu.pool.stable_hash(root.ty);
+            if !synthesized_drops.insert((th, root.env_shape)) {
+                continue;
+            }
+            progressed = true;
+            let synth_decl = DeclId(u32::MAX - 16 - synth_counter);
+            synth_counter += 1;
+            let (dg_unit, extra_callees, extra_drops) =
+                synthesize_drop_glue_unit(&mut pt, exec, root, synth_decl);
+            for callee in extra_callees {
+                worklist.enqueue_mono(&fcu.pool, callee);
+            }
+            for child_drop in extra_drops {
+                worklist.record_drop_glue(&fcu.pool, child_drop);
+            }
+            units.push(dg_unit);
+            drop_glue_count += 1;
+        }
+
+        if !progressed {
+            break;
+        }
+    }
+
+    Ok(LoweredMonoBatch {
+        units,
+        drop_glue_count,
+        next_synth_id: synth_counter,
+    })
+}
+
+fn max_runtime_hole_in_term(
+    pool: &semantic_pool::SemanticPool,
+    term: TermId,
+    depth: usize,
+) -> Option<u16> {
+    if depth > 24 {
+        return None;
+    }
+    match pool.view(term) {
+        TermData::Hole {
+            index,
+            sort: fcu::Sort::Runtime,
+        } => Some(index),
+        TermData::Pointer(i) | TermData::Optional(i) | TermData::Lift(i) => {
+            max_runtime_hole_in_term(pool, i, depth + 1)
+        }
+        TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
+            .into_iter()
+            .filter_map(|a| max_runtime_hole_in_term(pool, a, depth + 1))
+            .max(),
+        TermData::Tuple(es) => es
+            .into_iter()
+            .filter_map(|e| max_runtime_hole_in_term(pool, e, depth + 1))
+            .max(),
+        TermData::ErrorResult { errors, result } => errors
+            .into_iter()
+            .chain(std::iter::once(result))
+            .filter_map(|t| max_runtime_hole_in_term(pool, t, depth + 1))
+            .max(),
+        _ => None,
+    }
+}
+
+fn synthesize_drop_glue_unit(
+    pt: &mut PerThread<'_>,
+    exec: &FcuElabExecutor,
+    root: DropGlueRoot,
+    synth_decl: DeclId,
+) -> (IirUnit, Vec<MonoKey>, Vec<DropGlueRoot>) {
+    let fcu = pt.fcu;
+    let sym = mangle_drop_glue_symbol(fcu, &root);
+    let ptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(root.ty));
+    let void_tr = TypeRef::from_closed(TermId::VOID);
+
+    let key = MonoKey::monomorphic(synth_decl);
+    let shape = fcu_iir::resolve_runtime_env_shape(root.env_shape);
+    let pkey = compute_physical_codegen_key(fcu, pt.tid, key, &shape, TermId::EMPTY_ROW, 0);
+
+    let mut env_params = Vec::new();
+    let ptr_u8_tr = TypeRef::from_closed(TermId::TY_PTR_U8);
+    let mut env_locals = Vec::new();
+    for slot in &shape.slots {
+        if matches!(
+            slot.kind,
+            fcu_iir::EnvSlotDeliveryKind::RuntimePointer
+                | fcu_iir::EnvSlotDeliveryKind::RuntimeValue
+        ) {
+            let env_loc = LocalIdx((1 + env_locals.len()) as u32);
+            env_locals.push(IirLocalMeta {
+                ty: ptr_u8_tr,
+                name: fcu::OptSymId::NONE,
+                flags: body_ir::LocalFlags::PARAM,
+                scope_depth: 0,
+            });
+            env_params.push(fcu_iir::IirEnvParam {
+                decl: DeclId(0),
+                hole_id: slot.hole_id,
+                local: env_loc,
+                ty: ptr_u8_tr,
+                delivery_kind: slot.kind,
+                global_id: None,
+            });
+        }
+    }
+    let ptr_env = if let Some(max_h) = max_runtime_hole_in_term(&fcu.pool, ptr_ty, 0) {
+        let mut atoms = Vec::with_capacity(max_h as usize + 1);
+        for h in 0..=(max_h as u32) {
+            if (h as usize) < env_params.len() {
+                atoms.push(semantic_pool::RuntimeAtom::bound(0, h));
+            } else {
+                atoms.push(semantic_pool::RuntimeAtom::global(fcu::GlobalRuntimeId(0)));
+            }
+        }
+        fcu.pool.intern_env(pt.tid, &atoms)
+    } else {
+        fcu::RuntimeEnvId::EMPTY
+    };
+    let ptr_tr = TypeRef::new(ptr_ty, ptr_env);
+
+    let mut locals = vec![IirLocalMeta {
+        ty: ptr_tr,
+        name: fcu::OptSymId::NONE,
+        flags: body_ir::LocalFlags::PARAM,
+        scope_depth: 0,
+    }];
+    locals.extend(env_locals);
+
+    let mut unit = IirUnit {
+        key,
+        physical_key: pkey,
+        owner_pkg: PackageId(0),
+        owner_module: ModuleId(0),
+        symbol: sym,
+        content_hash: [0u8; 32],
+        abi_signature_hash: [0u8; 16],
+        params: vec![IirParam {
+            local: LocalIdx(0),
+            name: fcu::OptSymId::NONE,
+            ty: ptr_tr,
+            ptr_attrs: fcu_iir::PointerParamAttrs::default(),
+            disposition: fcu_iir::AffineParamDisposition::BorrowMut,
+        }],
+        env_params,
+        return_ty: void_tr,
+        error_row: TermId::EMPTY_ROW,
+        effect_row: TermId::EMPTY_ROW,
+        env_delivery_plan: fcu_iir::RuntimeEnvDeliveryPlan::default(),
+        behavior: {
+            let mut b = BehaviorAttributes::from_summary(&FnVerificationSummary::zeroed());
+            b.safety_level = fcu::SafetyLevel::Verified;
+            b.memory_effect = fcu::MemoryEffect::Unknown;
+            b
+        },
+        separated_params: Vec::new(),
+        callsite_behaviors: Vec::new(),
+        link_attrs: FunctionLinkAttrs {
+            abi: CallConv::FlurryFast,
+            ..FunctionLinkAttrs::default()
+        },
+        cleanup_sites: Vec::new(),
+        ops: Vec::new(),
+        data: Vec::new(),
+        tys: Vec::new(),
+        extra: Vec::new(),
+        spans: Vec::new(),
+        locals,
+        patterns: body_ir::PatternStore::default(),
+        match_plans: Vec::new(),
+        root: fcu_iir::IirId::NONE,
+        callees: Vec::new(),
+        drop_glues: Vec::new(),
+        vtables: Vec::new(),
+        nominals: Vec::new(),
+        statics: Vec::new(),
+    };
+
+    let mut extra_callees = Vec::new();
+    let mut extra_drops = Vec::new();
+    let mut stmts = Vec::new();
+
+    // 1. If `root.ty` implements `Drop`, call `Drop.drop(self_ptr)` first (Flurry drops outer
+    //    type before recursively dropping its fields!).
+    if let Some(drop_tr) = fcu.protocols.drop_trait {
+        if let Some((impl_decl, impl_subst)) = select_impl_for_mono(pt, exec, drop_tr, root.ty, &[])
+        {
+            let mut drop_method_decl = None;
+            for raw in 0..fcu.decls.decl_count() {
+                let d = DeclId(raw);
+                if let Some(m) = fcu.decls.meta(d) {
+                    if m.parent.get() == Some(impl_decl) && fcu.pool.sym_str(m.name) == "drop" {
+                        drop_method_decl = Some(d);
+                        break;
+                    }
+                }
+            }
+            if let Some(dm) = drop_method_decl {
+                let mut impl_args: Vec<TermId> = impl_subst;
+                if impl_args.is_empty() {
+                    if let TermData::Nominal { args, .. } = fcu.pool.view(root.ty) {
+                        impl_args.extend(args.into_iter());
+                    }
+                }
+                let args_slice = if impl_args.is_empty() {
+                    fcu::ExtraSlice::EMPTY
+                } else {
+                    fcu.pool.alloc_term_slice(pt.tid, &impl_args)
+                };
+                let callee_key = MonoKey::new(dm, args_slice, root.env_shape);
+                let callee_idx = unit.callees.len() as u32;
+                unit.callees.push(callee_key);
+                extra_callees.push(callee_key);
+
+                let arg_local = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                let mut env_arg_insts: Vec<fcu_iir::IirId> =
+                    Vec::with_capacity(unit.env_params.len());
+                for ep in unit.env_params.clone() {
+                    env_arg_insts.push(unit.push_inst(
+                        IirOp::Local,
+                        ep.local.0 as u64,
+                        ep.ty,
+                        SourceRange::DUMMY,
+                    ));
+                }
+                let extra_idx = unit.extra.len() as u32;
+                unit.extra.push(1); // alen = 1
+                unit.extra.push(env_arg_insts.len() as u32); // elen
+                unit.extra.push(u32::MAX); // no callsite behavior
+                unit.extra.push(arg_local.0);
+                for ea in env_arg_insts {
+                    unit.extra.push(ea.0);
+                }
+                let call_id = unit.push_inst(
+                    IirOp::CallDirect,
+                    body_ir::pack2(callee_idx, extra_idx),
+                    void_tr,
+                    SourceRange::DUMMY,
+                );
+                stmts.push(call_id);
+            }
+        }
+    }
+
+    // 2. If `root.ty` is a struct, recursively drop any fields that need drop!
+    if let TermData::Nominal { decl, args } = fcu.pool.view(root.ty) {
+        if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+            if hdr.kind == DeclKind::Struct {
+                let arg_vec: Vec<TermId> = args.into_iter().collect();
+                let words = fcu.pool.extra_slice(hdr.fields);
+                for (fi, chunk) in words.chunks_exact(2).enumerate() {
+                    let raw_ft = TermId(chunk[1]);
+                    let ft = if arg_vec.is_empty() {
+                        raw_ft
+                    } else {
+                        semantic_pool::subst_term(&fcu.pool, pt.tid, raw_ft, 0, &arg_vec)
+                    };
+                    if term_needs_drop_shallow(fcu, ft) {
+                        let child_root = DropGlueRoot::new(ft, root.env_shape);
+                        unit.drop_glues.push(child_root);
+                        extra_drops.push(child_root);
+
+                        let field_ptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(ft));
+                        let field_ptr_env = if max_runtime_hole_in_term(&fcu.pool, ft, 0).is_some()
+                        {
+                            ptr_env
+                        } else {
+                            fcu::RuntimeEnvId::EMPTY
+                        };
+                        let field_ptr_tr = TypeRef::new(field_ptr_ty, field_ptr_env);
+                        let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                        let pf_extra = unit.extra.len() as u32;
+                        unit.extra.push(decl.0);
+                        unit.extra.push(fi as u32);
+                        let fptr = unit.push_inst(
+                            IirOp::PtrField,
+                            body_ir::pack2(base_ptr.0, pf_extra),
+                            field_ptr_tr,
+                            SourceRange::DUMMY,
+                        );
+                        // Bind field pointer into a local slot and invoke drop glue via `CallDirect`
+                        //? Note: `DropCall` passes `&local_slot`, so instead call the child drop glue
+                        // directly via `CallDirect` or pass a synthetic callee? Even cleaner: emit a
+                        // direct callee key for the child drop glue? No, `DropCall` takes `local` whose
+                        // alloca address is `*T` — whereas here `fptr` IS ALREADY `*FieldT`!
+                        // Emit `ReadPtr`? No, we must NOT copy an affine value!
+                        // So let's push a synthetic `DropCall`? Wait: `DropCall` loads `&local_slots[local]`.
+                        // Instead, let's add a `CallDirect`? Wait: `CguSymbolResolver` resolves `callees[i]`!
+                        // If we use a helper `DropCallPtr`? Even simpler: `let _ = fptr;` -> wait, we CAN
+                        // call `Drop.drop` directly for struct fields OR emit `IirOp::CallDirect` using
+                        // a `DropGlueRoot` lookup! For now, if the field itself has a direct `Drop` impl,
+                        // call its `Drop.drop(fptr)` directly right here, AND recurse into nested structs!
+                        emit_recursive_field_drop_calls(
+                            pt,
+                            exec,
+                            &mut unit,
+                            fptr,
+                            ft,
+                            root.env_shape,
+                            &mut stmts,
+                            &mut extra_callees,
+                            0,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let unit_val = unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
+    let blk_extra = unit.extra.len() as u32;
+    unit.extra.push(stmts.len() as u32);
+    for s in stmts {
+        unit.extra.push(s.0);
+    }
+    let root_id = unit.push_inst(
+        IirOp::Block,
+        body_ir::pack2(unit_val.0, blk_extra),
+        void_tr,
+        SourceRange::DUMMY,
+    );
+    unit.root = root_id;
+    unit.recompute_hashes(fcu);
+    (unit, extra_callees, extra_drops)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_recursive_field_drop_calls(
+    pt: &mut PerThread<'_>,
+    exec: &FcuElabExecutor,
+    unit: &mut IirUnit,
+    field_ptr: fcu_iir::IirId,
+    field_ty: TermId,
+    env_shape: RuntimeEnvShapeId,
+    stmts: &mut Vec<fcu_iir::IirId>,
+    extra_callees: &mut Vec<MonoKey>,
+    depth: usize,
+) {
+    if depth > 16 {
+        return;
+    }
+    let fcu = pt.fcu;
+    let void_tr = TypeRef::from_closed(TermId::VOID);
+    if let Some(drop_tr) = fcu.protocols.drop_trait {
+        if let Some((impl_decl, impl_subst)) =
+            select_impl_for_mono(pt, exec, drop_tr, field_ty, &[])
+        {
+            let mut drop_method_decl = None;
+            for raw in 0..fcu.decls.decl_count() {
+                let d = DeclId(raw);
+                if let Some(m) = fcu.decls.meta(d) {
+                    if m.parent.get() == Some(impl_decl) && fcu.pool.sym_str(m.name) == "drop" {
+                        drop_method_decl = Some(d);
+                        break;
+                    }
+                }
+            }
+            if let Some(dm) = drop_method_decl {
+                let mut impl_args: Vec<TermId> = impl_subst;
+                if impl_args.is_empty() {
+                    if let TermData::Nominal { args, .. } = fcu.pool.view(field_ty) {
+                        impl_args.extend(args.into_iter());
+                    }
+                }
+                let args_slice = if impl_args.is_empty() {
+                    fcu::ExtraSlice::EMPTY
+                } else {
+                    fcu.pool.alloc_term_slice(pt.tid, &impl_args)
+                };
+                let callee_key = MonoKey::new(dm, args_slice, env_shape);
+                let callee_idx = unit.callees.len() as u32;
+                unit.callees.push(callee_key);
+                extra_callees.push(callee_key);
+
+                let mut env_arg_insts: Vec<fcu_iir::IirId> = Vec::new();
+                if env_shape != RuntimeEnvShapeId::EMPTY
+                    && env_shape != RuntimeEnvShapeId::DEFAULT_ALLOCATOR
+                    && max_runtime_hole_in_term(&fcu.pool, field_ty, 0).is_some()
+                {
+                    for ep in unit.env_params.clone() {
+                        env_arg_insts.push(unit.push_inst(
+                            IirOp::Local,
+                            ep.local.0 as u64,
+                            ep.ty,
+                            SourceRange::DUMMY,
+                        ));
+                    }
+                }
+                let extra_idx = unit.extra.len() as u32;
+                unit.extra.push(1);
+                unit.extra.push(env_arg_insts.len() as u32);
+                unit.extra.push(u32::MAX);
+                unit.extra.push(field_ptr.0);
+                for ea in env_arg_insts {
+                    unit.extra.push(ea.0);
+                }
+                let call_id = unit.push_inst(
+                    IirOp::CallDirect,
+                    body_ir::pack2(callee_idx, extra_idx),
+                    void_tr,
+                    SourceRange::DUMMY,
+                );
+                stmts.push(call_id);
+            }
+        }
+    }
+    if let TermData::Nominal { decl, args } = fcu.pool.view(field_ty) {
+        if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+            if hdr.kind == DeclKind::Struct {
+                let arg_vec: Vec<TermId> = args.into_iter().collect();
+                let words = fcu.pool.extra_slice(hdr.fields);
+                for (fi, chunk) in words.chunks_exact(2).enumerate() {
+                    let raw_ft = TermId(chunk[1]);
+                    let sub_ft = if arg_vec.is_empty() {
+                        raw_ft
+                    } else {
+                        semantic_pool::subst_term(&fcu.pool, pt.tid, raw_ft, 0, &arg_vec)
+                    };
+                    if term_needs_drop_shallow(fcu, sub_ft) {
+                        let sub_ptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(sub_ft));
+                        let sub_ptr_env =
+                            if max_runtime_hole_in_term(&fcu.pool, sub_ft, 0).is_some() {
+                                unit.params
+                                    .first()
+                                    .map_or(fcu::RuntimeEnvId::EMPTY, |p| p.ty.env)
+                            } else {
+                                fcu::RuntimeEnvId::EMPTY
+                            };
+                        let pf_extra = unit.extra.len() as u32;
+                        unit.extra.push(decl.0);
+                        unit.extra.push(fi as u32);
+                        let sub_ptr = unit.push_inst(
+                            IirOp::PtrField,
+                            body_ir::pack2(field_ptr.0, pf_extra),
+                            TypeRef::new(sub_ptr_ty, sub_ptr_env),
+                            SourceRange::DUMMY,
+                        );
+                        emit_recursive_field_drop_calls(
+                            pt,
+                            exec,
+                            unit,
+                            sub_ptr,
+                            sub_ft,
+                            env_shape,
+                            stmts,
+                            extra_callees,
+                            depth + 1,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn term_needs_drop_shallow(fcu: &Fcu, ty: TermId) -> bool {
+    match fcu.pool.view(ty) {
+        TermData::Nominal { decl, .. } => {
+            if let Some(drop_tr) = fcu.protocols.drop_trait {
+                if !fcu
+                    .impl_index
+                    .lookup_bucket(drop_tr, fcu::TypeHeadKey::nominal(decl))
+                    .is_empty()
+                {
+                    return true;
+                }
+            }
+            if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                if hdr.kind == DeclKind::Struct {
+                    let words = fcu.pool.extra_slice(hdr.fields);
+                    for chunk in words.chunks_exact(2) {
+                        let ft = TermId(chunk[1]);
+                        if ft != ty && term_needs_drop_shallow(fcu, ft) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn synthesize_c_main_wrapper(
+    fcu: &Fcu,
+    flurry_main: MonoKey,
+    flurry_main_ret: TypeRef,
+    owner_pkg: PackageId,
+    owner_module: ModuleId,
+    synth_decl: DeclId,
+) -> IirUnit {
+    let i32_tr = TypeRef::from_closed(TermId::I32);
+    let key = MonoKey::monomorphic(synth_decl);
+    let empty_shape = RuntimeEnvShape::default();
+    let pkey =
+        compute_physical_codegen_key(fcu, ThreadId(0), key, &empty_shape, TermId::EMPTY_ROW, 0);
+
+    let mut unit = IirUnit {
+        key,
+        physical_key: pkey,
+        owner_pkg,
+        owner_module,
+        symbol: "main".to_string(),
+        content_hash: [0u8; 32],
+        abi_signature_hash: [0u8; 16],
+        params: Vec::new(),
+        env_params: Vec::new(),
+        return_ty: i32_tr,
+        error_row: TermId::EMPTY_ROW,
+        effect_row: TermId::EMPTY_ROW,
+        env_delivery_plan: fcu_iir::RuntimeEnvDeliveryPlan::default(),
+        behavior: {
+            let mut b = BehaviorAttributes::from_summary(&FnVerificationSummary::zeroed());
+            b.safety_level = fcu::SafetyLevel::Verified;
+            b.memory_effect = fcu::MemoryEffect::Unknown;
+            b
+        },
+        separated_params: Vec::new(),
+        callsite_behaviors: Vec::new(),
+        link_attrs: FunctionLinkAttrs {
+            abi: CallConv::C,
+            no_mangle: true,
+            ..FunctionLinkAttrs::default()
+        },
+        cleanup_sites: Vec::new(),
+        ops: Vec::new(),
+        data: Vec::new(),
+        tys: Vec::new(),
+        extra: Vec::new(),
+        spans: Vec::new(),
+        locals: Vec::new(),
+        patterns: body_ir::PatternStore::default(),
+        match_plans: Vec::new(),
+        root: fcu_iir::IirId::NONE,
+        callees: vec![flurry_main],
+        drop_glues: Vec::new(),
+        vtables: Vec::new(),
+        nominals: Vec::new(),
+        statics: Vec::new(),
+    };
+
+    let extra_idx = unit.extra.len() as u32;
+    unit.extra.push(0); // alen = 0
+    unit.extra.push(0); // elen = 0
+    unit.extra.push(u32::MAX);
+    let call_id = unit.push_inst(
+        IirOp::CallDirect,
+        body_ir::pack2(0, extra_idx),
+        flurry_main_ret,
+        SourceRange::DUMMY,
+    );
+
+    let root = if flurry_main_ret.core == TermId::I32 {
+        call_id
+    } else if matches!(
+        fcu.pool.view(flurry_main_ret.core),
+        TermData::ErrorResult { errors, .. } if !errors.is_empty()
+    ) {
+        // Extract error tag (field 0: i32) — 0 means success, non-zero means error exit code 1.
+        let tag = unit.push_inst(
+            IirOp::AnonField,
+            body_ir::pack2(call_id.0, 0),
+            i32_tr,
+            SourceRange::DUMMY,
+        );
+        let zero = unit.push_inst(IirOp::LitI64, 0, i32_tr, SourceRange::DUMMY);
+        let one = unit.push_inst(IirOp::LitI64, 1, i32_tr, SourceRange::DUMMY);
+        let cmp_extra = unit.extra.len() as u32;
+        unit.extra.push(tag.0);
+        unit.extra.push(zero.0);
+        let is_ok = unit.push_inst(
+            IirOp::ScalarCmp,
+            body_ir::pack_sub(ScalarCmpOp::Eq as u8, cmp_extra),
+            TypeRef::from_closed(TermId::BOOL),
+            SourceRange::DUMMY,
+        );
+        let if_extra = unit.extra.len() as u32;
+        unit.extra.push(zero.0);
+        unit.extra.push(one.0);
+        unit.push_inst(
+            IirOp::If,
+            body_ir::pack2(is_ok.0, if_extra),
+            i32_tr,
+            SourceRange::DUMMY,
+        )
+    } else {
+        let zero = unit.push_inst(IirOp::LitI64, 0, i32_tr, SourceRange::DUMMY);
+        let blk_extra = unit.extra.len() as u32;
+        unit.extra.push(1);
+        unit.extra.push(call_id.0);
+        unit.push_inst(
+            IirOp::Block,
+            body_ir::pack2(zero.0, blk_extra),
+            i32_tr,
+            SourceRange::DUMMY,
+        )
+    };
+    unit.root = root;
+    unit.recompute_hashes(fcu);
+    unit
+}
+
+fn synthesize_test_dispatcher_main(
+    fcu: &Fcu,
+    tests: &[(String, MonoKey, TypeRef)],
+    owner_pkg: PackageId,
+    owner_module: ModuleId,
+    synth_decl: DeclId,
+) -> IirUnit {
+    let i32_tr = TypeRef::from_closed(TermId::I32);
+    let ptr_tr = TypeRef::from_closed(TermId::TY_PTR_U8);
+    let bool_tr = TypeRef::from_closed(TermId::BOOL);
+    let void_tr = TypeRef::from_closed(TermId::VOID);
+    let key = MonoKey::monomorphic(synth_decl);
+    let empty_shape = RuntimeEnvShape::default();
+    let pkey =
+        compute_physical_codegen_key(fcu, ThreadId(0), key, &empty_shape, TermId::EMPTY_ROW, 0);
+
+    let callees: Vec<MonoKey> = tests.iter().map(|(_, k, _)| *k).collect();
+
+    let mut unit = IirUnit {
+        key,
+        physical_key: pkey,
+        owner_pkg,
+        owner_module,
+        symbol: "main".to_string(),
+        content_hash: [0u8; 32],
+        abi_signature_hash: [0u8; 16],
+        params: vec![
+            IirParam {
+                local: LocalIdx(0),
+                name: fcu::OptSymId::NONE,
+                ty: i32_tr,
+                ptr_attrs: fcu_iir::PointerParamAttrs::default(),
+                disposition: fcu_iir::AffineParamDisposition::Copy,
+            },
+            IirParam {
+                local: LocalIdx(1),
+                name: fcu::OptSymId::NONE,
+                ty: ptr_tr,
+                ptr_attrs: fcu_iir::PointerParamAttrs::default(),
+                disposition: fcu_iir::AffineParamDisposition::Copy,
+            },
+        ],
+        env_params: Vec::new(),
+        return_ty: i32_tr,
+        error_row: TermId::EMPTY_ROW,
+        effect_row: TermId::EMPTY_ROW,
+        env_delivery_plan: fcu_iir::RuntimeEnvDeliveryPlan::default(),
+        behavior: {
+            let mut b = BehaviorAttributes::from_summary(&FnVerificationSummary::zeroed());
+            b.safety_level = fcu::SafetyLevel::Verified;
+            b.memory_effect = fcu::MemoryEffect::Unknown;
+            b
+        },
+        separated_params: Vec::new(),
+        callsite_behaviors: Vec::new(),
+        link_attrs: FunctionLinkAttrs {
+            abi: CallConv::C,
+            no_mangle: true,
+            is_test: true,
+            ..FunctionLinkAttrs::default()
+        },
+        cleanup_sites: Vec::new(),
+        ops: Vec::new(),
+        data: Vec::new(),
+        tys: Vec::new(),
+        extra: Vec::new(),
+        spans: Vec::new(),
+        locals: vec![
+            IirLocalMeta {
+                ty: i32_tr,
+                name: fcu::OptSymId::NONE,
+                flags: body_ir::LocalFlags::PARAM,
+                scope_depth: 0,
+            },
+            IirLocalMeta {
+                ty: ptr_tr,
+                name: fcu::OptSymId::NONE,
+                flags: body_ir::LocalFlags::PARAM,
+                scope_depth: 0,
+            },
+        ],
+        patterns: body_ir::PatternStore::default(),
+        match_plans: Vec::new(),
+        root: fcu_iir::IirId::NONE,
+        callees,
+        drop_glues: Vec::new(),
+        vtables: Vec::new(),
+        nominals: Vec::new(),
+        statics: Vec::new(),
+    };
+
+    let mut stmts = Vec::new();
+    for (idx, (_, _, ret_ty)) in tests.iter().enumerate() {
+        let argc_val = unit.push_inst(IirOp::Local, 0, i32_tr, SourceRange::DUMMY);
+        let expected_argc =
+            unit.push_inst(IirOp::LitI64, (idx + 2) as u64, i32_tr, SourceRange::DUMMY);
+        let cmp_extra = unit.extra.len() as u32;
+        unit.extra.push(argc_val.0);
+        unit.extra.push(expected_argc.0);
+        let cond = unit.push_inst(
+            IirOp::ScalarCmp,
+            body_ir::pack_sub(ScalarCmpOp::Eq as u8, cmp_extra),
+            bool_tr,
+            SourceRange::DUMMY,
+        );
+
+        let call_extra = unit.extra.len() as u32;
+        unit.extra.push(0);
+        unit.extra.push(0);
+        unit.extra.push(u32::MAX);
+        let call_id = unit.push_inst(
+            IirOp::CallDirect,
+            body_ir::pack2(idx as u32, call_extra),
+            *ret_ty,
+            SourceRange::DUMMY,
+        );
+
+        let exit_val = if matches!(
+            fcu.pool.view(ret_ty.core),
+            TermData::ErrorResult { errors, .. } if !errors.is_empty()
+        ) {
+            let tag = unit.push_inst(
+                IirOp::AnonField,
+                body_ir::pack2(call_id.0, 0),
+                i32_tr,
+                SourceRange::DUMMY,
+            );
+            let zero = unit.push_inst(IirOp::LitI64, 0, i32_tr, SourceRange::DUMMY);
+            let one = unit.push_inst(IirOp::LitI64, 1, i32_tr, SourceRange::DUMMY);
+            let ce = unit.extra.len() as u32;
+            unit.extra.push(tag.0);
+            unit.extra.push(zero.0);
+            let ok = unit.push_inst(
+                IirOp::ScalarCmp,
+                body_ir::pack_sub(ScalarCmpOp::Eq as u8, ce),
+                bool_tr,
+                SourceRange::DUMMY,
+            );
+            let ie = unit.extra.len() as u32;
+            unit.extra.push(zero.0);
+            unit.extra.push(one.0);
+            unit.push_inst(
+                IirOp::If,
+                body_ir::pack2(ok.0, ie),
+                i32_tr,
+                SourceRange::DUMMY,
+            )
+        } else {
+            let zero = unit.push_inst(IirOp::LitI64, 0, i32_tr, SourceRange::DUMMY);
+            let be = unit.extra.len() as u32;
+            unit.extra.push(1);
+            unit.extra.push(call_id.0);
+            unit.push_inst(
+                IirOp::Block,
+                body_ir::pack2(zero.0, be),
+                i32_tr,
+                SourceRange::DUMMY,
+            )
+        };
+
+        let ret_inst = unit.push_inst(
+            IirOp::Return,
+            exit_val.0 as u64,
+            void_tr,
+            SourceRange::DUMMY,
+        );
+        let noop = unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
+        let if_extra = unit.extra.len() as u32;
+        unit.extra.push(ret_inst.0);
+        unit.extra.push(noop.0);
+        let branch = unit.push_inst(
+            IirOp::If,
+            body_ir::pack2(cond.0, if_extra),
+            void_tr,
+            SourceRange::DUMMY,
+        );
+        stmts.push(branch);
+    }
+
+    // Default fallback if argc is out of range: return 2.
+    let bad_code = unit.push_inst(IirOp::LitI64, 2, i32_tr, SourceRange::DUMMY);
+    let blk_extra = unit.extra.len() as u32;
+    unit.extra.push(stmts.len() as u32);
+    for s in stmts {
+        unit.extra.push(s.0);
+    }
+    let root = unit.push_inst(
+        IirOp::Block,
+        body_ir::pack2(bad_code.0, blk_extra),
+        i32_tr,
+        SourceRange::DUMMY,
+    );
+    unit.root = root;
+    unit.recompute_hashes(fcu);
+    unit
 }
 
 // ── Internal Graph Discovery, Hashing, and Cache Helpers ────────────────────

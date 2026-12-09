@@ -15,7 +15,7 @@ use symbol::DefId;
 /// Magic header for serialized per-file `OwnedFileHir` payloads inside `FileHirBacking::InMemory`.
 pub const OWNED_FILE_HIR_MAGIC: [u8; 4] = *b"FHIR";
 
-pub const OWNED_FILE_HIR_VERSION: u32 = 1;
+pub const OWNED_FILE_HIR_VERSION: u32 = 2;
 
 /// Dense expression index inside one [`OwnedFileHir`].
 #[repr(transparent)]
@@ -101,6 +101,8 @@ pub struct OwnedFileHir {
     pub named_impls: FxHashMap<u32, String>,
     /// Deferred attributes attached to items (`item_idx -> list of attr exprs`).
     pub item_attrs: FxHashMap<u32, Vec<OwnedAttr>>,
+    /// Deferred attributes attached to struct fields / enum variants (`(owner_raw, local_id) -> attrs`).
+    pub member_attrs: FxHashMap<(u32, u32), Vec<OwnedAttr>>,
     /// Statement labels (`hir_local_raw -> label`).
     pub statement_labels: FxHashMap<(u32, u32), String>,
 }
@@ -130,6 +132,135 @@ impl OwnedFileHir {
     #[inline]
     pub fn resolve_def(&self, pkg: u32, index: u32) -> Option<DeclId> {
         self.def_to_decl.get(&(pkg, index)).copied()
+    }
+
+    /// Collect every `DeclId` embedded anywhere in this `OwnedFileHir` (for `.flimg` remapping).
+    pub fn collect_referenced_decls(&self, out: &mut rustc_hash::FxHashSet<DeclId>) {
+        let mut insert_valid = |d: DeclId| {
+            if d.0 != u32::MAX {
+                out.insert(d);
+            }
+        };
+        for &d in self.def_to_decl.values() {
+            insert_valid(d);
+        }
+        for &d in self.owner_to_decl.values() {
+            insert_valid(d);
+        }
+        for &d in self.decl_to_item.keys() {
+            insert_valid(d);
+        }
+        for item in &self.items {
+            insert_valid(item.decl_id);
+            if let Some(p) = item.parent_decl {
+                insert_valid(p);
+            }
+            match &item.kind {
+                OwnedItemKind::EffectGroup { operations, .. } => {
+                    for &d in operations {
+                        insert_valid(d);
+                    }
+                }
+                OwnedItemKind::Struct(s) => {
+                    for &d in &s.nested_items {
+                        insert_valid(d);
+                    }
+                }
+                OwnedItemKind::Enum(e) => {
+                    for &d in &e.nested_items {
+                        insert_valid(d);
+                    }
+                }
+                OwnedItemKind::Trait(t) => {
+                    for &d in &t.items {
+                        insert_valid(d);
+                    }
+                }
+                OwnedItemKind::Impl(i) => {
+                    for &d in &i.items {
+                        insert_valid(d);
+                    }
+                }
+                OwnedItemKind::Mod { items } => {
+                    for &d in items {
+                        insert_valid(d);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for expr in &self.exprs {
+            if let OwnedExprKind::Item(d) = expr.kind {
+                insert_valid(d);
+            }
+        }
+    }
+
+    /// Remap every embedded `DeclId` (and package/file/module handles) when demand-loading
+    /// an `OwnedFileHir` from a mounted `.flimg` into a fresh `Fcu` session.
+    pub fn remap_decls(
+        &mut self,
+        pkg: PackageId,
+        file_id: FileId,
+        module: ModuleId,
+        map: &FxHashMap<DeclId, DeclId>,
+    ) {
+        self.pkg = pkg;
+        self.file_id = file_id;
+        self.module = module;
+        let remap = |d: DeclId| -> DeclId { map.get(&d).copied().unwrap_or(d) };
+        for d in self.def_to_decl.values_mut() {
+            *d = remap(*d);
+        }
+        for d in self.owner_to_decl.values_mut() {
+            *d = remap(*d);
+        }
+        let old_d2i = std::mem::take(&mut self.decl_to_item);
+        self.decl_to_item = old_d2i.into_iter().map(|(k, v)| (remap(k), v)).collect();
+        for item in &mut self.items {
+            item.decl_id = remap(item.decl_id);
+            if let Some(ref mut p) = item.parent_decl {
+                *p = remap(*p);
+            }
+            match &mut item.kind {
+                OwnedItemKind::EffectGroup { operations, .. } => {
+                    for d in operations {
+                        *d = remap(*d);
+                    }
+                }
+                OwnedItemKind::Struct(s) => {
+                    for d in &mut s.nested_items {
+                        *d = remap(*d);
+                    }
+                }
+                OwnedItemKind::Enum(e) => {
+                    for d in &mut e.nested_items {
+                        *d = remap(*d);
+                    }
+                }
+                OwnedItemKind::Trait(t) => {
+                    for d in &mut t.items {
+                        *d = remap(*d);
+                    }
+                }
+                OwnedItemKind::Impl(i) => {
+                    for d in &mut i.items {
+                        *d = remap(*d);
+                    }
+                }
+                OwnedItemKind::Mod { items } => {
+                    for d in items {
+                        *d = remap(*d);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for expr in &mut self.exprs {
+            if let OwnedExprKind::Item(ref mut d) = expr.kind {
+                *d = remap(*d);
+            }
+        }
     }
 }
 
@@ -640,6 +771,7 @@ pub enum OwnedExprKind {
     },
     TakeBitVec(OwnedExprId),
     TakeTagName(OwnedExprId),
+    TakeAttribute(OwnedExprId),
     TakeOld(OwnedExprId),
     TakeIntrinsic(OwnedExprId),
     TypeOf(OwnedExprId),
@@ -671,6 +803,31 @@ pub enum OwnedExprKind {
     TyType,
     TySelf,
     Item(DeclId),
+    Range {
+        start: Option<OwnedExprId>,
+        end: Option<OwnedExprId>,
+        inclusive: bool,
+    },
+    For {
+        label: Option<String>,
+        pat: OwnedPatId,
+        guard: Option<OwnedExprId>,
+        iter: OwnedExprId,
+        body: OwnedBlock,
+    },
+    InlineFor {
+        label: Option<String>,
+        pat: OwnedPatId,
+        iter: OwnedExprId,
+        body: OwnedExprId,
+    },
+    TakeTupleEnumerate(OwnedExprId),
+    TakeTupleIndexed(OwnedExprId),
+    Defer(OwnedExprId),
+    PostLambdaBody(OwnedBodyId),
+    MultiDeref(OwnedExprId),
+    HandlerApplication(OwnedExprId, OwnedExprId),
+    Await(OwnedExprId),
     Invalid,
 }
 
@@ -793,6 +950,7 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 decl_to_item: FxHashMap::default(),
                 named_impls: FxHashMap::default(),
                 item_attrs: FxHashMap::default(),
+                member_attrs: FxHashMap::default(),
                 statement_labels,
             },
             body_map: FxHashMap::default(),
@@ -831,14 +989,36 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
         }
 
         for attr in &pkg_hir.definition_attributes {
-            if let hir::AttributeTarget::Definition(owner) = attr.target {
-                if let Some(&decl_id) = lowerer.out.owner_to_decl.get(&owner.def_id.raw()) {
-                    if let Some(&item_idx) = lowerer.out.decl_to_item.get(&decl_id) {
+            match attr.target {
+                hir::AttributeTarget::Definition(owner) => {
+                    if let Some(&decl_id) = lowerer.out.owner_to_decl.get(&owner.def_id.raw()) {
+                        if let Some(&item_idx) = lowerer.out.decl_to_item.get(&decl_id) {
+                            let val_id = lowerer.lower_expr(attr.value);
+                            lowerer
+                                .out
+                                .item_attrs
+                                .entry(item_idx)
+                                .or_default()
+                                .push(OwnedAttr {
+                                    expression: attr.expression.clone(),
+                                    value: val_id,
+                                    config_key: attr.configuration_key.clone(),
+                                    span: span_to_source_span(attr.span),
+                                });
+                        }
+                    }
+                }
+                hir::AttributeTarget::Member(hid) => {
+                    if lowerer
+                        .out
+                        .owner_to_decl
+                        .contains_key(&hid.owner.def_id.raw())
+                    {
                         let val_id = lowerer.lower_expr(attr.value);
                         lowerer
                             .out
-                            .item_attrs
-                            .entry(item_idx)
+                            .member_attrs
+                            .entry((hid.owner.def_id.raw(), hid.local_id.raw()))
                             .or_default()
                             .push(OwnedAttr {
                                 expression: attr.expression.clone(),
@@ -1472,6 +1652,7 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
             hir::ExprKind::TakeBitVec(e) => OwnedExprKind::TakeBitVec(self.lower_expr(e)),
             hir::ExprKind::TakeIntrinsic(e) => OwnedExprKind::TakeIntrinsic(self.lower_expr(e)),
             hir::ExprKind::TakeTagName(e) => OwnedExprKind::TakeTagName(self.lower_expr(e)),
+            hir::ExprKind::TakeAttribute(e) => OwnedExprKind::TakeAttribute(self.lower_expr(e)),
             hir::ExprKind::TakeOld(e) => OwnedExprKind::TakeOld(self.lower_expr(e)),
             hir::ExprKind::TypeOf(e) => OwnedExprKind::TypeOf(self.lower_expr(e)),
             hir::ExprKind::TyPtr(e) => OwnedExprKind::TyPtr(self.lower_expr(e)),
@@ -1537,6 +1718,54 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 let decl = self.owner_decl(*owner).unwrap_or(DeclId(u32::MAX));
                 OwnedExprKind::Item(decl)
             }
+            hir::ExprKind::Range {
+                start,
+                end,
+                inclusive,
+            } => OwnedExprKind::Range {
+                start: start.map(|e| self.lower_expr(e)),
+                end: end.map(|e| self.lower_expr(e)),
+                inclusive: *inclusive,
+            },
+            hir::ExprKind::For {
+                label,
+                pat,
+                guard,
+                iter,
+                body,
+            } => OwnedExprKind::For {
+                label: label.map(|id| id.name.to_string()),
+                pat: self.lower_pat(pat),
+                guard: guard.map(|e| self.lower_expr(e)),
+                iter: self.lower_expr(iter),
+                body: self.lower_block(body),
+            },
+            hir::ExprKind::InlineFor {
+                label,
+                pat,
+                iter,
+                body,
+            } => OwnedExprKind::InlineFor {
+                label: label.map(|id| id.name.to_string()),
+                pat: self.lower_pat(pat),
+                iter: self.lower_expr(iter),
+                body: self.lower_expr(body),
+            },
+            hir::ExprKind::TakeTupleEnumerate(e) => {
+                OwnedExprKind::TakeTupleEnumerate(self.lower_expr(e))
+            }
+            hir::ExprKind::TakeTupleIndexed(e) => {
+                OwnedExprKind::TakeTupleIndexed(self.lower_expr(e))
+            }
+            hir::ExprKind::Defer(e) => OwnedExprKind::Defer(self.lower_expr(e)),
+            hir::ExprKind::PostLambdaBody(bid) => {
+                OwnedExprKind::PostLambdaBody(self.lower_body(*bid))
+            }
+            hir::ExprKind::MultiDeref(e) => OwnedExprKind::MultiDeref(self.lower_expr(e)),
+            hir::ExprKind::HandlerApplication(e, h) => {
+                OwnedExprKind::HandlerApplication(self.lower_expr(e), self.lower_expr(h))
+            }
+            hir::ExprKind::Await(e) => OwnedExprKind::Await(self.lower_expr(e)),
             _ => OwnedExprKind::Invalid,
         };
         let id = OwnedExprId(self.out.exprs.len() as u32);
@@ -2574,6 +2803,21 @@ pub fn encode_owned_file_hir(file: &OwnedFileHir) -> Box<[u8]> {
         }
     }
 
+    let mut mattr_entries: Vec<_> = file.member_attrs.iter().collect();
+    mattr_entries.sort_by_key(|&(&k, _)| k);
+    e.u32(mattr_entries.len() as u32);
+    for (&(ow, loc), attrs) in mattr_entries {
+        e.u32(ow);
+        e.u32(loc);
+        e.u32(attrs.len() as u32);
+        for a in attrs {
+            e.str(&a.expression);
+            e.u32(a.value.0);
+            e.opt_str(&a.config_key);
+            e.span(a.span);
+        }
+    }
+
     let mut label_entries: Vec<_> = file.statement_labels.iter().collect();
     label_entries.sort_by_key(|&(&k, _)| k);
     e.u32(label_entries.len() as u32);
@@ -2679,6 +2923,24 @@ pub fn decode_owned_file_hir(bytes: &[u8]) -> Result<OwnedFileHir, String> {
         item_attrs.insert(idx, list);
     }
 
+    let mattr_len = d.u32()? as usize;
+    let mut member_attrs = FxHashMap::default();
+    for _ in 0..mattr_len {
+        let ow = d.u32()?;
+        let loc = d.u32()?;
+        let n = d.u32()? as usize;
+        let mut list = Vec::with_capacity(n);
+        for _ in 0..n {
+            list.push(OwnedAttr {
+                expression: d.str()?,
+                value: OwnedExprId(d.u32()?),
+                config_key: d.opt_str()?,
+                span: d.span()?,
+            });
+        }
+        member_attrs.insert((ow, loc), list);
+    }
+
     let label_len = d.u32()? as usize;
     let mut statement_labels = FxHashMap::default();
     for _ in 0..label_len {
@@ -2699,6 +2961,7 @@ pub fn decode_owned_file_hir(bytes: &[u8]) -> Result<OwnedFileHir, String> {
         decl_to_item,
         named_impls,
         item_attrs,
+        member_attrs,
         statement_labels,
     })
 }
@@ -4036,6 +4299,10 @@ fn enc_expr(e: &mut Enc, ex: &OwnedExpr) {
             e.u8(83);
             e.u32(x.0);
         }
+        OwnedExprKind::TakeAttribute(x) => {
+            e.u8(96);
+            e.u32(x.0);
+        }
         OwnedExprKind::TakeOld(x) => {
             e.u8(84);
             e.u32(x.0);
@@ -4077,6 +4344,71 @@ fn enc_expr(e: &mut Enc, ex: &OwnedExpr) {
         OwnedExprKind::Item(decl) => {
             e.u8(80);
             e.u32(decl.0);
+        }
+        OwnedExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } => {
+            e.u8(86);
+            e.opt_expr(*start);
+            e.opt_expr(*end);
+            e.bool(*inclusive);
+        }
+        OwnedExprKind::For {
+            label,
+            pat,
+            guard,
+            iter,
+            body,
+        } => {
+            e.u8(87);
+            e.opt_str(label);
+            e.u32(pat.0);
+            e.opt_expr(*guard);
+            e.u32(iter.0);
+            enc_block(e, body);
+        }
+        OwnedExprKind::InlineFor {
+            label,
+            pat,
+            iter,
+            body,
+        } => {
+            e.u8(88);
+            e.opt_str(label);
+            e.u32(pat.0);
+            e.u32(iter.0);
+            e.u32(body.0);
+        }
+        OwnedExprKind::TakeTupleEnumerate(x) => {
+            e.u8(89);
+            e.u32(x.0);
+        }
+        OwnedExprKind::TakeTupleIndexed(x) => {
+            e.u8(90);
+            e.u32(x.0);
+        }
+        OwnedExprKind::Defer(x) => {
+            e.u8(91);
+            e.u32(x.0);
+        }
+        OwnedExprKind::PostLambdaBody(b) => {
+            e.u8(92);
+            e.u32(b.0);
+        }
+        OwnedExprKind::MultiDeref(x) => {
+            e.u8(93);
+            e.u32(x.0);
+        }
+        OwnedExprKind::HandlerApplication(a, b) => {
+            e.u8(94);
+            e.u32(a.0);
+            e.u32(b.0);
+        }
+        OwnedExprKind::Await(x) => {
+            e.u8(95);
+            e.u32(x.0);
         }
         OwnedExprKind::Invalid => e.u8(81),
     }
@@ -4320,6 +4652,32 @@ fn dec_expr(d: &mut Dec<'_>) -> Result<OwnedExpr, String> {
             literal: OwnedExprId(d.u32()?),
             suffix: d.str()?,
         },
+        86 => OwnedExprKind::Range {
+            start: d.opt_expr()?,
+            end: d.opt_expr()?,
+            inclusive: d.bool()?,
+        },
+        87 => OwnedExprKind::For {
+            label: d.opt_str()?,
+            pat: OwnedPatId(d.u32()?),
+            guard: d.opt_expr()?,
+            iter: OwnedExprId(d.u32()?),
+            body: dec_block(d)?,
+        },
+        88 => OwnedExprKind::InlineFor {
+            label: d.opt_str()?,
+            pat: OwnedPatId(d.u32()?),
+            iter: OwnedExprId(d.u32()?),
+            body: OwnedExprId(d.u32()?),
+        },
+        89 => OwnedExprKind::TakeTupleEnumerate(OwnedExprId(d.u32()?)),
+        90 => OwnedExprKind::TakeTupleIndexed(OwnedExprId(d.u32()?)),
+        91 => OwnedExprKind::Defer(OwnedExprId(d.u32()?)),
+        92 => OwnedExprKind::PostLambdaBody(OwnedBodyId(d.u32()?)),
+        93 => OwnedExprKind::MultiDeref(OwnedExprId(d.u32()?)),
+        94 => OwnedExprKind::HandlerApplication(OwnedExprId(d.u32()?), OwnedExprId(d.u32()?)),
+        95 => OwnedExprKind::Await(OwnedExprId(d.u32()?)),
+        96 => OwnedExprKind::TakeAttribute(OwnedExprId(d.u32()?)),
         _ => return Err(format!("invalid expr tag {tag}")),
     };
     Ok(OwnedExpr {

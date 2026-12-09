@@ -29,7 +29,7 @@ pub use codec::{
     encode_cleanup_plan, encode_footprint, encode_param_contracts, encode_reachability,
     encode_text_regions, join_memory_effect, join_purity_tier, join_stack_bound_kind,
 };
-pub use driver::{VerifyExecutor, verify_unit};
+pub use driver::{VerifyExecutor, verify_specialized_body_summary, verify_unit};
 pub use flow_behavior::verify_flow_and_certify_summary;
 pub use memory_effects::{MemoryEffectOutput, verify_memory_effects};
 pub use provider::{

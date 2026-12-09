@@ -133,7 +133,7 @@ pub fn elaborate_pattern(
             };
             Ok(ElabPattern {
                 pat_id: elab.body.pat_error_result(
-                    err_label.map_or(OptTermId::NONE, OptTermId::some),
+                    OptTermId::some(err_label.unwrap_or(TermId::ANY_TYPE)),
                     inner.pat_id,
                     span,
                 ),
@@ -144,7 +144,11 @@ pub fn elaborate_pattern(
             })
         }
         OwnedPatternKind::Const(expr_id) | OwnedPatternKind::Comptime(expr_id) => {
-            match &file.expr(*expr_id).kind {
+            let effective_expr = match &file.expr(*expr_id).kind {
+                OwnedExprKind::LiteralConversion { literal, .. } => *literal,
+                _ => *expr_id,
+            };
+            match &file.expr(effective_expr).kind {
                 OwnedExprKind::Lit(OwnedLit::Bool(b)) => Ok(ElabPattern {
                     pat_id: elab.body.pat_lit_inline(PatInlineLit::Bool(*b), span),
                     pa_pat: PaPattern::Bool(*b),
@@ -154,12 +158,13 @@ pub fn elaborate_pattern(
                     pa_pat: PaPattern::Char(*c),
                 }),
                 OwnedExprKind::Lit(OwnedLit::Integer(s)) => {
-                    let clean = s.replace('_', "");
-                    let parsed = clean.parse::<i128>().unwrap_or(0);
+                    let parsed = parse_int_pattern_literal(s).unwrap_or(0);
                     let pat_ir = if let Ok(v32) = i32::try_from(parsed) {
                         elab.body.pat_lit_inline(PatInlineLit::I32(v32), span)
+                    } else if let Ok(u32v) = u32::try_from(parsed) {
+                        elab.body.pat_lit_inline(PatInlineLit::U32(u32v), span)
                     } else {
-                        let sym = elab.intern_sym(&clean);
+                        let sym = elab.intern_sym(&parsed.to_string());
                         elab.body.pat_lit_pending(false, parsed < 0, sym, span)
                     };
                     Ok(ElabPattern {
@@ -181,13 +186,16 @@ pub fn elaborate_pattern(
                     })
                 }
                 OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, inner_e) => {
-                    if let OwnedExprKind::Lit(OwnedLit::Integer(s)) = &file.expr(*inner_e).kind {
-                        let clean = s.replace('_', "");
-                        let parsed = clean.parse::<i128>().unwrap_or(0).saturating_neg();
+                    let neg_inner = match &file.expr(*inner_e).kind {
+                        OwnedExprKind::LiteralConversion { literal, .. } => *literal,
+                        _ => *inner_e,
+                    };
+                    if let OwnedExprKind::Lit(OwnedLit::Integer(s)) = &file.expr(neg_inner).kind {
+                        let parsed = parse_int_pattern_literal(s).unwrap_or(0).saturating_neg();
                         let pat_ir = if let Ok(v32) = i32::try_from(parsed) {
                             elab.body.pat_lit_inline(PatInlineLit::I32(v32), span)
                         } else {
-                            let sym = elab.intern_sym(&clean);
+                            let sym = elab.intern_sym(&parsed.unsigned_abs().to_string());
                             elab.body.pat_lit_pending(false, true, sym, span)
                         };
                         return Ok(ElabPattern {
@@ -725,8 +733,13 @@ fn extract_tuple_elem_tys(pool: &semantic_pool::SemanticPool, ty: TermId) -> Sma
         TermData::Tuple(ts) => ts,
         TermData::NormalForm { args, .. } => {
             if args.len() == 1 {
-                if let TermData::ValTuple(elems) = pool.view(args[0]) {
-                    return elems;
+                match pool.view(args[0]) {
+                    TermData::ValTuple(elems) => return elems,
+                    TermData::ValListConcat { .. } | TermData::ValNominal { .. } => {
+                        let flat = crate::sigs::extract_subject_clause_args(pool, ty);
+                        return flat.into_iter().collect();
+                    }
+                    _ => {}
                 }
             }
             args
@@ -866,5 +879,38 @@ fn extract_pat_head_name(file: &OwnedFileHir, pat_id: OwnedPatId) -> String {
             _ => String::new(),
         },
         _ => String::new(),
+    }
+}
+
+pub(crate) fn parse_int_pattern_literal(raw: &str) -> Option<i128> {
+    let mut digits = raw;
+    for suf in [
+        "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
+    ] {
+        if let Some(prefix) = raw.strip_suffix(suf) {
+            if !prefix.is_empty() {
+                digits = prefix;
+                break;
+            }
+        }
+    }
+    let clean = digits.replace('_', "");
+    if let Some(hex) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
+        i128::from_str_radix(hex, 16).ok()
+    } else if let Some(bin) = clean
+        .strip_prefix("0b")
+        .or_else(|| clean.strip_prefix("0B"))
+    {
+        i128::from_str_radix(bin, 2).ok()
+    } else if let Some(oct) = clean
+        .strip_prefix("0o")
+        .or_else(|| clean.strip_prefix("0O"))
+    {
+        i128::from_str_radix(oct, 8).ok()
+    } else {
+        clean.parse::<i128>().ok()
     }
 }

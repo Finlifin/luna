@@ -23,7 +23,7 @@ use fcu_iir::{
     LlvmFnAttr, LlvmFnId, LlvmMemoryAttr, LlvmParamAttr, LlvmTypeDesc, LlvmTypeId, LlvmValId,
     LtoMode, MonoKey, OptimizationLevel as FcuOptLevel, mangle_physical_symbol,
 };
-use semantic_pool::{Primitive, TermData};
+use semantic_pool::TermData;
 
 use super::tools::{ArtifactKind, TargetLayout, Toolchain, validate_artifact_bytes};
 
@@ -84,71 +84,30 @@ pub enum ResolvedLlvmType {
 }
 
 impl ResolvedLlvmType {
-    /// Lower a concrete `SemanticPool` `TermId` using the exact same rules as
-    /// `fcu_iir::IirToLlvmEmitter::lower_type`.
+    /// Lower a concrete `SemanticPool` `TermId` using the exact shared
+    /// [`fcu_iir::lower_term_to_physical_type`] rules so caller & callee ABIs match 100%.
     pub fn from_term(fcu: &Fcu, term: TermId) -> Self {
-        let ptr_bits = fcu.target_pointer_bits;
-        match fcu.pool.view(term) {
-            TermData::Primitive(p) => match p {
-                Primitive::Void | Primitive::Unit | Primitive::Never => Self::Void,
-                Primitive::Bool => Self::Int(1),
-                Primitive::Char => Self::Int(32),
-                Primitive::I8 | Primitive::U8 => Self::Int(8),
-                Primitive::I16 | Primitive::U16 => Self::Int(16),
-                Primitive::I32 | Primitive::U32 => Self::Int(32),
-                Primitive::I64 | Primitive::U64 => Self::Int(64),
-                Primitive::I128 | Primitive::U128 => Self::Int(128),
-                Primitive::Isize | Primitive::Usize => Self::Int(ptr_bits),
-                Primitive::F16 => Self::Float16,
-                Primitive::Bf16 => Self::BFloat16,
-                Primitive::F32 => Self::Float32,
-                Primitive::F64 => Self::Float64,
-                Primitive::BitVec(w) => Self::Int(w.max(1)),
-                Primitive::Str => Self::Struct {
-                    fields: vec![Self::Ptr, Self::Int(ptr_bits)],
-                    packed: false,
-                },
-                _ => Self::Int(ptr_bits),
+        Self::from_physical(&fcu_iir::lower_term_to_physical_type(fcu, term))
+    }
+
+    pub fn from_physical(phys: &fcu_iir::PhysicalLlvmType) -> Self {
+        match phys {
+            fcu_iir::PhysicalLlvmType::Void => Self::Void,
+            fcu_iir::PhysicalLlvmType::Int(bits) => Self::Int(*bits),
+            fcu_iir::PhysicalLlvmType::Float16 => Self::Float16,
+            fcu_iir::PhysicalLlvmType::BFloat16 => Self::BFloat16,
+            fcu_iir::PhysicalLlvmType::Float32 => Self::Float32,
+            fcu_iir::PhysicalLlvmType::Float64 => Self::Float64,
+            fcu_iir::PhysicalLlvmType::Ptr => Self::Ptr,
+            fcu_iir::PhysicalLlvmType::FnPtr => Self::FnPtr,
+            fcu_iir::PhysicalLlvmType::Struct { fields, packed } => Self::Struct {
+                fields: fields.iter().map(Self::from_physical).collect(),
+                packed: *packed,
             },
-            TermData::Pointer(_) => Self::Ptr,
-            TermData::Optional(inner) => Self::Struct {
-                fields: vec![Self::Int(1), Self::from_term(fcu, inner)],
-                packed: false,
+            fcu_iir::PhysicalLlvmType::Array { elem, len } => Self::Array {
+                elem: Box::new(Self::from_physical(elem)),
+                len: *len,
             },
-            TermData::ErrorResult { result, .. } => Self::Struct {
-                fields: vec![Self::Int(32), Self::from_term(fcu, result)],
-                packed: false,
-            },
-            TermData::Tuple(elems) => Self::Struct {
-                fields: elems.into_iter().map(|e| Self::from_term(fcu, e)).collect(),
-                packed: false,
-            },
-            TermData::Record(fields) => Self::Struct {
-                fields: fields
-                    .into_iter()
-                    .map(|(_, t)| Self::from_term(fcu, t))
-                    .collect(),
-                packed: false,
-            },
-            TermData::Closure { environment, .. } => {
-                let mut fields = Vec::with_capacity(1 + environment.len());
-                fields.push(Self::FnPtr);
-                for cap in environment {
-                    fields.push(Self::from_term(fcu, cap));
-                }
-                Self::Struct {
-                    fields,
-                    packed: false,
-                }
-            }
-            TermData::Function { .. } | TermData::PureFunction(_) | TermData::UnsafeFunction(_) => {
-                Self::FnPtr
-            }
-            TermData::TraitObject { .. } => Self::Struct {
-                fields: vec![Self::Ptr, Self::Ptr],
-                packed: false,
-            },
-            _ => Self::Int(ptr_bits),
         }
     }
 }
@@ -310,6 +269,7 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
             TermData::Function { params, result } => {
                 let ptys = params
                     .into_iter()
+                    .filter(|p| p.sort == fcu::Sort::Runtime)
                     .map(|p| ResolvedLlvmType::from_term(fcu, p.ty))
                     .collect();
                 (Some(ptys), Some(ResolvedLlvmType::from_term(fcu, result)))
@@ -478,6 +438,8 @@ mod imp {
 
     const LLVM_EXTERNAL_LINKAGE: c_int = 0;
 
+    const LLVM_WEAK_ODR_LINKAGE: c_int = 6;
+
     const LLVM_PRIVATE_LINKAGE: c_int = 9;
 
     const LLVM_ATTRIBUTE_FUNCTION_INDEX: LLVMAttributeIndex = u32::MAX;
@@ -494,6 +456,8 @@ mod imp {
     const LLVM_INTEGER_TYPE_KIND: c_int = 8;
 
     const LLVM_STRUCT_TYPE_KIND: c_int = 10;
+
+    const LLVM_ARRAY_TYPE_KIND: c_int = 11;
 
     const LLVM_POINTER_TYPE_KIND: c_int = 12;
 
@@ -573,6 +537,7 @@ mod imp {
         type_of: unsafe extern "C" fn(LLVMValueRef) -> LLVMTypeRef,
         get_type_kind: unsafe extern "C" fn(LLVMTypeRef) -> c_int,
         get_int_type_width: unsafe extern "C" fn(LLVMTypeRef) -> c_uint,
+        count_struct_element_types: unsafe extern "C" fn(LLVMTypeRef) -> c_uint,
 
         // Functions, Params, Blocks, Attributes
         add_function:
@@ -597,6 +562,13 @@ mod imp {
         const_real: unsafe extern "C" fn(LLVMTypeRef, c_double) -> LLVMValueRef,
         const_bit_cast: unsafe extern "C" fn(LLVMValueRef, LLVMTypeRef) -> LLVMValueRef,
         const_null: unsafe extern "C" fn(LLVMTypeRef) -> LLVMValueRef,
+        const_array: unsafe extern "C" fn(LLVMTypeRef, *mut LLVMValueRef, c_uint) -> LLVMValueRef,
+        const_struct_in_context: unsafe extern "C" fn(
+            LLVMContextRef,
+            *mut LLVMValueRef,
+            c_uint,
+            LLVMBool,
+        ) -> LLVMValueRef,
         get_undef: unsafe extern "C" fn(LLVMTypeRef) -> LLVMValueRef,
         const_string_in_context2: Option<
             unsafe extern "C" fn(LLVMContextRef, *const c_char, usize, LLVMBool) -> LLVMValueRef,
@@ -669,7 +641,19 @@ mod imp {
             LLVMValueRef,
             *const c_char,
         ) -> LLVMValueRef,
+        build_udiv: unsafe extern "C" fn(
+            LLVMBuilderRef,
+            LLVMValueRef,
+            LLVMValueRef,
+            *const c_char,
+        ) -> LLVMValueRef,
         build_srem: unsafe extern "C" fn(
+            LLVMBuilderRef,
+            LLVMValueRef,
+            LLVMValueRef,
+            *const c_char,
+        ) -> LLVMValueRef,
+        build_urem: unsafe extern "C" fn(
             LLVMBuilderRef,
             LLVMValueRef,
             LLVMValueRef,
@@ -735,6 +719,12 @@ mod imp {
             LLVMValueRef,
             *const c_char,
         ) -> LLVMValueRef,
+        build_xor: unsafe extern "C" fn(
+            LLVMBuilderRef,
+            LLVMValueRef,
+            LLVMValueRef,
+            *const c_char,
+        ) -> LLVMValueRef,
         build_shl: unsafe extern "C" fn(
             LLVMBuilderRef,
             LLVMValueRef,
@@ -742,6 +732,12 @@ mod imp {
             *const c_char,
         ) -> LLVMValueRef,
         build_lshr: unsafe extern "C" fn(
+            LLVMBuilderRef,
+            LLVMValueRef,
+            LLVMValueRef,
+            *const c_char,
+        ) -> LLVMValueRef,
+        build_ashr: unsafe extern "C" fn(
             LLVMBuilderRef,
             LLVMValueRef,
             LLVMValueRef,
@@ -773,7 +769,19 @@ mod imp {
             LLVMTypeRef,
             *const c_char,
         ) -> LLVMValueRef,
+        build_fp_to_ui: unsafe extern "C" fn(
+            LLVMBuilderRef,
+            LLVMValueRef,
+            LLVMTypeRef,
+            *const c_char,
+        ) -> LLVMValueRef,
         build_si_to_fp: unsafe extern "C" fn(
+            LLVMBuilderRef,
+            LLVMValueRef,
+            LLVMTypeRef,
+            *const c_char,
+        ) -> LLVMValueRef,
+        build_ui_to_fp: unsafe extern "C" fn(
             LLVMBuilderRef,
             LLVMValueRef,
             LLVMTypeRef,
@@ -809,6 +817,78 @@ mod imp {
             LLVMTypeRef,
             *const c_char,
         ) -> LLVMValueRef,
+        build_select: unsafe extern "C" fn(
+            LLVMBuilderRef,
+            LLVMValueRef,
+            LLVMValueRef,
+            LLVMValueRef,
+            *const c_char,
+        ) -> LLVMValueRef,
+        build_gep2: unsafe extern "C" fn(
+            LLVMBuilderRef,
+            LLVMTypeRef,
+            LLVMValueRef,
+            *mut LLVMValueRef,
+            c_uint,
+            *const c_char,
+        ) -> LLVMValueRef,
+        get_inline_asm: unsafe extern "C" fn(
+            LLVMTypeRef,
+            *const c_char,
+            usize,
+            *const c_char,
+            usize,
+            LLVMBool,
+            LLVMBool,
+            c_int,
+            LLVMBool,
+        ) -> LLVMValueRef,
+        set_volatile: unsafe extern "C" fn(LLVMValueRef, LLVMBool),
+        set_alignment: unsafe extern "C" fn(LLVMValueRef, c_uint),
+        build_fence:
+            unsafe extern "C" fn(LLVMBuilderRef, c_int, LLVMBool, *const c_char) -> LLVMValueRef,
+        build_atomic_rmw: unsafe extern "C" fn(
+            LLVMBuilderRef,
+            c_int,
+            LLVMValueRef,
+            LLVMValueRef,
+            c_int,
+            LLVMBool,
+        ) -> LLVMValueRef,
+        build_atomic_cmpxchg: unsafe extern "C" fn(
+            LLVMBuilderRef,
+            LLVMValueRef,
+            LLVMValueRef,
+            LLVMValueRef,
+            c_int,
+            c_int,
+            LLVMBool,
+        ) -> LLVMValueRef,
+        vector_type: unsafe extern "C" fn(LLVMTypeRef, c_uint) -> LLVMTypeRef,
+        build_extract_element: unsafe extern "C" fn(
+            LLVMBuilderRef,
+            LLVMValueRef,
+            LLVMValueRef,
+            *const c_char,
+        ) -> LLVMValueRef,
+        build_insert_element: unsafe extern "C" fn(
+            LLVMBuilderRef,
+            LLVMValueRef,
+            LLVMValueRef,
+            LLVMValueRef,
+            *const c_char,
+        ) -> LLVMValueRef,
+        build_shuffle_vector: unsafe extern "C" fn(
+            LLVMBuilderRef,
+            LLVMValueRef,
+            LLVMValueRef,
+            LLVMValueRef,
+            *const c_char,
+        ) -> LLVMValueRef,
+        const_vector: unsafe extern "C" fn(*mut LLVMValueRef, c_uint) -> LLVMValueRef,
+        count_param_types: unsafe extern "C" fn(LLVMTypeRef) -> c_uint,
+        get_param_types: unsafe extern "C" fn(LLVMTypeRef, *mut LLVMTypeRef),
+        struct_get_type_at_index: unsafe extern "C" fn(LLVMTypeRef, c_uint) -> LLVMTypeRef,
 
         // Control Flow, Calls & Intrinsics
         build_br: unsafe extern "C" fn(LLVMBuilderRef, LLVMBasicBlockRef) -> LLVMValueRef,
@@ -1072,6 +1152,7 @@ mod imp {
             type_of: sym!(c"LLVMTypeOf"),
             get_type_kind: sym!(c"LLVMGetTypeKind"),
             get_int_type_width: sym!(c"LLVMGetIntTypeWidth"),
+            count_struct_element_types: sym!(c"LLVMCountStructElementTypes"),
 
             add_function: sym!(c"LLVMAddFunction"),
             get_named_function: sym!(c"LLVMGetNamedFunction"),
@@ -1090,6 +1171,8 @@ mod imp {
             const_real: sym!(c"LLVMConstReal"),
             const_bit_cast: sym!(c"LLVMConstBitCast"),
             const_null: sym!(c"LLVMConstNull"),
+            const_array: sym!(c"LLVMConstArray"),
+            const_struct_in_context: sym!(c"LLVMConstStructInContext"),
             get_undef: sym!(c"LLVMGetUndef"),
             const_string_in_context2: unsafe {
                 resolve_symbol(handle, c"LLVMConstStringInContext2")
@@ -1114,7 +1197,9 @@ mod imp {
             build_sub: sym!(c"LLVMBuildSub"),
             build_mul: sym!(c"LLVMBuildMul"),
             build_sdiv: sym!(c"LLVMBuildSDiv"),
+            build_udiv: sym!(c"LLVMBuildUDiv"),
             build_srem: sym!(c"LLVMBuildSRem"),
+            build_urem: sym!(c"LLVMBuildURem"),
             build_fneg: sym!(c"LLVMBuildFNeg"),
             build_fadd: sym!(c"LLVMBuildFAdd"),
             build_fsub: sym!(c"LLVMBuildFSub"),
@@ -1126,19 +1211,39 @@ mod imp {
             build_not: sym!(c"LLVMBuildNot"),
             build_and: sym!(c"LLVMBuildAnd"),
             build_or: sym!(c"LLVMBuildOr"),
+            build_xor: sym!(c"LLVMBuildXor"),
             build_shl: sym!(c"LLVMBuildShl"),
             build_lshr: sym!(c"LLVMBuildLShr"),
+            build_ashr: sym!(c"LLVMBuildAShr"),
 
             build_trunc: sym!(c"LLVMBuildTrunc"),
             build_zext: sym!(c"LLVMBuildZExt"),
             build_sext: sym!(c"LLVMBuildSExt"),
             build_fp_to_si: sym!(c"LLVMBuildFPToSI"),
+            build_fp_to_ui: sym!(c"LLVMBuildFPToUI"),
             build_si_to_fp: sym!(c"LLVMBuildSIToFP"),
+            build_ui_to_fp: sym!(c"LLVMBuildUIToFP"),
             build_fp_trunc: sym!(c"LLVMBuildFPTrunc"),
             build_fp_ext: sym!(c"LLVMBuildFPExt"),
             build_ptr_to_int: sym!(c"LLVMBuildPtrToInt"),
             build_int_to_ptr: sym!(c"LLVMBuildIntToPtr"),
             build_bit_cast: sym!(c"LLVMBuildBitCast"),
+            build_select: sym!(c"LLVMBuildSelect"),
+            build_gep2: sym!(c"LLVMBuildGEP2"),
+            get_inline_asm: sym!(c"LLVMGetInlineAsm"),
+            set_volatile: sym!(c"LLVMSetVolatile"),
+            set_alignment: sym!(c"LLVMSetAlignment"),
+            build_fence: sym!(c"LLVMBuildFence"),
+            build_atomic_rmw: sym!(c"LLVMBuildAtomicRMW"),
+            build_atomic_cmpxchg: sym!(c"LLVMBuildAtomicCmpXchg"),
+            vector_type: sym!(c"LLVMVectorType"),
+            build_extract_element: sym!(c"LLVMBuildExtractElement"),
+            build_insert_element: sym!(c"LLVMBuildInsertElement"),
+            build_shuffle_vector: sym!(c"LLVMBuildShuffleVector"),
+            const_vector: sym!(c"LLVMConstVector"),
+            count_param_types: sym!(c"LLVMCountParamTypes"),
+            get_param_types: sym!(c"LLVMGetParamTypes"),
+            struct_get_type_at_index: sym!(c"LLVMStructGetTypeAtIndex"),
 
             build_br: sym!(c"LLVMBuildBr"),
             build_cond_br: sym!(c"LLVMBuildCondBr"),
@@ -1587,6 +1692,7 @@ mod imp {
 
     struct ActiveModule {
         // Drop order is load-bearing: `builder` -> `module` -> `target_machine` -> `context`!
+        _module_name: String,
         builder: LLVMBuilderRef,
         module: LLVMModuleRef,
         target_machine: LLVMTargetMachineRef,
@@ -1908,6 +2014,46 @@ mod imp {
             if actual_ty == expected_ty {
                 return val;
             }
+            // Coerce integer widths when an unsuffixed literal / index (e.g. `i32 0`) meets `usize`/`i64`.
+            if unsafe { (sym.get_type_kind)(actual_ty) } == LLVM_INTEGER_TYPE_KIND
+                && unsafe { (sym.get_type_kind)(expected_ty) } == LLVM_INTEGER_TYPE_KIND
+            {
+                let src_w = unsafe { (sym.get_int_type_width)(actual_ty) };
+                let dst_w = unsafe { (sym.get_int_type_width)(expected_ty) };
+                if src_w < dst_w {
+                    return unsafe {
+                        (sym.build_zext)(active.builder, val, expected_ty, c"int_zext".as_ptr())
+                    };
+                } else if src_w > dst_w {
+                    return unsafe {
+                        (sym.build_trunc)(active.builder, val, expected_ty, c"int_trunc".as_ptr())
+                    };
+                }
+            }
+            // Coerce 0-capture closure struct `{ ptr }` <-> raw function pointer `ptr`.
+            if unsafe { (sym.get_type_kind)(actual_ty) } == LLVM_STRUCT_TYPE_KIND
+                && unsafe { (sym.get_type_kind)(expected_ty) } == LLVM_POINTER_TYPE_KIND
+                && unsafe { (sym.count_struct_element_types)(actual_ty) } == 1
+            {
+                let f0 = unsafe { (sym.struct_get_type_at_index)(actual_ty, 0) };
+                if !f0.is_null() && unsafe { (sym.get_type_kind)(f0) } == LLVM_POINTER_TYPE_KIND {
+                    return unsafe {
+                        (sym.build_extract_value)(active.builder, val, 0, c"cl_fn_p".as_ptr())
+                    };
+                }
+            }
+            if unsafe { (sym.get_type_kind)(actual_ty) } == LLVM_POINTER_TYPE_KIND
+                && unsafe { (sym.get_type_kind)(expected_ty) } == LLVM_STRUCT_TYPE_KIND
+                && unsafe { (sym.count_struct_element_types)(expected_ty) } == 1
+            {
+                let f0 = unsafe { (sym.struct_get_type_at_index)(expected_ty, 0) };
+                if !f0.is_null() && unsafe { (sym.get_type_kind)(f0) } == LLVM_POINTER_TYPE_KIND {
+                    let undef = unsafe { (sym.get_undef)(expected_ty) };
+                    return unsafe {
+                        (sym.build_insert_value)(active.builder, undef, val, 0, c"cl_wrap".as_ptr())
+                    };
+                }
+            }
             // Coerce constant string global `ptr` -> Flurry `str` (`{ ptr, i64 }`).
             if let Some(&byte_len) = self.string_global_lens.get(&val)
                 && unsafe { (sym.get_type_kind)(actual_ty) } == LLVM_POINTER_TYPE_KIND
@@ -2085,6 +2231,7 @@ mod imp {
             self.empty_struct_ty =
                 unsafe { (sym.struct_type_in_context)(context, null_mut(), 0, 0) };
             self.active = Some(ActiveModule {
+                _module_name: name.to_string(),
                 builder,
                 module,
                 target_machine,
@@ -2291,7 +2438,16 @@ mod imp {
             param_tys: &[LlvmTypeId],
             ret_ty: LlvmTypeId,
         ) -> LlvmFnId {
-            self.current_fn_symbol = Some(symbol.to_string());
+            // Preserve the enclosing `IirUnit`'s symbol when emitting lifted closures or effect
+            // handlers so `PlaceholderCallee` lookups still resolve against the parent unit's
+            // `unit.callees` table!
+            if self
+                .resolver
+                .as_ref()
+                .is_none_or(|r| r.caller_callees.contains_key(symbol))
+            {
+                self.current_fn_symbol = Some(symbol.to_string());
+            }
             let ret_llvm = self.get_raw_type(ret_ty);
             let ret_is_void = self.is_void_type(ret_ty);
             self.current_fn_ret_ty = Some(ret_llvm);
@@ -2418,6 +2574,15 @@ mod imp {
                 .map(|fn_val| unsafe { (self.engine.sym.get_param)(fn_val, param_index) })
                 .unwrap_or(null_mut());
             self.push_val(val)
+        }
+
+        fn fn_ptr_val(&mut self, func: LlvmFnId) -> LlvmValId {
+            if let Some(fn_val) = self.concrete_fn_value(func) {
+                self.push_val(fn_val)
+            } else {
+                let ptr_ty = self.define_type(LlvmTypeDesc::Ptr);
+                self.const_null(ptr_ty)
+            }
         }
 
         fn append_block(&mut self, func: LlvmFnId, label: &str) -> LlvmBlockId {
@@ -2597,6 +2762,97 @@ mod imp {
             self.push_val(g)
         }
 
+        fn define_zeroed_global(&mut self, name: &str, ty: LlvmTypeId) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let sym = &self.engine.sym;
+            let c_name = Self::to_cstring(name);
+            let existing = unsafe { (sym.get_named_global)(active.module, c_name.as_ptr()) };
+            let g = if !existing.is_null() {
+                existing
+            } else {
+                let llvm_ty = self.get_value_type(ty);
+                let g = unsafe { (sym.add_global)(active.module, llvm_ty, c_name.as_ptr()) };
+                unsafe {
+                    let zero = (sym.const_null)(llvm_ty);
+                    (sym.set_initializer)(g, zero);
+                    (sym.set_linkage)(g, LLVM_WEAK_ODR_LINKAGE);
+                }
+                g
+            };
+            self.push_val(g)
+        }
+
+        fn const_array(&mut self, elem_ty: LlvmTypeId, elems: &[LlvmValId]) -> LlvmValId {
+            if self.active.is_none() {
+                return self.push_val(null_mut());
+            }
+            let llvm_elem_ty = self.get_value_type(elem_ty);
+            let mut raw: Vec<LLVMValueRef> = elems.iter().map(|&v| self.get_val(v)).collect();
+            let v = unsafe {
+                (self.engine.sym.const_array)(llvm_elem_ty, raw.as_mut_ptr(), raw.len() as c_uint)
+            };
+            self.push_val(v)
+        }
+
+        fn const_struct(
+            &mut self,
+            _ty: LlvmTypeId,
+            fields: &[LlvmValId],
+            packed: bool,
+        ) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let ctx = active.context;
+            let mut raw: Vec<LLVMValueRef> = fields.iter().map(|&v| self.get_val(v)).collect();
+            let v = unsafe {
+                (self.engine.sym.const_struct_in_context)(
+                    ctx,
+                    raw.as_mut_ptr(),
+                    raw.len() as c_uint,
+                    if packed { 1 } else { 0 },
+                )
+            };
+            self.push_val(v)
+        }
+
+        fn define_global_with_init(
+            &mut self,
+            name: &str,
+            ty: LlvmTypeId,
+            init: LlvmValId,
+            is_const: bool,
+        ) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let sym = &self.engine.sym;
+            let c_name = Self::to_cstring(name);
+            let existing = unsafe { (sym.get_named_global)(active.module, c_name.as_ptr()) };
+            let g = if !existing.is_null() {
+                existing
+            } else {
+                let init_val = self.get_val(init);
+                let llvm_ty = self.get_value_type(ty);
+                let g = unsafe { (sym.add_global)(active.module, llvm_ty, c_name.as_ptr()) };
+                unsafe {
+                    (sym.set_initializer)(g, init_val);
+                    (sym.set_linkage)(g, LLVM_WEAK_ODR_LINKAGE);
+                    if is_const {
+                        (sym.set_global_constant)(g, 1);
+                    }
+                }
+                g
+            };
+            self.push_val(g)
+        }
+
+        fn supports_direct_effect_dispatch(&self) -> bool {
+            true
+        }
+
         fn build_alloca(&mut self, ty: LlvmTypeId, name: &str) -> LlvmValId {
             let Some(active) = &self.active else {
                 return self.push_val(null_mut());
@@ -2686,12 +2942,39 @@ mod imp {
             rhs: LlvmValId,
             name: &str,
         ) -> LlvmValId {
+            self.build_int_binop_signedness(op, lhs, rhs, false, name)
+        }
+
+        fn build_int_binop_signedness(
+            &mut self,
+            op: IntegerOp,
+            lhs: LlvmValId,
+            rhs: LlvmValId,
+            unsigned: bool,
+            name: &str,
+        ) -> LlvmValId {
             let Some(active) = &self.active else {
                 return self.push_val(null_mut());
             };
             let sym = &self.engine.sym;
             let l = self.get_val(lhs);
-            let r = self.get_val(rhs);
+            let mut r = self.get_val(rhs);
+            let l_ty = unsafe { (sym.type_of)(l) };
+            let r_ty = unsafe { (sym.type_of)(r) };
+            if l_ty != r_ty
+                && unsafe { (sym.get_type_kind)(l_ty) } == LLVM_INTEGER_TYPE_KIND
+                && unsafe { (sym.get_type_kind)(r_ty) } == LLVM_INTEGER_TYPE_KIND
+            {
+                let lw = unsafe { (sym.get_int_type_width)(l_ty) };
+                let rw = unsafe { (sym.get_int_type_width)(r_ty) };
+                r = if rw > lw {
+                    unsafe { (sym.build_trunc)(active.builder, r, l_ty, c"r_tr".as_ptr()) }
+                } else if unsigned {
+                    unsafe { (sym.build_zext)(active.builder, r, l_ty, c"r_zx".as_ptr()) }
+                } else {
+                    unsafe { (sym.build_sext)(active.builder, r, l_ty, c"r_sx".as_ptr()) }
+                };
+            }
             let c_name = Self::to_cstring(name);
             let res = unsafe {
                 match op {
@@ -2699,10 +2982,18 @@ mod imp {
                     IntegerOp::Subtract => (sym.build_sub)(active.builder, l, r, c_name.as_ptr()),
                     IntegerOp::Multiply => (sym.build_mul)(active.builder, l, r, c_name.as_ptr()),
                     IntegerOp::DivideTrunc => {
-                        (sym.build_sdiv)(active.builder, l, r, c_name.as_ptr())
+                        if unsigned {
+                            (sym.build_udiv)(active.builder, l, r, c_name.as_ptr())
+                        } else {
+                            (sym.build_sdiv)(active.builder, l, r, c_name.as_ptr())
+                        }
                     }
                     IntegerOp::RemainderTrunc => {
-                        (sym.build_srem)(active.builder, l, r, c_name.as_ptr())
+                        if unsigned {
+                            (sym.build_urem)(active.builder, l, r, c_name.as_ptr())
+                        } else {
+                            (sym.build_srem)(active.builder, l, r, c_name.as_ptr())
+                        }
                     }
                     IntegerOp::Equal => {
                         (sym.build_icmp)(active.builder, LLVM_INT_EQ, l, r, c_name.as_ptr())
@@ -2710,18 +3001,34 @@ mod imp {
                     IntegerOp::NotEqual => {
                         (sym.build_icmp)(active.builder, LLVM_INT_NE, l, r, c_name.as_ptr())
                     }
-                    IntegerOp::Less => {
-                        (sym.build_icmp)(active.builder, LLVM_INT_SLT, l, r, c_name.as_ptr())
-                    }
-                    IntegerOp::LessEqual => {
-                        (sym.build_icmp)(active.builder, LLVM_INT_SLE, l, r, c_name.as_ptr())
-                    }
-                    IntegerOp::Greater => {
-                        (sym.build_icmp)(active.builder, LLVM_INT_SGT, l, r, c_name.as_ptr())
-                    }
-                    IntegerOp::GreaterEqual => {
-                        (sym.build_icmp)(active.builder, LLVM_INT_SGE, l, r, c_name.as_ptr())
-                    }
+                    IntegerOp::Less => (sym.build_icmp)(
+                        active.builder,
+                        if unsigned { LLVM_INT_ULT } else { LLVM_INT_SLT },
+                        l,
+                        r,
+                        c_name.as_ptr(),
+                    ),
+                    IntegerOp::LessEqual => (sym.build_icmp)(
+                        active.builder,
+                        if unsigned { LLVM_INT_ULE } else { LLVM_INT_SLE },
+                        l,
+                        r,
+                        c_name.as_ptr(),
+                    ),
+                    IntegerOp::Greater => (sym.build_icmp)(
+                        active.builder,
+                        if unsigned { LLVM_INT_UGT } else { LLVM_INT_SGT },
+                        l,
+                        r,
+                        c_name.as_ptr(),
+                    ),
+                    IntegerOp::GreaterEqual => (sym.build_icmp)(
+                        active.builder,
+                        if unsigned { LLVM_INT_UGE } else { LLVM_INT_SGE },
+                        l,
+                        r,
+                        c_name.as_ptr(),
+                    ),
                 }
             };
             self.push_val(res)
@@ -2852,6 +3159,18 @@ mod imp {
             dst_ty: LlvmTypeId,
             name: &str,
         ) -> LlvmValId {
+            self.build_conv_signedness(op, val, false, dst_ty, false, name)
+        }
+
+        fn build_conv_signedness(
+            &mut self,
+            op: UnaryConvOp,
+            val: LlvmValId,
+            src_unsigned: bool,
+            dst_ty: LlvmTypeId,
+            dst_unsigned: bool,
+            name: &str,
+        ) -> LlvmValId {
             let Some(active) = &self.active else {
                 return self.push_val(null_mut());
             };
@@ -2885,11 +3204,12 @@ mod imp {
                         if sw > dw {
                             (sym.build_trunc)(active.builder, v, dst, c_name.as_ptr())
                         } else if sw < dw {
-                            match op {
-                                UnaryConvOp::BitConvert | UnaryConvOp::TakeBits => {
-                                    (sym.build_zext)(active.builder, v, dst, c_name.as_ptr())
-                                }
-                                _ => (sym.build_sext)(active.builder, v, dst, c_name.as_ptr()),
+                            if src_unsigned
+                                || matches!(op, UnaryConvOp::BitConvert | UnaryConvOp::TakeBits)
+                            {
+                                (sym.build_zext)(active.builder, v, dst, c_name.as_ptr())
+                            } else {
+                                (sym.build_sext)(active.builder, v, dst, c_name.as_ptr())
                             }
                         } else {
                             v
@@ -2905,17 +3225,23 @@ mod imp {
                         }
                     }
                     (LLVM_INTEGER_TYPE_KIND, _) if dst_fb > 0 => {
-                        if op == UnaryConvOp::BitConvert && (sym.get_int_type_width)(src) == dst_fb
+                        if matches!(op, UnaryConvOp::BitConvert | UnaryConvOp::TakeBits)
+                            && (sym.get_int_type_width)(src) == dst_fb
                         {
                             (sym.build_bit_cast)(active.builder, v, dst, c_name.as_ptr())
+                        } else if src_unsigned {
+                            (sym.build_ui_to_fp)(active.builder, v, dst, c_name.as_ptr())
                         } else {
                             (sym.build_si_to_fp)(active.builder, v, dst, c_name.as_ptr())
                         }
                     }
                     (_, LLVM_INTEGER_TYPE_KIND) if src_fb > 0 => {
-                        if op == UnaryConvOp::BitConvert && (sym.get_int_type_width)(dst) == src_fb
+                        if matches!(op, UnaryConvOp::BitConvert | UnaryConvOp::TakeBits)
+                            && (sym.get_int_type_width)(dst) == src_fb
                         {
                             (sym.build_bit_cast)(active.builder, v, dst, c_name.as_ptr())
+                        } else if dst_unsigned {
+                            (sym.build_fp_to_ui)(active.builder, v, dst, c_name.as_ptr())
                         } else {
                             (sym.build_fp_to_si)(active.builder, v, dst, c_name.as_ptr())
                         }
@@ -2927,8 +3253,47 @@ mod imp {
                         (sym.build_int_to_ptr)(active.builder, v, dst, c_name.as_ptr())
                     }
                     (LLVM_POINTER_TYPE_KIND, LLVM_POINTER_TYPE_KIND) => v,
-                    _ => (sym.build_bit_cast)(active.builder, v, dst, c_name.as_ptr()),
+                    _ => self.coerce_value_to_type(v, dst),
                 }
+            };
+            self.push_val(res)
+        }
+
+        fn build_bit_extract_dyn(
+            &mut self,
+            val: LlvmValId,
+            start: LlvmValId,
+            dst_ty: LlvmTypeId,
+            name: &str,
+        ) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let sym = &self.engine.sym;
+            let v = self.get_val(val);
+            let s = self.get_val(start);
+            let src_ty = unsafe { (sym.type_of)(v) };
+            let s_ty = unsafe { (sym.type_of)(s) };
+            let src_w = unsafe { (sym.get_int_type_width)(src_ty) };
+            let s_w = unsafe { (sym.get_int_type_width)(s_ty) };
+            let shift = if s_w < src_w {
+                unsafe { (sym.build_zext)(active.builder, s, src_ty, c"bs_zx".as_ptr()) }
+            } else if s_w > src_w {
+                unsafe { (sym.build_trunc)(active.builder, s, src_ty, c"bs_tr".as_ptr()) }
+            } else {
+                s
+            };
+            let shifted =
+                unsafe { (sym.build_lshr)(active.builder, v, shift, c"bdyn_shr".as_ptr()) };
+            let dst = self.get_value_type(dst_ty);
+            let dst_w = unsafe { (sym.get_int_type_width)(dst) };
+            let c_name = Self::to_cstring(name);
+            let res = if dst_w < src_w {
+                unsafe { (sym.build_trunc)(active.builder, shifted, dst, c_name.as_ptr()) }
+            } else if dst_w > src_w {
+                unsafe { (sym.build_zext)(active.builder, shifted, dst, c_name.as_ptr()) }
+            } else {
+                shifted
             };
             self.push_val(res)
         }
@@ -3039,11 +3404,24 @@ mod imp {
             idx: u32,
             name: &str,
         ) -> LlvmValId {
+            let Some(_) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let sym = &self.engine.sym;
+            let a = self.get_val(agg);
+            let mut v = self.get_val(val);
+            if !a.is_null() && !v.is_null() {
+                let agg_ty = unsafe { (sym.type_of)(a) };
+                if unsafe { (sym.get_type_kind)(agg_ty) } == LLVM_STRUCT_TYPE_KIND {
+                    let field_ty = unsafe { (sym.struct_get_type_at_index)(agg_ty, idx) };
+                    if !field_ty.is_null() {
+                        v = self.coerce_value_to_type(v, field_ty);
+                    }
+                }
+            }
             let Some(active) = &self.active else {
                 return self.push_val(null_mut());
             };
-            let a = self.get_val(agg);
-            let v = self.get_val(val);
             let c_name = Self::to_cstring(name);
             let res = unsafe {
                 (self.engine.sym.build_insert_value)(active.builder, a, v, idx, c_name.as_ptr())
@@ -3055,11 +3433,29 @@ mod imp {
             let Some(active) = &self.active else {
                 return self.push_val(null_mut());
             };
+            let sym = &self.engine.sym;
             let a = self.get_val(agg);
-            let c_name = Self::to_cstring(name);
-            let res = unsafe {
-                (self.engine.sym.build_extract_value)(active.builder, a, idx, c_name.as_ptr())
+            if a.is_null() {
+                let i8_ty = unsafe { (sym.int_type_in_context)(active.context, 8) };
+                return self.push_val(unsafe { (sym.get_undef)(i8_ty) });
+            }
+            let a_ty = unsafe { (sym.type_of)(a) };
+            let kind = unsafe { (sym.get_type_kind)(a_ty) };
+            let valid = match kind {
+                LLVM_STRUCT_TYPE_KIND => idx < unsafe { (sym.count_struct_element_types)(a_ty) },
+                LLVM_ARRAY_TYPE_KIND => true,
+                _ => false,
             };
+            if !valid {
+                return if idx == 0 {
+                    agg
+                } else {
+                    let i8_ty = unsafe { (sym.int_type_in_context)(active.context, 8) };
+                    self.push_val(unsafe { (sym.get_undef)(i8_ty) })
+                };
+            }
+            let c_name = Self::to_cstring(name);
+            let res = unsafe { (sym.build_extract_value)(active.builder, a, idx, c_name.as_ptr()) };
             self.push_val(res)
         }
 
@@ -3231,6 +3627,18 @@ mod imp {
                 return self.const_undef(ret_ty);
             };
             let sym = &self.engine.sym;
+            // Coerce arguments (e.g., string literal global `ptr` -> Flurry `str` `{ ptr, i64 }`)
+            // to match the callee's exact LLVM parameter types!
+            let declared_param_count = unsafe { (sym.count_param_types)(info.fn_ty) } as usize;
+            if declared_param_count > 0 {
+                let mut decl_param_tys = vec![null_mut(); declared_param_count];
+                unsafe { (sym.get_param_types)(info.fn_ty, decl_param_tys.as_mut_ptr()) };
+                for (i, av) in arg_vals.iter_mut().enumerate() {
+                    if let Some(&exp_ty) = decl_param_tys.get(i) {
+                        *av = self.coerce_value_to_type(*av, exp_ty);
+                    }
+                }
+            }
             let c_name = if info.ret_is_void {
                 CString::new("").unwrap()
             } else {
@@ -3315,6 +3723,68 @@ mod imp {
             }
         }
 
+        fn build_str_eq(&mut self, lhs: LlvmValId, rhs: LlvmValId, name: &str) -> LlvmValId {
+            let Some(active) = &self.active else {
+                return self.push_val(null_mut());
+            };
+            let sym = &self.engine.sym;
+            let ptr_bits = self.options.target.pointer_bits.max(32);
+            let ptr_ty = unsafe { (sym.pointer_type_in_context)(active.context, 0) };
+            let len_ty = unsafe { (sym.int_type_in_context)(active.context, ptr_bits) };
+            let i32_ty = unsafe { (sym.int_type_in_context)(active.context, 32) };
+            let str_ty = {
+                let mut fs = [ptr_ty, len_ty];
+                unsafe { (sym.struct_type_in_context)(active.context, fs.as_mut_ptr(), 2, 0) }
+            };
+            let lv = self.coerce_value_to_type(self.get_val(lhs), str_ty);
+            let rv = self.coerce_value_to_type(self.get_val(rhs), str_ty);
+            let l_ptr =
+                unsafe { (sym.build_extract_value)(active.builder, lv, 0, c"sl_p".as_ptr()) };
+            let l_len =
+                unsafe { (sym.build_extract_value)(active.builder, lv, 1, c"sl_l".as_ptr()) };
+            let r_ptr =
+                unsafe { (sym.build_extract_value)(active.builder, rv, 0, c"sr_p".as_ptr()) };
+            let r_len =
+                unsafe { (sym.build_extract_value)(active.builder, rv, 1, c"sr_l".as_ptr()) };
+            let len_eq = unsafe {
+                (sym.build_icmp)(
+                    active.builder,
+                    LLVM_INT_EQ,
+                    l_len,
+                    r_len,
+                    c"slen_eq".as_ptr(),
+                )
+            };
+            let Some(memcmp_info) = self.get_or_declare_concrete_fn(
+                "memcmp",
+                CallConv::C,
+                &[ptr_ty, ptr_ty, len_ty],
+                i32_ty,
+                false,
+            ) else {
+                return self.push_val(len_eq);
+            };
+            let active = self.active.as_ref().unwrap();
+            let mut margs = [l_ptr, r_ptr, l_len];
+            let cmp = unsafe {
+                (sym.build_call2)(
+                    active.builder,
+                    memcmp_info.fn_ty,
+                    memcmp_info.value,
+                    margs.as_mut_ptr(),
+                    3,
+                    c"scmp".as_ptr(),
+                )
+            };
+            let zero = unsafe { (sym.const_int)(i32_ty, 0, 0) };
+            let bytes_eq = unsafe {
+                (sym.build_icmp)(active.builder, LLVM_INT_EQ, cmp, zero, c"sbeq".as_ptr())
+            };
+            let c_name = Self::to_cstring(name);
+            let res = unsafe { (sym.build_and)(active.builder, len_eq, bytes_eq, c_name.as_ptr()) };
+            self.push_val(res)
+        }
+
         fn build_intrinsic(
             &mut self,
             family: DeclId,
@@ -3324,46 +3794,1316 @@ mod imp {
             ret_ty: LlvmTypeId,
             name: &str,
         ) -> LlvmValId {
-            let sym_name = format!("_FL_intrinsic_{}_{}_{}", family.0, variant, op_id);
-            let mut arg_vals: Vec<LLVMValueRef> = args.iter().map(|&a| self.get_val(a)).collect();
-            let p_llvm: Vec<LLVMTypeRef> = arg_vals
-                .iter()
-                .map(|&v| unsafe { (self.engine.sym.type_of)(v) })
-                .collect();
-            let r_llvm = self.get_raw_type(ret_ty);
-            let r_void = self.is_void_type(ret_ty);
-            let Some(info) =
-                self.get_or_declare_concrete_fn(&sym_name, CallConv::C, &p_llvm, r_llvm, r_void)
-            else {
-                return self.const_undef(ret_ty);
-            };
+            self.build_intrinsic_named(family, variant, op_id, "", args, &[], ret_ty, false, name)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn build_intrinsic_named(
+            &mut self,
+            _family: DeclId,
+            _variant: u32,
+            _op_id: u32,
+            canonical_name: &str,
+            args: &[LlvmValId],
+            arg_unsigned: &[bool],
+            ret_ty: LlvmTypeId,
+            ret_unsigned: bool,
+            name: &str,
+        ) -> LlvmValId {
             let Some(active) = &self.active else {
                 return self.const_undef(ret_ty);
             };
+            let ctx = active.context;
+            let module = active.module;
+            let builder = active.builder;
+            let sym = &self.engine.sym;
+            let ptr_bits = self.options.target.pointer_bits.max(32);
+            let i1_ty = unsafe { (sym.int_type_in_context)(ctx, 1) };
+            let i8_ty = unsafe { (sym.int_type_in_context)(ctx, 8) };
+            let i32_ty = unsafe { (sym.int_type_in_context)(ctx, 32) };
+            let i64_ty = unsafe { (sym.int_type_in_context)(ctx, 64) };
+            let usize_ty = unsafe { (sym.int_type_in_context)(ctx, ptr_bits) };
+            let ptr_ty = unsafe { (sym.pointer_type_in_context)(ctx, 0) };
+            let ret_llvm = self.get_value_type(ret_ty);
+            let ret_raw = self.get_raw_type(ret_ty);
+            let r_void = self.is_void_type(ret_ty);
+            let vals: Vec<LLVMValueRef> = args.iter().map(|&a| self.get_val(a)).collect();
+            let op_short = canonical_name.rsplit('.').next().unwrap_or(canonical_name);
             let c_name = if r_void {
                 CString::new("").unwrap()
             } else {
                 Self::to_cstring(name)
             };
-            let call = unsafe {
-                (self.engine.sym.build_call2)(
-                    active.builder,
-                    info.fn_ty,
-                    info.value,
-                    if arg_vals.is_empty() {
-                        null_mut()
-                    } else {
-                        arg_vals.as_mut_ptr()
-                    },
-                    arg_vals.len() as c_uint,
-                    c_name.as_ptr(),
-                )
+
+            // Helper closure for calling an LLVM intrinsic `@llvm.<name>` with overloaded types.
+            let call_llvm_intr = |intr_name: &str,
+                                  overload_tys: &mut [LLVMTypeRef],
+                                  call_args: &mut [LLVMValueRef],
+                                  void_ret: bool|
+             -> LLVMValueRef {
+                let c_intr = Self::to_cstring(intr_name);
+                let id = unsafe { (sym.lookup_intrinsic_id)(c_intr.as_ptr(), intr_name.len()) };
+                if id == 0 {
+                    return unsafe { (sym.get_undef)(ret_llvm) };
+                }
+                let f = unsafe {
+                    (sym.get_intrinsic_declaration)(
+                        module,
+                        id,
+                        if overload_tys.is_empty() {
+                            null_mut()
+                        } else {
+                            overload_tys.as_mut_ptr()
+                        },
+                        overload_tys.len(),
+                    )
+                };
+                let fty = unsafe { (sym.global_get_value_type)(f) };
+                unsafe {
+                    (sym.build_call2)(
+                        builder,
+                        fty,
+                        f,
+                        if call_args.is_empty() {
+                            null_mut()
+                        } else {
+                            call_args.as_mut_ptr()
+                        },
+                        call_args.len() as c_uint,
+                        if void_ret {
+                            c"".as_ptr()
+                        } else {
+                            c_name.as_ptr()
+                        },
+                    )
+                }
             };
-            if r_void {
-                self.const_null(ret_ty)
-            } else {
-                self.push_val(call)
+
+            // ── 1. Control Intrinsics (`Control.abort`, `Control.panic`) ──────────
+            if canonical_name.contains("Control.") || op_short == "abort" || op_short == "panic" {
+                if op_short == "abort" || op_short == "panic" {
+                    self.build_trap();
+                    return self.const_undef(ret_ty);
+                }
             }
+
+            // ── 2. Linux x86-64 Direct Inline-Asm Syscalls (`X86.syscall0..6`) ────
+            if op_short.starts_with("syscall") && op_short.len() == 8 {
+                let constraints = match op_short {
+                    "syscall0" => "={rax},{rax},~{rcx},~{r11},~{memory}",
+                    "syscall1" => "={rax},{rax},{rdi},~{rcx},~{r11},~{memory}",
+                    "syscall2" => "={rax},{rax},{rdi},{rsi},~{rcx},~{r11},~{memory}",
+                    "syscall3" => "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}",
+                    "syscall4" => "={rax},{rax},{rdi},{rsi},{rdx},{r10},~{rcx},~{r11},~{memory}",
+                    "syscall5" => {
+                        "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},~{rcx},~{r11},~{memory}"
+                    }
+                    "syscall6" => {
+                        "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}"
+                    }
+                    _ => "",
+                };
+                if !constraints.is_empty() {
+                    let mut i64_args: Vec<LLVMValueRef> = vals
+                        .iter()
+                        .map(|&v| unsafe {
+                            let vt = (sym.type_of)(v);
+                            if vt == i64_ty {
+                                v
+                            } else if (sym.get_type_kind)(vt) == LLVM_INTEGER_TYPE_KIND {
+                                let w = (sym.get_int_type_width)(vt);
+                                if w < 64 {
+                                    (sym.build_zext)(builder, v, i64_ty, c"sc_zx".as_ptr())
+                                } else {
+                                    (sym.build_trunc)(builder, v, i64_ty, c"sc_tr".as_ptr())
+                                }
+                            } else if (sym.get_type_kind)(vt) == LLVM_POINTER_TYPE_KIND {
+                                (sym.build_ptr_to_int)(builder, v, i64_ty, c"sc_p2i".as_ptr())
+                            } else {
+                                v
+                            }
+                        })
+                        .collect();
+                    let mut param_tys = vec![i64_ty; i64_args.len()];
+                    let asm_fn_ty = unsafe {
+                        (sym.function_type)(
+                            i64_ty,
+                            param_tys.as_mut_ptr(),
+                            param_tys.len() as c_uint,
+                            0,
+                        )
+                    };
+                    let c_asm = c"syscall";
+                    let c_constr = Self::to_cstring(constraints);
+                    let asm_val = unsafe {
+                        (sym.get_inline_asm)(
+                            asm_fn_ty,
+                            c_asm.as_ptr(),
+                            "syscall".len(),
+                            c_constr.as_ptr(),
+                            constraints.len(),
+                            1, // HasSideEffects
+                            0, // IsAlignStack
+                            0, // ATT dialect
+                            0, // CanThrow
+                        )
+                    };
+                    let res = unsafe {
+                        (sym.build_call2)(
+                            builder,
+                            asm_fn_ty,
+                            asm_val,
+                            i64_args.as_mut_ptr(),
+                            i64_args.len() as c_uint,
+                            c_name.as_ptr(),
+                        )
+                    };
+                    return self.push_val(res);
+                }
+            }
+
+            // ── 3. Memory Intrinsics (`target.Memory.*`) ──────────────────────────
+            if canonical_name.contains("Memory.")
+                || matches!(
+                    op_short,
+                    "raw_read"
+                        | "raw_write"
+                        | "ptr_read"
+                        | "ptr_write"
+                        | "volatile_read"
+                        | "volatile_write"
+                        | "read_unaligned"
+                        | "write_unaligned"
+                        | "raw_ptr"
+                        | "ptr_addr"
+                        | "copy"
+                        | "copy_nonoverlapping"
+                        | "set_bytes"
+                        | "compare_bytes"
+                        | "borrow_str"
+                        | "uninit"
+                        | "zeroed"
+                        | "manually_drop_wrap"
+                        | "manually_drop_unwrap"
+                )
+            {
+                let as_ptr = |v: LLVMValueRef| -> LLVMValueRef {
+                    let vt = unsafe { (sym.type_of)(v) };
+                    if unsafe { (sym.get_type_kind)(vt) } == LLVM_POINTER_TYPE_KIND {
+                        v
+                    } else {
+                        unsafe { (sym.build_int_to_ptr)(builder, v, ptr_ty, c"mptr".as_ptr()) }
+                    }
+                };
+                match op_short {
+                    "raw_read" | "ptr_read" | "volatile_read" | "read_unaligned" => {
+                        if r_void {
+                            return self.const_null(ret_ty);
+                        }
+                        let p = as_ptr(vals[0]);
+                        let ld =
+                            unsafe { (sym.build_load2)(builder, ret_llvm, p, c_name.as_ptr()) };
+                        if op_short == "volatile_read" {
+                            unsafe { (sym.set_volatile)(ld, 1) };
+                        }
+                        if op_short == "read_unaligned" {
+                            unsafe { (sym.set_alignment)(ld, 1) };
+                        }
+                        return self.push_val(ld);
+                    }
+                    "raw_write" | "ptr_write" | "volatile_write" | "write_unaligned" => {
+                        let p = as_ptr(vals[0]);
+                        let v = vals[1];
+                        if unsafe { (sym.get_type_kind)((sym.type_of)(v)) } != LLVM_VOID_TYPE_KIND {
+                            let st = unsafe { (sym.build_store)(builder, v, p) };
+                            if op_short == "volatile_write" {
+                                unsafe { (sym.set_volatile)(st, 1) };
+                            }
+                            if op_short == "write_unaligned" {
+                                unsafe { (sym.set_alignment)(st, 1) };
+                            }
+                        }
+                        return self.const_null(ret_ty);
+                    }
+                    "raw_ptr" => {
+                        let p = as_ptr(vals[0]);
+                        return self.push_val(p);
+                    }
+                    "ptr_addr" => {
+                        let v = vals[0];
+                        let vt = unsafe { (sym.type_of)(v) };
+                        let res = if unsafe { (sym.get_type_kind)(vt) } == LLVM_POINTER_TYPE_KIND {
+                            unsafe { (sym.build_ptr_to_int)(builder, v, ret_llvm, c_name.as_ptr()) }
+                        } else {
+                            v
+                        };
+                        return self.push_val(res);
+                    }
+                    "copy" | "copy_nonoverlapping" => {
+                        let dst = as_ptr(vals[0]);
+                        let src = as_ptr(vals[1]);
+                        let count = vals[2];
+                        let is_vol = unsafe { (sym.const_int)(i1_ty, 0, 0) };
+                        let intr = if op_short == "copy" {
+                            "llvm.memmove"
+                        } else {
+                            "llvm.memcpy"
+                        };
+                        let mut ov = [ptr_ty, ptr_ty, unsafe { (sym.type_of)(count) }];
+                        let mut ca = [dst, src, count, is_vol];
+                        call_llvm_intr(intr, &mut ov, &mut ca, true);
+                        return self.const_null(ret_ty);
+                    }
+                    "set_bytes" => {
+                        let dst = as_ptr(vals[0]);
+                        let byte = vals[1];
+                        let count = vals[2];
+                        let is_vol = unsafe { (sym.const_int)(i1_ty, 0, 0) };
+                        let mut ov = [ptr_ty, unsafe { (sym.type_of)(count) }];
+                        let mut ca = [dst, byte, count, is_vol];
+                        call_llvm_intr("llvm.memset", &mut ov, &mut ca, true);
+                        return self.const_null(ret_ty);
+                    }
+                    "compare_bytes" => {
+                        let lhs = as_ptr(vals[0]);
+                        let rhs = as_ptr(vals[1]);
+                        let count = vals[2];
+                        if let Some(info) = self.get_or_declare_concrete_fn(
+                            "memcmp",
+                            CallConv::C,
+                            &[ptr_ty, ptr_ty, usize_ty],
+                            i32_ty,
+                            false,
+                        ) {
+                            let active = self.active.as_ref().unwrap();
+                            let mut ca = [lhs, rhs, count];
+                            let res = unsafe {
+                                (sym.build_call2)(
+                                    active.builder,
+                                    info.fn_ty,
+                                    info.value,
+                                    ca.as_mut_ptr(),
+                                    3,
+                                    c_name.as_ptr(),
+                                )
+                            };
+                            return self.push_val(res);
+                        }
+                        return self.const_int(ret_ty, 0, true);
+                    }
+                    "borrow_str" => {
+                        // borrow_str(owner, addr, len) -> str (`{ ptr, usize }`)
+                        let str_ty = {
+                            let mut fs = [ptr_ty, usize_ty];
+                            unsafe { (sym.struct_type_in_context)(ctx, fs.as_mut_ptr(), 2, 0) }
+                        };
+                        let addr = as_ptr(vals[1]);
+                        let len = self.coerce_value_to_type(vals[2], usize_ty);
+                        let undef = unsafe { (sym.get_undef)(str_ty) };
+                        let s1 = unsafe {
+                            (sym.build_insert_value)(builder, undef, addr, 0, c"bs_p".as_ptr())
+                        };
+                        let s2 = unsafe {
+                            (sym.build_insert_value)(builder, s1, len, 1, c_name.as_ptr())
+                        };
+                        return self.push_val(s2);
+                    }
+                    "uninit" => return self.const_undef(ret_ty),
+                    "zeroed" => return self.const_null(ret_ty),
+                    "manually_drop_wrap" | "manually_drop_unwrap" => {
+                        return self.push_val(vals[0]);
+                    }
+                    _ => {}
+                }
+            }
+
+            // ── 4. Builtin Compiler Ops (`str_byte_length`, `try_integer_convert`, etc.) ─
+            match op_short {
+                "str_byte_length" | "symbol_byte_length" => {
+                    let str_ty = {
+                        let mut fs = [ptr_ty, usize_ty];
+                        unsafe { (sym.struct_type_in_context)(ctx, fs.as_mut_ptr(), 2, 0) }
+                    };
+                    let sv = self.coerce_value_to_type(vals[0], str_ty);
+                    let len =
+                        unsafe { (sym.build_extract_value)(builder, sv, 1, c"slen".as_ptr()) };
+                    let lt = unsafe { (sym.type_of)(len) };
+                    let res = if lt == ret_llvm {
+                        len
+                    } else if unsafe { (sym.get_int_type_width)(lt) }
+                        < unsafe { (sym.get_int_type_width)(ret_llvm) }
+                    {
+                        unsafe { (sym.build_zext)(builder, len, ret_llvm, c_name.as_ptr()) }
+                    } else {
+                        unsafe { (sym.build_trunc)(builder, len, ret_llvm, c_name.as_ptr()) }
+                    };
+                    return self.push_val(res);
+                }
+                "str_byte" | "symbol_byte" => {
+                    let str_ty = {
+                        let mut fs = [ptr_ty, usize_ty];
+                        unsafe { (sym.struct_type_in_context)(ctx, fs.as_mut_ptr(), 2, 0) }
+                    };
+                    let sv = self.coerce_value_to_type(vals[0], str_ty);
+                    let sp = unsafe { (sym.build_extract_value)(builder, sv, 0, c"sb_p".as_ptr()) };
+                    let slen =
+                        unsafe { (sym.build_extract_value)(builder, sv, 1, c"sb_len".as_ptr()) };
+                    let idx_v = self.coerce_value_to_type(vals[1], usize_ty);
+                    if unsafe { (sym.get_type_kind)(ret_llvm) } == LLVM_STRUCT_TYPE_KIND {
+                        // Returns `?u8` (`{ i1, i8 }`): branchlessly bounds-check `idx < len` and
+                        // redirect out-of-bounds loads to a read-only zero byte so no OOB read occurs
+                        // and no basic-block split desynchronizes enclosing PHI predecessors!
+                        let in_bounds = unsafe {
+                            (sym.build_icmp)(builder, LLVM_INT_ULT, idx_v, slen, c"sb_ib".as_ptr())
+                        };
+                        let mut idx = [idx_v];
+                        let gep_p = unsafe {
+                            (sym.build_gep2)(
+                                builder,
+                                i8_ty,
+                                sp,
+                                idx.as_mut_ptr(),
+                                1,
+                                c"sb_g".as_ptr(),
+                            )
+                        };
+                        let z_global_name = c"_FL_str_byte_oob_zero";
+                        let existing_z =
+                            unsafe { (sym.get_named_global)(module, z_global_name.as_ptr()) };
+                        let z_ptr = if !existing_z.is_null() {
+                            existing_z
+                        } else {
+                            let g =
+                                unsafe { (sym.add_global)(module, i8_ty, z_global_name.as_ptr()) };
+                            unsafe {
+                                let z0 = (sym.const_int)(i8_ty, 0, 0);
+                                (sym.set_initializer)(g, z0);
+                                (sym.set_global_constant)(g, 1);
+                                (sym.set_linkage)(g, LLVM_PRIVATE_LINKAGE);
+                            }
+                            g
+                        };
+                        let safe_p = unsafe {
+                            (sym.build_select)(builder, in_bounds, gep_p, z_ptr, c"sb_sp".as_ptr())
+                        };
+                        let b =
+                            unsafe { (sym.build_load2)(builder, i8_ty, safe_p, c"sb_b".as_ptr()) };
+                        let undef_ok = unsafe { (sym.get_undef)(ret_llvm) };
+                        let some1 = unsafe {
+                            (sym.build_insert_value)(
+                                builder,
+                                undef_ok,
+                                in_bounds,
+                                0,
+                                c"sb_s0".as_ptr(),
+                            )
+                        };
+                        let some_val = unsafe {
+                            (sym.build_insert_value)(builder, some1, b, 1, c_name.as_ptr())
+                        };
+                        return self.push_val(some_val);
+                    }
+                    let mut idx = [idx_v];
+                    let bp = unsafe {
+                        (sym.build_gep2)(builder, i8_ty, sp, idx.as_mut_ptr(), 1, c"sb_g".as_ptr())
+                    };
+                    let b = unsafe { (sym.build_load2)(builder, i8_ty, bp, c_name.as_ptr()) };
+                    return self.push_val(b);
+                }
+                "str_slice" => {
+                    let str_ty = {
+                        let mut fs = [ptr_ty, usize_ty];
+                        unsafe { (sym.struct_type_in_context)(ctx, fs.as_mut_ptr(), 2, 0) }
+                    };
+                    let sv = self.coerce_value_to_type(vals[0], str_ty);
+                    let sp = unsafe { (sym.build_extract_value)(builder, sv, 0, c"ss_p".as_ptr()) };
+                    let slen =
+                        unsafe { (sym.build_extract_value)(builder, sv, 1, c"ss_slen".as_ptr()) };
+                    let start = self.coerce_value_to_type(vals[1], usize_ty);
+                    let end = self.coerce_value_to_type(vals[2], usize_ty);
+                    let mut idx = [start];
+                    let new_p = unsafe {
+                        (sym.build_gep2)(builder, i8_ty, sp, idx.as_mut_ptr(), 1, c"ss_g".as_ptr())
+                    };
+                    let new_len = unsafe { (sym.build_sub)(builder, end, start, c"ss_l".as_ptr()) };
+                    let undef_s = unsafe { (sym.get_undef)(str_ty) };
+                    let s1 = unsafe {
+                        (sym.build_insert_value)(builder, undef_s, new_p, 0, c"ss_r1".as_ptr())
+                    };
+                    let s2 = unsafe {
+                        (sym.build_insert_value)(builder, s1, new_len, 1, c"ss_r2".as_ptr())
+                    };
+                    // If return type is `?str` (`{ i1, { ptr, usize } }`), bounds-check `start <= end <= slen`.
+                    let is_opt = matches!(
+                        self.type_descs.get(ret_ty.0 as usize),
+                        Some(LlvmTypeDesc::Struct { fields, .. })
+                            if fields.len() == 2
+                                && matches!(
+                                    self.type_descs.get(fields[0].0 as usize),
+                                    Some(LlvmTypeDesc::Int(1))
+                                )
+                    );
+                    if is_opt {
+                        let le1 = unsafe {
+                            (sym.build_icmp)(builder, LLVM_INT_ULE, start, end, c"ss_le1".as_ptr())
+                        };
+                        let le2 = unsafe {
+                            (sym.build_icmp)(builder, LLVM_INT_ULE, end, slen, c"ss_le2".as_ptr())
+                        };
+                        let ok = unsafe { (sym.build_and)(builder, le1, le2, c"ss_ok".as_ptr()) };
+                        let undef_o = unsafe { (sym.get_undef)(ret_llvm) };
+                        let o1 = unsafe {
+                            (sym.build_insert_value)(builder, undef_o, ok, 0, c"ss_o1".as_ptr())
+                        };
+                        let o2 = unsafe {
+                            (sym.build_insert_value)(builder, o1, s2, 1, c_name.as_ptr())
+                        };
+                        return self.push_val(o2);
+                    }
+                    return self.push_val(s2);
+                }
+                "integer_representation" => {
+                    // `integer_representation(v: SrcInt) -> u128`: zero-extend to `ret_llvm` (`i128`).
+                    let src_v = vals[0];
+                    let src_ty = unsafe { (sym.type_of)(src_v) };
+                    let sw = unsafe { (sym.get_int_type_width)(src_ty) };
+                    let dw = unsafe { (sym.get_int_type_width)(ret_llvm) };
+                    let res = if sw == dw {
+                        src_v
+                    } else if sw < dw {
+                        unsafe { (sym.build_zext)(builder, src_v, ret_llvm, c_name.as_ptr()) }
+                    } else {
+                        unsafe { (sym.build_trunc)(builder, src_v, ret_llvm, c_name.as_ptr()) }
+                    };
+                    return self.push_val(res);
+                }
+                "try_integer_convert" => {
+                    // `try_integer_convert(v: SrcInt) -> ?DstInt` (`{ i1, DstInt }`).
+                    // Extract DstInt type from `ret_ty` (`Struct([i1, DstInt])`).
+                    let dst_elem_ty = match self.type_descs.get(ret_ty.0 as usize) {
+                        Some(LlvmTypeDesc::Struct { fields, .. }) if fields.len() >= 2 => {
+                            self.get_value_type(fields[1])
+                        }
+                        _ => usize_ty,
+                    };
+                    let src_v = vals[0];
+                    let src_ty = unsafe { (sym.type_of)(src_v) };
+                    let sw = unsafe { (sym.get_int_type_width)(src_ty) };
+                    let dw = unsafe { (sym.get_int_type_width)(dst_elem_ty) };
+                    let src_u = arg_unsigned.first().copied().unwrap_or(false);
+                    let converted = if sw > dw {
+                        unsafe {
+                            (sym.build_trunc)(builder, src_v, dst_elem_ty, c"tic_tr".as_ptr())
+                        }
+                    } else if sw < dw {
+                        if src_u {
+                            unsafe {
+                                (sym.build_zext)(builder, src_v, dst_elem_ty, c"tic_zx".as_ptr())
+                            }
+                        } else {
+                            unsafe {
+                                (sym.build_sext)(builder, src_v, dst_elem_ty, c"tic_sx".as_ptr())
+                            }
+                        }
+                    } else {
+                        src_v
+                    };
+                    // Check round-trip & sign preservation for exact range check!
+                    let ok = if sw == dw && src_u == ret_unsigned {
+                        unsafe { (sym.const_int)(i1_ty, 1, 0) }
+                    } else {
+                        let back = if dw < sw {
+                            if ret_unsigned {
+                                unsafe {
+                                    (sym.build_zext)(builder, converted, src_ty, c"tic_b".as_ptr())
+                                }
+                            } else {
+                                unsafe {
+                                    (sym.build_sext)(builder, converted, src_ty, c"tic_b".as_ptr())
+                                }
+                            }
+                        } else if dw > sw {
+                            unsafe {
+                                (sym.build_trunc)(builder, converted, src_ty, c"tic_b".as_ptr())
+                            }
+                        } else {
+                            converted
+                        };
+                        let eq = unsafe {
+                            (sym.build_icmp)(builder, LLVM_INT_EQ, back, src_v, c"tic_eq".as_ptr())
+                        };
+                        if !src_u && ret_unsigned {
+                            let z = unsafe { (sym.const_int)(src_ty, 0, 1) };
+                            let nonneg = unsafe {
+                                (sym.build_icmp)(
+                                    builder,
+                                    LLVM_INT_SGE,
+                                    src_v,
+                                    z,
+                                    c"tic_nn".as_ptr(),
+                                )
+                            };
+                            unsafe { (sym.build_and)(builder, eq, nonneg, c"tic_ok".as_ptr()) }
+                        } else if src_u && !ret_unsigned && dw <= sw {
+                            let z = unsafe { (sym.const_int)(dst_elem_ty, 0, 1) };
+                            let nonneg = unsafe {
+                                (sym.build_icmp)(
+                                    builder,
+                                    LLVM_INT_SGE,
+                                    converted,
+                                    z,
+                                    c"tic_nn".as_ptr(),
+                                )
+                            };
+                            unsafe { (sym.build_and)(builder, eq, nonneg, c"tic_ok".as_ptr()) }
+                        } else {
+                            eq
+                        }
+                    };
+                    let undef = unsafe { (sym.get_undef)(ret_llvm) };
+                    let s1 = unsafe {
+                        (sym.build_insert_value)(builder, undef, ok, 0, c"tic_t".as_ptr())
+                    };
+                    let s2 = unsafe {
+                        (sym.build_insert_value)(builder, s1, converted, 1, c_name.as_ptr())
+                    };
+                    return self.push_val(s2);
+                }
+                "char_from_u32" => {
+                    let v = vals[0];
+                    let max_cp = unsafe { (sym.const_int)(i32_ty, 0x10_FFFF, 0) };
+                    let lo_sur = unsafe { (sym.const_int)(i32_ty, 0xD800, 0) };
+                    let hi_sur = unsafe { (sym.const_int)(i32_ty, 0xDFFF, 0) };
+                    let le_max = unsafe {
+                        (sym.build_icmp)(builder, LLVM_INT_ULE, v, max_cp, c"cf_m".as_ptr())
+                    };
+                    let lt_lo = unsafe {
+                        (sym.build_icmp)(builder, LLVM_INT_ULT, v, lo_sur, c"cf_l".as_ptr())
+                    };
+                    let gt_hi = unsafe {
+                        (sym.build_icmp)(builder, LLVM_INT_UGT, v, hi_sur, c"cf_h".as_ptr())
+                    };
+                    let not_sur =
+                        unsafe { (sym.build_or)(builder, lt_lo, gt_hi, c"cf_ns".as_ptr()) };
+                    let ok =
+                        unsafe { (sym.build_and)(builder, le_max, not_sur, c"cf_ok".as_ptr()) };
+                    let undef = unsafe { (sym.get_undef)(ret_llvm) };
+                    let s1 = unsafe {
+                        (sym.build_insert_value)(builder, undef, ok, 0, c"cf_t".as_ptr())
+                    };
+                    let s2 =
+                        unsafe { (sym.build_insert_value)(builder, s1, v, 1, c_name.as_ptr()) };
+                    return self.push_val(s2);
+                }
+                "char_to_u32" => return self.push_val(vals[0]),
+                "enum_variant_index" => {
+                    let p = vals[0];
+                    let tag8 = unsafe { (sym.build_load2)(builder, i8_ty, p, c"evi_b".as_ptr()) };
+                    let res = unsafe { (sym.build_zext)(builder, tag8, ret_llvm, c_name.as_ptr()) };
+                    return self.push_val(res);
+                }
+                _ => {}
+            }
+
+            // ── 5. Scalar Bitwise, Wrapping, Saturating, Overflow & Math Intrinsics ──
+            let u0 = arg_unsigned.first().copied().unwrap_or(ret_unsigned);
+            match op_short {
+                "wrapping_add" => {
+                    let r = unsafe { (sym.build_add)(builder, vals[0], vals[1], c_name.as_ptr()) };
+                    return self.push_val(r);
+                }
+                "wrapping_sub" => {
+                    let r = unsafe { (sym.build_sub)(builder, vals[0], vals[1], c_name.as_ptr()) };
+                    return self.push_val(r);
+                }
+                "wrapping_mul" => {
+                    let r = unsafe { (sym.build_mul)(builder, vals[0], vals[1], c_name.as_ptr()) };
+                    return self.push_val(r);
+                }
+                "bit_and" => {
+                    let r = unsafe { (sym.build_and)(builder, vals[0], vals[1], c_name.as_ptr()) };
+                    return self.push_val(r);
+                }
+                "bit_or" => {
+                    let r = unsafe { (sym.build_or)(builder, vals[0], vals[1], c_name.as_ptr()) };
+                    return self.push_val(r);
+                }
+                "bit_xor" => {
+                    let r = unsafe { (sym.build_xor)(builder, vals[0], vals[1], c_name.as_ptr()) };
+                    return self.push_val(r);
+                }
+                "wrapping_shl" | "shl" => {
+                    let lt = unsafe { (sym.type_of)(vals[0]) };
+                    let lw = unsafe { (sym.get_int_type_width)(lt) };
+                    let mask = unsafe { (sym.const_int)(lt, (lw - 1) as c_ulonglong, 0) };
+                    let r_adj = {
+                        let rt = unsafe { (sym.type_of)(vals[1]) };
+                        let rw = unsafe { (sym.get_int_type_width)(rt) };
+                        if rw < lw {
+                            unsafe { (sym.build_zext)(builder, vals[1], lt, c"sh_z".as_ptr()) }
+                        } else if rw > lw {
+                            unsafe { (sym.build_trunc)(builder, vals[1], lt, c"sh_t".as_ptr()) }
+                        } else {
+                            vals[1]
+                        }
+                    };
+                    let amt = unsafe { (sym.build_and)(builder, r_adj, mask, c"sh_m".as_ptr()) };
+                    let r = unsafe { (sym.build_shl)(builder, vals[0], amt, c_name.as_ptr()) };
+                    return self.push_val(r);
+                }
+                "wrapping_shr" | "shr" => {
+                    let lt = unsafe { (sym.type_of)(vals[0]) };
+                    let lw = unsafe { (sym.get_int_type_width)(lt) };
+                    let mask = unsafe { (sym.const_int)(lt, (lw - 1) as c_ulonglong, 0) };
+                    let r_adj = {
+                        let rt = unsafe { (sym.type_of)(vals[1]) };
+                        let rw = unsafe { (sym.get_int_type_width)(rt) };
+                        if rw < lw {
+                            unsafe { (sym.build_zext)(builder, vals[1], lt, c"sh_z".as_ptr()) }
+                        } else if rw > lw {
+                            unsafe { (sym.build_trunc)(builder, vals[1], lt, c"sh_t".as_ptr()) }
+                        } else {
+                            vals[1]
+                        }
+                    };
+                    let amt = unsafe { (sym.build_and)(builder, r_adj, mask, c"sh_m".as_ptr()) };
+                    let r = if u0 {
+                        unsafe { (sym.build_lshr)(builder, vals[0], amt, c_name.as_ptr()) }
+                    } else {
+                        unsafe { (sym.build_ashr)(builder, vals[0], amt, c_name.as_ptr()) }
+                    };
+                    return self.push_val(r);
+                }
+                "ctlz" | "cttz" => {
+                    let lt = unsafe { (sym.type_of)(vals[0]) };
+                    let is_zero_poison = unsafe { (sym.const_int)(i1_ty, 0, 0) };
+                    let intr = if op_short == "ctlz" {
+                        "llvm.ctlz"
+                    } else {
+                        "llvm.cttz"
+                    };
+                    let mut ov = [lt];
+                    let mut ca = [vals[0], is_zero_poison];
+                    let raw = call_llvm_intr(intr, &mut ov, &mut ca, false);
+                    let res = if unsafe { (sym.type_of)(raw) } == ret_llvm {
+                        raw
+                    } else if unsafe { (sym.get_int_type_width)(lt) }
+                        > unsafe { (sym.get_int_type_width)(ret_llvm) }
+                    {
+                        unsafe { (sym.build_trunc)(builder, raw, ret_llvm, c_name.as_ptr()) }
+                    } else {
+                        unsafe { (sym.build_zext)(builder, raw, ret_llvm, c_name.as_ptr()) }
+                    };
+                    return self.push_val(res);
+                }
+                "ctpop" | "bswap" | "bitreverse" => {
+                    let lt = unsafe { (sym.type_of)(vals[0]) };
+                    let intr = match op_short {
+                        "ctpop" => "llvm.ctpop",
+                        "bswap" => "llvm.bswap",
+                        _ => "llvm.bitreverse",
+                    };
+                    let mut ov = [lt];
+                    let mut ca = [vals[0]];
+                    let raw = call_llvm_intr(intr, &mut ov, &mut ca, false);
+                    let res = if unsafe { (sym.type_of)(raw) } == ret_llvm {
+                        raw
+                    } else if unsafe { (sym.get_int_type_width)(lt) }
+                        > unsafe { (sym.get_int_type_width)(ret_llvm) }
+                    {
+                        unsafe { (sym.build_trunc)(builder, raw, ret_llvm, c_name.as_ptr()) }
+                    } else {
+                        unsafe { (sym.build_zext)(builder, raw, ret_llvm, c_name.as_ptr()) }
+                    };
+                    return self.push_val(res);
+                }
+                "fshl" | "fshr" => {
+                    let lt = unsafe { (sym.type_of)(vals[0]) };
+                    let intr = if op_short == "fshl" {
+                        "llvm.fshl"
+                    } else {
+                        "llvm.fshr"
+                    };
+                    let mut ov = [lt];
+                    let mut ca = [vals[0], vals[1], vals[2]];
+                    let r = call_llvm_intr(intr, &mut ov, &mut ca, false);
+                    return self.push_val(r);
+                }
+                "add_sat" | "sub_sat" => {
+                    let lt = unsafe { (sym.type_of)(vals[0]) };
+                    let intr = match (op_short, u0) {
+                        ("add_sat", true) => "llvm.uadd.sat",
+                        ("add_sat", false) => "llvm.sadd.sat",
+                        ("sub_sat", true) => "llvm.usub.sat",
+                        _ => "llvm.ssub.sat",
+                    };
+                    let mut ov = [lt];
+                    let mut ca = [vals[0], vals[1]];
+                    let r = call_llvm_intr(intr, &mut ov, &mut ca, false);
+                    return self.push_val(r);
+                }
+                "add_overflow" | "sub_overflow" | "mul_overflow" => {
+                    let lt = unsafe { (sym.type_of)(vals[0]) };
+                    let intr = match (op_short, u0) {
+                        ("add_overflow", true) => "llvm.uadd.with.overflow",
+                        ("add_overflow", false) => "llvm.sadd.with.overflow",
+                        ("sub_overflow", true) => "llvm.usub.with.overflow",
+                        ("sub_overflow", false) => "llvm.ssub.with.overflow",
+                        ("mul_overflow", true) => "llvm.umul.with.overflow",
+                        _ => "llvm.smul.with.overflow",
+                    };
+                    let mut ov = [lt];
+                    let mut ca = [vals[0], vals[1]];
+                    let r = call_llvm_intr(intr, &mut ov, &mut ca, false);
+                    if ret_llvm == i1_ty {
+                        let flag =
+                            unsafe { (sym.build_extract_value)(builder, r, 1, c_name.as_ptr()) };
+                        return self.push_val(flag);
+                    }
+                    return self.push_val(r);
+                }
+                "mul_high" => {
+                    let lt = unsafe { (sym.type_of)(vals[0]) };
+                    let w = unsafe { (sym.get_int_type_width)(lt) };
+                    let wide_ty = unsafe { (sym.int_type_in_context)(ctx, w * 2) };
+                    let (a, b) = if u0 {
+                        (
+                            unsafe {
+                                (sym.build_zext)(builder, vals[0], wide_ty, c"mh_a".as_ptr())
+                            },
+                            unsafe {
+                                (sym.build_zext)(builder, vals[1], wide_ty, c"mh_b".as_ptr())
+                            },
+                        )
+                    } else {
+                        (
+                            unsafe {
+                                (sym.build_sext)(builder, vals[0], wide_ty, c"mh_a".as_ptr())
+                            },
+                            unsafe {
+                                (sym.build_sext)(builder, vals[1], wide_ty, c"mh_b".as_ptr())
+                            },
+                        )
+                    };
+                    let prod = unsafe { (sym.build_mul)(builder, a, b, c"mh_p".as_ptr()) };
+                    let sh = unsafe { (sym.const_int)(wide_ty, w as c_ulonglong, 0) };
+                    let hi = unsafe { (sym.build_lshr)(builder, prod, sh, c"mh_h".as_ptr()) };
+                    let r = unsafe { (sym.build_trunc)(builder, hi, lt, c_name.as_ptr()) };
+                    return self.push_val(r);
+                }
+                "min" | "max" => {
+                    let lt = unsafe { (sym.type_of)(vals[0]) };
+                    let pred = match (op_short, u0) {
+                        ("min", true) => LLVM_INT_ULT,
+                        ("min", false) => LLVM_INT_SLT,
+                        ("max", true) => LLVM_INT_UGT,
+                        _ => LLVM_INT_SGT,
+                    };
+                    let c = unsafe {
+                        (sym.build_icmp)(builder, pred, vals[0], vals[1], c"mm_c".as_ptr())
+                    };
+                    let _ = lt;
+                    let r = unsafe {
+                        (sym.build_select)(builder, c, vals[0], vals[1], c_name.as_ptr())
+                    };
+                    return self.push_val(r);
+                }
+                "abs" => {
+                    let lt = unsafe { (sym.type_of)(vals[0]) };
+                    let is_min_poison = unsafe { (sym.const_int)(i1_ty, 0, 0) };
+                    let mut ov = [lt];
+                    let mut ca = [vals[0], is_min_poison];
+                    let r = call_llvm_intr("llvm.abs", &mut ov, &mut ca, false);
+                    return self.push_val(r);
+                }
+                "sqrt" | "floor" | "ceil" | "trunc" | "roundeven" | "round" | "fabs" | "sin"
+                | "cos" | "exp" | "exp2" | "log" | "log2" | "log10" => {
+                    let ft = unsafe { (sym.type_of)(vals[0]) };
+                    let intr = format!("llvm.{op_short}");
+                    let mut ov = [ft];
+                    let mut ca = [vals[0]];
+                    let r = call_llvm_intr(&intr, &mut ov, &mut ca, false);
+                    return self.push_val(r);
+                }
+                "fma" => {
+                    let ft = unsafe { (sym.type_of)(vals[0]) };
+                    let mut ov = [ft];
+                    let mut ca = [vals[0], vals[1], vals[2]];
+                    let r = call_llvm_intr("llvm.fma", &mut ov, &mut ca, false);
+                    return self.push_val(r);
+                }
+                "copysign" | "pow" | "minimum" | "maximum" | "minimumnum" | "maximumnum" => {
+                    let ft = unsafe { (sym.type_of)(vals[0]) };
+                    let intr = format!("llvm.{op_short}");
+                    let mut ov = [ft];
+                    let mut ca = [vals[0], vals[1]];
+                    let r = call_llvm_intr(&intr, &mut ov, &mut ca, false);
+                    return self.push_val(r);
+                }
+                "isnan" => {
+                    let r = unsafe {
+                        // LLVMRealUNO = 14
+                        (sym.build_fcmp)(builder, 14, vals[0], vals[0], c_name.as_ptr())
+                    };
+                    return self.push_val(r);
+                }
+                "isfinite" => {
+                    let ft = unsafe { (sym.type_of)(vals[0]) };
+                    let mut ov = [ft];
+                    let mut ca = [vals[0]];
+                    let abs_v = call_llvm_intr("llvm.fabs", &mut ov, &mut ca, false);
+                    let inf = unsafe { (sym.const_real)(ft, f64::INFINITY) };
+                    let r = unsafe {
+                        (sym.build_fcmp)(builder, LLVM_REAL_OLT, abs_v, inf, c_name.as_ptr())
+                    };
+                    return self.push_val(r);
+                }
+                "isinf" => {
+                    let ft = unsafe { (sym.type_of)(vals[0]) };
+                    let mut ov = [ft];
+                    let mut ca = [vals[0]];
+                    let abs_v = call_llvm_intr("llvm.fabs", &mut ov, &mut ca, false);
+                    let inf = unsafe { (sym.const_real)(ft, f64::INFINITY) };
+                    let r = unsafe {
+                        (sym.build_fcmp)(builder, LLVM_REAL_OEQ, abs_v, inf, c_name.as_ptr())
+                    };
+                    return self.push_val(r);
+                }
+                // ── 6. Atomic Intrinsics (`target.Atomic.*`) ──────────────────────
+                "fence" | "compiler_fence" => {
+                    // SequentiallyConsistent = 7
+                    let single = if op_short == "compiler_fence" { 1 } else { 0 };
+                    unsafe { (sym.build_fence)(builder, 7, single, c"".as_ptr()) };
+                    return self.const_null(ret_ty);
+                }
+                "load" if canonical_name.contains("Atomic.") => {
+                    let ld =
+                        unsafe { (sym.build_load2)(builder, ret_llvm, vals[0], c_name.as_ptr()) };
+                    return self.push_val(ld);
+                }
+                "store" if canonical_name.contains("Atomic.") => {
+                    unsafe { (sym.build_store)(builder, vals[1], vals[0]) };
+                    return self.const_null(ret_ty);
+                }
+                "swap" | "fetch_add" | "fetch_sub" | "fetch_and" | "fetch_or" | "fetch_xor"
+                | "fetch_max" | "fetch_min"
+                    if canonical_name.contains("Atomic.") =>
+                {
+                    let rmw_op = match (op_short, ret_unsigned) {
+                        ("swap", _) => 0,
+                        ("fetch_add", _) => 1,
+                        ("fetch_sub", _) => 2,
+                        ("fetch_and", _) => 3,
+                        ("fetch_or", _) => 5,
+                        ("fetch_xor", _) => 6,
+                        ("fetch_max", false) => 7,
+                        ("fetch_min", false) => 8,
+                        ("fetch_max", true) => 9,
+                        _ => 10,
+                    };
+                    let r =
+                        unsafe { (sym.build_atomic_rmw)(builder, rmw_op, vals[0], vals[1], 7, 0) };
+                    return self.push_val(r);
+                }
+                "cmpxchg" | "cmpxchg_weak" if canonical_name.contains("Atomic.") => {
+                    let exp_ty = unsafe { (sym.type_of)(vals[2]) };
+                    let exp_val =
+                        unsafe { (sym.build_load2)(builder, exp_ty, vals[1], c"cx_exp".as_ptr()) };
+                    let res_pair = unsafe {
+                        (sym.build_atomic_cmpxchg)(builder, vals[0], exp_val, vals[2], 7, 4, 0)
+                    };
+                    let old_v = unsafe {
+                        (sym.build_extract_value)(builder, res_pair, 0, c"cx_old".as_ptr())
+                    };
+                    let ok =
+                        unsafe { (sym.build_extract_value)(builder, res_pair, 1, c_name.as_ptr()) };
+                    unsafe { (sym.build_store)(builder, old_v, vals[1]) };
+                    return self.push_val(ok);
+                }
+                // ── 7. X86 Architectural, BMI, PCLMUL & SIMD Intrinsics ───────────
+                "pause" => {
+                    call_llvm_intr("llvm.x86.sse2.pause", &mut [], &mut [], true);
+                    return self.const_null(ret_ty);
+                }
+                "rdtsc" => {
+                    let r = call_llvm_intr("llvm.readcyclecounter", &mut [], &mut [], false);
+                    return self.push_val(r);
+                }
+                "lfence" => {
+                    call_llvm_intr("llvm.x86.sse2.lfence", &mut [], &mut [], true);
+                    return self.const_null(ret_ty);
+                }
+                "sfence" => {
+                    call_llvm_intr("llvm.x86.sse.sfence", &mut [], &mut [], true);
+                    return self.const_null(ret_ty);
+                }
+                "mfence" => {
+                    call_llvm_intr("llvm.x86.sse2.mfence", &mut [], &mut [], true);
+                    return self.const_null(ret_ty);
+                }
+                "prefetch_t0" => {
+                    let p = unsafe {
+                        (sym.build_int_to_ptr)(builder, vals[0], ptr_ty, c"pf_p".as_ptr())
+                    };
+                    let z = unsafe { (sym.const_int)(i32_ty, 0, 0) };
+                    let three = unsafe { (sym.const_int)(i32_ty, 3, 0) };
+                    let one = unsafe { (sym.const_int)(i32_ty, 1, 0) };
+                    let mut ov = [ptr_ty];
+                    let mut ca = [p, z, three, one];
+                    call_llvm_intr("llvm.prefetch", &mut ov, &mut ca, true);
+                    return self.const_null(ret_ty);
+                }
+                "tzcnt64" => {
+                    let z = unsafe { (sym.const_int)(i1_ty, 0, 0) };
+                    let mut ov = [i64_ty];
+                    let mut ca = [vals[0], z];
+                    let r = call_llvm_intr("llvm.cttz", &mut ov, &mut ca, false);
+                    return self.push_val(r);
+                }
+                "blsr64" => {
+                    let m1 = unsafe { (sym.const_int)(i64_ty, u64::MAX, 1) };
+                    let dec = unsafe { (sym.build_add)(builder, vals[0], m1, c"blsr_d".as_ptr()) };
+                    let r = unsafe { (sym.build_and)(builder, vals[0], dec, c_name.as_ptr()) };
+                    return self.push_val(r);
+                }
+                "blsi64" => {
+                    let neg = unsafe { (sym.build_neg)(builder, vals[0], c"blsi_n".as_ptr()) };
+                    let r = unsafe { (sym.build_and)(builder, vals[0], neg, c_name.as_ptr()) };
+                    return self.push_val(r);
+                }
+                "pext64" => {
+                    let mut ca = [vals[0], vals[1]];
+                    let r = call_llvm_intr("llvm.x86.bmi.pext.64", &mut [], &mut ca, false);
+                    return self.push_val(r);
+                }
+                "pdep64" => {
+                    let mut ca = [vals[0], vals[1]];
+                    let r = call_llvm_intr("llvm.x86.bmi.pdep.64", &mut [], &mut ca, false);
+                    return self.push_val(r);
+                }
+                "clmul_prefix_xor" => {
+                    let v2i64 = unsafe { (sym.vector_type)(i64_ty, 2) };
+                    let zvec = unsafe { (sym.const_null)(v2i64) };
+                    let idx0 = unsafe { (sym.const_int)(i32_ty, 0, 0) };
+                    let v0 = unsafe {
+                        (sym.build_insert_element)(builder, zvec, vals[0], idx0, c"cm_v0".as_ptr())
+                    };
+                    let mut m_elems = [unsafe { (sym.const_int)(i64_ty, u64::MAX, 1) }, unsafe {
+                        (sym.const_int)(i64_ty, 0, 0)
+                    }];
+                    let mask_vec = unsafe { (sym.const_vector)(m_elems.as_mut_ptr(), 2) };
+                    let imm0 = unsafe { (sym.const_int)(i8_ty, 0, 0) };
+                    let mut ca = [v0, mask_vec, imm0];
+                    let prod = call_llvm_intr("llvm.x86.pclmulqdq", &mut [], &mut ca, false);
+                    let r = unsafe {
+                        (sym.build_extract_element)(builder, prod, idx0, c_name.as_ptr())
+                    };
+                    return self.push_val(r);
+                }
+                "pclmulqdq" => {
+                    let v2i64 = unsafe { (sym.vector_type)(i64_ty, 2) };
+                    let to_v2 = |v: LLVMValueRef| -> LLVMValueRef {
+                        let slot = unsafe { (sym.build_alloca)(builder, v2i64, c"pc_a".as_ptr()) };
+                        unsafe { (sym.set_alignment)(slot, 16) };
+                        unsafe { (sym.build_store)(builder, v, slot) };
+                        let ld =
+                            unsafe { (sym.build_load2)(builder, v2i64, slot, c"pc_l".as_ptr()) };
+                        unsafe { (sym.set_alignment)(ld, 16) };
+                        ld
+                    };
+                    let va = to_v2(vals[0]);
+                    let vb = to_v2(vals[1]);
+                    let mut ca = [va, vb, vals[2]];
+                    let prod = call_llvm_intr("llvm.x86.pclmulqdq", &mut [], &mut ca, false);
+                    let slot = unsafe { (sym.build_alloca)(builder, v2i64, c"pc_r".as_ptr()) };
+                    unsafe { (sym.set_alignment)(slot, 16) };
+                    let st = unsafe { (sym.build_store)(builder, prod, slot) };
+                    unsafe { (sym.set_alignment)(st, 16) };
+                    let r = unsafe { (sym.build_load2)(builder, ret_llvm, slot, c_name.as_ptr()) };
+                    unsafe { (sym.set_alignment)(r, 16) };
+                    return self.push_val(r);
+                }
+                "loadu_128" | "loada_128" | "loadu_256" | "loada_256" | "loadu_512"
+                | "loada_512" => {
+                    let aligned = op_short.starts_with("loada_");
+                    let bytes = if op_short.ends_with("512") {
+                        64u32
+                    } else if op_short.ends_with("256") {
+                        32u32
+                    } else {
+                        16u32
+                    };
+                    let vty = unsafe { (sym.vector_type)(i8_ty, bytes) };
+                    let p = unsafe {
+                        (sym.build_int_to_ptr)(builder, vals[0], ptr_ty, c"vl_p".as_ptr())
+                    };
+                    let vld = unsafe { (sym.build_load2)(builder, vty, p, c"vl_v".as_ptr()) };
+                    unsafe { (sym.set_alignment)(vld, if aligned { bytes } else { 1 }) };
+                    let slot = unsafe { (sym.build_alloca)(builder, vty, c"vl_s".as_ptr()) };
+                    unsafe { (sym.set_alignment)(slot, bytes) };
+                    let st = unsafe { (sym.build_store)(builder, vld, slot) };
+                    unsafe { (sym.set_alignment)(st, bytes) };
+                    let r = unsafe { (sym.build_load2)(builder, ret_llvm, slot, c_name.as_ptr()) };
+                    unsafe { (sym.set_alignment)(r, bytes) };
+                    return self.push_val(r);
+                }
+                "storeu_128" | "storea_128" | "storeu_256" | "storea_256" | "storeu_512"
+                | "storea_512" => {
+                    let aligned = op_short.starts_with("storea_");
+                    let bytes = if op_short.ends_with("512") {
+                        64u32
+                    } else if op_short.ends_with("256") {
+                        32u32
+                    } else {
+                        16u32
+                    };
+                    let vty = unsafe { (sym.vector_type)(i8_ty, bytes) };
+                    let slot = unsafe { (sym.build_alloca)(builder, vty, c"vs_s".as_ptr()) };
+                    unsafe { (sym.set_alignment)(slot, bytes) };
+                    let st0 = unsafe { (sym.build_store)(builder, vals[1], slot) };
+                    unsafe { (sym.set_alignment)(st0, bytes) };
+                    let vval = unsafe { (sym.build_load2)(builder, vty, slot, c"vs_v".as_ptr()) };
+                    unsafe { (sym.set_alignment)(vval, bytes) };
+                    let p = unsafe {
+                        (sym.build_int_to_ptr)(builder, vals[0], ptr_ty, c"vs_p".as_ptr())
+                    };
+                    let st = unsafe { (sym.build_store)(builder, vval, p) };
+                    unsafe { (sym.set_alignment)(st, if aligned { bytes } else { 1 }) };
+                    return self.const_null(ret_ty);
+                }
+                "splat_epi8" | "splat_epi8_256" | "splat_epi32" | "splat_epi64" => {
+                    let bytes = if canonical_name.contains(".avx512.") || op_short.ends_with("512")
+                    {
+                        64u32
+                    } else if canonical_name.contains(".avx2.") || op_short.ends_with("256") {
+                        32u32
+                    } else {
+                        16u32
+                    };
+                    let (elem_ty, elem_bytes) = if op_short.contains("epi64") {
+                        (i64_ty, 8u32)
+                    } else if op_short.contains("epi32") {
+                        (i32_ty, 4u32)
+                    } else {
+                        (i8_ty, 1u32)
+                    };
+                    let lanes = bytes / elem_bytes;
+                    let vty = unsafe { (sym.vector_type)(elem_ty, lanes) };
+                    let undef = unsafe { (sym.get_undef)(vty) };
+                    let idx0 = unsafe { (sym.const_int)(i32_ty, 0, 0) };
+                    let v0 = unsafe {
+                        (sym.build_insert_element)(builder, undef, vals[0], idx0, c"sp0".as_ptr())
+                    };
+                    let mask = unsafe { (sym.const_null)((sym.vector_type)(i32_ty, lanes)) };
+                    let sv = unsafe {
+                        (sym.build_shuffle_vector)(builder, v0, undef, mask, c"splat".as_ptr())
+                    };
+                    let slot = unsafe { (sym.build_alloca)(builder, vty, c"sp_s".as_ptr()) };
+                    unsafe { (sym.set_alignment)(slot, bytes) };
+                    let st = unsafe { (sym.build_store)(builder, sv, slot) };
+                    unsafe { (sym.set_alignment)(st, bytes) };
+                    let r = unsafe { (sym.build_load2)(builder, ret_llvm, slot, c_name.as_ptr()) };
+                    unsafe { (sym.set_alignment)(r, bytes) };
+                    return self.push_val(r);
+                }
+                "vmovb2m" | "vpcmpeqb_mask" | "vpcmpltu8_mask" | "vpcmpgtu8_mask"
+                | "vpcmpgtb_mask" => {
+                    let vty = unsafe { (sym.vector_type)(i8_ty, 64) };
+                    let to_vec64 = |v: LLVMValueRef| -> LLVMValueRef {
+                        let slot = unsafe { (sym.build_alloca)(builder, vty, c"tv64".as_ptr()) };
+                        unsafe { (sym.set_alignment)(slot, 64) };
+                        let st = unsafe { (sym.build_store)(builder, v, slot) };
+                        unsafe { (sym.set_alignment)(st, 64) };
+                        let ld =
+                            unsafe { (sym.build_load2)(builder, vty, slot, c"tv64_l".as_ptr()) };
+                        unsafe { (sym.set_alignment)(ld, 64) };
+                        ld
+                    };
+                    let va = to_vec64(vals[0]);
+                    let cmp = if op_short == "vmovb2m" {
+                        let zv = unsafe { (sym.const_null)(vty) };
+                        unsafe { (sym.build_icmp)(builder, LLVM_INT_SLT, va, zv, c"m64".as_ptr()) }
+                    } else {
+                        let vb = to_vec64(vals[1]);
+                        let pred = match op_short {
+                            "vpcmpeqb_mask" => LLVM_INT_EQ,
+                            "vpcmpltu8_mask" => LLVM_INT_ULT,
+                            "vpcmpgtu8_mask" => LLVM_INT_UGT,
+                            _ => LLVM_INT_SGT,
+                        };
+                        unsafe { (sym.build_icmp)(builder, pred, va, vb, c"m64".as_ptr()) }
+                    };
+                    let r = unsafe { (sym.build_bit_cast)(builder, cmp, i64_ty, c_name.as_ptr()) };
+                    return self.push_val(r);
+                }
+                "pcmpeqb" | "pcmpeqb_256" | "vpcmpeqb" | "pcmpgtb" | "pcmpgtb_256" | "vpcmpgtb"
+                | "pcmpltu8" | "pcmpltu8_256" | "vpcmpltu8" | "pand" | "pand_256" | "vpand"
+                | "vpandq" | "por" | "por_256" | "vpor" | "vporq" | "pxor" | "pxor_256"
+                | "vpxor" | "vpxorq" | "pandn" | "pandn_256" | "vpandn" | "paddb" | "paddb_256"
+                | "vpaddb" | "psubb" | "psubb_256" | "vpsubb" | "pminub" | "vpminub" | "pmaxub"
+                | "vpmaxub" | "pmovmskb" | "pmovmskb_256" | "vpmovmskb" | "pshufb"
+                | "pshufb_256" | "vpshufb" | "psrl_nibble" | "psrl_nibble_256" | "vpsrl_nibble"
+                | "paddd" | "vpaddd" | "psubd" | "vpsubd" | "addpd" | "vaddpd" | "subpd"
+                | "vsubpd" | "mulpd" | "vmulpd" | "divpd" | "vdivpd" => {
+                    let bytes = if canonical_name.contains(".avx512.") || op_short.ends_with("512")
+                    {
+                        64u32
+                    } else if canonical_name.contains(".avx2.")
+                        || op_short.ends_with("_256")
+                        || op_short.starts_with('v')
+                    {
+                        32u32
+                    } else {
+                        16u32
+                    };
+                    let base_op = op_short
+                        .strip_suffix("_256")
+                        .unwrap_or(op_short)
+                        .strip_prefix('v')
+                        .unwrap_or(op_short.strip_suffix("_256").unwrap_or(op_short));
+                    let f64_ty = unsafe { (sym.double_type_in_context)(ctx) };
+                    let (elem_ty, elem_bytes) = match base_op {
+                        "paddd" | "psubd" => (i32_ty, 4u32),
+                        "addpd" | "subpd" | "mulpd" | "divpd" => (f64_ty, 8u32),
+                        _ => (i8_ty, 1u32),
+                    };
+                    let lanes = bytes / elem_bytes;
+                    let vty = unsafe { (sym.vector_type)(elem_ty, lanes) };
+                    let to_vec = |v: LLVMValueRef| -> LLVMValueRef {
+                        let slot = unsafe { (sym.build_alloca)(builder, vty, c"tv".as_ptr()) };
+                        unsafe { (sym.set_alignment)(slot, bytes) };
+                        let st = unsafe { (sym.build_store)(builder, v, slot) };
+                        unsafe { (sym.set_alignment)(st, bytes) };
+                        let ld = unsafe { (sym.build_load2)(builder, vty, slot, c"tv_l".as_ptr()) };
+                        unsafe { (sym.set_alignment)(ld, bytes) };
+                        ld
+                    };
+                    let from_vec = |v: LLVMValueRef| -> LLVMValueRef {
+                        let slot = unsafe { (sym.build_alloca)(builder, vty, c"fv".as_ptr()) };
+                        unsafe { (sym.set_alignment)(slot, bytes) };
+                        let st = unsafe { (sym.build_store)(builder, v, slot) };
+                        unsafe { (sym.set_alignment)(st, bytes) };
+                        let ld =
+                            unsafe { (sym.build_load2)(builder, ret_llvm, slot, c_name.as_ptr()) };
+                        unsafe { (sym.set_alignment)(ld, bytes) };
+                        ld
+                    };
+                    match base_op {
+                        "pmovmskb" => {
+                            let va = to_vec(vals[0]);
+                            let mut ca = [va];
+                            let intr = if bytes == 32 {
+                                "llvm.x86.avx2.pmovmskb"
+                            } else {
+                                "llvm.x86.sse2.pmovmskb.128"
+                            };
+                            let r = call_llvm_intr(intr, &mut [], &mut ca, false);
+                            return self.push_val(r);
+                        }
+                        "pshufb" => {
+                            let va = to_vec(vals[0]);
+                            let vb = to_vec(vals[1]);
+                            let mut ca = [va, vb];
+                            let intr = if bytes == 64 {
+                                "llvm.x86.avx512.pshuf.b.512"
+                            } else if bytes == 32 {
+                                "llvm.x86.avx2.pshuf.b"
+                            } else {
+                                "llvm.x86.ssse3.pshuf.b.128"
+                            };
+                            let rv = call_llvm_intr(intr, &mut [], &mut ca, false);
+                            return self.push_val(from_vec(rv));
+                        }
+                        "psrl_nibble" => {
+                            let va = to_vec(vals[0]);
+                            let mut fours =
+                                vec![unsafe { (sym.const_int)(i8_ty, 4, 0) }; lanes as usize];
+                            let sh = unsafe { (sym.const_vector)(fours.as_mut_ptr(), lanes) };
+                            let rv = unsafe { (sym.build_lshr)(builder, va, sh, c"nib".as_ptr()) };
+                            return self.push_val(from_vec(rv));
+                        }
+                        "pcmpeqb" | "pcmpgtb" | "pcmpltu8" => {
+                            let va = to_vec(vals[0]);
+                            let vb = to_vec(vals[1]);
+                            let pred = match base_op {
+                                "pcmpeqb" => LLVM_INT_EQ,
+                                "pcmpgtb" => LLVM_INT_SGT,
+                                _ => LLVM_INT_ULT,
+                            };
+                            let c1 =
+                                unsafe { (sym.build_icmp)(builder, pred, va, vb, c"vc".as_ptr()) };
+                            let rv = unsafe { (sym.build_sext)(builder, c1, vty, c"vm".as_ptr()) };
+                            return self.push_val(from_vec(rv));
+                        }
+                        "pminub" | "pmaxub" => {
+                            let va = to_vec(vals[0]);
+                            let vb = to_vec(vals[1]);
+                            let intr = if base_op == "pminub" {
+                                "llvm.umin"
+                            } else {
+                                "llvm.umax"
+                            };
+                            let mut ov = [vty];
+                            let mut ca = [va, vb];
+                            let rv = call_llvm_intr(intr, &mut ov, &mut ca, false);
+                            return self.push_val(from_vec(rv));
+                        }
+                        "pand" | "pandq" | "por" | "porq" | "pxor" | "pxorq" | "pandn"
+                        | "paddb" | "psubb" | "paddd" | "psubd" => {
+                            let va = to_vec(vals[0]);
+                            let vb = to_vec(vals[1]);
+                            let rv = match base_op {
+                                "pand" | "pandq" => unsafe {
+                                    (sym.build_and)(builder, va, vb, c"vb".as_ptr())
+                                },
+                                "por" | "porq" => unsafe {
+                                    (sym.build_or)(builder, va, vb, c"vb".as_ptr())
+                                },
+                                "pxor" | "pxorq" => unsafe {
+                                    (sym.build_xor)(builder, va, vb, c"vb".as_ptr())
+                                },
+                                "pandn" => {
+                                    let na =
+                                        unsafe { (sym.build_not)(builder, va, c"vn".as_ptr()) };
+                                    unsafe { (sym.build_and)(builder, na, vb, c"vb".as_ptr()) }
+                                }
+                                "paddb" | "paddd" => unsafe {
+                                    (sym.build_add)(builder, va, vb, c"vb".as_ptr())
+                                },
+                                _ => unsafe { (sym.build_sub)(builder, va, vb, c"vb".as_ptr()) },
+                            };
+                            return self.push_val(from_vec(rv));
+                        }
+                        "addpd" | "subpd" | "mulpd" | "divpd" => {
+                            let va = to_vec(vals[0]);
+                            let vb = to_vec(vals[1]);
+                            let rv = match base_op {
+                                "addpd" => unsafe {
+                                    (sym.build_fadd)(builder, va, vb, c"vf".as_ptr())
+                                },
+                                "subpd" => unsafe {
+                                    (sym.build_fsub)(builder, va, vb, c"vf".as_ptr())
+                                },
+                                "mulpd" => unsafe {
+                                    (sym.build_fmul)(builder, va, vb, c"vf".as_ptr())
+                                },
+                                _ => unsafe { (sym.build_fdiv)(builder, va, vb, c"vf".as_ptr()) },
+                            };
+                            return self.push_val(from_vec(rv));
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+
+            // Fallback: report clear compile-time error instead of silently linking broken `_FL_intrinsic_*`!
+            let _ = ret_raw;
+            self.record_error(format!(
+                "unsupported runtime intrinsic `{canonical_name}` (op `{op_short}`, {} args)",
+                vals.len()
+            ));
+            self.const_undef(ret_ty)
         }
 
         fn build_effect_request(

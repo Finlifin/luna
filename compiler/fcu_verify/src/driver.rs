@@ -372,6 +372,22 @@ fn verify_drop_glue_claimed(
     Ok(draft.publish_to(pt.fcu))
 }
 
+/// Verify a concrete specialized [`body_ir::BodyIr`] (e.g. from monomorphization in `build`/`test`)
+/// and publish its [`fcu::FnVerificationSummary`] without overwriting the generic declaration's
+/// cached summary.
+pub fn verify_specialized_body_summary(
+    pt: &mut PerThread<'_>,
+    decl: DeclId,
+    body: BodyIrRef<'_>,
+    provider: &dyn VerifyBodyProvider,
+) -> FnSummaryId {
+    let unit = AnalUnit::fn_verify(VerifyKey::Decl(decl));
+    let mut oracle = SingleFlightOracle { provider };
+    let (mut draft, _first_err) =
+        verify_body_with_oracle(pt, unit, decl, body, provider, &mut oracle);
+    draft.publish_to(pt.fcu)
+}
+
 /// Run all three sub-verifiers (`affine_cleanup`, `memory_effects`, `flow_behavior`) on `body`.
 pub(crate) fn verify_body_with_oracle(
     pt: &mut PerThread<'_>,

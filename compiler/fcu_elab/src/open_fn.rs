@@ -83,7 +83,12 @@ pub fn ensure_open_instance_for_call(
 pub fn is_default_allocator_term(fcu: &Fcu, term: TermId) -> bool {
     match fcu.pool.view(term) {
         TermData::RuntimeGlobal(gid) => {
-            fcu.runtime_origins.origin(gid) == Some(GlobalRuntimeOrigin::DefaultAllocator)
+            gid == fcu::GlobalRuntimeId(0)
+                || fcu.runtime_origins.origin(gid) == Some(GlobalRuntimeOrigin::DefaultAllocator)
+                || fcu
+                    .pool
+                    .global_runtime_info(gid)
+                    .is_some_and(|d| d.label == "std.mem.DefaultAllocator.default")
         }
         _ => false,
     }
@@ -268,11 +273,26 @@ pub fn elaborate_open_instance(
         })
         .unwrap_or(&[]);
 
-    for (idx, cp) in parent_clauses
+    let parent_is_deriver = parent_item
+        .is_some_and(|pi| matches!(pi.kind, OwnedItemKind::Deriver { .. }))
+        || meta
+            .and_then(|m| m.parent.get())
+            .and_then(|p| elab.pt.fcu.decls.meta(p))
+            .is_some_and(|pm| pm.kind == fcu::DeclKind::CodeGenerator);
+    let self_offset = usize::from(parent_is_deriver);
+    if parent_is_deriver {
+        let self_term = decl_inputs.first().copied().unwrap_or(TermId::ANY_TYPE);
+        let self_sym = elab.intern_sym("Self");
+        elab.clause_scope
+            .push((self_sym, None, self_term, TermId::TYPE));
+    }
+
+    for (raw_idx, cp) in parent_clauses
         .iter()
         .chain(fn_sig.clause_params.iter())
         .enumerate()
     {
+        let idx = self_offset + raw_idx;
         let pd = type_param_decls
             .get(idx)
             .copied()
@@ -352,6 +372,7 @@ pub fn elaborate_open_instance(
             } else {
                 subst_term(elab.pool(), elab.tid(), pty, 1, &decl_inputs)
             };
+            let pty_subst = crate::sigs::normalize_deferred_error_result(exec, elab.pt, pty_subst);
             let name_sym = elab.intern_sym(&bp.name);
             let _ = elab.alloc_param(
                 TypeRef::from_closed(pty_subst),
@@ -403,12 +424,17 @@ pub fn elaborate_open_instance(
                     .and_then(|e| crate::sigs::eval_type_expr(exec, elab.pt, &file, e, &scope).ok())
                     .unwrap_or(TermId::ANY_TYPE);
                 let name_sym = elab.intern_sym(&dp.name);
+                let hir_id = if elab.locals.lookup_hir(dp.local_id).is_none() {
+                    dp.local_id
+                } else {
+                    crate::locals::NO_HIR_LOCAL
+                };
                 let _ = elab.alloc_local(
                     TypeRef::from_closed(dty),
                     crate::locals::LocalSlotFlags::IMMUTABLE
                         | crate::locals::LocalSlotFlags::COMPTIME
                         | crate::locals::LocalSlotFlags::ENV_PARAM,
-                    dp.local_id,
+                    hir_id,
                     OptSymId::some(name_sym),
                 );
             }

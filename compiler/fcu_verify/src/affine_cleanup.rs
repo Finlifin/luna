@@ -80,6 +80,7 @@ enum InitState {
 struct BorrowTarget {
     owner: LocalIdx,
     is_mut: bool,
+    field: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,6 +90,8 @@ struct LocalTrack {
     drop_flag_emitted: bool,
     shared_borrows: u16,
     mut_borrows: u16,
+    whole_borrows: u16,
+    borrowed_fields: SmallVec<[u32; 4]>,
     last_borrow_expr: ExprId,
     /// Active borrow held BY this local (when this local is a pointer referencing another local).
     holds_borrow: Option<BorrowTarget>,
@@ -102,6 +105,8 @@ impl Default for LocalTrack {
             drop_flag_emitted: false,
             shared_borrows: 0,
             mut_borrows: 0,
+            whole_borrows: 0,
+            borrowed_fields: SmallVec::new(),
             last_borrow_expr: ExprId::NONE,
             holds_borrow: None,
         }
@@ -112,6 +117,11 @@ impl LocalTrack {
     #[inline]
     fn is_borrowed(&self) -> bool {
         self.shared_borrows > 0 || self.mut_borrows > 0
+    }
+
+    #[inline]
+    fn is_field_borrowed(&self, field: u32) -> bool {
+        self.whole_borrows > 0 || self.borrowed_fields.contains(&field)
     }
 }
 
@@ -152,12 +162,22 @@ impl FlowState {
         }
     }
 
-    fn acquire_borrow(&mut self, owner: LocalIdx, is_mut: bool, borrow_expr: ExprId) {
+    fn acquire_borrow(
+        &mut self,
+        owner: LocalIdx,
+        is_mut: bool,
+        field: Option<u32>,
+        borrow_expr: ExprId,
+    ) {
         if let Some(track) = self.locals.get_mut(owner.index()) {
             if is_mut {
                 track.mut_borrows = track.mut_borrows.saturating_add(1);
             } else {
                 track.shared_borrows = track.shared_borrows.saturating_add(1);
+            }
+            match field {
+                Some(f) => track.borrowed_fields.push(f),
+                None => track.whole_borrows = track.whole_borrows.saturating_add(1),
             }
             track.last_borrow_expr = borrow_expr;
         }
@@ -170,6 +190,14 @@ impl FlowState {
             } else {
                 owner_track.shared_borrows = owner_track.shared_borrows.saturating_sub(1);
             }
+            match target.field {
+                Some(f) => {
+                    if let Some(pos) = owner_track.borrowed_fields.iter().position(|&x| x == f) {
+                        owner_track.borrowed_fields.swap_remove(pos);
+                    }
+                }
+                None => owner_track.whole_borrows = owner_track.whole_borrows.saturating_sub(1),
+            }
         }
     }
 
@@ -179,13 +207,7 @@ impl FlowState {
             .get_mut(holder.index())
             .and_then(|t| t.holds_borrow.take());
         if let Some(target) = held {
-            if let Some(owner_track) = self.locals.get_mut(target.owner.index()) {
-                if target.is_mut {
-                    owner_track.mut_borrows = owner_track.mut_borrows.saturating_sub(1);
-                } else {
-                    owner_track.shared_borrows = owner_track.shared_borrows.saturating_sub(1);
-                }
-            }
+            self.release_borrow_target(target);
         }
     }
 }
@@ -515,7 +537,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 let root = place.root;
                 let first_field = place.fields().next().map(|f| f.index);
                 if let Some(track) = state.locals.get_mut(root.index()) {
-                    if track.is_borrowed() {
+                    let conflict = match first_field {
+                        Some(fidx) => track.is_field_borrowed(fidx),
+                        None => track.is_borrowed(),
+                    };
+                    if conflict {
                         self.emit_error(
                             expr,
                             diag_code::MOVE_WHILE_BORROWED,
@@ -807,7 +833,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             InitState::Live => {}
                         }
                     }
-                    state.acquire_borrow(local, is_mut, expr);
+                    state.acquire_borrow(local, is_mut, field_opt, expr);
                     self.record_param_use(
                         local,
                         if is_mut {
@@ -819,6 +845,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     Some(BorrowTarget {
                         owner: local,
                         is_mut,
+                        field: field_opt,
                     })
                 } else {
                     self.check_expr(state, target)
@@ -921,6 +948,13 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     }
                 }
                 // Release temporary borrows created solely for call arguments once the call returns.
+                if self.body.ty(expr).core == TermId::NEVER {
+                    for bt in temp_borrows {
+                        state.release_borrow_target(bt);
+                    }
+                    state.diverged = true;
+                    return None;
+                }
                 let returns_ptr = type_is_pointer(self.pt.fcu, self.body.ty(expr).core);
                 if returns_ptr {
                     let propagated = temp_borrows.first().copied();
@@ -948,6 +982,13 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     if let Some(bt) = self.check_expr(state, arg) {
                         temp_borrows.push(bt);
                     }
+                }
+                if self.body.ty(expr).core == TermId::NEVER {
+                    for bt in temp_borrows {
+                        state.release_borrow_target(bt);
+                    }
+                    state.diverged = true;
+                    return None;
                 }
                 let returns_ptr = type_is_pointer(self.pt.fcu, self.body.ty(expr).core);
                 if returns_ptr {
@@ -1001,6 +1042,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     if let Some(bt) = self.check_expr(state, arg.value) {
                         state.release_borrow_target(bt);
                     }
+                }
+                if self.body.ty(expr).core == TermId::NEVER {
+                    state.diverged = true;
                 }
                 None
             }
@@ -1408,7 +1452,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             self.record_param_use(local, AffineParamDisposition::Copy);
             // Copying a pointer local propagates the borrow target it holds (if any).
             if let Some(bt) = state.locals[idx].holds_borrow {
-                state.acquire_borrow(bt.owner, bt.is_mut, expr);
+                state.acquire_borrow(bt.owner, bt.is_mut, bt.field, expr);
                 return Some(bt);
             }
             return None;

@@ -2622,13 +2622,9 @@ fn type_may_carry_view_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool {
         TermData::Optional(inner) | TermData::Lift(inner) => {
             type_may_carry_view_inner(fcu, inner, depth + 1)
         }
-        TermData::ErrorResult { errors, result } => {
+        TermData::ErrorResult { result, .. } | TermData::Computation { result, .. } => {
             type_may_carry_view_inner(fcu, result, depth + 1)
-                || errors
-                    .iter()
-                    .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1))
         }
-        TermData::Computation { result, .. } => type_may_carry_view_inner(fcu, result, depth + 1),
         TermData::Tuple(elems) => elems
             .iter()
             .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1)),

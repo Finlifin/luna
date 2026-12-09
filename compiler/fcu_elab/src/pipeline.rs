@@ -260,6 +260,9 @@ pub fn collect_package_check_roots(fcu: &Fcu, target_pkg: PackageId) -> Vec<Anal
             DeclKind::ComptimeBlock => {
                 roots.push(AnalUnit::comptime_block(decl));
             }
+            DeclKind::CodeGenerator => {
+                roots.push(AnalUnit::decl_sig(decl));
+            }
             _ => {}
         }
     }

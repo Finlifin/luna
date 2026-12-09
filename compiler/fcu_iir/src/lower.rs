@@ -39,8 +39,8 @@ use smallvec::SmallVec;
 
 use crate::mono::{
     DropGlueRoot, DynVtableKey, EnvSlotDeliveryKind, MonoKey, RuntimeEnvShape, RuntimeEnvShapeId,
-    compute_physical_codegen_key, hash_term_structural, intern_runtime_env_shape,
-    mangle_physical_symbol, resolve_runtime_env_shape,
+    compute_physical_codegen_key, intern_runtime_env_shape, mangle_physical_symbol,
+    resolve_runtime_env_shape,
 };
 use crate::unit::{
     AffineParamDisposition, BehaviorAttributes, CleanupActionKind, EnvDeliverySource,
@@ -91,6 +91,7 @@ struct UnitLowerer<'a> {
     // Substitution maps
     type_args: SmallVec<[TermId; 8]>,
     rigid_type_params: SmallVec<[DeclId; 4]>,
+    comptime_param_values: FxHashMap<LocalIdx, TermId>,
 
     // Summary extras
     flow_elisions: &'a [u32],
@@ -100,6 +101,7 @@ struct UnitLowerer<'a> {
 
     // Lowering state
     expr_map: FxHashMap<ExprId, IirId>,
+    drop_flags: FxHashMap<u32, LocalIdx>,
     dispatch_hasher: Sha256,
 
     // Output unit being constructed
@@ -220,11 +222,13 @@ impl<'a> UnitLowerer<'a> {
             summary,
             type_args,
             rigid_type_params,
+            comptime_param_values: FxHashMap::default(),
             flow_elisions,
             cleanup_by_expr,
             declared_drop_roots,
             callsite_by_expr,
             expr_map: FxHashMap::default(),
+            drop_flags: FxHashMap::default(),
             dispatch_hasher,
             unit,
         }
@@ -250,9 +254,38 @@ impl<'a> UnitLowerer<'a> {
         let param_contracts =
             decode_param_contracts(self.fcu.summaries.extra_slice(self.summary.param_contracts));
 
+        // 0. Pre-populate `comptime_param_values` BEFORE substituting local/return types so
+        // dependent signatures like `enum_variant_field_ptr(comptime E, ptr: *E, comptime v, comptime f) -> ?*VariantFieldType(E, v, f)`
+        // substitute ordinary parameter indices (`0 -> E`, `2 -> v`, `3 -> f`) accurately!
+        let (clause_count, ct_mask, dep_ty_mask) = self.callee_param_staging(self.key.decl);
+        let param_count = (self.body.header.param_count as usize).min(self.body.locals.len());
+        {
+            let mut ct_cursor = clause_count;
+            for i in 0..param_count {
+                let is_ct_param = ct_mask.get(i).copied().unwrap_or(false);
+                let is_dep_ty = !is_ct_param && dep_ty_mask.get(i).copied().unwrap_or(false);
+                if is_dep_ty {
+                    ct_cursor += 1;
+                }
+                if is_ct_param {
+                    if let Some(&ct_val) = self.type_args.get(ct_cursor) {
+                        self.comptime_param_values
+                            .insert(LocalIdx(i as u32), ct_val);
+                    }
+                    ct_cursor += 1;
+                }
+            }
+        }
+
         // 1. Substitute all locals (preserving dense LocalIdx indexing).
         for loc in self.body.locals {
-            let ty = self.subst_type_ref_concrete(loc.ty);
+            let mut ty = self.subst_type_ref_concrete(loc.ty);
+            if matches!(
+                self.fcu.pool.view(ty.core),
+                TermData::CodeExpr { .. } | TermData::CodePattern { .. }
+            ) {
+                ty = TypeRef::from_closed(TermId::VOID);
+            }
             self.unit.locals.push(IirLocalMeta {
                 ty,
                 name: loc.name,
@@ -262,9 +295,12 @@ impl<'a> UnitLowerer<'a> {
         }
 
         // 2. Build concrete runtime params (erasing comptime-only params).
-        let param_count = (self.body.header.param_count as usize).min(self.unit.locals.len());
         for i in 0..param_count {
             let loc = self.unit.locals[i];
+            let is_ct_param = ct_mask.get(i).copied().unwrap_or(false);
+            if is_ct_param {
+                continue;
+            }
             if loc.flags.contains(LocalFlags::COMPTIME_REF)
                 || self.is_comptime_erased_type(loc.ty.core)
             {
@@ -299,7 +335,37 @@ impl<'a> UnitLowerer<'a> {
         self.build_env_delivery_plan();
 
         // 4. Lower error_row and effect_row (strictly separate, applying DefaultAllocator zero-AllocErr!).
-        let raw_error_row = self.subst_term_concrete(self.summary.error_row);
+        let mut raw_error_row = self.subst_term_concrete(self.summary.error_row);
+        if let TermData::ErrorResult { errors, .. } = self.fcu.pool.view(raw_error_row) {
+            raw_error_row = if errors.is_empty() {
+                TermId::EMPTY_ROW
+            } else if errors.len() == 1 {
+                errors[0]
+            } else {
+                let mut sorted: SmallVec<[TermId; 4]> = errors.into_iter().collect();
+                sorted.sort_by_key(|&e| crate::mono::hash_term_canonical_u64(self.fcu, e));
+                self.fcu
+                    .pool
+                    .intern_term(self.tid, &TermKey::Tuple(&sorted))
+            };
+        }
+        if self.term_has_pending_comptime(raw_error_row) && self.body.root.is_some() {
+            let root_ty = self.subst_term_concrete(self.body.ty(self.body.root).core);
+            raw_error_row = match self.fcu.pool.view(root_ty) {
+                TermData::ErrorResult { errors, .. } if !errors.is_empty() => {
+                    if errors.len() == 1 {
+                        errors[0]
+                    } else {
+                        let mut sorted: SmallVec<[TermId; 4]> = errors.into_iter().collect();
+                        sorted.sort_by_key(|&e| crate::mono::hash_term_canonical_u64(self.fcu, e));
+                        self.fcu
+                            .pool
+                            .intern_term(self.tid, &TermKey::Tuple(&sorted))
+                    }
+                }
+                _ => TermId::EMPTY_ROW,
+            };
+        }
         self.unit.error_row = self.apply_alloc_err_policy(raw_error_row);
         self.unit.effect_row = self.subst_term_concrete(self.summary.effect_row);
 
@@ -310,7 +376,34 @@ impl<'a> UnitLowerer<'a> {
         if self.body.root.is_some() {
             let root_iir = self.lower_expr(self.body.root)?;
             self.unit.root = root_iir;
-            self.unit.return_ty = self.unit.tys[root_iir.index()];
+            let mut ret_ty = self.unit.tys[root_iir.index()];
+            if let Some(sig_ret) = self.concrete_sig_return_type() {
+                // Always honor the concrete signature return type when the body tail is
+                // `ANY_TYPE`, `NEVER` (every path ended with an explicit `return ...;`),
+                // `VOID` (statement-only body of a `-> !E void` function), or when the
+                // signature wraps the unwrapped tail expression in an `ErrorResult`.
+                let sig_is_err =
+                    matches!(self.fcu.pool.view(sig_ret), TermData::ErrorResult { .. });
+                let root_is_err = matches!(
+                    self.fcu.pool.view(ret_ty.core),
+                    TermData::ErrorResult { .. }
+                );
+                if ret_ty.core == TermId::ANY_TYPE {
+                    ret_ty = TypeRef::new(sig_ret, ret_ty.env);
+                    self.unit.tys[root_iir.index()] = ret_ty;
+                } else if matches!(ret_ty.core, TermId::VOID | TermId::NEVER)
+                    || (sig_is_err && !root_is_err)
+                {
+                    ret_ty = TypeRef::new(sig_ret, ret_ty.env);
+                }
+            }
+            if let TermData::Computation { effects, result } = self.fcu.pool.view(ret_ty.core) {
+                if self.unit.effect_row == TermId::EMPTY_ROW && !effects.is_empty() {
+                    self.unit.effect_row = ret_ty.core;
+                }
+                ret_ty = TypeRef::new(result, ret_ty.env);
+            }
+            self.unit.return_ty = ret_ty;
         } else {
             self.unit.return_ty = TypeRef::from_closed(TermId::VOID);
         }
@@ -319,7 +412,16 @@ impl<'a> UnitLowerer<'a> {
         let roots = std::mem::take(&mut self.declared_drop_roots);
         for raw_ty in roots {
             let concrete_ty = self.subst_term_concrete(raw_ty);
-            let env_shape = self.infer_env_shape_for_type(TypeRef::from_closed(concrete_ty));
+            if self.is_comptime_erased_type(concrete_ty) {
+                continue;
+            }
+            let matching_tr = self
+                .unit
+                .locals
+                .iter()
+                .find(|l| l.ty.core == concrete_ty && !l.ty.env.is_empty())
+                .map_or(TypeRef::from_closed(concrete_ty), |l| l.ty);
+            let env_shape = self.infer_env_shape_for_type(matching_tr);
             self.register_drop_glue(DropGlueRoot::new(concrete_ty, env_shape));
         }
 
@@ -362,7 +464,21 @@ impl<'a> UnitLowerer<'a> {
                 .or_else(|| self.shape.slots.get(i))
                 .copied();
 
-            let ty = self.subst_type_ref_concrete(ep.ty);
+            let raw_ty = self.subst_type_ref_concrete(ep.ty);
+            let ty = if raw_ty.core == TermId::ANY_TYPE
+                || matches!(
+                    self.fcu.pool.view(raw_ty.core),
+                    TermData::FieldType { .. } | TermData::AssociatedType { .. }
+                ) {
+                TypeRef::from_closed(TermId::TY_PTR_U8)
+            } else {
+                raw_ty
+            };
+            if let Some(loc) = self.unit.locals.get_mut(ep.local.0 as usize) {
+                if loc.ty.core != ty.core {
+                    loc.ty = ty;
+                }
+            }
             let delivery_kind = slot_spec
                 .map(|s| s.kind)
                 .unwrap_or(EnvSlotDeliveryKind::RuntimePointer);
@@ -405,6 +521,57 @@ impl<'a> UnitLowerer<'a> {
                     carrier_ty: ty.core,
                     source,
                 });
+        }
+
+        // If `self.shape.slots` requests more physical `RuntimePointer`/`RuntimeValue` env slots
+        // than `self.body.env_params` declared (e.g. a generic function loaded from a mounted
+        // `.flimg` like `builtin.mem.ptr_addr<T>` called with a carried runtime-dependent type arg),
+        // synthesize matching `IirEnvParam` + local slots so the callee ABI matches its `MonoKey`
+        // `env_shape` by construction!
+        let mut physical_seen = self.unit.env_params.len();
+        let mut shape_physical_idx = 0usize;
+        for slot in &self.shape.slots {
+            if matches!(
+                slot.kind,
+                EnvSlotDeliveryKind::RuntimePointer | EnvSlotDeliveryKind::RuntimeValue
+            ) {
+                if shape_physical_idx >= physical_seen {
+                    let local_idx = LocalIdx(self.unit.locals.len() as u32);
+                    let carrier_ty = TypeRef::from_closed(TermId::TY_PTR_U8);
+                    self.unit.locals.push(IirLocalMeta {
+                        ty: carrier_ty,
+                        name: fcu::OptSymId::NONE,
+                        flags: body_ir::LocalFlags::empty(),
+                        scope_depth: 0,
+                    });
+                    let env_param_idx = self.unit.env_params.len() as u16;
+                    self.unit.env_params.push(IirEnvParam {
+                        decl: self.key.decl,
+                        hole_id: slot.hole_id,
+                        local: local_idx,
+                        ty: carrier_ty,
+                        delivery_kind: slot.kind,
+                        global_id: None,
+                    });
+                    if self
+                        .unit
+                        .env_delivery_plan
+                        .find_by_hole(slot.hole_id)
+                        .is_none()
+                    {
+                        self.unit
+                            .env_delivery_plan
+                            .entries
+                            .push(RuntimeEnvDeliveryEntry {
+                                hole_id: slot.hole_id,
+                                carrier_ty: carrier_ty.core,
+                                source: EnvDeliverySource::EnvParam(env_param_idx),
+                            });
+                    }
+                    physical_seen += 1;
+                }
+                shape_physical_idx += 1;
+            }
         }
 
         // Also register body-local `runtime_deliveries` (e.g. `let alloc = ...` delivering a hole).
@@ -493,14 +660,57 @@ impl<'a> UnitLowerer<'a> {
     fn is_comptime_erased_type(&self, term: TermId) -> bool {
         match self.fcu.pool.view(term) {
             TermData::Primitive(p) => p.is_comptime_only(),
-            TermData::DomainMarker(_) => true,
+            TermData::DomainMarker(_)
+            | TermData::CodeExpr { .. }
+            | TermData::CodePattern { .. } => true,
             _ => false,
         }
     }
 
     fn subst_type_ref_concrete(&self, ty: TypeRef) -> TypeRef {
         let core = self.subst_term_concrete(ty.core);
-        let env = self.subst_runtime_env(ty.env);
+        let mut env = self.subst_runtime_env(ty.env);
+        if let Some(max_hole) = max_runtime_hole_index(&self.fcu.pool, core, 0) {
+            let needed = max_hole as usize + 1;
+            let existing: SmallVec<[RuntimeAtom; 4]> = if env.is_empty() {
+                SmallVec::new()
+            } else {
+                self.fcu.pool.env_atoms(env).iter().copied().collect()
+            };
+            if existing.len() < needed {
+                let mut atoms = existing;
+                for h in atoms.len() as u32..needed as u32 {
+                    let atom = if let Some(slot) = self
+                        .shape
+                        .slots
+                        .iter()
+                        .find(|s| s.hole_id == h)
+                        .or_else(|| self.shape.slots.get(h as usize))
+                    {
+                        match slot.kind {
+                            EnvSlotDeliveryKind::DefaultAllocator => {
+                                RuntimeAtom::global(GlobalRuntimeId(0))
+                            }
+                            EnvSlotDeliveryKind::GlobalSingleton => {
+                                RuntimeAtom::global(slot.global_id.unwrap_or(GlobalRuntimeId(0)))
+                            }
+                            _ if (h as usize) < self.unit.env_params.len() => {
+                                RuntimeAtom::bound(0, h)
+                            }
+                            _ => RuntimeAtom::global(GlobalRuntimeId(0)),
+                        }
+                    } else if self.unit.env_delivery_plan.find_by_hole(h).is_some()
+                        || (h as usize) < self.unit.env_params.len()
+                    {
+                        RuntimeAtom::bound(0, h)
+                    } else {
+                        RuntimeAtom::global(GlobalRuntimeId(0))
+                    };
+                    atoms.push(atom);
+                }
+                env = self.fcu.pool.intern_env(self.tid, &atoms);
+            }
+        }
         TypeRef { core, env }
     }
 
@@ -560,8 +770,40 @@ impl<'a> UnitLowerer<'a> {
         let pool = &self.fcu.pool;
         let tid = self.tid;
 
-        // 1. Substitute de Bruijn `Bound { depth: 0, index }` with `type_args`.
-        let t1 = if self.type_args.is_empty() {
+        // 1. Substitute de Bruijn `Bound { depth: 0, index }`:
+        //    - When ordinary `comptime` parameters exist (e.g. `enum_variant_field_ptr(comptime E, ptr, comptime v, comptime f)`),
+        //      map `Bound(0, param_idx)` via `comptime_param_values` (preserving gaps for runtime params!)
+        //      and substitute clause params at depth 1 (and depth 0 for non-comptime-param indices).
+        //    - Otherwise substitute `Bound(0, index)` directly with `type_args`.
+        let t1 = if !self.comptime_param_values.is_empty() {
+            let max_p = self
+                .comptime_param_values
+                .keys()
+                .map(|l| l.index())
+                .max()
+                .unwrap_or(0);
+            let mut dep_vals: SmallVec<[TermId; 8]> = SmallVec::with_capacity(max_p + 1);
+            for i in 0..=max_p {
+                if let Some(&v) = self.comptime_param_values.get(&LocalIdx(i as u32)) {
+                    dep_vals.push(v);
+                } else {
+                    dep_vals.push(pool.intern_term(
+                        tid,
+                        &TermKey::Bound {
+                            depth: 0,
+                            index: i as u32,
+                            sort: Sort::Type,
+                        },
+                    ));
+                }
+            }
+            let after_clause = if self.type_args.is_empty() {
+                term
+            } else {
+                subst_term(pool, tid, term, 1, &self.type_args)
+            };
+            subst_term(pool, tid, after_clause, 0, &dep_vals)
+        } else if self.type_args.is_empty() {
             term
         } else {
             subst_term(pool, tid, term, 0, &self.type_args)
@@ -585,11 +827,13 @@ impl<'a> UnitLowerer<'a> {
                         tid,
                         &TermKey::RuntimeGlobal(slot.global_id.unwrap_or(GlobalRuntimeId(0))),
                     )),
-                    // RuntimePointer/RuntimeValue holes live in `TypeRef.env`; if a runtime carrier
-                    // type is explicitly substituted into a nominal type arg, use its concrete carrier.
+                    // RuntimePointer/RuntimeValue/FieldDerived holes represent live runtime
+                    // dependencies whose values live in `TypeRef.env` / `env_params`. Keep
+                    // `Hole { index, sort: Runtime }` intact so nested generic calls and drop
+                    // glues continue to observe and forward the runtime identity!
                     EnvSlotDeliveryKind::RuntimePointer
                     | EnvSlotDeliveryKind::RuntimeValue
-                    | EnvSlotDeliveryKind::FieldDerived => Some(slot.carrier_ty),
+                    | EnvSlotDeliveryKind::FieldDerived => None,
                 }
             }
         });
@@ -606,38 +850,519 @@ impl<'a> UnitLowerer<'a> {
             })
         };
 
+        // 3b. Project any concrete associated types (`FieldType`, e.g. `Stdout.as(ByteWriter).Err -> IoErr`).
+        let t4 = self.normalize_field_types(t3, 0);
+
         // 4. Apply DefaultAllocator zero-AllocErr reduction on concrete error types.
-        self.apply_alloc_err_policy(t3)
+        self.apply_alloc_err_policy(t4)
+    }
+
+    fn term_has_pending_comptime(&self, term: TermId) -> bool {
+        match self.fcu.pool.view(term) {
+            TermData::Bound { .. }
+            | TermData::Hole { .. }
+            | TermData::Rigid { .. }
+            | TermData::FieldType { .. }
+            | TermData::VariantFieldType { .. }
+            | TermData::DeferredErrorResult { .. }
+            | TermData::ComptimeCall { .. }
+            | TermData::AssociatedType { .. } => true,
+            TermData::Optional(t) | TermData::Pointer(t) | TermData::Lift(t) => {
+                self.term_has_pending_comptime(t)
+            }
+            TermData::Tuple(ts) => ts.into_iter().any(|t| self.term_has_pending_comptime(t)),
+            TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => {
+                args.into_iter().any(|a| self.term_has_pending_comptime(a))
+            }
+            TermData::ErrorResult { errors, result } => {
+                self.term_has_pending_comptime(result)
+                    || errors
+                        .into_iter()
+                        .any(|e| self.term_has_pending_comptime(e))
+            }
+            _ => false,
+        }
+    }
+
+    fn normalize_field_types(&self, term: TermId, depth: u32) -> TermId {
+        if depth > 16 {
+            return term;
+        }
+        let pool = &self.fcu.pool;
+        match pool.view(term) {
+            TermData::FieldType { subject, field } => {
+                let subj_norm = self.normalize_field_types(subject, depth + 1);
+                if let TermData::ValSymbol(field_sym) = pool.view(field) {
+                    if let Some(proj) = self.project_assoc_type_from_impls(subj_norm, field_sym) {
+                        return self.normalize_field_types(proj, depth + 1);
+                    }
+                }
+                if subj_norm != subject {
+                    pool.intern_term(
+                        self.tid,
+                        &TermKey::FieldType {
+                            subject: subj_norm,
+                            field,
+                        },
+                    )
+                } else {
+                    term
+                }
+            }
+            TermData::AssociatedType {
+                interface,
+                member,
+                subject,
+                args,
+            } => {
+                let subj_norm = self.normalize_field_types(subject, depth + 1);
+                let mut norm_args: SmallVec<[TermId; 4]> = SmallVec::with_capacity(args.len());
+                for a in args {
+                    norm_args.push(self.normalize_field_types(a, depth + 1));
+                }
+                if let Some(proj) =
+                    self.project_associated_type_exact(interface, member, subj_norm, &norm_args)
+                {
+                    return self.normalize_field_types(proj, depth + 1);
+                }
+                if subj_norm != subject {
+                    pool.intern_term(
+                        self.tid,
+                        &TermKey::AssociatedType {
+                            interface,
+                            member,
+                            subject: subj_norm,
+                            args: &norm_args,
+                        },
+                    )
+                } else {
+                    term
+                }
+            }
+            TermData::ComptimeCall {
+                decl,
+                ty,
+                type_args,
+                args,
+            } => {
+                let mut changed = false;
+                let mut norm_args: SmallVec<[TermId; 4]> = SmallVec::with_capacity(args.len());
+                for a in args {
+                    let na = self.normalize_field_types(a, depth + 1);
+                    if na != a {
+                        changed = true;
+                    }
+                    norm_args.push(na);
+                }
+                let decl_path = self.fcu.cold_meta.decl_path(decl);
+                if norm_args.len() == 2
+                    && decl_path
+                        .as_deref()
+                        .is_some_and(|p| p == "meta.TupleAppend" || p.ends_with(".TupleAppend"))
+                {
+                    if let Some(reduced) =
+                        reduce_tuple_append(self.fcu, self.tid, norm_args[0], norm_args[1])
+                    {
+                        return reduced;
+                    }
+                }
+                if norm_args.len() == 2
+                    && decl_path
+                        .as_deref()
+                        .is_some_and(|p| p == "meta.FieldType" || p.ends_with(".FieldType"))
+                {
+                    if let Some(reduced) =
+                        reduce_struct_field_type(self.fcu, self.tid, norm_args[0], norm_args[1])
+                    {
+                        return self.normalize_field_types(reduced, depth + 1);
+                    }
+                }
+                if norm_args.len() == 3
+                    && decl_path.as_deref().is_some_and(|p| {
+                        p == "meta.VariantFieldType" || p.ends_with(".VariantFieldType")
+                    })
+                {
+                    if let Some(reduced) = reduce_variant_field_type(
+                        self.fcu,
+                        self.tid,
+                        norm_args[0],
+                        norm_args[1],
+                        norm_args[2],
+                    ) {
+                        return self.normalize_field_types(reduced, depth + 1);
+                    }
+                }
+                if changed {
+                    let ta_vec: SmallVec<[TermId; 4]> = type_args.into_iter().collect();
+                    pool.intern_term(
+                        self.tid,
+                        &TermKey::ComptimeCall {
+                            decl,
+                            ty,
+                            type_args: &ta_vec,
+                            args: &norm_args,
+                        },
+                    )
+                } else {
+                    term
+                }
+            }
+            TermData::TupleAppend { tuple, element } => {
+                let t_n = self.normalize_field_types(tuple, depth + 1);
+                let e_n = self.normalize_field_types(element, depth + 1);
+                if let Some(reduced) = reduce_tuple_append(self.fcu, self.tid, t_n, e_n) {
+                    return reduced;
+                }
+                if t_n != tuple || e_n != element {
+                    pool.intern_term(
+                        self.tid,
+                        &TermKey::TupleAppend {
+                            tuple: t_n,
+                            element: e_n,
+                        },
+                    )
+                } else {
+                    term
+                }
+            }
+            TermData::ErrorResult { errors, result } => {
+                let mut changed = false;
+                let res_n = self.normalize_field_types(result, depth + 1);
+                if res_n != result {
+                    changed = true;
+                }
+                let mut errs_n: SmallVec<[TermId; 4]> = SmallVec::with_capacity(errors.len());
+                for e in errors {
+                    let en = self.normalize_field_types(e, depth + 1);
+                    if en != e {
+                        changed = true;
+                    }
+                    errs_n.push(en);
+                }
+                if changed {
+                    pool.intern_term(
+                        self.tid,
+                        &TermKey::ErrorResult {
+                            errors: &errs_n,
+                            result: res_n,
+                        },
+                    )
+                } else {
+                    term
+                }
+            }
+            TermData::Tuple(items) => {
+                let mut changed = false;
+                let mut out: SmallVec<[TermId; 4]> = SmallVec::with_capacity(items.len());
+                for it in items {
+                    let n = self.normalize_field_types(it, depth + 1);
+                    if n != it {
+                        changed = true;
+                    }
+                    out.push(n);
+                }
+                if changed {
+                    pool.intern_term(self.tid, &TermKey::Tuple(&out))
+                } else {
+                    term
+                }
+            }
+            TermData::Optional(inner) => {
+                let n = self.normalize_field_types(inner, depth + 1);
+                if n != inner {
+                    pool.intern_term(self.tid, &TermKey::Optional(n))
+                } else {
+                    term
+                }
+            }
+            TermData::Pointer(inner) => {
+                let n = self.normalize_field_types(inner, depth + 1);
+                if n != inner {
+                    pool.intern_term(self.tid, &TermKey::Pointer(n))
+                } else {
+                    term
+                }
+            }
+            TermData::ContextualClosure { context, signature } => {
+                let nc = self.normalize_field_types(context, depth + 1);
+                let ns = self.normalize_field_types(signature, depth + 1);
+                match pool.view(nc) {
+                    TermData::ClosureContextValue(env) | TermData::Tuple(env) => {
+                        let env_vec: SmallVec<[TermId; 4]> = env.into_iter().collect();
+                        pool.intern_term(
+                            self.tid,
+                            &TermKey::Closure {
+                                environment: &env_vec,
+                                signature: ns,
+                            },
+                        )
+                    }
+                    _ => {
+                        if nc != context || ns != signature {
+                            pool.intern_term(
+                                self.tid,
+                                &TermKey::ContextualClosure {
+                                    context: nc,
+                                    signature: ns,
+                                },
+                            )
+                        } else {
+                            term
+                        }
+                    }
+                }
+            }
+            TermData::Closure {
+                environment,
+                signature,
+            } => {
+                let mut changed = false;
+                let mut env_n: SmallVec<[TermId; 4]> = SmallVec::with_capacity(environment.len());
+                for e in environment {
+                    let en = self.normalize_field_types(e, depth + 1);
+                    if en != e {
+                        changed = true;
+                    }
+                    env_n.push(en);
+                }
+                let ns = self.normalize_field_types(signature, depth + 1);
+                if ns != signature {
+                    changed = true;
+                }
+                if changed {
+                    pool.intern_term(
+                        self.tid,
+                        &TermKey::Closure {
+                            environment: &env_n,
+                            signature: ns,
+                        },
+                    )
+                } else {
+                    term
+                }
+            }
+            TermData::Nominal { decl, args } => {
+                let mut changed = false;
+                let mut out: SmallVec<[TermId; 4]> = SmallVec::with_capacity(args.len());
+                for a in args {
+                    let n = self.normalize_field_types(a, depth + 1);
+                    if n != a {
+                        changed = true;
+                    }
+                    out.push(n);
+                }
+                if changed {
+                    pool.intern_term(self.tid, &TermKey::Nominal { decl, args: &out })
+                } else {
+                    term
+                }
+            }
+            _ => term,
+        }
+    }
+
+    fn project_associated_type_exact(
+        &self,
+        interface: DeclId,
+        member: DeclId,
+        subject: TermId,
+        trait_args: &[TermId],
+    ) -> Option<TermId> {
+        let member_sym = self.fcu.decls.meta(member).map(|m| m.name)?;
+        let pool = &self.fcu.pool;
+        let subj_inner = match pool.view(subject) {
+            TermData::Pointer(inner) => inner,
+            _ => subject,
+        };
+        let (head_key, subj_args): (fcu::TypeHeadKey, SmallVec<[TermId; 4]>) =
+            match pool.view(subj_inner) {
+                TermData::Nominal { decl, args } => {
+                    (fcu::TypeHeadKey::nominal(decl), args.into_iter().collect())
+                }
+                TermData::NormalForm { head, args, .. } => (
+                    fcu::TypeHeadKey::normal_form(head),
+                    args.into_iter().collect(),
+                ),
+                TermData::Primitive(p) => (
+                    fcu::TypeHeadKey::primitive(p.fixed_id().unwrap_or(0) as u32),
+                    SmallVec::new(),
+                ),
+                _ => return None,
+            };
+        for impl_decl in self.fcu.impl_index.lookup_bucket(interface, head_key) {
+            let Some(hdr) = self.fcu.decls.impls.get(impl_decl.0) else {
+                continue;
+            };
+            if !trait_args.is_empty() {
+                // Extract positional `TraitArg` entries (`tag == 1`, `[1, term_id]`) from `hdr.clauses`.
+                let words = pool.extra_slice(hdr.clauses);
+                let mut impl_targs: SmallVec<[TermId; 4]> = SmallVec::new();
+                let mut i = 0usize;
+                while i < words.len() {
+                    match words[i] {
+                        1 if i + 1 < words.len() => {
+                            impl_targs.push(TermId(words[i + 1]));
+                            i += 2;
+                        }
+                        2 if i + 3 < words.len() => {
+                            let arg_len = words[i + 3] as usize;
+                            i += 4 + arg_len;
+                        }
+                        3..=5 if i + 2 < words.len() => {
+                            i += 3;
+                        }
+                        _ => break,
+                    }
+                }
+                if impl_targs.len() != trait_args.len() {
+                    continue;
+                }
+                let mut ok = true;
+                for (&it, &qt) in impl_targs.iter().zip(trait_args.iter()) {
+                    let it_inst = if subj_args.is_empty() {
+                        it
+                    } else {
+                        subst_term(pool, self.tid, it, 0, &subj_args)
+                    };
+                    if it_inst != qt {
+                        let same_int = match (pool.view(it_inst), pool.view(qt)) {
+                            (TermData::ValInt(a), TermData::ValInt(b)) => a == b,
+                            _ => false,
+                        };
+                        if !same_int {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+            }
+            for &raw_a in pool.extra_slice(hdr.assoc_recipes) {
+                let a_decl = DeclId(raw_a);
+                if self
+                    .fcu
+                    .decls
+                    .meta(a_decl)
+                    .is_some_and(|meta| meta.name == member_sym)
+                {
+                    if let Some(recipe) = self.fcu.decls.assoc_recipes.get(a_decl.0) {
+                        if let Some(mut val) = recipe.equation_term.get() {
+                            if !subj_args.is_empty() {
+                                val = subst_term(pool, self.tid, val, 0, &subj_args);
+                            }
+                            if val != TermId::ANY_TYPE {
+                                return Some(val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn project_assoc_type_from_impls(
+        &self,
+        subject: TermId,
+        field_sym: fcu::SymId,
+    ) -> Option<TermId> {
+        let pool = &self.fcu.pool;
+        let subj_inner = match pool.view(subject) {
+            TermData::Pointer(inner) => inner,
+            _ => subject,
+        };
+        let (head_key, subj_args): (fcu::TypeHeadKey, SmallVec<[TermId; 4]>) =
+            match pool.view(subj_inner) {
+                TermData::Nominal { decl, args } => {
+                    (fcu::TypeHeadKey::nominal(decl), args.into_iter().collect())
+                }
+                TermData::NormalForm { head, args, .. } => (
+                    fcu::TypeHeadKey::normal_form(head),
+                    args.into_iter().collect(),
+                ),
+                TermData::Primitive(p) => (
+                    fcu::TypeHeadKey::primitive(p.fixed_id().unwrap_or(0) as u32),
+                    SmallVec::new(),
+                ),
+                _ => return None,
+            };
+        let mut mod_idx = 0u32;
+        loop {
+            let m = fcu::ModuleId(mod_idx);
+            if self.fcu.modules.is_pkg_root(m) {
+                for trait_id in self.fcu.modules.exported_traits(m) {
+                    for impl_decl in self.fcu.impl_index.lookup_bucket(trait_id, head_key) {
+                        let Some(hdr) = self.fcu.decls.impls.get(impl_decl.0) else {
+                            continue;
+                        };
+                        let mut matched_bindings: SmallVec<[TermId; 8]> = SmallVec::new();
+                        if !match_impl_subject_pattern(
+                            pool,
+                            hdr.subject,
+                            subj_inner,
+                            &mut matched_bindings,
+                        ) {
+                            continue;
+                        }
+                        let subst_args: &[TermId] = if matched_bindings.is_empty() {
+                            &subj_args
+                        } else {
+                            &matched_bindings
+                        };
+                        for &raw_a in pool.extra_slice(hdr.assoc_recipes) {
+                            let a_decl = DeclId(raw_a);
+                            if self
+                                .fcu
+                                .decls
+                                .meta(a_decl)
+                                .is_some_and(|meta| meta.name == field_sym)
+                            {
+                                if let Some(recipe) = self.fcu.decls.assoc_recipes.get(a_decl.0) {
+                                    if let Some(mut val) = recipe.equation_term.get() {
+                                        if !subst_args.is_empty() {
+                                            val = subst_term(pool, self.tid, val, 0, subst_args);
+                                        }
+                                        if val != TermId::ANY_TYPE {
+                                            return Some(val);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if self.fcu.modules.parent(m).is_none() {
+                break;
+            }
+            mod_idx += 1;
+        }
+        None
     }
 
     fn apply_alloc_err_policy(&self, term: TermId) -> TermId {
+        let pool: &SemanticPool = &self.fcu.pool;
+        let tid = self.tid;
+        // Empty error row `![] T` ALWAYS collapses to `T` (`AGENTS.md` §5).
+        if let TermData::ErrorResult { errors, result } = pool.view(term) {
+            if errors.is_empty() {
+                return result;
+            }
+        }
+        // Only strip explicit `AllocErr` when the shape carries an explicit `alloc_err_ty` policy
+        // (functions using `DecideAllocErr(alloc)` have already normalized `DefaultAllocator` to
+        // `![] T` during elaboration; functions explicitly declaring `-> !AllocErr T` like
+        // `Vec.with_capacity` or `SoaVec.push_raw` MUST keep their `!AllocErr T` ABI!).
         if !self.shape.eliminates_alloc_err {
             return term;
         }
-        let pool: &SemanticPool = &self.fcu.pool;
-        let tid = self.tid;
-        let alloc_err = self.shape.alloc_err_ty;
-
-        let is_alloc_err = |e: TermId| -> bool {
-            if let Some(ae) = alloc_err {
-                if e == ae || pool.stable_hash(e) == pool.stable_hash(ae) {
-                    return true;
-                }
-            }
-            if let TermData::Nominal { decl, .. } = pool.view(e) {
-                if let Some(path) = self.fcu.cold_meta.decl_path(decl) {
-                    if path.ends_with("AllocErr") {
-                        return true;
-                    }
-                }
-                if let Some(meta) = self.fcu.decls.meta(decl) {
-                    if pool.sym_str(meta.name) == "AllocErr" {
-                        return true;
-                    }
-                }
-            }
-            false
+        let Some(ae) = self.shape.alloc_err_ty else {
+            return term;
         };
+
+        let is_alloc_err =
+            |e: TermId| -> bool { e == ae || pool.stable_hash(e) == pool.stable_hash(ae) };
 
         match pool.view(term) {
             TermData::ErrorResult { errors, result } => {
@@ -702,7 +1427,7 @@ impl<'a> UnitLowerer<'a> {
         }
         // Dropping a concrete type distinguishes physical codegen if destructors differ!
         self.dispatch_hasher.update(b"DROP");
-        hash_term_structural(pool, root.ty, &mut self.dispatch_hasher);
+        crate::mono::hash_term_canonical(self.fcu, root.ty, &mut self.dispatch_hasher);
         let idx = self.unit.drop_glues.len() as u32;
         self.unit.drop_glues.push(root);
         idx
@@ -720,8 +1445,8 @@ impl<'a> UnitLowerer<'a> {
             }
         }
         self.dispatch_hasher.update(b"VTABLE");
-        self.dispatch_hasher.update_u32(vt.interface.0);
-        hash_term_structural(pool, vt.subject_ty, &mut self.dispatch_hasher);
+        crate::mono::hash_decl_canonical(self.fcu, vt.interface, &mut self.dispatch_hasher);
+        crate::mono::hash_term_canonical(self.fcu, vt.subject_ty, &mut self.dispatch_hasher);
         let idx = self.unit.vtables.len() as u32;
         self.unit.vtables.push(vt);
         idx
@@ -745,6 +1470,161 @@ impl<'a> UnitLowerer<'a> {
         }
     }
 
+    fn get_or_alloc_drop_flag(&mut self, local: LocalIdx) -> LocalIdx {
+        if let Some(&flag_loc) = self.drop_flags.get(&local.0) {
+            return flag_loc;
+        }
+        let is_param = self.unit.params.iter().any(|p| p.local == local);
+        let idx = LocalIdx(self.unit.locals.len() as u32);
+        self.unit.locals.push(IirLocalMeta {
+            ty: TypeRef::from_closed(TermId::BOOL),
+            name: fcu::OptSymId::NONE,
+            flags: LocalFlags::MUTABLE,
+            scope_depth: if is_param { u16::MAX } else { 0 },
+        });
+        self.drop_flags.insert(local.0, idx);
+        idx
+    }
+
+    fn lower_cleanup_site_inst(
+        &mut self,
+        site: SummaryCleanupSite,
+        span: SourceRange,
+    ) -> (IirId, OptTermId, Option<u32>) {
+        match site.action {
+            CleanupActionKind::DropTraitObject => {
+                let iface = DeclId(site.payload);
+                let drop_id = self.unit.push_inst(
+                    IirOp::DropTraitObject,
+                    pack2(site.local.0, iface.0),
+                    TypeRef::from_closed(TermId::VOID),
+                    span,
+                );
+                (drop_id, OptTermId::NONE, None)
+            }
+            CleanupActionKind::SetDropFlag => {
+                let flag_loc = self.get_or_alloc_drop_flag(site.local);
+                let lit_true = self.unit.push_inst(
+                    IirOp::LitBool,
+                    1,
+                    TypeRef::from_closed(TermId::BOOL),
+                    span,
+                );
+                let set_id = self.unit.push_inst(
+                    IirOp::AssignLocal,
+                    pack2(flag_loc.0, lit_true.0),
+                    TypeRef::from_closed(TermId::VOID),
+                    span,
+                );
+                (set_id, OptTermId::NONE, None)
+            }
+            CleanupActionKind::ClearDropFlag => {
+                let flag_loc = self.get_or_alloc_drop_flag(site.local);
+                let lit_false = self.unit.push_inst(
+                    IirOp::LitBool,
+                    0,
+                    TypeRef::from_closed(TermId::BOOL),
+                    span,
+                );
+                let clr_id = self.unit.push_inst(
+                    IirOp::AssignLocal,
+                    pack2(flag_loc.0, lit_false.0),
+                    TypeRef::from_closed(TermId::VOID),
+                    span,
+                );
+                (clr_id, OptTermId::NONE, None)
+            }
+            CleanupActionKind::ConditionalDrop => {
+                let drop_ty = self.subst_term_concrete(TermId(site.payload));
+                if self.is_comptime_erased_type(drop_ty) {
+                    let nop = self.unit.push_inst(
+                        IirOp::Unit,
+                        0,
+                        TypeRef::from_closed(TermId::VOID),
+                        span,
+                    );
+                    return (nop, OptTermId::NONE, None);
+                }
+                let drop_env_shape = self.infer_env_shape_for_type(
+                    self.unit
+                        .locals
+                        .get(site.local.index())
+                        .map_or(TypeRef::from_closed(drop_ty), |l| l.ty),
+                );
+                let glue_idx = self.register_drop_glue(DropGlueRoot::new(drop_ty, drop_env_shape));
+                let extra_idx = self.unit.extra.len() as u32;
+                self.unit
+                    .extra
+                    .extend_from_slice(&[site.local.0, drop_ty.0, glue_idx]);
+                let drop_id = self.unit.push_inst(
+                    IirOp::DropCall,
+                    pack_sub(site.action as u8, extra_idx),
+                    TypeRef::from_closed(TermId::VOID),
+                    span,
+                );
+                if let Some(&flag_loc) = self.drop_flags.get(&site.local.0) {
+                    let cond = self.unit.push_inst(
+                        IirOp::Local,
+                        flag_loc.0 as u64,
+                        TypeRef::from_closed(TermId::BOOL),
+                        span,
+                    );
+                    let nop = self.unit.push_inst(
+                        IirOp::Unit,
+                        0,
+                        TypeRef::from_closed(TermId::VOID),
+                        span,
+                    );
+                    let if_extra = self.unit.extra.len() as u32;
+                    self.unit.extra.extend_from_slice(&[drop_id.0, nop.0]);
+                    let if_id = self.unit.push_inst(
+                        IirOp::If,
+                        pack2(cond.0, if_extra),
+                        TypeRef::from_closed(TermId::VOID),
+                        span,
+                    );
+                    (if_id, OptTermId::some(drop_ty), Some(glue_idx))
+                } else {
+                    (drop_id, OptTermId::some(drop_ty), Some(glue_idx))
+                }
+            }
+            CleanupActionKind::InvokeDrop
+            | CleanupActionKind::DropPartialField
+            | CleanupActionKind::ScopeExitDrop
+            | CleanupActionKind::Release
+            | CleanupActionKind::SwitchVariant => {
+                let drop_ty = self.subst_term_concrete(TermId(site.payload));
+                if self.is_comptime_erased_type(drop_ty) {
+                    let nop = self.unit.push_inst(
+                        IirOp::Unit,
+                        0,
+                        TypeRef::from_closed(TermId::VOID),
+                        span,
+                    );
+                    return (nop, OptTermId::NONE, None);
+                }
+                let drop_env_shape = self.infer_env_shape_for_type(
+                    self.unit
+                        .locals
+                        .get(site.local.index())
+                        .map_or(TypeRef::from_closed(drop_ty), |l| l.ty),
+                );
+                let glue_idx = self.register_drop_glue(DropGlueRoot::new(drop_ty, drop_env_shape));
+                let extra_idx = self.unit.extra.len() as u32;
+                self.unit
+                    .extra
+                    .extend_from_slice(&[site.local.0, drop_ty.0, glue_idx]);
+                let drop_id = self.unit.push_inst(
+                    IirOp::DropCall,
+                    pack_sub(site.action as u8, extra_idx),
+                    TypeRef::from_closed(TermId::VOID),
+                    span,
+                );
+                (drop_id, OptTermId::some(drop_ty), Some(glue_idx))
+            }
+        }
+    }
+
     // ── Expression Lowering ──────────────────────────────────────────────────
 
     fn lower_expr(&mut self, expr_id: ExprId) -> Result<IirId, DiagId> {
@@ -753,6 +1633,114 @@ impl<'a> UnitLowerer<'a> {
         }
         if let Some(&mapped) = self.expr_map.get(&expr_id) {
             return Ok(mapped);
+        }
+
+        // For `AssignLocal { root, value }` overwriting a live droppable local, evaluate `value`
+        // FIRST, drop the old value of `root` BEFORE storing the new value, then perform
+        // `AssignLocal`, and finally apply any post-assign `SetDropFlag` sites!
+        if let ExprView::AssignLocal { root, value } = self.body.expr_view(expr_id) {
+            if let Some(sites) = self.cleanup_by_expr.get(&expr_id.0).cloned() {
+                let has_overwrite_drop = sites.iter().any(|s| {
+                    s.local == root
+                        && matches!(
+                            s.action,
+                            CleanupActionKind::InvokeDrop
+                                | CleanupActionKind::ConditionalDrop
+                                | CleanupActionKind::DropPartialField
+                                | CleanupActionKind::DropTraitObject
+                        )
+                });
+                if has_overwrite_drop {
+                    let span = self.body.span(expr_id);
+                    let assign_ty = self.subst_type_ref_concrete(self.body.ty(expr_id));
+                    let v = self.lower_expr(value)?;
+                    let v_ty = self.unit.tys[v.index()];
+                    let mut pre_insts: SmallVec<[IirId; 2]> = SmallVec::new();
+                    let mut pre_records: SmallVec<
+                        [(IirId, CleanupActionKind, LocalIdx, OptTermId, Option<u32>); 2],
+                    > = SmallVec::new();
+                    let mut post_insts: SmallVec<[IirId; 2]> = SmallVec::new();
+                    let mut post_records: SmallVec<
+                        [(IirId, CleanupActionKind, LocalIdx, OptTermId, Option<u32>); 2],
+                    > = SmallVec::new();
+                    for site in sites {
+                        let is_pre = site.local == root
+                            && matches!(
+                                site.action,
+                                CleanupActionKind::InvokeDrop
+                                    | CleanupActionKind::ConditionalDrop
+                                    | CleanupActionKind::DropPartialField
+                                    | CleanupActionKind::DropTraitObject
+                            );
+                        let (inst_id, drop_ty, glue_idx) = self.lower_cleanup_site_inst(site, span);
+                        if is_pre {
+                            pre_insts.push(inst_id);
+                            pre_records.push((inst_id, site.action, site.local, drop_ty, glue_idx));
+                        } else {
+                            post_insts.push(inst_id);
+                            post_records.push((
+                                inst_id,
+                                site.action,
+                                site.local,
+                                drop_ty,
+                                glue_idx,
+                            ));
+                        }
+                    }
+                    let pre_extra = self.unit.extra.len() as u32;
+                    self.unit.extra.push(pre_insts.len() as u32);
+                    for &d in &pre_insts {
+                        self.unit.extra.push(d.0);
+                    }
+                    let pre_scope =
+                        self.unit
+                            .push_inst(IirOp::CleanupScope, pack2(v.0, pre_extra), v_ty, span);
+                    for (drop_inst, action, local, drop_ty, drop_glue_idx) in pre_records {
+                        self.unit.cleanup_sites.push(LoweredCleanupSite {
+                            scope_inst: pre_scope,
+                            drop_inst,
+                            action,
+                            local,
+                            drop_ty,
+                            drop_glue_idx,
+                        });
+                    }
+                    let assign_id = self.unit.push_inst(
+                        IirOp::AssignLocal,
+                        pack2(root.0, pre_scope.0),
+                        assign_ty,
+                        span,
+                    );
+                    let final_iir = if post_insts.is_empty() {
+                        assign_id
+                    } else {
+                        let post_extra = self.unit.extra.len() as u32;
+                        self.unit.extra.push(post_insts.len() as u32);
+                        for &d in &post_insts {
+                            self.unit.extra.push(d.0);
+                        }
+                        let post_scope = self.unit.push_inst(
+                            IirOp::CleanupScope,
+                            pack2(assign_id.0, post_extra),
+                            assign_ty,
+                            span,
+                        );
+                        for (drop_inst, action, local, drop_ty, drop_glue_idx) in post_records {
+                            self.unit.cleanup_sites.push(LoweredCleanupSite {
+                                scope_inst: post_scope,
+                                drop_inst,
+                                action,
+                                local,
+                                drop_ty,
+                                drop_glue_idx,
+                            });
+                        }
+                        post_scope
+                    };
+                    self.expr_map.insert(expr_id, final_iir);
+                    return Ok(final_iir);
+                }
+            }
         }
 
         let inner_iir = self.lower_expr_inner(expr_id)?;
@@ -767,61 +1755,9 @@ impl<'a> UnitLowerer<'a> {
             > = SmallVec::with_capacity(sites.len());
 
             for site in sites {
-                match site.action {
-                    CleanupActionKind::DropTraitObject => {
-                        let iface = DeclId(site.payload);
-                        let drop_id = self.unit.push_inst(
-                            IirOp::DropTraitObject,
-                            pack2(site.local.0, iface.0),
-                            TypeRef::from_closed(TermId::VOID),
-                            span,
-                        );
-                        drop_insts.push(drop_id);
-                        pending_records.push((
-                            drop_id,
-                            site.action,
-                            site.local,
-                            OptTermId::NONE,
-                            None,
-                        ));
-                    }
-                    CleanupActionKind::InvokeDrop
-                    | CleanupActionKind::ConditionalDrop
-                    | CleanupActionKind::SetDropFlag
-                    | CleanupActionKind::ClearDropFlag
-                    | CleanupActionKind::DropPartialField
-                    | CleanupActionKind::ScopeExitDrop
-                    | CleanupActionKind::Release
-                    | CleanupActionKind::SwitchVariant => {
-                        let drop_ty = self.subst_term_concrete(TermId(site.payload));
-                        let drop_env_shape = self.infer_env_shape_for_type(
-                            self.unit
-                                .locals
-                                .get(site.local.index())
-                                .map_or(TypeRef::from_closed(drop_ty), |l| l.ty),
-                        );
-                        let glue_idx =
-                            self.register_drop_glue(DropGlueRoot::new(drop_ty, drop_env_shape));
-                        let extra_idx = self.unit.extra.len() as u32;
-                        self.unit
-                            .extra
-                            .extend_from_slice(&[site.local.0, drop_ty.0, glue_idx]);
-                        let drop_id = self.unit.push_inst(
-                            IirOp::DropCall,
-                            pack_sub(site.action as u8, extra_idx),
-                            TypeRef::from_closed(TermId::VOID),
-                            span,
-                        );
-                        drop_insts.push(drop_id);
-                        pending_records.push((
-                            drop_id,
-                            site.action,
-                            site.local,
-                            OptTermId::some(drop_ty),
-                            Some(glue_idx),
-                        ));
-                    }
-                }
+                let (inst_id, drop_ty, glue_idx) = self.lower_cleanup_site_inst(site, span);
+                drop_insts.push(inst_id);
+                pending_records.push((inst_id, site.action, site.local, drop_ty, glue_idx));
             }
 
             let scope_extra = self.unit.extra.len() as u32;
@@ -854,8 +1790,39 @@ impl<'a> UnitLowerer<'a> {
         Ok(final_iir)
     }
 
+    fn term_has_runtime_hole(&self, term: TermId, depth: u32) -> bool {
+        if depth > 12 {
+            return false;
+        }
+        match self.fcu.pool.view(term) {
+            TermData::Hole {
+                sort: Sort::Runtime,
+                ..
+            } => true,
+            TermData::Pointer(inner) | TermData::Optional(inner) => {
+                self.term_has_runtime_hole(inner, depth + 1)
+            }
+            TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
+                .into_iter()
+                .any(|a| self.term_has_runtime_hole(a, depth + 1)),
+            TermData::Tuple(items) => items
+                .into_iter()
+                .any(|a| self.term_has_runtime_hole(a, depth + 1)),
+            TermData::ErrorResult { errors, result } => {
+                self.term_has_runtime_hole(result, depth + 1)
+                    || errors
+                        .into_iter()
+                        .any(|e| self.term_has_runtime_hole(e, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
     fn infer_env_shape_for_type(&self, ty: TypeRef) -> RuntimeEnvShapeId {
         if ty.env.is_empty() {
+            if self.term_has_runtime_hole(ty.core, 0) {
+                return RuntimeEnvShapeId::CUSTOM_ALLOCATOR_PTR;
+            }
             return RuntimeEnvShapeId::EMPTY;
         }
         let shape =
@@ -915,18 +1882,94 @@ impl<'a> UnitLowerer<'a> {
             ExprView::LitSym(s) => Ok(self.unit.push_inst(IirOp::LitSym, s.0 as u64, ty, span)),
             ExprView::LitTerm(t) => {
                 let concrete = self.subst_term_concrete(t);
-                Ok(self
-                    .unit
-                    .push_inst(IirOp::LitConstTerm, concrete.0 as u64, ty, span))
+                self.lower_const_term_value(concrete, ty, span)
             }
-            ExprView::LitPendingNum { spelling, .. } => Err(self.emit_lower_error(
-                span,
-                format!(
-                    "unresolved pending numeric literal `{}` cannot enter concrete IIR",
-                    self.fcu.pool.sym_str(spelling)
-                ),
-            )),
-            ExprView::Local(l) => Ok(self.unit.push_inst(IirOp::Local, l.0 as u64, ty, span)),
+            ExprView::LitPendingNum {
+                spelling,
+                is_float,
+                negative,
+            } => {
+                let raw = self.fcu.pool.sym_str(spelling).replace('_', "");
+                if is_float {
+                    if let Ok(mut v) = raw.parse::<f64>() {
+                        if negative {
+                            v = -v;
+                        }
+                        return match self.fcu.pool.view(ty.core) {
+                            TermData::Primitive(semantic_pool::Primitive::F32) => {
+                                Ok(self.unit.push_inst(
+                                    IirOp::LitF32,
+                                    (v as f32).to_bits() as u64,
+                                    ty,
+                                    span,
+                                ))
+                            }
+                            TermData::Primitive(semantic_pool::Primitive::F64) => {
+                                Ok(self.unit.push_inst(IirOp::LitF64, v.to_bits(), ty, span))
+                            }
+                            _ => Ok(self.unit.push_inst(IirOp::LitF64, v.to_bits(), ty, span)),
+                        };
+                    }
+                } else {
+                    let (raw_neg, body) = match raw.strip_prefix('-') {
+                        Some(rest) => (true, rest),
+                        None => (false, raw.as_str()),
+                    };
+                    let neg = negative ^ raw_neg;
+                    let parsed_u128 = if let Some(hex) =
+                        body.strip_prefix("0x").or_else(|| body.strip_prefix("0X"))
+                    {
+                        u128::from_str_radix(hex, 16).ok()
+                    } else if let Some(bin) =
+                        body.strip_prefix("0b").or_else(|| body.strip_prefix("0B"))
+                    {
+                        u128::from_str_radix(bin, 2).ok()
+                    } else if let Some(oct) =
+                        body.strip_prefix("0o").or_else(|| body.strip_prefix("0O"))
+                    {
+                        u128::from_str_radix(oct, 8).ok()
+                    } else {
+                        body.parse::<u128>().ok()
+                    };
+                    if let Some(mag) = parsed_u128 {
+                        if !neg && mag <= u64::MAX as u128 {
+                            return Ok(self.unit.push_inst(IirOp::LitU64, mag as u64, ty, span));
+                        }
+                        if neg && mag <= (i64::MAX as u128) + 1 {
+                            let signed_v = (mag as u64).wrapping_neg();
+                            return Ok(self.unit.push_inst(IirOp::LitI64, signed_v, ty, span));
+                        }
+                        let mut bi = semantic_pool::BigIntData::from_u128(mag);
+                        bi.negative = neg;
+                        let ct = self.fcu.pool.intern_term(
+                            self.tid,
+                            &TermKey::ValIntBig {
+                                negative: bi.negative,
+                                limbs: &bi.limbs,
+                            },
+                        );
+                        return Ok(self.unit.push_inst(
+                            IirOp::LitConstTerm,
+                            ct.0 as u64,
+                            ty,
+                            span,
+                        ));
+                    }
+                }
+                Err(self.emit_lower_error(
+                    span,
+                    format!(
+                        "unresolved pending numeric literal `{}` cannot enter concrete IIR",
+                        self.fcu.pool.sym_str(spelling)
+                    ),
+                ))
+            }
+            ExprView::Local(l) => {
+                if let Some(&ct_val) = self.comptime_param_values.get(&l) {
+                    return self.lower_const_term_value(ct_val, ty, span);
+                }
+                Ok(self.unit.push_inst(IirOp::Local, l.0 as u64, ty, span))
+            }
             ExprView::Function(decl) => {
                 let idx = self.register_callee(MonoKey::monomorphic(decl));
                 Ok(self.unit.push_inst(IirOp::FnRef, idx as u64, ty, span))
@@ -968,9 +2011,13 @@ impl<'a> UnitLowerer<'a> {
                 }
                 // Record trait dispatch identity in `dispatch_hasher` so distinct impls never merge!
                 self.dispatch_hasher.update(b"TRAIT_METHOD");
-                self.dispatch_hasher.update_u32(interface.0);
-                self.dispatch_hasher.update_u32(member.0);
-                hash_term_structural(&self.fcu.pool, concrete_subj.core, &mut self.dispatch_hasher);
+                crate::mono::hash_decl_canonical(self.fcu, interface, &mut self.dispatch_hasher);
+                crate::mono::hash_decl_canonical(self.fcu, member, &mut self.dispatch_hasher);
+                crate::mono::hash_term_canonical(
+                    self.fcu,
+                    concrete_subj.core,
+                    &mut self.dispatch_hasher,
+                );
 
                 let arg_slice = self.fcu.pool.alloc_term_slice(self.tid, &combined);
                 let env_shape = self.infer_env_shape_for_type(concrete_subj);
@@ -979,9 +2026,7 @@ impl<'a> UnitLowerer<'a> {
             }
             ExprView::ComptimeValue(tr) | ExprView::StagedValue(tr) => {
                 let concrete = self.subst_term_concrete(tr.core);
-                Ok(self
-                    .unit
-                    .push_inst(IirOp::LitConstTerm, concrete.0 as u64, ty, span))
+                self.lower_const_term_value(concrete, ty, span)
             }
             ExprView::TypeValue(_) => {
                 // Pure type values erase to Unit at runtime.
@@ -1000,6 +2045,11 @@ impl<'a> UnitLowerer<'a> {
             ExprView::OptionalAbsent => Ok(self.unit.push_inst(IirOp::OptionalAbsent, 0, ty, span)),
             ExprView::ErrorConvert { conversion, value } => {
                 let v = self.lower_expr(value)?;
+                // Strictly separate error transport from algebraic effect Computation wrappers.
+                let ty = match self.fcu.pool.view(ty.core) {
+                    TermData::Computation { result, .. } => TypeRef::new(result, ty.env),
+                    _ => ty,
+                };
                 // Under DefaultAllocator (`eliminates_alloc_err`), a Failure wrapping `AllocErr`
                 // lowers directly to `IirOp::AbortOom` (`builtin.control.runtime_abort()`)!
                 if self.shape.eliminates_alloc_err && conversion == ErrorConversion::Failure {
@@ -1325,6 +2375,303 @@ impl<'a> UnitLowerer<'a> {
                 binding,
                 inputs,
             } => {
+                // Constant-fold compile-time `Type.*` layout queries (`family == DeclId(0)`,
+                // `variant` in `101..=108`) directly from the concrete lowered LLVM physical layout!
+                if family == DeclId(0) && (101..=108).contains(&variant) {
+                    let raw_ty_arg = inputs.iter().next().and_then(|inp| {
+                        match self.body.expr_view(inp) {
+                            ExprView::TypeValue(tr)
+                            | ExprView::ComptimeValue(tr)
+                            | ExprView::StagedValue(tr) => Some(self.subst_term_concrete(tr.core)),
+                            ExprView::LitTerm(t) => Some(self.subst_term_concrete(t)),
+                            _ => None,
+                        }
+                    });
+                    if let Some(target_ty) = raw_ty_arg {
+                        let phys = crate::llvm_emit::lower_term_to_physical_type(self.fcu, target_ty);
+                        let (sz, al) = crate::llvm_emit::physical_type_size_align(
+                            &phys,
+                            self.fcu.target_pointer_bits,
+                        );
+                        match variant {
+                            101 => return Ok(self.unit.push_inst(IirOp::LitU64, sz, ty, span)),
+                            102 => return Ok(self.unit.push_inst(IirOp::LitU64, al, ty, span)),
+                            103 => {
+                                let stride = if al > 0 { sz.div_ceil(al) * al } else { sz };
+                                return Ok(self.unit.push_inst(IirOp::LitU64, stride, ty, span));
+                            }
+                            104 => {
+                                let bits = match phys {
+                                    crate::llvm_emit::PhysicalLlvmType::Int(w) => w as u64,
+                                    _ => sz.saturating_mul(8),
+                                };
+                                return Ok(self.unit.push_inst(IirOp::LitU64, bits, ty, span));
+                            }
+                            105 => {
+                                // `Type.field_offset_of(T, .field)`
+                                let mut offset = 0u64;
+                                if let Some(f_inp) = inputs.iter().nth(1) {
+                                    let field_sym = match self.body.expr_view(f_inp) {
+                                        ExprView::LitSym(s) => Some(s),
+                                        ExprView::ComptimeValue(tr) | ExprView::StagedValue(tr) => {
+                                            match self.fcu.pool.view(tr.core) {
+                                                TermData::ValSymbol(s) => Some(s),
+                                                _ => None,
+                                            }
+                                        }
+                                        _ => None,
+                                    };
+                                    if let (
+                                        Some(fsym),
+                                        TermData::Nominal { decl, args },
+                                    ) = (field_sym, self.fcu.pool.view(target_ty))
+                                    {
+                                        if let Some(hdr) = self.fcu.decls.nominals.get(decl.0) {
+                                            let arg_vec: SmallVec<[TermId; 4]> =
+                                                args.into_iter().collect();
+                                            let words = self.fcu.pool.extra_slice(hdr.fields);
+                                            let mut cur_off = 0u64;
+                                            for chunk in words.chunks_exact(2) {
+                                                let ft = if arg_vec.is_empty() {
+                                                    TermId(chunk[1])
+                                                } else {
+                                                    subst_term(
+                                                        &self.fcu.pool,
+                                                        self.tid,
+                                                        TermId(chunk[1]),
+                                                        0,
+                                                        &arg_vec,
+                                                    )
+                                                };
+                                                let fp =
+                                                    crate::llvm_emit::lower_term_to_physical_type(
+                                                        self.fcu, ft,
+                                                    );
+                                                let (fs, fa) =
+                                                    crate::llvm_emit::physical_type_size_align(
+                                                        &fp,
+                                                        self.fcu.target_pointer_bits,
+                                                    );
+                                                let eff_a = if hdr.packed_mode != 0 {
+                                                    1
+                                                } else {
+                                                    fa.max(1)
+                                                };
+                                                cur_off = cur_off.div_ceil(eff_a) * eff_a;
+                                                if fcu::SymId(chunk[0]) == fsym {
+                                                    offset = cur_off;
+                                                    break;
+                                                }
+                                                cur_off = cur_off.saturating_add(fs);
+                                            }
+                                        }
+                                    }
+                                }
+                                return Ok(self.unit.push_inst(IirOp::LitU64, offset, ty, span));
+                            }
+                            106 => return Ok(self.unit.push_inst(IirOp::LitU64, 0, ty, span)),
+                            107 => {
+                                let has_niche = matches!(
+                                    self.fcu.pool.view(target_ty),
+                                    TermData::Pointer(_)
+                                        | TermData::Primitive(
+                                            semantic_pool::Primitive::Bool
+                                                | semantic_pool::Primitive::Char
+                                        )
+                                );
+                                return Ok(self.unit.push_inst(
+                                    IirOp::LitBool,
+                                    has_niche as u64,
+                                    ty,
+                                    span,
+                                ));
+                            }
+                            108 => {
+                                // `Type.needs_drop(T)`: true if T has a `Drop` impl or drop-bearing fields.
+                                let needs = self.term_needs_drop_recursive(target_ty, 0);
+                                return Ok(self.unit.push_inst(
+                                    IirOp::LitBool,
+                                    needs as u64,
+                                    ty,
+                                    span,
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // Lower named runtime builtin intrinsics (`BUILTIN_OP_FAMILY_ID = 0x4249_4C54`),
+                // e.g. `.field_ptr'builtin`, `.field_value'builtin`, `.tuple_append'builtin`,
+                // `.construct_struct'builtin`, `.construct_enum'builtin`, `.enum_variant_field_ptr'builtin`.
+                if family == DeclId(0x4249_4C54) {
+                    let bname = self.fcu.pool.sym_str(fcu::SymId(variant));
+                    if bname == "field_ptr" || bname == "field_value" {
+                        let mut inp_it = inputs.iter();
+                        if let (Some(base_e), Some(name_e)) = (inp_it.next(), inp_it.next()) {
+                            let v = self.lower_expr(base_e)?;
+                            let val_ty = self.unit.tys[v.index()].core;
+                            let inner = match self.fcu.pool.view(val_ty) {
+                                TermData::Pointer(p) => p,
+                                _ => val_ty,
+                            };
+                            let field_sym = self.extract_comptime_arg_term(name_e).and_then(|t| {
+                                match self.fcu.pool.view(t) {
+                                    TermData::ValSymbol(s) => Some(s),
+                                    _ => None,
+                                }
+                            });
+                            if let Some(fsym) = field_sym {
+                                if let Some((decl, fidx)) =
+                                    self.find_named_field_index(inner, fsym)
+                                {
+                                    let extra_idx = self.unit.extra.len() as u32;
+                                    self.unit.extra.extend_from_slice(&[decl.0, fidx]);
+                                    let op = if bname == "field_ptr" {
+                                        IirOp::PtrField
+                                    } else {
+                                        IirOp::Field
+                                    };
+                                    return Ok(self.unit.push_inst(
+                                        op,
+                                        pack2(v.0, extra_idx),
+                                        ty,
+                                        span,
+                                    ));
+                                }
+                            }
+                        }
+                    } else if bname == "tuple_append" {
+                        let mut inp_it = inputs.iter();
+                        if let (Some(tup_e), Some(elem_e)) = (inp_it.next(), inp_it.next()) {
+                            let tup_v = self.lower_expr(tup_e)?;
+                            let elem_v = self.lower_expr(elem_e)?;
+                            let mut items = self.unpack_tuple_value(tup_v, span);
+                            items.push(elem_v);
+                            let item_tys: SmallVec<[TermId; 8]> = items
+                                .iter()
+                                .map(|it| self.unit.tys[it.index()].core)
+                                .collect();
+                            let concrete_tup_ty = TypeRef::new(
+                                self.fcu
+                                    .pool
+                                    .intern_term(self.tid, &TermKey::Tuple(&item_tys)),
+                                ty.env,
+                            );
+                            let extra_idx = self.unit.extra.len() as u32;
+                            for &it in &items {
+                                self.unit.extra.push(it.0);
+                            }
+                            return Ok(self.unit.push_inst(
+                                IirOp::Tuple,
+                                pack2(items.len() as u32, extra_idx),
+                                concrete_tup_ty,
+                                span,
+                            ));
+                        }
+                    } else if bname == "construct_struct" {
+                        let mut inp_it = inputs.iter();
+                        if let (Some(_s_e), Some(fields_e)) = (inp_it.next(), inp_it.next()) {
+                            let fields_v = self.lower_expr(fields_e)?;
+                            if let TermData::Nominal { decl, .. } = self.fcu.pool.view(ty.core) {
+                                self.register_nominal(ty.core);
+                                let items = self.unpack_tuple_value(fields_v, span);
+                                let extra_idx = self.unit.extra.len() as u32;
+                                self.unit.extra.push(items.len() as u32);
+                                for it in items {
+                                    self.unit.extra.push(it.0);
+                                }
+                                return Ok(self.unit.push_inst(
+                                    IirOp::Record,
+                                    pack2(decl.0, extra_idx),
+                                    ty,
+                                    span,
+                                ));
+                            }
+                        }
+                    } else if bname == "construct_enum" {
+                        let mut inp_it = inputs.iter();
+                        if let (Some(_e_e), Some(v_e), Some(fields_e)) =
+                            (inp_it.next(), inp_it.next(), inp_it.next())
+                        {
+                            let v_idx = self
+                                .extract_comptime_arg_term(v_e)
+                                .and_then(|t| match self.fcu.pool.view(t) {
+                                    TermData::ValInt(bi) => bi.to_u64().map(|x| x as u32),
+                                    _ => None,
+                                })
+                                .unwrap_or(0);
+                            let fields_v = self.lower_expr(fields_e)?;
+                            if let TermData::Nominal { decl, .. } = self.fcu.pool.view(ty.core) {
+                                self.register_nominal(ty.core);
+                                let items = self.unpack_tuple_value(fields_v, span);
+                                let extra_idx = self.unit.extra.len() as u32;
+                                self.unit.extra.push(v_idx);
+                                self.unit.extra.push(items.len() as u32);
+                                for it in items {
+                                    self.unit.extra.push(it.0);
+                                }
+                                return Ok(self.unit.push_inst(
+                                    IirOp::Variant,
+                                    pack2(decl.0, extra_idx),
+                                    ty,
+                                    span,
+                                ));
+                            }
+                        }
+                    } else if bname == "enum_variant_field_ptr" {
+                        let mut inp_it = inputs.iter();
+                        if let (Some(e_e), Some(ptr_e), Some(v_e), Some(f_e)) =
+                            (inp_it.next(), inp_it.next(), inp_it.next(), inp_it.next())
+                        {
+                            let ptr_v = self.lower_expr(ptr_e)?;
+                            let enum_term = self
+                                .extract_comptime_arg_term(e_e)
+                                .map(|t| self.subst_term_concrete(t))
+                                .unwrap_or_else(|| match self.fcu.pool.view(self.unit.tys[ptr_v.index()].core) {
+                                    TermData::Pointer(inner) => inner,
+                                    _ => TermId::VOID,
+                                });
+                            let v_idx = self
+                                .extract_comptime_arg_term(v_e)
+                                .and_then(|t| match self.fcu.pool.view(t) {
+                                    TermData::ValInt(bi) => bi.to_u64(),
+                                    _ => None,
+                                })
+                                .unwrap_or(0);
+                            let f_idx = self
+                                .extract_comptime_arg_term(f_e)
+                                .and_then(|t| match self.fcu.pool.view(t) {
+                                    TermData::ValInt(bi) => bi.to_u64(),
+                                    _ => None,
+                                })
+                                .unwrap_or(0);
+                            let v_lit = self.unit.push_inst(
+                                IirOp::LitU64,
+                                v_idx,
+                                TypeRef::from_closed(TermId::U64),
+                                span,
+                            );
+                            let f_lit = self.unit.push_inst(
+                                IirOp::LitU64,
+                                f_idx,
+                                TypeRef::from_closed(TermId::U64),
+                                span,
+                            );
+                            let extra_idx = self.unit.extra.len() as u32;
+                            self.unit.extra.extend_from_slice(&[
+                                family.0,
+                                variant,
+                                enum_term.0,
+                                3u32,
+                                ptr_v.0,
+                                v_lit.0,
+                                f_lit.0,
+                            ]);
+                            let data = pack_flags24(1u8, 0, extra_idx);
+                            return Ok(self.unit.push_inst(IirOp::Intrinsic, data, ty, span));
+                        }
+                    }
+                }
                 let mut lowered_inputs: SmallVec<[IirId; 4]> =
                     SmallVec::with_capacity(inputs.len());
                 for inp in inputs.iter() {
@@ -1594,6 +2941,16 @@ impl<'a> UnitLowerer<'a> {
             }
             ExprView::UnaryConv { op, operand } => {
                 let v = self.lower_expr(operand)?;
+                if op == body_ir::UnaryConvOp::PrimitiveConvert && ty.core == TermId::STR {
+                    if let Some(crate::IirInstView::LitSym(sym)) = self.unit.inst_view(v) {
+                        return Ok(self.unit.push_inst(IirOp::LitStr, sym.0 as u64, ty, span));
+                    }
+                    if let Some(crate::IirInstView::LitConstTerm(t)) = self.unit.inst_view(v)
+                        && let TermData::ValSymbol(sym) = self.fcu.pool.view(t)
+                    {
+                        return Ok(self.unit.push_inst(IirOp::LitStr, sym.0 as u64, ty, span));
+                    }
+                }
                 Ok(self
                     .unit
                     .push_inst(IirOp::UnaryConv, pack_sub(op as u8, v.0), ty, span))
@@ -1797,7 +3154,7 @@ impl<'a> UnitLowerer<'a> {
             ExprView::Predicate {
                 kind, condition, ..
             } => match kind {
-                PredicateKind::Check => {
+                PredicateKind::Check | PredicateKind::Require => {
                     let cond = self.lower_expr(condition)?;
                     if is_flow_check_elided(self.flow_elisions, expr_id.0) {
                         // Proven check elision: preserve condition side effects & evaluation order,
@@ -1817,13 +3174,83 @@ impl<'a> UnitLowerer<'a> {
                         ))
                     }
                 }
-                PredicateKind::Require | PredicateKind::Ensure => Ok(self.unit.push_inst(
+                PredicateKind::Ensure => Ok(self.unit.push_inst(
                     IirOp::Unit,
                     0,
                     TypeRef::from_closed(TermId::VOID),
                     span,
                 )),
             },
+            ExprView::TypeLayout { query, operand } => {
+                let subj = self.extract_type_operand(operand);
+                let phys = crate::llvm_emit::lower_term_to_physical_type(self.fcu, subj);
+                let (size, align) =
+                    crate::llvm_emit::physical_type_size_align(&phys, self.fcu.target_pointer_bits);
+                let stride = if align > 0 {
+                    size.div_ceil(align) * align
+                } else {
+                    size
+                };
+                match query {
+                    body_ir::TypeLayoutQuery::SizeOf => {
+                        Ok(self.unit.push_inst(IirOp::LitU64, size, ty, span))
+                    }
+                    body_ir::TypeLayoutQuery::AlignOf => {
+                        Ok(self.unit.push_inst(IirOp::LitU64, align.max(1), ty, span))
+                    }
+                    body_ir::TypeLayoutQuery::StrideOf => {
+                        Ok(self.unit.push_inst(IirOp::LitU64, stride, ty, span))
+                    }
+                    body_ir::TypeLayoutQuery::BitWidthOf => {
+                        Ok(self.unit.push_inst(IirOp::LitU64, size * 8, ty, span))
+                    }
+                    body_ir::TypeLayoutQuery::HasNiche => {
+                        let has_niche = matches!(
+                            self.fcu.pool.view(subj),
+                            TermData::Primitive(semantic_pool::Primitive::Bool | semantic_pool::Primitive::Char)
+                        );
+                        Ok(self
+                            .unit
+                            .push_inst(IirOp::LitBool, has_niche as u64, ty, span))
+                    }
+                    body_ir::TypeLayoutQuery::NeedsDrop => {
+                        let nd = self.type_needs_drop(subj);
+                        Ok(self.unit.push_inst(IirOp::LitBool, nd as u64, ty, span))
+                    }
+                    _ => Ok(self.unit.push_inst(IirOp::LitU64, 0, ty, span)),
+                }
+            }
+            ExprView::TypeEqual(l, r) => {
+                let lt = self.extract_type_operand(l);
+                let rt = self.extract_type_operand(r);
+                Ok(self
+                    .unit
+                    .push_inst(IirOp::LitBool, (lt == rt) as u64, ty, span))
+            }
+            ExprView::NamedField { value, name } => {
+                let v = self.lower_expr(value)?;
+                let val_ty = self.unit.tys[v.index()].core;
+                let inner = match self.fcu.pool.view(val_ty) {
+                    TermData::Pointer(p) => p,
+                    _ => val_ty,
+                };
+                if let Some((decl, fidx)) = self.find_named_field_index(inner, name) {
+                    let is_ptr = matches!(self.fcu.pool.view(val_ty), TermData::Pointer(_));
+                    let extra_idx = self.unit.extra.len() as u32;
+                    self.unit.extra.extend_from_slice(&[decl.0, fidx]);
+                    if is_ptr {
+                        Ok(self
+                            .unit
+                            .push_inst(IirOp::PtrField, pack2(v.0, extra_idx), ty, span))
+                    } else {
+                        Ok(self
+                            .unit
+                            .push_inst(IirOp::Field, pack2(v.0, extra_idx), ty, span))
+                    }
+                } else {
+                    Ok(self.unit.push_inst(IirOp::Unit, 0, ty, span))
+                }
+            }
             ExprView::MemoryViewRoot(_)
             | ExprView::MemoryViewEmpty
             | ExprView::MemSpecUnary { .. }
@@ -1832,7 +3259,8 @@ impl<'a> UnitLowerer<'a> {
             | ExprView::MemEffectAtomic { .. }
             | ExprView::MemEffectJoin(_, _)
             | ExprView::MemSeparated(_, _)
-            | ExprView::AssertReachability { .. } => Ok(self.unit.push_inst(
+            | ExprView::AssertReachability { .. }
+            | ExprView::QuoteExpr { .. } => Ok(self.unit.push_inst(
                 IirOp::Unit,
                 0,
                 TypeRef::from_closed(TermId::VOID),
@@ -1844,9 +3272,276 @@ impl<'a> UnitLowerer<'a> {
                 span,
                 format!(
                     "unreduced comptime/staged expression {:?} cannot be lowered into concrete runtime IIR",
-                    std::mem::discriminant(&other)
+                    other
                 ),
             )),
+        }
+    }
+
+    fn term_needs_drop_recursive(&self, ty: TermId, depth: u32) -> bool {
+        if depth > 12 {
+            return false;
+        }
+        let pool = &self.fcu.pool;
+        match pool.view(ty) {
+            TermData::Primitive(_) | TermData::Pointer(_) | TermData::Function { .. } => false,
+            TermData::Optional(inner) => self.term_needs_drop_recursive(inner, depth + 1),
+            TermData::ErrorResult { errors, result } => {
+                self.term_needs_drop_recursive(result, depth + 1)
+                    || errors
+                        .into_iter()
+                        .any(|e| self.term_needs_drop_recursive(e, depth + 1))
+            }
+            TermData::Tuple(ts) => ts
+                .into_iter()
+                .any(|t| self.term_needs_drop_recursive(t, depth + 1)),
+            TermData::Nominal { decl, args } => {
+                if let Some(drop_tr) = self.fcu.protocols.drop_trait {
+                    let hk = fcu::TypeHeadKey::nominal(decl);
+                    if !self.fcu.impl_index.lookup_bucket(drop_tr, hk).is_empty() {
+                        return true;
+                    }
+                }
+                if let Some(hdr) = self.fcu.decls.nominals.get(decl.0) {
+                    let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                    let words = pool.extra_slice(hdr.fields);
+                    for chunk in words.chunks_exact(2) {
+                        let ft = if arg_vec.is_empty() {
+                            TermId(chunk[1])
+                        } else {
+                            subst_term(pool, self.tid, TermId(chunk[1]), 0, &arg_vec)
+                        };
+                        if self.term_needs_drop_recursive(ft, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn concrete_sig_return_type(&self) -> Option<TermId> {
+        let sig = self.fcu.decls.sigs.get(self.key.decl.0)?;
+        let mut cur = sig.sig;
+        for _ in 0..4 {
+            match self.fcu.pool.view(cur) {
+                TermData::PureFunction(inner)
+                | TermData::UnsafeFunction(inner)
+                | TermData::ComptimeFunction(inner)
+                | TermData::NormalFormFunction { inner, .. } => cur = inner,
+                TermData::Function { result, .. } => {
+                    let shifted = if self.type_args.is_empty() {
+                        result
+                    } else {
+                        subst_term(&self.fcu.pool, self.tid, result, 1, &self.type_args)
+                    };
+                    let sub = self.subst_term_concrete(shifted);
+                    if sub != TermId::ANY_TYPE && !self.term_has_pending_comptime(sub) {
+                        return Some(sub);
+                    }
+                    return None;
+                }
+                _ => break,
+            }
+        }
+        None
+    }
+
+    fn callee_param_staging(
+        &self,
+        callee_decl: DeclId,
+    ) -> (usize, SmallVec<[bool; 8]>, SmallVec<[bool; 8]>) {
+        let Some(sig) = self.fcu.decls.sigs.get(callee_decl.0) else {
+            return (0, SmallVec::new(), SmallVec::new());
+        };
+        let clause_count = self.fcu.pool.extra_slice(sig.type_params).len() / 4;
+        let mut cur = sig.sig;
+        for _ in 0..4 {
+            match self.fcu.pool.view(cur) {
+                TermData::PureFunction(inner)
+                | TermData::UnsafeFunction(inner)
+                | TermData::ComptimeFunction(inner)
+                | TermData::NormalFormFunction { inner, .. } => cur = inner,
+                TermData::Function { params, .. } => {
+                    let mut ct_mask = SmallVec::with_capacity(params.len());
+                    let mut dep_ty_mask = SmallVec::with_capacity(params.len());
+                    for p in params {
+                        let is_ct = p.sort != Sort::Runtime;
+                        let is_dep_ty = !is_ct
+                            && (p.ty == TermId::ANY_TYPE
+                                || matches!(
+                                    self.fcu.pool.view(p.ty),
+                                    TermData::ComptimeCall { .. }
+                                ));
+                        ct_mask.push(is_ct);
+                        dep_ty_mask.push(is_dep_ty);
+                    }
+                    return (clause_count, ct_mask, dep_ty_mask);
+                }
+                _ => break,
+            }
+        }
+        (clause_count, SmallVec::new(), SmallVec::new())
+    }
+
+    fn extract_comptime_arg_term(&self, expr: ExprId) -> Option<TermId> {
+        let pool = &self.fcu.pool;
+        match self.body.expr_view(expr) {
+            ExprView::LitStr(s) => Some(pool.intern_term(self.tid, &TermKey::ValString(s))),
+            ExprView::LitSym(s) => Some(pool.intern_term(self.tid, &TermKey::ValSymbol(s))),
+            ExprView::LitBool(b) => Some(pool.intern_term(self.tid, &TermKey::ValBool(b))),
+            ExprView::LitChar(c) => Some(pool.intern_term(self.tid, &TermKey::ValChar(c))),
+            ExprView::LitU64(u) => {
+                let bi = semantic_pool::BigIntData::from_u128(u as u128);
+                if let Some(i32_v) = bi.to_i32() {
+                    Some(pool.intern_term(self.tid, &TermKey::ValIntI32(i32_v)))
+                } else {
+                    Some(pool.intern_term(
+                        self.tid,
+                        &TermKey::ValIntBig {
+                            negative: bi.negative,
+                            limbs: &bi.limbs,
+                        },
+                    ))
+                }
+            }
+            ExprView::LitI64(i) => {
+                let bi = semantic_pool::BigIntData::from_i128(i as i128);
+                if let Some(i32_v) = bi.to_i32() {
+                    Some(pool.intern_term(self.tid, &TermKey::ValIntI32(i32_v)))
+                } else {
+                    Some(pool.intern_term(
+                        self.tid,
+                        &TermKey::ValIntBig {
+                            negative: bi.negative,
+                            limbs: &bi.limbs,
+                        },
+                    ))
+                }
+            }
+            ExprView::LitTerm(t) => Some(self.subst_term_concrete(t)),
+            ExprView::ComptimeValue(tr) | ExprView::StagedValue(tr) | ExprView::TypeValue(tr) => {
+                Some(self.subst_term_concrete(tr.core))
+            }
+            ExprView::Local(l) => {
+                if let Some(&ct_val) = self.comptime_param_values.get(&l) {
+                    return Some(ct_val);
+                }
+                // Fallback: if `l` is a `COMPTIME_REF` param not in `comptime_param_values`,
+                // forward its bound comptime value from `self.type_args`.
+                let param_count =
+                    (self.body.header.param_count as usize).min(self.body.locals.len());
+                if l.index() < param_count
+                    && self.body.locals[l.index()]
+                        .flags
+                        .contains(LocalFlags::COMPTIME_REF)
+                {
+                    let ct_ord_idx = self.body.locals[..l.index()]
+                        .iter()
+                        .filter(|loc| loc.flags.contains(LocalFlags::COMPTIME_REF))
+                        .count();
+                    let caller_clauses = self
+                        .fcu
+                        .decls
+                        .sigs
+                        .get(self.key.decl.0)
+                        .map_or(0, |s| self.fcu.pool.extra_slice(s.type_params).len() / 4);
+                    return self.type_args.get(caller_clauses + ct_ord_idx).copied();
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn infer_missing_clause_args(
+        &self,
+        decl: DeclId,
+        callee_clause_count: usize,
+        args: &[IirId],
+        clauses: &mut SmallVec<[TermId; 6]>,
+    ) {
+        if !clauses
+            .iter()
+            .take(callee_clause_count)
+            .any(|&t| t == TermId::ANY_TYPE)
+        {
+            return;
+        }
+        let Some(sig_data) = self.fcu.decls.sigs.get(decl.0) else {
+            return;
+        };
+        let mut cur = sig_data.sig;
+        let param_tys: SmallVec<[TermId; 8]> = loop {
+            match self.fcu.pool.view(cur) {
+                TermData::PureFunction(i)
+                | TermData::UnsafeFunction(i)
+                | TermData::ComptimeFunction(i)
+                | TermData::NormalFormFunction { inner: i, .. } => cur = i,
+                TermData::Function { params, .. } => {
+                    break params
+                        .iter()
+                        .filter(|p| p.sort == Sort::Runtime)
+                        .map(|p| p.ty)
+                        .collect();
+                }
+                _ => break SmallVec::new(),
+            }
+        };
+        fn match_template(
+            pool: &semantic_pool::SemanticPool,
+            template: TermId,
+            concrete: TermId,
+            limit: usize,
+            out: &mut [TermId],
+        ) {
+            if concrete == TermId::ANY_TYPE {
+                return;
+            }
+            match (pool.view(template), pool.view(concrete)) {
+                (
+                    TermData::Bound {
+                        depth: 1, index, ..
+                    },
+                    _,
+                ) => {
+                    let i = index as usize;
+                    if i < limit && i < out.len() && out[i] == TermId::ANY_TYPE {
+                        out[i] = concrete;
+                    }
+                }
+                (TermData::Pointer(t_in), TermData::Pointer(c_in))
+                | (TermData::Optional(t_in), TermData::Optional(c_in)) => {
+                    match_template(pool, t_in, c_in, limit, out);
+                }
+                (
+                    TermData::Nominal {
+                        decl: td,
+                        args: targs,
+                    },
+                    TermData::Nominal {
+                        decl: cd,
+                        args: cargs,
+                    },
+                ) if td == cd => {
+                    for (ta, ca) in targs.into_iter().zip(cargs.into_iter()) {
+                        match_template(pool, ta, ca, limit, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (pt, &arg_iir) in param_tys.iter().zip(args.iter()) {
+            let arg_ty = self.unit.tys[arg_iir.index()].core;
+            match_template(
+                &self.fcu.pool,
+                *pt,
+                arg_ty,
+                callee_clause_count,
+                clauses.as_mut_slice(),
+            );
         }
     }
 
@@ -1859,20 +3554,34 @@ impl<'a> UnitLowerer<'a> {
         ty: TypeRef,
         span: SourceRange,
     ) -> Result<IirId, DiagId> {
+        let callee_decl_opt = match self.body.expr_view(callee_expr) {
+            ExprView::Function(decl) => Some(decl),
+            ExprView::FunctionInstance { declaration, .. } => Some(declaration),
+            ExprView::TraitMethod { member, .. } => Some(member),
+            _ => None,
+        };
+        let (callee_clause_count, ct_mask, dep_ty_mask) = callee_decl_opt
+            .map(|d| self.callee_param_staging(d))
+            .unwrap_or((0, SmallVec::new(), SmallVec::new()));
+
         let mut args: SmallVec<[IirId; 8]> = SmallVec::with_capacity(raw_args.len());
-        for &a in raw_args {
-            args.push(self.lower_expr(a)?);
-        }
-
-        let callee_env_shape = self.infer_callee_env_shape(raw_env_args);
-        let mut env_args: SmallVec<[IirId; 2]> = SmallVec::new();
-        // Zero-size DefaultAllocator env args are omitted from physical call arguments!
-        if callee_env_shape != RuntimeEnvShapeId::DEFAULT_ALLOCATOR {
-            for &ea in raw_env_args {
-                env_args.push(self.lower_expr(ea)?);
+        let mut ct_arg_vals: SmallVec<[TermId; 4]> = SmallVec::new();
+        for (i, &a) in raw_args.iter().enumerate() {
+            if ct_mask.get(i).copied().unwrap_or(false) {
+                let ct_term = self
+                    .extract_comptime_arg_term(a)
+                    .unwrap_or(TermId::ANY_TYPE);
+                ct_arg_vals.push(ct_term);
+                continue;
             }
+            let arg_iir = self.lower_expr(a)?;
+            if dep_ty_mask.get(i).copied().unwrap_or(false) {
+                ct_arg_vals.push(self.unit.tys[arg_iir.index()].core);
+            }
+            args.push(arg_iir);
         }
 
+        let mut callee_env_shape = self.infer_callee_env_shape(raw_env_args);
         let cs_idx = self
             .callsite_by_expr
             .get(&call_expr_id.0)
@@ -1882,19 +3591,67 @@ impl<'a> UnitLowerer<'a> {
         // Try direct monomorphized callee resolution first!
         let direct_mono = match self.body.expr_view(callee_expr) {
             ExprView::Function(decl) => {
-                Some(MonoKey::new(decl, ExtraSlice::EMPTY, callee_env_shape))
+                let mut combined: SmallVec<[TermId; 6]> = SmallVec::new();
+                if callee_clause_count > 0 {
+                    combined.resize(callee_clause_count, TermId::ANY_TYPE);
+                    self.infer_missing_clause_args(decl, callee_clause_count, &args, &mut combined);
+                }
+                if !ct_arg_vals.is_empty() {
+                    combined.extend_from_slice(&ct_arg_vals);
+                }
+                let arg_slice = if combined.is_empty() {
+                    ExtraSlice::EMPTY
+                } else {
+                    self.fcu.pool.alloc_term_slice(self.tid, &combined)
+                };
+                Some(MonoKey::new(decl, arg_slice, callee_env_shape))
             }
             ExprView::FunctionInstance {
                 declaration,
                 arguments,
             } => {
-                let subst_args: SmallVec<[TermId; 4]> = self
+                let mut subst_args: SmallVec<[TermId; 6]> = self
                     .fcu
                     .pool
                     .term_slice(arguments)
                     .iter()
                     .map(|&a| self.subst_term_concrete(a))
                     .collect();
+                if callee_clause_count > 0 {
+                    if subst_args.len() < callee_clause_count {
+                        subst_args.resize(callee_clause_count, TermId::ANY_TYPE);
+                    }
+                    self.infer_missing_clause_args(
+                        declaration,
+                        callee_clause_count,
+                        &args,
+                        &mut subst_args,
+                    );
+                }
+                // If all runtime (`quote`) arguments (including nested inside nominal type args
+                // such as `UserRecord<ArenaAllocator, Hole(0, Runtime)>`) are `DefaultAllocator`
+                // with no runtime `Hole`, the callee takes zero physical env pointer args!
+                let has_default_alloc = subst_args.iter().any(|&a| {
+                    matches!(
+                        self.fcu.pool.view(a),
+                        TermData::RuntimeGlobal(gid)
+                            if gid == GlobalRuntimeId(0)
+                                || self.fcu.runtime_origins.origin(gid)
+                                    == Some(fcu::GlobalRuntimeOrigin::DefaultAllocator)
+                                || self
+                                    .fcu
+                                    .pool
+                                    .global_runtime_info(gid)
+                                    .is_some_and(|d| d.label == "std.mem.DefaultAllocator.default")
+                    )
+                });
+                let has_runtime_hole = subst_args.iter().any(|&a| self.term_has_runtime_hole(a, 0));
+                if has_default_alloc && !has_runtime_hole {
+                    callee_env_shape = RuntimeEnvShapeId::DEFAULT_ALLOCATOR;
+                }
+                if !ct_arg_vals.is_empty() {
+                    subst_args.extend_from_slice(&ct_arg_vals);
+                }
                 let arg_slice = self.fcu.pool.alloc_term_slice(self.tid, &subst_args);
                 Some(MonoKey::new(declaration, arg_slice, callee_env_shape))
             }
@@ -1914,11 +3671,14 @@ impl<'a> UnitLowerer<'a> {
                 for a in self.fcu.pool.term_slice(method_arguments) {
                     combined.push(self.subst_term_concrete(a));
                 }
+                if !ct_arg_vals.is_empty() {
+                    combined.extend_from_slice(&ct_arg_vals);
+                }
                 self.dispatch_hasher.update(b"TRAIT_CALL");
-                self.dispatch_hasher.update_u32(interface.0);
-                self.dispatch_hasher.update_u32(member.0);
-                hash_term_structural(
-                    &self.fcu.pool,
+                crate::mono::hash_decl_canonical(self.fcu, interface, &mut self.dispatch_hasher);
+                crate::mono::hash_decl_canonical(self.fcu, member, &mut self.dispatch_hasher);
+                crate::mono::hash_term_canonical(
+                    self.fcu,
                     concrete_subj.core,
                     &mut self.dispatch_hasher,
                 );
@@ -1927,6 +3687,36 @@ impl<'a> UnitLowerer<'a> {
             }
             _ => None,
         };
+
+        let mut env_args: SmallVec<[IirId; 2]> = SmallVec::new();
+        // Zero-size DefaultAllocator env args are omitted from physical call arguments!
+        if callee_env_shape != RuntimeEnvShapeId::DEFAULT_ALLOCATOR {
+            for &ea in raw_env_args {
+                env_args.push(self.lower_expr(ea)?);
+            }
+        }
+
+        // Generic bodies loaded from mounted upstream `.flimg` packages (e.g. `std.serde.Serialize.serialize`
+        // calling `self.serialize_into(out.ref)`) have empty `raw_env_args` in their unspecialized BodyIr.
+        // Whenever the concrete monomorphized callee carries a runtime `Hole` and the caller has a live
+        // physical `env_param`, forward that live env pointer so callee & call-site ABIs match!
+        let direct_mono = direct_mono.map(|mut callee_key| {
+            let key_has_hole = self
+                .fcu
+                .pool
+                .term_slice(callee_key.type_args)
+                .iter()
+                .any(|&a| self.term_has_runtime_hole(a, 0));
+            if env_args.is_empty() && key_has_hole && !self.unit.env_params.is_empty() {
+                let ep = self.unit.env_params[0];
+                let load_ep = self
+                    .unit
+                    .push_inst(IirOp::Local, ep.local.0 as u64, ep.ty, span);
+                env_args.push(load_ep);
+                callee_key.env_shape = RuntimeEnvShapeId::CUSTOM_ALLOCATOR_PTR;
+            }
+            callee_key
+        });
 
         if let Some(callee_key) = direct_mono {
             let callee_idx = self.register_callee(callee_key);
@@ -1999,5 +3789,479 @@ impl<'a> UnitLowerer<'a> {
         Ok(self
             .unit
             .push_inst(IirOp::ScalarCmp, pack_sub(cmp as u8, extra_idx), ty, span))
+    }
+
+    fn lower_const_term_value(
+        &mut self,
+        concrete: TermId,
+        ty: TypeRef,
+        span: SourceRange,
+    ) -> Result<IirId, DiagId> {
+        match self.fcu.pool.view(concrete) {
+            TermData::ValUnit => Ok(self.unit.push_inst(IirOp::Unit, 0, ty, span)),
+            TermData::ValBool(b) => Ok(self.unit.push_inst(IirOp::LitBool, b as u64, ty, span)),
+            TermData::ValChar(c) => Ok(self.unit.push_inst(IirOp::LitChar, c as u64, ty, span)),
+            TermData::ValInt(bi) => {
+                let lo = bi.limbs.first().copied().unwrap_or(0) as u64;
+                let hi = bi.limbs.get(1).copied().unwrap_or(0) as u64;
+                let mag = lo | (hi << 32);
+                if bi.negative {
+                    Ok(self
+                        .unit
+                        .push_inst(IirOp::LitI64, mag.wrapping_neg(), ty, span))
+                } else {
+                    Ok(self.unit.push_inst(IirOp::LitU64, mag, ty, span))
+                }
+            }
+            TermData::ValFloat32(bits) => {
+                Ok(self.unit.push_inst(IirOp::LitF32, bits as u64, ty, span))
+            }
+            TermData::ValFloat64(bits) => Ok(self.unit.push_inst(IirOp::LitF64, bits, ty, span)),
+            TermData::ValString(s) => Ok(self.unit.push_inst(IirOp::LitStr, s.0 as u64, ty, span)),
+            TermData::ValSymbol(s) => Ok(self.unit.push_inst(IirOp::LitSym, s.0 as u64, ty, span)),
+            TermData::ValOptional { value: None, .. } => {
+                Ok(self.unit.push_inst(IirOp::OptionalAbsent, 0, ty, span))
+            }
+            TermData::ValOptional {
+                value: Some(inner), ..
+            } => {
+                let inner_ty = match self.fcu.pool.view(ty.core) {
+                    TermData::Optional(it) => TypeRef::new(it, ty.env),
+                    _ => ty,
+                };
+                let iv = self.lower_const_term_value(inner, inner_ty, span)?;
+                Ok(self
+                    .unit
+                    .push_inst(IirOp::OptionalPresent, iv.0 as u64, ty, span))
+            }
+            TermData::ValNominal {
+                ty: nom_ty,
+                variant: Some(vidx),
+                fields,
+            } if fields.is_empty() => {
+                let decl = match self.fcu.pool.view(nom_ty) {
+                    TermData::Nominal { decl, .. } => decl,
+                    _ => DeclId(0),
+                };
+                Ok(self
+                    .unit
+                    .push_inst(IirOp::VariantUnit, pack2(decl.0, vidx), ty, span))
+            }
+            TermData::Hole {
+                index,
+                sort: Sort::Runtime,
+            } => {
+                // Live runtime `quote` parameter (`alloc`): load directly from the physical `env_param`!
+                if let Some(ep) = self
+                    .unit
+                    .env_params
+                    .iter()
+                    .find(|ep| ep.hole_id == index as u32)
+                    .or_else(|| self.unit.env_params.get(index as usize))
+                    .copied()
+                {
+                    Ok(self
+                        .unit
+                        .push_inst(IirOp::Local, ep.local.0 as u64, ep.ty, span))
+                } else {
+                    Ok(self.unit.push_inst(IirOp::Unit, 0, ty, span))
+                }
+            }
+            _ => Ok(self
+                .unit
+                .push_inst(IirOp::LitConstTerm, concrete.0 as u64, ty, span)),
+        }
+    }
+
+    fn extract_type_operand(&self, expr: ExprId) -> TermId {
+        match self.body.expr_view(expr) {
+            ExprView::TypeValue(tr) | ExprView::ComptimeValue(tr) | ExprView::StagedValue(tr) => {
+                self.subst_term_concrete(tr.core)
+            }
+            ExprView::LitTerm(t) => self.subst_term_concrete(t),
+            _ => self.subst_term_concrete(self.body.ty(expr).core),
+        }
+    }
+
+    fn find_named_field_index(&self, ty: TermId, name: fcu::SymId) -> Option<(DeclId, u32)> {
+        if let TermData::Nominal { decl, .. } = self.fcu.pool.view(ty) {
+            if let Some(hdr) = self.fcu.decls.nominals.get(decl.0) {
+                let words = self.fcu.pool.extra_slice(hdr.fields);
+                for (idx, chunk) in words.chunks_exact(2).enumerate() {
+                    if chunk[0] == name.0 {
+                        return Some((decl, idx as u32));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn unpack_tuple_value(&mut self, tup_v: IirId, span: SourceRange) -> SmallVec<[IirId; 8]> {
+        let tup_tr = self.unit.tys[tup_v.index()];
+        let elem_terms: SmallVec<[TermId; 8]> = match self.fcu.pool.view(tup_tr.core) {
+            TermData::Primitive(semantic_pool::Primitive::Void) => SmallVec::new(),
+            TermData::Tuple(ts) => ts.into_iter().collect(),
+            TermData::NormalForm { head, args, .. }
+                if self
+                    .fcu
+                    .cold_meta
+                    .decl_path(head)
+                    .is_some_and(|p| p == "builtin.Tuple") =>
+            {
+                let mut out = SmallVec::new();
+                if args.len() == 1 {
+                    flatten_tuple_list_arg(&self.fcu.pool, args[0], &mut out, 0);
+                } else {
+                    out.extend(args.into_iter());
+                }
+                out
+            }
+            _ => return SmallVec::new(),
+        };
+        let mut out = SmallVec::with_capacity(elem_terms.len());
+        for (i, et) in elem_terms.into_iter().enumerate() {
+            let field_ty = TypeRef::new(et, tup_tr.env);
+            out.push(self.unit.push_inst(
+                IirOp::AnonField,
+                pack2(tup_v.0, i as u32),
+                field_ty,
+                span,
+            ));
+        }
+        out
+    }
+
+    fn type_needs_drop(&self, ty: TermId) -> bool {
+        if let TermData::Nominal { decl, .. } = self.fcu.pool.view(ty) {
+            if let Some(drop_tr) = self.fcu.protocols.drop_trait {
+                if !self
+                    .fcu
+                    .impl_index
+                    .lookup_bucket(drop_tr, fcu::TypeHeadKey::nominal(decl))
+                    .is_empty()
+                {
+                    return true;
+                }
+            }
+            if let Some(hdr) = self.fcu.decls.nominals.get(decl.0) {
+                let words = self.fcu.pool.extra_slice(hdr.fields);
+                for chunk in words.chunks_exact(2) {
+                    if self.type_needs_drop(TermId(chunk[1])) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+fn reduce_struct_field_type(
+    fcu: &Fcu,
+    tid: ThreadId,
+    struct_ty: TermId,
+    sym_term: TermId,
+) -> Option<TermId> {
+    let TermData::ValSymbol(fsym) = fcu.pool.view(sym_term) else {
+        return None;
+    };
+    let TermData::Nominal { decl, args } = fcu.pool.view(struct_ty) else {
+        return None;
+    };
+    let args_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+    let hdr = fcu.decls.nominals.get(decl.0)?;
+    let words = fcu.pool.extra_slice(hdr.fields);
+    for chunk in words.chunks_exact(2) {
+        if fcu::SymId(chunk[0]) == fsym {
+            let mut fty = TermId(chunk[1]);
+            if !args_vec.is_empty() {
+                fty = subst_term(&fcu.pool, tid, fty, 0, &args_vec);
+            }
+            return Some(fty);
+        }
+    }
+    None
+}
+
+fn reduce_variant_field_type(
+    fcu: &Fcu,
+    tid: ThreadId,
+    enum_ty: TermId,
+    v_term: TermId,
+    f_term: TermId,
+) -> Option<TermId> {
+    let v_idx = match fcu.pool.view(v_term) {
+        TermData::ValInt(bi) => bi.to_u64()? as usize,
+        _ => return None,
+    };
+    let f_idx = match fcu.pool.view(f_term) {
+        TermData::ValInt(bi) => bi.to_u64()? as usize,
+        _ => return None,
+    };
+    let TermData::Nominal { decl, args } = fcu.pool.view(enum_ty) else {
+        return None;
+    };
+    let args_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+    let hdr = fcu.decls.nominals.get(decl.0)?;
+    let words = fcu.pool.extra_slice(hdr.variants);
+    if words.is_empty() {
+        return None;
+    }
+    let count = words[0] as usize;
+    let mut cursor = 1usize;
+    for vi in 0..count {
+        if cursor + 3 > words.len() {
+            break;
+        }
+        let field_count = words[cursor + 2] as usize;
+        cursor += 3;
+        if vi == v_idx {
+            if f_idx < field_count && cursor + f_idx * 2 + 1 < words.len() {
+                let mut fty = TermId(words[cursor + f_idx * 2 + 1]);
+                if !args_vec.is_empty() {
+                    fty = subst_term(&fcu.pool, tid, fty, 0, &args_vec);
+                }
+                return Some(fty);
+            }
+            return None;
+        }
+        cursor += field_count * 2;
+    }
+    None
+}
+
+fn reduce_tuple_append(
+    fcu: &Fcu,
+    tid: ThreadId,
+    tuple_ty: TermId,
+    elem_ty: TermId,
+) -> Option<TermId> {
+    let pool = &fcu.pool;
+    if tuple_ty == TermId::VOID {
+        return Some(pool.intern_term(tid, &TermKey::Tuple(&[elem_ty])));
+    }
+    match pool.view(tuple_ty) {
+        TermData::Tuple(mut items) => {
+            items.push(elem_ty);
+            Some(pool.intern_term(tid, &TermKey::Tuple(&items)))
+        }
+        TermData::NormalForm { head, args, .. }
+            if fcu
+                .cold_meta
+                .decl_path(head)
+                .is_some_and(|p| p == "builtin.Tuple") =>
+        {
+            let mut items: SmallVec<[TermId; 8]> = SmallVec::new();
+            if args.len() == 1 {
+                flatten_tuple_list_arg(pool, args[0], &mut items, 0);
+            } else {
+                items.extend(args.into_iter());
+            }
+            items.push(elem_ty);
+            Some(pool.intern_term(tid, &TermKey::Tuple(&items)))
+        }
+        _ => None,
+    }
+}
+
+fn flatten_tuple_list_arg(
+    pool: &semantic_pool::SemanticPool,
+    arg: TermId,
+    out: &mut SmallVec<[TermId; 8]>,
+    depth: u32,
+) {
+    if depth > 16 {
+        return;
+    }
+    match pool.view(arg) {
+        TermData::ValTuple(es) | TermData::Tuple(es) => {
+            out.extend(es.into_iter());
+        }
+        TermData::ValNominal { fields, .. } => {
+            for f in fields {
+                out.push(f);
+            }
+        }
+        TermData::ValListConcat { parts, .. } => {
+            for p in parts {
+                flatten_tuple_list_arg(pool, p, out, depth + 1);
+            }
+        }
+        _ => out.push(arg),
+    }
+}
+
+fn match_impl_subject_pattern(
+    pool: &semantic_pool::SemanticPool,
+    pat: TermId,
+    concrete: TermId,
+    bindings: &mut SmallVec<[TermId; 8]>,
+) -> bool {
+    if pat == concrete {
+        return true;
+    }
+    match pool.view(pat) {
+        TermData::Bound {
+            depth: 0, index, ..
+        } => {
+            let idx = index as usize;
+            if bindings.len() <= idx {
+                bindings.resize(idx + 1, TermId::ANY_TYPE);
+            }
+            if bindings[idx] == TermId::ANY_TYPE || bindings[idx] == concrete {
+                bindings[idx] = concrete;
+                true
+            } else {
+                false
+            }
+        }
+        TermData::Nominal {
+            decl: pd,
+            args: pargs,
+        } => {
+            let TermData::Nominal {
+                decl: cd,
+                args: cargs,
+            } = pool.view(concrete)
+            else {
+                return false;
+            };
+            if pd != cd || pargs.len() != cargs.len() {
+                return false;
+            }
+            pargs
+                .into_iter()
+                .zip(cargs.into_iter())
+                .all(|(p, c)| match_impl_subject_pattern(pool, p, c, bindings))
+        }
+        TermData::NormalForm {
+            head: ph,
+            args: pargs,
+            ..
+        } => {
+            let TermData::NormalForm {
+                head: ch,
+                args: cargs,
+                ..
+            } = pool.view(concrete)
+            else {
+                return false;
+            };
+            if ph != ch || pargs.len() != cargs.len() {
+                return false;
+            }
+            pargs
+                .into_iter()
+                .zip(cargs.into_iter())
+                .all(|(p, c)| match_impl_subject_pattern(pool, p, c, bindings))
+        }
+        TermData::Pointer(pi) => {
+            let TermData::Pointer(ci) = pool.view(concrete) else {
+                return false;
+            };
+            match_impl_subject_pattern(pool, pi, ci, bindings)
+        }
+        TermData::Optional(pi) => {
+            let TermData::Optional(ci) = pool.view(concrete) else {
+                return false;
+            };
+            match_impl_subject_pattern(pool, pi, ci, bindings)
+        }
+        TermData::Tuple(ps) => {
+            let TermData::Tuple(cs) = pool.view(concrete) else {
+                return false;
+            };
+            if ps.len() != cs.len() {
+                return false;
+            }
+            ps.into_iter()
+                .zip(cs.into_iter())
+                .all(|(p, c)| match_impl_subject_pattern(pool, p, c, bindings))
+        }
+        _ => false,
+    }
+}
+
+fn max_runtime_hole_index(
+    pool: &semantic_pool::SemanticPool,
+    term: TermId,
+    depth: u32,
+) -> Option<u16> {
+    if depth > 16 || term.is_preinterned() {
+        return None;
+    }
+    let mut best: Option<u16> = None;
+    let mut bump = |cand: Option<u16>| {
+        if let Some(c) = cand {
+            best = Some(best.map_or(c, |b| b.max(c)));
+        }
+    };
+    match pool.view(term) {
+        TermData::Hole {
+            index,
+            sort: Sort::Runtime,
+        } => Some(index),
+        TermData::Pointer(t)
+        | TermData::Optional(t)
+        | TermData::Lift(t)
+        | TermData::PureFunction(t)
+        | TermData::UnsafeFunction(t)
+        | TermData::ComptimeFunction(t)
+        | TermData::NormalFormFunction { inner: t, .. } => {
+            max_runtime_hole_index(pool, t, depth + 1)
+        }
+        TermData::Nominal { args, .. }
+        | TermData::NormalForm { args, .. }
+        | TermData::TraitObject { args, .. }
+        | TermData::AssociatedType { args, .. }
+        | TermData::ComptimeCall { args, .. } => {
+            for a in args {
+                bump(max_runtime_hole_index(pool, a, depth + 1));
+            }
+            best
+        }
+        TermData::Tuple(ts) | TermData::ValTuple(ts) => {
+            for t in ts {
+                bump(max_runtime_hole_index(pool, t, depth + 1));
+            }
+            best
+        }
+        TermData::ErrorResult { errors, result } => {
+            for e in errors {
+                bump(max_runtime_hole_index(pool, e, depth + 1));
+            }
+            bump(max_runtime_hole_index(pool, result, depth + 1));
+            best
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            bump(max_runtime_hole_index(pool, errors, depth + 1));
+            bump(max_runtime_hole_index(pool, result, depth + 1));
+            best
+        }
+        TermData::Computation { result, .. } => max_runtime_hole_index(pool, result, depth + 1),
+        TermData::Function { params, result } => {
+            for p in params {
+                bump(max_runtime_hole_index(pool, p.ty, depth + 1));
+            }
+            bump(max_runtime_hole_index(pool, result, depth + 1));
+            best
+        }
+        TermData::Closure {
+            environment,
+            signature,
+        } => {
+            for c in environment {
+                bump(max_runtime_hole_index(pool, c, depth + 1));
+            }
+            bump(max_runtime_hole_index(pool, signature, depth + 1));
+            best
+        }
+        TermData::ContextualClosure { context, signature } => {
+            bump(max_runtime_hole_index(pool, context, depth + 1));
+            bump(max_runtime_hole_index(pool, signature, depth + 1));
+            best
+        }
+        _ => None,
     }
 }

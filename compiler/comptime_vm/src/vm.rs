@@ -1229,12 +1229,33 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 Ok(EvalFlow::Value(res))
             }
             ExprView::Intrinsic {
+                family,
                 variant,
                 binding,
                 inputs,
                 ..
             } => {
-                let op_id = binding.map_or(variant, |b| b.operation_id);
+                if family == DeclId(0x4249_4C54) {
+                    let bname = self.pool().sym_str(SymId(variant)).to_string();
+                    let mut arg_terms: SmallVec<[TermId; 4]> =
+                        SmallVec::with_capacity(inputs.len());
+                    for a in inputs.iter() {
+                        let v = match self.eval_expr_tier0(body, a)? {
+                            EvalFlow::Value(v) => {
+                                self.freeze_to_term(v, FreezeMode::MaterializeClosed)?
+                            }
+                            flow => return Ok(flow),
+                        };
+                        arg_terms.push(v);
+                    }
+                    let res = self.eval_named_builtin_intrinsic(&bname, &arg_terms, ty)?;
+                    return Ok(EvalFlow::Value(VmVal::term(res)));
+                }
+                let op_id = if family == DeclId(0xFFFF_FFFE) {
+                    0x2000_0000 | (variant & 0x0FFF_FFFF)
+                } else {
+                    binding.map_or(variant, |b| b.operation_id)
+                };
                 self.eval_intrinsic_op(body, op_id, inputs, ty)
             }
             ExprView::DynCast { .. } | ExprView::DynCall { .. } => Err(VmError::PhaseMismatch {
@@ -2086,11 +2107,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 for a in arguments.iter() {
                     args.push(self.eval_nf_arg(body, a)?);
                 }
+                let canon_args = self.canonicalize_variadic_nf_args(head, &args);
                 Ok(EvalFlow::Value(VmVal::term(eval_normal_form_type(
                     self.pool(),
                     tid,
                     head,
-                    &args,
+                    &canon_args,
                 ))))
             }
             ExprView::ApplyNormalForm {
@@ -2116,14 +2138,85 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     args.push(self.eval_nf_arg(body, a)?);
                 }
                 match self.pool().view(callee_v) {
-                    TermData::ValFunction { decl, .. } => Ok(EvalFlow::Value(VmVal::term(
-                        eval_normal_form_type(self.pool(), tid, decl, &args),
-                    ))),
+                    TermData::ValFunction { decl, .. } => {
+                        let canon_args = self.canonicalize_variadic_nf_args(decl, &args);
+                        Ok(EvalFlow::Value(VmVal::term(eval_normal_form_type(
+                            self.pool(),
+                            tid,
+                            decl,
+                            &canon_args,
+                        ))))
+                    }
                     _ => Ok(EvalFlow::Value(VmVal::term(callee_v))),
                 }
             }
             _ => Err(VmError::UnsupportedOp(body.op(expr))),
         }
+    }
+
+    /// Canonicalize variadic collector arguments of any `NormalFormFunction` (e.g.
+    /// `F<.Es = list>` vs `F<A, B, C>`) so both forms intern to the exact same `TermId`.
+    fn canonicalize_variadic_nf_args(
+        &mut self,
+        head: DeclId,
+        args: &[TermId],
+    ) -> SmallVec<[TermId; 8]> {
+        let mut collector_idx: Option<usize> = None;
+        let mut is_nf_fn = false;
+        if let Ok(sig) = self.host.ensure_decl_sig(head) {
+            let mut cur = sig.sig;
+            loop {
+                match self.pool().view(cur) {
+                    TermData::PureFunction(i)
+                    | TermData::UnsafeFunction(i)
+                    | TermData::ComptimeFunction(i) => cur = i,
+                    TermData::NormalFormFunction {
+                        collector_index, ..
+                    } => {
+                        is_nf_fn = true;
+                        collector_idx = collector_index.map(|c| c as usize);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        let target_idx = collector_idx.or_else(|| {
+            if is_nf_fn
+                && args.len() == 1
+                && matches!(
+                    self.pool().view(args[0]),
+                    TermData::ValListConcat { .. } | TermData::ValNominal { variant: None, .. }
+                )
+            {
+                Some(0)
+            } else {
+                None
+            }
+        });
+        let Some(ci) = target_idx else {
+            return SmallVec::from_slice(args);
+        };
+        if ci >= args.len()
+            || !matches!(
+                self.pool().view(args[ci]),
+                TermData::ValListConcat { .. } | TermData::ValNominal { variant: None, .. }
+            )
+        {
+            return SmallVec::from_slice(args);
+        }
+        let mut out: SmallVec<[TermId; 8]> = SmallVec::with_capacity(args.len() + 4);
+        out.extend_from_slice(&args[..ci]);
+        let mut flat = Vec::new();
+        if crate::reflection::flatten_list_term(self.pool(), args[ci], &mut flat).is_ok() {
+            out.extend(flat);
+        } else {
+            out.push(args[ci]);
+        }
+        if ci + 1 < args.len() {
+            out.extend_from_slice(&args[ci + 1..]);
+        }
+        out
     }
 
     #[inline(never)]
@@ -2990,6 +3083,65 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     path.push(FieldPathSeg::anonymous(index));
                     cur = value;
                 }
+                ExprView::NamedField { value, name } => {
+                    let mut base_ty = body.ty(value).core;
+                    let mut resolved =
+                        nominal_or_record_fields(self.host, self.staged_synth, base_ty)
+                            .ok()
+                            .and_then(|fields| {
+                                fields
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, f)| f.name == name)
+                                    .map(|(fi, _)| (base_ty, fi as u32))
+                            });
+                    if resolved.is_none() {
+                        if let Ok(EvalFlow::Value(v)) = self.eval_expr_tier0(body, value) {
+                            if let Ok(vt) = self.freeze_to_term(v, FreezeMode::MaterializeClosed) {
+                                if let TermData::ValNominal { ty: vty, .. } = self.pool().view(vt) {
+                                    base_ty = vty;
+                                    resolved = nominal_or_record_fields(
+                                        self.host,
+                                        self.staged_synth,
+                                        base_ty,
+                                    )
+                                    .ok()
+                                    .and_then(|fields| {
+                                        fields
+                                            .iter()
+                                            .enumerate()
+                                            .find(|(_, f)| f.name == name)
+                                            .map(|(fi, _)| (base_ty, fi as u32))
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if let Some((ty_for_seg, fi)) = resolved {
+                        let seg = match self.pool().view(ty_for_seg) {
+                            TermData::Nominal { decl, .. } => FieldPathSeg::nominal(decl, fi),
+                            _ => FieldPathSeg::anonymous(fi),
+                        };
+                        path.push(seg);
+                        cur = value;
+                        continue;
+                    }
+                    // Fallback: allocate an ephemeral cell if field could not be projected.
+                    let val = match self.eval_expr_tier0(body, expr)? {
+                        EvalFlow::Value(v) => {
+                            self.freeze_to_term(v, FreezeMode::MaterializeClosed)?
+                        }
+                        _ => return Err(VmError::InvalidControlFlow("control flow in ref arg")),
+                    };
+                    let frame_depth = self.frames.last().expect("active frame").frame_depth;
+                    let cell = self.slots.alloc_cell(
+                        CellState::Frozen(val),
+                        body.ty(expr),
+                        frame_depth,
+                        self.budget.max_slots,
+                    )?;
+                    return Ok(self.slots.make_root_ref(cell, rebind));
+                }
                 _ => {
                     // Temporary rvalue passed by comptime reference: allocate an ephemeral cell
                     // in the current frame so the callee receives a valid value-reference!
@@ -3023,7 +3175,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     .host
                     .ensure_decl_meta(decl)
                     .is_ok_and(|m| m.kind == fcu::DeclKind::Const);
-                if bound_args.is_empty() || is_const_builtin {
+                let body_expects_only_ordinary = self
+                    .host
+                    .ensure_comptime_body(decl)
+                    .is_ok_and(|b| args.len() >= b.header.param_count as usize);
+                if bound_args.is_empty() || is_const_builtin || body_expects_only_ordinary {
                     self.call_decl_val(decl, args)
                 } else {
                     let mut combined: SmallVec<[VmVal; 8]> =
@@ -3046,7 +3202,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     .host
                     .resolve_trait_method(interface, member, subject)?
                     .ok_or(VmError::UnresolvedDecl(member))?;
-                if method_args.is_empty() {
+                let body_expects_only_ordinary = self
+                    .host
+                    .ensure_comptime_body(resolved)
+                    .is_ok_and(|b| args.len() >= b.header.param_count as usize);
+                if method_args.is_empty() || body_expects_only_ordinary {
                     self.call_decl_val(resolved, args)
                 } else {
                     let mut combined: SmallVec<[VmVal; 8]> =
@@ -3614,6 +3774,15 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             "list_length" => {
                 if let Some(&list_term) = args.last() {
                     let len = match self.pool().view(list_term) {
+                        TermData::ValListConcat { .. } => {
+                            let mut elems = Vec::new();
+                            let _ = crate::reflection::flatten_list_term(
+                                self.pool(),
+                                list_term,
+                                &mut elems,
+                            );
+                            elems.len() as u64
+                        }
                         TermData::ValNominal { fields, .. } => fields.len() as u64,
                         TermData::ValTuple(elems) => elems.len() as u64,
                         _ => 0,
@@ -3621,6 +3790,108 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     return Ok(crate::ops_kernel::intern_u64_term(self.pool(), tid, len));
                 }
                 Ok(crate::ops_kernel::intern_u64_term(self.pool(), tid, 0))
+            }
+            "list_concat" => {
+                // Accepts `(a, b)` or `(T, a, b)` -> returns concatenated list.
+                let (a, b) = if args.len() >= 2 {
+                    (args[args.len() - 2], args[args.len() - 1])
+                } else {
+                    return Ok(self.pool().intern_term(
+                        tid,
+                        &TermKey::ValListConcat {
+                            ty: _result_ty,
+                            parts: &[],
+                        },
+                    ));
+                };
+                let mut combined: Vec<TermId> = Vec::new();
+                for list_t in [a, b] {
+                    match self.pool().view(list_t) {
+                        TermData::ValListConcat { .. } => {
+                            let _ = crate::reflection::flatten_list_term(
+                                self.pool(),
+                                list_t,
+                                &mut combined,
+                            );
+                        }
+                        TermData::ValNominal { fields, .. } => combined.extend(fields),
+                        TermData::ValTuple(elems) => combined.extend(elems),
+                        _ => {}
+                    }
+                }
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValListConcat {
+                        ty: _result_ty,
+                        parts: &combined,
+                    },
+                ))
+            }
+            "str_slice" => {
+                if args.len() >= 3 {
+                    if let (
+                        TermData::ValString(sym),
+                        TermData::ValInt(start_bi),
+                        TermData::ValInt(end_bi),
+                    ) = (
+                        self.pool().view(args[0]),
+                        self.pool().view(args[1]),
+                        self.pool().view(args[2]),
+                    ) {
+                        let s = self.pool().sym_str(sym);
+                        let bytes = s.as_bytes();
+                        let st = start_bi.to_u64().unwrap_or(0) as usize;
+                        let en = end_bi.to_u64().unwrap_or(bytes.len() as u64) as usize;
+                        let st_c = st.min(bytes.len());
+                        let en_c = en.min(bytes.len()).max(st_c);
+                        let sliced = std::str::from_utf8(&bytes[st_c..en_c]).unwrap_or("");
+                        let out_sym = self.pool().intern_sym(tid, sliced);
+                        return Ok(self.pool().intern_term(tid, &TermKey::ValString(out_sym)));
+                    }
+                }
+                let empty_sym = self.pool().intern_sym(tid, "");
+                Ok(self.pool().intern_term(tid, &TermKey::ValString(empty_sym)))
+            }
+            "str_concat" => {
+                let mut out = String::new();
+                for &a in args {
+                    if let TermData::ValString(sym) = self.pool().view(a) {
+                        out.push_str(self.pool().sym_str(sym));
+                    }
+                }
+                let sym = self.pool().intern_sym(tid, &out);
+                Ok(self.pool().intern_term(tid, &TermKey::ValString(sym)))
+            }
+            "struct_field_types" => {
+                let mut types: SmallVec<[TermId; 8]> = SmallVec::new();
+                if let Some(&t) = args.first() {
+                    if let TermData::Nominal { decl, args: targs } = self.pool().view(t) {
+                        let arg_vec: SmallVec<[TermId; 4]> = targs.into_iter().collect();
+                        if let Ok(hdr) = self.host.ensure_nominal_header(decl) {
+                            let raw: Vec<u32> = self.pool().extra_slice(hdr.fields).to_vec();
+                            for pair in raw.chunks_exact(2) {
+                                let mut ft = TermId(pair[1]);
+                                if !arg_vec.is_empty() {
+                                    ft = semantic_pool::subst_term(
+                                        self.pool(),
+                                        tid,
+                                        ft,
+                                        0,
+                                        &arg_vec,
+                                    );
+                                }
+                                types.push(ft);
+                            }
+                        }
+                    }
+                }
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValListConcat {
+                        ty: _result_ty,
+                        parts: &types,
+                    },
+                ))
             }
             "type_predicate_eq" => {
                 let res = args.len() >= 2 && args[0] == args[1];
@@ -3728,13 +3999,195 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     },
                 ))
             }
-            "struct_field_attributes" | "enum_variant_paths" | "enum_variant_attributes" => {
+            "enum_variant_paths" => {
+                let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
+                crate::reflection::eval_enum_structure(
+                    self.host,
+                    self.staged_synth,
+                    subj,
+                    body_ir::EnumStructureQuery::VariantPaths,
+                    _result_ty,
+                )
+            }
+            "enum_variant_shapes" => {
+                let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
+                crate::reflection::eval_enum_structure(
+                    self.host,
+                    self.staged_synth,
+                    subj,
+                    body_ir::EnumStructureQuery::Shapes,
+                    _result_ty,
+                )
+            }
+            "enum_variant_field_names" => {
+                let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
+                crate::reflection::eval_enum_structure(
+                    self.host,
+                    self.staged_synth,
+                    subj,
+                    body_ir::EnumStructureQuery::FieldNames,
+                    _result_ty,
+                )
+            }
+            "enum_variant_field_types" => {
+                let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
+                crate::reflection::eval_enum_structure(
+                    self.host,
+                    self.staged_synth,
+                    subj,
+                    body_ir::EnumStructureQuery::FieldTypes,
+                    _result_ty,
+                )
+            }
+            "type_attributes" => {
+                let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
+                if let TermData::Nominal { decl, .. } = self.pool().view(subj) {
+                    let _ = self.host.ensure_nominal_header(decl);
+                    if let Some(obj) = self.host.decl_attr_object(decl) {
+                        return Ok(obj);
+                    }
+                }
+                Ok(self.pool().intern_term(tid, &TermKey::ValRecord(&[])))
+            }
+            "struct_field_attributes" | "enum_variant_attributes" => {
+                let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
+                if let TermData::Nominal { decl, .. } = self.pool().view(subj) {
+                    let _ = self.host.ensure_nominal_header(decl);
+                    if let Some(objs) = self.host.member_attr_objects(decl) {
+                        return Ok(self.pool().intern_term(
+                            tid,
+                            &TermKey::ValNominal {
+                                ty: _result_ty,
+                                variant: None,
+                                fields: &objs,
+                            },
+                        ));
+                    }
+                }
                 Ok(self.pool().intern_term(
                     tid,
                     &TermKey::ValNominal {
                         ty: _result_ty,
                         variant: None,
                         fields: &[],
+                    },
+                ))
+            }
+            "type_predicate_is_anonymous_record" => {
+                let res = args
+                    .first()
+                    .is_some_and(|&t| matches!(self.pool().view(t), TermData::Record(_)));
+                Ok(self.pool().intern_term(tid, &TermKey::ValBool(res)))
+            }
+            "object_get" => {
+                let mut found: Option<TermId> = None;
+                // `.object_get'builtin` takes `(T, self: Object, key: Symbol)` (3 args), or `(self, key)` (2 args).
+                let (obj_arg, key_arg) = if args.len() >= 3 {
+                    (Some(args[1]), Some(args[2]))
+                } else if args.len() == 2 {
+                    (Some(args[0]), Some(args[1]))
+                } else {
+                    (None, None)
+                };
+                if let (Some(obj_t), Some(key_t)) = (obj_arg, key_arg) {
+                    let key_sym = match self.pool().view(key_t) {
+                        TermData::ValSymbol(s) | TermData::ValString(s) => Some(s),
+                        _ => None,
+                    };
+                    if let Some(ks) = key_sym {
+                        let rec_term = match self.pool().view(obj_t) {
+                            TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
+                            _ => obj_t,
+                        };
+                        if let TermData::ValRecord(entries) = self.pool().view(rec_term) {
+                            // Last-write-wins matching attribute merge precedence.
+                            for (ek, ev) in entries.into_iter().rev() {
+                                if ek == ks {
+                                    found = Some(ev);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValOptional {
+                        ty: _result_ty,
+                        value: found,
+                    },
+                ))
+            }
+            "build_struct" => {
+                self.allow_memoize = false;
+                let name = args
+                    .first()
+                    .and_then(|&t| match self.pool().view(t) {
+                        TermData::ValSymbol(s) | TermData::ValString(s) => Some(s),
+                        _ => None,
+                    })
+                    .unwrap_or(SymId::EMPTY);
+                let mut fnames = Vec::new();
+                if let Some(&t) = args.get(1) {
+                    crate::reflection::flatten_list_term(self.pool(), t, &mut fnames)?;
+                }
+                let mut ftypes = Vec::new();
+                if let Some(&t) = args.get(2) {
+                    crate::reflection::flatten_list_term(self.pool(), t, &mut ftypes)?;
+                }
+                let mut fields = Vec::with_capacity(fnames.len().min(ftypes.len()));
+                for (&fn_t, &ft_t) in fnames.iter().zip(ftypes.iter()) {
+                    let fsym = match self.pool().view(fn_t) {
+                        TermData::ValSymbol(s) | TermData::ValString(s) => s,
+                        _ => SymId::EMPTY,
+                    };
+                    fields.push(crate::synth::SynthFieldSpec {
+                        name: fsym,
+                        ty: ft_t,
+                    });
+                }
+                let max_synth = self.budget.max_synth_defs;
+                let staged_decl = self.staged_synth.stage_struct(
+                    self.host.pool(),
+                    name,
+                    fields,
+                    semantic_pool::PackedMode::None,
+                    0,
+                    false,
+                    max_synth,
+                )?;
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::Nominal {
+                        decl: staged_decl,
+                        args: &[],
+                    },
+                ))
+            }
+            "build_newtype" => {
+                self.allow_memoize = false;
+                let name = args
+                    .first()
+                    .and_then(|&t| match self.pool().view(t) {
+                        TermData::ValSymbol(s) | TermData::ValString(s) => Some(s),
+                        _ => None,
+                    })
+                    .unwrap_or(SymId::EMPTY);
+                let rep = args.get(1).copied().unwrap_or(TermId::VOID);
+                let max_synth = self.budget.max_synth_defs;
+                let staged_decl = self.staged_synth.stage_newtype(
+                    self.host.pool(),
+                    name,
+                    rep,
+                    0,
+                    false,
+                    max_synth,
+                )?;
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::Nominal {
+                        decl: staged_decl,
+                        args: &[],
                     },
                 ))
             }
@@ -3822,7 +4275,6 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                             return self.eval_expr_tier0(body, arm.body);
                         }
                     }
-                    return Err(VmError::NonExhaustiveMatch);
                 }
             }
         }

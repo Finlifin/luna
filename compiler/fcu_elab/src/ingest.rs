@@ -378,10 +378,29 @@ pub fn ingest_packages_into(
     // newly ingested `TypeAlias` and builtin-type `Const` (e.g. `Tuple`) items to fixpoint.
     let mut typealias_heads: FxHashMap<DeclId, TypeHeadKey> = FxHashMap::default();
     for raw_decl in 0..fcu.decls.decl_count() {
+        let decl_id = DeclId(raw_decl);
         if let Some(alias_def) = fcu.decls.aliases.get(raw_decl) {
             let head = fcu_tyres::type_head_key_of_term(&fcu.pool, alias_def.target_ty);
             if head.kind != TypeHeadKind::Any {
-                typealias_heads.insert(DeclId(raw_decl), head);
+                typealias_heads.insert(decl_id, head);
+            }
+        } else if let Some(meta) = fcu.decls.meta(decl_id) {
+            if meta.kind == DeclKind::NormalFormHead {
+                typealias_heads.insert(decl_id, TypeHeadKey::normal_form(decl_id));
+            } else if meta.kind == DeclKind::Const {
+                if let Some(cv) = fcu.decls.consts.get(raw_decl) {
+                    if matches!(
+                        fcu.pool.view(cv.val),
+                        semantic_pool::TermData::ValFunction { .. }
+                    ) {
+                        typealias_heads.insert(decl_id, TypeHeadKey::normal_form(decl_id));
+                    } else {
+                        let head = fcu_tyres::type_head_key_of_term(&fcu.pool, cv.val);
+                        if head.kind != TypeHeadKind::Any {
+                            typealias_heads.insert(decl_id, head);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1179,7 +1198,7 @@ pub fn builtin_name_to_primitive(name: &str) -> Option<semantic_pool::Primitive>
         "Float" | "comptime_float" => P::Float,
         "Unit" | "unit" => P::Unit,
         "void" => P::Void,
-        "never" | "Never" => P::Never,
+        "never" | "Never" | "NoReturn" => P::Never,
         "Continuation" => P::Continuation,
         "MemoryView" => P::MemoryView,
         "MemoryEffect" => P::MemoryEffect,

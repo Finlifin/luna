@@ -285,8 +285,10 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
             ))
     });
 
-    // Deduplicate identical physical codegen keys (keeping canonical winner).
+    // Deduplicate identical physical codegen keys AND identical ABI-shared symbols (e.g. drop glues
+    // sharing the same physical machine code across distinct custom allocator instances).
     let mut seen_phys: FxHashMap<CanonicalPhysicalKey, usize> = FxHashMap::default();
+    let mut seen_sym: FxHashMap<String, usize> = FxHashMap::default();
     let mut mono_to_winner: FxHashMap<
         (fcu::DeclId, Vec<u64>, crate::mono::RuntimeEnvShapeId),
         usize,
@@ -300,8 +302,12 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
         let winner = if let Some(&existing_idx) = seen_phys.get(&ckey) {
             abi_shared_dedup_count += 1;
             existing_idx
+        } else if let Some(&existing_idx) = seen_sym.get(&u.symbol) {
+            abi_shared_dedup_count += 1;
+            existing_idx
         } else {
             seen_phys.insert(ckey, idx);
+            seen_sym.insert(u.symbol.clone(), idx);
             unique_indices.push(idx);
             idx
         };
@@ -310,7 +316,9 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
     }
 
     // 2. Group unique physical units deterministically into LibraryModule buckets & TestShard buckets.
-    let mut lib_buckets: BTreeMap<(PackageId, ModuleId), Vec<usize>> = BTreeMap::new();
+    // Key by `(pkg, rel_mod)` (package-relative module index) for cross-session deterministic
+    // ordering/naming/hashing, while retaining the live `owner_module` in `CguKind::LibraryModule`.
+    let mut lib_buckets: BTreeMap<(PackageId, ModuleId), (ModuleId, Vec<usize>)> = BTreeMap::new();
     let mut test_buckets: BTreeMap<PackageId, Vec<usize>> = BTreeMap::new();
 
     for idx in unique_indices {
@@ -318,9 +326,15 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
         if u.link_attrs.is_test {
             test_buckets.entry(u.owner_pkg).or_default().push(idx);
         } else {
+            let mut root_mod = u.owner_module;
+            while let Some(p) = fcu.modules.parent(root_mod) {
+                root_mod = p;
+            }
+            let rel_mod = ModuleId(u.owner_module.0.saturating_sub(root_mod.0));
             lib_buckets
-                .entry((u.owner_pkg, u.owner_module))
-                .or_default()
+                .entry((u.owner_pkg, rel_mod))
+                .or_insert_with(|| (u.owner_module, Vec::new()))
+                .1
                 .push(idx);
         }
     }
@@ -329,10 +343,10 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
     let max_ops = cfg.max_ops_per_cgu.max(1);
     let tests_per_shard = cfg.tests_per_shard.max(1);
 
-    let mut raw_cgus: Vec<(CguKind, String, CguArtifactKind, Vec<usize>)> = Vec::new();
+    let mut raw_cgus: Vec<(CguKind, CguKind, String, CguArtifactKind, Vec<usize>)> = Vec::new();
 
     // Library module CGUs (split deterministically on max_fns / max_ops thresholds).
-    for ((pkg, module), mut mod_units) in lib_buckets {
+    for ((pkg, rel_mod), (live_module, mut mod_units)) in lib_buckets {
         mod_units.sort_by(|&a, &b| units[a].symbol.cmp(&units[b].symbol));
         let mut shard = 0u32;
         let mut cur_units: Vec<usize> = Vec::new();
@@ -342,10 +356,19 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
             let op_count = units[idx].inst_count();
             if !cur_units.is_empty() && (cur_units.len() >= max_fns || cur_ops + op_count > max_ops)
             {
-                let name = format!("pkg{}_mod{}_s{shard}", pkg.0, module.0);
+                let name = format!("pkg{}_mod{}_s{shard}", pkg.0, rel_mod.0);
                 let art = CguArtifactKind::for_config(cfg.opt_level, cfg.lto_mode, false);
                 raw_cgus.push((
-                    CguKind::LibraryModule { pkg, module, shard },
+                    CguKind::LibraryModule {
+                        pkg,
+                        module: live_module,
+                        shard,
+                    },
+                    CguKind::LibraryModule {
+                        pkg,
+                        module: rel_mod,
+                        shard,
+                    },
                     name,
                     art,
                     std::mem::take(&mut cur_units),
@@ -357,10 +380,19 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
             cur_ops += op_count;
         }
         if !cur_units.is_empty() {
-            let name = format!("pkg{}_mod{}_s{shard}", pkg.0, module.0);
+            let name = format!("pkg{}_mod{}_s{shard}", pkg.0, rel_mod.0);
             let art = CguArtifactKind::for_config(cfg.opt_level, cfg.lto_mode, false);
             raw_cgus.push((
-                CguKind::LibraryModule { pkg, module, shard },
+                CguKind::LibraryModule {
+                    pkg,
+                    module: live_module,
+                    shard,
+                },
+                CguKind::LibraryModule {
+                    pkg,
+                    module: rel_mod,
+                    shard,
+                },
                 name,
                 art,
                 cur_units,
@@ -375,13 +407,14 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
             let shard = shard_idx as u32;
             let name = format!("pkg{}_tests_s{shard}", pkg.0);
             let art = CguArtifactKind::for_config(cfg.opt_level, cfg.lto_mode, true);
-            raw_cgus.push((CguKind::TestShard { pkg, shard }, name, art, chunk.to_vec()));
+            let k = CguKind::TestShard { pkg, shard };
+            raw_cgus.push((k, k, name, art, chunk.to_vec()));
         }
     }
 
     // 3. Build symbol -> CguId map and compute exact external ABI dependencies + CguCacheKeys.
     let mut symbol_to_cgu: FxHashMap<String, CguId> = FxHashMap::default();
-    for (i, (_, _, _, unit_idxs)) in raw_cgus.iter().enumerate() {
+    for (i, (_, _, _, _, unit_idxs)) in raw_cgus.iter().enumerate() {
         let cid = CguId(i as u32);
         for &u_idx in unit_idxs {
             symbol_to_cgu.insert(units[u_idx].symbol.clone(), cid);
@@ -389,7 +422,9 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
     }
 
     let mut cgus = Vec::with_capacity(raw_cgus.len());
-    for (i, (kind, name, artifact_kind, unit_indices)) in raw_cgus.into_iter().enumerate() {
+    for (i, (kind, canonical_kind, name, artifact_kind, unit_indices)) in
+        raw_cgus.into_iter().enumerate()
+    {
         let id = CguId(i as u32);
 
         let mut defined_symbols: Vec<(String, [u8; 32])> = unit_indices
@@ -403,16 +438,24 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
 
         // Collect external callees residing in OTHER CGUs (and record their abi_signature_hash!).
         let mut ext_map: BTreeMap<String, [u8; 16]> = BTreeMap::new();
-        let mut owned_statics: Vec<u32> = Vec::new();
-        let mut owned_vtables: Vec<(u32, u64)> = Vec::new();
+        let mut owned_statics: Vec<String> = Vec::new();
+        let mut owned_vtables: Vec<(String, u64)> = Vec::new();
 
         for &u_idx in &unit_indices {
             let u = &units[u_idx];
             for &st in &u.statics {
-                owned_statics.push(st.0);
+                let sk = fcu
+                    .cold_meta
+                    .decl_path(st)
+                    .unwrap_or_else(|| format!("decl_{}", st.0));
+                owned_statics.push(sk);
             }
             for vt in &u.vtables {
-                owned_vtables.push((vt.interface.0, fcu.pool.stable_hash(vt.subject_ty)));
+                let ik = fcu
+                    .cold_meta
+                    .decl_path(vt.interface)
+                    .unwrap_or_else(|| format!("decl_{}", vt.interface.0));
+                owned_vtables.push((ik, crate::mono::hash_term_canonical_u64(fcu, vt.subject_ty)));
             }
             for &callee_key in &u.callees {
                 let lookup = mono_lookup_key(fcu, callee_key);
@@ -422,12 +465,15 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
                         ext_map.insert(target_unit.symbol.clone(), target_unit.abi_signature_hash);
                     }
                 } else {
-                    // External declaration outside this batch: hash by decl + stable args.
-                    let ext_sym = format!("ext_decl_{}", callee_key.decl.0);
+                    // External declaration outside this batch: hash by stable decl path + args.
+                    let ext_sym = fcu
+                        .cold_meta
+                        .decl_path(callee_key.decl)
+                        .unwrap_or_else(|| format!("ext_decl_{}", callee_key.decl.0));
                     let mut h = Sha256::new();
-                    h.update_u32(callee_key.decl.0);
+                    h.update_str(&ext_sym);
                     for a in fcu.pool.term_slice(callee_key.type_args) {
-                        h.update_u64(fcu.pool.stable_hash(a));
+                        crate::mono::hash_term_canonical(fcu, a, &mut h);
                     }
                     let d = h.finalize();
                     let mut sig16 = [0u8; 16];
@@ -445,27 +491,27 @@ pub fn plan_cgus(fcu: &Fcu, units: &[IirUnit], cfg: &CguPlannerConfig) -> CguPla
             })
             .collect();
 
-        owned_statics.sort_unstable();
+        owned_statics.sort();
         owned_statics.dedup();
-        owned_vtables.sort_unstable();
+        owned_vtables.sort();
         owned_vtables.dedup();
 
         let mut gh = Sha256::new();
-        gh.update(b"FLURRY_CGU_GLOBALS_V1");
+        gh.update(b"FLURRY_CGU_GLOBALS_V2");
         gh.update_u32(owned_statics.len() as u32);
         for st in &owned_statics {
-            gh.update_u32(*st);
+            gh.update_str(st);
         }
         gh.update_u32(owned_vtables.len() as u32);
-        for &(iface, subj_h) in &owned_vtables {
-            gh.update_u32(iface);
-            gh.update_u64(subj_h);
+        for (iface, subj_h) in &owned_vtables {
+            gh.update_str(iface);
+            gh.update_u64(*subj_h);
         }
         let globals_hash = gh.finalize();
 
         let cache_key = compute_cgu_cache_key(
             cfg,
-            kind,
+            canonical_kind,
             artifact_kind,
             &defined_symbols,
             &external_decls,

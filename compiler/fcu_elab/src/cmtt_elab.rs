@@ -119,16 +119,22 @@ pub fn elaborate_code_quote(
                         local: frag_local,
                         ty: tr,
                     });
+                    port_entries.push(FragmentPortEntry {
+                        name: sym,
+                        fragment_local: frag_local,
+                        default_caller_local: LocalIdx::NONE,
+                    });
                     code_ctx_pairs.push((sym, ty));
                 }
             }
         }
     }
 
-    // Mirror outer comptime locals (e.g. `prev`, `sym`, `fty`, `final_acc`) into `frag_builder` /
-    // `frag_locals` (without shadowing explicit quote context ports) so `~[src = src]<prev>` inside
-    // the quote resolves both outer splice handles and inner quote context ports cleanly!
-    for slot in &elab.locals.slots {
+    // Mirror outer locals into `frag_builder` / `frag_locals` (preserving `LocalExtra` such as
+    // `code_handle` and `comptime_const_val`, and registering `FragmentPortEntry` with
+    // `default_caller_local` so runtime references like `reader`, `fptr`, `writer` map straight
+    // back to the caller's live stack slots when spliced!).
+    for (outer_idx, slot) in elab.locals.slots.iter().enumerate() {
         let shadowed = slot
             .name
             .get()
@@ -149,15 +155,40 @@ pub fn elaborate_code_quote(
             slot.name,
         ));
         debug_assert_eq!(body_idx, tbl_idx);
+        if let Some(ex) = elab.locals.extra(LocalIdx(outer_idx as u32)).cloned() {
+            *frag_locals.extra_mut(tbl_idx) = ex;
+        }
+        // Only expose runtime-representable outer locals as `FragmentPortEntry` ports;
+        // comptime locals (`Integer`, `Type`, `CodeExpr`, `meta.*`) are substituted/spliced
+        // at elaboration time and must not pollute the fragment's runtime interface!
+        if slot.ty.core != TermId::ANY_TYPE
+            && slot.ty.core != TermId::TYPE
+            && !crate::exprs::is_comptime_only_term(elab.pt.fcu, slot.ty.core)
+        {
+            port_entries.push(FragmentPortEntry {
+                name: slot.name.get().unwrap_or(fcu::SymId(0)),
+                fragment_local: body_idx,
+                default_caller_local: LocalIdx(outer_idx as u32),
+            });
+        }
+    }
+    if subs.is_empty() && code_ctx_pairs.is_empty() {
+        frag_locals.name_scopes = elab.locals.name_scopes.clone();
+        frag_locals.scope_depth = elab.locals.scope_depth;
+        frag_locals.hir_to_local = elab.locals.hir_to_local.clone();
     }
 
-    // Swap `elab.body` and `elab.locals` temporarily with the synchronized fragment builder & table!
+    // Swap `elab.body`, `elab.locals`, and `elab.expr_code_handles` temporarily with the
+    // synchronized fragment builder & table!
     let prev_modal = elab.modal;
+    let mut frag_expr_handles = rustc_hash::FxHashMap::default();
     elab.modal.remove(crate::undo::UnitModalFlags::IN_COMPTIME);
     elab.modal.insert(crate::undo::UnitModalFlags::IN_QUOTE);
     std::mem::swap(&mut elab.body, &mut frag_builder);
     std::mem::swap(&mut elab.locals, &mut frag_locals);
+    std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
     let quoted_res = elaborate_expr(exec, elab, file, quoted_expr, None);
+    std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.body, &mut frag_builder);
     elab.modal = prev_modal;
@@ -188,7 +219,7 @@ pub fn elaborate_code_quote(
         }
     }
 
-    let _code_handle = elab.code_store.insert_expr(Arc::new(fragment.clone()));
+    let code_handle = elab.code_store.insert_expr(Arc::new(fragment.clone()));
     let frag_idx = elab.body.push_quote_fragment(fragment);
 
     let code_ty_core = elab.pool().intern_term(
@@ -202,7 +233,45 @@ pub fn elaborate_code_quote(
     let expr_id = elab
         .body
         .emit_quote_expr(frag_idx, &port_bindings, code_ty, frag_span);
+    elab.expr_code_handles.insert(expr_id, code_handle);
     Ok((expr_id, code_ty))
+}
+
+/// Resolve a concrete CMTT [`comptime_vm::CodeHandleId`] produced by `expr` in `body` / `locals`.
+pub fn resolve_expr_code_handle_in(
+    body: &BodyIrBuilder,
+    locals: &crate::locals::LocalTable,
+    expr_handles: &rustc_hash::FxHashMap<ExprId, comptime_vm::CodeHandleId>,
+    expr: ExprId,
+) -> Option<comptime_vm::CodeHandleId> {
+    let mut cur = expr;
+    for _ in 0..16 {
+        if cur.is_none() {
+            return None;
+        }
+        if let Some(&h) = expr_handles.get(&cur) {
+            return Some(h);
+        }
+        match body.expr_view(cur) {
+            body_ir::ExprView::Local(loc) => {
+                return locals.extra(loc).and_then(|ex| ex.code_handle);
+            }
+            body_ir::ExprView::Block { result, .. }
+            | body_ir::ExprView::CallPrep { result, .. } => {
+                cur = result;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Resolve a concrete CMTT [`comptime_vm::CodeHandleId`] from `elab`'s active builder & locals.
+pub fn resolve_expr_code_handle(
+    elab: &UnitElab<'_, '_, '_>,
+    expr: ExprId,
+) -> Option<comptime_vm::CodeHandleId> {
+    resolve_expr_code_handle_in(&elab.body, &elab.locals, &elab.expr_code_handles, expr)
 }
 
 /// Elaborate a `splice(code_expr)` expression (`OwnedExprKind::CodeSplice`).
@@ -222,32 +291,87 @@ pub fn elaborate_code_splice(
     let (code_ir, code_ty) = elaborate_expr(exec, elab, file, code_expr, None)?;
 
     let mut port_bindings: SmallVec<[PortBinding; 4]> = SmallVec::with_capacity(subs.len());
+    let mut preamble_stmts: SmallVec<[ExprId; 4]> = SmallVec::new();
     for sub in subs {
         let (val_e, val_ty) = elaborate_expr(exec, elab, file, sub.binding, None)?;
         let port_sym = elab.intern_sym(&sub.port);
-        let local = elab.alloc_local(
-            val_ty,
-            LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
-            crate::locals::NO_HIR_LOCAL,
-            OptSymId::some(port_sym),
-        );
-        let _ = elab
-            .body
-            .emit_let(local, val_e, TypeRef::from_closed(TermId::VOID), range);
+        let local = if let body_ir::ExprView::Local(existing_loc) = elab.body.expr_view(val_e) {
+            existing_loc
+        } else {
+            let loc = elab.alloc_local(
+                val_ty,
+                LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+                crate::locals::NO_HIR_LOCAL,
+                OptSymId::some(port_sym),
+            );
+            let let_e = elab
+                .body
+                .emit_let(loc, val_e, TypeRef::from_closed(TermId::VOID), range);
+            preamble_stmts.push(let_e);
+            loc
+        };
         port_bindings.push(PortBinding {
             port: port_sym,
             local,
         });
     }
 
-    // If splicing a local whose `LocalExtra` holds a concrete `CodeHandleId`, splice directly!
-    if let body_ir::ExprView::Local(local_idx) = elab.body.expr_view(code_ir) {
-        if let Some(handle) = elab.locals.extra(local_idx).and_then(|ex| ex.code_handle) {
+    // If `code_ir` resolves to a concrete CMTT `CodeHandleId` (from a local binding, `const`,
+    // `comptime { ... }` block, or inline quote) and we are not inside an unreduced symbolic
+    // `inline if`/`inline for` template fallback, splice its `BodyFragment` hygienically right now!
+    if !elab.in_symbolic_inline_fallback {
+        if let Some(handle) = resolve_expr_code_handle(elab, code_ir) {
             if let Ok(frag) = elab.code_store.get_expr(handle).cloned() {
-                match splice_body_fragment(&mut elab.body, &frag, &port_bindings, range) {
+                let mut effective_bindings: SmallVec<[PortBinding; 8]> =
+                    port_bindings.iter().copied().collect();
+                for port in frag.ports.iter() {
+                    if port.name == fcu::SymId(0)
+                        || effective_bindings.iter().any(|b| b.port == port.name)
+                    {
+                        continue;
+                    }
+                    let def_ok = port.default_caller_local.to_option().is_some_and(|dl| {
+                        elab.locals
+                            .get(dl)
+                            .is_some_and(|s| s.name == OptSymId::some(port.name))
+                    });
+                    if !def_ok {
+                        if let Some(cur_loc) = elab.locals.lookup_name(port.name) {
+                            effective_bindings.push(PortBinding {
+                                port: port.name,
+                                local: cur_loc,
+                            });
+                        }
+                    }
+                }
+                match splice_body_fragment(&mut elab.body, &frag, &effective_bindings, range) {
                     Ok(spliced_root) => {
+                        // Keep `elab.locals.slots` synchronized with any fresh hygienic locals pushed
+                        // onto `elab.body` by `splice_fragment`.
+                        while elab.locals.slots.len() < elab.body.local_count() {
+                            let idx = elab.locals.slots.len();
+                            let meta_ty = frag
+                                .ir
+                                .locals
+                                .iter()
+                                .find(|_| false)
+                                .map_or(TypeRef::from_closed(TermId::ANY_TYPE), |m| m.ty);
+                            let _ = idx;
+                            elab.locals.push_slot(crate::locals::LocalSlot::new(
+                                meta_ty,
+                                LocalSlotFlags::SYNTHETIC,
+                                crate::locals::NO_HIR_LOCAL,
+                                OptSymId::NONE,
+                            ));
+                        }
                         let res_ty = frag.result_ty;
-                        return Ok((spliced_root, res_ty));
+                        let final_e = if preamble_stmts.is_empty() {
+                            spliced_root
+                        } else {
+                            elab.body
+                                .emit_block(&preamble_stmts, spliced_root, res_ty, range)
+                        };
+                        return Ok((final_e, res_ty));
                     }
                     Err(vm_err) => {
                         let diag = elab.emit_error(
@@ -271,7 +395,13 @@ pub fn elaborate_code_splice(
     let spliced = elab
         .body
         .emit_splice_expr(code_ir, &port_bindings, result_ty, range);
-    Ok((spliced, result_ty))
+    let final_e = if preamble_stmts.is_empty() {
+        spliced
+    } else {
+        elab.body
+            .emit_block(&preamble_stmts, spliced, result_ty, range)
+    };
+    Ok((final_e, result_ty))
 }
 
 /// Elaborate `AnalUnit::{CodeGenerator, PatternGenerator, DataConsumer}(decl)` and publish

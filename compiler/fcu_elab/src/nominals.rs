@@ -225,6 +225,55 @@ pub fn elaborate_nominal_header(
 
     pt.fcu.decls.nominals.publish(decl.0, header);
 
+    // Evaluate definition-level and member-level Flurry attributes (`^serialization.attrs.*`, etc.)
+    // into `meta.Object` (`ValRecord`) snapshots on `ComptimeServices` so `T'attribute`,
+    // `struct_field_attributes(T)`, and `enum_variant_attributes(T)` fold accurately at comptime!
+    if let Some(attrs) = file.item_attrs.get(&item_idx) {
+        if !attrs.is_empty() {
+            let obj = eval_attr_list_to_object(exec, pt, &file, attrs, &scope);
+            exec.comptime_services.register_decl_attr_object(decl, obj);
+        }
+    }
+    match &item.kind {
+        OwnedItemKind::Struct(s) => {
+            let mut objs = Vec::with_capacity(s.fields.len());
+            let mut any_nonempty = false;
+            for f in &s.fields {
+                if let Some(attrs) = file.member_attrs.get(&(item.owner_raw, f.local_id)) {
+                    if !attrs.is_empty() {
+                        any_nonempty = true;
+                        objs.push(eval_attr_list_to_object(exec, pt, &file, attrs, &scope));
+                        continue;
+                    }
+                }
+                objs.push(pt.fcu.pool.intern_term(pt.tid, &TermKey::ValRecord(&[])));
+            }
+            if any_nonempty || !objs.is_empty() {
+                exec.comptime_services
+                    .register_member_attr_objects(decl, objs);
+            }
+        }
+        OwnedItemKind::Enum(e) => {
+            let mut objs = Vec::with_capacity(e.variants.len());
+            let mut any_nonempty = false;
+            for v in &e.variants {
+                if let Some(attrs) = file.member_attrs.get(&(item.owner_raw, v.local_id)) {
+                    if !attrs.is_empty() {
+                        any_nonempty = true;
+                        objs.push(eval_attr_list_to_object(exec, pt, &file, attrs, &scope));
+                        continue;
+                    }
+                }
+                objs.push(pt.fcu.pool.intern_term(pt.tid, &TermKey::ValRecord(&[])));
+            }
+            if any_nonempty || !objs.is_empty() {
+                exec.comptime_services
+                    .register_member_attr_objects(decl, objs);
+            }
+        }
+        _ => {}
+    }
+
     // Record `NominalHeader` fingerprint in `DepGraph` for Early Cutoff.
     let fp = fingerprint_nominal_header(&pt.fcu.pool, &header);
     pt.fcu
@@ -507,6 +556,85 @@ impl LayoutWorld for FcuLayoutWorld<'_, '_, '_> {
         }
         Ok(FieldLookup::NotFound)
     }
+}
+
+fn eval_attr_list_to_object(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &crate::hir_repr::OwnedFileHir,
+    attrs: &[crate::hir_repr::OwnedAttr],
+    scope: &TypeEvalScope,
+) -> TermId {
+    use crate::hir_repr::{OwnedArg, OwnedExprKind, OwnedObjectEntry};
+    let mut merged: Vec<(SymId, TermId)> = Vec::new();
+    for attr in attrs {
+        let val_term = match &file.expr(attr.value).kind {
+            OwnedExprKind::Object(entries) => {
+                let mut rec: Vec<(SymId, TermId)> = Vec::new();
+                for ent in entries {
+                    if let OwnedObjectEntry::Property(k, ve, _) = ent {
+                        let ksym = pt.fcu.pool.intern_sym(pt.tid, k);
+                        if let Ok(v) = eval_type_expr(exec, pt, file, *ve, scope) {
+                            rec.push((ksym, v));
+                        }
+                    }
+                }
+                Some(pt.fcu.pool.intern_term(pt.tid, &TermKey::ValRecord(&rec)))
+            }
+            OwnedExprKind::Application(callee, args) => {
+                let callee_decl = crate::sigs::resolve_expr_to_decl(pt, file, *callee);
+                callee_decl.and_then(|fn_decl| {
+                    let mut vm_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        let ae = match a {
+                            OwnedArg::Positional(e)
+                            | OwnedArg::Named(_, e)
+                            | OwnedArg::Implicit(e)
+                            | OwnedArg::Expand(e)
+                            | OwnedArg::PostLambda(e) => *e,
+                        };
+                        let v = eval_type_expr(exec, pt, file, ae, scope).ok()?;
+                        vm_args.push(comptime_vm::VmVal::term(v));
+                    }
+                    let active_unit = pt.active_unit;
+                    let mut staged = comptime_vm::StagedSynthDefs::new(
+                        active_unit,
+                        file.pkg,
+                        file.file_id,
+                        file.module,
+                    );
+                    let mut diags = Vec::new();
+                    let mut host = comptime_vm::FcuComptimeHost::with_services(
+                        pt,
+                        exec,
+                        &exec.comptime_services,
+                    );
+                    let mut vm = comptime_vm::ComptimeVm::new(
+                        &mut host,
+                        active_unit,
+                        comptime_vm::VmBudget::default(),
+                        &mut staged,
+                        &mut diags,
+                    );
+                    vm.call_decl(fn_decl, &vm_args).ok()
+                })
+            }
+            _ => crate::sigs::resolve_expr_to_decl(pt, file, attr.value)
+                .and_then(|d| pt.ensure_const_val(d, exec).ok().map(|cv| cv.val)),
+        };
+        if let Some(vt) = val_term {
+            let rec_term = match pt.fcu.pool.view(vt) {
+                TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
+                _ => vt,
+            };
+            if let TermData::ValRecord(entries) = pt.fcu.pool.view(rec_term) {
+                merged.extend(entries);
+            }
+        }
+    }
+    pt.fcu
+        .pool
+        .intern_term(pt.tid, &TermKey::ValRecord(&merged))
 }
 
 fn parse_layout_attrs(file: &crate::hir_repr::OwnedFileHir, item_idx: u32) -> (PackedMode, u32) {

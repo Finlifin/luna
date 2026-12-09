@@ -54,6 +54,7 @@ pub struct FcuElabExecutor {
     pub check_mode: bool,
     pub comptime_services: ComptimeServices,
     decoded_files: RwLock<FxHashMap<FileId, Arc<OwnedFileHir>>>,
+    flimg_pkg_files: RwLock<FxHashMap<PackageId, Arc<FxHashMap<DeclId, Arc<OwnedFileHir>>>>>,
     open_instance_bodies: RwLock<FxHashMap<OpenInstanceId, BodyIrHandle>>,
 }
 
@@ -69,6 +70,7 @@ impl FcuElabExecutor {
             check_mode,
             comptime_services: ComptimeServices::new(),
             decoded_files: RwLock::new(FxHashMap::default()),
+            flimg_pkg_files: RwLock::new(FxHashMap::default()),
             open_instance_bodies: RwLock::new(FxHashMap::default()),
         }
     }
@@ -124,12 +126,44 @@ impl FcuElabExecutor {
         Some(Arc::clone(entry))
     }
 
-    /// Load the `(OwnedFileHir, OwnedItem)` pair for `decl` in O(1) after per-file decode.
+    /// Load the `(OwnedFileHir, OwnedItem)` pair for `decl` in O(1) after per-file decode,
+    /// transparently demand-paging embedded `OwnedFileHir`s from mounted `.flimg` images carrying
+    /// `FLIMG_FLAG_HAS_BODIES` when needed for downstream `build`/`test` monomorphization!
     pub fn load_decl_hir(&self, fcu: &Fcu, decl: DeclId) -> Option<(Arc<OwnedFileHir>, OwnedItem)> {
         let meta = fcu.decls.meta(decl)?;
-        let file = self.load_file_hir(fcu, meta.file)?;
-        let item = file.item_for_decl(decl)?.clone();
-        Some((file, item))
+        if let Some(file) = self.load_file_hir(fcu, meta.file) {
+            let item = file.item_for_decl(decl)?.clone();
+            return Some((file, item));
+        }
+        // Demand-page from mounted `.flimg` if this declaration lives in a body-bearing `.flimg`!
+        let file_hir = fcu.hir.file(meta.file)?;
+        if let FileHirBacking::MappedFlimg { flimg, .. } = &file_hir.backing {
+            let pkg_map = {
+                let r = self
+                    .flimg_pkg_files
+                    .read()
+                    .expect("flimg_pkg_files lock poisoned");
+                r.get(&meta.pkg).cloned()
+            };
+            let pkg_map = match pkg_map {
+                Some(m) => m,
+                None => {
+                    let loaded = crate::flimg_codec::load_package_hir_files_from_flimg(
+                        fcu, meta.pkg, flimg, meta.file,
+                    )?;
+                    let arc = Arc::new(loaded);
+                    let mut w = self
+                        .flimg_pkg_files
+                        .write()
+                        .expect("flimg_pkg_files lock poisoned");
+                    Arc::clone(w.entry(meta.pkg).or_insert_with(|| Arc::clone(&arc)))
+                }
+            };
+            let file = pkg_map.get(&decl)?.clone();
+            let item = file.item_for_decl(decl)?.clone();
+            return Some((file, item));
+        }
+        None
     }
 
     /// Clear cached decoded file HIR after an incremental edit replaces `file_id`.
@@ -169,8 +203,18 @@ impl FcuElabExecutor {
         };
         match res {
             Ok(term) => {
-                let _ = staged.commit_to_fcu(pt.fcu, pt.tid);
-                Ok(term)
+                let commit = staged.commit_to_fcu(pt.fcu, pt.tid);
+                let committed_term = if commit.staged_to_committed.is_empty() {
+                    term
+                } else {
+                    remap_staged_decls_in_term(
+                        &pt.fcu.pool,
+                        pt.tid,
+                        term,
+                        &commit.staged_to_committed,
+                    )
+                };
+                Ok(committed_term)
             }
             Err(vm_err) => {
                 let diag = pt.fcu.diags.emit(
@@ -299,9 +343,42 @@ impl FcuElabExecutor {
         let scope = TypeEvalScope::new();
         let declared_ty = eval_type_expr(self, pt, &file, *ty, &scope)?;
 
-        // Fast path for builtin concentrated bindings (`const Tuple = .Tuple'builtin`).
+        // Fast path for builtin concentrated bindings (`const Tuple = .Tuple'builtin`, `const target = .build_target'builtin`).
         if let crate::hir_repr::OwnedExprKind::Builtin(bname) = &file.expr(*init).kind {
-            let val = if let Some(prim) = crate::ingest::builtin_name_to_primitive(bname) {
+            let val = if bname == "build_target" {
+                let arch_sym = pt.fcu.pool.intern_sym(pt.tid, std::env::consts::ARCH);
+                let os_sym = pt.fcu.pool.intern_sym(pt.tid, std::env::consts::OS);
+                let arch_t = pt
+                    .fcu
+                    .pool
+                    .intern_term(pt.tid, &TermKey::ValSymbol(arch_sym));
+                let os_t = pt.fcu.pool.intern_term(pt.tid, &TermKey::ValSymbol(os_sym));
+                let bits_t = pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::ValIntI32(pt.fcu.target_pointer_bits as i32),
+                );
+                let entries_obj = pt.fcu.pool.intern_term(pt.tid, &TermKey::ValRecord(&[]));
+                let feats_t = pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::ValNominal {
+                        ty: TermId::ANY_TYPE,
+                        variant: None,
+                        fields: &[entries_obj],
+                    },
+                );
+                pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::ValNominal {
+                        ty: declared_ty,
+                        variant: None,
+                        fields: &[arch_t, os_t, bits_t, feats_t],
+                    },
+                )
+            } else if bname == "Any" {
+                TermId::ANY_TYPE
+            } else if bname == "Type" {
+                TermId::TYPE
+            } else if let Some(prim) = crate::ingest::builtin_name_to_primitive(bname) {
                 pt.fcu.pool.intern_term(pt.tid, &TermKey::Primitive(prim))
             } else {
                 let bsym = pt.fcu.pool.intern_sym(pt.tid, bname);
@@ -427,7 +504,17 @@ impl FcuElabExecutor {
             }
         };
 
-        let _ = staged_synth.commit_to_fcu(pt.fcu, pt.tid);
+        let commit = staged_synth.commit_to_fcu(pt.fcu, pt.tid);
+        let frozen_val = if commit.staged_to_committed.is_empty() {
+            frozen_val
+        } else {
+            remap_staged_decls_in_term(
+                &pt.fcu.pool,
+                pt.tid,
+                frozen_val,
+                &commit.staged_to_committed,
+            )
+        };
         let cv = ConstValData {
             ty: declared_ty,
             val: frozen_val,
@@ -683,13 +770,35 @@ impl FcuElabExecutor {
             })
             .unwrap_or(&[]);
 
-        let total_clauses = parent_clauses.len() + fn_sig.clause_params.len();
+        let parent_is_deriver = parent_item
+            .is_some_and(|pi| matches!(pi.kind, OwnedItemKind::Deriver { .. }))
+            || meta
+                .and_then(|m| m.parent.get())
+                .and_then(|p| elab.pt.fcu.decls.meta(p))
+                .is_some_and(|pm| pm.kind == fcu::DeclKind::CodeGenerator);
+        let self_offset = usize::from(parent_is_deriver);
+        let total_clauses = self_offset + parent_clauses.len() + fn_sig.clause_params.len();
         let mut rigid_terms = Vec::with_capacity(total_clauses);
-        for (idx, cp) in parent_clauses
+        if parent_is_deriver {
+            let parent_decl = meta.and_then(|m| m.parent.get()).unwrap_or(decl);
+            let self_rigid = elab.pool().intern_term(
+                elab.tid(),
+                &TermKey::Rigid {
+                    decl: parent_decl,
+                    sort: fcu::Sort::Type,
+                },
+            );
+            let self_sym = elab.intern_sym("Self");
+            elab.clause_scope
+                .push((self_sym, None, self_rigid, TermId::TYPE));
+            rigid_terms.push(self_rigid);
+        }
+        for (raw_idx, cp) in parent_clauses
             .iter()
             .chain(fn_sig.clause_params.iter())
             .enumerate()
         {
+            let idx = self_offset + raw_idx;
             let pd = type_param_decls
                 .get(idx)
                 .copied()
@@ -710,6 +819,27 @@ impl FcuElabExecutor {
         // instantiating `Bound(1, i)` clause vars (inside the opened `Function` binder) to their
         // definition-side `Rigid` terms.
         let owned_body = file.body(body_id);
+        // For free `comptime fn`s whose inputs are clause parameters (e.g. `pub comptime fn SoaTuple() -> Type where ...Ts: meta.List<Type>`),
+        // expose each clause parameter as a `BodyIr` `Param` local so `ComptimeVm` binds call arguments directly.
+        if phase == FunctionPhase::Comptime
+            && parent_clauses.is_empty()
+            && owned_body.params.is_empty()
+            && !fn_sig.clause_params.is_empty()
+        {
+            for (idx, cp) in fn_sig.clause_params.iter().enumerate() {
+                let pd = type_param_decls
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(fcu_tyres::ParamDecl::ty());
+                let sym = elab.intern_sym(&cp.name);
+                let _ = elab.alloc_param(
+                    TypeRef::from_closed(pd.domain),
+                    true,
+                    cp.local_id,
+                    OptSymId::some(sym),
+                );
+            }
+        }
         for (idx, bp) in owned_body.params.iter().enumerate() {
             let raw_pty = param_tys.get(idx).copied().unwrap_or(TermId::ANY_TYPE);
             let pty = if rigid_terms.is_empty() {
@@ -718,9 +848,10 @@ impl FcuElabExecutor {
                 semantic_pool::subst_term(elab.pool(), elab.tid(), raw_pty, 1, &rigid_terms)
             };
             let name_sym = elab.intern_sym(&bp.name);
+            let is_ct_param = fn_sig.params.get(idx).is_some_and(|fp| fp.ty.is_comptime());
             let _ = elab.alloc_param(
                 TypeRef::from_closed(pty),
-                false,
+                is_ct_param,
                 bp.local_id,
                 OptSymId::some(name_sym),
             );
@@ -750,12 +881,17 @@ impl FcuElabExecutor {
                         })
                         .unwrap_or(TermId::ANY_TYPE);
                     let name_sym = elab.intern_sym(&dp.name);
+                    let hir_id = if elab.locals.lookup_hir(dp.local_id).is_none() {
+                        dp.local_id
+                    } else {
+                        crate::locals::NO_HIR_LOCAL
+                    };
                     let _ = elab.alloc_local(
                         TypeRef::from_closed(dty),
                         crate::locals::LocalSlotFlags::IMMUTABLE
                             | crate::locals::LocalSlotFlags::COMPTIME
                             | crate::locals::LocalSlotFlags::ENV_PARAM,
-                        dp.local_id,
+                        hir_id,
                         OptSymId::some(name_sym),
                     );
                 }
@@ -927,6 +1063,584 @@ impl FcuElabExecutor {
         elab.pt.fcu.decls.bodies.set(decl.0, handle);
         Ok(handle.0)
     }
+
+    /// Elaborate a concrete monomorphic specialization of `decl` with concrete `type_args`
+    /// (`[clause_args..., comptime_value_args...]`) and `is_default_allocator` env hint directly
+    /// from `decl`'s `OwnedFileHir` (in-memory or demand-paged from `.flimg`) into a concrete
+    /// `BodyIr` with zero `Rigid` parameters and full `inline if` / `inline when` / `inline for` /
+    /// `comptime` evaluation!
+    pub fn elaborate_specialized_fn_body(
+        &self,
+        pt: &mut PerThread<'_>,
+        decl: DeclId,
+        type_args: &[TermId],
+        is_default_allocator: bool,
+    ) -> ElabResult<Option<Arc<BodyIr>>> {
+        let sig_data = *pt.ensure_decl_sig(decl, self)?;
+        let meta = pt.fcu.decls.meta(decl).copied();
+
+        let Some((file, item)) = self.load_decl_hir(pt.fcu, decl) else {
+            return Ok(None);
+        };
+        let (fn_sig, body_id) = match &item.kind {
+            OwnedItemKind::Fn(s, b) | OwnedItemKind::Case(s, b) => (s, *b),
+            OwnedItemKind::FnDeclaration(_) => return Ok(None),
+            _ => return Ok(None),
+        };
+        if body_id.is_none() {
+            return Ok(None);
+        }
+
+        let phase = if fn_sig.modifiers.is_normal_form_head {
+            FunctionPhase::NormalForm
+        } else if fn_sig.modifiers.is_comptime {
+            FunctionPhase::Comptime
+        } else {
+            FunctionPhase::Runtime
+        };
+        let safety = if fn_sig.modifiers.is_unsafe {
+            SafetyLevel::Unsafe
+        } else if fn_sig.modifiers.is_spec {
+            SafetyLevel::Spec
+        } else if fn_sig.modifiers.is_verified {
+            SafetyLevel::Verified
+        } else {
+            SafetyLevel::Safe
+        };
+        let boundary = meta.map_or(ContractBoundary::Private, |m| match m.boundary {
+            fcu::ContractBoundary::Private => ContractBoundary::Private,
+            fcu::ContractBoundary::Public => ContractBoundary::Public,
+            fcu::ContractBoundary::CaseDef => ContractBoundary::CaseDef,
+            fcu::ContractBoundary::TraitMethod => ContractBoundary::TraitMethod,
+        });
+
+        let type_param_decls = decode_param_decls(&pt.fcu.pool, sig_data.type_params);
+        let (param_tys, ret_ty) = unpack_fn_sig_types(&pt.fcu.pool, sig_data.sig);
+
+        let unit = AnalUnit::fn_body(decl);
+        let inf_bump = semantic_pool::BumpArena::new();
+        let mut elab = UnitElab::new(
+            pt,
+            &inf_bump,
+            unit,
+            decl,
+            file.pkg,
+            file.file_id,
+            file.module,
+            phase,
+            safety,
+            boundary,
+            UnitElab::to_range(item.span),
+        );
+
+        if fn_sig.modifiers.is_pure {
+            elab.body.header.flags |= BodyFlags::PURE;
+        }
+        if fn_sig.modifiers.is_inline {
+            elab.body.header.flags |= BodyFlags::INLINE | BodyFlags::TRANSPARENT_BODY;
+        }
+        if meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_TRANSPARENT)) {
+            elab.body.header.flags |= BodyFlags::TRANSPARENT_BODY;
+        }
+
+        let parent_item = meta
+            .and_then(|m| m.parent.get())
+            .and_then(|p| file.decl_to_item.get(&p))
+            .map(|&pidx| &file.items[pidx as usize]);
+        let parent_clauses: &[crate::hir_repr::OwnedClauseParam] = parent_item
+            .map(|pi| match &pi.kind {
+                OwnedItemKind::Impl(imp) => imp.clause_params.as_slice(),
+                OwnedItemKind::Trait(tr) => tr.clause_params.as_slice(),
+                OwnedItemKind::Deriver { clause_params, .. } => clause_params.as_slice(),
+                _ => &[],
+            })
+            .unwrap_or(&[]);
+
+        let parent_is_deriver = parent_item
+            .is_some_and(|pi| matches!(pi.kind, OwnedItemKind::Deriver { .. }))
+            || meta
+                .and_then(|m| m.parent.get())
+                .and_then(|p| elab.pt.fcu.decls.meta(p))
+                .is_some_and(|pm| pm.kind == fcu::DeclKind::CodeGenerator);
+        let parent_is_trait = parent_item
+            .is_some_and(|pi| matches!(pi.kind, OwnedItemKind::Trait(_)))
+            || meta
+                .and_then(|m| m.parent.get())
+                .and_then(|p| elab.pt.fcu.decls.meta(p))
+                .is_some_and(|pm| pm.kind == fcu::DeclKind::Trait);
+        let trait_has_prepended_self =
+            parent_is_trait && type_args.len() > parent_clauses.len() + fn_sig.clause_params.len();
+        let self_offset = usize::from(parent_is_deriver);
+        let type_arg_offset = usize::from(parent_is_deriver || trait_has_prepended_self);
+        let total_clauses = self_offset + parent_clauses.len() + fn_sig.clause_params.len();
+        let mut concrete_clauses = Vec::with_capacity(total_clauses);
+        let mut runtime_env_holes: Vec<(u32, fcu::SymId, u32, TermId, bool)> = Vec::new();
+        let mut own_env_clause_indices: Vec<u32> = Vec::new();
+        let mut hole_counter = 0u32;
+        let mut trait_self_rigid_subst: Option<(DeclId, TermId)> = None;
+
+        if parent_is_deriver || trait_has_prepended_self {
+            let parent_decl = meta.and_then(|m| m.parent.get()).unwrap_or(decl);
+            let self_term = type_args
+                .first()
+                .copied()
+                .filter(|&t| t != TermId::ANY_TYPE)
+                .unwrap_or_else(|| {
+                    elab.pool().intern_term(
+                        elab.tid(),
+                        &TermKey::Rigid {
+                            decl: parent_decl,
+                            sort: fcu::Sort::Type,
+                        },
+                    )
+                });
+            let self_sym = elab.intern_sym("Self");
+            elab.clause_scope
+                .push((self_sym, None, self_term, TermId::TYPE));
+            if parent_is_deriver {
+                concrete_clauses.push(self_term);
+            } else if let Ok(tr) = elab.pt.ensure_trait_header(parent_decl, self) {
+                if let TermData::Rigid {
+                    decl: self_rigid_decl,
+                    ..
+                } = elab.pool().view(tr.self_param)
+                {
+                    trait_self_rigid_subst = Some((self_rigid_decl, self_term));
+                }
+            }
+            // If `Self` on a derived or trait default method carries non-default runtime
+            // `quote` holes (e.g. `BorrowedOrder<ArenaAllocator, Hole(0)>.deserialize<.A = JsonCursorAlloc, .allocator = cursor.ref>`),
+            // prepend `Self`'s carried `ENV_PARAM`(s) BEFORE the method's own `quote` params so
+            // `[self_env, method_env]` matches `exprs.rs` call-site prepending!
+            let mut self_carried: Vec<(u32, TermId)> = Vec::new();
+            collect_carried_runtime_holes(elab.pt.fcu, elab.tid(), self_term, &mut self_carried, 0);
+            for (_, carrier) in self_carried {
+                let sym = elab.intern_sym("__self_carried_env");
+                runtime_env_holes.push((
+                    hole_counter,
+                    sym,
+                    crate::locals::NO_HIR_LOCAL,
+                    carrier,
+                    false,
+                ));
+                hole_counter += 1;
+            }
+        }
+
+        for (raw_idx, cp) in parent_clauses
+            .iter()
+            .chain(fn_sig.clause_params.iter())
+            .enumerate()
+        {
+            let idx = self_offset + raw_idx;
+            let arg_idx = type_arg_offset + raw_idx;
+            let pd = type_param_decls
+                .get(idx)
+                .copied()
+                .unwrap_or(fcu_tyres::ParamDecl::ty());
+            let supplied = type_args
+                .get(arg_idx)
+                .copied()
+                .filter(|&t| t != TermId::ANY_TYPE);
+            let mut bound_term = if let Some(t) = supplied {
+                t
+            } else if pd.default_val != TermId::ANY_TYPE {
+                semantic_pool::subst_term(
+                    elab.pool(),
+                    elab.tid(),
+                    pd.default_val,
+                    0,
+                    &concrete_clauses,
+                )
+            } else if pd.sort == fcu::Sort::Runtime {
+                let gid = elab
+                    .pt
+                    .fcu
+                    .runtime_origins
+                    .get_or_intern(GlobalRuntimeOrigin::DefaultAllocator);
+                elab.pool()
+                    .intern_term(elab.tid(), &TermKey::RuntimeGlobal(gid))
+            } else {
+                elab.pool().intern_term(
+                    elab.tid(),
+                    &TermKey::Rigid {
+                        decl: DeclId(decl.0.wrapping_mul(1024).wrapping_add(idx as u32 + 1)),
+                        sort: pd.sort,
+                    },
+                )
+            };
+            let inst_dom = if concrete_clauses.is_empty() {
+                pd.domain
+            } else {
+                semantic_pool::subst_term(elab.pool(), elab.tid(), pd.domain, 0, &concrete_clauses)
+            };
+            let sym = elab.intern_sym(&cp.name);
+
+            if pd.sort == fcu::Sort::Runtime || cp.is_quote {
+                let is_def = is_default_allocator
+                    || crate::open_fn::is_default_allocator_term(elab.pt.fcu, bound_term);
+                let raw_carrier = match elab.pool().view(inst_dom) {
+                    TermData::Lift(inner) => inner,
+                    _ => inst_dom,
+                };
+                // `quote allocator: lift Type.vars.Any` (wildcard runtime identity domain like
+                // `std.mem.deliver_alloc`) carries an opaque runtime pointer `*u8` in LLVM!
+                let carrier = if raw_carrier == TermId::ANY_TYPE
+                    || matches!(
+                        elab.pool().view(raw_carrier),
+                        TermData::FieldType { .. } | TermData::AssociatedType { .. }
+                    ) {
+                    TermId::TY_PTR_U8
+                } else {
+                    raw_carrier
+                };
+                if !is_def {
+                    let phys_hole_id = hole_counter;
+                    hole_counter += 1;
+                    // Re-index this physical `quote` parameter's `Hole` to its dense local
+                    // `env_param` slot (`phys_hole_id`) so methods on runtime-dependent `Self`
+                    // types (e.g. `BorrowedOrder<A, Hole(0)>.deserialize<B, Hole(1)>`) keep
+                    // `Self`'s carried env (`Hole(0)`) distinct from the method's own `quote`
+                    // param (`Hole(1)`)!
+                    if matches!(
+                        elab.pool().view(bound_term),
+                        TermData::Hole {
+                            sort: fcu::Sort::Runtime,
+                            ..
+                        }
+                    ) {
+                        bound_term = elab.pool().intern_term(
+                            elab.tid(),
+                            &TermKey::Hole {
+                                index: phys_hole_id as u16,
+                                sort: fcu::Sort::Runtime,
+                            },
+                        );
+                    }
+                    own_env_clause_indices.push(concrete_clauses.len() as u32);
+                    runtime_env_holes.push((phys_hole_id, sym, cp.local_id, carrier, false));
+                } else {
+                    runtime_env_holes.push((hole_counter, sym, cp.local_id, carrier, true));
+                }
+            }
+            elab.clause_scope
+                .push((sym, cp.def_id, bound_term, inst_dom));
+            concrete_clauses.push(bound_term);
+        }
+
+        // If `concrete_clauses` carries a nominal type containing a non-default runtime `Hole`
+        // (e.g. `from_json_str<BorrowedOrder<ArenaAllocator, Hole(0, Runtime)>>` or
+        // `UserRecord<ArenaAllocator, Hole(0, Runtime)>.as(Deserialize<.json>).deserialize(...)`),
+        // synthesize a hidden physical `ENV_PARAM` slot so the live runtime allocator pointer
+        // flows seamlessly down to nested methods (`decode_json_raw` -> `Vec.with_capacity` -> `allocate`)!
+        for (ci, &ct) in concrete_clauses.iter().enumerate() {
+            if crate::exprs::term_contains_hole(elab.pool(), ct, 0)
+                && !own_env_clause_indices.contains(&(ci as u32))
+            {
+                own_env_clause_indices.push(ci as u32);
+            }
+        }
+        if !runtime_env_holes.iter().any(|(_, _, _, _, is_def)| !is_def) {
+            let mut carried: Vec<(u32, TermId)> = Vec::new();
+            for &ct in &concrete_clauses {
+                collect_carried_runtime_holes(elab.pt.fcu, elab.tid(), ct, &mut carried, 0);
+            }
+            for (hid, carrier) in carried {
+                let sym = elab.intern_sym("__carried_env");
+                runtime_env_holes.push((hid, sym, crate::locals::NO_HIR_LOCAL, carrier, false));
+            }
+        }
+
+        // Allocate ordinary parameters (substituting concrete_clauses + any dependent comptime args).
+        let owned_body = file.body(body_id);
+        let mut ret_env_atoms: Vec<semantic_pool::RuntimeAtom> = Vec::new();
+        {
+            let mut next_env_idx = owned_body.params.len() as u32;
+            for (_, _, _, _, is_def) in &runtime_env_holes {
+                if !is_def {
+                    ret_env_atoms.push(semantic_pool::RuntimeAtom::local(decl.0, next_env_idx));
+                    next_env_idx += 1;
+                }
+            }
+        }
+        let fn_env = if ret_env_atoms.is_empty() {
+            fcu::RuntimeEnvId::EMPTY
+        } else {
+            elab.intern_runtime_env(&ret_env_atoms)
+        };
+        let mut dep_param_vals: Vec<TermId> = vec![TermId::ANY_TYPE; owned_body.params.len()];
+        let mut comptime_arg_cursor =
+            type_arg_offset + parent_clauses.len() + fn_sig.clause_params.len();
+        for (idx, bp) in owned_body.params.iter().enumerate() {
+            let is_ct_param = fn_sig.params.get(idx).is_some_and(|fp| fp.ty.is_comptime());
+            let is_variadic_param = fn_sig.params.get(idx).is_some_and(|fp| {
+                matches!(fp.ty.kind, crate::hir_repr::OwnedTyParamKind::Variadic(..))
+            });
+            let raw_pty = param_tys.get(idx).copied().unwrap_or(TermId::ANY_TYPE);
+            let mut pty = if concrete_clauses.is_empty() {
+                raw_pty
+            } else {
+                semantic_pool::subst_term(elab.pool(), elab.tid(), raw_pty, 1, &concrete_clauses)
+            };
+            if let Some((rigid_d, self_t)) = trait_self_rigid_subst {
+                pty = semantic_pool::subst_rigids(elab.pool(), elab.tid(), pty, &mut |d, _| {
+                    if d == rigid_d { Some(self_t) } else { None }
+                });
+            }
+            if dep_param_vals.iter().any(|&v| v != TermId::ANY_TYPE) {
+                pty = semantic_pool::subst_term(elab.pool(), elab.tid(), pty, 0, &dep_param_vals);
+            }
+            pty = crate::sigs::normalize_deferred_error_result(self, elab.pt, pty);
+            if !is_ct_param
+                && (is_variadic_param
+                    || pty == TermId::ANY_TYPE
+                    || matches!(elab.pool().view(pty), TermData::ComptimeCall { .. }))
+            {
+                if let Some(&concrete_arg_ty) = type_args.get(comptime_arg_cursor) {
+                    comptime_arg_cursor += 1;
+                    if concrete_arg_ty != TermId::ANY_TYPE {
+                        pty = concrete_arg_ty;
+                    }
+                }
+            }
+            let name_sym = elab.intern_sym(&bp.name);
+            let param_env = if fn_env != fcu::RuntimeEnvId::EMPTY
+                && term_mentions_clause_indices(elab.pool(), raw_pty, 1, &own_env_clause_indices, 0)
+                && crate::exprs::term_contains_hole(elab.pool(), pty, 0)
+            {
+                fn_env
+            } else {
+                fcu::RuntimeEnvId::EMPTY
+            };
+            let loc = elab.alloc_param(
+                TypeRef::new(pty, param_env),
+                is_ct_param,
+                bp.local_id,
+                OptSymId::some(name_sym),
+            );
+            if is_ct_param {
+                if let Some(&ct_val) = type_args.get(comptime_arg_cursor) {
+                    comptime_arg_cursor += 1;
+                    dep_param_vals[idx] = ct_val;
+                    elab.locals.extra_mut(loc).comptime_const_val = Some(ct_val);
+                    // Also bind in clause_scope so `ResolvedClauseParam` / comptime lookup sees it!
+                    elab.clause_scope.push((name_sym, None, ct_val, pty));
+                }
+            }
+        }
+
+        // Register physical `RuntimeEnvParam` slots for non-default `quote` parameters!
+        for (hole_id, sym, hir_local, carrier_ty, is_def) in runtime_env_holes {
+            if !is_def {
+                let env_loc = elab.body.push_env_param(
+                    decl,
+                    hole_id,
+                    TypeRef::from_closed(carrier_ty),
+                    OptSymId::some(sym),
+                );
+                let tbl_loc = elab.locals.push_slot(crate::locals::LocalSlot::new(
+                    TypeRef::from_closed(carrier_ty),
+                    crate::locals::LocalSlotFlags::IMMUTABLE
+                        | crate::locals::LocalSlotFlags::ENV_PARAM,
+                    hir_local,
+                    OptSymId::some(sym),
+                ));
+                debug_assert_eq!(env_loc, tbl_loc);
+                let atom = semantic_pool::RuntimeAtom::local(decl.0, env_loc.0);
+                elab.set_local_runtime_atom(env_loc, atom);
+            }
+        }
+
+        // Bind enclosing `derive fn` configuration parameters (e.g. `.wrap_key: ?str = null`,
+        // `.deny_unknown_fields: bool = false`, `.max_depth: usize = 64usize`), preferring explicit
+        // strategy arguments supplied on `derive Trait.use(deriver(args...)) for Self` over defaults!
+        if let Some(pi) = parent_item {
+            if let OwnedItemKind::Deriver { params, .. } = &pi.kind {
+                let mut scope = crate::sigs::TypeEvalScope::new();
+                for &(csym, cdid, term, dom) in &elab.clause_scope {
+                    let cname = elab.pool().sym_str(csym).to_string();
+                    let sort = elab.pool().sort(term);
+                    scope.params.push((cname, cdid, term, dom, sort));
+                }
+                if let Some(&(_, _, self_t, _)) = elab.clause_scope.first() {
+                    scope.self_ty = Some(self_t);
+                }
+                // Look up explicit strategy args on the `derive ... .use(deriver(...)) for Self` item!
+                let deriver_decl = pi.decl_id;
+                let mut strategy_named_vals: Vec<(String, TermId)> = Vec::new();
+                let mut strategy_pos_vals: Vec<TermId> = Vec::new();
+                if let Some(TermData::Nominal {
+                    decl: self_decl, ..
+                }) = scope.self_ty.map(|st| elab.pool().view(st))
+                {
+                    if let Some((self_file, _)) = self.load_decl_hir(elab.pt.fcu, self_decl) {
+                        for it in &self_file.items {
+                            if let OwnedItemKind::Derive {
+                                strategies,
+                                self_ty: d_self,
+                                ..
+                            } = &it.kind
+                            {
+                                let matches_self =
+                                    crate::sigs::resolve_expr_to_decl(elab.pt, &self_file, *d_self)
+                                        == Some(self_decl)
+                                        || match &self_file.expr(*d_self).kind {
+                                            crate::hir_repr::OwnedExprKind::NFApplication(h, _)
+                                            | crate::hir_repr::OwnedExprKind::Application(h, _) => {
+                                                crate::sigs::resolve_expr_to_decl(
+                                                    elab.pt, &self_file, *h,
+                                                ) == Some(self_decl)
+                                            }
+                                            _ => false,
+                                        };
+                                if !matches_self {
+                                    continue;
+                                }
+                                for st_opt in strategies {
+                                    let Some(st_e) = st_opt else { continue };
+                                    if let crate::hir_repr::OwnedExprKind::Application(cal, sargs) =
+                                        &self_file.expr(*st_e).kind
+                                    {
+                                        if crate::sigs::resolve_expr_to_decl(
+                                            elab.pt, &self_file, *cal,
+                                        ) == Some(deriver_decl)
+                                        {
+                                            let d_scope = crate::sigs::TypeEvalScope::new();
+                                            for sa in sargs {
+                                                match sa {
+                                                    crate::hir_repr::OwnedArg::Named(nm, ve) => {
+                                                        if let Ok(v) = crate::sigs::eval_type_expr(
+                                                            self, elab.pt, &self_file, *ve,
+                                                            &d_scope,
+                                                        ) {
+                                                            strategy_named_vals
+                                                                .push((nm.clone(), v));
+                                                        }
+                                                    }
+                                                    crate::hir_repr::OwnedArg::Positional(ve) => {
+                                                        if let Ok(v) = crate::sigs::eval_type_expr(
+                                                            self, elab.pt, &self_file, *ve,
+                                                            &d_scope,
+                                                        ) {
+                                                            strategy_pos_vals.push(v);
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (dpi, dp) in params.iter().enumerate() {
+                    let (dty_expr, default_expr) = match &dp.ty.kind {
+                        crate::hir_repr::OwnedTyParamKind::Positional(e)
+                        | crate::hir_repr::OwnedTyParamKind::PositionalDependencyCatched(_, e)
+                        | crate::hir_repr::OwnedTyParamKind::Variadic(_, e) => (Some(*e), None),
+                        crate::hir_repr::OwnedTyParamKind::Optional(_, e, def) => {
+                            (Some(*e), Some(*def))
+                        }
+                        _ => (None, None),
+                    };
+                    let dty = dty_expr
+                        .and_then(|e| {
+                            crate::sigs::eval_type_expr(self, elab.pt, &file, e, &scope).ok()
+                        })
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let explicit_val = strategy_named_vals
+                        .iter()
+                        .find(|(n, _)| n == &dp.name)
+                        .map(|(_, v)| *v)
+                        .or_else(|| strategy_pos_vals.get(dpi).copied());
+                    let default_val = explicit_val
+                        .map(|v| {
+                            if matches!(elab.pool().view(dty), TermData::Optional(_))
+                                && !matches!(elab.pool().view(v), TermData::ValOptional { .. })
+                            {
+                                elab.pool().intern_term(
+                                    elab.tid(),
+                                    &TermKey::ValOptional {
+                                        ty: dty,
+                                        value: Some(v),
+                                    },
+                                )
+                            } else {
+                                v
+                            }
+                        })
+                        .or_else(|| {
+                            default_expr.and_then(|de| {
+                                crate::sigs::eval_type_expr(self, elab.pt, &file, de, &scope)
+                                    .ok()
+                                    .filter(|&t| t != TermId::ANY_TYPE)
+                            })
+                        });
+                    let name_sym = elab.intern_sym(&dp.name);
+                    let hir_id = if elab.locals.lookup_hir(dp.local_id).is_none() {
+                        dp.local_id
+                    } else {
+                        crate::locals::NO_HIR_LOCAL
+                    };
+                    let loc = elab.alloc_local(
+                        TypeRef::from_closed(dty),
+                        crate::locals::LocalSlotFlags::IMMUTABLE
+                            | crate::locals::LocalSlotFlags::COMPTIME
+                            | crate::locals::LocalSlotFlags::ENV_PARAM,
+                        hir_id,
+                        OptSymId::some(name_sym),
+                    );
+                    if let Some(dv) = default_val {
+                        elab.locals.extra_mut(loc).comptime_const_val = Some(dv);
+                    }
+                }
+            }
+        }
+
+        let mut inst_ret_ty = if concrete_clauses.is_empty() {
+            ret_ty
+        } else {
+            semantic_pool::subst_term(elab.pool(), elab.tid(), ret_ty, 1, &concrete_clauses)
+        };
+        if let Some((rigid_d, self_t)) = trait_self_rigid_subst {
+            inst_ret_ty =
+                semantic_pool::subst_rigids(elab.pool(), elab.tid(), inst_ret_ty, &mut |d, _| {
+                    if d == rigid_d { Some(self_t) } else { None }
+                });
+        }
+        if dep_param_vals.iter().any(|&v| v != TermId::ANY_TYPE) {
+            inst_ret_ty =
+                semantic_pool::subst_term(elab.pool(), elab.tid(), inst_ret_ty, 0, &dep_param_vals);
+        }
+        inst_ret_ty = crate::sigs::normalize_deferred_error_result(self, elab.pt, inst_ret_ty);
+        let ret_env = if fn_env != fcu::RuntimeEnvId::EMPTY
+            && term_mentions_clause_indices(elab.pool(), ret_ty, 1, &own_env_clause_indices, 0)
+            && crate::exprs::term_contains_hole(elab.pool(), inst_ret_ty, 0)
+        {
+            fn_env
+        } else {
+            fcu::RuntimeEnvId::EMPTY
+        };
+        elab.expected_return_ty = Some(TypeRef::new(inst_ret_ty, ret_env));
+
+        let root_expr = elaborate_body_in_unit(self, &mut elab, &file, body_id)?;
+        let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
+        let body_ir = Arc::new(elab.body.finish(root_expr));
+        Ok(Some(body_ir))
+    }
+
+    /// Verify a concrete specialized `BodyIr` and return its published `FnSummaryId`.
+    pub fn verify_specialized_body(
+        &self,
+        pt: &mut PerThread<'_>,
+        decl: DeclId,
+        body: &BodyIr,
+    ) -> fcu::FnSummaryId {
+        let provider = ElabVerifyProvider { exec: self };
+        fcu_verify::verify_specialized_body_summary(pt, decl, body.as_ref(), &provider)
+    }
 }
 
 /// [`fcu_verify::VerifyBodyProvider`] wired directly to [`FcuElabExecutor`] so `FnVerify`
@@ -1084,6 +1798,219 @@ fn fingerprint_const(pool: &semantic_pool::SemanticPool, cv: ConstValData) -> u1
         d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13],
         d[14], d[15],
     ])
+}
+
+pub(crate) fn remap_staged_decls_in_term(
+    pool: &semantic_pool::SemanticPool,
+    tid: fcu::ThreadId,
+    term: TermId,
+    map: &rustc_hash::FxHashMap<DeclId, DeclId>,
+) -> TermId {
+    match pool.view(term) {
+        TermData::Nominal { decl, args } => {
+            let new_decl = map.get(&decl).copied().unwrap_or(decl);
+            let mut new_args: smallvec::SmallVec<[TermId; 8]> =
+                smallvec::SmallVec::with_capacity(args.len());
+            let mut changed = new_decl != decl;
+            for a in args {
+                let na = remap_staged_decls_in_term(pool, tid, a, map);
+                if na != a {
+                    changed = true;
+                }
+                new_args.push(na);
+            }
+            if changed {
+                pool.intern_term(
+                    tid,
+                    &TermKey::Nominal {
+                        decl: new_decl,
+                        args: &new_args,
+                    },
+                )
+            } else {
+                term
+            }
+        }
+        TermData::NormalForm { head, sort, args } => {
+            let new_head = map.get(&head).copied().unwrap_or(head);
+            let mut new_args: smallvec::SmallVec<[TermId; 8]> =
+                smallvec::SmallVec::with_capacity(args.len());
+            let mut changed = new_head != head;
+            for a in args {
+                let na = remap_staged_decls_in_term(pool, tid, a, map);
+                if na != a {
+                    changed = true;
+                }
+                new_args.push(na);
+            }
+            if changed {
+                pool.intern_term(
+                    tid,
+                    &TermKey::NormalForm {
+                        head: new_head,
+                        sort,
+                        args: &new_args,
+                    },
+                )
+            } else {
+                term
+            }
+        }
+        TermData::Pointer(inner) => {
+            let ni = remap_staged_decls_in_term(pool, tid, inner, map);
+            if ni != inner {
+                pool.intern_term(tid, &TermKey::Pointer(ni))
+            } else {
+                term
+            }
+        }
+        TermData::Optional(inner) => {
+            let ni = remap_staged_decls_in_term(pool, tid, inner, map);
+            if ni != inner {
+                pool.intern_term(tid, &TermKey::Optional(ni))
+            } else {
+                term
+            }
+        }
+        TermData::Tuple(elems) => {
+            let mut new_elems: smallvec::SmallVec<[TermId; 8]> =
+                smallvec::SmallVec::with_capacity(elems.len());
+            let mut changed = false;
+            for e in elems {
+                let ne = remap_staged_decls_in_term(pool, tid, e, map);
+                if ne != e {
+                    changed = true;
+                }
+                new_elems.push(ne);
+            }
+            if changed {
+                pool.intern_term(tid, &TermKey::Tuple(&new_elems))
+            } else {
+                term
+            }
+        }
+        _ => term,
+    }
+}
+
+fn collect_carried_runtime_holes(
+    fcu: &fcu::Fcu,
+    tid: semantic_pool::ThreadId,
+    term: TermId,
+    out: &mut Vec<(u32, TermId)>,
+    depth: usize,
+) {
+    if depth > 12 {
+        return;
+    }
+    match fcu.pool.view(term) {
+        TermData::Nominal { decl, args } => {
+            let arg_vec: smallvec::SmallVec<[TermId; 8]> = args.into_iter().collect();
+            if let Some(sig) = fcu.decls.sigs.get(decl.0) {
+                let tparams = fcu_tyres::decode_param_decls(&fcu.pool, sig.type_params);
+                for (i, pd) in tparams.iter().enumerate() {
+                    if pd.sort == fcu::Sort::Runtime {
+                        if let Some(&at) = arg_vec.get(i) {
+                            if let TermData::Hole {
+                                index,
+                                sort: fcu::Sort::Runtime,
+                            } = fcu.pool.view(at)
+                            {
+                                let dom = semantic_pool::subst_term(
+                                    &fcu.pool, tid, pd.domain, 0, &arg_vec,
+                                );
+                                let raw_carrier = match fcu.pool.view(dom) {
+                                    TermData::Lift(inner) => inner,
+                                    _ => dom,
+                                };
+                                let carrier = if raw_carrier == TermId::ANY_TYPE {
+                                    TermId::TY_PTR_U8
+                                } else {
+                                    raw_carrier
+                                };
+                                if !out.iter().any(|&(h, _)| h == index as u32) {
+                                    out.push((index as u32, carrier));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for &a in &arg_vec {
+                collect_carried_runtime_holes(fcu, tid, a, out, depth + 1);
+            }
+        }
+        TermData::Tuple(elems) => {
+            for e in elems {
+                collect_carried_runtime_holes(fcu, tid, e, out, depth + 1);
+            }
+        }
+        TermData::Optional(inner) | TermData::Pointer(inner) | TermData::Lift(inner) => {
+            collect_carried_runtime_holes(fcu, tid, inner, out, depth + 1);
+        }
+        TermData::ErrorResult { result, .. } | TermData::Computation { result, .. } => {
+            collect_carried_runtime_holes(fcu, tid, result, out, depth + 1);
+        }
+        _ => {}
+    }
+}
+
+fn term_mentions_clause_indices(
+    pool: &semantic_pool::SemanticPool,
+    term: TermId,
+    target_depth: u32,
+    indices: &[u32],
+    rec_depth: u32,
+) -> bool {
+    if term.is_preinterned() || indices.is_empty() || rec_depth > 16 {
+        return false;
+    }
+    match pool.view(term) {
+        TermData::Bound { depth, index, .. } => depth == target_depth && indices.contains(&index),
+        TermData::Pointer(t)
+        | TermData::Optional(t)
+        | TermData::Lift(t)
+        | TermData::PureFunction(t)
+        | TermData::UnsafeFunction(t)
+        | TermData::ComptimeFunction(t)
+        | TermData::NormalFormFunction { inner: t, .. } => {
+            term_mentions_clause_indices(pool, t, target_depth, indices, rec_depth + 1)
+        }
+        TermData::Nominal { args, .. }
+        | TermData::NormalForm { args, .. }
+        | TermData::Tuple(args) => args
+            .into_iter()
+            .any(|a| term_mentions_clause_indices(pool, a, target_depth, indices, rec_depth + 1)),
+        TermData::ErrorResult { errors, result } => {
+            term_mentions_clause_indices(pool, result, target_depth, indices, rec_depth + 1)
+                || errors.into_iter().any(|e| {
+                    term_mentions_clause_indices(pool, e, target_depth, indices, rec_depth + 1)
+                })
+        }
+        TermData::DeferredErrorResult { errors, result, .. } => {
+            term_mentions_clause_indices(pool, result, target_depth, indices, rec_depth + 1)
+                || term_mentions_clause_indices(pool, errors, target_depth, indices, rec_depth + 1)
+        }
+        TermData::Computation { effects, result } => {
+            term_mentions_clause_indices(pool, result, target_depth, indices, rec_depth + 1)
+                || effects.into_iter().any(|e| {
+                    e.args.into_iter().any(|a| {
+                        term_mentions_clause_indices(pool, a, target_depth, indices, rec_depth + 1)
+                    })
+                })
+        }
+        TermData::ComptimeCall { args, .. } => args
+            .into_iter()
+            .any(|a| term_mentions_clause_indices(pool, a, target_depth, indices, rec_depth + 1)),
+        TermData::Function { params, result } => {
+            let next_d = target_depth.saturating_add(1);
+            term_mentions_clause_indices(pool, result, next_d, indices, rec_depth + 1)
+                || params.into_iter().any(|p| {
+                    term_mentions_clause_indices(pool, p.ty, next_d, indices, rec_depth + 1)
+                })
+        }
+        _ => false,
+    }
 }
 
 /// Silence unused import if `BodyIrBuilder` / `AnalUnitId` are referenced via helpers.
