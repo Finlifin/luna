@@ -974,99 +974,53 @@ impl JsonRawReader {
     }
 
     ^attrs.compilation.inline_always
-    pub fn expect_lbrace(*self) -> !DeserializeErr void {
+    fn expect_byte_ws(*self, expected: u8, type_mismatch: bool) -> !DeserializeErr void {
         let e = self.end.*;
         let p = unsafe { skip_ws_ptr(self.pos.*, e) };
         if p >= e {
             self.pos.* = p;
             return error DeserializeErr.UnexpectedEof;
         }
-        if unsafe { builtin.mem.raw_read<u8>(p) } == 123u8 {
+        if unsafe { builtin.mem.raw_read<u8>(p) } == expected {
             self.pos.* = p.wrapping_add(1usize);
             return;
         }
         self.pos.* = p;
-        error DeserializeErr.TypeMismatch
+        if type_mismatch {
+            error DeserializeErr.TypeMismatch
+        } else {
+            error DeserializeErr.SyntaxError
+        }
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn expect_lbrace(*self) -> !DeserializeErr void {
+        self.expect_byte_ws(123u8, true)
     }
 
     ^attrs.compilation.inline_always
     pub fn expect_rbrace(*self) -> !DeserializeErr void {
-        let e = self.end.*;
-        let p = unsafe { skip_ws_ptr(self.pos.*, e) };
-        if p >= e {
-            self.pos.* = p;
-            return error DeserializeErr.UnexpectedEof;
-        }
-        if unsafe { builtin.mem.raw_read<u8>(p) } == 125u8 {
-            self.pos.* = p.wrapping_add(1usize);
-            return;
-        }
-        self.pos.* = p;
-        error DeserializeErr.SyntaxError
+        self.expect_byte_ws(125u8, false)
     }
 
     ^attrs.compilation.inline_always
     pub fn expect_lbracket(*self) -> !DeserializeErr void {
-        let e = self.end.*;
-        let p = unsafe { skip_ws_ptr(self.pos.*, e) };
-        if p >= e {
-            self.pos.* = p;
-            return error DeserializeErr.UnexpectedEof;
-        }
-        if unsafe { builtin.mem.raw_read<u8>(p) } == 91u8 {
-            self.pos.* = p.wrapping_add(1usize);
-            return;
-        }
-        self.pos.* = p;
-        error DeserializeErr.TypeMismatch
+        self.expect_byte_ws(91u8, true)
     }
 
     ^attrs.compilation.inline_always
     pub fn expect_rbracket(*self) -> !DeserializeErr void {
-        let e = self.end.*;
-        let p = unsafe { skip_ws_ptr(self.pos.*, e) };
-        if p >= e {
-            self.pos.* = p;
-            return error DeserializeErr.UnexpectedEof;
-        }
-        if unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
-            self.pos.* = p.wrapping_add(1usize);
-            return;
-        }
-        self.pos.* = p;
-        error DeserializeErr.SyntaxError
+        self.expect_byte_ws(93u8, false)
     }
 
     ^attrs.compilation.inline_always
     pub fn expect_colon(*self) -> !DeserializeErr void {
-        let e = self.end.*;
-        let p = unsafe { skip_ws_ptr(self.pos.*, e) };
-        if p >= e {
-            self.pos.* = p;
-            return error DeserializeErr.UnexpectedEof;
-        }
-        if unsafe { builtin.mem.raw_read<u8>(p) } == 58u8 {
-            self.pos.* = p.wrapping_add(1usize);
-            return;
-        }
-        self.pos.* = p;
-        error DeserializeErr.SyntaxError
+        self.expect_byte_ws(58u8, false)
     }
 
     ^attrs.compilation.inline_always
     pub fn expect_comma(*self) -> !DeserializeErr void {
-        let e = self.end.*;
-        let p = unsafe { skip_ws_ptr(self.pos.*, e) };
-        if p >= e {
-            self.pos.* = p;
-            return error DeserializeErr.UnexpectedEof;
-        }
-        if unsafe { builtin.mem.raw_read<u8>(p) } == 44u8 {
-            self.pos.* = p.wrapping_add(1usize);
-            return;
-        }
-        self.pos.* = p;
-        error DeserializeErr.SyntaxError
+        self.expect_byte_ws(44u8, false)
     }
 
     pub fn expect_eof(*self) -> !DeserializeErr void {

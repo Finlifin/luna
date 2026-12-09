@@ -2219,31 +2219,6 @@ where
     }
 }
 
-fn to_json_string_alloc(
-    value: *T,
-    initial_cap: usize,
-) -> ![AllocErr, SerializeErr] String<.A = A, .allocator = allocator>
-where
-    T: Type,
-    requires T :- JsonEncode,
-    .A: Type = DefaultAllocator,
-    requires A :- Allocator,
-    quote .allocator: lift *A = DefaultAllocator.default,
-{
-    var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(initial_cap)!;
-    var sink = JsonRawSink.for_vec<A, allocator>(buf.ref);
-    if sink.ref.is_supported() {
-        let res = value.encode_json(sink.ref);
-        sink.ref.sync_len<A, allocator>(buf.ref);
-        res!;
-    } else {
-        value.encode_json(buf.ref)!;
-    }
-    -- Sound: `JsonEncode` exclusively emits valid ASCII structural tokens, ASCII numbers,
-    -- and UTF-8 bytes copied from valid `str`/`String`/`char` inputs.
-    unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(buf) }
-}
-
 pub fn to_json_string(
     value: *T,
     .initial_capacity: usize = 1024usize,
@@ -2255,14 +2230,17 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    inline if Id<allocator> == Id<DefaultAllocator.default> {
-        to_json_string_alloc<T, .A = A, .allocator = allocator>(value, initial_capacity)! {
+    let buf = inline if Id<allocator> == Id<DefaultAllocator.default> {
+        to_json_vec_alloc<T, .A = A, .allocator = allocator>(value, initial_capacity)! {
             AllocErr.OutOfMemory => builtin.control.runtime_abort(),
             AllocErr.InvalidLayout => builtin.control.runtime_abort(),
-        }
+        }!
     } else {
-        to_json_string_alloc<T, .A = A, .allocator = allocator>(value, initial_capacity)
-    }
+        to_json_vec_alloc<T, .A = A, .allocator = allocator>(value, initial_capacity)!
+    };
+    -- Sound: `JsonEncode` exclusively emits valid ASCII structural tokens, ASCII numbers,
+    -- and UTF-8 bytes copied from valid `str`/`String`/`char` inputs.
+    unsafe { String<.A = A, .allocator = allocator>.from_utf8_unchecked(buf) }
 }
 
 pub fn from_json_str(
