@@ -1478,6 +1478,88 @@ impl IirUnit {
         id
     }
 
+    /// Returns `true` if `self.effect_row` includes any capturing effect operation
+    /// (an effect operation whose signature carries a trailing `builtin.Continuation`
+    /// catch parameter).
+    pub fn effect_row_may_capture(&self, fcu: &Fcu) -> bool {
+        if self.effect_row == TermId::EMPTY_ROW {
+            return false;
+        }
+        if let semantic_pool::TermData::Computation { effects, .. } = fcu.pool.view(self.effect_row)
+        {
+            for op in effects {
+                if effect_decl_is_capturing(fcu, op.decl) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` iff this unit requires the pooled-stack delimited continuation
+    /// runtime (`EffectAbi::Capturing` requests/handlers, capturing effect row
+    /// propagation, or `builtin.Continuation` intrinsics).
+    ///
+    /// Strictly `false` for pure functions, error-result functions, and `Direct` /
+    /// `DirectPassing` effect handlers so zero-overhead effects never link or touch
+    /// the pooled-stack runtime.
+    pub fn uses_capturing_continuations(&self, fcu: &Fcu) -> bool {
+        if self.behavior.has_non_direct_effect() || self.effect_row_may_capture(fcu) {
+            return true;
+        }
+        for i in 0..self.ops.len() {
+            let Some(op) = IirOp::from_raw(self.ops[i]) else {
+                continue;
+            };
+            match op {
+                IirOp::EffectRequest => {
+                    if let Some(IirInstView::EffectRequest {
+                        abi: EffectAbi::Capturing,
+                        ..
+                    }) = self.inst_view(IirId(i as u32))
+                    {
+                        return true;
+                    }
+                }
+                IirOp::EffectHandle => {
+                    if let Some(IirInstView::EffectHandle { handlers, .. }) =
+                        self.inst_view(IirId(i as u32))
+                    {
+                        if handlers.iter().any(|h| h.abi == EffectAbi::Capturing) {
+                            return true;
+                        }
+                    }
+                }
+                IirOp::Intrinsic => {
+                    if let Some(IirInstView::Intrinsic {
+                        family, variant, ..
+                    }) = self.inst_view(IirId(i as u32))
+                    {
+                        let fam_is_cont =
+                            fcu.cold_meta.decl_path(family).is_some_and(|p| {
+                                p.ends_with(".Continuation") || p == "Continuation"
+                            }) || fcu
+                                .decls
+                                .meta(family)
+                                .is_some_and(|m| fcu.pool.sym_str(m.name) == "Continuation");
+                        if fam_is_cont {
+                            return true;
+                        }
+                        let vname = fcu.pool.sym_str(SymId(variant));
+                        if matches!(
+                            vname,
+                            "resume_raw" | "abort_raw" | "crosses_c_frame" | "origin_thread_id"
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Decode instruction `id` into a structured [`IirInstView`].
     pub fn inst_view(&self, id: IirId) -> Option<IirInstView> {
         let idx = id.index();
@@ -2822,4 +2904,31 @@ fn hash_bit_selections(sels: &[IirBitSelection], h: &mut Sha256) {
             }
         }
     }
+}
+
+/// Inspect an effect declaration's signature to determine whether it takes a trailing
+/// `builtin.Continuation` (`Primitive::Continuation`) catch parameter.
+pub fn effect_decl_is_capturing(fcu: &Fcu, op_decl: DeclId) -> bool {
+    let Some(sig) = fcu.decls.sigs.get(op_decl.0) else {
+        return false;
+    };
+    let mut cur = sig.sig;
+    for _ in 0..4 {
+        match fcu.pool.view(cur) {
+            semantic_pool::TermData::Function { params, .. } => {
+                return params.into_iter().last().is_some_and(|p| {
+                    matches!(
+                        fcu.pool.view(p.ty),
+                        semantic_pool::TermData::Primitive(semantic_pool::Primitive::Continuation)
+                    )
+                });
+            }
+            semantic_pool::TermData::PureFunction(inner)
+            | semantic_pool::TermData::UnsafeFunction(inner)
+            | semantic_pool::TermData::ComptimeFunction(inner)
+            | semantic_pool::TermData::NormalFormFunction { inner, .. } => cur = inner,
+            _ => break,
+        }
+    }
+    false
 }

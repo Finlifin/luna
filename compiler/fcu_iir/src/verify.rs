@@ -425,7 +425,7 @@ impl<'a> VerifyCtx<'a> {
             let mut in_unsafe_scope =
                 u.behavior.is_unsafe() || matches!(u.behavior.safety_level, SafetyLevel::Verified);
             let mut active_effect_handlers: Vec<DeclId> = Vec::new();
-            let mut in_handler_arm = false;
+            let mut in_handler_arm: Option<EffectAbi> = None;
             let mut visited_stack = FxHashSet::default();
             self.walk_scopes(
                 u.root,
@@ -1349,6 +1349,26 @@ impl<'a> VerifyCtx<'a> {
                                     .to_string(),
                             });
                     }
+                    if matches!(hd.abi, EffectAbi::Capturing | EffectAbi::Async)
+                        && !u.behavior.has_non_direct_effect()
+                    {
+                        self.errors.push(IirVerifyError::UnverifiedEffectObligation {
+                            inst: id,
+                            detail: format!(
+                                "non-direct EffectHandle handler ABI ({}) requires VerifyFlags::HAS_NON_DIRECT_EFFECT",
+                                hd.abi.as_str()
+                            ),
+                        });
+                    }
+                    if hd.abi == EffectAbi::Capturing && hd.arms.is_empty() {
+                        self.errors
+                            .push(IirVerifyError::UnverifiedEffectObligation {
+                                inst: id,
+                                detail:
+                                    "Capturing EffectHandle handler must provide at least one arm"
+                                        .to_string(),
+                            });
+                    }
                     for arm in &hd.arms {
                         if arm.pattern.index() >= u.patterns.ops.len() {
                             self.errors.push(IirVerifyError::InvalidTableIndex {
@@ -1433,7 +1453,7 @@ impl<'a> VerifyCtx<'a> {
         active_loops: &mut Vec<LocalIdx>,
         in_unsafe_scope: &mut bool,
         active_effect_handlers: &mut Vec<DeclId>,
-        in_handler_arm: &mut bool,
+        in_handler_arm: &mut Option<EffectAbi>,
         visiting: &mut FxHashSet<IirId>,
     ) {
         if id.is_none() || id.index() >= self.unit.ops.len() {
@@ -1504,8 +1524,8 @@ impl<'a> VerifyCtx<'a> {
                 active_effect_handlers.truncate(prev_len);
 
                 let prev_arm = *in_handler_arm;
-                *in_handler_arm = true;
                 for hd in handlers {
+                    *in_handler_arm = Some(hd.abi);
                     for arm in hd.arms {
                         self.walk_scopes(
                             arm.guard,
@@ -1528,13 +1548,25 @@ impl<'a> VerifyCtx<'a> {
                 *in_handler_arm = prev_arm;
             }
             IirInstView::EffectResume(val) => {
-                if !*in_handler_arm {
-                    self.errors
-                        .push(IirVerifyError::UnverifiedEffectObligation {
+                match *in_handler_arm {
+                    None => {
+                        self.errors
+                            .push(IirVerifyError::UnverifiedEffectObligation {
+                                inst: id,
+                                detail: "EffectResume is only valid inside an EffectHandle arm"
+                                    .to_string(),
+                            });
+                    }
+                    Some(EffectAbi::DirectPassing) => {
+                        self.errors
+                            .push(IirVerifyError::UnverifiedEffectObligation {
                             inst: id,
-                            detail: "EffectResume is only valid inside an EffectHandle arm"
-                                .to_string(),
+                            detail:
+                                "EffectResume is not permitted inside a DirectPassing handler arm"
+                                    .to_string(),
                         });
+                    }
+                    Some(_) => {}
                 }
                 self.walk_scopes(
                     val,
@@ -1580,14 +1612,16 @@ impl<'a> VerifyCtx<'a> {
                         visiting,
                     );
                 }
-                // Closure body starts a fresh loop-label stack (cannot break out of enclosing fn loops!).
+                // Closure body starts a fresh loop-label stack AND fresh handler-arm scope
+                // (cannot break out of enclosing fn loops or `resume` across a closure boundary!).
                 let mut closure_loops = Vec::new();
+                let mut closure_arm: Option<EffectAbi> = None;
                 self.walk_scopes(
                     body,
                     &mut closure_loops,
                     in_unsafe_scope,
                     active_effect_handlers,
-                    in_handler_arm,
+                    &mut closure_arm,
                     visiting,
                 );
             }
@@ -1846,4 +1880,333 @@ fn direct_child_insts(view: &IirInstView) -> Vec<IirId> {
         _ => {}
     }
     out
+}
+
+#[cfg(test)]
+mod capturing_tests {
+    use super::*;
+    use crate::lower::lower_mono_unit;
+    use crate::mono::MonoKey;
+    use body_ir::{
+        AnalUnitId, BodyIrBuilder, ContractBoundary as BodyBoundary, EffectAbi, EffectHandlerInput,
+        EffectOp, ExprId, FunctionPhase, LocalFlags, LocalMeta, MatchArmRef, OptSymId,
+        SafetyLevel as BodySafety, SourceRange,
+    };
+    use fcu::{
+        ContractBoundary, DeclAttrBits, DeclFlags, DeclId, DeclKind, DeclMeta, DeclSigData,
+        ExtraSlice, Fcu, FileId, FnVerificationSummary, MemoryEffect, ModuleId, OptDeclId,
+        PackageId, PurityTier, SafetyLevel, StableDefHash128, SummaryInput, TermId, ThreadId,
+        TypeRef, VerifyFlags,
+    };
+    use semantic_pool::{EffectOpRef, TermKey};
+
+    fn sp(s: u32, e: u32) -> SourceRange {
+        SourceRange::new(s, e)
+    }
+
+    fn reg_decl(fcu: &Fcu, name: &str, kind: DeclKind) -> DeclId {
+        let sym = fcu.pool.intern_sym(ThreadId::MAIN, name);
+        let digest = flurry_hash::Sha256::digest(name.as_bytes());
+        let mut stable = [0u8; 16];
+        stable.copy_from_slice(&digest[..16]);
+        let decl = fcu.decls.alloc_static_decl(DeclMeta {
+            pkg: PackageId(0),
+            kind,
+            boundary: ContractBoundary::Public,
+            file: FileId(0),
+            module: ModuleId(0),
+            flags: DeclFlags::IS_PUBLIC,
+            hir_item: 0,
+            name: sym,
+            parent: OptDeclId::NONE,
+            stable_hash: StableDefHash128(stable),
+        });
+        fcu.cold_meta.set_decl_path(decl, format!("test.{name}"));
+        fcu.decls.sigs.publish(
+            decl.0,
+            DeclSigData {
+                sig: TermId::VOID,
+                type_params: ExtraSlice::EMPTY,
+                normal_params: ExtraSlice::EMPTY,
+                param_domains: ExtraSlice::EMPTY,
+                capabilities: ExtraSlice::EMPTY,
+                requirements: ExtraSlice::EMPTY,
+                result_guarantees: ExtraSlice::EMPTY,
+                defaults: ExtraSlice::EMPTY,
+                lexical_plan_id: 0,
+                safety_level: SafetyLevel::Safe,
+                attrs: DeclAttrBits::empty(),
+            },
+        );
+        decl
+    }
+
+    fn summary_with_flags(fcu: &Fcu, flags: VerifyFlags) -> FnVerificationSummary {
+        let id = fcu.summaries.publish(&SummaryInput {
+            flags,
+            safety_level: SafetyLevel::Safe,
+            purity_tier: PurityTier::P1,
+            memory_effect: MemoryEffect::Unknown,
+            boundary: ContractBoundary::Public,
+            ..SummaryInput::default()
+        });
+        *fcu.summaries.get(id).expect("summary")
+    }
+
+    #[test]
+    fn capturing_handle_accepts_with_non_direct_flag_and_rejects_without() {
+        let fcu = Fcu::new(1);
+        let op_decl = reg_decl(&fcu, "ask_cap", DeclKind::EffectOp);
+        let fn_decl = reg_decl(&fcu, "run_cap", DeclKind::Function);
+        let comp_ty = fcu.pool.intern_term(
+            ThreadId::MAIN,
+            &TermKey::Computation {
+                effects: &[EffectOpRef {
+                    decl: op_decl,
+                    args: &[],
+                }],
+                result: TermId::U32,
+            },
+        );
+
+        let mut b = BodyIrBuilder::new(
+            AnalUnitId::ZERO,
+            fn_decl,
+            FunctionPhase::Runtime,
+            BodySafety::Safe,
+            BodyBoundary::Public,
+            sp(0, 80),
+        );
+        let arg = b.emit_lit_u64(7, TypeRef::from_closed(TermId::U32), sp(10, 11));
+        let op = EffectOp {
+            declaration: op_decl,
+            arguments: ExtraSlice::EMPTY,
+        };
+        let req = b.emit_effect_request(
+            op,
+            EffectAbi::Capturing,
+            0,
+            TypeRef::from_closed(TermId::U32),
+            &[arg],
+            TypeRef::from_closed(TermId::U32),
+            sp(10, 20),
+        );
+        let comp = b.emit_effect_computation(&[op], req, TypeRef::from_closed(comp_ty), sp(10, 22));
+        let p_wild = b.pat_wild(sp(30, 31));
+        let resume_val = b.emit_lit_u64(42, TypeRef::from_closed(TermId::U32), sp(35, 37));
+        let resume =
+            b.emit_effect_resume(resume_val, TypeRef::from_closed(TermId::U32), sp(32, 38));
+        let handle = b.emit_effect_handle(
+            comp,
+            &[EffectHandlerInput {
+                operation: op,
+                abi: EffectAbi::Capturing,
+                signature: TypeRef::from_closed(TermId::U32),
+                fallback: None,
+                arms: &[MatchArmRef {
+                    pattern: p_wild,
+                    guard: ExprId::NONE,
+                    body: resume,
+                }],
+            }],
+            &[],
+            TypeRef::from_closed(TermId::U32),
+            sp(0, 60),
+        );
+        let body = b.finish(handle);
+
+        // 1. With HAS_NON_DIRECT_EFFECT: lowering + verify_iir_unit succeeds.
+        let sum_ok = summary_with_flags(
+            &fcu,
+            VerifyFlags(VerifyFlags::AFFINE_ONCE_VERIFIED | VerifyFlags::HAS_NON_DIRECT_EFFECT),
+        );
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+        let mut unit = lower_mono_unit(
+            &mut pt,
+            MonoKey::monomorphic(fn_decl),
+            body.as_ref(),
+            &sum_ok,
+        )
+        .expect("capturing handle with HAS_NON_DIRECT_EFFECT must verify");
+        assert!(unit.uses_capturing_continuations(&fcu));
+
+        // 2. Clearing HAS_NON_DIRECT_EFFECT must be rejected by verify_iir_unit.
+        unit.behavior.flags = VerifyFlags(VerifyFlags::AFFINE_ONCE_VERIFIED);
+        let errs =
+            verify_iir_unit(&fcu, &unit).expect_err("must reject missing HAS_NON_DIRECT_EFFECT");
+        assert!(
+            errs.iter()
+                .any(|e| e.to_string().contains("HAS_NON_DIRECT_EFFECT")),
+            "unexpected errors: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn direct_passing_and_closure_reject_effect_resume() {
+        let fcu = Fcu::new(1);
+        let op_dp = reg_decl(&fcu, "dp_eff", DeclKind::EffectOp);
+        let op_cap = reg_decl(&fcu, "cap_eff", DeclKind::EffectOp);
+        let fn_dp = reg_decl(&fcu, "bad_dp_resume", DeclKind::Function);
+        let fn_cl = reg_decl(&fcu, "bad_closure_resume", DeclKind::Function);
+        let comp_dp = fcu.pool.intern_term(
+            ThreadId::MAIN,
+            &TermKey::Computation {
+                effects: &[EffectOpRef {
+                    decl: op_dp,
+                    args: &[],
+                }],
+                result: TermId::U32,
+            },
+        );
+        let comp_cap = fcu.pool.intern_term(
+            ThreadId::MAIN,
+            &TermKey::Computation {
+                effects: &[EffectOpRef {
+                    decl: op_cap,
+                    args: &[],
+                }],
+                result: TermId::U32,
+            },
+        );
+
+        // (a) EffectResume inside DirectPassing handler arm must be rejected.
+        let mut b1 = BodyIrBuilder::new(
+            AnalUnitId::ZERO,
+            fn_dp,
+            FunctionPhase::Runtime,
+            BodySafety::Safe,
+            BodyBoundary::Public,
+            sp(0, 60),
+        );
+        let eff_dp = EffectOp {
+            declaration: op_dp,
+            arguments: ExtraSlice::EMPTY,
+        };
+        let req1 = b1.emit_effect_request(
+            eff_dp,
+            EffectAbi::DirectPassing,
+            0,
+            TypeRef::from_closed(TermId::U32),
+            &[],
+            TypeRef::from_closed(TermId::U32),
+            sp(10, 15),
+        );
+        let c1 =
+            b1.emit_effect_computation(&[eff_dp], req1, TypeRef::from_closed(comp_dp), sp(10, 16));
+        let pw1 = b1.pat_wild(sp(20, 21));
+        let v1 = b1.emit_lit_u64(1, TypeRef::from_closed(TermId::U32), sp(22, 23));
+        let r1 = b1.emit_effect_resume(v1, TypeRef::from_closed(TermId::U32), sp(22, 28));
+        let h1 = b1.emit_effect_handle(
+            c1,
+            &[EffectHandlerInput {
+                operation: eff_dp,
+                abi: EffectAbi::DirectPassing,
+                signature: TypeRef::from_closed(TermId::U32),
+                fallback: None,
+                arms: &[MatchArmRef {
+                    pattern: pw1,
+                    guard: ExprId::NONE,
+                    body: r1,
+                }],
+            }],
+            &[],
+            TypeRef::from_closed(TermId::U32),
+            sp(0, 50),
+        );
+        let body1 = b1.finish(h1);
+        let sum1 = summary_with_flags(&fcu, VerifyFlags(VerifyFlags::AFFINE_ONCE_VERIFIED));
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+        let err1 = lower_mono_unit(&mut pt, MonoKey::monomorphic(fn_dp), body1.as_ref(), &sum1)
+            .expect_err("DirectPassing arm containing EffectResume must fail verify_iir_unit");
+        let msg1 = &fcu.diags.get(err1).expect("diag").message;
+        assert!(msg1.contains("DirectPassing"), "unexpected error: {msg1}");
+
+        // (b) EffectResume inside a Closure nested in a Capturing handler arm must be rejected.
+        let mut b2 = BodyIrBuilder::new(
+            AnalUnitId::ZERO,
+            fn_cl,
+            FunctionPhase::Runtime,
+            BodySafety::Safe,
+            BodyBoundary::Public,
+            sp(0, 80),
+        );
+        let eff_cap = EffectOp {
+            declaration: op_cap,
+            arguments: ExtraSlice::EMPTY,
+        };
+        let req2 = b2.emit_effect_request(
+            eff_cap,
+            EffectAbi::Capturing,
+            0,
+            TypeRef::from_closed(TermId::U32),
+            &[],
+            TypeRef::from_closed(TermId::U32),
+            sp(10, 15),
+        );
+        let c2 = b2.emit_effect_computation(
+            &[eff_cap],
+            req2,
+            TypeRef::from_closed(comp_cap),
+            sp(10, 16),
+        );
+        let pw2 = b2.pat_wild(sp(20, 21));
+        let cl_param = b2.push_local(LocalMeta::new(
+            TypeRef::from_closed(TermId::U32),
+            OptSymId::NONE,
+            LocalFlags::PARAM,
+            1,
+        ));
+        let v2 = b2.emit_local(cl_param, TypeRef::from_closed(TermId::U32), sp(30, 31));
+        let r2 = b2.emit_effect_resume(v2, TypeRef::from_closed(TermId::U32), sp(30, 36));
+        let fn_sig = fcu.pool.intern_term(
+            ThreadId::MAIN,
+            &TermKey::Function {
+                params: &[semantic_pool::ParamSpec {
+                    ty: TermId::U32,
+                    sort: fcu::Sort::Runtime,
+                }],
+                result: TermId::U32,
+            },
+        );
+        let cl_ty = fcu.pool.intern_term(
+            ThreadId::MAIN,
+            &TermKey::Closure {
+                environment: &[],
+                signature: fn_sig,
+            },
+        );
+        let cl_expr = b2.emit_closure(
+            &[cl_param],
+            &[],
+            r2,
+            TypeRef::from_closed(cl_ty),
+            sp(25, 40),
+        );
+        let h2 = b2.emit_effect_handle(
+            c2,
+            &[EffectHandlerInput {
+                operation: eff_cap,
+                abi: EffectAbi::Capturing,
+                signature: TypeRef::from_closed(TermId::U32),
+                fallback: None,
+                arms: &[MatchArmRef {
+                    pattern: pw2,
+                    guard: ExprId::NONE,
+                    body: cl_expr,
+                }],
+            }],
+            &[],
+            TypeRef::from_closed(cl_ty),
+            sp(0, 70),
+        );
+        let body2 = b2.finish(h2);
+        let sum2 = summary_with_flags(
+            &fcu,
+            VerifyFlags(VerifyFlags::AFFINE_ONCE_VERIFIED | VerifyFlags::HAS_NON_DIRECT_EFFECT),
+        );
+        let err2 = lower_mono_unit(&mut pt, MonoKey::monomorphic(fn_cl), body2.as_ref(), &sum2)
+            .expect_err("EffectResume inside Closure in Capturing arm must fail verify_iir_unit");
+        let msg2 = &fcu.diags.get(err2).expect("diag").message;
+        assert!(msg2.contains("EffectResume"), "unexpected error: {msg2}");
+    }
 }

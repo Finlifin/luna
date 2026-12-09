@@ -2,6 +2,7 @@
 //! LLVM is a target representation, never a replacement for Flurry type identity.
 mod discard;
 pub mod fcu_codegen;
+pub mod fcu_continuations;
 pub mod intrinsic;
 mod llvm;
 pub mod llvm_capi_builder;

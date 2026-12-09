@@ -326,7 +326,7 @@ pub fn compile_cgus_parallel(
         }
     }
 
-    let cache_misses = misses.len();
+    let mut cache_misses = misses.len();
     let worker_threads_used = if misses.is_empty() {
         0
     } else {
@@ -383,13 +383,34 @@ pub fn compile_cgus_parallel(
         }
     }
 
-    let artifacts: Vec<CompiledCguArtifact> = results
+    let mut artifacts: Vec<CompiledCguArtifact> = results
         .into_iter()
         .enumerate()
         .map(|(i, opt)| {
             opt.ok_or_else(|| format!("internal error: CGU index {i} produced no artifact"))
         })
         .collect::<Result<Vec<_>, _>>()?;
+
+    // Link the dedicated, cached pooled-stack continuation runtime CGU (`flurry_cont_rt.flobj`)
+    // ONLY when at least one IIR unit uses `EffectAbi::Capturing` or `builtin.Continuation`.
+    if super::fcu_continuations::any_unit_uses_capturing_continuations(fcu, all_units) {
+        let rt_art = super::fcu_continuations::compile_continuation_runtime_cgu(
+            engine,
+            &target,
+            cpu,
+            attrs,
+            config.opt_level,
+            config.verify_modules,
+            &disk_cache,
+            CguId(artifacts.len() as u32),
+        )?;
+        if rt_art.cache_hit {
+            cache_hits += 1;
+        } else {
+            cache_misses += 1;
+        }
+        artifacts.push(rt_art);
+    }
 
     Ok(CguCodegenReport {
         artifacts,

@@ -1746,7 +1746,29 @@ impl<'a> UnitLowerer<'a> {
         let inner_iir = self.lower_expr_inner(expr_id)?;
 
         // Inject verified cleanup/drop sites from `FnVerificationSummary::cleanup_sites`!
-        let final_iir = if let Some(sites) = self.cleanup_by_expr.get(&expr_id.0).cloned() {
+        let final_iir = if let Some(mut sites) = self.cleanup_by_expr.get(&expr_id.0).cloned() {
+            // `fcu_verify::SummaryDraft::canonicalize` sorts `cleanup_sites` by ascending
+            // `(expr_id, action, local)` for hash stability; restore LIFO drop order
+            // (descending `LocalIdx`, most-recently-bound local first) for scope-exit drops.
+            sites.sort_by(|a, b| {
+                let is_drop = |k: CleanupActionKind| {
+                    matches!(
+                        k,
+                        CleanupActionKind::InvokeDrop
+                            | CleanupActionKind::ConditionalDrop
+                            | CleanupActionKind::DropPartialField
+                            | CleanupActionKind::ScopeExitDrop
+                            | CleanupActionKind::Release
+                            | CleanupActionKind::DropTraitObject
+                            | CleanupActionKind::SwitchVariant
+                    )
+                };
+                if is_drop(a.action) && is_drop(b.action) {
+                    b.local.0.cmp(&a.local.0)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            });
             let span = self.body.span(expr_id);
             let result_ty = self.unit.tys[inner_iir.index()];
             let mut drop_insts: SmallVec<[IirId; 4]> = SmallVec::with_capacity(sites.len());
