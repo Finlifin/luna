@@ -114,8 +114,8 @@ pure comptime fn gen_pow5_list(mode: Integer) -> meta.List<u64> {
             if val >= CT_POW2_127 {
                 val = val.div_trunc(2);
             }
-            neg_a.append((val.rem_trunc(CT_U64_BASE).to_u64()));
-            neg_b.append((val.div_trunc(CT_U64_BASE).to_u64()));
+            neg_a.append((val.rem_trunc(CT_U64_BASE).as(u64)));
+            neg_b.append((val.div_trunc(CT_U64_BASE).as(u64)));
         } else {
             let num = pow2.div_trunc(2) * CT_POW2_128;
             var val = num.div_trunc(p5) + 1;
@@ -123,9 +123,9 @@ pure comptime fn gen_pow5_list(mode: Integer) -> meta.List<u64> {
                 val = val.div_trunc(2);
             }
             if mode == 0 {
-                neg_a.append((val.div_trunc(CT_U64_BASE).to_u64()));
+                neg_a.append((val.div_trunc(CT_U64_BASE).as(u64)));
             } else {
-                neg_a.append((val.rem_trunc(CT_U64_BASE).to_u64()));
+                neg_a.append((val.rem_trunc(CT_U64_BASE).as(u64)));
             }
         }
         k = k + 1;
@@ -151,14 +151,14 @@ pure comptime fn gen_pow5_list(mode: Integer) -> meta.List<u64> {
         }
         if mode == 2 {
             let val = if pow2 <= CT_POW2_127 { p5 * CT_POW2_127.div_trunc(pow2) + 1 } else { p5.div_trunc(pow2.div_trunc(CT_POW2_127)) + 1 }
-            out.append((val.rem_trunc(CT_U64_BASE).to_u64()));
-            out.append((val.div_trunc(CT_U64_BASE).to_u64()));
+            out.append((val.rem_trunc(CT_U64_BASE).as(u64)));
+            out.append((val.div_trunc(CT_U64_BASE).as(u64)));
         } else {
             let val = if pow2 <= CT_POW2_128 { p5 * CT_POW2_128.div_trunc(pow2) } else { p5.div_trunc(pow2.div_trunc(CT_POW2_128)) }
             if mode == 0 {
-                out.append((val.div_trunc(CT_U64_BASE).to_u64()));
+                out.append((val.div_trunc(CT_U64_BASE).as(u64)));
             } else {
-                out.append((val.rem_trunc(CT_U64_BASE).to_u64()));
+                out.append((val.rem_trunc(CT_U64_BASE).as(u64)));
             }
         }
         q = q + 1;
@@ -228,16 +228,16 @@ unsafe fn pow10_f64_at(idx: usize) -> f64 {
 pure comptime fn digits_row10(base: Integer) -> Array<u16, 10> {
     let hi = 48 + base.div_trunc(10);
     [
-        (hi + 48 * 256).to_u16(),
-        (hi + 49 * 256).to_u16(),
-        (hi + 50 * 256).to_u16(),
-        (hi + 51 * 256).to_u16(),
-        (hi + 52 * 256).to_u16(),
-        (hi + 53 * 256).to_u16(),
-        (hi + 54 * 256).to_u16(),
-        (hi + 55 * 256).to_u16(),
-        (hi + 56 * 256).to_u16(),
-        (hi + 57 * 256).to_u16(),
+        (hi + 48 * 256).as(u16),
+        (hi + 49 * 256).as(u16),
+        (hi + 50 * 256).as(u16),
+        (hi + 51 * 256).as(u16),
+        (hi + 52 * 256).as(u16),
+        (hi + 53 * 256).as(u16),
+        (hi + 54 * 256).as(u16),
+        (hi + 55 * 256).as(u16),
+        (hi + 56 * 256).as(u16),
+        (hi + 57 * 256).as(u16),
     ]
 }
 

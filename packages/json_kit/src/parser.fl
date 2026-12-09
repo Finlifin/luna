@@ -166,13 +166,13 @@ fn match_expected_codepoint(expected: str, ei: *u64, cp: u32) -> bool {
 -}
 pub fn json_raw_str_equals(raw: str, expected: str) -> !JsonErr bool {
     let raw_len = raw.len();
-    let raw_addr = str_raw_addr(raw);
-    let bs_pos = unsafe { find_byte_fast(raw_addr, raw_len, 92u8) }
+    let raw_ptr = raw.ptr();
+    let bs_pos = unsafe { find_byte_fast(raw_ptr, raw_len, 92) }
     if bs_pos >= raw_len {
         let exp_len = expected.len();
         return false while raw_len != exp_len;
-        return true while exp_len == 0usize;
-        return unsafe { builtin.mem.compare_bytes(raw_addr, str_raw_addr(expected), exp_len) == 0i32 }
+        return true while exp_len == 0;
+        return unsafe { builtin.mem.compare_bytes(raw_ptr.addr(), expected.ptr().addr(), exp_len) == 0 }
     }
     let len = raw.byte_length();
     var ei: u64 = 0u64;

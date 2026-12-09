@@ -7,7 +7,7 @@ use primitives.{Float, Integer, Type, bf16, char, f16, f32, f64, i128, i16, i32,
 -}
 impl Integer {
     pub pure comptime fn to(self, comptime Dst: Type) -> Dst {
-        inline when {
+        when {
             Dst == u8 => return bindings.integer_to_u8(self),
             Dst == u16 => return bindings.integer_to_u16(self),
             Dst == u32 => return bindings.integer_to_u32(self),
@@ -100,7 +100,7 @@ impl Integer {
 
 impl Float {
     pub pure comptime fn to(self, comptime Dst: Type) -> Dst {
-        inline when {
+        when {
             Dst == f16 => return bindings.float_to_f16(self),
             Dst == bf16 => return bindings.float_to_bf16(self),
             Dst == f32 => return bindings.float_to_f32(self),

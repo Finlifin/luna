@@ -24,9 +24,10 @@ use std.prelude.*;
 use writer.{
     JsonRawSink,
     find_byte_fast,
-    sink_ensure_spare,
     sink_is_raw,
+    sink_reserve_spare,
     sink_set_cur,
+    sink_spare_ptr,
     sink_write_byte,
     sink_write_escaped_bytes,
     sink_write_num,
@@ -256,7 +257,7 @@ impl CompactEntry {
 }
 
 pub fn write_escaped_json_str(text: str, out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-    unsafe { sink_write_escaped_bytes(out, str_raw_addr(text), text.len()) }
+    unsafe { sink_write_escaped_bytes(out, text.ptr(), text.len()) }
 }
 
 fn write_spaces(out: *W, count: usize) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
@@ -482,21 +483,19 @@ struct EmitCtx {
 unsafe fn emit_grow_ctx(ctx: *EmitCtx, p_in: usize, need: usize) -> usize {
     let sink = builtin.mem.raw_ptr<JsonRawSink>(ctx.sink_addr.*);
     sink.cur.* = p_in;
-    let grown = sink.grow_and_get(need);
-    if grown == 0usize {
+    let grown? = sink.grow_and_get(need) else {
         ctx.err.* = EMIT_OOM;
-        return 0usize;
+        return 0;
     }
     ctx.p_end.* = sink.end.*;
-    grown
+    grown.addr()
 }
 
 ^cold
 unsafe fn emit_grow_sink(sink: *JsonRawSink, p_ref: *usize, p_end_ref: *usize, need: usize) -> bool {
     sink.cur.* = p_ref.*;
-    let grown = sink.grow_and_get(need);
-    return false while grown == 0usize;
-    p_ref.* = grown;
+    let grown? = sink.grow_and_get(need) else { return false; }
+    p_ref.* = grown.addr();
     p_end_ref.* = sink.end.*;
     true
 }
@@ -1458,7 +1457,7 @@ unsafe fn emit_depth_fallback_ctx(ctx: *EmitCtx, p_in: usize, val_idx: usize) ->
     let irc = emit_compact_raw_iter(ctx, val_idx, sink, cp.ref);
     if irc != EMIT_OK {
         ctx.err.* = irc;
-        return 0usize;
+        return 0;
     }
     ctx.p_end.* = sink.end.*;
     cp
@@ -2209,7 +2208,12 @@ where
                     .wrapping_add(self.string_slab.len().wrapping_shr(2u32))
                     .wrapping_add(self.nodes.len().wrapping_mul(12usize))
                     .wrapping_add(512usize);
-            var p = sink_ensure_spare(out, est)!;
+            let _ = sink_reserve_spare(out, est)!;
+            let p0? = sink_spare_ptr(out) else {
+                out.write_byte(0)!;
+                return;
+            }
+            var p = unsafe { p0.addr() }
             let sink = unsafe { out.cast_ptr(JsonRawSink) }
             let slab_addr = str_raw_addr(self.string_slab.as_str());
             let slab_len = self.string_slab.len();
@@ -2240,7 +2244,7 @@ where
             return error SerializeErr.DepthLimitExceeded while rc == EMIT_DEPTH;
             return error SerializeErr.InvalidValue while rc != EMIT_OK;
             unsafe {
-                sink_set_cur(out, p);
+                sink_set_cur(out, builtin.mem.raw_ptr<u8>(p));
             }
             return;
         }
@@ -2830,9 +2834,9 @@ fn unescape_chunk_into_sink_borrowed(
     out_start: *u32,
     out_len: *u32,
 ) -> u8 {
-    if end.wrapping_sub(chunk_p) >= 128usize {
-        if sink.end.*.wrapping_sub(sink.cur.*) < 128usize {
-            return DOM_ERR_ALLOC while sink.grow_and_get(1024usize) == 0usize;
+    if end.wrapping_sub(chunk_p) >= 128 {
+        if sink.end.*.wrapping_sub(sink.cur.*) < 128 {
+            let _? = sink.grow_and_get(1024) else { return DOM_ERR_ALLOC; }
         }
         let sp0 = sink.cur.*;
         if first_esc > 0usize {
@@ -2873,7 +2877,7 @@ fn unescape_chunk_into_sink_borrowed(
         var tsp: usize = sp0;
         var dummy_re_esc = false;
         let urc = unsafe { unescape_in_chunk_owned(chunk_p, sp0, first_esc, m, tp.ref, tsp.ref, dummy_re_esc.ref) }
-        if urc == 0u8 {
+        if urc == 0 {
             let slab_start = sp0.wrapping_sub(sink.base.*);
             let dec_len = tsp.wrapping_sub(sp0);
             if dec_len > BORROWED_LEN_MASK.as(usize) {
@@ -2882,10 +2886,10 @@ fn unescape_chunk_into_sink_borrowed(
             sink.cur.* = tsp;
             out_p.* = tp;
             out_start.* = slab_start.as(u64)'bitvec[0..32].as(u32);
-            out_len.* = builtin.math.bit_or(dec_len.as(u64)'bitvec[0..32].as(u32), BORROWED_SLAB_BIT);
+            out_len.* = (dec_len.as(u64)'bitvec[0..32] or BORROWED_SLAB_BIT'bitvec).as(u32);
             return DOM_ERR_OK;
         }
-        return urc.wrapping_sub(2u8) while urc > 1u8;
+        return urc.wrapping_sub(2) while urc > 1;
 
         -- Partial progress in `sp0..tsp`: commit prefix and continue slow from `tp`!
         let pre_len = tsp.wrapping_sub(sp0);
@@ -3181,10 +3185,10 @@ fn parse_borrowed_escape_into_sink(
     out_start: *u32,
     out_len: *u32,
 ) -> u8 {
-    let init_need = prefix_len.wrapping_add(256usize);
+    let init_need = prefix_len.wrapping_add(256);
     if sink.end.*.wrapping_sub(sink.cur.*) < init_need {
-        let grow_req = if init_need < 4096usize { 4096usize } else { init_need }
-        return DOM_ERR_ALLOC while sink.grow_and_get(grow_req) == 0usize;
+        let grow_req = if init_need < 4096 { 4096usize } else { init_need }
+        let _? = sink.grow_and_get(grow_req) else { return DOM_ERR_ALLOC; }
     }
     var slab_base = sink.base.*;
     let slab_start = sink.cur.*.wrapping_sub(slab_base);
@@ -3235,13 +3239,10 @@ fn parse_borrowed_escape_into_sink(
             let v_bslash = unsafe { X86.avx512.splat_epi8'intrinsic(0x5Cu8).as(Array<u8, 64>) }
 
             while end.wrapping_sub(p) >= 128usize {
-                if slab_end.wrapping_sub(sp) < 136usize {
+                if slab_end.wrapping_sub(sp) < 136 {
                     sink.cur.* = sp;
-                    let grown = sink.grow_and_get(4096usize);
-                    if grown == 0usize {
-                        return DOM_ERR_ALLOC;
-                    }
-                    sp = grown;
+                    let grown? = sink.grow_and_get(4096) else { return DOM_ERR_ALLOC; }
+                    sp = unsafe { grown.addr() }
                     slab_base = sink.base.*;
                     slab_end = sink.end.*;
                 }
@@ -3370,13 +3371,10 @@ fn parse_borrowed_escape_into_sink(
     }
 
     while p < end {
-        if slab_end.wrapping_sub(sp) < 16usize {
+        if slab_end.wrapping_sub(sp) < 16 {
             sink.cur.* = sp;
-            let grown = sink.grow_and_get(4096usize);
-            if grown == 0usize {
-                return DOM_ERR_ALLOC;
-            }
-            sp = grown;
+            let grown? = sink.grow_and_get(4096) else { return DOM_ERR_ALLOC; }
+            sp = unsafe { grown.addr() }
             slab_base = sink.base.*;
             slab_end = sink.end.*;
         }
@@ -7863,20 +7861,16 @@ where
         sink_addr: 0usize,
     }
 
-    var slab_sink = JsonRawSink.for_vec<A, allocator>(unescape_slab.ref);
-    if not slab_sink.ref.is_supported() {
-        let max_unesc = end.wrapping_sub(base).wrapping_add(64usize);
+    if not JsonRawSink.is_alloc_supported<A>() {
+        let max_unesc = end.wrapping_sub(base).wrapping_add(64);
         inline if Id<allocator> == Id<DefaultAllocator.default> {
             unescape_slab.ref.reserve(max_unesc);
         } else {
             unescape_slab.ref.reserve(max_unesc)!;
         }
-        let sb = unescape_slab.ref.as_addr();
-        slab_sink.base = sb;
-        slab_sink.cur = sb;
-        slab_sink.end = sb.wrapping_add(unescape_slab.ref.capacity());
     }
-    cur.sink_addr = unsafe { builtin.mem.ptr_addr<JsonRawSink>(slab_sink.ref) }
+    var slab_sink = JsonRawSink.for_vec<A, allocator>(unescape_slab.ref);
+    cur.sink_addr = unsafe { slab_sink.ref.addr() }
     let rc = parse_dom_loop(true, base, end, max_depth, cur.ref, heap_items.ref, heap_entries.ref, heap_frames.ref);
     unsafe {
         unescape_slab.ref.set_len(slab_sink.cur.wrapping_sub(slab_sink.base));

@@ -188,3 +188,45 @@ k
 `Error: default expression requires P3 stability/termination evidence; call graph or operations could not be certified`
 指向 `quote .allocator: lift *A = DefaultAllocator.default`。
 改为非 staged 方法 `v.try_to_usize()` / `v.try_to_isize()` 后立即通过。
+
+---
+
+## 12. 带内存视图限定的错误联合返回类型 `&view !Err T` 会将 `view` 污染到错误分支
+
+### 现象
+当方法返回 `&Self.as(ByteWriter).spare_view(self) !Err ?*u8` 时，调用方在返回 `![SerializeErr, W.as(ByteWriter).Err] void` 的函数中通过 `!` 或 `match { error err => return error err }` 传播错误分支，触发：
+`[E7304] Error: return value depends on input memory views not declared in return type: function encode_json returns a view depending on result of sink_ensure_spare (spare_view(...))`。
+即使错误分支 `Err` 与最终返回值 `void` 均不包含任何视图，仍被成功分支的 `&view` 污染。拆分为 `reserve_spare(...) -> !Err bool` + `spare_ptr() -> &spare_view ?*u8` 后通过。
+
+---
+
+## 13. 原生资源检查准备阶段不支持通过指针写入 `*T` 字段（`self.cur.* = new_cur` / `write_ptr`）
+
+### 现象
+将结构体字段从 `usize` 地址迁移为原生指针（如 `JsonRawSink { cur: *u8, end: *u8, base: *u8 }`）后，前端类型检查与内存视图检查均全部通过，但在原生编译准备阶段报错：
+1. 直接赋值 `self.cur.* = new_cur;`（或 `out.cur.* = p;`）：
+   `luna: error: cannot prepare resource-checked native compilation: text descriptor pointer target is unknown (site=write_pointer, fn=set_cur, ty=(pointer (primitive u8)), text_n=0, code_n=0, places_n=1)`
+2. 改为 `self.cur.write_ptr(new_cur);`：
+   `luna: error: cannot prepare resource-checked native compilation: text descriptor pointer target is unknown (site=ptr_write_intrinsic, fn=write_ptr, ty=(pointer (primitive u8)), input0_ty=(pointer (pointer (primitive u8))))`
+
+### 影响
+凡是需要原地更新 `*T` 字段的可变游标/缓冲区结构（如 `JsonRawSink`、`JsonRawReader`、`DomCursors` 等在扩容或前进时写回 `self.cur.*` / `self.base.*`），以及通过 `*?*u8` 出参写回指针的辅助函数，目前均会被该原生准备阶段缺口阻塞，导致无法彻底消除 `usize` 地址与 `builtin.mem.raw_ptr`。仅构造后不可变的 `*u8` 字段（如 `JsonScanner { base: *u8, pos: usize, len: usize }`）可以通过。
+
+---
+
+## 14. `comptime` 上下文中应拒绝 `inline if` / `inline when` / `inline for`
+
+### 现象
+当前前端允许在 `pure comptime fn`（以及 `comptime { ... }` 等编译期上下文）中书写 `inline when` / `inline if` / `inline for`，例如：
+```flurry
+pure comptime fn schema_kind() -> !SchemaErr SchemaKind {
+    inline when {
+        Type.predicates.is_struct(Self) => SchemaKind.struct_kind,
+        Type.predicates.is_enum(Self) => SchemaKind.enum_kind,
+        else => return error SchemaErr.UnsupportedType,
+    }
+}
+```
+
+### 预期行为
+`inline` 控制流是 **runtime 上下文的独有语义**，作为连接 comptime 与 runtime 两个宇宙的桥梁（在运行期函数中做编译期分支裁剪与循环展开）；在纯 `comptime` 上下文中普通 `if` / `when` / `for` 本身就在编译期求值，编译器应明确拒绝在 `comptime` 上下文中使用 `inline` 控制流。

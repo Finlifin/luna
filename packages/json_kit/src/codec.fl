@@ -23,8 +23,9 @@ use std.string.CowStr as JsonStr;
 use writer.{
     JsonRawSink,
     sink_advance,
-    sink_ensure_spare,
     sink_is_raw,
+    sink_reserve_spare,
+    sink_spare_ptr,
     sink_write_byte,
     sink_write_escaped_bytes,
     sink_write_num,
@@ -56,7 +57,7 @@ pub trait JsonEncode {
         spare): returns `1..=32` bytes written, `0usize` if the type needs general
         `encode_json`, or `usize_max()` on invalid value (e.g. non-finite float).
     -}
-    unsafe fn try_encode_raw_unchecked(*self, _p: usize) -> usize {
+    unsafe fn try_encode_raw_unchecked(*self, _p: *u8) -> usize {
         0usize
     }
 }
@@ -174,29 +175,29 @@ impl JsonEncode for void {
     }
 
     ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
-        builtin.mem.write_padding<u8, u32>(builtin.mem.raw_ptr<u8>(p), 0, 0x6C6C756E, .aligned = false);
-        4usize
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        p.write_padding<u32>(0, 0x6C6C756E, .aligned = false);
+        4
     }
 }
 
 impl JsonEncode for bool {
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         if self.* {
-            sink_write_word_u64(out, 0x65757274u64, 4usize)!;
+            sink_write_word_u64(out, 0x65757274, 4)!;
         } else {
-            sink_write_word_u64(out, 0x65736C6166u64, 5usize)!;
+            sink_write_word_u64(out, 0x65736C6166, 5)!;
         }
     }
 
     ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
         if self.* {
-            builtin.mem.write_padding<u8, u32>(builtin.mem.raw_ptr<u8>(p), 0, 0x65757274, .aligned = false);
-            4usize
+            p.write_padding<u32>(0, 0x65757274, .aligned = false);
+            4
         } else {
-            builtin.mem.write_padding<u8, u64>(builtin.mem.raw_ptr<u8>(p), 0, 0x65736C6166, .aligned = false);
-            5usize
+            p.write_padding<u64>(0, 0x65736C6166, .aligned = false);
+            5
         }
     }
 }
@@ -207,8 +208,8 @@ impl JsonEncode for i8 {
     }
 
     ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
-        write_num_raw(p, self.*)
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        write_num_raw(p.addr(), self.*)
     }
 }
 
@@ -218,8 +219,8 @@ impl JsonEncode for i16 {
     }
 
     ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
-        write_num_raw(p, self.*)
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        write_num_raw(p.addr(), self.*)
     }
 }
 
@@ -229,8 +230,8 @@ impl JsonEncode for i32 {
     }
 
     ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
-        write_num_raw(p, self.*)
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        write_num_raw(p.addr(), self.*)
     }
 }
 
@@ -240,8 +241,8 @@ impl JsonEncode for i64 {
     }
 
     ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
-        write_num_raw(p, self.*)
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        write_num_raw(p.addr(), self.*)
     }
 }
 
@@ -251,8 +252,8 @@ impl JsonEncode for isize {
     }
 
     ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
-        write_num_raw(p, self.*)
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        write_num_raw(p.addr(), self.*)
     }
 }
 
@@ -262,8 +263,8 @@ impl JsonEncode for u8 {
     }
 
     ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
-        write_num_raw(p, self.*)
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        write_num_raw(p.addr(), self.*)
     }
 }
 
@@ -273,8 +274,8 @@ impl JsonEncode for u16 {
     }
 
     ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
-        write_num_raw(p, self.*)
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        write_num_raw(p.addr(), self.*)
     }
 }
 
@@ -284,8 +285,8 @@ impl JsonEncode for u32 {
     }
 
     ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
-        write_num_raw(p, self.*)
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        write_num_raw(p.addr(), self.*)
     }
 }
 
@@ -295,8 +296,8 @@ impl JsonEncode for u64 {
     }
 
     ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
-        write_num_raw(p, self.*)
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        write_num_raw(p.addr(), self.*)
     }
 }
 
@@ -306,8 +307,8 @@ impl JsonEncode for usize {
     }
 
     ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
-        write_num_raw(p, self.*)
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        write_num_raw(p.addr(), self.*)
     }
 }
 
@@ -319,9 +320,9 @@ impl JsonEncode for f32 {
     }
 
     ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
-        let n = write_f64_finite_raw(p, self.*.as(f64));
-        if n == 0usize { builtin.mem.usize_max() } else { n }
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        let n = write_f64_finite_raw(p.addr(), self.*.as(f64));
+        if n == 0 { builtin.mem.usize_max() } else { n }
     }
 }
 
@@ -332,9 +333,9 @@ impl JsonEncode for f64 {
     }
 
     ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: usize) -> usize {
-        let n = write_f64_finite_raw(p, self.*);
-        if n == 0usize { builtin.mem.usize_max() } else { n }
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        let n = write_f64_finite_raw(p.addr(), self.*);
+        if n == 0 { builtin.mem.usize_max() } else { n }
     }
 }
 
@@ -392,7 +393,7 @@ impl JsonEncode for char {
 impl JsonEncode for str {
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
         let s = self.*;
-        unsafe { sink_write_escaped_bytes(out, str_raw_addr(s), s.len()) }!;
+        unsafe { sink_write_escaped_bytes(out, s.ptr(), s.len()) }!;
     }
 }
 
@@ -403,7 +404,8 @@ where
     quote alloc: lift *A,
 {
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
-        unsafe { sink_write_escaped_bytes(out, self.as_bytes_addr(), self.len()) }!;
+        let s = self.as_str();
+        unsafe { sink_write_escaped_bytes(out, s.ptr(), s.len()) }!;
     }
 }
 
@@ -414,7 +416,8 @@ where
     quote alloc: lift *A,
 {
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
-        unsafe { sink_write_escaped_bytes(out, self.as_bytes_addr(), self.len()) }!;
+        let s = self.as_str();
+        unsafe { sink_write_escaped_bytes(out, s.ptr(), s.len()) }!;
     }
 }
 
@@ -483,35 +486,35 @@ fn encode_vec_numeric_fast(base: usize, len: usize, out: *W) -> ![SerializeErr, 
         T == f64 => 34usize,
         else => return false,
     }
-    let dst0 = sink_ensure_spare(out, len.wrapping_mul(max_per_elem).wrapping_add(4usize))!;
-    return false while dst0 == 0usize;
+    return false while not sink_reserve_spare(out, len.wrapping_mul(max_per_elem).wrapping_add(4))!;
+    let dst0? = sink_spare_ptr(out) else { return false; }
     unsafe {
         var p = dst0;
-        builtin.mem.raw_ptr<u8>(p).* = 91;
-        p = p.wrapping_add(1);
+        p.* = 91;
+        p = p.padding_add(1);
         var i: usize = 0;
         while i < len {
             if i > 0 {
-                builtin.mem.raw_ptr<u8>(p).* = 44;
-                p = p.wrapping_add(1);
+                p.* = 44;
+                p = p.padding_add(1);
             }
             inline when {
                 T == f64 => {
-                    let n = write_f64_finite_raw(p, builtin.mem.raw_ptr<f64>(base.wrapping_add(i.wrapping_shl(3))).*);
+                    let n = write_f64_finite_raw(p.addr(), builtin.mem.raw_ptr<f64>(base.wrapping_add(i.wrapping_shl(3))).*);
                     return error SerializeErr.InvalidValue while n == 0;
-                    p = p.wrapping_add(n);
+                    p = p.padding_add(n);
                 },
-                T == i64 => p = p.wrapping_add(write_num_raw(p, builtin.mem.raw_ptr<i64>(base.wrapping_add(i.wrapping_shl(3))).*)),
-                T == u64 => p = p.wrapping_add(write_num_raw(p, builtin.mem.raw_ptr<u64>(base.wrapping_add(i.wrapping_shl(3))).*)),
-                T == i32 => p = p.wrapping_add(write_num_raw(p, builtin.mem.raw_ptr<i32>(base.wrapping_add(i.wrapping_shl(2))).*)),
-                T == u32 => p = p.wrapping_add(write_num_raw(p, builtin.mem.raw_ptr<u32>(base.wrapping_add(i.wrapping_shl(2))).*)),
+                T == i64 => p = p.padding_add(write_num_raw(p.addr(), builtin.mem.raw_ptr<i64>(base.wrapping_add(i.wrapping_shl(3))).*)),
+                T == u64 => p = p.padding_add(write_num_raw(p.addr(), builtin.mem.raw_ptr<u64>(base.wrapping_add(i.wrapping_shl(3))).*)),
+                T == i32 => p = p.padding_add(write_num_raw(p.addr(), builtin.mem.raw_ptr<i32>(base.wrapping_add(i.wrapping_shl(2))).*)),
+                T == u32 => p = p.padding_add(write_num_raw(p.addr(), builtin.mem.raw_ptr<u32>(base.wrapping_add(i.wrapping_shl(2))).*)),
                 else => return false,
             }
             i = i.wrapping_add(1);
         }
-        builtin.mem.raw_ptr<u8>(p).* = 93;
-        p = p.wrapping_add(1);
-        sink_advance(out, p.wrapping_sub(dst0));
+        p.* = 93;
+        p = p.padding_add(1);
+        sink_advance(out, p.byte_diff(dst0));
     }
     true
 }
@@ -552,7 +555,7 @@ where
                 let dbl = stride.wrapping_mul(2usize);
                 if dbl > 256usize { 256usize } else { dbl }
             }
-            let _ = sink_ensure_spare(out, len.wrapping_mul(est_per).wrapping_add(16usize))!;
+            let _ = sink_reserve_spare(out, len.wrapping_mul(est_per).wrapping_add(16))!;
         }
         sink_write_byte(out, 91u8)!;
         let base = self.as_addr();

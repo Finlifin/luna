@@ -19,9 +19,9 @@ use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
 use std.prelude.*;
 use writer.{
     JsonRawSink,
+    advance_opt_ptr,
     baked_key_len,
     baked_key_word_count,
-    comptime_u64_to_usize,
     pack_baked_key_chunk_len,
     pack_baked_key_mask,
     pack_baked_key_word,
@@ -30,10 +30,11 @@ use writer.{
     pack_raw_str_len,
     pack_raw_str_word,
     sink_advance,
-    sink_ensure_spare,
     sink_finish_byte_p,
     sink_is_raw,
+    sink_reserve_spare,
     sink_set_cur,
+    sink_spare_ptr,
     sink_write_byte,
     sink_write_key_word_p,
     sink_write_key_words2_p,
@@ -117,43 +118,33 @@ pub pure comptime fn field_fixed_scalar_budget(FieldType: Type) -> usize {
 }
 
 pub pure comptime fn struct_all_plain_keys(field_names: meta.List<Symbol>, field_attrs: meta.List<meta.Object>) -> bool {
-    var i: Integer = 0;
-    while i < field_names.length() {
-        let sym = field_names[i];
-        let fa = member_attr_obj(field_attrs, i);
-        if not attr_is_skipped(fa) {
-            return false while str_needs_json_escape(attr_wire_name(fa, sym));
-        }
-        i = i + 1;
-    }
-    true
+    field_names
+        .enumerate()
+        .iter()
+        .all(
+            |e: meta.IndexedItem<Symbol>| {
+                let fa = member_attr_obj(field_attrs, e.index);
+                attr_is_skipped(fa) or not str_needs_json_escape(attr_wire_name(fa, e.value))
+            },
+        )
 }
 
 pub pure comptime fn struct_max_fixed_budget_from(field_names: meta.List<Symbol>, field_attrs: meta.List<meta.Object>, start_idx: Integer) -> usize {
-    var b: usize = 16;
-    var i: Integer = start_idx;
-    while i < field_names.length() {
-        let sym = field_names[i];
-        let fa = member_attr_obj(field_attrs, i);
-        if not attr_is_skipped(fa) {
-            let wire_k = attr_wire_name(fa, sym);
-            b = b + comptime_u64_to_usize(baked_key_len(wire_k, comptime_u8(123))) + 40;
-        }
-        i = i + 1;
-    }
-    b
+    field_names
+        .enumerate()
+        .iter()
+        .skip(start_idx)
+        .fold(
+            16usize,
+            |b: usize, e: meta.IndexedItem<Symbol>| {
+                let fa = member_attr_obj(field_attrs, e.index);
+                if attr_is_skipped(fa) { b } else { b + baked_key_len(attr_wire_name(fa, e.value), 123).as(usize) + 40 }
+            },
+        )
 }
 
 pub pure comptime fn prefix_char_for(i: Integer, first: Integer) -> u8 {
     if i == first { 123 } else { 44 }
-}
-
-pub pure comptime fn comptime_u8(n: Integer) -> u8 {
-    n.to_u8()
-}
-
-pub pure comptime fn comptime_usize(n: Integer) -> usize {
-    n.to_usize()
 }
 
 pub pure comptime fn comptime_bit_u64(idx: Integer) -> u64 {
@@ -183,38 +174,27 @@ pub pure comptime fn comptime_low_bits_u64(count: Integer) -> u64 {
 }
 
 pub pure comptime fn struct_has_dynamic_skip(field_attrs: meta.List<meta.Object>) -> bool {
-    var i: Integer = 0;
-    while i < field_attrs.length() {
-        let fa = member_attr_obj(field_attrs, i);
-        return true while not attr_is_skipped(fa) and attr_skip_if_null(fa);
-        i = i + 1;
-    }
-    false
+    field_attrs.iter().any(|fa: meta.Object| not attr_is_skipped(fa) and attr_skip_if_null(fa))
 }
 
 pub pure comptime fn struct_first_active_idx(field_names: meta.List<Symbol>, field_attrs: meta.List<meta.Object>) -> Integer {
-    var i: Integer = 0;
-    while i < field_names.length() {
-        let fa = member_attr_obj(field_attrs, i);
-        return i while not attr_is_skipped(fa);
-        i = i + 1;
+    field_names.enumerate().iter().position(|e: meta.IndexedItem<Symbol>| not attr_is_skipped(member_attr_obj(field_attrs, e.index))) match {
+        idx? => idx,
+        null => -1,
     }
-    -1
 }
 
 pub pure comptime fn struct_estimated_budget(field_names: meta.List<Symbol>, field_attrs: meta.List<meta.Object>) -> usize {
-    var b: usize = 32;
-    var i: Integer = 0;
-    while i < field_names.length() {
-        let sym = field_names[i];
-        let fa = member_attr_obj(field_attrs, i);
-        if not attr_is_skipped(fa) {
-            let wire_k = attr_wire_name(fa, sym);
-            b = b + comptime_u64_to_usize(baked_key_len(wire_k, comptime_u8(123))) + 24;
-        }
-        i = i + 1;
-    }
-    b
+    field_names
+        .enumerate()
+        .iter()
+        .fold(
+            32usize,
+            |b: usize, e: meta.IndexedItem<Symbol>| {
+                let fa = member_attr_obj(field_attrs, e.index);
+                if attr_is_skipped(fa) { b } else { b + baked_key_len(attr_wire_name(fa, e.value), 123).as(usize) + 24 }
+            },
+        )
 }
 
 pub pure comptime fn struct_all_fixed_scalars(
@@ -222,20 +202,17 @@ pub pure comptime fn struct_all_fixed_scalars(
     field_types: meta.List<Type>,
     field_attrs: meta.List<meta.Object>,
 ) -> bool {
-    return false while struct_has_dynamic_skip(field_attrs);
-    return false while struct_first_active_idx(field_names, field_attrs) < 0;
-    var i: Integer = 0;
-    while i < field_names.length() {
-        let sym = field_names[i];
-        let fa = member_attr_obj(field_attrs, i);
-        if not attr_is_skipped(fa) {
-            let wire_k = attr_wire_name(fa, sym);
-            let ft = field_types[i];
-            return false while str_needs_json_escape(wire_k) or field_fixed_scalar_budget(ft) == 0;
-        }
-        i = i + 1;
-    }
-    true
+    return false while struct_has_dynamic_skip(field_attrs) or struct_first_active_idx(field_names, field_attrs) < 0;
+    field_names
+        .enumerate()
+        .iter()
+        .all(
+            |e: meta.IndexedItem<Symbol>| {
+                let fa = member_attr_obj(field_attrs, e.index);
+                attr_is_skipped(fa)
+                    or (not str_needs_json_escape(attr_wire_name(fa, e.value)) and field_fixed_scalar_budget(field_types[e.index]) != 0)
+            },
+        )
 }
 
 pub pure comptime fn struct_fixed_total_budget(
@@ -243,35 +220,35 @@ pub pure comptime fn struct_fixed_total_budget(
     field_types: meta.List<Type>,
     field_attrs: meta.List<meta.Object>,
 ) -> usize {
-    var b: usize = 24;
-    var i: Integer = 0;
-    while i < field_names.length() {
-        let sym = field_names[i];
-        let fa = member_attr_obj(field_attrs, i);
-        if not attr_is_skipped(fa) {
-            let wire_k = attr_wire_name(fa, sym);
-            let ft = field_types[i];
-            b = b + comptime_u64_to_usize(baked_key_len(wire_k, comptime_u8(123))) + field_fixed_scalar_budget(ft);
-        }
-        i = i + 1;
-    }
-    b
+    field_names
+        .enumerate()
+        .iter()
+        .fold(
+            24usize,
+            |b: usize, e: meta.IndexedItem<Symbol>| {
+                let fa = member_attr_obj(field_attrs, e.index);
+                if attr_is_skipped(fa) {
+                    b
+                } else {
+                    b + baked_key_len(attr_wire_name(fa, e.value), 123).as(usize) + field_fixed_scalar_budget(field_types[e.index])
+                }
+            },
+        )
 }
 
 pub pure comptime fn struct_can_swar_fast(field_names: meta.List<Symbol>, field_attrs: meta.List<meta.Object>) -> bool {
-    return false while field_names.length() == 0;
-    var i: Integer = 0;
-    while i < field_names.length() {
-        let sym = field_names[i];
-        let fa = member_attr_obj(field_attrs, i);
-        return false while attr_is_skipped(fa);
-        let wk = attr_wire_name(fa, sym);
-        if attr_skip_if_null(fa) or str_needs_json_escape(wk) or baked_key_word_count(baked_key_len(wk, comptime_u8(123))) > 3 {
-            return false;
-        }
-        i = i + 1;
-    }
-    true
+    not field_names.is_empty()
+        and field_names
+            .enumerate()
+            .iter()
+            .all(
+                |e: meta.IndexedItem<Symbol>| {
+                    let fa = member_attr_obj(field_attrs, e.index);
+                    return false while attr_is_skipped(fa) or attr_skip_if_null(fa);
+                    let wk = attr_wire_name(fa, e.value);
+                    not str_needs_json_escape(wk) and baked_key_word_count(baked_key_len(wk, 123)) <= 3
+                },
+            )
 }
 
 -- ============================================================================
@@ -1012,7 +989,7 @@ where
     inline for j in 0..field_count {
         const sym_j: Symbol = field_names[j];
         inline if Type.predicates.has_field(T, sym_j) {
-            const idx_j: usize = comptime_usize(j);
+            const idx_j: usize = j.as(usize);
             field_drop_if_present(meta.structs.field_ptr(ptr, sym_j), present_addr, idx_j);
         }
     }
@@ -1222,7 +1199,8 @@ pub derive fn without_allocation for Serialize<.json> {
                 const use_direct: bool = not has_dynamic_skip and first_active >= 0 and all_plain_keys;
                 const upfront_budget: usize = struct_max_fixed_budget_from(field_names, field_attrs, 0);
 
-                var p = sink_ensure_spare(writer, upfront_budget)!;
+                let _ = sink_reserve_spare(writer, upfront_budget)!;
+                var p = sink_spare_ptr(writer);
                 inline if not use_direct {
                     inline if has_dynamic_skip or first_active < 0 {
                         sink_write_byte(writer, 123u8)!;
@@ -1240,19 +1218,21 @@ pub derive fn without_allocation for Serialize<.json> {
                                 const prefix_ch: u8 = prefix_char_for(i, first_active);
                                 const klen_u64: u64 = baked_key_len(wire_key, prefix_ch);
                                 const nwords: Integer = baked_key_word_count(klen_u64);
-                                const total_sz: usize = comptime_u64_to_usize(klen_u64);
+                                const total_sz: usize = klen_u64.as(usize);
                                 inline when {
                                     nwords == 1 => {
                                         const w0: u64 = pack_baked_key_word(wire_key, prefix_ch, 0);
                                         unsafe {
-                                            sink_write_key_word_p(writer, p.ref, w0, total_sz)!;
+                                            sink_write_key_word_p(writer, p, w0, total_sz)!;
+                                            p = advance_opt_ptr(p, total_sz);
                                         }
                                     },
                                     nwords == 2 => {
                                         const w0: u64 = pack_baked_key_word(wire_key, prefix_ch, 0);
                                         const w1: u64 = pack_baked_key_word(wire_key, prefix_ch, 1);
                                         unsafe {
-                                            sink_write_key_words2_p(writer, p.ref, w0, w1, total_sz)!;
+                                            sink_write_key_words2_p(writer, p, w0, w1, total_sz)!;
+                                            p = advance_opt_ptr(p, total_sz);
                                         }
                                     },
                                     else => {
@@ -1260,23 +1240,31 @@ pub derive fn without_allocation for Serialize<.json> {
                                             const word: u64 = pack_baked_key_word(wire_key, prefix_ch, w);
                                             const clen: usize = pack_baked_key_chunk_len(klen_u64, w);
                                             unsafe {
-                                                sink_write_key_word_p(writer, p.ref, word, clen)!;
+                                                sink_write_key_word_p(writer, p, word, clen)!;
+                                                p = advance_opt_ptr(p, clen);
                                             }
                                         }
                                     },
                                 }
                                 if sink_is_raw<W>() {
-                                    let n_sc = unsafe { fp.try_encode_raw_unchecked(p) }
-                                    if n_sc > 0usize {
+                                    let n_sc = p match {
+                                        bp? => unsafe { fp.try_encode_raw_unchecked(bp) },
+                                        null => 0usize,
+                                    }
+                                    if n_sc > 0 {
                                         return error SerializeErr.InvalidValue while n_sc == builtin.mem.usize_max();
-                                        p = p.wrapping_add(n_sc);
+                                        p = p match {
+                                            bp? => unsafe { bp.padding_add(n_sc) },
+                                            null => null,
+                                        }
                                     } else {
                                         unsafe {
                                             sink_set_cur(writer, p);
                                         }
                                         fp.encode_json(writer)!;
                                         const rem_budget: usize = struct_max_fixed_budget_from(field_names, field_attrs, i + 1);
-                                        p = sink_ensure_spare(writer, rem_budget)!;
+                                        let _ = sink_reserve_spare(writer, rem_budget)!;
+                                        p = sink_spare_ptr(writer);
                                     }
                                 } else {
                                     fp.encode_json(writer)!;
@@ -1400,7 +1388,7 @@ pub derive fn without_allocation for Serialize<.json> {
                                                 qwords == 2 => {
                                                     const qw0: u64 = pack_quoted_str_word(variant_wire, 0);
                                                     const qw1: u64 = pack_quoted_str_word(variant_wire, 1);
-                                                    const qtot: usize = comptime_u64_to_usize(qlen);
+                                                    const qtot: usize = qlen.as(usize);
                                                     sink_write_words2(writer, qw0, qw1, qtot)!;
                                                 },
                                                 else => {
@@ -1415,48 +1403,59 @@ pub derive fn without_allocation for Serialize<.json> {
                             },
                             variant_shape == .tuple => {
                                 inline if repr == .external and field_count == 1 and not str_needs_json_escape(variant_wire) {
-                                    const klen_u64: u64 = baked_key_len(variant_wire, comptime_u8(123));
+                                    const klen_u64: u64 = baked_key_len(variant_wire, 123);
                                     const nwords: Integer = baked_key_word_count(klen_u64);
-                                    const vtot: usize = comptime_u64_to_usize(klen_u64);
+                                    const vtot: usize = klen_u64.as(usize);
                                     const vbudget: usize = vtot + 56;
                                     if sink_is_raw<W>() {
-                                        var vp = sink_ensure_spare(writer, vbudget)!;
+                                        let _ = sink_reserve_spare(writer, vbudget)!;
+                                        var vp = sink_spare_ptr(writer);
                                         inline when {
                                             nwords == 1 => {
-                                                const vw0: u64 = pack_baked_key_word(variant_wire, comptime_u8(123), 0);
+                                                const vw0: u64 = pack_baked_key_word(variant_wire, 123, 0);
                                                 unsafe {
-                                                    sink_write_key_word_p(writer, vp.ref, vw0, vtot)!;
+                                                    sink_write_key_word_p(writer, vp, vw0, vtot)!;
+                                                    vp = advance_opt_ptr(vp, vtot);
                                                 }
                                             },
                                             nwords == 2 => {
-                                                const vw0: u64 = pack_baked_key_word(variant_wire, comptime_u8(123), 0);
-                                                const vw1: u64 = pack_baked_key_word(variant_wire, comptime_u8(123), 1);
+                                                const vw0: u64 = pack_baked_key_word(variant_wire, 123, 0);
+                                                const vw1: u64 = pack_baked_key_word(variant_wire, 123, 1);
                                                 unsafe {
-                                                    sink_write_key_words2_p(writer, vp.ref, vw0, vw1, vtot)!;
+                                                    sink_write_key_words2_p(writer, vp, vw0, vw1, vtot)!;
+                                                    vp = advance_opt_ptr(vp, vtot);
                                                 }
                                             },
                                             else => {
                                                 inline for w in 0..nwords {
-                                                    const vw: u64 = pack_baked_key_word(variant_wire, comptime_u8(123), w);
+                                                    const vw: u64 = pack_baked_key_word(variant_wire, 123, w);
                                                     const vc: usize = pack_baked_key_chunk_len(klen_u64, w);
                                                     unsafe {
-                                                        sink_write_key_word_p(writer, vp.ref, vw, vc)!;
+                                                        sink_write_key_word_p(writer, vp, vw, vc)!;
+                                                        vp = advance_opt_ptr(vp, vc);
                                                     }
                                                 }
                                             },
                                         }
-                                        meta.enums.enum_variant_field_ptr(Self, self, variant_index, 0usize) match {
+                                        meta.enums.enum_variant_field_ptr(Self, self, variant_index, 0) match {
                                             fp? => {
-                                                let n_sc = unsafe { fp.try_encode_raw_unchecked(vp) }
-                                                if n_sc > 0usize {
+                                                let n_sc = vp match {
+                                                    bp? => unsafe { fp.try_encode_raw_unchecked(bp) },
+                                                    null => 0usize,
+                                                }
+                                                if n_sc > 0 {
                                                     return error SerializeErr.InvalidValue while n_sc == builtin.mem.usize_max();
-                                                    vp = vp.wrapping_add(n_sc);
+                                                    vp = vp match {
+                                                        bp? => unsafe { bp.padding_add(n_sc) },
+                                                        null => null,
+                                                    }
                                                 } else {
                                                     unsafe {
                                                         sink_set_cur(writer, vp);
                                                     }
                                                     fp.encode_json(writer)!;
-                                                    vp = sink_ensure_spare(writer, 16usize)!;
+                                                    let _ = sink_reserve_spare(writer, 16)!;
+                                                    vp = sink_spare_ptr(writer);
                                                 }
                                             },
                                             null => return error SerializeErr.InvalidValue,
@@ -1476,18 +1475,18 @@ pub derive fn without_allocation for Serialize<.json> {
                                     },
                                     _ => {
                                         inline if not str_needs_json_escape(variant_wire) {
-                                            const klen_u64: u64 = baked_key_len(variant_wire, comptime_u8(123));
+                                            const klen_u64: u64 = baked_key_len(variant_wire, 123);
                                             const nwords: Integer = baked_key_word_count(klen_u64);
                                             inline when {
                                                 nwords == 1 => {
-                                                    const vw0: u64 = pack_baked_key_word(variant_wire, comptime_u8(123), 0);
+                                                    const vw0: u64 = pack_baked_key_word(variant_wire, 123, 0);
                                                     const vc0: usize = pack_baked_key_chunk_len(klen_u64, 0);
                                                     sink_write_word_u64(writer, vw0, vc0)!;
                                                 },
                                                 nwords == 2 => {
-                                                    const vw0: u64 = pack_baked_key_word(variant_wire, comptime_u8(123), 0);
-                                                    const vw1: u64 = pack_baked_key_word(variant_wire, comptime_u8(123), 1);
-                                                    const vtot: usize = comptime_u64_to_usize(klen_u64);
+                                                    const vw0: u64 = pack_baked_key_word(variant_wire, 123, 0);
+                                                    const vw1: u64 = pack_baked_key_word(variant_wire, 123, 1);
+                                                    const vtot: usize = klen_u64.as(usize);
                                                     sink_write_words2(writer, vw0, vw1, vtot)!;
                                                 },
                                                 else => {
@@ -1653,20 +1652,20 @@ pub derive fn from_json for Deserialize<.json> {
                                             klen_u64 == 8 => batch_key_p1_exact(p, e, w0),
                                             nwords_int == 1 => {
                                                 const m0: u64 = pack_baked_key_mask(klen_u64, 0);
-                                                const total_sz: usize = comptime_u64_to_usize(klen_u64);
+                                                const total_sz: usize = klen_u64.as(usize);
                                                 batch_key_p1(p, e, w0, m0, total_sz)
                                             },
                                             nwords_int == 2 => {
                                                 const w1: u64 = pack_baked_key_word(wk, pfx, 1);
                                                 const m1: u64 = pack_baked_key_mask(klen_u64, 1);
-                                                const total_sz: usize = comptime_u64_to_usize(klen_u64);
+                                                const total_sz: usize = klen_u64.as(usize);
                                                 batch_key_p2(p, e, w0, w1, m1, total_sz)
                                             },
                                             else => {
                                                 const w1: u64 = pack_baked_key_word(wk, pfx, 1);
                                                 const w2: u64 = pack_baked_key_word(wk, pfx, 2);
                                                 const m2: u64 = pack_baked_key_mask(klen_u64, 2);
-                                                const total_sz: usize = comptime_u64_to_usize(klen_u64);
+                                                const total_sz: usize = klen_u64.as(usize);
                                                 batch_key_p3(p, e, w0, w1, w2, m2, total_sz)
                                             },
                                         }
@@ -1755,7 +1754,7 @@ pub derive fn from_json for Deserialize<.json> {
                                     if not matched {
                                         const wire_key: str = attr_wire_name(field_attr, sym);
                                         const wire_len_u64: u64 = pack_raw_str_len(wire_key);
-                                        const wire_len_sz: usize = comptime_u64_to_usize(wire_len_u64);
+                                        const wire_len_sz: usize = wire_len_u64.as(usize);
                                         const plain_wire: bool = not str_needs_json_escape(wire_key);
                                         const bit_i: u64 = comptime_bit_u64(i);
                                         let is_k_res: !DeserializeErr bool = inline if plain_wire {
@@ -1878,7 +1877,7 @@ pub derive fn from_json for Deserialize<.json> {
                     reader.ref.expect_lbrace()!;
                     let slow_ptr = unsafe { builtin.mem.raw_ptr<Self>(dst) }
                     var present_heap = Vec<bool>.new();
-                    const fc_sz: usize = comptime_usize(field_count);
+                    const fc_sz: usize = field_count.as(usize);
                     present_heap.ref.reserve(fc_sz);
                     unsafe {
                         builtin.mem.set_bytes(present_heap.ref.as_addr(), 0u8, fc_sz);
@@ -1895,8 +1894,8 @@ pub derive fn from_json for Deserialize<.json> {
                             inline if not attr_is_skipped(field_attr) {
                                 inline if Type.predicates.has_field(Self, sym) {
                                     const wire_key: str = attr_wire_name(field_attr, sym);
-                                    const wire_len: usize = comptime_u64_to_usize(pack_raw_str_len(wire_key));
-                                    const idx_sz: usize = comptime_usize(i);
+                                    const wire_len: usize = pack_raw_str_len(wire_key).as(usize);
+                                    const idx_sz: usize = i.as(usize);
                                     let fptr = meta.structs.field_ptr(slow_ptr, sym);
                                     if not matched {
                                         matched = slow_field_try_match(
@@ -1939,7 +1938,7 @@ pub derive fn from_json for Deserialize<.json> {
                         const field_attr: meta.Object = member_attr_obj(field_attrs, i);
                         inline if attr_is_skipped(field_attr) {
                             inline if Type.predicates.has_field(Self, sym) {
-                                const idx_sz: usize = comptime_usize(i);
+                                const idx_sz: usize = i.as(usize);
                                 let fptr = meta.structs.field_ptr(slow_ptr, sym);
                                 const SKIP_SLOW: Any = comptime {
                                     inline if attr_is_skipped(field_attr) { '(field_write_default(fptr)) } else { '(()) }
@@ -1952,7 +1951,7 @@ pub derive fn from_json for Deserialize<.json> {
                             }
                         } else {
                             inline if Type.predicates.has_field(Self, sym) {
-                                const idx_sz: usize = comptime_usize(i);
+                                const idx_sz: usize = i.as(usize);
                                 let fptr = meta.structs.field_ptr(slow_ptr, sym);
                                 slow_field_fill_missing(present_addr, idx_sz, fptr)! {
                                     err => {
@@ -2021,8 +2020,8 @@ pub derive fn from_json for Deserialize<.json> {
                     }
                     const variant_fields = variant_field_names[v];
                     const v_raw_len_u64: u64 = pack_raw_str_len(variant_wire);
-                    const v_raw_len_sz: usize = comptime_u64_to_usize(v_raw_len_u64);
-                    const v_nwords: usize = comptime_usize(baked_key_word_count(v_raw_len_u64));
+                    const v_raw_len_sz: usize = v_raw_len_u64.as(usize);
+                    const v_nwords: usize = baked_key_word_count(v_raw_len_u64).as(usize);
                     const v_w0: u64 = pack_raw_str_word(variant_wire, 0);
                     const v_m0: u64 = pack_baked_key_mask(v_raw_len_u64, 0);
                     const v_w1: u64 = pack_raw_str_word(variant_wire, 1);
@@ -2405,15 +2404,15 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                                     acc = '(fast_skip_field_step<FieldType>(~<prev_code>));
                                 } else {
                                     const wk: str = attr_wire_name(fa, sym);
-                                    const klen_u64: u64 = baked_key_len(wk, comptime_u8(0));
+                                    const klen_u64: u64 = baked_key_len(wk, 0);
                                     const nwords_int: Integer = baked_key_word_count(klen_u64);
-                                    const nwords_us: usize = comptime_usize(nwords_int);
-                                    const total_sz: usize = comptime_u64_to_usize(klen_u64);
-                                    const w0: u64 = pack_baked_key_word(wk, comptime_u8(0), 0);
+                                    const nwords_us: usize = nwords_int.as(usize);
+                                    const total_sz: usize = klen_u64.as(usize);
+                                    const w0: u64 = pack_baked_key_word(wk, 0, 0);
                                     const m0: u64 = pack_baked_key_mask(klen_u64, 0);
-                                    const w1: u64 = pack_baked_key_word(wk, comptime_u8(0), 1);
+                                    const w1: u64 = pack_baked_key_word(wk, 0, 1);
                                     const m1: u64 = pack_baked_key_mask(klen_u64, 1);
-                                    const w2: u64 = pack_baked_key_word(wk, comptime_u8(0), 2);
+                                    const w2: u64 = pack_baked_key_word(wk, 0, 2);
                                     const m2: u64 = pack_baked_key_mask(klen_u64, 2);
                                     const need_c: bool = emitted_any;
                                     emitted_any = true;
@@ -2538,15 +2537,15 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                                     acc = '(fast_skip_field_step<FieldType>(~<prev_code>));
                                 } else {
                                     const wk: str = attr_wire_name(fa, sym);
-                                    const klen_u64: u64 = baked_key_len(wk, comptime_u8(0));
+                                    const klen_u64: u64 = baked_key_len(wk, 0);
                                     const nwords_int: Integer = baked_key_word_count(klen_u64);
-                                    const nwords_us: usize = comptime_usize(nwords_int);
-                                    const total_sz: usize = comptime_u64_to_usize(klen_u64);
-                                    const w0: u64 = pack_baked_key_word(wk, comptime_u8(0), 0);
+                                    const nwords_us: usize = nwords_int.as(usize);
+                                    const total_sz: usize = klen_u64.as(usize);
+                                    const w0: u64 = pack_baked_key_word(wk, 0, 0);
                                     const m0: u64 = pack_baked_key_mask(klen_u64, 0);
-                                    const w1: u64 = pack_baked_key_word(wk, comptime_u8(0), 1);
+                                    const w1: u64 = pack_baked_key_word(wk, 0, 1);
                                     const m1: u64 = pack_baked_key_mask(klen_u64, 1);
-                                    const w2: u64 = pack_baked_key_word(wk, comptime_u8(0), 2);
+                                    const w2: u64 = pack_baked_key_word(wk, 0, 2);
                                     const m2: u64 = pack_baked_key_mask(klen_u64, 2);
                                     const need_c: bool = emitted_any;
                                     emitted_any = true;
@@ -2652,48 +2651,54 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
     Compile-time `Schema<.json>` deriver reflecting struct fields and enum
     variants while honoring `^serialization.attrs.{rename, skip, skip_if_null}`.
 -}
+pure comptime fn struct_schema_fields(T: Type) -> meta.List<SchemaField> {
+    let field_names = meta.reflection.struct_field_names(T);
+    let field_types = meta.reflection.struct_field_types(T);
+    let field_attrs = meta.reflection.struct_field_attributes(T);
+    var out: meta.List<SchemaField> = [];
+    var it = field_names.enumerate().iter();
+    while true {
+        let e? = it.next() else { break; }
+        let field_attr = member_attr_obj(field_attrs, e.index);
+        if not attr_is_skipped(field_attr) {
+            let wire_key = attr_wire_name(field_attr, e.value);
+            let field_ty = field_types[e.index];
+            let required = not attr_skip_if_null(field_attr) and not Type.predicates.is_optional(field_ty);
+            out.append(SchemaField.new(wire_key, required, meta.reflection.type_name(field_ty)));
+        }
+    }
+    out
+}
+
+pure comptime fn enum_schema_fields(T: Type) -> meta.List<SchemaField> {
+    let variant_paths = meta.reflection.enum_variant_paths(T);
+    let variant_attrs = meta.reflection.enum_variant_attributes(T);
+    var out: meta.List<SchemaField> = [];
+    var it = variant_paths.iter();
+    var v: Integer = 0;
+    while true {
+        let _? = it.next() else { break; }
+        let variant_wire = variant_wire_name(variant_paths, variant_attrs, v);
+        out.append(SchemaField.new(variant_wire, false, meta.reflection.type_name(T)));
+        v = v + 1;
+    }
+    out
+}
+
 pub derive fn json_schema for Schema<.json> {
     pure comptime fn schema_kind() -> !SchemaErr SchemaKind {
-        inline when {
+        when {
             Type.predicates.is_struct(Self) => SchemaKind.struct_kind,
             Type.predicates.is_enum(Self) => SchemaKind.enum_kind,
-            else => return error SchemaErr.UnsupportedType,
+            else => error SchemaErr.UnsupportedType,
         }
     }
 
     pure comptime fn schema_fields() -> !SchemaErr meta.List<SchemaField> {
-        var out: meta.List<SchemaField> = [];
-        inline when {
-            Type.predicates.is_struct(Self) => {
-                const field_names = meta.reflection.struct_field_names(Self);
-                const field_attrs = meta.reflection.struct_field_attributes(Self);
-                inline for i in 0..field_names.length() {
-                    const sym: Symbol = field_names[i];
-                    const field_attr: meta.Object = member_attr_obj(field_attrs, i);
-                    inline if not attr_is_skipped(field_attr) {
-                        inline if Type.predicates.has_field(Self, sym) {
-                            const wire_key: str = attr_wire_name(field_attr, sym);
-                            const FieldType: Type = meta.structs.FieldType(Self, sym);
-                            var required: bool = not attr_skip_if_null(field_attr);
-                            inline if Type.predicates.is_optional(FieldType) {
-                                required = false;
-                            }
-                            out.append(SchemaField.new(wire_key, required, meta.reflection.type_name(FieldType)));
-                        }
-                    }
-                }
-                out
-            },
-            Type.predicates.is_enum(Self) => {
-                const variant_paths = meta.reflection.enum_variant_paths(Self);
-                const variant_attrs = meta.reflection.enum_variant_attributes(Self);
-                inline for v in 0..variant_paths.length() {
-                    const variant_wire: str = variant_wire_name(variant_paths, variant_attrs, v);
-                    out.append(SchemaField.new(variant_wire, false, meta.reflection.type_name(Self)));
-                }
-                out
-            },
-            else => return error SchemaErr.UnsupportedType,
+        when {
+            Type.predicates.is_struct(Self) => struct_schema_fields(Self),
+            Type.predicates.is_enum(Self) => enum_schema_fields(Self),
+            else => error SchemaErr.UnsupportedType,
         }
     }
 }

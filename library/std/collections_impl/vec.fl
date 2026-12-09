@@ -222,6 +222,10 @@ where
         self.raw_addr.*
     }
 
+    pub fn as_ptr(*self) -> &self *T {
+        unsafe { builtin.mem.raw_ptr<T>(self.as_addr()) }
+    }
+
     pub fn as_slice(*self) -> &self.buffer() Slice<T> {
         let addr = self.as_addr();
         let len = self.raw_len.*;
@@ -1052,8 +1056,13 @@ where
     }
 
     ^attrs.experimental
-    unsafe fn spare_capacity_ptr(*self, min_bytes: usize) -> !AllocErr ?*u8 {
+    unsafe fn reserve_spare(*self, min_bytes: usize) -> !AllocErr bool {
         self.reserve(min_bytes)!;
+        true
+    }
+
+    ^attrs.experimental
+    unsafe fn spare_ptr(*self) -> &Self.as(ByteWriter).spare_view(self) ?*u8 {
         builtin.mem.raw_ptr<u8>(self.as_addr().wrapping_add(self.len()))
     }
 

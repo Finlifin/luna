@@ -1,6 +1,7 @@
 use bindings.{str_byte, str_byte_length}
 use mem_impl.raw.{checked_add_usize, raw_read}
-use primitives.{char, str, u32, u64, u8, usize, void}
+use primitives.{MemoryView, char, str, u32, u64, u8, usize, void}
+use protocols.memory.empty_view;
 
 {-
     A synchronous byte sink. Success accepts the requested bytes in order.
@@ -21,8 +22,17 @@ pub trait ByteWriter {
         to `min_bytes` bytes and commit the exact byte count via `advance_spare`.
         Default returns `null`, signaling callers to fall back to `write_raw_bytes`.
     -}
+    spec fn spare_view(*self) -> MemoryView {
+        empty_view()
+    }
+
     ^attrs.experimental
-    unsafe fn spare_capacity_ptr(*self, _min_bytes: usize) -> !Err ?*u8 {
+    unsafe fn reserve_spare(*self, _min_bytes: usize) -> !Err bool {
+        false
+    }
+
+    ^attrs.experimental
+    unsafe fn spare_ptr(*self) -> &Self.as(ByteWriter).spare_view(self) ?*u8 {
         null
     }
 

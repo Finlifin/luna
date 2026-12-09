@@ -928,7 +928,7 @@ where
             item? => (self.mapper)(item),
             null => null,
         };
-        self = ComptimeMapIterator<I, U, c> { inner: inner, mapper: self.mapper };
+        self.inner = inner;
         out
     }
 }
@@ -967,12 +967,12 @@ where
             inner.as(PureComptimeIterator).next() match {
                 item? => {
                     if (self.pred)(item) {
-                        self = ComptimeFilterIterator<I, c> { inner: inner, pred: self.pred };
+                        self.inner = inner;
                         return item;
                     }
                 },
                 null => {
-                    self = ComptimeFilterIterator<I, c> { inner: inner, pred: self.pred };
+                    self.inner = inner;
                     return null;
                 },
             }
@@ -1017,14 +1017,14 @@ where
                 item? => {
                     (self.mapper)(item) match {
                         mapped? => {
-                            self = ComptimeFilterMapIterator<I, U, c> { inner: inner, mapper: self.mapper };
+                            self.inner = inner;
                             return mapped;
                         },
                         null => {},
                     }
                 },
                 null => {
-                    self = ComptimeFilterMapIterator<I, U, c> { inner: inner, mapper: self.mapper };
+                    self.inner = inner;
                     return null;
                 },
             }
@@ -1073,29 +1073,20 @@ where
             item? => {
                 (self.mapper)(item) match {
                     mapped? => {
-                        self = ComptimeMapWhileIterator<I, U, c> {
-                            inner: inner,
-                            mapper: self.mapper,
-                            stopped: false,
-                        };
+                        self.inner = inner;
+                        self.stopped = false;
                         mapped
                     },
                     null => {
-                        self = ComptimeMapWhileIterator<I, U, c> {
-                            inner: inner,
-                            mapper: self.mapper,
-                            stopped: true,
-                        };
+                        self.inner = inner;
+                        self.stopped = true;
                         null
                     },
                 }
             },
             null => {
-                self = ComptimeMapWhileIterator<I, U, c> {
-                    inner: inner,
-                    mapper: self.mapper,
-                    stopped: true,
-                };
+                self.inner = inner;
+                self.stopped = true;
                 null
             },
         }
@@ -1146,32 +1137,21 @@ where
                 (self.step)(self.state, item) match {
                     pair? => {
                         let (next_state, out) = pair;
-                        self = ComptimeScanIterator<I, A, U, c> {
-                            inner: inner,
-                            state: next_state,
-                            step: self.step,
-                            stopped: false,
-                        };
+                        self.inner = inner;
+                        self.state = next_state;
+                        self.stopped = false;
                         out
                     },
                     null => {
-                        self = ComptimeScanIterator<I, A, U, c> {
-                            inner: inner,
-                            state: self.state,
-                            step: self.step,
-                            stopped: true,
-                        };
+                        self.inner = inner;
+                        self.stopped = true;
                         null
                     },
                 }
             },
             null => {
-                self = ComptimeScanIterator<I, A, U, c> {
-                    inner: inner,
-                    state: self.state,
-                    step: self.step,
-                    stopped: true,
-                };
+                self.inner = inner;
+                self.stopped = true;
                 null
             },
         }
@@ -1216,7 +1196,7 @@ where
             },
             null => null,
         };
-        self = ComptimeInspectIterator<I, c> { inner: inner, observer: self.observer };
+        self.inner = inner;
         out
     }
 }
@@ -1256,7 +1236,8 @@ where
             _? => self.remaining - 1,
             null => 0,
         };
-        self = ComptimeTakeIterator<I> { inner: inner, remaining: next_rem };
+        self.inner = inner;
+        self.remaining = next_rem;
         out
     }
 }
@@ -1296,27 +1277,18 @@ where
         inner.as(PureComptimeIterator).next() match {
             item? => {
                 if (self.pred)(item) {
-                    self = ComptimeTakeWhileIterator<I, c> {
-                        inner: inner,
-                        pred: self.pred,
-                        stopped: false,
-                    };
+                    self.inner = inner;
+                    self.stopped = false;
                     item
                 } else {
-                    self = ComptimeTakeWhileIterator<I, c> {
-                        inner: inner,
-                        pred: self.pred,
-                        stopped: true,
-                    };
+                    self.inner = inner;
+                    self.stopped = true;
                     null
                 }
             },
             null => {
-                self = ComptimeTakeWhileIterator<I, c> {
-                    inner: inner,
-                    pred: self.pred,
-                    stopped: true,
-                };
+                self.inner = inner;
+                self.stopped = true;
                 null
             },
         }
@@ -1357,13 +1329,15 @@ where
                     rem = rem - 1;
                 },
                 null => {
-                    self = ComptimeSkipIterator<I> { inner: inner, remaining: 0 };
+                    self.inner = inner;
+                    self.remaining = 0;
                     return null;
                 },
             }
         }
         let out = inner.as(PureComptimeIterator).next();
-        self = ComptimeSkipIterator<I> { inner: inner, remaining: 0 };
+        self.inner = inner;
+        self.remaining = 0;
         out
     }
 }
@@ -1405,20 +1379,14 @@ where
                         -- Keep skipping
                     } else {
                         skipping = false;
-                        self = ComptimeSkipWhileIterator<I, c> {
-                            inner: inner,
-                            pred: self.pred,
-                            skipping: false,
-                        };
+                        self.inner = inner;
+                        self.skipping = false;
                         return item;
                     }
                 },
                 null => {
-                    self = ComptimeSkipWhileIterator<I, c> {
-                        inner: inner,
-                        pred: self.pred,
-                        skipping: false,
-                    };
+                    self.inner = inner;
+                    self.skipping = false;
                     return null;
                 },
             }
@@ -1457,7 +1425,8 @@ where
         var inner = self.inner;
         if self.first {
             let out = inner.as(PureComptimeIterator).next();
-            self = ComptimeStepByIterator<I> { inner: inner, step: self.step, first: false };
+            self.inner = inner;
+            self.first = false;
             return out;
         }
         var to_skip = self.step - 1;
@@ -1467,13 +1436,15 @@ where
                     to_skip = to_skip - 1;
                 },
                 null => {
-                    self = ComptimeStepByIterator<I> { inner: inner, step: self.step, first: false };
+                    self.inner = inner;
+                    self.first = false;
                     return null;
                 },
             }
         }
         let out = inner.as(PureComptimeIterator).next();
-        self = ComptimeStepByIterator<I> { inner: inner, step: self.step, first: false };
+        self.inner = inner;
+        self.first = false;
         out
     }
 }
@@ -1513,11 +1484,9 @@ where
         if not self.first_done {
             first.as(PureComptimeIterator).next() match {
                 item? => {
-                    self = ComptimeChainIterator<A, B> {
-                        first: first,
-                        second: second,
-                        first_done: false,
-                    };
+                    self.first = first;
+                    self.second = second;
+                    self.first_done = false;
                     return item;
                 },
                 null => {},
@@ -1530,11 +1499,9 @@ where
             },
             null => null,
         };
-        self = ComptimeChainIterator<A, B> {
-            first: first,
-            second: second,
-            first_done: true,
-        };
+        self.first = first;
+        self.second = second;
+        self.first_done = true;
         out
     }
 }
@@ -1570,11 +1537,13 @@ where
         let idx = self.index;
         inner.as(PureComptimeIterator).next() match {
             item? => {
-                self = ComptimeEnumerateIterator<I> { inner: inner, index: idx + 1 };
+                self.inner = inner;
+                self.index = idx + 1;
                 (idx, item)
             },
             null => {
-                self = ComptimeEnumerateIterator<I> { inner: inner, index: idx };
+                self.inner = inner;
+                self.index = idx;
                 null
             },
         }
@@ -1619,11 +1588,8 @@ where
                     var active = sub;
                     active.as(PureComptimeIterator).next() match {
                         item? => {
-                            self = ComptimeFlatMapIterator<I, J, c> {
-                                inner: inner,
-                                mapper: self.mapper,
-                                current: active,
-                            };
+                            self.inner = inner;
+                            self.current = active;
                             return item;
                         },
                         null => {
@@ -1637,11 +1603,8 @@ where
                             current = (self.mapper)(outer_item);
                         },
                         null => {
-                            self = ComptimeFlatMapIterator<I, J, c> {
-                                inner: inner,
-                                mapper: self.mapper,
-                                current: null,
-                            };
+                            self.inner = inner;
+                            self.current = null;
                             return null;
                         },
                     }
@@ -1691,7 +1654,8 @@ where
                     var active = sub;
                     active.as(PureComptimeIterator).next() match {
                         item? => {
-                            self = ComptimeFlattenIterator<I, J> { inner: inner, current: active };
+                            self.inner = inner;
+                            self.current = active;
                             return item;
                         },
                         null => {
@@ -1705,7 +1669,8 @@ where
                             current = next_sub;
                         },
                         null => {
-                            self = ComptimeFlattenIterator<I, J> { inner: inner, current: null };
+                            self.inner = inner;
+                            self.current = null;
                             return null;
                         },
                     }
@@ -1763,35 +1728,25 @@ where
                 if self.started and self.emit_sep {
                     let sep_copy = self.separator.as(ComptimeClone).clone();
                     let saved: ?T = val;
-                    self = ComptimeIntersperseIterator<I, T> {
-                        inner: inner,
-                        separator: self.separator,
-                        peeked: saved,
-                        has_peeked: true,
-                        started: true,
-                        emit_sep: false,
-                    };
+                    self.inner = inner;
+                    self.peeked = saved;
+                    self.has_peeked = true;
+                    self.started = true;
+                    self.emit_sep = false;
                     return sep_copy;
                 }
-                self = ComptimeIntersperseIterator<I, T> {
-                    inner: inner,
-                    separator: self.separator,
-                    peeked: null,
-                    has_peeked: false,
-                    started: true,
-                    emit_sep: true,
-                };
+                self.inner = inner;
+                self.peeked = null;
+                self.has_peeked = false;
+                self.started = true;
+                self.emit_sep = true;
                 return val;
             },
             null => {
-                self = ComptimeIntersperseIterator<I, T> {
-                    inner: inner,
-                    separator: self.separator,
-                    peeked: null,
-                    has_peeked: true,
-                    started: self.started,
-                    emit_sep: false,
-                };
+                self.inner = inner;
+                self.peeked = null;
+                self.has_peeked = true;
+                self.emit_sep = false;
                 return null;
             },
         }
@@ -1847,35 +1802,25 @@ where
                 if self.started and self.emit_sep {
                     let sep_val = (self.make_sep)();
                     let saved: ?T = val;
-                    self = ComptimeIntersperseWithIterator<I, T, c> {
-                        inner: inner,
-                        make_sep: self.make_sep,
-                        peeked: saved,
-                        has_peeked: true,
-                        started: true,
-                        emit_sep: false,
-                    };
+                    self.inner = inner;
+                    self.peeked = saved;
+                    self.has_peeked = true;
+                    self.started = true;
+                    self.emit_sep = false;
                     return sep_val;
                 }
-                self = ComptimeIntersperseWithIterator<I, T, c> {
-                    inner: inner,
-                    make_sep: self.make_sep,
-                    peeked: null,
-                    has_peeked: false,
-                    started: true,
-                    emit_sep: true,
-                };
+                self.inner = inner;
+                self.peeked = null;
+                self.has_peeked = false;
+                self.started = true;
+                self.emit_sep = true;
                 return val;
             },
             null => {
-                self = ComptimeIntersperseWithIterator<I, T, c> {
-                    inner: inner,
-                    make_sep: self.make_sep,
-                    peeked: null,
-                    has_peeked: true,
-                    started: self.started,
-                    emit_sep: false,
-                };
+                self.inner = inner;
+                self.peeked = null;
+                self.has_peeked = true;
+                self.emit_sep = false;
                 return null;
             },
         }
@@ -1919,18 +1864,21 @@ where
         let a = left.as(PureComptimeIterator).next() match {
             v? => v,
             null => {
-                self = ComptimeZipIterator<A, B> { left: left, right: right };
+                self.left = left;
+                self.right = right;
                 return null;
             },
         };
         let b = right.as(PureComptimeIterator).next() match {
             v? => v,
             null => {
-                self = ComptimeZipIterator<A, B> { left: left, right: right };
+                self.left = left;
+                self.right = right;
                 return null;
             },
         };
-        self = ComptimeZipIterator<A, B> { left: left, right: right };
+        self.left = left;
+        self.right = right;
         (a, b)
     }
 }
@@ -1966,13 +1914,13 @@ where
         var current = self.current;
         current.as(PureComptimeIterator).next() match {
             item? => {
-                self = ComptimeCycleIterator<I> { orig: self.orig, current: current };
+                self.current = current;
                 item
             },
             null => {
                 var fresh = self.orig.as(ComptimeClone).clone();
                 let item = fresh.as(PureComptimeIterator).next();
-                self = ComptimeCycleIterator<I> { orig: self.orig, current: fresh };
+                self.current = fresh;
                 item
             },
         }
@@ -2011,7 +1959,8 @@ where
         var inner = self.inner;
         let out = inner.as(PureComptimeIterator).next();
         let finished = out matches null;
-        self = ComptimeFuseIterator<I> { inner: inner, done: finished };
+        self.inner = inner;
+        self.done = finished;
         out
     }
 }
@@ -2047,7 +1996,9 @@ where
         if not self.has_peeked {
             var inner = self.inner;
             let p = inner.as(PureComptimeIterator).next();
-            self = ComptimePeekableIterator<I, T> { inner: inner, peeked: p, has_peeked: true };
+            self.inner = inner;
+            self.peeked = p;
+            self.has_peeked = true;
             return p;
         }
         self.peeked
@@ -2065,16 +2016,15 @@ where
     comptime fn next(self) -> ?T {
         if self.has_peeked {
             let out = self.peeked;
-            self = ComptimePeekableIterator<I, T> {
-                inner: self.inner,
-                peeked: null,
-                has_peeked: false,
-            };
+            self.peeked = null;
+            self.has_peeked = false;
             return out;
         }
         var inner = self.inner;
         let out = inner.as(PureComptimeIterator).next();
-        self = ComptimePeekableIterator<I, T> { inner: inner, peeked: null, has_peeked: false };
+        self.inner = inner;
+        self.peeked = null;
+        self.has_peeked = false;
         out
     }
 }
@@ -2125,7 +2075,7 @@ comptime impl PureComptimeIterator for ComptimeOnceIterator<T> where T {
 
     comptime fn next(self) -> ?T {
         let out = self.value;
-        self = ComptimeOnceIterator<T> { value: null };
+        self.value = null;
         out
     }
 }
@@ -2162,7 +2112,7 @@ where
             return null;
         }
         let val = (self.make)();
-        self = ComptimeOnceWithIterator<T, c> { make: self.make, consumed: true };
+        self.consumed = true;
         val
     }
 }
@@ -2291,11 +2241,13 @@ where
         self.value match {
             val? => {
                 if self.remaining == 1 {
-                    self = ComptimeRepeatNIterator<T> { value: null, remaining: 0 };
+                    self.value = null;
+                    self.remaining = 0;
                     val
                 } else {
                     let cloned = val.as(ComptimeClone).clone();
-                    self = ComptimeRepeatNIterator<T> { value: val, remaining: self.remaining - 1 };
+                    self.value = val;
+                    self.remaining = self.remaining - 1;
                     cloned
                 }
             },
@@ -2347,7 +2299,7 @@ where
         self.next_val match {
             cur? => {
                 let upcoming = (self.step)(cur);
-                self = ComptimeSuccessorsIterator<T, c> { next_val: upcoming, step: self.step };
+                self.next_val = upcoming;
                 cur
             },
             null => null,
@@ -2454,7 +2406,7 @@ comptime impl PureComptimeIterator for ComptimeListIterator<T> where T {
             return null;
         }
         let item = self.items[self.index];
-        self = ComptimeListIterator<T> { items: self.items, index: self.index + 1 };
+        self.index = self.index + 1;
         item
     }
 }
@@ -2464,6 +2416,12 @@ comptime impl PureComptimeIntoIterator for ComptimeListIterator<T> where T {
     assoc Iter: Type = Self;
 
     comptime fn into_iter(self) -> Self { self }
+}
+
+impl List<T> where T {
+    pub pure comptime fn iter(self) -> ComptimeListIterator<T> {
+        ComptimeListIterator<T> { items: self, index: 0 }
+    }
 }
 
 comptime impl PureComptimeIntoIterator for List<T> where T {
@@ -2532,7 +2490,7 @@ comptime impl PureComptimeIterator for ComptimeOptionalIterator<T> where T {
 
     comptime fn next(self) -> ?T {
         let out = self.value;
-        self = ComptimeOptionalIterator<T> { value: null };
+        self.value = null;
         out
     }
 }
@@ -2562,7 +2520,7 @@ comptime impl PureComptimeIterator for ComptimeErrorResultIterator<T, E> where T
 
     comptime fn next(self) -> ?T {
         let out = self.value;
-        self = ComptimeErrorResultIterator<T, E> { value: null };
+        self.value = null;
         out
     }
 }
