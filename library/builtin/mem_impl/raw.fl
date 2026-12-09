@@ -363,6 +363,138 @@ pub unsafe fn write_unaligned(ptr: *T, value: T) where T {
     raw_write_unaligned<T>(ptr_addr<T>(ptr), value);
 }
 
+^attrs.compilation.inline_always
+pub unsafe fn padding_add(ptr: *T, byte_offset: usize) -> &ptr *T where T {
+    raw_ptr<T>(math_ext.wrapping_add<usize>(ptr_addr<T>(ptr), byte_offset))
+}
+
+^attrs.compilation.inline_always
+pub unsafe fn padding_sub(ptr: *T, byte_offset: usize) -> &ptr *T where T {
+    raw_ptr<T>(math_ext.wrapping_sub<usize>(ptr_addr<T>(ptr), byte_offset))
+}
+
+^attrs.compilation.inline_always
+pub unsafe fn padding_offset(ptr: *T, byte_offset: isize) -> &ptr *T where T {
+    raw_ptr<T>(math_ext.wrapping_add<usize>(ptr_addr<T>(ptr), byte_offset'bitvec.as(usize)))
+}
+
+^attrs.compilation.inline_always
+pub unsafe fn read_ptr(ptr: *T, comptime .aligned: bool = true) -> T where T {
+    inline if aligned {
+        read<T>(ptr)
+    } else {
+        read_unaligned<T>(ptr)
+    }
+}
+
+^attrs.compilation.inline_always
+pub unsafe fn write_ptr(ptr: *T, value: T, comptime .aligned: bool = true) where T {
+    inline if aligned {
+        write<T>(ptr, value);
+    } else {
+        write_unaligned<T>(ptr, value);
+    }
+}
+
+^attrs.compilation.inline_always
+pub unsafe fn read_padding(ptr: *T, byte_offset: usize, comptime .aligned: bool = true) -> U where T, U {
+    let addr = math_ext.wrapping_add<usize>(ptr_addr<T>(ptr), byte_offset);
+    inline if aligned {
+        raw_read<U>(addr)
+    } else {
+        raw_read_unaligned<U>(addr)
+    }
+}
+
+^attrs.compilation.inline_always
+pub unsafe fn write_padding(ptr: *T, byte_offset: usize, value: U, comptime .aligned: bool = true) where T, U {
+    let addr = math_ext.wrapping_add<usize>(ptr_addr<T>(ptr), byte_offset);
+    inline if aligned {
+        raw_write<U>(addr, value);
+    } else {
+        raw_write_unaligned<U>(addr, value);
+    }
+}
+
+impl *T where T: Type {
+    ^attrs.compilation.inline_always
+    pub unsafe fn addr(self) -> usize {
+        target.Memory.ptr_addr'intrinsic(self).as(usize)
+    }
+
+    ^attrs.compilation.inline_always
+    pub unsafe fn byte_diff(self, start: *T) -> usize {
+        math_ext.wrapping_sub<usize>(
+            target.Memory.ptr_addr'intrinsic(self).as(usize),
+            target.Memory.ptr_addr'intrinsic(start).as(usize),
+        )
+    }
+
+    ^attrs.compilation.inline_always
+    pub unsafe fn cast_ptr(
+        self,
+        comptime Dst: Type,
+        comptime .align: usize = Type.align_of(Dst),
+    ) -> &self *Dst {
+        let _align = align;
+        let addr = target.Memory.ptr_addr'intrinsic(self).as(usize);
+        target.Memory.raw_ptr'intrinsic(addr).as(*Dst)
+    }
+
+    ^attrs.compilation.inline_always
+    pub unsafe fn padding_add(self, byte_offset: usize) -> &self *T {
+        raw_ptr<T>(math_ext.wrapping_add<usize>(target.Memory.ptr_addr'intrinsic(self).as(usize), byte_offset))
+    }
+
+    ^attrs.compilation.inline_always
+    pub unsafe fn padding_sub(self, byte_offset: usize) -> &self *T {
+        raw_ptr<T>(math_ext.wrapping_sub<usize>(target.Memory.ptr_addr'intrinsic(self).as(usize), byte_offset))
+    }
+
+    ^attrs.compilation.inline_always
+    pub unsafe fn padding_offset(self, byte_offset: isize) -> &self *T {
+        raw_ptr<T>(math_ext.wrapping_add<usize>(target.Memory.ptr_addr'intrinsic(self).as(usize), byte_offset'bitvec.as(usize)))
+    }
+
+    ^attrs.compilation.inline_always
+    pub unsafe fn read_ptr(self, comptime .aligned: bool = true) -> T {
+        inline if aligned {
+            target.Memory.ptr_read'intrinsic(self).as(T)
+        } else {
+            target.Memory.read_unaligned'intrinsic(target.Memory.ptr_addr'intrinsic(self).as(usize)).as(T)
+        }
+    }
+
+    ^attrs.compilation.inline_always
+    pub unsafe fn write_ptr(self, value: T, comptime .aligned: bool = true) {
+        inline if aligned {
+            target.Memory.ptr_write'intrinsic(self, value);
+        } else {
+            target.Memory.write_unaligned'intrinsic(target.Memory.ptr_addr'intrinsic(self).as(usize), value);
+        }
+    }
+
+    ^attrs.compilation.inline_always
+    pub unsafe fn read_padding(self, byte_offset: usize, comptime .aligned: bool = true) -> U where U: Type {
+        let addr = math_ext.wrapping_add<usize>(target.Memory.ptr_addr'intrinsic(self).as(usize), byte_offset);
+        inline if aligned {
+            raw_read<U>(addr)
+        } else {
+            raw_read_unaligned<U>(addr)
+        }
+    }
+
+    ^attrs.compilation.inline_always
+    pub unsafe fn write_padding(self, byte_offset: usize, value: U, comptime .aligned: bool = true) where U: Type {
+        let addr = math_ext.wrapping_add<usize>(target.Memory.ptr_addr'intrinsic(self).as(usize), byte_offset);
+        inline if aligned {
+            target.Memory.raw_write'intrinsic(addr, value);
+        } else {
+            target.Memory.write_unaligned'intrinsic(addr, value);
+        }
+    }
+}
+
 comptime fn check_transmute_size(src: Type, dst: Type) -> bool {
     if Type.size_of(src) != Type.size_of(dst) {
         compile_error("transmute requires Src and Dst to have identical byte sizes");

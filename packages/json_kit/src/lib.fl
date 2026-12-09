@@ -3,52 +3,12 @@
     Scanner, RFC 6901 JSON Pointer, Canonical/Pretty Emitter, and Tier 2
     `serialization` Protocol Implementation.
 -}
-
-pub use codec.{
-    JsonDecode,
-    JsonEncode,
-    from_json_slice,
-    from_json_str,
-    to_json_into,
-    to_json_string,
-    to_json_vec,
-    to_json_writer,
-}
-pub use cow_str.JsonStr;
-pub use reader.{
-    JsonCursorAlloc,
-    JsonRawReader,
-    RawKeySpan,
-}
-pub use writer.JsonRawSink;
-pub use deriving.{
-    deserialize_json,
-    from_json,
-    json_schema,
-    serialize_json,
-    without_allocation,
-}
-pub use dom.{
-    JsonBorrowedDoc,
-    JsonDoc,
-    JsonEntry,
-    JsonNode,
-    JsonNodeId,
-    JsonSpan,
-    parse_json,
-    parse_json_borrowed,
-    write_escaped_json_str,
-}
+pub use codec.{JsonDecode, JsonEncode, from_json_slice, from_json_str, to_json_into, to_json_string, to_json_vec, to_json_writer}
+pub use deriving.{deserialize_json, from_json, json_schema, serialize_json, without_allocation}
+pub use dom.{JsonBorrowedDoc, JsonDoc, JsonEntry, JsonNode, JsonNodeId, JsonSpan, parse_json, parse_json_borrowed, write_escaped_json_str}
 pub use errors.JsonErr;
-pub use scanner.{
-    JsonScanner,
-    JsonToken,
-    JsonTokenKind,
-    JsonTokenSpan,
-    is_json_ws,
-    on_json_token,
-    scan_json_stream,
-}
+pub use reader.{JsonCursorAlloc, JsonRawReader, RawKeySpan}
+pub use scanner.{JsonScanner, JsonToken, JsonTokenKind, JsonTokenSpan, is_json_ws, on_json_token, scan_json_stream}
 pub use serialization.{
     ComptimeSchemaFieldOps,
     Deserialize,
@@ -61,10 +21,12 @@ pub use serialization.{
     Serialize,
     SerializeErr,
 }
+pub use std.string.CowStr as JsonStr;
+pub use writer.JsonRawSink;
 
-use std.prelude.*;
-use std.mem.ArenaAllocator;
 use conformance_tests;
+use std.mem.ArenaAllocator;
+use std.prelude.*;
 
 fn expect(cond: bool) {
     assumes cond;
@@ -79,35 +41,54 @@ fn str_to_vec(s: str) -> Vec<u8> {
     let len = s.byte_length();
     var i: u64 = 0u64;
     while i < len {
-        let b = s.byte(i) match { v? => v, null => 0u8 };
-        out.ref.push(b)! { _ => fail() };
+        let b = s.byte(i) match {
+            v? => v,
+            null => 0u8,
+        }
+        out.ref.push(b)! {
+            _ => fail(),
+        }
         i = i.wrapping_add(1u64);
     }
     out
 }
 
 test json_primitives_and_numbers {
-    let d_null = parse_json("  null  ")! { _ => fail() };
+    let d_null = parse_json("  null  ")! {
+        _ => fail(),
+    }
     expect(d_null.ref.is_null(d_null.ref.root_id()));
 
-    let d_true = parse_json("true")! { _ => fail() };
+    let d_true = parse_json("true")! {
+        _ => fail(),
+    }
     expect(d_true.ref.as_bool(d_true.ref.root_id()) matches true?);
 
-    let d_false = parse_json("false")! { _ => fail() };
+    let d_false = parse_json("false")! {
+        _ => fail(),
+    }
     expect(d_false.ref.as_bool(d_false.ref.root_id()) matches false?);
 
-    let d_int = parse_json("-42")! { _ => fail() };
+    let d_int = parse_json("-42")! {
+        _ => fail(),
+    }
     expect(d_int.ref.as_i64(d_int.ref.root_id()) matches -42i64?);
 
-    let d_zero = parse_json("0")! { _ => fail() };
+    let d_zero = parse_json("0")! {
+        _ => fail(),
+    }
     expect(d_zero.ref.as_i64(d_zero.ref.root_id()) matches 0i64?);
 
-    let d_float = parse_json("3.14159")! { _ => fail() };
-    let fv = d_float.ref.as_f64(d_float.ref.root_id()) match { v? => v, null => fail() };
+    let d_float = parse_json("3.14159")! {
+        _ => fail(),
+    }
+    let fv? = d_float.ref.as_f64(d_float.ref.root_id()) else { return fail(); }
     expect(fv > 3.14 and fv < 3.15);
 
-    let d_exp = parse_json("1.5e2")! { _ => fail() };
-    let ev = d_exp.ref.as_f64(d_exp.ref.root_id()) match { v? => v, null => fail() };
+    let d_exp = parse_json("1.5e2")! {
+        _ => fail(),
+    }
+    let ev? = d_exp.ref.as_f64(d_exp.ref.root_id()) else { return fail(); }
     expect(ev > 149.9 and ev < 150.1);
 }
 
@@ -137,8 +118,10 @@ test json_strict_number_rejections {
 
 test json_string_escapes_and_utf16_surrogate_pair {
     -- All basic RFC 8259 escapes
-    let doc = parse_json("\"a\\\"b\\\\c\\/d\\be\\ff\\ng\\rh\\ti\"")! { _ => fail() };
-    let s = doc.ref.as_str(doc.ref.root_id()) match { v? => v, null => fail() };
+    let doc = parse_json("\"a\\\"b\\\\c\\/d\\be\\ff\\ng\\rh\\ti\"")! {
+        _ => fail(),
+    }
+    let s? = doc.ref.as_str(doc.ref.root_id()) else { return fail(); }
     expect(s.byte_length() == 17u64);
     expect(s.byte(1u64) matches 34u8?);
     expect(s.byte(3u64) matches 92u8?);
@@ -150,8 +133,10 @@ test json_string_escapes_and_utf16_surrogate_pair {
     expect(s.byte(15u64) matches 9u8?);
 
     -- BMP \uXXXX escape: U+0041 ('A') and U+4E2D ('中' = 0xE4 0xB8 0xAD)
-    let bmp = parse_json("\"\\u0041\\u4E2D\"")! { _ => fail() };
-    let bs = bmp.ref.as_str(bmp.ref.root_id()) match { v? => v, null => fail() };
+    let bmp = parse_json("\"\\u0041\\u4E2D\"")! {
+        _ => fail(),
+    }
+    let bs? = bmp.ref.as_str(bmp.ref.root_id()) else { return fail(); }
     expect(bs.byte_length() == 4u64);
     expect(bs.byte(0u64) matches 65u8?);
     expect(bs.byte(1u64) matches 228u8?);
@@ -159,8 +144,10 @@ test json_string_escapes_and_utf16_surrogate_pair {
     expect(bs.byte(3u64) matches 173u8?);
 
     -- UTF-16 Surrogate Pair: \uD83D\uDE00 (U+1F600 😀) -> 4-byte UTF-8: F0 9F 98 80
-    let emoji = parse_json("\"hi \\uD83D\\uDE00!\"")! { _ => fail() };
-    let es = emoji.ref.as_str(emoji.ref.root_id()) match { v? => v, null => fail() };
+    let emoji = parse_json("\"hi \\uD83D\\uDE00!\"")! {
+        _ => fail(),
+    }
+    let es? = emoji.ref.as_str(emoji.ref.root_id()) else { return fail(); }
     expect(es.byte_length() == 8u64);
     expect(es.byte(0u64) matches 104u8?);
     expect(es.byte(1u64) matches 105u8?);
@@ -181,7 +168,9 @@ test json_string_escapes_and_utf16_surrogate_pair {
 
 test json_depth_limit_protection {
     let deep = "[[[[[1]]]]]";
-    let ok_doc = parse_json(deep, .max_depth = 5usize)! { _ => fail() };
+    let ok_doc = parse_json(deep, .max_depth = 5usize)! {
+        _ => fail(),
+    }
     expect(ok_doc.ref.node_count() == 6usize);
 
     let err_doc = parse_json(deep, .max_depth = 4usize);
@@ -190,35 +179,63 @@ test json_depth_limit_protection {
 
 test json_pointer_rfc6901_queries {
     let src = "{\"users\":[{\"name\":\"Alice\",\"role\":\"admin\"},{\"name\":\"Bob\"}],\"a/b\":10,\"m~n\":20,\"~01\":30}";
-    let doc = parse_json(src)! { _ => fail() };
+    let doc = parse_json(src)! {
+        _ => fail(),
+    }
 
     -- Root pointer ""
-    let root_hit = doc.ref.pointer("")! { _ => fail() };
+    let root_hit = doc.ref.pointer("")! {
+        _ => fail(),
+    }
     expect(root_hit matches _?);
 
     -- Nested array + object path "/users/0/name"
-    let alice_id = doc.ref.pointer("/users/0/name")! { _ => fail() } match { id? => id, null => fail() };
-    let alice_str = doc.ref.as_str(alice_id) match { s? => s, null => fail() };
+    let alice_id? = doc.ref.pointer("/users/0/name")! {
+        _ => fail(),
+    } else {
+        return fail();
+    }
+    let alice_str? = doc.ref.as_str(alice_id) else { return fail(); }
     expect(alice_str == "Alice");
 
-    let bob_id = doc.ref.pointer("/users/1/name")! { _ => fail() } match { id? => id, null => fail() };
-    let bob_str = doc.ref.as_str(bob_id) match { s? => s, null => fail() };
+    let bob_id? = doc.ref.pointer("/users/1/name")! {
+        _ => fail(),
+    } else {
+        return fail();
+    }
+    let bob_str? = doc.ref.as_str(bob_id) else { return fail(); }
     expect(bob_str == "Bob");
 
     -- RFC 6901 escapes: ~1 -> '/', ~0 -> '~', and ~01 -> '~1' (order matters!)
-    let slash_id = doc.ref.pointer("/a~1b")! { _ => fail() } match { id? => id, null => fail() };
+    let slash_id? = doc.ref.pointer("/a~1b")! {
+        _ => fail(),
+    } else {
+        return fail();
+    }
     expect(doc.ref.as_i64(slash_id) matches 10i64?);
 
-    let tilde_id = doc.ref.pointer("/m~0n")! { _ => fail() } match { id? => id, null => fail() };
+    let tilde_id? = doc.ref.pointer("/m~0n")! {
+        _ => fail(),
+    } else {
+        return fail();
+    }
     expect(doc.ref.as_i64(tilde_id) matches 20i64?);
 
-    let order_id = doc.ref.pointer("/~001")! { _ => fail() } match { id? => id, null => fail() };
+    let order_id? = doc.ref.pointer("/~001")! {
+        _ => fail(),
+    } else {
+        return fail();
+    }
     expect(doc.ref.as_i64(order_id) matches 30i64?);
 
     -- Missing path returns null; malformed pointer returns JsonErr.InvalidPointer
-    let missing = doc.ref.pointer("/users/5/name")! { _ => fail() };
+    let missing = doc.ref.pointer("/users/5/name")! {
+        _ => fail(),
+    }
     expect(missing matches null);
-    let leading_zero_idx = doc.ref.pointer("/users/00/name")! { _ => fail() };
+    let leading_zero_idx = doc.ref.pointer("/users/00/name")! {
+        _ => fail(),
+    }
     expect(leading_zero_idx matches null);
     expect(doc.ref.pointer("users/0").contains_err(JsonErr.InvalidPointer));
     expect(doc.ref.pointer("/bad~2esc").contains_err(JsonErr.InvalidPointer));
@@ -230,15 +247,34 @@ test json_scanner_zero_copy_and_effect_stream {
 
     -- Direct zero-copy JsonScanner returning borrowed str tokens
     var scanner = JsonScanner.new(src);
-    expect(scanner.ref.next_token()! { _ => fail() } matches JsonToken.lbrace);
-    let key_tok = scanner.ref.next_token()! { _ => fail() };
+    expect(
+        scanner.ref.next_token()! {
+            _ => fail(),
+        }
+            matches JsonToken.lbrace,
+    );
+    let key_tok = scanner.ref.next_token()! {
+        _ => fail(),
+    }
     key_tok match {
         .string_raw(s) => expect(s == "k"),
         _ => fail(),
     }
-    expect(scanner.ref.next_token()! { _ => fail() } matches JsonToken.colon);
-    expect(scanner.ref.next_token()! { _ => fail() } matches JsonToken.lbracket);
-    let num_tok = scanner.ref.next_token()! { _ => fail() };
+    expect(
+        scanner.ref.next_token()! {
+            _ => fail(),
+        }
+            matches JsonToken.colon,
+    );
+    expect(
+        scanner.ref.next_token()! {
+            _ => fail(),
+        }
+            matches JsonToken.lbracket,
+    );
+    let num_tok = scanner.ref.next_token()! {
+        _ => fail(),
+    }
     num_tok match {
         .number_raw(n) => expect(n == "1"),
         _ => fail(),
@@ -254,13 +290,19 @@ test json_scanner_zero_copy_and_effect_stream {
             token_count = token_count.wrapping_add(1usize);
             span.kind() match {
                 .string_raw => {
-                    let s = span.slice_from(src) match { v? => v, null => "" };
+                    let s = span.slice_from(src) match {
+                        v? => v,
+                        null => "",
+                    }
                     if s == "k" {
                         saw_key = true;
                     }
                 },
                 .number_raw => {
-                    let n = span.slice_from(src) match { v? => v, null => "" };
+                    let n = span.slice_from(src) match {
+                        v? => v,
+                        null => "",
+                    }
                     if n == "1" {
                         saw_num = true;
                     }
@@ -268,7 +310,9 @@ test json_scanner_zero_copy_and_effect_stream {
                 _ => {},
             }
         },
-    }! { _ => fail() };
+    }! {
+        _ => fail(),
+    }
 
     -- { "k" : [ 1 , true , null , "hi" ] } EOF => 14 tokens
     expect(token_count == 14usize);
@@ -278,22 +322,36 @@ test json_scanner_zero_copy_and_effect_stream {
 
 test json_compact_pretty_emit_and_serialization_protocol {
     let src = "{ \"name\" : \"Flurry\" , \"nums\" : [ 1 , 2 , 3 ] , \"ok\" : true }";
-    let doc = parse_json(src)! { _ => fail() };
+    let doc = parse_json(src)! {
+        _ => fail(),
+    }
 
     -- Compact emission
-    let compact = doc.ref.to_json_string()! { _ => fail() };
+    let compact = doc.ref.to_json_string()! {
+        _ => fail(),
+    }
     expect(compact.ref.equals_str("{\"name\":\"Flurry\",\"nums\":[1,2,3],\"ok\":true}"));
 
     -- Pretty emission with default indent=2
-    let pretty = doc.ref.to_json_string(.pretty = true)! { _ => fail() };
+    let pretty = doc.ref.to_json_string(.pretty = true)! {
+        _ => fail(),
+    }
     let expected_pretty = "{\n  \"name\": \"Flurry\",\n  \"nums\": [\n    1,\n    2,\n    3\n  ],\n  \"ok\": true\n}";
     expect(pretty.ref.equals_str(expected_pretty));
 
     -- Round-trip pretty output through Tier 2 Serialize<.json> & Deserialize<.json>
-    let wire_bytes = doc.ref.as(Serialize<.json>).serialize()! { _ => fail() };
-    let reparsed = JsonDoc.as(Deserialize<.json>).deserialize(wire_bytes.ref.as_slice())! { _ => fail() };
-    let reparsed_name = reparsed.ref.pointer("/name")! { _ => fail() } match { id? => id, null => fail() };
-    let name_str = reparsed.ref.as_str(reparsed_name) match { s? => s, null => fail() };
+    let wire_bytes = doc.ref.as(Serialize<.json>).serialize()! {
+        _ => fail(),
+    }
+    let reparsed = JsonDoc.as(Deserialize<.json>).deserialize(wire_bytes.ref.as_slice())! {
+        _ => fail(),
+    }
+    let reparsed_name? = reparsed.ref.pointer("/name")! {
+        _ => fail(),
+    } else {
+        return fail();
+    }
+    let name_str? = reparsed.ref.as_str(reparsed_name) else { return fail(); }
     expect(name_str == "Flurry");
 
     -- Deserialize invalid JSON maps cleanly to Tier 2 DeserializeErr
@@ -303,10 +361,12 @@ test json_compact_pretty_emit_and_serialization_protocol {
 
     -- Runtime-dependent ArenaAllocator end-to-end test
     var arena = ArenaAllocator.new();
-    let arena_doc = parse_json<.A = ArenaAllocator, .allocator = arena.ref>(src)! { _ => fail() };
+    let arena_doc = parse_json<.A = ArenaAllocator, .allocator = arena.ref>(src)! {
+        _ => fail(),
+    }
     let arena_out = arena_doc.ref.to_json_string(.pretty = false)! {
         _ => fail(),
-    };
+    }
     expect(arena_out.ref.equals_str("{\"name\":\"Flurry\",\"nums\":[1,2,3],\"ok\":true}"));
     expect(arena.ref.total_allocated() > 0usize);
 }
@@ -314,7 +374,6 @@ test json_compact_pretty_emit_and_serialization_protocol {
 -- ============================================================================
 -- Derived Serialize<.json> / Deserialize<.json> / Schema<.json> test models
 -- ============================================================================
-
 struct Address {
     city: String,
     zip: u32,
@@ -339,15 +398,9 @@ where
     scores: Vec<i64, .A = A, .allocator = allocator>,
 }
 
-derive Serialize<.json>.use(without_allocation) for UserRecord<.A = A, .allocator = alloc>
-where
-    A :- std.mem.Allocator,
-    quote alloc: lift *A;
+derive Serialize<.json>.use(without_allocation) for UserRecord<.A = A, .allocator = alloc> where A :- std.mem.Allocator, quote alloc: lift *A;
 
-derive Deserialize<.json>.use(from_json) for UserRecord<.A = A, .allocator = alloc>
-where
-    A :- std.mem.Allocator,
-    quote alloc: lift *A;
+derive Deserialize<.json>.use(from_json) for UserRecord<.A = A, .allocator = alloc> where A :- std.mem.Allocator, quote alloc: lift *A;
 
 derive Schema<.json>.use(json_schema) for UserRecord;
 
@@ -365,10 +418,7 @@ enum Command {
     Ping,
     SetId(u64),
     Move(i64, i64),
-    Rename {
-        target: String,
-        force: bool,
-    },
+    Rename { target: String, force: bool },
 }
 
 derive Serialize<.json>.use(without_allocation) for Command;
@@ -377,10 +427,7 @@ derive Deserialize<.json>.use(from_json) for Command;
 ^serialization.attrs.tag_field("kind")
 enum InternalEvent {
     Ready,
-    Login {
-        user: String,
-        level: u32,
-    },
+    Login { user: String, level: u32 },
 }
 
 derive Serialize<.json>.use(without_allocation) for InternalEvent;
@@ -392,9 +439,7 @@ enum AdjacentMsg {
     Empty,
     Count(i64),
     Pair(i64, bool),
-    Meta {
-        key: String,
-    },
+    Meta { key: String },
 }
 
 derive Serialize<.json>.use(without_allocation) for AdjacentMsg;
@@ -405,9 +450,7 @@ enum UntaggedVal {
     Empty,
     Num(i64),
     Pair(i64, bool),
-    Obj {
-        name: String,
-    },
+    Obj { name: String },
 }
 
 derive Serialize<.json>.use(without_allocation) for UntaggedVal;
@@ -422,24 +465,34 @@ derive Deserialize<.json>.use(from_json) for GenericPair<T> where T :- JsonDecod
 
 test json_derive_struct_attrs_roundtrip_and_allocator {
     var scores = Vec<i64>.new();
-    scores.ref.push(10i64)! { _ => fail() };
-    scores.ref.push(-5i64)! { _ => fail() };
+    scores.ref.push(10i64)! {
+        _ => fail(),
+    }
+    scores.ref.push(-5i64)! {
+        _ => fail(),
+    }
 
     let user = UserRecord {
         id: 42u64,
         internal_token: 999u32,
         nickname: null,
-        label: String.from_str("Ada")! { _ => fail() },
+        label: String.from_str("Ada")! {
+            _ => fail(),
+        },
         scores: scores,
-    };
+    }
 
     -- Verify rename("user_id"), skip(internal_token), skip_if_null(nickname == null)
-    let encoded = to_json_string(user.ref)! { _ => fail() };
+    let encoded = to_json_string(user.ref)! {
+        _ => fail(),
+    }
     expect(encoded.ref.equals_str("{\"user_id\":42,\"label\":\"Ada\",\"scores\":[10,-5]}"));
 
     -- Round-trip out-of-order keys with escaped key name and unknown extra field
     let wire = str_to_vec("{\"extra\":{\"nested\":[1,2]},\"scores\":[7,8],\"label\":\"Grace\",\"user\\u005fid\":77}");
-    let decoded = UserRecord.as(Deserialize<.json>).deserialize(wire.ref.as_slice())! { _ => fail() };
+    let decoded = UserRecord.as(Deserialize<.json>).deserialize(wire.ref.as_slice())! {
+        _ => fail(),
+    }
     expect(decoded.id == 77u64);
     expect(decoded.internal_token == 0u32);
     expect(decoded.nickname matches null);
@@ -449,34 +502,39 @@ test json_derive_struct_attrs_roundtrip_and_allocator {
     expect(decoded.scores.ref.get(1usize) matches 8i64?);
 
     -- Present optional field serialized & deserialized cleanly
-    let nick_raw = String.from_str("G")! { _ => fail() };
+    let nick_raw = String.from_str("G")! {
+        _ => fail(),
+    }
     let nick_init: ?String = nick_raw;
     let with_nick = UserRecord {
         id: 1u64,
         internal_token: 123u32,
         nickname: nick_init,
-        label: String.from_str("Grace")! { _ => fail() },
+        label: String.from_str("Grace")! {
+            _ => fail(),
+        },
         scores: Vec<i64>.new(),
-    };
-    let nick_json = to_json_string(with_nick.ref)! { _ => fail() };
+    }
+    let nick_json = to_json_string(with_nick.ref)! {
+        _ => fail(),
+    }
     expect(nick_json.ref.equals_str("{\"user_id\":1,\"nickname\":\"G\",\"label\":\"Grace\",\"scores\":[]}"));
-    let nick_back = from_json_str<UserRecord>(nick_json.ref.as_str())! { _ => fail() };
-    let nick_val = nick_back.nickname match { s? => s, null => fail() };
+    let nick_back = from_json_str<UserRecord>(nick_json.ref.as_str())! {
+        _ => fail(),
+    }
+    let nick_val? = nick_back.nickname else { return fail(); }
     expect(nick_val.ref.equals_str("G"));
 
     -- Missing required field & duplicate field rejections
     expect(from_json_str<UserRecord>("{\"user_id\":1,\"scores\":[]}").contains_err(DeserializeErr.MissingField));
-    expect(
-        from_json_str<UserRecord>("{\"user_id\":1,\"user_id\":2,\"label\":\"x\",\"scores\":[]}")
-            .contains_err(DeserializeErr.DuplicateField)
-    );
+    expect(from_json_str<UserRecord>("{\"user_id\":1,\"user_id\":2,\"label\":\"x\",\"scores\":[]}").contains_err(DeserializeErr.DuplicateField));
 
     -- Runtime-dependent ArenaAllocator on UserRecord<.A = ArenaAllocator, .allocator = arena.ref>
     var arena = ArenaAllocator.new();
     let arena_wire = str_to_vec("{\"user_id\":9,\"label\":\"ArenaUser\",\"scores\":[1,2,3]}");
-    let arena_user = UserRecord<.A = ArenaAllocator, .allocator = arena.ref>
-        .as(Deserialize<.json>)
-        .deserialize(arena_wire.ref.as_slice())! { _ => fail() };
+    let arena_user = UserRecord<.A = ArenaAllocator, .allocator = arena.ref>.as(Deserialize<.json>).deserialize(arena_wire.ref.as_slice())! {
+        _ => fail(),
+    }
     expect(arena_user.id == 9u64);
     expect(arena_user.label.ref.equals_str("ArenaUser"));
     expect(arena_user.scores.ref.len() == 3usize);
@@ -484,29 +542,37 @@ test json_derive_struct_attrs_roundtrip_and_allocator {
 
     let arena_bytes = arena_user.ref.as(Serialize<.json>).serialize<.A = ArenaAllocator, .allocator = arena.ref>()! {
         _ => fail(),
-    };
-    let arena_back = UserRecord<.A = ArenaAllocator, .allocator = arena.ref>
-        .as(Deserialize<.json>)
-        .deserialize(arena_bytes.ref.as_slice())! { _ => fail() };
+    }
+    let arena_back = UserRecord<.A = ArenaAllocator, .allocator = arena.ref>.as(Deserialize<.json>).deserialize(arena_bytes.ref.as_slice())! {
+        _ => fail(),
+    }
     expect(arena_back.id == 9u64);
     expect(arena_back.label.ref.equals_str("ArenaUser"));
 }
 
 test json_derive_parameterized_strategies_and_nested_structs {
     let cfg = StrictConfig {
-        host: String.from_str("localhost")! { _ => fail() },
+        host: String.from_str("localhost")! {
+            _ => fail(),
+        },
         port: 8080u16,
         addr: Address {
-            city: String.from_str("Zurich")! { _ => fail() },
+            city: String.from_str("Zurich")! {
+                _ => fail(),
+            },
             zip: 8001u32,
         },
-    };
-    let wrapped = to_json_string(cfg.ref)! { _ => fail() };
+    }
+    let wrapped = to_json_string(cfg.ref)! {
+        _ => fail(),
+    }
     expect(wrapped.ref.equals_str("{\"config\":{\"host\":\"localhost\",\"port\":8080,\"addr\":{\"city\":\"Zurich\",\"zip\":8001}}}"));
 
     -- deny_unknown_fields = true rejects extra keys cleanly
     let ok_wire = str_to_vec("{\"port\":443,\"host\":\"flurry.dev\",\"addr\":{\"zip\":94107,\"city\":\"SF\"}}");
-    let parsed = StrictConfig.as(Deserialize<.json>).deserialize(ok_wire.ref.as_slice())! { _ => fail() };
+    let parsed = StrictConfig.as(Deserialize<.json>).deserialize(ok_wire.ref.as_slice())! {
+        _ => fail(),
+    }
     expect(parsed.host.ref.equals_str("flurry.dev"));
     expect(parsed.port == 443u16);
     expect(parsed.addr.city.ref.equals_str("SF"));
@@ -519,24 +585,36 @@ test json_derive_parameterized_strategies_and_nested_structs {
 test json_derive_enums_external_internal_and_adjacent {
     -- Externally tagged enum with variant rename, unit, 1-tuple, N-tuple, named
     let c_ping = Command.Ping;
-    let s_ping = to_json_string(c_ping.ref)! { _ => fail() };
+    let s_ping = to_json_string(c_ping.ref)! {
+        _ => fail(),
+    }
     expect(s_ping.ref.equals_str("\"ping\""));
-    let d_ping = from_json_str<Command>(s_ping.ref.as_str())! { _ => fail() };
+    let d_ping = from_json_str<Command>(s_ping.ref.as_str())! {
+        _ => fail(),
+    }
     expect(d_ping matches Command.Ping);
 
     let c_id = Command.SetId(55u64);
-    let s_id = to_json_string(c_id.ref)! { _ => fail() };
+    let s_id = to_json_string(c_id.ref)! {
+        _ => fail(),
+    }
     expect(s_id.ref.equals_str("{\"SetId\":55}"));
-    let d_id = from_json_str<Command>(s_id.ref.as_str())! { _ => fail() };
+    let d_id = from_json_str<Command>(s_id.ref.as_str())! {
+        _ => fail(),
+    }
     d_id match {
         .SetId(v) => expect(v == 55u64),
         _ => fail(),
     }
 
     let c_mv = Command.Move(-3i64, 9i64);
-    let s_mv = to_json_string(c_mv.ref)! { _ => fail() };
+    let s_mv = to_json_string(c_mv.ref)! {
+        _ => fail(),
+    }
     expect(s_mv.ref.equals_str("{\"Move\":[-3,9]}"));
-    let d_mv = from_json_str<Command>(s_mv.ref.as_str())! { _ => fail() };
+    let d_mv = from_json_str<Command>(s_mv.ref.as_str())! {
+        _ => fail(),
+    }
     d_mv match {
         .Move(x, y) => {
             expect(x == -3i64);
@@ -546,12 +624,18 @@ test json_derive_enums_external_internal_and_adjacent {
     }
 
     let c_ren = Command.Rename {
-        target: String.from_str("main")! { _ => fail() },
+        target: String.from_str("main")! {
+            _ => fail(),
+        },
         force: true,
-    };
-    let s_ren = to_json_string(c_ren.ref)! { _ => fail() };
+    }
+    let s_ren = to_json_string(c_ren.ref)! {
+        _ => fail(),
+    }
     expect(s_ren.ref.equals_str("{\"Rename\":{\"target\":\"main\",\"force\":true}}"));
-    let d_ren = from_json_str<Command>(s_ren.ref.as_str())! { _ => fail() };
+    let d_ren = from_json_str<Command>(s_ren.ref.as_str())! {
+        _ => fail(),
+    }
     d_ren match {
         .Rename { target, force } => {
             expect(target.ref.equals_str("main"));
@@ -562,18 +646,32 @@ test json_derive_enums_external_internal_and_adjacent {
 
     -- Internally tagged enum (`tag_field("kind")`)
     let ev1 = InternalEvent.Ready;
-    let ev1_s = to_json_string(ev1.ref)! { _ => fail() };
+    let ev1_s = to_json_string(ev1.ref)! {
+        _ => fail(),
+    }
     expect(ev1_s.ref.equals_str("{\"kind\":\"Ready\"}"));
-    expect(from_json_str<InternalEvent>(ev1_s.ref.as_str())! { _ => fail() } matches InternalEvent.Ready);
+    expect(
+        from_json_str<InternalEvent>(ev1_s.ref.as_str())! {
+            _ => fail(),
+        }
+            matches InternalEvent.Ready,
+    );
 
     let ev2 = InternalEvent.Login {
-        user: String.from_str("root")! { _ => fail() },
+        user: String.from_str("root")! {
+            _ => fail(),
+        },
         level: 7u32,
-    };
-    let ev2_s = to_json_string(ev2.ref)! { _ => fail() };
+    }
+    let ev2_s = to_json_string(ev2.ref)! {
+        _ => fail(),
+    }
     expect(ev2_s.ref.equals_str("{\"kind\":\"Login\",\"user\":\"root\",\"level\":7}"));
+
     -- Out-of-order: `kind` appears AFTER payload fields!
-    let ev2_d = from_json_str<InternalEvent>("{\"level\":7,\"user\":\"root\",\"kind\":\"Login\"}")! { _ => fail() };
+    let ev2_d = from_json_str<InternalEvent>("{\"level\":7,\"user\":\"root\",\"kind\":\"Login\"}")! {
+        _ => fail(),
+    }
     ev2_d match {
         .Login { user, level } => {
             expect(user.ref.equals_str("root"));
@@ -584,10 +682,15 @@ test json_derive_enums_external_internal_and_adjacent {
 
     -- Adjacently tagged enum (`tag_field("t")`, `content_field("c")`)
     let adj1 = AdjacentMsg.Pair(12i64, false);
-    let adj1_s = to_json_string(adj1.ref)! { _ => fail() };
+    let adj1_s = to_json_string(adj1.ref)! {
+        _ => fail(),
+    }
     expect(adj1_s.ref.equals_str("{\"t\":\"Pair\",\"c\":[12,false]}"));
+
     -- Content before tag!
-    let adj1_d = from_json_str<AdjacentMsg>("{\"c\":[12,false],\"t\":\"Pair\"}")! { _ => fail() };
+    let adj1_d = from_json_str<AdjacentMsg>("{\"c\":[12,false],\"t\":\"Pair\"}")! {
+        _ => fail(),
+    }
     adj1_d match {
         .Pair(a, b) => {
             expect(a == 12i64);
@@ -596,10 +699,18 @@ test json_derive_enums_external_internal_and_adjacent {
         _ => fail(),
     }
 
-    let adj2 = AdjacentMsg.Meta { key: String.from_str("v1")! { _ => fail() } };
-    let adj2_s = to_json_string(adj2.ref)! { _ => fail() };
+    let adj2 = AdjacentMsg.Meta {
+        key: String.from_str("v1")! {
+            _ => fail(),
+        },
+    }
+    let adj2_s = to_json_string(adj2.ref)! {
+        _ => fail(),
+    }
     expect(adj2_s.ref.equals_str("{\"t\":\"Meta\",\"c\":{\"key\":\"v1\"}}"));
-    let adj2_d = from_json_str<AdjacentMsg>(adj2_s.ref.as_str())! { _ => fail() };
+    let adj2_d = from_json_str<AdjacentMsg>(adj2_s.ref.as_str())! {
+        _ => fail(),
+    }
     adj2_d match {
         .Meta { key } => expect(key.ref.equals_str("v1")),
         _ => fail(),
@@ -609,14 +720,18 @@ test json_derive_enums_external_internal_and_adjacent {
 test json_derive_schema_and_top_level_collections {
     -- Compile-time Schema<.json> reflection honoring rename, skip, skip_if_null
     const kind_is_struct: bool = comptime {
-        let kind: SchemaKind = UserRecord.as(Schema<.json>).schema_kind()! { _ => SchemaKind.unit_kind };
+        let kind: SchemaKind = UserRecord.as(Schema<.json>).schema_kind()! {
+            _ => SchemaKind.unit_kind,
+        }
         kind match {
             .struct_kind => true,
             _ => false,
         }
-    };
+    }
     const fields_ok: bool = comptime {
-        let fields: meta.List<SchemaField> = UserRecord.as(Schema<.json>).schema_fields()! { _ => [] };
+        let fields: meta.List<SchemaField> = UserRecord.as(Schema<.json>).schema_fields()! {
+            _ => [],
+        }
         fields.length() == 4
             and fields[0].wire_name() == "user_id"
             and fields[0].is_required()
@@ -626,42 +741,60 @@ test json_derive_schema_and_top_level_collections {
             and fields[2].is_required()
             and fields[3].wire_name() == "scores"
             and fields[3].is_required()
-    };
+    }
     expect(kind_is_struct);
     expect(fields_ok);
 
     -- Top-level Vec<Address> encode/decode directly via JsonEncode/JsonDecode
     let addrs = from_json_str<Vec<Address>>("[{\"city\":\"Tokyo\",\"zip\":100},{\"city\":\"Paris\",\"zip\":75001}]")! {
         _ => fail(),
-    };
+    }
     expect(addrs.ref.len() == 2usize);
-    let back = to_json_string(addrs.ref)! { _ => fail() };
+    let back = to_json_string(addrs.ref)! {
+        _ => fail(),
+    }
     expect(back.ref.equals_str("[{\"city\":\"Tokyo\",\"zip\":100},{\"city\":\"Paris\",\"zip\":75001}]"));
 }
 
 test json_derive_untagged_generic_and_comptime_block {
     -- Untagged enum serialization (`^serialization.attrs.untagged`)
     let u0 = UntaggedVal.Empty;
-    let u0_s = to_json_string(u0.ref)! { _ => fail() };
+    let u0_s = to_json_string(u0.ref)! {
+        _ => fail(),
+    }
     expect(u0_s.ref.equals_str("null"));
 
     let u1 = UntaggedVal.Num(42i64);
-    let u1_s = to_json_string(u1.ref)! { _ => fail() };
+    let u1_s = to_json_string(u1.ref)! {
+        _ => fail(),
+    }
     expect(u1_s.ref.equals_str("42"));
 
     let u2 = UntaggedVal.Pair(-1i64, true);
-    let u2_s = to_json_string(u2.ref)! { _ => fail() };
+    let u2_s = to_json_string(u2.ref)! {
+        _ => fail(),
+    }
     expect(u2_s.ref.equals_str("[-1,true]"));
 
-    let u3 = UntaggedVal.Obj { name: String.from_str("ok")! { _ => fail() } };
-    let u3_s = to_json_string(u3.ref)! { _ => fail() };
+    let u3 = UntaggedVal.Obj {
+        name: String.from_str("ok")! {
+            _ => fail(),
+        },
+    }
+    let u3_s = to_json_string(u3.ref)! {
+        _ => fail(),
+    }
     expect(u3_s.ref.equals_str("{\"name\":\"ok\"}"));
 
     -- Generic struct derivation roundtrip
-    let gp = GenericPair<i64> { left: 10i64, right: 20i64 };
-    let gp_s = to_json_string(gp.ref)! { _ => fail() };
+    let gp = GenericPair<i64> { left: 10i64, right: 20i64 }
+    let gp_s = to_json_string(gp.ref)! {
+        _ => fail(),
+    }
     expect(gp_s.ref.equals_str("{\"left\":10,\"right\":20}"));
-    let gp_d = from_json_str<GenericPair<i64>>("{\"right\":99,\"left\":-4}")! { _ => fail() };
+    let gp_d = from_json_str<GenericPair<i64>>("{\"right\":99,\"left\":-4}")! {
+        _ => fail(),
+    }
     expect(gp_d.left == -4i64);
     expect(gp_d.right == 99i64);
 
@@ -670,7 +803,7 @@ test json_derive_untagged_generic_and_comptime_block {
         let a: i64 = 10i64;
         let b: i64 = 20i64;
         a + b
-    };
+    }
     expect(gp.left + gp.right == expected_sum);
 }
 
@@ -684,34 +817,52 @@ derive Deserialize<.json>.use(from_json) for FastGeo;
 
 test json_turbo_fast_num_and_buffer_reuse {
     -- Fixed-scalar single-reserve serialize + optimistic SWAR in-order deserialize
-    let geo = FastGeo { lat: 37.7749, lng: -122.4194 };
-    let geo_s = to_json_string(geo.ref)! { _ => fail() };
+    let geo = FastGeo { lat: 37.7749, lng: -122.4194 }
+    let geo_s = to_json_string(geo.ref)! {
+        _ => fail(),
+    }
     expect(geo_s.ref.equals_str("{\"lat\":37.7749,\"lng\":-122.4194}"));
-    let geo_d = from_json_str<FastGeo>(geo_s.ref.as_str())! { _ => fail() };
+    let geo_d = from_json_str<FastGeo>(geo_s.ref.as_str())! {
+        _ => fail(),
+    }
     expect(geo_d.lat == 37.7749 and geo_d.lng == -122.4194);
 
     -- Out-of-order fallback still works seamlessly
-    let geo_rev = from_json_str<FastGeo>("{\"lng\": -122.4194, \"lat\": 37.7749}")! { _ => fail() };
+    let geo_rev = from_json_str<FastGeo>("{\"lng\": -122.4194, \"lat\": 37.7749}")! {
+        _ => fail(),
+    }
     expect(geo_rev.lat == 37.7749 and geo_rev.lng == -122.4194);
 
     -- Buffer-reusing `to_json_into`
-    var reuse_buf = Vec<u8>.with_capacity(64usize)! { _ => fail() };
-    to_json_into(geo.ref, reuse_buf.ref)! { _ => fail() };
+    var reuse_buf = Vec<u8>.with_capacity(64usize)! {
+        _ => fail(),
+    }
+    to_json_into(geo.ref, reuse_buf.ref)! {
+        _ => fail(),
+    }
     var sl1 = reuse_buf.ref.as_slice();
-    let s1 = builtin.text.from_utf8(sl1.ref)! { _ => fail() };
+    let s1 = builtin.text.from_utf8(sl1.ref)! {
+        _ => fail(),
+    }
     expect(s1 == "{\"lat\":37.7749,\"lng\":-122.4194}");
     reuse_buf.ref.clear();
-    let geo2 = FastGeo { lat: 98.625, lng: 0.0 };
-    to_json_into(geo2.ref, reuse_buf.ref)! { _ => fail() };
+    let geo2 = FastGeo { lat: 98.625, lng: 0.0 }
+    to_json_into(geo2.ref, reuse_buf.ref)! {
+        _ => fail(),
+    }
     var sl2 = reuse_buf.ref.as_slice();
-    let s2 = builtin.text.from_utf8(sl2.ref)! { _ => fail() };
+    let s2 = builtin.text.from_utf8(sl2.ref)! {
+        _ => fail(),
+    }
     expect(s2 == "{\"lat\":98.625,\"lng\":0.0}");
 
     -- i64 extreme values + u64 max roundtrip
     let extremes = from_json_str<Vec<i64>>("[-9223372036854775808,0,9223372036854775807,-4096,100500]")! {
         _ => fail(),
-    };
-    let ext_s = to_json_string(extremes.ref)! { _ => fail() };
+    }
+    let ext_s = to_json_string(extremes.ref)! {
+        _ => fail(),
+    }
     expect(ext_s.ref.equals_str("[-9223372036854775808,0,9223372036854775807,-4096,100500]"));
 }
 
@@ -726,21 +877,17 @@ where
     note: JsonStr<.A = A, .allocator = allocator>,
 }
 
-derive Serialize<.json>.use(without_allocation) for BorrowedOrder<.A = A, .allocator = alloc>
-where
-    A :- std.mem.Allocator,
-    quote alloc: lift *A;
+derive Serialize<.json>.use(without_allocation) for BorrowedOrder<.A = A, .allocator = alloc> where A :- std.mem.Allocator, quote alloc: lift *A;
 
-derive Deserialize<.json>.use(from_json) for BorrowedOrder<.A = A, .allocator = alloc>
-where
-    A :- std.mem.Allocator,
-    quote alloc: lift *A;
+derive Deserialize<.json>.use(from_json) for BorrowedOrder<.A = A, .allocator = alloc> where A :- std.mem.Allocator, quote alloc: lift *A;
 
 test json_zero_copy_borrowed_json_str {
     -- Unescaped strings borrow directly with zero allocations!
     var arena = ArenaAllocator.new();
     let clean_json = "{\"id\":42,\"symbol\":\"AAPL-2026\",\"note\":\"order processed cleanly\"}";
-    let clean = from_json_str<BorrowedOrder<.A = ArenaAllocator, .allocator = arena.ref>>(clean_json)! { _ => fail() };
+    let clean = from_json_str<BorrowedOrder<.A = ArenaAllocator, .allocator = arena.ref>>(clean_json)! {
+        _ => fail(),
+    }
     expect(clean.id == 42u64);
     expect(clean.symbol.ref.is_borrowed());
     expect(clean.note.ref.is_borrowed());
@@ -749,12 +896,16 @@ test json_zero_copy_borrowed_json_str {
     expect(arena.ref.total_allocated() == 0usize);
 
     -- Round-trip serialize borrowed JsonStr
-    let re_encoded = to_json_string(clean.ref)! { _ => fail() };
+    let re_encoded = to_json_string(clean.ref)! {
+        _ => fail(),
+    }
     expect(re_encoded.ref.equals_str(clean_json));
 
     -- Escaped strings seamlessly decode into allocator as owned JsonStr
     let esc_json = "{\"note\":\"line1\\nline2 \\u0041\",\"symbol\":\"GOOG\",\"id\":99}";
-    let esc = from_json_str<BorrowedOrder<.A = ArenaAllocator, .allocator = arena.ref>>(esc_json)! { _ => fail() };
+    let esc = from_json_str<BorrowedOrder<.A = ArenaAllocator, .allocator = arena.ref>>(esc_json)! {
+        _ => fail(),
+    }
     expect(esc.id == 99u64);
     expect(esc.symbol.ref.is_borrowed());
     expect(esc.note.ref.is_owned());
@@ -765,53 +916,81 @@ test json_zero_copy_borrowed_json_str {
 test json_borrowed_dom_zero_copy_and_escapes {
     -- Unescaped JSON: zero bytes written to unescape_slab!
     let clean = "{\"id\":42,\"user\":\"alice\",\"tags\":[1,2,-3],\"active\":true,\"ratio\":1.25,\"empty\":null}";
-    let doc = parse_json_borrowed(clean)! { _ => fail() };
+    let doc = parse_json_borrowed(clean)! {
+        _ => fail(),
+    }
     let root = doc.ref.root_id();
     expect(doc.ref.unescape_slab_len() == 0usize);
     expect(doc.ref.object_len(root) matches 6usize?);
 
-    let id_node = doc.ref.get_field(root, "id") match { v? => v, null => fail() };
+    let id_node? = doc.ref.get_field(root, "id") else { return fail(); }
     expect(doc.ref.as_i64(id_node) matches 42i64?);
 
-    let user_node = doc.ref.get_field(root, "user") match { v? => v, null => fail() };
-    let user_s = doc.ref.as_str(user_node) match { v? => v, null => fail() };
+    let user_node? = doc.ref.get_field(root, "user") else { return fail(); }
+    let user_s? = doc.ref.as_str(user_node) else { return fail(); }
     expect(user_s == "alice");
 
-    let tag1 = doc.ref.pointer("/tags/2")! { _ => fail() } match { v? => v, null => fail() };
+    let tag1? = doc.ref.pointer("/tags/2")! {
+        _ => fail(),
+    } else {
+        return fail();
+    }
     expect(doc.ref.as_i64(tag1) matches -3i64?);
 
-    let active = doc.ref.pointer("/active")! { _ => fail() } match { v? => v, null => fail() };
+    let active? = doc.ref.pointer("/active")! {
+        _ => fail(),
+    } else {
+        return fail();
+    }
     expect(doc.ref.as_bool(active) matches true?);
 
-    let ratio = doc.ref.pointer("/ratio")! { _ => fail() } match { v? => v, null => fail() };
-    let rv = doc.ref.as_f64(ratio) match { v? => v, null => fail() };
+    let ratio? = doc.ref.pointer("/ratio")! {
+        _ => fail(),
+    } else {
+        return fail();
+    }
+    let rv? = doc.ref.as_f64(ratio) else { return fail(); }
     expect(rv == 1.25);
 
-    let empty = doc.ref.pointer("/empty")! { _ => fail() } match { v? => v, null => fail() };
+    let empty? = doc.ref.pointer("/empty")! {
+        _ => fail(),
+    } else {
+        return fail();
+    }
     expect(doc.ref.is_null(empty));
 
     -- Round-trip compact serialization
-    let emitted = doc.ref.to_compact_json_string()! { _ => fail() };
+    let emitted = doc.ref.to_compact_json_string()! {
+        _ => fail(),
+    }
     expect(emitted.ref.equals_str(clean));
 
     -- Escaped keys and string values lazily populate unescape_slab (including surrogate pairs!)
     let escaped = "{\"a\\nb\":\"hello\\t\\\"world\\\" \\u0041\\uD83D\\uDE00\",\"clean\":\"ok\"}";
-    let edoc = parse_json_borrowed(escaped)! { _ => fail() };
+    let edoc = parse_json_borrowed(escaped)! {
+        _ => fail(),
+    }
     expect(edoc.ref.unescape_slab_len() > 0usize);
     let eroot = edoc.ref.root_id();
-    let v1 = edoc.ref.get_field(eroot, "a\nb") match { v? => v, null => fail() };
-    let s1 = edoc.ref.as_str(v1) match { v? => v, null => fail() };
+    let v1? = edoc.ref.get_field(eroot, "a\nb") else { return fail(); }
+    let s1? = edoc.ref.as_str(v1) else { return fail(); }
     expect(s1 == "hello\t\"world\" A😀");
-    let v2 = edoc.ref.get_field(eroot, "clean") match { v? => v, null => fail() };
-    let s2 = edoc.ref.as_str(v2) match { v? => v, null => fail() };
+    let v2? = edoc.ref.get_field(eroot, "clean") else { return fail(); }
+    let s2? = edoc.ref.as_str(v2) else { return fail(); }
     expect(s2 == "ok");
 
     -- Custom ArenaAllocator works with zero AllocErr handling when using DefaultAllocator
     var arena = ArenaAllocator.new();
-    let adoc = parse_json_borrowed<.A = ArenaAllocator, .allocator = arena.ref>(clean)! { _ => fail() };
+    let adoc = parse_json_borrowed<.A = ArenaAllocator, .allocator = arena.ref>(clean)! {
+        _ => fail(),
+    }
     expect(adoc.ref.unescape_slab_len() == 0usize);
-    let auser = adoc.ref.pointer("/user")! { _ => fail() } match { v? => v, null => fail() };
-    let auser_s = adoc.ref.as_str(auser) match { v? => v, null => fail() };
+    let auser? = adoc.ref.pointer("/user")! {
+        _ => fail(),
+    } else {
+        return fail();
+    }
+    let auser_s? = adoc.ref.as_str(auser) else { return fail(); }
     expect(auser_s == "alice");
 
     -- Strict RFC 8259 rejections
@@ -822,20 +1001,38 @@ test json_borrowed_dom_zero_copy_and_escapes {
 
     -- High-precision 9-17 digit Schubfach & Vec<f64> single-ensure serialization round-trip
     var fvec = Vec<f64>.new();
-    fvec.ref.push(3.141592653589793)! { _ => fail() };
-    fvec.ref.push(0.12345678901234568)! { _ => fail() };
-    fvec.ref.push(1234567890.1234567)! { _ => fail() };
-    fvec.ref.push(-0.00012345678901234568)! { _ => fail() };
-    fvec.ref.push(1.0e20)! { _ => fail() };
-    fvec.ref.push(-0.0)! { _ => fail() };
-    fvec.ref.push(37.7749)! { _ => fail() };
-    let fjson = to_json_string(fvec.ref)! { _ => fail() };
-    let fback = from_json_str<Vec<f64>>(fjson.ref.as_str())! { _ => fail() };
+    fvec.ref.push(3.141592653589793)! {
+        _ => fail(),
+    }
+    fvec.ref.push(0.12345678901234568)! {
+        _ => fail(),
+    }
+    fvec.ref.push(1234567890.1234567)! {
+        _ => fail(),
+    }
+    fvec.ref.push(-0.00012345678901234568)! {
+        _ => fail(),
+    }
+    fvec.ref.push(1.0e20)! {
+        _ => fail(),
+    }
+    fvec.ref.push(-0.0)! {
+        _ => fail(),
+    }
+    fvec.ref.push(37.7749)! {
+        _ => fail(),
+    }
+    let fjson = to_json_string(fvec.ref)! {
+        _ => fail(),
+    }
+    let fback = from_json_str<Vec<f64>>(fjson.ref.as_str())! {
+        _ => fail(),
+    }
     expect(fback.ref.len() == fvec.ref.len());
     var fi: usize = 0usize;
     while fi < fvec.ref.len() {
-        let a = fvec.ref.get(fi) match { v? => v, null => fail() };
-        let b = fback.ref.get(fi) match { v? => v, null => fail() };
+        let a? = fvec.ref.get(fi) else { return fail(); }
+        let b? = fback.ref.get(fi) else { return fail(); }
         expect(a.to_bits() == b.to_bits());
         fi = fi.wrapping_add(1usize);
     }

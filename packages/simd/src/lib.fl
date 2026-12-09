@@ -6,6 +6,7 @@
 -}
 use bytes_impl;
 use mask;
+use swar_impl;
 use tests;
 use vec;
 use x86_impl;
@@ -109,6 +110,19 @@ pub mod x86 {
         vporq,
         vpxor,
         vpxorq,
+    };
+}
+
+pub mod swar {
+    pub use swar_impl.{
+        has_byte,
+        has_byte_lt,
+        has_zero_byte,
+        json_escape_mask,
+        pack_chunk_len,
+        pack_prefix_mask,
+        pack_str_word,
+        splat_u8_u64,
     };
 }
 

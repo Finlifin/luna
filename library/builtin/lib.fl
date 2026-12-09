@@ -4,6 +4,7 @@
   The prelude supplies default imports to other packages.
 -}
 use numeric.{
+    builtin_methods,
     char_methods,
     comparison,
     consts as math_consts,
@@ -446,6 +447,9 @@ pub mod mem {
         drop_in_place,
         forget,
         null_ptr,
+        padding_add,
+        padding_offset,
+        padding_sub,
         ptr_add,
         ptr_addr,
         ptr_align_offset,
@@ -474,6 +478,8 @@ pub mod mem {
         raw_write,
         raw_write_unaligned,
         read,
+        read_padding,
+        read_ptr,
         read_unaligned,
         replace,
         set_bytes,
@@ -490,6 +496,8 @@ pub mod mem {
         wrap_manually_drop,
         write,
         write_bytes,
+        write_padding,
+        write_ptr,
         write_unaligned,
         zeroed,
         zeroed_storage,

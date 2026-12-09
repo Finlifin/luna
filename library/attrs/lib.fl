@@ -2,8 +2,12 @@
 pub use calling_convention.constructors.abi;
 pub use mem_impl.volatile.volatile;
 pub use metadata_impl.constructors.metadata;
-pub use stability_impl.constructors.stable_since;
+pub use stability_impl.constructors.{experimental, stable_since};
 pub use staging.phase.comptime_phase;
+
+pub mod stability {
+    pub use .stability_impl.constructors.{experimental, stable_since};
+}
 
 pub mod compilation {
     pub use .compilation_impl.constructors.{
@@ -57,6 +61,7 @@ pub mod pattern {
 pub mod prelude {
     pub use .abi;
     pub use .comptime_phase;
+    pub use .experimental;
     pub use .metadata;
     pub use .stable_since;
 }

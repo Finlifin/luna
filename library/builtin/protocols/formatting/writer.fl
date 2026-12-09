@@ -1,6 +1,7 @@
 use bindings.{str_byte, str_byte_length}
 use mem_impl.raw.{checked_add_usize, raw_read}
-use primitives.{char, str, u32, u64, u8, usize, void}
+use primitives.{MemoryView, char, str, u32, u64, u8, usize, void}
+use protocols.memory.empty_view;
 
 {-
     A synchronous byte sink. Success accepts the requested bytes in order.
@@ -12,6 +13,31 @@ pub trait ByteWriter {
     assoc Err: Type;
 
     fn write_byte(*self, byte: u8) -> !Err void;
+
+    {-
+        Experimental zero-copy spare-capacity reservation protocol.
+        Implementations backed by contiguous growable buffers (such as `Vec<u8>`
+        and `String`) reserve at least `min_bytes` of writable tail capacity and
+        return a raw pointer to the start of that spare region. Callers write up
+        to `min_bytes` bytes and commit the exact byte count via `advance_spare`.
+        Default returns `null`, signaling callers to fall back to `write_raw_bytes`.
+    -}
+    spec fn spare_view(*self) -> MemoryView {
+        empty_view()
+    }
+
+    ^attrs.experimental
+    unsafe fn reserve_spare(*self, _min_bytes: usize) -> !Err bool {
+        false
+    }
+
+    ^attrs.experimental
+    unsafe fn spare_ptr(*self) -> &Self.as(ByteWriter).spare_view(self) ?*u8 {
+        null
+    }
+
+    ^attrs.experimental
+    unsafe fn advance_spare(*self, _written: usize) -> void {}
 
     {-
         Writes `len` bytes starting at `src` into this sink.

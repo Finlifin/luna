@@ -2,8 +2,8 @@ use errors.JsonErr;
 use fast_num.str_raw_addr;
 use scanner.decode_hex4_digit;
 use simd;
-use std.prelude.*;
 use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
 use writer.find_byte_fast;
 
 {-
@@ -12,31 +12,22 @@ use writer.find_byte_fast;
     - Strict RFC 8259 string unescaping into any runtime-dependent allocator
     - Strict number classification (`i64` fast path vs IEEE-754 `f64`)
 -}
-
 pub fn parse_u16_hex4(raw: str, pos: u64) -> !JsonErr u32 {
-    if raw.byte_length().wrapping_sub(pos) < 4u64 {
-        return error JsonErr.InvalidEscape;
-    }
-    let b0 = raw.byte(pos) match { v? => v, null => return error JsonErr.InvalidEscape };
-    let b1 = raw.byte(pos.wrapping_add(1u64)) match { v? => v, null => return error JsonErr.InvalidEscape };
-    let b2 = raw.byte(pos.wrapping_add(2u64)) match { v? => v, null => return error JsonErr.InvalidEscape };
-    let b3 = raw.byte(pos.wrapping_add(3u64)) match { v? => v, null => return error JsonErr.InvalidEscape };
+    return error JsonErr.InvalidEscape while raw.byte_length().wrapping_sub(pos) < 4u64;
+    let b0? = raw.byte(pos) else { return error JsonErr.InvalidEscape; }
+    let b1? = raw.byte(pos.wrapping_add(1u64)) else { return error JsonErr.InvalidEscape; }
+    let b2? = raw.byte(pos.wrapping_add(2u64)) else { return error JsonErr.InvalidEscape; }
+    let b3? = raw.byte(pos.wrapping_add(3u64)) else { return error JsonErr.InvalidEscape; }
 
-    let d0 = decode_hex4_digit(b0) match { v? => v, null => return error JsonErr.InvalidEscape };
-    let d1 = decode_hex4_digit(b1) match { v? => v, null => return error JsonErr.InvalidEscape };
-    let d2 = decode_hex4_digit(b2) match { v? => v, null => return error JsonErr.InvalidEscape };
-    let d3 = decode_hex4_digit(b3) match { v? => v, null => return error JsonErr.InvalidEscape };
+    let d0? = decode_hex4_digit(b0) else { return error JsonErr.InvalidEscape; }
+    let d1? = decode_hex4_digit(b1) else { return error JsonErr.InvalidEscape; }
+    let d2? = decode_hex4_digit(b2) else { return error JsonErr.InvalidEscape; }
+    let d3? = decode_hex4_digit(b3) else { return error JsonErr.InvalidEscape; }
 
-    d0.wrapping_shl(12u32)
-        .wrapping_add(d1.wrapping_shl(8u32))
-        .wrapping_add(d2.wrapping_shl(4u32))
-        .wrapping_add(d3)
+    d0.wrapping_shl(12u32).wrapping_add(d1.wrapping_shl(8u32)).wrapping_add(d2.wrapping_shl(4u32)).wrapping_add(d3)
 }
 
-pub fn push_utf8_codepoint(
-    cp: u32,
-    out: *Vec<u8, .A = A, .allocator = alloc>,
-) -> !AllocErr void
+pub fn push_utf8_codepoint(cp: u32, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
 where
     A: Type,
     requires A :- Allocator,
@@ -59,9 +50,7 @@ where
     }
 }
 
-pub fn unescape_json_to_string(
-    raw: str,
-) -> ![AllocErr, JsonErr] String<.A = A, .allocator = alloc>
+pub fn unescape_json_to_string(raw: str) -> ![AllocErr, JsonErr] String<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
@@ -71,17 +60,15 @@ where
     var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(raw.len())!;
     var i: u64 = 0u64;
     while i < len {
-        let b = raw.byte(i) match { v? => v, null => break };
+        let b? = raw.byte(i) else { break; }
         if b != 92u8 {
             buf.ref.push(b)!;
             i = i.wrapping_add(1u64);
             continue;
         }
         i = i.wrapping_add(1u64);
-        if i >= len {
-            return error JsonErr.InvalidEscape;
-        }
-        let esc = raw.byte(i) match { v? => v, null => return error JsonErr.InvalidEscape };
+        return error JsonErr.InvalidEscape while i >= len;
+        let esc? = raw.byte(i) else { return error JsonErr.InvalidEscape; }
         if esc == 34u8 {
             buf.ref.push(34u8)!;
             i = i.wrapping_add(1u64);
@@ -110,21 +97,12 @@ where
             let u1 = parse_u16_hex4(raw, i.wrapping_add(1u64))!;
             i = i.wrapping_add(5u64);
             if u1 >= 55296u32 and u1 <= 56319u32 {
-                if len.wrapping_sub(i) < 6u64 {
-                    return error JsonErr.InvalidSurrogate;
-                }
-                let s0 = raw.byte(i) match { v? => v, null => return error JsonErr.InvalidSurrogate };
-                let s1 = raw.byte(i.wrapping_add(1u64)) match {
-                    v? => v,
-                    null => return error JsonErr.InvalidSurrogate,
-                };
-                if s0 != 92u8 or s1 != 117u8 {
-                    return error JsonErr.InvalidSurrogate;
-                }
+                return error JsonErr.InvalidSurrogate while len.wrapping_sub(i) < 6u64;
+                let s0? = raw.byte(i) else { return error JsonErr.InvalidSurrogate; }
+                let s1? = raw.byte(i.wrapping_add(1u64)) else { return error JsonErr.InvalidSurrogate; }
+                return error JsonErr.InvalidSurrogate while s0 != 92u8 or s1 != 117u8;
                 let u2 = parse_u16_hex4(raw, i.wrapping_add(2u64))!;
-                if u2 < 56320u32 or u2 > 57343u32 {
-                    return error JsonErr.InvalidSurrogate;
-                }
+                return error JsonErr.InvalidSurrogate while u2 < 56320u32 or u2 > 57343u32;
                 i = i.wrapping_add(6u64);
                 let hi_part = u1.wrapping_sub(55296u32).wrapping_shl(10u32);
                 let lo_part = u2.wrapping_sub(56320u32);
@@ -147,10 +125,8 @@ pub fn number_has_float_syntax(raw: str) -> bool {
     let len = raw.byte_length();
     var i: u64 = 0u64;
     while i < len {
-        let b = raw.byte(i) match { v? => v, null => break };
-        if b == 46u8 or b == 101u8 or b == 69u8 {
-            return true;
-        }
+        let b? = raw.byte(i) else { break; }
+        return true while b == 46u8 or b == 101u8 or b == 69u8;
         i = i.wrapping_add(1u64);
     }
     false
@@ -158,13 +134,9 @@ pub fn number_has_float_syntax(raw: str) -> bool {
 
 fn match_expected_byte(expected: str, ei: *u64, b: u8) -> bool {
     let idx = ei.*;
-    if idx >= expected.byte_length() {
-        return false;
-    }
-    let eb = expected.byte(idx) match { v? => v, null => return false };
-    if eb != b {
-        return false;
-    }
+    return false while idx >= expected.byte_length();
+    let eb? = expected.byte(idx) else { return false; }
+    return false while eb != b;
     ei.* = idx.wrapping_add(1u64);
     true
 }
@@ -194,17 +166,13 @@ fn match_expected_codepoint(expected: str, ei: *u64, cp: u32) -> bool {
 -}
 pub fn json_raw_str_equals(raw: str, expected: str) -> !JsonErr bool {
     let raw_len = raw.len();
-    let raw_addr = str_raw_addr(raw);
-    let bs_pos = unsafe { find_byte_fast(raw_addr, raw_len, 92u8) };
+    let raw_ptr = raw.ptr();
+    let bs_pos = unsafe { find_byte_fast(raw_ptr, raw_len, 92) }
     if bs_pos >= raw_len {
         let exp_len = expected.len();
-        if raw_len != exp_len {
-            return false;
-        }
-        if exp_len == 0usize {
-            return true;
-        }
-        return unsafe { builtin.mem.compare_bytes(raw_addr, str_raw_addr(expected), exp_len) == 0i32 };
+        return false while raw_len != exp_len;
+        return true while exp_len == 0;
+        return unsafe { builtin.mem.compare_bytes(raw_ptr.addr(), expected.ptr().addr(), exp_len) == 0 }
     }
     let len = raw.byte_length();
     var ei: u64 = 0u64;
@@ -212,7 +180,7 @@ pub fn json_raw_str_equals(raw: str, expected: str) -> !JsonErr bool {
     var i: u64 = 0u64;
 
     while i < len {
-        let b = raw.byte(i) match { v? => v, null => break };
+        let b? = raw.byte(i) else { break; }
         if b != 92u8 {
             if matched {
                 matched = match_expected_byte(expected, ei.ref, b);
@@ -221,62 +189,71 @@ pub fn json_raw_str_equals(raw: str, expected: str) -> !JsonErr bool {
             continue;
         }
         i = i.wrapping_add(1u64);
-        if i >= len {
-            return error JsonErr.InvalidEscape;
-        }
-        let esc = raw.byte(i) match { v? => v, null => return error JsonErr.InvalidEscape };
+        return error JsonErr.InvalidEscape while i >= len;
+        let esc? = raw.byte(i) else { return error JsonErr.InvalidEscape; }
         if esc == 34u8 {
-            if matched { matched = match_expected_byte(expected, ei.ref, 34u8); }
+            if matched {
+                matched = match_expected_byte(expected, ei.ref, 34u8);
+            }
             i = i.wrapping_add(1u64);
         } else if esc == 92u8 {
-            if matched { matched = match_expected_byte(expected, ei.ref, 92u8); }
+            if matched {
+                matched = match_expected_byte(expected, ei.ref, 92u8);
+            }
             i = i.wrapping_add(1u64);
         } else if esc == 47u8 {
-            if matched { matched = match_expected_byte(expected, ei.ref, 47u8); }
+            if matched {
+                matched = match_expected_byte(expected, ei.ref, 47u8);
+            }
             i = i.wrapping_add(1u64);
         } else if esc == 98u8 {
-            if matched { matched = match_expected_byte(expected, ei.ref, 8u8); }
+            if matched {
+                matched = match_expected_byte(expected, ei.ref, 8u8);
+            }
             i = i.wrapping_add(1u64);
         } else if esc == 102u8 {
-            if matched { matched = match_expected_byte(expected, ei.ref, 12u8); }
+            if matched {
+                matched = match_expected_byte(expected, ei.ref, 12u8);
+            }
             i = i.wrapping_add(1u64);
         } else if esc == 110u8 {
-            if matched { matched = match_expected_byte(expected, ei.ref, 10u8); }
+            if matched {
+                matched = match_expected_byte(expected, ei.ref, 10u8);
+            }
             i = i.wrapping_add(1u64);
         } else if esc == 114u8 {
-            if matched { matched = match_expected_byte(expected, ei.ref, 13u8); }
+            if matched {
+                matched = match_expected_byte(expected, ei.ref, 13u8);
+            }
             i = i.wrapping_add(1u64);
         } else if esc == 116u8 {
-            if matched { matched = match_expected_byte(expected, ei.ref, 9u8); }
+            if matched {
+                matched = match_expected_byte(expected, ei.ref, 9u8);
+            }
             i = i.wrapping_add(1u64);
         } else if esc == 117u8 {
             let u1 = parse_u16_hex4(raw, i.wrapping_add(1u64))!;
             i = i.wrapping_add(5u64);
             if u1 >= 55296u32 and u1 <= 56319u32 {
-                if len.wrapping_sub(i) < 6u64 {
-                    return error JsonErr.InvalidSurrogate;
-                }
-                let s0 = raw.byte(i) match { v? => v, null => return error JsonErr.InvalidSurrogate };
-                let s1 = raw.byte(i.wrapping_add(1u64)) match {
-                    v? => v,
-                    null => return error JsonErr.InvalidSurrogate,
-                };
-                if s0 != 92u8 or s1 != 117u8 {
-                    return error JsonErr.InvalidSurrogate;
-                }
+                return error JsonErr.InvalidSurrogate while len.wrapping_sub(i) < 6u64;
+                let s0? = raw.byte(i) else { return error JsonErr.InvalidSurrogate; }
+                let s1? = raw.byte(i.wrapping_add(1u64)) else { return error JsonErr.InvalidSurrogate; }
+                return error JsonErr.InvalidSurrogate while s0 != 92u8 or s1 != 117u8;
                 let u2 = parse_u16_hex4(raw, i.wrapping_add(2u64))!;
-                if u2 < 56320u32 or u2 > 57343u32 {
-                    return error JsonErr.InvalidSurrogate;
-                }
+                return error JsonErr.InvalidSurrogate while u2 < 56320u32 or u2 > 57343u32;
                 i = i.wrapping_add(6u64);
                 let hi_part = u1.wrapping_sub(55296u32).wrapping_shl(10u32);
                 let lo_part = u2.wrapping_sub(56320u32);
                 let cp = 65536u32.wrapping_add(hi_part).wrapping_add(lo_part);
-                if matched { matched = match_expected_codepoint(expected, ei.ref, cp); }
+                if matched {
+                    matched = match_expected_codepoint(expected, ei.ref, cp);
+                }
             } else if u1 >= 56320u32 and u1 <= 57343u32 {
                 return error JsonErr.InvalidSurrogate;
             } else {
-                if matched { matched = match_expected_codepoint(expected, ei.ref, u1); }
+                if matched {
+                    matched = match_expected_codepoint(expected, ei.ref, u1);
+                }
             }
         } else {
             return error JsonErr.InvalidEscape;

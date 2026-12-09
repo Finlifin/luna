@@ -436,6 +436,10 @@ impl Slice<T> where T {
         self.raw_len.*
     }
 
+    pub fn ptr(*self) -> &self.* *T {
+        unsafe { raw_ptr<T>(self.as_addr()) }
+    }
+
     pub fn is_empty(*self) -> bool {
         self.raw_len.* == 0
     }
