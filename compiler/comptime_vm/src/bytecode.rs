@@ -185,6 +185,16 @@ pub const fn unpack_wide_abc(word: u64) -> (u8, u16, u16, u16) {
     )
 }
 
+/// Loop jump descriptor for resolving `Break`/`Continue` escaping a bridged `EVAL_EXPR_NODE`.
+/// Stored innermost-first (pushed when leaving each `Loop` compilation), so the first
+/// matching entry whose `[header_pc, exit_pc)` encloses `inst_pc` is the innermost loop.
+#[derive(Clone, Copy, Debug)]
+pub struct LoopDescriptor {
+    pub label: LocalIdx,
+    pub header_pc: u32,
+    pub exit_pc: u32,
+}
+
 /// Compact immutable Tier-1 bytecode compiled from a single `BodyIr` (`03` §三.2).
 #[derive(Clone, Debug)]
 pub struct ComptimeBytecode {
@@ -195,6 +205,7 @@ pub struct ComptimeBytecode {
     pub slot_count: u16,
     pub param_count: u16,
     pub source_map: Vec<ExprId>,
+    pub loop_table: Vec<LoopDescriptor>,
     pub source_body: Arc<BodyIr>,
 }
 
@@ -205,6 +216,17 @@ impl ComptimeBytecode {
             + self.wide_imm.len() * 8
             + self.const_terms.len() * 4
             + self.source_map.len() * 4
+            + self.loop_table.len() * std::mem::size_of::<LoopDescriptor>()
+    }
+
+    /// Find the innermost loop enclosing `inst_pc` matching `label` (or any loop if `label.is_none()`).
+    #[inline]
+    pub fn find_enclosing_loop(&self, inst_pc: u32, label: LocalIdx) -> Option<LoopDescriptor> {
+        self.loop_table.iter().copied().find(|desc| {
+            desc.header_pc <= inst_pc
+                && inst_pc < desc.exit_pc
+                && (label.is_none() || desc.label == label)
+        })
     }
 }
 
@@ -278,6 +300,7 @@ pub fn compile_body_ir(
         slot_count: u16::try_from(body.locals.len()).unwrap_or(u16::MAX),
         param_count: body.header.param_count,
         source_map: compiler.source_map,
+        loop_table: compiler.loop_table,
         source_body: body,
     })
 }
@@ -299,6 +322,7 @@ struct BytecodeCompiler<'a> {
     source_map: Vec<ExprId>,
     next_reg: u16,
     loops: Vec<LoopPatchContext>,
+    loop_table: Vec<LoopDescriptor>,
 }
 
 impl<'a> BytecodeCompiler<'a> {
@@ -314,6 +338,7 @@ impl<'a> BytecodeCompiler<'a> {
             source_map: Vec::with_capacity(body.node_count() * 2),
             next_reg: 0,
             loops: Vec::new(),
+            loop_table: Vec::new(),
         }
     }
 
@@ -573,6 +598,11 @@ impl<'a> BytecodeCompiler<'a> {
                 for bslot in ctx.break_wide_slots {
                     self.patch_jump(bslot, exit_pc);
                 }
+                self.loop_table.push(LoopDescriptor {
+                    label: ctx.label,
+                    header_pc: ctx.header_pc,
+                    exit_pc,
+                });
                 let dst = self.alloc_reg()?;
                 self.emit_ad(bc_op::LOAD_UNIT, dst, 0, expr)?;
                 Ok(dst)

@@ -79,11 +79,16 @@ impl AnalUnitKind {
         }
     }
 
-    /// Returns true if this kind is a root body/verify/codegen work item that no header
-    /// unit can depend on — making it safe for cooperative stealing while parked on a header!
+    /// Returns true if this kind is a pure DAG sink (`CodegenUnit`) that NO other unit can
+    /// ever depend on — making it safe for cooperative stealing while parked.
+    ///
+    /// Note: `FnBody` and `FnVerify` are NOT DAG sinks (callers depend on callees' `FnVerify`
+    /// summaries and comptime `FnBody`s, and both depend on headers), so stealing them onto a
+    /// thread that already owns an `InProgress` unit on its active stack can invert a valid DAG
+    /// edge into a false intra-thread cycle (`E9001`).
     #[inline(always)]
     pub const fn is_stealable_root(self) -> bool {
-        matches!(self, Self::FnBody | Self::FnVerify | Self::CodegenUnit)
+        matches!(self, Self::CodegenUnit)
     }
 
     /// Returns true if this kind should be skipped by `DepGraph::find_outdated_to_analyze`

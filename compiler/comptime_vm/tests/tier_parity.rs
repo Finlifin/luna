@@ -984,3 +984,346 @@ fn parity_deep_recursion_and_auto_tier_up() {
         assert!(matches!(err, VmError::CallDepthExceeded { limit: 8 }));
     }
 }
+
+#[test]
+fn parity_comptime_integer_div_rem_and_named_intrinsics() {
+    let fcu = Fcu::new(1);
+    let exec = BodyMapExec::default();
+    let decl = alloc_fn_decl(&fcu, "named_intrinsics_parity", true);
+    let bilt = DeclId(0x4249_4C54);
+
+    let mut b = BodyIrBuilder::new(
+        body_ir::AnalUnitId(0),
+        decl,
+        FunctionPhase::Comptime,
+        SafetyLevel::Safe,
+        ContractBoundary::Public,
+        SPAN,
+    );
+
+    // 1. Arbitrary-precision (>128-bit) comptime_integer_div_trunc & comptime_integer_rem_trunc
+    //    (2^140 + 17) / 5 = (2^140 + 17) div 5, rem 2 (since 2^140 mod 5 = 1, 1 + 17 = 18 -> rem 3)
+    //    Also test negative truncation toward zero: (-17) div_trunc 5 = -3, (-17) rem_trunc 5 = -2.
+    let big_num_bi = semantic_pool::BigIntData {
+        negative: false,
+        limbs: smallvec::smallvec![17, 0, 0, 0, 1 << 12], // 2^140 + 17
+    };
+    let big_num_t = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::ValIntBig {
+            negative: big_num_bi.negative,
+            limbs: &big_num_bi.limbs,
+        },
+    );
+    let five_t = fcu.pool.intern_term(ThreadId::MAIN, &TermKey::ValIntI32(5));
+    let neg17_t = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::ValIntI32(-17));
+
+    let e_big = b.emit_lit_term(big_num_t, TypeRef::from_closed(TermId::INTEGER), SPAN);
+    let e_five = b.emit_lit_term(five_t, TypeRef::from_closed(TermId::INTEGER), SPAN);
+    let e_neg17 = b.emit_lit_term(neg17_t, TypeRef::from_closed(TermId::INTEGER), SPAN);
+
+    let div_sym = fcu
+        .pool
+        .intern_sym(ThreadId::MAIN, "comptime_integer_div_trunc");
+    let rem_sym = fcu
+        .pool
+        .intern_sym(ThreadId::MAIN, "comptime_integer_rem_trunc");
+    let str_from_char_sym = fcu.pool.intern_sym(ThreadId::MAIN, "str_from_char");
+    let sym_len_sym = fcu.pool.intern_sym(ThreadId::MAIN, "symbol_byte_length");
+    let sym_byte_sym = fcu.pool.intern_sym(ThreadId::MAIN, "symbol_byte");
+    let tup_len_sym = fcu.pool.intern_sym(ThreadId::MAIN, "tuple_len");
+
+    let big_rem = b.emit_intrinsic(
+        bilt,
+        rem_sym.0,
+        None,
+        &[e_big, e_five],
+        TypeRef::from_closed(TermId::INTEGER),
+        SPAN,
+    );
+    let neg_div = b.emit_intrinsic(
+        bilt,
+        div_sym.0,
+        None,
+        &[e_neg17, e_five],
+        TypeRef::from_closed(TermId::INTEGER),
+        SPAN,
+    );
+    let neg_rem = b.emit_intrinsic(
+        bilt,
+        rem_sym.0,
+        None,
+        &[e_neg17, e_five],
+        TypeRef::from_closed(TermId::INTEGER),
+        SPAN,
+    );
+
+    // 2. str_from_char('A') == "A"
+    let ch_a = b.emit_lit_char('A', TypeRef::from_closed(TermId::CHAR), SPAN);
+    let str_a = b.emit_intrinsic(
+        bilt,
+        str_from_char_sym.0,
+        None,
+        &[ch_a],
+        TypeRef::from_closed(TermId::STR),
+        SPAN,
+    );
+
+    // 3. symbol_byte_length(.hello) == 5, symbol_byte(.hello, 1) == b'e'
+    let hello_sym = fcu.pool.intern_sym(ThreadId::MAIN, "hello");
+    let e_hello = b.emit_lit_sym(hello_sym, TypeRef::from_closed(TermId::SYMBOL), SPAN);
+    let e_one = b.emit_lit_i64(1, TypeRef::from_closed(TermId::INTEGER), SPAN);
+    let s_len = b.emit_intrinsic(
+        bilt,
+        sym_len_sym.0,
+        None,
+        &[e_hello],
+        TypeRef::from_closed(TermId::INTEGER),
+        SPAN,
+    );
+    let opt_u8_ty = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::Optional(TermId::U8));
+    let s_b1 = b.emit_intrinsic(
+        bilt,
+        sym_byte_sym.0,
+        None,
+        &[e_hello, e_one],
+        TypeRef::from_closed(opt_u8_ty),
+        SPAN,
+    );
+
+    // 4. tuple_len(Tuple<i32, bool, str>) == 3
+    let tup3_ty = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::Tuple(&[TermId::I32, TermId::BOOL, TermId::STR]),
+    );
+    let e_tup3 = b.emit_type_value(
+        TypeRef::from_closed(tup3_ty),
+        TypeRef::from_closed(TermId::TYPE),
+        SPAN,
+    );
+    let opt_int_ty = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::Optional(TermId::INTEGER));
+    let t_len = b.emit_intrinsic(
+        bilt,
+        tup_len_sym.0,
+        None,
+        &[e_tup3],
+        TypeRef::from_closed(opt_int_ty),
+        SPAN,
+    );
+
+    let root = b.emit_tuple(
+        &[big_rem, neg_div, neg_rem, str_a, s_len, s_b1, t_len],
+        TypeRef::from_closed(TermId::ANY_TYPE),
+        SPAN,
+    );
+    let body = Arc::new(b.finish(root));
+
+    let exp_str_a = fcu.pool.intern_sym(ThreadId::MAIN, "A");
+    let exp_e_byte = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::ValIntI32(b'e' as i32));
+    let exp_opt_e = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::ValOptional {
+            ty: opt_u8_ty,
+            value: Some(exp_e_byte),
+        },
+    );
+    let exp_3 = fcu.pool.intern_term(ThreadId::MAIN, &TermKey::ValIntI32(3));
+    let exp_opt_3 = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::ValOptional {
+            ty: opt_int_ty,
+            value: Some(exp_3),
+        },
+    );
+    let expected = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::ValTuple(&[
+            exp_3,
+            fcu.pool
+                .intern_term(ThreadId::MAIN, &TermKey::ValIntI32(-3)),
+            fcu.pool
+                .intern_term(ThreadId::MAIN, &TermKey::ValIntI32(-2)),
+            fcu.pool
+                .intern_term(ThreadId::MAIN, &TermKey::ValString(exp_str_a)),
+            fcu.pool.intern_term(ThreadId::MAIN, &TermKey::ValIntI32(5)),
+            exp_opt_e,
+            exp_opt_3,
+        ]),
+    );
+    assert_tier_parity(&fcu, &exec, &body, &[], expected);
+}
+
+#[test]
+fn parity_bridged_match_break_and_continue_inside_loop() {
+    let fcu = Fcu::new(1);
+    let exec = BodyMapExec::default();
+    let decl = alloc_fn_decl(&fcu, "bridged_break_continue", true);
+
+    // var i = 0; var acc = 0;
+    // loop {
+    //   let cur = if i < 6 { Some(i) } else { None };
+    //   i = i + 1;
+    //   match cur {
+    //     v? => { if v == 2 { continue; } acc = acc + v; }
+    //     null => break,
+    //   }
+    // }
+    // acc  // 0 + 1 + 3 + 4 + 5 = 13
+    let opt_i64 = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::Optional(TermId::I64));
+    let mut b = BodyIrBuilder::new(
+        body_ir::AnalUnitId(0),
+        decl,
+        FunctionPhase::Comptime,
+        SafetyLevel::Safe,
+        ContractBoundary::Public,
+        SPAN,
+    );
+    b.header.flags |= BodyFlags::HAS_LOOPS;
+
+    let i_loc = b.push_local(LocalMeta::new(
+        TypeRef::from_closed(TermId::I64),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        0,
+    ));
+    let acc_loc = b.push_local(LocalMeta::new(
+        TypeRef::from_closed(TermId::I64),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        0,
+    ));
+    let v_loc = b.push_local(LocalMeta::new(
+        TypeRef::from_closed(TermId::I64),
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        0,
+    ));
+    let lbl = b.push_local(LocalMeta::new(
+        TypeRef::from_closed(TermId::UNIT),
+        OptSymId::NONE,
+        LocalFlags::LOOP_LABEL,
+        0,
+    ));
+
+    let z0 = b.emit_lit_i64(0, TypeRef::from_closed(TermId::I64), SPAN);
+    let z1 = b.emit_lit_i64(0, TypeRef::from_closed(TermId::I64), SPAN);
+    let init_i = b.emit_let(i_loc, z0, TypeRef::from_closed(TermId::UNIT), SPAN);
+    let init_acc = b.emit_let(acc_loc, z1, TypeRef::from_closed(TermId::UNIT), SPAN);
+
+    let ri1 = b.emit_local(i_loc, TypeRef::from_closed(TermId::I64), SPAN);
+    let six = b.emit_lit_i64(6, TypeRef::from_closed(TermId::I64), SPAN);
+    let lt = b.emit_int_binary(
+        IntegerOp::Less,
+        ri1,
+        six,
+        TypeRef::from_closed(TermId::BOOL),
+        SPAN,
+    );
+    let ri2 = b.emit_local(i_loc, TypeRef::from_closed(TermId::I64), SPAN);
+    let some_i = b.emit_optional_present(ri2, TypeRef::from_closed(opt_i64), SPAN);
+    let none_i = b.emit_optional_absent(TypeRef::from_closed(opt_i64), SPAN);
+    let cur = b.emit_if(lt, some_i, none_i, TypeRef::from_closed(opt_i64), SPAN);
+
+    let ri3 = b.emit_local(i_loc, TypeRef::from_closed(TermId::I64), SPAN);
+    let one = b.emit_lit_i64(1, TypeRef::from_closed(TermId::I64), SPAN);
+    let inc = b.emit_int_binary(
+        IntegerOp::Add,
+        ri3,
+        one,
+        TypeRef::from_closed(TermId::I64),
+        SPAN,
+    );
+    let step_i = b.emit_assign(i_loc, &[], inc, TypeRef::from_closed(TermId::UNIT), SPAN);
+
+    // Match arm 0: v? => { if v == 2 { continue; } acc = acc + v; }
+    let pat_v = b.pat_binding(v_loc, body_ir::PatId::NONE, SPAN);
+    let pat_some = b.pat_optional_present(pat_v, SPAN);
+    let rv1 = b.emit_local(v_loc, TypeRef::from_closed(TermId::I64), SPAN);
+    let two = b.emit_lit_i64(2, TypeRef::from_closed(TermId::I64), SPAN);
+    let is_two = b.emit_int_binary(
+        IntegerOp::Equal,
+        rv1,
+        two,
+        TypeRef::from_closed(TermId::BOOL),
+        SPAN,
+    );
+    let cont = b.emit_continue(lbl, TypeRef::from_closed(TermId::NEVER), SPAN);
+    let skip_two = b.emit_if(
+        is_two,
+        cont,
+        body_ir::ExprId::NONE,
+        TypeRef::from_closed(TermId::UNIT),
+        SPAN,
+    );
+    let racc = b.emit_local(acc_loc, TypeRef::from_closed(TermId::I64), SPAN);
+    let rv2 = b.emit_local(v_loc, TypeRef::from_closed(TermId::I64), SPAN);
+    let new_acc = b.emit_int_binary(
+        IntegerOp::Add,
+        racc,
+        rv2,
+        TypeRef::from_closed(TermId::I64),
+        SPAN,
+    );
+    let store_acc = b.emit_assign(
+        acc_loc,
+        &[],
+        new_acc,
+        TypeRef::from_closed(TermId::UNIT),
+        SPAN,
+    );
+    let some_body = b.emit_block(
+        &[skip_two],
+        store_acc,
+        TypeRef::from_closed(TermId::UNIT),
+        SPAN,
+    );
+
+    // Match arm 1: null => break
+    let pat_none = b.pat_optional_absent(SPAN);
+    let brk = b.emit_break(lbl, TypeRef::from_closed(TermId::NEVER), SPAN);
+
+    let arms = [
+        MatchArmRef {
+            pattern: pat_some,
+            guard: body_ir::ExprId::NONE,
+            body: some_body,
+        },
+        MatchArmRef {
+            pattern: pat_none,
+            guard: body_ir::ExprId::NONE,
+            body: brk,
+        },
+    ];
+    let m = b.emit_match(
+        cur,
+        body_ir::MatchPlanIdx::NONE,
+        &arms,
+        TypeRef::from_closed(TermId::UNIT),
+        SPAN,
+    );
+    let loop_body = b.emit_block(&[step_i], m, TypeRef::from_closed(TermId::UNIT), SPAN);
+    let lp = b.emit_loop(lbl, loop_body, TypeRef::from_closed(TermId::UNIT), SPAN);
+    let out = b.emit_local(acc_loc, TypeRef::from_closed(TermId::I64), SPAN);
+    let root = b.emit_block(
+        &[init_i, init_acc, lp],
+        out,
+        TypeRef::from_closed(TermId::I64),
+        SPAN,
+    );
+    let body = Arc::new(b.finish(root));
+
+    let expected = fcu
+        .pool
+        .intern_term(ThreadId::MAIN, &TermKey::ValIntI32(13));
+    assert_tier_parity(&fcu, &exec, &body, &[], expected);
+}

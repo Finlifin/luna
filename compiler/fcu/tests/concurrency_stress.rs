@@ -495,3 +495,50 @@ fn chase_lev_deque_concurrent_push_pop_steal_no_loss_or_duplication() {
         );
     }
 }
+
+#[test]
+fn wait_graph_prunes_stale_edge_before_clear_wait() {
+    let mut wg = fcu::WaitGraph::new();
+    let t1 = ThreadId(0);
+    let t2 = ThreadId(1);
+    let u_a = AnalUnit::fn_verify(fcu::VerifyKey::Decl(DeclId(1)));
+    let u_b = AnalUnit::fn_verify(fcu::VerifyKey::Decl(DeclId(2)));
+    let u_c = AnalUnit::fn_verify(fcu::VerifyKey::Decl(DeclId(3)));
+    let slot_a = fcu::UnitSlotIdx(10);
+    let slot_b = fcu::UnitSlotIdx(20);
+
+    // 1. T1 (working on u_b) registers wait on u_a owned by T2 (gen 1).
+    let d1 = wg.register_or_detect_cycle(
+        t1,
+        &[u_b],
+        fcu::WaitEdge {
+            target_owner: t2,
+            target_unit: u_a,
+            target_slot: slot_a,
+            target_gen: 1,
+            requester_unit: u_b,
+        },
+        |_| true,
+    );
+    assert_eq!(d1, fcu::WaitDecision::Registered);
+
+    // 2. T2 finishes u_a (slot_a is NO LONGER InProgress at gen 1), immediately starts u_c,
+    //    and demands u_b (still owned by T1) BEFORE T1 wakes to call `clear_wait(t1)`.
+    //    Because slot_a is no longer live, WaitGraph MUST prune T1's stale edge instead of
+    //    fabricating a phantom cycle `(u_a -> u_b -> u_a)`.
+    let d2 = wg.register_or_detect_cycle(
+        t2,
+        &[u_c],
+        fcu::WaitEdge {
+            target_owner: t1,
+            target_unit: u_b,
+            target_slot: slot_b,
+            target_gen: 2,
+            requester_unit: u_c,
+        },
+        |e| e.target_slot != slot_a,
+    );
+    assert_eq!(d2, fcu::WaitDecision::Registered);
+    assert!(wg.waiting_on[t1.index()].is_none());
+    assert!(wg.waiting_on[t2.index()].is_some());
+}

@@ -1681,3 +1681,344 @@ fn threads_1_vs_threads_8_bit_identical_body_ir_summaries_and_diagnostics() {
         "threads=1 vs threads=8 sorted diagnostics MUST be bit-identical"
     );
 }
+
+// ── Test 9: `inline when` Rigid Type Equality Narrowing (`T == Concrete`) ───
+
+#[test]
+fn inline_when_rigid_type_equality_narrowing_and_scope_isolation() {
+    let arena = HirArena::new();
+    let mut pkg = Package::new();
+
+    // Helper: fn take_u8(x: u8) -> u8 { x }
+    let u8_p = mk_expr(
+        &arena,
+        OwnerId::INVALID,
+        1,
+        ExprKind::Builtin(symbol::Symbol::intern("u8")),
+    );
+    let u8_r = mk_expr(
+        &arena,
+        OwnerId::INVALID,
+        2,
+        ExprKind::Builtin(symbol::Symbol::intern("u8")),
+    );
+    let (_, take_u8_def) = mk_fn_item(
+        &arena,
+        &mut pkg,
+        1,
+        1,
+        "take_u8",
+        true,
+        FnModifiers::default(),
+        Vec::new(),
+        vec![("x", 1, u8_p)],
+        Some(u8_r),
+        |ow| {
+            mk_expr(
+                &arena,
+                ow,
+                2,
+                ExprKind::ResolvedFnParam(
+                    symbol::Symbol::intern("x"),
+                    HirId::new(ow, ItemLocalId::new(1)),
+                ),
+            )
+        },
+    );
+
+    // Generic: fn dispatch(v: T) -> T where T: Type {
+    //   inline when {
+    //     T == u8 => take_u8(v),   // T == u8 refines `v: T` -> `u8` and return `u8` -> `T`!
+    //     else => v,
+    //   }
+    // }
+    let t_def = DefId::new(1, 900);
+    let ty_type = mk_expr(&arena, OwnerId::INVALID, 10, ExprKind::TyType);
+    let t_param_ty = mk_expr(
+        &arena,
+        OwnerId::INVALID,
+        11,
+        ExprKind::ResolvedDef {
+            name: symbol::Symbol::intern("T"),
+            has_clause_param: false,
+            def_id: t_def,
+        },
+    );
+    let t_ret_ty = mk_expr(
+        &arena,
+        OwnerId::INVALID,
+        12,
+        ExprKind::ResolvedDef {
+            name: symbol::Symbol::intern("T"),
+            has_clause_param: false,
+            def_id: t_def,
+        },
+    );
+    let (_, _) = mk_fn_item(
+        &arena,
+        &mut pkg,
+        1,
+        2,
+        "dispatch",
+        true,
+        FnModifiers::default(),
+        vec![ClauseParam {
+            hir_id: HirId::new(OwnerId::INVALID, ItemLocalId::new(13)),
+            definition: Some(t_def),
+            name: id("T"),
+            kind: ClauseParamKind::Positional(id("T"), ty_type),
+            span: sp(10, 15),
+        }],
+        vec![("v", 1, t_param_ty)],
+        Some(t_ret_ty),
+        |ow| {
+            let t_ref = mk_expr(
+                &arena,
+                ow,
+                20,
+                ExprKind::ResolvedDef {
+                    name: symbol::Symbol::intern("T"),
+                    has_clause_param: false,
+                    def_id: t_def,
+                },
+            );
+            let u8_e = mk_expr(
+                &arena,
+                ow,
+                21,
+                ExprKind::Builtin(symbol::Symbol::intern("u8")),
+            );
+            let cond = mk_expr(&arena, ow, 22, ExprKind::Binary(BinOp::Eq, t_ref, u8_e));
+            let callee = mk_expr(
+                &arena,
+                ow,
+                23,
+                ExprKind::ResolvedDef {
+                    name: symbol::Symbol::intern("take_u8"),
+                    has_clause_param: false,
+                    def_id: take_u8_def,
+                },
+            );
+            let v1 = mk_expr(
+                &arena,
+                ow,
+                24,
+                ExprKind::ResolvedFnParam(
+                    symbol::Symbol::intern("v"),
+                    HirId::new(ow, ItemLocalId::new(1)),
+                ),
+            );
+            let call_args = arena.alloc_arg_slice(vec![Arg::Positional(v1)]);
+            let arm1_body = mk_expr(&arena, ow, 25, ExprKind::Application(callee, call_args));
+            let v2 = mk_expr(
+                &arena,
+                ow,
+                26,
+                ExprKind::ResolvedFnParam(
+                    symbol::Symbol::intern("v"),
+                    HirId::new(ow, ItemLocalId::new(1)),
+                ),
+            );
+            let arms = arena.alloc_cond_arm_slice(vec![
+                CondictionArm {
+                    hir_id: HirId::new(ow, ItemLocalId::new(27)),
+                    cond: Some(cond),
+                    body: arm1_body,
+                    span: sp(20, 26),
+                },
+                CondictionArm {
+                    hir_id: HirId::new(ow, ItemLocalId::new(28)),
+                    cond: None,
+                    body: v2,
+                    span: sp(26, 28),
+                },
+            ]);
+            let when_e = mk_expr(&arena, ow, 29, ExprKind::When(arms));
+            mk_expr(&arena, ow, 30, ExprKind::InlineControl(when_e))
+        },
+    );
+
+    let mut fcu = Fcu::new(1);
+    let ingest = ingest_single_hir_package(&mut fcu, "narrow_pkg", "src/narrow.fl", &pkg);
+    let dispatch_decl = ingest.name_to_decl[&(PackageId(0), "dispatch".to_string())];
+    let report = elaborate_and_check_fcu(&fcu, &[AnalUnit::fn_body(dispatch_decl)], false, 1);
+    assert!(
+        !report.has_errors(),
+        "rigid type equality narrowing in inline when must succeed without errors: {:?}",
+        report.diagnostics
+    );
+}
+
+// ── Test 10: Dependent Default Parameter Referencing Earlier Parameter ──────
+
+#[test]
+fn dependent_default_parameter_references_earlier_param() {
+    let arena = HirArena::new();
+    let mut pkg = Package::new();
+
+    // fn add_with_default(base: i32, .delta: i32 = base) -> i32 { base + delta }
+    let owner = pkg.alloc_owner_id();
+    let callee_def = DefId::new(1, 1);
+    pkg.bind_definition(callee_def, owner);
+    pkg.mark_public(owner);
+
+    let i32_t1 = mk_expr(
+        &arena,
+        owner,
+        1,
+        ExprKind::Builtin(symbol::Symbol::intern("i32")),
+    );
+    let i32_t2 = mk_expr(
+        &arena,
+        owner,
+        2,
+        ExprKind::Builtin(symbol::Symbol::intern("i32")),
+    );
+    let i32_ret = mk_expr(
+        &arena,
+        owner,
+        3,
+        ExprKind::Builtin(symbol::Symbol::intern("i32")),
+    );
+    let base_hir = HirId::new(owner, ItemLocalId::new(10));
+    let delta_hir = HirId::new(owner, ItemLocalId::new(11));
+    let default_expr = mk_expr(
+        &arena,
+        owner,
+        12,
+        ExprKind::ResolvedFnParam(symbol::Symbol::intern("base"), base_hir),
+    );
+    let fn_params = arena.alloc_fn_param_slice(vec![
+        FnParam {
+            template_annotation: None,
+            hir_id: base_hir,
+            name: id("base"),
+            index: 0,
+            ty: TyParam::new(base_hir, TyParamKind::Positional(i32_t1), sp(10, 11)),
+            span: sp(10, 11),
+        },
+        FnParam {
+            template_annotation: None,
+            hir_id: delta_hir,
+            name: id("delta"),
+            index: 1,
+            ty: TyParam::new(
+                delta_hir,
+                TyParamKind::Optional(id("delta"), i32_t2, default_expr),
+                sp(11, 12),
+            ),
+            span: sp(11, 12),
+        },
+    ]);
+    let body_params: Vec<BodyParam<'_>> = fn_params.iter().map(BodyParam::from_fn_param).collect();
+    let b_ref = mk_expr(
+        &arena,
+        owner,
+        13,
+        ExprKind::ResolvedFnParam(symbol::Symbol::intern("base"), base_hir),
+    );
+    let d_ref = mk_expr(
+        &arena,
+        owner,
+        14,
+        ExprKind::ResolvedFnParam(symbol::Symbol::intern("delta"), delta_hir),
+    );
+    let sum_e = mk_expr(
+        &arena,
+        owner,
+        15,
+        ExprKind::Binary(BinOp::Add, b_ref, d_ref),
+    );
+    let body_id = BodyId::new(HirId::make_owner(owner));
+    pkg.insert_body(
+        body_id,
+        Body {
+            params: arena.alloc_param_slice(body_params),
+            value: sum_e,
+        },
+    );
+    let item = arena.alloc_item(Item {
+        owner_id: owner,
+        ident: id("add_with_default"),
+        kind: ItemKind::Fn(
+            FnSig {
+                params: fn_params,
+                return_ty: Some(i32_ret),
+                return_bind: None,
+                return_binding: None,
+                modifiers: FnModifiers::default(),
+                clause_params: &[],
+                clause_constraints: &[],
+                span: sp(0, 15),
+            },
+            body_id,
+        ),
+        span: sp(0, 20),
+    });
+    pkg.insert_owner(
+        owner,
+        OwnerInfo {
+            node: OwnerNode::Item(item),
+            nodes: OwnerNodes::new(),
+        },
+    );
+
+    // Caller: fn caller(n: i32) -> i32 { add_with_default(n) }  // omits `.delta`!
+    let i32_c1 = mk_expr(
+        &arena,
+        OwnerId::INVALID,
+        20,
+        ExprKind::Builtin(symbol::Symbol::intern("i32")),
+    );
+    let i32_c2 = mk_expr(
+        &arena,
+        OwnerId::INVALID,
+        21,
+        ExprKind::Builtin(symbol::Symbol::intern("i32")),
+    );
+    let (_, _) = mk_fn_item(
+        &arena,
+        &mut pkg,
+        1,
+        2,
+        "caller",
+        true,
+        FnModifiers::default(),
+        Vec::new(),
+        vec![("n", 1, i32_c1)],
+        Some(i32_c2),
+        |ow| {
+            let callee = mk_expr(
+                &arena,
+                ow,
+                30,
+                ExprKind::ResolvedDef {
+                    name: symbol::Symbol::intern("add_with_default"),
+                    has_clause_param: false,
+                    def_id: callee_def,
+                },
+            );
+            let n_ref = mk_expr(
+                &arena,
+                ow,
+                31,
+                ExprKind::ResolvedFnParam(
+                    symbol::Symbol::intern("n"),
+                    HirId::new(ow, ItemLocalId::new(1)),
+                ),
+            );
+            let args = arena.alloc_arg_slice(vec![Arg::Positional(n_ref)]);
+            mk_expr(&arena, ow, 32, ExprKind::Application(callee, args))
+        },
+    );
+
+    let mut fcu = Fcu::new(1);
+    let ingest = ingest_single_hir_package(&mut fcu, "dep_def_pkg", "src/dep_def.fl", &pkg);
+    let caller_decl = ingest.name_to_decl[&(PackageId(0), "caller".to_string())];
+    let report = elaborate_and_check_fcu(&fcu, &[AnalUnit::fn_body(caller_decl)], false, 1);
+    assert!(
+        !report.has_errors(),
+        "dependent default argument referencing earlier param must elaborate cleanly: {:?}",
+        report.diagnostics
+    );
+}

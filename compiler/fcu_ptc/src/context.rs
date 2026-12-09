@@ -218,7 +218,9 @@ impl<'fcu> FcuPtcWorld<'fcu> {
         pattern: TermId,
         subject: TermId,
         type_params: &[DeclId],
+        bound_param_count: u32,
         bindings: &mut FxHashMap<DeclId, TermId>,
+        bound_bindings: &mut FxHashMap<u32, TermId>,
         depth: usize,
     ) -> bool {
         if depth > 32 {
@@ -237,16 +239,38 @@ impl<'fcu> FcuPtcWorld<'fcu> {
                     true
                 }
             }
-            TermData::Optional(p) => match pool.view(subject) {
-                TermData::Optional(s) => {
-                    self.match_impl_subject(p, s, type_params, bindings, depth + 1)
+            TermData::Bound {
+                depth: 0, index, ..
+            } if index < bound_param_count => {
+                if let Some(&prev) = bound_bindings.get(&index) {
+                    prev == subject
+                } else {
+                    bound_bindings.insert(index, subject);
+                    true
                 }
+            }
+            TermData::Optional(p) => match pool.view(subject) {
+                TermData::Optional(s) => self.match_impl_subject(
+                    p,
+                    s,
+                    type_params,
+                    bound_param_count,
+                    bindings,
+                    bound_bindings,
+                    depth + 1,
+                ),
                 _ => false,
             },
             TermData::Pointer(p) => match pool.view(subject) {
-                TermData::Pointer(s) => {
-                    self.match_impl_subject(p, s, type_params, bindings, depth + 1)
-                }
+                TermData::Pointer(s) => self.match_impl_subject(
+                    p,
+                    s,
+                    type_params,
+                    bound_param_count,
+                    bindings,
+                    bound_bindings,
+                    depth + 1,
+                ),
                 _ => false,
             },
             TermData::Nominal {
@@ -258,7 +282,15 @@ impl<'fcu> FcuPtcWorld<'fcu> {
                     args: sargs,
                 } if pd == sd && pargs.len() == sargs.len() => {
                     pargs.iter().zip(sargs.iter()).all(|(&p, &s)| {
-                        self.match_impl_subject(p, s, type_params, bindings, depth + 1)
+                        self.match_impl_subject(
+                            p,
+                            s,
+                            type_params,
+                            bound_param_count,
+                            bindings,
+                            bound_bindings,
+                            depth + 1,
+                        )
                     })
                 }
                 _ => false,
@@ -274,7 +306,15 @@ impl<'fcu> FcuPtcWorld<'fcu> {
                     args: sargs,
                 } if ph == sh && ps == ss && pargs.len() == sargs.len() => {
                     pargs.iter().zip(sargs.iter()).all(|(&p, &s)| {
-                        self.match_impl_subject(p, s, type_params, bindings, depth + 1)
+                        self.match_impl_subject(
+                            p,
+                            s,
+                            type_params,
+                            bound_param_count,
+                            bindings,
+                            bound_bindings,
+                            depth + 1,
+                        )
                     })
                 }
                 _ => false,
@@ -282,7 +322,15 @@ impl<'fcu> FcuPtcWorld<'fcu> {
             TermData::Tuple(pitems) => match pool.view(subject) {
                 TermData::Tuple(sitems) if pitems.len() == sitems.len() => {
                     pitems.iter().zip(sitems.iter()).all(|(&p, &s)| {
-                        self.match_impl_subject(p, s, type_params, bindings, depth + 1)
+                        self.match_impl_subject(
+                            p,
+                            s,
+                            type_params,
+                            bound_param_count,
+                            bindings,
+                            bound_bindings,
+                            depth + 1,
+                        )
                     })
                 }
                 _ => false,
@@ -469,23 +517,42 @@ impl PtcQueryWorld for FcuPtcWorld<'_> {
             if header.clauses.len != 0 {
                 continue;
             }
-            let type_params: SmallVec<[DeclId; 4]> = self
-                .fcu
-                .pool
-                .extra_slice(header.type_params)
-                .iter()
-                .copied()
-                .map(|raw| {
-                    // Support both direct `DeclId` words and `TermData::Rigid { decl, .. }` TermIds.
-                    if let TermData::Rigid { decl, .. } = self.fcu.pool.view(TermId(raw)) {
-                        decl
-                    } else {
-                        DeclId(raw)
-                    }
-                })
-                .collect();
+            let raw_words = self.fcu.pool.extra_slice(header.type_params);
+            // `fcu_elab` encodes `ImplHeaderData::type_params` via `encode_param_decls`:
+            // 4 words per param `[sort (0..=2), domain: TermId, default_val: TermId, name: OptSymId]`,
+            // with `header.subject` referencing params via `TermData::Bound { depth: 0, index }`.
+            // Never pass `OptSymId` or `sort` words into `pool.view(TermId(raw))`!
+            let is_encoded_param_decls = !raw_words.is_empty()
+                && raw_words.len() % 4 == 0
+                && raw_words.chunks_exact(4).all(|chunk| chunk[0] <= 2);
+            let (type_params, bound_param_count): (SmallVec<[DeclId; 4]>, u32) =
+                if is_encoded_param_decls {
+                    (SmallVec::new(), (raw_words.len() / 4) as u32)
+                } else {
+                    let params = raw_words
+                        .iter()
+                        .copied()
+                        .map(|raw| {
+                            if let TermData::Rigid { decl, .. } = self.fcu.pool.view(TermId(raw)) {
+                                decl
+                            } else {
+                                DeclId(raw)
+                            }
+                        })
+                        .collect();
+                    (params, 0)
+                };
             let mut bindings = FxHashMap::default();
-            if self.match_impl_subject(header.subject, subject, &type_params, &mut bindings, 0) {
+            let mut bound_bindings = FxHashMap::default();
+            if self.match_impl_subject(
+                header.subject,
+                subject,
+                &type_params,
+                bound_param_count,
+                &mut bindings,
+                &mut bound_bindings,
+                0,
+            ) {
                 return Some(true);
             }
         }

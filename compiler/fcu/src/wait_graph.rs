@@ -6,15 +6,18 @@
 
 use smallvec::SmallVec;
 
-use crate::handles::{MAX_THREADS, ThreadId};
+use crate::handles::{MAX_THREADS, ThreadId, UnitSlotIdx};
 use crate::unit::AnalUnit;
 
 /// Directed wait edge recording that thread `requester` (working on `requester_unit`)
-/// is blocked waiting for `target_unit` currently owned by `target_owner`.
+/// is blocked waiting for `target_unit` (`target_slot` at `target_gen`) currently owned
+/// by `target_owner`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WaitEdge {
     pub target_owner: ThreadId,
     pub target_unit: AnalUnit,
+    pub target_slot: UnitSlotIdx,
+    pub target_gen: u64,
     pub requester_unit: AnalUnit,
 }
 
@@ -56,15 +59,25 @@ impl WaitGraph {
 
     /// Check whether adding `tid -> (target_unit owned by target_owner)` creates a cycle.
     ///
+    /// `is_edge_live` verifies that each traversed `WaitEdge`'s target slot is STILL
+    /// `InProgress` with matching `(target_owner, target_gen)`. When an owner commits a unit
+    /// and immediately claims a new unit that waits on its former waiter before the woken
+    /// waiter has acquired `wait_graph` to run `clear_wait`, the waiter's old edge is stale
+    /// (`!is_edge_live`); pruning it prevents false cross-thread cycle reports (`E9001`).
+    ///
     /// If no cycle is formed, installs `waiting_on[tid] = Some(edge)` and returns `Registered`.
     /// If a cycle is formed, does NOT install the edge and returns `Cycle(canonical_cycle)`
     /// rotated so `min(cycle)` (by `AnalUnit`'s deterministic `Ord`) is at index 0.
-    pub fn register_or_detect_cycle(
+    pub fn register_or_detect_cycle<F>(
         &mut self,
         requester_tid: ThreadId,
         requester_stack: &[AnalUnit],
         edge: WaitEdge,
-    ) -> WaitDecision {
+        mut is_edge_live: F,
+    ) -> WaitDecision
+    where
+        F: FnMut(WaitEdge) -> bool,
+    {
         // Guard against self-wait (should already be caught by O(1) intra-thread check).
         if edge.target_owner == requester_tid {
             return WaitDecision::Cycle(canonicalize_intra_thread_cycle(
@@ -83,6 +96,12 @@ impl WaitGraph {
         visited[requester_tid.index()] = true;
 
         while let Some(next_edge) = self.waiting_on[cur.index()] {
+            if !is_edge_live(next_edge) {
+                // Target unit already completed or changed generation; `cur` has been woken
+                // and is simply waiting to acquire `wait_graph` to call `clear_wait`.
+                self.waiting_on[cur.index()] = None;
+                break;
+            }
             if visited[cur.index()] {
                 // Unrelated cycle elsewhere — our edge itself does not close a cycle with requester_tid.
                 break;
@@ -116,7 +135,15 @@ impl WaitGraph {
     /// Read-only check whether `requester_tid -> target_owner` would form a cycle (used by
     /// `FnVerify` to promote mutually recursive private functions to local Tarjan SCC fixed-point
     /// rather than reporting a fatal cycle).
-    pub fn would_form_cycle(&self, requester_tid: ThreadId, target_owner: ThreadId) -> bool {
+    pub fn would_form_cycle<F>(
+        &self,
+        requester_tid: ThreadId,
+        target_owner: ThreadId,
+        mut is_edge_live: F,
+    ) -> bool
+    where
+        F: FnMut(WaitEdge) -> bool,
+    {
         if target_owner == requester_tid {
             return true;
         }
@@ -124,6 +151,9 @@ impl WaitGraph {
         let mut visited = [false; MAX_THREADS];
         visited[requester_tid.index()] = true;
         while let Some(next_edge) = self.waiting_on[cur.index()] {
+            if !is_edge_live(next_edge) {
+                return false;
+            }
             if visited[cur.index()] {
                 return false;
             }

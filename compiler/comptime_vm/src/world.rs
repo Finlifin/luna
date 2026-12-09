@@ -126,6 +126,7 @@ pub trait ComptimeHost {
         let candidates = self.ensure_impl_bucket(interface, head)?;
         let member_name = self.ensure_decl_meta(member).ok().map(|m| m.name);
 
+        let mut matched_impl = false;
         for impl_decl in candidates {
             let hdr = self.ensure_impl_header(impl_decl)?;
             if hdr.trait_decl != interface {
@@ -139,10 +140,18 @@ pub trait ComptimeHost {
                         TermData::Nominal { decl: d1, .. },
                         TermData::Nominal { decl: d2, .. }
                     ) if d1 == d2
+                )
+                || matches!(
+                    (self.pool().view(hdr.subject), self.pool().view(subject)),
+                    (
+                        TermData::NormalForm { head: h1, .. },
+                        TermData::NormalForm { head: h2, .. }
+                    ) if h1 == h2
                 );
             if !subject_matches {
                 continue;
             }
+            matched_impl = true;
             let methods: Vec<u32> = self.pool().extra_slice(hdr.methods).to_vec();
             for m_raw in methods {
                 let m_decl = DeclId(m_raw);
@@ -157,6 +166,11 @@ pub trait ComptimeHost {
                     }
                 }
             }
+        }
+        // If a matching `impl` was found for `(interface, subject)` and `member` was not
+        // overridden, inherit the trait's default method implementation!
+        if matched_impl && self.ensure_comptime_body(member).is_ok() {
+            return Ok(Some(member));
         }
         Ok(None)
     }

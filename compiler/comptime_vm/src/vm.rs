@@ -3004,15 +3004,26 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     regs[dst] = self.call_vm_value(callee_val, &call_args)?;
                 }
                 bc_op::EVAL_EXPR_NODE => {
+                    let inst_pc = (pc - 1) as u32;
                     let expr_id = ExprId(wide[imm16 as usize] as u32);
                     match self.eval_expr_tier0(body, expr_id)? {
                         EvalFlow::Value(v) => regs[dst] = v,
                         EvalFlow::Return(v) => return Ok(v),
-                        EvalFlow::Break(_) => {
-                            return Err(VmError::InvalidControlFlow("break from bridged node"));
+                        EvalFlow::Break(lbl) => {
+                            if let Some(desc) = bc.find_enclosing_loop(inst_pc, lbl) {
+                                pc = desc.exit_pc as usize;
+                            } else {
+                                return Err(VmError::InvalidControlFlow("break from bridged node"));
+                            }
                         }
-                        EvalFlow::Continue(_) => {
-                            return Err(VmError::InvalidControlFlow("continue from bridged node"));
+                        EvalFlow::Continue(lbl) => {
+                            if let Some(desc) = bc.find_enclosing_loop(inst_pc, lbl) {
+                                pc = desc.header_pc as usize;
+                            } else {
+                                return Err(VmError::InvalidControlFlow(
+                                    "continue from bridged node",
+                                ));
+                            }
                         }
                     }
                 }
@@ -3198,10 +3209,24 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 method_args,
                 ..
             } => {
-                let resolved = self
-                    .host
-                    .resolve_trait_method(interface, member, subject)?
-                    .ok_or(VmError::UnresolvedDecl(member))?;
+                let mut resolved_opt =
+                    self.host.resolve_trait_method(interface, member, subject)?;
+                // Inside default trait methods (e.g. `PureComptimeIterator.all`/`position`/`fold`),
+                // `subject` is the trait's abstract `Rigid(Self)`. Recover the concrete receiver
+                // type from `args[0]` (reading through `SlotRef` when passed by comptime reference)
+                // to dispatch dynamically to the concrete impl method!
+                if resolved_opt.is_none() {
+                    if let Some(&recv_val) = args.first() {
+                        if let Some(dyn_subj) = self.infer_vm_val_type(recv_val) {
+                            if dyn_subj != subject && dyn_subj != TermId::ANY_TYPE {
+                                resolved_opt = self
+                                    .host
+                                    .resolve_trait_method(interface, member, dyn_subj)?;
+                            }
+                        }
+                    }
+                }
+                let resolved = resolved_opt.ok_or(VmError::UnresolvedDecl(member))?;
                 let body_expects_only_ordinary = self
                     .host
                     .ensure_comptime_body(resolved)
@@ -3233,6 +3258,42 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 expected: "callable function or closure",
                 detail: format!("cannot call {other:?}"),
             }),
+        }
+    }
+
+    fn infer_vm_val_type(&mut self, val: VmVal) -> Option<TermId> {
+        let term = match val.tag {
+            VmValTag::Term => TermId(val.payload),
+            VmValTag::SlotRef => {
+                let ref_id = SlotRefId(val.payload);
+                if let Ok(t) = self
+                    .slots
+                    .read_ref_term(self.host.pool(), self.host.tid(), ref_id)
+                {
+                    t
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        match self.pool().view(term) {
+            TermData::ValNominal { ty, .. }
+            | TermData::ValListConcat { ty, .. }
+            | TermData::ValOptional { ty, .. }
+                if ty != TermId::ANY_TYPE =>
+            {
+                Some(ty)
+            }
+            TermData::ValBool(_) => Some(TermId::BOOL),
+            TermData::ValChar(_) => Some(TermId::CHAR),
+            TermData::ValString(_) => Some(TermId::STR),
+            TermData::ValSymbol(_) => Some(TermId::SYMBOL),
+            TermData::ValInt(_) => Some(TermId::INTEGER),
+            TermData::ValFloat32(_) => Some(TermId::F32),
+            TermData::ValFloat64(_) => Some(TermId::F64),
+            TermData::ValUnit => Some(TermId::VOID),
+            _ => None,
         }
     }
 
@@ -3726,18 +3787,100 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 }
                 Ok(TermId::VAL_UNIT)
             }
-            "str_byte_length" => {
+            "comptime_integer_div_trunc" => {
+                if args.len() < 2 {
+                    return Err(VmError::InvalidOperation(
+                        "comptime_integer_div_trunc expects 2 arguments".into(),
+                    ));
+                }
+                let target = self.host.target_data();
+                let pool = self.host.pool();
+                crate::ops_kernel::eval_int_binary(
+                    pool,
+                    tid,
+                    target,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::IntegerOp::DivideTrunc,
+                    args[0],
+                    args[1],
+                    _result_ty,
+                )
+            }
+            "comptime_integer_rem_trunc" => {
+                if args.len() < 2 {
+                    return Err(VmError::InvalidOperation(
+                        "comptime_integer_rem_trunc expects 2 arguments".into(),
+                    ));
+                }
+                let target = self.host.target_data();
+                let pool = self.host.pool();
+                crate::ops_kernel::eval_int_binary(
+                    pool,
+                    tid,
+                    target,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::IntegerOp::RemainderTrunc,
+                    args[0],
+                    args[1],
+                    _result_ty,
+                )
+            }
+            "comptime_float_convert" => {
+                if let Some(&val_term) = args.first() {
+                    let target = self.host.target_data();
+                    let pool = self.host.pool();
+                    return crate::ops_kernel::eval_unary_conv(
+                        pool,
+                        tid,
+                        target,
+                        &mut self.budget,
+                        &mut self.target_sensitive,
+                        body_ir::UnaryConvOp::ComptimeFloatConvert,
+                        val_term,
+                        _result_ty,
+                    );
+                }
+                Ok(TermId::VAL_UNIT)
+            }
+            "integer_representation" => {
+                let Some(&val_term) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "integer_representation expects 1 argument".into(),
+                    ));
+                };
+                self.target_sensitive = true;
+                let int = crate::ops_kernel::term_to_integer(self.pool(), val_term)?;
+                let bits: u128 = if int.is_negative() {
+                    let ptr_bits = (self.host.target_data().pointer_bytes() as u32) * 8;
+                    let mask = if ptr_bits >= 128 {
+                        u128::MAX
+                    } else {
+                        u128::MAX >> (128 - ptr_bits)
+                    };
+                    let signed = int.to_i128().map_err(|_| VmError::IntegerOverflow)?;
+                    (signed as u128) & mask
+                } else {
+                    int.to_u128().map_err(|_| VmError::IntegerOverflow)?
+                };
+                let repr = comptime_runtime::Integer::from_u128(bits);
+                Ok(crate::ops_kernel::integer_to_term(self.pool(), tid, &repr))
+            }
+            "str_byte_length" | "symbol_byte_length" => {
                 if let Some(&s_term) = args.first() {
-                    if let TermData::ValString(sym) = self.pool().view(s_term) {
+                    if let TermData::ValString(sym) | TermData::ValSymbol(sym) =
+                        self.pool().view(s_term)
+                    {
                         let len = self.pool().sym_str(sym).len() as u64;
                         return Ok(crate::ops_kernel::intern_u64_term(self.pool(), tid, len));
                     }
                 }
                 Ok(crate::ops_kernel::intern_u64_term(self.pool(), tid, 0))
             }
-            "str_byte" => {
+            "str_byte" | "symbol_byte" => {
                 if args.len() >= 2 {
-                    if let (TermData::ValString(sym), Ok(idx)) = (
+                    if let (TermData::ValString(sym) | TermData::ValSymbol(sym), Ok(idx)) = (
                         self.pool().view(args[0]),
                         term_to_usize(self.pool(), args[1]),
                     ) {
@@ -3770,6 +3913,127 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         value: None,
                     },
                 ))
+            }
+            "str_from_char" => {
+                if let Some(&ch_term) = args.first() {
+                    if let TermData::ValChar(c) = self.pool().view(ch_term) {
+                        let mut buf = [0u8; 4];
+                        let s = c.encode_utf8(&mut buf);
+                        let sym = self.pool().intern_sym(tid, s);
+                        return Ok(self.pool().intern_term(tid, &TermKey::ValString(sym)));
+                    }
+                }
+                let empty_sym = self.pool().intern_sym(tid, "");
+                Ok(self.pool().intern_term(tid, &TermKey::ValString(empty_sym)))
+            }
+            "tuple_len" => {
+                let len = args.first().and_then(|&t| match self.pool().view(t) {
+                    TermData::Tuple(elems) => Some(elems.len() as u64),
+                    TermData::NormalForm { args: targs, .. } => {
+                        let targs_vec: SmallVec<[TermId; 4]> = targs.into_iter().collect();
+                        if targs_vec.len() == 1 {
+                            let mut elems = Vec::new();
+                            if crate::reflection::flatten_list_term(
+                                self.pool(),
+                                targs_vec[0],
+                                &mut elems,
+                            )
+                            .is_ok()
+                            {
+                                Some(elems.len() as u64)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                });
+                let val = len.map(|n| crate::ops_kernel::intern_u64_term(self.pool(), tid, n));
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValOptional {
+                        ty: _result_ty,
+                        value: val,
+                    },
+                ))
+            }
+            "tuple_elem" => {
+                let elem = if args.len() >= 2 {
+                    term_to_usize(self.pool(), args[1]).ok().and_then(|idx| {
+                        match self.pool().view(args[0]) {
+                            TermData::Tuple(elems) => elems.into_iter().nth(idx),
+                            TermData::NormalForm { args: targs, .. } => {
+                                let targs_vec: SmallVec<[TermId; 4]> = targs.into_iter().collect();
+                                if targs_vec.len() == 1 {
+                                    let mut elems = Vec::new();
+                                    if crate::reflection::flatten_list_term(
+                                        self.pool(),
+                                        targs_vec[0],
+                                        &mut elems,
+                                    )
+                                    .is_ok()
+                                    {
+                                        elems.get(idx).copied()
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        }
+                    })
+                } else {
+                    None
+                };
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValOptional {
+                        ty: _result_ty,
+                        value: elem,
+                    },
+                ))
+            }
+            "compile_error" => {
+                let msg = args
+                    .first()
+                    .and_then(|&t| match self.pool().view(t) {
+                        TermData::ValString(s) | TermData::ValSymbol(s) => {
+                            Some(self.pool().sym_str(s).to_string())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "compile_error".to_string());
+                Err(VmError::CompileError(msg))
+            }
+            "emit_diagnostic" => {
+                let level = args
+                    .first()
+                    .and_then(|&t| term_to_usize(self.pool(), t).ok())
+                    .unwrap_or(0);
+                let severity = match level {
+                    0 => crate::error::DiagnosticSeverity::Note,
+                    1 => crate::error::DiagnosticSeverity::Warning,
+                    _ => crate::error::DiagnosticSeverity::Error,
+                };
+                let message = args
+                    .get(1)
+                    .and_then(|&t| match self.pool().view(t) {
+                        TermData::ValString(s) | TermData::ValSymbol(s) => {
+                            Some(self.pool().sym_str(s).to_string())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                self.diagnostics.push(crate::error::EmittedDiagnostic {
+                    severity,
+                    message,
+                    span: body_ir::SourceRange::DUMMY,
+                });
+                Ok(TermId::VAL_UNIT)
             }
             "list_length" => {
                 if let Some(&list_term) = args.last() {
@@ -3828,6 +4092,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 ))
             }
             "str_slice" => {
+                let returns_opt = matches!(self.pool().view(_result_ty), TermData::Optional(_));
                 if args.len() >= 3 {
                     if let (
                         TermData::ValString(sym),
@@ -3840,6 +4105,30 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     ) {
                         let s = self.pool().sym_str(sym);
                         let bytes = s.as_bytes();
+                        if returns_opt {
+                            let opt_val = start_bi.to_u64().and_then(|st| {
+                                let en = end_bi.to_u64()?;
+                                let st = usize::try_from(st).ok()?;
+                                let en = usize::try_from(en).ok()?;
+                                if st <= en
+                                    && en <= bytes.len()
+                                    && s.is_char_boundary(st)
+                                    && s.is_char_boundary(en)
+                                {
+                                    let out_sym = self.pool().intern_sym(tid, &s[st..en]);
+                                    Some(self.pool().intern_term(tid, &TermKey::ValString(out_sym)))
+                                } else {
+                                    None
+                                }
+                            });
+                            return Ok(self.pool().intern_term(
+                                tid,
+                                &TermKey::ValOptional {
+                                    ty: _result_ty,
+                                    value: opt_val,
+                                },
+                            ));
+                        }
                         let st = start_bi.to_u64().unwrap_or(0) as usize;
                         let en = end_bi.to_u64().unwrap_or(bytes.len() as u64) as usize;
                         let st_c = st.min(bytes.len());
@@ -3849,8 +4138,18 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         return Ok(self.pool().intern_term(tid, &TermKey::ValString(out_sym)));
                     }
                 }
-                let empty_sym = self.pool().intern_sym(tid, "");
-                Ok(self.pool().intern_term(tid, &TermKey::ValString(empty_sym)))
+                if returns_opt {
+                    Ok(self.pool().intern_term(
+                        tid,
+                        &TermKey::ValOptional {
+                            ty: _result_ty,
+                            value: None,
+                        },
+                    ))
+                } else {
+                    let empty_sym = self.pool().intern_sym(tid, "");
+                    Ok(self.pool().intern_term(tid, &TermKey::ValString(empty_sym)))
+                }
             }
             "str_concat" => {
                 let mut out = String::new();

@@ -840,21 +840,55 @@ impl FcuElabExecutor {
                 );
             }
         }
+        let mut dep_param_rigids: smallvec::SmallVec<[TermId; 8]> =
+            smallvec::SmallVec::with_capacity(owned_body.params.len());
+        let mut has_dep_rigid = false;
         for (idx, bp) in owned_body.params.iter().enumerate() {
             let raw_pty = param_tys.get(idx).copied().unwrap_or(TermId::ANY_TYPE);
-            let pty = if rigid_terms.is_empty() {
+            let mut pty = if rigid_terms.is_empty() {
                 raw_pty
             } else {
                 semantic_pool::subst_term(elab.pool(), elab.tid(), raw_pty, 1, &rigid_terms)
             };
+            if has_dep_rigid {
+                pty = semantic_pool::subst_term(elab.pool(), elab.tid(), pty, 0, &dep_param_rigids);
+            }
             let name_sym = elab.intern_sym(&bp.name);
             let is_ct_param = fn_sig.params.get(idx).is_some_and(|fp| fp.ty.is_comptime());
-            let _ = elab.alloc_param(
+            let loc = elab.alloc_param(
                 TypeRef::from_closed(pty),
                 is_ct_param,
                 bp.local_id,
                 OptSymId::some(name_sym),
             );
+            if is_ct_param {
+                if let Some(slot) = elab.locals.get_mut(loc) {
+                    slot.flags |= crate::locals::LocalSlotFlags::COMPTIME;
+                }
+                let dep_rigid = elab.pool().intern_term(
+                    elab.tid(),
+                    &TermKey::Rigid {
+                        decl: DeclId(decl.0.wrapping_mul(1024).wrapping_add(512 + loc.0)),
+                        sort: if pty == TermId::TYPE {
+                            semantic_pool::Sort::Type
+                        } else {
+                            semantic_pool::Sort::ComptimeValue
+                        },
+                    },
+                );
+                dep_param_rigids.push(dep_rigid);
+                has_dep_rigid = true;
+            } else {
+                let keep_bound = elab.pool().intern_term(
+                    elab.tid(),
+                    &TermKey::Bound {
+                        depth: 0,
+                        index: idx as u32,
+                        sort: semantic_pool::Sort::Runtime,
+                    },
+                );
+                dep_param_rigids.push(keep_bound);
+            }
         }
 
         // If this function is nested inside a parameterized `derive fn` (`pub derive fn foo(.max_depth: usize = 64usize)`),
@@ -898,11 +932,20 @@ impl FcuElabExecutor {
             }
         }
 
-        let inst_ret_ty = if rigid_terms.is_empty() {
+        let mut inst_ret_ty = if rigid_terms.is_empty() {
             ret_ty
         } else {
             semantic_pool::subst_term(elab.pool(), elab.tid(), ret_ty, 1, &rigid_terms)
         };
+        if has_dep_rigid {
+            inst_ret_ty = semantic_pool::subst_term(
+                elab.pool(),
+                elab.tid(),
+                inst_ret_ty,
+                0,
+                &dep_param_rigids,
+            );
+        }
         elab.expected_return_ty = Some(TypeRef::from_closed(inst_ret_ty));
 
         // Seed `elab.ptc` with signature-level `requires T == U` / `T != U` type equalities

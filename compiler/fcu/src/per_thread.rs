@@ -155,7 +155,20 @@ impl<'fcu> PerThread<'fcu> {
                     let edge = WaitEdge {
                         target_owner: owner_tid,
                         target_unit: unit,
+                        target_slot: slot_idx,
+                        target_gen: generation,
                         requester_unit: self.active_unit,
+                    };
+                    let units = &self.fcu.units;
+                    let is_edge_live = |e: WaitEdge| {
+                        matches!(
+                            units.slot(e.target_slot).load_decoded(),
+                            DecodedState::InProgress {
+                                owner_tid: cur_owner,
+                                generation: cur_gen,
+                                ..
+                            } if cur_owner == e.target_owner && cur_gen == e.target_gen
+                        )
                     };
                     let decision = {
                         let mut wg = self.fcu.wait_graph.lock();
@@ -169,7 +182,7 @@ impl<'fcu> PerThread<'fcu> {
                             } if cur_owner == owner_tid && cur_gen == generation => {
                                 // SAFETY: Thread-affine access to `self.scratch`.
                                 let stack = unsafe { self.scratch.active_stack() };
-                                wg.register_or_detect_cycle(self.tid, stack, edge)
+                                wg.register_or_detect_cycle(self.tid, stack, edge, is_edge_live)
                             }
                             _ => {
                                 drop(wg);
@@ -312,8 +325,17 @@ impl<'fcu> PerThread<'fcu> {
                 other => return Ok(other),
             }
 
-            // Try cooperative work-stealing of independent root work items while waiting.
-            if self.steal_depth < MAX_STEAL_NESTING {
+            // Try cooperative work-stealing ONLY when our active stack holds no unit that a
+            // stolen unit could transitively depend on (otherwise stealing onto this thread's
+            // call stack can invert a valid DAG edge into a false intra-thread cycle!).
+            let can_steal_safely = {
+                // SAFETY: Thread-affine access to `self.scratch`.
+                let stack = unsafe { self.scratch.active_stack() };
+                stack
+                    .iter()
+                    .all(|u| u.kind == crate::unit::AnalUnitKind::CodegenUnit)
+            };
+            if can_steal_safely && self.steal_depth < MAX_STEAL_NESTING {
                 if let Some(stolen_unit) = self.fcu.scheduler.steal_ready_root(self.tid) {
                     // Clear wait edge while executing independent stolen root work.
                     self.fcu.wait_graph.lock().clear_wait(self.tid);
@@ -331,6 +353,17 @@ impl<'fcu> PerThread<'fcu> {
                     }
 
                     // Re-install our wait edge and re-validate against WaitGraph.
+                    let units = &self.fcu.units;
+                    let is_edge_live = |e: WaitEdge| {
+                        matches!(
+                            units.slot(e.target_slot).load_decoded(),
+                            DecodedState::InProgress {
+                                owner_tid: cur_owner,
+                                generation: cur_gen,
+                                ..
+                            } if cur_owner == e.target_owner && cur_gen == e.target_gen
+                        )
+                    };
                     let redecision = {
                         let mut wg = self.fcu.wait_graph.lock();
                         match slot.load_decoded() {
@@ -343,7 +376,12 @@ impl<'fcu> PerThread<'fcu> {
                             {
                                 // SAFETY: Thread-affine access to `self.scratch`.
                                 let stack = unsafe { self.scratch.active_stack() };
-                                wg.register_or_detect_cycle(self.tid, stack, saved_edge)
+                                wg.register_or_detect_cycle(
+                                    self.tid,
+                                    stack,
+                                    saved_edge,
+                                    is_edge_live,
+                                )
                             }
                             other => return Ok(other),
                         }

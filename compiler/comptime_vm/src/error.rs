@@ -61,7 +61,7 @@ pub struct VmBudgetConfig {
 impl Default for VmBudgetConfig {
     fn default() -> Self {
         Self {
-            max_steps: 1_000_000,
+            max_steps: 100_000_000,
             max_call_depth: 256,
             max_slots: 65_536,
             max_synth_defs: 4_096,
