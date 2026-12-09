@@ -947,54 +947,57 @@ impl JsonRawSink {
         self.cur.* = dst.wrapping_add(written);
         true
     }
+
+    ^attrs.compilation.cold
+    fn take_alloc_err(*self) -> AllocErr {
+        let rc = self.last_err.*;
+        self.last_err.* = 0;
+        return AllocErr.OutOfMemory while rc == 1;
+        AllocErr.InvalidLayout
+    }
 }
 
 impl ByteWriter for JsonRawSink {
     assoc Err: Type = AllocErr;
 
+    ^attrs.compilation.inline_always
     fn write_byte(*self, byte: u8) -> !AllocErr void {
-        let err = self.last_err.*;
-        if err != 0u8 {
-            self.last_err.* = 0u8;
-            return error AllocErr.OutOfMemory while err == 1u8;
-            return error AllocErr.InvalidLayout;
-        }
-        let dst = self.try_ensure(1usize);
-        if dst == 0usize {
-            let rc = self.last_err.*;
-            self.last_err.* = 0u8;
-            return error AllocErr.OutOfMemory while rc == 1u8;
-            return error AllocErr.InvalidLayout;
-        }
+        return error self.take_alloc_err() while self.last_err.* != 0;
+        let dst = self.try_ensure(1);
+        return error self.take_alloc_err() while dst == 0;
         unsafe {
             builtin.mem.raw_write<u8>(dst, byte);
-            self.advance(1usize);
+            self.advance(1);
         }
     }
 
+    ^attrs.compilation.inline_always
+    ^attrs.experimental
+    unsafe fn spare_capacity_ptr(*self, min_bytes: usize) -> !AllocErr ?*u8 {
+        let dst = self.try_ensure(min_bytes);
+        return error self.take_alloc_err() while dst == 0;
+        builtin.mem.raw_ptr<u8>(dst)
+    }
+
+    ^attrs.compilation.inline_always
+    ^attrs.experimental
+    unsafe fn advance_spare(*self, written: usize) -> void {
+        self.advance(written);
+    }
+
     unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !AllocErr void {
-        return while len == 0usize;
+        return while len == 0;
         let dst = self.try_ensure(len);
-        if dst == 0usize {
-            let rc = self.last_err.*;
-            self.last_err.* = 0u8;
-            return error AllocErr.OutOfMemory while rc == 1u8;
-            return error AllocErr.InvalidLayout;
-        }
+        return error self.take_alloc_err() while dst == 0;
         builtin.mem.copy_bytes_nonoverlapping(dst, src, len);
         self.advance(len);
     }
 
     fn write_str(*self, text: str) -> !AllocErr void {
         let len = text.len();
-        return while len == 0usize;
+        return while len == 0;
         let dst = self.try_ensure(len);
-        if dst == 0usize {
-            let rc = self.last_err.*;
-            self.last_err.* = 0u8;
-            return error AllocErr.OutOfMemory while rc == 1u8;
-            return error AllocErr.InvalidLayout;
-        }
+        return error self.take_alloc_err() while dst == 0;
         unsafe {
             builtin.mem.copy_bytes_nonoverlapping(dst, str_raw_addr(text), len);
             self.advance(len);
@@ -1003,51 +1006,27 @@ impl ByteWriter for JsonRawSink {
 }
 
 -- ============================================================================
--- Comptime-Dispatched Zero-Overhead Sink Operations for ANY `W :- ByteWriter`
+-- Zero-Overhead Sink Operations for ANY `W :- ByteWriter`
+-- Uses `ByteWriter.{spare_capacity_ptr, advance_spare}` so both `JsonRawSink`
+-- and `Vec<u8>` (any allocator) share the direct buffer fast path.
 -- ============================================================================
-^attrs.compilation.cold
-fn sink_report_oom(out: *W) -> !W.as(ByteWriter).Err usize where W :- ByteWriter {
-    out.write_byte(0u8)!;
-    0usize
-}
-
-^attrs.compilation.cold
-fn sink_grow_and_check(out: *W, additional: usize) -> !W.as(ByteWriter).Err usize where W :- ByteWriter {
-    inline if W == JsonRawSink {
-        let s = unsafe { builtin.mem.ptr_cast<W, JsonRawSink>(out) }
-        let dst = s.grow_and_get(additional);
-        return sink_report_oom(out) while dst == 0usize;
-        return dst;
-    } else {
-        return 0usize;
-    }
-}
-
 ^attrs.compilation.inline_always
 pub fn sink_ensure_spare(out: *W, additional: usize) -> !W.as(ByteWriter).Err usize where W :- ByteWriter {
-    inline if W == JsonRawSink {
-        let s = unsafe { builtin.mem.ptr_cast<W, JsonRawSink>(out) }
-        let cur = s.cur.*;
-        return cur while s.end.*.wrapping_sub(cur) >= additional;
-        return sink_grow_and_check(out, additional);
-    } else {
-        return 0usize;
+    unsafe {
+        let ptr? = out.spare_capacity_ptr(additional)! else { return 0; }
+        builtin.mem.ptr_addr<u8>(ptr)
     }
 }
 
 ^attrs.compilation.inline_always
 pub unsafe fn sink_advance(out: *W, written: usize) where W :- ByteWriter {
-    inline if W == JsonRawSink {
-        let s = builtin.mem.ptr_cast<W, JsonRawSink>(out);
-        s.cur.* = s.cur.*.wrapping_add(written);
-    }
+    out.advance_spare(written);
 }
 
 ^attrs.compilation.inline_always
 pub unsafe fn sink_set_cur(out: *W, new_cur: usize) where W :- ByteWriter {
     inline if W == JsonRawSink {
-        let s = builtin.mem.ptr_cast<W, JsonRawSink>(out);
-        s.cur.* = new_cur;
+        out.cur.* = new_cur;
     }
 }
 
@@ -1079,22 +1058,21 @@ pub unsafe fn sink_write_key_words2_p(
     inline if W == JsonRawSink {
         let p = p_ref.*;
         builtin.mem.raw_write_unaligned<u64>(p, w0);
-        builtin.mem.raw_write_unaligned<u64>(p.wrapping_add(8usize), w1);
+        builtin.mem.raw_write_unaligned<u64>(p.wrapping_add(8), w1);
         p_ref.* = p.wrapping_add(total_len);
     } else {
         var t0: u64 = w0;
         var t1: u64 = w1;
-        out.write_raw_bytes(builtin.mem.ptr_addr(t0.ref), 8usize)!;
-        out.write_raw_bytes(builtin.mem.ptr_addr(t1.ref), total_len.wrapping_sub(8usize))!;
+        out.write_raw_bytes(builtin.mem.ptr_addr(t0.ref), 8)!;
+        out.write_raw_bytes(builtin.mem.ptr_addr(t1.ref), total_len.wrapping_sub(8))!;
     }
 }
 
 ^attrs.compilation.inline_always
 pub unsafe fn sink_finish_byte_p(out: *W, p: usize, byte: u8) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
     inline if W == JsonRawSink {
-        let s = builtin.mem.ptr_cast<W, JsonRawSink>(out);
         builtin.mem.raw_write<u8>(p, byte);
-        s.cur.* = p.wrapping_add(1usize);
+        out.cur.* = p.wrapping_add(1);
     } else {
         out.write_byte(byte)!;
     }
@@ -1102,69 +1080,54 @@ pub unsafe fn sink_finish_byte_p(out: *W, p: usize, byte: u8) -> !W.as(ByteWrite
 
 ^attrs.compilation.inline_always
 pub fn sink_write_byte(out: *W, byte: u8) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-    inline if W == JsonRawSink {
-        let s = unsafe { builtin.mem.ptr_cast<W, JsonRawSink>(out) }
-        let cur = s.cur.*;
-        let dst = if s.end.*.wrapping_sub(cur) >= 1usize { cur } else { sink_grow_and_check(out, 1usize)! }
-        unsafe {
-            builtin.mem.raw_write<u8>(dst, byte);
-            s.cur.* = dst.wrapping_add(1usize);
-        }
-    } else {
-        out.write_byte(byte)!;
-    }
+    out.write_byte(byte)!;
 }
 
 ^attrs.compilation.inline_always
 pub fn sink_write_word_u64(out: *W, word: u64, count: usize) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-    inline if W == JsonRawSink {
-        let s = unsafe { builtin.mem.ptr_cast<W, JsonRawSink>(out) }
-        let cur = s.cur.*;
-        let dst = if s.end.*.wrapping_sub(cur) >= 8usize { cur } else { sink_grow_and_check(out, 8usize)! }
-        unsafe {
-            builtin.mem.raw_write_unaligned<u64>(dst, word);
-            s.cur.* = dst.wrapping_add(count);
-        }
-    } else {
-        var tmp: u64 = word;
-        unsafe {
-            out.write_raw_bytes(builtin.mem.ptr_addr(tmp.ref), count)!;
+    unsafe {
+        out.spare_capacity_ptr(8)! match {
+            dst? => {
+                dst.cast_ptr(u64, .align = 1).write_ptr(word, .aligned = false);
+                out.advance_spare(count);
+            },
+            null => {
+                var tmp: u64 = word;
+                out.write_raw_bytes(builtin.mem.ptr_addr(tmp.ref), count)!;
+            },
         }
     }
 }
 
 ^attrs.compilation.inline_always
 pub fn sink_write_words2(out: *W, w0: u64, w1: u64, total_len: usize) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-    inline if W == JsonRawSink {
-        let s = unsafe { builtin.mem.ptr_cast<W, JsonRawSink>(out) }
-        let cur = s.cur.*;
-        let dst = if s.end.*.wrapping_sub(cur) >= 16usize { cur } else { sink_grow_and_check(out, 16usize)! }
-        unsafe {
-            builtin.mem.raw_write_unaligned<u64>(dst, w0);
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(8usize), w1);
-            s.cur.* = dst.wrapping_add(total_len);
-        }
-    } else {
-        var t0: u64 = w0;
-        var t1: u64 = w1;
-        unsafe {
-            out.write_raw_bytes(builtin.mem.ptr_addr(t0.ref), 8usize)!;
-            out.write_raw_bytes(builtin.mem.ptr_addr(t1.ref), total_len.wrapping_sub(8usize))!;
+    unsafe {
+        out.spare_capacity_ptr(16)! match {
+            dst? => {
+                dst.write_padding<u64>(0, w0, .aligned = false);
+                dst.write_padding<u64>(8, w1, .aligned = false);
+                out.advance_spare(total_len);
+            },
+            null => {
+                var t0: u64 = w0;
+                var t1: u64 = w1;
+                out.write_raw_bytes(builtin.mem.ptr_addr(t0.ref), 8)!;
+                out.write_raw_bytes(builtin.mem.ptr_addr(t1.ref), total_len.wrapping_sub(8))!;
+            },
         }
     }
 }
 
 pub unsafe fn sink_write_escaped_bytes(out: *W, src: usize, len: usize) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
     inline if W == JsonRawSink {
-        let s = builtin.mem.ptr_cast<W, JsonRawSink>(out);
-        return out.write_byte(0u8) while not s.try_write_escaped_fast(src, len);
+        return out.write_byte(0) while not out.try_write_escaped_fast(src, len);
     } else {
-        out.write_byte(34u8)!;
-        var pos: usize = 0usize;
-        var esc_buf: u64 = 0u64;
+        out.write_byte(34)!;
+        var pos: usize = 0;
+        var esc_buf: u64 = 0;
         while pos < len {
             let clean = find_json_escape_fast(src.wrapping_add(pos), len.wrapping_sub(pos));
-            if clean > 0usize {
+            if clean > 0 {
                 out.write_raw_bytes(src.wrapping_add(pos), clean)!;
                 pos = pos.wrapping_add(clean);
             }
@@ -1173,34 +1136,32 @@ pub unsafe fn sink_write_escaped_bytes(out: *W, src: usize, len: usize) -> !W.as
                 let esc_addr = builtin.mem.ptr_addr(esc_buf.ref);
                 let esc_len = write_single_escape_raw(esc_addr, b);
                 out.write_raw_bytes(esc_addr, esc_len)!;
-                pos = pos.wrapping_add(1usize);
+                pos = pos.wrapping_add(1);
             }
         }
-        out.write_byte(34u8)!;
+        out.write_byte(34)!;
     }
 }
 
 ^attrs.compilation.inline_always
 pub fn sink_write_num(out: *W, v: T) -> !W.as(ByteWriter).Err void where W :- ByteWriter, T: Type {
     const spare: usize = inline when {
-        T == u8 or T == u16 or T == u32 or T == i8 or T == i16 or T == i32 => 16usize,
-        T == u64 or T == usize or T == i64 or T == isize => 24usize,
-        else => 32usize,
+        T == u8 or T == u16 or T == u32 or T == i8 or T == i16 or T == i32 => 16,
+        T == u64 or T == usize or T == i64 or T == isize => 24,
+        else => 32,
     }
-    inline if W == JsonRawSink {
-        let s = unsafe { builtin.mem.ptr_cast<W, JsonRawSink>(out) }
-        let cur = s.cur.*;
-        let dst = if s.end.*.wrapping_sub(cur) >= spare { cur } else { sink_grow_and_check(out, spare)! }
-        unsafe {
-            let n = write_num_raw(dst, v);
-            s.cur.* = dst.wrapping_add(n);
-        }
-    } else {
-        var scratch = Array<u8, 32>.from_repeat(0u8);
-        let addr = unsafe { builtin.mem.ptr_addr(scratch.ref) }
-        let n = unsafe { write_num_raw(addr, v) }
-        unsafe {
-            out.write_raw_bytes(addr, n)!;
+    unsafe {
+        out.spare_capacity_ptr(spare)! match {
+            dst? => {
+                let n = write_num_raw(builtin.mem.ptr_addr(dst), v);
+                out.advance_spare(n);
+            },
+            null => {
+                var scratch = Array<u8, 32>.from_repeat(0);
+                let addr = builtin.mem.ptr_addr(scratch.ref);
+                let n = write_num_raw(addr, v);
+                out.write_raw_bytes(addr, n)!;
+            },
         }
     }
 }
