@@ -67,5 +67,4 @@ impl HandleError<JsonErr, !DeserializeErr T> for JsonErrToDeserializeErrAdaptor 
     }
 }
 
-pub const json_err_to_deserialize_err: JsonErrToDeserializeErrAdaptor =
-    JsonErrToDeserializeErrAdaptor {};
+pub const json_err_to_deserialize_err: JsonErrToDeserializeErrAdaptor = JsonErrToDeserializeErrAdaptor {}
