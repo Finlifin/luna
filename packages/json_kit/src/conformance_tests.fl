@@ -615,12 +615,12 @@ fn verify_string_all_engines(expected: str, expect_clean: bool) {
 
     -- 1. Owned DOM
     let doc = parse_json(json_s)! { _ => fail() };
-    let ds = doc.ref.as_str(doc.ref.root_id()) match { s? => s, null => fail() };
+    let ds? = doc.ref.as_str(doc.ref.root_id()) else { return fail(); };
     expect(ds == expected);
 
     -- 2. Borrowed DOM
     let bdoc = parse_json_borrowed(json_s)! { _ => fail() };
-    let bs = bdoc.ref.as_str(bdoc.ref.root_id()) match { s? => s, null => fail() };
+    let bs? = bdoc.ref.as_str(bdoc.ref.root_id()) else { return fail(); };
     expect(bs == expected);
     if expect_clean {
         expect(bdoc.ref.unescape_slab_len() == 0usize);
@@ -645,11 +645,11 @@ fn verify_string_all_engines(expected: str, expect_clean: bool) {
     var wsl = wrapped.ref.as_slice();
     let ws = builtin.text.from_utf8(wsl.ref)! { _ => fail() };
     let wdoc = parse_json(ws)! { _ => fail() };
-    let wid = wdoc.ref.pointer("/0/s")! { _ => fail() } match { id? => id, null => fail() };
+    let wid? = wdoc.ref.pointer("/0/s")! { _ => fail() } else { return fail(); };
     expect((wdoc.ref.as_str(wid) match { s? => s, null => fail() }) == expected);
 
     let wbdoc = parse_json_borrowed(ws)! { _ => fail() };
-    let wbid = wbdoc.ref.pointer("/0/s")! { _ => fail() } match { id? => id, null => fail() };
+    let wbid? = wbdoc.ref.pointer("/0/s")! { _ => fail() } else { return fail(); };
     expect((wbdoc.ref.as_str(wbid) match { s? => s, null => fail() }) == expected);
     if expect_clean {
         expect(wbdoc.ref.unescape_slab_len() == 0usize);
@@ -767,12 +767,12 @@ test control_char_escapes_unicode_escaped_and_duplicate_keys {
         let js = builtin.text.from_utf8(jsl.ref)! { _ => fail() };
 
         let d1 = parse_json(js)! { _ => fail() };
-        let s1 = d1.ref.as_str(d1.ref.root_id()) match { s? => s, null => fail() };
+        let s1? = d1.ref.as_str(d1.ref.root_id()) else { return fail(); };
         expect(s1.byte_length() == 1u64);
         expect((s1.byte(0u64) match { v? => v, null => fail() }) == c);
 
         let d2 = parse_json_borrowed(js)! { _ => fail() };
-        let s2 = d2.ref.as_str(d2.ref.root_id()) match { s? => s, null => fail() };
+        let s2? = d2.ref.as_str(d2.ref.root_id()) else { return fail(); };
         expect(s2.byte_length() == 1u64);
         expect((s2.byte(0u64) match { v? => v, null => fail() }) == c);
 
@@ -789,8 +789,8 @@ test control_char_escapes_unicode_escaped_and_duplicate_keys {
     let uni_json = "\"\\uD83D\\uDE80 \\uD834\\uDD1E \\uD800\\uDC00 \\uDBFF\\uDFFF 中文日本語한국어 🚀𝄞\"";
     let d_uni = parse_json(uni_json)! { _ => fail() };
     let b_uni = parse_json_borrowed(uni_json)! { _ => fail() };
-    let s_uni_d = d_uni.ref.as_str(d_uni.ref.root_id()) match { s? => s, null => fail() };
-    let s_uni_b = b_uni.ref.as_str(b_uni.ref.root_id()) match { s? => s, null => fail() };
+    let s_uni_d? = d_uni.ref.as_str(d_uni.ref.root_id()) else { return fail(); };
+    let s_uni_b? = b_uni.ref.as_str(b_uni.ref.root_id()) else { return fail(); };
     let s_uni_t = from_json_str<String>(uni_json)! { _ => fail() };
     expect(s_uni_d == s_uni_b);
     expect(s_uni_t.ref.equals_str(s_uni_d));
@@ -810,18 +810,18 @@ test control_char_escapes_unicode_escaped_and_duplicate_keys {
     let ek_b = parse_json_borrowed(ekey_json)! { _ => fail() };
     let ek_t = from_json_str<EscapedKeyModel>(ekey_json)! { _ => fail() };
 
-    let da = ek_d.ref.get_field(ek_d.ref.root_id(), "A") match { id? => id, null => fail() };
+    let da? = ek_d.ref.get_field(ek_d.ref.root_id(), "A") else { return fail(); };
     expect(ek_d.ref.as_i64(da) matches 42i64?);
-    let dt = ek_d.ref.get_field(ek_d.ref.root_id(), "a\"b\\c\nd") match { id? => id, null => fail() };
+    let dt? = ek_d.ref.get_field(ek_d.ref.root_id(), "a\"b\\c\nd") else { return fail(); };
     expect((ek_d.ref.as_str(dt) match { s? => s, null => fail() }) == "ok");
-    let de = ek_d.ref.get_field(ek_d.ref.root_id(), "") match { id? => id, null => fail() };
+    let de? = ek_d.ref.get_field(ek_d.ref.root_id(), "") else { return fail(); };
     expect(ek_d.ref.as_bool(de) matches true?);
 
-    let ba = ek_b.ref.get_field(ek_b.ref.root_id(), "A") match { id? => id, null => fail() };
+    let ba? = ek_b.ref.get_field(ek_b.ref.root_id(), "A") else { return fail(); };
     expect(ek_b.ref.as_i64(ba) matches 42i64?);
-    let bt = ek_b.ref.get_field(ek_b.ref.root_id(), "a\"b\\c\nd") match { id? => id, null => fail() };
+    let bt? = ek_b.ref.get_field(ek_b.ref.root_id(), "a\"b\\c\nd") else { return fail(); };
     expect((ek_b.ref.as_str(bt) match { s? => s, null => fail() }) == "ok");
-    let be = ek_b.ref.get_field(ek_b.ref.root_id(), "") match { id? => id, null => fail() };
+    let be? = ek_b.ref.get_field(ek_b.ref.root_id(), "") else { return fail(); };
     expect(ek_b.ref.as_bool(be) matches true?);
 
     expect(ek_t.alpha == 42i64);
@@ -839,8 +839,8 @@ test control_char_escapes_unicode_escaped_and_duplicate_keys {
     let dup_json = "{\"a\":1,\"a\":2}";
     let dup_d = parse_json(dup_json)! { _ => fail() };
     let dup_b = parse_json_borrowed(dup_json)! { _ => fail() };
-    let dup_dv = dup_d.ref.get_field(dup_d.ref.root_id(), "a") match { id? => id, null => fail() };
-    let dup_bv = dup_b.ref.get_field(dup_b.ref.root_id(), "a") match { id? => id, null => fail() };
+    let dup_dv? = dup_d.ref.get_field(dup_d.ref.root_id(), "a") else { return fail(); };
+    let dup_bv? = dup_b.ref.get_field(dup_b.ref.root_id(), "a") else { return fail(); };
     expect(dup_d.ref.as_i64(dup_dv) matches 2i64?);
     expect(dup_b.ref.as_i64(dup_bv) matches 2i64?);
     expect(from_json_str<SmallStruct>(dup_json).contains_err(DeserializeErr.DuplicateField));
@@ -878,7 +878,7 @@ test ieee754_float_and_extreme_int_bit_exact_roundtrip {
     -- 1. Individual scalar round-trip through typed, DOM, and Borrowed DOM
     var i: usize = 0usize;
     while i < vals.ref.len() {
-        let v = vals.ref.get(i) match { x? => x, null => fail() };
+        let v? = vals.ref.get(i) else { return fail(); };
         let want_bits = v.to_bits();
 
         let s = to_json_string(v.ref)! { _ => fail() };
@@ -886,19 +886,19 @@ test ieee754_float_and_extreme_int_bit_exact_roundtrip {
         expect(parsed_t.to_bits() == want_bits);
 
         let doc = parse_json(s.ref.as_str())! { _ => fail() };
-        let dv = doc.ref.as_f64(doc.ref.root_id()) match { x? => x, null => fail() };
+        let dv? = doc.ref.as_f64(doc.ref.root_id()) else { return fail(); };
         expect(dv.to_bits() == want_bits);
         let d_out = doc.ref.to_json_string()! { _ => fail() };
         let doc2 = parse_json(d_out.ref.as_str())! { _ => fail() };
-        let dv2 = doc2.ref.as_f64(doc2.ref.root_id()) match { x? => x, null => fail() };
+        let dv2? = doc2.ref.as_f64(doc2.ref.root_id()) else { return fail(); };
         expect(dv2.to_bits() == want_bits);
 
         let bdoc = parse_json_borrowed(s.ref.as_str())! { _ => fail() };
-        let bv = bdoc.ref.as_f64(bdoc.ref.root_id()) match { x? => x, null => fail() };
+        let bv? = bdoc.ref.as_f64(bdoc.ref.root_id()) else { return fail(); };
         expect(bv.to_bits() == want_bits);
         let b_out = bdoc.ref.to_compact_json_string()! { _ => fail() };
         let bdoc2 = parse_json_borrowed(b_out.ref.as_str())! { _ => fail() };
-        let bv2 = bdoc2.ref.as_f64(bdoc2.ref.root_id()) match { x? => x, null => fail() };
+        let bv2? = bdoc2.ref.as_f64(bdoc2.ref.root_id()) else { return fail(); };
         expect(bv2.to_bits() == want_bits);
 
         i = i.wrapping_add(1usize);
@@ -914,9 +914,9 @@ test ieee754_float_and_extreme_int_bit_exact_roundtrip {
     while i < vals.ref.len() {
         let want = (vals.ref.get(i) match { x? => x, null => fail() }).to_bits();
         let tv = (arr_t.ref.get(i) match { x? => x, null => fail() }).to_bits();
-        let did = arr_d.ref.get_index(arr_d.ref.root_id(), i) match { id? => id, null => fail() };
+        let did? = arr_d.ref.get_index(arr_d.ref.root_id(), i) else { return fail(); };
         let dv = (arr_d.ref.as_f64(did) match { x? => x, null => fail() }).to_bits();
-        let bid = arr_b.ref.get_index(arr_b.ref.root_id(), i) match { id? => id, null => fail() };
+        let bid? = arr_b.ref.get_index(arr_b.ref.root_id(), i) else { return fail(); };
         let bv = (arr_b.ref.as_f64(bid) match { x? => x, null => fail() }).to_bits();
         expect(tv == want);
         expect(dv == want);
@@ -928,7 +928,7 @@ test ieee754_float_and_extreme_int_bit_exact_roundtrip {
     var boxes = Vec<FloatBox>.new();
     i = 0usize;
     while i < vals.ref.len() {
-        let v = vals.ref.get(i) match { x? => x, null => fail() };
+        let v? = vals.ref.get(i) else { return fail(); };
         boxes.ref.push(FloatBox { v: v })! { _ => fail() };
         i = i.wrapping_add(1usize);
     }
@@ -939,11 +939,11 @@ test ieee754_float_and_extreme_int_bit_exact_roundtrip {
     i = 0usize;
     while i < vals.ref.len() {
         let want = (vals.ref.get(i) match { x? => x, null => fail() }).to_bits();
-        let tv = boxes_t.ref.with_ref(i, |x| x.v.*.to_bits()) match { bits? => bits, null => fail() };
-        let d_elem = boxes_d.ref.get_index(boxes_d.ref.root_id(), i) match { id? => id, null => fail() };
-        let d_v = boxes_d.ref.get_field(d_elem, "v") match { id? => id, null => fail() };
-        let b_elem = boxes_b.ref.get_index(boxes_b.ref.root_id(), i) match { id? => id, null => fail() };
-        let b_v = boxes_b.ref.get_field(b_elem, "v") match { id? => id, null => fail() };
+        let tv? = boxes_t.ref.with_ref(i, |x| x.v.*.to_bits()) else { return fail(); };
+        let d_elem? = boxes_d.ref.get_index(boxes_d.ref.root_id(), i) else { return fail(); };
+        let d_v? = boxes_d.ref.get_field(d_elem, "v") else { return fail(); };
+        let b_elem? = boxes_b.ref.get_index(boxes_b.ref.root_id(), i) else { return fail(); };
+        let b_v? = boxes_b.ref.get_field(b_elem, "v") else { return fail(); };
         expect(tv == want);
         expect((boxes_d.ref.as_f64(d_v) match { x? => x, null => fail() }).to_bits() == want);
         expect((boxes_b.ref.as_f64(b_v) match { x? => x, null => fail() }).to_bits() == want);
@@ -1220,7 +1220,7 @@ test complex_5_level_nested_schema_enums_and_allocators {
 
     -- FixedBufferAllocator OOM test (tiny 64-byte buffer must cleanly return OOM without abort!)
     var tiny_storage = Array<u8, 64>.from_repeat(0u8);
-    let tiny_layout = Layout.array<u8>(64u64) match { l? => l, null => fail() };
+    let tiny_layout? = Layout.array<u8>(64u64) else { return fail(); };
     let tiny_addr = unsafe { builtin.mem.ptr_addr(tiny_storage.ref) };
     let tiny_block = unsafe { RawBlock.from_raw_parts(tiny_addr, tiny_layout) };
 
@@ -1245,26 +1245,26 @@ test complex_5_level_nested_schema_enums_and_allocators {
 -- ============================================================================
 
 fn assert_dom_borrowed_eq(doc: *JsonDoc, id1: JsonNodeId, bdoc: *JsonBorrowedDoc, id2: JsonNodeId) {
-    let n1 = doc.node(id1) match { n? => n, null => fail() };
+    let n1? = doc.node(id1) else { return fail(); };
     n1 match {
         .null_val => expect(bdoc.is_null(id2)),
         .bool_val(v) => expect((bdoc.as_bool(id2) match { bv? => bv, null => fail() }) == v),
         .int_val(v) => expect((bdoc.as_i64(id2) match { iv? => iv, null => fail() }) == v),
         .float_val(v) => {
-            let bv = bdoc.as_f64(id2) match { f? => f, null => fail() };
+            let bv? = bdoc.as_f64(id2) else { return fail(); };
             expect(bv.to_bits() == v.to_bits());
         },
         .string_val(sp) => {
-            let s1 = doc.span_str(sp) match { s? => s, null => fail() };
-            let s2 = bdoc.as_str(id2) match { s? => s, null => fail() };
+            let s1? = doc.span_str(sp) else { return fail(); };
+            let s2? = bdoc.as_str(id2) else { return fail(); };
             expect(s1 == s2);
         },
         .array_val(_start, count) => {
             expect((bdoc.array_len(id2) match { c2? => c2, null => fail() }) == count);
             var i: usize = 0usize;
             while i < count {
-                let c1 = doc.get_index(id1, i) match { id? => id, null => fail() };
-                let c2 = bdoc.get_index(id2, i) match { id? => id, null => fail() };
+                let c1? = doc.get_index(id1, i) else { return fail(); };
+                let c2? = bdoc.get_index(id2, i) else { return fail(); };
                 assert_dom_borrowed_eq(doc, c1, bdoc, c2);
                 i = i.wrapping_add(1usize);
             }
@@ -1273,10 +1273,10 @@ fn assert_dom_borrowed_eq(doc: *JsonDoc, id1: JsonNodeId, bdoc: *JsonBorrowedDoc
             expect((bdoc.object_len(id2) match { c2? => c2, null => fail() }) == count);
             var i: usize = 0usize;
             while i < count {
-                let e1 = doc.object_entry_at(id1, i) match { e? => e, null => fail() };
-                let k1 = doc.span_str(e1.key()) match { s? => s, null => fail() };
-                let k2 = bdoc.object_entry_key(id2, i) match { s? => s, null => fail() };
-                let v2 = bdoc.object_entry_value(id2, i) match { id? => id, null => fail() };
+                let e1? = doc.object_entry_at(id1, i) else { return fail(); };
+                let k1? = doc.span_str(e1.key()) else { return fail(); };
+                let k2? = bdoc.object_entry_key(id2, i) else { return fail(); };
+                let v2? = bdoc.object_entry_value(id2, i) else { return fail(); };
                 expect(k1 == k2);
                 assert_dom_borrowed_eq(doc, e1.value(), bdoc, v2);
                 i = i.wrapping_add(1usize);

@@ -166,22 +166,10 @@ fn structural_kind_from_cls(cls: u8) -> JsonTokenKind {
 
 unsafe fn parse_hex4_scanner(p: usize, end: usize) -> !JsonErr u32 {
     return error JsonErr.InvalidEscape while end.wrapping_sub(p) < 4usize;
-    let d0 = decode_hex4_digit(builtin.mem.raw_read<u8>(p)) match {
-        v? => v,
-        null => return error JsonErr.InvalidEscape,
-    };
-    let d1 = decode_hex4_digit(builtin.mem.raw_read<u8>(p.wrapping_add(1usize))) match {
-        v? => v,
-        null => return error JsonErr.InvalidEscape,
-    };
-    let d2 = decode_hex4_digit(builtin.mem.raw_read<u8>(p.wrapping_add(2usize))) match {
-        v? => v,
-        null => return error JsonErr.InvalidEscape,
-    };
-    let d3 = decode_hex4_digit(builtin.mem.raw_read<u8>(p.wrapping_add(3usize))) match {
-        v? => v,
-        null => return error JsonErr.InvalidEscape,
-    };
+    let d0? = decode_hex4_digit(builtin.mem.raw_read<u8>(p)) else { return error JsonErr.InvalidEscape; };
+    let d1? = decode_hex4_digit(builtin.mem.raw_read<u8>(p.wrapping_add(1usize))) else { return error JsonErr.InvalidEscape; };
+    let d2? = decode_hex4_digit(builtin.mem.raw_read<u8>(p.wrapping_add(2usize))) else { return error JsonErr.InvalidEscape; };
+    let d3? = decode_hex4_digit(builtin.mem.raw_read<u8>(p.wrapping_add(3usize))) else { return error JsonErr.InvalidEscape; };
     d0.wrapping_shl(12u32)
         .wrapping_add(d1.wrapping_shl(8u32))
         .wrapping_add(d2.wrapping_shl(4u32))
@@ -528,17 +516,11 @@ impl JsonScanner {
             .bool_true => JsonToken.bool_lit(true),
             .bool_false => JsonToken.bool_lit(false),
             .number_raw => {
-                let raw = self.input.*.slice(sp.start(), sp.start().wrapping_add(sp.len())) match {
-                    s? => s,
-                    null => return error JsonErr.InvalidNumber,
-                };
+                let raw? = self.input.*.slice(sp.start(), sp.start().wrapping_add(sp.len())) else { return error JsonErr.InvalidNumber; };
                 JsonToken.number_raw(raw)
             },
             .string_raw => {
-                let raw = self.input.*.slice(sp.start(), sp.start().wrapping_add(sp.len())) match {
-                    s? => s,
-                    null => return error JsonErr.InvalidString,
-                };
+                let raw? = self.input.*.slice(sp.start(), sp.start().wrapping_add(sp.len())) else { return error JsonErr.InvalidString; };
                 JsonToken.string_raw(raw)
             },
             .eof => JsonToken.eof,

@@ -299,14 +299,11 @@ fn rfc6901_segment_matches(segment: str, key: str) -> !JsonErr bool {
     var matched = true;
 
     while si < seg_len {
-        let b = segment.byte(si) match { v? => v, null => break };
+        let b? = segment.byte(si) else { break; };
         var decoded: u8 = b;
         if b == 126u8 {
             return error JsonErr.InvalidPointer while seg_len.wrapping_sub(si) < 2u64;
-            let esc = segment.byte(si.wrapping_add(1u64)) match {
-                v? => v,
-                null => return error JsonErr.InvalidPointer,
-            };
+            let esc? = segment.byte(si.wrapping_add(1u64)) else { return error JsonErr.InvalidPointer; };
             if esc == 48u8 {
                 decoded = 126u8;
             } else if esc == 49u8 {
@@ -338,7 +335,7 @@ fn rfc6901_segment_matches(segment: str, key: str) -> !JsonErr bool {
 fn parse_rfc6901_array_index(segment: str) -> ?usize {
     let len = segment.byte_length();
     return null while len == 0u64;
-    let first = segment.byte(0u64) match { v? => v, null => return null };
+    let first? = segment.byte(0u64) else { return null; };
     if first == 48u8 {
         return if len == 1u64 { 0usize } else { null };
     }
@@ -346,10 +343,10 @@ fn parse_rfc6901_array_index(segment: str) -> ?usize {
     var acc: usize = 0usize;
     var i: u64 = 0u64;
     while i < len {
-        let b = segment.byte(i) match { v? => v, null => return null };
+        let b? = segment.byte(i) else { return null; };
         return null while b < 48u8 or b > 57u8;
         let digit = (b - 48u8).as(usize);
-        let mul = acc.checked_mul(10usize) match { v? => v, null => return null };
+        let mul? = acc.checked_mul(10usize) else { return null; };
         acc = mul.checked_add(digit) match { v? => v, null => return null };
         i = i.wrapping_add(1u64);
     }
@@ -1724,7 +1721,7 @@ where
         let count = items.len();
         var i: usize = 0usize;
         while i < count {
-            let item = items.get(i) match { v? => v, null => break };
+            let item? = items.get(i) else { break; };
             self.array_items.push(item.index().as(u64)'bitvec[0..32].as(u32))!;
             i = i.wrapping_add(1usize);
         }
@@ -1737,7 +1734,7 @@ where
         let count = entries.len();
         var i: usize = 0usize;
         while i < count {
-            let entry = entries.get(i) match { v? => v, null => break };
+            let entry? = entries.get(i) else { break; };
             self.object_entries.push(CompactEntry.new(
                 entry.key().start().as(u64)'bitvec[0..32].as(u32),
                 entry.key().len().as(u64)'bitvec[0..32].as(u32),
@@ -1817,10 +1814,7 @@ where
     }
 
     pub fn as_str(*self, id: JsonNodeId) -> &self.string_slab.buffer() ?str {
-        let cn = self.nodes.get(id.index()) match {
-            found? => found,
-            null => return null,
-        };
+        let cn? = self.nodes.get(id.index()) else { return null; };
         return null while cn.tag != TAG_STRING;
         let total = self.string_slab.len();
         let start = cn.payload.as(usize);
@@ -1839,10 +1833,7 @@ where
     }
 
     pub fn get_index(*self, id: JsonNodeId, index: usize) -> ?JsonNodeId {
-        let cn = self.nodes.get(id.index()) match {
-            found? => found,
-            null => return null,
-        };
+        let cn? = self.nodes.get(id.index()) else { return null; };
         return null while not is_tag_array(cn.tag) or index >= cn.aux.as(usize);
         self.array_items.get(cn.payload.as(usize).wrapping_add(index)) match {
             v? => JsonNodeId.new(v.as(usize)),
@@ -1858,10 +1849,7 @@ where
     }
 
     pub fn object_entry_at(*self, id: JsonNodeId, index: usize) -> ?JsonEntry {
-        let cn = self.nodes.get(id.index()) match {
-            found? => found,
-            null => return null,
-        };
+        let cn? = self.nodes.get(id.index()) else { return null; };
         return null while not is_tag_object(cn.tag) or index >= cn.aux.as(usize);
         self.object_entries.get(cn.payload.as(usize).wrapping_add(index)) match {
             e? => e.to_json_entry(),
@@ -1870,10 +1858,7 @@ where
     }
 
     pub fn get_field(*self, id: JsonNodeId, key: str) -> ?JsonNodeId {
-        let cn = self.nodes.get(id.index()) match {
-            found? => found,
-            null => return null,
-        };
+        let cn? = self.nodes.get(id.index()) else { return null; };
         return null while not is_tag_object(cn.tag);
         let start = cn.payload.as(usize);
         let count = cn.aux.as(usize);
@@ -1881,14 +1866,8 @@ where
         var rem = count;
         while rem > 0usize {
             rem = rem.wrapping_sub(1usize);
-            let entry = self.object_entries.get(start.wrapping_add(rem)) match {
-                e? => e,
-                null => continue,
-            };
-            let entry_key = self.span_str(JsonSpan.new(entry.key_start.as(usize), builtin.math.bit_and(entry.key_len, STR_LEN_MASK).as(usize))) match {
-                s? => s,
-                null => continue,
-            };
+            let entry? = self.object_entries.get(start.wrapping_add(rem)) else { continue; };
+            let entry_key? = self.span_str(JsonSpan.new(entry.key_start.as(usize), builtin.math.bit_and(entry.key_len, STR_LEN_MASK).as(usize))) else { continue; };
             return JsonNodeId.new(entry.value_idx.as(usize)) while entry_key == key;
         }
         null
@@ -1901,7 +1880,7 @@ where
     pub fn pointer(*self, ptr: str) -> !JsonErr ?JsonNodeId {
         let total = ptr.byte_length();
         return self.root.* while total == 0u64;
-        let first = ptr.byte(0u64) match { v? => v, null => return error JsonErr.InvalidPointer };
+        let first? = ptr.byte(0u64) else { return error JsonErr.InvalidPointer; };
         return error JsonErr.InvalidPointer while first != 47u8;
 
         var current = self.root.*;
@@ -1911,14 +1890,11 @@ where
         while true {
             var end = pos;
             while end < total {
-                let b = ptr.byte(end) match { v? => v, null => break };
+                let b? = ptr.byte(end) else { break; };
                 break while b == 47u8;
                 end = end.wrapping_add(1u64);
             }
-            let seg = ptr.slice(pos, end) match {
-                s? => s,
-                null => return error JsonErr.InvalidPointer,
-            };
+            let seg? = ptr.slice(pos, end) else { return error JsonErr.InvalidPointer; };
 
             -- Validate `~` escapes even if the path already missed.
             let _ = rfc6901_segment_matches(seg, "")!;
@@ -1933,10 +1909,7 @@ where
                             var rem = count;
                             while rem > 0usize {
                                 rem = rem.wrapping_sub(1usize);
-                                let entry = self.object_entries.get(start.wrapping_add(rem)) match {
-                                    e? => e,
-                                    null => continue,
-                                };
+                                let entry? = self.object_entries.get(start.wrapping_add(rem)) else { continue; };
                                 let k = self.span_str(
                                     JsonSpan.new(entry.key_start.as(usize), builtin.math.bit_and(entry.key_len, STR_LEN_MASK).as(usize))
                                 ) match {
@@ -1996,10 +1969,7 @@ where
         W :- ByteWriter,
     {
         return error SerializeErr.DepthLimitExceeded while depth > 256usize;
-        let cn = self.nodes.get(id.index()) match {
-            n? => n,
-            null => return error SerializeErr.InvalidValue,
-        };
+        let cn? = self.nodes.get(id.index()) else { return error SerializeErr.InvalidValue; };
         if cn.tag == TAG_NULL {
             sink_write_word_u64(out, 0x6C6C756Eu64, 4usize)!;
         } else if cn.tag == TAG_BOOL {
@@ -2015,10 +1985,7 @@ where
             return error SerializeErr.InvalidValue while not builtin.math.isfinite(f);
             sink_write_num(out, f)!;
         } else if cn.tag == TAG_STRING {
-            let s = self.span_str(JsonSpan.new(cn.payload.as(usize), builtin.math.bit_and(cn.aux, STR_LEN_MASK).as(usize))) match {
-                v? => v,
-                null => return error SerializeErr.InvalidValue,
-            };
+            let s? = self.span_str(JsonSpan.new(cn.payload.as(usize), builtin.math.bit_and(cn.aux, STR_LEN_MASK).as(usize))) else { return error SerializeErr.InvalidValue; };
             write_escaped_json_str(s, out)!;
         } else if is_tag_array(cn.tag) {
             let start = cn.payload.as(usize);
@@ -2068,10 +2035,7 @@ where
                     sink_write_byte(out, 10u8)!;
                     write_spaces(out, next_depth.saturating_mul(indent))!;
                 }
-                let entry = self.object_entries.get(start.wrapping_add(i)) match {
-                    e? => e,
-                    null => return error SerializeErr.InvalidValue,
-                };
+                let entry? = self.object_entries.get(start.wrapping_add(i)) else { return error SerializeErr.InvalidValue; };
                 let key_str = self.span_str(
                     JsonSpan.new(entry.key_start.as(usize), builtin.math.bit_and(entry.key_len, STR_LEN_MASK).as(usize))
                 ) match {
@@ -6882,10 +6846,7 @@ where
     }
 
     pub fn as_str(*self, id: JsonNodeId) -> &self.unescape_slab.buffer() ?str {
-        let cn = self.nodes.get(id.index()) match {
-            found? => found,
-            null => return null,
-        };
+        let cn? = self.nodes.get(id.index()) else { return null; };
         return null while cn.tag != TAG_STRING;
         let start = cn.payload.as(usize);
         let tagged_len = cn.aux;
@@ -6912,10 +6873,7 @@ where
     }
 
     pub fn get_index(*self, id: JsonNodeId, index: usize) -> ?JsonNodeId {
-        let cn = self.nodes.get(id.index()) match {
-            found? => found,
-            null => return null,
-        };
+        let cn? = self.nodes.get(id.index()) else { return null; };
         return null while not is_tag_array(cn.tag) or index >= cn.aux.as(usize);
         self.array_items.get(cn.payload.as(usize).wrapping_add(index)) match {
             v? => JsonNodeId.new(v.as(usize)),
@@ -6931,15 +6889,9 @@ where
     }
 
     pub fn object_entry_key(*self, id: JsonNodeId, index: usize) -> &self.unescape_slab.buffer() ?str {
-        let cn = self.nodes.get(id.index()) match {
-            found? => found,
-            null => return null,
-        };
+        let cn? = self.nodes.get(id.index()) else { return null; };
         return null while not is_tag_object(cn.tag) or index >= cn.aux.as(usize);
-        let entry = self.object_entries.get(cn.payload.as(usize).wrapping_add(index)) match {
-            e? => e,
-            null => return null,
-        };
+        let entry? = self.object_entries.get(cn.payload.as(usize).wrapping_add(index)) else { return null; };
         let start = entry.key_start.as(usize);
         let tagged_len = entry.key_len;
         let is_slab = builtin.math.bit_and(tagged_len, BORROWED_SLAB_BIT) != 0u32;
@@ -6958,10 +6910,7 @@ where
     }
 
     pub fn object_entry_value(*self, id: JsonNodeId, index: usize) -> ?JsonNodeId {
-        let cn = self.nodes.get(id.index()) match {
-            found? => found,
-            null => return null,
-        };
+        let cn? = self.nodes.get(id.index()) else { return null; };
         return null while not is_tag_object(cn.tag) or index >= cn.aux.as(usize);
         self.object_entries.get(cn.payload.as(usize).wrapping_add(index)) match {
             e? => JsonNodeId.new(e.value_idx.as(usize)),
@@ -6970,24 +6919,15 @@ where
     }
 
     pub fn get_field(*self, id: JsonNodeId, key: str) -> ?JsonNodeId {
-        let cn = self.nodes.get(id.index()) match {
-            found? => found,
-            null => return null,
-        };
+        let cn? = self.nodes.get(id.index()) else { return null; };
         return null while not is_tag_object(cn.tag);
         let start = cn.payload.as(usize);
         let count = cn.aux.as(usize);
         var rem = count;
         while rem > 0usize {
             rem = rem.wrapping_sub(1usize);
-            let entry = self.object_entries.get(start.wrapping_add(rem)) match {
-                e? => e,
-                null => continue,
-            };
-            let entry_key = self.resolve_span(entry.key_start.as(usize), entry.key_len) match {
-                s? => s,
-                null => continue,
-            };
+            let entry? = self.object_entries.get(start.wrapping_add(rem)) else { continue; };
+            let entry_key? = self.resolve_span(entry.key_start.as(usize), entry.key_len) else { continue; };
             return JsonNodeId.new(entry.value_idx.as(usize)) while entry_key == key;
         }
         null
@@ -6996,7 +6936,7 @@ where
     pub fn pointer(*self, ptr: str) -> !JsonErr ?JsonNodeId {
         let total = ptr.byte_length();
         return self.root.* while total == 0u64;
-        let first = ptr.byte(0u64) match { v? => v, null => return error JsonErr.InvalidPointer };
+        let first? = ptr.byte(0u64) else { return error JsonErr.InvalidPointer; };
         return error JsonErr.InvalidPointer while first != 47u8;
         var current = self.root.*;
         var pos: u64 = 1u64;
@@ -7004,14 +6944,11 @@ where
         while true {
             var end = pos;
             while end < total {
-                let b = ptr.byte(end) match { v? => v, null => break };
+                let b? = ptr.byte(end) else { break; };
                 break while b == 47u8;
                 end = end.wrapping_add(1u64);
             }
-            let seg = ptr.slice(pos, end) match {
-                s? => s,
-                null => return error JsonErr.InvalidPointer,
-            };
+            let seg? = ptr.slice(pos, end) else { return error JsonErr.InvalidPointer; };
             -- Validate `~` escapes even if the path already missed.
             let _ = rfc6901_segment_matches(seg, "")!;
             if found_path {
@@ -7024,14 +6961,8 @@ where
                             var rem = count;
                             while rem > 0usize {
                                 rem = rem.wrapping_sub(1usize);
-                                let entry = self.object_entries.get(start.wrapping_add(rem)) match {
-                                    e? => e,
-                                    null => continue,
-                                };
-                                let key_s = self.resolve_span(entry.key_start.as(usize), entry.key_len) match {
-                                    s? => s,
-                                    null => continue,
-                                };
+                                let entry? = self.object_entries.get(start.wrapping_add(rem)) else { continue; };
+                                let key_s? = self.resolve_span(entry.key_start.as(usize), entry.key_len) else { continue; };
                                 if (rfc6901_segment_matches(seg, key_s)!) {
                                     matched = JsonNodeId.new(entry.value_idx.as(usize));
                                     break;
@@ -7081,10 +7012,7 @@ where
     where
         W :- ByteWriter,
     {
-        let cn = self.nodes.get(id.index()) match {
-            found? => found,
-            null => return error SerializeErr.InvalidValue,
-        };
+        let cn? = self.nodes.get(id.index()) else { return error SerializeErr.InvalidValue; };
         if cn.tag == TAG_NULL {
             sink_write_word_u64(out, 0x6C6C756Eu64, 4usize)!;
         } else if cn.tag == TAG_BOOL {
@@ -7100,10 +7028,7 @@ where
             return error SerializeErr.InvalidValue while not builtin.math.isfinite(f);
             sink_write_num(out, f)!;
         } else if cn.tag == TAG_STRING {
-            let s = self.resolve_span(cn.payload.as(usize), cn.aux) match {
-                v? => v,
-                null => return error SerializeErr.InvalidValue,
-            };
+            let s? = self.resolve_span(cn.payload.as(usize), cn.aux) else { return error SerializeErr.InvalidValue; };
             write_escaped_json_str(s, out)!;
         } else if is_tag_array(cn.tag) {
             sink_write_byte(out, 91u8)!;
@@ -7114,10 +7039,7 @@ where
                 if i > 0usize {
                     sink_write_byte(out, 44u8)!;
                 }
-                let item_idx = self.array_items.get(start.wrapping_add(i)) match {
-                    v? => v,
-                    null => return error SerializeErr.InvalidValue,
-                };
+                let item_idx? = self.array_items.get(start.wrapping_add(i)) else { return error SerializeErr.InvalidValue; };
                 self.write_node_compact(JsonNodeId.new(item_idx.as(usize)), out)!;
                 i = i.wrapping_add(1usize);
             }
@@ -7131,14 +7053,8 @@ where
                 if i > 0usize {
                     sink_write_byte(out, 44u8)!;
                 }
-                let entry = self.object_entries.get(start.wrapping_add(i)) match {
-                    e? => e,
-                    null => return error SerializeErr.InvalidValue,
-                };
-                let key_s = self.resolve_span(entry.key_start.as(usize), entry.key_len) match {
-                    v? => v,
-                    null => return error SerializeErr.InvalidValue,
-                };
+                let entry? = self.object_entries.get(start.wrapping_add(i)) else { return error SerializeErr.InvalidValue; };
+                let key_s? = self.resolve_span(entry.key_start.as(usize), entry.key_len) else { return error SerializeErr.InvalidValue; };
                 write_escaped_json_str(key_s, out)!;
                 sink_write_byte(out, 58u8)!;
                 self.write_node_compact(JsonNodeId.new(entry.value_idx.as(usize)), out)!;

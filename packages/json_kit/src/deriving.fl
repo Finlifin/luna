@@ -1194,10 +1194,7 @@ pub fn scan_adjacent_header_raw(
 
     var maybe_key = reader.begin_object()!;
     while true {
-        let key_span = maybe_key match {
-            k? => k,
-            null => break,
-        };
+        let key_span? = maybe_key else { break; };
         let is_tag = reader.key_equals(key_span, tag_key)!;
         let is_content = reader.key_equals(key_span, content_key)!;
         if is_tag {
@@ -1239,10 +1236,7 @@ pub fn scan_internal_header_raw(
 
     var maybe_key = reader.begin_object()!;
     while true {
-        let key_span = maybe_key match {
-            k? => k,
-            null => break,
-        };
+        let key_span? = maybe_key else { break; };
         if (reader.key_equals(key_span, tag_key)!) {
             return error DeserializeErr.DuplicateField while has_tag;
             tag_span = reader.read_raw_key()!;
@@ -1287,10 +1281,7 @@ pub fn scan_external_header_raw(reader: *JsonRawReader) -> !DeserializeErr EnumH
             };
         }
         return error DeserializeErr.SyntaxError while rc == 0i32;
-        let tag = reader.first_object_key_after_lbrace()! match {
-            k? => k,
-            null => return error DeserializeErr.SyntaxError,
-        };
+        let tag? = reader.first_object_key_after_lbrace()! else { return error DeserializeErr.SyntaxError; };
         return EnumHeaderRaw {
             tag_span: tag,
             is_unit_external: false,
@@ -1866,10 +1857,7 @@ pub derive fn from_json for Deserialize<.json> {
                     };
                     let e_end = reader.ref.end_addr();
                     while true {
-                        let raw_key = maybe_key match {
-                            k? => k,
-                            null => break,
-                        };
+                        let raw_key? = maybe_key else { break; };
                         let klen = raw_key.len;
                         let fast_key = not raw_key.has_escape and e_end.wrapping_sub(raw_key.start) >= 8usize;
                         let k0_exact = compute_k0_exact(raw_key, fast_key);
@@ -1988,10 +1976,7 @@ pub derive fn from_json for Deserialize<.json> {
                     let present_addr = present_heap.ref.as_addr();
                     var maybe_key = reader.ref.first_object_key_after_lbrace()!;
                     while true {
-                        let raw_key = maybe_key match {
-                            k? => k,
-                            null => break,
-                        };
+                        let raw_key? = maybe_key else { break; };
                         var matched = false;
                         inline for i in 0..field_count {
                             const sym: Symbol = field_names[i];
@@ -2315,10 +2300,7 @@ pub derive fn from_json for Deserialize<.json> {
                                                 var f_key = first_k;
                                                 var obj_ok = true;
                                                 while obj_ok {
-                                                    let raw_k = f_key match {
-                                                        k? => k,
-                                                        null => break,
-                                                    };
+                                                    let raw_k? = f_key else { break; };
                                                     const match_named_u: Any = comptime {
                                                         const v_field_count = variant_field_types[v].length();
                                                         var chain: Any = '( ok_false() );
@@ -2378,10 +2360,7 @@ pub derive fn from_json for Deserialize<.json> {
                                 } else {
                                     var f_key = reader.ref.begin_object()!;
                                     while true {
-                                        let raw_k = f_key match {
-                                            k? => k,
-                                            null => break,
-                                        };
+                                        let raw_k? = f_key else { break; };
                                         const match_named_field: Any = comptime {
                                             const v_field_count = variant_field_types[v].length();
                                             var chain: Any = '( ok_false() );
@@ -2530,10 +2509,7 @@ pub derive fn deserialize_json(
                 var slots = ~<init_slots>;
                 var maybe_key = begin_object_after_lbrace(reader.ref)!;
                 while true {
-                    let raw_key = maybe_key match {
-                        k? => k,
-                        null => break,
-                    };
+                    let raw_key? = maybe_key else { break; };
                     var matched = false;
                     inline for i in 0..field_count {
                         const sym: Symbol = field_names[i];
@@ -2648,10 +2624,7 @@ pub derive fn deserialize_json(
                 var slots = ~<init_slots>;
                 var maybe_key = begin_object_after_lbrace(reader.ref)!;
                 while true {
-                    let raw_key = maybe_key match {
-                        k? => k,
-                        null => break,
-                    };
+                    let raw_key? = maybe_key else { break; };
                     var matched = false;
                     inline for i in 0..field_count {
                         const sym: Symbol = field_names[i];

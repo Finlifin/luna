@@ -103,11 +103,11 @@ test json_primitives_and_numbers {
     expect(d_zero.ref.as_i64(d_zero.ref.root_id()) matches 0i64?);
 
     let d_float = parse_json("3.14159")! { _ => fail() };
-    let fv = d_float.ref.as_f64(d_float.ref.root_id()) match { v? => v, null => fail() };
+    let fv? = d_float.ref.as_f64(d_float.ref.root_id()) else { return fail(); };
     expect(fv > 3.14 and fv < 3.15);
 
     let d_exp = parse_json("1.5e2")! { _ => fail() };
-    let ev = d_exp.ref.as_f64(d_exp.ref.root_id()) match { v? => v, null => fail() };
+    let ev? = d_exp.ref.as_f64(d_exp.ref.root_id()) else { return fail(); };
     expect(ev > 149.9 and ev < 150.1);
 }
 
@@ -138,7 +138,7 @@ test json_strict_number_rejections {
 test json_string_escapes_and_utf16_surrogate_pair {
     -- All basic RFC 8259 escapes
     let doc = parse_json("\"a\\\"b\\\\c\\/d\\be\\ff\\ng\\rh\\ti\"")! { _ => fail() };
-    let s = doc.ref.as_str(doc.ref.root_id()) match { v? => v, null => fail() };
+    let s? = doc.ref.as_str(doc.ref.root_id()) else { return fail(); };
     expect(s.byte_length() == 17u64);
     expect(s.byte(1u64) matches 34u8?);
     expect(s.byte(3u64) matches 92u8?);
@@ -151,7 +151,7 @@ test json_string_escapes_and_utf16_surrogate_pair {
 
     -- BMP \uXXXX escape: U+0041 ('A') and U+4E2D ('中' = 0xE4 0xB8 0xAD)
     let bmp = parse_json("\"\\u0041\\u4E2D\"")! { _ => fail() };
-    let bs = bmp.ref.as_str(bmp.ref.root_id()) match { v? => v, null => fail() };
+    let bs? = bmp.ref.as_str(bmp.ref.root_id()) else { return fail(); };
     expect(bs.byte_length() == 4u64);
     expect(bs.byte(0u64) matches 65u8?);
     expect(bs.byte(1u64) matches 228u8?);
@@ -160,7 +160,7 @@ test json_string_escapes_and_utf16_surrogate_pair {
 
     -- UTF-16 Surrogate Pair: \uD83D\uDE00 (U+1F600 😀) -> 4-byte UTF-8: F0 9F 98 80
     let emoji = parse_json("\"hi \\uD83D\\uDE00!\"")! { _ => fail() };
-    let es = emoji.ref.as_str(emoji.ref.root_id()) match { v? => v, null => fail() };
+    let es? = emoji.ref.as_str(emoji.ref.root_id()) else { return fail(); };
     expect(es.byte_length() == 8u64);
     expect(es.byte(0u64) matches 104u8?);
     expect(es.byte(1u64) matches 105u8?);
@@ -197,22 +197,22 @@ test json_pointer_rfc6901_queries {
     expect(root_hit matches _?);
 
     -- Nested array + object path "/users/0/name"
-    let alice_id = doc.ref.pointer("/users/0/name")! { _ => fail() } match { id? => id, null => fail() };
-    let alice_str = doc.ref.as_str(alice_id) match { s? => s, null => fail() };
+    let alice_id? = doc.ref.pointer("/users/0/name")! { _ => fail() } else { return fail(); };
+    let alice_str? = doc.ref.as_str(alice_id) else { return fail(); };
     expect(alice_str == "Alice");
 
-    let bob_id = doc.ref.pointer("/users/1/name")! { _ => fail() } match { id? => id, null => fail() };
-    let bob_str = doc.ref.as_str(bob_id) match { s? => s, null => fail() };
+    let bob_id? = doc.ref.pointer("/users/1/name")! { _ => fail() } else { return fail(); };
+    let bob_str? = doc.ref.as_str(bob_id) else { return fail(); };
     expect(bob_str == "Bob");
 
     -- RFC 6901 escapes: ~1 -> '/', ~0 -> '~', and ~01 -> '~1' (order matters!)
-    let slash_id = doc.ref.pointer("/a~1b")! { _ => fail() } match { id? => id, null => fail() };
+    let slash_id? = doc.ref.pointer("/a~1b")! { _ => fail() } else { return fail(); };
     expect(doc.ref.as_i64(slash_id) matches 10i64?);
 
-    let tilde_id = doc.ref.pointer("/m~0n")! { _ => fail() } match { id? => id, null => fail() };
+    let tilde_id? = doc.ref.pointer("/m~0n")! { _ => fail() } else { return fail(); };
     expect(doc.ref.as_i64(tilde_id) matches 20i64?);
 
-    let order_id = doc.ref.pointer("/~001")! { _ => fail() } match { id? => id, null => fail() };
+    let order_id? = doc.ref.pointer("/~001")! { _ => fail() } else { return fail(); };
     expect(doc.ref.as_i64(order_id) matches 30i64?);
 
     -- Missing path returns null; malformed pointer returns JsonErr.InvalidPointer
@@ -292,8 +292,8 @@ test json_compact_pretty_emit_and_serialization_protocol {
     -- Round-trip pretty output through Tier 2 Serialize<.json> & Deserialize<.json>
     let wire_bytes = doc.ref.as(Serialize<.json>).serialize()! { _ => fail() };
     let reparsed = JsonDoc.as(Deserialize<.json>).deserialize(wire_bytes.ref.as_slice())! { _ => fail() };
-    let reparsed_name = reparsed.ref.pointer("/name")! { _ => fail() } match { id? => id, null => fail() };
-    let name_str = reparsed.ref.as_str(reparsed_name) match { s? => s, null => fail() };
+    let reparsed_name? = reparsed.ref.pointer("/name")! { _ => fail() } else { return fail(); };
+    let name_str? = reparsed.ref.as_str(reparsed_name) else { return fail(); };
     expect(name_str == "Flurry");
 
     -- Deserialize invalid JSON maps cleanly to Tier 2 DeserializeErr
@@ -461,7 +461,7 @@ test json_derive_struct_attrs_roundtrip_and_allocator {
     let nick_json = to_json_string(with_nick.ref)! { _ => fail() };
     expect(nick_json.ref.equals_str("{\"user_id\":1,\"nickname\":\"G\",\"label\":\"Grace\",\"scores\":[]}"));
     let nick_back = from_json_str<UserRecord>(nick_json.ref.as_str())! { _ => fail() };
-    let nick_val = nick_back.nickname match { s? => s, null => fail() };
+    let nick_val? = nick_back.nickname else { return fail(); };
     expect(nick_val.ref.equals_str("G"));
 
     -- Missing required field & duplicate field rejections
@@ -770,24 +770,24 @@ test json_borrowed_dom_zero_copy_and_escapes {
     expect(doc.ref.unescape_slab_len() == 0usize);
     expect(doc.ref.object_len(root) matches 6usize?);
 
-    let id_node = doc.ref.get_field(root, "id") match { v? => v, null => fail() };
+    let id_node? = doc.ref.get_field(root, "id") else { return fail(); };
     expect(doc.ref.as_i64(id_node) matches 42i64?);
 
-    let user_node = doc.ref.get_field(root, "user") match { v? => v, null => fail() };
-    let user_s = doc.ref.as_str(user_node) match { v? => v, null => fail() };
+    let user_node? = doc.ref.get_field(root, "user") else { return fail(); };
+    let user_s? = doc.ref.as_str(user_node) else { return fail(); };
     expect(user_s == "alice");
 
-    let tag1 = doc.ref.pointer("/tags/2")! { _ => fail() } match { v? => v, null => fail() };
+    let tag1? = doc.ref.pointer("/tags/2")! { _ => fail() } else { return fail(); };
     expect(doc.ref.as_i64(tag1) matches -3i64?);
 
-    let active = doc.ref.pointer("/active")! { _ => fail() } match { v? => v, null => fail() };
+    let active? = doc.ref.pointer("/active")! { _ => fail() } else { return fail(); };
     expect(doc.ref.as_bool(active) matches true?);
 
-    let ratio = doc.ref.pointer("/ratio")! { _ => fail() } match { v? => v, null => fail() };
-    let rv = doc.ref.as_f64(ratio) match { v? => v, null => fail() };
+    let ratio? = doc.ref.pointer("/ratio")! { _ => fail() } else { return fail(); };
+    let rv? = doc.ref.as_f64(ratio) else { return fail(); };
     expect(rv == 1.25);
 
-    let empty = doc.ref.pointer("/empty")! { _ => fail() } match { v? => v, null => fail() };
+    let empty? = doc.ref.pointer("/empty")! { _ => fail() } else { return fail(); };
     expect(doc.ref.is_null(empty));
 
     -- Round-trip compact serialization
@@ -799,19 +799,19 @@ test json_borrowed_dom_zero_copy_and_escapes {
     let edoc = parse_json_borrowed(escaped)! { _ => fail() };
     expect(edoc.ref.unescape_slab_len() > 0usize);
     let eroot = edoc.ref.root_id();
-    let v1 = edoc.ref.get_field(eroot, "a\nb") match { v? => v, null => fail() };
-    let s1 = edoc.ref.as_str(v1) match { v? => v, null => fail() };
+    let v1? = edoc.ref.get_field(eroot, "a\nb") else { return fail(); };
+    let s1? = edoc.ref.as_str(v1) else { return fail(); };
     expect(s1 == "hello\t\"world\" A😀");
-    let v2 = edoc.ref.get_field(eroot, "clean") match { v? => v, null => fail() };
-    let s2 = edoc.ref.as_str(v2) match { v? => v, null => fail() };
+    let v2? = edoc.ref.get_field(eroot, "clean") else { return fail(); };
+    let s2? = edoc.ref.as_str(v2) else { return fail(); };
     expect(s2 == "ok");
 
     -- Custom ArenaAllocator works with zero AllocErr handling when using DefaultAllocator
     var arena = ArenaAllocator.new();
     let adoc = parse_json_borrowed<.A = ArenaAllocator, .allocator = arena.ref>(clean)! { _ => fail() };
     expect(adoc.ref.unescape_slab_len() == 0usize);
-    let auser = adoc.ref.pointer("/user")! { _ => fail() } match { v? => v, null => fail() };
-    let auser_s = adoc.ref.as_str(auser) match { v? => v, null => fail() };
+    let auser? = adoc.ref.pointer("/user")! { _ => fail() } else { return fail(); };
+    let auser_s? = adoc.ref.as_str(auser) else { return fail(); };
     expect(auser_s == "alice");
 
     -- Strict RFC 8259 rejections
@@ -834,8 +834,8 @@ test json_borrowed_dom_zero_copy_and_escapes {
     expect(fback.ref.len() == fvec.ref.len());
     var fi: usize = 0usize;
     while fi < fvec.ref.len() {
-        let a = fvec.ref.get(fi) match { v? => v, null => fail() };
-        let b = fback.ref.get(fi) match { v? => v, null => fail() };
+        let a? = fvec.ref.get(fi) else { return fail(); };
+        let b? = fback.ref.get(fi) else { return fail(); };
         expect(a.to_bits() == b.to_bits());
         fi = fi.wrapping_add(1usize);
     }

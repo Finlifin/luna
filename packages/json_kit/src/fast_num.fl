@@ -1887,19 +1887,13 @@ where
         },
         Type.predicates.eq(T, usize) => {
             let (v, p) = parse_int64_core(false, pos, end)!;
-            let u = builtin.compiler.try_u64_to_usize(v) match {
-                val? => val,
-                null => return error DeserializeErr.NumericOverflow,
-            };
+            let u? = builtin.compiler.try_u64_to_usize(v) else { return error DeserializeErr.NumericOverflow; };
             builtin.mem.raw_write<usize>(dst, u);
             p
         },
         Type.predicates.eq(T, isize) => {
             let (bits, p) = parse_int64_core(true, pos, end)!;
-            let s = builtin.compiler.try_i64_to_isize(bits'bitvec.as(i64)) match {
-                val? => val,
-                null => return error DeserializeErr.NumericOverflow,
-            };
+            let s? = builtin.compiler.try_i64_to_isize(bits'bitvec.as(i64)) else { return error DeserializeErr.NumericOverflow; };
             builtin.mem.raw_write<isize>(dst, s);
             p
         },

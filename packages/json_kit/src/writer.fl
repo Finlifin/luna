@@ -583,10 +583,7 @@ where
     while new_cap < needed {
         new_cap = new_cap.wrapping_shl(1u32);
     }
-    let new_layout = Layout.array<u8>(new_cap.as(u64)) match {
-        l? => l,
-        null => return 2u8,
-    };
+    let new_layout? = Layout.array<u8>(new_cap.as(u64)) else { return 2u8; };
     let new_block = if old_cap == 0usize or old_addr == 0usize {
         alloc.as(Allocator).allocate(new_layout) match {
             b! => b,
@@ -598,10 +595,7 @@ where
             },
         }
     } else {
-        let old_layout = Layout.array<u8>(old_cap.as(u64)) match {
-            l? => l,
-            null => return 2u8,
-        };
+        let old_layout? = Layout.array<u8>(old_cap.as(u64)) else { return 2u8; };
         unsafe {
             alloc.as(Allocator).reallocate(RawBlock.from_raw_parts(old_addr, old_layout), new_layout)
         } match {
