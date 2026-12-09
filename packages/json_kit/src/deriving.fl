@@ -344,7 +344,7 @@ pub fn try_encode_fixed_scalar(
 where
     T: Type,
 {
-    inline T match {
+    inline if T is do {
         'f64 => {
             let n = unsafe { write_f64_finite_raw(p_ref.*, builtin.mem.ptr_cast<T, f64>(fp).*) };
             if n == 0usize {
