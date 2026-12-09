@@ -8,3 +8,9 @@ use bindings.{Object, str}
 pub pure comptime fn stable_since(version: str) -> Object {
     { __flurry_stable_since: version }
 }
+
+{-
+    Marks an API or protocol surface as experimental. Currently metadata-only
+    with no compiler consumer enforcement.
+-}
+pub const experimental: Object = { __flurry_metadata: { experimental: true } };

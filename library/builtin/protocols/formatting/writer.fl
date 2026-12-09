@@ -14,6 +14,22 @@ pub trait ByteWriter {
     fn write_byte(*self, byte: u8) -> !Err void;
 
     {-
+        Experimental zero-copy spare-capacity reservation protocol.
+        Implementations backed by contiguous growable buffers (such as `Vec<u8>`
+        and `String`) reserve at least `min_bytes` of writable tail capacity and
+        return a raw pointer to the start of that spare region. Callers write up
+        to `min_bytes` bytes and commit the exact byte count via `advance_spare`.
+        Default returns `null`, signaling callers to fall back to `write_raw_bytes`.
+    -}
+    ^attrs.experimental
+    unsafe fn spare_capacity_ptr(*self, _min_bytes: usize) -> !Err ?*u8 {
+        null
+    }
+
+    ^attrs.experimental
+    unsafe fn advance_spare(*self, _written: usize) -> void {}
+
+    {-
         Writes `len` bytes starting at `src` into this sink.
 
         Safety: `src` must be valid for reading `len` contiguous bytes for the

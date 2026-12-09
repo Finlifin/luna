@@ -4,6 +4,7 @@ use bindings.{
     str_slice as text_str_slice,
     try_u64_to_usize,
 }
+use mem_impl.raw.{ptr_addr, raw_ptr, raw_read}
 use primitives.{MemoryView, Type, bool, char, str, u64, u8, usize}
 use protocols.memory.AsCell;
 use text_impl.iter.{
@@ -43,6 +44,7 @@ use types.tuple.Tuple;
 pub trait TextBytes :- AsCell {
     pure fn byte_length(self) -> u64;
     fn len(self) -> usize;
+    fn ptr(self) -> &self *u8;
     pure fn byte(self, index: u64) -> ?u8;
     pure fn is_empty(self) -> bool;
     pure fn is_ascii(self) -> bool;
@@ -141,6 +143,16 @@ impl TextBytes for str {
             v? => v,
             null => 0,
         }
+    }
+
+    fn ptr(self) -> &self *u8 {
+        let addr: usize = if text_str_byte_length(self) == 0 {
+            0
+        } else {
+            var local_s = self;
+            unsafe { raw_read<usize>(ptr_addr(local_s.ref)) }
+        };
+        unsafe { raw_ptr<u8>(addr) }
     }
 
     pure fn byte(self, index: u64) -> ?u8 {
