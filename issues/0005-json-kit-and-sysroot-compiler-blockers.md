@@ -138,3 +138,20 @@ Flurry 正式语法仅定义 `inline if expr is do { ... }`，并未设计 `inli
 
 ### 需求说明
 目前 `builtin.numeric` 尚未提供统一的整数族 trait（含 `MIN`、`MAX`、`BITS` 及与 `u64`/`i64` 的安全窄化转换），导致 `json_kit` 等库在解析/格式化整型时不得不按类型名穷举 `u8..u64, usize, i8..i64, isize`。补齐该数值 trait 族时若需编译器内建关联常量或泛型转换支持，需上游配合打通。
+
+---
+
+## 8. 泛型 `HandleError` handler 调用反射函数 & 闭包 handler 在大型 `derive fn` 中触发静态流预算耗尽
+
+### 现象
+1. 将 `deriving.fl` 中重复的错误清理抽为 `StructFieldsMaskDroper<T>` 并实现 `HandleError<DeserializeErr, !DeserializeErr R>` 时，在 `handle_error` 内调用含 `meta.reflection.struct_field_names(T)` 的 `drop_struct_fields_mask<T>` 报错：
+   `Error: required comptime evaluation failed: type mismatch during comptime evaluation`
+   （`impl HandleError` 检查阶段用未特化的抽象 `T` 急切求值了被调函数中的 `meta.reflection.struct_field_names(T)`）。
+2. 改用非泛型 `StructFieldsMaskDroper<c>` 包装无捕获闭包 `|a: usize, m: u64| drop_struct_fields_mask<Self>(a, m)` 并通过 `.use(droper)!` 应用后，前端与 elaboration 均通过，但在 `derive fn from_json` 的 `inline for` 循环中触发静态流验证预算耗尽：
+   `[E7010] Error: static flow verification failed: (verification-unknown (resource budget-exhausted))`
+3. 同时，`T == u8 or T == u16 or T == u32 => v.as(u32)` 析取条件目前不会触发 PTC/occurrence typing 窄化（单等式 `T == u8 => v.as(u32)` 可以正常窄化）。
+
+### 预期行为
+- 泛型 `impl HandleError` 中调用依赖 `T` 的编译期反射函数应延迟至具体实例化求值；
+- 在 `derive fn` 中多点复用同一 `.use(droper)!` 不应导致静态流验证预算呈指数级膨胀；
+- `inline when` 中形如 `T == u8 or T == u16 or T == u32` 的类型析取条件应支持分支内公共操作（如 `.as(u32)`）的类型检查与窄化。

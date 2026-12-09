@@ -1,5 +1,4 @@
-use cow_str.JsonStr;
-use errors.{JsonErr, json_err_to_deserialize_err}
+use errors.{JsonErr, json_err_to_deserialize_err, num_err_to_deserialize_err}
 use fast_num.{parse_f32_raw, parse_f64_fast_inline, parse_f64_raw, parse_i64_fast_inline, parse_int_raw, parse_u64_fast_inline, str_raw_addr}
 use parser.{json_raw_str_equals, push_utf8_codepoint}
 use scanner.decode_hex4_digit;
@@ -7,6 +6,7 @@ use serialization.DeserializeErr;
 use simd;
 use std.mem.{AllocErr, Allocator, DefaultAllocator, Id, Layout, RawBlock, ReallocErr}
 use std.prelude.*;
+use std.string.CowStr as JsonStr;
 use writer.{find_json_escape_fast, swar_escape_mask}
 
 {-
@@ -68,7 +68,7 @@ pub fn cursor_set_batch_count(written: usize) where A: Type, quote alloc: lift *
 }
 
 fn is_cursor_alloc() -> bool where A: Type {
-    inline if Type.predicates.eq(A, JsonCursorAlloc) { true } else { false }
+    inline if A == JsonCursorAlloc { true } else { false }
 }
 
 pub fn deserialize_init_reader(
@@ -1437,51 +1437,51 @@ impl JsonRawReader {
         var out = unsafe { builtin.mem.MaybeUninit<T>.uninit() }
         let dst = unsafe { builtin.mem.ptr_addr<T>(out.ref.as_mut_ptr()) }
         inline when {
-            Type.predicates.eq(T, u64) => {
+            T == u64 => {
                 let fast_p = unsafe { parse_u64_fast_inline(p, e, builtin.mem.raw_ptr<u64>(dst)) }
                 if fast_p != 0usize {
                     self.pos.* = fast_p;
                     return unsafe { out.assume_init() }
                 }
-                let (v, np) = unsafe { parse_int_raw<u64>(p, e) }!;
+                let (v, np) = unsafe { parse_int_raw<u64>(p, e) }.use(num_err_to_deserialize_err)!;
                 self.pos.* = np;
                 unsafe {
                     builtin.mem.raw_write<u64>(dst, v);
                 }
             },
-            Type.predicates.eq(T, i64) => {
+            T == i64 => {
                 let fast_p = unsafe { parse_i64_fast_inline(p, e, builtin.mem.raw_ptr<i64>(dst)) }
                 if fast_p != 0usize {
                     self.pos.* = fast_p;
                     return unsafe { out.assume_init() }
                 }
-                let (v, np) = unsafe { parse_int_raw<i64>(p, e) }!;
+                let (v, np) = unsafe { parse_int_raw<i64>(p, e) }.use(num_err_to_deserialize_err)!;
                 self.pos.* = np;
                 unsafe {
                     builtin.mem.raw_write<i64>(dst, v);
                 }
             },
-            Type.predicates.eq(T, f64) => {
+            T == f64 => {
                 let fast_p = unsafe { parse_f64_fast_inline(p, e, builtin.mem.raw_ptr<f64>(dst)) }
                 if fast_p != 0usize {
                     self.pos.* = fast_p;
                     return unsafe { out.assume_init() }
                 }
-                let (v, np) = unsafe { parse_f64_raw(p, e) }!;
+                let (v, np) = unsafe { parse_f64_raw(p, e) }.use(num_err_to_deserialize_err)!;
                 self.pos.* = np;
                 unsafe {
                     builtin.mem.raw_write<f64>(dst, v);
                 }
             },
-            Type.predicates.eq(T, f32) => {
-                let (v, np) = unsafe { parse_f32_raw(p, e) }!;
+            T == f32 => {
+                let (v, np) = unsafe { parse_f32_raw(p, e) }.use(num_err_to_deserialize_err)!;
                 self.pos.* = np;
                 unsafe {
                     builtin.mem.raw_write<f32>(dst, v);
                 }
             },
             else => {
-                let (v, np) = unsafe { parse_int_raw<T>(p, e) }!;
+                let (v, np) = unsafe { parse_int_raw<T>(p, e) }.use(num_err_to_deserialize_err)!;
                 self.pos.* = np;
                 return v;
             },

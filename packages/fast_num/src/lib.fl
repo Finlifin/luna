@@ -1,4 +1,12 @@
-use serialization.DeserializeErr;
+pub enum NumParseErr {
+    SyntaxError,
+    UnexpectedEof,
+    TypeMismatch,
+    NumericOverflow,
+}
+
+derive Clone, Copy, Eq for NumParseErr;
+
 use simd;
 use std.asm.X86;
 use std.prelude.*;
@@ -2844,9 +2852,7 @@ static POW10_F64: Array<f64, 23> =
 {- Zero-cost raw data pointer extraction from Flurry `str` (`{ ptr, i64 }`). -}
 ^attrs.compilation.inline_always
 pub fn str_raw_addr(text: str) -> usize {
-    return 0usize while text.byte_length() == 0u64;
-    var local_s = text;
-    unsafe { builtin.mem.raw_read<usize>(builtin.mem.ptr_addr(local_s.ref)) }
+    unsafe { builtin.mem.ptr_addr<u8>(text.ptr()) }
 }
 
 ^attrs.compilation.inline_always
@@ -3105,19 +3111,19 @@ unsafe fn write_u64_digits(dst: usize, v: u64) -> usize {
 ^attrs.compilation.inline_always
 pub unsafe fn write_num_raw(dst: usize, v: T) -> usize where T: Type {
     inline when {
-        Type.predicates.eq(T, u8) => write_u32_digits(dst, builtin.mem.ptr_cast<T, u8>(v.ref).*.as(u32)),
-        Type.predicates.eq(T, u16) => write_u32_digits(dst, builtin.mem.ptr_cast<T, u16>(v.ref).*.as(u32)),
-        Type.predicates.eq(T, u32) => write_u32_digits(dst, builtin.mem.ptr_cast<T, u32>(v.ref).*),
-        Type.predicates.eq(T, u64) => write_u64_digits(dst, builtin.mem.ptr_cast<T, u64>(v.ref).*),
-        Type.predicates.eq(T, usize) => write_u64_digits(dst, builtin.mem.ptr_cast<T, usize>(v.ref).*.as(u64)),
-        Type.predicates.eq(T, i8) => write_i32_digits(dst, builtin.mem.ptr_cast<T, i8>(v.ref).*.as(i32)),
-        Type.predicates.eq(T, i16) => write_i32_digits(dst, builtin.mem.ptr_cast<T, i16>(v.ref).*.as(i32)),
-        Type.predicates.eq(T, i32) => write_i32_digits(dst, builtin.mem.ptr_cast<T, i32>(v.ref).*),
-        Type.predicates.eq(T, i64) => write_i64_digits(dst, builtin.mem.ptr_cast<T, i64>(v.ref).*),
-        Type.predicates.eq(T, isize) => write_i64_digits(dst, builtin.mem.ptr_cast<T, isize>(v.ref).*.as(i64)),
-        Type.predicates.eq(T, f32) => write_f64_raw(dst, builtin.mem.ptr_cast<T, f32>(v.ref).*.as(f64)),
-        Type.predicates.eq(T, f64) => write_f64_raw(dst, builtin.mem.ptr_cast<T, f64>(v.ref).*),
-        else => 0usize,
+        T == u8 => write_u32_digits(dst, v.as(u32)),
+        T == u16 => write_u32_digits(dst, v.as(u32)),
+        T == u32 => write_u32_digits(dst, v),
+        T == u64 => write_u64_digits(dst, v),
+        T == usize => write_u64_digits(dst, v.as(u64)),
+        T == i8 => write_i32_digits(dst, v.as(i32)),
+        T == i16 => write_i32_digits(dst, v.as(i32)),
+        T == i32 => write_i32_digits(dst, v),
+        T == i64 => write_i64_digits(dst, v),
+        T == isize => write_i64_digits(dst, v.as(i64)),
+        T == f32 => write_f64_raw(dst, v.as(f64)),
+        T == f64 => write_f64_raw(dst, v),
+        else => 0,
     }
 }
 
@@ -3782,7 +3788,7 @@ pure fn is_json_token_start(b: u8) -> bool {
 }
 
 ^attrs.compilation.cold
-unsafe fn skip_rest_of_number_check_float(pos: usize, end: usize) -> !DeserializeErr Tuple<usize, bool> {
+unsafe fn skip_rest_of_number_check_float(pos: usize, end: usize) -> !NumParseErr Tuple<usize, bool> {
     var p = pos;
     var is_float = false;
     while p < end {
@@ -3796,9 +3802,9 @@ unsafe fn skip_rest_of_number_check_float(pos: usize, end: usize) -> !Deserializ
     if p < end and builtin.mem.raw_read<u8>(p) == 46u8 {
         is_float = true;
         p = p.wrapping_add(1usize);
-        return error DeserializeErr.SyntaxError while p >= end;
+        return error NumParseErr.SyntaxError while p >= end;
         let d0 = builtin.mem.raw_read<u8>(p);
-        return error DeserializeErr.SyntaxError while d0 < 48u8 or d0 > 57u8;
+        return error NumParseErr.SyntaxError while d0 < 48u8 or d0 > 57u8;
         p = p.wrapping_add(1usize);
         while p < end {
             let b = builtin.mem.raw_read<u8>(p);
@@ -3820,9 +3826,9 @@ unsafe fn skip_rest_of_number_check_float(pos: usize, end: usize) -> !Deserializ
                     p = p.wrapping_add(1usize);
                 }
             }
-            return error DeserializeErr.SyntaxError while p >= end;
+            return error NumParseErr.SyntaxError while p >= end;
             let e0 = builtin.mem.raw_read<u8>(p);
-            return error DeserializeErr.SyntaxError while e0 < 48u8 or e0 > 57u8;
+            return error NumParseErr.SyntaxError while e0 < 48u8 or e0 > 57u8;
             p = p.wrapping_add(1usize);
             while p < end {
                 let b = builtin.mem.raw_read<u8>(p);
@@ -3838,8 +3844,8 @@ unsafe fn skip_rest_of_number_check_float(pos: usize, end: usize) -> !Deserializ
 }
 
 {- Unified single-pass RFC 8259 64-bit integer parser (`signed = false` -> u64, `signed = true` -> i64 bits). -}
-unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !DeserializeErr Tuple<u64, usize> {
-    return error DeserializeErr.UnexpectedEof while pos >= end;
+unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !NumParseErr Tuple<u64, usize> {
+    return error NumParseErr.UnexpectedEof while pos >= end;
     let first = builtin.mem.raw_read<u8>(pos);
     var neg = false;
     var num_start = pos;
@@ -3847,7 +3853,7 @@ unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !De
         inline if not signed {
             let p1 = pos.wrapping_add(1usize);
             if p1 >= end {
-                return error DeserializeErr.SyntaxError;
+                return error NumParseErr.SyntaxError;
             }
             let d0 = builtin.mem.raw_read<u8>(p1);
             if d0 == 48u8 {
@@ -3855,21 +3861,21 @@ unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !De
                 if p2 < end {
                     let nx = builtin.mem.raw_read<u8>(p2);
                     if nx >= 48u8 and nx <= 57u8 {
-                        return error DeserializeErr.SyntaxError;
+                        return error NumParseErr.SyntaxError;
                     }
                 }
                 let (_, is_float) = skip_rest_of_number_check_float(p2, end)!;
-                return if is_float { error DeserializeErr.TypeMismatch } else { error DeserializeErr.NumericOverflow }
+                return if is_float { error NumParseErr.TypeMismatch } else { error NumParseErr.NumericOverflow }
             } else if d0 >= 49u8 and d0 <= 57u8 {
                 let (_, is_float) = skip_rest_of_number_check_float(p1.wrapping_add(1usize), end)!;
-                return if is_float { error DeserializeErr.TypeMismatch } else { error DeserializeErr.NumericOverflow }
+                return if is_float { error NumParseErr.TypeMismatch } else { error NumParseErr.NumericOverflow }
             }
-            return error DeserializeErr.SyntaxError;
+            return error NumParseErr.SyntaxError;
         } else {
             neg = true;
             num_start = pos.wrapping_add(1usize);
             if num_start >= end {
-                return error DeserializeErr.SyntaxError;
+                return error NumParseErr.SyntaxError;
             }
         }
     }
@@ -3879,18 +3885,18 @@ unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !De
         if p < end {
             let nx = builtin.mem.raw_read<u8>(p);
             if nx >= 48u8 and nx <= 57u8 {
-                return error DeserializeErr.SyntaxError;
+                return error NumParseErr.SyntaxError;
             }
             if nx == 46u8 or nx == 101u8 or nx == 69u8 {
                 let _ = skip_rest_of_number_check_float(p, end)!;
-                return error DeserializeErr.TypeMismatch;
+                return error NumParseErr.TypeMismatch;
             }
         }
         return (0u64, p);
     }
     if lead < 49u8 or lead > 57u8 {
-        return error DeserializeErr.TypeMismatch while not neg and is_json_token_start(lead);
-        return error DeserializeErr.SyntaxError;
+        return error NumParseErr.TypeMismatch while not neg and is_json_token_start(lead);
+        return error NumParseErr.SyntaxError;
     }
 
     var acc: u64 = (lead - 48u8).as(u64);
@@ -3954,7 +3960,7 @@ unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !De
             }
             if acc > max_div10 or (acc == max_div10 and d > max_last) {
                 let (_, is_float) = skip_rest_of_number_check_float(p, end)!;
-                return if is_float { error DeserializeErr.TypeMismatch } else { error DeserializeErr.NumericOverflow }
+                return if is_float { error NumParseErr.TypeMismatch } else { error NumParseErr.NumericOverflow }
             }
             acc = acc.wrapping_mul(10u64).wrapping_add(d.as(u64));
             p = p.wrapping_add(1usize);
@@ -3964,7 +3970,7 @@ unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !De
         let nx = builtin.mem.raw_read<u8>(p);
         if nx == 46u8 or nx == 101u8 or nx == 69u8 {
             let _ = skip_rest_of_number_check_float(p, end)!;
-            return error DeserializeErr.TypeMismatch;
+            return error NumParseErr.TypeMismatch;
         }
     }
     let out_bits = inline if signed {
@@ -3975,72 +3981,72 @@ unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !De
     (out_bits, p)
 }
 
-pub unsafe fn parse_int_raw(pos: usize, end: usize) -> !DeserializeErr Tuple<T, usize> where T: Type {
+pub unsafe fn parse_int_raw(pos: usize, end: usize) -> !NumParseErr Tuple<T, usize> where T: Type {
     var out = builtin.mem.MaybeUninit<T>.uninit();
     let dst = builtin.mem.ptr_addr<T>(out.ref.as_mut_ptr());
     let next_p: usize = inline when {
-        Type.predicates.eq(T, u64) => {
+        T == u64 => {
             let (v, p) = parse_int64_core(false, pos, end)!;
             builtin.mem.raw_write<u64>(dst, v);
             p
         },
-        Type.predicates.eq(T, i64) => {
+        T == i64 => {
             let (bits, p) = parse_int64_core(true, pos, end)!;
             builtin.mem.raw_write<i64>(dst, bits'bitvec.as(i64));
             p
         },
-        Type.predicates.eq(T, u32) => {
+        T == u32 => {
             let (v, p) = parse_int64_core(false, pos, end)!;
-            return error DeserializeErr.NumericOverflow while v > 4294967295u64;
+            return error NumParseErr.NumericOverflow while v > 4294967295u64;
             builtin.mem.raw_write<u32>(dst, v'bitvec[0..32].as(u32));
             p
         },
-        Type.predicates.eq(T, u16) => {
+        T == u16 => {
             let (v, p) = parse_int64_core(false, pos, end)!;
-            return error DeserializeErr.NumericOverflow while v > 65535u64;
+            return error NumParseErr.NumericOverflow while v > 65535u64;
             builtin.mem.raw_write<u16>(dst, v'bitvec[0..16].as(u16));
             p
         },
-        Type.predicates.eq(T, u8) => {
+        T == u8 => {
             let (v, p) = parse_int64_core(false, pos, end)!;
-            return error DeserializeErr.NumericOverflow while v > 255u64;
+            return error NumParseErr.NumericOverflow while v > 255u64;
             builtin.mem.raw_write<u8>(dst, v'bitvec[0..8].as(u8));
             p
         },
-        Type.predicates.eq(T, i32) => {
+        T == i32 => {
             let (bits, p) = parse_int64_core(true, pos, end)!;
             let v = bits'bitvec.as(i64);
-            return error DeserializeErr.NumericOverflow while v < -2147483648i64 or v > 2147483647i64;
+            return error NumParseErr.NumericOverflow while v < -2147483648i64 or v > 2147483647i64;
             builtin.mem.raw_write<i32>(dst, v'bitvec[0..32].as(i32));
             p
         },
-        Type.predicates.eq(T, i16) => {
+        T == i16 => {
             let (bits, p) = parse_int64_core(true, pos, end)!;
             let v = bits'bitvec.as(i64);
-            return error DeserializeErr.NumericOverflow while v < -32768i64 or v > 32767i64;
+            return error NumParseErr.NumericOverflow while v < -32768i64 or v > 32767i64;
             builtin.mem.raw_write<i16>(dst, v'bitvec[0..16].as(i16));
             p
         },
-        Type.predicates.eq(T, i8) => {
+        T == i8 => {
             let (bits, p) = parse_int64_core(true, pos, end)!;
             let v = bits'bitvec.as(i64);
-            return error DeserializeErr.NumericOverflow while v < -128i64 or v > 127i64;
+            return error NumParseErr.NumericOverflow while v < -128i64 or v > 127i64;
             builtin.mem.raw_write<i8>(dst, v'bitvec[0..8].as(i8));
             p
         },
-        Type.predicates.eq(T, usize) => {
+        T == usize => {
             let (v, p) = parse_int64_core(false, pos, end)!;
-            let u? = builtin.compiler.try_u64_to_usize(v) else { return error DeserializeErr.NumericOverflow; }
+            let u? = builtin.compiler.try_u64_to_usize(v) else { return error NumParseErr.NumericOverflow; }
             builtin.mem.raw_write<usize>(dst, u);
             p
         },
-        Type.predicates.eq(T, isize) => {
+        T == isize => {
             let (bits, p) = parse_int64_core(true, pos, end)!;
-            let s? = builtin.compiler.try_i64_to_isize(bits'bitvec.as(i64)) else { return error DeserializeErr.NumericOverflow; }
+            let s? = builtin.compiler.try_i64_to_isize(bits'bitvec.as(i64)) else { return error NumParseErr.NumericOverflow; }
             builtin.mem.raw_write<isize>(dst, s);
             p
         },
-        else => return error DeserializeErr.TypeMismatch,
+        else => return error NumParseErr.TypeMismatch,
     };
     (out.assume_init(), next_p)
 }
@@ -4142,15 +4148,15 @@ pub unsafe fn eisel_lemire_bits(w: u64, q: i32, neg: bool) -> u64 {
 }
 
 ^attrs.compilation.cold
-unsafe fn parse_f64_slow(pos: usize, end: usize) -> !DeserializeErr Tuple<f64, usize> {
-    return error DeserializeErr.UnexpectedEof while pos >= end;
+unsafe fn parse_f64_slow(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usize> {
+    return error NumParseErr.UnexpectedEof while pos >= end;
     var p = pos;
     var neg = false;
     let first = builtin.mem.raw_read<u8>(p);
     if first == 45u8 {
         neg = true;
         p = p.wrapping_add(1usize);
-        return error DeserializeErr.SyntaxError while p >= end;
+        return error NumParseErr.SyntaxError while p >= end;
     }
     let d0 = builtin.mem.raw_read<u8>(p);
     var mant: u64 = 0u64;
@@ -4162,7 +4168,7 @@ unsafe fn parse_f64_slow(pos: usize, end: usize) -> !DeserializeErr Tuple<f64, u
         p = p.wrapping_add(1usize);
         if p < end {
             let nx = builtin.mem.raw_read<u8>(p);
-            return error DeserializeErr.SyntaxError while nx >= 48u8 and nx <= 57u8;
+            return error NumParseErr.SyntaxError while nx >= 48u8 and nx <= 57u8;
         }
     } else if d0 >= 49u8 and d0 <= 57u8 {
         mant = d0.wrapping_sub(48u8).as(u64);
@@ -4185,15 +4191,15 @@ unsafe fn parse_f64_slow(pos: usize, end: usize) -> !DeserializeErr Tuple<f64, u
             p = p.wrapping_add(1usize);
         }
     } else {
-        return error DeserializeErr.TypeMismatch while not neg and is_json_token_start(d0);
-        return error DeserializeErr.SyntaxError;
+        return error NumParseErr.TypeMismatch while not neg and is_json_token_start(d0);
+        return error NumParseErr.SyntaxError;
     }
 
     if p < end and builtin.mem.raw_read<u8>(p) == 46u8 {
         p = p.wrapping_add(1usize);
-        return error DeserializeErr.SyntaxError while p >= end;
+        return error NumParseErr.SyntaxError while p >= end;
         let f0 = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-        return error DeserializeErr.SyntaxError while f0 > 9u8;
+        return error NumParseErr.SyntaxError while f0 > 9u8;
         if mant == 0u64 and f0 == 0u8 {
             dec_exp = dec_exp.wrapping_sub(1i32);
         } else if digits < 19u32 {
@@ -4238,9 +4244,9 @@ unsafe fn parse_f64_slow(pos: usize, end: usize) -> !DeserializeErr Tuple<f64, u
                     p = p.wrapping_add(1usize);
                 }
             }
-            return error DeserializeErr.SyntaxError while p >= end;
+            return error NumParseErr.SyntaxError while p >= end;
             let e0 = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-            return error DeserializeErr.SyntaxError while e0 > 9u8;
+            return error NumParseErr.SyntaxError while e0 > 9u8;
             var exp_val: i32 = e0.as(i32);
             p = p.wrapping_add(1usize);
             while p < end {
@@ -4285,9 +4291,9 @@ unsafe fn parse_f64_slow(pos: usize, end: usize) -> !DeserializeErr Tuple<f64, u
     let raw_str = builtin.text.from_utf8_unchecked(s_copy.ref);
     let parsed = builtin.text.parse_f64(raw_str) match {
         v! => v,
-        error _ => return error DeserializeErr.SyntaxError,
+        error _ => return error NumParseErr.SyntaxError,
     }
-    return error DeserializeErr.NumericOverflow while not builtin.math.isfinite(parsed);
+    return error NumParseErr.NumericOverflow while not builtin.math.isfinite(parsed);
     (parsed, p)
 }
 
@@ -4387,21 +4393,21 @@ unsafe fn try_parse_decimal_pext_bits(pos: usize, end: usize, out_bits: *u64) ->
     q
 }
 
-unsafe fn parse_f64_general(pos: usize, end: usize) -> !DeserializeErr Tuple<f64, usize> {
-    return error DeserializeErr.UnexpectedEof while pos >= end;
+unsafe fn parse_f64_general(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usize> {
+    return error NumParseErr.UnexpectedEof while pos >= end;
     var p = pos;
     var neg = false;
     var b = builtin.mem.raw_read<u8>(p);
     if b == 45u8 {
         neg = true;
         p = p.wrapping_add(1usize);
-        return error DeserializeErr.SyntaxError while p >= end;
+        return error NumParseErr.SyntaxError while p >= end;
         b = builtin.mem.raw_read<u8>(p);
     }
     let d0 = b.wrapping_sub(48u8);
     if d0 > 9u8 {
-        return error DeserializeErr.TypeMismatch while not neg and is_json_token_start(b);
-        return error DeserializeErr.SyntaxError;
+        return error NumParseErr.TypeMismatch while not neg and is_json_token_start(b);
+        return error NumParseErr.SyntaxError;
     }
 
     var mant: u64 = 0u64;
@@ -4409,7 +4415,7 @@ unsafe fn parse_f64_general(pos: usize, end: usize) -> !DeserializeErr Tuple<f64
     var need_slow = false;
     if d0 == 0u8 {
         p = p.wrapping_add(1usize);
-        return error DeserializeErr.SyntaxError while p < end and builtin.mem.raw_read<u8>(p).wrapping_sub(48u8) <= 9u8;
+        return error NumParseErr.SyntaxError while p < end and builtin.mem.raw_read<u8>(p).wrapping_sub(48u8) <= 9u8;
     } else if end.wrapping_sub(p) >= 8usize {
         let (v1, nd1) = swar_digits_upto8(builtin.mem.raw_read_unaligned<u64>(p));
         mant = v1;
@@ -4468,10 +4474,10 @@ unsafe fn parse_f64_general(pos: usize, end: usize) -> !DeserializeErr Tuple<f64
     var frac_digits: usize = 0usize;
     if not need_slow and p < end and builtin.mem.raw_read<u8>(p) == 46u8 {
         p = p.wrapping_add(1usize);
-        return error DeserializeErr.SyntaxError while p >= end;
+        return error NumParseErr.SyntaxError while p >= end;
         if end.wrapping_sub(p) >= 8usize {
             let (f1, nd1) = swar_digits_upto8(builtin.mem.raw_read_unaligned<u64>(p));
-            return error DeserializeErr.SyntaxError while nd1 == 0usize;
+            return error NumParseErr.SyntaxError while nd1 == 0usize;
             if int_digits.wrapping_add(nd1) > 19usize {
                 need_slow = true;
             } else {
@@ -4524,7 +4530,7 @@ unsafe fn parse_f64_general(pos: usize, end: usize) -> !DeserializeErr Tuple<f64
             }
         } else {
             let f0 = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-            return error DeserializeErr.SyntaxError while f0 > 9u8;
+            return error NumParseErr.SyntaxError while f0 > 9u8;
             if int_digits >= 19usize {
                 need_slow = true;
             } else {
@@ -4562,9 +4568,9 @@ unsafe fn parse_f64_general(pos: usize, end: usize) -> !DeserializeErr Tuple<f64
                     p = p.wrapping_add(1usize);
                 }
             }
-            return error DeserializeErr.SyntaxError while p >= end;
+            return error NumParseErr.SyntaxError while p >= end;
             let e0 = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-            return error DeserializeErr.SyntaxError while e0 > 9u8;
+            return error NumParseErr.SyntaxError while e0 > 9u8;
             var exp_val: i32 = e0.as(i32);
             p = p.wrapping_add(1usize);
             if p < end {
@@ -4609,32 +4615,32 @@ unsafe fn parse_f64_general(pos: usize, end: usize) -> !DeserializeErr Tuple<f64
     - Out-of-line general SWAR + scientific + Eisel-Lemire path
     - Cold fallback `parse_f64_slow` for >19 sig digits / halfway ties / subnormals
 -}
-pub unsafe fn parse_f64_raw(pos: usize, end: usize) -> !DeserializeErr Tuple<f64, usize> {
+pub unsafe fn parse_f64_raw(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usize> {
     var bits: u64 = 0u64;
     let np = try_parse_decimal_pext_bits(pos, end, bits.ref);
     return (f64.from_bits(bits), np) while np != 0usize;
     parse_f64_general(pos, end)
 }
 
-unsafe fn parse_json_number_dom_general(pos: usize, end: usize) -> !DeserializeErr Tuple<bool, u64, usize> {
-    return error DeserializeErr.UnexpectedEof while pos >= end;
+unsafe fn parse_json_number_dom_general(pos: usize, end: usize) -> !NumParseErr Tuple<bool, u64, usize> {
+    return error NumParseErr.UnexpectedEof while pos >= end;
     var p = pos;
     var neg = false;
     var b = builtin.mem.raw_read<u8>(p);
     if b == 45u8 {
         neg = true;
         p = p.wrapping_add(1usize);
-        return error DeserializeErr.SyntaxError while p >= end;
+        return error NumParseErr.SyntaxError while p >= end;
         b = builtin.mem.raw_read<u8>(p);
     }
     let d0 = b.wrapping_sub(48u8);
-    return error DeserializeErr.SyntaxError while d0 > 9u8;
+    return error NumParseErr.SyntaxError while d0 > 9u8;
 
     var mant: u64 = 0u64;
     var int_digits: usize = 0usize;
     if d0 == 0u8 {
         p = p.wrapping_add(1usize);
-        return error DeserializeErr.SyntaxError while p < end and builtin.mem.raw_read<u8>(p).wrapping_sub(48u8) <= 9u8;
+        return error NumParseErr.SyntaxError while p < end and builtin.mem.raw_read<u8>(p).wrapping_sub(48u8) <= 9u8;
     } else if end.wrapping_sub(p) >= 8usize {
         let (v1, nd1) = swar_digits_upto8(builtin.mem.raw_read_unaligned<u64>(p));
         mant = v1;
@@ -4700,10 +4706,10 @@ unsafe fn parse_json_number_dom_general(pos: usize, end: usize) -> !DeserializeE
             var need_slow = false;
             if nx == 46u8 {
                 p = p.wrapping_add(1usize);
-                return error DeserializeErr.SyntaxError while p >= end;
+                return error NumParseErr.SyntaxError while p >= end;
                 if end.wrapping_sub(p) >= 8usize {
                     let (f1, nd1) = swar_digits_upto8(builtin.mem.raw_read_unaligned<u64>(p));
-                    return error DeserializeErr.SyntaxError while nd1 == 0usize;
+                    return error NumParseErr.SyntaxError while nd1 == 0usize;
                     if int_digits.wrapping_add(nd1) > 19usize {
                         need_slow = true;
                     } else {
@@ -4756,7 +4762,7 @@ unsafe fn parse_json_number_dom_general(pos: usize, end: usize) -> !DeserializeE
                     }
                 } else {
                     let f0 = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-                    return error DeserializeErr.SyntaxError while f0 > 9u8;
+                    return error NumParseErr.SyntaxError while f0 > 9u8;
                     if int_digits >= 19usize {
                         need_slow = true;
                     } else {
@@ -4795,9 +4801,9 @@ unsafe fn parse_json_number_dom_general(pos: usize, end: usize) -> !DeserializeE
                             p = p.wrapping_add(1usize);
                         }
                     }
-                    return error DeserializeErr.SyntaxError while p >= end;
+                    return error NumParseErr.SyntaxError while p >= end;
                     let e0 = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-                    return error DeserializeErr.SyntaxError while e0 > 9u8;
+                    return error NumParseErr.SyntaxError while e0 > 9u8;
                     var exp_val: i32 = e0.as(i32);
                     p = p.wrapping_add(1usize);
                     if p < end {
@@ -4849,7 +4855,7 @@ unsafe fn parse_json_number_dom_general(pos: usize, end: usize) -> !DeserializeE
     falling through to `parse_json_number_dom_general` for integers & scientific floats.
     Returns `(is_float, bits_u64, next_pos)`.
 -}
-pub unsafe fn parse_json_number_dom(pos: usize, end: usize) -> !DeserializeErr Tuple<bool, u64, usize> {
+pub unsafe fn parse_json_number_dom(pos: usize, end: usize) -> !NumParseErr Tuple<bool, u64, usize> {
     var bits: u64 = 0u64;
     let np = try_parse_decimal_pext_bits(pos, end, bits.ref);
     return (true, bits, np) while np != 0usize;
@@ -5061,7 +5067,7 @@ pub unsafe fn parse_f64_fast_inline(pos: usize, end: usize, out: *f64) -> usize 
     end_p
 }
 
-pub unsafe fn parse_f32_raw(pos: usize, end: usize) -> !DeserializeErr Tuple<f32, usize> {
+pub unsafe fn parse_f32_raw(pos: usize, end: usize) -> !NumParseErr Tuple<f32, usize> {
     let (v, p) = parse_f64_slow(pos, end)!;
     let raw_slice = Slice<u8>.from_raw_parts(pos, p.wrapping_sub(pos));
     var s_copy = raw_slice;
@@ -5069,8 +5075,8 @@ pub unsafe fn parse_f32_raw(pos: usize, end: usize) -> !DeserializeErr Tuple<f32
     let _ = v;
     let parsed = builtin.text.parse_f32(raw_str) match {
         f! => f,
-        error _ => return error DeserializeErr.SyntaxError,
+        error _ => return error NumParseErr.SyntaxError,
     }
-    return error DeserializeErr.NumericOverflow while not builtin.math.isfinite(parsed.as(f64));
+    return error NumParseErr.NumericOverflow while not builtin.math.isfinite(parsed.as(f64));
     (parsed, p)
 }

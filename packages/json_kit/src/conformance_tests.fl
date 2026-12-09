@@ -4,7 +4,6 @@
     Custom Allocator / OOM, and 3-Way Equivalence Torture Suite.
 -}
 use codec.{JsonDecode, JsonEncode, from_json_slice, from_json_str, to_json_string}
-use cow_str.JsonStr;
 use deriving.{deserialize_json, from_json, without_allocation}
 use dom.{JsonBorrowedDoc, JsonDoc, JsonNode, JsonNodeId, parse_json, parse_json_borrowed}
 use errors.JsonErr;
@@ -12,6 +11,7 @@ use scanner.{JsonScanner, JsonTokenKind}
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 use std.mem.{AllocErr, Allocator, ArenaAllocator, FixedBufferAllocator, Layout, RawBlock}
 use std.prelude.*;
+use std.string.CowStr as JsonStr;
 
 fn expect(cond: bool) {
     assumes cond;

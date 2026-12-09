@@ -8717,7 +8717,7 @@ where
     var slab_sink = JsonRawSink.for_vec<A, allocator>(unescape_slab.ref);
     if not slab_sink.ref.is_supported() {
         let max_unesc = end.wrapping_sub(base).wrapping_add(64usize);
-        inline if Type.predicates.eq(Id<allocator>, Id<DefaultAllocator.default>) {
+        inline if Id<allocator> == Id<DefaultAllocator.default> {
             unescape_slab.ref.reserve(max_unesc);
         } else {
             unescape_slab.ref.reserve(max_unesc)!;

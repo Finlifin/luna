@@ -20,6 +20,7 @@ pub const UMBRELLA = {
         "lru_cache",
         "bitset",
         "simd",
+        "fast_num",
         "bloom_filter",
         "hash_kit",
         "crypto_hash",

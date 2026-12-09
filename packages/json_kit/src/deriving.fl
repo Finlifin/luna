@@ -977,12 +977,13 @@ pub fn field_drop_if_lt(fptr: *T, drop_idx: usize, init_count: usize) where T: T
 }
 
 ^attrs.compilation.cold
-pub fn drop_struct_fields_mask(ptr: *T, mask: u64)
+pub fn drop_struct_fields_mask(addr: usize, mask: u64)
 where
     T: Type,
     requires Type.predicates.is_struct(T),
 {
     return while mask == 0u64;
+    let ptr = unsafe { builtin.mem.raw_ptr<T>(addr) }
     const field_names: meta.List<Symbol> = meta.reflection.struct_field_names(T);
     const field_count: Integer = field_names.length();
     inline for j in 0..field_count {
@@ -995,11 +996,12 @@ where
 }
 
 ^attrs.compilation.cold
-pub fn drop_struct_fields_present(ptr: *T, present_addr: usize)
+pub fn drop_struct_fields_present(addr: usize, present_addr: usize)
 where
     T: Type,
     requires Type.predicates.is_struct(T),
 {
+    let ptr = unsafe { builtin.mem.raw_ptr<T>(addr) }
     const field_names: meta.List<Symbol> = meta.reflection.struct_field_names(T);
     const field_count: Integer = field_names.length();
     inline for j in 0..field_count {
@@ -1611,10 +1613,7 @@ pub derive fn from_json for Deserialize<.json> {
                 var out_uninit = unsafe { builtin.mem.MaybeUninit<Self>.uninit() }
                 let out_addr = unsafe { builtin.mem.ptr_addr<Self>(out_uninit.ref.as_mut_ptr()) }
 
-                let (
-                    batch_dst,
-                    batch_limit,
-                ) = inline if Type.predicates.eq(A, JsonCursorAlloc) { cursor_batch_info<A, allocator>() } else { (0usize, 0usize) }
+                let (batch_dst, batch_limit) = inline if A == JsonCursorAlloc { cursor_batch_info<A, allocator>() } else { (0usize, 0usize) }
                 let elem_stride = builtin.mem.size_of<Self>();
                 let use_batch = batch_dst != 0usize and elem_stride != 0usize;
 
@@ -1692,7 +1691,7 @@ pub derive fn from_json for Deserialize<.json> {
                     batch_ok = false;
                 }
                 if have_ret {
-                    inline if Type.predicates.eq(A, JsonCursorAlloc) {
+                    inline if A == JsonCursorAlloc {
                         if use_batch and dst > batch_dst {
                             let written = dst.wrapping_sub(batch_dst).checked_div(elem_stride).unwrap_or(0usize);
                             cursor_set_batch_count<A, allocator>(written);
@@ -1703,7 +1702,7 @@ pub derive fn from_json for Deserialize<.json> {
                     deserialize_finish_reader<A, allocator>(reader.ref)!;
                     return value;
                 }
-                inline if Type.predicates.eq(A, JsonCursorAlloc) {
+                inline if A == JsonCursorAlloc {
                     if use_batch and dst > batch_dst {
                         let written = dst.wrapping_sub(batch_dst).checked_div(elem_stride).unwrap_or(0usize);
                         cursor_set_batch_count<A, allocator>(written);
@@ -1727,7 +1726,7 @@ pub derive fn from_json for Deserialize<.json> {
                         reader.ref.set_position(p);
                         poll_next_object_key(reader.ref)! {
                             err => {
-                                drop_struct_fields_mask(slow_ptr, seen_mask);
+                                drop_struct_fields_mask<Self>(dst, seen_mask);
                                 return error err;
                             },
                         }
@@ -1789,7 +1788,7 @@ pub derive fn from_json for Deserialize<.json> {
                                         }
                                         let is_k = is_k_res! {
                                             err => {
-                                                drop_struct_fields_mask(slow_ptr, seen_mask);
+                                                drop_struct_fields_mask<Self>(dst, seen_mask);
                                                 return error err;
                                             },
                                         }
@@ -1797,7 +1796,7 @@ pub derive fn from_json for Deserialize<.json> {
                                             let fptr = meta.structs.field_ptr(slow_ptr, sym);
                                             field_match_and_decode_mask(reader.ref, seen_mask.ref, bit_i, fptr, next_depth, max_depth)! {
                                                 err => {
-                                                    drop_struct_fields_mask(slow_ptr, seen_mask);
+                                                    drop_struct_fields_mask<Self>(dst, seen_mask);
                                                     return error err;
                                                 },
                                             }
@@ -1810,14 +1809,14 @@ pub derive fn from_json for Deserialize<.json> {
                         if not matched {
                             reader.ref.skip_value(next_depth, max_depth)! {
                                 err => {
-                                    drop_struct_fields_mask(slow_ptr, seen_mask);
+                                    drop_struct_fields_mask<Self>(dst, seen_mask);
                                     return error err;
                                 },
                             };
                         }
                         maybe_key = poll_next_object_key(reader.ref)! {
                             err => {
-                                drop_struct_fields_mask(slow_ptr, seen_mask);
+                                drop_struct_fields_mask<Self>(dst, seen_mask);
                                 return error err;
                             },
                         }
@@ -1843,7 +1842,7 @@ pub derive fn from_json for Deserialize<.json> {
                                     let fptr = meta.structs.field_ptr(slow_ptr, sym);
                                     field_fill_missing_mask(seen_mask.ref, bit_i, fptr)! {
                                         err => {
-                                            drop_struct_fields_mask(slow_ptr, seen_mask);
+                                            drop_struct_fields_mask<Self>(dst, seen_mask);
                                             return error err;
                                         },
                                     };
@@ -1903,7 +1902,7 @@ pub derive fn from_json for Deserialize<.json> {
                                             max_depth,
                                         )! {
                                             err => {
-                                                drop_struct_fields_present(slow_ptr, present_addr);
+                                                drop_struct_fields_present<Self>(dst, present_addr);
                                                 return error err;
                                             },
                                         }
@@ -1914,14 +1913,14 @@ pub derive fn from_json for Deserialize<.json> {
                         if not matched {
                             reader.ref.skip_value(next_depth, max_depth)! {
                                 err => {
-                                    drop_struct_fields_present(slow_ptr, present_addr);
+                                    drop_struct_fields_present<Self>(dst, present_addr);
                                     return error err;
                                 },
                             };
                         }
                         maybe_key = reader.ref.next_object_key()! {
                             err => {
-                                drop_struct_fields_present(slow_ptr, present_addr);
+                                drop_struct_fields_present<Self>(dst, present_addr);
                                 return error err;
                             },
                         }
@@ -1949,7 +1948,7 @@ pub derive fn from_json for Deserialize<.json> {
                                 let fptr = meta.structs.field_ptr(slow_ptr, sym);
                                 slow_field_fill_missing(present_addr, idx_sz, fptr)! {
                                     err => {
-                                        drop_struct_fields_present(slow_ptr, present_addr);
+                                        drop_struct_fields_present<Self>(dst, present_addr);
                                         return error err;
                                     },
                                 };

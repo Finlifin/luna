@@ -1,0 +1,18 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "fast_num",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Zero-allocation Jeaiii integer formatting, Schubfach shortest-round-trip f64 formatting, Eisel-Lemire f64 parsing, and SWAR decimal integer scanning.",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+        simd: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../simd",
+        },
+    },
+}

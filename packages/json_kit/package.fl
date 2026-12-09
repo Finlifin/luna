@@ -14,6 +14,11 @@ pub const PACKAGE = {
             version: "^0.1.0",
             path: "../../ecosystem/serialization",
         },
+        fast_num: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../fast_num",
+        },
         simd: {
             namespace: "lang.flurry.packages",
             version: "^0.1.0",

@@ -1,7 +1,6 @@
 use builtin.fmt.ByteWriter;
-use cow_str.JsonStr;
 use dom.{JsonDoc, parse_json}
-use errors.{JsonErr, json_err_to_deserialize_err}
+use errors.{JsonErr, json_err_to_deserialize_err, num_err_to_deserialize_err}
 use fast_num.{
     parse_f64_fast_inline,
     parse_f64_raw,
@@ -19,6 +18,7 @@ use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 use simd;
 use std.mem.{AllocErr, Allocator, Box, DecideAllocErr, DefaultAllocator, Id}
 use std.prelude.*;
+use std.string.CowStr as JsonStr;
 use writer.{
     JsonRawSink,
     sink_advance,
@@ -477,9 +477,9 @@ where
 
 fn encode_vec_numeric_fast(base: usize, len: usize, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] bool where T: Type, W :- ByteWriter {
     let max_per_elem: usize = inline when {
-        Type.predicates.eq(T, i64) or Type.predicates.eq(T, u64) => 22usize,
-        Type.predicates.eq(T, i32) or Type.predicates.eq(T, u32) => 12usize,
-        Type.predicates.eq(T, f64) => 34usize,
+        T == i64 or T == u64 => 22usize,
+        T == i32 or T == u32 => 12usize,
+        T == f64 => 34usize,
         else => return false,
     }
     let dst0 = sink_ensure_spare(out, len.wrapping_mul(max_per_elem).wrapping_add(4usize))!;
@@ -494,7 +494,7 @@ fn encode_vec_numeric_fast(base: usize, len: usize, out: *W) -> ![SerializeErr, 
                 builtin.mem.raw_write<u8>(p, 44u8);
                 p = p.wrapping_add(1usize);
             }
-            inline if Type.predicates.eq(T, f64) {
+            inline if T == f64 {
                 let n = write_f64_finite_raw(p, builtin.mem.raw_read<f64>(base.wrapping_add(i.wrapping_shl(3u32))));
                 return error SerializeErr.InvalidValue while n == 0usize;
                 p = p.wrapping_add(n);
@@ -948,7 +948,7 @@ where
         if next_p == 0usize {
             reader.set_position(p);
             reader.skip_ws();
-            let (sv, sp) = unsafe { parse_int_raw<i64>(reader.position(), e) }!;
+            let (sv, sp) = unsafe { parse_int_raw<i64>(reader.position(), e) }.use(num_err_to_deserialize_err)!;
             v = sv;
             next_p = sp;
         }
@@ -1051,7 +1051,7 @@ where
         if next_p == 0usize {
             reader.set_position(p);
             reader.skip_ws();
-            let (sv, sp) = unsafe { parse_int_raw<i64>(reader.position(), e) } match {
+            let (sv, sp) = unsafe { parse_int_raw<i64>(reader.position(), e) }.use(num_err_to_deserialize_err) match {
                 ok! => ok,
                 error err => {
                     unsafe {
@@ -1170,7 +1170,7 @@ where
         let stack_addr = unsafe { builtin.mem.ptr_addr<Array<f64, 16>>(stack_buf.ref.as_mut_ptr()) }
         var count: usize = 0usize;
         while count < 16usize {
-            let (v, next_p) = unsafe { parse_f64_raw(p, e) }!;
+            let (v, next_p) = unsafe { parse_f64_raw(p, e) }.use(num_err_to_deserialize_err)!;
             unsafe {
                 builtin.mem.raw_write<f64>(stack_addr.wrapping_add(count.wrapping_shl(3u32)), v);
             }
@@ -1228,7 +1228,7 @@ where
         }
         var cur_len: usize = 16usize;
         while true {
-            let (v, next_p) = unsafe { parse_f64_raw(p, e) } match {
+            let (v, next_p) = unsafe { parse_f64_raw(p, e) }.use(num_err_to_deserialize_err) match {
                 ok! => ok,
                 error err => {
                     unsafe {
@@ -1305,7 +1305,7 @@ where
         return items;
     }
 
-    let (v0, next_p0) = unsafe { parse_f64_raw(p, e) }!;
+    let (v0, next_p0) = unsafe { parse_f64_raw(p, e) }.use(num_err_to_deserialize_err)!;
     p = next_p0;
     let first_span = p.wrapping_sub(first_start).wrapping_add(1usize);
     let est = e.wrapping_sub(first_start).checked_div(first_span).unwrap_or(16usize);
@@ -1387,7 +1387,7 @@ where
         var v: f64 = 0.0;
         var next_p = unsafe { parse_f64_fast_inline(p, e, v.ref) }
         if next_p == 0usize {
-            let (sv, sp) = unsafe { parse_f64_raw(p, e) } match {
+            let (sv, sp) = unsafe { parse_f64_raw(p, e) }.use(num_err_to_deserialize_err) match {
                 ok! => ok,
                 error err => {
                     unsafe {
@@ -1676,9 +1676,9 @@ where
     quote alloc: lift *A,
 {
     inline when {
-        Type.predicates.eq(T, i64) => try_decode_vec_int64_inline_alloc<i64, A, alloc>(true, p0, e, out_addr),
-        Type.predicates.eq(T, u64) => try_decode_vec_int64_inline_alloc<u64, A, alloc>(false, p0, e, out_addr),
-        Type.predicates.eq(T, f64) => try_decode_vec_f64_inline_alloc<A, alloc>(p0, e, out_addr),
+        T == i64 => try_decode_vec_int64_inline_alloc<i64, A, alloc>(true, p0, e, out_addr),
+        T == u64 => try_decode_vec_int64_inline_alloc<u64, A, alloc>(false, p0, e, out_addr),
+        T == f64 => try_decode_vec_f64_inline_alloc<A, alloc>(p0, e, out_addr),
         else => 0usize,
     }
 }
@@ -1784,10 +1784,10 @@ where
             return Vec<T, .A = A, .allocator = alloc>.new();
         }
 
-        inline if Type.predicates.eq(T, i64) {
+        inline if T == i64 {
             return decode_vec_i64_fast<A, alloc>(reader);
         }
-        inline if Type.predicates.eq(T, f64) {
+        inline if T == f64 {
             return decode_vec_f64_fast<A, alloc>(reader, depth);
         }
 

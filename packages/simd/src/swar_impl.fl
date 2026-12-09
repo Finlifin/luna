@@ -1,0 +1,151 @@
+{-
+    SWAR (SIMD Within A Register) 64-bit byte-lane helpers and comptime
+    little-endian word packers for zero-allocation literal prefix matching.
+-}
+const ONES_64: u64 = 0x0101010101010101;
+const HIGHS_64: u64 = 0x8080808080808080;
+
+{- Broadcasts a single byte `b` across all 8 lanes of a `u64`. -}
+^attrs.compilation.inline_always
+pub pure fn splat_u8_u64(b: u8) -> u64 {
+    b.as(u64).wrapping_mul(ONES_64)
+}
+
+{- Returns high bit set in every byte lane of `w` that equals `0x00`. -}
+^attrs.compilation.inline_always
+pub pure fn has_zero_byte(w: u64) -> u64 {
+    let sub = w.wrapping_sub(ONES_64)'bitvec;
+    let inv = not w'bitvec;
+    (sub and inv and HIGHS_64'bitvec).as(u64)
+}
+
+{- Returns high bit set in every byte lane of `w` that equals `needle`. -}
+^attrs.compilation.inline_always
+pub pure fn has_byte(w: u64, needle: u8) -> u64 {
+    has_zero_byte(builtin.math.bit_xor(w, splat_u8_u64(needle)))
+}
+
+{- Returns high bit set in every ASCII byte lane (`< 0x80`) of `w` that is `< limit` (where `limit <= 0x80`). -}
+^attrs.compilation.inline_always
+pub pure fn has_byte_lt(w: u64, limit: u8) -> u64 {
+    let sub = w.wrapping_sub(splat_u8_u64(limit))'bitvec;
+    let inv = not w'bitvec;
+    (sub and inv and HIGHS_64'bitvec).as(u64)
+}
+
+{-
+    Branchless 8-byte SWAR mask for JSON escape bytes (`< 0x20`, `'"'`, or `'\\'`).
+    UTF-8 bytes >= 0x80 are untouched. When nonzero, `trailing_zeros() >> 3` is
+    the exact index of the first lane needing escape.
+-}
+^attrs.compilation.inline_always
+pub pure fn json_escape_mask(w: u64) -> u64 {
+    (has_byte_lt(w, 0x20)'bitvec or has_byte(w, 0x22)'bitvec or has_byte(w, 0x5C)'bitvec).as(u64)
+}
+
+pure comptime fn word_start_u64(word_idx: Integer) -> u64 {
+    var start: u64 = 0;
+    var w: Integer = 0;
+    while w < word_idx {
+        start = start + 8;
+        w = w + 1;
+    }
+    start
+}
+
+pure comptime fn nibble_to_u64_ct(n: u8) -> u64 {
+    n match {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5 => 5,
+        6 => 6,
+        7 => 7,
+        8 => 8,
+        9 => 9,
+        10 => 10,
+        11 => 11,
+        12 => 12,
+        13 => 13,
+        14 => 14,
+        _ => 15,
+    }
+}
+
+pure comptime fn u8_to_u64_ct(b: u8) -> u64 {
+    nibble_to_u64_ct(b / 16) * 16 + nibble_to_u64_ct(b % 16)
+}
+
+{- Returns the little-endian byte mask for `word_idx` of a `total_len`-byte prefix. -}
+pub pure comptime fn pack_prefix_mask(total_len: u64, word_idx: Integer) -> u64 {
+    let start = word_start_u64(word_idx);
+    return 0 while start >= total_len;
+    let rem = total_len - start;
+    if rem >= 8 {
+        0xFFFFFFFFFFFFFFFF
+    } else if rem == 7 {
+        0x00FFFFFFFFFFFFFF
+    } else if rem == 6 {
+        0x0000FFFFFFFFFFFF
+    } else if rem == 5 {
+        0x000000FFFFFFFFFF
+    } else if rem == 4 {
+        0x00000000FFFFFFFF
+    } else if rem == 3 {
+        0x0000000000FFFFFF
+    } else if rem == 2 {
+        0x000000000000FFFF
+    } else {
+        0x00000000000000FF
+    }
+}
+
+{- Returns the number of valid bytes (`0..=8`) in `word_idx` of a `total_len`-byte buffer. -}
+pub pure comptime fn pack_chunk_len(total_len: u64, word_idx: Integer) -> usize {
+    let start = word_start_u64(word_idx);
+    return 0 while start >= total_len;
+    let rem = total_len - start;
+    if rem >= 8 {
+        8
+    } else if rem == 7 {
+        7
+    } else if rem == 6 {
+        6
+    } else if rem == 5 {
+        5
+    } else if rem == 4 {
+        4
+    } else if rem == 3 {
+        3
+    } else if rem == 2 {
+        2
+    } else {
+        1
+    }
+}
+
+{- Packs 8 bytes of `s` starting at `word_idx * 8` into a little-endian `u64`. -}
+pub pure comptime fn pack_str_word(s: str, word_idx: Integer) -> u64 {
+    let total = builtin.compiler.str_byte_length_comptime(s);
+    let start = word_start_u64(word_idx);
+    var acc: u64 = 0;
+    var mul: u64 = 1;
+    var i: u64 = 0;
+    while i < 8 {
+        let pos = start + i;
+        if pos < total {
+            let b: u8 = builtin.compiler.str_byte_comptime(s, pos) match {
+                v? => v,
+                null => 0,
+            }
+            acc = acc + u8_to_u64_ct(b) * mul;
+        }
+        if i < 7 {
+            mul = mul * 256;
+        }
+        i = i + 1;
+    }
+    acc
+}
