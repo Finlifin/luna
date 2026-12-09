@@ -161,6 +161,7 @@ fn validate_runtime_storage_type<H: ComptimeHost + ?Sized>(
             }
             Ok(())
         }
+        TermData::DomainMarker(semantic_pool::DomainMarker::Any) => Ok(()),
         TermData::DomainMarker(_)
         | TermData::ComptimeFunction(_)
         | TermData::NormalFormFunction { .. }

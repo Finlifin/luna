@@ -120,7 +120,17 @@ pub fn elaborate_pattern(
                 .map(|e| TypeRef::new(e, scrutinee_ty.env))
                 .unwrap_or(scrutinee_ty);
             let inner = elaborate_pattern(exec, elab, file, *inner_id, inner_ty, mutable)?;
-            let tag = err_label.map(|e| ErrorTag::new(format!("E{}", e.0)));
+            // `error e` / `error _` with a catch-all inner binding matches ANY error tag in the
+            // error row (`tag: None`), whereas `error FooErr.Bar` narrows to a specific tag!
+            let is_catch_all_err = matches!(
+                file.pat(*inner_id).kind,
+                OwnedPatternKind::Wild | OwnedPatternKind::Binding { sub: None, .. }
+            );
+            let tag = if is_catch_all_err {
+                None
+            } else {
+                err_label.map(|e| ErrorTag::new(format!("E{}", e.0)))
+            };
             Ok(ElabPattern {
                 pat_id: elab.body.pat_error_result(
                     err_label.map_or(OptTermId::NONE, OptTermId::some),
@@ -164,7 +174,33 @@ pub fn elaborate_pattern(
                         .intern_term(elab.tid(), &semantic_pool::TermKey::ValString(sym));
                     Ok(ElabPattern {
                         pat_id: elab.body.pat_lit_term(term, span),
-                        pa_pat: PaPattern::Wild,
+                        pa_pat: PaPattern::EnumVariant {
+                            tag: VariantTag::named(format!("str:{s}")),
+                            payload: VariantPayloadPattern::Unit,
+                        },
+                    })
+                }
+                OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, inner_e) => {
+                    if let OwnedExprKind::Lit(OwnedLit::Integer(s)) = &file.expr(*inner_e).kind {
+                        let clean = s.replace('_', "");
+                        let parsed = clean.parse::<i128>().unwrap_or(0).saturating_neg();
+                        let pat_ir = if let Ok(v32) = i32::try_from(parsed) {
+                            elab.body.pat_lit_inline(PatInlineLit::I32(v32), span)
+                        } else {
+                            let sym = elab.intern_sym(&clean);
+                            elab.body.pat_lit_pending(false, true, sym, span)
+                        };
+                        return Ok(ElabPattern {
+                            pat_id: pat_ir,
+                            pa_pat: PaPattern::signed(parsed),
+                        });
+                    }
+                    Ok(ElabPattern {
+                        pat_id: elab.body.pat_wild(span),
+                        pa_pat: PaPattern::EnumVariant {
+                            tag: VariantTag::named(format!("const:{}", expr_id.0)),
+                            payload: VariantPayloadPattern::Unit,
+                        },
                     })
                 }
                 OwnedExprKind::Lit(OwnedLit::Symbol(s)) => {
@@ -180,21 +216,64 @@ pub fn elaborate_pattern(
                         },
                     })
                 }
+                OwnedExprKind::Projection(_, name)
+                | OwnedExprKind::ResolvedDef { name, .. }
+                | OwnedExprKind::UnresolvedIdent(name) => {
+                    let (enum_decl, vidx) =
+                        resolve_enum_variant(exec, elab, scrutinee_ty.core, name);
+                    let pat_ir = if let Some(d) = enum_decl {
+                        elab.body.pat_variant(d, vidx, &[], span)
+                    } else {
+                        let sym = elab.intern_sym(name);
+                        let term = elab
+                            .pool()
+                            .intern_term(elab.tid(), &semantic_pool::TermKey::ValSymbol(sym));
+                        elab.body.pat_lit_term(term, span)
+                    };
+                    Ok(ElabPattern {
+                        pat_id: pat_ir,
+                        pa_pat: PaPattern::EnumVariant {
+                            tag: VariantTag::named(name.clone()),
+                            payload: VariantPayloadPattern::Unit,
+                        },
+                    })
+                }
+                OwnedExprKind::Path { segments, .. } => {
+                    let name = segments.last().map(|s| s.name.as_str()).unwrap_or("const");
+                    let (enum_decl, vidx) =
+                        resolve_enum_variant(exec, elab, scrutinee_ty.core, name);
+                    let pat_ir = if let Some(d) = enum_decl {
+                        elab.body.pat_variant(d, vidx, &[], span)
+                    } else {
+                        let sym = elab.intern_sym(name);
+                        let term = elab
+                            .pool()
+                            .intern_term(elab.tid(), &semantic_pool::TermKey::ValSymbol(sym));
+                        elab.body.pat_lit_term(term, span)
+                    };
+                    Ok(ElabPattern {
+                        pat_id: pat_ir,
+                        pa_pat: PaPattern::EnumVariant {
+                            tag: VariantTag::named(name.to_string()),
+                            payload: VariantPayloadPattern::Unit,
+                        },
+                    })
+                }
                 OwnedExprKind::Unit => Ok(ElabPattern {
                     pat_id: elab.body.pat_unit(span),
                     pa_pat: PaPattern::Wild,
                 }),
                 _ => Ok(ElabPattern {
                     pat_id: elab.body.pat_wild(span),
-                    pa_pat: PaPattern::Wild,
+                    pa_pat: PaPattern::EnumVariant {
+                        tag: VariantTag::named(format!("expr:{}", expr_id.0)),
+                        payload: VariantPayloadPattern::Unit,
+                    },
                 }),
             }
         }
         OwnedPatternKind::Tuple(elems) => {
-            let elem_tys: SmallVec<[TermId; 4]> = match elab.pool().view(scrutinee_ty.core) {
-                TermData::Tuple(ts) => ts,
-                _ => SmallVec::new(),
-            };
+            let elem_tys = extract_tuple_elem_tys(elab.pool(), scrutinee_ty.core);
             let mut body_pats = SmallVec::<[PatId; 8]>::with_capacity(elems.len());
             let mut pa_pats = Vec::with_capacity(elems.len());
             for (i, &ep) in elems.iter().enumerate() {
@@ -233,18 +312,17 @@ pub fn elaborate_pattern(
         }
         OwnedPatternKind::AppTuple(head, args) => {
             let vname = extract_pat_head_name(file, *head);
-            let (enum_decl, vidx) = resolve_enum_variant(exec, elab, scrutinee_ty.core, &vname);
+            let (enum_decl, vidx, field_tys) =
+                resolve_enum_variant_with_fields(exec, elab, scrutinee_ty.core, &vname);
             let mut body_fields = SmallVec::<[PatId; 4]>::with_capacity(args.len());
             let mut pa_fields = Vec::with_capacity(args.len());
-            for &ap in args {
-                let el = elaborate_pattern(
-                    exec,
-                    elab,
-                    file,
-                    ap,
-                    TypeRef::from_closed(TermId::ANY_TYPE),
-                    mutable,
-                )?;
+            for (i, &ap) in args.iter().enumerate() {
+                let fty = field_tys
+                    .get(i)
+                    .copied()
+                    .map(|c| TypeRef::new(c, scrutinee_ty.env))
+                    .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
+                let el = elaborate_pattern(exec, elab, file, ap, fty, mutable)?;
                 body_fields.push(el.pat_id);
                 pa_fields.push(el.pa_pat);
             }
@@ -258,6 +336,176 @@ pub fn elaborate_pattern(
                     payload: VariantPayloadPattern::Tuple(pa_fields),
                 },
             })
+        }
+        OwnedPatternKind::AppStruct(head, fields) => {
+            let vname = extract_pat_head_name(file, *head);
+            let (enum_decl, vidx, field_map) =
+                resolve_enum_variant_named_fields(exec, elab, scrutinee_ty.core, &vname);
+            let mut body_fields = SmallVec::<[PatId; 4]>::with_capacity(fields.len());
+            let mut pa_fields = BTreeMap::new();
+            for fp in fields {
+                let fty = field_map
+                    .get(&fp.name)
+                    .copied()
+                    .map(|c| TypeRef::new(c, scrutinee_ty.env))
+                    .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
+                let el = elaborate_pattern(exec, elab, file, fp.pat, fty, mutable)?;
+                body_fields.push(el.pat_id);
+                pa_fields.insert(fp.name.clone(), el.pa_pat);
+            }
+            let pat_ir =
+                elab.body
+                    .pat_variant(enum_decl.unwrap_or(DeclId(0)), vidx, &body_fields, span);
+            Ok(ElabPattern {
+                pat_id: pat_ir,
+                pa_pat: PaPattern::EnumVariant {
+                    tag: VariantTag::named(vname),
+                    payload: VariantPayloadPattern::Record(pa_fields),
+                },
+            })
+        }
+        OwnedPatternKind::Struct {
+            head,
+            fields,
+            has_rest: _,
+        } => {
+            let vname = extract_pat_head_name(file, *head);
+            let (is_enum, enum_decl, vidx, field_map) =
+                resolve_struct_or_variant_fields(exec, elab, scrutinee_ty.core, &vname);
+            let mut body_fields = SmallVec::<[PatId; 4]>::with_capacity(fields.len());
+            let mut pa_fields = BTreeMap::new();
+            for fp in fields {
+                let fty = field_map
+                    .get(&fp.name)
+                    .copied()
+                    .map(|c| TypeRef::new(c, scrutinee_ty.env))
+                    .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
+                let el = elaborate_pattern(exec, elab, file, fp.pat, fty, mutable)?;
+                body_fields.push(el.pat_id);
+                pa_fields.insert(fp.name.clone(), el.pa_pat);
+            }
+            if is_enum {
+                let pat_ir =
+                    elab.body
+                        .pat_variant(enum_decl.unwrap_or(DeclId(0)), vidx, &body_fields, span);
+                Ok(ElabPattern {
+                    pat_id: pat_ir,
+                    pa_pat: PaPattern::EnumVariant {
+                        tag: VariantTag::named(vname),
+                        payload: VariantPayloadPattern::Record(pa_fields),
+                    },
+                })
+            } else {
+                Ok(ElabPattern {
+                    pat_id: elab.body.pat_tuple(&body_fields, span),
+                    pa_pat: PaPattern::Record(pa_fields),
+                })
+            }
+        }
+        OwnedPatternKind::List { elems, rest } => {
+            let mut body_elems = SmallVec::<[PatId; 4]>::with_capacity(elems.len());
+            let mut pa_elems = Vec::with_capacity(elems.len());
+            for &ep in elems {
+                let el = elaborate_pattern(
+                    exec,
+                    elab,
+                    file,
+                    ep,
+                    TypeRef::from_closed(TermId::ANY_TYPE),
+                    mutable,
+                )?;
+                body_elems.push(el.pat_id);
+                pa_elems.push(el.pa_pat);
+            }
+            let pa_rest = match rest {
+                Some(rp) => {
+                    let el = elaborate_pattern(exec, elab, file, *rp, scrutinee_ty, mutable)?;
+                    Some(Box::new(el.pa_pat))
+                }
+                None => None,
+            };
+            Ok(ElabPattern {
+                pat_id: elab.body.pat_tuple(&body_elems, span),
+                pa_pat: PaPattern::List {
+                    prefix: pa_elems,
+                    rest: pa_rest,
+                },
+            })
+        }
+        OwnedPatternKind::Range {
+            start,
+            end,
+            inclusive,
+        } => {
+            let parse_int = |opt_e: Option<crate::hir_repr::OwnedExprId>| -> Option<i128> {
+                let eid = opt_e?;
+                match &file.expr(eid).kind {
+                    OwnedExprKind::Lit(OwnedLit::Integer(s)) => {
+                        s.replace('_', "").parse::<i128>().ok()
+                    }
+                    OwnedExprKind::Lit(OwnedLit::Char(c)) => Some(*c as i128),
+                    OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Neg, inner) => {
+                        if let OwnedExprKind::Lit(OwnedLit::Integer(s)) = &file.expr(*inner).kind {
+                            s.replace('_', "")
+                                .parse::<i128>()
+                                .ok()
+                                .map(|v| v.saturating_neg())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            let lo = parse_int(*start);
+            let hi = parse_int(*end);
+            let pa_pat = if lo.is_some() || hi.is_some() {
+                let s_bound = match lo {
+                    Some(v) => {
+                        pattern_automata::RangeBound::Inclusive(pattern_automata::IntLit::Signed(v))
+                    }
+                    None => pattern_automata::RangeBound::Unbounded,
+                };
+                let e_bound = match hi {
+                    Some(v) if *inclusive => {
+                        pattern_automata::RangeBound::Inclusive(pattern_automata::IntLit::Signed(v))
+                    }
+                    Some(v) => {
+                        pattern_automata::RangeBound::Exclusive(pattern_automata::IntLit::Signed(v))
+                    }
+                    None => pattern_automata::RangeBound::Unbounded,
+                };
+                PaPattern::IntRange {
+                    start: s_bound,
+                    end: e_bound,
+                }
+            } else {
+                PaPattern::EnumVariant {
+                    tag: VariantTag::named(format!("range:{}", pat_id.0)),
+                    payload: VariantPayloadPattern::Unit,
+                }
+            };
+            Ok(ElabPattern {
+                pat_id: elab.body.pat_wild(span),
+                pa_pat,
+            })
+        }
+        OwnedPatternKind::Typed(inner_id, ty_expr) => {
+            let mut scope = crate::sigs::TypeEvalScope::new();
+            for &(sym, def_id, term, dom) in &elab.clause_scope {
+                let name = elab.pool().sym_str(sym).to_string();
+                let sort = elab.pool().sort(term);
+                scope.params.push((name, def_id, term, dom, sort));
+            }
+            let target_ty = crate::sigs::eval_type_expr(exec, elab.pt, file, *ty_expr, &scope)
+                .map(TypeRef::from_closed)
+                .unwrap_or(scrutinee_ty);
+            elaborate_pattern(exec, elab, file, *inner_id, target_ty, mutable)
+        }
+        OwnedPatternKind::Then(p1, expr_id, p2) => {
+            let _e1 = elaborate_pattern(exec, elab, file, *p1, scrutinee_ty, mutable)?;
+            let (_ir_e, next_ty) = elaborate_expr(exec, elab, file, *expr_id, None)?;
+            elaborate_pattern(exec, elab, file, *p2, next_ty, mutable)
         }
         OwnedPatternKind::Or(alts) => {
             let mut body_alts = SmallVec::<[PatId; 4]>::with_capacity(alts.len());
@@ -288,7 +536,10 @@ pub fn elaborate_pattern(
         }
         _ => Ok(ElabPattern {
             pat_id: elab.body.pat_wild(span),
-            pa_pat: PaPattern::Wild,
+            pa_pat: PaPattern::EnumVariant {
+                tag: VariantTag::named(format!("pat:{}", pat_id.0)),
+                payload: VariantPayloadPattern::Unit,
+            },
         }),
     }
 }
@@ -303,12 +554,32 @@ pub fn compile_match_plan(
     hir_arms: &[OwnedPatternArm],
     match_span: SourceSpan,
 ) -> MatchPlanIdx {
+    compile_match_plan_opts(
+        exec,
+        elab,
+        scrutinee_ty,
+        pa_arms,
+        hir_arms,
+        match_span,
+        true,
+    )
+}
+
+pub fn compile_match_plan_opts(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    scrutinee_ty: TypeRef,
+    pa_arms: Vec<PaMatchArm>,
+    hir_arms: &[OwnedPatternArm],
+    match_span: SourceSpan,
+    check_exhaustive: bool,
+) -> MatchPlanIdx {
     let type_desc = term_to_type_desc(exec, elab, scrutinee_ty.core);
     let Ok(output) = compile_arms(type_desc, pa_arms, CompileBudget::default()) else {
         return MatchPlanIdx::NONE;
     };
 
-    if !output.is_exhaustive && !elab.undo.in_speculative_probe() {
+    if check_exhaustive && !output.is_exhaustive && !elab.undo.in_speculative_probe() {
         let missing_summary = output
             .missing_witnesses
             .first()
@@ -388,6 +659,19 @@ fn term_to_type_desc(
                 .map(|&e| term_to_type_desc(exec, elab, e))
                 .collect(),
         ),
+        TermData::NormalForm { .. } => {
+            let elems = extract_tuple_elem_tys(elab.pool(), ty);
+            if !elems.is_empty() {
+                TypeDesc::Tuple(
+                    elems
+                        .iter()
+                        .map(|&e| term_to_type_desc(exec, elab, e))
+                        .collect(),
+                )
+            } else {
+                TypeDesc::Any
+            }
+        }
         TermData::Nominal { decl, .. } => {
             if let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec).copied() {
                 if matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum) {
@@ -436,6 +720,21 @@ fn term_to_type_desc(
     }
 }
 
+fn extract_tuple_elem_tys(pool: &semantic_pool::SemanticPool, ty: TermId) -> SmallVec<[TermId; 4]> {
+    match pool.view(ty) {
+        TermData::Tuple(ts) => ts,
+        TermData::NormalForm { args, .. } => {
+            if args.len() == 1 {
+                if let TermData::ValTuple(elems) = pool.view(args[0]) {
+                    return elems;
+                }
+            }
+            args
+        }
+        _ => SmallVec::new(),
+    }
+}
+
 fn resolve_enum_variant(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -456,6 +755,100 @@ fn resolve_enum_variant(
         }
     }
     (Some(decl), 0)
+}
+
+fn resolve_enum_variant_with_fields(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    scrutinee: TermId,
+    vname: &str,
+) -> (Option<DeclId>, u32, SmallVec<[TermId; 4]>) {
+    let (decl, args) = match elab.pool().view(scrutinee) {
+        TermData::Nominal { decl, args } => (decl, args),
+        _ => return (None, 0, SmallVec::new()),
+    };
+    let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec).copied() else {
+        return (Some(decl), 0, SmallVec::new());
+    };
+    let variants = decode_nominal_variants(elab.pool(), hdr.variants);
+    for (idx, v) in variants.iter().enumerate() {
+        if elab.pool().sym_str(v.name) == vname {
+            let mut tys = SmallVec::with_capacity(v.fields.len());
+            for f in &v.fields {
+                let ft = if args.is_empty() {
+                    f.ty
+                } else {
+                    semantic_pool::subst_term(elab.pool(), elab.tid(), f.ty, 0, &args)
+                };
+                tys.push(ft);
+            }
+            return (Some(decl), idx as u32, tys);
+        }
+    }
+    (Some(decl), 0, SmallVec::new())
+}
+
+fn resolve_enum_variant_named_fields(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    scrutinee: TermId,
+    vname: &str,
+) -> (Option<DeclId>, u32, BTreeMap<String, TermId>) {
+    let (decl, args) = match elab.pool().view(scrutinee) {
+        TermData::Nominal { decl, args } => (decl, args),
+        _ => return (None, 0, BTreeMap::new()),
+    };
+    let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec).copied() else {
+        return (Some(decl), 0, BTreeMap::new());
+    };
+    let variants = decode_nominal_variants(elab.pool(), hdr.variants);
+    for (idx, v) in variants.iter().enumerate() {
+        if elab.pool().sym_str(v.name) == vname {
+            let mut map = BTreeMap::new();
+            for f in &v.fields {
+                let fname = elab.pool().sym_str(f.name).to_string();
+                let ft = if args.is_empty() {
+                    f.ty
+                } else {
+                    semantic_pool::subst_term(elab.pool(), elab.tid(), f.ty, 0, &args)
+                };
+                map.insert(fname, ft);
+            }
+            return (Some(decl), idx as u32, map);
+        }
+    }
+    (Some(decl), 0, BTreeMap::new())
+}
+
+fn resolve_struct_or_variant_fields(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    scrutinee: TermId,
+    vname: &str,
+) -> (bool, Option<DeclId>, u32, BTreeMap<String, TermId>) {
+    let (decl, args) = match elab.pool().view(scrutinee) {
+        TermData::Nominal { decl, args } => (decl, args),
+        _ => return (false, None, 0, BTreeMap::new()),
+    };
+    let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec).copied() else {
+        return (false, Some(decl), 0, BTreeMap::new());
+    };
+    if matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum) {
+        let (d, idx, map) = resolve_enum_variant_named_fields(exec, elab, scrutinee, vname);
+        return (true, d, idx, map);
+    }
+    let fields = comptime_vm::decode_nominal_fields(elab.pool(), hdr.fields);
+    let mut map = BTreeMap::new();
+    for f in &fields {
+        let fname = elab.pool().sym_str(f.name).to_string();
+        let ft = if args.is_empty() {
+            f.ty
+        } else {
+            semantic_pool::subst_term(elab.pool(), elab.tid(), f.ty, 0, &args)
+        };
+        map.insert(fname, ft);
+    }
+    (false, Some(decl), 0, map)
 }
 
 fn extract_pat_head_name(file: &OwnedFileHir, pat_id: OwnedPatId) -> String {

@@ -163,6 +163,16 @@ impl FlowState {
         }
     }
 
+    fn release_borrow_target(&mut self, target: BorrowTarget) {
+        if let Some(owner_track) = self.locals.get_mut(target.owner.index()) {
+            if target.is_mut {
+                owner_track.mut_borrows = owner_track.mut_borrows.saturating_sub(1);
+            } else {
+                owner_track.shared_borrows = owner_track.shared_borrows.saturating_sub(1);
+            }
+        }
+    }
+
     fn release_borrow_held_by(&mut self, holder: LocalIdx) {
         let held = self
             .locals
@@ -204,6 +214,7 @@ struct AffineChecker<'a, 'fcu> {
     oracle: &'a mut dyn CalleeOracle,
     local_is_copy: Vec<bool>,
     local_needs_drop: Vec<bool>,
+    proven_copy_rigids: SmallVec<[TermId; 4]>,
     param_dispositions: Vec<AffineParamDisposition>,
     cleanup_sites: Vec<CleanupSite>,
     drop_glue_roots: Vec<TermId>,
@@ -246,6 +257,42 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
     }
 
     #[inline]
+    fn check_local_readable(
+        &mut self,
+        state: &FlowState,
+        local: LocalIdx,
+        field: Option<u32>,
+        expr: ExprId,
+    ) {
+        if let Some(track) = state.locals.get(local.index()) {
+            match &track.state {
+                InitState::Moved { move_expr } | InitState::MaybeMoved { move_expr } => {
+                    self.emit_error(
+                        expr,
+                        diag_code::DOUBLE_MOVE,
+                        format!(
+                            "use of moved affine local %{} (previously moved at e{})",
+                            local.0, move_expr.0
+                        ),
+                    );
+                }
+                InitState::PartialMoved { moved_fields, .. } => {
+                    if let Some(fi) = field {
+                        if moved_fields.contains(&fi) {
+                            self.emit_error(
+                                expr,
+                                diag_code::DOUBLE_MOVE,
+                                format!("field {fi} of local %{} was already moved out", local.0),
+                            );
+                        }
+                    }
+                }
+                InitState::Live | InitState::Uninitialized => {}
+            }
+        }
+        self.record_param_use(local, AffineParamDisposition::BorrowRead);
+    }
+
     fn record_drop_root(&mut self, ty: TermId) {
         if !self.drop_glue_roots.contains(&ty) {
             self.drop_glue_roots.push(ty);
@@ -323,7 +370,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
                 state.push_scope();
                 for stmt in statements.iter() {
-                    self.check_expr(state, stmt);
+                    if let Some(bt) = self.check_expr(state, stmt) {
+                        state.release_borrow_target(bt);
+                    }
                     if state.diverged {
                         break;
                     }
@@ -533,7 +582,23 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             ExprView::Match {
                 value, arms_raw, ..
             } => {
-                self.check_expr(state, value);
+                // If matching directly on an affine local (`x match { .equal => ..., _ => x }`),
+                // discriminant-only / wildcard arms inspect the tag without moving `x` out;
+                // only arms whose pattern actually binds a payload consume `x`!
+                let direct_affine_local = match self.body.expr_view(value) {
+                    ExprView::Local(l)
+                        if !self.local_is_copy.get(l.index()).copied().unwrap_or(true) =>
+                    {
+                        self.check_local_readable(state, l, None, value);
+                        Some(l)
+                    }
+                    _ => {
+                        if let Some(bt) = self.check_expr(state, value) {
+                            state.release_borrow_target(bt);
+                        }
+                        None
+                    }
+                };
                 if state.diverged {
                     return None;
                 }
@@ -548,6 +613,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 for arm in arms {
                     let mut arm_state = base_state.clone();
                     arm_state.push_scope();
+                    if let Some(scrut_local) = direct_affine_local {
+                        if pattern_consumes_scrutinee(self.body, arm.pattern) {
+                            self.use_local_value(&mut arm_state, scrut_local, value);
+                        }
+                    }
                     self.bind_pattern(&mut arm_state, arm.pattern, expr);
                     if arm.guard.is_some() {
                         self.check_expr(&mut arm_state, arm.guard);
@@ -667,7 +737,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             }
 
             ExprView::Discard(inner) => {
-                self.check_expr(state, inner);
+                if let Some(bt) = self.check_expr(state, inner) {
+                    state.release_borrow_target(bt);
+                }
                 // If discarding a temporary of a needs-drop type, register its drop root.
                 if inner.is_some() && inner.index() < self.body.node_count() {
                     let inner_ty = self.body.ty(inner).core;
@@ -749,13 +821,14 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         is_mut,
                     })
                 } else {
-                    self.check_expr(state, target);
-                    None
+                    self.check_expr(state, target)
                 }
             }
 
             ExprView::ConstAddress { value, .. } => {
-                self.check_expr(state, value);
+                if let Some(bt) = self.check_expr(state, value) {
+                    state.release_borrow_target(bt);
+                }
                 None
             }
 
@@ -763,6 +836,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 let borrow = self.check_expr(state, ptr);
                 if let Some(bt) = borrow {
                     self.record_param_use(bt.owner, AffineParamDisposition::BorrowRead);
+                    state.release_borrow_target(bt);
                 } else if let Some((local, _)) = self.resolve_root_local(ptr) {
                     if type_is_pointer(
                         self.pt.fcu,
@@ -779,8 +853,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             }
 
             ExprView::WritePtr { pointer, value } => {
-                self.check_expr(state, pointer);
-                self.check_expr(state, value);
+                if let Some(bt) = self.check_expr(state, pointer) {
+                    state.release_borrow_target(bt);
+                }
+                if let Some(bt) = self.check_expr(state, value) {
+                    state.release_borrow_target(bt);
+                }
                 if let Some((local, _)) = self.resolve_root_local(pointer) {
                     self.record_param_use(local, AffineParamDisposition::BorrowMut);
                 }
@@ -795,16 +873,26 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             ExprView::Field { value, index, .. } | ExprView::AnonField { value, index, .. } => {
                 if let ExprView::Local(local) = self.body.expr_view(value) {
                     let field_ty = self.body.ty(expr).core;
-                    let field_is_copy = self.provider.is_copy_type(self.pt, field_ty);
+                    let field_is_copy = is_copy_with_proven_rigids(
+                        self.pt,
+                        field_ty,
+                        self.provider,
+                        &self.proven_copy_rigids,
+                        0,
+                    );
                     self.use_local_field(state, local, index, field_is_copy, expr);
                     return None;
                 }
-                self.check_expr(state, value);
+                if let Some(bt) = self.check_expr(state, value) {
+                    state.release_borrow_target(bt);
+                }
                 None
             }
 
             ExprView::NamedField { value, .. } => {
-                self.check_expr(state, value);
+                if let Some(bt) = self.check_expr(state, value) {
+                    state.release_borrow_target(bt);
+                }
                 None
             }
 
@@ -815,27 +903,72 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 env_arguments,
                 ..
             } => {
-                self.check_expr(state, callee);
+                // Calling a closure/fn value borrows the callee rather than consuming/moving it.
+                if let Some((local, field)) = self.resolve_root_local(callee) {
+                    self.check_local_readable(state, local, field, callee);
+                } else if let Some(bt) = self.check_expr(state, callee) {
+                    state.release_borrow_target(bt);
+                }
+                let mut temp_borrows: SmallVec<[BorrowTarget; 4]> = SmallVec::new();
                 for arg in arguments.iter() {
-                    self.check_expr(state, arg.value);
+                    if let Some(bt) = self.check_expr(state, arg.value) {
+                        temp_borrows.push(bt);
+                    }
                 }
                 for env_arg in env_arguments.iter() {
-                    self.check_expr(state, env_arg);
+                    if let Some(bt) = self.check_expr(state, env_arg) {
+                        temp_borrows.push(bt);
+                    }
                 }
-                None
+                // Release temporary borrows created solely for call arguments once the call returns.
+                let returns_ptr = type_is_pointer(self.pt.fcu, self.body.ty(expr).core);
+                if returns_ptr {
+                    let propagated = temp_borrows.first().copied();
+                    for bt in temp_borrows.iter().skip(1) {
+                        state.release_borrow_target(*bt);
+                    }
+                    propagated
+                } else {
+                    for bt in temp_borrows {
+                        state.release_borrow_target(bt);
+                    }
+                    None
+                }
             }
 
             ExprView::CallSimple { callee, arguments } => {
-                self.check_expr(state, callee);
-                for arg in arguments.iter() {
-                    self.check_expr(state, arg);
+                // Calling a closure/fn value borrows the callee rather than consuming/moving it.
+                if let Some((local, field)) = self.resolve_root_local(callee) {
+                    self.check_local_readable(state, local, field, callee);
+                } else if let Some(bt) = self.check_expr(state, callee) {
+                    state.release_borrow_target(bt);
                 }
-                None
+                let mut temp_borrows: SmallVec<[BorrowTarget; 4]> = SmallVec::new();
+                for arg in arguments.iter() {
+                    if let Some(bt) = self.check_expr(state, arg) {
+                        temp_borrows.push(bt);
+                    }
+                }
+                let returns_ptr = type_is_pointer(self.pt.fcu, self.body.ty(expr).core);
+                if returns_ptr {
+                    let propagated = temp_borrows.first().copied();
+                    for bt in temp_borrows.iter().skip(1) {
+                        state.release_borrow_target(*bt);
+                    }
+                    propagated
+                } else {
+                    for bt in temp_borrows {
+                        state.release_borrow_target(bt);
+                    }
+                    None
+                }
             }
 
             ExprView::Intrinsic { inputs, .. } => {
                 for inp in inputs.iter() {
-                    self.check_expr(state, inp);
+                    if let Some(bt) = self.check_expr(state, inp) {
+                        state.release_borrow_target(bt);
+                    }
                 }
                 None
             }
@@ -845,9 +978,13 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 env_arguments,
                 ..
             } => {
-                self.check_expr(state, value);
+                if let Some(bt) = self.check_expr(state, value) {
+                    state.release_borrow_target(bt);
+                }
                 for e in env_arguments.iter() {
-                    self.check_expr(state, e);
+                    if let Some(bt) = self.check_expr(state, e) {
+                        state.release_borrow_target(bt);
+                    }
                 }
                 None
             }
@@ -857,9 +994,13 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 arguments,
                 ..
             } => {
-                self.check_expr(state, receiver);
+                if let Some(bt) = self.check_expr(state, receiver) {
+                    state.release_borrow_target(bt);
+                }
                 for arg in arguments.iter() {
-                    self.check_expr(state, arg.value);
+                    if let Some(bt) = self.check_expr(state, arg.value) {
+                        state.release_borrow_target(bt);
+                    }
                 }
                 None
             }
@@ -868,7 +1009,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             ExprView::OptionalPresent(inner) => self.check_expr(state, inner),
 
             ExprView::ErrorConvert { conversion, value } => {
-                self.check_expr(state, value);
+                if let Some(bt) = self.check_expr(state, value) {
+                    state.release_borrow_target(bt);
+                }
                 if conversion == ErrorConversion::Failure {
                     // Failure conversion unwinds current scope chain on error exit.
                     self.record_exit_cleanup_roots(state);
@@ -888,7 +1031,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
 
             ExprView::EffectRequest { arguments, .. } => {
                 for arg in arguments.iter() {
-                    self.check_expr(state, arg);
+                    if let Some(bt) = self.check_expr(state, arg) {
+                        state.release_borrow_target(bt);
+                    }
                 }
                 // Effect request may suspend or abort to handler: ensure live locals have drop roots.
                 self.record_exit_cleanup_roots(state);
@@ -998,6 +1143,17 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 None
             }
 
+            ExprView::BitIndex(left, right) | ExprView::TypeListIndex(left, right) => {
+                // Indexing borrows the container rather than moving it out!
+                if let Some((local, field)) = self.resolve_root_local(left) {
+                    self.check_local_readable(state, local, field, left);
+                } else {
+                    self.check_expr(state, left);
+                }
+                self.check_expr(state, right);
+                None
+            }
+
             ExprView::IntBinary { left, right, .. }
             | ExprView::FloatBinary { left, right, .. }
             | ExprView::ScalarEq(left, right)
@@ -1009,10 +1165,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             | ExprView::BitEq(left, right)
             | ExprView::And(left, right)
             | ExprView::Or(left, right)
-            | ExprView::BitIndex(left, right)
             | ExprView::BitConcat(left, right)
             | ExprView::TypeEqual(left, right)
-            | ExprView::TypeListIndex(left, right)
             | ExprView::ListConcat(left, right)
             | ExprView::TupleAppend {
                 tuple: left,
@@ -1526,6 +1680,23 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         move_expr: join_expr,
                     }
                 }
+                (
+                    InitState::PartialMoved {
+                        moved_fields,
+                        first_move,
+                    },
+                    InitState::Live,
+                )
+                | (
+                    InitState::Live,
+                    InitState::PartialMoved {
+                        moved_fields,
+                        first_move,
+                    },
+                ) => InitState::PartialMoved {
+                    moved_fields,
+                    first_move,
+                },
                 (InitState::PartialMoved { first_move, .. }, _)
                 | (_, InitState::PartialMoved { first_move, .. }) => InitState::MaybeMoved {
                     move_expr: first_move,
@@ -1682,12 +1853,34 @@ pub fn verify_affine_and_cleanup(
     let local_count = body.locals.len();
     let param_count = (body.header.param_count as usize).min(local_count);
 
+    // Collect rigid type parameters proven `Copy` either by:
+    // 1. Signature-level `requires T :- Copy` (or any trait with transitive `Copy` supertrait,
+    //    e.g., `T :- AtomicScalar` where `trait AtomicScalar :- Copy + Eq`), OR
+    // 2. Disjunctive type-equality preconditions `requires T == u8 or T == u16 ...`.
+    let mut proven_copy_rigids: SmallVec<[TermId; 4]> = SmallVec::new();
+    if let Some(sig) = provider.resolve_decl_sig(pt, body.header.decl) {
+        collect_copy_rigids_from_capabilities(
+            pt,
+            body.header.decl,
+            sig.capabilities,
+            &mut proven_copy_rigids,
+        );
+    }
+    let pre_range = body.contracts.preconditions;
+    let pre_start = pre_range.start as usize;
+    let pre_end = (pre_start + pre_range.len as usize).min(body.extra.len());
+    for &raw_pre in &body.extra[pre_start..pre_end] {
+        let pre = ExprId(raw_pre);
+        collect_copy_rigids_from_precondition(pt, body, pre, provider, &mut proven_copy_rigids);
+    }
+
     let mut local_is_copy = Vec::with_capacity(local_count);
     let mut local_needs_drop = Vec::with_capacity(local_count);
     for meta in body.locals {
         let ty = meta.ty.core;
-        local_is_copy.push(provider.is_copy_type(pt, ty));
-        local_needs_drop.push(provider.needs_drop_type(pt, ty));
+        let is_cp = is_copy_with_proven_rigids(pt, ty, provider, &proven_copy_rigids, 0);
+        local_is_copy.push(is_cp);
+        local_needs_drop.push(!is_cp && provider.needs_drop_type(pt, ty));
     }
 
     let mut param_dispositions = Vec::with_capacity(param_count);
@@ -1704,13 +1897,20 @@ pub fn verify_affine_and_cleanup(
     }
 
     let mut state = FlowState::new(local_count);
-    // Parameters and runtime env params start Live in the outermost function scope.
+    // Parameters, runtime env params, and enclosing deriver/environment config params start Live
+    // in the outermost function scope.
     let init_params = (param_count + body.header.env_param_count as usize).min(local_count);
-    for i in 0..init_params {
-        let l = LocalIdx::new(i as u32);
-        state.declare_in_scope(l);
-        state.locals[i].state = InitState::Live;
-        state.locals[i].init_expr = Some(body.root);
+    for i in 0..local_count {
+        if i < init_params
+            || body.locals[i]
+                .flags
+                .intersects(body_ir::LocalFlags::PARAM | body_ir::LocalFlags::ENV_PARAM)
+        {
+            let l = LocalIdx::new(i as u32);
+            state.declare_in_scope(l);
+            state.locals[i].state = InitState::Live;
+            state.locals[i].init_expr = Some(body.root);
+        }
     }
 
     let mut checker = AffineChecker {
@@ -1722,6 +1922,7 @@ pub fn verify_affine_and_cleanup(
         oracle,
         local_is_copy,
         local_needs_drop,
+        proven_copy_rigids,
         param_dispositions,
         cleanup_sites: Vec::new(),
         drop_glue_roots: Vec::new(),
@@ -1811,4 +2012,232 @@ pub fn verify_affine_and_cleanup(
     }
 
     out
+}
+
+fn pattern_consumes_scrutinee(body: BodyIrRef<'_>, pat: PatId) -> bool {
+    if pat.is_none() || pat.index() >= body.patterns.len() {
+        return false;
+    }
+    match body.pat_view(pat) {
+        PatView::Binding { .. } => true,
+        PatView::Observe { .. } => false,
+        PatView::Variant { fields, .. }
+        | PatView::Record { fields, .. }
+        | PatView::Tuple(fields)
+        | PatView::TypeTuple(fields)
+        | PatView::NominalType { fields, .. }
+        | PatView::NormalForm {
+            arguments: fields, ..
+        }
+        | PatView::Or(fields) => fields.iter().any(|f| pattern_consumes_scrutinee(body, f)),
+        PatView::AnonRecord(fields) => fields
+            .iter()
+            .any(|(_, p)| pattern_consumes_scrutinee(body, p)),
+        PatView::OptionalPresent(inner)
+        | PatView::ErrorResult { inner, .. }
+        | PatView::Guard { pattern: inner, .. }
+        | PatView::Remap { pattern: inner, .. } => pattern_consumes_scrutinee(body, inner),
+        PatView::Then { first, next, .. } => {
+            pattern_consumes_scrutinee(body, first) || pattern_consumes_scrutinee(body, next)
+        }
+        _ => false,
+    }
+}
+
+fn trait_implies_copy(fcu: &fcu::Fcu, trait_id: fcu::DeclId, depth: u32) -> bool {
+    if depth > 12 {
+        return false;
+    }
+    if fcu.protocols.copy_trait == Some(trait_id) {
+        return true;
+    }
+    if let Some(meta) = fcu.decls.meta(trait_id) {
+        if fcu.pool.sym_str(meta.name) == "Copy" {
+            return true;
+        }
+    }
+    if let Some(hdr) = fcu.decls.traits.get(trait_id.0) {
+        let words = fcu.pool.extra_slice(hdr.super_capabilities);
+        let mut i = 0;
+        while i < words.len() {
+            match words[i] {
+                1 if i + 1 < words.len() => i += 2,
+                2 if i + 3 < words.len() => {
+                    let sup_trait = fcu::DeclId(words[i + 2]);
+                    let arg_len = words[i + 3] as usize;
+                    if trait_implies_copy(fcu, sup_trait, depth + 1) {
+                        return true;
+                    }
+                    i += 4 + arg_len;
+                }
+                3 | 4 | 5 if i + 2 < words.len() => i += 3,
+                _ => break,
+            }
+        }
+    }
+    false
+}
+
+fn collect_copy_rigids_from_capabilities(
+    pt: &mut PerThread<'_>,
+    owner_decl: fcu::DeclId,
+    caps: fcu::ExtraSlice,
+    out: &mut SmallVec<[TermId; 4]>,
+) {
+    if caps.is_empty() {
+        return;
+    }
+    let words: Vec<u32> = pt.fcu.pool.extra_slice(caps).to_vec();
+    let mut i = 0;
+    while i < words.len() {
+        match words[i] {
+            1 if i + 1 < words.len() => i += 2,
+            2 if i + 3 < words.len() => {
+                let subject = TermId(words[i + 1]);
+                let trait_id = fcu::DeclId(words[i + 2]);
+                let arg_len = words[i + 3] as usize;
+                if trait_implies_copy(pt.fcu, trait_id, 0) {
+                    if let semantic_pool::TermData::Bound { index, sort, .. } =
+                        pt.fcu.pool.view(subject)
+                    {
+                        let rigid = pt.fcu.pool.intern_term(
+                            pt.tid,
+                            &semantic_pool::TermKey::Rigid {
+                                decl: fcu::DeclId(
+                                    owner_decl.0.wrapping_mul(1024).wrapping_add(index + 1),
+                                ),
+                                sort,
+                            },
+                        );
+                        if !out.contains(&rigid) {
+                            out.push(rigid);
+                        }
+                    } else if matches!(
+                        pt.fcu.pool.view(subject),
+                        semantic_pool::TermData::Rigid { .. }
+                    ) && !out.contains(&subject)
+                    {
+                        out.push(subject);
+                    }
+                }
+                i += 4 + arg_len;
+            }
+            3 | 4 | 5 if i + 2 < words.len() => i += 3,
+            _ => break,
+        }
+    }
+}
+
+fn is_copy_with_proven_rigids(
+    pt: &mut PerThread<'_>,
+    ty: TermId,
+    provider: &dyn VerifyBodyProvider,
+    proven: &[TermId],
+    depth: u32,
+) -> bool {
+    if depth > 12 {
+        return false;
+    }
+    if proven.contains(&ty) || provider.is_copy_type(pt, ty) {
+        return true;
+    }
+    match pt.fcu.pool.view(ty) {
+        semantic_pool::TermData::Rigid {
+            sort: semantic_pool::Sort::ComptimeValue,
+            ..
+        }
+        | semantic_pool::TermData::Bound {
+            sort: semantic_pool::Sort::ComptimeValue,
+            ..
+        } => true,
+        semantic_pool::TermData::Optional(inner) => {
+            is_copy_with_proven_rigids(pt, inner, provider, proven, depth + 1)
+        }
+        semantic_pool::TermData::Tuple(elems) => elems
+            .iter()
+            .all(|&e| is_copy_with_proven_rigids(pt, e, provider, proven, depth + 1)),
+        semantic_pool::TermData::NormalForm { args, .. } => {
+            !args.is_empty()
+                && args
+                    .iter()
+                    .all(|&a| is_copy_with_proven_rigids(pt, a, provider, proven, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn collect_copy_rigids_from_precondition(
+    pt: &mut PerThread<'_>,
+    body: BodyIrRef<'_>,
+    expr: ExprId,
+    provider: &dyn VerifyBodyProvider,
+    out: &mut SmallVec<[TermId; 4]>,
+) {
+    // Flatten `a or b or c` disjunctions; if EVERY disjunct is `Rigid(R) == CopyTy` for the
+    // SAME rigid `R`, then `R` is guaranteed `Copy` along every valid execution path!
+    let mut disjuncts: SmallVec<[ExprId; 8]> = SmallVec::new();
+    let mut stack: SmallVec<[ExprId; 8]> = SmallVec::new();
+    stack.push(expr);
+    while let Some(cur) = stack.pop() {
+        if cur.is_none() || cur.index() >= body.node_count() {
+            continue;
+        }
+        match body.expr_view(cur) {
+            ExprView::Or(l, r) => {
+                stack.push(r);
+                stack.push(l);
+            }
+            ExprView::And(l, r) => {
+                collect_copy_rigids_from_precondition(pt, body, l, provider, out);
+                collect_copy_rigids_from_precondition(pt, body, r, provider, out);
+                return;
+            }
+            _ => disjuncts.push(cur),
+        }
+    }
+    if disjuncts.is_empty() {
+        return;
+    }
+    let mut target_rigid: Option<TermId> = None;
+    for d in disjuncts {
+        let pair = match body.expr_view(d) {
+            ExprView::TypeEqual(l, r) | ExprView::ScalarEq(l, r) | ExprView::TemplateEq(l, r) => {
+                Some((l, r))
+            }
+            ExprView::IntBinary {
+                op: body_ir::IntegerOp::Equal,
+                left,
+                right,
+            } => Some((left, right)),
+            _ => None,
+        };
+        let Some((l, r)) = pair else {
+            return;
+        };
+        let (lt, rt) = match (body.expr_view(l), body.expr_view(r)) {
+            (ExprView::TypeValue(a), ExprView::TypeValue(b)) => (a.core, b.core),
+            _ => return,
+        };
+        let (rigid, concrete) =
+            if matches!(pt.fcu.pool.view(lt), semantic_pool::TermData::Rigid { .. }) {
+                (lt, rt)
+            } else if matches!(pt.fcu.pool.view(rt), semantic_pool::TermData::Rigid { .. }) {
+                (rt, lt)
+            } else {
+                return;
+            };
+        if !provider.is_copy_type(pt, concrete) {
+            return;
+        }
+        match target_rigid {
+            None => target_rigid = Some(rigid),
+            Some(prev) if prev == rigid => {}
+            Some(_) => return,
+        }
+    }
+    if let Some(r) = target_rigid {
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
 }

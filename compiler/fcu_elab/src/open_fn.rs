@@ -11,11 +11,12 @@
 
 use std::sync::Arc;
 
-use body_ir::{ContractBoundary, FunctionPhase, SafetyLevel};
+use body_ir::{BodyFlags, ContractBoundary, FunctionPhase, SafetyLevel};
 use fcu::{
-    AnalUnit, BodyIrHandle, DeclId, ElabError, ElabResult, Fcu, GlobalRuntimeOrigin,
+    AnalUnit, BodyIrHandle, DeclFlags, DeclId, ElabError, ElabResult, Fcu, GlobalRuntimeOrigin,
     OpenInstanceId, OptSymId, PerThread, RuntimeEnvId, Sort, TermId, ThreadId, TypeRef,
 };
+use fcu_tyres::decode_param_decls;
 use semantic_pool::{
     CanonicalizedOpenInstance, OpenInstanceCanonicalizer, RuntimeAtom, TermData, TermKey,
     subst_term,
@@ -200,10 +201,13 @@ pub fn elaborate_open_instance(
 
     let (fn_sig, body_id) = match &item.kind {
         OwnedItemKind::Fn(sig, b) | OwnedItemKind::Case(sig, b) => (sig, *b),
+        OwnedItemKind::FnDeclaration(_) => return Ok(BodyIrHandle::NONE.0),
         _ => return Err(ElabError::MissingData(unit)),
     };
 
-    let phase = if fn_sig.modifiers.is_comptime {
+    let phase = if fn_sig.modifiers.is_normal_form_head {
+        FunctionPhase::NormalForm
+    } else if fn_sig.modifiers.is_comptime {
         FunctionPhase::Comptime
     } else {
         FunctionPhase::Runtime
@@ -217,6 +221,9 @@ pub fn elaborate_open_instance(
     } else {
         SafetyLevel::Safe
     };
+
+    let sig_data = *pt.ensure_decl_sig(owner, exec)?;
+    let type_param_decls = decode_param_decls(&pt.fcu.pool, sig_data.type_params);
 
     let decl_inputs = pt.fcu.pool.term_slice(key.decl_inputs);
     let hole_domains = pt.fcu.pool.term_slice(key.hole_domains);
@@ -236,17 +243,104 @@ pub fn elaborate_open_instance(
         UnitElab::to_range(item.span),
     );
 
-    // Bind clause parameters from the canonicalized `decl_inputs`.
-    for (idx, cp) in fn_sig.clause_params.iter().enumerate() {
+    if fn_sig.modifiers.is_pure {
+        elab.body.header.flags |= BodyFlags::PURE;
+    }
+    if fn_sig.modifiers.is_inline {
+        elab.body.header.flags |= BodyFlags::INLINE | BodyFlags::TRANSPARENT_BODY;
+    }
+    if meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_TRANSPARENT)) {
+        elab.body.header.flags |= BodyFlags::TRANSPARENT_BODY;
+    }
+
+    // Collect parent `impl` / `trait` / `derive fn` clause parameters first (matching
+    // `elaborate_decl_sig` order: `[parent_clauses..., fn_clauses...]`), then bind from `decl_inputs`.
+    let parent_item = meta
+        .and_then(|m| m.parent.get())
+        .and_then(|p| file.decl_to_item.get(&p))
+        .map(|&pidx| &file.items[pidx as usize]);
+    let parent_clauses: &[crate::hir_repr::OwnedClauseParam] = parent_item
+        .map(|pi| match &pi.kind {
+            OwnedItemKind::Impl(imp) => imp.clause_params.as_slice(),
+            OwnedItemKind::Trait(tr) => tr.clause_params.as_slice(),
+            OwnedItemKind::Deriver { clause_params, .. } => clause_params.as_slice(),
+            _ => &[],
+        })
+        .unwrap_or(&[]);
+
+    for (idx, cp) in parent_clauses
+        .iter()
+        .chain(fn_sig.clause_params.iter())
+        .enumerate()
+    {
+        let pd = type_param_decls
+            .get(idx)
+            .copied()
+            .unwrap_or(fcu_tyres::ParamDecl::ty());
         let bound_term = decl_inputs.get(idx).copied().unwrap_or(TermId::ANY_TYPE);
         let sym = elab.intern_sym(&cp.name);
         elab.clause_scope
-            .push((sym, cp.def_id, bound_term, TermId::TYPE));
+            .push((sym, cp.def_id, bound_term, pd.domain));
     }
 
     // Extract canonical signature parameter/return types from `key.signature` (already Hole-canonical!).
+    // Inside the opened `Function` binder, clause parameters sit at de Bruijn `depth = 1`.
     let (sig_params, sig_ret) = extract_fn_sig_parts(elab.pool(), key.signature);
-    elab.expected_return_ty = Some(TypeRef::from_closed(sig_ret));
+    let mut inst_ret = if decl_inputs.is_empty() {
+        sig_ret
+    } else {
+        subst_term(elab.pool(), elab.tid(), sig_ret, 1, &decl_inputs)
+    };
+    inst_ret = crate::sigs::normalize_deferred_error_result(exec, elab.pt, inst_ret);
+    elab.expected_return_ty = Some(TypeRef::from_closed(inst_ret));
+
+    // Seed `elab.ptc` with signature-level `requires T == U` / `T != U` type equalities.
+    if !sig_data.capabilities.is_empty() {
+        let caps = fcu_tyres::decode_clauses(elab.pool(), sig_data.capabilities);
+        for cap in caps {
+            match cap {
+                fcu_tyres::ClauseItem::TypeEq {
+                    left: lhs,
+                    right: rhs,
+                } => {
+                    let l = if decl_inputs.is_empty() {
+                        lhs
+                    } else {
+                        subst_term(elab.pool(), elab.tid(), lhs, 0, &decl_inputs)
+                    };
+                    let r = if decl_inputs.is_empty() {
+                        rhs
+                    } else {
+                        subst_term(elab.pool(), elab.tid(), rhs, 0, &decl_inputs)
+                    };
+                    elab.ptc.assume(fcu_ptc::Formula::type_eq(
+                        TypeRef::from_closed(l),
+                        TypeRef::from_closed(r),
+                    ));
+                }
+                fcu_tyres::ClauseItem::TypeNeq {
+                    left: lhs,
+                    right: rhs,
+                } => {
+                    let l = if decl_inputs.is_empty() {
+                        lhs
+                    } else {
+                        subst_term(elab.pool(), elab.tid(), lhs, 0, &decl_inputs)
+                    };
+                    let r = if decl_inputs.is_empty() {
+                        rhs
+                    } else {
+                        subst_term(elab.pool(), elab.tid(), rhs, 0, &decl_inputs)
+                    };
+                    elab.ptc.assume(fcu_ptc::Formula::type_neq(
+                        TypeRef::from_closed(l),
+                        TypeRef::from_closed(r),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
 
     // Allocate explicit function parameters first (matching BodyIr convention `[0..param_count)`).
     if !body_id.is_none() {
@@ -256,7 +350,7 @@ pub fn elaborate_open_instance(
             let pty_subst = if decl_inputs.is_empty() {
                 pty
             } else {
-                subst_term(elab.pool(), elab.tid(), pty, 0, &decl_inputs)
+                subst_term(elab.pool(), elab.tid(), pty, 1, &decl_inputs)
             };
             let name_sym = elab.intern_sym(&bp.name);
             let _ = elab.alloc_param(
@@ -285,6 +379,40 @@ pub fn elaborate_open_instance(
             OptSymId::some(name_sym),
             atom,
         );
+    }
+
+    // Bind enclosing parameterized `derive fn` configuration parameters (e.g. `.max_depth`,
+    // `.deny_unknown_fields`, `.wrap_key`) as read-only comptime locals!
+    if let Some(pi) = parent_item {
+        if let OwnedItemKind::Deriver { params, .. } = &pi.kind {
+            let mut scope = crate::sigs::TypeEvalScope::new();
+            for &(csym, cdid, term, dom) in &elab.clause_scope {
+                let cname = elab.pool().sym_str(csym).to_string();
+                let sort = elab.pool().sort(term);
+                scope.params.push((cname, cdid, term, dom, sort));
+            }
+            for dp in params {
+                let dty_expr = match &dp.ty.kind {
+                    crate::hir_repr::OwnedTyParamKind::Positional(e)
+                    | crate::hir_repr::OwnedTyParamKind::PositionalDependencyCatched(_, e)
+                    | crate::hir_repr::OwnedTyParamKind::Optional(_, e, _)
+                    | crate::hir_repr::OwnedTyParamKind::Variadic(_, e) => Some(*e),
+                    _ => None,
+                };
+                let dty = dty_expr
+                    .and_then(|e| crate::sigs::eval_type_expr(exec, elab.pt, &file, e, &scope).ok())
+                    .unwrap_or(TermId::ANY_TYPE);
+                let name_sym = elab.intern_sym(&dp.name);
+                let _ = elab.alloc_local(
+                    TypeRef::from_closed(dty),
+                    crate::locals::LocalSlotFlags::IMMUTABLE
+                        | crate::locals::LocalSlotFlags::COMPTIME
+                        | crate::locals::LocalSlotFlags::ENV_PARAM,
+                    dp.local_id,
+                    OptSymId::some(name_sym),
+                );
+            }
+        }
     }
 
     // Elaborate the body directly into flat SoA `BodyIr`!

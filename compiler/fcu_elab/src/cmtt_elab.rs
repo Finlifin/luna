@@ -33,6 +33,7 @@ pub fn elaborate_code_quote(
     file: &OwnedFileHir,
     quoted_expr: OwnedExprId,
     subs: &[OwnedCodeSub],
+    expected: Option<TypeRef>,
     span: SourceSpan,
 ) -> ElabResult<(ExprId, TypeRef)> {
     elab.body.header.flags |= BodyFlags::HAS_QUOTES;
@@ -56,6 +57,8 @@ pub fn elaborate_code_quote(
         frag_span,
     );
 
+    let mut frag_locals = crate::locals::LocalTable::new();
+
     // Seed fragment ports from explicit substitutions.
     for sub in subs {
         let (val_expr, val_ty) = elaborate_expr(exec, elab, file, sub.binding, None)?;
@@ -73,6 +76,13 @@ pub fn elaborate_code_quote(
             frag_span,
         );
         let frag_local = frag_builder.push_param(val_ty, OptSymId::some(port_sym), false);
+        let tbl_idx = frag_locals.push_slot(crate::locals::LocalSlot::new(
+            val_ty,
+            LocalSlotFlags::PARAM | LocalSlotFlags::IMMUTABLE,
+            crate::locals::NO_HIR_LOCAL,
+            OptSymId::some(port_sym),
+        ));
+        debug_assert_eq!(frag_local, tbl_idx);
         port_bindings.push(PortBinding {
             port: port_sym,
             local: caller_local,
@@ -89,13 +99,66 @@ pub fn elaborate_code_quote(
         code_ctx_pairs.push((port_sym, val_ty.core));
     }
 
-    // Swap `elab.body` temporarily with `frag_builder` to elaborate the quoted runtime body
-    // with zero global state mutation!
+    // Seed contextual quote binders from expected `CodeExpr { context, .. }` (`< src: *Self |- Any >`)
+    // that are not already supplied by explicit `subs`, so `'( ... src ... )` resolves them!
+    if let Some(exp) = expected {
+        if let semantic_pool::TermData::CodeExpr { context, .. } = elab.pool().view(exp.core) {
+            let ctx_vec: SmallVec<[(fcu::SymId, TermId); 4]> = context.into_iter().collect();
+            for (sym, ty) in ctx_vec {
+                if !code_ctx_pairs.iter().any(|&(s, _)| s == sym) {
+                    let tr = TypeRef::from_closed(ty);
+                    let frag_local = frag_builder.push_param(tr, OptSymId::some(sym), false);
+                    let tbl_idx = frag_locals.push_slot(crate::locals::LocalSlot::new(
+                        tr,
+                        LocalSlotFlags::PARAM | LocalSlotFlags::IMMUTABLE,
+                        crate::locals::NO_HIR_LOCAL,
+                        OptSymId::some(sym),
+                    ));
+                    debug_assert_eq!(frag_local, tbl_idx);
+                    ctx_entries.push(FragmentContextEntry {
+                        local: frag_local,
+                        ty: tr,
+                    });
+                    code_ctx_pairs.push((sym, ty));
+                }
+            }
+        }
+    }
+
+    // Mirror outer comptime locals (e.g. `prev`, `sym`, `fty`, `final_acc`) into `frag_builder` /
+    // `frag_locals` (without shadowing explicit quote context ports) so `~[src = src]<prev>` inside
+    // the quote resolves both outer splice handles and inner quote context ports cleanly!
+    for slot in &elab.locals.slots {
+        let shadowed = slot
+            .name
+            .get()
+            .is_some_and(|s| code_ctx_pairs.iter().any(|&(ps, _)| ps == s));
+        if shadowed {
+            continue;
+        }
+        let body_idx = frag_builder.push_local(body_ir::LocalMeta::new(
+            slot.ty,
+            slot.name,
+            body_ir::LocalFlags::empty(),
+            0,
+        ));
+        let tbl_idx = frag_locals.push_slot(crate::locals::LocalSlot::new(
+            slot.ty,
+            slot.flags,
+            slot.hir_local,
+            slot.name,
+        ));
+        debug_assert_eq!(body_idx, tbl_idx);
+    }
+
+    // Swap `elab.body` and `elab.locals` temporarily with the synchronized fragment builder & table!
     let prev_modal = elab.modal;
     elab.modal.remove(crate::undo::UnitModalFlags::IN_COMPTIME);
     elab.modal.insert(crate::undo::UnitModalFlags::IN_QUOTE);
     std::mem::swap(&mut elab.body, &mut frag_builder);
+    std::mem::swap(&mut elab.locals, &mut frag_locals);
     let quoted_res = elaborate_expr(exec, elab, file, quoted_expr, None);
+    std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.body, &mut frag_builder);
     elab.modal = prev_modal;
 

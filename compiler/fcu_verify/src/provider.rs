@@ -115,6 +115,8 @@ impl CalleeContractView {
             .unwrap_or(SafetyLevel::Safe);
         let is_pure = meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_PURE))
             || sig.is_some_and(|s| s.attrs.contains(fcu::DeclAttrBits::PURE_COMPTIME));
+        let is_comptime = meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_COMPTIME))
+            || sig.is_some_and(|s| is_comptime_fn_signature(fcu, s.sig));
         let is_unsafe = safety_level == SafetyLevel::Unsafe
             || meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_UNSAFE));
 
@@ -130,7 +132,9 @@ impl CalleeContractView {
                 )
             });
 
-        let is_pure = is_pure || sig_is_pure;
+        // A `comptime fn` executes strictly inside the deterministic comptime VM and cannot
+        // perform runtime `system()` I/O or mutate runtime global statics.
+        let is_pure = is_pure || sig_is_pure || is_comptime;
         let is_unsafe = is_unsafe || sig_is_unsafe;
         let has_explicit_outcomes = contract.is_some_and(|c| !c.outcomes.is_empty());
 
@@ -594,7 +598,27 @@ fn default_is_copy_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
         | TermData::PureFunction(_)
         | TermData::UnsafeFunction(_)
         | TermData::ComptimeFunction(_)
-        | TermData::DomainMarker(_) => true,
+        | TermData::DomainMarker(_)
+        | TermData::ValUnit
+        | TermData::ValBool(_)
+        | TermData::ValChar(_)
+        | TermData::ValFloat16(_)
+        | TermData::ValBFloat16(_)
+        | TermData::ValFloat32(_)
+        | TermData::ValFloat64(_)
+        | TermData::ValInt(_)
+        | TermData::ValDecimal(_)
+        | TermData::ValBitVec(_)
+        | TermData::ValString(_)
+        | TermData::ValSymbol(_)
+        | TermData::Rigid {
+            sort: semantic_pool::Sort::ComptimeValue,
+            ..
+        }
+        | TermData::Bound {
+            sort: semantic_pool::Sort::ComptimeValue,
+            ..
+        } => true,
         TermData::Optional(inner) => default_is_copy_rec(fcu, inner, depth + 1),
         TermData::Tuple(elems) => elems
             .iter()
@@ -618,6 +642,16 @@ fn default_is_copy_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
                 }
             }
             false
+        }
+        TermData::NormalForm { args, .. } => {
+            if args.len() == 1 {
+                if let TermData::ValTuple(elems) = fcu.pool.view(args[0]) {
+                    return elems
+                        .iter()
+                        .all(|&e| default_is_copy_rec(fcu, e, depth + 1));
+                }
+            }
+            !args.is_empty() && args.iter().all(|&e| default_is_copy_rec(fcu, e, depth + 1))
         }
         _ => false,
     }
@@ -731,6 +765,17 @@ fn type_contains_str_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
 ///
 /// Enforces `AGENTS.md` §5: error row (`ErrorResult`) and algebraic effect row (`Computation`)
 /// are extracted and kept strictly separate!
+pub fn is_comptime_fn_signature(fcu: &Fcu, mut sig: TermId) -> bool {
+    for _ in 0..8 {
+        match fcu.pool.view(sig) {
+            TermData::ComptimeFunction(_) | TermData::NormalFormFunction { .. } => return true,
+            TermData::PureFunction(inner) | TermData::UnsafeFunction(inner) => sig = inner,
+            _ => return false,
+        }
+    }
+    false
+}
+
 pub fn inspect_fn_signature(
     fcu: &Fcu,
     mut sig: TermId,

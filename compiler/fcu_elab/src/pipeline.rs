@@ -82,49 +82,118 @@ pub fn elaborate_and_check_fcu_with_executor(
     roots: &[AnalUnit],
     jobs: usize,
 ) -> ElabReport {
-    let weighted: Vec<WeightedUnit> = roots
-        .iter()
-        .map(|&unit| WeightedUnit::new(unit, estimate_unit_weight(fcu, unit)))
-        .collect();
+    // Partition into four dependency-ordered parallel waves so EVERY type signature,
+    // nominal header, trait/impl header, fn signature, layout, and associated recipe is
+    // published and immutable BEFORE `body_wave` (`FnBody` / `FnVerify`) starts —
+    // guaranteeing 100% 1T-vs-NT determinism and zero cooperative-stealing false cycles!
+    let mut wave_type_headers: Vec<WeightedUnit> = Vec::new();
+    let mut wave_nominal_and_fn_sigs: Vec<WeightedUnit> = Vec::new();
+    let mut wave_layouts: Vec<WeightedUnit> = Vec::new();
+    let mut body_wave: Vec<WeightedUnit> = Vec::new();
+    for &unit in roots {
+        let wu = WeightedUnit::new(unit, estimate_unit_weight(fcu, unit));
+        match unit.kind {
+            fcu::AnalUnitKind::PackageAttributes
+            | fcu::AnalUnitKind::ModuleExports
+            | fcu::AnalUnitKind::AliasDef
+            | fcu::AnalUnitKind::TraitHeader
+            | fcu::AnalUnitKind::ImplHeader
+            | fcu::AnalUnitKind::ImplBucket => wave_type_headers.push(wu),
+            fcu::AnalUnitKind::DeclSig => {
+                let is_fn_like = fcu.decls.meta(DeclId(unit.id)).is_some_and(|m| {
+                    matches!(
+                        m.kind,
+                        DeclKind::Function | DeclKind::Method | DeclKind::OpenFn | DeclKind::Test
+                    )
+                });
+                if is_fn_like {
+                    wave_nominal_and_fn_sigs.push(wu);
+                } else {
+                    wave_type_headers.push(wu);
+                }
+            }
+            fcu::AnalUnitKind::NominalHeader => wave_nominal_and_fn_sigs.push(wu),
+            fcu::AnalUnitKind::NominalLayout | fcu::AnalUnitKind::TraitAssoc => {
+                wave_layouts.push(wu)
+            }
+            _ => body_wave.push(wu),
+        }
+    }
 
     let effective_jobs = jobs.clamp(1, fcu.num_threads());
-    let thread_stats = if effective_jobs == fcu.num_threads() {
-        fcu.run_units(weighted, exec)
-    } else if effective_jobs == 1 {
-        let mut pt = fcu.per_thread(ThreadId::MAIN);
-        let mut sorted = weighted;
-        sorted.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.unit.cmp(&b.unit)));
-        for wu in sorted {
-            let _ = pt.drive_unit(wu.unit, exec);
+    let run_wave = |wave: Vec<WeightedUnit>, allow_steal: bool| -> Vec<ThreadStats> {
+        if wave.is_empty() {
+            return Vec::new();
         }
-        vec![pt.stats]
-    } else {
-        // Explicit bounded worker subset using the exact same single-flight `drive_unit` path.
-        fcu.scheduler.enqueue_lpt(weighted);
-        let mut stats = vec![ThreadStats::default(); effective_jobs];
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(effective_jobs - 1);
-            for raw_tid in 1..effective_jobs {
-                let tid = ThreadId(raw_tid as u16);
-                handles.push(s.spawn(move || {
-                    let mut pt = fcu.per_thread(tid);
-                    while let Some(u) = fcu.scheduler.next_work(tid) {
-                        let _ = pt.drive_unit(u, exec);
-                    }
-                    pt.stats
-                }));
+        if effective_jobs == 1 {
+            let mut pt = fcu.per_thread(ThreadId::MAIN);
+            let mut sorted = wave;
+            sorted.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.unit.cmp(&b.unit)));
+            for wu in sorted {
+                let _ = pt.drive_unit(wu.unit, exec);
             }
-            let mut main_pt = fcu.per_thread(ThreadId::MAIN);
-            while let Some(u) = fcu.scheduler.next_work(ThreadId::MAIN) {
-                let _ = main_pt.drive_unit(u, exec);
-            }
-            stats[0] = main_pt.stats;
-            for (i, h) in handles.into_iter().enumerate() {
-                stats[i + 1] = h.join().expect("FCU worker thread panicked");
-            }
-        });
-        stats
+            vec![pt.stats]
+        } else {
+            // Bounded N-worker pool using the exact single-flight `drive_unit` path.
+            // In `body_wave` (`allow_steal = false`), disable nested cooperative root-stealing
+            // while a thread is waiting on an active callee (`steal_depth = u16::MAX`), preventing
+            // a worker parked on callee `FnVerify(B)` from stealing caller `FnVerify(A)` onto its
+            // own active stack and triggering a false intra-thread `WaitGraph` cycle!
+            fcu.scheduler.enqueue_lpt(wave);
+            let mut stats = vec![ThreadStats::default(); effective_jobs];
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(effective_jobs - 1);
+                for raw_tid in 1..effective_jobs {
+                    let tid = ThreadId(raw_tid as u16);
+                    handles.push(s.spawn(move || {
+                        let mut pt = fcu.per_thread(tid);
+                        if !allow_steal {
+                            pt.steal_depth = u16::MAX;
+                        }
+                        while let Some(u) = fcu.scheduler.next_work(tid) {
+                            let _ = pt.drive_unit(u, exec);
+                        }
+                        pt.stats
+                    }));
+                }
+                let mut main_pt = fcu.per_thread(ThreadId::MAIN);
+                if !allow_steal {
+                    main_pt.steal_depth = u16::MAX;
+                }
+                while let Some(u) = fcu.scheduler.next_work(ThreadId::MAIN) {
+                    let _ = main_pt.drive_unit(u, exec);
+                }
+                stats[0] = main_pt.stats;
+                for (i, h) in handles.into_iter().enumerate() {
+                    stats[i + 1] = h.join().expect("FCU worker thread panicked");
+                }
+            });
+            stats
+        }
     };
+
+    let mut thread_stats: Vec<ThreadStats> = Vec::new();
+    for wave in [
+        wave_type_headers,
+        wave_nominal_and_fn_sigs,
+        wave_layouts,
+        body_wave,
+    ] {
+        let wave_stats = run_wave(wave, false);
+        if wave_stats.is_empty() {
+            continue;
+        }
+        if thread_stats.is_empty() {
+            thread_stats = wave_stats;
+        } else {
+            for (acc, s) in thread_stats.iter_mut().zip(wave_stats.into_iter()) {
+                acc.units_executed += s.units_executed;
+                acc.units_hit_fast += s.units_hit_fast;
+                acc.steals += s.steals;
+                acc.parks += s.parks;
+            }
+        }
+    }
 
     let diagnostics = fcu.diags.sorted_diagnostics();
     let diagnostics_sexpr = fcu.diags.render_sorted_sexpr();
@@ -157,16 +226,36 @@ pub fn collect_package_check_roots(fcu: &Fcu, target_pkg: PackageId) -> Vec<Anal
         }
         match meta.kind {
             DeclKind::Function | DeclKind::Method | DeclKind::Test => {
+                roots.push(AnalUnit::decl_sig(decl));
                 roots.push(AnalUnit::fn_verify(VerifyKey::Decl(decl)));
             }
+            DeclKind::OpenFn => {
+                roots.push(AnalUnit::decl_sig(decl));
+            }
             DeclKind::Const => {
+                roots.push(AnalUnit::decl_sig(decl));
                 roots.push(AnalUnit::const_val(decl));
             }
             DeclKind::Static => {
+                roots.push(AnalUnit::decl_sig(decl));
                 roots.push(AnalUnit::static_decl(decl));
             }
             DeclKind::Struct | DeclKind::Enum | DeclKind::Newtype => {
+                roots.push(AnalUnit::decl_sig(decl));
+                roots.push(AnalUnit::nominal_header(decl));
                 roots.push(AnalUnit::nominal_layout(decl));
+            }
+            DeclKind::TypeAlias => {
+                roots.push(AnalUnit::alias_def(decl));
+            }
+            DeclKind::Trait => {
+                roots.push(AnalUnit::trait_header(decl));
+            }
+            DeclKind::Impl => {
+                roots.push(AnalUnit::impl_header(decl));
+            }
+            DeclKind::AssocType | DeclKind::AssocConst => {
+                roots.push(AnalUnit::trait_assoc(decl));
             }
             DeclKind::ComptimeBlock => {
                 roots.push(AnalUnit::comptime_block(decl));

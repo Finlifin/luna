@@ -1,0 +1,3007 @@
+//! Full-fidelity `.flimg` (`FLIM` v1) package exporter and zero-copy upstream mounter for [`Fcu`].
+//!
+//! Bridges `Fcu` <-> `fcu::FlimgBuilder` / `fcu::MappedFlimg`:
+//! - Exports a compiled upstream package's `DeclTable`, `ImportTable`, `TermSection`
+//!   (all semantic `TermData` variants), `ExportSwissTable`, `FnSummarySection`,
+//!   `DepGraphCsrSection`, `ColdMetaSection`, and the verified `PKG_SEMANTIC_META_BLOB_KEY`
+//!   semantic metadata blob (`DeclMeta.parent`, full `DeclSigData` extras, `AliasDefData`,
+//!   `NominalHeaderData`, `NominalLayoutData`, `TraitHeaderData`, `ImplHeaderData`,
+//!   `AssociatedRecipeData`, `StaticData`, `OpenDefData`) with zero `nir::Package`.
+//! - Mounts an immutable `.flimg` directly into `Fcu` via `MappedFlimg::open_and_bind_with_base`
+//!   (O(1) header + import bind, zero HIR allocation!), restoring every semantic table,
+//!   `FrozenImplIndex`, `FrozenInherentIndex`, `Protocols`, `ModuleTree` exports, and
+//!   `resolve::DefId -> DeclId` bindings for downstream leaf packages.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use comptime_vm::{
+    SynthFieldSpec, SynthVariantSpec, decode_nominal_fields, decode_nominal_variants,
+    encode_synth_fields, encode_synth_variants,
+};
+use fcu::{
+    AliasDefData, AssociatedRecipeData, BodyIrHandle, ConstValData, ContractBoundary,
+    DISK_IMPORT_BIT, DeclAttrBits, DeclEntryPod, DeclFlags, DeclId, DeclKind, DeclMeta,
+    DeclSigData, Dependee, ExtraSlice, Fcu, FileHir, FileHirBacking, FileId, FlimgBuilder,
+    FlimgError, FnVerificationSummary, GlobalRuntimeOrigin, GlobalRuntimeOrigins, ImplHeaderData,
+    ImplPhase, ImportedDeclEntry, ImportedPkgEntry, MappedFlimg, NominalHeaderData,
+    NominalLayoutData, OpenDefData, OptDeclId, OptSymId, OptTermId, PackageEntry, PackageFlags,
+    PackageId, RawTag, SafetyLevel, SectionId, Sort, StableDefHash128, StaticData, SummaryInput,
+    TermId, ThreadId, TraitHeaderData, TypeHeadKey, TypeHeadKind,
+};
+use fcu_tyres::{
+    ClauseItem, ParamDecl, decode_clauses, decode_decl_slice, decode_param_decls,
+    decode_phase_slice, encode_clauses, encode_decl_slice, encode_param_decls, encode_phase_slice,
+    type_head_key_of_term,
+};
+use rustc_hash::FxHashMap;
+use semantic_pool::{
+    DomainMarker, EffectOpRef, GlobalRuntimeDescriptor, ParamSpec, Primitive, SemanticPool, SymId,
+    TermData, TermKey, VariantShape,
+};
+use smallvec::SmallVec;
+
+use crate::ingest::{IngestReport, register_protocol_if_match};
+
+/// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v2: full semantic metadata).
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_494E; // "FCU_FLIN"
+
+/// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
+/// full semantic metadata table (`FSM1`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
+const PKG_SEMANTIC_META_BLOB_KEY: u32 = u32::MAX - 1;
+
+const PKG_SEMANTIC_META_MAGIC: [u8; 4] = *b"FSM1";
+
+const PRES_SIG_EXTRAS: u16 = 1 << 0;
+
+const PRES_ALIAS: u16 = 1 << 1;
+
+const PRES_NOMINAL: u16 = 1 << 2;
+
+const PRES_LAYOUT: u16 = 1 << 3;
+
+const PRES_TRAIT: u16 = 1 << 4;
+
+const PRES_IMPL: u16 = 1 << 5;
+
+const PRES_ASSOC: u16 = 1 << 6;
+
+const PRES_STATIC: u16 = 1 << 7;
+
+const PRES_OPEN_DEF: u16 = 1 << 8;
+
+// ── TermSection Compact Codec Tags ──────────────────────────────────────────
+
+const TTAG_ANY: u8 = 0;
+
+const TTAG_PREINTERNED: u8 = 1;
+
+const TTAG_BITVEC: u8 = 2;
+
+const TTAG_OPTIONAL: u8 = 3;
+
+const TTAG_POINTER: u8 = 4;
+
+const TTAG_LIFT: u8 = 5;
+
+const TTAG_COMPTIME_FN: u8 = 6;
+
+const TTAG_UNSAFE_FN: u8 = 7;
+
+const TTAG_PURE_FN: u8 = 8;
+
+const TTAG_NF_FN: u8 = 9;
+
+const TTAG_NOMINAL: u8 = 10;
+
+const TTAG_TRAIT_OBJ: u8 = 11;
+
+const TTAG_NORMAL_FORM: u8 = 12;
+
+const TTAG_FUNCTION: u8 = 13;
+
+const TTAG_ERROR_RESULT: u8 = 14;
+
+const TTAG_DEFERRED_ERROR: u8 = 15;
+
+const TTAG_COMPUTATION: u8 = 16;
+
+const TTAG_TUPLE: u8 = 17;
+
+const TTAG_BOUND: u8 = 18;
+
+const TTAG_RIGID: u8 = 19;
+
+const TTAG_HOLE: u8 = 20;
+
+const TTAG_VAL_UNIT: u8 = 21;
+
+const TTAG_VAL_BOOL: u8 = 22;
+
+const TTAG_VAL_INT_I32: u8 = 23;
+
+const TTAG_VAL_STRING: u8 = 24;
+
+const TTAG_VAL_SYMBOL: u8 = 25;
+
+const TTAG_VAL_FUNCTION: u8 = 26;
+
+const TTAG_DOMAIN_MARKER: u8 = 27;
+
+const TTAG_VAL_INT_BIG: u8 = 28;
+
+const TTAG_RUNTIME_GLOBAL: u8 = 29;
+
+const TTAG_COMPTIME_CALL: u8 = 30;
+
+const TTAG_FIELD_TYPE: u8 = 31;
+
+const TTAG_RECORD: u8 = 32;
+
+const TTAG_VAL_TUPLE: u8 = 33;
+
+const TTAG_VAL_NOMINAL: u8 = 34;
+
+const TTAG_VAL_CHAR: u8 = 35;
+
+const TTAG_VAL_FLOAT32: u8 = 36;
+
+const TTAG_VAL_FLOAT64: u8 = 37;
+
+const TTAG_CLOSURE: u8 = 38;
+
+const TTAG_CONTEXTUAL_CLOSURE: u8 = 39;
+
+const TTAG_CODE_EXPR: u8 = 40;
+
+const TTAG_CODE_PATTERN: u8 = 41;
+
+const TTAG_ASSOC_TYPE: u8 = 42;
+
+const TTAG_VARIANT_FIELD_TYPE: u8 = 43;
+
+const TTAG_RUNTIME_FIELD: u8 = 44;
+
+const TTAG_VAL_OPTIONAL: u8 = 45;
+
+const TTAG_VAL_ERROR: u8 = 46;
+
+const TTAG_VAL_LIST_CONCAT: u8 = 47;
+
+const TTAG_VAL_RECORD: u8 = 48;
+
+const TTAG_CLOSURE_CTX_VAL: u8 = 49;
+
+struct TermFlimgEncoder<'a> {
+    fcu: &'a Fcu,
+    pkg_id: PackageId,
+    local_decl_map: &'a FxHashMap<DeclId, u32>,
+    builder: &'a mut FlimgBuilder,
+    pkg_import_map: FxHashMap<PackageId, u16>,
+    decl_import_map: FxHashMap<DeclId, u32>,
+    term_memo: FxHashMap<TermId, u32>,
+}
+
+impl<'a> TermFlimgEncoder<'a> {
+    fn encode_decl_ref(&mut self, decl: DeclId) -> u32 {
+        if let Some(&local_idx) = self.local_decl_map.get(&decl) {
+            return local_idx;
+        }
+        if let Some(&disk_id) = self.decl_import_map.get(&decl) {
+            return disk_id;
+        }
+        let meta = self.fcu.decls.meta(decl).copied();
+        let ext_pkg = meta.map_or(self.pkg_id, |m| m.pkg);
+        let pkg_idx = if let Some(&idx) = self.pkg_import_map.get(&ext_pkg) {
+            idx
+        } else {
+            let idx = self.builder.imported_pkgs.len() as u16;
+            let semantic_id = self.fcu.packages.package_semantic_id(ext_pkg).unwrap_or(0);
+            self.builder.imported_pkgs.push(ImportedPkgEntry {
+                pkg_merkle: [0u8; 16],
+                pkg_identity: semantic_id,
+                flags: 0,
+                _pad: 0,
+            });
+            self.pkg_import_map.insert(ext_pkg, idx);
+            idx
+        };
+        let imp_idx = self.builder.imported_decls.len() as u32;
+        self.builder.imported_decls.push(ImportedDeclEntry {
+            pkg_idx,
+            _pad: 0,
+            local_hint: decl.0,
+            stable_def_hash: meta.map_or([0u8; 16], |m| m.stable_hash.0),
+        });
+        let disk_id = DISK_IMPORT_BIT | imp_idx;
+        self.decl_import_map.insert(decl, disk_id);
+        disk_id
+    }
+
+    fn encode_opt_decl_ref(&mut self, opt: OptDeclId) -> u32 {
+        match opt.get() {
+            Some(d) if d.0 != u32::MAX => self.encode_decl_ref(d),
+            _ => u32::MAX,
+        }
+    }
+
+    fn encode_sym(&mut self, sym: SymId) -> u32 {
+        let s = self.fcu.pool.sym_str(sym);
+        self.builder.intern_string(s)
+    }
+
+    fn encode_opt_sym(&mut self, opt: OptSymId) -> u32 {
+        match opt.get() {
+            Some(sym) => self.encode_sym(sym),
+            None => u32::MAX,
+        }
+    }
+
+    fn push_node(&mut self, tag: u8, data: u32) -> u32 {
+        let idx = self.builder.term_tags.len() as u32;
+        self.builder.term_tags.push(RawTag(tag));
+        self.builder.term_data.push(data);
+        idx
+    }
+
+    fn encode_term(&mut self, term: TermId, depth: u32) -> u32 {
+        if let Some(&existing) = self.term_memo.get(&term) {
+            return existing;
+        }
+        if depth > 48 {
+            return self.push_node(TTAG_ANY, TermId::ANY_TYPE.0);
+        }
+        let idx = if term.0 < 48 {
+            self.push_node(TTAG_PREINTERNED, term.0)
+        } else {
+            match self.fcu.pool.view(term) {
+                TermData::Primitive(Primitive::BitVec(w)) => self.push_node(TTAG_BITVEC, w),
+                TermData::Primitive(p) => {
+                    let id = p.preinterned_term_id().unwrap_or(TermId::ANY_TYPE).0;
+                    self.push_node(TTAG_PREINTERNED, id)
+                }
+                TermData::DomainMarker(dm) => self.push_node(TTAG_DOMAIN_MARKER, dm as u32),
+                TermData::Optional(inner) => {
+                    let c = self.encode_term(inner, depth + 1);
+                    self.push_node(TTAG_OPTIONAL, c)
+                }
+                TermData::Pointer(inner) => {
+                    let c = self.encode_term(inner, depth + 1);
+                    self.push_node(TTAG_POINTER, c)
+                }
+                TermData::Lift(inner) => {
+                    let c = self.encode_term(inner, depth + 1);
+                    self.push_node(TTAG_LIFT, c)
+                }
+                TermData::ComptimeFunction(inner) => {
+                    let c = self.encode_term(inner, depth + 1);
+                    self.push_node(TTAG_COMPTIME_FN, c)
+                }
+                TermData::UnsafeFunction(inner) => {
+                    let c = self.encode_term(inner, depth + 1);
+                    self.push_node(TTAG_UNSAFE_FN, c)
+                }
+                TermData::PureFunction(inner) => {
+                    let c = self.encode_term(inner, depth + 1);
+                    self.push_node(TTAG_PURE_FN, c)
+                }
+                TermData::NormalFormFunction {
+                    inner,
+                    collector_index,
+                } => {
+                    let c = self.encode_term(inner, depth + 1);
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(c);
+                    self.builder
+                        .term_extra
+                        .push(collector_index.map_or(u32::MAX, |v| v));
+                    self.push_node(TTAG_NF_FN, off)
+                }
+                TermData::Nominal { decl, args } => {
+                    let disk_decl = self.encode_decl_ref(decl);
+                    let encoded_args: Vec<u32> = args
+                        .iter()
+                        .map(|&a| self.encode_term(a, depth + 1))
+                        .collect();
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(disk_decl);
+                    self.builder.term_extra.push(encoded_args.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&encoded_args);
+                    self.push_node(TTAG_NOMINAL, off)
+                }
+                TermData::TraitObject { interface, args } => {
+                    let disk_decl = self.encode_decl_ref(interface);
+                    let encoded_args: Vec<u32> = args
+                        .iter()
+                        .map(|&a| self.encode_term(a, depth + 1))
+                        .collect();
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(disk_decl);
+                    self.builder.term_extra.push(encoded_args.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&encoded_args);
+                    self.push_node(TTAG_TRAIT_OBJ, off)
+                }
+                TermData::NormalForm { head, sort, args } => {
+                    let disk_decl = self.encode_decl_ref(head);
+                    let encoded_args: Vec<u32> = args
+                        .iter()
+                        .map(|&a| self.encode_term(a, depth + 1))
+                        .collect();
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(disk_decl);
+                    self.builder.term_extra.push(sort as u32);
+                    self.builder.term_extra.push(encoded_args.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&encoded_args);
+                    self.push_node(TTAG_NORMAL_FORM, off)
+                }
+                TermData::Function { params, result } => {
+                    let res = self.encode_term(result, depth + 1);
+                    let mut encoded_params = Vec::with_capacity(params.len() * 2);
+                    for p in &params {
+                        let pty = self.encode_term(p.ty, depth + 1);
+                        encoded_params.push(pty);
+                        encoded_params.push(p.sort as u32);
+                    }
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(res);
+                    self.builder.term_extra.push(params.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&encoded_params);
+                    self.push_node(TTAG_FUNCTION, off)
+                }
+                TermData::ErrorResult { errors, result } => {
+                    let res = self.encode_term(result, depth + 1);
+                    let encoded_errs: Vec<u32> = errors
+                        .iter()
+                        .map(|&e| self.encode_term(e, depth + 1))
+                        .collect();
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(res);
+                    self.builder.term_extra.push(encoded_errs.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&encoded_errs);
+                    self.push_node(TTAG_ERROR_RESULT, off)
+                }
+                TermData::DeferredErrorResult { errors, result } => {
+                    let errs = self.encode_term(errors, depth + 1);
+                    let res = self.encode_term(result, depth + 1);
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(errs);
+                    self.builder.term_extra.push(res);
+                    self.push_node(TTAG_DEFERRED_ERROR, off)
+                }
+                TermData::Computation { effects, result } => {
+                    let res = self.encode_term(result, depth + 1);
+                    let mut encoded_effs = Vec::new();
+                    for eff in &effects {
+                        let d = self.encode_decl_ref(eff.decl);
+                        let args: Vec<u32> = eff
+                            .args
+                            .iter()
+                            .map(|&a| self.encode_term(a, depth + 1))
+                            .collect();
+                        encoded_effs.push(d);
+                        encoded_effs.push(args.len() as u32);
+                        encoded_effs.extend_from_slice(&args);
+                    }
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(res);
+                    self.builder.term_extra.push(effects.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&encoded_effs);
+                    self.push_node(TTAG_COMPUTATION, off)
+                }
+                TermData::Tuple(elems) => {
+                    let encoded: Vec<u32> = elems
+                        .iter()
+                        .map(|&e| self.encode_term(e, depth + 1))
+                        .collect();
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(encoded.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&encoded);
+                    self.push_node(TTAG_TUPLE, off)
+                }
+                TermData::Bound {
+                    depth: bd,
+                    index,
+                    sort,
+                } => {
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(bd);
+                    self.builder.term_extra.push(index);
+                    self.builder.term_extra.push(sort as u32);
+                    self.push_node(TTAG_BOUND, off)
+                }
+                TermData::Rigid { decl, sort } => {
+                    let disk_decl = self.encode_decl_ref(decl);
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(disk_decl);
+                    self.builder.term_extra.push(sort as u32);
+                    self.push_node(TTAG_RIGID, off)
+                }
+                TermData::Hole { index, sort } => {
+                    let packed = ((index as u32) << 8) | (sort as u32);
+                    self.push_node(TTAG_HOLE, packed)
+                }
+                TermData::ValUnit => self.push_node(TTAG_VAL_UNIT, 0),
+                TermData::ValBool(b) => self.push_node(TTAG_VAL_BOOL, b as u32),
+                TermData::ValInt(big) => {
+                    if let Some(v) = big.to_i32() {
+                        self.push_node(TTAG_VAL_INT_I32, v as u32)
+                    } else {
+                        let off = self.builder.term_extra.len() as u32;
+                        self.builder.term_extra.push(big.negative as u32);
+                        self.builder.term_extra.push(big.limbs.len() as u32);
+                        self.builder.term_extra.extend_from_slice(&big.limbs);
+                        self.push_node(TTAG_VAL_INT_BIG, off)
+                    }
+                }
+                TermData::ValString(sym) => {
+                    let str_idx = self.encode_sym(sym);
+                    self.push_node(TTAG_VAL_STRING, str_idx)
+                }
+                TermData::ValSymbol(sym) => {
+                    let str_idx = self.encode_sym(sym);
+                    self.push_node(TTAG_VAL_SYMBOL, str_idx)
+                }
+                TermData::ValFunction { decl, args } => {
+                    let disk_decl = self.encode_decl_ref(decl);
+                    let encoded_args: Vec<u32> = args
+                        .iter()
+                        .map(|&a| self.encode_term(a, depth + 1))
+                        .collect();
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(disk_decl);
+                    self.builder.term_extra.push(encoded_args.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&encoded_args);
+                    self.push_node(TTAG_VAL_FUNCTION, off)
+                }
+                TermData::RuntimeGlobal(gid) => {
+                    let origin = self
+                        .fcu
+                        .runtime_origins
+                        .origin(gid)
+                        .unwrap_or(GlobalRuntimeOrigin::DefaultAllocator);
+                    let off = self.builder.term_extra.len() as u32;
+                    match origin {
+                        GlobalRuntimeOrigin::DefaultAllocator => {
+                            self.builder.term_extra.push(0);
+                        }
+                        GlobalRuntimeOrigin::StaticAddr(d) => {
+                            let dd = self.encode_decl_ref(d);
+                            self.builder.term_extra.push(1);
+                            self.builder.term_extra.push(dd);
+                        }
+                        GlobalRuntimeOrigin::ConstAddr { decl, ty } => {
+                            let dd = self.encode_decl_ref(decl);
+                            let t = self.encode_term(ty, depth + 1);
+                            self.builder.term_extra.push(2);
+                            self.builder.term_extra.push(dd);
+                            self.builder.term_extra.push(t);
+                        }
+                    }
+                    self.push_node(TTAG_RUNTIME_GLOBAL, off)
+                }
+                TermData::ComptimeCall {
+                    decl,
+                    ty,
+                    type_args,
+                    args,
+                } => {
+                    let dd = self.encode_decl_ref(decl);
+                    let ty_i = self.encode_term(ty, depth + 1);
+                    let ta: Vec<u32> = type_args
+                        .iter()
+                        .map(|&a| self.encode_term(a, depth + 1))
+                        .collect();
+                    let av: Vec<u32> = args
+                        .iter()
+                        .map(|&a| self.encode_term(a, depth + 1))
+                        .collect();
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(dd);
+                    self.builder.term_extra.push(ty_i);
+                    self.builder.term_extra.push(ta.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&ta);
+                    self.builder.term_extra.push(av.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&av);
+                    self.push_node(TTAG_COMPTIME_CALL, off)
+                }
+                TermData::FieldType { subject, field } => {
+                    let s = self.encode_term(subject, depth + 1);
+                    let f = self.encode_term(field, depth + 1);
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(s);
+                    self.builder.term_extra.push(f);
+                    self.push_node(TTAG_FIELD_TYPE, off)
+                }
+                TermData::Record(fields) => {
+                    let mut pairs = Vec::with_capacity(fields.len() * 2);
+                    for (sym, fty) in fields {
+                        pairs.push(self.encode_sym(sym));
+                        pairs.push(self.encode_term(fty, depth + 1));
+                    }
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push((pairs.len() / 2) as u32);
+                    self.builder.term_extra.extend_from_slice(&pairs);
+                    self.push_node(TTAG_RECORD, off)
+                }
+                TermData::ValTuple(elems) => {
+                    let encoded: Vec<u32> = elems
+                        .iter()
+                        .map(|&e| self.encode_term(e, depth + 1))
+                        .collect();
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(encoded.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&encoded);
+                    self.push_node(TTAG_VAL_TUPLE, off)
+                }
+                TermData::ValNominal {
+                    ty,
+                    variant,
+                    fields,
+                } => {
+                    let ty_i = self.encode_term(ty, depth + 1);
+                    let ef: Vec<u32> = fields
+                        .iter()
+                        .map(|&f| self.encode_term(f, depth + 1))
+                        .collect();
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(ty_i);
+                    self.builder
+                        .term_extra
+                        .push(variant.map_or(u32::MAX, |v| v));
+                    self.builder.term_extra.push(ef.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&ef);
+                    self.push_node(TTAG_VAL_NOMINAL, off)
+                }
+                TermData::ValChar(c) => self.push_node(TTAG_VAL_CHAR, c as u32),
+                TermData::ValFloat32(bits) => self.push_node(TTAG_VAL_FLOAT32, bits),
+                TermData::ValFloat64(bits) => {
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(bits as u32);
+                    self.builder.term_extra.push((bits >> 32) as u32);
+                    self.push_node(TTAG_VAL_FLOAT64, off)
+                }
+                TermData::Closure {
+                    environment,
+                    signature,
+                } => {
+                    let sig_i = self.encode_term(signature, depth + 1);
+                    let env: Vec<u32> = environment
+                        .iter()
+                        .map(|&e| self.encode_term(e, depth + 1))
+                        .collect();
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(sig_i);
+                    self.builder.term_extra.push(env.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&env);
+                    self.push_node(TTAG_CLOSURE, off)
+                }
+                TermData::ContextualClosure { context, signature } => {
+                    let c = self.encode_term(context, depth + 1);
+                    let s = self.encode_term(signature, depth + 1);
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(c);
+                    self.builder.term_extra.push(s);
+                    self.push_node(TTAG_CONTEXTUAL_CLOSURE, off)
+                }
+                TermData::CodeExpr { context, result } => {
+                    let r = self.encode_term(result, depth + 1);
+                    let mut pairs = Vec::with_capacity(context.len() * 2);
+                    for (sym, cty) in context {
+                        pairs.push(self.encode_sym(sym));
+                        pairs.push(self.encode_term(cty, depth + 1));
+                    }
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(r);
+                    self.builder.term_extra.push((pairs.len() / 2) as u32);
+                    self.builder.term_extra.extend_from_slice(&pairs);
+                    self.push_node(TTAG_CODE_EXPR, off)
+                }
+                TermData::CodePattern { subject, context } => {
+                    let s = self.encode_term(subject, depth + 1);
+                    let mut pairs = Vec::with_capacity(context.len() * 2);
+                    for (sym, cty) in context {
+                        pairs.push(self.encode_sym(sym));
+                        pairs.push(self.encode_term(cty, depth + 1));
+                    }
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(s);
+                    self.builder.term_extra.push((pairs.len() / 2) as u32);
+                    self.builder.term_extra.extend_from_slice(&pairs);
+                    self.push_node(TTAG_CODE_PATTERN, off)
+                }
+                TermData::AssociatedType {
+                    interface,
+                    member,
+                    subject,
+                    args,
+                } => {
+                    let i_d = self.encode_decl_ref(interface);
+                    let m_d = self.encode_decl_ref(member);
+                    let s = self.encode_term(subject, depth + 1);
+                    let av: Vec<u32> = args
+                        .iter()
+                        .map(|&a| self.encode_term(a, depth + 1))
+                        .collect();
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(i_d);
+                    self.builder.term_extra.push(m_d);
+                    self.builder.term_extra.push(s);
+                    self.builder.term_extra.push(av.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&av);
+                    self.push_node(TTAG_ASSOC_TYPE, off)
+                }
+                TermData::VariantFieldType {
+                    subject,
+                    variant,
+                    field,
+                } => {
+                    let s = self.encode_term(subject, depth + 1);
+                    let v = self.encode_term(variant, depth + 1);
+                    let f = self.encode_term(field, depth + 1);
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(s);
+                    self.builder.term_extra.push(v);
+                    self.builder.term_extra.push(f);
+                    self.push_node(TTAG_VARIANT_FIELD_TYPE, off)
+                }
+                TermData::RuntimeField { base, field_index } => {
+                    let b = self.encode_term(base, depth + 1);
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(b);
+                    self.builder.term_extra.push(field_index);
+                    self.push_node(TTAG_RUNTIME_FIELD, off)
+                }
+                TermData::ValOptional { ty, value } => {
+                    let t = self.encode_term(ty, depth + 1);
+                    let v = value.map_or(u32::MAX, |vv| self.encode_term(vv, depth + 1));
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(t);
+                    self.builder.term_extra.push(v);
+                    self.push_node(TTAG_VAL_OPTIONAL, off)
+                }
+                TermData::ValError { ty, label, value } => {
+                    let t = self.encode_term(ty, depth + 1);
+                    let l = label.map_or(u32::MAX, |ll| self.encode_term(ll, depth + 1));
+                    let v = self.encode_term(value, depth + 1);
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(t);
+                    self.builder.term_extra.push(l);
+                    self.builder.term_extra.push(v);
+                    self.push_node(TTAG_VAL_ERROR, off)
+                }
+                TermData::ValListConcat { ty, parts } => {
+                    let t = self.encode_term(ty, depth + 1);
+                    let ps: Vec<u32> = parts
+                        .iter()
+                        .map(|&p| self.encode_term(p, depth + 1))
+                        .collect();
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(t);
+                    self.builder.term_extra.push(ps.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&ps);
+                    self.push_node(TTAG_VAL_LIST_CONCAT, off)
+                }
+                TermData::ValRecord(fields) => {
+                    let mut pairs = Vec::with_capacity(fields.len() * 2);
+                    for (sym, fv) in fields {
+                        pairs.push(self.encode_sym(sym));
+                        pairs.push(self.encode_term(fv, depth + 1));
+                    }
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push((pairs.len() / 2) as u32);
+                    self.builder.term_extra.extend_from_slice(&pairs);
+                    self.push_node(TTAG_VAL_RECORD, off)
+                }
+                TermData::ClosureContextValue(elems) => {
+                    let encoded: Vec<u32> = elems
+                        .iter()
+                        .map(|&e| self.encode_term(e, depth + 1))
+                        .collect();
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(encoded.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&encoded);
+                    self.push_node(TTAG_CLOSURE_CTX_VAL, off)
+                }
+                _ => self.push_node(TTAG_ANY, TermId::ANY_TYPE.0),
+            }
+        };
+        self.term_memo.insert(term, idx);
+        idx
+    }
+}
+
+fn decode_sort(raw: u32) -> Sort {
+    Sort::from_u8(raw as u8).unwrap_or(Sort::Type)
+}
+
+fn decode_flimg_term_table(
+    flimg: &MappedFlimg,
+    pool: &SemanticPool,
+    runtime_origins: &GlobalRuntimeOrigins,
+) -> Result<Vec<TermId>, FlimgError> {
+    let (tags, data, extra, _structural_end) = flimg.term_section()?;
+    let n = tags.len();
+    let mut decoded = vec![TermId::ANY_TYPE; n];
+
+    for i in 0..n {
+        let tag = tags[i].0;
+        let d = data[i];
+        let term = match tag {
+            TTAG_PREINTERNED => TermId(d),
+            TTAG_BITVEC => {
+                pool.intern_term(ThreadId::MAIN, &TermKey::Primitive(Primitive::BitVec(d)))
+            }
+            TTAG_DOMAIN_MARKER => {
+                let dm = DomainMarker::from_u32(d).unwrap_or(DomainMarker::Any);
+                dm.preinterned_term_id()
+            }
+            TTAG_OPTIONAL => {
+                let inner = decoded.get(d as usize).copied().unwrap_or(TermId::ANY_TYPE);
+                pool.intern_term(ThreadId::MAIN, &TermKey::Optional(inner))
+            }
+            TTAG_POINTER => {
+                let inner = decoded.get(d as usize).copied().unwrap_or(TermId::ANY_TYPE);
+                pool.intern_term(ThreadId::MAIN, &TermKey::Pointer(inner))
+            }
+            TTAG_LIFT => {
+                let inner = decoded.get(d as usize).copied().unwrap_or(TermId::ANY_TYPE);
+                pool.intern_term(ThreadId::MAIN, &TermKey::Lift(inner))
+            }
+            TTAG_COMPTIME_FN => {
+                let inner = decoded.get(d as usize).copied().unwrap_or(TermId::ANY_TYPE);
+                pool.intern_term(ThreadId::MAIN, &TermKey::ComptimeFunction(inner))
+            }
+            TTAG_UNSAFE_FN => {
+                let inner = decoded.get(d as usize).copied().unwrap_or(TermId::ANY_TYPE);
+                pool.intern_term(ThreadId::MAIN, &TermKey::UnsafeFunction(inner))
+            }
+            TTAG_PURE_FN => {
+                let inner = decoded.get(d as usize).copied().unwrap_or(TermId::ANY_TYPE);
+                pool.intern_term(ThreadId::MAIN, &TermKey::PureFunction(inner))
+            }
+            TTAG_NF_FN => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let inner = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let collector_index = (extra[off + 1] != u32::MAX).then_some(extra[off + 1]);
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::NormalFormFunction {
+                            inner,
+                            collector_index,
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_NOMINAL => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let decl = flimg.resolve_disk_decl(extra[off]);
+                    let len = extra[off + 1] as usize;
+                    let mut args = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let a = extra
+                            .get(off + 2 + j)
+                            .and_then(|&idx| decoded.get(idx as usize).copied())
+                            .unwrap_or(TermId::ANY_TYPE);
+                        args.push(a);
+                    }
+                    pool.intern_term(ThreadId::MAIN, &TermKey::Nominal { decl, args: &args })
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_TRAIT_OBJ => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let interface = flimg.resolve_disk_decl(extra[off]);
+                    let len = extra[off + 1] as usize;
+                    let mut args = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let a = extra
+                            .get(off + 2 + j)
+                            .and_then(|&idx| decoded.get(idx as usize).copied())
+                            .unwrap_or(TermId::ANY_TYPE);
+                        args.push(a);
+                    }
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::TraitObject {
+                            interface,
+                            args: &args,
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_NORMAL_FORM => {
+                let off = d as usize;
+                if off + 3 <= extra.len() {
+                    let head = flimg.resolve_disk_decl(extra[off]);
+                    let sort = decode_sort(extra[off + 1]);
+                    let len = extra[off + 2] as usize;
+                    let mut args = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let a = extra
+                            .get(off + 3 + j)
+                            .and_then(|&idx| decoded.get(idx as usize).copied())
+                            .unwrap_or(TermId::ANY_TYPE);
+                        args.push(a);
+                    }
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::NormalForm {
+                            head,
+                            sort,
+                            args: &args,
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_FUNCTION => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let result = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::VOID);
+                    let len = extra[off + 1] as usize;
+                    let mut params = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let base = off + 2 + j * 2;
+                        let ty = extra
+                            .get(base)
+                            .and_then(|&idx| decoded.get(idx as usize).copied())
+                            .unwrap_or(TermId::ANY_TYPE);
+                        let sort = extra
+                            .get(base + 1)
+                            .copied()
+                            .map_or(Sort::Runtime, decode_sort);
+                        params.push(ParamSpec { ty, sort });
+                    }
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::Function {
+                            params: &params,
+                            result,
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_ERROR_RESULT => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let result = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::VOID);
+                    let len = extra[off + 1] as usize;
+                    let mut errors = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let e = extra
+                            .get(off + 2 + j)
+                            .and_then(|&idx| decoded.get(idx as usize).copied())
+                            .unwrap_or(TermId::ANY_TYPE);
+                        errors.push(e);
+                    }
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::ErrorResult {
+                            errors: &errors,
+                            result,
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_DEFERRED_ERROR => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let errors = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::EMPTY_ROW);
+                    let result = decoded
+                        .get(extra[off + 1] as usize)
+                        .copied()
+                        .unwrap_or(TermId::VOID);
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::DeferredErrorResult { errors, result },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_COMPUTATION => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let result = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::VOID);
+                    let eff_count = extra[off + 1] as usize;
+                    let mut cur = off + 2;
+                    let mut arg_vecs: Vec<(DeclId, Vec<TermId>)> = Vec::with_capacity(eff_count);
+                    for _ in 0..eff_count {
+                        if cur + 2 > extra.len() {
+                            break;
+                        }
+                        let decl = flimg.resolve_disk_decl(extra[cur]);
+                        let alen = extra[cur + 1] as usize;
+                        cur += 2;
+                        let mut args = Vec::with_capacity(alen);
+                        for j in 0..alen {
+                            let a = extra
+                                .get(cur + j)
+                                .and_then(|&idx| decoded.get(idx as usize).copied())
+                                .unwrap_or(TermId::ANY_TYPE);
+                            args.push(a);
+                        }
+                        cur += alen;
+                        arg_vecs.push((decl, args));
+                    }
+                    let eff_refs: Vec<EffectOpRef<'_>> = arg_vecs
+                        .iter()
+                        .map(|(decl, args)| EffectOpRef { decl: *decl, args })
+                        .collect();
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::Computation {
+                            effects: &eff_refs,
+                            result,
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_TUPLE => {
+                let off = d as usize;
+                if off < extra.len() {
+                    let len = extra[off] as usize;
+                    let mut elems = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let e = extra
+                            .get(off + 1 + j)
+                            .and_then(|&idx| decoded.get(idx as usize).copied())
+                            .unwrap_or(TermId::ANY_TYPE);
+                        elems.push(e);
+                    }
+                    pool.intern_term(ThreadId::MAIN, &TermKey::Tuple(&elems))
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_BOUND => {
+                let off = d as usize;
+                if off + 3 <= extra.len() {
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::Bound {
+                            depth: extra[off],
+                            index: extra[off + 1],
+                            sort: decode_sort(extra[off + 2]),
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_RIGID => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::Rigid {
+                            decl: flimg.resolve_disk_decl(extra[off]),
+                            sort: decode_sort(extra[off + 1]),
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_HOLE => pool.intern_term(
+                ThreadId::MAIN,
+                &TermKey::Hole {
+                    index: (d >> 8) as u16,
+                    sort: decode_sort(d & 0xFF),
+                },
+            ),
+            TTAG_VAL_UNIT => TermId::VAL_UNIT,
+            TTAG_VAL_BOOL => {
+                if d != 0 {
+                    TermId::VAL_TRUE
+                } else {
+                    TermId::VAL_FALSE
+                }
+            }
+            TTAG_VAL_INT_I32 => pool.intern_term(ThreadId::MAIN, &TermKey::ValIntI32(d as i32)),
+            TTAG_VAL_INT_BIG => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let negative = extra[off] != 0;
+                    let len = extra[off + 1] as usize;
+                    let limbs = if off + 2 + len <= extra.len() {
+                        &extra[off + 2..off + 2 + len]
+                    } else {
+                        &[]
+                    };
+                    pool.intern_term(ThreadId::MAIN, &TermKey::ValIntBig { negative, limbs })
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_VAL_STRING => {
+                let s = flimg.string_at(d).unwrap_or("");
+                let sym = pool.intern_sym(ThreadId::MAIN, s);
+                pool.intern_term(ThreadId::MAIN, &TermKey::ValString(sym))
+            }
+            TTAG_VAL_SYMBOL => {
+                let s = flimg.string_at(d).unwrap_or("");
+                let sym = pool.intern_sym(ThreadId::MAIN, s);
+                pool.intern_term(ThreadId::MAIN, &TermKey::ValSymbol(sym))
+            }
+            TTAG_VAL_FUNCTION => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let decl = flimg.resolve_disk_decl(extra[off]);
+                    let len = extra[off + 1] as usize;
+                    let mut args = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let a = extra
+                            .get(off + 2 + j)
+                            .and_then(|&idx| decoded.get(idx as usize).copied())
+                            .unwrap_or(TermId::ANY_TYPE);
+                        args.push(a);
+                    }
+                    pool.intern_term(ThreadId::MAIN, &TermKey::ValFunction { decl, args: &args })
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_RUNTIME_GLOBAL => {
+                let off = d as usize;
+                let origin = match extra.get(off).copied().unwrap_or(0) {
+                    1 if off + 2 <= extra.len() => {
+                        GlobalRuntimeOrigin::StaticAddr(flimg.resolve_disk_decl(extra[off + 1]))
+                    }
+                    2 if off + 3 <= extra.len() => GlobalRuntimeOrigin::ConstAddr {
+                        decl: flimg.resolve_disk_decl(extra[off + 1]),
+                        ty: decoded
+                            .get(extra[off + 2] as usize)
+                            .copied()
+                            .unwrap_or(TermId::ANY_TYPE),
+                    },
+                    _ => GlobalRuntimeOrigin::DefaultAllocator,
+                };
+                let gid = runtime_origins.get_or_intern(origin);
+                pool.intern_term(ThreadId::MAIN, &TermKey::RuntimeGlobal(gid))
+            }
+            TTAG_COMPTIME_CALL => {
+                let off = d as usize;
+                if off + 3 <= extra.len() {
+                    let decl = flimg.resolve_disk_decl(extra[off]);
+                    let ty = decoded
+                        .get(extra[off + 1] as usize)
+                        .copied()
+                        .unwrap_or(TermId::TYPE);
+                    let ta_len = extra[off + 2] as usize;
+                    let mut cur = off + 3;
+                    let mut type_args = Vec::with_capacity(ta_len);
+                    for _ in 0..ta_len {
+                        let a = extra
+                            .get(cur)
+                            .and_then(|&idx| decoded.get(idx as usize).copied())
+                            .unwrap_or(TermId::ANY_TYPE);
+                        type_args.push(a);
+                        cur += 1;
+                    }
+                    let a_len = extra.get(cur).copied().unwrap_or(0) as usize;
+                    cur += 1;
+                    let mut args = Vec::with_capacity(a_len);
+                    for _ in 0..a_len {
+                        let a = extra
+                            .get(cur)
+                            .and_then(|&idx| decoded.get(idx as usize).copied())
+                            .unwrap_or(TermId::ANY_TYPE);
+                        args.push(a);
+                        cur += 1;
+                    }
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::ComptimeCall {
+                            decl,
+                            ty,
+                            type_args: &type_args,
+                            args: &args,
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_FIELD_TYPE => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let subject = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let field = decoded
+                        .get(extra[off + 1] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    pool.intern_term(ThreadId::MAIN, &TermKey::FieldType { subject, field })
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_RECORD => {
+                let off = d as usize;
+                if off < extra.len() {
+                    let len = extra[off] as usize;
+                    let mut fields = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let base = off + 1 + j * 2;
+                        if base + 1 >= extra.len() {
+                            break;
+                        }
+                        let sym = pool
+                            .intern_sym(ThreadId::MAIN, flimg.string_at(extra[base]).unwrap_or(""));
+                        let fty = decoded
+                            .get(extra[base + 1] as usize)
+                            .copied()
+                            .unwrap_or(TermId::ANY_TYPE);
+                        fields.push((sym, fty));
+                    }
+                    pool.intern_term(ThreadId::MAIN, &TermKey::Record(&fields))
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_VAL_TUPLE => {
+                let off = d as usize;
+                if off < extra.len() {
+                    let len = extra[off] as usize;
+                    let mut elems = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let e = extra
+                            .get(off + 1 + j)
+                            .and_then(|&idx| decoded.get(idx as usize).copied())
+                            .unwrap_or(TermId::ANY_TYPE);
+                        elems.push(e);
+                    }
+                    pool.intern_term(ThreadId::MAIN, &TermKey::ValTuple(&elems))
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_VAL_NOMINAL => {
+                let off = d as usize;
+                if off + 3 <= extra.len() {
+                    let ty = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let variant = (extra[off + 1] != u32::MAX).then_some(extra[off + 1]);
+                    let len = extra[off + 2] as usize;
+                    let mut fields = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let f = extra
+                            .get(off + 3 + j)
+                            .and_then(|&idx| decoded.get(idx as usize).copied())
+                            .unwrap_or(TermId::ANY_TYPE);
+                        fields.push(f);
+                    }
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::ValNominal {
+                            ty,
+                            variant,
+                            fields: &fields,
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_VAL_CHAR => {
+                let c = char::from_u32(d).unwrap_or('\0');
+                pool.intern_term(ThreadId::MAIN, &TermKey::ValChar(c))
+            }
+            TTAG_VAL_FLOAT32 => pool.intern_term(ThreadId::MAIN, &TermKey::ValFloat32(d)),
+            TTAG_VAL_FLOAT64 => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let bits = (extra[off] as u64) | ((extra[off + 1] as u64) << 32);
+                    pool.intern_term(ThreadId::MAIN, &TermKey::ValFloat64(bits))
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_CLOSURE => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let signature = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let len = extra[off + 1] as usize;
+                    let mut env = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let e = extra
+                            .get(off + 2 + j)
+                            .and_then(|&idx| decoded.get(idx as usize).copied())
+                            .unwrap_or(TermId::ANY_TYPE);
+                        env.push(e);
+                    }
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::Closure {
+                            environment: &env,
+                            signature,
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_CONTEXTUAL_CLOSURE => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let context = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let signature = decoded
+                        .get(extra[off + 1] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::ContextualClosure { context, signature },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_CODE_EXPR => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let result = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let len = extra[off + 1] as usize;
+                    let mut context = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let base = off + 2 + j * 2;
+                        if base + 1 >= extra.len() {
+                            break;
+                        }
+                        let sym = pool
+                            .intern_sym(ThreadId::MAIN, flimg.string_at(extra[base]).unwrap_or(""));
+                        let cty = decoded
+                            .get(extra[base + 1] as usize)
+                            .copied()
+                            .unwrap_or(TermId::ANY_TYPE);
+                        context.push((sym, cty));
+                    }
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::CodeExpr {
+                            context: &context,
+                            result,
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_CODE_PATTERN => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let subject = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let len = extra[off + 1] as usize;
+                    let mut context = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let base = off + 2 + j * 2;
+                        if base + 1 >= extra.len() {
+                            break;
+                        }
+                        let sym = pool
+                            .intern_sym(ThreadId::MAIN, flimg.string_at(extra[base]).unwrap_or(""));
+                        let cty = decoded
+                            .get(extra[base + 1] as usize)
+                            .copied()
+                            .unwrap_or(TermId::ANY_TYPE);
+                        context.push((sym, cty));
+                    }
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::CodePattern {
+                            subject,
+                            context: &context,
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_ASSOC_TYPE => {
+                let off = d as usize;
+                if off + 4 <= extra.len() {
+                    let interface = flimg.resolve_disk_decl(extra[off]);
+                    let member = flimg.resolve_disk_decl(extra[off + 1]);
+                    let subject = decoded
+                        .get(extra[off + 2] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let len = extra[off + 3] as usize;
+                    let mut args = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let a = extra
+                            .get(off + 4 + j)
+                            .and_then(|&idx| decoded.get(idx as usize).copied())
+                            .unwrap_or(TermId::ANY_TYPE);
+                        args.push(a);
+                    }
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::AssociatedType {
+                            interface,
+                            member,
+                            subject,
+                            args: &args,
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_VARIANT_FIELD_TYPE => {
+                let off = d as usize;
+                if off + 3 <= extra.len() {
+                    let subject = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let variant = decoded
+                        .get(extra[off + 1] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let field = decoded
+                        .get(extra[off + 2] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::VariantFieldType {
+                            subject,
+                            variant,
+                            field,
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_RUNTIME_FIELD => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let base = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::RuntimeField {
+                            base,
+                            field_index: extra[off + 1],
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_VAL_OPTIONAL => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let ty = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let value = if extra[off + 1] == u32::MAX {
+                        None
+                    } else {
+                        Some(
+                            decoded
+                                .get(extra[off + 1] as usize)
+                                .copied()
+                                .unwrap_or(TermId::ANY_TYPE),
+                        )
+                    };
+                    pool.intern_term(ThreadId::MAIN, &TermKey::ValOptional { ty, value })
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_VAL_ERROR => {
+                let off = d as usize;
+                if off + 3 <= extra.len() {
+                    let ty = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let label = if extra[off + 1] == u32::MAX {
+                        None
+                    } else {
+                        Some(
+                            decoded
+                                .get(extra[off + 1] as usize)
+                                .copied()
+                                .unwrap_or(TermId::ANY_TYPE),
+                        )
+                    };
+                    let value = decoded
+                        .get(extra[off + 2] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    pool.intern_term(ThreadId::MAIN, &TermKey::ValError { ty, label, value })
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_VAL_LIST_CONCAT => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let ty = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let len = extra[off + 1] as usize;
+                    let mut parts = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let p = extra
+                            .get(off + 2 + j)
+                            .and_then(|&idx| decoded.get(idx as usize).copied())
+                            .unwrap_or(TermId::ANY_TYPE);
+                        parts.push(p);
+                    }
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::ValListConcat { ty, parts: &parts },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_VAL_RECORD => {
+                let off = d as usize;
+                if off < extra.len() {
+                    let len = extra[off] as usize;
+                    let mut fields = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let base = off + 1 + j * 2;
+                        if base + 1 >= extra.len() {
+                            break;
+                        }
+                        let sym = pool
+                            .intern_sym(ThreadId::MAIN, flimg.string_at(extra[base]).unwrap_or(""));
+                        let fv = decoded
+                            .get(extra[base + 1] as usize)
+                            .copied()
+                            .unwrap_or(TermId::ANY_TYPE);
+                        fields.push((sym, fv));
+                    }
+                    pool.intern_term(ThreadId::MAIN, &TermKey::ValRecord(&fields))
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_CLOSURE_CTX_VAL => {
+                let off = d as usize;
+                if off < extra.len() {
+                    let len = extra[off] as usize;
+                    let mut elems = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let e = extra
+                            .get(off + 1 + j)
+                            .and_then(|&idx| decoded.get(idx as usize).copied())
+                            .unwrap_or(TermId::ANY_TYPE);
+                        elems.push(e);
+                    }
+                    pool.intern_term(ThreadId::MAIN, &TermKey::ClosureContextValue(&elems))
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_ANY | _ => TermId::ANY_TYPE,
+        };
+        decoded[i] = term;
+    }
+
+    Ok(decoded)
+}
+
+// ── Binary Wire Helpers for `PKG_SEMANTIC_META_BLOB_KEY` (`FSM1`) ───────────
+
+struct BlobWriter {
+    buf: Vec<u8>,
+}
+
+impl BlobWriter {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(4096),
+        }
+    }
+
+    #[inline]
+    fn put_u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    #[inline]
+    fn put_u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn put_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    #[inline]
+    fn put_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn put_param_decls(&mut self, enc: &mut TermFlimgEncoder<'_>, slice: ExtraSlice) {
+        let params = decode_param_decls(&enc.fcu.pool, slice);
+        self.put_u32(params.len() as u32);
+        for p in params {
+            self.put_u8(p.sort as u8);
+            self.put_u32(enc.encode_term(p.domain, 0));
+            let def_idx = if p.default_val == TermId::ANY_TYPE {
+                u32::MAX
+            } else {
+                enc.encode_term(p.default_val, 0)
+            };
+            self.put_u32(def_idx);
+            self.put_u32(enc.encode_opt_sym(p.name));
+        }
+    }
+
+    fn put_term_slice(&mut self, enc: &mut TermFlimgEncoder<'_>, slice: ExtraSlice) {
+        let words = enc.fcu.pool.extra_slice(slice);
+        self.put_u32(words.len() as u32);
+        for &w in words {
+            self.put_u32(enc.encode_term(TermId(w), 0));
+        }
+    }
+
+    fn put_raw_u32_slice(&mut self, pool: &SemanticPool, slice: ExtraSlice) {
+        let words = pool.extra_slice(slice);
+        self.put_u32(words.len() as u32);
+        for &w in words {
+            self.put_u32(w);
+        }
+    }
+
+    fn put_decl_slice(&mut self, enc: &mut TermFlimgEncoder<'_>, slice: ExtraSlice) {
+        let decls = decode_decl_slice(&enc.fcu.pool, slice);
+        self.put_u32(decls.len() as u32);
+        for d in decls {
+            self.put_u32(enc.encode_decl_ref(d));
+        }
+    }
+
+    fn put_phase_slice(&mut self, pool: &SemanticPool, slice: ExtraSlice) {
+        let phases = decode_phase_slice(pool, slice);
+        self.put_u32(phases.len() as u32);
+        for p in phases {
+            self.put_u8(p as u8);
+        }
+    }
+
+    fn put_clauses(&mut self, enc: &mut TermFlimgEncoder<'_>, slice: ExtraSlice) {
+        let items = decode_clauses(&enc.fcu.pool, slice);
+        self.put_u32(items.len() as u32);
+        for item in items {
+            match item {
+                ClauseItem::TraitArg(t) => {
+                    self.put_u8(1);
+                    self.put_u32(enc.encode_term(t, 0));
+                }
+                ClauseItem::TraitBound {
+                    subject,
+                    trait_id,
+                    trait_args,
+                } => {
+                    self.put_u8(2);
+                    self.put_u32(enc.encode_term(subject, 0));
+                    self.put_u32(enc.encode_decl_ref(trait_id));
+                    self.put_u32(trait_args.len() as u32);
+                    for a in trait_args {
+                        self.put_u32(enc.encode_term(a, 0));
+                    }
+                }
+                ClauseItem::TypeEq { left, right } => {
+                    self.put_u8(3);
+                    self.put_u32(enc.encode_term(left, 0));
+                    self.put_u32(enc.encode_term(right, 0));
+                }
+                ClauseItem::TypeNeq { left, right } => {
+                    self.put_u8(4);
+                    self.put_u32(enc.encode_term(left, 0));
+                    self.put_u32(enc.encode_term(right, 0));
+                }
+                ClauseItem::Subtype { sub, sup } => {
+                    self.put_u8(5);
+                    self.put_u32(enc.encode_term(sub, 0));
+                    self.put_u32(enc.encode_term(sup, 0));
+                }
+            }
+        }
+    }
+}
+
+struct BlobReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BlobReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn get_u8(&mut self) -> Result<u8, FlimgError> {
+        if self.pos >= self.bytes.len() {
+            return Err(FlimgError::CorruptSection("FSM1 truncated u8"));
+        }
+        let v = self.bytes[self.pos];
+        self.pos += 1;
+        Ok(v)
+    }
+
+    fn get_u16(&mut self) -> Result<u16, FlimgError> {
+        if self.pos + 2 > self.bytes.len() {
+            return Err(FlimgError::CorruptSection("FSM1 truncated u16"));
+        }
+        let v = u16::from_le_bytes([self.bytes[self.pos], self.bytes[self.pos + 1]]);
+        self.pos += 2;
+        Ok(v)
+    }
+
+    fn get_u32(&mut self) -> Result<u32, FlimgError> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err(FlimgError::CorruptSection("FSM1 truncated u32"));
+        }
+        let v = u32::from_le_bytes([
+            self.bytes[self.pos],
+            self.bytes[self.pos + 1],
+            self.bytes[self.pos + 2],
+            self.bytes[self.pos + 3],
+        ]);
+        self.pos += 4;
+        Ok(v)
+    }
+
+    fn get_u64(&mut self) -> Result<u64, FlimgError> {
+        if self.pos + 8 > self.bytes.len() {
+            return Err(FlimgError::CorruptSection("FSM1 truncated u64"));
+        }
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(&self.bytes[self.pos..self.pos + 8]);
+        self.pos += 8;
+        Ok(u64::from_le_bytes(arr))
+    }
+
+    fn get_u32_vec(&mut self) -> Result<Vec<u32>, FlimgError> {
+        let len = self.get_u32()? as usize;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(self.get_u32()?);
+        }
+        Ok(out)
+    }
+
+    fn get_u8_vec(&mut self) -> Result<Vec<u8>, FlimgError> {
+        let len = self.get_u32()? as usize;
+        if self.pos + len > self.bytes.len() {
+            return Err(FlimgError::CorruptSection("FSM1 truncated u8 vec"));
+        }
+        let out = self.bytes[self.pos..self.pos + len].to_vec();
+        self.pos += len;
+        Ok(out)
+    }
+
+    fn get_raw_params(&mut self) -> Result<Vec<RawParamDecl>, FlimgError> {
+        let len = self.get_u32()? as usize;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            let sort = self.get_u8()?;
+            let domain = self.get_u32()?;
+            let default_val = self.get_u32()?;
+            let name_str_idx = self.get_u32()?;
+            out.push(RawParamDecl {
+                sort,
+                domain,
+                default_val,
+                name_str_idx,
+            });
+        }
+        Ok(out)
+    }
+
+    fn get_raw_clauses(&mut self) -> Result<Vec<RawClause>, FlimgError> {
+        let len = self.get_u32()? as usize;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            let tag = self.get_u8()?;
+            match tag {
+                1 => out.push(RawClause::TraitArg(self.get_u32()?)),
+                2 => {
+                    let subject = self.get_u32()?;
+                    let trait_disk = self.get_u32()?;
+                    let args = self.get_u32_vec()?;
+                    out.push(RawClause::TraitBound {
+                        subject,
+                        trait_disk,
+                        args,
+                    });
+                }
+                3 => out.push(RawClause::TypeEq(self.get_u32()?, self.get_u32()?)),
+                4 => out.push(RawClause::TypeNeq(self.get_u32()?, self.get_u32()?)),
+                5 => out.push(RawClause::Subtype(self.get_u32()?, self.get_u32()?)),
+                _ => return Err(FlimgError::CorruptSection("FSM1 invalid clause tag")),
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct RawParamDecl {
+    sort: u8,
+    domain: u32,
+    default_val: u32,
+    name_str_idx: u32,
+}
+
+enum RawClause {
+    TraitArg(u32),
+    TraitBound {
+        subject: u32,
+        trait_disk: u32,
+        args: Vec<u32>,
+    },
+    TypeEq(u32, u32),
+    TypeNeq(u32, u32),
+    Subtype(u32, u32),
+}
+
+struct RawSigExtras {
+    attrs_bits: u64,
+    lexical_plan_id: u32,
+    type_params: Vec<RawParamDecl>,
+    normal_params: Vec<u32>,
+    param_domains: Vec<u32>,
+    capabilities: Vec<RawClause>,
+    requirements: Vec<RawClause>,
+    defaults: Vec<u32>,
+}
+
+struct RawAliasRec {
+    target_ty: u32,
+    scope_disk: u32,
+    is_abstract: bool,
+}
+
+struct RawNominalRec {
+    kind: u8,
+    packed_mode: u8,
+    is_sized: bool,
+    is_comptime_only: bool,
+    align_override: u32,
+    nf_result_ty: u32,
+    type_params: Vec<RawParamDecl>,
+    fields: Vec<(u32, u32)>,
+    variants: Vec<(u32, u8, Vec<(u32, u32)>)>,
+}
+
+struct RawLayoutRec {
+    size_bytes: u64,
+    align_bytes: u64,
+    bit_packed_valid: bool,
+    is_formed_nullary: bool,
+    field_offsets: Vec<u32>,
+}
+
+struct RawTraitRec {
+    self_param: u32,
+    type_params: Vec<RawParamDecl>,
+    members: Vec<u32>,
+    member_phases: Vec<u8>,
+    super_capabilities: Vec<RawClause>,
+}
+
+struct RawImplRec {
+    trait_disk: u32,
+    subject: u32,
+    phase: u8,
+    named_impl_str: u32,
+    type_params: Vec<RawParamDecl>,
+    clauses: Vec<RawClause>,
+    assoc_recipes: Vec<u32>,
+    methods: Vec<u32>,
+}
+
+struct RawAssocRec {
+    impl_disk: u32,
+    member_disk: u32,
+    equation_term: u32,
+}
+
+struct RawStaticRec {
+    ty: u32,
+    init: u32,
+    is_mut: bool,
+    volatile: bool,
+}
+
+struct RawOpenDefRec {
+    result_annotation: u32,
+    has_default_behavior: bool,
+    requires_open_instance: bool,
+    param_annotations: Vec<u32>,
+    default_deps: Vec<u32>,
+}
+
+struct RawDeclMetaRec {
+    parent_disk: u32,
+    sig_extras: Option<RawSigExtras>,
+    alias: Option<RawAliasRec>,
+    nominal: Option<RawNominalRec>,
+    layout: Option<RawLayoutRec>,
+    trait_hdr: Option<RawTraitRec>,
+    impl_hdr: Option<RawImplRec>,
+    assoc: Option<RawAssocRec>,
+    static_data: Option<RawStaticRec>,
+    open_def: Option<RawOpenDefRec>,
+}
+
+fn decode_semantic_meta_blob(bytes: &[u8]) -> Result<Vec<RawDeclMetaRec>, FlimgError> {
+    if bytes.len() < 8 || &bytes[0..4] != &PKG_SEMANTIC_META_MAGIC {
+        return Err(FlimgError::CorruptSection("FSM1 invalid magic"));
+    }
+    let mut r = BlobReader::new(&bytes[4..]);
+    let count = r.get_u32()? as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let parent_disk = r.get_u32()?;
+        let mask = r.get_u16()?;
+        let sig_extras = if (mask & PRES_SIG_EXTRAS) != 0 {
+            Some(RawSigExtras {
+                attrs_bits: r.get_u64()?,
+                lexical_plan_id: r.get_u32()?,
+                type_params: r.get_raw_params()?,
+                normal_params: r.get_u32_vec()?,
+                param_domains: r.get_u32_vec()?,
+                capabilities: r.get_raw_clauses()?,
+                requirements: r.get_raw_clauses()?,
+                defaults: r.get_u32_vec()?,
+            })
+        } else {
+            None
+        };
+        let alias = if (mask & PRES_ALIAS) != 0 {
+            Some(RawAliasRec {
+                target_ty: r.get_u32()?,
+                scope_disk: r.get_u32()?,
+                is_abstract: r.get_u8()? != 0,
+            })
+        } else {
+            None
+        };
+        let nominal = if (mask & PRES_NOMINAL) != 0 {
+            let kind = r.get_u8()?;
+            let packed_mode = r.get_u8()?;
+            let is_sized = r.get_u8()? != 0;
+            let is_comptime_only = r.get_u8()? != 0;
+            let align_override = r.get_u32()?;
+            let nf_result_ty = r.get_u32()?;
+            let type_params = r.get_raw_params()?;
+            let flen = r.get_u32()? as usize;
+            let mut fields = Vec::with_capacity(flen);
+            for _ in 0..flen {
+                fields.push((r.get_u32()?, r.get_u32()?));
+            }
+            let vlen = r.get_u32()? as usize;
+            let mut variants = Vec::with_capacity(vlen);
+            for _ in 0..vlen {
+                let vname = r.get_u32()?;
+                let shape = r.get_u8()?;
+                let vflen = r.get_u32()? as usize;
+                let mut vfields = Vec::with_capacity(vflen);
+                for _ in 0..vflen {
+                    vfields.push((r.get_u32()?, r.get_u32()?));
+                }
+                variants.push((vname, shape, vfields));
+            }
+            Some(RawNominalRec {
+                kind,
+                packed_mode,
+                is_sized,
+                is_comptime_only,
+                align_override,
+                nf_result_ty,
+                type_params,
+                fields,
+                variants,
+            })
+        } else {
+            None
+        };
+        let layout = if (mask & PRES_LAYOUT) != 0 {
+            Some(RawLayoutRec {
+                size_bytes: r.get_u64()?,
+                align_bytes: r.get_u64()?,
+                bit_packed_valid: r.get_u8()? != 0,
+                is_formed_nullary: r.get_u8()? != 0,
+                field_offsets: r.get_u32_vec()?,
+            })
+        } else {
+            None
+        };
+        let trait_hdr = if (mask & PRES_TRAIT) != 0 {
+            Some(RawTraitRec {
+                self_param: r.get_u32()?,
+                type_params: r.get_raw_params()?,
+                members: r.get_u32_vec()?,
+                member_phases: r.get_u8_vec()?,
+                super_capabilities: r.get_raw_clauses()?,
+            })
+        } else {
+            None
+        };
+        let impl_hdr = if (mask & PRES_IMPL) != 0 {
+            Some(RawImplRec {
+                trait_disk: r.get_u32()?,
+                subject: r.get_u32()?,
+                phase: r.get_u8()?,
+                named_impl_str: r.get_u32()?,
+                type_params: r.get_raw_params()?,
+                clauses: r.get_raw_clauses()?,
+                assoc_recipes: r.get_u32_vec()?,
+                methods: r.get_u32_vec()?,
+            })
+        } else {
+            None
+        };
+        let assoc = if (mask & PRES_ASSOC) != 0 {
+            Some(RawAssocRec {
+                impl_disk: r.get_u32()?,
+                member_disk: r.get_u32()?,
+                equation_term: r.get_u32()?,
+            })
+        } else {
+            None
+        };
+        let static_data = if (mask & PRES_STATIC) != 0 {
+            Some(RawStaticRec {
+                ty: r.get_u32()?,
+                init: r.get_u32()?,
+                is_mut: r.get_u8()? != 0,
+                volatile: r.get_u8()? != 0,
+            })
+        } else {
+            None
+        };
+        let open_def = if (mask & PRES_OPEN_DEF) != 0 {
+            Some(RawOpenDefRec {
+                result_annotation: r.get_u32()?,
+                has_default_behavior: r.get_u8()? != 0,
+                requires_open_instance: r.get_u8()? != 0,
+                param_annotations: r.get_u32_vec()?,
+                default_deps: r.get_u32_vec()?,
+            })
+        } else {
+            None
+        };
+        out.push(RawDeclMetaRec {
+            parent_disk,
+            sig_extras,
+            alias,
+            nominal,
+            layout,
+            trait_hdr,
+            impl_hdr,
+            assoc,
+            static_data,
+            open_def,
+        });
+    }
+    Ok(out)
+}
+
+fn materialize_params(
+    raw: &[RawParamDecl],
+    flimg: &MappedFlimg,
+    pool: &SemanticPool,
+    terms: &[TermId],
+) -> ExtraSlice {
+    if raw.is_empty() {
+        return ExtraSlice::EMPTY;
+    }
+    let mut params = SmallVec::<[ParamDecl; 4]>::with_capacity(raw.len());
+    for p in raw {
+        let sort = Sort::from_u8(p.sort).unwrap_or(Sort::Type);
+        let domain = terms
+            .get(p.domain as usize)
+            .copied()
+            .unwrap_or(TermId::TYPE);
+        let default_val = if p.default_val == u32::MAX {
+            TermId::ANY_TYPE
+        } else {
+            terms
+                .get(p.default_val as usize)
+                .copied()
+                .unwrap_or(TermId::ANY_TYPE)
+        };
+        let name = if p.name_str_idx == u32::MAX {
+            OptSymId::NONE
+        } else {
+            let s = flimg.string_at(p.name_str_idx).unwrap_or("");
+            OptSymId::some(pool.intern_sym(ThreadId::MAIN, s))
+        };
+        params.push(ParamDecl {
+            sort,
+            domain,
+            default_val,
+            name,
+        });
+    }
+    encode_param_decls(pool, ThreadId::MAIN, &params)
+}
+
+fn materialize_clauses(
+    raw: &[RawClause],
+    flimg: &MappedFlimg,
+    pool: &SemanticPool,
+    terms: &[TermId],
+) -> ExtraSlice {
+    if raw.is_empty() {
+        return ExtraSlice::EMPTY;
+    }
+    let mut items = SmallVec::<[ClauseItem; 4]>::with_capacity(raw.len());
+    for c in raw {
+        match c {
+            RawClause::TraitArg(ti) => {
+                items.push(ClauseItem::TraitArg(
+                    terms.get(*ti as usize).copied().unwrap_or(TermId::ANY_TYPE),
+                ));
+            }
+            RawClause::TraitBound {
+                subject,
+                trait_disk,
+                args,
+            } => {
+                let subj = terms
+                    .get(*subject as usize)
+                    .copied()
+                    .unwrap_or(TermId::ANY_TYPE);
+                let trait_id = flimg.resolve_disk_decl(*trait_disk);
+                let trait_args: SmallVec<[TermId; 2]> = args
+                    .iter()
+                    .map(|&a| terms.get(a as usize).copied().unwrap_or(TermId::ANY_TYPE))
+                    .collect();
+                items.push(ClauseItem::TraitBound {
+                    subject: subj,
+                    trait_id,
+                    trait_args,
+                });
+            }
+            RawClause::TypeEq(l, r) => items.push(ClauseItem::TypeEq {
+                left: terms.get(*l as usize).copied().unwrap_or(TermId::ANY_TYPE),
+                right: terms.get(*r as usize).copied().unwrap_or(TermId::ANY_TYPE),
+            }),
+            RawClause::TypeNeq(l, r) => items.push(ClauseItem::TypeNeq {
+                left: terms.get(*l as usize).copied().unwrap_or(TermId::ANY_TYPE),
+                right: terms.get(*r as usize).copied().unwrap_or(TermId::ANY_TYPE),
+            }),
+            RawClause::Subtype(s, u) => items.push(ClauseItem::Subtype {
+                sub: terms.get(*s as usize).copied().unwrap_or(TermId::ANY_TYPE),
+                sup: terms.get(*u as usize).copied().unwrap_or(TermId::ANY_TYPE),
+            }),
+        }
+    }
+    encode_clauses(pool, ThreadId::MAIN, &items)
+}
+
+fn materialize_term_slice(raw: &[u32], pool: &SemanticPool, terms: &[TermId]) -> ExtraSlice {
+    if raw.is_empty() {
+        return ExtraSlice::EMPTY;
+    }
+    let ts: Vec<TermId> = raw
+        .iter()
+        .map(|&idx| terms.get(idx as usize).copied().unwrap_or(TermId::ANY_TYPE))
+        .collect();
+    pool.alloc_term_slice(ThreadId::MAIN, &ts)
+}
+
+/// Build an immutable [`FlimgBuilder`] snapshot for `pkg_id` from a compiled/verified [`Fcu`].
+///
+/// Encodes every declaration in `pkg_id` along with its `DeclMeta`, full `DeclSigData`,
+/// `AliasDefData`, `NominalHeaderData`, `NominalLayoutData`, `TraitHeaderData`, `ImplHeaderData`,
+/// `AssociatedRecipeData`, `ConstValData`, `StaticData`, `OpenDefData`, `FnVerificationSummary`,
+/// `resolve::DefId` provenance, `ColdMetaStore` canonical paths, and CSR dependency snapshot.
+pub fn export_package_to_flimg<S: std::hash::BuildHasher>(
+    fcu: &Fcu,
+    pkg_id: PackageId,
+    merkle_key: [u8; 32],
+    decl_to_def: &std::collections::HashMap<DeclId, (u32, u32), S>,
+) -> FlimgBuilder {
+    let semantic_id = fcu.packages.package_semantic_id(pkg_id).unwrap_or(0);
+    let mut builder = FlimgBuilder::new(semantic_id, FLIMG_COMPILER_ABI_HASH);
+    builder.target_pointer_bits = fcu.target_pointer_bits;
+    builder.pkg_merkle_key = merkle_key;
+
+    let total_decls = fcu.decls.decl_count();
+    let mut pkg_decls: Vec<(DeclId, DeclMeta)> = Vec::new();
+    let mut local_decl_map: FxHashMap<DeclId, u32> = FxHashMap::default();
+
+    for raw in 0..total_decls {
+        let decl = DeclId(raw);
+        let Some(meta) = fcu.decls.meta(decl).copied() else {
+            continue;
+        };
+        if meta.pkg != pkg_id {
+            continue;
+        }
+        let local_idx = pkg_decls.len() as u32;
+        local_decl_map.insert(decl, local_idx);
+        pkg_decls.push((decl, meta));
+    }
+
+    // Encode signatures, constants, and full per-decl semantic metadata through a single
+    // `TermFlimgEncoder` so every `TermId`, cross-package `DeclId`, and `SymId` is interned!
+    let mut sig_indices = Vec::with_capacity(pkg_decls.len());
+    let mut const_indices = Vec::with_capacity(pkg_decls.len());
+    let mut meta_blob = BlobWriter::new();
+    meta_blob.buf.extend_from_slice(&PKG_SEMANTIC_META_MAGIC);
+    meta_blob.put_u32(pkg_decls.len() as u32);
+
+    {
+        let mut encoder = TermFlimgEncoder {
+            fcu,
+            pkg_id,
+            local_decl_map: &local_decl_map,
+            builder: &mut builder,
+            pkg_import_map: FxHashMap::default(),
+            decl_import_map: FxHashMap::default(),
+            term_memo: FxHashMap::default(),
+        };
+        for &(decl, meta) in &pkg_decls {
+            let sig_opt = fcu.decls.sigs.get(decl.0).copied();
+            let sig_idx = sig_opt.map_or(0, |s| encoder.encode_term(s.sig, 0) + 1);
+            let const_idx = fcu
+                .decls
+                .consts
+                .get(decl.0)
+                .map_or(0, |c| encoder.encode_term(c.val, 0) + 1);
+            sig_indices.push(sig_idx);
+            const_indices.push(const_idx);
+
+            let parent_disk = encoder.encode_opt_decl_ref(meta.parent);
+            meta_blob.put_u32(parent_disk);
+
+            let alias_opt = fcu.decls.aliases.get(decl.0).copied();
+            let nom_opt = fcu.decls.nominals.get(decl.0).copied();
+            let layout_opt = fcu.decls.layouts.get(decl.0).copied();
+            let trait_opt = fcu.decls.traits.get(decl.0).copied();
+            let impl_opt = fcu.decls.impls.get(decl.0).copied();
+            let assoc_opt = fcu.decls.assoc_recipes.get(decl.0).copied();
+            let static_opt = fcu.decls.statics.get(decl.0).copied();
+            let open_opt = fcu.decls.open_defs.get(decl.0).copied();
+
+            let mut mask = 0u16;
+            if sig_opt.is_some() {
+                mask |= PRES_SIG_EXTRAS;
+            }
+            if alias_opt.is_some() {
+                mask |= PRES_ALIAS;
+            }
+            if nom_opt.is_some() {
+                mask |= PRES_NOMINAL;
+            }
+            if layout_opt.is_some() {
+                mask |= PRES_LAYOUT;
+            }
+            if trait_opt.is_some() {
+                mask |= PRES_TRAIT;
+            }
+            if impl_opt.is_some() {
+                mask |= PRES_IMPL;
+            }
+            if assoc_opt.is_some() {
+                mask |= PRES_ASSOC;
+            }
+            if static_opt.is_some() {
+                mask |= PRES_STATIC;
+            }
+            if open_opt.is_some() {
+                mask |= PRES_OPEN_DEF;
+            }
+            meta_blob.put_u16(mask);
+
+            if let Some(s) = sig_opt {
+                meta_blob.put_u64(s.attrs.bits());
+                meta_blob.put_u32(s.lexical_plan_id);
+                meta_blob.put_param_decls(&mut encoder, s.type_params);
+                meta_blob.put_term_slice(&mut encoder, s.normal_params);
+                meta_blob.put_term_slice(&mut encoder, s.param_domains);
+                meta_blob.put_clauses(&mut encoder, s.capabilities);
+                meta_blob.put_clauses(&mut encoder, s.requirements);
+                meta_blob.put_raw_u32_slice(&fcu.pool, s.defaults);
+            }
+            if let Some(a) = alias_opt {
+                meta_blob.put_u32(encoder.encode_term(a.target_ty, 0));
+                meta_blob.put_u32(encoder.encode_opt_decl_ref(a.scope));
+                meta_blob.put_u8(a.is_abstract as u8);
+            }
+            if let Some(n) = nom_opt {
+                meta_blob.put_u8(n.kind as u8);
+                meta_blob.put_u8(n.packed_mode);
+                meta_blob.put_u8(n.is_sized as u8);
+                meta_blob.put_u8(n.is_comptime_only as u8);
+                meta_blob.put_u32(n.align_override);
+                let nf_res = n
+                    .nf_result_ty
+                    .get()
+                    .map_or(u32::MAX, |t| encoder.encode_term(t, 0));
+                meta_blob.put_u32(nf_res);
+                meta_blob.put_param_decls(&mut encoder, n.type_params);
+
+                let fields = decode_nominal_fields(&fcu.pool, n.fields);
+                meta_blob.put_u32(fields.len() as u32);
+                for f in fields {
+                    meta_blob.put_u32(encoder.encode_sym(f.name));
+                    meta_blob.put_u32(encoder.encode_term(f.ty, 0));
+                }
+
+                let variants = decode_nominal_variants(&fcu.pool, n.variants);
+                meta_blob.put_u32(variants.len() as u32);
+                for v in variants {
+                    meta_blob.put_u32(encoder.encode_sym(v.name));
+                    meta_blob.put_u8(v.shape as u8);
+                    meta_blob.put_u32(v.fields.len() as u32);
+                    for vf in v.fields {
+                        meta_blob.put_u32(encoder.encode_sym(vf.name));
+                        meta_blob.put_u32(encoder.encode_term(vf.ty, 0));
+                    }
+                }
+            }
+            if let Some(l) = layout_opt {
+                meta_blob.put_u64(l.size_bytes);
+                meta_blob.put_u64(l.align_bytes);
+                meta_blob.put_u8(l.bit_packed_valid as u8);
+                meta_blob.put_u8(l.is_formed_nullary as u8);
+                meta_blob.put_raw_u32_slice(&fcu.pool, l.field_offsets);
+            }
+            if let Some(tr) = trait_opt {
+                meta_blob.put_u32(encoder.encode_term(tr.self_param, 0));
+                meta_blob.put_param_decls(&mut encoder, tr.type_params);
+                meta_blob.put_decl_slice(&mut encoder, tr.members);
+                meta_blob.put_phase_slice(&fcu.pool, tr.member_phases);
+                meta_blob.put_clauses(&mut encoder, tr.super_capabilities);
+            }
+            if let Some(imp) = impl_opt {
+                let tr_disk = if imp.trait_decl.0 == u32::MAX {
+                    u32::MAX
+                } else {
+                    encoder.encode_decl_ref(imp.trait_decl)
+                };
+                meta_blob.put_u32(tr_disk);
+                meta_blob.put_u32(encoder.encode_term(imp.subject, 0));
+                meta_blob.put_u8(imp.phase as u8);
+                meta_blob.put_u32(encoder.encode_opt_sym(imp.named_impl));
+                meta_blob.put_param_decls(&mut encoder, imp.type_params);
+                meta_blob.put_clauses(&mut encoder, imp.clauses);
+                meta_blob.put_decl_slice(&mut encoder, imp.assoc_recipes);
+                meta_blob.put_decl_slice(&mut encoder, imp.methods);
+            }
+            if let Some(ar) = assoc_opt {
+                meta_blob.put_u32(encoder.encode_decl_ref(ar.impl_decl));
+                meta_blob.put_u32(encoder.encode_decl_ref(ar.member_decl));
+                let eq = ar
+                    .equation_term
+                    .get()
+                    .map_or(u32::MAX, |t| encoder.encode_term(t, 0));
+                meta_blob.put_u32(eq);
+            }
+            if let Some(st) = static_opt {
+                meta_blob.put_u32(encoder.encode_term(st.ty, 0));
+                meta_blob.put_u32(encoder.encode_term(st.init, 0));
+                meta_blob.put_u8(st.is_mut as u8);
+                meta_blob.put_u8(st.volatile as u8);
+            }
+            if let Some(od) = open_opt {
+                let ra = od
+                    .result_annotation
+                    .get()
+                    .map_or(u32::MAX, |t| encoder.encode_term(t, 0));
+                meta_blob.put_u32(ra);
+                meta_blob.put_u8(od.has_default_behavior as u8);
+                meta_blob.put_u8(od.requires_open_instance as u8);
+                meta_blob.put_term_slice(&mut encoder, od.param_annotations);
+                meta_blob.put_raw_u32_slice(&fcu.pool, od.default_deps);
+            }
+        }
+    }
+
+    builder
+        .body_blobs
+        .push((PKG_SEMANTIC_META_BLOB_KEY, 0, 0, meta_blob.buf));
+
+    for (local_idx, &(decl, meta)) in pkg_decls.iter().enumerate() {
+        let name_str = fcu.pool.sym_str(meta.name).to_owned();
+        let name_str_idx = builder.intern_string(&name_str);
+        let safety_level = fcu
+            .decls
+            .sigs
+            .get(decl.0)
+            .map_or(SafetyLevel::Safe, |s| s.safety_level) as u8;
+        let body_hash = fcu
+            .deps
+            .fingerprint(Dependee::SrcBodyHash(decl))
+            .unwrap_or(0)
+            .to_le_bytes();
+        let (extra_start, extra_len) = match decl_to_def.get(&decl) {
+            Some(&(def_pkg, def_index)) => (def_index, def_pkg.saturating_add(1)),
+            None => (0, 0),
+        };
+
+        builder.decls.push(DeclEntryPod {
+            kind: meta.kind as u8,
+            safety_level,
+            boundary: meta.boundary as u8,
+            _pad: 0,
+            flags: meta.flags.bits(),
+            sig_term: sig_indices[local_idx],
+            layout_offset: 0,
+            const_val: const_indices[local_idx],
+            name_str_idx,
+            header_hir_hash: meta.stable_hash.0,
+            body_hir_hash: body_hash,
+            extra_start,
+            extra_len,
+        });
+
+        let summary = fcu
+            .decls
+            .verify_summaries
+            .get(decl.0)
+            .and_then(|sid| fcu.summaries.get(*sid))
+            .copied()
+            .unwrap_or_else(FnVerificationSummary::zeroed);
+        builder.fn_summaries.push(summary);
+
+        builder.cold_decl_paths.push(fcu.cold_meta.decl_path(decl));
+
+        if meta.parent.is_none() && !matches!(meta.kind, DeclKind::Impl | DeclKind::Module) {
+            builder
+                .exports
+                .push((0, name_str, local_idx as u32, meta.flags.bits()));
+        }
+    }
+
+    builder.dep_snapshot = Some(fcu.deps.export_csr_snapshot(fcu.units.len() as usize));
+    builder
+}
+
+/// Mount an immutable `.flimg` package directly into `fcu` via zero-copy `MappedFlimg::open_and_bind_with_base`!
+///
+/// Must be called in topological upstream order before ingesting dirty/source packages so
+/// `ImportTable` bindings resolve against already-mounted upstream `StableDefHash128`s and
+/// `report.def_to_decl` carries every upstream `resolve::DefId -> DeclId` binding.
+pub fn mount_upstream_flimg(
+    fcu: &mut Fcu,
+    name: &str,
+    semantic_id: u64,
+    flags: PackageFlags,
+    merkle_key: [u8; 32],
+    path: &Path,
+    report: &mut IngestReport,
+) -> Result<PackageId, FlimgError> {
+    let local_decl_base = fcu.decls.decl_count();
+    let flimg = Arc::new(MappedFlimg::open_and_bind_with_base(
+        path,
+        Some(fcu),
+        local_decl_base,
+    )?);
+
+    // Reject stale `.flimg` images from an older ABI hash cleanly.
+    if flimg.header().compiler_abi_hash != FLIMG_COMPILER_ABI_HASH {
+        return Err(FlimgError::CorruptSection("compiler ABI hash mismatch"));
+    }
+
+    let meta_recs = match flimg.body_ir_bytes(PKG_SEMANTIC_META_BLOB_KEY)? {
+        Some(bytes) => Some(decode_semantic_meta_blob(bytes)?),
+        None => None,
+    };
+
+    let pkg_sym = fcu.pool.intern_sym(ThreadId::MAIN, name);
+    let pkg_id_preview = PackageId(fcu.packages.len() as u16);
+    let root_mod = fcu.modules.add_module(pkg_id_preview, None, true, pkg_sym);
+
+    let pkg_id = fcu.packages.push_package(PackageEntry {
+        id: pkg_id_preview,
+        name: pkg_sym,
+        semantic_id,
+        flags,
+        merkle_key,
+        root_module: root_mod,
+        tests: Box::new([]),
+        mounted_flimg: Some(Arc::clone(&flimg)),
+    });
+    debug_assert_eq!(pkg_id, pkg_id_preview);
+    report.packages.push(pkg_id);
+
+    if flags.contains(PackageFlags::BUILTIN_IMPL_EXEMPT) {
+        fcu.protocols.builtin_implementation_packages.insert(pkg_id);
+    }
+
+    let local_decl_count = flimg.header().sections[SectionId::DeclTable as usize].elem_count;
+    let file_id = FileId(fcu.hir.file_count() as u32);
+    let path_sym = fcu
+        .pool
+        .intern_sym(ThreadId::MAIN, &format!("<flimg:{name}>"));
+
+    // Pass 1: Allocate all `DeclMeta`s (with accurate `parent` resolved via `open_and_bind_with_base`)
+    // so intra-package `Nominal` / `ValFunction` / `Impl` / `Deriver` terms and parent links resolve!
+    let mut decl_ids = Vec::with_capacity(local_decl_count as usize);
+    let mut pod_cache = Vec::with_capacity(local_decl_count as usize);
+    for local_idx in 0..local_decl_count {
+        let pod = *flimg.decl_entry(local_idx)?;
+        let kind = DeclKind::from_u8(pod.kind).unwrap_or(DeclKind::Function);
+        let decl_flags = DeclFlags::from_bits_truncate(pod.flags);
+        let boundary = ContractBoundary::from_u8(pod.boundary).unwrap_or(ContractBoundary::Public);
+        let name_str = flimg
+            .string_at(pod.name_str_idx)
+            .map(|s| s.to_string())
+            .unwrap_or_else(|_| format!("upstream_{local_idx}"));
+        let stable_hash = StableDefHash128(pod.header_hir_hash);
+        let parent = meta_recs
+            .as_ref()
+            .and_then(|recs| recs.get(local_idx as usize))
+            .map(|r| r.parent_disk)
+            .filter(|&p| p != u32::MAX)
+            .map(|p| OptDeclId::some(flimg.resolve_disk_decl(p)))
+            .unwrap_or(OptDeclId::NONE);
+
+        let name_sym = fcu.pool.intern_sym(ThreadId::MAIN, &name_str);
+        let decl_id = fcu.decls.alloc_static_decl(DeclMeta {
+            pkg: pkg_id,
+            kind,
+            boundary,
+            file: file_id,
+            module: root_mod,
+            flags: decl_flags,
+            hir_item: local_idx,
+            name: name_sym,
+            parent,
+            stable_hash,
+        });
+        debug_assert_eq!(decl_id.0, local_decl_base + local_idx);
+
+        if pod.extra_len > 0 {
+            let def_pkg = pod.extra_len - 1;
+            let def_index = pod.extra_start;
+            report.def_to_decl.insert((def_pkg, def_index), decl_id);
+        }
+
+        if let Ok(Some(path_str)) = flimg.cold_decl_path(local_idx) {
+            fcu.cold_meta.set_decl_path(decl_id, path_str.to_string());
+        } else {
+            fcu.cold_meta
+                .set_decl_path(decl_id, format!("{name}.{name_str}"));
+        }
+
+        register_protocol_if_match(fcu, name, &name_str, kind, decl_id);
+        if fcu.protocols.default_allocator_decl == Some(decl_id) {
+            let _ = fcu
+                .runtime_origins
+                .get_or_intern(GlobalRuntimeOrigin::DefaultAllocator);
+            let digest = flurry_hash::Sha256::digest(b"flurry:std.mem.DefaultAllocator.default");
+            let _ = fcu.pool.register_global_runtime(GlobalRuntimeDescriptor {
+                owner: decl_id,
+                field_path: vec![0],
+                digest,
+                label: "std.mem.DefaultAllocator.default".to_string(),
+            });
+        }
+        if parent.is_none() && !matches!(kind, DeclKind::Impl | DeclKind::Module) {
+            fcu.modules.insert_export(root_mod, name_sym, decl_id);
+            if kind == DeclKind::Trait {
+                fcu.modules.add_exported_trait(root_mod, decl_id);
+            }
+        }
+
+        report.decls.push(decl_id);
+        if parent.is_none() {
+            report.name_to_decl.insert((pkg_id, name_str), decl_id);
+        } else {
+            report
+                .name_to_decl
+                .entry((pkg_id, name_str))
+                .or_insert(decl_id);
+        }
+        decl_ids.push(decl_id);
+        pod_cache.push(pod);
+    }
+
+    // Pass 2: Decode `TermSection` once and restore ALL semantic tables + `FrozenImplIndex` + `FrozenInherentIndex`!
+    let term_table = decode_flimg_term_table(&flimg, &fcu.pool, &fcu.runtime_origins)?;
+    let mut impl_buckets: FxHashMap<(DeclId, TypeHeadKey), Vec<DeclId>> = FxHashMap::default();
+    let mut impl_blankets: FxHashMap<DeclId, Vec<DeclId>> = FxHashMap::default();
+
+    for (local_idx, (&decl_id, pod)) in decl_ids.iter().zip(&pod_cache).enumerate() {
+        let sig_term = if pod.sig_term > 0 {
+            term_table
+                .get((pod.sig_term - 1) as usize)
+                .copied()
+                .unwrap_or(TermId::VOID)
+        } else {
+            TermId::VOID
+        };
+        let safety_level = SafetyLevel::from_u8(pod.safety_level).unwrap_or(SafetyLevel::Safe);
+        let rec = meta_recs.as_ref().and_then(|recs| recs.get(local_idx));
+
+        if pod.sig_term > 0 {
+            let sig_data = if let Some(se) = rec.and_then(|r| r.sig_extras.as_ref()) {
+                DeclSigData {
+                    sig: sig_term,
+                    type_params: materialize_params(
+                        &se.type_params,
+                        &flimg,
+                        &fcu.pool,
+                        &term_table,
+                    ),
+                    normal_params: materialize_term_slice(
+                        &se.normal_params,
+                        &fcu.pool,
+                        &term_table,
+                    ),
+                    param_domains: materialize_term_slice(
+                        &se.param_domains,
+                        &fcu.pool,
+                        &term_table,
+                    ),
+                    capabilities: materialize_clauses(
+                        &se.capabilities,
+                        &flimg,
+                        &fcu.pool,
+                        &term_table,
+                    ),
+                    requirements: materialize_clauses(
+                        &se.requirements,
+                        &flimg,
+                        &fcu.pool,
+                        &term_table,
+                    ),
+                    result_guarantees: ExtraSlice::EMPTY,
+                    defaults: if se.defaults.is_empty() {
+                        ExtraSlice::EMPTY
+                    } else {
+                        fcu.pool.alloc_extra(ThreadId::MAIN, &se.defaults)
+                    },
+                    lexical_plan_id: se.lexical_plan_id,
+                    safety_level,
+                    attrs: DeclAttrBits::from_bits_truncate(se.attrs_bits),
+                }
+            } else {
+                DeclSigData {
+                    sig: sig_term,
+                    type_params: ExtraSlice::EMPTY,
+                    normal_params: ExtraSlice::EMPTY,
+                    param_domains: ExtraSlice::EMPTY,
+                    capabilities: ExtraSlice::EMPTY,
+                    requirements: ExtraSlice::EMPTY,
+                    result_guarantees: ExtraSlice::EMPTY,
+                    defaults: ExtraSlice::EMPTY,
+                    lexical_plan_id: 0,
+                    safety_level,
+                    attrs: DeclAttrBits::empty(),
+                }
+            };
+            fcu.decls.sigs.publish(decl_id.0, sig_data);
+        }
+
+        if pod.const_val > 0 {
+            let val = term_table
+                .get((pod.const_val - 1) as usize)
+                .copied()
+                .unwrap_or(TermId::VAL_UNIT);
+            fcu.decls
+                .consts
+                .publish(decl_id.0, ConstValData { ty: sig_term, val });
+        }
+
+        if let Some(rec) = rec {
+            if let Some(a) = &rec.alias {
+                let target_ty = term_table
+                    .get(a.target_ty as usize)
+                    .copied()
+                    .unwrap_or(TermId::ANY_TYPE);
+                let scope = if a.scope_disk == u32::MAX {
+                    OptDeclId::NONE
+                } else {
+                    OptDeclId::some(flimg.resolve_disk_decl(a.scope_disk))
+                };
+                fcu.decls.aliases.publish(
+                    decl_id.0,
+                    AliasDefData {
+                        target_ty,
+                        scope,
+                        type_views: ExtraSlice::EMPTY,
+                        is_abstract: a.is_abstract,
+                    },
+                );
+            }
+            if let Some(n) = &rec.nominal {
+                let fields_vec: Vec<SynthFieldSpec> = n
+                    .fields
+                    .iter()
+                    .map(|&(name_idx, ty_idx)| SynthFieldSpec {
+                        name: fcu
+                            .pool
+                            .intern_sym(ThreadId::MAIN, flimg.string_at(name_idx).unwrap_or("")),
+                        ty: term_table
+                            .get(ty_idx as usize)
+                            .copied()
+                            .unwrap_or(TermId::ANY_TYPE),
+                    })
+                    .collect();
+                let variants_vec: Vec<SynthVariantSpec> = n
+                    .variants
+                    .iter()
+                    .map(|(vname_idx, shape_raw, vfields)| {
+                        let shape = match shape_raw {
+                            1 => VariantShape::Tuple,
+                            2 => VariantShape::Struct,
+                            _ => VariantShape::Unit,
+                        };
+                        let fs: SmallVec<[SynthFieldSpec; 4]> = vfields
+                            .iter()
+                            .map(|&(fn_idx, ft_idx)| SynthFieldSpec {
+                                name: fcu.pool.intern_sym(
+                                    ThreadId::MAIN,
+                                    flimg.string_at(fn_idx).unwrap_or(""),
+                                ),
+                                ty: term_table
+                                    .get(ft_idx as usize)
+                                    .copied()
+                                    .unwrap_or(TermId::ANY_TYPE),
+                            })
+                            .collect();
+                        SynthVariantSpec {
+                            name: fcu.pool.intern_sym(
+                                ThreadId::MAIN,
+                                flimg.string_at(*vname_idx).unwrap_or(""),
+                            ),
+                            shape,
+                            fields: fs,
+                        }
+                    })
+                    .collect();
+                let nf_result_ty = if n.nf_result_ty == u32::MAX {
+                    OptTermId::NONE
+                } else {
+                    OptTermId::some(
+                        term_table
+                            .get(n.nf_result_ty as usize)
+                            .copied()
+                            .unwrap_or(TermId::ANY_TYPE),
+                    )
+                };
+                fcu.decls.nominals.publish(
+                    decl_id.0,
+                    NominalHeaderData {
+                        kind: DeclKind::from_u8(n.kind).unwrap_or(DeclKind::Struct),
+                        packed_mode: n.packed_mode,
+                        is_sized: n.is_sized,
+                        is_comptime_only: n.is_comptime_only,
+                        align_override: n.align_override,
+                        type_params: materialize_params(
+                            &n.type_params,
+                            &flimg,
+                            &fcu.pool,
+                            &term_table,
+                        ),
+                        fields: encode_synth_fields(&fcu.pool, ThreadId::MAIN, &fields_vec),
+                        variants: encode_synth_variants(&fcu.pool, ThreadId::MAIN, &variants_vec),
+                        nf_result_ty,
+                    },
+                );
+            }
+            if let Some(l) = &rec.layout {
+                let field_offsets = if l.field_offsets.is_empty() {
+                    ExtraSlice::EMPTY
+                } else {
+                    fcu.pool.alloc_extra(ThreadId::MAIN, &l.field_offsets)
+                };
+                fcu.decls.layouts.publish(
+                    decl_id.0,
+                    NominalLayoutData {
+                        size_bytes: l.size_bytes,
+                        align_bytes: l.align_bytes,
+                        field_offsets,
+                        bit_packed_valid: l.bit_packed_valid,
+                        is_formed_nullary: l.is_formed_nullary,
+                    },
+                );
+            }
+            if let Some(tr) = &rec.trait_hdr {
+                let self_param = term_table
+                    .get(tr.self_param as usize)
+                    .copied()
+                    .unwrap_or(TermId::ANY_TYPE);
+                let members_vec: Vec<DeclId> = tr
+                    .members
+                    .iter()
+                    .map(|&d| flimg.resolve_disk_decl(d))
+                    .collect();
+                let phases_vec: Vec<ImplPhase> = tr
+                    .member_phases
+                    .iter()
+                    .map(|&p| match p {
+                        1 => ImplPhase::Comptime,
+                        2 => ImplPhase::Both,
+                        _ => ImplPhase::Runtime,
+                    })
+                    .collect();
+                fcu.decls.traits.publish(
+                    decl_id.0,
+                    TraitHeaderData {
+                        self_param,
+                        type_params: materialize_params(
+                            &tr.type_params,
+                            &flimg,
+                            &fcu.pool,
+                            &term_table,
+                        ),
+                        members: encode_decl_slice(&fcu.pool, ThreadId::MAIN, &members_vec),
+                        member_phases: encode_phase_slice(&fcu.pool, ThreadId::MAIN, &phases_vec),
+                        super_capabilities: materialize_clauses(
+                            &tr.super_capabilities,
+                            &flimg,
+                            &fcu.pool,
+                            &term_table,
+                        ),
+                    },
+                );
+            }
+            if let Some(imp) = &rec.impl_hdr {
+                let trait_decl = if imp.trait_disk == u32::MAX {
+                    DeclId(u32::MAX)
+                } else {
+                    flimg.resolve_disk_decl(imp.trait_disk)
+                };
+                let subject = term_table
+                    .get(imp.subject as usize)
+                    .copied()
+                    .unwrap_or(TermId::ANY_TYPE);
+                let phase = match imp.phase {
+                    1 => ImplPhase::Comptime,
+                    2 => ImplPhase::Both,
+                    _ => ImplPhase::Runtime,
+                };
+                let named_impl = if imp.named_impl_str == u32::MAX {
+                    OptSymId::NONE
+                } else {
+                    let s = flimg.string_at(imp.named_impl_str).unwrap_or("");
+                    OptSymId::some(fcu.pool.intern_sym(ThreadId::MAIN, s))
+                };
+                let assoc_vec: Vec<DeclId> = imp
+                    .assoc_recipes
+                    .iter()
+                    .map(|&d| flimg.resolve_disk_decl(d))
+                    .collect();
+                let methods_vec: Vec<DeclId> = imp
+                    .methods
+                    .iter()
+                    .map(|&d| flimg.resolve_disk_decl(d))
+                    .collect();
+                let hdr = ImplHeaderData {
+                    trait_decl,
+                    subject,
+                    type_params: materialize_params(
+                        &imp.type_params,
+                        &flimg,
+                        &fcu.pool,
+                        &term_table,
+                    ),
+                    clauses: materialize_clauses(&imp.clauses, &flimg, &fcu.pool, &term_table),
+                    phase,
+                    named_impl,
+                    assoc_recipes: encode_decl_slice(&fcu.pool, ThreadId::MAIN, &assoc_vec),
+                    methods: encode_decl_slice(&fcu.pool, ThreadId::MAIN, &methods_vec),
+                };
+                fcu.decls.impls.publish(decl_id.0, hdr);
+
+                // Populate `FrozenImplIndex` / `FrozenInherentIndex` from restored `ImplHeaderData`!
+                let head = type_head_key_of_term(&fcu.pool, subject);
+                if trait_decl.0 != u32::MAX {
+                    if named_impl.is_none() {
+                        if head.kind == TypeHeadKind::Any {
+                            impl_blankets.entry(trait_decl).or_default().push(decl_id);
+                        } else {
+                            impl_buckets
+                                .entry((trait_decl, head))
+                                .or_default()
+                                .push(decl_id);
+                        }
+                    }
+                } else if head.kind != TypeHeadKind::Any {
+                    for &m_decl in &methods_vec {
+                        if let Some(m_meta) = fcu.decls.meta(m_decl) {
+                            fcu.inherent_index.insert(head, m_meta.name, m_decl);
+                        }
+                    }
+                    for &a_decl in &assoc_vec {
+                        if let Some(a_meta) = fcu.decls.meta(a_decl) {
+                            fcu.inherent_index.insert(head, a_meta.name, a_decl);
+                        }
+                    }
+                }
+            }
+            if let Some(ar) = &rec.assoc {
+                let impl_decl = flimg.resolve_disk_decl(ar.impl_disk);
+                let member_decl = flimg.resolve_disk_decl(ar.member_disk);
+                let equation_term = if ar.equation_term == u32::MAX {
+                    OptTermId::NONE
+                } else {
+                    OptTermId::some(
+                        term_table
+                            .get(ar.equation_term as usize)
+                            .copied()
+                            .unwrap_or(TermId::ANY_TYPE),
+                    )
+                };
+                fcu.decls.assoc_recipes.publish(
+                    decl_id.0,
+                    AssociatedRecipeData {
+                        impl_decl,
+                        member_decl,
+                        equation_term,
+                        init_body: BodyIrHandle::NONE,
+                    },
+                );
+            }
+            if let Some(st) = &rec.static_data {
+                let ty = term_table
+                    .get(st.ty as usize)
+                    .copied()
+                    .unwrap_or(TermId::ANY_TYPE);
+                let init = term_table
+                    .get(st.init as usize)
+                    .copied()
+                    .unwrap_or(TermId::VAL_UNIT);
+                fcu.decls.statics.publish(
+                    decl_id.0,
+                    StaticData {
+                        ty,
+                        init,
+                        is_mut: st.is_mut,
+                        volatile: st.volatile,
+                    },
+                );
+            }
+            if let Some(od) = &rec.open_def {
+                let result_annotation = if od.result_annotation == u32::MAX {
+                    OptTermId::NONE
+                } else {
+                    OptTermId::some(
+                        term_table
+                            .get(od.result_annotation as usize)
+                            .copied()
+                            .unwrap_or(TermId::ANY_TYPE),
+                    )
+                };
+                fcu.decls.open_defs.publish(
+                    decl_id.0,
+                    OpenDefData {
+                        param_annotations: materialize_term_slice(
+                            &od.param_annotations,
+                            &fcu.pool,
+                            &term_table,
+                        ),
+                        result_annotation,
+                        default_deps: if od.default_deps.is_empty() {
+                            ExtraSlice::EMPTY
+                        } else {
+                            fcu.pool.alloc_extra(ThreadId::MAIN, &od.default_deps)
+                        },
+                        ordinary_behavior_body: BodyIrHandle::NONE,
+                        has_default_behavior: od.has_default_behavior,
+                        requires_open_instance: od.requires_open_instance,
+                    },
+                );
+            }
+        }
+
+        if let Ok(&summary) = flimg.fn_summary(local_idx as u32) {
+            if summary.summary_hash != [0u8; 16] || summary.flags.0 != 0 {
+                let sid = fcu.summaries.publish(&SummaryInput {
+                    flags: summary.flags,
+                    safety_level: summary.safety_level_enum(),
+                    purity_tier: summary.purity_tier_enum(),
+                    memory_effect: summary.memory_effect_enum(),
+                    boundary: summary.boundary_enum(),
+                    stack_bytes: summary.stack_bytes,
+                    stack_bound_kind: summary.stack_bound_kind_enum(),
+                    error_row: summary.error_row,
+                    effect_row: summary.effect_row,
+                    ..SummaryInput::default()
+                });
+                fcu.decls.verify_summaries.publish(decl_id.0, sid);
+                fcu.deps.set_fingerprint(
+                    Dependee::FnSummary(decl_id),
+                    u128::from_le_bytes(summary.summary_hash),
+                );
+            }
+        }
+    }
+
+    // Merge restored impl buckets and blankets into `fcu.impl_index` without overwriting earlier packages!
+    for ((trait_decl, head), new_impls) in impl_buckets {
+        let mut combined = fcu.impl_index.lookup_bucket(trait_decl, head);
+        combined.extend(new_impls);
+        combined.sort();
+        combined.dedup();
+        fcu.impl_index.publish_bucket(trait_decl, head, combined);
+    }
+    for (trait_decl, new_impls) in impl_blankets {
+        let mut combined = fcu.impl_index.lookup_blankets(trait_decl);
+        combined.extend(new_impls);
+        combined.sort();
+        combined.dedup();
+        fcu.impl_index.publish_blankets(trait_decl, combined);
+    }
+    fcu.impl_index.freeze();
+    fcu.inherent_index.freeze();
+
+    let first_decl = decl_ids.first().map_or(local_decl_base, |d| d.0);
+    let _ = fcu.hir.add_file(Arc::new(FileHir {
+        file_id,
+        pkg: pkg_id,
+        module: root_mod,
+        path: path_sym,
+        backing: FileHirBacking::MappedFlimg {
+            flimg,
+            local_decl_start: first_decl,
+            local_decl_count,
+        },
+    }));
+    report.files.push(file_id);
+
+    Ok(pkg_id)
+}

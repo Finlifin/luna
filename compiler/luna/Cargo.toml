@@ -22,6 +22,15 @@ resolve = { path = "../resolve" }
 hir = { path = "../hir" }
 rustc_span = { workspace = true }
 memmap2 = "0.2.3"
+semantic_pool = { path = "../semantic_pool" }
+body_ir = { path = "../body_ir" }
+fcu = { path = "../fcu" }
+comptime_vm = { path = "../comptime_vm" }
+fcu_ptc = { path = "../fcu_ptc" }
+fcu_tyres = { path = "../fcu_tyres" }
+fcu_verify = { path = "../fcu_verify" }
+fcu_elab = { path = "../fcu_elab" }
+fcu_iir = { path = "../fcu_iir" }
 elaboration = { path = "../elaboration" }
 nir = { path = "../nir" }
 iir = { path = "../iir" }

@@ -389,6 +389,46 @@ pub(crate) fn verify_body_with_oracle(
     let declared_pure = meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_PURE));
     let (boundary, safety_level, is_spec) = resolve_body_contract_header(body, meta, contract);
 
+    // Comptime, NormalForm, and ghost `spec fn` functions do not execute as runtime code
+    // (`AGENTS.md` §5: comptime has no pointers, and `spec fn` returns ghost `MemoryView`
+    // expressions without runtime `&param` lifetime obligations or affine moves).
+    if is_spec
+        || body.header.safety() == Some(body_ir::SafetyLevel::Spec)
+        || matches!(
+            body.header.phase(),
+            Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+        )
+    {
+        let mut flags = VerifyFlags::EMPTY
+            .with(VerifyFlags::AFFINE_ONCE_VERIFIED)
+            .with(VerifyFlags::NO_SYNC)
+            .with(VerifyFlags::NO_FREE);
+        if declared_pure {
+            flags = flags.with(VerifyFlags::IS_PURE);
+        }
+        let draft = SummaryDraft {
+            flags,
+            safety_level,
+            purity_tier: PurityTier::P4,
+            memory_effect: fcu::MemoryEffect::None,
+            boundary,
+            stack_bytes: 0,
+            stack_bound_kind: StackBoundKind::ExactBounded,
+            error_row: TermId::EMPTY_ROW,
+            effect_row: TermId::EMPTY_ROW,
+            footprint: Vec::new(),
+            reachability: Vec::new(),
+            param_contracts: Vec::new(),
+            separated_pairs: Vec::new(),
+            cleanup_sites: Vec::new(),
+            drop_glue_roots: Vec::new(),
+            flow_elisions: Default::default(),
+            text_regions: Vec::new(),
+            callsite_behaviors: Vec::new(),
+        };
+        return (draft, None);
+    }
+
     // Sub-Verifier 1: Affine `Once`, Move/Borrow Checking & `CleanupPlan`
     let affine = verify_affine_and_cleanup(pt, unit, file, body, provider, oracle);
 

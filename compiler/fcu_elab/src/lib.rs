@@ -13,6 +13,7 @@
 pub mod cmtt_elab;
 pub mod executor;
 pub mod exprs;
+pub mod flimg_codec;
 pub mod hir_repr;
 pub mod ingest;
 pub mod locals;
@@ -29,6 +30,7 @@ pub mod unit_elab;
 pub use cmtt_elab::{bind_local_code_handle, elaborate_code_quote, elaborate_code_splice};
 pub use executor::FcuElabExecutor;
 pub use exprs::{decide_alloc_err_for_call, elaborate_body_in_unit, elaborate_expr};
+pub use flimg_codec::{FLIMG_COMPILER_ABI_HASH, export_package_to_flimg, mount_upstream_flimg};
 pub use hir_repr::{
     OWNED_FILE_HIR_MAGIC, OWNED_FILE_HIR_VERSION, OwnedBodyId, OwnedExprId, OwnedFileHir,
     OwnedItem, OwnedItemKind, OwnedPatId, decode_owned_file_hir, encode_owned_file_hir,
@@ -36,7 +38,7 @@ pub use hir_repr::{
 };
 pub use ingest::{
     BUILTIN_IMPL_EXEMPT_PACKAGES, HirFileInput, IngestReport, PackageInput, PackageSource,
-    default_package_flags, ingest_packages, ingest_single_hir_package,
+    default_package_flags, ingest_packages, ingest_packages_into, ingest_single_hir_package,
     is_builtin_impl_exempt_package, notify_decl_source_change,
 };
 pub use locals::{

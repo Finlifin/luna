@@ -231,20 +231,23 @@ impl TwoGraphState {
             );
             local_nodes.push(nid);
             // Explicit parameters carry a dependency edge to their external `Param(i)` resource
-            // (for pointers, views, `str`, or aggregates containing pointers).
+            // iff their type can carry a memory view (pointer, `str`, `MemoryView`, or aggregate
+            // containing one; plain scalars like `u64`/`i32`/`bool` never carry memory views!).
             if i < param_count {
-                let pnode = param_nodes[i];
-                insert_dep(
-                    &mut local_deps[i],
-                    ViewDep {
-                        node: pnode,
-                        generation: 0,
-                        layout_epoch: 0,
-                        field: FootprintEntry::WHOLE_SLOT,
-                        strength: DepStrength::Alive,
-                        origin_expr: body.root,
-                    },
-                );
+                if type_may_carry_view(fcu, meta.ty.core) {
+                    let pnode = param_nodes[i];
+                    insert_dep(
+                        &mut local_deps[i],
+                        ViewDep {
+                            node: pnode,
+                            generation: 0,
+                            layout_epoch: 0,
+                            field: FootprintEntry::WHOLE_SLOT,
+                            strength: DepStrength::Alive,
+                            origin_expr: body.root,
+                        },
+                    );
+                }
             } else if i < param_count + env_count {
                 let enode = env_param_nodes[i - param_count];
                 insert_dep(
@@ -564,21 +567,32 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     }
 
     fn verify_return_deps(&mut self, state: &TwoGraphState, deps: &[ViewDep], ret_expr: ExprId) {
+        let ret_ty = if ret_expr.is_some() && ret_expr.index() < self.body.tys.cores.len() {
+            self.body.tys.cores[ret_expr.index()]
+        } else {
+            TermId::VOID
+        };
+        let returns_view_carrier = type_may_carry_view(self.pt.fcu, ret_ty);
         for &dep in deps {
             let Some(node) = state.nodes.get(dep.node.0 as usize) else {
                 continue;
             };
             if let ResourceOrigin::Local(l) = node.origin {
-                // Returning a pointer/view into this function's local storage is always
-                // `E7306 LocalAddressEscape` (whether via `return` or block tail after scope exit).
-                self.emit_error(
-                    ret_expr,
-                    diag_code::LOCAL_ADDRESS_ESCAPE,
-                    format!(
-                        "pointer or view to local storage %{} (origin e{}) escapes function scope",
-                        l.0, dep.origin_expr.0
-                    ),
-                );
+                if returns_view_carrier {
+                    // Returning a pointer/view into this function's local storage is always
+                    // `E7306 LocalAddressEscape` (whether via `return` or block tail after scope exit).
+                    self.emit_error(
+                        ret_expr,
+                        diag_code::LOCAL_ADDRESS_ESCAPE,
+                        format!(
+                            "pointer or view to local storage %{} (origin e{}) escapes function scope",
+                            l.0, dep.origin_expr.0
+                        ),
+                    );
+                }
+                continue;
+            }
+            if !returns_view_carrier {
                 continue;
             }
             self.check_dep_valid(state, dep, ret_expr);
@@ -756,11 +770,22 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             } => {
                 let scrutinee_deps = self.eval_expr(state, value);
                 let scrutinee_node = self.resolve_expr_local_node(state, value);
+                let scrutinee_is_ptr = value.is_some()
+                    && value.index() < self.body.node_count()
+                    && type_is_pointer(self.pt.fcu, self.body.ty(value).core);
                 if state.diverged {
                     return DepSet::new();
                 }
                 let mut otherwise_state = state.clone();
-                self.bind_pattern_deps(state, pattern, &scrutinee_deps, scrutinee_node, expr);
+                self.bind_pattern_deps(
+                    state,
+                    pattern,
+                    &scrutinee_deps,
+                    scrutinee_node,
+                    scrutinee_is_ptr,
+                    false,
+                    expr,
+                );
                 if guard.is_some() {
                     self.eval_expr(state, guard);
                 }
@@ -844,6 +869,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             } => {
                 let scrutinee_deps = self.eval_expr(state, value);
                 let scrutinee_node = self.resolve_expr_local_node(state, value);
+                let scrutinee_is_ptr = value.is_some()
+                    && value.index() < self.body.node_count()
+                    && type_is_pointer(self.pt.fcu, self.body.ty(value).core);
                 if state.diverged {
                     return DepSet::new();
                 }
@@ -860,6 +888,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         arm.pattern,
                         &scrutinee_deps,
                         scrutinee_node,
+                        scrutinee_is_ptr,
+                        false,
                         expr,
                     );
                     if arm.guard.is_some() {
@@ -1505,14 +1535,34 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         arg_deps: &[DepSet],
     ) -> DepSet {
         let Some(callee_decl) = extract_direct_callee_decl(self.body, callee_expr) else {
-            // Indirect / closure function-value call: conservative behavior!
+            // Indirect / closure function-value call: inspect static function type!
+            // A value typed `pure fn(...) -> ...` is statically guaranteed pure (no `system()`,
+            // no global writes — at most `ArgMemRead` / `P4` over its pointer/view arguments).
             self.eval_expr(state, callee_expr);
+            let callee_ty =
+                if callee_expr.is_some() && callee_expr.index() < self.body.tys.cores.len() {
+                    self.body.tys.cores[callee_expr.index()]
+                } else {
+                    TermId::ANY_TYPE
+                };
+            let is_pure_callee = is_pure_callable_type(self.pt.fcu, callee_ty);
             self.output.has_dynamic_call = true;
             self.output.clears_terminates = true;
             self.output.clears_no_trap = true;
             self.output.callee_stack_bound = StackBoundKind::Unbounded;
-            self.output.memory_effect = MemoryEffect::Unknown;
-            self.output.purity_tier = PurityTier::P0;
+            if is_pure_callee {
+                let has_arg_views = arg_deps.iter().any(|d| !d.is_empty());
+                let mem = if has_arg_views {
+                    MemoryEffect::ArgMemRead
+                } else {
+                    MemoryEffect::None
+                };
+                self.output.memory_effect = join_memory_effect(self.output.memory_effect, mem);
+                self.output.purity_tier = join_purity_tier(self.output.purity_tier, PurityTier::P4);
+            } else {
+                self.output.memory_effect = MemoryEffect::Unknown;
+                self.output.purity_tier = PurityTier::P0;
+            }
             self.output.callsite_behaviors.push(CallsiteBehaviorEntry {
                 expr_id: call_expr.0,
                 flags: CallsiteBehaviorFlags::INDIRECT_OR_DYN,
@@ -1796,50 +1846,117 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         pat: PatId,
         scrutinee_deps: &[ViewDep],
         scrutinee_node: Option<ResourceNodeId>,
+        scrutinee_is_ptr: bool,
+        inside_variant: bool,
         site: ExprId,
     ) {
         if pat.is_none() || pat.index() >= self.body.patterns.len() {
             return;
         }
         match self.body.pat_view(pat) {
-            PatView::Binding { local, inner } | PatView::Observe { local, inner } => {
+            PatView::Observe { local, inner } => {
                 state.declare_local(local);
-                if let Some(slot) = state.local_deps.get_mut(local.index()) {
-                    *slot = scrutinee_deps.iter().copied().collect();
-                }
-                if inner.is_some() {
-                    self.bind_pattern_deps(state, inner, scrutinee_deps, scrutinee_node, site);
-                }
-            }
-            PatView::Variant { fields, .. } => {
-                // Destructuring an enum variant binds payload views with `DepStrength::LayoutStable`
-                // on the enclosing enum node so whole-enum overwrites invalidate payload pointers!
-                let mut payload_deps: DepSet = scrutinee_deps.iter().copied().collect();
-                if let Some(nid) = scrutinee_node {
-                    if let Some(node) = state.nodes.get(nid.0 as usize) {
-                        if node.is_enum {
-                            insert_dep(
-                                &mut payload_deps,
-                                ViewDep {
-                                    node: nid,
-                                    generation: node.generation,
-                                    layout_epoch: node.layout_epoch,
-                                    field: FootprintEntry::WHOLE_SLOT,
-                                    strength: DepStrength::LayoutStable,
-                                    origin_expr: site,
-                                },
-                            );
+                let mut deps: DepSet = scrutinee_deps.iter().copied().collect();
+                // Observing an enum variant payload in-place ALWAYS depends on the enclosing
+                // enum node's `LayoutStable` epoch (even for a value enum scrutinee)!
+                if inside_variant {
+                    if let Some(nid) = scrutinee_node {
+                        if let Some(node) = state.nodes.get(nid.0 as usize) {
+                            if node.is_enum {
+                                insert_dep(
+                                    &mut deps,
+                                    ViewDep {
+                                        node: nid,
+                                        generation: node.generation,
+                                        layout_epoch: node.layout_epoch,
+                                        field: FootprintEntry::WHOLE_SLOT,
+                                        strength: DepStrength::LayoutStable,
+                                        origin_expr: site,
+                                    },
+                                );
+                            }
                         }
                     }
                 }
+                if let Some(slot) = state.local_deps.get_mut(local.index()) {
+                    *slot = deps;
+                }
+                if inner.is_some() {
+                    self.bind_pattern_deps(
+                        state,
+                        inner,
+                        scrutinee_deps,
+                        scrutinee_node,
+                        scrutinee_is_ptr,
+                        inside_variant,
+                        site,
+                    );
+                }
+            }
+            PatView::Binding { local, inner } => {
+                state.declare_local(local);
+                let mut deps: DepSet = scrutinee_deps.iter().copied().collect();
+                // A by-value `Binding` inherits `LayoutStable` only when destructuring through a
+                // pointer scrutinee; moving/copying a payload out of a value enum owns its slot.
+                if inside_variant && scrutinee_is_ptr {
+                    if let Some(nid) = scrutinee_node {
+                        if let Some(node) = state.nodes.get(nid.0 as usize) {
+                            if node.is_enum {
+                                insert_dep(
+                                    &mut deps,
+                                    ViewDep {
+                                        node: nid,
+                                        generation: node.generation,
+                                        layout_epoch: node.layout_epoch,
+                                        field: FootprintEntry::WHOLE_SLOT,
+                                        strength: DepStrength::LayoutStable,
+                                        origin_expr: site,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(slot) = state.local_deps.get_mut(local.index()) {
+                    *slot = deps;
+                }
+                if inner.is_some() {
+                    self.bind_pattern_deps(
+                        state,
+                        inner,
+                        scrutinee_deps,
+                        scrutinee_node,
+                        scrutinee_is_ptr,
+                        inside_variant,
+                        site,
+                    );
+                }
+            }
+            PatView::Variant { fields, .. } => {
                 for f in fields.iter() {
-                    self.bind_pattern_deps(state, f, &payload_deps, scrutinee_node, site);
+                    self.bind_pattern_deps(
+                        state,
+                        f,
+                        scrutinee_deps,
+                        scrutinee_node,
+                        scrutinee_is_ptr,
+                        true,
+                        site,
+                    );
                 }
             }
             PatView::OptionalPresent(inner)
             | PatView::ErrorResult { inner, .. }
             | PatView::Remap { pattern: inner, .. } => {
-                self.bind_pattern_deps(state, inner, scrutinee_deps, scrutinee_node, site);
+                self.bind_pattern_deps(
+                    state,
+                    inner,
+                    scrutinee_deps,
+                    scrutinee_node,
+                    scrutinee_is_ptr,
+                    inside_variant,
+                    site,
+                );
             }
             PatView::Record { fields, .. }
             | PatView::Tuple(fields)
@@ -1850,22 +1967,54 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
             | PatView::Or(fields) => {
                 for f in fields.iter() {
-                    self.bind_pattern_deps(state, f, scrutinee_deps, scrutinee_node, site);
+                    self.bind_pattern_deps(
+                        state,
+                        f,
+                        scrutinee_deps,
+                        scrutinee_node,
+                        scrutinee_is_ptr,
+                        inside_variant,
+                        site,
+                    );
                 }
             }
             PatView::AnonRecord(fields) => {
                 for (_, p) in fields.iter() {
-                    self.bind_pattern_deps(state, p, scrutinee_deps, scrutinee_node, site);
+                    self.bind_pattern_deps(
+                        state,
+                        p,
+                        scrutinee_deps,
+                        scrutinee_node,
+                        scrutinee_is_ptr,
+                        inside_variant,
+                        site,
+                    );
                 }
             }
             PatView::Guard { pattern, condition } => {
-                self.bind_pattern_deps(state, pattern, scrutinee_deps, scrutinee_node, site);
+                self.bind_pattern_deps(
+                    state,
+                    pattern,
+                    scrutinee_deps,
+                    scrutinee_node,
+                    scrutinee_is_ptr,
+                    inside_variant,
+                    site,
+                );
                 self.eval_expr(state, condition);
             }
             PatView::Then { first, value, next } => {
-                self.bind_pattern_deps(state, first, scrutinee_deps, scrutinee_node, site);
+                self.bind_pattern_deps(
+                    state,
+                    first,
+                    scrutinee_deps,
+                    scrutinee_node,
+                    scrutinee_is_ptr,
+                    inside_variant,
+                    site,
+                );
                 let next_deps = self.eval_expr(state, value);
-                self.bind_pattern_deps(state, next, &next_deps, None, site);
+                self.bind_pattern_deps(state, next, &next_deps, None, false, false, site);
             }
             _ => {}
         }
@@ -1979,9 +2128,35 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             return;
         }
         match self.body.expr_view(expr) {
-            ExprView::MemEffectJoin(l, r) => {
+            ExprView::MemEffectJoin(l, r) | ExprView::And(l, r) => {
                 self.collect_allowed_outcomes(state, l, out);
                 self.collect_allowed_outcomes(state, r, out);
+            }
+            ExprView::Call {
+                callee, arguments, ..
+            } => {
+                if let Some(callee_decl) = extract_direct_callee_decl(self.body, callee) {
+                    if let Some(meta) = self.pt.fcu.decls.meta(callee_decl) {
+                        let name = self.pt.fcu.pool.sym_str(meta.name);
+                        let mut views = Vec::new();
+                        for a in arguments.iter() {
+                            self.collect_spec_view_roots(state, a.value, &mut views);
+                        }
+                        self.push_named_outcome_effect(name, &views, out);
+                    }
+                }
+            }
+            ExprView::CallSimple { callee, arguments } => {
+                if let Some(callee_decl) = extract_direct_callee_decl(self.body, callee) {
+                    if let Some(meta) = self.pt.fcu.decls.meta(callee_decl) {
+                        let name = self.pt.fcu.pool.sym_str(meta.name);
+                        let mut views = Vec::new();
+                        for a in arguments.iter() {
+                            self.collect_spec_view_roots(state, a, &mut views);
+                        }
+                        self.push_named_outcome_effect(name, &views, out);
+                    }
+                }
             }
             ExprView::MemEffectAtomic { kind, view, target } => match kind {
                 AtomicMemoryEffectKind::Empty => {}
@@ -2029,6 +2204,79 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    fn push_named_outcome_effect(
+        &self,
+        name: &str,
+        views: &[(FootprintRootKind, u32)],
+        out: &mut Vec<FootprintEntry>,
+    ) {
+        match name {
+            "system" | "mem_system_eff" => {
+                out.push(FootprintEntry {
+                    kind: FootprintKind::System,
+                    root_kind: FootprintRootKind::RootRegion,
+                    slot: MemoryRootKind::External as u32,
+                    field_or_target: FootprintEntry::WHOLE_SLOT,
+                });
+            }
+            "read" | "mem_read_eff" => {
+                for &(rk, slot) in views {
+                    out.push(FootprintEntry {
+                        kind: FootprintKind::Read,
+                        root_kind: rk,
+                        slot,
+                        field_or_target: FootprintEntry::WHOLE_SLOT,
+                    });
+                }
+            }
+            "write" | "mem_write_eff" => {
+                for &(rk, slot) in views {
+                    out.push(FootprintEntry {
+                        kind: FootprintKind::Write,
+                        root_kind: rk,
+                        slot,
+                        field_or_target: FootprintEntry::WHOLE_SLOT,
+                    });
+                }
+            }
+            "modify" | "mem_modify_eff" => {
+                for &(rk, slot) in views {
+                    out.push(FootprintEntry {
+                        kind: FootprintKind::Read,
+                        root_kind: rk,
+                        slot,
+                        field_or_target: FootprintEntry::WHOLE_SLOT,
+                    });
+                    out.push(FootprintEntry {
+                        kind: FootprintKind::Write,
+                        root_kind: rk,
+                        slot,
+                        field_or_target: FootprintEntry::WHOLE_SLOT,
+                    });
+                }
+            }
+            "kill" | "mem_kill_eff" => {
+                for &(rk, slot) in views {
+                    out.push(FootprintEntry {
+                        kind: FootprintKind::Kill,
+                        root_kind: rk,
+                        slot,
+                        field_or_target: FootprintEntry::WHOLE_SLOT,
+                    });
+                }
+            }
+            "alloc" | "mem_alloc_eff" => {
+                out.push(FootprintEntry {
+                    kind: FootprintKind::Alloc,
+                    root_kind: FootprintRootKind::RootRegion,
+                    slot: MemoryRootKind::Heap as u32,
+                    field_or_target: FootprintEntry::WHOLE_SLOT,
+                });
+            }
+            _ => {}
+        }
+    }
+
     fn collect_spec_view_roots(
         &self,
         state: &TwoGraphState,
@@ -2039,10 +2287,26 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             return;
         }
         match self.body.expr_view(expr) {
-            ExprView::MemViewUnion(views) => {
+            ExprView::MemViewUnion(views) | ExprView::Tuple(views) => {
                 for v in views.iter() {
                     self.collect_spec_view_roots(state, v, out);
                 }
+            }
+            ExprView::CallSimple { arguments, .. } => {
+                for a in arguments.iter() {
+                    self.collect_spec_view_roots(state, a, out);
+                }
+            }
+            ExprView::Call { arguments, .. } => {
+                for a in arguments.iter() {
+                    self.collect_spec_view_roots(state, a.value, out);
+                }
+            }
+            ExprView::Field { value, .. }
+            | ExprView::NamedField { value, .. }
+            | ExprView::PtrField { pointer: value, .. }
+            | ExprView::ReadPtr(value) => {
+                self.collect_spec_view_roots(state, value, out);
             }
             ExprView::MemSpecUnary { operand, .. } => {
                 self.collect_spec_view_roots(state, operand, out);
@@ -2309,4 +2573,163 @@ pub fn verify_memory_effects(
     verifier.finalize_param_contracts(&affine.param_contracts);
 
     verifier.output
+}
+
+/// Returns `true` iff a value of type `ty` can carry a memory view (pointer, `str`, `MemoryView`,
+/// closure, trait object, polymorphic type parameter, or aggregate containing one). Plain scalar
+/// primitives (`bool`, `char`, `i8..i128`, `u8..u128`, `isize`, `usize`, `f16..f64`, `BitVec`,
+/// `Symbol`, `void`, `Never`, `Type`) NEVER carry memory views.
+fn type_may_carry_view(fcu: &fcu::Fcu, ty: TermId) -> bool {
+    type_may_carry_view_inner(fcu, ty, 0)
+}
+
+fn type_may_carry_view_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool {
+    use semantic_pool::{Primitive, TermData};
+    if depth > 12 {
+        return true;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Primitive(
+            Primitive::Bool
+            | Primitive::Char
+            | Primitive::Symbol
+            | Primitive::Integer
+            | Primitive::Float
+            | Primitive::Unit
+            | Primitive::Void
+            | Primitive::Never
+            | Primitive::Type
+            | Primitive::MemoryEffect
+            | Primitive::I8
+            | Primitive::I16
+            | Primitive::I32
+            | Primitive::I64
+            | Primitive::I128
+            | Primitive::U8
+            | Primitive::U16
+            | Primitive::U32
+            | Primitive::U64
+            | Primitive::U128
+            | Primitive::Isize
+            | Primitive::Usize
+            | Primitive::F16
+            | Primitive::Bf16
+            | Primitive::F32
+            | Primitive::F64
+            | Primitive::BitVec(_)
+            | Primitive::Continuation,
+        ) => false,
+        TermData::Optional(inner) | TermData::Lift(inner) => {
+            type_may_carry_view_inner(fcu, inner, depth + 1)
+        }
+        TermData::ErrorResult { errors, result } => {
+            type_may_carry_view_inner(fcu, result, depth + 1)
+                || errors
+                    .iter()
+                    .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1))
+        }
+        TermData::Computation { result, .. } => type_may_carry_view_inner(fcu, result, depth + 1),
+        TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1)),
+        TermData::Pointer(_)
+        | TermData::Primitive(Primitive::Str | Primitive::MemoryView | Primitive::Object)
+        | TermData::TraitObject { .. } => true,
+        // Owned closures passed by value move ownership into combinators (`OnceWith`, `Successors`),
+        // rather than borrowing the caller's stack frame via an undeclared `&param` view.
+        TermData::Closure { .. } | TermData::ContextualClosure { .. } => false,
+        TermData::Nominal { decl, args } => {
+            if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                if !hdr.fields.is_empty() {
+                    let words = fcu.pool.extra_slice(hdr.fields);
+                    // Encoded as flat `[(name_sym, ty_term)*]` pairs (see `encode_synth_fields`).
+                    for pair in words.chunks_exact(2) {
+                        let fty = TermId(pair[1]);
+                        if type_may_carry_view_inner(fcu, fty, depth + 1) {
+                            return true;
+                        }
+                    }
+                    return args
+                        .iter()
+                        .any(|&a| type_may_carry_view_inner(fcu, a, depth + 1));
+                }
+                if hdr.variants.is_empty() {
+                    // Zero-sized struct/nominal with no fields and no variants (e.g. `DefaultAllocator`, `TypeMarker`).
+                    return args
+                        .iter()
+                        .any(|&a| type_may_carry_view_inner(fcu, a, depth + 1));
+                }
+                // Enum with variants: encoded as `[variant_count, (name_sym, shape, field_count, (fname, fty)*)*]`.
+                let words = fcu.pool.extra_slice(hdr.variants);
+                let mut i = 1usize;
+                while i + 2 < words.len() {
+                    let fcount = words[i + 2] as usize;
+                    i += 3;
+                    for _ in 0..fcount {
+                        if i + 1 < words.len() {
+                            let fty = TermId(words[i + 1]);
+                            if type_may_carry_view_inner(fcu, fty, depth + 1) {
+                                return true;
+                            }
+                        }
+                        i += 2;
+                    }
+                }
+                return args
+                    .iter()
+                    .any(|&a| type_may_carry_view_inner(fcu, a, depth + 1));
+            }
+            // Conservatively true if nominal header isn't loaded yet.
+            true
+        }
+        // Normal-form type constructors (`Tuple<A, B>`, `Array<T, N>`, etc.) carry a view iff
+        // any of their type arguments can carry a view (`Array<u8, 4>` -> false, `Array<*u8, 4>` -> true).
+        TermData::NormalForm { args, .. } => {
+            if args.len() == 1 {
+                if let TermData::ValTuple(elems) = fcu.pool.view(args[0]) {
+                    return elems
+                        .iter()
+                        .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1));
+                }
+            }
+            args.iter()
+                .any(|&a| type_may_carry_view_inner(fcu, a, depth + 1))
+        }
+        // Owned generic type parameters (`T`) and comptime value arguments (`4` in `Array<u8, 4>`)
+        // never carry a runtime borrowed memory view.
+        TermData::Rigid { .. }
+        | TermData::Bound { .. }
+        | TermData::DomainMarker(_)
+        | TermData::ValUnit
+        | TermData::ValBool(_)
+        | TermData::ValChar(_)
+        | TermData::ValFloat16(_)
+        | TermData::ValBFloat16(_)
+        | TermData::ValFloat32(_)
+        | TermData::ValFloat64(_)
+        | TermData::ValInt(_)
+        | TermData::ValDecimal(_)
+        | TermData::ValBitVec(_)
+        | TermData::ValString(_)
+        | TermData::ValSymbol(_) => false,
+        _ => true,
+    }
+}
+
+/// Returns `true` iff `ty` is statically typed as a `pure fn(...)` or `comptime fn(...)`.
+fn is_pure_callable_type(fcu: &fcu::Fcu, mut ty: TermId) -> bool {
+    use semantic_pool::TermData;
+    for _ in 0..4 {
+        match fcu.pool.view(ty) {
+            TermData::PureFunction(_)
+            | TermData::ComptimeFunction(_)
+            | TermData::NormalFormFunction { .. } => return true,
+            TermData::Lift(inner) => ty = inner,
+            TermData::Closure { signature, .. } | TermData::ContextualClosure { signature, .. } => {
+                ty = signature
+            }
+            _ => return false,
+        }
+    }
+    false
 }

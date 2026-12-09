@@ -111,7 +111,20 @@ pub struct IngestReport {
 /// `FrozenInherentIndex`, `Protocols`, and `DepGraph` source hashes.
 pub fn ingest_packages(fcu: &mut Fcu, inputs: Vec<PackageInput<'_, '_>>) -> IngestReport {
     let mut report = IngestReport::default();
-    let mut global_def_to_decl: FxHashMap<(u32, u32), DeclId> = FxHashMap::default();
+    ingest_packages_into(fcu, inputs, &mut report);
+    report
+}
+
+/// Ingest a topologically ordered list of packages into `fcu`, merging into an existing
+/// [`IngestReport`] (e.g. after mounting cached upstream `.flimg` packages via
+/// [`crate::flimg_codec::mount_upstream_flimg`]) so cross-package `DefId -> DeclId` mappings
+/// from previously mounted `.flimg` packages remain visible to downstream source files!
+pub fn ingest_packages_into(
+    fcu: &mut Fcu,
+    inputs: Vec<PackageInput<'_, '_>>,
+    report: &mut IngestReport,
+) {
+    let mut global_def_to_decl: FxHashMap<(u32, u32), DeclId> = report.def_to_decl.clone();
     let mut deferred_files: Vec<PendingFile<'_, '_>> = Vec::new();
 
     // Pass 1: Register packages, module trees, upstream `.flimg`s, and deterministically
@@ -145,15 +158,7 @@ pub fn ingest_packages(fcu: &mut Fcu, inputs: Vec<PackageInput<'_, '_>>) -> Inge
 
         match pkg_in.source {
             PackageSource::UpstreamFlimg { flimg, exports } => {
-                mount_flimg_into_fcu(
-                    fcu,
-                    pkg_id,
-                    root_mod,
-                    &pkg_in.name,
-                    flimg,
-                    &exports,
-                    &mut report,
-                );
+                mount_flimg_into_fcu(fcu, pkg_id, root_mod, &pkg_in.name, flimg, &exports, report);
             }
             PackageSource::SourceFiles { mut files } => {
                 // Strict deterministic ordering by file_path within the package!
@@ -184,20 +189,34 @@ pub fn ingest_packages(fcu: &mut Fcu, inputs: Vec<PackageInput<'_, '_>>) -> Inge
                         file_in.hir.owners().map(|(o, _)| o).collect();
                     raw_owners.sort_by_key(|o| o.def_id.raw());
 
-                    // Build parent map (for impl/trait/struct/enum nested members).
+                    // Build parent map (for impl/trait/struct/enum/deriver nested members).
                     let mut owner_parent_raw: FxHashMap<u32, u32> = FxHashMap::default();
                     for &ow in &raw_owners {
                         if let Some(item) = file_in.hir.item(ow) {
-                            let children: &[hir::OwnerId] = match &item.kind {
-                                hir::ItemKind::Trait(t) => &t.items,
-                                hir::ItemKind::Impl(i) => &i.items,
-                                hir::ItemKind::Struct(s) => &s.nested_items,
-                                hir::ItemKind::Enum(e) => &e.nested_items,
-                                hir::ItemKind::EffectGroup(eg) => &eg.operations,
-                                _ => &[],
-                            };
-                            for &child in children {
-                                owner_parent_raw.insert(child.def_id.raw(), ow.def_id.raw());
+                            match &item.kind {
+                                hir::ItemKind::Deriver(d) => {
+                                    if let Some(body) = file_in.hir.body(d.body) {
+                                        collect_hir_expr_child_items(
+                                            body.value,
+                                            ow.def_id.raw(),
+                                            &mut owner_parent_raw,
+                                        );
+                                    }
+                                }
+                                _ => {
+                                    let children: &[hir::OwnerId] = match &item.kind {
+                                        hir::ItemKind::Trait(t) => &t.items,
+                                        hir::ItemKind::Impl(i) => &i.items,
+                                        hir::ItemKind::Struct(s) => &s.nested_items,
+                                        hir::ItemKind::Enum(e) => &e.nested_items,
+                                        hir::ItemKind::EffectGroup(eg) => &eg.operations,
+                                        _ => &[],
+                                    };
+                                    for &child in children {
+                                        owner_parent_raw
+                                            .insert(child.def_id.raw(), ow.def_id.raw());
+                                    }
+                                }
                             }
                         }
                     }
@@ -283,6 +302,9 @@ pub fn ingest_packages(fcu: &mut Fcu, inputs: Vec<PackageInput<'_, '_>>) -> Inge
                             fcu.modules.insert_export(mod_id, name_sym, decl_id);
                             if kind == DeclKind::Trait {
                                 fcu.modules.add_exported_trait(mod_id, decl_id);
+                                if is_public {
+                                    fcu.modules.add_exported_trait(root_mod, decl_id);
+                                }
                             }
                         }
 
@@ -333,6 +355,12 @@ pub fn ingest_packages(fcu: &mut Fcu, inputs: Vec<PackageInput<'_, '_>>) -> Inge
     let mut impl_heads: Vec<(DeclId, TypeHeadKey, DeclId)> = Vec::new();
     let mut blanket_impls: Vec<(DeclId, DeclId)> = Vec::new();
 
+    // Lower all deferred files first so cross-file `typealias` chains (e.g.
+    // `pub typealias u8 = .u8'builtin;`, `pub typealias Type = .Type'builtin;`,
+    // `pub const Tuple = .Tuple'builtin;`, or user `typealias MyAlias = Concrete`)
+    // resolve to their true underlying `TypeHeadKey` before indexing `impl` blocks!
+    let mut lowered_files: Vec<(FileId, PackageId, ModuleId, String, OwnedFileHir)> =
+        Vec::with_capacity(deferred_files.len());
     for pf in deferred_files {
         let owned = FileHirLowerer::lower(
             pf.file_id,
@@ -343,6 +371,133 @@ pub fn ingest_packages(fcu: &mut Fcu, inputs: Vec<PackageInput<'_, '_>>) -> Inge
             &pf.ordered_owners,
             &global_def_to_decl,
         );
+        lowered_files.push((pf.file_id, pf.pkg, pf.module, pf.file_path, owned));
+    }
+
+    // Seed `typealias_heads` from any already-mounted upstream `.flimg` aliases, then iterate
+    // newly ingested `TypeAlias` and builtin-type `Const` (e.g. `Tuple`) items to fixpoint.
+    let mut typealias_heads: FxHashMap<DeclId, TypeHeadKey> = FxHashMap::default();
+    for raw_decl in 0..fcu.decls.decl_count() {
+        if let Some(alias_def) = fcu.decls.aliases.get(raw_decl) {
+            let head = fcu_tyres::type_head_key_of_term(&fcu.pool, alias_def.target_ty);
+            if head.kind != TypeHeadKind::Any {
+                typealias_heads.insert(DeclId(raw_decl), head);
+            }
+        }
+    }
+    for _pass in 0..4 {
+        let mut changed = false;
+        for &(_, pkg, _, _, ref owned) in &lowered_files {
+            for item in &owned.items {
+                if typealias_heads.contains_key(&item.decl_id) {
+                    continue;
+                }
+                let resolved_head = match &item.kind {
+                    OwnedItemKind::TypeAlias { target, .. } => syntactic_type_head(
+                        owned,
+                        *target,
+                        &report.name_to_decl,
+                        pkg,
+                        &typealias_heads,
+                    ),
+                    OwnedItemKind::Const { init, .. } if !init.is_none() => {
+                        match &owned.expr(*init).kind {
+                            // `pub const Tuple/List/Array: pure comptime fn<...> -> Type = .X'builtin;`
+                            // All normal-form type-constructor `const`s produce `TermKey::NormalForm { head: decl, .. }`,
+                            // whose `TypeHeadKey` is `TypeHeadKey::normal_form(decl)` (`AGENTS.md` §5: zero special-casing!).
+                            OwnedExprKind::Builtin(b) => builtin_name_to_prim_head(b)
+                                .or_else(|| Some(TypeHeadKey::normal_form(item.decl_id))),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(head) = resolved_head {
+                    typealias_heads.insert(item.decl_id, head);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for (file_id, pkg, module, file_path, mut owned) in lowered_files {
+        // Expand multi-target `derive Trait1, Trait2 for T;` into one `DeclId` per target trait
+        // so every derived trait has its own `ImplHeaderData` and enters `FrozenImplIndex`.
+        let mut extra_derive_items: Vec<crate::hir_repr::OwnedItem> = Vec::new();
+        let base_items_len = owned.items.len();
+        for item in &mut owned.items {
+            if let OwnedItemKind::Derive {
+                is_comptime,
+                targets,
+                strategies,
+                self_ty,
+                clause_params,
+                clause_constraints,
+            } = &mut item.kind
+            {
+                if targets.len() > 1 {
+                    let tail_targets: Vec<_> = targets.drain(1..).collect();
+                    let tail_strategies: Vec<_> = if strategies.len() > 1 {
+                        strategies.drain(1..).collect()
+                    } else {
+                        vec![None; tail_targets.len()]
+                    };
+                    for (t_offset, (t_expr, s_expr)) in tail_targets
+                        .into_iter()
+                        .zip(tail_strategies.into_iter())
+                        .enumerate()
+                    {
+                        let syn_name = fcu.pool.intern_sym(
+                            ThreadId::MAIN,
+                            &format!("{}$derive{}", item.name, t_offset + 1),
+                        );
+                        let syn_hash = StableDefHash128::from_u128(
+                            ((fcu.decls.decl_count() as u128 + 0xDE00_0001) << 64)
+                                | ((pkg.0 as u128) << 32)
+                                | (item.decl_id.0 as u128),
+                        );
+                        let syn_item_idx = (base_items_len + extra_derive_items.len()) as u32;
+                        let syn_decl = fcu.decls.alloc_static_decl(DeclMeta {
+                            kind: DeclKind::Impl,
+                            pkg,
+                            module,
+                            file: file_id,
+                            hir_item: syn_item_idx,
+                            parent: OptDeclId::some(item.decl_id),
+                            name: syn_name,
+                            boundary: ContractBoundary::Public,
+                            flags: DeclFlags::IS_PUBLIC,
+                            stable_hash: syn_hash,
+                        });
+                        extra_derive_items.push(crate::hir_repr::OwnedItem {
+                            decl_id: syn_decl,
+                            owner_raw: item.owner_raw,
+                            def_id: None,
+                            name: format!("{}$derive{}", item.name, t_offset + 1),
+                            is_public: item.is_public,
+                            parent_decl: Some(item.decl_id),
+                            span: item.span,
+                            kind: OwnedItemKind::Derive {
+                                is_comptime: *is_comptime,
+                                targets: vec![t_expr],
+                                strategies: vec![s_expr],
+                                self_ty: *self_ty,
+                                clause_params: clause_params.clone(),
+                                clause_constraints: clause_constraints.clone(),
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        for syn_item in extra_derive_items {
+            let idx = owned.items.len() as u32;
+            owned.decl_to_item.insert(syn_item.decl_id, idx);
+            owned.items.push(syn_item);
+        }
 
         let mut hir_items = Vec::with_capacity(owned.items.len());
         for (item_idx, item) in owned.items.iter().enumerate() {
@@ -365,16 +520,45 @@ pub fn ingest_packages(fcu: &mut Fcu, inputs: Vec<PackageInput<'_, '_>>) -> Inge
                 body_weight,
             });
 
-            // Syntactic head pre-index for anonymous impls and inherent impls!
-            if let OwnedItemKind::Impl(ref imp) = item.kind {
+            // Syntactic head pre-index for anonymous impls, derives, and inherent impls!
+            if let OwnedItemKind::Derive {
+                ref targets,
+                self_ty,
+                ..
+            } = item.kind
+            {
+                let self_head = syntactic_type_head(
+                    &owned,
+                    self_ty,
+                    &report.name_to_decl,
+                    pkg,
+                    &typealias_heads,
+                );
+                if let Some(&trait_expr) = targets.first() {
+                    if let Some(trait_decl) =
+                        resolve_syntactic_decl(&owned, trait_expr, &report.name_to_decl, pkg)
+                    {
+                        if let Some(head) = self_head {
+                            impl_heads.push((trait_decl, head, decl));
+                        } else {
+                            blanket_impls.push((trait_decl, decl));
+                        }
+                    }
+                }
+            } else if let OwnedItemKind::Impl(ref imp) = item.kind {
                 let is_named = owned.named_impls.contains_key(&(item_idx as u32));
-                let self_head =
-                    syntactic_type_head(&owned, imp.self_ty, &report.name_to_decl, pf.pkg);
+                let self_head = syntactic_type_head(
+                    &owned,
+                    imp.self_ty,
+                    &report.name_to_decl,
+                    pkg,
+                    &typealias_heads,
+                );
                 if let Some(trait_expr) = imp.trait_ref {
                     // Named `impl:name` NEVER enters `FrozenImplIndex`!
                     if !is_named {
                         if let Some(trait_decl) =
-                            resolve_syntactic_decl(&owned, trait_expr, &report.name_to_decl, pf.pkg)
+                            resolve_syntactic_decl(&owned, trait_expr, &report.name_to_decl, pkg)
                         {
                             if let Some(head) = self_head {
                                 impl_heads.push((trait_decl, head, decl));
@@ -396,11 +580,11 @@ pub fn ingest_packages(fcu: &mut Fcu, inputs: Vec<PackageInput<'_, '_>>) -> Inge
         }
 
         let raw_payload = encode_owned_file_hir(&owned);
-        let path_sym = fcu.pool.intern_sym(ThreadId::MAIN, &pf.file_path);
-        new_files[pf.file_id.0 as usize] = Some(Arc::new(FileHir {
-            file_id: pf.file_id,
-            pkg: pf.pkg,
-            module: pf.module,
+        let path_sym = fcu.pool.intern_sym(ThreadId::MAIN, &file_path);
+        new_files[file_id.0 as usize] = Some(Arc::new(FileHir {
+            file_id,
+            pkg,
+            module,
             path: path_sym,
             backing: FileHirBacking::InMemory {
                 items: hir_items.into_boxed_slice(),
@@ -432,7 +616,9 @@ pub fn ingest_packages(fcu: &mut Fcu, inputs: Vec<PackageInput<'_, '_>>) -> Inge
             .or_default()
             .push(impl_decl);
     }
-    for ((trait_decl, head), mut impls) in bucket_map {
+    for ((trait_decl, head), new_impls) in bucket_map {
+        let mut impls = fcu.impl_index.lookup_bucket(trait_decl, head);
+        impls.extend(new_impls);
         impls.sort();
         impls.dedup();
         fcu.impl_index.publish_bucket(trait_decl, head, impls);
@@ -441,7 +627,9 @@ pub fn ingest_packages(fcu: &mut Fcu, inputs: Vec<PackageInput<'_, '_>>) -> Inge
     for (trait_decl, impl_decl) in blanket_impls {
         blanket_map.entry(trait_decl).or_default().push(impl_decl);
     }
-    for (trait_decl, mut impls) in blanket_map {
+    for (trait_decl, new_impls) in blanket_map {
+        let mut impls = fcu.impl_index.lookup_blankets(trait_decl);
+        impls.extend(new_impls);
         impls.sort();
         impls.dedup();
         fcu.impl_index.publish_blankets(trait_decl, impls);
@@ -450,7 +638,6 @@ pub fn ingest_packages(fcu: &mut Fcu, inputs: Vec<PackageInput<'_, '_>>) -> Inge
     fcu.inherent_index.freeze();
 
     report.def_to_decl = global_def_to_decl;
-    report
 }
 
 /// Convenience helper: ingest a single primary source file `hir::Package` into `fcu`.
@@ -639,6 +826,30 @@ struct PendingFile<'a, 'hir> {
     ordered_owners: Vec<(hir::OwnerId, DeclId, Option<DeclId>)>,
 }
 
+fn collect_hir_expr_child_items(
+    expr: &hir::Expr<'_>,
+    parent_raw: u32,
+    out: &mut FxHashMap<u32, u32>,
+) {
+    match &expr.kind {
+        hir::ExprKind::Item(child) => {
+            out.insert(child.def_id.raw(), parent_raw);
+        }
+        hir::ExprKind::Block(b)
+        | hir::ExprKind::UnsafeBlock(b)
+        | hir::ExprKind::ComptimeBlock(b) => {
+            for s in b.stmts {
+                collect_hir_expr_child_items(s, parent_raw, out);
+            }
+            if let Some(e) = b.expr {
+                collect_hir_expr_child_items(e, parent_raw, out);
+            }
+        }
+        hir::ExprKind::Semi(inner) => collect_hir_expr_child_items(inner, parent_raw, out),
+        _ => {}
+    }
+}
+
 fn ensure_module_chain(
     fcu: &Fcu,
     pkg: PackageId,
@@ -806,7 +1017,7 @@ fn apply_fn_modifiers(flags: &mut DeclFlags, m: &hir::item::FnModifiers, has_cla
     }
 }
 
-fn register_protocol_if_match(
+pub(crate) fn register_protocol_if_match(
     fcu: &mut Fcu,
     pkg_name: &str,
     name: &str,
@@ -873,10 +1084,17 @@ fn syntactic_type_head(
     expr_id: OwnedExprId,
     name_to_decl: &FxHashMap<(PackageId, String), DeclId>,
     pkg: PackageId,
+    typealias_heads: &FxHashMap<DeclId, TypeHeadKey>,
 ) -> Option<TypeHeadKey> {
     if expr_id.is_none() {
         return None;
     }
+    let resolve_decl_head = |d: DeclId| -> TypeHeadKey {
+        typealias_heads
+            .get(&d)
+            .copied()
+            .unwrap_or_else(|| TypeHeadKey::nominal(d))
+    };
     match &file.expr(expr_id).kind {
         OwnedExprKind::ResolvedClauseParam(..) => None, // blanket impl over generic param!
         OwnedExprKind::TyPtr(_) => Some(TypeHeadKey::pointer()),
@@ -894,39 +1112,46 @@ fn syntactic_type_head(
             let iface = resolve_syntactic_decl(file, *inner, name_to_decl, pkg)?;
             Some(TypeHeadKey::trait_object(iface))
         }
-        OwnedExprKind::Builtin(b) => builtin_name_to_prim_head(b),
+        OwnedExprKind::Builtin(b) => builtin_name_to_type_head(b),
         OwnedExprKind::UnresolvedIdent(n) => {
-            if let Some(prim) = builtin_name_to_prim_head(n) {
+            if let Some(prim) = builtin_name_to_type_head(n) {
                 return Some(prim);
             }
             let d = name_to_decl.get(&(pkg, n.clone())).copied()?;
-            Some(TypeHeadKey::nominal(d))
+            Some(resolve_decl_head(d))
         }
         OwnedExprKind::ResolvedDef { def_id, .. } => {
             let d = file.resolve_def(def_id.0, def_id.1)?;
-            Some(TypeHeadKey::nominal(d))
+            Some(resolve_decl_head(d))
         }
         OwnedExprKind::Path { segments, res } => {
             if let Some((p, i)) = res {
                 if let Some(d) = file.resolve_def(*p, *i) {
-                    return Some(TypeHeadKey::nominal(d));
+                    return Some(resolve_decl_head(d));
                 }
             }
             if let Some(last) = segments.last() {
-                if let Some(prim) = builtin_name_to_prim_head(&last.name) {
+                if let Some(prim) = builtin_name_to_type_head(&last.name) {
                     return Some(prim);
                 }
                 if let Some(d) = name_to_decl.get(&(pkg, last.name.clone())).copied() {
-                    return Some(TypeHeadKey::nominal(d));
+                    return Some(resolve_decl_head(d));
                 }
             }
             None
         }
         OwnedExprKind::Application(head, _) | OwnedExprKind::NFApplication(head, _) => {
-            syntactic_type_head(file, *head, name_to_decl, pkg)
+            syntactic_type_head(file, *head, name_to_decl, pkg, typealias_heads)
         }
         _ => None,
     }
+}
+
+pub(crate) fn builtin_name_to_type_head(name: &str) -> Option<TypeHeadKey> {
+    if name == "Tuple" {
+        return Some(TypeHeadKey::new(TypeHeadKind::Tuple, 0));
+    }
+    builtin_name_to_prim_head(name)
 }
 
 pub(crate) fn builtin_name_to_prim_head(name: &str) -> Option<TypeHeadKey> {

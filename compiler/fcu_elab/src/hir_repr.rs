@@ -200,6 +200,14 @@ pub enum OwnedItemKind {
         clause_constraints: Vec<OwnedClauseConstraint>,
         body: OwnedBodyId,
     },
+    Derive {
+        is_comptime: bool,
+        targets: Vec<OwnedExprId>,
+        strategies: Vec<Option<OwnedExprId>>,
+        self_ty: OwnedExprId,
+        clause_params: Vec<OwnedClauseParam>,
+        clause_constraints: Vec<OwnedClauseConstraint>,
+    },
     ComptimeBlock(OwnedBodyId),
     Other,
 }
@@ -545,6 +553,10 @@ pub struct OwnedPathSegment {
 #[derive(Clone, Debug)]
 pub enum OwnedExprKind {
     Lit(OwnedLit),
+    LiteralConversion {
+        literal: OwnedExprId,
+        suffix: String,
+    },
     Unit,
     Null,
     Undefined,
@@ -627,10 +639,13 @@ pub enum OwnedExprKind {
         range: Option<OwnedExprId>,
     },
     TakeBitVec(OwnedExprId),
+    TakeTagName(OwnedExprId),
+    TakeOld(OwnedExprId),
     TakeIntrinsic(OwnedExprId),
     TypeOf(OwnedExprId),
     // Type constructors
     TyPtr(OwnedExprId),
+    TyClosure(OwnedExprId, OwnedExprId),
     TyOptional(OwnedExprId),
     TyTraitObject(OwnedExprId),
     LiftType(OwnedExprId),
@@ -957,6 +972,22 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 clause_constraints: self.lower_clause_constraints(d.clause_constraints),
                 body: self.lower_body(d.body),
             },
+            hir::ItemKind::Derive(d) => OwnedItemKind::Derive {
+                is_comptime: matches!(d.phase, hir::ImplementationPhase::Comptime),
+                targets: d
+                    .targets
+                    .iter()
+                    .map(|t| self.lower_expr(t.trait_ref))
+                    .collect(),
+                strategies: d
+                    .targets
+                    .iter()
+                    .map(|t| t.strategy.map(|e| self.lower_expr(e)))
+                    .collect(),
+                self_ty: self.lower_expr(d.self_ty),
+                clause_params: self.lower_clause_params(d.clause_params),
+                clause_constraints: self.lower_clause_constraints(d.clause_constraints),
+            },
             _ => OwnedItemKind::Other,
         }
     }
@@ -1203,6 +1234,12 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 hir::LitKind::Char(c) => OwnedLit::Char(*c),
                 hir::LitKind::Symbol(s) => OwnedLit::Symbol(s.to_string()),
             }),
+            hir::ExprKind::LiteralConversion { literal, suffix } => {
+                OwnedExprKind::LiteralConversion {
+                    literal: self.lower_expr(literal),
+                    suffix: suffix.name.to_string(),
+                }
+            }
             hir::ExprKind::Unit => OwnedExprKind::Unit,
             hir::ExprKind::Null => OwnedExprKind::Null,
             hir::ExprKind::Undefined => OwnedExprKind::Undefined,
@@ -1434,6 +1471,8 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
             },
             hir::ExprKind::TakeBitVec(e) => OwnedExprKind::TakeBitVec(self.lower_expr(e)),
             hir::ExprKind::TakeIntrinsic(e) => OwnedExprKind::TakeIntrinsic(self.lower_expr(e)),
+            hir::ExprKind::TakeTagName(e) => OwnedExprKind::TakeTagName(self.lower_expr(e)),
+            hir::ExprKind::TakeOld(e) => OwnedExprKind::TakeOld(self.lower_expr(e)),
             hir::ExprKind::TypeOf(e) => OwnedExprKind::TypeOf(self.lower_expr(e)),
             hir::ExprKind::TyPtr(e) => OwnedExprKind::TyPtr(self.lower_expr(e)),
             hir::ExprKind::TyOptional(e) => OwnedExprKind::TyOptional(self.lower_expr(e)),
@@ -1469,6 +1508,9 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
             },
             hir::ExprKind::TyFnArrow(lhs, rhs) => {
                 OwnedExprKind::TyFnArrow(self.lower_expr(lhs), self.lower_expr(rhs))
+            }
+            hir::ExprKind::TyClosure(env, sig) => {
+                OwnedExprKind::TyClosure(self.lower_expr(env), self.lower_expr(sig))
             }
             hir::ExprKind::ErrorQualifiedType(e, t) => {
                 OwnedExprKind::ErrorQualifiedType(self.lower_expr(e), self.lower_expr(t))
@@ -2859,6 +2901,28 @@ fn enc_item(e: &mut Enc, item: &OwnedItem) {
             e.u32(b.0);
         }
         OwnedItemKind::Other => e.u8(18),
+        OwnedItemKind::Derive {
+            is_comptime,
+            targets,
+            strategies,
+            self_ty,
+            clause_params,
+            clause_constraints,
+        } => {
+            e.u8(19);
+            e.bool(*is_comptime);
+            e.u32(targets.len() as u32);
+            for t in targets {
+                e.u32(t.0);
+            }
+            e.u32(strategies.len() as u32);
+            for s in strategies {
+                e.opt_expr(*s);
+            }
+            e.u32(self_ty.0);
+            enc_clause_params(e, clause_params);
+            enc_clause_constraints(e, clause_constraints);
+        }
     }
 }
 
@@ -3070,6 +3134,27 @@ fn dec_item(d: &mut Dec<'_>) -> Result<OwnedItem, String> {
         }
         17 => OwnedItemKind::ComptimeBlock(OwnedBodyId(d.u32()?)),
         18 => OwnedItemKind::Other,
+        19 => {
+            let is_comptime = d.bool()?;
+            let n = d.u32()? as usize;
+            let mut targets = Vec::with_capacity(n);
+            for _ in 0..n {
+                targets.push(OwnedExprId(d.u32()?));
+            }
+            let sn = d.u32()? as usize;
+            let mut strategies = Vec::with_capacity(sn);
+            for _ in 0..sn {
+                strategies.push(d.opt_expr()?);
+            }
+            OwnedItemKind::Derive {
+                is_comptime,
+                targets,
+                strategies,
+                self_ty: OwnedExprId(d.u32()?),
+                clause_params: dec_clause_params(d)?,
+                clause_constraints: dec_clause_constraints(d)?,
+            }
+        }
         _ => return Err(format!("invalid item kind tag {tag}")),
     };
     Ok(OwnedItem {
@@ -3942,6 +4027,24 @@ fn enc_expr(e: &mut Enc, ex: &OwnedExpr) {
             e.u32(a.0);
             e.u32(b.0);
         }
+        OwnedExprKind::TyClosure(a, b) => {
+            e.u8(82);
+            e.u32(a.0);
+            e.u32(b.0);
+        }
+        OwnedExprKind::TakeTagName(x) => {
+            e.u8(83);
+            e.u32(x.0);
+        }
+        OwnedExprKind::TakeOld(x) => {
+            e.u8(84);
+            e.u32(x.0);
+        }
+        OwnedExprKind::LiteralConversion { literal, suffix } => {
+            e.u8(85);
+            e.u32(literal.0);
+            e.str(suffix);
+        }
         OwnedExprKind::ErrorQualifiedType(a, b) => {
             e.u8(70);
             e.u32(a.0);
@@ -4210,6 +4313,13 @@ fn dec_expr(d: &mut Dec<'_>) -> Result<OwnedExpr, String> {
         79 => OwnedExprKind::TySelf,
         80 => OwnedExprKind::Item(DeclId(d.u32()?)),
         81 => OwnedExprKind::Invalid,
+        82 => OwnedExprKind::TyClosure(OwnedExprId(d.u32()?), OwnedExprId(d.u32()?)),
+        83 => OwnedExprKind::TakeTagName(OwnedExprId(d.u32()?)),
+        84 => OwnedExprKind::TakeOld(OwnedExprId(d.u32()?)),
+        85 => OwnedExprKind::LiteralConversion {
+            literal: OwnedExprId(d.u32()?),
+            suffix: d.str()?,
+        },
         _ => return Err(format!("invalid expr tag {tag}")),
     };
     Ok(OwnedExpr {

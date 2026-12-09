@@ -4,17 +4,22 @@
 //! All layouts are compact, deterministic, little-endian `[u32]` sequences stored directly in
 //! `SemanticPool`'s lock-free `extra` pool with zero heap indirection per item.
 
-use fcu::{DeclId, ImplPhase, Sort, TermId, ThreadId};
+use fcu::{DeclId, ImplPhase, OptSymId, Sort, TermId, ThreadId};
 use semantic_pool::{ExtraSlice, SemanticPool};
 use smallvec::SmallVec;
 
 // ── Parameter Declarations (`type_params` ExtraSlice) ───────────────────────
 
-/// One generic / clause parameter declaration (`sort` + `domain` type).
+/// One generic / clause parameter declaration (`sort`, `domain` type, optional default term, and
+/// optional parameter name for named clause argument routing).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ParamDecl {
     pub sort: Sort,
     pub domain: TermId,
+    /// Optional default term evaluated at declaration site (`TermId::ANY_TYPE` = none).
+    pub default_val: TermId,
+    /// Optional parameter name for named clause arguments (e.g. `.A`, `.allocator`).
+    pub name: OptSymId,
 }
 
 impl ParamDecl {
@@ -23,6 +28,8 @@ impl ParamDecl {
         Self {
             sort: Sort::Type,
             domain: TermId::TYPE,
+            default_val: TermId::ANY_TYPE,
+            name: OptSymId::NONE,
         }
     }
 
@@ -31,6 +38,8 @@ impl ParamDecl {
         Self {
             sort: Sort::ComptimeValue,
             domain,
+            default_val: TermId::ANY_TYPE,
+            name: OptSymId::NONE,
         }
     }
 
@@ -39,19 +48,23 @@ impl ParamDecl {
         Self {
             sort: Sort::Runtime,
             domain,
+            default_val: TermId::ANY_TYPE,
+            name: OptSymId::NONE,
         }
     }
 }
 
-/// Encode `params` into `SemanticPool`'s `extra` pool (2 `u32` words per parameter).
+/// Encode `params` into `SemanticPool`'s `extra` pool (4 `u32` words per parameter).
 pub fn encode_param_decls(pool: &SemanticPool, tid: ThreadId, params: &[ParamDecl]) -> ExtraSlice {
     if params.is_empty() {
         return ExtraSlice::EMPTY;
     }
-    let mut words: SmallVec<[u32; 16]> = SmallVec::with_capacity(params.len() * 2);
+    let mut words: SmallVec<[u32; 16]> = SmallVec::with_capacity(params.len() * 4);
     for p in params {
         words.push(p.sort.as_u32());
         words.push(p.domain.0);
+        words.push(p.default_val.0);
+        words.push(p.name.0);
     }
     pool.alloc_extra(tid, &words)
 }
@@ -59,12 +72,19 @@ pub fn encode_param_decls(pool: &SemanticPool, tid: ThreadId, params: &[ParamDec
 /// Decode `type_params` from an `ExtraSlice` produced by [`encode_param_decls`].
 pub fn decode_param_decls(pool: &SemanticPool, slice: ExtraSlice) -> SmallVec<[ParamDecl; 4]> {
     let words = pool.extra_slice(slice);
-    let count = words.len() / 2;
+    let count = words.len() / 4;
     let mut out = SmallVec::with_capacity(count);
     for i in 0..count {
-        let sort = Sort::from_u8(words[i * 2] as u8).unwrap_or(Sort::Type);
-        let domain = TermId(words[i * 2 + 1]);
-        out.push(ParamDecl { sort, domain });
+        let sort = Sort::from_u8(words[i * 4] as u8).unwrap_or(Sort::Type);
+        let domain = TermId(words[i * 4 + 1]);
+        let default_val = TermId(words[i * 4 + 2]);
+        let name = OptSymId(words[i * 4 + 3]);
+        out.push(ParamDecl {
+            sort,
+            domain,
+            default_val,
+            name,
+        });
     }
     out
 }

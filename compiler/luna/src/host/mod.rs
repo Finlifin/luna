@@ -1,8 +1,10 @@
 //! Native host delivery from the concrete IIR graph.
 //! LLVM is a target representation, never a replacement for Flurry type identity.
 mod discard;
+pub mod fcu_codegen;
 pub mod intrinsic;
 mod llvm;
+pub mod llvm_capi_builder;
 mod test_entry;
 
 pub use discard::{
@@ -18,10 +20,10 @@ pub(crate) use test_entry::{
 mod tools;
 
 use nir::program::Package;
-pub(crate) use tools::{memory_bounded_workers, release_allocator_pages};
 pub use tools::{
     HostEmitOptions, OptimizationLevel, TargetLayout, Toolchain, default_native_build_target,
 };
+pub(crate) use tools::{memory_bounded_workers, release_allocator_pages};
 
 pub fn llvm_ir(package: &Package, entry: &str, fuel: u64) -> Result<String, String> {
     llvm_ir_with_options(package, entry, fuel, &HostEmitOptions::default())
@@ -622,7 +624,8 @@ mod hotloop_host_tests {
 
     #[test]
     fn unannotated_i64_load_gets_target_datalayout_align8() {
-        let ir = "define i64 @read_qword(ptr %p) {\nentry:\n  %v = load i64, ptr %p\n  ret i64 %v\n}\n";
+        let ir =
+            "define i64 @read_qword(ptr %p) {\nentry:\n  %v = load i64, ptr %p\n  ret i64 %v\n}\n";
         let toolchain = Toolchain {
             optimization: OptimizationLevel::O0,
             ..Default::default()
@@ -665,7 +668,8 @@ mod hotloop_host_tests {
         let attr_val = std::sync::Arc::new(nir::Term::Bool(true));
         let mut attrs_map = std::collections::BTreeMap::new();
         attrs_map.insert(origin_decl, std::sync::Arc::clone(&attr_val));
-        package.definition_attributes = nir::program::DefinitionAttributes::Frozen(attrs_map.into());
+        package.definition_attributes =
+            nir::program::DefinitionAttributes::Frozen(attrs_map.into());
 
         let mut graph = iir::Package::default();
         graph.functions.push(iir::FunctionInstance::new(

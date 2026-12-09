@@ -131,15 +131,20 @@ pub fn eval_int_neg(
     operand: TermId,
     result_ty: TermId,
 ) -> VmResult<TermId> {
+    let int = term_to_integer(pool, operand)?;
+    let negated = budget.with_runtime_budget(|b| int.negate(b))?;
     if let Some((signed, width)) = integer_layout_for_ty(pool, result_ty, target, target_sensitive)
     {
-        let m = to_machine_int(pool, operand, signed, width)?;
-        let res = budget.with_runtime_budget(|b| m.negate(b))?;
-        return Ok(machine_int_to_term(pool, tid, res));
+        let m = if signed {
+            let v = negated.to_i128().map_err(|_| VmError::IntegerOverflow)?;
+            MachineInteger::from_signed(v, width as u16)?
+        } else {
+            let v = negated.to_u128().map_err(|_| VmError::IntegerOverflow)?;
+            MachineInteger::from_unsigned(v, width as u16)?
+        };
+        return Ok(machine_int_to_term(pool, tid, m));
     }
-    let int = term_to_integer(pool, operand)?;
-    let res = budget.with_runtime_budget(|b| int.negate(b))?;
-    Ok(integer_to_term(pool, tid, &res))
+    Ok(integer_to_term(pool, tid, &negated))
 }
 
 /// Evaluate `0x40..=0x4A INT_*` binary arithmetic and comparisons.
@@ -157,6 +162,23 @@ pub fn eval_int_binary(
 ) -> VmResult<TermId> {
     if op.is_comparison() {
         budget.charge(1)?;
+        if matches!(op, IntegerOp::Equal | IntegerOp::NotEqual)
+            && (!matches!(pool.view(left), TermData::ValInt(_))
+                || !matches!(pool.view(right), TermData::ValInt(_)))
+        {
+            let eq = eval_scalar_eq(pool, budget, left, right)?;
+            let is_eq = eq == TermId::VAL_TRUE;
+            let res = if op == IntegerOp::Equal {
+                is_eq
+            } else {
+                !is_eq
+            };
+            return Ok(if res {
+                TermId::VAL_TRUE
+            } else {
+                TermId::VAL_FALSE
+            });
+        }
         let l = term_to_integer(pool, left)?;
         let r = term_to_integer(pool, right)?;
         let ord = l.cmp(&r);
@@ -618,6 +640,37 @@ pub fn eval_unary_conv(
         UnaryConvOp::IntegerRepresentation
         | UnaryConvOp::ComptimeIntegerConvert
         | UnaryConvOp::PrimitiveConvert => {
+            if let TermData::ValBitVec(ref bv) = pool.view(operand) {
+                let w0 = bv.words.first().copied().unwrap_or(0);
+                let w1 = bv.words.get(1).copied().unwrap_or(0);
+                let w2 = bv.words.get(2).copied().unwrap_or(0);
+                let w3 = bv.words.get(3).copied().unwrap_or(0);
+                let raw64 = u64::from(w0) | (u64::from(w1) << 32);
+                match pool.view(result_ty) {
+                    TermData::Primitive(Primitive::F16) => {
+                        return Ok(pool.intern_term(tid, &TermKey::ValFloat16(w0 as u16)));
+                    }
+                    TermData::Primitive(Primitive::Bf16) => {
+                        return Ok(pool.intern_term(tid, &TermKey::ValBFloat16(w0 as u16)));
+                    }
+                    TermData::Primitive(Primitive::F32) => {
+                        return Ok(pool.intern_term(tid, &TermKey::ValFloat32(w0)));
+                    }
+                    TermData::Primitive(Primitive::F64) => {
+                        return Ok(pool.intern_term(tid, &TermKey::ValFloat64(raw64)));
+                    }
+                    _ => {
+                        if let Some((signed, width)) =
+                            integer_layout_for_ty(pool, result_ty, target, target_sensitive)
+                        {
+                            let hi64 = u64::from(w2) | (u64::from(w3) << 32);
+                            let raw128 = u128::from(raw64) | (u128::from(hi64) << 64);
+                            let m = MachineInteger::from_bits(raw128, width as u16, signed)?;
+                            return Ok(machine_int_to_term(pool, tid, m));
+                        }
+                    }
+                }
+            }
             if let Some((signed, width)) =
                 integer_layout_for_ty(pool, result_ty, target, target_sensitive)
             {

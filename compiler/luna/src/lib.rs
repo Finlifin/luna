@@ -32,5 +32,6 @@ pub mod package_stream;
 pub mod host;
 
 pub mod build_context;
+pub mod fcu_driver;
 pub mod pkg;
 pub mod timings;

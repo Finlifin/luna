@@ -61,6 +61,33 @@ impl TypeEvalScope {
         }
         None
     }
+
+    /// Shift all bound variables in scope by `delta` when entering a `TermData::Function` binder
+    /// frame (matching `semantic_pool::runtime_env` and `fcu_tyres::calls` de Bruijn depth rules).
+    pub fn shifted_by(
+        &self,
+        pool: &semantic_pool::SemanticPool,
+        tid: ThreadId,
+        delta: i32,
+    ) -> Self {
+        let params = self
+            .params
+            .iter()
+            .map(|(n, did, term, dom, sort)| {
+                (
+                    n.clone(),
+                    *did,
+                    semantic_pool::shift_bound(pool, tid, *term, delta, 0),
+                    semantic_pool::shift_bound(pool, tid, *dom, delta, 0),
+                    *sort,
+                )
+            })
+            .collect();
+        let self_ty = self
+            .self_ty
+            .map(|st| semantic_pool::shift_bound(pool, tid, st, delta, 0));
+        Self { params, self_ty }
+    }
 }
 
 /// Elaborate `AnalUnit::DeclSig(decl)` and publish `DeclSigData` (+ `ContractData`) into `Fcu`.
@@ -97,9 +124,44 @@ pub fn elaborate_decl_sig(
     let attrs = parse_item_attrs(&file, item_idx);
 
     let mut scope = TypeEvalScope::new();
-    // If this declaration is nested inside an `impl` or `trait`, seed `Self` from its parent.
+    let mut parent_tparams: SmallVec<[ParamDecl; 4]> = SmallVec::new();
+    let mut parent_caps: SmallVec<[ClauseItem; 4]> = SmallVec::new();
+    // If this declaration is nested inside an `impl` or `trait`, seed `Self` and inherit its
+    // lexical clause parameters (`impl Array<T, N> where T, N: usize` -> `T, N` in scope!).
     if let Some(meta) = pt.fcu.decls.meta(decl) {
         if let Some(parent) = meta.parent.get() {
+            if let Some(&p_item_idx) = file.decl_to_item.get(&parent) {
+                let p_item = &file.items[p_item_idx as usize];
+                match &p_item.kind {
+                    OwnedItemKind::Impl(imp) => {
+                        let (tp, caps) = elaborate_clauses(
+                            exec,
+                            pt,
+                            &file,
+                            parent,
+                            &imp.clause_params,
+                            &imp.clause_constraints,
+                            &mut scope,
+                        )?;
+                        parent_tparams = tp;
+                        parent_caps = caps;
+                    }
+                    OwnedItemKind::Trait(tr) => {
+                        let (tp, caps) = elaborate_clauses(
+                            exec,
+                            pt,
+                            &file,
+                            parent,
+                            &tr.clause_params,
+                            &tr.clause_constraints,
+                            &mut scope,
+                        )?;
+                        parent_tparams = tp;
+                        parent_caps = caps;
+                    }
+                    _ => {}
+                }
+            }
             if let Some(pmeta) = pt.fcu.decls.meta(parent) {
                 match pmeta.kind {
                     DeclKind::Impl => {
@@ -132,9 +194,18 @@ pub fn elaborate_decl_sig(
         OwnedItemKind::Fn(fn_sig, _)
         | OwnedItemKind::FnDeclaration(fn_sig)
         | OwnedItemKind::Case(fn_sig, _)
-        | OwnedItemKind::Effect(fn_sig, _) => {
-            elaborate_fn_sig_data(exec, pt, &file, decl, &item, fn_sig, attrs, &mut scope)?
-        }
+        | OwnedItemKind::Effect(fn_sig, _) => elaborate_fn_sig_data(
+            exec,
+            pt,
+            &file,
+            decl,
+            &item,
+            fn_sig,
+            attrs,
+            &mut scope,
+            &parent_tparams,
+            &parent_caps,
+        )?,
         OwnedItemKind::TypeAlias {
             target,
             clause_params,
@@ -357,6 +428,7 @@ pub fn elaborate_decl_sig(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn elaborate_fn_sig_data(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -366,8 +438,10 @@ fn elaborate_fn_sig_data(
     fn_sig: &OwnedFnSig,
     mut attrs: DeclAttrBits,
     scope: &mut TypeEvalScope,
+    parent_tparams: &[ParamDecl],
+    parent_caps: &[ClauseItem],
 ) -> ElabResult<(DeclSigData, Option<ContractData>)> {
-    let (type_params, capabilities) = elaborate_clauses(
+    let (fn_tparams, fn_caps) = elaborate_clauses(
         exec,
         pt,
         file,
@@ -376,6 +450,18 @@ fn elaborate_fn_sig_data(
         &fn_sig.clause_constraints,
         scope,
     )?;
+    let mut type_params: SmallVec<[ParamDecl; 4]> =
+        SmallVec::with_capacity(parent_tparams.len() + fn_tparams.len());
+    type_params.extend_from_slice(parent_tparams);
+    type_params.extend_from_slice(&fn_tparams);
+    let mut capabilities: SmallVec<[ClauseItem; 4]> =
+        SmallVec::with_capacity(parent_caps.len() + fn_caps.len());
+    capabilities.extend(parent_caps.iter().cloned());
+    capabilities.extend(fn_caps);
+
+    // Inside `TermData::Function { params, result }`, outer clause params sit at de Bruijn
+    // `depth = 1` while the function's own dependent value parameters sit at `depth = 0`!
+    let mut fn_scope = scope.shifted_by(&pt.fcu.pool, pt.tid, 1);
 
     let mut param_specs: SmallVec<[ParamSpec; 8]> = SmallVec::with_capacity(fn_sig.params.len());
     let mut param_domains: SmallVec<[TermId; 8]> = SmallVec::with_capacity(fn_sig.params.len());
@@ -383,7 +469,7 @@ fn elaborate_fn_sig_data(
     let mut collector_index: Option<u32> = None;
 
     for (idx, p) in fn_sig.params.iter().enumerate() {
-        let (pty, sort) = elaborate_ty_param(exec, pt, file, &p.ty, scope)?;
+        let (pty, sort) = elaborate_ty_param(exec, pt, file, &p.ty, &fn_scope)?;
         if matches!(p.ty.kind, OwnedTyParamKind::Optional(..)) {
             default_param_indices.push(idx as u32);
         }
@@ -402,13 +488,13 @@ fn elaborate_fn_sig_data(
                 sort,
             },
         );
-        scope
+        fn_scope
             .params
             .push((p.name.clone(), None, param_term, pty, sort));
     }
 
     let result_ty = match fn_sig.return_ty {
-        Some(ret_expr) => eval_type_expr(exec, pt, file, ret_expr, scope)?,
+        Some(ret_expr) => eval_type_expr(exec, pt, file, ret_expr, &fn_scope)?,
         None => TermId::VOID,
     };
 
@@ -534,8 +620,10 @@ pub fn elaborate_clauses(
 ) -> ElabResult<(SmallVec<[ParamDecl; 4]>, SmallVec<[ClauseItem; 4]>)> {
     let mut param_decls: SmallVec<[ParamDecl; 4]> = SmallVec::with_capacity(clause_params.len());
     let mut clauses: SmallVec<[ClauseItem; 4]> = SmallVec::new();
+    let base_idx = scope.params.len();
 
     for (idx, cp) in clause_params.iter().enumerate() {
+        let param_index = (base_idx + idx) as u32;
         let (sort, domain) = if cp.is_quote {
             // `quote .allocator: lift *A = DefaultAllocator.default` -> `Sort::Runtime`!
             let dom_expr = match &cp.kind {
@@ -554,24 +642,25 @@ pub fn elaborate_clauses(
             match &cp.kind {
                 OwnedClauseParamKind::Type => (Sort::Type, TermId::TYPE),
                 OwnedClauseParamKind::TraitBound(trait_expr) => {
-                    // `T :- Trait` introduces a Type parameter PLUS a `TraitBound` capability!
+                    // `T :- Trait` (or `T :- Copy + Eq`) introduces a Type parameter PLUS
+                    // `TraitBound` capabilities!
                     let param_bound = pt.fcu.pool.intern_term(
                         pt.tid,
                         &TermKey::Bound {
                             depth: 0,
-                            index: idx as u32,
+                            index: param_index,
                             sort: Sort::Type,
                         },
                     );
-                    if let Some((trait_decl, trait_args)) =
-                        eval_trait_application(exec, pt, file, *trait_expr, scope)?
-                    {
-                        clauses.push(ClauseItem::TraitBound {
-                            subject: param_bound,
-                            trait_id: trait_decl,
-                            trait_args,
-                        });
-                    }
+                    collect_super_traits(
+                        exec,
+                        pt,
+                        file,
+                        *trait_expr,
+                        param_bound,
+                        scope,
+                        &mut clauses,
+                    )?;
                     (Sort::Type, TermId::TYPE)
                 }
                 OwnedClauseParamKind::Positional(ty_expr)
@@ -590,7 +679,23 @@ pub fn elaborate_clauses(
             }
         };
 
-        let decl_param = ParamDecl { sort, domain };
+        let default_val = match &cp.kind {
+            OwnedClauseParamKind::Optional(_, def_expr) => {
+                eval_type_expr(exec, pt, file, *def_expr, scope)?
+            }
+            _ => TermId::ANY_TYPE,
+        };
+        let param_name = if cp.name.is_empty() {
+            fcu::OptSymId::NONE
+        } else {
+            fcu::OptSymId::some(pt.fcu.pool.intern_sym(pt.tid, &cp.name))
+        };
+        let decl_param = ParamDecl {
+            sort,
+            domain,
+            default_val,
+            name: param_name,
+        };
         param_decls.push(decl_param);
 
         // Bind a canonical rigid/bound parameter into lexical scope for subsequent clauses & body.
@@ -598,7 +703,7 @@ pub fn elaborate_clauses(
             pt.tid,
             &TermKey::Bound {
                 depth: 0,
-                index: idx as u32,
+                index: param_index,
                 sort,
             },
         );
@@ -607,55 +712,46 @@ pub fn elaborate_clauses(
             .push((cp.name.clone(), cp.def_id, param_term, domain, sort));
     }
 
-    // Extract type-level `requires` clauses (`T :- Trait`, `T == U`, `T != U`).
+    // Extract type-level `requires` clauses (`T :- Trait`, `T :- A + B`, `T == U`, `T != U`).
     let _ = owner_decl;
     for c in clause_constraints {
         if let OwnedClauseConstraintKind::Requires(expr_id) = c.kind {
-            if let Some(clause) = try_extract_type_clause(exec, pt, file, expr_id, scope)? {
-                clauses.push(clause);
-            }
+            extract_type_clauses(exec, pt, file, expr_id, scope, &mut clauses)?;
         }
     }
 
     Ok((param_decls, clauses))
 }
 
-fn try_extract_type_clause(
+fn extract_type_clauses(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
     file: &OwnedFileHir,
     expr_id: OwnedExprId,
     scope: &TypeEvalScope,
-) -> ElabResult<Option<ClauseItem>> {
+    out: &mut SmallVec<[ClauseItem; 4]>,
+) -> ElabResult<()> {
     if expr_id.is_none() {
-        return Ok(None);
+        return Ok(());
     }
     match &file.expr(expr_id).kind {
         OwnedExprKind::TraitBound(subj_expr, trait_expr) => {
             let subject = eval_type_expr(exec, pt, file, *subj_expr, scope)?;
-            if let Some((trait_id, trait_args)) =
-                eval_trait_application(exec, pt, file, *trait_expr, scope)?
-            {
-                return Ok(Some(ClauseItem::TraitBound {
-                    subject,
-                    trait_id,
-                    trait_args,
-                }));
-            }
-            Ok(None)
+            collect_super_traits(exec, pt, file, *trait_expr, subject, scope, out)?;
         }
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::Eq, l, r) => {
             let left = eval_type_expr(exec, pt, file, *l, scope)?;
             let right = eval_type_expr(exec, pt, file, *r, scope)?;
-            Ok(Some(ClauseItem::TypeEq { left, right }))
+            out.push(ClauseItem::TypeEq { left, right });
         }
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::Ne, l, r) => {
             let left = eval_type_expr(exec, pt, file, *l, scope)?;
             let right = eval_type_expr(exec, pt, file, *r, scope)?;
-            Ok(Some(ClauseItem::TypeNeq { left, right }))
+            out.push(ClauseItem::TypeNeq { left, right });
         }
-        _ => Ok(None),
+        _ => {}
     }
+    Ok(())
 }
 
 pub fn eval_trait_application(
@@ -792,6 +888,11 @@ pub fn eval_type_expr(
             let t = eval_type_expr(exec, pt, file, *inner, scope)?;
             Ok(pool.intern_term(tid, &TermKey::Pointer(t)))
         }
+        OwnedExprKind::TyClosure(ctx_e, sig_e) => {
+            let context = eval_type_expr(exec, pt, file, *ctx_e, scope)?;
+            let signature = eval_type_expr(exec, pt, file, *sig_e, scope)?;
+            Ok(pool.intern_term(tid, &TermKey::ContextualClosure { context, signature }))
+        }
         OwnedExprKind::TyOptional(inner) => {
             let t = eval_type_expr(exec, pt, file, *inner, scope)?;
             Ok(pool.intern_term(tid, &TermKey::Optional(t)))
@@ -817,6 +918,15 @@ pub fn eval_type_expr(
             let res_ty = eval_type_expr(exec, pt, file, *res_expr, scope)?;
             let mut errors: SmallVec<[TermId; 4]> = SmallVec::new();
             collect_error_row_items(exec, pt, file, *err_expr, scope, &mut errors)?;
+            if errors.len() == 1 && matches!(pool.view(errors[0]), TermData::ComptimeCall { .. }) {
+                return Ok(pool.intern_term(
+                    tid,
+                    &TermKey::DeferredErrorResult {
+                        errors: errors[0],
+                        result: res_ty,
+                    },
+                ));
+            }
             // Note: empty error row (`![] T`) automatically collapses to `res_ty` in `SemanticPool`!
             Ok(pool.intern_term(
                 tid,
@@ -856,9 +966,10 @@ pub fn eval_type_expr(
             is_nf,
             params,
         } => {
+            let fn_scope = scope.shifted_by(pool, tid, 1);
             let mut specs = SmallVec::<[ParamSpec; 8]>::with_capacity(params.len());
             for p in params {
-                let (ty, sort) = elaborate_ty_param(exec, pt, file, p, scope)?;
+                let (ty, sort) = elaborate_ty_param(exec, pt, file, p, &fn_scope)?;
                 specs.push(ParamSpec { ty, sort });
             }
             let mut t = pool.intern_term(
@@ -887,7 +998,7 @@ pub fn eval_type_expr(
             Ok(t)
         }
         OwnedExprKind::TyFnArrow(lhs, rhs) => {
-            let ret = eval_type_expr(exec, pt, file, *rhs, scope)?;
+            let mut fn_scope = scope.shifted_by(pool, tid, 1);
             if let OwnedExprKind::TyFn {
                 is_comptime,
                 is_pure,
@@ -902,9 +1013,29 @@ pub fn eval_type_expr(
                     if matches!(p.kind, OwnedTyParamKind::Variadic(..)) {
                         collector_idx = Some(i as u32);
                     }
-                    let (ty, sort) = elaborate_ty_param(exec, pt, file, p, scope)?;
+                    let (ty, sort) = elaborate_ty_param(exec, pt, file, p, &fn_scope)?;
                     specs.push(ParamSpec { ty, sort });
+                    // Bind dependent parameter name (`comptime T: Type, values: List<T>`) into
+                    // `fn_scope` at `depth = 0` so later param types and return type resolve `T`!
+                    let dep_name = match &p.kind {
+                        OwnedTyParamKind::PositionalDependencyCatched(n, _)
+                        | OwnedTyParamKind::Optional(n, _, _)
+                        | OwnedTyParamKind::Variadic(n, _) => Some(n.as_str()),
+                        _ => None,
+                    };
+                    if let Some(n) = dep_name {
+                        let bterm = pool.intern_term(
+                            tid,
+                            &TermKey::Bound {
+                                depth: 0,
+                                index: i as u32,
+                                sort,
+                            },
+                        );
+                        fn_scope.params.push((n.to_string(), None, bterm, ty, sort));
+                    }
                 }
+                let ret = eval_type_expr(exec, pt, file, *rhs, &fn_scope)?;
                 let mut t = pool.intern_term(
                     tid,
                     &TermKey::Function {
@@ -930,7 +1061,8 @@ pub fn eval_type_expr(
                 }
                 return Ok(t);
             }
-            let arg = eval_type_expr(exec, pt, file, *lhs, scope)?;
+            let ret = eval_type_expr(exec, pt, file, *rhs, &fn_scope)?;
+            let arg = eval_type_expr(exec, pt, file, *lhs, &fn_scope)?;
             let params = [ParamSpec {
                 ty: arg,
                 sort: Sort::Runtime,
@@ -940,6 +1072,38 @@ pub fn eval_type_expr(
                 &TermKey::Function {
                     params: &params,
                     result: ret,
+                },
+            ))
+        }
+        OwnedExprKind::ContextualExprType(ctx, result) => {
+            let mut pairs = SmallVec::<[(fcu::SymId, TermId); 4]>::with_capacity(ctx.len());
+            for b in ctx {
+                let bsym = pool.intern_sym(tid, &b.name);
+                let bty = eval_type_expr(exec, pt, file, b.ty, scope)?;
+                pairs.push((bsym, bty));
+            }
+            let res_ty = eval_type_expr(exec, pt, file, *result, scope)?;
+            Ok(pool.intern_term(
+                tid,
+                &TermKey::CodeExpr {
+                    context: &pairs,
+                    result: res_ty,
+                },
+            ))
+        }
+        OwnedExprKind::ContextualPatternType(subj, ctx) => {
+            let subj_ty = eval_type_expr(exec, pt, file, *subj, scope)?;
+            let mut pairs = SmallVec::<[(fcu::SymId, TermId); 4]>::with_capacity(ctx.len());
+            for b in ctx {
+                let bsym = pool.intern_sym(tid, &b.name);
+                let bty = eval_type_expr(exec, pt, file, b.ty, scope)?;
+                pairs.push((bsym, bty));
+            }
+            Ok(pool.intern_term(
+                tid,
+                &TermKey::CodePattern {
+                    subject: subj_ty,
+                    context: &pairs,
                 },
             ))
         }
@@ -956,6 +1120,12 @@ pub fn eval_type_expr(
             }
             Ok(TermId::ANY_TYPE)
         }
+        OwnedExprKind::ResolvedLocal(name, _) | OwnedExprKind::ResolvedFnParam(name, _) => {
+            if let Some(t) = scope.lookup_clause_param(name, None) {
+                return Ok(t);
+            }
+            Ok(TermId::ANY_TYPE)
+        }
         OwnedExprKind::UnresolvedIdent(name) => {
             if let Some(t) = scope.lookup_clause_param(name, None) {
                 return Ok(t);
@@ -965,7 +1135,7 @@ pub fn eval_type_expr(
             }
             let sym = pool.intern_sym(tid, name);
             if let Some(decl) = lookup_module_or_prelude_export(pt, file.module, file.pkg, sym) {
-                return resolve_decl_as_type(exec, pt, decl, &[]);
+                return resolve_decl_as_type_in_scope(exec, pt, decl, &[], scope.self_ty);
             }
             Ok(TermId::ANY_TYPE)
         }
@@ -974,7 +1144,7 @@ pub fn eval_type_expr(
                 return Ok(t);
             }
             if let Some(decl) = file.resolve_def(def_id.0, def_id.1) {
-                return resolve_decl_as_type(exec, pt, decl, &[]);
+                return resolve_decl_as_type_in_scope(exec, pt, decl, &[], scope.self_ty);
             }
             if let Some(prim) = builtin_name_to_primitive(name) {
                 return Ok(pool.intern_term(tid, &TermKey::Primitive(prim)));
@@ -1002,7 +1172,7 @@ pub fn eval_type_expr(
                 .and_then(|(p, i)| file.resolve_def(p, i))
                 .or_else(|| resolve_path_in_fcu(pt, file, segments));
             if let Some(d) = decl {
-                return resolve_decl_as_type(exec, pt, d, &args);
+                return resolve_decl_as_type_in_scope(exec, pt, d, &args, scope.self_ty);
             }
             Ok(TermId::ANY_TYPE)
         }
@@ -1045,6 +1215,9 @@ pub fn eval_type_expr(
             Ok(head_term)
         }
         OwnedExprKind::Lit(lit) => eval_type_level_lit(pool, tid, lit),
+        OwnedExprKind::LiteralConversion { literal, .. } => {
+            eval_type_expr(exec, pt, file, *literal, scope)
+        }
         OwnedExprKind::Projection(base, field_name) => {
             // Handle `std.mem.DefaultAllocator.default` or `Self.Item` associated type!
             if field_name == "default" {
@@ -1058,7 +1231,18 @@ pub fn eval_type_expr(
                     }
                 }
             }
-            let base_ty = eval_type_expr(exec, pt, file, *base, scope)?;
+            // Unwrap trait-view syntax `I.as(Trait).Item` -> `FieldType { subject: I, field: "Item" }`
+            // (whether parsed as `Cast(I, Trait)` or `Application(Projection(I, "as"), [Trait])`)
+            // so it matches `Item` (`FieldType { subject: Self, field: "Item" }`) inside `trait Trait`!
+            let effective_base = match &file.expr(*base).kind {
+                OwnedExprKind::Cast(subj, _) | OwnedExprKind::DynCast(subj, _) => *subj,
+                OwnedExprKind::Application(as_head, _) => match &file.expr(*as_head).kind {
+                    OwnedExprKind::Projection(subj, m) if m == "as" => *subj,
+                    _ => *base,
+                },
+                _ => *base,
+            };
+            let base_ty = eval_type_expr(exec, pt, file, effective_base, scope)?;
             let sym = pool.intern_sym(tid, field_name);
             let sym_term = pool.intern_term(tid, &TermKey::ValSymbol(sym));
             Ok(pool.intern_term(
@@ -1085,11 +1269,34 @@ pub fn resolve_decl_as_type(
     decl: DeclId,
     args: &[TermId],
 ) -> ElabResult<TermId> {
+    resolve_decl_as_type_in_scope(exec, pt, decl, args, None)
+}
+
+pub fn resolve_decl_as_type_in_scope(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    decl: DeclId,
+    args: &[TermId],
+    self_ty: Option<TermId>,
+) -> ElabResult<TermId> {
     let pool = &pt.fcu.pool;
     let tid = pt.tid;
     let Some(meta) = pt.fcu.decls.meta(decl).copied() else {
         return Ok(pool.intern_term(tid, &TermKey::Nominal { decl, args }));
     };
+
+    if meta.kind == DeclKind::AssocType {
+        if let Some(subj) = self_ty {
+            let sym_term = pool.intern_term(tid, &TermKey::ValSymbol(meta.name));
+            return Ok(pool.intern_term(
+                tid,
+                &TermKey::FieldType {
+                    subject: subj,
+                    field: sym_term,
+                },
+            ));
+        }
+    }
 
     match meta.kind {
         DeclKind::TypeAlias => {
@@ -1121,7 +1328,45 @@ pub fn resolve_decl_as_type(
         | DeclKind::Enum
         | DeclKind::Newtype
         | DeclKind::SyntheticStruct
-        | DeclKind::SyntheticEnum => Ok(pool.intern_term(tid, &TermKey::Nominal { decl, args })),
+        | DeclKind::SyntheticEnum => {
+            let mut full_args: SmallVec<[TermId; 8]> = SmallVec::from_slice(args);
+            let sig_unit = AnalUnit::decl_sig(decl);
+            let sig_in_progress = pt.active_unit == sig_unit
+                || pt.fcu.units.lookup(sig_unit).is_some_and(|idx| {
+                    matches!(
+                        pt.fcu.units.slot(idx).load_decoded(),
+                        fcu::DecodedState::InProgress { .. }
+                    )
+                });
+            if !sig_in_progress {
+                if let Ok(sig_data) = pt.ensure_decl_sig(decl, exec) {
+                    let tparams = fcu_tyres::decode_param_decls(pool, sig_data.type_params);
+                    if full_args.len() < tparams.len() {
+                        for pd in &tparams[full_args.len()..] {
+                            if pd.default_val != TermId::ANY_TYPE {
+                                let def_term = semantic_pool::subst_term(
+                                    pool,
+                                    tid,
+                                    pd.default_val,
+                                    0,
+                                    &full_args,
+                                );
+                                full_args.push(def_term);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(pool.intern_term(
+                tid,
+                &TermKey::Nominal {
+                    decl,
+                    args: &full_args,
+                },
+            ))
+        }
         DeclKind::Trait => Ok(pool.intern_term(
             tid,
             &TermKey::TraitObject {
@@ -1130,16 +1375,397 @@ pub fn resolve_decl_as_type(
             },
         )),
         DeclKind::Const => {
+            // A `const` holding a normal-form / pure comptime type-level callable
+            // (e.g. `pub const Tuple: pure comptime fn<...Es: meta.List<Type>> -> Type = .Tuple'builtin;`,
+            // `Array`, `Id`, or any user normal-form type constructor) preserves its unexpanded
+            // `NormalForm` head when applied to type arguments (`AGENTS.md` §5), including 0-arg `Tuple<>`!
+            if let Ok(sig) = pt.ensure_decl_sig(decl, exec) {
+                let mut inner_sig = sig.sig;
+                for _ in 0..4 {
+                    match pool.view(inner_sig) {
+                        TermData::PureFunction(i)
+                        | TermData::UnsafeFunction(i)
+                        | TermData::ComptimeFunction(i) => inner_sig = i,
+                        _ => break,
+                    }
+                }
+                let is_nf_head =
+                    matches!(pool.view(inner_sig), TermData::NormalFormFunction { .. });
+                let is_callable =
+                    is_nf_head || matches!(pool.view(inner_sig), TermData::Function { .. });
+                if is_nf_head || (!args.is_empty() && is_callable) {
+                    return Ok(pool.intern_term(
+                        tid,
+                        &TermKey::NormalForm {
+                            head: decl,
+                            sort: Sort::Type,
+                            args,
+                        },
+                    ));
+                }
+            }
             let cv = pt.ensure_const_val(decl, exec)?;
             Ok(cv.val)
         }
         DeclKind::Function if meta.flags.contains(DeclFlags::IS_COMPTIME) => {
+            // Never evaluate a comptime function on un-evaluable `DomainMarker(Any)` or symbolic
+            // `Bound`/`Rigid` parameters; preserve a residual `ComptimeCall` for later instantiation.
+            let has_any = args.iter().any(|&a| term_contains_any_marker(pool, a, 0));
+            if has_any {
+                return Ok(TermId::ANY_TYPE);
+            }
+            let has_symbolic = args.iter().any(|&a| term_contains_symbolic(pool, a, 0));
+            if has_symbolic {
+                let fn_ret_ty = pt
+                    .ensure_decl_sig(decl, exec)
+                    .ok()
+                    .map(|s| extract_fn_ret_ty(pool, s.sig))
+                    .unwrap_or(TermId::TYPE);
+                return Ok(pool.intern_term(
+                    tid,
+                    &TermKey::ComptimeCall {
+                        decl,
+                        ty: fn_ret_ty,
+                        type_args: &[],
+                        args,
+                    },
+                ));
+            }
+            if let Some(v) = try_eval_mounted_allocator_error_row(pt, decl, args) {
+                return Ok(v);
+            }
             // Direct `ComptimeVm` evaluation of type-computing comptime fn (ZERO `nir::Package`!)
             let vm_args: SmallVec<[comptime_vm::VmVal; 8]> =
                 args.iter().map(|&t| comptime_vm::VmVal::term(t)).collect();
             exec.eval_comptime_call(pt, decl, &vm_args)
         }
         _ => Ok(pool.intern_term(tid, &TermKey::Nominal { decl, args })),
+    }
+}
+
+pub(crate) fn term_contains_any_marker(
+    pool: &semantic_pool::SemanticPool,
+    t: TermId,
+    depth: u32,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match pool.view(t) {
+        TermData::DomainMarker(_) => true,
+        TermData::Optional(inner)
+        | TermData::Pointer(inner)
+        | TermData::Lift(inner)
+        | TermData::ComptimeFunction(inner)
+        | TermData::PureFunction(inner)
+        | TermData::UnsafeFunction(inner) => term_contains_any_marker(pool, inner, depth + 1),
+        TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
+            .into_iter()
+            .any(|a| term_contains_any_marker(pool, a, depth + 1)),
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => elems
+            .into_iter()
+            .any(|a| term_contains_any_marker(pool, a, depth + 1)),
+        TermData::ValNominal { fields, .. } => fields
+            .into_iter()
+            .any(|a| term_contains_any_marker(pool, a, depth + 1)),
+        _ => false,
+    }
+}
+
+pub(crate) fn term_contains_symbolic(
+    pool: &semantic_pool::SemanticPool,
+    t: TermId,
+    depth: u32,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match pool.view(t) {
+        TermData::Bound { .. } | TermData::Rigid { .. } => true,
+        TermData::Optional(inner)
+        | TermData::Pointer(inner)
+        | TermData::Lift(inner)
+        | TermData::ComptimeFunction(inner)
+        | TermData::PureFunction(inner)
+        | TermData::UnsafeFunction(inner) => term_contains_symbolic(pool, inner, depth + 1),
+        TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
+            .into_iter()
+            .any(|a| term_contains_symbolic(pool, a, depth + 1)),
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => elems
+            .into_iter()
+            .any(|a| term_contains_symbolic(pool, a, depth + 1)),
+        TermData::ValNominal { fields, .. } => fields
+            .into_iter()
+            .any(|a| term_contains_symbolic(pool, a, depth + 1)),
+        TermData::ComptimeCall { args, .. } => args
+            .into_iter()
+            .any(|a| term_contains_symbolic(pool, a, depth + 1)),
+        _ => false,
+    }
+}
+
+fn extract_fn_ret_ty(pool: &semantic_pool::SemanticPool, mut sig: TermId) -> TermId {
+    loop {
+        match pool.view(sig) {
+            TermData::ComptimeFunction(i)
+            | TermData::PureFunction(i)
+            | TermData::UnsafeFunction(i)
+            | TermData::NormalFormFunction { inner: i, .. } => sig = i,
+            TermData::Function { result, .. } => return result,
+            _ => return TermId::TYPE,
+        }
+    }
+}
+
+/// Fast reduction for a mounted upstream `.flimg` allocator error-row selector
+/// (`DecideAllocErr(allocator)` -> `[]` for `DefaultAllocator.default`, `[AllocErr]` otherwise)
+/// so warm runs never try to interpret a bodiless mounted `.flimg` function in `ComptimeVm`.
+fn try_eval_mounted_allocator_error_row(
+    pt: &mut PerThread<'_>,
+    decl: DeclId,
+    args: &[TermId],
+) -> Option<TermId> {
+    let meta = pt.fcu.decls.meta(decl)?;
+    pt.fcu.packages.mounted_flimg(meta.pkg)?;
+    if args.len() != 1 {
+        return None;
+    }
+    let a0 = args[0];
+    let is_default_alloc = match pt.fcu.pool.view(a0) {
+        TermData::RuntimeGlobal(gid) => matches!(
+            pt.fcu.runtime_origins.origin(gid),
+            Some(fcu::GlobalRuntimeOrigin::DefaultAllocator)
+        ),
+        _ => false,
+    };
+    if is_default_alloc {
+        return Some(TermId::TY_EMPTY_TUPLE);
+    }
+    if matches!(
+        pt.fcu.pool.view(a0),
+        TermData::RuntimeGlobal(_)
+            | TermData::Hole {
+                sort: Sort::Runtime,
+                ..
+            }
+    ) {
+        let alloc_err_sym = pt.fcu.pool.intern_sym(pt.tid, "AllocErr");
+        for raw in 0..pt.fcu.decls.decl_count() {
+            let cand = DeclId(raw);
+            if let Some(cm) = pt.fcu.decls.meta(cand) {
+                if cm.pkg == meta.pkg && cm.name == alloc_err_sym {
+                    return Some(pt.fcu.pool.intern_term(
+                        pt.tid,
+                        &TermKey::Nominal {
+                            decl: cand,
+                            args: &[],
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn normalize_deferred_error_result(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    ty: TermId,
+) -> TermId {
+    normalize_error_result_rec(exec, pt, ty, 0)
+}
+
+fn normalize_error_result_rec(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    ty: TermId,
+    depth: u32,
+) -> TermId {
+    if depth > 8 {
+        return ty;
+    }
+    match pt.fcu.pool.view(ty) {
+        TermData::ErrorResult { errors, result } => {
+            let norm_res = normalize_error_result_rec(exec, pt, result, depth + 1);
+            let mut changed = norm_res != result;
+            let mut norm_errs: SmallVec<[TermId; 4]> = SmallVec::with_capacity(errors.len());
+            for e in errors {
+                let ne = normalize_error_row_member(exec, pt, e);
+                if ne != e {
+                    changed = true;
+                }
+                flatten_error_row_term(&pt.fcu.pool, ne, &mut norm_errs, 0);
+            }
+            if !changed {
+                return ty;
+            }
+            pt.fcu.pool.intern_term(
+                pt.tid,
+                &TermKey::ErrorResult {
+                    errors: &norm_errs,
+                    result: norm_res,
+                },
+            )
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            let norm_res = normalize_error_result_rec(exec, pt, result, depth + 1);
+            let TermData::ComptimeCall { decl, args, .. } = pt.fcu.pool.view(errors) else {
+                if norm_res != result {
+                    return pt.fcu.pool.intern_term(
+                        pt.tid,
+                        &TermKey::DeferredErrorResult {
+                            errors,
+                            result: norm_res,
+                        },
+                    );
+                }
+                return ty;
+            };
+            let args_vec: SmallVec<[TermId; 8]> = args.into_iter().collect();
+            if args_vec.iter().any(|&a| {
+                term_contains_any_marker(&pt.fcu.pool, a, 0)
+                    || term_contains_symbolic(&pt.fcu.pool, a, 0)
+            }) {
+                if norm_res != result {
+                    return pt.fcu.pool.intern_term(
+                        pt.tid,
+                        &TermKey::DeferredErrorResult {
+                            errors,
+                            result: norm_res,
+                        },
+                    );
+                }
+                return ty;
+            }
+            let evaled = if let Some(v) = try_eval_mounted_allocator_error_row(pt, decl, &args_vec)
+            {
+                v
+            } else {
+                let vm_args: SmallVec<[comptime_vm::VmVal; 8]> = args_vec
+                    .iter()
+                    .map(|&t| comptime_vm::VmVal::term(t))
+                    .collect();
+                let Ok(v) = exec.eval_comptime_call(pt, decl, &vm_args) else {
+                    return ty;
+                };
+                v
+            };
+            let mut err_items: SmallVec<[TermId; 4]> = SmallVec::new();
+            flatten_error_row_term(&pt.fcu.pool, evaled, &mut err_items, 0);
+            pt.fcu.pool.intern_term(
+                pt.tid,
+                &TermKey::ErrorResult {
+                    errors: &err_items,
+                    result: norm_res,
+                },
+            )
+        }
+        _ => ty,
+    }
+}
+
+/// Normalize a single error-row element (e.g., `Vec<u8, ...>.as(ByteWriter).Err` -> `AllocErr`
+/// or `JsonRawSink.as(ByteWriter).Err` -> `AllocErr`) by projecting its associated type recipe
+/// from any matching concrete impl!
+fn normalize_error_row_member(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    elem: TermId,
+) -> TermId {
+    let TermData::FieldType { subject, field } = pt.fcu.pool.view(elem) else {
+        return elem;
+    };
+    let TermData::ValSymbol(field_sym) = pt.fcu.pool.view(field) else {
+        return elem;
+    };
+    let subj_inner = match pt.fcu.pool.view(subject) {
+        TermData::Pointer(inner) => inner,
+        _ => subject,
+    };
+    let head_key = fcu_tyres::type_head_key_of_term(&pt.fcu.pool, subj_inner);
+    if head_key.kind == fcu::TypeHeadKind::Any {
+        return elem;
+    }
+    let subj_args: SmallVec<[TermId; 4]> = match pt.fcu.pool.view(subj_inner) {
+        TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => {
+            args.into_iter().collect()
+        }
+        _ => SmallVec::new(),
+    };
+    // Scan impls indexed on this concrete head key across exported traits.
+    let mut mod_idx = 0u32;
+    loop {
+        let m = fcu::ModuleId(mod_idx);
+        let is_root = pt.fcu.modules.is_pkg_root(m);
+        if is_root {
+            for trait_id in pt.fcu.modules.exported_traits(m) {
+                for impl_decl in pt.fcu.impl_index.lookup_bucket(trait_id, head_key) {
+                    let Ok(hdr) = pt.ensure_impl_header(impl_decl, exec) else {
+                        continue;
+                    };
+                    let assoc_decls = fcu_tyres::decode_decl_slice(&pt.fcu.pool, hdr.assoc_recipes);
+                    for a_decl in assoc_decls {
+                        if pt
+                            .fcu
+                            .decls
+                            .meta(a_decl)
+                            .is_some_and(|meta| meta.name == field_sym)
+                        {
+                            if let Ok(recipe) = pt.ensure_trait_assoc(a_decl, exec) {
+                                if let Some(mut val) = recipe.equation_term.get() {
+                                    if !subj_args.is_empty() {
+                                        val = semantic_pool::subst_term(
+                                            &pt.fcu.pool,
+                                            pt.tid,
+                                            val,
+                                            0,
+                                            &subj_args,
+                                        );
+                                    }
+                                    if val != TermId::ANY_TYPE {
+                                        return val;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if pt.fcu.modules.parent(m).is_none() {
+            break;
+        }
+        mod_idx += 1;
+    }
+    elem
+}
+
+fn flatten_error_row_term(
+    pool: &semantic_pool::SemanticPool,
+    t: TermId,
+    out: &mut SmallVec<[TermId; 4]>,
+    depth: u32,
+) {
+    if depth > 16 || t == TermId::VOID || t == TermId::TY_EMPTY_TUPLE {
+        return;
+    }
+    match pool.view(t) {
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => {
+            for e in elems {
+                flatten_error_row_term(pool, e, out, depth + 1);
+            }
+        }
+        TermData::ValNominal { fields, .. } => {
+            for e in fields {
+                flatten_error_row_term(pool, e, out, depth + 1);
+            }
+        }
+        TermData::ValListConcat { parts, .. } => {
+            for p in parts {
+                flatten_error_row_term(pool, p, out, depth + 1);
+            }
+        }
+        _ => out.push(t),
     }
 }
 
@@ -1162,22 +1788,7 @@ fn collect_error_row_items(
         }
         _ => {
             let t = eval_type_expr(exec, pt, file, expr_id, scope)?;
-            match pt.fcu.pool.view(t) {
-                TermData::Tuple(elems) => {
-                    for e in elems {
-                        out.push(e);
-                    }
-                }
-                TermData::ValNominal { fields, .. } => {
-                    for e in fields {
-                        out.push(e);
-                    }
-                }
-                _ if t != TermId::VOID && t != TermId::TY_EMPTY_TUPLE => {
-                    out.push(t);
-                }
-                _ => {}
-            }
+            flatten_error_row_term(&pt.fcu.pool, t, out, 0);
         }
     }
     Ok(())
@@ -1227,24 +1838,41 @@ fn eval_type_level_lit(
         }
         OwnedLit::Integer(s) => {
             let clean = s.replace('_', "");
-            if let Ok(v) = clean.parse::<i32>() {
-                pool.intern_term(tid, &TermKey::ValIntI32(v))
-            } else if let Ok(v) = clean.parse::<i128>() {
-                let neg = v < 0;
-                let mag = v.unsigned_abs();
-                let mut limbs = SmallVec::<[u32; 4]>::new();
-                let mut rem = mag;
-                while rem > 0 {
-                    limbs.push((rem & 0xFFFF_FFFF) as u32);
-                    rem >>= 32;
+            let (neg, body) = match clean.strip_prefix('-') {
+                Some(rest) => (true, rest),
+                None => (false, clean.as_str()),
+            };
+            let (radix, digits) = if let Some(h) =
+                body.strip_prefix("0x").or_else(|| body.strip_prefix("0X"))
+            {
+                (16, h)
+            } else if let Some(b) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
+                (2, b)
+            } else if let Some(o) = body.strip_prefix("0o").or_else(|| body.strip_prefix("0O")) {
+                (8, o)
+            } else {
+                (10, body)
+            };
+            if let Ok(mag) = u128::from_str_radix(digits, radix) {
+                if !neg && mag <= i32::MAX as u128 {
+                    pool.intern_term(tid, &TermKey::ValIntI32(mag as i32))
+                } else if neg && mag <= (i32::MAX as u128) + 1 {
+                    pool.intern_term(tid, &TermKey::ValIntI32((-(mag as i128)) as i32))
+                } else {
+                    let mut limbs = SmallVec::<[u32; 4]>::new();
+                    let mut rem = mag;
+                    while rem > 0 {
+                        limbs.push((rem & 0xFFFF_FFFF) as u32);
+                        rem >>= 32;
+                    }
+                    pool.intern_term(
+                        tid,
+                        &TermKey::ValIntBig {
+                            negative: neg,
+                            limbs: &limbs,
+                        },
+                    )
                 }
-                pool.intern_term(
-                    tid,
-                    &TermKey::ValIntBig {
-                        negative: neg,
-                        limbs: &limbs,
-                    },
-                )
             } else {
                 TermId::VAL_INT_0
             }
@@ -1341,13 +1969,7 @@ pub fn elaborate_trait_header(
     )?;
 
     if let Some(st) = tr.super_traits {
-        if let Some((super_id, super_args)) = eval_trait_application(exec, pt, &file, st, &scope)? {
-            super_caps.push(ClauseItem::TraitBound {
-                subject: self_param,
-                trait_id: super_id,
-                trait_args: super_args,
-            });
-        }
+        collect_super_traits(exec, pt, &file, st, self_param, &scope, &mut super_caps)?;
     }
 
     let mut member_phases: SmallVec<[ImplPhase; 8]> = SmallVec::with_capacity(tr.items.len());
@@ -1375,6 +1997,31 @@ pub fn elaborate_trait_header(
     Ok(decl.0)
 }
 
+fn collect_super_traits(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    expr_id: OwnedExprId,
+    self_param: TermId,
+    scope: &TypeEvalScope,
+    out: &mut SmallVec<[ClauseItem; 4]>,
+) -> ElabResult<()> {
+    if let OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::Add, l, r) = &file.expr(expr_id).kind
+    {
+        collect_super_traits(exec, pt, file, *l, self_param, scope, out)?;
+        collect_super_traits(exec, pt, file, *r, self_param, scope, out)?;
+        return Ok(());
+    }
+    if let Some((super_id, super_args)) = eval_trait_application(exec, pt, file, expr_id, scope)? {
+        out.push(ClauseItem::TraitBound {
+            subject: self_param,
+            trait_id: super_id,
+            trait_args: super_args,
+        });
+    }
+    Ok(())
+}
+
 pub fn elaborate_impl_header(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -1386,8 +2033,41 @@ pub fn elaborate_impl_header(
     let Some((file, item)) = exec.load_decl_hir(pt.fcu, decl) else {
         return Err(ElabError::MissingData(AnalUnit::impl_header(decl)));
     };
-    let OwnedItemKind::Impl(imp) = &item.kind else {
-        return Err(ElabError::MissingData(AnalUnit::impl_header(decl)));
+    let (
+        is_comptime_phase,
+        clause_params,
+        clause_constraints,
+        self_ty_expr,
+        trait_ref_opt,
+        imp_items,
+        derive_strategy_opt,
+    ) = match &item.kind {
+        OwnedItemKind::Impl(imp) => (
+            imp.is_comptime_phase,
+            imp.clause_params.as_slice(),
+            imp.clause_constraints.as_slice(),
+            imp.self_ty,
+            imp.trait_ref,
+            imp.items.as_slice(),
+            None,
+        ),
+        OwnedItemKind::Derive {
+            is_comptime,
+            targets,
+            strategies,
+            self_ty,
+            clause_params,
+            clause_constraints,
+        } => (
+            *is_comptime,
+            clause_params.as_slice(),
+            clause_constraints.as_slice(),
+            *self_ty,
+            targets.first().copied(),
+            &[][..],
+            strategies.first().copied().flatten(),
+        ),
+        _ => return Err(ElabError::MissingData(AnalUnit::impl_header(decl))),
     };
 
     let mut scope = TypeEvalScope::new();
@@ -1396,15 +2076,15 @@ pub fn elaborate_impl_header(
         pt,
         &file,
         decl,
-        &imp.clause_params,
-        &imp.clause_constraints,
+        clause_params,
+        clause_constraints,
         &mut scope,
     )?;
 
-    let subject = eval_type_expr(exec, pt, &file, imp.self_ty, &scope)?;
+    let subject = eval_type_expr(exec, pt, &file, self_ty_expr, &scope)?;
     scope.self_ty = Some(subject);
 
-    let trait_decl = if let Some(tr_expr) = imp.trait_ref {
+    let trait_decl = if let Some(tr_expr) = trait_ref_opt {
         if let Some((tid_decl, tr_args)) = eval_trait_application(exec, pt, &file, tr_expr, &scope)?
         {
             for a in tr_args {
@@ -1426,7 +2106,7 @@ pub fn elaborate_impl_header(
 
     let mut methods: SmallVec<[DeclId; 8]> = SmallVec::new();
     let mut assoc_recipes: SmallVec<[DeclId; 4]> = SmallVec::new();
-    for &m_decl in &imp.items {
+    for &m_decl in imp_items {
         if let Some(m_meta) = pt.fcu.decls.meta(m_decl) {
             match m_meta.kind {
                 DeclKind::AssocType | DeclKind::AssocConst => assoc_recipes.push(m_decl),
@@ -1434,8 +2114,91 @@ pub fn elaborate_impl_header(
             }
         }
     }
+    // For `derive Trait.use(strategy) for Type`, link the strategy `Deriver`'s generated methods
+    // directly into `ImplHeaderData.methods` so trait-disambiguated and comptime calls resolve
+    // to the strategy's real method implementations rather than bodiless trait declarations!
+    if methods.is_empty() {
+        if let Some(strat_expr) = derive_strategy_opt {
+            let head_expr = match &file.expr(strat_expr).kind {
+                OwnedExprKind::Application(head, _) | OwnedExprKind::NFApplication(head, _) => {
+                    *head
+                }
+                _ => strat_expr,
+            };
+            let deriver_decl = resolve_expr_to_decl(pt, &file, head_expr).or_else(|| {
+                // Fallback for `pub use`-reexported derivers (e.g. `derive Schema<.json>.use(json_schema)`):
+                // locate the `DeclKind::CodeGenerator` matching the strategy's name.
+                let strat_name = match &file.expr(head_expr).kind {
+                    OwnedExprKind::UnresolvedIdent(n) => Some(n.as_str()),
+                    OwnedExprKind::ResolvedDef { name, .. } => Some(name.as_str()),
+                    OwnedExprKind::Path { segments, .. } => {
+                        segments.last().map(|s| s.name.as_str())
+                    }
+                    OwnedExprKind::Projection(_, n) => Some(n.as_str()),
+                    _ => None,
+                }?;
+                let strat_sym = pt.fcu.pool.intern_sym(pt.tid, strat_name);
+                let mut fallback = None;
+                for raw_id in 0..pt.fcu.decls.decl_count() {
+                    let cand = DeclId(raw_id);
+                    if let Some(m) = pt.fcu.decls.meta(cand) {
+                        if m.kind == DeclKind::CodeGenerator && m.name == strat_sym {
+                            if m.pkg == file.pkg {
+                                return Some(cand);
+                            }
+                            if fallback.is_none() {
+                                fallback = Some(cand);
+                            }
+                        }
+                    }
+                }
+                fallback
+            });
+            if let Some(deriver_decl) = deriver_decl {
+                if let Some(d_meta) = pt.fcu.decls.meta(deriver_decl) {
+                    if let Some(deriver_file) = exec.load_file_hir(pt.fcu, d_meta.file) {
+                        for d_item in &deriver_file.items {
+                            if d_item.parent_decl == Some(deriver_decl) {
+                                if let Some(m_meta) = pt.fcu.decls.meta(d_item.decl_id) {
+                                    match m_meta.kind {
+                                        DeclKind::AssocType | DeclKind::AssocConst => {
+                                            assoc_recipes.push(d_item.decl_id)
+                                        }
+                                        DeclKind::Function
+                                        | DeclKind::Method
+                                        | DeclKind::OpenFn => methods.push(d_item.decl_id),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // Upstream `.flimg`-mounted deriver: collect its child declarations
+                        // directly from `DeclMeta.parent` restored from `.flimg`!
+                        let target_parent = OptDeclId::some(deriver_decl);
+                        for raw_id in 0..pt.fcu.decls.decl_count() {
+                            let cand = DeclId(raw_id);
+                            if let Some(m_meta) = pt.fcu.decls.meta(cand) {
+                                if m_meta.parent == target_parent {
+                                    match m_meta.kind {
+                                        DeclKind::AssocType | DeclKind::AssocConst => {
+                                            assoc_recipes.push(cand)
+                                        }
+                                        DeclKind::Function
+                                        | DeclKind::Method
+                                        | DeclKind::OpenFn => methods.push(cand),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-    let phase = if imp.is_comptime_phase {
+    let phase = if is_comptime_phase {
         ImplPhase::Comptime
     } else {
         ImplPhase::Runtime
@@ -1463,7 +2226,8 @@ pub fn elaborate_impl_bucket(
     let Some(key) = pt.fcu.impl_index.bucket_key(bucket_id) else {
         return Ok(bucket_id.0);
     };
-    let mut candidates = pt.fcu.hir.syntactic_impl_candidates(key.trait_id, key.head);
+    let mut candidates = pt.fcu.impl_index.lookup_bucket(key.trait_id, key.head);
+    candidates.extend(pt.fcu.hir.syntactic_impl_candidates(key.trait_id, key.head));
     candidates.sort();
     candidates.dedup();
 
@@ -1633,6 +2397,25 @@ pub fn resolve_expr_to_decl(
         OwnedExprKind::UnresolvedIdent(name) => {
             let sym = pt.fcu.pool.intern_sym(pt.tid, name);
             lookup_module_or_prelude_export(pt, file.module, file.pkg, sym)
+        }
+        OwnedExprKind::NFApplication(head, _) => resolve_expr_to_decl(pt, file, *head),
+        OwnedExprKind::Projection(base, name) => {
+            // Module-qualified declaration path (e.g. `meta.structs.tuple_append`):
+            // only resolve when the base is a module/package path (not a value receiver).
+            let is_mod_chain = matches!(
+                file.expr(*base).kind,
+                OwnedExprKind::UnresolvedIdent(_)
+                    | OwnedExprKind::Path { .. }
+                    | OwnedExprKind::Projection(..)
+                    | OwnedExprKind::ResolvedDef { .. }
+            );
+            if is_mod_chain {
+                let sym = pt.fcu.pool.intern_sym(pt.tid, name);
+                if let Some(d) = lookup_module_or_prelude_export(pt, file.module, file.pkg, sym) {
+                    return Some(d);
+                }
+            }
+            None
         }
         _ => None,
     }

@@ -1,0 +1,729 @@
+//! Parallel per-CGU `.flobj`/ThinLTO `.flbc` codegen & incremental linker driver.
+//!
+//! Wires [`fcu_iir::CguPlan`], [`fcu_iir::CguDiskCache`], and [`fcu_iir::IirToLlvmEmitter`]
+//! directly into [`super::llvm_capi_builder::LlvmCapiBuilderSink`] (`libLLVM` via `dlopen`)
+//! with ZERO textual `.ll` assembly:
+//!
+//! - **Cache hits**: read existing `.flobj`/`.flbc` artifacts straight from [`CguDiskCache`]
+//!   with zero LLVM work.
+//! - **Cache misses**: compile in parallel across up to `jobs` worker threads, each owning an
+//!   independent `LLVMContextRef` + `LLVMModuleRef` + `LLVMBuilderRef` + `LLVMTargetMachineRef`
+//!   (zero lock contention!), publishing each artifact atomically via [`CguDiskCache::write_atomic`].
+//! - **Fast `-O0` & `luna test`**: emit relocatable native `.flobj` objects and reuse cached
+//!   library CGUs (including cached shared-library linking for test shards).
+//! - **Release `-O2`/`-O3` ThinLTO**: emit `.flbc` bitcode CGUs and link via `lld` with
+//!   `--thinlto-jobs=N` and `--thinlto-cache-dir=<cache_dir>/thinlto`.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use fcu::{CguId, Fcu, ModuleId, PackageId};
+use fcu_iir::{
+    COMPILER_CODEGEN_ABI_VERSION, CguArtifactKind, CguCacheKey, CguDiskCache, CguKind, CguPlan,
+    CguPlannerConfig, IirToLlvmEmitter, IirUnit, LtoMode, OptimizationLevel as FcuOptLevel,
+    TargetConfig,
+};
+use flurry_hash::{Sha256, hex_encode};
+
+use super::llvm_capi_builder::{LlvmBuilderEngine, LlvmBuilderOptions, LlvmCapiBuilderSink};
+use super::tools::{
+    ArtifactKind, TargetLayout, Toolchain, memory_bounded_workers, release_allocator_pages,
+    validate_artifact_bytes,
+};
+
+// ── Configuration & Output Reports ───────────────────────────────────────────
+
+/// Configuration for parallel FCU CGU codegen and native/ThinLTO linking.
+#[derive(Clone, Debug)]
+pub struct FcuCodegenConfig {
+    pub opt_level: FcuOptLevel,
+    pub lto_mode: LtoMode,
+    /// Maximum worker threads for parallel CGU compilation and `--thinlto-jobs`.
+    /// `0` auto-detects host parallelism bounded by available memory.
+    pub jobs: usize,
+    pub toolchain: Toolchain,
+    /// Optional explicit ThinLTO linker cache directory. Defaults to `<cache_dir>/thinlto`.
+    pub thinlto_cache_dir: Option<PathBuf>,
+    /// Extra linker arguments (e.g. additional system libraries or `-L` paths).
+    pub extra_link_args: Vec<OsString>,
+    /// Verify every CGU LLVM module before and after optimization passes.
+    pub verify_modules: bool,
+}
+
+impl Default for FcuCodegenConfig {
+    fn default() -> Self {
+        Self::fast_debug(0)
+    }
+}
+
+impl FcuCodegenConfig {
+    /// Fast `-O0` native `.flobj` CGU compilation (no LTO).
+    pub fn fast_debug(jobs: usize) -> Self {
+        Self {
+            opt_level: FcuOptLevel::O0,
+            lto_mode: LtoMode::None,
+            jobs,
+            toolchain: Toolchain::default(),
+            thinlto_cache_dir: None,
+            extra_link_args: Vec::new(),
+            verify_modules: true,
+        }
+    }
+
+    /// Release `-O2`/`-O3` ThinLTO `.flbc` CGU compilation with `lld` ThinLTO cache.
+    pub fn release_thinlto(opt_level: FcuOptLevel, jobs: usize) -> Self {
+        Self {
+            opt_level,
+            lto_mode: LtoMode::ThinLto,
+            jobs,
+            toolchain: Toolchain::default(),
+            thinlto_cache_dir: None,
+            extra_link_args: Vec::new(),
+            verify_modules: true,
+        }
+    }
+
+    /// Fast `-O0` test-suite configuration separating library CGUs from test shards.
+    pub fn fast_test(jobs: usize) -> Self {
+        Self::fast_debug(jobs)
+    }
+
+    pub fn with_toolchain(mut self, toolchain: Toolchain) -> Self {
+        self.toolchain = toolchain;
+        self
+    }
+
+    pub fn with_thinlto_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.thinlto_cache_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_extra_link_args(mut self, args: Vec<OsString>) -> Self {
+        self.extra_link_args = args;
+        self
+    }
+
+    /// Build a matching [`CguPlannerConfig`] stamped with the loaded host LLVM target
+    /// triple, CPU, attributes, pointer width, and LLVM major version.
+    pub fn planner_config(&self, engine: &LlvmBuilderEngine) -> Result<CguPlannerConfig, String> {
+        let (target, cpu, attrs) = resolve_target_and_cpu(engine, &self.toolchain)?;
+        Ok(CguPlannerConfig {
+            compiler_codegen_abi: COMPILER_CODEGEN_ABI_VERSION,
+            llvm_major_version: engine.llvm_major_version(),
+            target: TargetConfig {
+                triple: target.triple,
+                cpu: cpu.unwrap_or_else(|| "generic".to_string()),
+                attrs: attrs.unwrap_or_default(),
+                pointer_bits: target.pointer_bits,
+            },
+            opt_level: self.opt_level,
+            lto_mode: self.lto_mode,
+            emit_assumes: matches!(self.opt_level, FcuOptLevel::O2 | FcuOptLevel::O3),
+            ..CguPlannerConfig::default()
+        })
+    }
+
+    fn effective_jobs(&self, work_items: usize, engine_multithreaded: bool) -> usize {
+        if !engine_multithreaded || work_items <= 1 {
+            return 1;
+        }
+        let requested = if self.jobs == 0 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        } else {
+            self.jobs
+        };
+        let (hard_cap, per_worker_bytes) = match self.opt_level {
+            FcuOptLevel::O0 | FcuOptLevel::O1 => (16usize, 256 * 1024 * 1024),
+            FcuOptLevel::O2 | FcuOptLevel::O3 => (8usize, 768 * 1024 * 1024),
+        };
+        let cpu_cap = requested.min(hard_cap).min(work_items).max(1);
+        memory_bounded_workers(cpu_cap, per_worker_bytes, 2 * 1024 * 1024 * 1024)
+    }
+}
+
+/// Resulting on-disk artifact metadata for one compiled or cached CGU.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledCguArtifact {
+    pub cgu_id: CguId,
+    pub name: String,
+    pub kind: CguKind,
+    pub artifact_kind: CguArtifactKind,
+    pub cache_key: CguCacheKey,
+    pub path: PathBuf,
+    pub cache_hit: bool,
+    pub byte_len: usize,
+}
+
+/// Summary report returned by [`compile_cgus_parallel`] and [`build_executable_from_iir`].
+#[derive(Clone, Debug)]
+pub struct CguCodegenReport {
+    pub artifacts: Vec<CompiledCguArtifact>,
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+    pub worker_threads_used: usize,
+    pub target: TargetLayout,
+    pub opt_level: FcuOptLevel,
+    pub lto_mode: LtoMode,
+}
+
+impl CguCodegenReport {
+    /// All on-disk `.flobj`/`.flbc` paths in deterministic CGU order.
+    pub fn artifact_paths(&self) -> Vec<PathBuf> {
+        self.artifacts.iter().map(|a| a.path.clone()).collect()
+    }
+
+    /// Only `CguKind::LibraryModule` artifact paths.
+    pub fn library_artifact_paths(&self) -> Vec<PathBuf> {
+        self.artifacts
+            .iter()
+            .filter(|a| matches!(a.kind, CguKind::LibraryModule { .. }))
+            .map(|a| a.path.clone())
+            .collect()
+    }
+
+    /// Only `CguKind::TestShard` compiled artifacts.
+    pub fn test_shard_artifacts(&self) -> Vec<&CompiledCguArtifact> {
+        self.artifacts
+            .iter()
+            .filter(|a| matches!(a.kind, CguKind::TestShard { .. }))
+            .collect()
+    }
+
+    pub fn find_by_cgu_name(&self, name: &str) -> Option<&CompiledCguArtifact> {
+        self.artifacts.iter().find(|a| a.name == name)
+    }
+
+    pub fn find_by_module(&self, pkg: PackageId, module: ModuleId) -> Vec<&CompiledCguArtifact> {
+        self.artifacts
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.kind,
+                    CguKind::LibraryModule { pkg: p, module: m, .. } if p == pkg && m == module
+                )
+            })
+            .collect()
+    }
+}
+
+/// Native link target kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkOutputKind {
+    Executable,
+    SharedLibrary,
+}
+
+/// Result of linking a `luna test` suite with cached shared library + per-shard executables.
+#[derive(Clone, Debug)]
+pub struct TestSuiteLinkResult {
+    pub codegen: CguCodegenReport,
+    /// Shared library built from `CguKind::LibraryModule` CGUs (reused across test edits).
+    pub shared_lib_path: Option<PathBuf>,
+    pub shared_lib_reused: bool,
+    /// Linked test shard executables (or object paths if no `main` harness was provided).
+    pub test_shard_outputs: Vec<(String, PathBuf)>,
+}
+
+// ── Target & Linker Resolution Helpers ───────────────────────────────────────
+
+fn resolve_target_and_cpu(
+    engine: &LlvmBuilderEngine,
+    toolchain: &Toolchain,
+) -> Result<(TargetLayout, Option<String>, Option<String>), String> {
+    let triple = match &toolchain.target_triple {
+        Some(t) => t.clone(),
+        None => engine.default_target_triple()?,
+    };
+    let layout = engine.probe_layout(&triple)?;
+
+    let (cpu, attrs) = if toolchain.target_triple.is_none()
+        && toolchain.target_cpu.is_none()
+        && toolchain.target_attrs.is_none()
+    {
+        (engine.host_cpu_name(), engine.host_cpu_features())
+    } else if toolchain.target_cpu.as_deref() == Some("native") && toolchain.target_triple.is_none()
+    {
+        (
+            engine.host_cpu_name(),
+            toolchain
+                .target_attrs
+                .clone()
+                .or_else(|| engine.host_cpu_features()),
+        )
+    } else {
+        (toolchain.target_cpu.clone(), toolchain.target_attrs.clone())
+    };
+
+    Ok((layout, cpu, attrs))
+}
+
+fn validate_cached_cgu_file(path: &Path, kind: CguArtifactKind) -> Option<usize> {
+    let bytes = std::fs::read(path).ok()?;
+    let art_kind = match kind {
+        CguArtifactKind::Flobj => ArtifactKind::NativeObject,
+        CguArtifactKind::Flbc => ArtifactKind::LlvmBitcode,
+    };
+    validate_artifact_bytes(&bytes, "cached CGU", art_kind).ok()?;
+    Some(bytes.len())
+}
+
+fn has_executable_on_path(program: &str) -> bool {
+    let Some(path_env) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_env).any(|dir| dir.join(program).is_file())
+}
+
+// ── Parallel Per-CGU Compilation Driver ──────────────────────────────────────
+
+/// Compile all CGUs in `cgu_plan` using `CguDiskCache` at `cache_dir`.
+///
+/// - Any CGU whose `(cache_key, artifact_kind)` is already cached and valid on disk is served
+///   directly from disk with **zero LLVM invocations**.
+/// - All cache misses are compiled in parallel across up to `config.jobs` worker threads, each
+///   owning a fresh `LLVMContextRef`, `LLVMModuleRef`, `LLVMBuilderRef`, and
+///   `LLVMTargetMachineRef` via [`LlvmCapiBuilderSink::for_cgu`], and atomically published to
+///   `CguDiskCache`.
+pub fn compile_cgus_parallel(
+    fcu: &Fcu,
+    all_units: &[IirUnit],
+    cgu_plan: &CguPlan,
+    cache_dir: &Path,
+    config: &FcuCodegenConfig,
+) -> Result<CguCodegenReport, String> {
+    let engine = LlvmBuilderEngine::load_for_toolchain(&config.toolchain)?;
+    let (target, cpu, attrs) = resolve_target_and_cpu(engine, &config.toolchain)?;
+    let disk_cache = CguDiskCache::new(cache_dir);
+
+    let total = cgu_plan.cgus.len();
+    let mut results: Vec<Option<CompiledCguArtifact>> = vec![None; total];
+    let mut misses: Vec<usize> = Vec::new();
+    let mut cache_hits = 0usize;
+
+    // 1. Zero-LLVM disk cache lookup pass.
+    for (idx, cgu) in cgu_plan.cgus.iter().enumerate() {
+        if let Some(cached_path) = disk_cache.lookup(cgu.cache_key, cgu.artifact_kind)
+            && let Some(byte_len) = validate_cached_cgu_file(&cached_path, cgu.artifact_kind)
+        {
+            results[idx] = Some(CompiledCguArtifact {
+                cgu_id: cgu.id,
+                name: cgu.name.clone(),
+                kind: cgu.kind,
+                artifact_kind: cgu.artifact_kind,
+                cache_key: cgu.cache_key,
+                path: cached_path,
+                cache_hit: true,
+                byte_len,
+            });
+            cache_hits += 1;
+        } else {
+            misses.push(idx);
+        }
+    }
+
+    let cache_misses = misses.len();
+    let worker_threads_used = if misses.is_empty() {
+        0
+    } else {
+        config.effective_jobs(misses.len(), engine.is_multithreaded())
+    };
+
+    // 2. Parallel per-CGU compilation of all misses (isolated LLVMContext + TargetMachine per thread!).
+    if !misses.is_empty() {
+        let next_miss = AtomicUsize::new(0);
+        let compiled_out: Mutex<Vec<(usize, Result<CompiledCguArtifact, String>)>> =
+            Mutex::new(Vec::with_capacity(misses.len()));
+
+        let misses_ref = &misses;
+        let cgus_ref = &cgu_plan.cgus;
+        let disk_cache_ref = &disk_cache;
+        let target_ref = &target;
+        let cpu_ref = &cpu;
+        let attrs_ref = &attrs;
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_threads_used {
+                scope.spawn(|| {
+                    loop {
+                        let slot = next_miss.fetch_add(1, Ordering::Relaxed);
+                        if slot >= misses_ref.len() {
+                            break;
+                        }
+                        let cgu_idx = misses_ref[slot];
+                        let cgu = &cgus_ref[cgu_idx];
+                        let res = compile_single_cgu(
+                            engine,
+                            fcu,
+                            all_units,
+                            cgu,
+                            disk_cache_ref,
+                            target_ref,
+                            cpu_ref.clone(),
+                            attrs_ref.clone(),
+                            config,
+                        );
+                        compiled_out
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((cgu_idx, res));
+                        release_allocator_pages();
+                    }
+                });
+            }
+        });
+
+        let pairs = compiled_out.into_inner().unwrap_or_else(|e| e.into_inner());
+        for (cgu_idx, res) in pairs {
+            results[cgu_idx] = Some(res?);
+        }
+    }
+
+    let artifacts: Vec<CompiledCguArtifact> = results
+        .into_iter()
+        .enumerate()
+        .map(|(i, opt)| {
+            opt.ok_or_else(|| format!("internal error: CGU index {i} produced no artifact"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(CguCodegenReport {
+        artifacts,
+        cache_hits,
+        cache_misses,
+        worker_threads_used,
+        target,
+        opt_level: config.opt_level,
+        lto_mode: config.lto_mode,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_single_cgu(
+    engine: &'static LlvmBuilderEngine,
+    fcu: &Fcu,
+    all_units: &[IirUnit],
+    cgu: &fcu_iir::CguDescriptor,
+    disk_cache: &CguDiskCache,
+    target: &TargetLayout,
+    cpu: Option<String>,
+    attrs: Option<String>,
+    config: &FcuCodegenConfig,
+) -> Result<CompiledCguArtifact, String> {
+    let mut builder_opts =
+        LlvmBuilderOptions::new(target.clone(), config.opt_level, config.lto_mode)
+            .with_cpu_and_attrs(cpu, attrs);
+    builder_opts.verify_module = config.verify_modules;
+
+    let mut sink = LlvmCapiBuilderSink::for_cgu(engine, builder_opts, fcu, cgu, all_units);
+    let mut emitter = IirToLlvmEmitter::new(fcu, &mut sink);
+    let bytes = emitter
+        .emit_cgu(cgu, all_units, &target.triple)
+        .map_err(|e| format!("CGU `{}` direct LLVM-C emission failed: {e}", cgu.name))?;
+
+    let path = disk_cache
+        .write_atomic(cgu.cache_key, cgu.artifact_kind, &bytes)
+        .map_err(|e| format!("failed to write CGU `{}` to disk cache: {e}", cgu.name))?;
+
+    Ok(CompiledCguArtifact {
+        cgu_id: cgu.id,
+        name: cgu.name.clone(),
+        kind: cgu.kind,
+        artifact_kind: cgu.artifact_kind,
+        cache_key: cgu.cache_key,
+        path,
+        cache_hit: false,
+        byte_len: bytes.len(),
+    })
+}
+
+// ── Native & ThinLTO Linker Driver ───────────────────────────────────────────
+
+/// Link a slice of `.flobj`/`.flbc` CGU artifact paths into a native executable or shared
+/// library. Automatically engages `lld` with `--thinlto-jobs=N` and `--thinlto-cache-dir`
+/// whenever ThinLTO bitcode (`.flbc`) is present or `opt_level >= O2` with `LtoMode::ThinLto`.
+pub fn link_cgu_artifacts(
+    artifacts: &[PathBuf],
+    output_path: &Path,
+    kind: LinkOutputKind,
+    config: &FcuCodegenConfig,
+    cache_dir: &Path,
+) -> Result<PathBuf, String> {
+    if artifacts.is_empty() {
+        return Err("cannot link empty CGU artifact list".into());
+    }
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create output directory {}: {e}", parent.display()))?;
+    }
+
+    let has_bitcode = artifacts.iter().any(|p| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e == "flbc" || e == "bc")
+    });
+    let thinlto_active = has_bitcode
+        || (config.lto_mode == LtoMode::ThinLto
+            && matches!(config.opt_level, FcuOptLevel::O2 | FcuOptLevel::O3));
+
+    let has_lld =
+        std::env::var_os("LUNA_DISABLE_LLD").is_none() && has_executable_on_path("ld.lld");
+    if has_bitcode && !has_lld {
+        return Err("linking ThinLTO .flbc bitcode CGUs requires `ld.lld` on PATH".into());
+    }
+
+    let thinlto_cache_dir = if thinlto_active {
+        let dir = config
+            .thinlto_cache_dir
+            .clone()
+            .unwrap_or_else(|| cache_dir.join("thinlto"));
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            format!(
+                "cannot create ThinLTO cache directory {}: {e}",
+                dir.display()
+            )
+        })?;
+        Some(dir)
+    } else {
+        None
+    };
+
+    let thinlto_jobs = if config.jobs == 0 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(16)
+    } else {
+        config.jobs
+    };
+
+    // Prefer `clang` when linking ThinLTO bitcode if the configured linker is generic `cc`,
+    // otherwise use `config.toolchain.linker` (`cc` + `-fuse-ld=lld` also forwards `.flbc` to lld).
+    let linker_prog: PathBuf = if has_bitcode
+        && config.toolchain.linker == Path::new("cc")
+        && has_executable_on_path("clang")
+    {
+        PathBuf::from("clang")
+    } else {
+        config.toolchain.linker.clone()
+    };
+
+    let build_args = |use_lld: bool| -> Vec<OsString> {
+        let mut args: Vec<OsString> = Vec::with_capacity(artifacts.len() + 12);
+        if use_lld {
+            args.push("-fuse-ld=lld".into());
+        }
+        if kind == LinkOutputKind::SharedLibrary {
+            args.push("-shared".into());
+            #[cfg(target_os = "linux")]
+            if let Some(fname) = output_path.file_name().and_then(|n| n.to_str()) {
+                args.push(format!("-Wl,-soname,{fname}").into());
+            }
+        }
+        if use_lld && thinlto_active {
+            args.push(format!("-Wl,--thinlto-jobs={thinlto_jobs}").into());
+            if let Some(ref lto_cache) = thinlto_cache_dir {
+                args.push(format!("-Wl,--thinlto-cache-dir={}", lto_cache.display()).into());
+            }
+        }
+        for art in artifacts {
+            args.push(art.as_os_str().to_owned());
+        }
+        for extra in &config.extra_link_args {
+            args.push(extra.clone());
+        }
+        args.push("-lm".into());
+        args.push("-o".into());
+        args.push(output_path.as_os_str().to_owned());
+        args
+    };
+
+    let use_lld = has_lld;
+    let first_args = build_args(use_lld);
+    let output = Command::new(&linker_prog)
+        .args(&first_args)
+        .output()
+        .map_err(|e| format!("failed to invoke linker `{}`: {e}", linker_prog.display()))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // Only fall back to system ld when NOT linking LLVM bitcode.
+        if use_lld && !has_bitcode && (stderr.contains("fuse-ld") || stderr.contains("lld")) {
+            let fallback_args = build_args(false);
+            let fb = Command::new(&linker_prog)
+                .args(&fallback_args)
+                .output()
+                .map_err(|e| {
+                    format!(
+                        "failed to invoke fallback linker `{}`: {e}",
+                        linker_prog.display()
+                    )
+                })?;
+            if !fb.status.success() {
+                return Err(format!(
+                    "linker `{}` failed ({}):\nstdout: {}\nstderr: {}",
+                    linker_prog.display(),
+                    fb.status,
+                    String::from_utf8_lossy(&fb.stdout),
+                    String::from_utf8_lossy(&fb.stderr)
+                ));
+            }
+        } else {
+            return Err(format!(
+                "linker `{}` failed ({}):\nstdout: {}\nstderr: {}",
+                linker_prog.display(),
+                output.status,
+                stdout,
+                stderr
+            ));
+        }
+    }
+
+    let linked_bytes = std::fs::read(output_path)
+        .map_err(|e| format!("cannot read linked artifact {}: {e}", output_path.display()))?;
+    validate_artifact_bytes(
+        &linked_bytes,
+        match kind {
+            LinkOutputKind::Executable => "linked CGU executable",
+            LinkOutputKind::SharedLibrary => "linked CGU shared library",
+        },
+        ArtifactKind::Executable,
+    )?;
+
+    #[cfg(unix)]
+    if kind == LinkOutputKind::Executable {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(output_path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("cannot mark {} executable: {e}", output_path.display()))?;
+    }
+
+    Ok(output_path.to_path_buf())
+}
+
+// ── End-to-End Convenience Entrypoints ───────────────────────────────────────
+
+/// Compile all CGUs in parallel (reusing cached `.flobj`/`.flbc` files on disk) and link
+/// them into a native executable at `output_path`.
+pub fn build_executable_from_iir(
+    fcu: &Fcu,
+    all_units: &[IirUnit],
+    cgu_plan: &CguPlan,
+    cache_dir: &Path,
+    output_path: &Path,
+    config: &FcuCodegenConfig,
+) -> Result<CguCodegenReport, String> {
+    let report = compile_cgus_parallel(fcu, all_units, cgu_plan, cache_dir, config)?;
+    let paths = report.artifact_paths();
+    link_cgu_artifacts(
+        &paths,
+        output_path,
+        LinkOutputKind::Executable,
+        config,
+        cache_dir,
+    )?;
+    Ok(report)
+}
+
+/// Compile and link a `luna test` suite using shared-library reuse for library CGUs and
+/// isolated test-shard CGUs.
+///
+/// - All `CguKind::LibraryModule` CGUs are linked once into a content-addressed shared library
+///   inside `output_dir` (`libflurry_deps_<hash16>.so`), which is reused across test edits
+///   without relinking whenever library CGU keys are unchanged.
+/// - Each `CguKind::TestShard` CGU is linked independently against that shared library (or
+///   returned as a standalone linked shard if `link_shards_as_executables` is true).
+pub fn build_test_suite_with_shared_libs(
+    fcu: &Fcu,
+    all_units: &[IirUnit],
+    cgu_plan: &CguPlan,
+    cache_dir: &Path,
+    output_dir: &Path,
+    config: &FcuCodegenConfig,
+    link_shards_as_executables: bool,
+) -> Result<TestSuiteLinkResult, String> {
+    std::fs::create_dir_all(output_dir).map_err(|e| {
+        format!(
+            "cannot create test output dir {}: {e}",
+            output_dir.display()
+        )
+    })?;
+
+    let report = compile_cgus_parallel(fcu, all_units, cgu_plan, cache_dir, config)?;
+
+    let lib_artifacts: Vec<&CompiledCguArtifact> = report
+        .artifacts
+        .iter()
+        .filter(|a| matches!(a.kind, CguKind::LibraryModule { .. }))
+        .collect();
+
+    let (shared_lib_path, shared_lib_reused) = if !lib_artifacts.is_empty() {
+        let mut h = Sha256::new();
+        h.update(b"FLURRY_TEST_SHARED_LIB_V1");
+        h.update_u32(lib_artifacts.len() as u32);
+        for art in &lib_artifacts {
+            h.update(&art.cache_key.0);
+        }
+        let digest = hex_encode(&h.finalize());
+        #[cfg(target_os = "macos")]
+        let lib_filename = format!("libflurry_deps_{}.dylib", &digest[..16]);
+        #[cfg(not(target_os = "macos"))]
+        let lib_filename = format!("libflurry_deps_{}.so", &digest[..16]);
+        let lib_path = output_dir.join(&lib_filename);
+
+        if lib_path.is_file() {
+            (Some(lib_path), true)
+        } else {
+            let lib_paths: Vec<PathBuf> = lib_artifacts.iter().map(|a| a.path.clone()).collect();
+            link_cgu_artifacts(
+                &lib_paths,
+                &lib_path,
+                LinkOutputKind::SharedLibrary,
+                config,
+                cache_dir,
+            )?;
+            (Some(lib_path), false)
+        }
+    } else {
+        (None, false)
+    };
+
+    let mut test_shard_outputs = Vec::new();
+    for shard in report.test_shard_artifacts() {
+        if link_shards_as_executables {
+            let shard_exe = output_dir.join(&shard.name);
+            let mut shard_cfg = config.clone();
+            if let Some(ref so_path) = shared_lib_path {
+                shard_cfg
+                    .extra_link_args
+                    .push(so_path.as_os_str().to_owned());
+                shard_cfg
+                    .extra_link_args
+                    .push(format!("-Wl,-rpath,{}", output_dir.display()).into());
+            }
+            link_cgu_artifacts(
+                std::slice::from_ref(&shard.path),
+                &shard_exe,
+                LinkOutputKind::Executable,
+                &shard_cfg,
+                cache_dir,
+            )?;
+            test_shard_outputs.push((shard.name.clone(), shard_exe));
+        } else {
+            test_shard_outputs.push((shard.name.clone(), shard.path.clone()));
+        }
+    }
+
+    Ok(TestSuiteLinkResult {
+        codegen: report,
+        shared_lib_path,
+        shared_lib_reused,
+        test_shard_outputs,
+    })
+}

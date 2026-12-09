@@ -375,9 +375,15 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 env.set_val(binding, val);
                 if self.text_active {
                     if let Some(slot) = self.text_origins.get_mut(binding.index()) {
+                        // Only mark a binding as `LocalBuffer` if it holds an owned stack buffer
+                        // (`Array` / stack allocation), NOT when it holds a `str` slice view
+                        // returned by a call, field projection, or match arm!
                         *slot = text_o.or_else(|| {
-                            let ty = self.body.locals[binding.index()].ty.core;
-                            if type_contains_str(self.pt.fcu, ty) {
+                            let is_stack_buf = matches!(
+                                self.body.expr_view(value),
+                                ExprView::Array(_) | ExprView::AddressOf(_)
+                            );
+                            if is_stack_buf {
                                 Some(TextOrigin::LocalBuffer(binding))
                             } else {
                                 None

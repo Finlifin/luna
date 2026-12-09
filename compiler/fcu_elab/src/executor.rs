@@ -304,10 +304,59 @@ impl FcuElabExecutor {
             let val = if let Some(prim) = crate::ingest::builtin_name_to_primitive(bname) {
                 pt.fcu.pool.intern_term(pt.tid, &TermKey::Primitive(prim))
             } else {
-                pt.fcu
-                    .pool
-                    .intern_term(pt.tid, &TermKey::ValFunction { decl, args: &[] })
+                let bsym = pt.fcu.pool.intern_sym(pt.tid, bname);
+                let bsym_term = pt.fcu.pool.intern_term(pt.tid, &TermKey::ValSymbol(bsym));
+                pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &TermKey::ValFunction {
+                        decl,
+                        args: &[bsym_term],
+                    },
+                )
             };
+            let cv = ConstValData {
+                ty: declared_ty,
+                val,
+            };
+            pt.fcu.decls.consts.publish(decl.0, cv);
+            pt.fcu.deps.set_fingerprint(
+                Dependee::ConstVal(decl),
+                fingerprint_const(&pt.fcu.pool, cv),
+            );
+            return Ok(decl.0);
+        }
+
+        // Fast path for runtime global singleton pointer constants (`pub const default: *Alloc = GLOBAL.ref;`).
+        if matches!(pt.fcu.pool.view(declared_ty), TermData::Pointer(_))
+            && matches!(
+                file.expr(*init).kind,
+                crate::hir_repr::OwnedExprKind::Ref(_)
+            )
+        {
+            let is_default_alloc = item.name == "default"
+                && pt
+                    .fcu
+                    .decls
+                    .meta(decl)
+                    .and_then(|m| m.parent.get())
+                    .and_then(|p| pt.fcu.decls.meta(p))
+                    .is_some_and(|pm| {
+                        let pname = pt.fcu.pool.sym_str(pm.name);
+                        pname == "DefaultAllocator" || pname == "SystemAllocator"
+                    });
+            let origin = if is_default_alloc {
+                fcu::GlobalRuntimeOrigin::DefaultAllocator
+            } else {
+                fcu::GlobalRuntimeOrigin::ConstAddr {
+                    decl,
+                    ty: declared_ty,
+                }
+            };
+            let gid = pt.fcu.runtime_origins.get_or_intern(origin);
+            let val = pt
+                .fcu
+                .pool
+                .intern_term(pt.tid, &TermKey::RuntimeGlobal(gid));
             let cv = ConstValData {
                 ty: declared_ty,
                 val,
@@ -618,9 +667,29 @@ impl FcuElabExecutor {
             elab.body.header.flags |= BodyFlags::TRANSPARENT_BODY;
         }
 
-        // Bind clause parameters as definition-side `Rigid` terms (NEVER solved!).
-        let mut rigid_terms = Vec::with_capacity(fn_sig.clause_params.len());
-        for (idx, cp) in fn_sig.clause_params.iter().enumerate() {
+        // Collect parent `impl` / `trait` / `derive fn` clause parameters first (matching
+        // `elaborate_decl_sig` order: `[parent_clauses..., fn_clauses...]`), then bind all
+        // clause params as definition-side `Rigid` terms (NEVER solved!).
+        let parent_item = meta
+            .and_then(|m| m.parent.get())
+            .and_then(|p| file.decl_to_item.get(&p))
+            .map(|&pidx| &file.items[pidx as usize]);
+        let parent_clauses: &[crate::hir_repr::OwnedClauseParam] = parent_item
+            .map(|pi| match &pi.kind {
+                OwnedItemKind::Impl(imp) => imp.clause_params.as_slice(),
+                OwnedItemKind::Trait(tr) => tr.clause_params.as_slice(),
+                OwnedItemKind::Deriver { clause_params, .. } => clause_params.as_slice(),
+                _ => &[],
+            })
+            .unwrap_or(&[]);
+
+        let total_clauses = parent_clauses.len() + fn_sig.clause_params.len();
+        let mut rigid_terms = Vec::with_capacity(total_clauses);
+        for (idx, cp) in parent_clauses
+            .iter()
+            .chain(fn_sig.clause_params.iter())
+            .enumerate()
+        {
             let pd = type_param_decls
                 .get(idx)
                 .copied()
@@ -638,14 +707,15 @@ impl FcuElabExecutor {
         }
 
         // Allocate function parameters synchronized across `LocalTable` and `BodyIrBuilder`,
-        // instantiating `Bound(0, i)` clause vars to their definition-side `Rigid` terms.
+        // instantiating `Bound(1, i)` clause vars (inside the opened `Function` binder) to their
+        // definition-side `Rigid` terms.
         let owned_body = file.body(body_id);
         for (idx, bp) in owned_body.params.iter().enumerate() {
             let raw_pty = param_tys.get(idx).copied().unwrap_or(TermId::ANY_TYPE);
             let pty = if rigid_terms.is_empty() {
                 raw_pty
             } else {
-                semantic_pool::subst_term(elab.pool(), elab.tid(), raw_pty, 0, &rigid_terms)
+                semantic_pool::subst_term(elab.pool(), elab.tid(), raw_pty, 1, &rigid_terms)
             };
             let name_sym = elab.intern_sym(&bp.name);
             let _ = elab.alloc_param(
@@ -656,12 +726,97 @@ impl FcuElabExecutor {
             );
         }
 
+        // If this function is nested inside a parameterized `derive fn` (`pub derive fn foo(.max_depth: usize = 64usize)`),
+        // bind the enclosing deriver's compile-time configuration parameters as read-only locals!
+        if let Some(pi) = parent_item {
+            if let OwnedItemKind::Deriver { params, .. } = &pi.kind {
+                let mut scope = crate::sigs::TypeEvalScope::new();
+                for &(csym, cdid, term, dom) in &elab.clause_scope {
+                    let cname = elab.pool().sym_str(csym).to_string();
+                    let sort = elab.pool().sort(term);
+                    scope.params.push((cname, cdid, term, dom, sort));
+                }
+                for dp in params {
+                    let dty_expr = match &dp.ty.kind {
+                        crate::hir_repr::OwnedTyParamKind::Positional(e)
+                        | crate::hir_repr::OwnedTyParamKind::PositionalDependencyCatched(_, e)
+                        | crate::hir_repr::OwnedTyParamKind::Optional(_, e, _)
+                        | crate::hir_repr::OwnedTyParamKind::Variadic(_, e) => Some(*e),
+                        _ => None,
+                    };
+                    let dty = dty_expr
+                        .and_then(|e| {
+                            crate::sigs::eval_type_expr(self, elab.pt, &file, e, &scope).ok()
+                        })
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let name_sym = elab.intern_sym(&dp.name);
+                    let _ = elab.alloc_local(
+                        TypeRef::from_closed(dty),
+                        crate::locals::LocalSlotFlags::IMMUTABLE
+                            | crate::locals::LocalSlotFlags::COMPTIME
+                            | crate::locals::LocalSlotFlags::ENV_PARAM,
+                        dp.local_id,
+                        OptSymId::some(name_sym),
+                    );
+                }
+            }
+        }
+
         let inst_ret_ty = if rigid_terms.is_empty() {
             ret_ty
         } else {
-            semantic_pool::subst_term(elab.pool(), elab.tid(), ret_ty, 0, &rigid_terms)
+            semantic_pool::subst_term(elab.pool(), elab.tid(), ret_ty, 1, &rigid_terms)
         };
         elab.expected_return_ty = Some(TypeRef::from_closed(inst_ret_ty));
+
+        // Seed `elab.ptc` with signature-level `requires T == U` / `T != U` type equalities
+        // (e.g. `flatten` with `requires T == !E Inner`, `copied` with `requires T == *Inner`)!
+        if !sig_data.capabilities.is_empty() {
+            let caps = fcu_tyres::decode_clauses(elab.pool(), sig_data.capabilities);
+            for cap in caps {
+                match cap {
+                    fcu_tyres::ClauseItem::TypeEq {
+                        left: lhs,
+                        right: rhs,
+                    } => {
+                        let l = if rigid_terms.is_empty() {
+                            lhs
+                        } else {
+                            semantic_pool::subst_term(elab.pool(), elab.tid(), lhs, 0, &rigid_terms)
+                        };
+                        let r = if rigid_terms.is_empty() {
+                            rhs
+                        } else {
+                            semantic_pool::subst_term(elab.pool(), elab.tid(), rhs, 0, &rigid_terms)
+                        };
+                        elab.ptc.assume(fcu_ptc::Formula::type_eq(
+                            TypeRef::from_closed(l),
+                            TypeRef::from_closed(r),
+                        ));
+                    }
+                    fcu_tyres::ClauseItem::TypeNeq {
+                        left: lhs,
+                        right: rhs,
+                    } => {
+                        let l = if rigid_terms.is_empty() {
+                            lhs
+                        } else {
+                            semantic_pool::subst_term(elab.pool(), elab.tid(), lhs, 0, &rigid_terms)
+                        };
+                        let r = if rigid_terms.is_empty() {
+                            rhs
+                        } else {
+                            semantic_pool::subst_term(elab.pool(), elab.tid(), rhs, 0, &rigid_terms)
+                        };
+                        elab.ptc.assume(fcu_ptc::Formula::type_neq(
+                            TypeRef::from_closed(l),
+                            TypeRef::from_closed(r),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
 
         // Elaborate return `&r T` reachability targets into `BodyContracts::result_reachability`.
         if let Some(ret_expr) = fn_sig.return_ty {
@@ -695,9 +850,21 @@ impl FcuElabExecutor {
                     }
                 }
                 OwnedClauseConstraintKind::Ensures(e) => {
+                    // Bind named return value (`-> result: T`) into scope while elaborating `ensures`.
+                    elab.locals.push_scope();
+                    if let Some(ref ret_name) = fn_sig.return_bind {
+                        let rsym = elab.intern_sym(ret_name);
+                        let _ = elab.alloc_local(
+                            TypeRef::from_closed(inst_ret_ty),
+                            crate::locals::LocalSlotFlags::IMMUTABLE,
+                            fn_sig.return_binding_local.unwrap_or(u32::MAX),
+                            OptSymId::some(rsym),
+                        );
+                    }
                     if let Ok((ir, _)) = elaborate_expr(self, &mut elab, &file, *e, None) {
                         post_exprs.push(ir);
                     }
+                    elab.locals.pop_scope();
                 }
                 OwnedClauseConstraintKind::Decreases(e) => {
                     if let Ok((ir, _)) = elaborate_expr(self, &mut elab, &file, *e, None) {
@@ -787,7 +954,18 @@ impl VerifyBodyProvider for ElabVerifyProvider<'_> {
                     match pt.ensure_fn_body(d, self.exec) {
                         Ok(h2) => h2,
                         Err(ElabError::Failed(diag)) => return Err(diag),
-                        Err(_) => return Ok(None),
+                        Err(other) => {
+                            let file = pt.fcu.decls.meta(d).map_or(FileId(0), |m| m.file);
+                            let diag = pt.fcu.diags.emit(
+                                AnalUnit::fn_verify(key),
+                                file,
+                                fcu::SourceSpan::DUMMY,
+                                Severity::Error,
+                                Some(2901),
+                                format!("body elaboration failed for decl {}: {other:?}", d.0),
+                            );
+                            return Err(diag);
+                        }
                     }
                 }
             }
@@ -798,7 +976,26 @@ impl VerifyBodyProvider for ElabVerifyProvider<'_> {
                     match pt.ensure_open_instance(id, self.exec) {
                         Ok(h2) => h2,
                         Err(ElabError::Failed(diag)) => return Err(diag),
-                        Err(_) => return Ok(None),
+                        Err(other) => {
+                            let file = pt
+                                .fcu
+                                .open_instances
+                                .key(id)
+                                .and_then(|k| pt.fcu.decls.meta(k.owner))
+                                .map_or(FileId(0), |m| m.file);
+                            let diag = pt.fcu.diags.emit(
+                                AnalUnit::fn_verify(key),
+                                file,
+                                fcu::SourceSpan::DUMMY,
+                                Severity::Error,
+                                Some(2902),
+                                format!(
+                                    "open instance elaboration failed for instance {}: {other:?}",
+                                    id.0
+                                ),
+                            );
+                            return Err(diag);
+                        }
                     }
                 }
             }
