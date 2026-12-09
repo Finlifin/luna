@@ -19,6 +19,7 @@ use semantic_pool::{
 };
 
 use crate::bytecode::BytecodeCache;
+use crate::cont::{HostObserve, HostRequest};
 use crate::error::{VmError, VmResult};
 use crate::memo::MemoDepStore;
 
@@ -113,6 +114,13 @@ pub trait ComptimeHost {
 
     fn memo_dep_store(&self) -> Option<&MemoDepStore> {
         None
+    }
+
+    /// Query the host elaborator for an observation that may suspend execution cleanly
+    /// until `UnitElab`'s `GoalQueue` resolves an inference variable, sibling argument,
+    /// trait obligation, or pending declaration.
+    fn observe_host_request(&mut self, request: &HostRequest) -> HostObserve {
+        HostObserve::Suspend(request.clone())
     }
 
     /// Resolve a trait method implementation `DeclId` for `(interface, member, subject)`.

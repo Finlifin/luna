@@ -18,6 +18,7 @@ pub mod hir_repr;
 pub mod ingest;
 pub mod locals;
 pub mod nominals;
+pub mod norm_cont;
 pub mod open_fn;
 pub mod patterns;
 pub mod pipeline;
@@ -48,6 +49,12 @@ pub use locals::{
     LocalExtra, LocalSlot, LocalSlotFlags, LocalTable, NO_COLD_EXTRA, NO_HIR_LOCAL, NO_INFER_TY,
 };
 pub use nominals::{FcuLayoutWorld, elaborate_nominal_header, elaborate_nominal_layout};
+pub use norm_cont::{
+    DEFAULT_MAX_GOAL_STEPS, DeferredGoal, DeferredGoalKind, DeferredResidual, DeferredResidualKind,
+    GoalId, GoalQueue, GoalStallReason, GoalState, GoalStepAction, NormContCheckpoint,
+    NormContState, ResidualMode, ResidualViolation, WaitKey, WaitTicket,
+    term_contains_symbolic_binder,
+};
 pub use open_fn::{
     apply_decide_alloc_err, canonicalize_and_intern_open_instance, elaborate_open_instance,
     ensure_open_instance_for_call, has_local_runtime_env, is_default_allocator_term,

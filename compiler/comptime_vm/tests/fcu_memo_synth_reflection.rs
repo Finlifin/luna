@@ -928,18 +928,38 @@ fn staged_build_enum_newtype_and_publish_local_def() {
     let commit = staged.commit_to_fcu(&fcu, ThreadId::MAIN);
     assert_eq!(commit.committed.len(), 3);
 
+    let red_path = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::ValListConcat {
+            ty: TermId::ANY_TYPE,
+            parts: &[fcu
+                .pool
+                .intern_term(ThreadId::MAIN, &TermKey::ValSymbol(red_sym))],
+        },
+    );
+    let green_path = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::ValListConcat {
+            ty: TermId::ANY_TYPE,
+            parts: &[fcu
+                .pool
+                .intern_term(ThreadId::MAIN, &TermKey::ValSymbol(green_sym))],
+        },
+    );
+    let blue_path = fcu.pool.intern_term(
+        ThreadId::MAIN,
+        &TermKey::ValListConcat {
+            ty: TermId::ANY_TYPE,
+            parts: &[fcu
+                .pool
+                .intern_term(ThreadId::MAIN, &TermKey::ValSymbol(blue_sym))],
+        },
+    );
     let expected_paths = fcu.pool.intern_term(
         ThreadId::MAIN,
         &TermKey::ValListConcat {
             ty: TermId::ANY_TYPE,
-            parts: &[
-                fcu.pool
-                    .intern_term(ThreadId::MAIN, &TermKey::ValSymbol(red_sym)),
-                fcu.pool
-                    .intern_term(ThreadId::MAIN, &TermKey::ValSymbol(green_sym)),
-                fcu.pool
-                    .intern_term(ThreadId::MAIN, &TermKey::ValSymbol(blue_sym)),
-            ],
+            parts: &[red_path, green_path, blue_path],
         },
     );
     let expected = fcu.pool.intern_term(

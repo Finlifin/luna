@@ -104,6 +104,9 @@ pub struct LocalExtra {
     pub runtime_atom: Option<RuntimeAtom>,
     pub comptime_cell: Option<SlotCellId>,
     pub comptime_const_val: Option<TermId>,
+    /// Symbolic rigid identity for a `comptime` parameter local in an open `FnBody`, used to
+    /// propagate dependent-parameter substitutions across forwarding calls (`defer Parse(format)`).
+    pub dep_rigid: Option<TermId>,
 }
 
 /// Per-unit dense local variable table with lexical name scope stack.

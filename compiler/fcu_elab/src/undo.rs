@@ -17,6 +17,7 @@ use fcu_ptc::PtcCheckpoint;
 use semantic_pool::InferenceCheckpoint;
 
 use crate::locals::{LocalExtra, LocalSlot};
+use crate::norm_cont::NormContCheckpoint;
 
 /// Speculative elaboration attempt mode (`02-fcu-and-concurrency.md` §2.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -116,6 +117,7 @@ pub struct UndoCheckpoint {
     pub body_cp: BodyBuilderCheckpoint,
     pub slots_cp: SlotsCheckpoint,
     pub synth_cp: SynthCheckpoint,
+    pub norm_cont_cp: NormContCheckpoint,
     pub locals_len: usize,
     pub local_extras_len: usize,
     pub name_scopes_len: usize,

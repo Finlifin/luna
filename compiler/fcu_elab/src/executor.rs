@@ -469,6 +469,8 @@ impl FcuElabExecutor {
                 *init,
                 Some(TypeRef::from_closed(declared_ty)),
             )?;
+            let _ = elab.drive_comptime_continuations(self);
+            elab.validate_and_emit_freeze_boundary()?;
             elab.flush_warnings();
             let staged = std::mem::replace(
                 &mut elab.staged_synth,
@@ -581,6 +583,8 @@ impl FcuElabExecutor {
                     *init_expr,
                     Some(TypeRef::from_closed(static_ty)),
                 )?;
+                let _ = elab.drive_comptime_continuations(self);
+                elab.validate_and_emit_freeze_boundary()?;
                 let staged = std::mem::replace(
                     &mut elab.staged_synth,
                     StagedSynthDefs::new(unit, file.pkg, file.file_id, file.module),
@@ -646,6 +650,8 @@ impl FcuElabExecutor {
                 UnitElab::to_range(item.span),
             );
             let root = elaborate_body_in_unit(self, &mut elab, &file, *body_id)?;
+            let _ = elab.drive_comptime_continuations(self);
+            elab.validate_and_emit_freeze_boundary()?;
             elab.flush_warnings();
             let staged = std::mem::replace(
                 &mut elab.staged_synth,
@@ -876,6 +882,7 @@ impl FcuElabExecutor {
                         },
                     },
                 );
+                elab.locals.extra_mut(loc).dep_rigid = Some(dep_rigid);
                 dep_param_rigids.push(dep_rigid);
                 has_dep_rigid = true;
             } else {
@@ -1098,6 +1105,8 @@ impl FcuElabExecutor {
         }
 
         let root_expr = elaborate_body_in_unit(self, &mut elab, &file, body_id)?;
+        let _ = elab.drive_comptime_continuations(self);
+        elab.validate_and_emit_freeze_boundary()?;
         elab.flush_warnings();
         let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
 
@@ -1669,6 +1678,8 @@ impl FcuElabExecutor {
         elab.expected_return_ty = Some(TypeRef::new(inst_ret_ty, ret_env));
 
         let root_expr = elaborate_body_in_unit(self, &mut elab, &file, body_id)?;
+        let _ = elab.drive_comptime_continuations(self);
+        elab.validate_and_emit_freeze_boundary()?;
         let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
         let body_ir = Arc::new(elab.body.finish(root_expr));
         Ok(Some(body_ir))

@@ -1024,6 +1024,7 @@ pub fn eval_type_expr(
             let t = eval_type_expr(exec, pt, file, *inner, scope)?;
             Ok(pool.intern_term(tid, &TermKey::Lift(t)))
         }
+        OwnedExprKind::Defer(inner) => eval_type_expr(exec, pt, file, *inner, scope),
         OwnedExprKind::TyTraitObject(inner) => {
             if let Some((iface, args)) = eval_trait_application(exec, pt, file, *inner, scope)? {
                 Ok(pool.intern_term(

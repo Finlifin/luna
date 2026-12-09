@@ -17,6 +17,7 @@
 
 pub mod bytecode;
 pub mod cmtt;
+pub mod cont;
 pub mod error;
 pub mod memo;
 pub mod ops_kernel;
@@ -33,6 +34,10 @@ pub use bytecode::{BytecodeCache, ComptimeBytecode, bc_op, compile_body_ir};
 pub use cmtt::{
     CodeStore, CodeWitness, splice_body_fragment, splice_pattern_fragment,
     validate_pattern_runtime_interface, validate_runtime_interface,
+};
+pub use cont::{
+    BytecodeActivation, HostObserve, HostReply, HostRequest, ResumeAction, SuspendedVmFrame,
+    VmStepOutcome,
 };
 pub use error::{
     DiagnosticSeverity, EmittedDiagnostic, ImplicitCallSite, VmBudget, VmBudgetConfig, VmError,

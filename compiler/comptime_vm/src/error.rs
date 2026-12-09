@@ -246,6 +246,8 @@ pub enum VmError {
     InvalidControlFlow(&'static str),
     /// Unsupported or malformed opcode.
     UnsupportedOp(RawOp),
+    /// Evaluation suspended awaiting a host observation from `UnitElab`'s `GoalQueue`.
+    Suspended(Box<crate::cont::HostRequest>),
     /// Generic invalid operation error.
     InvalidOperation(String),
 }
@@ -370,6 +372,7 @@ impl fmt::Display for VmError {
             Self::UnsupportedOp(op) => {
                 write!(f, "(vm-error unsupported-op (op 0x{:02x}))", op.0)
             }
+            Self::Suspended(req) => write!(f, "(vm-error suspended {req})"),
             Self::InvalidOperation(msg) => write!(f, "(vm-error invalid-operation {msg:?})"),
         }
     }

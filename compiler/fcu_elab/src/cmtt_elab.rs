@@ -234,6 +234,13 @@ pub fn elaborate_code_quote(
         .body
         .emit_quote_expr(frag_idx, &port_bindings, code_ty, frag_span);
     elab.expr_code_handles.insert(expr_id, code_handle);
+    elab.record_residual(crate::norm_cont::DeferredResidual {
+        kind: crate::norm_cont::DeferredResidualKind::QuoteFragment,
+        expr: Some(expr_id),
+        term: Some(code_ty.core),
+        span,
+        detail: "CMTT quote BodyFragment".into(),
+    });
     Ok((expr_id, code_ty))
 }
 
@@ -395,6 +402,13 @@ pub fn elaborate_code_splice(
     let spliced = elab
         .body
         .emit_splice_expr(code_ir, &port_bindings, result_ty, range);
+    elab.record_residual(crate::norm_cont::DeferredResidual {
+        kind: crate::norm_cont::DeferredResidualKind::UnreducedSplice,
+        expr: Some(spliced),
+        term: Some(result_ty.core),
+        span,
+        detail: "unreduced CMTT splice expression".into(),
+    });
     let final_e = if preamble_stmts.is_empty() {
         spliced
     } else {

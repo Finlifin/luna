@@ -127,6 +127,9 @@ pub mod bc_op {
     // Explicit pointer-op rejection (guaranteed identical PhaseMismatch error in Tier 1).
     pub const REJECT_PTR: u8 = 0x51; // AD: 0, raw_op_u8
 
+    // Suspendable host observation (`HostRequest` -> `HostReply`).
+    pub const HOST_OBSERVE: u8 = 0x52; // AD: dst, wide_idx16 -> [variant, len, arg_regs...]
+
     // Wide-register prefix when `dst >= 255` or `a/b >= 255`: imm16 indexes wide_imm.
     pub const WIDE_OP: u8 = 0xFE;
 }
@@ -849,6 +852,28 @@ impl<'a> BytecodeCompiler<'a> {
                 let dst = self.alloc_reg()?;
                 let widx = self.push_reg_list(u64::from(cr), &arg_regs)?;
                 self.emit_ad(bc_op::CALL_SIMPLE, dst, widx, expr)?;
+                Ok(dst)
+            }
+            ExprView::Intrinsic {
+                family,
+                variant,
+                binding,
+                inputs,
+                ..
+            } if family != DeclId(0x4249_4C54)
+                && family != DeclId(0xFFFF_FFFE)
+                && crate::vm::comptime_intrinsic::is_host_observe(
+                    binding.map_or(variant, |b| b.operation_id),
+                ) =>
+            {
+                let op_id = binding.map_or(variant, |b| b.operation_id);
+                let arg_regs: Vec<u16> = inputs
+                    .iter()
+                    .map(|a| self.compile_expr(a))
+                    .collect::<VmResult<_>>()?;
+                let dst = self.alloc_reg()?;
+                let widx = self.push_reg_list(u64::from(op_id), &arg_regs)?;
+                self.emit_ad(bc_op::HOST_OBSERVE, dst, widx, expr)?;
                 Ok(dst)
             }
             // All remaining structured/cold/pattern/reflection/synth/effect/CMTT/closure/call-ref

@@ -6,20 +6,35 @@
 //!
 //! Zero global cloning, zero `Checker`, zero global rollback!
 
+use std::sync::Arc;
+
 use body_ir::{
-    AnalUnitId, BodyIrBuilder, ContractBoundary, ExprId, FunctionPhase, LocalFlags, LocalIdx,
-    LocalMeta, SafetyLevel, SourceRange,
+    AnalUnitId, BodyIr, BodyIrBuilder, ContractBoundary, ExprId, FunctionPhase, LocalFlags,
+    LocalIdx, LocalMeta, SafetyLevel, SourceRange,
 };
-use comptime_vm::{CodeStore, ComptimeSlots, StagedSynthDefs};
+use comptime_vm::{
+    CodeStore, ComptimeHost, ComptimeSlots, ComptimeVm, EmittedDiagnostic, FcuComptimeHost,
+    HostObserve, HostReply, HostRequest, StagedSynthDefs, VmBudget, VmError, VmResult,
+    VmStepOutcome, VmVal,
+};
 use fcu::{
-    AnalUnit, BumpSlabLease, DeclId, DiagId, Diagnostic, FileId, ModuleId, OptSymId, PackageId,
-    PerThread, RuntimeEnvId, Severity, SourceSpan, SymId, TermId, ThreadId, TypeHeadKey, TypeRef,
+    AnalUnit, BumpSlabLease, DeclId, DiagId, Diagnostic, ElabError, ElabResult, FileId, ModuleId,
+    OptSymId, PackageId, PerThread, RuntimeEnvId, Severity, SourceSpan, SymId, TermId, ThreadId,
+    TypeHeadKey, TypeRef,
 };
 use fcu_ptc::{Formula, LocalPtcStack};
 use fcu_tyres::{LocalImplOverlay, MountedNamedImpls};
-use semantic_pool::{InferTermId, InferenceArena, MetaId, RuntimeAtom, SemanticPool, Sort};
+use semantic_pool::{
+    InferTerm, InferTermId, InferenceArena, InferenceError, MetaId, RuntimeAtom, SemanticPool, Sort,
+};
+use smallvec::SmallVec;
 
+use crate::executor::FcuElabExecutor;
 use crate::locals::{LocalSlot, LocalSlotFlags, LocalTable, NO_COLD_EXTRA, NO_INFER_TY};
+use crate::norm_cont::{
+    DeferredGoalKind, DeferredResidual, GoalId, GoalStallReason, GoalState, NormContState,
+    ResidualMode, ResidualViolation, WaitKey,
+};
 use crate::undo::{AttemptMode, LocalUndoLog, UndoCheckpoint, UndoOp, UnitBudgets, UnitModalFlags};
 
 /// Active lexical loop or function return control frame.
@@ -78,6 +93,9 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     // ── Dense 32B/slot local variable table & 100% unit-local speculative undo log ──────────
     pub locals: LocalTable,
     pub undo: LocalUndoLog,
+
+    // ── Unit-local normalization continuation (`GoalQueue`/`WaitTicket`) & residuals ──────
+    pub norm_cont: NormContState,
 
     // ── Scoped control, effects, captures, overlays, occurrence facts, CMTT & runtime atoms ─
     pub control: Vec<ControlFrame>,
@@ -151,6 +169,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             body,
             locals: LocalTable::new(),
             undo: LocalUndoLog::new(),
+            norm_cont: NormContState::new(),
             control: Vec::new(),
             effects: Vec::new(),
             captures: Vec::new(),
@@ -416,6 +435,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             body_cp: self.body.checkpoint(),
             slots_cp: self.slots.checkpoint(),
             synth_cp: self.staged_synth.checkpoint(),
+            norm_cont_cp: self.norm_cont.checkpoint(),
             locals_len: self.locals.slots.len(),
             local_extras_len: self.locals.extras.len(),
             name_scopes_len: self.locals.name_scopes.len(),
@@ -454,6 +474,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
         }
         self.slots.rollback_frame(cp.slots_cp);
         self.staged_synth.rollback(cp.synth_cp);
+        self.norm_cont.rollback(cp.norm_cont_cp);
 
         // Replay fine-grained local mutations in strict reverse order.
         let ops: Vec<UndoOp> = self.undo.drain_rollback_ops(cp.log_pos).collect();
@@ -584,5 +605,639 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
     #[inline]
     pub fn intern_runtime_env(&self, atoms: &[RuntimeAtom]) -> RuntimeEnvId {
         self.pool().intern_env(self.tid(), atoms)
+    }
+
+    // ── Normalization Continuation (`GoalQueue`/`WaitTicket`) & Freeze Validation ──
+
+    /// Determine this unit's freeze-boundary [`ResidualMode`] from its modal flags and phase
+    /// (`docs/compilation/staging-and-freezing.md`, `docs/comptime/normalization-and-instantiation.md`).
+    #[inline]
+    pub fn residual_mode(&self) -> ResidualMode {
+        if self.modal.contains(UnitModalFlags::IN_COMPTIME) {
+            ResidualMode::Loose
+        } else if self.modal.contains(UnitModalFlags::IN_QUOTE)
+            || self.modal.contains(UnitModalFlags::ALLOW_OPEN_DEFER)
+        {
+            ResidualMode::Defer
+        } else {
+            ResidualMode::Ordinary
+        }
+    }
+
+    /// Returns `true` if this unit is parameterized over stable definition-side binders
+    /// (`clause_scope`, `ENV_PARAM`, or `COMPTIME` function parameters).
+    #[inline]
+    pub fn has_parametric_binders(&self) -> bool {
+        !self.clause_scope.is_empty()
+            || self.locals.slots.iter().any(|s| {
+                s.flags
+                    .intersects(LocalSlotFlags::ENV_PARAM | LocalSlotFlags::COMPTIME)
+            })
+    }
+
+    /// Record a deferred/staged residual for freeze-boundary validation.
+    #[inline]
+    pub fn record_residual(&mut self, residual: DeferredResidual) {
+        self.norm_cont.record_residual(residual);
+    }
+
+    /// Poll all `MetaId`s currently watched by live [`crate::norm_cont::WaitTicket`]s in
+    /// `self.norm_cont.queue`, forwarding meta-to-meta union-find merges and waking goals whose
+    /// watched `InferVar`s have been bound!
+    ///
+    /// Cost is strictly `O(|watched_metas|)` — 0 ns when no tickets are waiting.
+    pub fn poll_watched_metas(&mut self) {
+        let watched = self.norm_cont.queue.watched_metas();
+        if watched.is_empty() {
+            return;
+        }
+        let pool = &self.pt.fcu.pool;
+        let tid = self.pt.tid;
+        for meta in watched {
+            if let Some(target) = self.inf.assigned(meta) {
+                match self.inf.term(target) {
+                    InferTerm::Meta(other) if other != meta => {
+                        self.norm_cont.queue.forward_meta_watcher(meta, other);
+                        if self.inf.freeze(pool, tid, target).is_ok() {
+                            self.norm_cont
+                                .queue
+                                .notify_key_updated(WaitKey::InferVar(other));
+                        }
+                    }
+                    _ => {
+                        if let Ok(tr) = self.inf.freeze(pool, tid, target) {
+                            self.norm_cont
+                                .queue
+                                .publish_value(WaitKey::InferVar(meta), tr.core);
+                        } else {
+                            // Progressed structurally (e.g., to `Instantiate`) even if nested metas remain.
+                            self.norm_cont
+                                .queue
+                                .notify_key_updated(WaitKey::InferVar(meta));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Attempt to answer a [`HostRequest`] immediately from this unit's live `InferenceArena`,
+    /// `GoalQueue::resolved_values`, or `LocalTable`. Returns `None` if the dependency is still
+    /// unresolved and must park on a [`crate::norm_cont::WaitTicket`].
+    pub fn resolve_host_reply(&self, request: &HostRequest) -> Option<HostReply> {
+        resolve_host_reply_parts(
+            self.pool(),
+            self.tid(),
+            &self.inf,
+            &self.norm_cont,
+            &self.locals,
+            request,
+        )
+    }
+
+    /// Evaluate a comptime `BodyIr` in suspendable continuation mode.
+    ///
+    /// - If execution finishes immediately, returns `Ok(Ok(term))` (and publishes `term` to all
+    ///   `produces` keys and `result_slot`).
+    /// - If execution suspends on an unresolved [`HostRequest`], parks a
+    ///   [`DeferredGoalKind::SuspendedComptime`] with a lossless [`crate::norm_cont::WaitTicket`]
+    ///   in `self.norm_cont.queue` and returns `Ok(Err(goal_id))` — preserving all prefix side
+    ///   effects and `ComptimeSlots` without re-execution!
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_comptime_body_or_park(
+        &mut self,
+        exec: &FcuElabExecutor,
+        body: &Arc<BodyIr>,
+        args: &[VmVal],
+        source_order: u32,
+        span: SourceSpan,
+        produces: SmallVec<[WaitKey; 2]>,
+        result_slot: Option<LocalIdx>,
+    ) -> VmResult<Result<TermId, GoalId>> {
+        let mut vm_diags: Vec<EmittedDiagnostic> = Vec::new();
+        let outcome = {
+            let mut host = UnitComptimeHost {
+                inner: FcuComptimeHost::with_services(self.pt, exec, &exec.comptime_services),
+                inf: &self.inf,
+                norm_cont: &self.norm_cont,
+                locals: &self.locals,
+            };
+            let mut vm = ComptimeVm::new(
+                &mut host,
+                self.unit,
+                VmBudget::default(),
+                &mut self.staged_synth,
+                &mut vm_diags,
+            );
+            vm.eval_body_step(body, args)
+        };
+        for d in vm_diags {
+            let sev = match d.severity {
+                comptime_vm::DiagnosticSeverity::Note => Severity::Note,
+                comptime_vm::DiagnosticSeverity::Warning => Severity::Warning,
+                comptime_vm::DiagnosticSeverity::Error => Severity::Error,
+            };
+            self.pt
+                .fcu
+                .diags
+                .emit(self.unit, self.file, span, sev, None, d.message);
+        }
+        match outcome? {
+            VmStepOutcome::Completed(term) => {
+                if let Some(slot) = result_slot {
+                    self.locals.extra_mut(slot).comptime_const_val = Some(term);
+                    self.norm_cont
+                        .queue
+                        .publish_value(WaitKey::LocalSlot(slot), term);
+                }
+                for key in produces {
+                    self.norm_cont.queue.publish_value(key, term);
+                }
+                Ok(Ok(term))
+            }
+            VmStepOutcome::Suspended { frame, request } => {
+                let key = WaitKey::from_host_request(&request);
+                let obs_gen = self.norm_cont.queue.observe_generation(key);
+                let (gid, _ticket) = self.norm_cont.queue.spawn_parked(
+                    source_order,
+                    span,
+                    produces,
+                    key,
+                    obs_gen,
+                    DeferredGoalKind::SuspendedComptime {
+                        frame: Some(frame),
+                        request,
+                        result_slot,
+                        completed_term: None,
+                    },
+                );
+                Ok(Err(gid))
+            }
+        }
+    }
+
+    /// Drive all ready [`DeferredGoalKind::SuspendedComptime`] goals in `self.norm_cont.queue`
+    /// to fixed-point, waking downstream goals as each suspended comptime frame completes!
+    pub fn drive_comptime_continuations(
+        &mut self,
+        exec: &FcuElabExecutor,
+    ) -> Result<u32, GoalStallReason> {
+        let mut run = 0u32;
+        loop {
+            self.poll_watched_metas();
+            let Some(gid) = self.norm_cont.queue.pop_ready() else {
+                break;
+            };
+            if self.norm_cont.queue.steps_executed >= self.norm_cont.queue.max_steps {
+                let span = self
+                    .norm_cont
+                    .queue
+                    .goal(gid)
+                    .map_or(SourceSpan::DUMMY, |g| g.span);
+                return Err(GoalStallReason::BudgetExhausted {
+                    steps: self.norm_cont.queue.steps_executed,
+                    remaining_goals: self.norm_cont.queue.live_goal_count(),
+                    span,
+                });
+            }
+            self.norm_cont.queue.steps_executed =
+                self.norm_cont.queue.steps_executed.saturating_add(1);
+            run = run.saturating_add(1);
+
+            let (frame_opt, req, result_slot, span) = {
+                let Some(g) = self.norm_cont.queue.goal_mut(gid) else {
+                    continue;
+                };
+                match &mut g.kind {
+                    DeferredGoalKind::SuspendedComptime {
+                        frame,
+                        request,
+                        result_slot,
+                        ..
+                    } => (frame.take(), request.clone(), *result_slot, g.span),
+                    _ => {
+                        // Leave non-comptime goals for their owning call/elab driver.
+                        let keys = g.waiting_on.clone();
+                        let obs: SmallVec<[(WaitKey, u64); 4]> = keys
+                            .iter()
+                            .map(|&k| (k, self.norm_cont.queue.observe_generation(k)))
+                            .collect();
+                        if !obs.is_empty() {
+                            self.norm_cont.queue.park_on_many(gid, &obs);
+                        } else if let Some(gm) = self.norm_cont.queue.goal_mut(gid) {
+                            gm.state = GoalState::Waiting;
+                        }
+                        continue;
+                    }
+                }
+            };
+
+            let Some(frame) = frame_opt else {
+                self.norm_cont.queue.mark_completed(gid);
+                continue;
+            };
+
+            let Some(reply) = self.resolve_host_reply(&req) else {
+                // Dependency not yet concrete (e.g. structural partial progress) — re-park cleanly!
+                let key = WaitKey::from_host_request(&req);
+                let obs_gen = self.norm_cont.queue.observe_generation(key);
+                if let Some(g) = self.norm_cont.queue.goal_mut(gid) {
+                    if let DeferredGoalKind::SuspendedComptime { frame: slot, .. } = &mut g.kind {
+                        *slot = Some(frame);
+                    }
+                    g.waiting_on.clear();
+                }
+                self.norm_cont.queue.park_on(gid, key, obs_gen);
+                continue;
+            };
+
+            let mut vm_diags: Vec<EmittedDiagnostic> = Vec::new();
+            let outcome = {
+                let mut host = UnitComptimeHost {
+                    inner: FcuComptimeHost::with_services(self.pt, exec, &exec.comptime_services),
+                    inf: &self.inf,
+                    norm_cont: &self.norm_cont,
+                    locals: &self.locals,
+                };
+                let mut vm = ComptimeVm::new(
+                    &mut host,
+                    self.unit,
+                    VmBudget::default(),
+                    &mut self.staged_synth,
+                    &mut vm_diags,
+                );
+                vm.resume_step(frame, reply)
+            };
+            for d in vm_diags {
+                let sev = match d.severity {
+                    comptime_vm::DiagnosticSeverity::Note => Severity::Note,
+                    comptime_vm::DiagnosticSeverity::Warning => Severity::Warning,
+                    comptime_vm::DiagnosticSeverity::Error => Severity::Error,
+                };
+                self.pt
+                    .fcu
+                    .diags
+                    .emit(self.unit, self.file, span, sev, None, d.message);
+            }
+
+            match outcome {
+                Ok(VmStepOutcome::Completed(term)) => {
+                    if let Some(slot) = result_slot {
+                        self.locals.extra_mut(slot).comptime_const_val = Some(term);
+                        self.norm_cont
+                            .queue
+                            .publish_value(WaitKey::LocalSlot(slot), term);
+                    }
+                    let produces = {
+                        let g = self.norm_cont.queue.goal_mut(gid).expect("goal exists");
+                        if let DeferredGoalKind::SuspendedComptime { completed_term, .. } =
+                            &mut g.kind
+                        {
+                            *completed_term = Some(term);
+                        }
+                        g.produces.clone()
+                    };
+                    for pk in produces {
+                        self.norm_cont.queue.publish_value(pk, term);
+                    }
+                    self.norm_cont.queue.mark_completed(gid);
+                }
+                Ok(VmStepOutcome::Suspended {
+                    frame: next_frame,
+                    request: next_req,
+                }) => {
+                    let key = WaitKey::from_host_request(&next_req);
+                    let obs_gen = self.norm_cont.queue.observe_generation(key);
+                    if let Some(g) = self.norm_cont.queue.goal_mut(gid) {
+                        if let DeferredGoalKind::SuspendedComptime {
+                            frame: fslot,
+                            request: rslot,
+                            ..
+                        } = &mut g.kind
+                        {
+                            *fslot = Some(next_frame);
+                            *rslot = next_req;
+                        }
+                        g.waiting_on.clear();
+                    }
+                    self.norm_cont.queue.park_on(gid, key, obs_gen);
+                }
+                Err(vm_err) => {
+                    let diag = self.emit_error(
+                        span,
+                        Some(2510),
+                        format!("resumed comptime continuation failed: {vm_err}"),
+                    );
+                    self.norm_cont.queue.mark_failed(gid, Some(diag));
+                }
+            }
+        }
+        Ok(run)
+    }
+
+    /// Run freeze-boundary validation (`docs/compilation/staging-and-freezing.md`):
+    /// 1. Ensures ZERO unresolved `WaitTicket`s / stalled goals remain in `self.norm_cont.queue`.
+    /// 2. Freezes any remaining `LocalSlot::infer_ty` and validates ZERO active/cyclic `MetaId`s
+    ///    leak past the unit freeze boundary into `SemanticPool` or `BodyIr`.
+    /// 3. Validates all recorded `DeferredResidual`s against `mode` (`Ordinary` vs `Loose` vs `Defer`).
+    pub fn validate_freeze_boundary(
+        &mut self,
+        mode: ResidualMode,
+    ) -> Result<(), Vec<ResidualViolation>> {
+        let mut violations = Vec::new();
+
+        // 1. Check `GoalQueue` for stalled / cyclic / producer-failed wait tickets.
+        for stall in self.norm_cont.queue.diagnose_stalls() {
+            violations.push(ResidualViolation::StalledGoal(stall));
+        }
+
+        // 2. Finalize or reject any active `InferVar`s on local slots.
+        let slot_count = self.locals.slots.len();
+        for idx in 0..slot_count {
+            let raw_inf = self.locals.slots[idx].infer_ty;
+            if raw_inf != NO_INFER_TY {
+                let loc = LocalIdx(idx as u32);
+                match self.freeze_infer(InferTermId(raw_inf)) {
+                    Ok(frozen) => {
+                        self.locals.slots[idx].ty = frozen;
+                        self.locals.slots[idx].infer_ty = NO_INFER_TY;
+                    }
+                    Err(InferenceError::Unresolved(meta)) => {
+                        violations.push(ResidualViolation::ActiveInferVar {
+                            meta,
+                            local: Some(loc),
+                            span: SourceSpan::DUMMY,
+                        });
+                    }
+                    Err(InferenceError::Cycle(meta)) => {
+                        violations.push(ResidualViolation::CyclicInferVar {
+                            meta,
+                            local: Some(loc),
+                            span: SourceSpan::DUMMY,
+                        });
+                    }
+                    Err(
+                        InferenceError::SortMismatch { meta, .. }
+                        | InferenceError::AlreadyAssigned(meta),
+                    ) => {
+                        violations.push(ResidualViolation::ActiveInferVar {
+                            meta,
+                            local: Some(loc),
+                            span: SourceSpan::DUMMY,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. Validate explicitly tracked `InferTermId`s.
+        for &(infer_term, span) in &self.norm_cont.tracked_infers {
+            match self.freeze_infer(infer_term) {
+                Ok(_) => {}
+                Err(InferenceError::Unresolved(meta)) => {
+                    violations.push(ResidualViolation::ActiveInferVar {
+                        meta,
+                        local: None,
+                        span,
+                    });
+                }
+                Err(InferenceError::Cycle(meta)) => {
+                    violations.push(ResidualViolation::CyclicInferVar {
+                        meta,
+                        local: None,
+                        span,
+                    });
+                }
+                Err(
+                    InferenceError::SortMismatch { meta, .. }
+                    | InferenceError::AlreadyAssigned(meta),
+                ) => {
+                    violations.push(ResidualViolation::ActiveInferVar {
+                        meta,
+                        local: None,
+                        span,
+                    });
+                }
+            }
+        }
+
+        // 4. Validate `Ordinary` vs `Loose` / `Defer` residuals.
+        let has_param = self.has_parametric_binders();
+        self.norm_cont
+            .validate_residuals(self.pool(), mode, has_param, &mut violations);
+
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(violations)
+        }
+    }
+
+    /// Run [`Self::validate_freeze_boundary`] with this unit's inferred [`ResidualMode`], emitting
+    /// structured diagnostics into `Fcu::diags` on any violation.
+    pub fn validate_and_emit_freeze_boundary(&mut self) -> ElabResult<()> {
+        let mode = self.residual_mode();
+        match self.validate_freeze_boundary(mode) {
+            Ok(()) => Ok(()),
+            Err(violations) => {
+                let mut first_diag = None;
+                for v in violations {
+                    let diag = self.emit_error(v.span(), Some(2511), format!("{v}"));
+                    if first_diag.is_none() {
+                        first_diag = Some(diag);
+                    }
+                }
+                Err(ElabError::Failed(first_diag.unwrap_or(DiagId(0))))
+            }
+        }
+    }
+}
+
+/// Resolve a [`HostRequest`] directly from disjoint read-only unit state (`InferenceArena`,
+/// `NormContState`, `LocalTable`) without borrowing `&UnitElab`.
+fn resolve_host_reply_parts(
+    pool: &SemanticPool,
+    tid: ThreadId,
+    inf: &InferenceArena<'_>,
+    norm_cont: &NormContState,
+    locals: &LocalTable,
+    request: &HostRequest,
+) -> Option<HostReply> {
+    let key = WaitKey::from_host_request(request);
+    if let Some(diag) = norm_cont.queue.failed_producer(key) {
+        return Some(HostReply::Failed(VmError::HostError(format!(
+            "upstream producer for {key} failed (diag #{})",
+            diag.0
+        ))));
+    }
+    if let Some(term) = norm_cont.queue.resolved_value(key) {
+        return Some(HostReply::Term(term));
+    }
+    match *request {
+        HostRequest::ResolveInferVar { meta } => {
+            let target = inf.assigned(meta)?;
+            let frozen = fcu_tyres::freeze_type_ref(inf, pool, tid, target).ok()?;
+            Some(HostReply::Term(frozen.core))
+        }
+        HostRequest::ResolveLocalValue { local } => {
+            if let Some(val) = locals.extra(local).and_then(|ex| ex.comptime_const_val) {
+                return Some(HostReply::Term(val));
+            }
+            let slot = locals.get(local)?;
+            if slot.infer_ty != NO_INFER_TY {
+                let frozen =
+                    fcu_tyres::freeze_type_ref(inf, pool, tid, InferTermId(slot.infer_ty)).ok()?;
+                return Some(HostReply::Term(frozen.core));
+            }
+            if slot.ty.core != TermId::ANY_TYPE {
+                Some(HostReply::Term(slot.ty.core))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Unit-local [`ComptimeHost`] wrapper over [`FcuComptimeHost`] that immediately satisfies
+/// already-resolved [`HostRequest`]s from `UnitElab` and suspends cleanly on unresolved ones!
+struct UnitComptimeHost<'a, 'pt, 'fcu, 'bump> {
+    inner: FcuComptimeHost<'pt, 'fcu, FcuElabExecutor>,
+    inf: &'a InferenceArena<'bump>,
+    norm_cont: &'a NormContState,
+    locals: &'a LocalTable,
+}
+
+impl ComptimeHost for UnitComptimeHost<'_, '_, '_, '_> {
+    #[inline]
+    fn pool(&self) -> &SemanticPool {
+        self.inner.pool()
+    }
+
+    #[inline]
+    fn tid(&self) -> ThreadId {
+        self.inner.tid()
+    }
+
+    #[inline]
+    fn fcu(&self) -> Option<&fcu::Fcu> {
+        self.inner.fcu()
+    }
+
+    #[inline]
+    fn target_data(&self) -> semantic_pool::TargetData {
+        self.inner.target_data()
+    }
+
+    #[inline]
+    fn record_dep(&mut self, dependee: fcu::Dependee) {
+        self.inner.record_dep(dependee);
+    }
+
+    fn ensure_decl_meta(&mut self, decl: DeclId) -> VmResult<fcu::DeclMeta> {
+        self.inner.ensure_decl_meta(decl)
+    }
+
+    fn ensure_decl_sig(&mut self, decl: DeclId) -> VmResult<fcu::DeclSigData> {
+        self.inner.ensure_decl_sig(decl)
+    }
+
+    fn ensure_decl_attrs(&mut self, decl: DeclId) -> VmResult<fcu::DeclAttrBits> {
+        self.inner.ensure_decl_attrs(decl)
+    }
+
+    fn ensure_comptime_body(&mut self, decl: DeclId) -> VmResult<Arc<BodyIr>> {
+        self.inner.ensure_comptime_body(decl)
+    }
+
+    fn ensure_const_val(&mut self, decl: DeclId) -> VmResult<fcu::ConstValData> {
+        self.inner.ensure_const_val(decl)
+    }
+
+    fn ensure_nominal_header(&mut self, decl: DeclId) -> VmResult<fcu::NominalHeaderData> {
+        self.inner.ensure_nominal_header(decl)
+    }
+
+    fn ensure_nominal_layout(&mut self, decl: DeclId) -> VmResult<fcu::NominalLayoutData> {
+        self.inner.ensure_nominal_layout(decl)
+    }
+
+    fn ensure_alias_def(&mut self, decl: DeclId) -> VmResult<fcu::AliasDefData> {
+        self.inner.ensure_alias_def(decl)
+    }
+
+    fn ensure_trait_header(&mut self, decl: DeclId) -> VmResult<fcu::TraitHeaderData> {
+        self.inner.ensure_trait_header(decl)
+    }
+
+    fn ensure_impl_bucket(&mut self, trait_id: DeclId, head: TypeHeadKey) -> VmResult<Vec<DeclId>> {
+        self.inner.ensure_impl_bucket(trait_id, head)
+    }
+
+    fn ensure_impl_header(&mut self, impl_decl: DeclId) -> VmResult<fcu::ImplHeaderData> {
+        self.inner.ensure_impl_header(impl_decl)
+    }
+
+    fn ensure_trait_assoc(&mut self, decl: DeclId) -> VmResult<fcu::AssociatedRecipeData> {
+        self.inner.ensure_trait_assoc(decl)
+    }
+
+    fn ensure_fn_verify(&mut self, decl: DeclId) -> VmResult<fcu::FnVerificationSummary> {
+        self.inner.ensure_fn_verify(decl)
+    }
+
+    fn ensure_code_generator(&mut self, decl: DeclId) -> VmResult<fcu::GeneratorData> {
+        self.inner.ensure_code_generator(decl)
+    }
+
+    fn ensure_pattern_generator(&mut self, decl: DeclId) -> VmResult<fcu::GeneratorData> {
+        self.inner.ensure_pattern_generator(decl)
+    }
+
+    fn decl_path(&self, decl: DeclId) -> Option<String> {
+        self.inner.decl_path(decl)
+    }
+
+    fn decl_reflection_span(&self, decl: DeclId) -> Option<(FileId, SourceSpan)> {
+        self.inner.decl_reflection_span(decl)
+    }
+
+    fn normal_form_role(&mut self, head: DeclId) -> Option<semantic_pool::NormalFormRole> {
+        self.inner.normal_form_role(head)
+    }
+
+    fn decl_attr_object(&self, decl: DeclId) -> Option<TermId> {
+        self.inner.decl_attr_object(decl)
+    }
+
+    fn member_attr_objects(&self, decl: DeclId) -> Option<Vec<TermId>> {
+        self.inner.member_attr_objects(decl)
+    }
+
+    fn read_build_config(&mut self, pkg: PackageId, key: SymId) -> Option<SymId> {
+        self.inner.read_build_config(pkg, key)
+    }
+
+    fn bytecode_cache(&self) -> Option<&comptime_vm::BytecodeCache> {
+        self.inner.bytecode_cache()
+    }
+
+    fn memo_dep_store(&self) -> Option<&comptime_vm::MemoDepStore> {
+        self.inner.memo_dep_store()
+    }
+
+    fn observe_host_request(&mut self, request: &HostRequest) -> HostObserve {
+        if let Some(reply) = resolve_host_reply_parts(
+            self.inner.pool(),
+            self.inner.tid(),
+            self.inf,
+            self.norm_cont,
+            self.locals,
+            request,
+        ) {
+            HostObserve::Ready(reply)
+        } else {
+            HostObserve::Suspend(request.clone())
+        }
     }
 }

@@ -442,12 +442,16 @@ pub fn elaborate_open_instance(
     }
 
     // Elaborate the body directly into flat SoA `BodyIr`!
+    elab.modal
+        .insert(crate::undo::UnitModalFlags::ALLOW_OPEN_DEFER);
     let root_expr = if !body_id.is_none() {
         elaborate_body_in_unit(exec, &mut elab, &file, body_id)?
     } else {
         elab.emit_void_unit(item.span)
     };
 
+    let _ = elab.drive_comptime_continuations(exec);
+    elab.validate_and_emit_freeze_boundary()?;
     elab.flush_warnings();
     let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
     let body_ir = Arc::new(elab.body.finish(root_expr));

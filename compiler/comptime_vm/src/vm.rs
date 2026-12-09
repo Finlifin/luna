@@ -17,8 +17,8 @@ use body_ir::{
 use fcu::{AnalUnit, DeclFlags, Dependee};
 use rustc_hash::FxHashMap;
 use semantic_pool::{
-    BigIntData, DeclId, OptDeclId, ParamSpec, SemanticPool, SymId, TermData, TermId, TermKey,
-    TypeRef,
+    BigIntData, DeclId, MetaId, OptDeclId, ParamSpec, SemanticPool, SymId, TermData, TermId,
+    TermKey, TypeRef,
 };
 use smallvec::SmallVec;
 
@@ -27,6 +27,10 @@ use crate::bytecode::{
     decode_op, read_wide_reg_list, unpack_wide_abc,
 };
 use crate::cmtt::{CodeStore, validate_runtime_interface};
+use crate::cont::{
+    BytecodeActivation, HostObserve, HostReply, HostRequest, ResumeAction, SuspendedVmFrame,
+    VmStepOutcome,
+};
 use crate::error::{
     DiagnosticSeverity, EmittedDiagnostic, ImplicitCallSite, VmBudget, VmError, VmResult,
 };
@@ -83,6 +87,37 @@ pub mod comptime_intrinsic {
     pub const TYPE_NEEDS_DROP: u32 = 108;
 
     pub const TYPE_OF: u32 = 109;
+
+    /// Suspendable host observation: query an active unit-local `MetaId` (`input 0 = meta_id`).
+    pub const HOST_OBSERVE_INFER_VAR: u32 = 201;
+
+    /// Suspendable host observation: query a clause/type-input slot (`input 0 = slot` or `(call_site, slot[, label])`).
+    pub const HOST_OBSERVE_TYPE_INPUT: u32 = 202;
+
+    /// Suspendable host observation: query a trait obligation (`(trait_decl, subject[, member])`).
+    pub const HOST_OBSERVE_TRAIT_OBLIGATION: u32 = 203;
+
+    /// Suspendable host observation: query a pending declaration (`input 0 = decl_id`).
+    pub const HOST_OBSERVE_PENDING_DECL: u32 = 204;
+
+    /// Suspendable host observation: query a local slot's inferred type/value (`input 0 = local_idx`).
+    pub const HOST_OBSERVE_LOCAL_VALUE: u32 = 205;
+
+    /// Suspendable host observation: extensible custom query (`(tag[, payload])`).
+    pub const HOST_OBSERVE_CUSTOM: u32 = 206;
+
+    #[inline]
+    pub const fn is_host_observe(op_id: u32) -> bool {
+        matches!(
+            op_id,
+            HOST_OBSERVE_INFER_VAR
+                | HOST_OBSERVE_TYPE_INPUT
+                | HOST_OBSERVE_TRAIT_OBLIGATION
+                | HOST_OBSERVE_PENDING_DECL
+                | HOST_OBSERVE_LOCAL_VALUE
+                | HOST_OBSERVE_CUSTOM
+        )
+    }
 }
 
 /// Controls Tier-0 vs Tier-1 execution strategy (used for production auto-promotion
@@ -106,14 +141,14 @@ impl Default for ExecutionTier {
 
 /// Binding of a single `LocalIdx` inside an active [`VmFrame`].
 #[derive(Clone, Copy, Debug)]
-enum LocalBinding {
+pub(crate) enum LocalBinding {
     Val(VmVal),
     Cell(SlotCellId),
 }
 
 /// Active call frame shared by Tier 0 and Tier 1.
 #[derive(Clone, Debug)]
-struct VmFrame {
+pub(crate) struct VmFrame {
     locals: Vec<LocalBinding>,
     frame_depth: u16,
     slots_cp: SlotsCheckpoint,
@@ -130,7 +165,7 @@ enum EvalFlow {
 
 /// Live comptime closure value captured during evaluation.
 #[derive(Clone, Debug)]
-struct LiveClosure {
+pub(crate) struct LiveClosure {
     source_body: Arc<BodyIr>,
     body_expr: ExprId,
     parameters: SmallVec<[LocalIdx; 4]>,
@@ -139,7 +174,7 @@ struct LiveClosure {
 
 /// Active algebraic effect handler installed by `Op::EffectHandle`.
 #[derive(Clone, Debug)]
-struct ActiveEffectHandler {
+pub(crate) struct ActiveEffectHandler {
     source_body: Arc<BodyIr>,
     op_decl: DeclId,
     arms: SmallVec<[MatchArmRef; 4]>,
@@ -272,6 +307,245 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     pub fn eval_body_tier1(&mut self, bc: &ComptimeBytecode, args: &[VmVal]) -> VmResult<TermId> {
         let val = self.exec_bytecode_val(bc, args)?;
         self.freeze_to_term(val, FreezeMode::StrictClosed)
+    }
+
+    // ── Suspendable Continuation Execution (`HostRequest` / `HostReply`) ────
+
+    /// Evaluate a `BodyIr` with full suspension/resumption support, freezing the completed
+    /// result to a closed [`TermId`].
+    ///
+    /// If comptime evaluation encounters an unresolved host dependency (inference variable,
+    /// sibling type-input, trait obligation, or pending declaration), returns
+    /// [`VmStepOutcome::Suspended`] capturing the full call stack, registers, and `ComptimeSlots`
+    /// without restarting or re-executing earlier side effects!
+    pub fn eval_body_step(
+        &mut self,
+        body: &Arc<BodyIr>,
+        args: &[VmVal],
+    ) -> VmResult<VmStepOutcome<TermId>> {
+        match self.eval_body_val_step(body, args)? {
+            VmStepOutcome::Completed(val) => {
+                let term = self.freeze_to_term(val, FreezeMode::StrictClosed)?;
+                Ok(VmStepOutcome::Completed(term))
+            }
+            VmStepOutcome::Suspended { frame, request } => {
+                Ok(VmStepOutcome::Suspended { frame, request })
+            }
+        }
+    }
+
+    /// Evaluate a `BodyIr` with full suspension/resumption support, returning raw [`VmVal`].
+    pub fn eval_body_val_step(
+        &mut self,
+        body: &Arc<BodyIr>,
+        args: &[VmVal],
+    ) -> VmResult<VmStepOutcome<VmVal>> {
+        let tid = self.host.tid();
+        let bc = Arc::new(compile_body_ir(Arc::clone(body), self.host.pool(), tid)?);
+        self.push_frame(body, args)?;
+        let activation = BytecodeActivation {
+            regs: vec![VmVal::UNINIT; bc.reg_count as usize],
+            bytecode: bc,
+            pc: 0,
+            return_dst: 0,
+            callee_decl: None,
+        };
+        self.step_bytecode_activations(vec![activation], 0)
+    }
+
+    /// Invoke a `comptime fn` declaration with full suspension/resumption support.
+    pub fn call_decl_step(
+        &mut self,
+        decl: DeclId,
+        args: &[VmVal],
+    ) -> VmResult<VmStepOutcome<TermId>> {
+        match self.call_decl_val_step(decl, args)? {
+            VmStepOutcome::Completed(val) => {
+                let term = self.freeze_to_term(val, FreezeMode::StrictClosed)?;
+                Ok(VmStepOutcome::Completed(term))
+            }
+            VmStepOutcome::Suspended { frame, request } => {
+                Ok(VmStepOutcome::Suspended { frame, request })
+            }
+        }
+    }
+
+    /// Invoke a `comptime fn` declaration with full suspension/resumption support, returning raw [`VmVal`].
+    pub fn call_decl_val_step(
+        &mut self,
+        decl: DeclId,
+        args: &[VmVal],
+    ) -> VmResult<VmStepOutcome<VmVal>> {
+        let body = match self.host.ensure_comptime_body(decl) {
+            Ok(b) => b,
+            Err(VmError::Suspended(req)) => {
+                // Build a minimal 1-instruction trampoline calling `decl`? Or let host retry directly:
+                // Synthesize a single-call body so resuming with `Ready` retries `decl` transparently.
+                let mut builder = body_ir::BodyIrBuilder::new(
+                    body_ir::AnalUnitId(self.owner_unit.pack_u64()),
+                    decl,
+                    FunctionPhase::Comptime,
+                    body_ir::SafetyLevel::Safe,
+                    body_ir::ContractBoundary::Private,
+                    body_ir::SourceRange::DUMMY,
+                );
+                let mut arg_exprs: SmallVec<[ExprId; 8]> = SmallVec::with_capacity(args.len());
+                for (idx, _) in args.iter().enumerate() {
+                    let loc = builder.push_param(
+                        TypeRef::from_closed(TermId::ANY_TYPE),
+                        fcu::OptSymId::NONE,
+                        false,
+                    );
+                    debug_assert_eq!(loc.index(), idx);
+                    arg_exprs.push(builder.emit_local(
+                        loc,
+                        TypeRef::from_closed(TermId::ANY_TYPE),
+                        body_ir::SourceRange::DUMMY,
+                    ));
+                }
+                let callee = builder.emit_function(
+                    decl,
+                    TypeRef::from_closed(TermId::ANY_TYPE),
+                    body_ir::SourceRange::DUMMY,
+                );
+                let call = builder.emit_call_simple(
+                    callee,
+                    &arg_exprs,
+                    TypeRef::from_closed(TermId::ANY_TYPE),
+                    body_ir::SourceRange::DUMMY,
+                );
+                let trampoline = Arc::new(builder.finish(call));
+                let tid = self.host.tid();
+                let bc = Arc::new(compile_body_ir(
+                    Arc::clone(&trampoline),
+                    self.host.pool(),
+                    tid,
+                )?);
+                self.push_frame(&trampoline, args)?;
+                let activation = BytecodeActivation {
+                    regs: vec![VmVal::UNINIT; bc.reg_count as usize],
+                    bytecode: bc,
+                    pc: 0,
+                    return_dst: 0,
+                    callee_decl: Some(decl),
+                };
+                let frame = self.capture_suspended_frame(
+                    vec![activation],
+                    ResumeAction::RetryInstruction {
+                        inst_pc: 0,
+                        dst: None,
+                    },
+                    1,
+                );
+                return Ok(VmStepOutcome::Suspended {
+                    frame,
+                    request: *req,
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        let tid = self.host.tid();
+        let bc = if let Some(cache) = self.host.bytecode_cache() {
+            cache.get_or_compile(decl, &body, self.host.pool(), tid)?
+        } else {
+            Arc::new(compile_body_ir(Arc::clone(&body), self.host.pool(), tid)?)
+        };
+        self.push_frame(&body, args)?;
+        let activation = BytecodeActivation {
+            regs: vec![VmVal::UNINIT; bc.reg_count as usize],
+            bytecode: bc,
+            pc: 0,
+            return_dst: 0,
+            callee_decl: Some(decl),
+        };
+        self.step_bytecode_activations(vec![activation], 0)
+    }
+
+    /// Resume a previously [`SuspendedVmFrame`] with `reply`, continuing from the exact suspended
+    /// instruction without re-executing earlier side effects!
+    pub fn resume_step(
+        &mut self,
+        frame: SuspendedVmFrame,
+        reply: HostReply,
+    ) -> VmResult<VmStepOutcome<TermId>> {
+        match self.resume_val_step(frame, reply)? {
+            VmStepOutcome::Completed(val) => {
+                let term = self.freeze_to_term(val, FreezeMode::StrictClosed)?;
+                Ok(VmStepOutcome::Completed(term))
+            }
+            VmStepOutcome::Suspended { frame, request } => {
+                Ok(VmStepOutcome::Suspended { frame, request })
+            }
+        }
+    }
+
+    /// Resume a previously [`SuspendedVmFrame`] with `reply`, returning raw [`VmVal`].
+    pub fn resume_val_step(
+        &mut self,
+        mut frame: SuspendedVmFrame,
+        reply: HostReply,
+    ) -> VmResult<VmStepOutcome<VmVal>> {
+        if let HostReply::Failed(err) = reply {
+            return Err(err);
+        }
+        if frame.activations.is_empty() {
+            return Err(VmError::InvalidOperation(
+                "cannot resume empty SuspendedVmFrame".into(),
+            ));
+        }
+
+        // Restore full VM state captured at suspension (zero re-execution of prefix!).
+        self.frames = frame.frames;
+        self.slots = frame.slots;
+        self.budget = frame.budget;
+        self.code_store = frame.code_store;
+        self.closures = frame.closures;
+        self.effect_handlers = frame.effect_handlers;
+        self.allow_memoize = frame.allow_memoize;
+        self.target_sensitive = frame.target_sensitive;
+
+        let top = frame.activations.last_mut().expect("non-empty activations");
+        match frame.resume_action {
+            ResumeAction::DeliverToReg { dst } => match reply {
+                HostReply::Term(t) => top.regs[dst] = VmVal::term(t),
+                HostReply::Val(v) => top.regs[dst] = v,
+                HostReply::Decl(d) => {
+                    let tid = self.host.tid();
+                    let fn_t = self
+                        .pool()
+                        .intern_term(tid, &TermKey::ValFunction { decl: d, args: &[] });
+                    top.regs[dst] = VmVal::term(fn_t);
+                }
+                HostReply::Ready => {
+                    // Re-run the `HOST_OBSERVE` instruction so it queries the now-ready host.
+                    top.pc = top.pc.saturating_sub(1);
+                }
+                HostReply::Failed(_) => unreachable!(),
+            },
+            ResumeAction::RetryInstruction { inst_pc, dst } => match (reply, dst) {
+                (HostReply::Term(t), Some(d)) => {
+                    top.regs[d] = VmVal::term(t);
+                    top.pc = inst_pc + 1;
+                }
+                (HostReply::Val(v), Some(d)) => {
+                    top.regs[d] = v;
+                    top.pc = inst_pc + 1;
+                }
+                (HostReply::Decl(decl), Some(d)) => {
+                    let tid = self.host.tid();
+                    let fn_t = self
+                        .pool()
+                        .intern_term(tid, &TermKey::ValFunction { decl, args: &[] });
+                    top.regs[d] = VmVal::term(fn_t);
+                    top.pc = inst_pc + 1;
+                }
+                _ => {
+                    top.pc = inst_pc;
+                }
+            },
+        }
+
+        self.step_bytecode_activations(frame.activations, frame.suspend_count)
     }
 
     /// Call a `comptime fn` declaration by `DeclId` with automatic `PerThread::ensure_comptime_body`,
@@ -3030,6 +3304,25 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 bc_op::REJECT_PTR => {
                     return Err(reject_pointer_op(RawOp(imm16 as u8)));
                 }
+                bc_op::HOST_OBSERVE => {
+                    let (op_id_raw, arg_regs) = read_wide_reg_list(wide, imm16 as usize);
+                    let mut arg_terms: SmallVec<[TermId; 4]> =
+                        SmallVec::with_capacity(arg_regs.len());
+                    for r in arg_regs {
+                        arg_terms.push(
+                            self.freeze_to_term(regs[r as usize], FreezeMode::MaterializeClosed)?,
+                        );
+                    }
+                    let req = self.decode_host_request(op_id_raw as u32, &arg_terms)?;
+                    match self.host.observe_host_request(&req) {
+                        HostObserve::Ready(reply) => {
+                            regs[dst] = self.apply_host_reply_to_val(reply)?;
+                        }
+                        HostObserve::Suspend(sreq) => {
+                            return Err(VmError::Suspended(Box::new(sreq)));
+                        }
+                    }
+                }
                 other => {
                     return Err(VmError::UnsupportedOp(RawOp(other)));
                 }
@@ -3037,6 +3330,744 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         }
 
         Ok(VmVal::UNIT)
+    }
+
+    /// Capture the full active VM state into an owned `'static` [`SuspendedVmFrame`]
+    /// (zero-copy moves of `frames`, `slots`, `code_store`, `closures`, `effect_handlers`).
+    fn capture_suspended_frame(
+        &mut self,
+        activations: Vec<BytecodeActivation>,
+        resume_action: ResumeAction,
+        suspend_count: u32,
+    ) -> SuspendedVmFrame {
+        SuspendedVmFrame {
+            activations,
+            frames: std::mem::take(&mut self.frames),
+            slots: std::mem::take(&mut self.slots),
+            budget: self.budget.clone(),
+            code_store: std::mem::take(&mut self.code_store),
+            closures: std::mem::take(&mut self.closures),
+            effect_handlers: std::mem::take(&mut self.effect_handlers),
+            allow_memoize: self.allow_memoize,
+            target_sensitive: self.target_sensitive,
+            resume_action,
+            suspend_count,
+        }
+    }
+
+    /// Decode a `comptime_intrinsic::HOST_OBSERVE_*` call into a typed [`HostRequest`].
+    fn decode_host_request(&self, op_id: u32, arg_terms: &[TermId]) -> VmResult<HostRequest> {
+        let read_u32 = |idx: usize, label: &str| -> VmResult<u32> {
+            let t = *arg_terms.get(idx).ok_or_else(|| {
+                VmError::InvalidOperation(format!("host observe missing {label} argument"))
+            })?;
+            Ok(term_to_usize(self.pool(), t)? as u32)
+        };
+        match op_id {
+            comptime_intrinsic::HOST_OBSERVE_INFER_VAR => {
+                let meta_id = read_u32(0, "meta_id")?;
+                Ok(HostRequest::ResolveInferVar {
+                    meta: MetaId(meta_id),
+                })
+            }
+            comptime_intrinsic::HOST_OBSERVE_TYPE_INPUT => {
+                let (call_site, slot, label) = if arg_terms.len() == 1 {
+                    (0u32, read_u32(0, "slot")?, None)
+                } else {
+                    let cs = read_u32(0, "call_site")?;
+                    let sl = read_u32(1, "slot")?;
+                    let lbl = arg_terms.get(2).and_then(|&t| match self.pool().view(t) {
+                        TermData::ValSymbol(sym) => Some(sym),
+                        _ => None,
+                    });
+                    (cs, sl, lbl)
+                };
+                Ok(HostRequest::ResolveTypeInput {
+                    call_site,
+                    slot,
+                    label,
+                })
+            }
+            comptime_intrinsic::HOST_OBSERVE_TRAIT_OBLIGATION => {
+                let trait_decl = DeclId(read_u32(0, "trait_decl")?);
+                let subject = *arg_terms.get(1).ok_or_else(|| {
+                    VmError::InvalidOperation(
+                        "host observe trait obligation missing subject".into(),
+                    )
+                })?;
+                let member = if arg_terms.len() >= 3 {
+                    Some(DeclId(read_u32(2, "member")?))
+                } else {
+                    None
+                };
+                Ok(HostRequest::ResolveTraitObligation {
+                    trait_decl,
+                    subject,
+                    member,
+                })
+            }
+            comptime_intrinsic::HOST_OBSERVE_PENDING_DECL => {
+                let decl = DeclId(read_u32(0, "decl")?);
+                Ok(HostRequest::ResolvePendingDecl { decl })
+            }
+            comptime_intrinsic::HOST_OBSERVE_LOCAL_VALUE => {
+                let local = LocalIdx(read_u32(0, "local")?);
+                Ok(HostRequest::ResolveLocalValue { local })
+            }
+            comptime_intrinsic::HOST_OBSERVE_CUSTOM => {
+                let tag = read_u32(0, "tag")?;
+                let payload = arg_terms.get(1).copied().unwrap_or(TermId::VAL_UNIT);
+                Ok(HostRequest::Custom { tag, payload })
+            }
+            _ => Err(VmError::InvalidOperation(format!(
+                "unknown host observe op_id {op_id}"
+            ))),
+        }
+    }
+
+    fn apply_host_reply_to_val(&self, reply: HostReply) -> VmResult<VmVal> {
+        match reply {
+            HostReply::Term(t) => Ok(VmVal::term(t)),
+            HostReply::Val(v) => Ok(v),
+            HostReply::Decl(decl) => {
+                let tid = self.host.tid();
+                let fn_t = self
+                    .pool()
+                    .intern_term(tid, &TermKey::ValFunction { decl, args: &[] });
+                Ok(VmVal::term(fn_t))
+            }
+            HostReply::Ready => Ok(VmVal::UNIT),
+            HostReply::Failed(e) => Err(e),
+        }
+    }
+
+    /// Execute one non-control-flow bytecode instruction on `regs`.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_bc_data_inst(
+        &mut self,
+        op: u8,
+        dst: usize,
+        a: usize,
+        b: usize,
+        imm16: u16,
+        body: &Arc<BodyIr>,
+        wide: &[u64],
+        consts: &[TermId],
+        regs: &mut [VmVal],
+    ) -> VmResult<()> {
+        let tid = self.host.tid();
+        match op {
+            bc_op::NOP => {}
+            bc_op::LOAD_CONST => {
+                regs[dst] = VmVal::term(consts[imm16 as usize]);
+            }
+            bc_op::LOAD_UNIT => {
+                regs[dst] = VmVal::UNIT;
+            }
+            bc_op::LOAD_BOOL => {
+                regs[dst] = VmVal::bool(imm16 != 0);
+            }
+            bc_op::LOAD_LOCAL => {
+                regs[dst] = self.read_local_val(LocalIdx(u32::from(imm16)))?;
+            }
+            bc_op::STORE_LOCAL => {
+                self.init_local(body, LocalIdx(u32::from(imm16)), regs[dst])?;
+            }
+            bc_op::ASSIGN_LOCAL => {
+                self.assign_local(body, LocalIdx(u32::from(imm16)), regs[dst])?;
+            }
+            bc_op::MOV => {
+                regs[dst] = regs[a];
+            }
+            bc_op::INT_NEG => {
+                let w = wide[imm16 as usize];
+                let src = (w & 0xFFFF) as usize;
+                let ty = TermId((w >> 32) as u32);
+                let v = self.freeze_to_term(regs[src], FreezeMode::MaterializeClosed)?;
+                let target = self.host.target_data();
+                let r = eval_int_neg(
+                    self.host.pool(),
+                    tid,
+                    target,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    v,
+                    ty,
+                )?;
+                regs[dst] = VmVal::term(r);
+            }
+            bc_op::INT_BIN => {
+                let idx = imm16 as usize;
+                let w0 = wide[idx];
+                let ty = TermId(wide[idx + 1] as u32);
+                let int_op = IntegerOp::from_raw_op(RawOp(RawOp::INT_ADD.0 + (w0 & 0xFF) as u8))
+                    .ok_or(VmError::UnsupportedOp(RawOp::INT_ADD))?;
+                let lr = ((w0 >> 8) & 0xFFFF) as usize;
+                let rr = ((w0 >> 24) & 0xFFFF) as usize;
+                let l = self.freeze_to_term(regs[lr], FreezeMode::MaterializeClosed)?;
+                let r = self.freeze_to_term(regs[rr], FreezeMode::MaterializeClosed)?;
+                let target = self.host.target_data();
+                let res = eval_int_binary(
+                    self.host.pool(),
+                    tid,
+                    target,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    int_op,
+                    l,
+                    r,
+                    ty,
+                )?;
+                regs[dst] = VmVal::term(res);
+            }
+            bc_op::FLOAT_NEG => {
+                let v = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
+                let res = eval_float_neg(self.host.pool(), tid, &mut self.budget, v)?;
+                regs[dst] = VmVal::term(res);
+            }
+            bc_op::FLOAT_BIN => {
+                let w0 = wide[imm16 as usize];
+                let flt_op = FloatOp::from_raw_op(RawOp(RawOp::FLOAT_ADD.0 + (w0 & 0xFF) as u8))
+                    .ok_or(VmError::UnsupportedOp(RawOp::FLOAT_ADD))?;
+                let lr = ((w0 >> 8) & 0xFFFF) as usize;
+                let rr = ((w0 >> 24) & 0xFFFF) as usize;
+                let l = self.freeze_to_term(regs[lr], FreezeMode::MaterializeClosed)?;
+                let r = self.freeze_to_term(regs[rr], FreezeMode::MaterializeClosed)?;
+                let res = eval_float_binary(self.host.pool(), tid, &mut self.budget, flt_op, l, r)?;
+                regs[dst] = VmVal::term(res);
+            }
+            bc_op::SCALAR_EQ => {
+                let l = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
+                let r = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
+                let res = eval_scalar_eq(self.host.pool(), &mut self.budget, l, r)?;
+                regs[dst] = VmVal::term(res);
+            }
+            bc_op::TEMPLATE_EQ | bc_op::TYPE_EQUAL => {
+                let l = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
+                let r = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
+                regs[dst] = VmVal::term(eval_type_equal(l, r));
+            }
+            bc_op::SCALAR_LE | bc_op::SCALAR_LT | bc_op::SCALAR_GT | bc_op::SCALAR_GE => {
+                let l = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
+                let r = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
+                let ord = eval_scalar_cmp(self.host.pool(), &mut self.budget, l, r)?;
+                let hit = match (op, ord) {
+                    (bc_op::SCALAR_LE, Some(o)) => o != std::cmp::Ordering::Greater,
+                    (bc_op::SCALAR_LT, Some(o)) => o == std::cmp::Ordering::Less,
+                    (bc_op::SCALAR_GT, Some(o)) => o == std::cmp::Ordering::Greater,
+                    (bc_op::SCALAR_GE, Some(o)) => o != std::cmp::Ordering::Less,
+                    _ => false,
+                };
+                regs[dst] = VmVal::bool(hit);
+            }
+            bc_op::BIT_EQ => {
+                let l = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
+                let r = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
+                regs[dst] = VmVal::term(eval_bit_eq(self.pool(), l, r)?);
+            }
+            bc_op::NOT => {
+                let v = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
+                if v == TermId::VAL_TRUE {
+                    regs[dst] = VmVal::FALSE;
+                } else if v == TermId::VAL_FALSE {
+                    regs[dst] = VmVal::TRUE;
+                } else {
+                    let bv =
+                        crate::ops_kernel::term_to_bitvec(self.host.pool(), v, &mut self.budget)?;
+                    let inv = self.budget.with_runtime_budget(|bud| bv.not(bud))?;
+                    regs[dst] =
+                        VmVal::term(crate::ops_kernel::bitvec_to_term(self.pool(), tid, &inv));
+                }
+            }
+            bc_op::BIT_INDEX => {
+                let v = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
+                let i = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
+                let res = eval_bit_index(self.host.pool(), tid, &mut self.budget, v, i)?;
+                regs[dst] = VmVal::term(res);
+            }
+            bc_op::BIT_CONCAT => {
+                let l = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
+                let r = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
+                let res = eval_bit_concat(self.host.pool(), tid, &mut self.budget, l, r)?;
+                regs[dst] = VmVal::term(res);
+            }
+            bc_op::BIT_SLICE => {
+                let idx = imm16 as usize;
+                let vr = wide[idx] as usize;
+                let bounds = wide[idx + 1];
+                let start = bounds as u32;
+                let end = (bounds >> 32) as u32;
+                let v = self.freeze_to_term(regs[vr], FreezeMode::MaterializeClosed)?;
+                let res = eval_bit_slice(self.host.pool(), tid, &mut self.budget, v, start, end)?;
+                regs[dst] = VmVal::term(res);
+            }
+            bc_op::BIT_WINDOW => {
+                let w = wide[imm16 as usize];
+                let vr = (w & 0xFFFF) as usize;
+                let sr = ((w >> 16) & 0xFFFF) as usize;
+                let er = ((w >> 32) & 0xFFFF) as usize;
+                let v = self.freeze_to_term(regs[vr], FreezeMode::MaterializeClosed)?;
+                let s = self.freeze_to_term(regs[sr], FreezeMode::MaterializeClosed)?;
+                let e = self.freeze_to_term(regs[er], FreezeMode::MaterializeClosed)?;
+                let res = eval_bit_window(self.host.pool(), tid, &mut self.budget, v, s, e)?;
+                regs[dst] = VmVal::term(res);
+            }
+            bc_op::OPT_PRESENT => {
+                let w = wide[imm16 as usize];
+                let sr = (w & 0xFFFF) as usize;
+                let ty = TermId((w >> 32) as u32);
+                let v = self.freeze_to_term(regs[sr], FreezeMode::MaterializeClosed)?;
+                regs[dst] = VmVal::term(eval_optional_present(self.pool(), tid, ty, v));
+            }
+            bc_op::OPT_ABSENT => {
+                let ty = consts[imm16 as usize];
+                regs[dst] = VmVal::term(eval_optional_absent(self.pool(), tid, ty));
+            }
+            bc_op::ERR_CONVERT => {
+                let w = wide[imm16 as usize];
+                let conv = body_ir::ErrorConversion::from_u8((w & 0xFF) as u8)
+                    .ok_or(VmError::UnsupportedOp(RawOp::ERROR_CONVERT))?;
+                let sr = ((w >> 8) & 0xFFFF) as usize;
+                let ty = TermId((w >> 32) as u32);
+                let v = self.freeze_to_term(regs[sr], FreezeMode::MaterializeClosed)?;
+                let res = eval_error_convert(self.pool(), tid, conv, v, ty)?;
+                regs[dst] = VmVal::term(res);
+            }
+            bc_op::MAKE_TUPLE => {
+                let (_, arg_regs) = read_wide_reg_list(wide, imm16 as usize);
+                let mut vals: SmallVec<[TermId; 8]> = SmallVec::with_capacity(arg_regs.len());
+                for r in arg_regs {
+                    vals.push(
+                        self.freeze_to_term(regs[r as usize], FreezeMode::MaterializeClosed)?,
+                    );
+                }
+                regs[dst] = VmVal::term(self.pool().intern_term(tid, &TermKey::ValTuple(&vals)));
+            }
+            bc_op::MAKE_LIST => {
+                let (ty_raw, arg_regs) = read_wide_reg_list(wide, imm16 as usize);
+                let ty = TermId(ty_raw as u32);
+                let mut vals: SmallVec<[TermId; 8]> = SmallVec::with_capacity(arg_regs.len());
+                for r in arg_regs {
+                    vals.push(
+                        self.freeze_to_term(regs[r as usize], FreezeMode::MaterializeClosed)?,
+                    );
+                }
+                regs[dst] = VmVal::term(
+                    self.pool()
+                        .intern_term(tid, &TermKey::ValListConcat { ty, parts: &vals }),
+                );
+            }
+            bc_op::MAKE_RECORD => {
+                let (ty_raw, arg_regs) = read_wide_reg_list(wide, imm16 as usize);
+                let ty = TermId(ty_raw as u32);
+                let mut vals: SmallVec<[TermId; 8]> = SmallVec::with_capacity(arg_regs.len());
+                for r in arg_regs {
+                    vals.push(
+                        self.freeze_to_term(regs[r as usize], FreezeMode::MaterializeClosed)?,
+                    );
+                }
+                regs[dst] = VmVal::term(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValNominal {
+                        ty,
+                        variant: None,
+                        fields: &vals,
+                    },
+                ));
+            }
+            bc_op::MAKE_VARIANT => {
+                let (meta, arg_regs) = read_wide_reg_list(wide, imm16 as usize);
+                let ty = TermId(meta as u32);
+                let index = (meta >> 32) as u32;
+                let mut vals: SmallVec<[TermId; 8]> = SmallVec::with_capacity(arg_regs.len());
+                for r in arg_regs {
+                    vals.push(
+                        self.freeze_to_term(regs[r as usize], FreezeMode::MaterializeClosed)?,
+                    );
+                }
+                regs[dst] = VmVal::term(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValNominal {
+                        ty,
+                        variant: Some(index),
+                        fields: &vals,
+                    },
+                ));
+            }
+            bc_op::FIELD => {
+                let idx = imm16 as usize;
+                let w0 = wide[idx];
+                let sr = (w0 & 0xFFFF) as usize;
+                let field_idx = (w0 >> 32) as u32;
+                let opt_decl = OptDeclId(wide[idx + 1] as u32);
+                let v = self.freeze_to_term(regs[sr], FreezeMode::MaterializeClosed)?;
+                let f = eval_field_read(self.pool(), v, field_idx, opt_decl.get())?;
+                regs[dst] = VmVal::term(f);
+            }
+            bc_op::NAMED_FIELD => {
+                let w = wide[imm16 as usize];
+                let sr = (w & 0xFFFF) as usize;
+                let sym = SymId((w >> 32) as u32);
+                let v = self.freeze_to_term(regs[sr], FreezeMode::MaterializeClosed)?;
+                let f = self.read_named_field_resolved(v, sym)?;
+                regs[dst] = VmVal::term(f);
+            }
+            bc_op::LIST_INDEX => {
+                let l = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
+                let i = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
+                regs[dst] = VmVal::term(eval_type_list_index(self.pool(), l, i)?);
+            }
+            bc_op::LIST_CONCAT => {
+                let w = wide[imm16 as usize];
+                let lr = (w & 0xFFFF) as usize;
+                let rr = ((w >> 16) & 0xFFFF) as usize;
+                let ty = TermId((w >> 32) as u32);
+                let l = self.freeze_to_term(regs[lr], FreezeMode::MaterializeClosed)?;
+                let r = self.freeze_to_term(regs[rr], FreezeMode::MaterializeClosed)?;
+                regs[dst] = VmVal::term(eval_list_concat(self.pool(), tid, l, r, ty)?);
+            }
+            bc_op::TUPLE_APPEND => {
+                let t = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
+                let e = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
+                regs[dst] = VmVal::term(eval_tuple_append(self.pool(), tid, t, e)?);
+            }
+            bc_op::UNARY_CONV => {
+                let w = wide[imm16 as usize];
+                let conv = UnaryConvOp::from_u8((w & 0xFF) as u8)
+                    .ok_or(VmError::UnsupportedOp(RawOp::UNARY_CONV))?;
+                let sr = ((w >> 8) & 0xFFFF) as usize;
+                let ty = TermId((w >> 32) as u32);
+                let v = self.freeze_to_term(regs[sr], FreezeMode::MaterializeClosed)?;
+                let target = self.host.target_data();
+                let res = eval_unary_conv(
+                    self.host.pool(),
+                    tid,
+                    target,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    conv,
+                    v,
+                    ty,
+                )?;
+                regs[dst] = VmVal::term(res);
+            }
+            bc_op::REJECT_PTR => {
+                return Err(reject_pointer_op(RawOp(imm16 as u8)));
+            }
+            other => {
+                return Err(VmError::UnsupportedOp(RawOp(other)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resumable multi-frame bytecode execution loop.
+    ///
+    /// Maintains an explicit heap-owned `Vec<BytecodeActivation>` call stack so nested
+    /// `comptime fn` calls, mutable `ComptimeSlots`, and `HostRequest` observations can suspend
+    /// cleanly at any depth and resume later with zero re-execution of earlier prefixes!
+    fn step_bytecode_activations(
+        &mut self,
+        mut activations: Vec<BytecodeActivation>,
+        suspend_count: u32,
+    ) -> VmResult<VmStepOutcome<VmVal>> {
+        loop {
+            let Some(top_idx) = activations.len().checked_sub(1) else {
+                return Ok(VmStepOutcome::Completed(VmVal::UNIT));
+            };
+
+            let bc = Arc::clone(&activations[top_idx].bytecode);
+            let body = Arc::clone(&bc.source_body);
+            let pc = activations[top_idx].pc;
+
+            if pc >= bc.code.len() {
+                // Implicit fallthrough return `()` from current activation.
+                let finished = activations.pop().expect("top activation");
+                self.pop_frame();
+                if let Some(caller) = activations.last_mut() {
+                    caller.regs[finished.return_dst] = VmVal::UNIT;
+                    continue;
+                } else {
+                    return Ok(VmStepOutcome::Completed(VmVal::UNIT));
+                }
+            }
+
+            if let Err(err) = self.budget.charge(1) {
+                while activations.pop().is_some() {
+                    self.pop_frame();
+                }
+                return Err(err);
+            }
+
+            let inst_pc = pc;
+            let word = bc.code[inst_pc];
+            activations[top_idx].pc = inst_pc + 1;
+
+            let raw_op = decode_op(word);
+            let (op, dst, a, b, imm16) = if raw_op == bc_op::WIDE_OP {
+                let is_ad = decode_dst(word) != 0;
+                let widx = decode_imm16(word) as usize;
+                let (real_op, r_dst, r_a, r_b) = unpack_wide_abc(bc.wide_imm[widx]);
+                if is_ad {
+                    (real_op, r_dst as usize, 0usize, 0usize, r_a)
+                } else {
+                    (real_op, r_dst as usize, r_a as usize, r_b as usize, 0u16)
+                }
+            } else {
+                (
+                    raw_op,
+                    decode_dst(word) as usize,
+                    decode_a(word) as usize,
+                    decode_b(word) as usize,
+                    decode_imm16(word),
+                )
+            };
+
+            match op {
+                bc_op::JUMP => {
+                    activations[top_idx].pc = bc.wide_imm[imm16 as usize] as usize;
+                }
+                bc_op::JUMP_IF_FALSE => {
+                    let val = activations[top_idx].regs[dst];
+                    let cond = self.freeze_to_term(val, FreezeMode::MaterializeClosed)?;
+                    if cond == TermId::VAL_FALSE {
+                        activations[top_idx].pc = bc.wide_imm[imm16 as usize] as usize;
+                    } else if cond != TermId::VAL_TRUE {
+                        return Err(VmError::TypeMismatch {
+                            expected: "bool",
+                            detail: format!("branch condition was {:?}", self.pool().view(cond)),
+                        });
+                    }
+                }
+                bc_op::JUMP_IF_TRUE => {
+                    let val = activations[top_idx].regs[dst];
+                    let cond = self.freeze_to_term(val, FreezeMode::MaterializeClosed)?;
+                    if cond == TermId::VAL_TRUE {
+                        activations[top_idx].pc = bc.wide_imm[imm16 as usize] as usize;
+                    } else if cond != TermId::VAL_FALSE {
+                        return Err(VmError::TypeMismatch {
+                            expected: "bool",
+                            detail: format!("branch condition was {:?}", self.pool().view(cond)),
+                        });
+                    }
+                }
+                bc_op::RET => {
+                    let ret_val = activations[top_idx].regs[dst];
+                    let finished = activations.pop().expect("top activation");
+                    self.pop_frame();
+                    if let Some(caller) = activations.last_mut() {
+                        caller.regs[finished.return_dst] = ret_val;
+                    } else {
+                        return Ok(VmStepOutcome::Completed(ret_val));
+                    }
+                }
+                bc_op::RET_UNIT => {
+                    let finished = activations.pop().expect("top activation");
+                    self.pop_frame();
+                    if let Some(caller) = activations.last_mut() {
+                        caller.regs[finished.return_dst] = VmVal::UNIT;
+                    } else {
+                        return Ok(VmStepOutcome::Completed(VmVal::UNIT));
+                    }
+                }
+                bc_op::HOST_OBSERVE => {
+                    let (op_id_raw, arg_regs) = read_wide_reg_list(&bc.wide_imm, imm16 as usize);
+                    let mut arg_terms: SmallVec<[TermId; 4]> =
+                        SmallVec::with_capacity(arg_regs.len());
+                    for r in arg_regs {
+                        let rv = activations[top_idx].regs[r as usize];
+                        arg_terms.push(self.freeze_to_term(rv, FreezeMode::MaterializeClosed)?);
+                    }
+                    let req = self.decode_host_request(op_id_raw as u32, &arg_terms)?;
+                    match self.host.observe_host_request(&req) {
+                        HostObserve::Ready(reply) => {
+                            let val = self.apply_host_reply_to_val(reply)?;
+                            activations[top_idx].regs[dst] = val;
+                        }
+                        HostObserve::Suspend(sreq) => {
+                            // `pc` already advanced past `HOST_OBSERVE`; resume delivers directly to `dst`!
+                            let frame = self.capture_suspended_frame(
+                                activations,
+                                ResumeAction::DeliverToReg { dst },
+                                suspend_count + 1,
+                            );
+                            return Ok(VmStepOutcome::Suspended {
+                                frame,
+                                request: sreq,
+                            });
+                        }
+                    }
+                }
+                bc_op::CALL_SIMPLE => {
+                    let (callee_reg, arg_regs) = read_wide_reg_list(&bc.wide_imm, imm16 as usize);
+                    let callee_val = activations[top_idx].regs[callee_reg as usize];
+                    let mut call_args: SmallVec<[VmVal; 8]> =
+                        SmallVec::with_capacity(arg_regs.len());
+                    for r in arg_regs {
+                        call_args.push(activations[top_idx].regs[r as usize]);
+                    }
+
+                    // For ordinary `comptime fn` declarations, push a resumable nested
+                    // `BytecodeActivation` so suspensions inside callees preserve the entire stack!
+                    let direct_fn_decl =
+                        callee_val
+                            .as_term()
+                            .and_then(|t| match self.pool().view(t) {
+                                TermData::ValFunction { decl, args } if args.is_empty() => {
+                                    let is_fn = self
+                                        .host
+                                        .ensure_decl_meta(decl)
+                                        .map(|m| m.kind != fcu::DeclKind::Const)
+                                        .unwrap_or(true);
+                                    is_fn.then_some(decl)
+                                }
+                                _ => None,
+                            });
+
+                    if let Some(callee_decl) = direct_fn_decl {
+                        match self.host.ensure_comptime_body(callee_decl) {
+                            Ok(callee_body) => {
+                                let tid = self.host.tid();
+                                let callee_bc = if let Some(cache) = self.host.bytecode_cache() {
+                                    cache.get_or_compile(
+                                        callee_decl,
+                                        &callee_body,
+                                        self.host.pool(),
+                                        tid,
+                                    )?
+                                } else {
+                                    Arc::new(compile_body_ir(
+                                        Arc::clone(&callee_body),
+                                        self.host.pool(),
+                                        tid,
+                                    )?)
+                                };
+                                self.push_frame(&callee_body, &call_args)?;
+                                activations.push(BytecodeActivation {
+                                    regs: vec![VmVal::UNINIT; callee_bc.reg_count as usize],
+                                    bytecode: callee_bc,
+                                    pc: 0,
+                                    return_dst: dst,
+                                    callee_decl: Some(callee_decl),
+                                });
+                            }
+                            Err(VmError::Suspended(req)) => {
+                                let frame = self.capture_suspended_frame(
+                                    activations,
+                                    ResumeAction::RetryInstruction {
+                                        inst_pc,
+                                        dst: Some(dst),
+                                    },
+                                    suspend_count + 1,
+                                );
+                                return Ok(VmStepOutcome::Suspended {
+                                    frame,
+                                    request: *req,
+                                });
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        match self.call_vm_value(callee_val, &call_args) {
+                            Ok(val) => activations[top_idx].regs[dst] = val,
+                            Err(VmError::Suspended(req)) => {
+                                let frame = self.capture_suspended_frame(
+                                    activations,
+                                    ResumeAction::RetryInstruction {
+                                        inst_pc,
+                                        dst: Some(dst),
+                                    },
+                                    suspend_count + 1,
+                                );
+                                return Ok(VmStepOutcome::Suspended {
+                                    frame,
+                                    request: *req,
+                                });
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                bc_op::EVAL_EXPR_NODE => {
+                    let expr_id = ExprId(bc.wide_imm[imm16 as usize] as u32);
+                    match self.eval_expr_tier0(&body, expr_id) {
+                        Ok(EvalFlow::Value(v)) => activations[top_idx].regs[dst] = v,
+                        Ok(EvalFlow::Return(v)) => {
+                            let finished = activations.pop().expect("top activation");
+                            self.pop_frame();
+                            if let Some(caller) = activations.last_mut() {
+                                caller.regs[finished.return_dst] = v;
+                            } else {
+                                return Ok(VmStepOutcome::Completed(v));
+                            }
+                        }
+                        Ok(EvalFlow::Break(lbl)) => {
+                            if let Some(desc) = bc.find_enclosing_loop(inst_pc as u32, lbl) {
+                                activations[top_idx].pc = desc.exit_pc as usize;
+                            } else {
+                                return Err(VmError::InvalidControlFlow("break from bridged node"));
+                            }
+                        }
+                        Ok(EvalFlow::Continue(lbl)) => {
+                            if let Some(desc) = bc.find_enclosing_loop(inst_pc as u32, lbl) {
+                                activations[top_idx].pc = desc.header_pc as usize;
+                            } else {
+                                return Err(VmError::InvalidControlFlow(
+                                    "continue from bridged node",
+                                ));
+                            }
+                        }
+                        Err(VmError::Suspended(req)) => {
+                            let frame = self.capture_suspended_frame(
+                                activations,
+                                ResumeAction::RetryInstruction {
+                                    inst_pc,
+                                    dst: Some(dst),
+                                },
+                                suspend_count + 1,
+                            );
+                            return Ok(VmStepOutcome::Suspended {
+                                frame,
+                                request: *req,
+                            });
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                _ => {
+                    let res = self.exec_bc_data_inst(
+                        op,
+                        dst,
+                        a,
+                        b,
+                        imm16,
+                        &body,
+                        &bc.wide_imm,
+                        &bc.const_terms,
+                        &mut activations[top_idx].regs,
+                    );
+                    if let Err(err) = res {
+                        match err {
+                            VmError::Suspended(req) => {
+                                let frame = self.capture_suspended_frame(
+                                    activations,
+                                    ResumeAction::RetryInstruction {
+                                        inst_pc,
+                                        dst: Some(dst),
+                                    },
+                                    suspend_count + 1,
+                                );
+                                return Ok(VmStepOutcome::Suspended {
+                                    frame,
+                                    request: *req,
+                                });
+                            }
+                            other => return Err(other),
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // ========================================================================
@@ -3381,6 +4412,25 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     ) -> VmResult<EvalFlow> {
         let tid = self.host.tid();
         match op_id {
+            id if comptime_intrinsic::is_host_observe(id) => {
+                let mut arg_terms: SmallVec<[TermId; 4]> = SmallVec::with_capacity(inputs.len());
+                for inp in inputs.iter() {
+                    let v = match self.eval_expr_tier0(body, inp)? {
+                        EvalFlow::Value(v) => {
+                            self.freeze_to_term(v, FreezeMode::MaterializeClosed)?
+                        }
+                        flow => return Ok(flow),
+                    };
+                    arg_terms.push(v);
+                }
+                let req = self.decode_host_request(id, &arg_terms)?;
+                match self.host.observe_host_request(&req) {
+                    HostObserve::Ready(reply) => {
+                        Ok(EvalFlow::Value(self.apply_host_reply_to_val(reply)?))
+                    }
+                    HostObserve::Suspend(sreq) => Err(VmError::Suspended(Box::new(sreq))),
+                }
+            }
             comptime_intrinsic::LIST_PUSH => {
                 if inputs.len() != 2 {
                     return Err(VmError::InvalidOperation(
