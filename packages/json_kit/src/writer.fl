@@ -40,9 +40,7 @@ pub pure comptime fn str_needs_json_escape(s: str) -> bool {
     var i: u64 = 0;
     while i < len {
         let b = builtin.compiler.str_byte_comptime(s, i) match { v? => v, null => 0 };
-        if b < 32 or b == 34 or b == 92 {
-            return true;
-        }
+        return true while b < 32 or b == 34 or b == 92;
         i = i + 1;
     }
     false
@@ -94,37 +92,23 @@ pub pure comptime fn baked_key_word_count(total_len: u64) -> Integer {
 pure comptime fn baked_key_byte_at(wire_key: str, prefix_char: u8, pos: u64) -> u8 {
     let klen = builtin.compiler.str_byte_length_comptime(wire_key);
     if prefix_char != 0 {
-        if pos == 0 {
-            return prefix_char;
-        }
-        if pos == 1 {
-            return 34;
-        }
+        return prefix_char while pos == 0;
+        return 34 while pos == 1;
         let ki = pos - 2;
         if ki < klen {
             return builtin.compiler.str_byte_comptime(wire_key, ki) match { v? => v, null => 0 };
         }
-        if ki == klen {
-            return 34;
-        }
-        if ki == klen + 1 {
-            return 58;
-        }
+        return 34 while ki == klen;
+        return 58 while ki == klen + 1;
         0
     } else {
-        if pos == 0 {
-            return 34;
-        }
+        return 34 while pos == 0;
         let ki = pos - 1;
         if ki < klen {
             return builtin.compiler.str_byte_comptime(wire_key, ki) match { v? => v, null => 0 };
         }
-        if ki == klen {
-            return 34;
-        }
-        if ki == klen + 1 {
-            return 58;
-        }
+        return 34 while ki == klen;
+        return 58 while ki == klen + 1;
         0
     }
 }
@@ -183,9 +167,7 @@ pub pure comptime fn pack_baked_key_word(wire_key: str, prefix_char: u8, word_id
 
 pub pure comptime fn pack_baked_key_mask(total_len: u64, word_idx: Integer) -> u64 {
     let start = word_start_u64(word_idx);
-    if start >= total_len {
-        return 0;
-    }
+    return 0 while start >= total_len;
     let rem = total_len - start;
     if rem >= 8 {
         0xFFFFFFFFFFFFFFFFu64
@@ -213,9 +195,7 @@ pub pure comptime fn pack_baked_key_chunk_len(total_len: u64, word_idx: Integer)
         start = start + 8;
         w = w + 1;
     }
-    if start >= total_len {
-        return 0;
-    }
+    return 0 while start >= total_len;
     let rem = total_len - start;
     if rem >= 8 {
         8
@@ -369,19 +349,13 @@ pub unsafe fn find_json_escape_fast(src: usize, len: usize) -> usize {
     while pos.wrapping_add(8usize) <= swar_limit {
         let w = builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(pos));
         let m = swar_escape_mask(w);
-        if m != 0u64 {
-            return pos.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32));
-        }
+        return pos.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32)) while m != 0u64;
         pos = pos.wrapping_add(8usize);
     }
-    if len.wrapping_sub(pos) >= 64usize {
-        return pos.wrapping_add(simd.bytes.find_json_escape(src.wrapping_add(pos), len.wrapping_sub(pos)));
-    }
+    return pos.wrapping_add(simd.bytes.find_json_escape(src.wrapping_add(pos), len.wrapping_sub(pos))) while len.wrapping_sub(pos) >= 64usize;
     while pos < len {
         let b = builtin.mem.raw_read<u8>(src.wrapping_add(pos));
-        if b < 32u8 or b == 34u8 or b == 92u8 {
-            return pos;
-        }
+        return pos while b < 32u8 or b == 34u8 or b == 92u8;
         pos = pos.wrapping_add(1usize);
     }
     len
@@ -402,18 +376,12 @@ pub unsafe fn find_byte_fast(src: usize, len: usize, needle: u8) -> usize {
             ),
             0x8080808080808080u64,
         );
-        if m != 0u64 {
-            return pos.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32));
-        }
+        return pos.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32)) while m != 0u64;
         pos = pos.wrapping_add(8usize);
     }
-    if len.wrapping_sub(pos) >= 64usize {
-        return pos.wrapping_add(simd.bytes.find_byte(src.wrapping_add(pos), len.wrapping_sub(pos), needle));
-    }
+    return pos.wrapping_add(simd.bytes.find_byte(src.wrapping_add(pos), len.wrapping_sub(pos), needle)) while len.wrapping_sub(pos) >= 64usize;
     while pos < len {
-        if builtin.mem.raw_read<u8>(src.wrapping_add(pos)) == needle {
-            return pos;
-        }
+        return pos while builtin.mem.raw_read<u8>(src.wrapping_add(pos)) == needle;
         pos = pos.wrapping_add(1usize);
     }
     len
@@ -575,9 +543,7 @@ pub unsafe fn write_quoted_escaped_short_unchecked(dst: usize, src: usize, len: 
     Caller MUST ensure `dst` has at least `len * 6 + 66` writable bytes.
 -}
 pub unsafe fn write_quoted_escaped_unchecked(dst: usize, src: usize, len: usize) -> usize {
-    if len >= 64usize {
-        return write_quoted_escaped_simd_long(dst, src, len);
-    }
+    return write_quoted_escaped_simd_long(dst, src, len) while len >= 64usize;
     write_quoted_escaped_short_unchecked(dst, src, len)
 }
 
@@ -709,24 +675,12 @@ impl JsonRawSink {
     ^attrs.compilation.cold
     fn grow_slow(*self, additional: usize) -> u8 {
         let kind = self.alloc_kind.*;
-        if kind == 0u8 {
-            return grow_vec_with_alloc<DefaultAllocator>(self, additional);
-        }
-        if kind == 1u8 {
-            return grow_vec_with_alloc<ArenaAllocator<>>(self, additional);
-        }
-        if kind == 2u8 {
-            return grow_vec_with_alloc<FixedBufferAllocator>(self, additional);
-        }
-        if kind == 3u8 {
-            return grow_vec_with_alloc<MimAllocator>(self, additional);
-        }
-        if kind == 4u8 {
-            return grow_vec_with_alloc<PageAllocator>(self, additional);
-        }
-        if kind == 5u8 {
-            return grow_vec_with_alloc<ScratchAllocator>(self, additional);
-        }
+        return grow_vec_with_alloc<DefaultAllocator>(self, additional) while kind == 0u8;
+        return grow_vec_with_alloc<ArenaAllocator<>>(self, additional) while kind == 1u8;
+        return grow_vec_with_alloc<FixedBufferAllocator>(self, additional) while kind == 2u8;
+        return grow_vec_with_alloc<MimAllocator>(self, additional) while kind == 3u8;
+        return grow_vec_with_alloc<PageAllocator>(self, additional) while kind == 4u8;
+        return grow_vec_with_alloc<ScratchAllocator>(self, additional) while kind == 5u8;
         2u8
     }
 
@@ -744,9 +698,7 @@ impl JsonRawSink {
     ^attrs.compilation.inline_always
     pub fn try_ensure(*self, additional: usize) -> usize {
         let cur = self.cur.*;
-        if self.end.*.wrapping_sub(cur) >= additional {
-            return cur;
-        }
+        return cur while self.end.*.wrapping_sub(cur) >= additional;
         self.grow_and_get(additional)
     }
 
@@ -761,26 +713,20 @@ impl JsonRawSink {
         while pos < chunk {
             let rem = chunk.wrapping_sub(pos);
             let dst = self.try_ensure(rem.wrapping_add(66usize));
-            if dst == 0usize {
-                return false;
-            }
+            return false while dst == 0usize;
             let clean = simd.bytes.copy_json_clean_prefix(dst, src.wrapping_add(pos), rem);
             self.advance(clean);
             pos = pos.wrapping_add(clean);
             if pos < chunk {
                 let b = builtin.mem.raw_read<u8>(src.wrapping_add(pos));
                 let esc_dst = self.try_ensure(8usize);
-                if esc_dst == 0usize {
-                    return false;
-                }
+                return false while esc_dst == 0usize;
                 let esc_len = write_single_escape_raw(esc_dst, b);
                 self.advance(esc_len);
                 pos = pos.wrapping_add(1usize);
             }
         }
-        if len > 4096usize {
-            return self.try_write_escaped_long_body(src.wrapping_add(4096usize), len.wrapping_sub(4096usize));
-        }
+        return self.try_write_escaped_long_body(src.wrapping_add(4096usize), len.wrapping_sub(4096usize)) while len > 4096usize;
         true
     }
 
@@ -789,26 +735,18 @@ impl JsonRawSink {
         if len <= 1024usize {
             let need = len.wrapping_mul(6usize).wrapping_add(66usize);
             let dst = self.try_ensure(need);
-            if dst == 0usize {
-                return false;
-            }
+            return false while dst == 0usize;
             let written = write_quoted_escaped_simd_long(dst, src, len);
             self.cur.* = dst.wrapping_add(written);
             return true;
         }
         let dst0 = self.try_ensure(len.wrapping_add(66usize));
-        if dst0 == 0usize {
-            return false;
-        }
+        return false while dst0 == 0usize;
         builtin.mem.raw_write<u8>(dst0, 34u8);
         self.advance(1usize);
-        if not self.try_write_escaped_long_body(src, len) {
-            return false;
-        }
+        return false while not self.try_write_escaped_long_body(src, len);
         let end_dst = self.try_ensure(1usize);
-        if end_dst == 0usize {
-            return false;
-        }
+        return false while end_dst == 0usize;
         builtin.mem.raw_write<u8>(end_dst, 34u8);
         self.advance(1usize);
         true
@@ -866,16 +804,12 @@ impl JsonRawSink {
             } else {
                 self.grow_and_get(2usize)
             };
-            if dst == 0usize {
-                return false;
-            }
+            return false while dst == 0usize;
             builtin.mem.raw_write_unaligned<u16>(dst, 0x2222u16);
             self.cur.* = dst.wrapping_add(2usize);
             return true;
         }
-        if len >= 64usize {
-            return self.try_write_escaped_long(src, len);
-        }
+        return self.try_write_escaped_long(src, len) while len >= 64usize;
         inline if simd.x86.has_avx512bw() {
             let cur = self.cur.*;
             let spare = self.end.*.wrapping_sub(cur);
@@ -915,9 +849,7 @@ impl JsonRawSink {
         } else {
             self.grow_and_get(need)
         };
-        if dst == 0usize {
-            return false;
-        }
+        return false while dst == 0usize;
         let written = write_quoted_escaped_short_unchecked(dst, src, len);
         self.cur.* = dst.wrapping_add(written);
         true
@@ -931,18 +863,14 @@ impl ByteWriter for JsonRawSink {
         let err = self.last_err.*;
         if err != 0u8 {
             self.last_err.* = 0u8;
-            if err == 1u8 {
-                return error AllocErr.OutOfMemory;
-            }
+            return error AllocErr.OutOfMemory while err == 1u8;
             return error AllocErr.InvalidLayout;
         }
         let dst = self.try_ensure(1usize);
         if dst == 0usize {
             let rc = self.last_err.*;
             self.last_err.* = 0u8;
-            if rc == 1u8 {
-                return error AllocErr.OutOfMemory;
-            }
+            return error AllocErr.OutOfMemory while rc == 1u8;
             return error AllocErr.InvalidLayout;
         }
         unsafe {
@@ -952,16 +880,12 @@ impl ByteWriter for JsonRawSink {
     }
 
     unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !AllocErr void {
-        if len == 0usize {
-            return;
-        }
+        return while len == 0usize;
         let dst = self.try_ensure(len);
         if dst == 0usize {
             let rc = self.last_err.*;
             self.last_err.* = 0u8;
-            if rc == 1u8 {
-                return error AllocErr.OutOfMemory;
-            }
+            return error AllocErr.OutOfMemory while rc == 1u8;
             return error AllocErr.InvalidLayout;
         }
         builtin.mem.copy_bytes_nonoverlapping(dst, src, len);
@@ -970,16 +894,12 @@ impl ByteWriter for JsonRawSink {
 
     fn write_str(*self, text: str) -> !AllocErr void {
         let len = text.len();
-        if len == 0usize {
-            return;
-        }
+        return while len == 0usize;
         let dst = self.try_ensure(len);
         if dst == 0usize {
             let rc = self.last_err.*;
             self.last_err.* = 0u8;
-            if rc == 1u8 {
-                return error AllocErr.OutOfMemory;
-            }
+            return error AllocErr.OutOfMemory while rc == 1u8;
             return error AllocErr.InvalidLayout;
         }
         unsafe {
@@ -1010,9 +930,7 @@ where
     inline if Type.predicates.eq(W, JsonRawSink) {
         let s = unsafe { builtin.mem.ptr_cast<W, JsonRawSink>(out) };
         let dst = s.grow_and_get(additional);
-        if dst == 0usize {
-            return sink_report_oom(out);
-        }
+        return sink_report_oom(out) while dst == 0usize;
         return dst;
     } else {
         return 0usize;
@@ -1027,9 +945,7 @@ where
     inline if Type.predicates.eq(W, JsonRawSink) {
         let s = unsafe { builtin.mem.ptr_cast<W, JsonRawSink>(out) };
         let cur = s.cur.*;
-        if s.end.*.wrapping_sub(cur) >= additional {
-            return cur;
-        }
+        return cur while s.end.*.wrapping_sub(cur) >= additional;
         return sink_grow_and_check(out, additional);
     } else {
         return 0usize;
@@ -1211,9 +1127,7 @@ where
 {
     inline if Type.predicates.eq(W, JsonRawSink) {
         let s = builtin.mem.ptr_cast<W, JsonRawSink>(out);
-        if not s.try_write_escaped_fast(src, len) {
-            return out.write_byte(0u8);
-        }
+        return out.write_byte(0u8) while not s.try_write_escaped_fast(src, len);
     } else {
         out.write_byte(34u8)!;
         var pos: usize = 0usize;

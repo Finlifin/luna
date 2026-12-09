@@ -376,9 +376,7 @@ impl JsonEncode for f32 {
         W :- ByteWriter,
     {
         let v = self.*.as(f64);
-        if not builtin.math.isfinite(v) {
-            return error SerializeErr.InvalidValue;
-        }
+        return error SerializeErr.InvalidValue while not builtin.math.isfinite(v);
         sink_write_f64(out, v)!;
     }
 
@@ -394,9 +392,7 @@ impl JsonEncode for f64 {
     where
         W :- ByteWriter,
     {
-        if not builtin.math.isfinite(self.*) {
-            return error SerializeErr.InvalidValue;
-        }
+        return error SerializeErr.InvalidValue while not builtin.math.isfinite(self.*);
         sink_write_f64(out, self.*)!;
     }
 
@@ -575,9 +571,7 @@ where
         else => return false,
     };
     let dst0 = sink_ensure_spare(out, len.wrapping_mul(max_per_elem).wrapping_add(4usize))!;
-    if dst0 == 0usize {
-        return false;
-    }
+    return false while dst0 == 0usize;
     unsafe {
         var p = dst0;
         builtin.mem.raw_write<u8>(p, 91u8);
@@ -595,9 +589,7 @@ where
                 Type.predicates.eq(T, u32) => { p = p.wrapping_add(write_u32_raw(p, builtin.mem.raw_read<u32>(base.wrapping_add(i.wrapping_shl(2u32))))); },
                 Type.predicates.eq(T, f64) => {
                     let n = write_f64_finite_raw(p, builtin.mem.raw_read<f64>(base.wrapping_add(i.wrapping_shl(3u32))));
-                    if n == 0usize {
-                        return error SerializeErr.InvalidValue;
-                    }
+                    return error SerializeErr.InvalidValue while n == 0usize;
                     p = p.wrapping_add(n);
                 },
                 else => {},
@@ -613,12 +605,8 @@ where
 
 pure fn elem_stride_for() -> usize where T {
     let size = Type.size_of(T);
-    if size == 0usize {
-        return 0usize;
-    }
-    if size == 1usize {
-        return 1usize;
-    }
+    return 0usize while size == 0usize;
+    return 1usize while size == 1usize;
     let align = Type.align_of(T);
     let mask = align.wrapping_sub(1usize);
     let inv = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
@@ -643,9 +631,7 @@ where
             return;
         }
         let fast_done = encode_vec_numeric_fast<T, W>(self.as_addr(), len, out)!;
-        if fast_done {
-            return;
-        }
+        return while fast_done;
         let stride = elem_stride_for<T>();
         if sink_is_raw<W>() and len >= 4usize and len <= 16777216usize {
             let est_per = if stride <= 16usize {
@@ -871,9 +857,7 @@ impl JsonDecode for char {
             pair? => pair,
             null => return error DeserializeErr.TypeMismatch,
         };
-        if next_pos != text.byte_length() {
-            return error DeserializeErr.TypeMismatch;
-        }
+        return error DeserializeErr.TypeMismatch while next_pos != text.byte_length();
         ch
     }
 
@@ -898,9 +882,7 @@ where
     }
     let start = p.wrapping_add(1usize);
     let m64 = unsafe { simd.bytes.find_json_escape_mask_64(start) };
-    if m64 == 0u64 {
-        return 0usize;
-    }
+    return 0usize while m64 == 0u64;
     let len: usize = inline if simd.x86.has_bmi1() {
         unsafe { simd.x86.tzcnt64(m64)'bitvec[0..32].as(u32).as(usize) }
     } else {
@@ -962,9 +944,7 @@ where
     }
     let start = p.wrapping_add(1usize);
     let m64 = unsafe { simd.bytes.find_json_escape_mask_64(start) };
-    if m64 == 0u64 {
-        return 0usize;
-    }
+    return 0usize while m64 == 0u64;
     let tz: usize = inline if simd.x86.has_bmi1() {
         unsafe { simd.x86.tzcnt64(m64)'bitvec[0..32].as(u32).as(usize) }
     } else {
@@ -1008,9 +988,7 @@ where
         if reader.batch_dst() != 0usize {
             reader.clear_batch();
         }
-        if reader.try_consume_null() {
-            return null;
-        }
+        return null while reader.try_consume_null();
         let val = T.decode_json_raw(reader, depth, max_depth)!;
         let opt: ?T = val;
         opt
@@ -1074,9 +1052,7 @@ where
                 p = p.wrapping_add(1usize);
                 if p < e {
                     let nb = unsafe { builtin.mem.raw_read<u8>(p) };
-                    if nb > 32u8 and nb != 93u8 {
-                        continue;
-                    }
+                    continue while nb > 32u8 and nb != 93u8;
                 }
                 reader.set_position(p);
                 reader.skip_ws();
@@ -1108,9 +1084,7 @@ where
         reader.set_position(p);
         reader.skip_ws();
         p = reader.position();
-        if p >= e {
-            return error DeserializeErr.UnexpectedEof;
-        }
+        return error DeserializeErr.UnexpectedEof while p >= e;
         let sep = unsafe { builtin.mem.raw_read<u8>(p) };
         if sep == 93u8 {
             reader.set_position(p.wrapping_add(1usize));
@@ -1202,9 +1176,7 @@ where
                 p = p.wrapping_add(1usize);
                 if p < e {
                     let nb = unsafe { builtin.mem.raw_read<u8>(p) };
-                    if nb > 32u8 and nb != 93u8 {
-                        continue;
-                    }
+                    continue while nb > 32u8 and nb != 93u8;
                 }
                 reader.set_position(p);
                 reader.skip_ws();
@@ -1302,9 +1274,7 @@ where
                 }
             }
             p = unsafe { skip_ws_ptr(p, e) };
-            if p >= e {
-                return error DeserializeErr.UnexpectedEof;
-            }
+            return error DeserializeErr.UnexpectedEof while p >= e;
             let sep = unsafe { builtin.mem.raw_read<u8>(p) };
             if sep == 93u8 {
                 reader.set_position(p.wrapping_add(1usize));
@@ -1316,9 +1286,7 @@ where
                 }
                 return exact;
             }
-            if sep != 44u8 {
-                return error DeserializeErr.SyntaxError;
-            }
+            return error DeserializeErr.SyntaxError while sep != 44u8;
             p = unsafe { skip_ws_ptr(p.wrapping_add(1usize), e) };
             if p >= e or unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
                 return error DeserializeErr.SyntaxError;
@@ -1550,9 +1518,7 @@ where
         var m_delim: u64 = 0u64;
         var m_minus: u64 = 0u64;
         let scan = unsafe { simd.bytes.scan_int_array_64(base, m_delim.ref, m_minus.ref) };
-        if scan == 0u64 {
-            return 0usize;
-        }
+        return 0usize while scan == 0u64;
         if scan == 0x8000000000000000u64 {
             unsafe { builtin.mem.raw_write<Vec<i64, .A = A, .allocator = alloc>>(out_addr, Vec<i64, .A = A, .allocator = alloc>.new()); }
             return base.wrapping_add(1usize);
@@ -1590,9 +1556,7 @@ where
     let stack_addr = unsafe { builtin.mem.ptr_addr<Array<i64, 16>>(stack_buf.ref.as_mut_ptr()) };
     var count: usize = 0usize;
     while count < 16usize {
-        if e.wrapping_sub(p) < 8usize {
-            return 0usize;
-        }
+        return 0usize while e.wrapping_sub(p) < 8usize;
         let w0 = unsafe { builtin.mem.raw_read_unaligned<u64>(p) };
         let neg = builtin.math.bit_and(w0, 0xFFu64) == 45u64;
         let w = if neg { w0.wrapping_shr(8u32) } else { w0 };
@@ -1606,14 +1570,10 @@ where
         );
         let tz = non0.trailing_zeros();
         let nd0 = tz.wrapping_shr(3u32);
-        if nd0 == 0u32 or nd0 > 6u32 or (builtin.math.bit_and(w, 0xFFu64) == 48u64 and nd0 > 1u32) {
-            return 0usize;
-        }
+        return 0usize while nd0 == 0u32 or nd0 > 6u32 or (builtin.math.bit_and(w, 0xFFu64) == 48u64 and nd0 > 1u32);
         let shift_bits = builtin.math.bit_and(tz, 56u32);
         let sep = builtin.math.bit_and(w.wrapping_shr(shift_bits), 0xFFu64);
-        if sep != 44u64 and sep != 93u64 {
-            return 0usize;
-        }
+        return 0usize while sep != 44u64 and sep != 93u64;
         let acc: u64 = if nd0 <= 4u32 {
             let a32 = sub0'bitvec[0..32].as(u32).wrapping_shl(32u32.wrapping_sub(shift_bits));
             let u0 = builtin.math.bit_and(a32.wrapping_mul(2561u32).wrapping_shr(8u32), 0x00FF00FFu32);
@@ -1668,9 +1628,7 @@ where
         var m_delim: u64 = 0u64;
         var m_minus: u64 = 0u64;
         let scan = unsafe { simd.bytes.scan_int_array_64(base, m_delim.ref, m_minus.ref) };
-        if scan == 0u64 or m_minus != 0u64 {
-            return 0usize;
-        }
+        return 0usize while scan == 0u64 or m_minus != 0u64;
         if scan == 0x8000000000000000u64 {
             unsafe { builtin.mem.raw_write<Vec<u64, .A = A, .allocator = alloc>>(out_addr, Vec<u64, .A = A, .allocator = alloc>.new()); }
             return base.wrapping_add(1usize);
@@ -1712,9 +1670,7 @@ where
         return 0usize;
     }
     var p = p0.wrapping_add(1usize);
-    if p >= e {
-        return 0usize;
-    }
+    return 0usize while p >= e;
     if unsafe { builtin.mem.raw_read<u8>(p) } == 93u8 {
         unsafe { builtin.mem.raw_write<Vec<f64, .A = A, .allocator = alloc>>(out_addr, Vec<f64, .A = A, .allocator = alloc>.new()); }
         return p.wrapping_add(1usize);
@@ -1725,9 +1681,7 @@ where
         ok! => ok,
         error _ => return 0usize,
     };
-    if p1 >= e {
-        return 0usize;
-    }
+    return 0usize while p1 >= e;
     let sep0 = unsafe { builtin.mem.raw_read<u8>(p1) };
     if sep0 == 44u8 {
         let q1 = p1.wrapping_add(1usize);
@@ -1889,9 +1843,7 @@ where
         let e = reader.end_addr();
         let p0 = unsafe { skip_ws_ptr(reader.position(), e) };
         reader.set_position(p0);
-        if p0 >= e {
-            return error DeserializeErr.UnexpectedEof;
-        }
+        return error DeserializeErr.UnexpectedEof while p0 >= e;
         if unsafe { builtin.mem.raw_read<u8>(p0) } == 93u8 {
             reader.set_position(p0.wrapping_add(1usize));
             return Vec<T, .A = A, .allocator = alloc>.new();

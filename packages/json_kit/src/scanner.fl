@@ -165,9 +165,7 @@ fn structural_kind_from_cls(cls: u8) -> JsonTokenKind {
 }
 
 unsafe fn parse_hex4_scanner(p: usize, end: usize) -> !JsonErr u32 {
-    if end.wrapping_sub(p) < 4usize {
-        return error JsonErr.InvalidEscape;
-    }
+    return error JsonErr.InvalidEscape while end.wrapping_sub(p) < 4usize;
     let d0 = decode_hex4_digit(builtin.mem.raw_read<u8>(p)) match {
         v? => v,
         null => return error JsonErr.InvalidEscape,
@@ -201,9 +199,7 @@ unsafe fn validate_unicode_escape_scanner(u_pos: usize, end: usize) -> !JsonErr 
             return error JsonErr.InvalidSurrogate;
         }
         let u2 = parse_hex4_scanner(next.wrapping_add(2usize), end)!;
-        if u2 < 0xDC00u32 or u2 > 0xDFFFu32 {
-            return error JsonErr.InvalidSurrogate;
-        }
+        return error JsonErr.InvalidSurrogate while u2 < 0xDC00u32 or u2 > 0xDFFFu32;
         next = next.wrapping_add(6usize);
     } else if u1 >= 0xDC00u32 and u1 <= 0xDFFFu32 {
         return error JsonErr.InvalidSurrogate;
@@ -221,17 +217,11 @@ unsafe fn scan_string_end_simd(base: usize, start: usize, len: usize) -> !JsonEr
             if m != 0u64 {
                 cur = cur.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32));
                 let b = builtin.mem.raw_read<u8>(cur);
-                if b == 34u8 {
-                    return cur.wrapping_sub(base);
-                }
-                if b < 32u8 {
-                    return error JsonErr.ControlCharInString;
-                }
+                return cur.wrapping_sub(base) while b == 34u8;
+                return error JsonErr.ControlCharInString while b < 32u8;
                 -- Inline escape validation (`b == '\\'`)
                 cur = cur.wrapping_add(1usize);
-                if cur >= end {
-                    return error JsonErr.UnexpectedEof;
-                }
+                return error JsonErr.UnexpectedEof while cur >= end;
                 let esc = builtin.mem.raw_read<u8>(cur);
                 if esc == 34u8
                     or esc == 92u8
@@ -255,17 +245,11 @@ unsafe fn scan_string_end_simd(base: usize, start: usize, len: usize) -> !JsonEr
         }
         while cur < end {
             let b = builtin.mem.raw_read<u8>(cur);
-            if b == 34u8 {
-                return cur.wrapping_sub(base);
-            }
-            if b < 32u8 {
-                return error JsonErr.ControlCharInString;
-            }
+            return cur.wrapping_sub(base) while b == 34u8;
+            return error JsonErr.ControlCharInString while b < 32u8;
             if b == 92u8 {
                 cur = cur.wrapping_add(1usize);
-                if cur >= end {
-                    return error JsonErr.UnexpectedEof;
-                }
+                return error JsonErr.UnexpectedEof while cur >= end;
                 let esc = builtin.mem.raw_read<u8>(cur);
                 if esc == 34u8
                     or esc == 92u8
@@ -298,15 +282,11 @@ unsafe fn scan_number_end_raw(base: usize, start: usize, len: usize) -> !JsonErr
     if cur < end and builtin.mem.raw_read<u8>(cur) == 45u8 {
         cur = cur.wrapping_add(1usize);
     }
-    if cur >= end {
-        return error JsonErr.InvalidNumber;
-    }
+    return error JsonErr.InvalidNumber while cur >= end;
     let first = builtin.mem.raw_read<u8>(cur);
     if first == 48u8 {
         cur = cur.wrapping_add(1usize);
-        if cur < end and builtin.mem.raw_read<u8>(cur).wrapping_sub(48u8) <= 9u8 {
-            return error JsonErr.InvalidNumber;
-        }
+        return error JsonErr.InvalidNumber while cur < end and builtin.mem.raw_read<u8>(cur).wrapping_sub(48u8) <= 9u8;
     } else if first.wrapping_sub(49u8) <= 8u8 {
         cur = cur.wrapping_add(1usize);
         while cur < end and builtin.mem.raw_read<u8>(cur).wrapping_sub(48u8) <= 9u8 {
@@ -318,9 +298,7 @@ unsafe fn scan_number_end_raw(base: usize, start: usize, len: usize) -> !JsonErr
 
     if cur < end and builtin.mem.raw_read<u8>(cur) == 46u8 {
         cur = cur.wrapping_add(1usize);
-        if cur >= end or builtin.mem.raw_read<u8>(cur).wrapping_sub(48u8) > 9u8 {
-            return error JsonErr.InvalidNumber;
-        }
+        return error JsonErr.InvalidNumber while cur >= end or builtin.mem.raw_read<u8>(cur).wrapping_sub(48u8) > 9u8;
         cur = cur.wrapping_add(1usize);
         while cur < end and builtin.mem.raw_read<u8>(cur).wrapping_sub(48u8) <= 9u8 {
             cur = cur.wrapping_add(1usize);
@@ -337,9 +315,7 @@ unsafe fn scan_number_end_raw(base: usize, start: usize, len: usize) -> !JsonErr
                     cur = cur.wrapping_add(1usize);
                 }
             }
-            if cur >= end or builtin.mem.raw_read<u8>(cur).wrapping_sub(48u8) > 9u8 {
-                return error JsonErr.InvalidNumber;
-            }
+            return error JsonErr.InvalidNumber while cur >= end or builtin.mem.raw_read<u8>(cur).wrapping_sub(48u8) > 9u8;
             cur = cur.wrapping_add(1usize);
             while cur < end and builtin.mem.raw_read<u8>(cur).wrapping_sub(48u8) <= 9u8 {
                 cur = cur.wrapping_add(1usize);
@@ -424,9 +400,7 @@ impl JsonScanner {
         let lim = if len.wrapping_sub(cur) > 16usize { cur.wrapping_add(16usize) } else { len };
         while cur < lim {
             let b = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(cur)) };
-            if b > 32u8 or (b != 32u8 and b != 10u8 and b != 13u8 and b != 9u8) {
-                return cur;
-            }
+            return cur while b > 32u8 or (b != 32u8 and b != 10u8 and b != 13u8 and b != 9u8);
             cur = cur.wrapping_add(1usize);
         }
         if cur < len {
@@ -441,9 +415,7 @@ impl JsonScanner {
         if p < len {
             let base = self.base_addr.*;
             let b = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(p)) };
-            if b > 32u8 {
-                return;
-            }
+            return while b > 32u8;
             if b == 32u8 or b == 10u8 or b == 13u8 or b == 9u8 {
                 self.pos.* = self.skip_ws_slow(base, p, len);
             }
@@ -452,9 +424,7 @@ impl JsonScanner {
 
     pub fn peek_byte(*self) -> ?u8 {
         let p = self.pos.*;
-        if p >= self.len.* {
-            return null;
-        }
+        return null while p >= self.len.*;
         unsafe { builtin.mem.raw_read<u8>(self.base_addr.*.wrapping_add(p)) }
     }
 
@@ -462,9 +432,7 @@ impl JsonScanner {
         let base = self.base_addr.*;
         let len = self.len.*;
         var p = self.pos.*;
-        if p >= len {
-            return JsonTokenSpan.new(JsonTokenKind.eof, p.as(u64), 0u64);
-        }
+        return JsonTokenSpan.new(JsonTokenKind.eof, p.as(u64), 0u64) while p >= len;
         var b = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(p)) };
         -- Fast zero-LUT-latency checks for the 3 hottest JSON tokens (72% of tokens!)
         if b == 34u8 {
@@ -602,14 +570,10 @@ impl JsonScanner {
             .number_raw => {},
             .string_raw => {},
             .lbracket => {
-                if depth >= max_depth {
-                    return error JsonErr.DepthLimitExceeded;
-                }
+                return error JsonErr.DepthLimitExceeded while depth >= max_depth;
                 let next_depth = depth.wrapping_add(1usize);
                 let sp = self.next_token_span()!;
-                if sp.kind() matches JsonTokenKind.rbracket {
-                    return;
-                }
+                return while sp.kind() matches JsonTokenKind.rbracket;
                 self.skip_value_from_span(sp, next_depth, max_depth)!;
                 while true {
                     let sep = self.next_token_span()!;
@@ -630,14 +594,10 @@ impl JsonScanner {
                 }
             },
             .lbrace => {
-                if depth >= max_depth {
-                    return error JsonErr.DepthLimitExceeded;
-                }
+                return error JsonErr.DepthLimitExceeded while depth >= max_depth;
                 let next_depth = depth.wrapping_add(1usize);
                 let sp = self.next_token_span()!;
-                if sp.kind() matches JsonTokenKind.rbrace {
-                    return;
-                }
+                return while sp.kind() matches JsonTokenKind.rbrace;
                 var key_sp = sp;
                 while true {
                     key_sp.kind() match {
@@ -688,8 +648,6 @@ pub fn scan_json_stream(input: str) -> #on_json_token !JsonErr void {
         let span = scanner.ref.next_token_span()!;
         let done = span.kind() matches JsonTokenKind.eof;
         on_json_token(span)#;
-        if done {
-            break;
-        }
+        break while done;
     }
 }

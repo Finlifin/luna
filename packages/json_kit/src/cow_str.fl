@@ -33,16 +33,12 @@ where
 {
     fn drop(*self) {
         let cap = self.raw_cap.*;
-        if cap == 0usize {
-            return;
-        }
+        return while cap == 0usize;
         let addr = self.raw_addr.*;
         self.raw_cap.* = 0usize;
         self.raw_len.* = 0usize;
         self.raw_addr.* = 0usize;
-        if addr == 0usize {
-            return;
-        }
+        return while addr == 0usize;
         Layout.array<u8>(cap.as(u64)) match {
             layout? => unsafe {
                 alloc.deallocate(RawBlock.from_raw_parts(addr, layout));
@@ -114,29 +110,21 @@ where
 
     pub fn as_str(*self) -> &self.buffer() str {
         let len = self.raw_len.*;
-        if len == 0usize {
-            return "";
-        }
+        return "" while len == 0usize;
         let addr = self.raw_addr.*;
         unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr<u8>(addr), addr, len) }
     }
 
     pub fn equals_str(*self, other: str) -> bool {
         let len = self.raw_len.*;
-        if len != other.len() {
-            return false;
-        }
-        if len == 0usize {
-            return true;
-        }
+        return false while len != other.len();
+        return true while len == 0usize;
         unsafe { builtin.mem.compare_bytes(self.raw_addr.*, str_raw_addr(other), len) == 0i32 }
     }
 
     fn to_owned_string_alloc(*self) -> !AllocErr String<.A = A, .allocator = alloc> {
         let len = self.raw_len.*;
-        if len == 0usize {
-            return String<.A = A, .allocator = alloc>.new();
-        }
+        return String<.A = A, .allocator = alloc>.new() while len == 0usize;
         var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(len)!;
         unsafe {
             builtin.mem.copy_bytes_nonoverlapping(buf.ref.as_addr(), self.raw_addr.*, len);
@@ -165,12 +153,8 @@ where
 {
     fn eq(*self, other: *Self) -> bool {
         let len = self.raw_len.*;
-        if len != other.raw_len.* {
-            return false;
-        }
-        if len == 0usize {
-            return true;
-        }
+        return false while len != other.raw_len.*;
+        return true while len == 0usize;
         unsafe { builtin.mem.compare_bytes(self.raw_addr.*, other.raw_addr.*, len) == 0i32 }
     }
 }

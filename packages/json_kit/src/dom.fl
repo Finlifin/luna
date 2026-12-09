@@ -306,9 +306,7 @@ fn rfc6901_segment_matches(segment: str, key: str) -> !JsonErr bool {
         let b = segment.byte(si) match { v? => v, null => break };
         var decoded: u8 = b;
         if b == 126u8 {
-            if seg_len.wrapping_sub(si) < 2u64 {
-                return error JsonErr.InvalidPointer;
-            }
+            return error JsonErr.InvalidPointer while seg_len.wrapping_sub(si) < 2u64;
             let esc = segment.byte(si.wrapping_add(1u64)) match {
                 v? => v,
                 null => return error JsonErr.InvalidPointer,
@@ -343,23 +341,17 @@ fn rfc6901_segment_matches(segment: str, key: str) -> !JsonErr bool {
 
 fn parse_rfc6901_array_index(segment: str) -> ?usize {
     let len = segment.byte_length();
-    if len == 0u64 {
-        return null;
-    }
+    return null while len == 0u64;
     let first = segment.byte(0u64) match { v? => v, null => return null };
     if first == 48u8 {
         return if len == 1u64 { 0usize } else { null };
     }
-    if first < 49u8 or first > 57u8 {
-        return null;
-    }
+    return null while first < 49u8 or first > 57u8;
     var acc: usize = 0usize;
     var i: u64 = 0u64;
     while i < len {
         let b = segment.byte(i) match { v? => v, null => return null };
-        if b < 48u8 or b > 57u8 {
-            return null;
-        }
+        return null while b < 48u8 or b > 57u8;
         let digit = (b - 48u8).as(usize);
         let mul = acc.checked_mul(10usize) match { v? => v, null => return null };
         acc = mul.checked_add(digit) match { v? => v, null => return null };
@@ -457,9 +449,7 @@ unsafe fn emit_grow_ctx(ctx: *EmitCtx, p_in: usize, need: usize) -> usize {
 unsafe fn emit_grow_sink(sink: *JsonRawSink, p_ref: *usize, p_end_ref: *usize, need: usize) -> bool {
     sink.cur.* = p_ref.*;
     let grown = sink.grow_and_get(need);
-    if grown == 0usize {
-        return false;
-    }
+    return false while grown == 0usize;
     p_ref.* = grown;
     p_end_ref.* = sink.end.*;
     true
@@ -517,9 +507,7 @@ unsafe fn emit_str_slow_raw(
 ) -> bool {
     let need = len.wrapping_mul(6usize).wrapping_add(160usize);
     if p_end_ref.*.wrapping_sub(p_ref.*) < need {
-        if not emit_grow_sink(sink, p_ref, p_end_ref, need) {
-            return false;
-        }
+        return false while not emit_grow_sink(sink, p_ref, p_end_ref, need);
     }
     var dp = p_ref.*;
     builtin.mem.raw_write<u8>(dp, 34u8);
@@ -717,12 +705,8 @@ unsafe fn emit_root_leaf_raw(
     if tag == TAG_STRING {
         let s_start = node.payload.as(usize);
         let s_len = builtin.math.bit_and(node.aux, STR_LEN_MASK).as(usize);
-        if s_start > ctx.slab_len.* or s_len > ctx.slab_len.*.wrapping_sub(s_start) {
-            return EMIT_INVALID;
-        }
-        if not emit_str_slow_raw(sink, p_ref, p_end_ref, ctx.slab_base.*.wrapping_add(s_start), s_len, ctx.slab_end.*, false) {
-            return EMIT_OOM;
-        }
+        return EMIT_INVALID while s_start > ctx.slab_len.* or s_len > ctx.slab_len.*.wrapping_sub(s_start);
+        return EMIT_OOM while not emit_str_slow_raw(sink, p_ref, p_end_ref, ctx.slab_base.*.wrapping_add(s_start), s_len, ctx.slab_end.*, false);
         return EMIT_OK;
     }
     if p_end_ref.*.wrapping_sub(p_ref.*) < 8usize {
@@ -1679,9 +1663,7 @@ unsafe fn emit_compact_raw_dispatch(
         emit_array_rec(ctx, p, root.payload.as(usize), root.aux.as(usize))
     };
     sink.end.* = ctx.p_end.*;
-    if out_p == 0usize {
-        return ctx.err.*;
-    }
+    return ctx.err.* while out_p == 0usize;
     p_ref.* = out_p;
     EMIT_OK
 }
@@ -1794,12 +1776,8 @@ where
         let total = self.string_slab.len();
         let start = span.start();
         let len = span.len();
-        if start > total or len > total.wrapping_sub(start) {
-            return null;
-        }
-        if len == 0usize {
-            return "";
-        }
+        return null while start > total or len > total.wrapping_sub(start);
+        return "" while len == 0usize;
         let addr = self.string_slab.as_bytes_addr().wrapping_add(start);
         unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr<u8>(addr), addr, len) }
     }
@@ -1847,18 +1825,12 @@ where
             found? => found,
             null => return null,
         };
-        if cn.tag != TAG_STRING {
-            return null;
-        }
+        return null while cn.tag != TAG_STRING;
         let total = self.string_slab.len();
         let start = cn.payload.as(usize);
         let len = builtin.math.bit_and(cn.aux, STR_LEN_MASK).as(usize);
-        if start > total or len > total.wrapping_sub(start) {
-            return null;
-        }
-        if len == 0usize {
-            return "";
-        }
+        return null while start > total or len > total.wrapping_sub(start);
+        return "" while len == 0usize;
         let addr = self.string_slab.as_bytes_addr().wrapping_add(start);
         unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr<u8>(addr), addr, len) }
     }
@@ -1875,9 +1847,7 @@ where
             found? => found,
             null => return null,
         };
-        if not is_tag_array(cn.tag) or index >= cn.aux.as(usize) {
-            return null;
-        }
+        return null while not is_tag_array(cn.tag) or index >= cn.aux.as(usize);
         self.array_items.get(cn.payload.as(usize).wrapping_add(index)) match {
             v? => JsonNodeId.new(v.as(usize)),
             null => null,
@@ -1896,9 +1866,7 @@ where
             found? => found,
             null => return null,
         };
-        if not is_tag_object(cn.tag) or index >= cn.aux.as(usize) {
-            return null;
-        }
+        return null while not is_tag_object(cn.tag) or index >= cn.aux.as(usize);
         self.object_entries.get(cn.payload.as(usize).wrapping_add(index)) match {
             e? => e.to_json_entry(),
             null => null,
@@ -1910,9 +1878,7 @@ where
             found? => found,
             null => return null,
         };
-        if not is_tag_object(cn.tag) {
-            return null;
-        }
+        return null while not is_tag_object(cn.tag);
         let start = cn.payload.as(usize);
         let count = cn.aux.as(usize);
         -- Reverse search so the last occurrence wins for duplicate keys.
@@ -1927,9 +1893,7 @@ where
                 s? => s,
                 null => continue,
             };
-            if entry_key == key {
-                return JsonNodeId.new(entry.value_idx.as(usize));
-            }
+            return JsonNodeId.new(entry.value_idx.as(usize)) while entry_key == key;
         }
         null
     }
@@ -1940,13 +1904,9 @@ where
     -}
     pub fn pointer(*self, ptr: str) -> !JsonErr ?JsonNodeId {
         let total = ptr.byte_length();
-        if total == 0u64 {
-            return self.root.*;
-        }
+        return self.root.* while total == 0u64;
         let first = ptr.byte(0u64) match { v? => v, null => return error JsonErr.InvalidPointer };
-        if first != 47u8 {
-            return error JsonErr.InvalidPointer;
-        }
+        return error JsonErr.InvalidPointer while first != 47u8;
 
         var current = self.root.*;
         var pos: u64 = 1u64;
@@ -1956,9 +1916,7 @@ where
             var end = pos;
             while end < total {
                 let b = ptr.byte(end) match { v? => v, null => break };
-                if b == 47u8 {
-                    break;
-                }
+                break while b == 47u8;
                 end = end.wrapping_add(1u64);
             }
             let seg = ptr.slice(pos, end) match {
@@ -2023,9 +1981,7 @@ where
                 }
             }
 
-            if end >= total {
-                break;
-            }
+            break while end >= total;
             pos = end.wrapping_add(1u64);
         }
 
@@ -2043,9 +1999,7 @@ where
     where
         W :- ByteWriter,
     {
-        if depth > 256usize {
-            return error SerializeErr.DepthLimitExceeded;
-        }
+        return error SerializeErr.DepthLimitExceeded while depth > 256usize;
         let cn = self.nodes.get(id.index()) match {
             n? => n,
             null => return error SerializeErr.InvalidValue,
@@ -2187,12 +2141,8 @@ where
                 out.write_byte(0u8)!;
                 return;
             }
-            if rc == EMIT_DEPTH {
-                return error SerializeErr.DepthLimitExceeded;
-            }
-            if rc != EMIT_OK {
-                return error SerializeErr.InvalidValue;
-            }
+            return error SerializeErr.DepthLimitExceeded while rc == EMIT_DEPTH;
+            return error SerializeErr.InvalidValue while rc != EMIT_OK;
             unsafe { sink_set_cur(out, p); }
             return;
         }
@@ -2367,9 +2317,7 @@ unsafe fn skip_ws_swar_dom(pos: usize, end: usize) -> usize {
         };
         p = p.wrapping_add(tz.wrapping_shr(3u32).as(usize));
         let nb = builtin.mem.raw_read<u8>(p);
-        if nb > 32u8 {
-            return p;
-        }
+        return p while nb > 32u8;
         if nb == 10u8 or nb == 13u8 or nb == 9u8 {
             p = p.wrapping_add(1usize);
             continue;
@@ -2378,12 +2326,8 @@ unsafe fn skip_ws_swar_dom(pos: usize, end: usize) -> usize {
     }
     while p < end {
         let b = builtin.mem.raw_read<u8>(p);
-        if b > 32u8 {
-            return p;
-        }
-        if b != 32u8 and b != 10u8 and b != 13u8 and b != 9u8 {
-            return p;
-        }
+        return p while b > 32u8;
+        return p while b != 32u8 and b != 10u8 and b != 13u8 and b != 9u8;
         p = p.wrapping_add(1usize);
     }
     p
@@ -2394,14 +2338,10 @@ unsafe fn skip_ws_dom(pos: usize, end: usize) -> usize {
     var p = pos;
     if p < end {
         let b0 = builtin.mem.raw_read<u8>(p);
-        if b0 > 32u8 {
-            return p;
-        }
+        return p while b0 > 32u8;
         if b0 == 32u8 {
             let p1 = p.wrapping_add(1usize);
-            if p1 < end and builtin.mem.raw_read<u8>(p1) > 32u8 {
-                return p1;
-            }
+            return p1 while p1 < end and builtin.mem.raw_read<u8>(p1) > 32u8;
             p = p1;
         } else if b0 == 10u8 {
             p = p.wrapping_add(1usize);
@@ -2416,9 +2356,7 @@ unsafe fn skip_ws_dom(pos: usize, end: usize) -> usize {
                     diff.trailing_zeros().as(u64)
                 }).wrapping_shr(3u32).as(usize);
                 p = p.wrapping_add(adv);
-                if builtin.mem.raw_read<u8>(p) > 32u8 {
-                    return p;
-                }
+                return p while builtin.mem.raw_read<u8>(p) > 32u8;
                 return skip_ws_swar_dom(p, end);
             }
             p = p.wrapping_add(8usize);
@@ -2432,9 +2370,7 @@ unsafe fn skip_ws_dom(pos: usize, end: usize) -> usize {
                         diff2.trailing_zeros().as(u64)
                     }).wrapping_shr(3u32).as(usize);
                     p = p.wrapping_add(adv2);
-                    if builtin.mem.raw_read<u8>(p) > 32u8 {
-                        return p;
-                    }
+                    return p while builtin.mem.raw_read<u8>(p) > 32u8;
                     return skip_ws_swar_dom(p, end);
                 }
                 p = p.wrapping_add(8usize);
@@ -2446,17 +2382,13 @@ unsafe fn skip_ws_dom(pos: usize, end: usize) -> usize {
 
 ^attrs.compilation.inline_always
 unsafe fn parse_hex4_fast(p: usize, end: usize) -> u32 {
-    if end.wrapping_sub(p) < 4usize {
-        return 0xFFFFFFFFu32;
-    }
+    return 0xFFFFFFFFu32 while end.wrapping_sub(p) < 4usize;
     let lut = builtin.mem.ptr_addr<u8>(DOM_HEX_LUT.as_ptr());
     let d0 = builtin.mem.raw_read<u8>(lut.wrapping_add(builtin.mem.raw_read<u8>(p).as(usize)));
     let d1 = builtin.mem.raw_read<u8>(lut.wrapping_add(builtin.mem.raw_read<u8>(p.wrapping_add(1usize)).as(usize)));
     let d2 = builtin.mem.raw_read<u8>(lut.wrapping_add(builtin.mem.raw_read<u8>(p.wrapping_add(2usize)).as(usize)));
     let d3 = builtin.mem.raw_read<u8>(lut.wrapping_add(builtin.mem.raw_read<u8>(p.wrapping_add(3usize)).as(usize)));
-    if builtin.math.bit_or(builtin.math.bit_or(d0, d1), builtin.math.bit_or(d2, d3)) >= 16u8 {
-        return 0xFFFFFFFFu32;
-    }
+    return 0xFFFFFFFFu32 while builtin.math.bit_or(builtin.math.bit_or(d0, d1), builtin.math.bit_or(d2, d3)) >= 16u8;
     d0.as(u32).wrapping_shl(12u32)
         .wrapping_add(d1.as(u32).wrapping_shl(8u32))
         .wrapping_add(d2.as(u32).wrapping_shl(4u32))
@@ -2495,9 +2427,7 @@ unsafe fn dom_scale_f64_bits(mant: u64, q: i32, neg: bool, pow10_f64_base: usize
         return if neg { 0x8000000000000000u64 } else { 0u64 };
     }
     let bits = eisel_lemire_bits(mant, q, neg);
-    if bits != 0xFFFFFFFFFFFFFFFFu64 {
-        return bits;
-    }
+    return bits while bits != 0xFFFFFFFFFFFFFFFFu64;
     if mant <= 9007199254740991u64 and q >= -22i32 and q <= 22i32 {
         let fm = u64_to_f64_53(mant);
         let mag = if q == 0i32 {
@@ -2526,9 +2456,7 @@ fn parse_num_fast_dom(
     out_bits: *u64,
     out_p: *usize,
 ) -> u8 {
-    if p_in >= safe_end {
-        return parse_number_slow_flat(p_in, end, out_tag, out_bits, out_p);
-    }
+    return parse_number_slow_flat(p_in, end, out_tag, out_bits, out_p) while p_in >= safe_end;
     var p = p_in;
     var b = unsafe { builtin.mem.raw_read<u8>(p) };
     let neg = b == 45u8;
@@ -2537,18 +2465,14 @@ fn parse_num_fast_dom(
         b = unsafe { builtin.mem.raw_read<u8>(p) };
     }
     let d0 = b.wrapping_sub(48u8);
-    if d0 > 9u8 {
-        return DOM_ERR_NUMBER;
-    }
+    return DOM_ERR_NUMBER while d0 > 9u8;
     let pow10_u64 = unsafe { builtin.mem.ptr_addr<u64>(DOM_POW10_U64.as_ptr()) };
     var mant: u64 = 0u64;
     var int_digits: usize = 0usize;
     if d0 == 0u8 {
         p = p.wrapping_add(1usize);
         b = unsafe { builtin.mem.raw_read<u8>(p) };
-        if b.wrapping_sub(48u8) <= 9u8 {
-            return DOM_ERR_NUMBER;
-        }
+        return DOM_ERR_NUMBER while b.wrapping_sub(48u8) <= 9u8;
     } else {
         var v1: u64 = 0u64;
         let n1 = unsafe { swar_scan_digits_8(p, v1.ref) };
@@ -2572,9 +2496,7 @@ fn parse_num_fast_dom(
                         p = p.wrapping_add(1usize);
                         d = unsafe { builtin.mem.raw_read<u8>(p) }.wrapping_sub(48u8);
                     }
-                    if d <= 9u8 {
-                        return parse_number_slow_flat(p_in, end, out_tag, out_bits, out_p);
-                    }
+                    return parse_number_slow_flat(p_in, end, out_tag, out_bits, out_p) while d <= 9u8;
                 }
             }
         }
@@ -2593,9 +2515,7 @@ fn parse_num_fast_dom(
         p = p.wrapping_add(1usize);
         var f1: u64 = 0u64;
         let nf1 = unsafe { swar_scan_digits_8(p, f1.ref) };
-        if nf1 == 0usize {
-            return DOM_ERR_NUMBER;
-        }
+        return DOM_ERR_NUMBER while nf1 == 0usize;
         if int_digits.wrapping_add(nf1) <= 18usize {
             let p10_1 = unsafe { builtin.mem.raw_read<u64>(pow10_u64.wrapping_add(nf1.wrapping_shl(3u32))) };
             mant = mant.wrapping_mul(p10_1).wrapping_add(f1);
@@ -2638,9 +2558,7 @@ fn parse_num_fast_dom(
             eb = unsafe { builtin.mem.raw_read<u8>(p) };
         }
         let e0 = eb.wrapping_sub(48u8);
-        if e0 > 9u8 {
-            return DOM_ERR_NUMBER;
-        }
+        return DOM_ERR_NUMBER while e0 > 9u8;
         var ev: i32 = e0.as(i32);
         p = p.wrapping_add(1usize);
         let e1 = unsafe { builtin.mem.raw_read<u8>(p) }.wrapping_sub(48u8);
@@ -2655,9 +2573,7 @@ fn parse_num_fast_dom(
     }
 
     let fbits = unsafe { dom_scale_f64_bits(mant, dec_exp, neg, pow10_f64_base) };
-    if fbits == 0xFFFFFFFFFFFFFFFFu64 {
-        return parse_number_slow_flat(p_in, end, out_tag, out_bits, out_p);
-    }
+    return parse_number_slow_flat(p_in, end, out_tag, out_bits, out_p) while fbits == 0xFFFFFFFFFFFFFFFFu64;
     out_tag.* = TAG_FLOAT;
     out_bits.* = fbits;
     out_p.* = p;
@@ -2700,9 +2616,7 @@ struct DomCursors {
 
 ^attrs.compilation.inline_always
 unsafe fn write_utf8_cp_raw(sp: usize, slab_end: usize, cp: u32) -> usize {
-    if slab_end.wrapping_sub(sp) < 4usize {
-        return 0usize;
-    }
+    return 0usize while slab_end.wrapping_sub(sp) < 4usize;
     if cp <= 127u32 {
         builtin.mem.raw_write<u8>(sp, cp'bitvec[0..7].as(u8));
         1usize
@@ -2726,9 +2640,7 @@ unsafe fn write_utf8_cp_raw(sp: usize, slab_end: usize, cp: u32) -> usize {
 
 ^attrs.compilation.inline_always
 unsafe fn copy_clean_span_small(dst: usize, src: usize, len: usize, safe_rem: usize) {
-    if len == 0usize {
-        return;
-    }
+    return while len == 0usize;
     if len <= 8usize and safe_rem >= 8usize {
         builtin.mem.raw_write_unaligned<u64>(dst, builtin.mem.raw_read_unaligned<u64>(src));
         return;
@@ -2792,38 +2704,28 @@ unsafe fn unescape_in_chunk_owned(
             let h1 = builtin.mem.raw_read<u8>(hex_lut.wrapping_add(builtin.mem.raw_read<u8>(hp.wrapping_add(1usize)).as(usize)));
             let h2 = builtin.mem.raw_read<u8>(hex_lut.wrapping_add(builtin.mem.raw_read<u8>(hp.wrapping_add(2usize)).as(usize)));
             let h3 = builtin.mem.raw_read<u8>(hex_lut.wrapping_add(builtin.mem.raw_read<u8>(hp.wrapping_add(3usize)).as(usize)));
-            if builtin.math.bit_or(builtin.math.bit_or(h0, h1), builtin.math.bit_or(h2, h3)) >= 16u8 {
-                return DOM_ERR_ESCAPE.wrapping_add(2u8);
-            }
+            return DOM_ERR_ESCAPE.wrapping_add(2u8) while builtin.math.bit_or(builtin.math.bit_or(h0, h1), builtin.math.bit_or(h2, h3)) >= 16u8;
             let u1 = h0.as(u32).wrapping_shl(12u32)
                 .wrapping_add(h1.as(u32).wrapping_shl(8u32))
                 .wrapping_add(h2.as(u32).wrapping_shl(4u32))
                 .wrapping_add(h3.as(u32));
             cur_off = cur_off.wrapping_add(6usize);
-            if u1 >= 0xDC00u32 and u1 <= 0xDFFFu32 {
-                return DOM_ERR_SURROGATE.wrapping_add(2u8);
-            }
+            return DOM_ERR_SURROGATE.wrapping_add(2u8) while u1 >= 0xDC00u32 and u1 <= 0xDFFFu32;
             var cp = u1;
             if u1 >= 0xD800u32 and u1 <= 0xDBFFu32 {
                 let sp2 = ep.wrapping_add(6usize);
-                if builtin.mem.raw_read_unaligned<u16>(sp2) != 0x755Cu16 {
-                    return DOM_ERR_SURROGATE.wrapping_add(2u8);
-                }
+                return DOM_ERR_SURROGATE.wrapping_add(2u8) while builtin.mem.raw_read_unaligned<u16>(sp2) != 0x755Cu16;
                 let hp2 = sp2.wrapping_add(2usize);
                 let g0 = builtin.mem.raw_read<u8>(hex_lut.wrapping_add(builtin.mem.raw_read<u8>(hp2).as(usize)));
                 let g1 = builtin.mem.raw_read<u8>(hex_lut.wrapping_add(builtin.mem.raw_read<u8>(hp2.wrapping_add(1usize)).as(usize)));
                 let g2 = builtin.mem.raw_read<u8>(hex_lut.wrapping_add(builtin.mem.raw_read<u8>(hp2.wrapping_add(2usize)).as(usize)));
                 let g3 = builtin.mem.raw_read<u8>(hex_lut.wrapping_add(builtin.mem.raw_read<u8>(hp2.wrapping_add(3usize)).as(usize)));
-                if builtin.math.bit_or(builtin.math.bit_or(g0, g1), builtin.math.bit_or(g2, g3)) >= 16u8 {
-                    return DOM_ERR_ESCAPE.wrapping_add(2u8);
-                }
+                return DOM_ERR_ESCAPE.wrapping_add(2u8) while builtin.math.bit_or(builtin.math.bit_or(g0, g1), builtin.math.bit_or(g2, g3)) >= 16u8;
                 let u2 = g0.as(u32).wrapping_shl(12u32)
                     .wrapping_add(g1.as(u32).wrapping_shl(8u32))
                     .wrapping_add(g2.as(u32).wrapping_shl(4u32))
                     .wrapping_add(g3.as(u32));
-                if u2 < 0xDC00u32 or u2 > 0xDFFFu32 {
-                    return DOM_ERR_SURROGATE.wrapping_add(2u8);
-                }
+                return DOM_ERR_SURROGATE.wrapping_add(2u8) while u2 < 0xDC00u32 or u2 > 0xDFFFu32;
                 cp = 0x10000u32
                     .wrapping_add(u1.wrapping_sub(0xD800u32).wrapping_shl(10u32))
                     .wrapping_add(u2.wrapping_sub(0xDC00u32));
@@ -2897,9 +2799,7 @@ unsafe fn unescape_in_chunk_owned(
             needs_re_esc.* = re_esc;
             return 0u8;
         }
-        if b < 32u8 {
-            return DOM_ERR_CTRL.wrapping_add(2u8);
-        }
+        return DOM_ERR_CTRL.wrapping_add(2u8) while b < 32u8;
     }
     needs_re_esc.* = re_esc;
     1u8
@@ -2919,9 +2819,7 @@ fn unescape_chunk_into_sink_borrowed(
 ) -> u8 {
     if end.wrapping_sub(chunk_p) >= 128usize {
         if sink.end.*.wrapping_sub(sink.cur.*) < 128usize {
-            if sink.grow_and_get(1024usize) == 0usize {
-                return DOM_ERR_ALLOC;
-            }
+            return DOM_ERR_ALLOC while sink.grow_and_get(1024usize) == 0usize;
         }
         let sp0 = sink.cur.*;
         if first_esc > 0usize {
@@ -2959,9 +2857,7 @@ fn unescape_chunk_into_sink_borrowed(
             out_len.* = builtin.math.bit_or(dec_len.as(u64)'bitvec[0..32].as(u32), BORROWED_SLAB_BIT);
             return DOM_ERR_OK;
         }
-        if urc > 1u8 {
-            return urc.wrapping_sub(2u8);
-        }
+        return urc.wrapping_sub(2u8) while urc > 1u8;
         -- Partial progress in `sp0..tsp`: commit prefix and continue slow from `tp`!
         let pre_len = tsp.wrapping_sub(sp0);
         let slab_start = sp0.wrapping_sub(sink.base.*);
@@ -3046,14 +2942,10 @@ fn parse_string_slow_flat(
                         out_len.* = if saw_esc { builtin.math.bit_or(sl32, STR_NEEDS_ESC_BIT) } else { sl32 };
                         return DOM_ERR_OK;
                     }
-                    if b < 32u8 {
-                        return DOM_ERR_CTRL;
-                    }
+                    return DOM_ERR_CTRL while b < 32u8;
                     -- b == '\\'
                     p = p.wrapping_add(1usize);
-                    if p >= end {
-                        return DOM_ERR_ESCAPE;
-                    }
+                    return DOM_ERR_ESCAPE while p >= end;
                     let esc = unsafe { builtin.mem.raw_read<u8>(p) };
                     p = p.wrapping_add(1usize);
                     let dec = unsafe { builtin.mem.raw_read<u8>(unesc_lut.wrapping_add(esc.as(usize))) };
@@ -3091,9 +2983,7 @@ fn parse_string_slow_flat(
                     }
 
                     let cur_rel = p.wrapping_sub(chunk_base);
-                    if cur_rel >= 64usize {
-                        break;
-                    }
+                    break while cur_rel >= 64usize;
                     let rem_m = m.wrapping_shr(cur_rel.as(u64)'bitvec[0..32].as(u32));
                     if rem_m != 0u64 {
                         let span: usize = inline if simd.x86.has_bmi1() {
@@ -3135,9 +3025,7 @@ fn parse_string_slow_flat(
         if end.wrapping_sub(p) < 8usize or slab_end.wrapping_sub(sp) < 8usize {
             while p < end {
                 let b_sc = unsafe { builtin.mem.raw_read<u8>(p) };
-                if b_sc < 32u8 or b_sc == 34u8 or b_sc == 92u8 {
-                    break;
-                }
+                break while b_sc < 32u8 or b_sc == 34u8 or b_sc == 92u8;
                 if sp >= slab_end { return DOM_ERR_OVERFLOW; }
                 unsafe { builtin.mem.raw_write<u8>(sp, b_sc); }
                 p = p.wrapping_add(1usize);
@@ -3214,9 +3102,7 @@ fn parse_borrowed_escape_into_sink(
     let init_need = prefix_len.wrapping_add(256usize);
     if sink.end.*.wrapping_sub(sink.cur.*) < init_need {
         let grow_req = if init_need < 4096usize { 4096usize } else { init_need };
-        if sink.grow_and_get(grow_req) == 0usize {
-            return DOM_ERR_ALLOC;
-        }
+        return DOM_ERR_ALLOC while sink.grow_and_get(grow_req) == 0usize;
     }
     var slab_base = sink.base.*;
     let slab_start = sink.cur.*.wrapping_sub(slab_base);
@@ -3334,9 +3220,7 @@ fn parse_borrowed_escape_into_sink(
                     }
 
                     let cur_rel = p.wrapping_sub(chunk_base);
-                    if cur_rel >= 64usize {
-                        break;
-                    }
+                    break while cur_rel >= 64usize;
                     let rem_m = m.wrapping_shr(cur_rel.as(u64)'bitvec[0..32].as(u32));
                     if rem_m != 0u64 {
                         let span: usize = inline if simd.x86.has_bmi1() {
@@ -3471,9 +3355,7 @@ fn parse_borrowed_string_sink(
                 p_ref.* = hit.wrapping_add(1usize);
                 return DOM_ERR_OK;
             }
-            if b < 32u8 {
-                return DOM_ERR_CTRL;
-            }
+            return DOM_ERR_CTRL while b < 32u8;
             var ep = hit;
             let rc = parse_borrowed_escape_into_sink(ep.ref, start, off, end, sink, out_start, out_len);
             if rc == DOM_ERR_OK {
@@ -3486,23 +3368,17 @@ fn parse_borrowed_string_sink(
     while p < end {
         let adv = unsafe { simd.bytes.find_json_escape(p, end.wrapping_sub(p)) };
         p = p.wrapping_add(adv);
-        if p >= end {
-            return DOM_ERR_EOF;
-        }
+        return DOM_ERR_EOF while p >= end;
         let b = unsafe { builtin.mem.raw_read<u8>(p) };
         if b == 34u8 {
             let slen = p.wrapping_sub(start);
-            if slen > BORROWED_LEN_MASK.as(usize) {
-                return DOM_ERR_OVERFLOW;
-            }
+            return DOM_ERR_OVERFLOW while slen > BORROWED_LEN_MASK.as(usize);
             out_start.* = start.wrapping_sub(input_base).as(u64)'bitvec[0..32].as(u32);
             out_len.* = slen.as(u64)'bitvec[0..32].as(u32);
             p_ref.* = p.wrapping_add(1usize);
             return DOM_ERR_OK;
         }
-        if b < 32u8 {
-            return DOM_ERR_CTRL;
-        }
+        return DOM_ERR_CTRL while b < 32u8;
         var ep = p;
         let rc = parse_borrowed_escape_into_sink(ep.ref, start, p.wrapping_sub(start), end, sink, out_start, out_len);
         if rc == DOM_ERR_OK {
@@ -3629,9 +3505,7 @@ fn parse_root_leaf_flat(
     if b == 45u8 or b.wrapping_sub(48u8) <= 9u8 {
         var np = p;
         let rc = parse_number_slow_flat(p, end, node_tag.ref, node_payload.ref, np.ref);
-        if rc != DOM_ERR_OK {
-            return rc;
-        }
+        return rc while rc != DOM_ERR_OK;
         p = np;
     } else if b == 34u8 {
         var np = p.wrapping_add(1usize);
@@ -3639,9 +3513,7 @@ fn parse_root_leaf_flat(
         var ss: u32 = 0u32;
         var slen: u32 = 0u32;
         let rc = parse_string_slow_flat(np.ref, end, cur.slab_base.*, sl.ref, cur.slab_cap.*, ss.ref, slen.ref);
-        if rc != DOM_ERR_OK {
-            return rc;
-        }
+        return rc while rc != DOM_ERR_OK;
         cur.slab_len.* = sl;
         p = np;
         node_tag = TAG_STRING;
@@ -3678,9 +3550,7 @@ fn parse_root_leaf_flat(
         return DOM_ERR_TOKEN;
     }
 
-    if cur.nodes_len.* >= cur.nodes_cap.* {
-        return DOM_ERR_OVERFLOW;
-    }
+    return DOM_ERR_OVERFLOW while cur.nodes_len.* >= cur.nodes_cap.*;
     unsafe {
         builtin.mem.raw_write<CompactNode>(
             cur.nodes_base.*,
@@ -3693,9 +3563,7 @@ fn parse_root_leaf_flat(
     if p < end and unsafe { builtin.mem.raw_read<u8>(p) } <= 32u8 {
         p = unsafe { skip_ws_dom(p, end) };
     }
-    if p < end {
-        return DOM_ERR_TRAILING;
-    }
+    return DOM_ERR_TRAILING while p < end;
     DOM_ERR_OK
 }
 
@@ -3770,9 +3638,7 @@ fn spill_direct_obj(
     entries_len_ref: *usize,
 ) -> u8 {
     let df_idx = sc.direct_obj_frame.*;
-    if df_idx == NO_DIRECT_FRAME {
-        return DOM_ERR_OK;
-    }
+    return DOM_ERR_OK while df_idx == NO_DIRECT_FRAME;
     let df_addr = sc.frames_base.*.wrapping_add(df_idx.wrapping_shl(4u32));
     let df = unsafe { builtin.mem.raw_read<ParseFrame>(df_addr) };
     let old_start = df.start.as(usize);
@@ -3781,9 +3647,7 @@ fn spill_direct_obj(
     let sc_len = sc.entries_len.*;
     if sc_len.wrapping_add(cnt) > sc.entries_cap.* {
         let rc = grow_scratch_entries(heap_entries, sc.entries_base.*, sc_len, cnt);
-        if rc != DOM_ERR_OK {
-            return rc;
-        }
+        return rc while rc != DOM_ERR_OK;
         sc.entries_base.* = heap_entries.as_addr();
         sc.entries_cap.* = heap_entries.capacity();
     }
@@ -3820,9 +3684,7 @@ fn spill_direct_arr(
     items_len_ref: *usize,
 ) -> u8 {
     let df_idx = sc.direct_arr_frame.*;
-    if df_idx == NO_DIRECT_FRAME {
-        return DOM_ERR_OK;
-    }
+    return DOM_ERR_OK while df_idx == NO_DIRECT_FRAME;
     let df_addr = sc.frames_base.*.wrapping_add(df_idx.wrapping_shl(4u32));
     let df = unsafe { builtin.mem.raw_read<ParseFrame>(df_addr) };
     let old_start = df.start.as(usize);
@@ -3831,9 +3693,7 @@ fn spill_direct_arr(
     let sc_len = sc.items_len.*;
     if sc_len.wrapping_add(cnt) > sc.items_cap.* {
         let rc = grow_scratch_items(heap_items, sc.items_base.*, sc_len, cnt);
-        if rc != DOM_ERR_OK {
-            return rc;
-        }
+        return rc while rc != DOM_ERR_OK;
         sc.items_base.* = heap_items.as_addr();
         sc.items_cap.* = heap_items.capacity();
     }
@@ -3874,9 +3734,7 @@ fn push_sc_entry_cold(
     let len = sc.entries_len.*;
     if len >= sc.entries_cap.* {
         let rc = grow_scratch_entries(heap_entries, sc.entries_base.*, len, 1usize);
-        if rc != DOM_ERR_OK {
-            return rc;
-        }
+        return rc while rc != DOM_ERR_OK;
         sc.entries_base.* = heap_entries.as_addr();
         sc.entries_cap.* = heap_entries.capacity();
     }
@@ -3899,9 +3757,7 @@ fn push_sc_item_slow(
     let len = sc.items_len.*;
     if len >= sc.items_cap.* {
         let rc = grow_scratch_items(heap_items, sc.items_base.*, len, 1usize);
-        if rc != DOM_ERR_OK {
-            return rc;
-        }
+        return rc while rc != DOM_ERR_OK;
         sc.items_base.* = heap_items.as_addr();
         sc.items_cap.* = heap_items.capacity();
     }
@@ -3914,9 +3770,7 @@ fn push_sc_item_slow(
 
 ^attrs.compilation.inline_always
 unsafe fn skip_ws_opt_dom(p: usize, end: usize) -> usize {
-    if p < end and builtin.mem.raw_read<u8>(p) > 32u8 {
-        return p;
-    }
+    return p while p < end and builtin.mem.raw_read<u8>(p) > 32u8;
     skip_ws_dom(p, end)
 }
 
@@ -3944,21 +3798,15 @@ unsafe fn try_scan_copy_str_fast(p: usize, slab_p: usize, mask_out: *u64) -> usi
                 X86.avx512.vpcmpltu8_mask'intrinsic(chunk, v_ctrl).as(u64),
             );
             mask_out.* = m;
-            if m == 0u64 {
-                return 128usize;
-            }
+            return 128usize while m == 0u64;
             let off: usize = inline if simd.x86.has_bmi1() {
                 X86.bmi1.tzcnt64'intrinsic(m).as(u64)'bitvec[0..32].as(u32).as(usize)
             } else {
                 m.trailing_zeros().as(usize)
             };
             let b = builtin.mem.raw_read<u8>(p.wrapping_add(off));
-            if b == 34u8 {
-                return off;
-            }
-            if b == 92u8 {
-                return 64usize.wrapping_add(off);
-            }
+            return off while b == 34u8;
+            return 64usize.wrapping_add(off) while b == 92u8;
             129usize
         },
         simd.x86.has_avx2() => {
@@ -3975,9 +3823,7 @@ unsafe fn try_scan_copy_str_fast(p: usize, slab_p: usize, mask_out: *u64) -> usi
                     X86.avx2.vpcmpeqb'intrinsic(chunk, v_bslash).as(Array<u8, 32>),
                 ).as(Array<u8, 32>)
             ).as(u32);
-            if m_q != 0u32 and builtin.math.bit_and(m_bad, builtin.math.bit_xor(m_q, m_q.wrapping_sub(1u32))) == 0u32 {
-                return m_q.trailing_zeros().as(usize);
-            }
+            return m_q.trailing_zeros().as(usize) while m_q != 0u32 and builtin.math.bit_and(m_bad, builtin.math.bit_xor(m_q, m_q.wrapping_sub(1u32))) == 0u32;
             128usize
         },
         else => {
@@ -3987,9 +3833,7 @@ unsafe fn try_scan_copy_str_fast(p: usize, slab_p: usize, mask_out: *u64) -> usi
             let m = swar_escape_mask(w);
             if m != 0u64 {
                 let idx = m.trailing_zeros().as(usize).wrapping_shr(3u32);
-                if builtin.mem.raw_read<u8>(p.wrapping_add(idx)) == 34u8 {
-                    return idx;
-                }
+                return idx while builtin.mem.raw_read<u8>(p.wrapping_add(idx)) == 34u8;
             }
             128usize
         },
@@ -4017,21 +3861,15 @@ unsafe fn try_scan_borrowed_str_fast(p: usize, mask_out: *u64) -> usize {
                 X86.avx512.vpcmpltu8_mask'intrinsic(chunk, v_ctrl).as(u64),
             );
             mask_out.* = m;
-            if m == 0u64 {
-                return 128usize;
-            }
+            return 128usize while m == 0u64;
             let off: usize = inline if simd.x86.has_bmi1() {
                 X86.bmi1.tzcnt64'intrinsic(m).as(u64)'bitvec[0..32].as(u32).as(usize)
             } else {
                 m.trailing_zeros().as(usize)
             };
             let b = builtin.mem.raw_read<u8>(p.wrapping_add(off));
-            if b == 34u8 {
-                return off;
-            }
-            if b == 92u8 {
-                return 64usize.wrapping_add(off);
-            }
+            return off while b == 34u8;
+            return 64usize.wrapping_add(off) while b == 92u8;
             129usize
         },
         simd.x86.has_avx2() => {
@@ -4047,9 +3885,7 @@ unsafe fn try_scan_borrowed_str_fast(p: usize, mask_out: *u64) -> usize {
                     X86.avx2.vpcmpeqb'intrinsic(chunk, v_bslash).as(Array<u8, 32>),
                 ).as(Array<u8, 32>)
             ).as(u32);
-            if m_q != 0u32 and builtin.math.bit_and(m_bad, builtin.math.bit_xor(m_q, m_q.wrapping_sub(1u32))) == 0u32 {
-                return m_q.trailing_zeros().as(usize);
-            }
+            return m_q.trailing_zeros().as(usize) while m_q != 0u32 and builtin.math.bit_and(m_bad, builtin.math.bit_xor(m_q, m_q.wrapping_sub(1u32))) == 0u32;
             128usize
         },
         else => {
@@ -4058,9 +3894,7 @@ unsafe fn try_scan_borrowed_str_fast(p: usize, mask_out: *u64) -> usize {
             let m = swar_escape_mask(w);
             if m != 0u64 {
                 let idx = m.trailing_zeros().as(usize).wrapping_shr(3u32);
-                if builtin.mem.raw_read<u8>(p.wrapping_add(idx)) == 34u8 {
-                    return idx;
-                }
+                return idx while builtin.mem.raw_read<u8>(p.wrapping_add(idx)) == 34u8;
             }
             128usize
         },
@@ -4078,9 +3912,7 @@ fn close_sc_obj_helper(
 ) -> u8 {
     let cnt = sc.entries_len.*.wrapping_sub(cur_start);
     let dst = entries_len_ref.*;
-    if entries_cap.wrapping_sub(dst) < cnt {
-        return DOM_ERR_OVERFLOW;
-    }
+    return DOM_ERR_OVERFLOW while entries_cap.wrapping_sub(dst) < cnt;
     if cnt > 0usize {
         unsafe {
             copy_entries_fast(
@@ -4108,9 +3940,7 @@ fn close_sc_arr_helper(
 ) -> u8 {
     let cnt = sc.items_len.*.wrapping_sub(cur_start);
     let dst = items_len_ref.*;
-    if items_cap.wrapping_sub(dst) < cnt {
-        return DOM_ERR_OVERFLOW;
-    }
+    return DOM_ERR_OVERFLOW while items_cap.wrapping_sub(dst) < cnt;
     if cnt > 0usize {
         unsafe {
             copy_items_fast(
@@ -4149,9 +3979,7 @@ fn push_new_frame_helper(
     }
     if sp >= sc.frames_cap.* {
         let rc = grow_scratch_frames(heap_frames, sc.frames_base.*, sp);
-        if rc != DOM_ERR_OK {
-            return rc;
-        }
+        return rc while rc != DOM_ERR_OK;
         sc.frames_base.* = heap_frames.as_addr();
         sc.frames_cap.* = heap_frames.capacity();
     }
@@ -4387,9 +4215,7 @@ fn finish_obj_fast(
     slab_p: usize,
     obj_start_idx: usize,
 ) -> u8 {
-    if node_p >= cur.nodes_end.* {
-        return DOM_ERR_OVERFLOW;
-    }
+    return DOM_ERR_OVERFLOW while node_p >= cur.nodes_end.*;
     let obj_start_ptr = cur.entries_base.*.wrapping_add(obj_start_idx.wrapping_mul(12usize));
     let obj_count = builtin.math.bit_and(
         entry_p.wrapping_sub(obj_start_ptr).wrapping_shr(2u32).wrapping_mul(0xAAAAAAABusize),
@@ -4413,21 +4239,15 @@ fn finish_obj_fast(
 --          2 = `,` followed by non-quote/near-EOF (handoff before key), or DOM_ERR_* (>=3).
 fn parse_obj_sep_cold(p_in: usize, end: usize, out_p: *usize) -> u8 {
     var p = unsafe { skip_ws_opt_dom(p_in, end) };
-    if p >= end {
-        return DOM_ERR_EOF.wrapping_add(2u8);
-    }
+    return DOM_ERR_EOF.wrapping_add(2u8) while p >= end;
     let sep = unsafe { builtin.mem.raw_read<u8>(p) };
     if sep == 125u8 {
         out_p.* = p.wrapping_add(1usize);
         return 0u8;
     }
-    if sep != 44u8 {
-        return DOM_ERR_TOKEN.wrapping_add(2u8);
-    }
+    return DOM_ERR_TOKEN.wrapping_add(2u8) while sep != 44u8;
     p = unsafe { skip_ws_opt_dom(p.wrapping_add(1usize), end) };
-    if p >= end {
-        return DOM_ERR_EOF.wrapping_add(2u8);
-    }
+    return DOM_ERR_EOF.wrapping_add(2u8) while p >= end;
     if unsafe { builtin.mem.raw_read<u8>(p) } == 34u8 {
         out_p.* = p.wrapping_add(1usize);
         return 1u8;
@@ -4444,9 +4264,7 @@ fn finish_num_arr_fast(
     arr_start_idx: usize,
     arr_start_ptr: usize,
 ) -> u8 {
-    if node_p >= cur.nodes_end.* {
-        return DOM_ERR_OVERFLOW;
-    }
+    return DOM_ERR_OVERFLOW while node_p >= cur.nodes_end.*;
     let arr_count = item_p.wrapping_sub(arr_start_ptr).wrapping_shr(2u32);
     unsafe {
         builtin.mem.raw_write<CompactNode>(
@@ -4480,9 +4298,7 @@ fn parse_num_array_tail_cold(
     let nodes_end = cur.nodes_end.*;
     let items_end = cur.items_end.*;
     while true {
-        if node_p >= nodes_end or item_p >= items_end {
-            return DOM_ERR_OVERFLOW;
-        }
+        return DOM_ERR_OVERFLOW while node_p >= nodes_end or item_p >= items_end;
         p = unsafe { skip_ws_opt_dom(p, end) };
         if p >= end { return DOM_ERR_EOF; }
         let b = unsafe { builtin.mem.raw_read<u8>(p) };
@@ -4517,9 +4333,7 @@ fn parse_num_array_tail_cold(
             p = p.wrapping_add(1usize);
             continue;
         }
-        if sep == 93u8 {
-            return finish_num_arr_fast(cur, p.wrapping_add(1usize), node_p, node_idx, item_p, arr_start_idx, arr_start_ptr);
-        }
+        return finish_num_arr_fast(cur, p.wrapping_add(1usize), node_p, node_idx, item_p, arr_start_idx, arr_start_ptr) while sep == 93u8;
         return DOM_ERR_TOKEN;
     }
     DOM_ERR_OK
@@ -4548,9 +4362,7 @@ fn parse_num_array_direct_fast(
     let items_end = cur.items_end.*;
 
     while p < safe_end {
-        if node_p >= nodes_end or item_p >= items_end {
-            return DOM_ERR_OVERFLOW;
-        }
+        return DOM_ERR_OVERFLOW while node_p >= nodes_end or item_p >= items_end;
         let p_start = p;
         var b = unsafe { builtin.mem.raw_read<u8>(p) };
         let neg = b == 45u8;
@@ -4612,9 +4424,7 @@ fn parse_num_array_direct_fast(
                 p = p.wrapping_add(1usize);
                 var f1: u64 = 0u64;
                 let nf1 = unsafe { swar_scan_digits_8(p, f1.ref) };
-                if nf1 == 0usize {
-                    return DOM_ERR_NUMBER;
-                }
+                return DOM_ERR_NUMBER while nf1 == 0usize;
                 if int_digits.wrapping_add(nf1) <= 18usize {
                     let p10_1 = unsafe { builtin.mem.raw_read<u64>(pow10_u64.wrapping_add(nf1.wrapping_shl(3u32))) };
                     mant = mant.wrapping_mul(p10_1).wrapping_add(f1);
@@ -4747,9 +4557,7 @@ fn parse_num_array_direct_fast(
             p = p.wrapping_add(1usize);
             continue;
         }
-        if sep2 == 93u8 {
-            return finish_num_arr_fast(cur, p.wrapping_add(1usize), node_p, node_idx, item_p, arr_start_idx, arr_start_ptr);
-        }
+        return finish_num_arr_fast(cur, p.wrapping_add(1usize), node_p, node_idx, item_p, arr_start_idx, arr_start_ptr) while sep2 == 93u8;
         return DOM_ERR_TOKEN;
     }
     parse_num_array_tail_cold(p, node_p, node_idx, item_p, arr_start_idx, arr_start_ptr, arr_start_node_idx, arr_open_p, cur)
@@ -4890,9 +4698,7 @@ fn parse_obj_str_slow_owned(
                 out_aux.* = if pre_re_esc { builtin.math.bit_or(s32, STR_NEEDS_ESC_BIT) } else { s32 };
                 return DOM_ERR_OK;
             }
-            if urc > 1u8 {
-                return urc.wrapping_sub(2u8);
-            }
+            return urc.wrapping_sub(2u8) while urc > 1u8;
             -- Chunk finished without closing `"`; stay in fast multi-chunk loop while >= 128B safe!
             if cur.input_end.*.wrapping_sub(tp) < 128usize or slab_end_all.wrapping_sub(tsp_u) < 128usize {
                 tsl = tsp_u.wrapping_sub(slab_base);
@@ -5017,9 +4823,7 @@ fn parse_direct_object_fast(
                 if p >= cur.safe_end.* or (inline if borrowed { false } else { slab_p >= cur.slab_safe_end.* }) {
                     return inline if borrowed { rollback_obj_borrowed_fast(cur, unsafe { builtin.mem.raw_ptr<JsonRawSink>(cur.sink_addr.*) }, obj_p0, obj_nl0, obj_start_idx, obj_il0, obj_sl0) } else { rollback_obj_fast(cur, obj_p0, obj_nl0, obj_start_idx, obj_il0, obj_sl0) };
                 }
-                if node_p >= cur.nodes_end.* or entry_p >= cur.entries_end.* {
-                    return DOM_ERR_OVERFLOW;
-                }
+                return DOM_ERR_OVERFLOW while node_p >= cur.nodes_end.* or entry_p >= cur.entries_end.*;
 
                 -- 1. Ultra-low-latency short-key scan (<= 15B): 16B speculative copy + wrap-free LUT
                 inline if not borrowed {
@@ -5522,9 +5326,7 @@ fn parse_str_dom_esc_or_slow(
         out_len.* = builtin.math.bit_or(raw_l.as(u64)'bitvec[0..32].as(u32), eflag);
         return DOM_ERR_OK;
     }
-    if len_fast == 129usize {
-        return DOM_ERR_CTRL;
-    }
+    return DOM_ERR_CTRL while len_fast == 129usize;
     var tsl = off_base;
     let rc = parse_string_slow_flat(p_ref, end, slab_base, tsl.ref, slab_cap, out_start, out_len);
     if rc == DOM_ERR_OK {
@@ -5571,15 +5373,11 @@ fn init_root_container_flat(
     out_is_obj: *bool,
 ) -> u8 {
     let p = unsafe { skip_ws_opt_dom(p_ref.*.wrapping_add(1usize), end) };
-    if p >= end {
-        return DOM_ERR_EOF.wrapping_add(1u8);
-    }
+    return DOM_ERR_EOF.wrapping_add(1u8) while p >= end;
     let is_obj = rb == 123u8;
     let close_ch: u8 = if is_obj { 125u8 } else { 93u8 };
     if unsafe { builtin.mem.raw_read<u8>(p) } == close_ch {
-        if cur.nodes_cap.* == 0usize {
-            return DOM_ERR_OVERFLOW;
-        }
+        return DOM_ERR_OVERFLOW while cur.nodes_cap.* == 0usize;
         unsafe {
             builtin.mem.raw_write<CompactNode>(
                 cur.nodes_base.*,
@@ -5702,9 +5500,7 @@ unsafe fn parse_int_or_num_rec_dom(
             b = builtin.mem.raw_read<u8>(p);
             var d = b.wrapping_sub(48u8);
             if d <= 9u8 {
-                if d0 == 0u8 {
-                    return DOM_ERR_NUMBER;
-                }
+                return DOM_ERR_NUMBER while d0 == 0u8;
                 let lim = np0.wrapping_add(18usize);
                 while d <= 9u8 and p < lim {
                     val = val.wrapping_mul(10u64).wrapping_add(d.as(u64));
@@ -6861,15 +6657,9 @@ where
         heap_entries.ref,
         heap_frames.ref,
     );
-    if rc == DOM_ERR_OVERFLOW {
-        return null;
-    }
-    if rc == DOM_ERR_ALLOC {
-        return error AllocErr.OutOfMemory;
-    }
-    if rc != DOM_ERR_OK {
-        return error dom_code_to_err(rc);
-    }
+    return null while rc == DOM_ERR_OVERFLOW;
+    return error AllocErr.OutOfMemory while rc == DOM_ERR_ALLOC;
+    return error dom_code_to_err(rc) while rc != DOM_ERR_OK;
 
     unsafe {
         nodes.ref.set_len(cur.nodes_len);
@@ -7044,21 +6834,15 @@ where
     fn resolve_span(*self, start: usize, tagged_len: u32) -> &self.unescape_slab.buffer() ?str {
         let is_slab = builtin.math.bit_and(tagged_len, BORROWED_SLAB_BIT) != 0u32;
         let len = builtin.math.bit_and(tagged_len, BORROWED_LEN_MASK).as(usize);
-        if len == 0usize {
-            return "";
-        }
+        return "" while len == 0usize;
         if is_slab {
             let total = self.unescape_slab.len();
-            if start > total or len > total.wrapping_sub(start) {
-                return null;
-            }
+            return null while start > total or len > total.wrapping_sub(start);
             let addr = self.unescape_slab.as_bytes_addr().wrapping_add(start);
             return unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr<u8>(addr), addr, len) };
         }
         let total = self.input_len.*;
-        if start > total or len > total.wrapping_sub(start) {
-            return null;
-        }
+        return null while start > total or len > total.wrapping_sub(start);
         let addr = self.input_base.*.wrapping_add(start);
         unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr<u8>(addr), addr, len) }
     }
@@ -7106,28 +6890,20 @@ where
             found? => found,
             null => return null,
         };
-        if cn.tag != TAG_STRING {
-            return null;
-        }
+        return null while cn.tag != TAG_STRING;
         let start = cn.payload.as(usize);
         let tagged_len = cn.aux;
         let is_slab = builtin.math.bit_and(tagged_len, BORROWED_SLAB_BIT) != 0u32;
         let len = builtin.math.bit_and(tagged_len, BORROWED_LEN_MASK).as(usize);
-        if len == 0usize {
-            return "";
-        }
+        return "" while len == 0usize;
         if is_slab {
             let total = self.unescape_slab.len();
-            if start > total or len > total.wrapping_sub(start) {
-                return null;
-            }
+            return null while start > total or len > total.wrapping_sub(start);
             let addr = self.unescape_slab.as_bytes_addr().wrapping_add(start);
             return unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr<u8>(addr), addr, len) };
         }
         let total = self.input_len.*;
-        if start > total or len > total.wrapping_sub(start) {
-            return null;
-        }
+        return null while start > total or len > total.wrapping_sub(start);
         let addr = self.input_base.*.wrapping_add(start);
         unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr<u8>(addr), addr, len) }
     }
@@ -7144,9 +6920,7 @@ where
             found? => found,
             null => return null,
         };
-        if not is_tag_array(cn.tag) or index >= cn.aux.as(usize) {
-            return null;
-        }
+        return null while not is_tag_array(cn.tag) or index >= cn.aux.as(usize);
         self.array_items.get(cn.payload.as(usize).wrapping_add(index)) match {
             v? => JsonNodeId.new(v.as(usize)),
             null => null,
@@ -7165,9 +6939,7 @@ where
             found? => found,
             null => return null,
         };
-        if not is_tag_object(cn.tag) or index >= cn.aux.as(usize) {
-            return null;
-        }
+        return null while not is_tag_object(cn.tag) or index >= cn.aux.as(usize);
         let entry = self.object_entries.get(cn.payload.as(usize).wrapping_add(index)) match {
             e? => e,
             null => return null,
@@ -7176,21 +6948,15 @@ where
         let tagged_len = entry.key_len;
         let is_slab = builtin.math.bit_and(tagged_len, BORROWED_SLAB_BIT) != 0u32;
         let len = builtin.math.bit_and(tagged_len, BORROWED_LEN_MASK).as(usize);
-        if len == 0usize {
-            return "";
-        }
+        return "" while len == 0usize;
         if is_slab {
             let total = self.unescape_slab.len();
-            if start > total or len > total.wrapping_sub(start) {
-                return null;
-            }
+            return null while start > total or len > total.wrapping_sub(start);
             let addr = self.unescape_slab.as_bytes_addr().wrapping_add(start);
             return unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr<u8>(addr), addr, len) };
         }
         let total = self.input_len.*;
-        if start > total or len > total.wrapping_sub(start) {
-            return null;
-        }
+        return null while start > total or len > total.wrapping_sub(start);
         let addr = self.input_base.*.wrapping_add(start);
         unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr<u8>(addr), addr, len) }
     }
@@ -7200,9 +6966,7 @@ where
             found? => found,
             null => return null,
         };
-        if not is_tag_object(cn.tag) or index >= cn.aux.as(usize) {
-            return null;
-        }
+        return null while not is_tag_object(cn.tag) or index >= cn.aux.as(usize);
         self.object_entries.get(cn.payload.as(usize).wrapping_add(index)) match {
             e? => JsonNodeId.new(e.value_idx.as(usize)),
             null => null,
@@ -7214,9 +6978,7 @@ where
             found? => found,
             null => return null,
         };
-        if not is_tag_object(cn.tag) {
-            return null;
-        }
+        return null while not is_tag_object(cn.tag);
         let start = cn.payload.as(usize);
         let count = cn.aux.as(usize);
         var rem = count;
@@ -7230,22 +6992,16 @@ where
                 s? => s,
                 null => continue,
             };
-            if entry_key == key {
-                return JsonNodeId.new(entry.value_idx.as(usize));
-            }
+            return JsonNodeId.new(entry.value_idx.as(usize)) while entry_key == key;
         }
         null
     }
 
     pub fn pointer(*self, ptr: str) -> !JsonErr ?JsonNodeId {
         let total = ptr.byte_length();
-        if total == 0u64 {
-            return self.root.*;
-        }
+        return self.root.* while total == 0u64;
         let first = ptr.byte(0u64) match { v? => v, null => return error JsonErr.InvalidPointer };
-        if first != 47u8 {
-            return error JsonErr.InvalidPointer;
-        }
+        return error JsonErr.InvalidPointer while first != 47u8;
         var current = self.root.*;
         var pos: u64 = 1u64;
         var found_path = true;
@@ -7253,9 +7009,7 @@ where
             var end = pos;
             while end < total {
                 let b = ptr.byte(end) match { v? => v, null => break };
-                if b == 47u8 {
-                    break;
-                }
+                break while b == 47u8;
                 end = end.wrapping_add(1u64);
             }
             let seg = ptr.slice(pos, end) match {
@@ -7316,14 +7070,10 @@ where
                     null => { found_path = false; },
                 }
             }
-            if end >= total {
-                break;
-            }
+            break while end >= total;
             pos = end.wrapping_add(1u64);
         }
-        if not found_path {
-            return null;
-        }
+        return null while not found_path;
         current
     }
 
@@ -7351,9 +7101,7 @@ where
             sink_write_i64(out, cn.payload'bitvec.as(i64))!;
         } else if cn.tag == TAG_FLOAT {
             let f = f64.from_bits(cn.payload);
-            if not builtin.math.isfinite(f) {
-                return error SerializeErr.InvalidValue;
-            }
+            return error SerializeErr.InvalidValue while not builtin.math.isfinite(f);
             sink_write_f64(out, f)!;
         } else if cn.tag == TAG_STRING {
             let s = self.resolve_span(cn.payload.as(usize), cn.aux) match {
@@ -7451,9 +7199,7 @@ fn parse_borrowed_root_leaf_sink(
     cur: *DomCursors,
     sink: *JsonRawSink,
 ) -> u8 {
-    if cur.nodes_cap.* == 0usize {
-        return DOM_ERR_OVERFLOW;
-    }
+    return DOM_ERR_OVERFLOW while cur.nodes_cap.* == 0usize;
     var p = p_in;
     var root_node = CompactNode.null_node();
     if rb == 34u8 {
@@ -7482,9 +7228,7 @@ fn parse_borrowed_root_leaf_sink(
         root_node = CompactNode { payload: kw_pay, aux: 0u32, tag: kw_tag };
     }
     let ep = unsafe { skip_ws_opt_dom(p, end) };
-    if ep < end {
-        return DOM_ERR_TRAILING;
-    }
+    return DOM_ERR_TRAILING while ep < end;
     unsafe {
         builtin.mem.raw_write<CompactNode>(cur.nodes_base.*, root_node);
     }
@@ -7520,9 +7264,7 @@ fn parse_borrowed_str_fast_or_sink(
             p_ref.* = ep;
             return DOM_ERR_OK;
         }
-        if flen == 129usize {
-            return DOM_ERR_CTRL;
-        }
+        return DOM_ERR_CTRL while flen == 129usize;
     }
     parse_borrowed_string_sink(p_ref, base, end, sink, out_s, out_l)
 }
@@ -7746,15 +7488,9 @@ where
         heap_frames.ref,
     );
     unsafe { unescape_slab.ref.set_len(slab_sink.cur.wrapping_sub(slab_sink.base)); }
-    if rc == DOM_ERR_OVERFLOW {
-        return null;
-    }
-    if rc == DOM_ERR_ALLOC {
-        return error AllocErr.OutOfMemory;
-    }
-    if rc != DOM_ERR_OK {
-        return error dom_code_to_err(rc);
-    }
+    return null while rc == DOM_ERR_OVERFLOW;
+    return error AllocErr.OutOfMemory while rc == DOM_ERR_ALLOC;
+    return error dom_code_to_err(rc) while rc != DOM_ERR_OK;
 
     unsafe {
         nodes.ref.set_len(cur.nodes_len);
