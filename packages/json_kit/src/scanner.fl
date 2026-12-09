@@ -91,11 +91,7 @@ pub pure fn is_json_ws(b: u8) -> bool {
     b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8
 }
 
-pub pure fn is_ascii_digit(b: u8) -> bool {
-    b >= 48u8 and b <= 57u8
-}
-
-pub pure fn decode_hex4_digit(b: u8) -> ?u32 {
+pub pub pure fn decode_hex4_digit(b: u8) -> ?u32 {
     if b >= 48u8 and b <= 57u8 {
         (b - 48u8).as(u32)
     } else if b >= 97u8 and b <= 102u8 {

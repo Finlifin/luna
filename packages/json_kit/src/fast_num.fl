@@ -966,17 +966,6 @@ pure fn mul_hi_u64(a: u64, b: u64) -> u64 {
     prod.wrapping_shr(64u32)'bitvec[0..64].as(u64)
 }
 
-pure fn schubfach_rop(g1: u64, g0: u64, cp: u64) -> u64 {
-    let x1 = mul_hi_u64(g0, cp);
-    let y = g1.as(u128).wrapping_mul(cp.as(u128)).wrapping_add(x1.as(u128));
-    let hi_y = y.wrapping_shr(64u32)'bitvec[0..64].as(u64);
-    let lo_y = y'bitvec[0..64].as(u64);
-    if lo_y != 0u64 {
-        builtin.math.bit_or(hi_y, 1u64)
-    } else {
-        hi_y
-    }
-}
 
 pure fn floor_log10_pow2(e: i32) -> i32 {
     let prod: i64 = e.as(i64).wrapping_mul(1262611i64);
@@ -1542,182 +1531,6 @@ unsafe fn write_f64_schubfach_regular_hot(
     and cold out-of-line full Schubfach for all remaining finite floats.
     Returns bytes written.
 -}
-^attrs.compilation.inline_always
-pub unsafe fn write_f64_raw(dst: usize, v: f64) -> usize {
-    let bits = v.to_bits();
-    let abs_bits = builtin.math.bit_and(bits, 0x7FFFFFFFFFFFFFFFu64);
-    builtin.mem.raw_write<u8>(dst, 45u8);
-    var p = dst.wrapping_add(bits.wrapping_shr(63u32).as(usize));
-
-    if abs_bits >= 0x3F1A36E2EB1C432Du64 and abs_bits < 0x40C3880000000000u64 {
-        let raw_exp = abs_bits.wrapping_shr(52u32)'bitvec[0..32].as(u32);
-        let raw_frac = builtin.math.bit_and(abs_bits, 0x000FFFFFFFFFFFFFu64);
-        let c = builtin.math.bit_or(0x0010000000000000u64, raw_frac);
-        let s = 1072u32.wrapping_sub(raw_exp);
-        let c2_625 = c.wrapping_mul(1250u64);
-        let adj = builtin.math.bit_and(c, 1u64);
-        let hi = c2_625.wrapping_add(625u64).wrapping_sub(adj);
-        let lo = c2_625.wrapping_sub(626u64.wrapping_sub(adj));
-        let n64 = hi.wrapping_shr(s);
-        if n64 > lo.wrapping_shr(s) {
-            let n = n64'bitvec[0..32].as(u32);
-            let int_part = n.as(u64).wrapping_mul(0xD1B71759u64).wrapping_shr(45u32)'bitvec[0..32].as(u32);
-            let frac_part = n.wrapping_sub(int_part.wrapping_mul(10000u32));
-
-            let ih = int_part.wrapping_mul(5243u32).wrapping_shr(19u32);
-            let il = int_part.wrapping_sub(ih.wrapping_mul(100u32));
-            let int4 = builtin.math.bit_or(
-                digits_100_u16_at(ih).as(u32),
-                digits_100_u16_at(il).as(u32).wrapping_shl(16u32),
-            );
-            let lead_bytes = builtin.math.bit_or(
-                builtin.math.bit_xor(int4, 0x30303030u32),
-                0x01000000u32,
-            ).trailing_zeros().wrapping_shr(3u32);
-            let int_len = 4usize.wrapping_sub(lead_bytes.as(usize));
-            let int_shifted = int4.wrapping_shr(lead_bytes.wrapping_shl(3u32)).as(u64);
-            let int_dot = builtin.math.bit_or(
-                int_shifted,
-                46u64.wrapping_shl(int_len.as(u64)'bitvec[0..32].as(u32).wrapping_shl(3u32)),
-            );
-            builtin.mem.raw_write_unaligned<u64>(p, int_dot);
-            p = p.wrapping_add(int_len).wrapping_add(1usize);
-
-            let fh = frac_part.wrapping_mul(5243u32).wrapping_shr(19u32);
-            let fl = frac_part.wrapping_sub(fh.wrapping_mul(100u32));
-            let frac4 = builtin.math.bit_or(
-                digits_100_u16_at(fh).as(u32),
-                digits_100_u16_at(fl).as(u32).wrapping_shl(16u32),
-            );
-            let trail_bytes = builtin.math.bit_or(
-                builtin.math.bit_xor(frac4, 0x30303030u32),
-                1u32,
-            ).leading_zeros().wrapping_shr(3u32);
-            let frac_len = 4usize.wrapping_sub(trail_bytes.as(usize));
-            builtin.mem.raw_write_unaligned<u32>(p, frac4);
-            return p.wrapping_add(frac_len).wrapping_sub(dst);
-        }
-        if raw_frac != 0u64 {
-            return write_f64_schubfach_regular_inlined(dst, p, abs_bits, raw_exp, c, adj);
-        }
-        return write_f64_schubfach(dst, p, abs_bits);
-    }
-
-    if abs_bits == 0u64 {
-        builtin.mem.raw_write_unaligned<u16>(p, 0x2E30u16);
-        builtin.mem.raw_write<u8>(p.wrapping_add(2usize), 48u8);
-        return p.wrapping_add(3usize).wrapping_sub(dst);
-    }
-
-    write_f64_schubfach(dst, p, abs_bits)
-}
-
-{-
-    Direct-Schubfach variant of `write_f64_raw` for full-precision float loops
-    (e.g. `emit_pair_array_fast`): skips the 1..4 decimal fixed-point trial and
-    goes straight to inlined branchless 15..17-digit Schubfach (still 100%
-    IEEE-754 shortest round-trip for ALL finite floats via `write_f64_format_dec`).
--}
-^attrs.compilation.inline_always
-pub unsafe fn write_f64_raw_schubfach(dst: usize, v: f64) -> usize {
-    let bits = v.to_bits();
-    let abs_bits = builtin.math.bit_and(bits, 0x7FFFFFFFFFFFFFFFu64);
-    builtin.mem.raw_write<u8>(dst, 45u8);
-    let p = dst.wrapping_add(bits.wrapping_shr(63u32).as(usize));
-    if abs_bits >= 0x3F1A36E2EB1C432Du64 and abs_bits < 0x40C3880000000000u64 {
-        let raw_exp = abs_bits.wrapping_shr(52u32)'bitvec[0..32].as(u32);
-        let raw_frac = builtin.math.bit_and(abs_bits, 0x000FFFFFFFFFFFFFu64);
-        if raw_frac != 0u64 {
-            let c = builtin.math.bit_or(0x0010000000000000u64, raw_frac);
-            let adj = builtin.math.bit_and(c, 1u64);
-            return write_f64_schubfach_regular_inlined(dst, p, abs_bits, raw_exp, c, adj);
-        }
-        return write_f64_schubfach(dst, p, abs_bits);
-    }
-    if abs_bits == 0u64 {
-        builtin.mem.raw_write_unaligned<u16>(p, 0x2E30u16);
-        builtin.mem.raw_write<u8>(p.wrapping_add(2usize), 48u8);
-        return p.wrapping_add(3usize).wrapping_sub(dst);
-    }
-    write_f64_schubfach(dst, p, abs_bits)
-}
-
-{-
-    Compact-code variant of `write_f64_raw` for register-constrained hot loops
-    (e.g. general DOM serializer `emit_compact_raw_iter`): keeps the tiny 1..4
-    decimal fixed-point path inlined and calls out-of-line hot Schubfach for
-    longer floats so the caller stays spill-free.
--}
-^attrs.compilation.inline_always
-pub unsafe fn write_f64_raw_compact(dst: usize, v: f64) -> usize {
-    let bits = v.to_bits();
-    let abs_bits = builtin.math.bit_and(bits, 0x7FFFFFFFFFFFFFFFu64);
-    builtin.mem.raw_write<u8>(dst, 45u8);
-    var p = dst.wrapping_add(bits.wrapping_shr(63u32).as(usize));
-
-    if abs_bits >= 0x3F1A36E2EB1C432Du64 and abs_bits < 0x40C3880000000000u64 {
-        let raw_exp = abs_bits.wrapping_shr(52u32)'bitvec[0..32].as(u32);
-        let raw_frac = builtin.math.bit_and(abs_bits, 0x000FFFFFFFFFFFFFu64);
-        let c = builtin.math.bit_or(0x0010000000000000u64, raw_frac);
-        let s = 1072u32.wrapping_sub(raw_exp);
-        let c2_625 = c.wrapping_mul(1250u64);
-        let adj = builtin.math.bit_and(c, 1u64);
-        let hi = c2_625.wrapping_add(625u64).wrapping_sub(adj);
-        let lo = c2_625.wrapping_sub(626u64.wrapping_sub(adj));
-        let n64 = hi.wrapping_shr(s);
-        if n64 > lo.wrapping_shr(s) {
-            let n = n64'bitvec[0..32].as(u32);
-            let int_part = n.as(u64).wrapping_mul(0xD1B71759u64).wrapping_shr(45u32)'bitvec[0..32].as(u32);
-            let frac_part = n.wrapping_sub(int_part.wrapping_mul(10000u32));
-
-            let ih = int_part.wrapping_mul(5243u32).wrapping_shr(19u32);
-            let il = int_part.wrapping_sub(ih.wrapping_mul(100u32));
-            let int4 = builtin.math.bit_or(
-                digits_100_u16_at(ih).as(u32),
-                digits_100_u16_at(il).as(u32).wrapping_shl(16u32),
-            );
-            let lead_bytes = builtin.math.bit_or(
-                builtin.math.bit_xor(int4, 0x30303030u32),
-                0x01000000u32,
-            ).trailing_zeros().wrapping_shr(3u32);
-            let int_len = 4usize.wrapping_sub(lead_bytes.as(usize));
-            let int_shifted = int4.wrapping_shr(lead_bytes.wrapping_shl(3u32)).as(u64);
-            let int_dot = builtin.math.bit_or(
-                int_shifted,
-                46u64.wrapping_shl(int_len.as(u64)'bitvec[0..32].as(u32).wrapping_shl(3u32)),
-            );
-            builtin.mem.raw_write_unaligned<u64>(p, int_dot);
-            p = p.wrapping_add(int_len).wrapping_add(1usize);
-
-            let fh = frac_part.wrapping_mul(5243u32).wrapping_shr(19u32);
-            let fl = frac_part.wrapping_sub(fh.wrapping_mul(100u32));
-            let frac4 = builtin.math.bit_or(
-                digits_100_u16_at(fh).as(u32),
-                digits_100_u16_at(fl).as(u32).wrapping_shl(16u32),
-            );
-            let trail_bytes = builtin.math.bit_or(
-                builtin.math.bit_xor(frac4, 0x30303030u32),
-                1u32,
-            ).leading_zeros().wrapping_shr(3u32);
-            let frac_len = 4usize.wrapping_sub(trail_bytes.as(usize));
-            builtin.mem.raw_write_unaligned<u32>(p, frac4);
-            return p.wrapping_add(frac_len).wrapping_sub(dst);
-        }
-        if raw_frac != 0u64 {
-            return write_f64_schubfach_regular_hot(dst, p, abs_bits, raw_exp, c, adj);
-        }
-        return write_f64_schubfach(dst, p, abs_bits);
-    }
-
-    if abs_bits == 0u64 {
-        builtin.mem.raw_write_unaligned<u16>(p, 0x2E30u16);
-        builtin.mem.raw_write<u8>(p.wrapping_add(2usize), 48u8);
-        return p.wrapping_add(3usize).wrapping_sub(dst);
-    }
-
-    write_f64_schubfach(dst, p, abs_bits)
-}
-
 ^attrs.compilation.cold
 unsafe fn write_f64_finite_slow(dst: usize, p: usize, abs_bits: u64) -> usize {
     if abs_bits == 0u64 {
@@ -1731,73 +1544,109 @@ unsafe fn write_f64_finite_slow(dst: usize, p: usize, abs_bits: u64) -> usize {
     write_f64_schubfach(dst, p, abs_bits)
 }
 
-{-
-    Combined finiteness check + fast `f64` writer: returns `0usize` on NaN/Inf,
-    otherwise returns bytes written (`>= 3`). Avoids duplicate `to_bits()` /
-    `isfinite` work in hot scalar struct serialization loops.
--}
 ^attrs.compilation.inline_always
-pub unsafe fn write_f64_finite_raw(dst: usize, v: f64) -> usize {
+unsafe fn write_f64_impl(
+    comptime check_finite: bool,
+    comptime try_fixed4: bool,
+    comptime inline_schubfach: bool,
+    dst: usize,
+    v: f64,
+) -> usize {
     let bits = v.to_bits();
     let abs_bits = builtin.math.bit_and(bits, 0x7FFFFFFFFFFFFFFFu64);
     builtin.mem.raw_write<u8>(dst, 45u8);
     var p = dst.wrapping_add(bits.wrapping_shr(63u32).as(usize));
 
     if abs_bits >= 0x3F1A36E2EB1C432Du64 and abs_bits < 0x40C3880000000000u64 {
-        let raw_exp = abs_bits.wrapping_shr(52u32)'bitvec[0..32].as(u32);
+        let raw_exp = abs_bits'bitvec[52..64].as(u32);
         let raw_frac = builtin.math.bit_and(abs_bits, 0x000FFFFFFFFFFFFFu64);
         let c = builtin.math.bit_or(0x0010000000000000u64, raw_frac);
-        let s = 1072u32.wrapping_sub(raw_exp);
-        let c2_625 = c.wrapping_mul(1250u64);
         let adj = builtin.math.bit_and(c, 1u64);
-        let hi = c2_625.wrapping_add(625u64).wrapping_sub(adj);
-        let lo = c2_625.wrapping_sub(626u64.wrapping_sub(adj));
-        let n64 = hi.wrapping_shr(s);
-        if n64 > lo.wrapping_shr(s) {
-            let n = n64'bitvec[0..32].as(u32);
-            let int_part = n.as(u64).wrapping_mul(0xD1B71759u64).wrapping_shr(45u32)'bitvec[0..32].as(u32);
-            let frac_part = n.wrapping_sub(int_part.wrapping_mul(10000u32));
+        inline if try_fixed4 {
+            let s = 1072u32.wrapping_sub(raw_exp);
+            let c2_625 = c.wrapping_mul(1250u64);
+            let hi = c2_625.wrapping_add(625u64).wrapping_sub(adj);
+            let lo = c2_625.wrapping_sub(626u64.wrapping_sub(adj));
+            let n64 = hi.wrapping_shr(s);
+            if n64 > lo.wrapping_shr(s) {
+                let n = n64'bitvec[0..32].as(u32);
+                let int_part = n.as(u64).wrapping_mul(0xD1B71759u64).wrapping_shr(45u32)'bitvec[0..32].as(u32);
+                let frac_part = n.wrapping_sub(int_part.wrapping_mul(10000u32));
 
-            let ih = int_part.wrapping_mul(5243u32).wrapping_shr(19u32);
-            let il = int_part.wrapping_sub(ih.wrapping_mul(100u32));
-            let int4 = builtin.math.bit_or(
-                digits_100_u16_at(ih).as(u32),
-                digits_100_u16_at(il).as(u32).wrapping_shl(16u32),
-            );
-            let lead_bytes = builtin.math.bit_or(
-                builtin.math.bit_xor(int4, 0x30303030u32),
-                0x01000000u32,
-            ).trailing_zeros().wrapping_shr(3u32);
-            let int_len = 4usize.wrapping_sub(lead_bytes.as(usize));
-            let int_shifted = int4.wrapping_shr(lead_bytes.wrapping_shl(3u32)).as(u64);
-            let int_dot = builtin.math.bit_or(
-                int_shifted,
-                46u64.wrapping_shl(int_len.as(u64)'bitvec[0..32].as(u32).wrapping_shl(3u32)),
-            );
-            builtin.mem.raw_write_unaligned<u64>(p, int_dot);
-            p = p.wrapping_add(int_len).wrapping_add(1usize);
+                let ih = int_part.wrapping_mul(5243u32).wrapping_shr(19u32);
+                let il = int_part.wrapping_sub(ih.wrapping_mul(100u32));
+                let int4 = builtin.math.bit_or(
+                    digits_100_u16_at(ih).as(u32),
+                    digits_100_u16_at(il).as(u32).wrapping_shl(16u32),
+                );
+                let lead_bytes = builtin.math.bit_or(
+                    builtin.math.bit_xor(int4, 0x30303030u32),
+                    0x01000000u32,
+                ).trailing_zeros().wrapping_shr(3u32);
+                let int_len = 4usize.wrapping_sub(lead_bytes.as(usize));
+                let int_shifted = int4.wrapping_shr(lead_bytes.wrapping_shl(3u32)).as(u64);
+                let int_dot = builtin.math.bit_or(
+                    int_shifted,
+                    46u64.wrapping_shl(int_len.as(u64)'bitvec[0..32].as(u32).wrapping_shl(3u32)),
+                );
+                builtin.mem.raw_write_unaligned<u64>(p, int_dot);
+                p = p.wrapping_add(int_len).wrapping_add(1usize);
 
-            let fh = frac_part.wrapping_mul(5243u32).wrapping_shr(19u32);
-            let fl = frac_part.wrapping_sub(fh.wrapping_mul(100u32));
-            let frac4 = builtin.math.bit_or(
-                digits_100_u16_at(fh).as(u32),
-                digits_100_u16_at(fl).as(u32).wrapping_shl(16u32),
-            );
-            let trail_bytes = builtin.math.bit_or(
-                builtin.math.bit_xor(frac4, 0x30303030u32),
-                1u32,
-            ).leading_zeros().wrapping_shr(3u32);
-            let frac_len = 4usize.wrapping_sub(trail_bytes.as(usize));
-            builtin.mem.raw_write_unaligned<u32>(p, frac4);
-            return p.wrapping_add(frac_len).wrapping_sub(dst);
+                let fh = frac_part.wrapping_mul(5243u32).wrapping_shr(19u32);
+                let fl = frac_part.wrapping_sub(fh.wrapping_mul(100u32));
+                let frac4 = builtin.math.bit_or(
+                    digits_100_u16_at(fh).as(u32),
+                    digits_100_u16_at(fl).as(u32).wrapping_shl(16u32),
+                );
+                let trail_bytes = builtin.math.bit_or(
+                    builtin.math.bit_xor(frac4, 0x30303030u32),
+                    1u32,
+                ).leading_zeros().wrapping_shr(3u32);
+                let frac_len = 4usize.wrapping_sub(trail_bytes.as(usize));
+                builtin.mem.raw_write_unaligned<u32>(p, frac4);
+                return p.wrapping_add(frac_len).wrapping_sub(dst);
+            }
         }
         if raw_frac != 0u64 {
-            return write_f64_schubfach_regular_hot(dst, p, abs_bits, raw_exp, c, adj);
+            return inline if inline_schubfach {
+                write_f64_schubfach_regular_inlined(dst, p, abs_bits, raw_exp, c, adj)
+            } else {
+                write_f64_schubfach_regular_hot(dst, p, abs_bits, raw_exp, c, adj)
+            };
         }
         return write_f64_schubfach(dst, p, abs_bits);
     }
 
-    write_f64_finite_slow(dst, p, abs_bits)
+    inline if check_finite {
+        write_f64_finite_slow(dst, p, abs_bits)
+    } else {
+        if abs_bits == 0u64 {
+            builtin.mem.raw_write_unaligned<u16>(p, 0x2E30u16);
+            builtin.mem.raw_write<u8>(p.wrapping_add(2usize), 48u8);
+            return p.wrapping_add(3usize).wrapping_sub(dst);
+        }
+        write_f64_schubfach(dst, p, abs_bits)
+    }
+}
+
+^attrs.compilation.inline_always
+pub unsafe fn write_f64_raw(dst: usize, v: f64) -> usize {
+    write_f64_impl(false, true, true, dst, v)
+}
+
+^attrs.compilation.inline_always
+pub unsafe fn write_f64_raw_schubfach(dst: usize, v: f64) -> usize {
+    write_f64_impl(false, false, true, dst, v)
+}
+
+^attrs.compilation.inline_always
+pub unsafe fn write_f64_raw_compact(dst: usize, v: f64) -> usize {
+    write_f64_impl(false, true, false, dst, v)
+}
+
+^attrs.compilation.inline_always
+pub unsafe fn write_f64_finite_raw(dst: usize, v: f64) -> usize {
+    write_f64_impl(true, true, false, dst, v)
 }
 
 -- ============================================================================
@@ -1901,137 +1750,8 @@ unsafe fn skip_rest_of_number_check_float(pos: usize, end: usize) -> !Deserializ
     (p, is_float)
 }
 
-{- Direct single-pass RFC 8259 unsigned 64-bit integer parser. -}
-pub unsafe fn parse_u64_raw(pos: usize, end: usize) -> !DeserializeErr Tuple<u64, usize> {
-    if pos >= end {
-        return error DeserializeErr.UnexpectedEof;
-    }
-    let first = builtin.mem.raw_read<u8>(pos);
-    if first == 45u8 {
-        let p1 = pos.wrapping_add(1usize);
-        if p1 >= end {
-            return error DeserializeErr.SyntaxError;
-        }
-        let d0 = builtin.mem.raw_read<u8>(p1);
-        if d0 == 48u8 {
-            let p2 = p1.wrapping_add(1usize);
-            if p2 < end {
-                let nx = builtin.mem.raw_read<u8>(p2);
-                if nx >= 48u8 and nx <= 57u8 {
-                    return error DeserializeErr.SyntaxError;
-                }
-            }
-            let (_, is_float) = skip_rest_of_number_check_float(p2, end)!;
-            if is_float {
-                return error DeserializeErr.TypeMismatch;
-            }
-            return error DeserializeErr.NumericOverflow;
-        } else if d0 >= 49u8 and d0 <= 57u8 {
-            let (_, is_float) = skip_rest_of_number_check_float(p1.wrapping_add(1usize), end)!;
-            if is_float {
-                return error DeserializeErr.TypeMismatch;
-            }
-            return error DeserializeErr.NumericOverflow;
-        }
-        return error DeserializeErr.SyntaxError;
-    }
-    if first == 48u8 {
-        let p = pos.wrapping_add(1usize);
-        if p < end {
-            let nx = builtin.mem.raw_read<u8>(p);
-            if nx >= 48u8 and nx <= 57u8 {
-                return error DeserializeErr.SyntaxError;
-            }
-            if nx == 46u8 or nx == 101u8 or nx == 69u8 {
-                let _ = skip_rest_of_number_check_float(p, end)!;
-                return error DeserializeErr.TypeMismatch;
-            }
-        }
-        return (0u64, p);
-    }
-    if first < 49u8 or first > 57u8 {
-        if is_json_token_start(first) {
-            return error DeserializeErr.TypeMismatch;
-        }
-        return error DeserializeErr.SyntaxError;
-    }
-
-    var acc: u64 = (first - 48u8).as(u64);
-    var p = pos.wrapping_add(1usize);
-    let rem_tot = end.wrapping_sub(pos);
-    if rem_tot >= 8usize {
-        swar_try_parse_8digits(builtin.mem.raw_read_unaligned<u64>(pos)) match {
-            v8? => {
-                acc = v8;
-                p = pos.wrapping_add(8usize);
-                if end.wrapping_sub(p) >= 8usize {
-                    swar_try_parse_8digits(builtin.mem.raw_read_unaligned<u64>(p)) match {
-                        v8b? => {
-                            acc = acc.wrapping_mul(100000000u64).wrapping_add(v8b);
-                            p = p.wrapping_add(8usize);
-                        },
-                        null => {},
-                    }
-                }
-            },
-            null => {
-                swar_try_parse_4digits(builtin.mem.raw_read_unaligned<u32>(pos)) match {
-                    v4? => {
-                        acc = v4;
-                        p = pos.wrapping_add(4usize);
-                    },
-                    null => {},
-                }
-            },
-        }
-    } else if rem_tot >= 4usize {
-        swar_try_parse_4digits(builtin.mem.raw_read_unaligned<u32>(pos)) match {
-            v4? => {
-                acc = v4;
-                p = pos.wrapping_add(4usize);
-            },
-            null => {},
-        }
-    }
-    let fast_end = if rem_tot > 19usize { pos.wrapping_add(19usize) } else { end };
-    while p < fast_end {
-        let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-        if d > 9u8 {
-            break;
-        }
-        acc = acc.wrapping_mul(10u64).wrapping_add(d.as(u64));
-        p = p.wrapping_add(1usize);
-    }
-    if p == fast_end and p < end {
-        while p < end {
-            let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-            if d > 9u8 {
-                break;
-            }
-            if acc > 1844674407370955161u64 or (acc == 1844674407370955161u64 and d > 5u8) {
-                let (_, is_float) = skip_rest_of_number_check_float(p, end)!;
-                if is_float {
-                    return error DeserializeErr.TypeMismatch;
-                }
-                return error DeserializeErr.NumericOverflow;
-            }
-            acc = acc.wrapping_mul(10u64).wrapping_add(d.as(u64));
-            p = p.wrapping_add(1usize);
-        }
-    }
-
-    if p < end {
-        let nx = builtin.mem.raw_read<u8>(p);
-        if nx == 46u8 or nx == 101u8 or nx == 69u8 {
-            let _ = skip_rest_of_number_check_float(p, end)!;
-            return error DeserializeErr.TypeMismatch;
-        }
-    }
-    (acc, p)
-}
-
-{- Direct single-pass RFC 8259 signed 64-bit integer parser. -}
-pub unsafe fn parse_i64_raw(pos: usize, end: usize) -> !DeserializeErr Tuple<i64, usize> {
+{- Unified single-pass RFC 8259 64-bit integer parser (`signed = false` -> u64, `signed = true` -> i64 bits). -}
+unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !DeserializeErr Tuple<u64, usize> {
     if pos >= end {
         return error DeserializeErr.UnexpectedEof;
     }
@@ -2039,57 +1759,53 @@ pub unsafe fn parse_i64_raw(pos: usize, end: usize) -> !DeserializeErr Tuple<i64
     var neg = false;
     var num_start = pos;
     if first == 45u8 {
-        neg = true;
-        num_start = pos.wrapping_add(1usize);
-        if num_start >= end {
+        inline if not signed {
+            let p1 = pos.wrapping_add(1usize);
+            if p1 >= end { return error DeserializeErr.SyntaxError; }
+            let d0 = builtin.mem.raw_read<u8>(p1);
+            if d0 == 48u8 {
+                let p2 = p1.wrapping_add(1usize);
+                if p2 < end {
+                    let nx = builtin.mem.raw_read<u8>(p2);
+                    if nx >= 48u8 and nx <= 57u8 { return error DeserializeErr.SyntaxError; }
+                }
+                let (_, is_float) = skip_rest_of_number_check_float(p2, end)!;
+                return if is_float { error DeserializeErr.TypeMismatch } else { error DeserializeErr.NumericOverflow };
+            } else if d0 >= 49u8 and d0 <= 57u8 {
+                let (_, is_float) = skip_rest_of_number_check_float(p1.wrapping_add(1usize), end)!;
+                return if is_float { error DeserializeErr.TypeMismatch } else { error DeserializeErr.NumericOverflow };
+            }
             return error DeserializeErr.SyntaxError;
+        } else {
+            neg = true;
+            num_start = pos.wrapping_add(1usize);
+            if num_start >= end { return error DeserializeErr.SyntaxError; }
         }
     }
-    let d0 = builtin.mem.raw_read<u8>(num_start);
-    if d0 == 48u8 {
+    let lead = builtin.mem.raw_read<u8>(num_start);
+    if lead == 48u8 {
         let p = num_start.wrapping_add(1usize);
         if p < end {
             let nx = builtin.mem.raw_read<u8>(p);
-            if nx >= 48u8 and nx <= 57u8 {
-                return error DeserializeErr.SyntaxError;
-            }
+            if nx >= 48u8 and nx <= 57u8 { return error DeserializeErr.SyntaxError; }
             if nx == 46u8 or nx == 101u8 or nx == 69u8 {
                 let _ = skip_rest_of_number_check_float(p, end)!;
                 return error DeserializeErr.TypeMismatch;
             }
         }
-        return (0i64, p);
+        return (0u64, p);
     }
-    if d0 < 49u8 or d0 > 57u8 {
-        if not neg and is_json_token_start(d0) {
+    if lead < 49u8 or lead > 57u8 {
+        if not neg and is_json_token_start(lead) {
             return error DeserializeErr.TypeMismatch;
         }
         return error DeserializeErr.SyntaxError;
     }
 
-    var acc: u64 = (d0 - 48u8).as(u64);
+    var acc: u64 = (lead - 48u8).as(u64);
     var p = num_start.wrapping_add(1usize);
-    -- 1-digit fast exit (common for small integers like tags, flags, indices)
-    if p < end {
-        let b1 = builtin.mem.raw_read<u8>(p);
-        let d1 = b1.wrapping_sub(48u8);
-        if d1 > 9u8 {
-            if b1 != 46u8 and b1 != 101u8 and b1 != 69u8 {
-                let val1: i64 = if neg {
-                    0u64.wrapping_sub(acc)'bitvec.as(i64)
-                } else {
-                    acc'bitvec.as(i64)
-                };
-                return (val1, p);
-            }
-            let _ = skip_rest_of_number_check_float(p, end)!;
-            return error DeserializeErr.TypeMismatch;
-        }
-        acc = acc.wrapping_mul(10u64).wrapping_add(d1.as(u64));
-        p = p.wrapping_add(1usize);
-    }
     let rem_tot = end.wrapping_sub(num_start);
-    if rem_tot >= 8usize and p < end and builtin.mem.raw_read<u8>(p).wrapping_sub(48u8) <= 9u8 {
+    if rem_tot >= 8usize {
         swar_try_parse_8digits(builtin.mem.raw_read_unaligned<u64>(num_start)) match {
             v8? => {
                 acc = v8;
@@ -2106,44 +1822,39 @@ pub unsafe fn parse_i64_raw(pos: usize, end: usize) -> !DeserializeErr Tuple<i64
             },
             null => {
                 swar_try_parse_4digits(builtin.mem.raw_read_unaligned<u32>(num_start)) match {
-                    v4? => {
-                        acc = v4;
-                        p = num_start.wrapping_add(4usize);
-                    },
+                    v4? => { acc = v4; p = num_start.wrapping_add(4usize); },
                     null => {},
                 }
             },
         }
+    } else if rem_tot >= 4usize {
+        swar_try_parse_4digits(builtin.mem.raw_read_unaligned<u32>(num_start)) match {
+            v4? => { acc = v4; p = num_start.wrapping_add(4usize); },
+            null => {},
+        }
     }
-    let fast_end = if rem_tot > 18usize { num_start.wrapping_add(18usize) } else { end };
+    const fast_digits: usize = inline if signed { 18usize } else { 19usize };
+    let fast_end = if rem_tot > fast_digits { num_start.wrapping_add(fast_digits) } else { end };
     while p < fast_end {
         let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-        if d > 9u8 {
-            break;
-        }
+        if d > 9u8 { break; }
         acc = acc.wrapping_mul(10u64).wrapping_add(d.as(u64));
         p = p.wrapping_add(1usize);
     }
     if p == fast_end and p < end {
+        let max_div10: u64 = inline if signed { 922337203685477580u64 } else { 1844674407370955161u64 };
+        let max_last: u8 = inline if signed { if neg { 8u8 } else { 7u8 } } else { 5u8 };
         while p < end {
             let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-            if d > 9u8 {
-                break;
-            }
-            let max_div10: u64 = 922337203685477580u64;
-            let max_rem: u8 = if neg { 8u8 } else { 7u8 };
-            if acc > max_div10 or (acc == max_div10 and d > max_rem) {
+            if d > 9u8 { break; }
+            if acc > max_div10 or (acc == max_div10 and d > max_last) {
                 let (_, is_float) = skip_rest_of_number_check_float(p, end)!;
-                if is_float {
-                    return error DeserializeErr.TypeMismatch;
-                }
-                return error DeserializeErr.NumericOverflow;
+                return if is_float { error DeserializeErr.TypeMismatch } else { error DeserializeErr.NumericOverflow };
             }
             acc = acc.wrapping_mul(10u64).wrapping_add(d.as(u64));
             p = p.wrapping_add(1usize);
         }
     }
-
     if p < end {
         let nx = builtin.mem.raw_read<u8>(p);
         if nx == 46u8 or nx == 101u8 or nx == 69u8 {
@@ -2151,12 +1862,17 @@ pub unsafe fn parse_i64_raw(pos: usize, end: usize) -> !DeserializeErr Tuple<i64
             return error DeserializeErr.TypeMismatch;
         }
     }
-    let val: i64 = if neg {
-        0u64.wrapping_sub(acc)'bitvec.as(i64)
-    } else {
-        acc'bitvec.as(i64)
-    };
-    (val, p)
+    let out_bits = inline if signed { if neg { 0u64.wrapping_sub(acc) } else { acc } } else { acc };
+    (out_bits, p)
+}
+
+pub unsafe fn parse_u64_raw(pos: usize, end: usize) -> !DeserializeErr Tuple<u64, usize> {
+    parse_int64_core(false, pos, end)
+}
+
+pub unsafe fn parse_i64_raw(pos: usize, end: usize) -> !DeserializeErr Tuple<i64, usize> {
+    let (bits, p) = parse_int64_core(true, pos, end)!;
+    (bits'bitvec.as(i64), p)
 }
 
 pub unsafe fn parse_u32_raw(pos: usize, end: usize) -> !DeserializeErr Tuple<u32, usize> {

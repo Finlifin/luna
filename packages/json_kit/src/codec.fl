@@ -568,135 +568,47 @@ where
     T: Type,
     W :- ByteWriter,
 {
-    -- Specialized single-reserve raw-pointer loops for primitive numeric Vecs!
-    inline when {
-        Type.predicates.eq(T, i64) => {
-            let dst0 = sink_ensure_spare(out, len.wrapping_mul(22usize).wrapping_add(4usize))!;
-            if dst0 != 0usize {
-                unsafe {
-                    var p = dst0;
-                    builtin.mem.raw_write<u8>(p, 91u8);
-                    p = p.wrapping_add(1usize);
-                    var i: usize = 0usize;
-                    while i < len {
-                        if i > 0usize {
-                            builtin.mem.raw_write<u8>(p, 44u8);
-                            p = p.wrapping_add(1usize);
-                        }
-                        let v = builtin.mem.raw_read<i64>(base.wrapping_add(i.wrapping_shl(3u32)));
-                        p = p.wrapping_add(write_i64_raw(p, v));
-                        i = i.wrapping_add(1usize);
-                    }
-                    builtin.mem.raw_write<u8>(p, 93u8);
-                    p = p.wrapping_add(1usize);
-                    sink_advance(out, p.wrapping_sub(dst0));
-                }
-                return true;
-            }
-        },
-        Type.predicates.eq(T, u64) => {
-            let dst0 = sink_ensure_spare(out, len.wrapping_mul(21usize).wrapping_add(4usize))!;
-            if dst0 != 0usize {
-                unsafe {
-                    var p = dst0;
-                    builtin.mem.raw_write<u8>(p, 91u8);
-                    p = p.wrapping_add(1usize);
-                    var i: usize = 0usize;
-                    while i < len {
-                        if i > 0usize {
-                            builtin.mem.raw_write<u8>(p, 44u8);
-                            p = p.wrapping_add(1usize);
-                        }
-                        let v = builtin.mem.raw_read<u64>(base.wrapping_add(i.wrapping_shl(3u32)));
-                        p = p.wrapping_add(write_u64_raw(p, v));
-                        i = i.wrapping_add(1usize);
-                    }
-                    builtin.mem.raw_write<u8>(p, 93u8);
-                    p = p.wrapping_add(1usize);
-                    sink_advance(out, p.wrapping_sub(dst0));
-                }
-                return true;
-            }
-        },
-        Type.predicates.eq(T, i32) => {
-            let dst0 = sink_ensure_spare(out, len.wrapping_mul(12usize).wrapping_add(4usize))!;
-            if dst0 != 0usize {
-                unsafe {
-                    var p = dst0;
-                    builtin.mem.raw_write<u8>(p, 91u8);
-                    p = p.wrapping_add(1usize);
-                    var i: usize = 0usize;
-                    while i < len {
-                        if i > 0usize {
-                            builtin.mem.raw_write<u8>(p, 44u8);
-                            p = p.wrapping_add(1usize);
-                        }
-                        let v = builtin.mem.raw_read<i32>(base.wrapping_add(i.wrapping_shl(2u32)));
-                        p = p.wrapping_add(write_i32_raw(p, v));
-                        i = i.wrapping_add(1usize);
-                    }
-                    builtin.mem.raw_write<u8>(p, 93u8);
-                    p = p.wrapping_add(1usize);
-                    sink_advance(out, p.wrapping_sub(dst0));
-                }
-                return true;
-            }
-        },
-        Type.predicates.eq(T, u32) => {
-            let dst0 = sink_ensure_spare(out, len.wrapping_mul(11usize).wrapping_add(4usize))!;
-            if dst0 != 0usize {
-                unsafe {
-                    var p = dst0;
-                    builtin.mem.raw_write<u8>(p, 91u8);
-                    p = p.wrapping_add(1usize);
-                    var i: usize = 0usize;
-                    while i < len {
-                        if i > 0usize {
-                            builtin.mem.raw_write<u8>(p, 44u8);
-                            p = p.wrapping_add(1usize);
-                        }
-                        let v = builtin.mem.raw_read<u32>(base.wrapping_add(i.wrapping_shl(2u32)));
-                        p = p.wrapping_add(write_u32_raw(p, v));
-                        i = i.wrapping_add(1usize);
-                    }
-                    builtin.mem.raw_write<u8>(p, 93u8);
-                    p = p.wrapping_add(1usize);
-                    sink_advance(out, p.wrapping_sub(dst0));
-                }
-                return true;
-            }
-        },
-        Type.predicates.eq(T, f64) => {
-            let dst0 = sink_ensure_spare(out, len.wrapping_mul(26usize).wrapping_add(8usize))!;
-            if dst0 != 0usize {
-                unsafe {
-                    var p = dst0;
-                    builtin.mem.raw_write<u8>(p, 91u8);
-                    p = p.wrapping_add(1usize);
-                    var i: usize = 0usize;
-                    while i < len {
-                        if i > 0usize {
-                            builtin.mem.raw_write<u8>(p, 44u8);
-                            p = p.wrapping_add(1usize);
-                        }
-                        let v = builtin.mem.raw_read<f64>(base.wrapping_add(i.wrapping_shl(3u32)));
-                        let n_sc = write_f64_finite_raw(p, v);
-                        if n_sc == 0usize {
-                            return error SerializeErr.InvalidValue;
-                        }
-                        p = p.wrapping_add(n_sc);
-                        i = i.wrapping_add(1usize);
-                    }
-                    builtin.mem.raw_write<u8>(p, 93u8);
-                    p = p.wrapping_add(1usize);
-                    sink_advance(out, p.wrapping_sub(dst0));
-                }
-                return true;
-            }
-        },
-        else => {},
+    let max_per_elem: usize = inline when {
+        Type.predicates.eq(T, i64) or Type.predicates.eq(T, u64) => 22usize,
+        Type.predicates.eq(T, i32) or Type.predicates.eq(T, u32) => 12usize,
+        Type.predicates.eq(T, f64) => 34usize,
+        else => return false,
+    };
+    let dst0 = sink_ensure_spare(out, len.wrapping_mul(max_per_elem).wrapping_add(4usize))!;
+    if dst0 == 0usize {
+        return false;
     }
-    false
+    unsafe {
+        var p = dst0;
+        builtin.mem.raw_write<u8>(p, 91u8);
+        p = p.wrapping_add(1usize);
+        var i: usize = 0usize;
+        while i < len {
+            if i > 0usize {
+                builtin.mem.raw_write<u8>(p, 44u8);
+                p = p.wrapping_add(1usize);
+            }
+            inline when {
+                Type.predicates.eq(T, i64) => { p = p.wrapping_add(write_i64_raw(p, builtin.mem.raw_read<i64>(base.wrapping_add(i.wrapping_shl(3u32))))); },
+                Type.predicates.eq(T, u64) => { p = p.wrapping_add(write_u64_raw(p, builtin.mem.raw_read<u64>(base.wrapping_add(i.wrapping_shl(3u32))))); },
+                Type.predicates.eq(T, i32) => { p = p.wrapping_add(write_i32_raw(p, builtin.mem.raw_read<i32>(base.wrapping_add(i.wrapping_shl(2u32))))); },
+                Type.predicates.eq(T, u32) => { p = p.wrapping_add(write_u32_raw(p, builtin.mem.raw_read<u32>(base.wrapping_add(i.wrapping_shl(2u32))))); },
+                Type.predicates.eq(T, f64) => {
+                    let n = write_f64_finite_raw(p, builtin.mem.raw_read<f64>(base.wrapping_add(i.wrapping_shl(3u32))));
+                    if n == 0usize {
+                        return error SerializeErr.InvalidValue;
+                    }
+                    p = p.wrapping_add(n);
+                },
+                else => {},
+            }
+            i = i.wrapping_add(1usize);
+        }
+        builtin.mem.raw_write<u8>(p, 93u8);
+        p = p.wrapping_add(1usize);
+        sink_advance(out, p.wrapping_sub(dst0));
+    }
+    true
 }
 
 pure fn elem_stride_for() -> usize where T {
@@ -1769,58 +1681,17 @@ where
             vec! => vec,
             error _ => {
                 inline if Id<alloc> == Id<DefaultAllocator.default> {
-                    builtin.control.runtime_abort()
+                    abort_oom_cold()
                 } else {
                     return 0usize;
                 }
             },
         };
-        var dst = exact.ref.as_addr();
-        var rem = m_delim;
-        var start: usize = 0usize;
+        let dst = exact.ref.as_addr();
         if builtin.math.bit_and(scan, 256u64) != 0u64 {
-            while rem != 0u64 {
-                let delim: usize = inline if simd.x86.has_bmi1() {
-                    unsafe { simd.x86.tzcnt64(rem)'bitvec[0..32].as(u32).as(usize) }
-                } else {
-                    rem.trailing_zeros().as(usize)
-                };
-                rem = inline if simd.x86.has_bmi1() {
-                    unsafe { simd.x86.blsr64(rem) }
-                } else {
-                    builtin.math.bit_and(rem, rem.wrapping_sub(1u64))
-                };
-                let nd = delim.wrapping_sub(start)'bitvec[0..32].as(u32);
-                let w32 = unsafe { builtin.mem.raw_read_unaligned<u32>(base.wrapping_add(start)) };
-                let sub32 = builtin.math.bit_xor(w32, 0x30303030u32).wrapping_shl(32u32.wrapping_sub(nd.wrapping_shl(3u32)));
-                let u0 = builtin.math.bit_and(sub32.wrapping_mul(2561u32).wrapping_shr(8u32), 0x00FF00FFu32);
-                let acc = u0.wrapping_mul(6553601u32).wrapping_shr(16u32).as(u64);
-                unsafe { builtin.mem.raw_write<u64>(dst, acc); }
-                dst = dst.wrapping_add(8usize);
-                start = delim.wrapping_add(1usize);
-            }
+            unsafe { decode_int_array_u32_elems(base, dst, m_delim, 0u64); }
         } else {
-            while rem != 0u64 {
-                let delim: usize = inline if simd.x86.has_bmi1() {
-                    unsafe { simd.x86.tzcnt64(rem)'bitvec[0..32].as(u32).as(usize) }
-                } else {
-                    rem.trailing_zeros().as(usize)
-                };
-                rem = inline if simd.x86.has_bmi1() {
-                    unsafe { simd.x86.blsr64(rem) }
-                } else {
-                    builtin.math.bit_and(rem, rem.wrapping_sub(1u64))
-                };
-                let nd = delim.wrapping_sub(start)'bitvec[0..32].as(u32);
-                let w64 = unsafe { builtin.mem.raw_read_unaligned<u64>(base.wrapping_add(start)) };
-                let sub64 = builtin.math.bit_xor(w64, 0x3030303030303030u64).wrapping_shl(64u32.wrapping_sub(nd.wrapping_shl(3u32)));
-                let u0 = builtin.math.bit_and(sub64.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
-                let u1 = builtin.math.bit_and(u0.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
-                let acc = u1.wrapping_mul(42949672960001u64).wrapping_shr(32u32);
-                unsafe { builtin.mem.raw_write<u64>(dst, acc); }
-                dst = dst.wrapping_add(8usize);
-                start = delim.wrapping_add(1usize);
-            }
+            unsafe { decode_int_array_u64_elems(base, dst, m_delim, 0u64); }
         }
         unsafe {
             exact.ref.set_len(count);
@@ -1915,16 +1786,12 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    inline if Type.predicates.eq(T, i64) {
-        return try_decode_vec_i64_inline_alloc<A, alloc>(p0, e, out_addr);
+    inline when {
+        Type.predicates.eq(T, i64) => try_decode_vec_i64_inline_alloc<A, alloc>(p0, e, out_addr),
+        Type.predicates.eq(T, u64) => try_decode_vec_u64_inline_alloc<A, alloc>(p0, e, out_addr),
+        Type.predicates.eq(T, f64) => try_decode_vec_f64_inline_alloc<A, alloc>(p0, e, out_addr),
+        else => 0usize,
     }
-    inline if Type.predicates.eq(T, u64) {
-        return try_decode_vec_u64_inline_alloc<A, alloc>(p0, e, out_addr);
-    }
-    inline if Type.predicates.eq(T, f64) {
-        return try_decode_vec_f64_inline_alloc<A, alloc>(p0, e, out_addr);
-    }
-    0usize
 }
 
 fn vec_with_cap_de(cap: usize) -> !DeserializeErr Vec<T, .A = A, .allocator = alloc>

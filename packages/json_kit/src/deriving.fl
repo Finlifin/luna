@@ -344,8 +344,8 @@ pub fn try_encode_fixed_scalar(
 where
     T: Type,
 {
-    inline when {
-        Type.predicates.eq(T, f64) => {
+    inline T match {
+        'f64 => {
             let n = unsafe { write_f64_finite_raw(p_ref.*, builtin.mem.ptr_cast<T, f64>(fp).*) };
             if n == 0usize {
                 return error SerializeErr.InvalidValue;
@@ -353,7 +353,7 @@ where
             p_ref.* = p_ref.*.wrapping_add(n);
             true
         },
-        Type.predicates.eq(T, f32) => {
+        'f32 => {
             let n = unsafe { write_f64_finite_raw(p_ref.*, builtin.mem.ptr_cast<T, f32>(fp).*.as(f64)) };
             if n == 0usize {
                 return error SerializeErr.InvalidValue;
@@ -361,57 +361,57 @@ where
             p_ref.* = p_ref.*.wrapping_add(n);
             true
         },
-        Type.predicates.eq(T, u64) => {
+        'u64 => {
             let v = unsafe { builtin.mem.ptr_cast<T, u64>(fp).* };
             p_ref.* = p_ref.*.wrapping_add(unsafe { write_u64_raw(p_ref.*, v) });
             true
         },
-        Type.predicates.eq(T, i64) => {
+        'i64 => {
             let v = unsafe { builtin.mem.ptr_cast<T, i64>(fp).* };
             p_ref.* = p_ref.*.wrapping_add(unsafe { write_i64_raw(p_ref.*, v) });
             true
         },
-        Type.predicates.eq(T, usize) => {
+        'usize => {
             let v = unsafe { builtin.mem.ptr_cast<T, usize>(fp).* };
             p_ref.* = p_ref.*.wrapping_add(unsafe { write_u64_raw(p_ref.*, v.as(u64)) });
             true
         },
-        Type.predicates.eq(T, isize) => {
+        'isize => {
             let v = unsafe { builtin.mem.ptr_cast<T, isize>(fp).* };
             p_ref.* = p_ref.*.wrapping_add(unsafe { write_i64_raw(p_ref.*, v.as(i64)) });
             true
         },
-        Type.predicates.eq(T, u32) => {
+        'u32 => {
             let v = unsafe { builtin.mem.ptr_cast<T, u32>(fp).* };
             p_ref.* = p_ref.*.wrapping_add(unsafe { write_u32_raw(p_ref.*, v) });
             true
         },
-        Type.predicates.eq(T, i32) => {
+        'i32 => {
             let v = unsafe { builtin.mem.ptr_cast<T, i32>(fp).* };
             p_ref.* = p_ref.*.wrapping_add(unsafe { write_i32_raw(p_ref.*, v) });
             true
         },
-        Type.predicates.eq(T, u16) => {
+        'u16 => {
             let v = unsafe { builtin.mem.ptr_cast<T, u16>(fp).* };
             p_ref.* = p_ref.*.wrapping_add(unsafe { write_u32_raw(p_ref.*, v.as(u32)) });
             true
         },
-        Type.predicates.eq(T, i16) => {
+        'i16 => {
             let v = unsafe { builtin.mem.ptr_cast<T, i16>(fp).* };
             p_ref.* = p_ref.*.wrapping_add(unsafe { write_i32_raw(p_ref.*, v.as(i32)) });
             true
         },
-        Type.predicates.eq(T, u8) => {
+        'u8 => {
             let v = unsafe { builtin.mem.ptr_cast<T, u8>(fp).* };
             p_ref.* = p_ref.*.wrapping_add(unsafe { write_u32_raw(p_ref.*, v.as(u32)) });
             true
         },
-        Type.predicates.eq(T, i8) => {
+        'i8 => {
             let v = unsafe { builtin.mem.ptr_cast<T, i8>(fp).* };
             p_ref.* = p_ref.*.wrapping_add(unsafe { write_i32_raw(p_ref.*, v.as(i32)) });
             true
         },
-        Type.predicates.eq(T, bool) => {
+        'bool => {
             let v = unsafe { builtin.mem.ptr_cast<T, bool>(fp).* };
             if v {
                 unsafe { builtin.mem.raw_write_unaligned<u32>(p_ref.*, 0x65757274u32); }
@@ -422,7 +422,7 @@ where
             }
             true
         },
-        else => false,
+        _ => false,
     }
 }
 
