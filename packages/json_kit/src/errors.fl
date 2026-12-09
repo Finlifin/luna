@@ -1,4 +1,4 @@
-use builtin.fmt.{ByteWriter, Debug}
+use builtin.fmt.Debug;
 use fast_num.NumParseErr;
 use serialization.{DeserializeErr, SerializeErr}
 use std.prelude.*;
@@ -21,25 +21,7 @@ pub enum JsonErr {
     InvalidUtf8,
 }
 
-derive Clone, Copy, Eq for JsonErr;
-
-impl Debug for JsonErr {
-    fn write_debug(*self, out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        self.* match {
-            .UnexpectedEof => out.write_str("JsonErr.UnexpectedEof"),
-            .UnexpectedToken => out.write_str("JsonErr.UnexpectedToken"),
-            .InvalidNumber => out.write_str("JsonErr.InvalidNumber"),
-            .InvalidString => out.write_str("JsonErr.InvalidString"),
-            .InvalidEscape => out.write_str("JsonErr.InvalidEscape"),
-            .InvalidSurrogate => out.write_str("JsonErr.InvalidSurrogate"),
-            .ControlCharInString => out.write_str("JsonErr.ControlCharInString"),
-            .TrailingCharacters => out.write_str("JsonErr.TrailingCharacters"),
-            .DepthLimitExceeded => out.write_str("JsonErr.DepthLimitExceeded"),
-            .InvalidPointer => out.write_str("JsonErr.InvalidPointer"),
-            .InvalidUtf8 => out.write_str("JsonErr.InvalidUtf8"),
-        }
-    }
-}
+derive Clone, Copy, Eq, Debug for JsonErr;
 
 impl JsonErr {
     pub pure fn to_deserialize_err(self) -> DeserializeErr {
