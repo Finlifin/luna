@@ -779,7 +779,7 @@ pure fn u64_to_f64_52(mant: u64) -> f64 {
     f64.from_bits(builtin.math.bit_or(0x4330000000000000u64, mant)) - 4503599627370496.0
 }
 
-pure fn u64_to_f64_53(mant: u64) -> f64 {
+pub pure fn u64_to_f64_53(mant: u64) -> f64 {
     if mant < 0x0010000000000000u64 {
         u64_to_f64_52(mant)
     } else {
@@ -2284,7 +2284,7 @@ pure fn swar_digits_upto4(w: u32) -> Tuple<u64, usize> {
     `(upper & 0x1FF) == 0x1FF` (~0.2% of floats).
 -}
 ^attrs.compilation.inline_always
-unsafe fn eisel_lemire_bits(w: u64, q: i32, neg: bool) -> u64 {
+pub unsafe fn eisel_lemire_bits(w: u64, q: i32, neg: bool) -> u64 {
     let sign: u64 = if neg { 0x8000000000000000u64 } else { 0u64 };
     if w == 0u64 {
         return sign;

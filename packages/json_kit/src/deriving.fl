@@ -125,21 +125,12 @@ pub pure comptime fn variant_wire_name(
 }
 
 pub pure comptime fn field_fixed_scalar_budget(FieldType: Type) -> usize {
-    let nm = meta.reflection.type_short_name(FieldType);
-    if nm == "bool" {
-        8
-    } else if nm == "u8" or nm == "i8" {
-        8
-    } else if nm == "u16" or nm == "i16" {
-        8
-    } else if nm == "u32" or nm == "i32" {
-        16
-    } else if nm == "u64" or nm == "i64" or nm == "usize" or nm == "isize" {
-        24
-    } else if nm == "f32" or nm == "f64" {
-        32
-    } else {
-        0
+    FieldType match {
+        'bool or 'u8 or 'i8 or 'u16 or 'i16 => 8,
+        'u32 or 'i32 => 16,
+        'u64 or 'i64 or 'usize or 'isize => 24,
+        'f32 or 'f64 => 32,
+        _ => 0,
     }
 }
 
