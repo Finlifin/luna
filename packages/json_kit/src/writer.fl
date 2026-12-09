@@ -1,5 +1,5 @@
 use builtin.fmt.ByteWriter;
-use fast_num.{str_raw_addr, write_f64_raw, write_i32_raw, write_i64_raw, write_u32_raw, write_u64_raw}
+use fast_num.{str_raw_addr, write_num_raw}
 use simd;
 use std.asm.X86;
 use std.mem.{
@@ -1150,123 +1150,35 @@ where
     }
 }
 
-pub fn sink_write_u64(out: *W, v: u64) -> !W.as(ByteWriter).Err void
-where
-    W :- ByteWriter,
-{
-    inline if Type.predicates.eq(W, JsonRawSink) {
-        let s = unsafe { builtin.mem.ptr_cast<W, JsonRawSink>(out) };
-        let cur = s.cur.*;
-        let dst = if s.end.*.wrapping_sub(cur) >= 24usize {
-            cur
-        } else {
-            sink_grow_and_check(out, 24usize)!
-        };
-        unsafe {
-            let n = write_u64_raw(dst, v);
-            s.cur.* = dst.wrapping_add(n);
-        }
-    } else {
-        var scratch = Array<u8, 32>.from_repeat(0u8);
-        let addr = unsafe { builtin.mem.ptr_addr(scratch.ref) };
-        let n = unsafe { write_u64_raw(addr, v) };
-        unsafe { out.write_raw_bytes(addr, n)!; }
-    }
-}
-
-pub fn sink_write_i64(out: *W, v: i64) -> !W.as(ByteWriter).Err void
-where
-    W :- ByteWriter,
-{
-    inline if Type.predicates.eq(W, JsonRawSink) {
-        let s = unsafe { builtin.mem.ptr_cast<W, JsonRawSink>(out) };
-        let cur = s.cur.*;
-        let dst = if s.end.*.wrapping_sub(cur) >= 24usize {
-            cur
-        } else {
-            sink_grow_and_check(out, 24usize)!
-        };
-        unsafe {
-            let n = write_i64_raw(dst, v);
-            s.cur.* = dst.wrapping_add(n);
-        }
-    } else {
-        var scratch = Array<u8, 32>.from_repeat(0u8);
-        let addr = unsafe { builtin.mem.ptr_addr(scratch.ref) };
-        let n = unsafe { write_i64_raw(addr, v) };
-        unsafe { out.write_raw_bytes(addr, n)!; }
-    }
-}
-
-pub fn sink_write_u32(out: *W, v: u32) -> !W.as(ByteWriter).Err void
-where
-    W :- ByteWriter,
-{
-    inline if Type.predicates.eq(W, JsonRawSink) {
-        let s = unsafe { builtin.mem.ptr_cast<W, JsonRawSink>(out) };
-        let cur = s.cur.*;
-        let dst = if s.end.*.wrapping_sub(cur) >= 16usize {
-            cur
-        } else {
-            sink_grow_and_check(out, 16usize)!
-        };
-        unsafe {
-            let n = write_u32_raw(dst, v);
-            s.cur.* = dst.wrapping_add(n);
-        }
-    } else {
-        var scratch = Array<u8, 16>.from_repeat(0u8);
-        let addr = unsafe { builtin.mem.ptr_addr(scratch.ref) };
-        let n = unsafe { write_u32_raw(addr, v) };
-        unsafe { out.write_raw_bytes(addr, n)!; }
-    }
-}
-
-pub fn sink_write_i32(out: *W, v: i32) -> !W.as(ByteWriter).Err void
-where
-    W :- ByteWriter,
-{
-    inline if Type.predicates.eq(W, JsonRawSink) {
-        let s = unsafe { builtin.mem.ptr_cast<W, JsonRawSink>(out) };
-        let cur = s.cur.*;
-        let dst = if s.end.*.wrapping_sub(cur) >= 16usize {
-            cur
-        } else {
-            sink_grow_and_check(out, 16usize)!
-        };
-        unsafe {
-            let n = write_i32_raw(dst, v);
-            s.cur.* = dst.wrapping_add(n);
-        }
-    } else {
-        var scratch = Array<u8, 16>.from_repeat(0u8);
-        let addr = unsafe { builtin.mem.ptr_addr(scratch.ref) };
-        let n = unsafe { write_i32_raw(addr, v) };
-        unsafe { out.write_raw_bytes(addr, n)!; }
-    }
-}
-
 ^attrs.compilation.inline_always
-pub fn sink_write_f64(out: *W, v: f64) -> !W.as(ByteWriter).Err void
+pub fn sink_write_num(out: *W, v: T) -> !W.as(ByteWriter).Err void
 where
     W :- ByteWriter,
+    T: Type,
 {
+    const spare: usize = inline when {
+        Type.predicates.eq(T, u8) or Type.predicates.eq(T, u16) or Type.predicates.eq(T, u32)
+            or Type.predicates.eq(T, i8) or Type.predicates.eq(T, i16) or Type.predicates.eq(T, i32) => 16usize,
+        Type.predicates.eq(T, u64) or Type.predicates.eq(T, usize)
+            or Type.predicates.eq(T, i64) or Type.predicates.eq(T, isize) => 24usize,
+        else => 32usize,
+    };
     inline if Type.predicates.eq(W, JsonRawSink) {
         let s = unsafe { builtin.mem.ptr_cast<W, JsonRawSink>(out) };
         let cur = s.cur.*;
-        let dst = if s.end.*.wrapping_sub(cur) >= 32usize {
+        let dst = if s.end.*.wrapping_sub(cur) >= spare {
             cur
         } else {
-            sink_grow_and_check(out, 32usize)!
+            sink_grow_and_check(out, spare)!
         };
         unsafe {
-            let n = write_f64_raw(dst, v);
+            let n = write_num_raw(dst, v);
             s.cur.* = dst.wrapping_add(n);
         }
     } else {
         var scratch = Array<u8, 32>.from_repeat(0u8);
         let addr = unsafe { builtin.mem.ptr_addr(scratch.ref) };
-        let n = unsafe { write_f64_raw(addr, v) };
+        let n = unsafe { write_num_raw(addr, v) };
         unsafe { out.write_raw_bytes(addr, n)!; }
     }
 }

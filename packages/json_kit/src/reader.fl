@@ -4,18 +4,9 @@ use fast_num.{
     parse_f32_raw,
     parse_f64_fast_inline,
     parse_f64_raw,
-    parse_i16_raw,
-    parse_i32_raw,
     parse_i64_fast_inline,
-    parse_i64_raw,
-    parse_i8_raw,
-    parse_isize_raw,
-    parse_u16_raw,
-    parse_u32_raw,
+    parse_int_raw,
     parse_u64_fast_inline,
-    parse_u64_raw,
-    parse_u8_raw,
-    parse_usize_raw,
     str_raw_addr,
 }
 use parser.{json_raw_str_equals, push_utf8_codepoint}
@@ -1029,126 +1020,57 @@ impl JsonRawReader {
         error DeserializeErr.TypeMismatch
     }
 
-    fn read_u64_slow(*self, p: usize, e: usize) -> !DeserializeErr u64 {
-        let (v, next_p) = unsafe { parse_u64_raw(p, e) }!;
-        self.pos.* = next_p;
-        v
-    }
-
-    pub fn read_u64(*self) -> !DeserializeErr u64 {
+    pub fn read_num(*self) -> !DeserializeErr T
+    where
+        T: Type,
+    {
         let e = self.end.*;
         let p = unsafe { skip_ws_ptr(self.pos.*, e) };
-        var out: u64 = 0u64;
-        let next_p = unsafe { parse_u64_fast_inline(p, e, out.ref) };
-        if next_p != 0usize {
-            self.pos.* = next_p;
-            return out;
+        var out = unsafe { builtin.mem.MaybeUninit<T>.uninit() };
+        let dst = unsafe { builtin.mem.ptr_addr<T>(out.ref.as_mut_ptr()) };
+        inline when {
+            Type.predicates.eq(T, u64) => {
+                let fast_p = unsafe { parse_u64_fast_inline(p, e, builtin.mem.raw_ptr<u64>(dst)) };
+                if fast_p != 0usize {
+                    self.pos.* = fast_p;
+                    return unsafe { out.assume_init() };
+                }
+                let (v, np) = unsafe { parse_int_raw<u64>(p, e) }!;
+                self.pos.* = np;
+                unsafe { builtin.mem.raw_write<u64>(dst, v); }
+            },
+            Type.predicates.eq(T, i64) => {
+                let fast_p = unsafe { parse_i64_fast_inline(p, e, builtin.mem.raw_ptr<i64>(dst)) };
+                if fast_p != 0usize {
+                    self.pos.* = fast_p;
+                    return unsafe { out.assume_init() };
+                }
+                let (v, np) = unsafe { parse_int_raw<i64>(p, e) }!;
+                self.pos.* = np;
+                unsafe { builtin.mem.raw_write<i64>(dst, v); }
+            },
+            Type.predicates.eq(T, f64) => {
+                let fast_p = unsafe { parse_f64_fast_inline(p, e, builtin.mem.raw_ptr<f64>(dst)) };
+                if fast_p != 0usize {
+                    self.pos.* = fast_p;
+                    return unsafe { out.assume_init() };
+                }
+                let (v, np) = unsafe { parse_f64_raw(p, e) }!;
+                self.pos.* = np;
+                unsafe { builtin.mem.raw_write<f64>(dst, v); }
+            },
+            Type.predicates.eq(T, f32) => {
+                let (v, np) = unsafe { parse_f32_raw(p, e) }!;
+                self.pos.* = np;
+                unsafe { builtin.mem.raw_write<f32>(dst, v); }
+            },
+            else => {
+                let (v, np) = unsafe { parse_int_raw<T>(p, e) }!;
+                self.pos.* = np;
+                return v;
+            },
         }
-        self.read_u64_slow(p, e)
-    }
-
-    fn read_i64_slow(*self, p: usize, e: usize) -> !DeserializeErr i64 {
-        let (v, next_p) = unsafe { parse_i64_raw(p, e) }!;
-        self.pos.* = next_p;
-        v
-    }
-
-    pub fn read_i64(*self) -> !DeserializeErr i64 {
-        let e = self.end.*;
-        let p = unsafe { skip_ws_ptr(self.pos.*, e) };
-        var out: i64 = 0i64;
-        let next_p = unsafe { parse_i64_fast_inline(p, e, out.ref) };
-        if next_p != 0usize {
-            self.pos.* = next_p;
-            return out;
-        }
-        self.read_i64_slow(p, e)
-    }
-
-    pub fn read_u32(*self) -> !DeserializeErr u32 {
-        let e = self.end.*;
-        let p = unsafe { skip_ws_ptr(self.pos.*, e) };
-        let (v, next_p) = unsafe { parse_u32_raw(p, e) }!;
-        self.pos.* = next_p;
-        v
-    }
-
-    pub fn read_i32(*self) -> !DeserializeErr i32 {
-        let e = self.end.*;
-        let p = unsafe { skip_ws_ptr(self.pos.*, e) };
-        let (v, next_p) = unsafe { parse_i32_raw(p, e) }!;
-        self.pos.* = next_p;
-        v
-    }
-
-    pub fn read_u16(*self) -> !DeserializeErr u16 {
-        let e = self.end.*;
-        let p = unsafe { skip_ws_ptr(self.pos.*, e) };
-        let (v, next_p) = unsafe { parse_u16_raw(p, e) }!;
-        self.pos.* = next_p;
-        v
-    }
-
-    pub fn read_i16(*self) -> !DeserializeErr i16 {
-        let e = self.end.*;
-        let p = unsafe { skip_ws_ptr(self.pos.*, e) };
-        let (v, next_p) = unsafe { parse_i16_raw(p, e) }!;
-        self.pos.* = next_p;
-        v
-    }
-
-    pub fn read_u8(*self) -> !DeserializeErr u8 {
-        let e = self.end.*;
-        let p = unsafe { skip_ws_ptr(self.pos.*, e) };
-        let (v, next_p) = unsafe { parse_u8_raw(p, e) }!;
-        self.pos.* = next_p;
-        v
-    }
-
-    pub fn read_i8(*self) -> !DeserializeErr i8 {
-        let e = self.end.*;
-        let p = unsafe { skip_ws_ptr(self.pos.*, e) };
-        let (v, next_p) = unsafe { parse_i8_raw(p, e) }!;
-        self.pos.* = next_p;
-        v
-    }
-
-    pub fn read_usize(*self) -> !DeserializeErr usize {
-        let e = self.end.*;
-        let p = unsafe { skip_ws_ptr(self.pos.*, e) };
-        let (v, next_p) = unsafe { parse_usize_raw(p, e) }!;
-        self.pos.* = next_p;
-        v
-    }
-
-    pub fn read_isize(*self) -> !DeserializeErr isize {
-        let e = self.end.*;
-        let p = unsafe { skip_ws_ptr(self.pos.*, e) };
-        let (v, next_p) = unsafe { parse_isize_raw(p, e) }!;
-        self.pos.* = next_p;
-        v
-    }
-
-    pub fn read_f64(*self) -> !DeserializeErr f64 {
-        let e = self.end.*;
-        let p = unsafe { skip_ws_ptr(self.pos.*, e) };
-        var out: f64 = 0.0;
-        let fast_p = unsafe { parse_f64_fast_inline(p, e, out.ref) };
-        if fast_p != 0usize {
-            self.pos.* = fast_p;
-            return out;
-        }
-        let (v, next_p) = unsafe { parse_f64_raw(p, e) }!;
-        self.pos.* = next_p;
-        v
-    }
-
-    pub fn read_f32(*self) -> !DeserializeErr f32 {
-        let e = self.end.*;
-        let p = unsafe { skip_ws_ptr(self.pos.*, e) };
-        let (v, next_p) = unsafe { parse_f32_raw(p, e) }!;
-        self.pos.* = next_p;
-        v
+        unsafe { out.assume_init() }
     }
 
     {-

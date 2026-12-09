@@ -3,8 +3,6 @@ use builtin.text.FromStr;
 use errors.JsonErr;
 use fast_num.{
     eisel_lemire_bits,
-    parse_f64_raw,
-    parse_i64_raw,
     parse_json_number_dom,
     pow10_u64_at,
     str_raw_addr,
@@ -12,8 +10,7 @@ use fast_num.{
     write_f64_raw,
     write_f64_raw_compact,
     write_f64_raw_schubfach,
-    write_i64_raw,
-    write_u64_raw,
+    write_num_raw,
 }
 use parser.{number_has_float_syntax, unescape_json_to_string}
 use scanner.decode_hex4_digit;
@@ -30,8 +27,7 @@ use writer.{
     sink_set_cur,
     sink_write_byte,
     sink_write_escaped_bytes,
-    sink_write_f64,
-    sink_write_i64,
+    sink_write_num,
     sink_write_word_u64,
     swar_escape_mask,
     write_quoted_escaped_unchecked,
@@ -690,7 +686,7 @@ unsafe fn emit_root_leaf_raw(
         if p_end_ref.*.wrapping_sub(p_ref.*) < 24usize {
             if not emit_grow_sink(sink, p_ref, p_end_ref, 24usize) { return EMIT_OOM; }
         }
-        p_ref.* = p_ref.*.wrapping_add(write_i64_raw(p_ref.*, node.payload'bitvec.as(i64)));
+        p_ref.* = p_ref.*.wrapping_add(write_num_raw(p_ref.*, node.payload'bitvec.as(i64)));
         return EMIT_OK;
     }
     if tag == TAG_FLOAT {
@@ -790,7 +786,7 @@ unsafe fn emit_u64_large_dom(p_in: usize, u: u64, d100_lut: usize) -> usize {
         builtin.mem.raw_write_unaligned<u64>(p_mid, lw);
         return p_mid.wrapping_add(8usize);
     }
-    p_in.wrapping_add(write_u64_raw(p_in, u))
+    p_in.wrapping_add(write_num_raw(p_in, u))
 }
 
 -- 100% branchless integer emitter for `-99999999..99999999` (zero sign / `< 10` / `< 100` branches!).
@@ -2013,11 +2009,11 @@ where
                 sink_write_word_u64(out, 0x65736C6166u64, 5usize)!;
             }
         } else if cn.tag == TAG_INT {
-            sink_write_i64(out, cn.payload'bitvec.as(i64))!;
+            sink_write_num(out, cn.payload'bitvec.as(i64))!;
         } else if cn.tag == TAG_FLOAT {
             let f = f64.from_bits(cn.payload);
             return error SerializeErr.InvalidValue while not builtin.math.isfinite(f);
-            sink_write_f64(out, f)!;
+            sink_write_num(out, f)!;
         } else if cn.tag == TAG_STRING {
             let s = self.span_str(JsonSpan.new(cn.payload.as(usize), builtin.math.bit_and(cn.aux, STR_LEN_MASK).as(usize))) match {
                 v? => v,
@@ -7098,11 +7094,11 @@ where
                 sink_write_word_u64(out, 0x65736C6166u64, 5usize)!;
             }
         } else if cn.tag == TAG_INT {
-            sink_write_i64(out, cn.payload'bitvec.as(i64))!;
+            sink_write_num(out, cn.payload'bitvec.as(i64))!;
         } else if cn.tag == TAG_FLOAT {
             let f = f64.from_bits(cn.payload);
             return error SerializeErr.InvalidValue while not builtin.math.isfinite(f);
-            sink_write_f64(out, f)!;
+            sink_write_num(out, f)!;
         } else if cn.tag == TAG_STRING {
             let s = self.resolve_span(cn.payload.as(usize), cn.aux) match {
                 v? => v,
