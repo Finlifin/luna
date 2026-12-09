@@ -210,16 +210,32 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
     /// Lower an AST node in expression position into an HIR [`Expr`].
     pub(crate) fn lower_expr(&mut self, ctx: ExprContext, node: NodeIndex) -> Expr<'hir> {
-        stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
-            let kind = self.ast.get_node(node).expect("valid expression node").0;
-            if binary_operator(kind).is_some()
-                || matches!(kind, NodeKind::Negative | NodeKind::BoolNot)
-            {
-                self.lower_operator_expr(ctx, node)
-            } else {
-                self.lower_non_operator_expr(ctx, node)
-            }
-        })
+        let kind = self.ast.get_node_kind(node).expect("valid expression node");
+        // Non-recursive leaves (over half of all expressions) never deepen the stack.
+        if kind == NodeKind::Id {
+            return self.lower_id_expr(ctx, node);
+        }
+        let depth = self.recursion_depth;
+        self.recursion_depth = depth + 1;
+        let out = if depth & 15 == 15 {
+            stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+                if binary_operator(kind).is_some()
+                    || matches!(kind, NodeKind::Negative | NodeKind::BoolNot)
+                {
+                    self.lower_operator_expr(ctx, node)
+                } else {
+                    self.lower_non_operator_expr(ctx, node)
+                }
+            })
+        } else if binary_operator(kind).is_some()
+            || matches!(kind, NodeKind::Negative | NodeKind::BoolNot)
+        {
+            self.lower_operator_expr(ctx, node)
+        } else {
+            self.lower_non_operator_expr(ctx, node)
+        };
+        self.recursion_depth = depth;
+        out
     }
 
     #[inline(never)]
@@ -364,16 +380,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     self.resolve(name)
                                         .ok()
                                         .and_then(|resolution| match resolution.kind {
-                                            BindingKind::Local(site) => {
-                                                self.ast_ref_to_hir_id.get(&site).copied().map(
-                                                    |id| ExprKind::ResolvedLocal(port.name, id),
-                                                )
-                                            }
-                                            BindingKind::FnParam(site) => {
-                                                self.ast_ref_to_hir_id.get(&site).copied().map(
-                                                    |id| ExprKind::ResolvedFnParam(port.name, id),
-                                                )
-                                            }
+                                            BindingKind::Local(site) => self
+                                                .lookup_hir_id(site)
+                                                .map(|id| ExprKind::ResolvedLocal(port.name, id)),
+                                            BindingKind::FnParam(site) => self
+                                                .lookup_hir_id(site)
+                                                .map(|id| ExprKind::ResolvedFnParam(port.name, id)),
                                             BindingKind::ExpandedLocal(site, output) => self
                                                 .expanded_locals
                                                 .get(&(site, output))
@@ -677,7 +689,10 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             NodeKind::Int => self.make_lit_expr(LitKind::Integer(self.source_text(node)), span),
             NodeKind::Real => self.make_lit_expr(LitKind::Float(self.source_text(node)), span),
             NodeKind::Str | NodeKind::StringConcat => self.lower_string_literal(node, span),
-            NodeKind::Char => match decode_character_literal(&self.source_text(node)) {
+            NodeKind::Char => match self
+                .with_source_text(node, decode_character_literal)
+                .unwrap_or_else(|| decode_character_literal(""))
+            {
                 Ok(value) => self.make_lit_expr(LitKind::Char(value), span),
                 Err(error) => self.invalid_literal(error, span),
             },
@@ -692,8 +707,9 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 }
             }
             NodeKind::Bool => {
-                let text = self.source_text(node);
-                let val = text == "true";
+                let val = self
+                    .with_source_text(node, |text| text == "true")
+                    .unwrap_or(false);
                 self.make_lit_expr(LitKind::Bool(val), span)
             }
             NodeKind::Symbol => {
@@ -1366,18 +1382,18 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         match self.resolve(identifier) {
             Ok(resolution) => match resolution.kind {
                 BindingKind::FnParam(ast_node_ref) => {
-                    let hir_id = self.ast_ref_to_hir_id.get(&ast_node_ref).unwrap();
+                    let hir_id = self.lookup_hir_id(ast_node_ref).unwrap();
                     Expr {
                         hir_id: next_hir_id,
-                        kind: ExprKind::ResolvedFnParam(identifier.name, *hir_id),
+                        kind: ExprKind::ResolvedFnParam(identifier.name, hir_id),
                         span,
                     }
                 }
                 BindingKind::Local(ast_node_ref) => {
-                    let hir_id = self.ast_ref_to_hir_id.get(&ast_node_ref).unwrap();
+                    let hir_id = self.lookup_hir_id(ast_node_ref).unwrap();
                     Expr {
                         hir_id: next_hir_id,
-                        kind: ExprKind::ResolvedLocal(identifier.name, *hir_id),
+                        kind: ExprKind::ResolvedLocal(identifier.name, hir_id),
                         span,
                     }
                 }
@@ -1464,9 +1480,17 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
     /// Lower an AST block (or block-like) node into an HIR [`Block`].
     pub(crate) fn lower_block(&mut self, ctx: ExprContext, node: NodeIndex) -> Block<'hir> {
-        stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        let depth = self.recursion_depth;
+        self.recursion_depth = depth + 1;
+        let out = if depth & 15 == 15 {
+            stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+                self.lower_block_inner(ctx, node)
+            })
+        } else {
             self.lower_block_inner(ctx, node)
-        })
+        };
+        self.recursion_depth = depth;
+        out
     }
 
     fn lower_block_inner(&mut self, ctx: ExprContext, node: NodeIndex) -> Block<'hir> {
@@ -1525,9 +1549,17 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         stmt_nodes: &[NodeIndex],
         span: Span,
     ) -> Block<'hir> {
-        stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        let depth = self.recursion_depth;
+        self.recursion_depth = depth + 1;
+        let out = if depth & 15 == 15 {
+            stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+                self.lower_stmts_to_block_inner(ctx, stmt_nodes, span)
+            })
+        } else {
             self.lower_stmts_to_block_inner(ctx, stmt_nodes, span)
-        })
+        };
+        self.recursion_depth = depth;
+        out
     }
 
     fn lower_stmts_to_block_inner(
@@ -1833,29 +1865,38 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
     #[inline(never)]
     fn capture_lexical_call_locals(&mut self, call_hir_id: hir::HirId) {
-        let mut locals = std::collections::BTreeMap::new();
-        for rib in self.resolver.ribs().inner_to_outer() {
-            for (name, binding) in &rib.bindings {
-                let key = name.as_str();
-                if locals.contains_key(key) {
-                    continue;
-                }
-                let target = match binding.kind {
-                    BindingKind::Local(ast_ref) | BindingKind::FnParam(ast_ref) => {
-                        self.ast_ref_to_hir_id.get(&ast_ref).copied()
+        if self.resolver.ribs().is_empty() {
+            return;
+        }
+        if self.call_locals_dirty {
+            let mut locals = std::collections::BTreeMap::new();
+            for rib in self.resolver.ribs().inner_to_outer() {
+                for (name, binding) in &rib.bindings {
+                    let key = name.as_str();
+                    if locals.contains_key(key) {
+                        continue;
                     }
-                    BindingKind::ExpandedLocal(site, idx) => {
-                        self.expanded_locals.get(&(site, idx)).copied()
+                    let target = match binding.kind {
+                        BindingKind::Local(ast_ref) | BindingKind::FnParam(ast_ref) => {
+                            self.lookup_hir_id(ast_ref)
+                        }
+                        BindingKind::ExpandedLocal(site, idx) => {
+                            self.expanded_locals.get(&(site, idx)).copied()
+                        }
+                        _ => None,
+                    };
+                    if let Some(hir_id) = target {
+                        locals.insert(key.to_owned(), hir_id);
                     }
-                    _ => None,
-                };
-                if let Some(hir_id) = target {
-                    locals.insert(key.to_owned(), hir_id);
                 }
             }
+            self.cached_call_locals = locals;
+            self.call_locals_dirty = false;
         }
-        if !locals.is_empty() {
-            self.package.lexical_call_locals.insert(call_hir_id, locals);
+        if !self.cached_call_locals.is_empty() {
+            self.package
+                .lexical_call_locals
+                .insert(call_hir_id, self.cached_call_locals.clone());
         }
     }
 
@@ -2430,7 +2471,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             match self.resolve(label) {
                 Ok(resolution) => match resolution.kind {
                     BindingKind::LoopLabel(reference) => {
-                        let Some(target) = self.ast_ref_to_hir_id.get(&reference).copied() else {
+                        let Some(target) = self.lookup_hir_id(reference) else {
                             self.emit_malformed("loop label has no HIR target", span);
                             return self.make_invalid_expr(span);
                         };
@@ -2474,7 +2515,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             match self.resolve(label) {
                 Ok(resolution) => match resolution.kind {
                     BindingKind::LoopLabel(reference) => {
-                        let Some(target) = self.ast_ref_to_hir_id.get(&reference).copied() else {
+                        let Some(target) = self.lookup_hir_id(reference) else {
                             self.emit_malformed("loop label has no HIR target", span);
                             return self.make_invalid_expr(span);
                         };
@@ -3602,7 +3643,10 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     fn lower_string_literal(&mut self, node: NodeIndex, span: Span) -> Expr<'hir> {
         let mut value = String::new();
         if self.ast.get_node_kind(node) == Some(NodeKind::Str) {
-            match decode_quoted_literal(&self.source_text(node), '"') {
+            match self
+                .with_source_text(node, |text| decode_quoted_literal(text, '"'))
+                .unwrap_or_else(|| decode_quoted_literal("", '"'))
+            {
                 Ok(decoded) => value = decoded,
                 Err(error) => return self.invalid_literal(error, span),
             }
@@ -3621,7 +3665,10 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     self.emit_malformed("string concatenation requires string leaves", span);
                     return self.make_invalid_expr(span);
                 }
-                match decode_quoted_literal(&self.source_text(leaf), '"') {
+                match self
+                    .with_source_text(leaf, |text| decode_quoted_literal(text, '"'))
+                    .unwrap_or_else(|| decode_quoted_literal("", '"'))
+                {
                     Ok(decoded) => value.push_str(&decoded),
                     Err(error) => {
                         let leaf_span = self.ast.get_span(leaf).unwrap_or(span);

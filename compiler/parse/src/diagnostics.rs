@@ -980,10 +980,14 @@ impl Parser<'_> {
         }
 
         // Fast token scan across the first balanced `{ ... }`:
-        // only run speculative AST probes if `,` / `:` / `...` appears at brace depth 1
-        // OR a second `{` immediately follows the closing `}`!
+        // only run speculative AST probes if `,` / `:` appears at top-level
+        // inside `{ ... }` (brace=1, paren=0, bracket=0) OR a second `{`
+        // immediately follows the closing `}`!
+        // A top-level `;` proves `{ ... }` cannot parse as extended args/pattern.
         let open_idx = self.cursor + 1;
         let mut depth = 0usize;
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
         let mut has_prop_or_comma_at_top = false;
         let mut close_idx: Option<usize> = None;
 
@@ -998,7 +1002,16 @@ impl Parser<'_> {
                         break;
                     }
                 }
-                TokenKind::Comma | TokenKind::Colon if depth == 1 => {
+                TokenKind::LParen => paren_depth += 1,
+                TokenKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                TokenKind::LBracket => bracket_depth += 1,
+                TokenKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                TokenKind::Semi if depth == 1 && paren_depth == 0 && bracket_depth == 0 => {
+                    return None;
+                }
+                TokenKind::Comma | TokenKind::Colon
+                    if depth == 1 && paren_depth == 0 && bracket_depth == 0 =>
+                {
                     has_prop_or_comma_at_top = true;
                 }
                 TokenKind::Eof => break,
@@ -1322,7 +1335,6 @@ impl Parser<'_> {
         }
         // Only trigger when `expected_next` is NOT `{` (e.g. `,`, `;`, `for`), OR when TWO `{` blocks follow!
         let brace_span = self.next_token_span();
-        let head_snip = self.snippet_or(expr, "Head");
         let is_matches_pat = self.ast.get_node_kind(expr) == Some(NodeKind::BoolMatches);
         let kind_desc = if is_matches_pat {
             "extended application pattern"
@@ -1346,6 +1358,7 @@ impl Parser<'_> {
                     )
                 })
             }) {
+                let head_snip = self.snippet_or(expr, "Head");
                 let ext_snip = self
                     .span_snippet_compact(ext_span)
                     .unwrap_or_else(|| "{ ... }".to_string());
@@ -1372,6 +1385,42 @@ impl Parser<'_> {
 
         // `expected_next == Some(TokenKind::LBrace)` (e.g., `fn -> Ret { ... } { body }`,
         // `impl Type { ... } { body }`, `where Pred { ... } { body }`):
+        // Fast token scan: skip speculative parsing unless `{ ... }` has no
+        // top-level `;` AND is immediately followed by `{`, `for`, or `where`.
+        let open_idx = self.cursor + 1;
+        let mut depth = 0usize;
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut close_idx: Option<usize> = None;
+        for idx in open_idx..self.tokens.len() {
+            match self.tokens[idx].kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close_idx = Some(idx);
+                        break;
+                    }
+                }
+                TokenKind::LParen => paren_depth += 1,
+                TokenKind::RParen => paren_depth = paren_depth.saturating_sub(1),
+                TokenKind::LBracket => bracket_depth += 1,
+                TokenKind::RBracket => bracket_depth = bracket_depth.saturating_sub(1),
+                TokenKind::Semi if depth == 1 && paren_depth == 0 && bracket_depth == 0 => {
+                    return None;
+                }
+                TokenKind::Eof => return None,
+                _ => {}
+            }
+        }
+        let c_idx = close_idx?;
+        if !matches!(
+            self.tokens.get(c_idx + 1).map(|t| t.kind),
+            Some(TokenKind::LBrace | TokenKind::For | TokenKind::Where)
+        ) {
+            return None;
+        }
+
         // Probe if there is a `{ ... }` that looks like extended args AND ANOTHER `{` right after it!
         let second_brace_after = self.speculative(|p| {
             let dummy = ast::NodeBuilder::new(NodeKind::Id, brace_span).build(&mut p.ast);
@@ -1398,6 +1447,7 @@ impl Parser<'_> {
         });
 
         if let Some((ext_span, body_brace_span, end_cursor)) = second_brace_after {
+            let head_snip = self.snippet_or(expr, "Head");
             let ext_snip = self
                 .span_snippet_compact(ext_span)
                 .unwrap_or_else(|| "{ ... }".to_string());
@@ -1461,7 +1511,7 @@ impl Parser<'_> {
                 let inner = self.ast.get_children(lhs).first().copied().unwrap_or(0);
                 let a_s = self.snippet_or(inner, "a");
                 let b_s = self.snippet_or(rhs, "b");
-                self.warned_nodes.insert(node);
+                self.mark_warned(node);
                 self.record_warning(
                     ParseWarning::new(
                         PARSE_WARN_PARENTHESES,
@@ -1495,7 +1545,7 @@ impl Parser<'_> {
                         });
                         if has_unparen_not {
                             let arm_s = self.snippet_or(arm, "not a and b");
-                            self.warned_nodes.insert(node);
+                            self.mark_warned(node);
                             self.record_warning(
                                 ParseWarning::new(
                                     PARSE_WARN_PARENTHESES,
@@ -1521,7 +1571,7 @@ impl Parser<'_> {
                 let inner = self.ast.get_children(lhs).first().copied().unwrap_or(0);
                 let a_s = self.snippet_or(inner, "x");
                 let b_s = self.snippet_or(rhs, "y");
-                self.warned_nodes.insert(node);
+                self.mark_warned(node);
                 self.record_warning(
                     ParseWarning::new(
                         PARSE_WARN_PARENTHESES,
@@ -1556,7 +1606,7 @@ impl Parser<'_> {
                 {
                     let a_s = self.snippet_or(inner, "A");
                     let b_s = self.snippet_or(rhs, "B");
-                    self.warned_nodes.insert(node);
+                    self.mark_warned(node);
                     self.record_warning(
                         ParseWarning::new(
                             PARSE_WARN_PARENTHESES,
@@ -1598,7 +1648,7 @@ impl Parser<'_> {
 
                 if matches!(inner_kind, Some(NodeKind::PostMatch | NodeKind::PostLambda)) {
                     let inner_s = self.snippet_or(inner, "expr match { ... }");
-                    self.warned_nodes.insert(node);
+                    self.mark_warned(node);
                     self.record_warning(
                         ParseWarning::new(
                             PARSE_WARN_PARENTHESES,
@@ -1653,7 +1703,7 @@ impl Parser<'_> {
                         let rest_s = self
                             .span_snippet_compact(rest_span)
                             .unwrap_or_else(|| ".method()".to_string());
-                        self.warned_nodes.insert(node);
+                        self.mark_warned(node);
                         self.record_warning(
                             ParseWarning::new(
                                 PARSE_WARN_PARENTHESES,
@@ -1691,7 +1741,7 @@ impl Parser<'_> {
                         };
                         let head_s = self.snippet_or(children[0], "q");
                         let pay_s = self.snippet_or(payload, "A | B");
-                        self.warned_nodes.insert(node);
+                        self.mark_warned(node);
                         self.record_warning(
                             ParseWarning::new(
                                 PARSE_WARN_PARENTHESES,
@@ -1732,7 +1782,7 @@ impl Parser<'_> {
                         _ => "defer ",
                     };
                     let inner_s = self.snippet_or(inner, "expr");
-                    self.warned_nodes.insert(node);
+                    self.mark_warned(node);
                     self.record_warning(
                         ParseWarning::new(
                             PARSE_WARN_PARENTHESES,
@@ -1815,7 +1865,7 @@ impl Parser<'_> {
             if let Some(op_desc) = inner_desc {
                 let inner_s = self.snippet_or(inner, "pat");
                 let trimmed_pref = pref.trim();
-                self.warned_nodes.insert(pat);
+                self.mark_warned(pat);
                 let extra_alt = match inner_kind {
                     Some(NodeKind::OrPattern) => {
                         let ich = self.ast.get_children(inner);

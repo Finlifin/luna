@@ -87,8 +87,8 @@ struct ModuleBuilder<'a> {
     errors: Vec<ResolveError>,
     /// DefId → name mapping.
     def_names: Vec<(DefId, Symbol)>,
-    /// Index: DefId → ScopeId (built once after scan phase).
-    def_to_scope: HashMap<DefId, ScopeId>,
+    /// Index: DefId → ScopeId for module and ADT container scopes (built once after scan phase).
+    def_to_scope: FxHashMap<DefId, ScopeId>,
     /// VFS FileId → the scope that owns the file's top-level definitions.
     file_scopes: HashMap<vfs::FileId, ScopeId>,
     /// Negative export dependencies recorded during lexical import resolution.
@@ -125,7 +125,7 @@ impl<'a> ModuleBuilder<'a> {
             impls: Vec::new(),
             errors: Vec::new(),
             def_names: vec![(root_def, Symbol::intern("<root>"))],
-            def_to_scope: HashMap::new(),
+            def_to_scope: FxHashMap::default(),
             file_scopes: HashMap::new(),
             negative_export_deps: RefCell::new(BTreeMap::new()),
         }
@@ -150,10 +150,12 @@ impl<'a> ModuleBuilder<'a> {
         start_scope_id: u32,
         mut base_def_names: HashMap<DefId, Symbol>,
     ) -> ModuleTree {
-        // Build DefId→ScopeId index now that the scope tree is complete.
+        // Build DefId→ScopeId index for container scopes (`Module | Package | Root | AdtBody`)
+        // now that the scope tree is complete.
         self.def_to_scope = self
             .scope_tree
             .iter()
+            .filter(|s| s.is_module() || s.kind == ScopeKind::AdtBody)
             .map(|s| (s.owner_def, s.id))
             .collect();
 
@@ -243,9 +245,6 @@ impl<'a> ModuleBuilder<'a> {
         let max_iterations = remaining_count + 1; // safety bound
 
         while remaining_count > 0 && iteration < max_iterations {
-            if !dirty_glob_scopes.is_empty() {
-                self.rebuild_dirty_globs(&mut dirty_glob_scopes, &pending_imports);
-            }
             let mut progress = false;
 
             for i in 0..self.unresolved_imports.len() {
@@ -253,26 +252,22 @@ impl<'a> ModuleBuilder<'a> {
                     continue;
                 }
 
-                if !matches!(self.unresolved_imports[i].kind, ImportKind::Glob { .. })
-                    && !dirty_glob_scopes.is_empty()
-                {
-                    // Explicit imports must observe newly installed glob sources
-                    // before deciding that they can fall back to an outer scope.
-                    self.rebuild_dirty_globs(&mut dirty_glob_scopes, &pending_imports);
-                }
-
-                match self.try_resolve_import(i, &pending_imports) {
+                match self.try_resolve_import(i, &pending_imports, &mut dirty_glob_scopes) {
                     Ok(resolved) => {
                         self.unresolved_imports[i].resolved = true;
                         pending_imports.remove(i, &self.unresolved_imports[i]);
                         let owner_scope = self.unresolved_imports[i].owner_scope;
                         let is_reexport = self.unresolved_imports[i].is_reexport;
+                        let visibility = self.unresolved_imports[i].visibility;
+                        let span = self.unresolved_imports[i].span;
 
                         if let Err(error) = self.install_import(
                             owner_scope,
                             &resolved,
-                            self.unresolved_imports[i].visibility,
-                            self.unresolved_imports[i].span,
+                            visibility,
+                            span,
+                            &pending_imports,
+                            &mut dirty_glob_scopes,
                         ) {
                             self.errors.push(error);
                         }
@@ -285,7 +280,7 @@ impl<'a> ModuleBuilder<'a> {
                                 .unwrap()
                                 .items
                                 .glob_entries
-                                .push((*source, self.unresolved_imports[i].visibility));
+                                .push((*source, visibility));
                             glob_consumers_of
                                 .entry(*source)
                                 .or_default()
@@ -358,6 +353,87 @@ impl<'a> ModuleBuilder<'a> {
             self.rebuild_dirty_globs(&mut dirty_glob_scopes, &pending_imports);
         }
         Ok(())
+    }
+
+    fn flush_dirty_glob_scope(
+        &mut self,
+        scope_id: ScopeId,
+        dirty_scopes: &mut FxHashSet<ScopeId>,
+        pending_imports: &PendingImportIndex,
+    ) {
+        if !dirty_scopes.remove(&scope_id) {
+            return;
+        }
+        let Some(scope) = self.scope_tree.get(scope_id) else {
+            return;
+        };
+        let mut additions = Vec::new();
+        for &(source, visibility) in &scope.items.glob_entries {
+            debug_assert_ne!(
+                visibility,
+                crate::binding::Visibility::Public,
+                "public glob re-exports must be rejected before installation"
+            );
+            let Some(source_scope) = self.scope_tree.get(source) else {
+                continue;
+            };
+            for (&name, binding) in source_scope.items.declarations() {
+                if pending_imports.has_explicit(source, name)
+                    || scope.items.get_local(name).is_some()
+                {
+                    continue;
+                }
+                if !binding.accessible(&self.scope_tree, scope.id) {
+                    continue;
+                }
+                let imported = binding.imported(scope.id, visibility);
+                additions.push((name, imported));
+            }
+        }
+        if let Some(scope) = self.scope_tree.get_mut(scope_id) {
+            scope.items.glob_candidates.clear();
+            for (name, binding) in additions {
+                let candidates = scope.items.glob_candidates.entry(name).or_default();
+                if let Some(existing) = candidates
+                    .iter_mut()
+                    .find(|existing| existing.kind == binding.kind)
+                {
+                    existing.merge_entry(&binding);
+                } else {
+                    candidates.push(binding);
+                }
+            }
+        }
+    }
+
+    fn flush_dirty_ancestors(
+        &mut self,
+        start: ScopeId,
+        dirty_scopes: &mut FxHashSet<ScopeId>,
+        pending_imports: &PendingImportIndex,
+    ) {
+        if dirty_scopes.is_empty() {
+            return;
+        }
+        let mut inline = [ScopeId::INVALID; 8];
+        let mut inline_len = 0usize;
+        let mut overflow = Vec::new();
+        for scope in self.scope_tree.ancestors(start) {
+            if dirty_scopes.contains(&scope.id) {
+                if inline_len < inline.len() {
+                    inline[inline_len] = scope.id;
+                    inline_len += 1;
+                } else {
+                    overflow.push(scope.id);
+                }
+            }
+        }
+        for &id in &inline[..inline_len] {
+            self.flush_dirty_glob_scope(id, dirty_scopes, pending_imports);
+        }
+        for id in overflow {
+            self.flush_dirty_glob_scope(id, dirty_scopes, pending_imports);
+        }
     }
 
     fn rebuild_dirty_globs(
@@ -433,6 +509,8 @@ impl<'a> ModuleBuilder<'a> {
         import: &ResolvedImport,
         visibility: crate::binding::Visibility,
         span: rustc_span::Span,
+        pending: &PendingImportIndex,
+        dirty_scopes: &mut FxHashSet<ScopeId>,
     ) -> ResolveResult<()> {
         if matches!(import, ResolvedImport::Glob(_)) {
             return Ok(());
@@ -460,6 +538,7 @@ impl<'a> ModuleBuilder<'a> {
                 true,
             ),
         };
+        self.flush_dirty_glob_scope(source, dirty_scopes, pending);
         names.sort_by(|a, b| a.1.as_str().cmp(b.1.as_str()));
         for (name, alias) in names {
             let binding = self.lookup_in_scope(name, source).ok_or_else(|| {
@@ -523,31 +602,40 @@ impl<'a> ModuleBuilder<'a> {
 
     /// Try to resolve a single import directive.
     fn try_resolve_import(
-        &self,
+        &mut self,
         import_idx: usize,
         pending: &PendingImportIndex,
+        dirty_scopes: &mut FxHashSet<ScopeId>,
     ) -> Result<ResolvedImport, ImportAttemptError> {
-        let directive = &self.unresolved_imports[import_idx];
-        let starting_scope = directive.owner_scope;
+        let starting_scope = self.unresolved_imports[import_idx].owner_scope;
+        let anchor = self.unresolved_imports[import_idx].anchor;
+        let origin_scope = self.unresolved_imports[import_idx]
+            .origin_scope
+            .unwrap_or(starting_scope);
+        let span = self.unresolved_imports[import_idx].span;
+        let is_empty_path = self.unresolved_imports[import_idx].path_segments.is_empty();
 
         // The final name of a bare import is also its first path component.
         // Resolve it lexically, rather than treating the current container as
         // an already selected member scope. Explicit anchors remain member-only.
-        if directive.anchor == PathAnchor::Local && directive.path_segments.is_empty() {
-            match &directive.kind {
+        if anchor == PathAnchor::Local && is_empty_path {
+            match &self.unresolved_imports[import_idx].kind {
                 ImportKind::Single { name, .. } => {
-                    let source = self.lexical_import_source(import_idx, *name, pending)?;
-                    return Ok(ResolvedImport::Single(source, *name));
+                    let name = *name;
+                    let source =
+                        self.lexical_import_source(import_idx, name, pending, dirty_scopes)?;
+                    return Ok(ResolvedImport::Single(source, name));
                 }
                 ImportKind::Alias {
                     original, alias, ..
                 } => {
+                    let (original, alias) = (*original, *alias);
                     let source_scope =
-                        self.lexical_import_source(import_idx, *original, pending)?;
+                        self.lexical_import_source(import_idx, original, pending, dirty_scopes)?;
                     return Ok(ResolvedImport::Alias {
                         source_scope,
-                        original: *original,
-                        alias: *alias,
+                        original,
+                        alias,
                     });
                 }
                 _ => {}
@@ -556,34 +644,37 @@ impl<'a> ModuleBuilder<'a> {
 
         let target_scope = self.resolve_path_segments(
             import_idx,
-            directive.anchor,
-            &directive.path_segments,
-            directive.origin_scope.unwrap_or(starting_scope),
+            anchor,
+            origin_scope,
             starting_scope,
-            directive.span,
+            span,
             pending,
+            dirty_scopes,
         )?;
 
-        match &directive.kind {
+        match &self.unresolved_imports[import_idx].kind {
             ImportKind::Single { name, .. } => {
-                self.verify_name_in_scope(*name, target_scope, pending)?;
-                Ok(ResolvedImport::Single(target_scope, *name))
+                let name = *name;
+                self.verify_name_in_scope(name, target_scope, pending, dirty_scopes)?;
+                Ok(ResolvedImport::Single(target_scope, name))
             }
             ImportKind::Glob { .. } => Ok(ResolvedImport::Glob(target_scope)),
             ImportKind::Multi { names, .. } => {
-                for name in names {
-                    self.verify_name_in_scope(*name, target_scope, pending)?;
+                let names = names.clone();
+                for &name in &names {
+                    self.verify_name_in_scope(name, target_scope, pending, dirty_scopes)?;
                 }
-                Ok(ResolvedImport::Multi(target_scope, names.clone()))
+                Ok(ResolvedImport::Multi(target_scope, names))
             }
             ImportKind::Alias {
                 original, alias, ..
             } => {
-                self.verify_name_in_scope(*original, target_scope, pending)?;
+                let (original, alias) = (*original, *alias);
+                self.verify_name_in_scope(original, target_scope, pending, dirty_scopes)?;
                 Ok(ResolvedImport::Alias {
                     source_scope: target_scope,
-                    original: *original,
-                    alias: *alias,
+                    original,
+                    alias,
                 })
             }
         }
@@ -651,13 +742,17 @@ impl<'a> ModuleBuilder<'a> {
     }
 
     fn lexical_import_source(
-        &self,
+        &mut self,
         import_idx: usize,
         name: Symbol,
         pending: &PendingImportIndex,
+        dirty_scopes: &mut FxHashSet<ScopeId>,
     ) -> Result<ScopeId, ImportAttemptError> {
-        let directive = &self.unresolved_imports[import_idx];
-        let origin = directive.origin_scope.unwrap_or(directive.owner_scope);
+        let origin = self.unresolved_imports[import_idx]
+            .origin_scope
+            .unwrap_or(self.unresolved_imports[import_idx].owner_scope);
+        let span = self.unresolved_imports[import_idx].span;
+        self.flush_dirty_ancestors(origin, dirty_scopes, pending);
         let mut missed_globs: Vec<(ScopeId, ScopeId)> = Vec::new();
         for scope in self.scope_tree.ancestors(origin) {
             if scope.items.get_local(name).is_some() {
@@ -672,17 +767,19 @@ impl<'a> ModuleBuilder<'a> {
             if self.import_sources_pending(import_idx, name, scope.id, pending) {
                 return Err(ImportAttemptError::Pending);
             }
-            if scope.items.ambiguous_glob(name) {
-                let candidates = self.ambiguous_glob_candidates(scope.id, name);
-                return Err(ImportAttemptError::Fatal(ResolveError::AmbiguousImport {
-                    name: name.to_string(),
-                    candidates,
-                    span: directive.span,
-                }));
-            }
-            if scope.items.unique_glob(name).is_some() {
-                self.record_negative_export_deps(&missed_globs, name);
-                return Ok(scope.id);
+            if let Some(candidates) = scope.items.glob_candidates.get(&name) {
+                if candidates.len() > 1 {
+                    let candidates = self.ambiguous_glob_candidates(scope.id, name);
+                    return Err(ImportAttemptError::Fatal(ResolveError::AmbiguousImport {
+                        name: name.to_string(),
+                        candidates,
+                        span,
+                    }));
+                }
+                if candidates.len() == 1 {
+                    self.record_negative_export_deps(&missed_globs, name);
+                    return Ok(scope.id);
+                }
             }
             for &(source, _) in &scope.items.glob_entries {
                 if !self.source_exports_name(source, name, scope.id) {
@@ -715,14 +812,14 @@ impl<'a> ModuleBuilder<'a> {
     /// Walk a path anchor + name segments to find the target scope.
     #[allow(clippy::too_many_arguments)]
     fn resolve_path_segments(
-        &self,
+        &mut self,
         import_idx: usize,
         anchor: PathAnchor,
-        segments: &[Symbol],
         scope_id: ScopeId,
         starting_requester: ScopeId,
         span: rustc_span::Span,
         pending: &PendingImportIndex,
+        dirty_scopes: &mut FxHashSet<ScopeId>,
     ) -> Result<ScopeId, ImportAttemptError> {
         // Apply anchor first.
         let mut scope_id = match anchor {
@@ -744,51 +841,55 @@ impl<'a> ModuleBuilder<'a> {
                 }
                 sid
             }
-            PathAnchor::Package => self
-                .scope_tree
-                .ancestors(scope_id)
-                .find(|scope| scope.kind == ScopeKind::Package)
-                .map(|scope| scope.id)
-                .ok_or_else(|| {
+            PathAnchor::Package => {
+                self.scope_tree.enclosing_package(scope_id).ok_or_else(|| {
                     ImportAttemptError::Fatal(ResolveError::ModuleNotFound {
                         message: "current package root is unavailable".into(),
                         span,
                     })
-                })?,
+                })?
+            }
         };
 
+        let seg_len = self.unresolved_imports[import_idx].path_segments.len();
+        let is_glob = matches!(
+            self.unresolved_imports[import_idx].kind,
+            ImportKind::Glob { .. }
+        );
+
         // Walk name segments.
-        for (index, name) in segments.iter().enumerate() {
+        for index in 0..seg_len {
+            let name = self.unresolved_imports[import_idx].path_segments[index];
             let walk_ancestors = index == 0 && anchor == PathAnchor::Local;
             let binding = (if walk_ancestors {
-                if matches!(
-                    self.unresolved_imports[import_idx].kind,
-                    ImportKind::Glob { .. }
-                ) {
+                if is_glob {
                     // Glob edges must be installed before their exported name
                     // sets can be computed; do not wait on those sets here.
+                    self.flush_dirty_ancestors(scope_id, dirty_scopes, pending);
                     let mut selected = None;
                     for scope in self.scope_tree.ancestors(scope_id) {
-                        if scope.items.ambiguous_glob(*name) {
-                            let candidates = self.ambiguous_glob_candidates(scope.id, *name);
+                        if scope.items.ambiguous_glob(name) {
+                            let candidates = self.ambiguous_glob_candidates(scope.id, name);
                             return Err(ImportAttemptError::Fatal(ResolveError::AmbiguousImport {
                                 name: name.to_string(),
                                 candidates,
                                 span,
                             }));
                         }
-                        if let Some(binding) = self.lookup_in_scope(*name, scope.id) {
+                        if let Some(binding) = self.lookup_in_scope(name, scope.id) {
                             selected = Some(binding);
                             break;
                         }
                     }
                     selected
                 } else {
-                    let source = self.lexical_import_source(import_idx, *name, pending)?;
-                    self.lookup_in_scope(*name, source)
+                    let source =
+                        self.lexical_import_source(import_idx, name, pending, dirty_scopes)?;
+                    self.lookup_in_scope(name, source)
                 }
             } else {
-                self.lookup_in_scope(*name, scope_id)
+                self.flush_dirty_glob_scope(scope_id, dirty_scopes, pending);
+                self.lookup_in_scope(name, scope_id)
             })
             .ok_or(ImportAttemptError::Pending)?;
 
@@ -898,11 +999,13 @@ impl<'a> ModuleBuilder<'a> {
 
     /// Verify that a name exists in a scope.
     fn verify_name_in_scope(
-        &self,
+        &mut self,
         name: Symbol,
         scope_id: ScopeId,
         pending: &PendingImportIndex,
+        dirty_scopes: &mut FxHashSet<ScopeId>,
     ) -> Result<(), ImportAttemptError> {
+        self.flush_dirty_glob_scope(scope_id, dirty_scopes, pending);
         if !pending.has_explicit(scope_id, name) && self.lookup_in_scope(name, scope_id).is_some() {
             return Ok(());
         }
@@ -910,12 +1013,9 @@ impl<'a> ModuleBuilder<'a> {
     }
 
     /// Find the ScopeId that a DefId owns.
+    #[inline]
     fn find_scope_for_def(&self, def_id: DefId) -> Option<ScopeId> {
-        self.def_to_scope.get(&def_id).copied().filter(|id| {
-            self.scope_tree
-                .get(*id)
-                .is_some_and(|scope| scope.is_module() || scope.kind == ScopeKind::AdtBody)
-        })
+        self.def_to_scope.get(&def_id).copied()
     }
 }
 
@@ -1342,10 +1442,16 @@ pub fn build_package_set_with_preludes(
         );
         let scope = builder
             .scope_tree
-            .iter()
-            .find(|s| s.parent == Some(root) && s.kind == ScopeKind::Package)
-            .ok_or_else(|| invalid("package scan did not create a scope"))?
-            .id;
+            .get(root)
+            .and_then(|r| {
+                r.children.iter().copied().find(|&cid| {
+                    builder
+                        .scope_tree
+                        .get(cid)
+                        .is_some_and(|s| s.kind == ScopeKind::Package)
+                })
+            })
+            .ok_or_else(|| invalid("package scan did not create a scope"))?;
         package_scopes.insert(*identity, scope);
         file_offset = next_offset;
     }
@@ -1505,10 +1611,16 @@ pub fn build_package_set_base(
         );
         let scope = builder
             .scope_tree
-            .iter()
-            .find(|s| s.parent == Some(root) && s.kind == ScopeKind::Package)
-            .ok_or_else(|| invalid("package scan did not create a scope"))?
-            .id;
+            .get(root)
+            .and_then(|r| {
+                r.children.iter().copied().find(|&cid| {
+                    builder
+                        .scope_tree
+                        .get(cid)
+                        .is_some_and(|s| s.kind == ScopeKind::Package)
+                })
+            })
+            .ok_or_else(|| invalid("package scan did not create a scope"))?;
         package_scopes.insert(*identity, scope);
         file_offset = next_offset;
     }
@@ -1623,8 +1735,9 @@ pub fn extend_package_set_with_downstream(
         }
     }
 
+    let mut base = base;
     let start_scope_id = base.next_scope_id;
-    let base_neg_deps = base.tree.scope_tree.negative_export_deps.clone();
+    let base_neg_deps = std::mem::take(&mut base.tree.scope_tree.negative_export_deps);
     let mut builder = ModuleBuilder {
         source_map,
         diag_ctx,
@@ -1636,7 +1749,7 @@ pub fn extend_package_set_with_downstream(
         impls: base.tree.impls,
         errors: base.tree.errors,
         def_names: Vec::new(),
-        def_to_scope: HashMap::new(),
+        def_to_scope: FxHashMap::default(),
         file_scopes: base.tree.file_scopes,
         negative_export_deps: RefCell::new(base_neg_deps),
     };
@@ -1688,10 +1801,16 @@ pub fn extend_package_set_with_downstream(
         );
         let scope = builder
             .scope_tree
-            .iter()
-            .find(|s| s.parent == Some(root) && s.kind == ScopeKind::Package)
-            .ok_or_else(|| invalid("package scan did not create a scope"))?
-            .id;
+            .get(root)
+            .and_then(|r| {
+                r.children.iter().copied().find(|&cid| {
+                    builder
+                        .scope_tree
+                        .get(cid)
+                        .is_some_and(|s| s.kind == ScopeKind::Package)
+                })
+            })
+            .ok_or_else(|| invalid("package scan did not create a scope"))?;
         package_scopes.insert(*identity, scope);
         file_offset = next_offset;
     }

@@ -59,7 +59,10 @@ impl Binding {
     pub fn entry_visibility(&self) -> Visibility {
         self.entry.map_or(self.vis, |(vis, _)| vis)
     }
+
+    #[inline]
     pub fn accessible(&self, tree: &crate::scope::ScopeTree, requester: ScopeId) -> bool {
+        #[inline]
         fn permits(
             tree: &crate::scope::ScopeTree,
             vis: Visibility,
@@ -72,17 +75,18 @@ impl Binding {
                     // Definitions and import entries may live in an ADT or
                     // function scope. Privacy belongs to their lexical module,
                     // not to those implementation scopes.
-                    let module = tree.ancestors(owner).find(|scope| scope.is_module());
-                    module
-                        .is_some_and(|module| tree.ancestors(requester).any(|s| s.id == module.id))
+                    let Some(owner_mod) = tree.enclosing_module(owner) else {
+                        return false;
+                    };
+                    let Some(req_mod) = tree.enclosing_module(requester) else {
+                        return false;
+                    };
+                    owner_mod == req_mod
+                        || tree.ancestors(req_mod).skip(1).any(|s| s.id == owner_mod)
                 }
                 Visibility::Package => {
-                    let package = |scope| {
-                        tree.ancestors(scope)
-                            .find(|s| s.kind == crate::scope::ScopeKind::Package)
-                            .map(|s| s.id)
-                    };
-                    package(owner).is_some() && package(owner) == package(requester)
+                    let owner_pkg = tree.enclosing_package(owner);
+                    owner_pkg.is_some() && owner_pkg == tree.enclosing_package(requester)
                 }
             }
         }
@@ -95,6 +99,7 @@ impl Binding {
                 .entry
                 .is_none_or(|(vis, owner)| permits(tree, vis, owner, requester))
     }
+
     pub fn imported(&self, owner: ScopeId, visibility: Visibility) -> Self {
         Self {
             kind: self.kind,
@@ -102,6 +107,7 @@ impl Binding {
             entry: Some((visibility, owner)),
         }
     }
+
     /// Entries for the same identity in one scope form a union of permissions.
     pub fn merge_entry(&mut self, other: &Self) -> bool {
         let rank = |vis| match vis {

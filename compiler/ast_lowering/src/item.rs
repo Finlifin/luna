@@ -2456,7 +2456,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         ) {
             self.package.derive_visible_strategies.insert(
                 owner_id,
-                self.resolver.accessible_definitions(request_scope).into(),
+                self.resolver.accessible_definitions_shared(request_scope),
             );
         }
         owner_id
@@ -3198,11 +3198,7 @@ fn check_case_param_duplicate_binders(
     ) {
         use hir::PatternKind as PK;
         match &pat.kind {
-            PK::Wild
-            | PK::Const(_)
-            | PK::Comptime(_)
-            | PK::OptionNull
-            | PK::Invalid => {}
+            PK::Wild | PK::Const(_) | PK::Comptime(_) | PK::OptionNull | PK::Invalid => {}
             PK::Async(inner) => walk(inner, seen, on_dup),
             PK::Binding(_, ident, sub) => {
                 if let Some(&first_span) = seen.get(&ident.name) {

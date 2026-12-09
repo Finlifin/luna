@@ -6,6 +6,7 @@ use rustc_span::{BytePos, SourceMap, Span};
 use std::collections::{HashMap, HashSet};
 
 pub type Cursor = usize;
+
 pub type Symbols = HashMap<usize, Symbol>;
 
 /// Maximum syntax nesting depth permitted during recursive-descent parsing.
@@ -29,8 +30,12 @@ pub struct Parser<'a> {
     pub(crate) warnings: Vec<ParseWarning>,
     /// AST node indices that were explicitly wrapped in `(...)` by the user.
     pub(crate) parenthesized_nodes: HashSet<NodeIndex>,
+    /// Undo log of insertions into `parenthesized_nodes` for O(Δ) speculative rollback.
+    pub(crate) parenthesized_undo: Vec<NodeIndex>,
     /// AST node indices that already received a parenthesization warning.
     pub(crate) warned_nodes: HashSet<NodeIndex>,
+    /// Undo log of insertions into `warned_nodes` for O(Δ) speculative rollback.
+    pub(crate) warned_undo: Vec<NodeIndex>,
     /// Whether multi-error panic-mode recovery is active.
     pub(crate) recovery_enabled: bool,
     /// Nesting depth of `< ... >` parameter/argument lists (`> 0` means `>` closes `<`).
@@ -48,21 +53,26 @@ impl<'a> Parser<'a> {
         symbols: HashMap<usize, Symbol>,
         start_pos: BytePos,
     ) -> Self {
-        let mut new_tokens = Vec::with_capacity(tokens.len());
-        let mut new_symbols = HashMap::with_capacity(symbols.len());
+        let (new_tokens, new_symbols) = if !tokens.iter().any(|t| t.kind == TokenKind::Comment) {
+            (tokens, symbols)
+        } else {
+            let mut new_tokens = Vec::with_capacity(tokens.len());
+            let mut new_symbols = HashMap::with_capacity(symbols.len());
 
-        // `lex::lex` already prepends `TokenKind::Sof` at index 0 and appends
-        // `TokenKind::Eof` at the end; strip comment trivia while reindexing symbols.
-        for (old_idx, token) in tokens.into_iter().enumerate() {
-            if token.kind == TokenKind::Comment {
-                continue;
+            // `lex::lex` already prepends `TokenKind::Sof` at index 0 and appends
+            // `TokenKind::Eof` at the end; strip comment trivia while reindexing symbols.
+            for (old_idx, token) in tokens.into_iter().enumerate() {
+                if token.kind == TokenKind::Comment {
+                    continue;
+                }
+                let new_idx = new_tokens.len();
+                new_tokens.push(token);
+                if let Some(&sym) = symbols.get(&old_idx) {
+                    new_symbols.insert(new_idx, sym);
+                }
             }
-            let new_idx = new_tokens.len();
-            new_tokens.push(token);
-            if let Some(&sym) = symbols.get(&old_idx) {
-                new_symbols.insert(new_idx, sym);
-            }
-        }
+            (new_tokens, new_symbols)
+        };
 
         let mut result = Self {
             source_map,
@@ -74,7 +84,9 @@ impl<'a> Parser<'a> {
             errors: Vec::new(),
             warnings: Vec::new(),
             parenthesized_nodes: HashSet::new(),
+            parenthesized_undo: Vec::new(),
             warned_nodes: HashSet::new(),
+            warned_undo: Vec::new(),
             recovery_enabled: false,
             angle_bracket_depth: 0,
             ast: Ast::new(start_pos),
@@ -148,8 +160,14 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn mark_parenthesized(&mut self, node: NodeIndex) {
-        if node != 0 {
-            self.parenthesized_nodes.insert(node);
+        if node != 0 && self.parenthesized_nodes.insert(node) {
+            self.parenthesized_undo.push(node);
+        }
+    }
+
+    pub(crate) fn mark_warned(&mut self, node: NodeIndex) {
+        if node != 0 && self.warned_nodes.insert(node) {
+            self.warned_undo.push(node);
         }
     }
 
@@ -165,8 +183,8 @@ impl<'a> Parser<'a> {
         let saved_quote_holes = self.quote_holes.clone();
         let saved_errors_len = self.errors.len();
         let saved_warnings_len = self.warnings.len();
-        let saved_parens = self.parenthesized_nodes.clone();
-        let saved_warned = self.warned_nodes.clone();
+        let saved_parens_undo = self.parenthesized_undo.len();
+        let saved_warned_undo = self.warned_undo.len();
         let saved_recovery = self.recovery_enabled;
         let saved_angle = self.angle_bracket_depth;
         let saved_nodes_len = self.ast.nodes.len();
@@ -184,8 +202,12 @@ impl<'a> Parser<'a> {
         self.quote_holes = saved_quote_holes;
         self.errors.truncate(saved_errors_len);
         self.warnings.truncate(saved_warnings_len);
-        self.parenthesized_nodes = saved_parens;
-        self.warned_nodes = saved_warned;
+        for node in self.parenthesized_undo.drain(saved_parens_undo..) {
+            self.parenthesized_nodes.remove(&node);
+        }
+        for node in self.warned_undo.drain(saved_warned_undo..) {
+            self.warned_nodes.remove(&node);
+        }
         self.recovery_enabled = saved_recovery;
         self.angle_bracket_depth = saved_angle;
         self.ast.nodes.truncate(saved_nodes_len);
@@ -486,7 +508,10 @@ mod depth_limit_tests {
         let map = SourceMap::new(FilePathMapping::empty());
         let file = map.new_source_file(FileName::Custom("deep_nest.fl".into()), src.clone());
         let (tokens, symbols, lex_errors) = lex::lex(&src, file.start_pos);
-        assert!(lex_errors.is_empty(), "unexpected lex errors: {lex_errors:?}");
+        assert!(
+            lex_errors.is_empty(),
+            "unexpected lex errors: {lex_errors:?}"
+        );
         let mut parser = Parser::new(&map, tokens, symbols, file.start_pos);
         let diag = DiagnosticContext::new(&map);
         let ok = parser.parse(&diag);

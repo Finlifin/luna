@@ -137,8 +137,8 @@ impl Parser<'_> {
         let saved_quote_holes = self.quote_holes.clone();
         let saved_errors_len = self.errors.len();
         let saved_warnings_len = self.warnings.len();
-        let saved_parens = self.parenthesized_nodes.clone();
-        let saved_warned = self.warned_nodes.clone();
+        let saved_parens_undo = self.parenthesized_undo.len();
+        let saved_warned_undo = self.warned_undo.len();
         let saved_recovery = self.recovery_enabled;
         let saved_angle = self.angle_bracket_depth;
         let saved_nodes_len = self.ast.nodes.len();
@@ -154,8 +154,12 @@ impl Parser<'_> {
             p.quote_holes = saved_quote_holes;
             p.errors.truncate(saved_errors_len);
             p.warnings.truncate(saved_warnings_len);
-            p.parenthesized_nodes = saved_parens;
-            p.warned_nodes = saved_warned;
+            for node in p.parenthesized_undo.drain(saved_parens_undo..) {
+                p.parenthesized_nodes.remove(&node);
+            }
+            for node in p.warned_undo.drain(saved_warned_undo..) {
+                p.warned_nodes.remove(&node);
+            }
             p.recovery_enabled = saved_recovery;
             p.angle_bracket_depth = saved_angle;
             p.ast.nodes.truncate(saved_nodes_len);

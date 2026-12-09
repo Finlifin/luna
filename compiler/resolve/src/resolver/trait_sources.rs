@@ -15,6 +15,7 @@ pub struct TraitSourcePlan {
     pub names: Vec<NameResolutionPlan>,
     pub pending_exports: Vec<AstNodeRef>,
 }
+
 impl fmt::Display for TraitSourcePlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("(trait-source-plan (names")?;
@@ -31,167 +32,140 @@ impl fmt::Display for TraitSourcePlan {
 
 /// The module tree is immutable during query resolution. Index only its static
 /// spelling universe; never cache decisions involving the mutable rib stack.
-pub(super) struct TraitSourceIndex {
-    declarations: FxHashSet<DefId>,
-    names: FxHashMap<ScopeId, Vec<Symbol>>,
-    /// Per-scope flag indicating whether `scope.items` introduces globs,
-    /// trait spellings, or any local declaration/clause whose symbol matches
-    /// some trait spelling in the module tree (and could therefore shadow a
-    /// visible trait name). Indexed by `ScopeId::index()`.
-    scope_may_affect_traits: Vec<bool>,
-    /// Precomputed nearest enclosing scope that can affect static trait-source
-    /// resolution for each `ScopeId::index()`.
-    canonical_scopes: Vec<ScopeId>,
+pub(crate) struct TraitSourceIndex {
+    pub(super) declarations: FxHashSet<DefId>,
+    pub(super) names: FxHashMap<ScopeId, Vec<Symbol>>,
+    all_names: FxHashSet<Symbol>,
 }
 
 /// Cached trait-source resolution for a static module/file scope (no lexical
 /// ribs shadowing any trait name and no pending generated exports).
-pub(super) struct CachedScopeTraitSources {
-    name_set: FxHashSet<Symbol>,
-    has_errors: bool,
-    plan: Arc<TraitSourcePlan>,
+pub(crate) struct CachedScopeTraitSources {
+    pub(super) name_set: FxHashSet<Symbol>,
+    pub(super) has_errors: bool,
+    pub(super) plan: Arc<TraitSourcePlan>,
 }
 
 impl TraitSourceIndex {
-    pub(super) fn new(tree: &ModuleTree) -> Self {
-        let declarations: FxHashSet<_> = tree
-            .scope_tree
-            .iter()
-            .filter(|scope| scope.kind == ScopeKind::TraitBody)
-            .map(|scope| scope.owner_def)
-            .collect();
+    pub(crate) fn from_scope_tree(scope_tree: &ScopeTree) -> Self {
+        let mut declarations: FxHashSet<DefId> = FxHashSet::default();
+        let mut scopes_with_decls: Vec<ScopeId> = Vec::new();
+        let mut scopes_with_globs: Vec<ScopeId> = Vec::new();
+        for scope in scope_tree.iter() {
+            if scope.kind == ScopeKind::TraitBody {
+                declarations.insert(scope.owner_def);
+            }
+            if scope.items.declaration_count() > 0 {
+                scopes_with_decls.push(scope.id);
+            }
+            if !scope.items.glob_entries.is_empty() {
+                scopes_with_globs.push(scope.id);
+            }
+        }
         // Collect per-module exported trait bindings directly from `ScopeTree`
         // without forcing full SHA-256 `ExportSlotTable` construction.
         let mut module_exported_traits: FxHashMap<
             ScopeId,
             Vec<(Symbol, &crate::binding::Binding)>,
         > = FxHashMap::default();
-        for scope in tree.scope_tree.iter() {
-            let mut entries = Vec::new();
-            for (&sym, binding) in scope.items.declarations() {
-                if matches!(
-                    binding.kind,
-                    BindingKind::Definition(id, _) if declarations.contains(&id)
-                ) {
-                    entries.push((sym, binding));
+        if !declarations.is_empty() {
+            for &scope_id in &scopes_with_decls {
+                let Some(scope) = scope_tree.get(scope_id) else {
+                    continue;
+                };
+                let mut entries = Vec::new();
+                for (&sym, binding) in scope.items.declarations() {
+                    if matches!(
+                        binding.kind,
+                        BindingKind::Definition(id, _) if declarations.contains(&id)
+                    ) {
+                        entries.push((sym, binding));
+                    }
                 }
-            }
-            if !entries.is_empty() {
-                module_exported_traits.insert(scope.id, entries);
+                if !entries.is_empty() {
+                    module_exported_traits.insert(scope.id, entries);
+                }
             }
         }
         let mut names: FxHashMap<ScopeId, Vec<Symbol>> = FxHashMap::default();
+        let mut all_names: FxHashSet<Symbol> = FxHashSet::default();
         let mut scope_names: FxHashSet<Symbol> = FxHashSet::default();
-        for scope in tree.scope_tree.iter() {
-            let direct = module_exported_traits.get(&scope.id);
-            if direct.is_none() && scope.items.glob_entries.is_empty() {
-                continue;
-            }
-            scope_names.clear();
-            if let Some(direct) = direct {
-                for &(sym, _) in direct {
-                    scope_names.insert(sym);
+        if !module_exported_traits.is_empty() {
+            let mut candidate_scopes: FxHashSet<ScopeId> = FxHashSet::default();
+            candidate_scopes.extend(module_exported_traits.keys().copied());
+            candidate_scopes.extend(scopes_with_globs.iter().copied());
+            for scope_id in candidate_scopes {
+                let Some(scope) = scope_tree.get(scope_id) else {
+                    continue;
+                };
+                scope_names.clear();
+                if let Some(direct) = module_exported_traits.get(&scope_id) {
+                    for &(sym, _) in direct {
+                        scope_names.insert(sym);
+                    }
                 }
-            }
-            // Glob-imported trait dot-method discovery reads strictly from the
-            // module's exported trait declarations, never non-trait items.
-            for &(source_module, _) in &scope.items.glob_entries {
-                if let Some(exported) = module_exported_traits.get(&source_module) {
-                    for &(sym, binding) in exported {
-                        if binding.accessible(&tree.scope_tree, scope.id) {
-                            scope_names.insert(sym);
+                // Glob-imported trait dot-method discovery reads strictly from the
+                // module's exported trait declarations, never non-trait items.
+                for &(source_module, _) in &scope.items.glob_entries {
+                    if let Some(exported) = module_exported_traits.get(&source_module) {
+                        for &(sym, binding) in exported {
+                            if binding.accessible(scope_tree, scope_id) {
+                                scope_names.insert(sym);
+                            }
                         }
                     }
                 }
-            }
-            if !scope_names.is_empty() {
-                names.insert(scope.id, scope_names.iter().copied().collect());
-            }
-        }
-        let mut all_names: FxHashSet<Symbol> = FxHashSet::default();
-        for spellings in names.values() {
-            all_names.extend(spellings.iter().copied());
-        }
-        let max_scope_len = tree
-            .scope_tree
-            .iter()
-            .map(|scope| scope.id.index() + 1)
-            .max()
-            .unwrap_or(0);
-        let mut scope_may_affect_traits = vec![false; max_scope_len];
-        let mut is_canonical_boundary = vec![false; max_scope_len];
-        for scope in tree.scope_tree.iter() {
-            let idx = scope.id.index();
-            let affects = !scope.items.glob_entries.is_empty()
-                || !scope.items.glob_candidates.is_empty()
-                || names.contains_key(&scope.id)
-                || scope
-                    .items
-                    .declarations()
-                    .keys()
-                    .any(|name| all_names.contains(name))
-                || scope
-                    .items
-                    .clauses()
-                    .iter()
-                    .any(|cb| all_names.contains(&cb.name));
-            scope_may_affect_traits[idx] = affects;
-            is_canonical_boundary[idx] = affects
-                || scope.is_module()
-                || matches!(scope.kind, ScopeKind::Package | ScopeKind::Root);
-        }
-        let mut canonical_scopes = vec![ScopeId::INVALID; max_scope_len];
-        let mut chain: Vec<ScopeId> = Vec::new();
-        for scope in tree.scope_tree.iter() {
-            let mut cur = scope.id;
-            if canonical_scopes[cur.index()].is_valid() {
-                continue;
-            }
-            chain.clear();
-            let resolved = loop {
-                let idx = cur.index();
-                if idx < canonical_scopes.len() && canonical_scopes[idx].is_valid() {
-                    break canonical_scopes[idx];
+                if !scope_names.is_empty() {
+                    all_names.extend(scope_names.iter().copied());
+                    names.insert(scope_id, scope_names.iter().copied().collect());
                 }
-                if idx >= is_canonical_boundary.len() || is_canonical_boundary[idx] {
-                    break cur;
-                }
-                chain.push(cur);
-                let Some(parent) = tree.scope_tree.get(cur).and_then(|s| s.parent) else {
-                    break cur;
-                };
-                cur = parent;
-            };
-            if cur.index() < canonical_scopes.len() {
-                canonical_scopes[cur.index()] = resolved;
-            }
-            for id in &chain {
-                canonical_scopes[id.index()] = resolved;
             }
         }
         Self {
             declarations,
             names,
-            scope_may_affect_traits,
-            canonical_scopes,
+            all_names,
         }
     }
 
     #[inline]
-    pub(super) fn scope_may_affect_traits(&self, scope_id: ScopeId) -> bool {
-        self.scope_may_affect_traits
-            .get(scope_id.index())
-            .copied()
-            .unwrap_or(true)
+    pub(super) fn scope_may_affect_traits(
+        &self,
+        scope_tree: &ScopeTree,
+        scope_id: ScopeId,
+    ) -> bool {
+        if !scope_id.is_valid() {
+            return false;
+        }
+        let Some(scope) = scope_tree.get(scope_id) else {
+            return false;
+        };
+        !scope.items.glob_entries.is_empty()
+            || !scope.items.glob_candidates.is_empty()
+            || self.names.contains_key(&scope_id)
+            || (!self.all_names.is_empty()
+                && ((scope.items.declaration_count() > 0
+                    && scope
+                        .items
+                        .declarations()
+                        .keys()
+                        .any(|name| self.all_names.contains(name)))
+                    || (!scope.items.clauses().is_empty()
+                        && scope
+                            .items
+                            .clauses()
+                            .iter()
+                            .any(|cb| self.all_names.contains(&cb.name)))))
     }
 
     #[inline]
-    pub(super) fn canonical_scope(&self, scope_id: ScopeId) -> ScopeId {
-        self.canonical_scopes
-            .get(scope_id.index())
-            .copied()
-            .filter(|id| id.is_valid())
-            .unwrap_or(scope_id)
+    pub(super) fn canonical_scope(&self, scope_tree: &ScopeTree, scope_id: ScopeId) -> ScopeId {
+        for scope in scope_tree.ancestors(scope_id) {
+            if scope.is_module() || self.scope_may_affect_traits(scope_tree, scope.id) {
+                return scope.id;
+            }
+        }
+        scope_id
     }
 }
 
@@ -202,6 +176,7 @@ impl Resolver<'_> {
         scope: ScopeId,
         span: Span,
     ) -> ResolveError {
+        let trait_sources = self.scope_tree().trait_source_index();
         let glob_bindings = self
             .scope_tree()
             .get(scope)
@@ -210,7 +185,7 @@ impl Resolver<'_> {
             .into_iter()
             .flatten()
             .filter_map(|binding| match binding.kind {
-                BindingKind::Definition(id, _) if self.trait_sources.declarations.contains(&id) => {
+                BindingKind::Definition(id, _) if trait_sources.declarations.contains(&id) => {
                     Some(id)
                 }
                 _ => None,
@@ -269,25 +244,29 @@ impl Resolver<'_> {
         requester: ScopeId,
         span: Span,
     ) -> Arc<TraitSourcePlan> {
+        let trait_sources = self.scope_tree().trait_source_index();
         let mut rib_affects_traits = false;
-        for rib in self.ribs.inner_to_outer() {
-            if rib.pending_outputs.is_some() || self.trait_sources.names.contains_key(&rib.scope_id)
-            {
-                rib_affects_traits = true;
-                break;
-            }
-            for binding in rib.bindings.values() {
-                if matches!(
-                    binding.kind,
-                    BindingKind::Definition(id, _)
-                        if self.trait_sources.declarations.contains(&id)
-                ) {
+        if !self.ribs.is_empty() {
+            for rib in self.ribs.inner_to_outer() {
+                if rib.pending_outputs.is_some()
+                    || (rib.scope_id.is_valid() && trait_sources.names.contains_key(&rib.scope_id))
+                {
                     rib_affects_traits = true;
                     break;
                 }
-            }
-            if rib_affects_traits {
-                break;
+                for binding in rib.bindings.values() {
+                    if matches!(
+                        binding.kind,
+                        BindingKind::Definition(id, _)
+                            if trait_sources.declarations.contains(&id)
+                    ) {
+                        rib_affects_traits = true;
+                        break;
+                    }
+                }
+                if rib_affects_traits {
+                    break;
+                }
             }
         }
 
@@ -296,12 +275,34 @@ impl Resolver<'_> {
             // no local static items, globs, clauses, or trait spellings and do not
             // cross a module/package visibility boundary) so every expression inside
             // the same module shares one cached `TraitSourcePlan`.
-            let canonical = self.canonical_trait_source_scope(requester);
-            let mut cache = self.scope_trait_sources.borrow_mut();
-            let entry = cache.entry(canonical).or_insert_with(|| {
+            let canonical = trait_sources.canonical_scope(self.scope_tree(), requester);
+            let cached_entry = self
+                .local_trait_sources
+                .borrow()
+                .get(&canonical)
+                .cloned()
+                .or_else(|| {
+                    let cache = self
+                        .scope_tree()
+                        .scope_trait_sources_cache
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let hit = cache.get(&canonical).cloned();
+                    if let Some(ref entry) = hit {
+                        self.local_trait_sources
+                            .borrow_mut()
+                            .insert(canonical, Arc::clone(entry));
+                    }
+                    hit
+                });
+            let entry = if let Some(entry) = cached_entry {
+                Some(entry)
+            } else if self.error_trait_scopes.borrow().contains(&canonical) {
+                None
+            } else {
                 let mut name_set = FxHashSet::default();
                 for scope in self.scope_tree().ancestors(canonical) {
-                    if let Some(spellings) = self.trait_sources.names.get(&scope.id) {
+                    if let Some(spellings) = trait_sources.names.get(&scope.id) {
                         name_set.extend(spellings.iter().copied());
                     }
                 }
@@ -321,7 +322,7 @@ impl Resolver<'_> {
                                 if !matches!(
                                     resolution.kind,
                                     BindingKind::Definition(id, _)
-                                        if self.trait_sources.declarations.contains(&id)
+                                        if trait_sources.declarations.contains(&id)
                                 ) {
                                     return None;
                                 }
@@ -330,45 +331,61 @@ impl Resolver<'_> {
                         Some(plan)
                     })
                     .collect();
-                CachedScopeTraitSources {
-                    name_set,
-                    has_errors,
-                    plan: Arc::new(TraitSourcePlan {
-                        names,
-                        pending_exports: Vec::new(),
-                    }),
+                if has_errors {
+                    self.error_trait_scopes.borrow_mut().insert(canonical);
+                    None
+                } else {
+                    let built = Arc::new(CachedScopeTraitSources {
+                        name_set,
+                        has_errors: false,
+                        plan: Arc::new(TraitSourcePlan {
+                            names,
+                            pending_exports: Vec::new(),
+                        }),
+                    });
+                    let stored = {
+                        let mut cache = self
+                            .scope_tree()
+                            .scope_trait_sources_cache
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        Arc::clone(cache.entry(canonical).or_insert_with(|| Arc::clone(&built)))
+                    };
+                    self.local_trait_sources
+                        .borrow_mut()
+                        .insert(canonical, Arc::clone(&stored));
+                    Some(stored)
                 }
-            });
-            let shadowed_by_rib = self.ribs.inner_to_outer().any(|rib| {
-                rib.bindings
-                    .keys()
-                    .any(|name| entry.name_set.contains(name))
-                    || (self.trait_sources.scope_may_affect_traits(rib.scope_id)
-                        && self.scope_tree().get(rib.scope_id).is_some_and(|scope| {
-                            !scope.items.glob_entries.is_empty()
-                                || scope
-                                    .items
-                                    .declarations()
-                                    .keys()
-                                    .any(|name| entry.name_set.contains(name))
-                                || scope
-                                    .items
-                                    .clauses()
-                                    .iter()
-                                    .any(|cb| entry.name_set.contains(&cb.name))
-                        }))
-            });
-            if !shadowed_by_rib && !entry.has_errors {
-                return Arc::clone(&entry.plan);
+            };
+            if let Some(entry) = entry {
+                let shadowed_by_rib = !self.ribs.is_empty()
+                    && self.ribs.inner_to_outer().any(|rib| {
+                        rib.bindings
+                            .keys()
+                            .any(|name| entry.name_set.contains(name))
+                            || (trait_sources
+                                .scope_may_affect_traits(self.scope_tree(), rib.scope_id)
+                                && self.scope_tree().get(rib.scope_id).is_some_and(|scope| {
+                                    !scope.items.glob_entries.is_empty()
+                                        || scope
+                                            .items
+                                            .declarations()
+                                            .keys()
+                                            .any(|name| entry.name_set.contains(name))
+                                        || scope
+                                            .items
+                                            .clauses()
+                                            .iter()
+                                            .any(|cb| entry.name_set.contains(&cb.name))
+                                }))
+                    });
+                if !shadowed_by_rib && !entry.has_errors {
+                    return Arc::clone(&entry.plan);
+                }
             }
         }
 
         Arc::new(self.compute_visible_trait_sources_with_ribs(requester, span))
-    }
-
-    #[inline]
-    fn canonical_trait_source_scope(&self, scope_id: ScopeId) -> ScopeId {
-        self.trait_sources.canonical_scope(scope_id)
     }
 
     fn compute_visible_trait_sources_with_ribs(
@@ -376,14 +393,17 @@ impl Resolver<'_> {
         requester: ScopeId,
         span: Span,
     ) -> TraitSourcePlan {
+        let trait_sources = self.scope_tree().trait_source_index();
         let mut names = FxHashSet::default();
         let mut scopes = FxHashSet::default();
         let mut pending_exports = Vec::new();
         for rib in self.ribs.inner_to_outer() {
-            scopes.insert(rib.scope_id);
+            if rib.scope_id.is_valid() {
+                scopes.insert(rib.scope_id);
+            }
             for (name, binding) in &rib.bindings {
                 if matches!(binding.kind, BindingKind::Definition(id, _)
-                    if self.trait_sources.declarations.contains(&id))
+                    if trait_sources.declarations.contains(&id))
                 {
                     names.insert(*name);
                 }
@@ -396,7 +416,7 @@ impl Resolver<'_> {
         }
         scopes.extend(self.scope_tree().ancestors(requester).map(|scope| scope.id));
         for scope in scopes {
-            if let Some(spellings) = self.trait_sources.names.get(&scope) {
+            if let Some(spellings) = trait_sources.names.get(&scope) {
                 names.extend(spellings.iter().copied());
             }
         }
@@ -411,7 +431,7 @@ impl Resolver<'_> {
                 if plan.pending_outputs.is_empty() {
                     if let Ok(resolution) = &plan.fallback {
                         if !matches!(resolution.kind, BindingKind::Definition(id, _)
-                        if self.trait_sources.declarations.contains(&id))
+                        if trait_sources.declarations.contains(&id))
                         {
                             return None;
                         }

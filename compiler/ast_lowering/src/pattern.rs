@@ -247,9 +247,17 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
     /// Lower an AST node in pattern position into an HIR [`Pattern`].
     pub fn lower_pattern(&mut self, node: NodeIndex) -> Pattern<'hir> {
-        stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        let depth = self.recursion_depth;
+        self.recursion_depth = depth + 1;
+        let out = if depth & 15 == 15 {
+            stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+                self.lower_pattern_inner(node)
+            })
+        } else {
             self.lower_pattern_inner(node)
-        })
+        };
+        self.recursion_depth = depth;
+        out
     }
 
     fn lower_pattern_inner(&mut self, node: NodeIndex) -> Pattern<'hir> {

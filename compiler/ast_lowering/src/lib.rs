@@ -110,31 +110,18 @@ fn populate_module_provenance_matching(
     scope_tree: &resolve::scope::ScopeTree,
     include_pkg: impl Fn(u32) -> bool,
 ) {
-    use resolve::scope::ScopeKind;
-    for scope in scope_tree.iter() {
-        if !include_pkg(scope.owner_def.pkg) {
+    let entries = scope_tree.module_provenance_entries();
+    if package.module_parents.is_empty() && !entries.is_empty() {
+        package.module_parents.reserve(entries.len().min(256));
+    }
+    for entry in entries {
+        if !include_pkg(entry.pkg) {
             continue;
         }
-        match scope.kind {
-            ScopeKind::Package => {
-                package
-                    .package_root_modules
-                    .insert(module_id_for_scope(scope.id));
-            }
-            ScopeKind::Module => {
-                let mod_id = module_id_for_scope(scope.id);
-                if let Some(parent_scope) = scope.parent {
-                    if let Some(parent_mod) = scope_tree
-                        .ancestors(parent_scope)
-                        .find(|s| matches!(s.kind, ScopeKind::Module | ScopeKind::Package))
-                    {
-                        package
-                            .module_parents
-                            .insert(mod_id, module_id_for_scope(parent_mod.id));
-                    }
-                }
-            }
-            _ => {}
+        if entry.is_pkg_root {
+            package.package_root_modules.insert(entry.mod_id);
+        } else if let Some(parent_mod_id) = entry.parent_mod_id {
+            package.module_parents.insert(entry.mod_id, parent_mod_id);
         }
     }
 }
@@ -188,17 +175,31 @@ pub struct LoweringContext<'hir, 'ast, 'resolver> {
 
     /// The current owner being lowered.
     pub(crate) current_owner: OwnerId,
+    /// Write-back cache for the active owner's next `ItemLocalId`, avoiding a
+    /// SipHash lookup on every HIR node allocation.
+    cached_owner: OwnerId,
+    cached_owner_active: bool,
+    cached_next_local: u32,
     /// Each owner keeps its allocation sequence across nested definitions.
     next_local_ids: HashMap<OwnerId, u32>,
     last_trait_sources: Option<(
         std::sync::Arc<resolve::resolver::TraitSourcePlan>,
         std::sync::Arc<hir::trait_sources::TraitSourcePlan>,
     )>,
+    /// Cached `SourceFile` for this AST so literal text extraction avoids
+    /// repeated `SourceMap::lookup_source_file` binary searches and `Arc` clones.
+    cached_source_file: Option<std::sync::Arc<rustc_span::SourceFile>>,
 
     /// Early name resolver – performs module-level name lookup.
     pub(crate) resolver: &'ast mut Resolver<'resolver>,
+    /// Dense O(1) lookup for AST nodes belonging to `self.file_id`.
+    local_ast_to_hir: Vec<Option<HirId>>,
+    /// Fallback map for any `AstNodeRef` from a different file.
     pub(crate) ast_ref_to_hir_id: HashMap<AstNodeRef, HirId>,
     pub(crate) expanded_locals: HashMap<(AstNodeRef, u32), HirId>,
+    /// Cached snapshot of lexical call locals for consecutive calls in the same rib state.
+    pub(crate) cached_call_locals: std::collections::BTreeMap<String, HirId>,
+    pub(crate) call_locals_dirty: bool,
     /// Lexically declared output names only; elaboration still verifies the
     /// code's category, subject and successful output types.
     pub(crate) pattern_code_outputs: HashMap<HirId, Vec<hir::common::Ident>>,
@@ -207,6 +208,7 @@ pub struct LoweringContext<'hir, 'ast, 'resolver> {
 
     pub(crate) surrouding_ctx: Vec<SurroundingContext>,
     pub(crate) refinement_depth: usize,
+    pub(crate) recursion_depth: u32,
     pub(crate) pending_function_template: bool,
     pub(crate) template_body_ports:
         HashMap<function_templates::BodyBinding, Vec<hir::common::Ident>>,
@@ -223,6 +225,13 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         resolver: &'ast mut Resolver<'resolver>,
         file_scope: ScopeId,
     ) -> Self {
+        let cached_source_file = if source_map.files().is_empty() {
+            None
+        } else {
+            ast.get_span(ast.root)
+                .filter(|sp| *sp != rustc_span::DUMMY_SP)
+                .map(|sp| source_map.lookup_source_file(sp.lo()))
+        };
         LoweringContext {
             ast,
             file_id,
@@ -231,15 +240,23 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             diag_ctx,
             package,
             current_owner: OwnerId::INVALID,
+            cached_owner: OwnerId::INVALID,
+            cached_owner_active: false,
+            cached_next_local: 0,
             next_local_ids: HashMap::new(),
             last_trait_sources: None,
+            cached_source_file,
             resolver,
             file_scope,
+            local_ast_to_hir: Vec::new(),
             ast_ref_to_hir_id: HashMap::default(),
             expanded_locals: HashMap::new(),
+            cached_call_locals: std::collections::BTreeMap::new(),
+            call_locals_dirty: true,
             pattern_code_outputs: HashMap::new(),
             surrouding_ctx: Vec::new(),
             refinement_depth: 0,
+            recursion_depth: 0,
             pending_function_template: false,
             template_body_ports: HashMap::new(),
         }
@@ -247,27 +264,45 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
     /// Return the non-zero module provenance ID of the nearest enclosing module
     /// or package scope for `scope`, if any.
+    #[inline]
     pub(crate) fn enclosing_module_id(&self, scope: ScopeId) -> Option<u32> {
-        use resolve::scope::ScopeKind;
         self.resolver
             .scope_tree()
-            .ancestors(scope)
-            .find(|s| matches!(s.kind, ScopeKind::Module | ScopeKind::Package))
-            .map(|s| module_id_for_scope(s.id))
+            .enclosing_module_or_package(scope)
+            .map(module_id_for_scope)
     }
 
     /// Record the owning module ID for `owner` if not already set.
+    #[inline]
     pub(crate) fn record_owner_module(&mut self, owner: OwnerId, scope: ScopeId) {
         if let Some(mod_id) = self.enclosing_module_id(scope) {
             self.package.owner_modules.entry(owner).or_insert(mod_id);
         }
     }
 
+    #[inline]
+    fn sync_owner_counter(&mut self) {
+        if !self.cached_owner_active || self.current_owner != self.cached_owner {
+            if self.cached_owner_active {
+                self.next_local_ids
+                    .insert(self.cached_owner, self.cached_next_local);
+            }
+            self.cached_owner = self.current_owner;
+            self.cached_owner_active = true;
+            self.cached_next_local = self
+                .next_local_ids
+                .get(&self.current_owner)
+                .copied()
+                .unwrap_or(0);
+        }
+    }
+
     /// Allocate the next [`HirId`] within the current owner.
+    #[inline]
     pub(crate) fn next_hir_id(&mut self) -> HirId {
-        let next = self.next_local_ids.entry(self.current_owner).or_default();
-        let local = ItemLocalId::new(*next);
-        *next += 1;
+        self.sync_owner_counter();
+        let local = ItemLocalId::new(self.cached_next_local);
+        self.cached_next_local += 1;
         HirId::new(self.current_owner, local)
     }
 
@@ -283,8 +318,16 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     }
 
     pub(crate) fn local_exit(&mut self, expected_rib_index: usize) {
+        let mut removed_any = false;
         while self.resolver.ribs().depth() > expected_rib_index {
-            self.resolver.ribs_mut().pop();
+            if let Some(popped) = self.resolver.ribs_mut().pop()
+                && !popped.bindings.is_empty()
+            {
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            self.call_locals_dirty = true;
         }
     }
 
@@ -294,6 +337,12 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     }
 
     pub(crate) fn define_symbol(&mut self, name: Ident, binding_kind: BindingKind) {
+        if matches!(
+            binding_kind,
+            BindingKind::Local(_) | BindingKind::FnParam(_) | BindingKind::ExpandedLocal(..)
+        ) {
+            self.call_locals_dirty = true;
+        }
         self.resolver
             .ribs_mut()
             .current_mut()
@@ -337,8 +386,9 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     }
 
     /// Initialize a fresh owner's sequence without resetting resumed owners.
+    #[inline]
     pub(crate) fn ensure_owner_counter(&mut self) {
-        self.next_local_ids.entry(self.current_owner).or_default();
+        self.sync_owner_counter();
     }
 
     /// Allocate a [`BodyId`] and insert the body into the package.
@@ -351,10 +401,38 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         id
     }
 
+    /// Borrow the trimmed source slice for `node` without allocating a `String`
+    /// when `node` belongs to the cached `SourceFile`.
+    pub(crate) fn with_source_text<R>(
+        &self,
+        node: NodeIndex,
+        f: impl FnOnce(&str) -> R,
+    ) -> Option<R> {
+        if node == 0 {
+            return None;
+        }
+        let span = self.ast.get_span(node)?;
+        if let Some(sf) = self.cached_source_file.as_ref()
+            && let Some(content) = sf.src.as_deref()
+            && span.lo().0 >= sf.start_pos.0
+            && span.hi().0 >= span.lo().0
+        {
+            let byte_start = (span.lo().0 - sf.start_pos.0) as usize;
+            let byte_end = (span.hi().0 - sf.start_pos.0) as usize;
+            if byte_end <= content.len()
+                && content.is_char_boundary(byte_start)
+                && content.is_char_boundary(byte_end)
+            {
+                return Some(f(content[byte_start..byte_end].trim()));
+            }
+        }
+        let fallback = self.ast.source_content(node, self.source_map)?;
+        Some(f(&fallback))
+    }
+
     /// Get the source text for an AST node's span.
     pub(crate) fn source_text(&self, node: NodeIndex) -> String {
-        self.ast
-            .source_content(node, self.source_map)
+        self.with_source_text(node, str::to_owned)
             .unwrap_or_default()
     }
 
@@ -387,8 +465,30 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         self.surrouding_ctx.pop();
     }
 
+    #[inline]
+    pub(crate) fn lookup_hir_id(&self, ast_node: AstNodeRef) -> Option<HirId> {
+        if ast_node.file == self.file_id {
+            self.local_ast_to_hir
+                .get(ast_node.node as usize)
+                .copied()
+                .flatten()
+        } else {
+            self.ast_ref_to_hir_id.get(&ast_node).copied()
+        }
+    }
+
+    #[inline]
     pub(crate) fn record_hir_id(&mut self, ast_node: AstNodeRef, hir_id: HirId) {
-        self.ast_ref_to_hir_id.insert(ast_node, hir_id);
+        self.call_locals_dirty = true;
+        if ast_node.file == self.file_id {
+            let idx = ast_node.node as usize;
+            if idx >= self.local_ast_to_hir.len() {
+                self.local_ast_to_hir.resize(idx + 1, None);
+            }
+            self.local_ast_to_hir[idx] = Some(hir_id);
+        } else {
+            self.ast_ref_to_hir_id.insert(ast_node, hir_id);
+        }
     }
 
     pub(crate) fn emit_resolve_error(&self, err: ResolveError) {

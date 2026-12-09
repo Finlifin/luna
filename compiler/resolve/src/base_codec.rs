@@ -23,7 +23,9 @@ use crate::module_builder::{ModuleTree, PackageSetBase};
 use crate::scope::{Scope, ScopeKind, ScopeTree};
 
 const MAGIC: [u8; 4] = *b"FLRB";
+
 const VERSION: u32 = 1;
+
 const MAX_COLLECTION_LEN: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,28 +220,36 @@ impl Writer {
     }
 
     fn write_item_scope(&mut self, items: &ItemScope) {
-        let mut decls: Vec<(Symbol, &Binding)> = items
-            .declarations()
-            .iter()
-            .map(|(&sym, b)| (sym, b))
-            .collect();
-        decls.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-        self.write_u32(decls.len() as u32);
-        for (sym, binding) in decls {
-            self.write_sym(sym);
-            self.write_binding(binding);
+        if items.declarations().is_empty() {
+            self.write_u32(0);
+        } else {
+            let mut decls: Vec<(Symbol, &Binding)> = items
+                .declarations()
+                .iter()
+                .map(|(&sym, b)| (sym, b))
+                .collect();
+            decls.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+            self.write_u32(decls.len() as u32);
+            for (sym, binding) in decls {
+                self.write_sym(sym);
+                self.write_binding(binding);
+            }
         }
 
-        let mut spans: Vec<(Symbol, Span)> = items
-            .declaration_spans()
-            .iter()
-            .map(|(&sym, &sp)| (sym, sp))
-            .collect();
-        spans.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-        self.write_u32(spans.len() as u32);
-        for (sym, sp) in spans {
-            self.write_sym(sym);
-            self.write_span(sp);
+        if items.declaration_spans().is_empty() {
+            self.write_u32(0);
+        } else {
+            let mut spans: Vec<(Symbol, Span)> = items
+                .declaration_spans()
+                .iter()
+                .map(|(&sym, &sp)| (sym, sp))
+                .collect();
+            spans.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+            self.write_u32(spans.len() as u32);
+            for (sym, sp) in spans {
+                self.write_sym(sym);
+                self.write_span(sp);
+            }
         }
 
         self.write_u32(items.glob_entries.len() as u32);
@@ -248,18 +258,22 @@ impl Writer {
             self.write_vis(vis);
         }
 
-        let mut globs: Vec<(Symbol, &Vec<Binding>)> = items
-            .glob_candidates
-            .iter()
-            .map(|(&sym, list)| (sym, list))
-            .collect();
-        globs.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-        self.write_u32(globs.len() as u32);
-        for (sym, list) in globs {
-            self.write_sym(sym);
-            self.write_u32(list.len() as u32);
-            for b in list {
-                self.write_binding(b);
+        if items.glob_candidates.is_empty() {
+            self.write_u32(0);
+        } else {
+            let mut globs: Vec<(Symbol, &Vec<Binding>)> = items
+                .glob_candidates
+                .iter()
+                .map(|(&sym, list)| (sym, list))
+                .collect();
+            globs.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+            self.write_u32(globs.len() as u32);
+            for (sym, list) in globs {
+                self.write_sym(sym);
+                self.write_u32(list.len() as u32);
+                for b in list {
+                    self.write_binding(b);
+                }
             }
         }
 

@@ -1,7 +1,7 @@
 mod trait_sources;
 
 pub use trait_sources::TraitSourcePlan;
-use trait_sources::{CachedScopeTraitSources, TraitSourceIndex};
+pub(crate) use trait_sources::{CachedScopeTraitSources, TraitSourceIndex};
 
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use std::{
@@ -16,10 +16,53 @@ use crate::error::{ResolveError, ResolveResult};
 use crate::export_slot::{
     ExportSlotKey, ExportSlotTable, NegativeExportDep, is_invalidated_by_export_change,
 };
-use crate::ids::{AstNodeRef, ScopeId};
+use crate::ids::ScopeId;
 use crate::module_builder::ModuleTree;
 use crate::rib::RibStack;
 use crate::scope::{ScopeKind, ScopeTree};
+
+/// Lazy cache for `Resolver::implementation_scope` that stays O(file_impls) in
+/// per-file lowering and upgrades to O(1) full-tree indexing if multiple files
+/// share one resolver.
+enum ImplScopeCache {
+    Empty,
+    SingleFile(vfs::FileId, FxHashMap<ast::NodeIndex, (DefId, ScopeId)>),
+    All(FxHashMap<(vfs::FileId, ast::NodeIndex), (DefId, ScopeId)>),
+}
+
+/// Inline stack buffer for missed glob sources during name lookup (avoids heap
+/// allocation for the common <= 8 glob-entry case).
+struct MissedGlobs {
+    inline: [(ScopeId, ScopeId); 8],
+    inline_len: usize,
+    overflow: Vec<(ScopeId, ScopeId)>,
+}
+
+impl MissedGlobs {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [(ScopeId::INVALID, ScopeId::INVALID); 8],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, consumer: ScopeId, source: ScopeId) {
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = (consumer, source);
+            self.inline_len += 1;
+        } else {
+            self.overflow.push((consumer, source));
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.inline_len == 0
+    }
+}
 
 /// Early name resolver for AST lowering.
 ///
@@ -35,21 +78,14 @@ use crate::scope::{ScopeKind, ScopeTree};
 pub struct Resolver<'a> {
     /// The pre-built module tree (scope tree + def names).
     tree: &'a ModuleTree,
-    trait_sources: TraitSourceIndex,
-    /// Cached base trait-source plan per module/file scope (before lexical ribs).
-    scope_trait_sources: RefCell<FxHashMap<ScopeId, CachedScopeTraitSources>>,
     /// Rib stack for ordered (lexical) scopes.
     ribs: RibStack,
-    /// Inverted index from member symbol -> `ScopeKind::AdtBody` scopes that
-    /// declare, clause-bind, or glob-import that symbol.
-    adt_member_scopes: FxHashMap<Symbol, Vec<ScopeId>>,
-    /// First scope owned by each `DefId` (matches linear `find_scope_for_def`).
-    def_scopes: FxHashMap<DefId, ScopeId>,
-    /// Block scope indexed by AST site (matches linear `block_scope`).
-    block_scopes: FxHashMap<AstNodeRef, ScopeId>,
-    /// Scope-sensitive results over the immutable module tree. Shared with HIR
-    /// so repeated projections do not duplicate complete candidate lists.
-    type_members: FxHashMap<(ScopeId, Symbol), Arc<[(DefId, DefId)]>>,
+    /// Lazy index for `implementation_scope`.
+    impl_cache: RefCell<ImplScopeCache>,
+    /// Per-resolver lock-free cache of static `CachedScopeTraitSources` entries.
+    pub(super) local_trait_sources: RefCell<FxHashMap<ScopeId, Arc<CachedScopeTraitSources>>>,
+    /// Scopes whose static trait-source plan contained span-sensitive errors.
+    pub(super) error_trait_scopes: RefCell<FxHashSet<ScopeId>>,
     /// Query-time per-consumer negative export dependencies accumulated during
     /// name resolution. Stored in an `FxHashMap`/`FxHashSet` for O(1) recording
     /// and merged with `tree.scope_tree.negative_export_deps` on export.
@@ -63,50 +99,17 @@ impl<'a> Resolver<'a> {
     }
 
     /// Create a resolver that queries against `tree`.
+    ///
+    /// Immutable whole-tree indices are built lazily and shared on
+    /// `tree.scope_tree`, so constructing a per-file `Resolver` is O(1).
     pub fn new(tree: &'a ModuleTree) -> Self {
-        let trait_sources = TraitSourceIndex::new(tree);
-        let negative_export_deps = RefCell::new(FxHashMap::default());
-        let mut adt_member_scopes: FxHashMap<Symbol, Vec<ScopeId>> = FxHashMap::default();
-        let mut def_scopes: FxHashMap<DefId, ScopeId> = FxHashMap::default();
-        let mut block_scopes: FxHashMap<AstNodeRef, ScopeId> = FxHashMap::default();
-        let mut seen_adt_names: FxHashSet<Symbol> = FxHashSet::default();
-        for scope in tree.scope_tree.iter() {
-            def_scopes.entry(scope.owner_def).or_insert(scope.id);
-            if let Some(site) = scope.block_site {
-                block_scopes.entry(site).or_insert(scope.id);
-            }
-            if scope.kind == ScopeKind::AdtBody {
-                seen_adt_names.clear();
-                for &sym in scope.items.declarations().keys() {
-                    if seen_adt_names.insert(sym) {
-                        adt_member_scopes.entry(sym).or_default().push(scope.id);
-                    }
-                }
-                for clause in scope.items.clauses() {
-                    if seen_adt_names.insert(clause.name) {
-                        adt_member_scopes
-                            .entry(clause.name)
-                            .or_default()
-                            .push(scope.id);
-                    }
-                }
-                for &sym in scope.items.glob_candidates.keys() {
-                    if seen_adt_names.insert(sym) {
-                        adt_member_scopes.entry(sym).or_default().push(scope.id);
-                    }
-                }
-            }
-        }
         Self {
             tree,
-            trait_sources,
-            scope_trait_sources: RefCell::new(FxHashMap::default()),
             ribs: RibStack::new(),
-            adt_member_scopes,
-            def_scopes,
-            block_scopes,
-            type_members: FxHashMap::default(),
-            negative_export_deps,
+            impl_cache: RefCell::new(ImplScopeCache::Empty),
+            local_trait_sources: RefCell::new(FxHashMap::default()),
+            error_trait_scopes: RefCell::new(FxHashSet::default()),
+            negative_export_deps: RefCell::new(FxHashMap::default()),
         }
     }
 
@@ -149,26 +152,47 @@ impl<'a> Resolver<'a> {
             .is_some_and(|entries| entries.contains(&target))
     }
 
+    #[inline]
     fn source_exports_accessible(
         &self,
         source_module: ScopeId,
         name: Symbol,
         requester: ScopeId,
     ) -> bool {
-        self.export_slots()
-            .slot(source_module, name)
-            .is_some_and(|slot| slot.binding.accessible(self.scope_tree(), requester))
+        self.scope_tree()
+            .get(source_module)
+            .and_then(|scope| scope.items.get_direct(name))
+            .is_some_and(|binding| binding.accessible(self.scope_tree(), requester))
     }
 
-    fn record_negative_export_deps(&self, missed: &[(ScopeId, ScopeId)], name: Symbol) {
+    #[inline]
+    fn record_negative_export_deps(&self, missed: &MissedGlobs, name: Symbol) {
         if missed.is_empty() {
             return;
         }
         let mut deps = self.negative_export_deps.borrow_mut();
-        for &(consumer, source_module) in missed {
-            deps.entry(consumer)
-                .or_default()
-                .insert(NegativeExportDep::new(source_module, name));
+        let mut last_consumer = ScopeId::INVALID;
+        let mut last_set: Option<*mut FxHashSet<NegativeExportDep>> = None;
+        let mut record_one = |consumer: ScopeId, source_module: ScopeId| {
+            let dep = NegativeExportDep::new(source_module, name);
+            if consumer == last_consumer
+                && let Some(ptr) = last_set
+            {
+                // SAFETY: `deps` is not resized while `consumer == last_consumer`
+                // and `deps` remains exclusively borrowed for the duration of `record_one`.
+                unsafe { (*ptr).insert(dep) };
+            } else {
+                let set = deps.entry(consumer).or_default();
+                set.insert(dep);
+                last_consumer = consumer;
+                last_set = Some(set as *mut FxHashSet<NegativeExportDep>);
+            }
+        };
+        for &(consumer, source_module) in &missed.inline[..missed.inline_len] {
+            record_one(consumer, source_module);
+        }
+        for &(consumer, source_module) in &missed.overflow {
+            record_one(consumer, source_module);
         }
     }
 
@@ -200,7 +224,7 @@ impl<'a> Resolver<'a> {
         span: rustc_span::Span,
     ) -> crate::deferred::NameResolutionPlan {
         let mut pending_outputs = Vec::new();
-        let mut missed_globs: Vec<(ScopeId, ScopeId)> = Vec::new();
+        let mut missed_globs = MissedGlobs::new();
         let fallback = (|| {
             // Ordered locals and block declarations share lexical precedence:
             // an inner block's declaration must beat an outer parameter/local.
@@ -212,28 +236,32 @@ impl<'a> Resolver<'a> {
                 if let Some(site) = rib.pending_outputs {
                     pending_outputs.push(site);
                 }
-                if let Some(scope) = self.scope_tree().get(rib.scope_id) {
-                    if scope.items.ambiguous_glob(name) {
-                        return Err(self.ambiguous_trait_glob(name, scope.id, span));
-                    }
+                if rib.scope_id.is_valid()
+                    && let Some(scope) = self.scope_tree().get(rib.scope_id)
+                {
                     if let Some(binding) = scope.items.get_local(name) {
                         for &(source, _) in &scope.items.glob_entries {
                             if !self.source_exports_accessible(source, name, scope.id) {
-                                missed_globs.push((scope.id, source));
+                                missed_globs.push(scope.id, source);
                             }
                         }
                         self.check_access(binding, scope_id, span)?;
                         self.record_negative_export_deps(&missed_globs, name);
                         return Ok(Resolution::from_binding(binding));
                     }
-                    if let Some(binding) = scope.items.unique_glob(name) {
-                        self.check_access(binding, scope_id, span)?;
-                        self.record_negative_export_deps(&missed_globs, name);
-                        return Ok(Resolution::from_binding(binding));
+                    if let Some(candidates) = scope.items.glob_candidates.get(&name) {
+                        if candidates.len() > 1 {
+                            return Err(self.ambiguous_trait_glob(name, scope.id, span));
+                        }
+                        if let Some(binding) = candidates.first() {
+                            self.check_access(binding, scope_id, span)?;
+                            self.record_negative_export_deps(&missed_globs, name);
+                            return Ok(Resolution::from_binding(binding));
+                        }
                     }
                     for &(source, _) in &scope.items.glob_entries {
                         if !self.source_exports_accessible(source, name, scope.id) {
-                            missed_globs.push((scope.id, source));
+                            missed_globs.push(scope.id, source);
                         }
                     }
                 }
@@ -241,38 +269,36 @@ impl<'a> Resolver<'a> {
 
             // 2. Walk up the scope tree.
             for scope in self.scope_tree().ancestors(scope_id) {
-                if scope.items.ambiguous_glob(name) {
-                    return Err(self.ambiguous_trait_glob(name, scope.id, span));
-                }
                 if let Some(binding) = scope.items.get_local(name) {
                     for &(source, _) in &scope.items.glob_entries {
                         if !self.source_exports_accessible(source, name, scope.id) {
-                            missed_globs.push((scope.id, source));
+                            missed_globs.push(scope.id, source);
                         }
                     }
                     self.check_access(binding, scope_id, span)?;
                     self.record_negative_export_deps(&missed_globs, name);
                     return Ok(Resolution::from_binding(binding));
                 }
-                if let Some(binding) = scope.items.unique_glob(name) {
-                    self.check_access(binding, scope_id, span)?;
-                    self.record_negative_export_deps(&missed_globs, name);
-                    return Ok(Resolution::from_binding(binding));
+                if let Some(candidates) = scope.items.glob_candidates.get(&name) {
+                    if candidates.len() > 1 {
+                        return Err(self.ambiguous_trait_glob(name, scope.id, span));
+                    }
+                    if let Some(binding) = candidates.first() {
+                        self.check_access(binding, scope_id, span)?;
+                        self.record_negative_export_deps(&missed_globs, name);
+                        return Ok(Resolution::from_binding(binding));
+                    }
                 }
                 if scope.kind == crate::scope::ScopeKind::TraitBody
-                    && let Some(resolved) = self.resolve_inherited_trait_member(
-                        scope.id,
-                        name,
-                        scope_id,
-                        span,
-                    )?
+                    && let Some(resolved) =
+                        self.resolve_inherited_trait_member(scope.id, name, scope_id, span)?
                 {
                     self.record_negative_export_deps(&missed_globs, name);
                     return Ok(resolved);
                 }
                 for &(source, _) in &scope.items.glob_entries {
                     if !self.source_exports_accessible(source, name, scope.id) {
-                        missed_globs.push((scope.id, source));
+                        missed_globs.push(scope.id, source);
                     }
                 }
             }
@@ -299,41 +325,39 @@ impl<'a> Resolver<'a> {
         scope_id: ScopeId,
         span: rustc_span::Span,
     ) -> crate::deferred::NameResolutionPlan {
-        let mut missed_globs: Vec<(ScopeId, ScopeId)> = Vec::new();
+        let mut missed_globs = MissedGlobs::new();
         let fallback = (|| {
             for scope in self.scope_tree().ancestors(scope_id) {
-                if scope.items.ambiguous_glob(name) {
-                    return Err(self.ambiguous_trait_glob(name, scope.id, span));
-                }
                 if let Some(binding) = scope.items.get_local(name) {
                     for &(source, _) in &scope.items.glob_entries {
                         if !self.source_exports_accessible(source, name, scope.id) {
-                            missed_globs.push((scope.id, source));
+                            missed_globs.push(scope.id, source);
                         }
                     }
                     self.check_access(binding, scope_id, span)?;
                     self.record_negative_export_deps(&missed_globs, name);
                     return Ok(Resolution::from_binding(binding));
                 }
-                if let Some(binding) = scope.items.unique_glob(name) {
-                    self.check_access(binding, scope_id, span)?;
-                    self.record_negative_export_deps(&missed_globs, name);
-                    return Ok(Resolution::from_binding(binding));
+                if let Some(candidates) = scope.items.glob_candidates.get(&name) {
+                    if candidates.len() > 1 {
+                        return Err(self.ambiguous_trait_glob(name, scope.id, span));
+                    }
+                    if let Some(binding) = candidates.first() {
+                        self.check_access(binding, scope_id, span)?;
+                        self.record_negative_export_deps(&missed_globs, name);
+                        return Ok(Resolution::from_binding(binding));
+                    }
                 }
                 if scope.kind == crate::scope::ScopeKind::TraitBody
-                    && let Some(resolved) = self.resolve_inherited_trait_member(
-                        scope.id,
-                        name,
-                        scope_id,
-                        span,
-                    )?
+                    && let Some(resolved) =
+                        self.resolve_inherited_trait_member(scope.id, name, scope_id, span)?
                 {
                     self.record_negative_export_deps(&missed_globs, name);
                     return Ok(resolved);
                 }
                 for &(source, _) in &scope.items.glob_entries {
                     if !self.source_exports_accessible(source, name, scope.id) {
-                        missed_globs.push((scope.id, source));
+                        missed_globs.push(scope.id, source);
                     }
                 }
             }
@@ -393,12 +417,22 @@ impl<'a> Resolver<'a> {
     }
 
     /// Find the scope that a DefId owns (module, ADT, etc.).
+    #[inline]
     pub fn find_scope_for_def(&self, def_id: DefId) -> Option<ScopeId> {
-        self.def_scopes.get(&def_id).copied()
+        self.scope_tree()
+            .query_index()
+            .def_scopes
+            .get(&def_id)
+            .copied()
     }
 
+    #[inline]
     pub fn block_scope(&self, site: crate::ids::AstNodeRef) -> Option<ScopeId> {
-        self.block_scopes.get(&site).copied()
+        self.scope_tree()
+            .query_index()
+            .block_scopes
+            .get(&site)
+            .copied()
     }
 
     /// Anonymous implementations cannot be looked up by a spelling. Their
@@ -409,10 +443,37 @@ impl<'a> Resolver<'a> {
         file: vfs::FileId,
         node: ast::NodeIndex,
     ) -> Option<(DefId, ScopeId)> {
-        self.tree.impls.iter().find_map(|implementation| {
-            (implementation.file_id == file && implementation.ast_node == node)
-                .then_some((implementation.def_id, implementation.impl_scope))
-        })
+        let mut cache = self.impl_cache.borrow_mut();
+        match &*cache {
+            ImplScopeCache::SingleFile(cached_file, map) if *cached_file == file => {
+                return map.get(&node).copied();
+            }
+            ImplScopeCache::All(map) => {
+                return map.get(&(file, node)).copied();
+            }
+            ImplScopeCache::Empty => {
+                let mut map = FxHashMap::default();
+                for imp in &self.tree.impls {
+                    if imp.file_id == file {
+                        map.entry(imp.ast_node)
+                            .or_insert((imp.def_id, imp.impl_scope));
+                    }
+                }
+                let res = map.get(&node).copied();
+                *cache = ImplScopeCache::SingleFile(file, map);
+                return res;
+            }
+            ImplScopeCache::SingleFile(_, _) => {}
+        }
+        let mut all =
+            FxHashMap::with_capacity_and_hasher(self.tree.impls.len(), Default::default());
+        for imp in &self.tree.impls {
+            all.entry((imp.file_id, imp.ast_node))
+                .or_insert((imp.def_id, imp.impl_scope));
+        }
+        let res = all.get(&(file, node)).copied();
+        *cache = ImplScopeCache::All(all);
+        res
     }
 
     /// Resolve one static member without searching the container's ancestors.
@@ -452,12 +513,13 @@ impl<'a> Resolver<'a> {
             PathAnchor::Super(levels) => {
                 let mut sid = requester;
                 for _ in 0..levels {
-                    let scope = self.scope_tree().get(sid).ok_or_else(|| {
-                        ResolveError::ModuleNotFound {
-                            message: "super scope is unavailable".into(),
-                            span,
-                        }
-                    })?;
+                    let scope =
+                        self.scope_tree()
+                            .get(sid)
+                            .ok_or_else(|| ResolveError::ModuleNotFound {
+                                message: "super scope is unavailable".into(),
+                                span,
+                            })?;
                     if matches!(scope.kind, ScopeKind::Package | ScopeKind::Root) {
                         return Err(ResolveError::ModuleNotFound {
                             message: "super path escapes package root".into(),
@@ -796,36 +858,53 @@ impl<'a> Resolver<'a> {
         name: Symbol,
         requester: ScopeId,
     ) -> Arc<[(DefId, DefId)]> {
-        if let Some(candidates) = self.type_members.get(&(requester, name)) {
-            return Arc::clone(candidates);
+        let query_index = self.scope_tree().query_index();
+        let Some(scopes) = query_index.adt_member_scopes.get(&name) else {
+            return Arc::clone(&query_index.empty_type_members);
+        };
+        let canonical_req = self
+            .scope_tree()
+            .enclosing_module(requester)
+            .unwrap_or(requester);
+        {
+            let cache = query_index
+                .cached_type_members
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(candidates) = cache.get(&(canonical_req, name)) {
+                return Arc::clone(candidates);
+            }
         }
-        let candidates: Arc<[(DefId, DefId)]> = self
-            .adt_member_scopes
-            .get(&name)
-            .map(|scopes| {
-                scopes
-                    .iter()
-                    .filter_map(|&scope_id| {
-                        let scope = self.scope_tree().get(scope_id)?;
-                        if scope.items.ambiguous_glob(name) {
-                            return None;
-                        }
-                        let binding = self.lookup_in_scope(name, scope_id)?;
-                        if !binding.accessible(self.scope_tree(), requester) {
-                            return None;
-                        }
-                        let crate::binding::BindingKind::Definition(member, _) = binding.kind
-                        else {
-                            return None;
-                        };
-                        Some((scope.owner_def, member))
-                    })
-                    .collect()
+        let candidates: Arc<[(DefId, DefId)]> = scopes
+            .iter()
+            .filter_map(|&scope_id| {
+                let scope = self.scope_tree().get(scope_id)?;
+                let binding = if let Some(b) = scope.items.get_local(name) {
+                    b
+                } else {
+                    let cands = scope.items.glob_candidates.get(&name)?;
+                    if cands.len() != 1 {
+                        return None;
+                    }
+                    &cands[0]
+                };
+                if !binding.accessible(self.scope_tree(), canonical_req) {
+                    return None;
+                }
+                let crate::binding::BindingKind::Definition(member, _) = binding.kind else {
+                    return None;
+                };
+                Some((scope.owner_def, member))
             })
-            .unwrap_or_else(|| Arc::from([]));
-        self.type_members
-            .insert((requester, name), Arc::clone(&candidates));
-        candidates
+            .collect();
+        let mut cache = query_index
+            .cached_type_members
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let stored = cache
+            .entry((canonical_req, name))
+            .or_insert_with(|| Arc::clone(&candidates));
+        Arc::clone(stored)
     }
 
     fn check_access(
@@ -964,33 +1043,38 @@ impl<'a> Resolver<'a> {
     /// Collect definitions reachable from `from_scope` through accessible module
     /// paths (including public re-exports of modules) and accessible entries.
     pub fn accessible_definitions(&self, from_scope: ScopeId) -> Vec<DefId> {
+        self.accessible_definitions_shared(from_scope).to_vec()
+    }
+
+    /// Cached shared version of [`Self::accessible_definitions`] keyed by
+    /// `enclosing_module(from_scope)`.
+    pub fn accessible_definitions_shared(&self, from_scope: ScopeId) -> Arc<[DefId]> {
         use crate::binding::BindingKind;
-        use crate::scope::ScopeKind;
-        use std::collections::{HashMap, HashSet, VecDeque};
+        use std::collections::VecDeque;
 
         let tree = self.scope_tree();
-        let scope_by_owner: HashMap<DefId, ScopeId> = tree
-            .iter()
-            .filter(|scope| matches!(scope.kind, ScopeKind::Module | ScopeKind::Package))
-            .map(|scope| (scope.owner_def, scope.id))
-            .collect();
+        let query_index = tree.query_index();
+        let canonical = tree.enclosing_module(from_scope).unwrap_or(from_scope);
+        {
+            let cache = query_index
+                .cached_accessible_defs
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(defs) = cache.get(&canonical) {
+                return Arc::clone(defs);
+            }
+        }
 
-        let mut visited = HashSet::new();
+        let mut visited: FxHashSet<ScopeId> = FxHashSet::default();
         let mut queue = VecDeque::new();
-        for scope in tree.ancestors(from_scope) {
-            if matches!(
-                scope.kind,
-                ScopeKind::Module | ScopeKind::Package | ScopeKind::Root
-            ) && visited.insert(scope.id)
-            {
+        for scope in tree.ancestors(canonical) {
+            if scope.is_module() && visited.insert(scope.id) {
                 queue.push_back(scope.id);
             }
         }
-        for scope in tree.iter() {
-            if matches!(scope.kind, ScopeKind::Package | ScopeKind::Root)
-                && visited.insert(scope.id)
-            {
-                queue.push_back(scope.id);
+        for &scope_id in &query_index.package_and_root_scopes {
+            if visited.insert(scope_id) {
+                queue.push_back(scope_id);
             }
         }
 
@@ -999,19 +1083,30 @@ impl<'a> Resolver<'a> {
             let Some(scope) = tree.get(scope_id) else {
                 continue;
             };
-            let glob_entries = scope
-                .items
-                .glob_candidates
-                .iter()
-                .filter(|(name, _)| !scope.items.ambiguous_glob(**name))
-                .filter_map(|(name, _)| scope.items.unique_glob(*name));
-            for binding in scope.items.declarations().values().chain(glob_entries) {
-                if !binding.accessible(tree, from_scope) {
+            for binding in scope.items.declarations().values() {
+                if !binding.accessible(tree, canonical) {
                     continue;
                 }
                 if let BindingKind::Definition(def_id, _) = binding.kind {
                     visible.push(def_id);
-                    if let Some(&child_scope) = scope_by_owner.get(&def_id)
+                    if let Some(&child_scope) = query_index.module_scopes_by_owner.get(&def_id)
+                        && visited.insert(child_scope)
+                    {
+                        queue.push_back(child_scope);
+                    }
+                }
+            }
+            for candidates in scope.items.glob_candidates.values() {
+                if candidates.len() != 1 {
+                    continue;
+                }
+                let binding = &candidates[0];
+                if !binding.accessible(tree, canonical) {
+                    continue;
+                }
+                if let BindingKind::Definition(def_id, _) = binding.kind {
+                    visible.push(def_id);
+                    if let Some(&child_scope) = query_index.module_scopes_by_owner.get(&def_id)
                         && visited.insert(child_scope)
                     {
                         queue.push_back(child_scope);
@@ -1021,6 +1116,14 @@ impl<'a> Resolver<'a> {
         }
         visible.sort_unstable();
         visible.dedup();
-        visible
+        let shared: Arc<[DefId]> = visible.into();
+        let mut cache = query_index
+            .cached_accessible_defs
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let stored = cache
+            .entry(canonical)
+            .or_insert_with(|| Arc::clone(&shared));
+        Arc::clone(stored)
     }
 }
