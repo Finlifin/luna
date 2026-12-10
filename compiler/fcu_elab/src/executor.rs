@@ -824,7 +824,12 @@ impl FcuElabExecutor {
                 },
             );
             let sym = elab.intern_sym(&cp.name);
-            elab.clause_scope.push((sym, cp.def_id, rigid, pd.domain));
+            let inst_dom = if rigid_terms.is_empty() {
+                pd.domain
+            } else {
+                semantic_pool::subst_term(elab.pool(), elab.tid(), pd.domain, 0, &rigid_terms)
+            };
+            elab.clause_scope.push((sym, cp.def_id, rigid, inst_dom));
             elab.rigid_param_spans.push((rigid, sym, cp.span));
             rigid_terms.push(rigid);
         }

@@ -299,8 +299,13 @@ pub fn elaborate_open_instance(
             .unwrap_or(fcu_tyres::ParamDecl::ty());
         let bound_term = decl_inputs.get(idx).copied().unwrap_or(TermId::ANY_TYPE);
         let sym = elab.intern_sym(&cp.name);
+        let inst_dom = if decl_inputs.is_empty() {
+            pd.domain
+        } else {
+            subst_term(elab.pool(), elab.tid(), pd.domain, 0, &decl_inputs)
+        };
         elab.clause_scope
-            .push((sym, cp.def_id, bound_term, pd.domain));
+            .push((sym, cp.def_id, bound_term, inst_dom));
     }
 
     // Extract canonical signature parameter/return types from `key.signature` (already Hole-canonical!).

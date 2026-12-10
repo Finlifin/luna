@@ -1185,7 +1185,32 @@ fn syntactic_type_head(
             }
             None
         }
-        OwnedExprKind::Application(head, _) | OwnedExprKind::NFApplication(head, _) => {
+        OwnedExprKind::Application(head, args) | OwnedExprKind::NFApplication(head, args) => {
+            let head_is_bitvec = match &file.expr(*head).kind {
+                OwnedExprKind::UnresolvedIdent(n)
+                | OwnedExprKind::Builtin(n)
+                | OwnedExprKind::ResolvedDef { name: n, .. } => n == "BitVec",
+                OwnedExprKind::Path { segments, .. } => {
+                    segments.last().is_some_and(|s| s.name == "BitVec")
+                }
+                _ => false,
+            };
+            if head_is_bitvec {
+                if let Some(crate::hir_repr::OwnedArg::Positional(w_expr)) = args.first() {
+                    if let OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Integer(raw)) =
+                        &file.expr(*w_expr).kind
+                    {
+                        let cleaned: String = raw
+                            .chars()
+                            .take_while(|c| c.is_ascii_digit() || *c == '_')
+                            .filter(|&c| c != '_')
+                            .collect();
+                        if let Ok(w) = cleaned.parse::<u32>() {
+                            return Some(TypeHeadKey::new(TypeHeadKind::PrimitiveBitVec, w));
+                        }
+                    }
+                }
+            }
             syntactic_type_head(file, *head, name_to_decl, pkg, typealias_heads)
         }
         _ => None,

@@ -761,7 +761,7 @@ fn set_generic_cur_free(out: *GenericCursor<T>, p: *T) where T: Type {
 
 pub fn main() -> i32 {
     var buf: Array<u8, 8> = [11u8, 22u8, 33u8, 44u8, 55u8, 66u8, 77u8, 88u8];
-    let base_from_arr = buf.as_ptr();
+    let base_from_arr = unsafe { buf.as_ptr() };
     let base = unsafe { buf.ref.as(*u8) };
     let lit_ptr = "abcd".ptr();
     let end = unsafe { base.padding_add(8) };
