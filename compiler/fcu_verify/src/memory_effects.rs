@@ -508,16 +508,37 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 if let Some(flag) = self.param_read.get_mut(entry.slot as usize) {
                     *flag = true;
                 }
-                self.output.memory_effect =
-                    join_memory_effect(self.output.memory_effect, MemoryEffect::ArgMemRead);
+                // LLVM `memory(argmem: read)` only covers direct `ptr`-typed parameters;
+                // pointers smuggled inside by-value structs/enums/tuples/optionals require
+                // at least `MemoryEffect::ReadOnly` so callers' stores are not DSE'd!
+                let param_is_direct_ptr = self
+                    .body
+                    .locals
+                    .get(entry.slot as usize)
+                    .is_some_and(|loc| type_is_pointer(self.pt.fcu, loc.ty.core));
+                let eff = if param_is_direct_ptr {
+                    MemoryEffect::ArgMemRead
+                } else {
+                    MemoryEffect::ReadOnly
+                };
+                self.output.memory_effect = join_memory_effect(self.output.memory_effect, eff);
                 self.output.purity_tier = join_purity_tier(self.output.purity_tier, PurityTier::P3);
             }
             (FootprintKind::Write | FootprintKind::Kill, FootprintRootKind::Param) => {
                 if let Some(flag) = self.param_written.get_mut(entry.slot as usize) {
                     *flag = true;
                 }
-                self.output.memory_effect =
-                    join_memory_effect(self.output.memory_effect, MemoryEffect::ArgMemReadWrite);
+                let param_is_direct_ptr = self
+                    .body
+                    .locals
+                    .get(entry.slot as usize)
+                    .is_some_and(|loc| type_is_pointer(self.pt.fcu, loc.ty.core));
+                let eff = if param_is_direct_ptr {
+                    MemoryEffect::ArgMemReadWrite
+                } else {
+                    MemoryEffect::Unknown
+                };
+                self.output.memory_effect = join_memory_effect(self.output.memory_effect, eff);
                 self.output.purity_tier = join_purity_tier(self.output.purity_tier, PurityTier::P2);
                 if entry.kind == FootprintKind::Kill {
                     self.output.clears_no_free = true;
@@ -1159,9 +1180,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
             ExprView::ReadPtr(pointer) => {
                 let ptr_deps = self.eval_expr(state, pointer);
-                for &dep in &ptr_deps {
-                    self.check_dep_valid(state, dep, expr);
-                    self.record_access_for_dep(state, dep, FootprintKind::Read);
+                if ptr_deps.is_empty() {
+                    // Pointer provenance is unknown (e.g., extracted from a by-value aggregate
+                    // or reconstructed from an address): conservatively record `ReadOnly` so
+                    // LLVM never attributes `memory(none)` and DSEs caller writes.
+                    self.output.memory_effect =
+                        join_memory_effect(self.output.memory_effect, MemoryEffect::ReadOnly);
+                    self.output.purity_tier =
+                        join_purity_tier(self.output.purity_tier, PurityTier::P3);
+                } else {
+                    for &dep in &ptr_deps {
+                        self.check_dep_valid(state, dep, expr);
+                        self.record_access_for_dep(state, dep, FootprintKind::Read);
+                    }
                 }
                 // Reading a scalar value detaches provenance; reading a pointer-typed field
                 // conservatively preserves target deps if result type is a pointer/view.
@@ -1176,6 +1207,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             ExprView::WritePtr { pointer, value } => {
                 let ptr_deps = self.eval_expr(state, pointer);
                 let val_deps = self.eval_expr(state, value);
+                if ptr_deps.is_empty() {
+                    self.output.memory_effect = MemoryEffect::Unknown;
+                    self.output.purity_tier = PurityTier::P0;
+                }
                 for &dep in &ptr_deps {
                     self.check_dep_valid(state, dep, expr);
                     self.record_access_for_dep(state, dep, FootprintKind::Write);

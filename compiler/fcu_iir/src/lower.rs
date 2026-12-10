@@ -3732,20 +3732,33 @@ impl<'a> UnitLowerer<'a> {
                 _ => break SmallVec::new(),
             }
         };
+        // Map `Rigid` clause params to positional indices using the callee's signature param names
+        // when available (e.g. `impl Vec<u8, .A = A, .allocator = alloc>`).
+        let clause_param_names: SmallVec<[fcu::OptSymId; 6]> = self
+            .fcu
+            .pool
+            .extra_slice(sig_data.type_params)
+            .chunks_exact(4)
+            .map(|c| fcu::OptSymId(c[3]))
+            .collect();
         fn match_template(
-            pool: &semantic_pool::SemanticPool,
+            fcu: &fcu::Fcu,
             template: TermId,
             concrete: TermId,
             limit: usize,
+            clause_names: &[fcu::OptSymId],
             out: &mut [TermId],
         ) {
             if concrete == TermId::ANY_TYPE {
                 return;
             }
+            let pool = &fcu.pool;
             match (pool.view(template), pool.view(concrete)) {
                 (
                     TermData::Bound {
-                        depth: 1, index, ..
+                        depth: 0 | 1,
+                        index,
+                        ..
                     },
                     _,
                 ) => {
@@ -3754,9 +3767,20 @@ impl<'a> UnitLowerer<'a> {
                         out[i] = concrete;
                     }
                 }
+                (TermData::Rigid { decl, .. }, _) => {
+                    if let Some(meta) = fcu.decls.meta(decl) {
+                        if let Some(i) =
+                            clause_names.iter().position(|n| n.get() == Some(meta.name))
+                        {
+                            if i < limit && i < out.len() && out[i] == TermId::ANY_TYPE {
+                                out[i] = concrete;
+                            }
+                        }
+                    }
+                }
                 (TermData::Pointer(t_in), TermData::Pointer(c_in))
                 | (TermData::Optional(t_in), TermData::Optional(c_in)) => {
-                    match_template(pool, t_in, c_in, limit, out);
+                    match_template(fcu, t_in, c_in, limit, clause_names, out);
                 }
                 (
                     TermData::Nominal {
@@ -3769,7 +3793,7 @@ impl<'a> UnitLowerer<'a> {
                     },
                 ) if td == cd => {
                     for (ta, ca) in targs.into_iter().zip(cargs.into_iter()) {
-                        match_template(pool, ta, ca, limit, out);
+                        match_template(fcu, ta, ca, limit, clause_names, out);
                     }
                 }
                 _ => {}
@@ -3778,10 +3802,11 @@ impl<'a> UnitLowerer<'a> {
         for (pt, &arg_iir) in param_tys.iter().zip(args.iter()) {
             let arg_ty = self.unit.tys[arg_iir.index()].core;
             match_template(
-                &self.fcu.pool,
+                self.fcu,
                 *pt,
                 arg_ty,
                 callee_clause_count,
+                &clause_param_names,
                 clauses.as_mut_slice(),
             );
         }
@@ -3940,8 +3965,10 @@ impl<'a> UnitLowerer<'a> {
 
         // Generic bodies loaded from mounted upstream `.flimg` packages (e.g. `std.serde.Serialize.serialize`
         // calling `self.serialize_into(out.ref)`) have empty `raw_env_args` in their unspecialized BodyIr.
-        // Whenever the concrete monomorphized callee carries a runtime `Hole` and the caller has a live
-        // physical `env_param`, forward that live env pointer so callee & call-site ABIs match!
+        // Whenever the concrete monomorphized callee carries a runtime `Hole` (in its type args
+        // or in a runtime argument's type when the callee declares a `quote` runtime clause param)
+        // and the caller has a live physical `env_param`, forward that live env pointer so callee
+        // and call-site ABIs match!
         let direct_mono = direct_mono.map(|mut callee_key| {
             let key_has_hole = self
                 .fcu
@@ -3949,7 +3976,50 @@ impl<'a> UnitLowerer<'a> {
                 .term_slice(callee_key.type_args)
                 .iter()
                 .any(|&a| self.term_has_runtime_hole(a, 0));
-            if env_args.is_empty() && key_has_hole && !self.unit.env_params.is_empty() {
+            let callee_decl_has_runtime_clause = self
+                .fcu
+                .decls
+                .sigs
+                .get(callee_key.decl.0)
+                .is_some_and(|sig| {
+                    self.fcu
+                        .pool
+                        .extra_slice(sig.type_params)
+                        .chunks_exact(4)
+                        .any(|c| c[0] == Sort::Runtime as u32)
+                });
+            let key_is_default_alloc = callee_key.env_shape == RuntimeEnvShapeId::DEFAULT_ALLOCATOR
+                || self
+                    .fcu
+                    .pool
+                    .term_slice(callee_key.type_args)
+                    .iter()
+                    .any(|&a| {
+                        matches!(
+                            self.fcu.pool.view(a),
+                            TermData::RuntimeGlobal(gid)
+                                if gid == GlobalRuntimeId(0)
+                                    || self.fcu.runtime_origins.origin(gid)
+                                        == Some(fcu::GlobalRuntimeOrigin::DefaultAllocator)
+                                    || self
+                                        .fcu
+                                        .pool
+                                        .global_runtime_info(gid)
+                                        .is_some_and(|d| {
+                                            d.label == "std.mem.DefaultAllocator.default"
+                                        })
+                        ) || matches!(
+                            self.fcu.pool.view(a),
+                            TermData::Nominal { decl, .. }
+                                if self.fcu.protocols.default_allocator_decl == Some(decl)
+                                    || self.fcu.decls.meta(decl).is_some_and(|m| {
+                                        self.fcu.pool.sym_str(m.name) == "DefaultAllocator"
+                                    })
+                        )
+                    });
+            let needs_forwarded_env =
+                key_has_hole || (callee_decl_has_runtime_clause && !key_is_default_alloc);
+            if env_args.is_empty() && needs_forwarded_env && !self.unit.env_params.is_empty() {
                 let ep = self.unit.env_params[0];
                 let load_ep = self
                     .unit

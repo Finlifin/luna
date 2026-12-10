@@ -613,8 +613,13 @@ fn unify_frozen(
         return Ok(());
     }
 
-    // Same core, different runtime env: NEVER assume equal; ask PTC or fail with RuntimeIdentityMismatch!
+    // Same core, different runtime env: if `core` contains no `Hole`, the runtime env is vacuous
+    // (e.g. `u8 @ EMPTY` vs `u8 @ [arena]` when projecting args out of `Vec<u8, A, Hole(0)>`).
+    // Otherwise NEVER assume equal; ask PTC or fail with RuntimeIdentityMismatch!
     if tr1.core == tr2.core && tr1.env != tr2.env {
+        if !has_any_hole(pool, tr1.core) {
+            return Ok(());
+        }
         return match ptc.prove_type_eq(tr1, tr2, budget) {
             PtcDecision::Valid => Ok(()),
             PtcDecision::BudgetExhausted => Err(UnifyError::BudgetExhausted),
@@ -1255,8 +1260,10 @@ fn unify_template_vs_frozen<'bump>(
                 } else {
                     TypeRef::new(exported_core, actual.env)
                 }
-            } else {
+            } else if has_any_hole(pool, exported_core) {
                 TypeRef::new(exported_core, actual.env)
+            } else {
+                TypeRef::from_closed(exported_core)
             };
             let frozen_id = arena.frozen(exported);
             return unify_inner(
@@ -2214,6 +2221,23 @@ pub fn contains_global_runtime(pool: &SemanticPool, root: TermId, target: Global
         }
         match pool.view(term) {
             TermData::RuntimeGlobal(g) if g == target => return true,
+            other => push_children(other, depth, &mut stack),
+        }
+    }
+    false
+}
+
+fn has_any_hole(pool: &SemanticPool, root: TermId) -> bool {
+    let mut stack: SmallVec<[(TermId, u32); 16]> = SmallVec::new();
+    stack.push((root, 0));
+    let mut visited = 0usize;
+    while let Some((term, depth)) = stack.pop() {
+        visited += 1;
+        if visited > 4096 {
+            return true;
+        }
+        match pool.view(term) {
+            TermData::Hole { .. } => return true,
             other => push_children(other, depth, &mut stack),
         }
     }

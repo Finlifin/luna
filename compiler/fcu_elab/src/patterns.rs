@@ -114,31 +114,170 @@ pub fn elaborate_pattern(
             })
         }
         OwnedPatternKind::ErrorErr(inner_id) => {
-            let err_label = match elab.pool().view(scrutinee_ty.core) {
-                TermData::ErrorResult { errors, .. } => errors.first().copied(),
-                _ => None,
-            };
-            let inner_ty = err_label
-                .map(|e| TypeRef::new(e, scrutinee_ty.env))
-                .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
-            let inner = elaborate_pattern(exec, elab, file, *inner_id, inner_ty, mutable)?;
-            // `error e` / `error _` with a catch-all inner binding matches ANY error tag in the
-            // error row (`tag: None`), whereas `error FooErr.Bar` narrows to a specific tag!
             let is_catch_all_err = matches!(
                 file.pat(*inner_id).kind,
                 OwnedPatternKind::Wild | OwnedPatternKind::Binding { sub: None, .. }
             );
+            let err_list: SmallVec<[TermId; 4]> = match elab.pool().view(scrutinee_ty.core) {
+                TermData::ErrorResult { errors, .. } => errors.into_iter().collect(),
+                _ => SmallVec::new(),
+            };
+            // For a specific error pattern (`error InnerErr.Bad`) against a multi-error row,
+            // match the variant/constructor's owner type against `err_list` instead of blindly
+            // picking `errors[0]`.
+            let matched_err = if !is_catch_all_err && err_list.len() > 1 {
+                fn extract_err_owner<'f>(
+                    fcu: &fcu::Fcu,
+                    file: &'f OwnedFileHir,
+                    pat_id: OwnedPatId,
+                ) -> (Option<DeclId>, Option<&'f str>) {
+                    match &file.pat(pat_id).kind {
+                        OwnedPatternKind::Projection(base, _) => {
+                            extract_err_owner(fcu, file, *base)
+                        }
+                        OwnedPatternKind::AppTuple(head, _)
+                        | OwnedPatternKind::AppStruct(head, _)
+                        | OwnedPatternKind::Struct { head, .. } => {
+                            extract_err_owner(fcu, file, *head)
+                        }
+                        OwnedPatternKind::Binding { name, .. } => (None, Some(name.as_str())),
+                        OwnedPatternKind::Const(expr_id) | OwnedPatternKind::Comptime(expr_id) => {
+                            match &file.expr(*expr_id).kind {
+                                OwnedExprKind::ResolvedDef { def_id, .. } => {
+                                    if let Some(d) = file.resolve_def(def_id.0, def_id.1) {
+                                        let owner = fcu
+                                            .decls
+                                            .meta(d)
+                                            .and_then(|m| {
+                                                if matches!(
+                                                    m.kind,
+                                                    DeclKind::Enum
+                                                        | DeclKind::SyntheticEnum
+                                                        | DeclKind::Struct
+                                                        | DeclKind::SyntheticStruct
+                                                ) {
+                                                    Some(d)
+                                                } else {
+                                                    m.parent.get()
+                                                }
+                                            })
+                                            .or(Some(d));
+                                        (owner, None)
+                                    } else {
+                                        (None, None)
+                                    }
+                                }
+                                OwnedExprKind::Path { segments, res } => {
+                                    if let Some(def_id) = res {
+                                        if let Some(d) = file.resolve_def(def_id.0, def_id.1) {
+                                            let owner = fcu
+                                                .decls
+                                                .meta(d)
+                                                .and_then(|m| {
+                                                    if matches!(
+                                                        m.kind,
+                                                        DeclKind::Enum
+                                                            | DeclKind::SyntheticEnum
+                                                            | DeclKind::Struct
+                                                            | DeclKind::SyntheticStruct
+                                                    ) {
+                                                        Some(d)
+                                                    } else {
+                                                        m.parent.get()
+                                                    }
+                                                })
+                                                .or(Some(d));
+                                            return (owner, None);
+                                        }
+                                    }
+                                    if segments.len() >= 2 {
+                                        (None, Some(segments[segments.len() - 2].name.as_str()))
+                                    } else {
+                                        (None, segments.last().map(|s| s.name.as_str()))
+                                    }
+                                }
+                                OwnedExprKind::Projection(base, _) => {
+                                    match &file.expr(*base).kind {
+                                        OwnedExprKind::ResolvedDef { def_id, .. } => {
+                                            (file.resolve_def(def_id.0, def_id.1), None)
+                                        }
+                                        OwnedExprKind::Path { segments, res } => {
+                                            if let Some(def_id) = res {
+                                                if let Some(d) =
+                                                    file.resolve_def(def_id.0, def_id.1)
+                                                {
+                                                    return (Some(d), None);
+                                                }
+                                            }
+                                            (None, segments.last().map(|s| s.name.as_str()))
+                                        }
+                                        _ => (None, None),
+                                    }
+                                }
+                                _ => (None, None),
+                            }
+                        }
+                        _ => (None, None),
+                    }
+                }
+                let (owner_decl, pat_head_name) = extract_err_owner(elab.pt.fcu, file, *inner_id);
+                owner_decl
+                    .and_then(|od| {
+                        err_list.iter().copied().find(|&et| {
+                            matches!(elab.pool().view(et), TermData::Nominal { decl, .. } if decl == od)
+                        })
+                    })
+                    .or_else(|| {
+                        pat_head_name.and_then(|head| {
+                            err_list.iter().copied().find(|&et| {
+                                if let TermData::Nominal { decl, .. } = elab.pool().view(et) {
+                                    elab.pt
+                                        .fcu
+                                        .decls
+                                        .meta(decl)
+                                        .is_some_and(|m| elab.pool().sym_str(m.name) == head)
+                                } else {
+                                    false
+                                }
+                            })
+                        })
+                    })
+                    .or_else(|| err_list.first().copied())
+            } else {
+                err_list.first().copied()
+            };
+            let inner_ty = if is_catch_all_err && err_list.len() > 1 {
+                let err_union = elab.pool().intern_term(
+                    elab.tid(),
+                    &semantic_pool::TermKey::ErrorResult {
+                        errors: &err_list,
+                        result: TermId::NEVER,
+                    },
+                );
+                TypeRef::new(err_union, scrutinee_ty.env)
+            } else {
+                matched_err
+                    .map(|e| TypeRef::new(e, scrutinee_ty.env))
+                    .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE))
+            };
+            let inner = elaborate_pattern(exec, elab, file, *inner_id, inner_ty, mutable)?;
+            // `error e` / `error _` with a catch-all inner binding matches ANY error tag in the
+            // error row (`label: ANY_TYPE`, `tag: None`), whereas `error FooErr.Bar` narrows to
+            // that specific error type's tag!
             let tag = if is_catch_all_err {
                 None
             } else {
-                err_label.map(|e| ErrorTag::new(format!("E{}", e.0)))
+                matched_err.map(|e| ErrorTag::new(format!("E{}", e.0)))
+            };
+            let pat_label = if is_catch_all_err {
+                TermId::ANY_TYPE
+            } else {
+                matched_err.unwrap_or(TermId::ANY_TYPE)
             };
             Ok(ElabPattern {
-                pat_id: elab.body.pat_error_result(
-                    OptTermId::some(err_label.unwrap_or(TermId::ANY_TYPE)),
-                    inner.pat_id,
-                    span,
-                ),
+                pat_id: elab
+                    .body
+                    .pat_error_result(OptTermId::some(pat_label), inner.pat_id, span),
                 pa_pat: PaPattern::ErrorErr {
                     tag,
                     inner: Box::new(inner.pa_pat),

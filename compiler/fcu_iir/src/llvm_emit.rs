@@ -4682,12 +4682,24 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 self.sink.build_icmp(LlvmCmpPred::Eq, tag, zero, "is_ok"),
                                 result,
                             ),
-                            Some(err_t) if err_t == TermId::ANY_TYPE => {
-                                let first_err =
-                                    canon_errs.first().copied().unwrap_or(TermId::ANY_TYPE);
+                            Some(err_t)
+                                if err_t == TermId::ANY_TYPE
+                                    || matches!(
+                                        self.fcu.pool.view(err_t),
+                                        TermData::ErrorResult { .. } | TermData::Tuple(_)
+                                    ) =>
+                            {
+                                let payload_t = if matches!(
+                                    self.fcu.pool.view(err_t),
+                                    TermData::ErrorResult { .. }
+                                ) {
+                                    err_t
+                                } else {
+                                    canon_errs.first().copied().unwrap_or(TermId::ANY_TYPE)
+                                };
                                 (
                                     self.sink.build_icmp(LlvmCmpPred::Ne, tag, zero, "is_err"),
-                                    first_err,
+                                    payload_t,
                                 )
                             }
                             Some(err_t) => {
@@ -4711,26 +4723,49 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         self.sink.build_cond_br(cond, ok_bb, fail_bb);
                         self.sink.position_at_end(ok_bb);
                         ctx.current_bb = ok_bb;
-                        if inner.is_some() {
-                            let scrut_ty = self.lower_type(scrut_ty_term);
-                            let pay_ty = self.lower_type(payload_term);
-                            let pay_val = if self.is_void_term(payload_term) {
-                                self.sink.const_null(pay_ty)
-                            } else {
-                                let slot = self.sink.build_alloca(scrut_ty, "err_unp");
-                                self.sink.build_store(scrut_val, slot);
-                                let pptr =
-                                    self.sink.build_struct_gep(scrut_ty, slot, 1, "err_pptr");
-                                self.sink.build_load(pay_ty, pptr, "err_pay")
+                        if inner.is_some()
+                            && !matches!(ctx.unit.patterns.view(inner), PatView::Wild)
+                        {
+                            let inner_err_union_term = match ctx.unit.patterns.view(inner) {
+                                PatView::Binding { local, .. } if canon_errs.len() > 1 => {
+                                    let lt = ctx.unit.locals[local.index()].ty.core;
+                                    matches!(self.fcu.pool.view(lt), TermData::ErrorResult { .. })
+                                        .then_some(lt)
+                                }
+                                _ => None,
                             };
-                            self.emit_pattern_match(
-                                ctx,
-                                inner,
-                                pay_val,
-                                payload_term,
-                                fail_bb,
-                                used_fail,
-                            )?;
+                            if let Some(target_term) = inner_err_union_term {
+                                let bound_val =
+                                    self.emit_error_coerce(scrut_val, scrut_ty_term, target_term);
+                                self.emit_pattern_match(
+                                    ctx,
+                                    inner,
+                                    bound_val,
+                                    target_term,
+                                    fail_bb,
+                                    used_fail,
+                                )?;
+                            } else {
+                                let scrut_ty = self.lower_type(scrut_ty_term);
+                                let pay_ty = self.lower_type(payload_term);
+                                let pay_val = if self.is_void_term(payload_term) {
+                                    self.sink.const_null(pay_ty)
+                                } else {
+                                    let slot = self.sink.build_alloca(scrut_ty, "err_unp");
+                                    self.sink.build_store(scrut_val, slot);
+                                    let pptr =
+                                        self.sink.build_struct_gep(scrut_ty, slot, 1, "err_pptr");
+                                    self.sink.build_load(pay_ty, pptr, "err_pay")
+                                };
+                                self.emit_pattern_match(
+                                    ctx,
+                                    inner,
+                                    pay_val,
+                                    payload_term,
+                                    fail_bb,
+                                    used_fail,
+                                )?;
+                            }
                         }
                         Ok(())
                     }
