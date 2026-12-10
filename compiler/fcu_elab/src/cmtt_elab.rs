@@ -321,9 +321,58 @@ pub fn elaborate_code_splice(
     file: &OwnedFileHir,
     code_expr: OwnedExprId,
     subs: &[OwnedCodeSub],
+    expected: Option<TypeRef>,
     span: SourceSpan,
 ) -> ElabResult<(ExprId, TypeRef)> {
     let range = UnitElab::to_range(span);
+
+    // Direct template-body splice (`~<body>`) when expanding a `TestTemplateInstance`:
+    // bind each declared instance port to the template's live local in scope and elaborate the
+    // instance body directly so it sees setup locals and runs template cleanup on exit/return.
+    if let Some(atb) = elab.active_template_body.clone() {
+        let matches_param = match &file.expr(code_expr).kind {
+            crate::hir_repr::OwnedExprKind::UnresolvedIdent(n)
+            | crate::hir_repr::OwnedExprKind::ResolvedLocal(n, _)
+            | crate::hir_repr::OwnedExprKind::ResolvedClauseParam(n, _)
+            | crate::hir_repr::OwnedExprKind::ResolvedDef { name: n, .. } => n == &atb.param_name,
+            crate::hir_repr::OwnedExprKind::Path { segments, .. } => {
+                segments.len() == 1 && segments[0].name == atb.param_name
+            }
+            _ => false,
+        };
+        if matches_param {
+            let prev_atb = elab.active_template_body.take();
+            let prev_loc = (elab.file, elab.pkg, elab.module);
+            elab.locals.push_scope();
+            let mut saved_hir: SmallVec<[(u32, Option<LocalIdx>); 4]> = SmallVec::new();
+            for (port_name, port_hir_local) in &atb.ports {
+                let sym = elab.intern_sym(port_name);
+                if let Some(outer_loc) = elab.locals.lookup_name(sym) {
+                    let prev = elab.locals.hir_to_local.insert(*port_hir_local, outer_loc);
+                    saved_hir.push((*port_hir_local, prev));
+                }
+            }
+            elab.file = atb.inst_file.file_id;
+            elab.pkg = atb.inst_file.pkg;
+            elab.module = atb.inst_file.module;
+            let val_expr = atb.inst_file.body(atb.inst_body).value;
+            let res = elaborate_expr(exec, elab, &atb.inst_file, val_expr, expected);
+            elab.file = prev_loc.0;
+            elab.pkg = prev_loc.1;
+            elab.module = prev_loc.2;
+            for (hir_id, prev) in saved_hir.into_iter().rev() {
+                if let Some(old) = prev {
+                    elab.locals.hir_to_local.insert(hir_id, old);
+                } else {
+                    elab.locals.hir_to_local.remove(&hir_id);
+                }
+            }
+            elab.locals.pop_scope();
+            elab.active_template_body = prev_atb;
+            return res;
+        }
+    }
+
     let (code_ir, code_ty) = elaborate_expr(exec, elab, file, code_expr, None)?;
 
     // Validate splice context bindings against `CodeExpr { context, .. }`:
@@ -380,8 +429,18 @@ pub fn elaborate_code_splice(
     let mut port_bindings: SmallVec<[PortBinding; 4]> = SmallVec::with_capacity(subs.len());
     let mut preamble_stmts: SmallVec<[ExprId; 4]> = SmallVec::new();
     for sub in subs {
-        let (val_e, val_ty) = elaborate_expr(exec, elab, file, sub.binding, None)?;
         let port_sym = elab.intern_sym(&sub.port);
+        let expected_port_ty = expected_ctx
+            .iter()
+            .find(|&&(s, _)| s == port_sym)
+            .map(|&(_, ty)| TypeRef::from_closed(ty))
+            .filter(|t| t.core != TermId::ANY_TYPE);
+        let (val_e, val_ty) = elaborate_expr(exec, elab, file, sub.binding, expected_port_ty)?;
+        if let Some(exp_ty) = expected_port_ty {
+            if val_ty.core != TermId::ANY_TYPE {
+                crate::exprs::unify_expected(elab, exp_ty, val_ty, span)?;
+            }
+        }
         let local = if let body_ir::ExprView::Local(existing_loc) = elab.body.expr_view(val_e) {
             existing_loc
         } else {

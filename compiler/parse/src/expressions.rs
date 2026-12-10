@@ -81,8 +81,19 @@ impl Parser<'_> {
             };
 
             // 循环处理操作符和右操作数
+            let mut chain_depth = 0usize;
             loop {
                 let token = p.peek_next_token();
+                if chain_depth > MAX_PARSE_DEPTH
+                    || p.cursor_stack.len().saturating_add(chain_depth) > MAX_PARSE_DEPTH * 2
+                {
+                    return Err(ParseError::invalid_syntax(
+                        format!("maximum expression nesting depth ({MAX_PARSE_DEPTH}) exceeded"),
+                        token.kind,
+                        p.next_token_span(),
+                    ));
+                }
+                chain_depth += 1;
                 if option.stop_at_attribute && token.kind == TokenKind::Caret {
                     break;
                 }

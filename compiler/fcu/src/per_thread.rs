@@ -228,6 +228,30 @@ impl<'fcu> PerThread<'fcu> {
         let slot = self.fcu.units.slot(slot_idx);
         let guard = InFlightGuard::new(slot);
 
+        // Guard against pathological declaration evaluation chains (e.g. 10,000-deep `const`
+        // reference chains) overflowing the native Rust call stack.
+        const MAX_ACTIVE_UNIT_DEPTH: usize = 256;
+        let current_depth = unsafe { self.scratch.active_stack().len() };
+        if current_depth >= MAX_ACTIVE_UNIT_DEPTH {
+            let file = self
+                .fcu
+                .decls
+                .meta(crate::handles::DeclId(unit.id))
+                .map_or(crate::handles::FileId(0), |m| m.file);
+            let diag = self.fcu.diags.emit(
+                unit,
+                file,
+                crate::handles::SourceSpan::DUMMY,
+                crate::diagnostics::Severity::Error,
+                Some(2291),
+                format!(
+                    "declaration evaluation recursion depth exceeded limit ({MAX_ACTIVE_UNIT_DEPTH})"
+                ),
+            );
+            guard.commit_failed(diag);
+            return Err(ElabError::Failed(diag));
+        }
+
         // Save outer active unit & dep sink for nested calls.
         let prev_unit = self.active_unit;
         let prev_sink = self.dep_sink;

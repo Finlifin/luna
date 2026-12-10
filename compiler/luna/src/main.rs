@@ -207,6 +207,20 @@ fn run_fcu_build(
             Path::new("target").join("luna").join(stem)
         }
     };
+    let same_as_input = match (
+        std::fs::canonicalize(&options.input),
+        std::fs::canonicalize(&out_path),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => options.input == out_path,
+    };
+    if same_as_input {
+        return Err(format!(
+            "refusing to overwrite input source '{}' with build output '{}'",
+            options.input.display(),
+            out_path.display()
+        ));
+    }
     let opt_level = fcu_opt_level(optimization);
     let fcu_opts = FcuBuildOptions {
         opt_level,

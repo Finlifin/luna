@@ -1161,6 +1161,37 @@ pub fn eval_type_list_index_val(
     })
 }
 
+fn estimate_list_val_len(arena: &ComptimeArena, pool: &SemanticPool, val: ComptimeVal) -> usize {
+    if let Some(obj) = arena.get(val) {
+        return match obj {
+            ArenaObj::List { elems, .. } | ArenaObj::Tuple { elems } => elems.len(),
+            _ => 0,
+        };
+    }
+    if let Some(term) = val.as_term() {
+        return estimate_list_term_len_rec(pool, term, 0);
+    }
+    0
+}
+
+pub(crate) fn estimate_list_term_len_rec(pool: &SemanticPool, term: TermId, depth: u32) -> usize {
+    if depth > 64 {
+        return 1;
+    }
+    match pool.view(term) {
+        TermData::ValListConcat { parts, .. } => {
+            let mut sum = 0usize;
+            for p in parts {
+                sum = sum.saturating_add(estimate_list_term_len_rec(pool, p, depth + 1));
+            }
+            sum
+        }
+        TermData::ValNominal { fields, .. } => fields.len(),
+        TermData::ValTuple(elems) => elems.len(),
+        _ => 1,
+    }
+}
+
 pub fn eval_list_concat_val(
     arena: &mut ComptimeArena,
     pool: &SemanticPool,
@@ -1168,7 +1199,17 @@ pub fn eval_list_concat_val(
     right: ComptimeVal,
     result_ty: TermId,
 ) -> VmResult<ComptimeVal> {
-    let mut flat = Vec::new();
+    let est_elems = estimate_list_val_len(arena, pool, left)
+        .saturating_add(estimate_list_val_len(arena, pool, right));
+    let est_bytes = est_elems.saturating_mul(std::mem::size_of::<ComptimeVal>());
+    if est_bytes > arena.max_bytes() {
+        return Err(VmError::ArenaBudgetExhausted {
+            requested: est_bytes,
+            live: arena.live_bytes(),
+            limit: arena.max_bytes(),
+        });
+    }
+    let mut flat = Vec::with_capacity(est_elems);
     flatten_list_val(arena, pool, left, &mut flat)?;
     flatten_list_val(arena, pool, right, &mut flat)?;
     arena.alloc_list(result_ty, flat)

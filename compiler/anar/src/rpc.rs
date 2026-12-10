@@ -5,15 +5,23 @@ use std::io::{self, BufRead, Write};
 use crate::json::JsonValue;
 
 pub const PARSE_ERROR: i64 = -32700;
+
 pub const INVALID_REQUEST: i64 = -32600;
+
 pub const METHOD_NOT_FOUND: i64 = -32601;
+
 pub const INVALID_PARAMS: i64 = -32602;
+
 pub const INTERNAL_ERROR: i64 = -32603;
+
 pub const SERVER_NOT_INITIALIZED: i64 = -32002;
+
 pub const REQUEST_CANCELLED: i64 = -32800;
 
 pub const ERR_INVALID_REQUEST: i64 = INVALID_REQUEST;
+
 pub const ERR_METHOD_NOT_FOUND: i64 = METHOD_NOT_FOUND;
+
 pub const ERR_INVALID_PARAMS: i64 = INVALID_PARAMS;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -185,6 +193,15 @@ pub fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
     let len = content_length.ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header")
     })?;
+    const MAX_LSP_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+    if len > MAX_LSP_MESSAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "LSP Content-Length {len} exceeds maximum allowed size ({MAX_LSP_MESSAGE_BYTES} bytes)"
+            ),
+        ));
+    }
     let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf)?;
     let body = String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;

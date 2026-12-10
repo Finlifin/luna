@@ -340,6 +340,12 @@ pub enum OwnedItemKind {
         clause_constraints: Vec<OwnedClauseConstraint>,
     },
     ComptimeBlock(OwnedBodyId),
+    TestTemplateInstance {
+        template: OwnedExprId,
+        ports: Vec<(String, u32)>,
+        body: OwnedBodyId,
+        span: SourceSpan,
+    },
     Other,
 }
 
@@ -1060,23 +1066,25 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 let b = self.lower_body(*body_id);
                 OwnedItemKind::Case(s, b)
             }
-            hir::ItemKind::TestTemplateInstance { body, .. } => {
+            hir::ItemKind::TestTemplateInstance {
+                template,
+                ports,
+                body,
+                ..
+            } => {
+                let tpl = self.lower_expr(template);
                 let b = self.lower_body(*body);
+                let owned_ports = ports
+                    .iter()
+                    .map(|p| (p.name.name.to_string(), p.binding.local_id.raw()))
+                    .collect();
                 let span = self.out.expr(self.out.body(b).value).span;
-                let s = OwnedFnSig {
-                    params: Vec::new(),
-                    return_ty: None,
-                    return_bind: None,
-                    return_binding_local: None,
-                    modifiers: OwnedFnModifiers {
-                        is_test: true,
-                        ..OwnedFnModifiers::default()
-                    },
-                    clause_params: Vec::new(),
-                    clause_constraints: Vec::new(),
+                OwnedItemKind::TestTemplateInstance {
+                    template: tpl,
+                    ports: owned_ports,
+                    body: b,
                     span,
-                };
-                OwnedItemKind::Fn(s, b)
+                }
             }
             hir::ItemKind::Effect(sig, mods) => OwnedItemKind::Effect(
                 self.lower_fn_sig(sig),
@@ -1979,6 +1987,22 @@ pub fn hash_owned_item(file: &OwnedFileHir, item: &OwnedItem) -> ([u8; 16], [u8;
     match &item.kind {
         OwnedItemKind::Fn(sig, body) | OwnedItemKind::Case(sig, body) => {
             hash_fn_sig(&mut hh, file, sig);
+            if !body.is_none() {
+                weight = hash_body(&mut bh, file, *body);
+            }
+        }
+        OwnedItemKind::TestTemplateInstance {
+            template,
+            ports,
+            body,
+            ..
+        } => {
+            hh.update(b"test_tpl_inst");
+            hash_expr(&mut hh, file, *template);
+            for (pname, pid) in ports {
+                hh.update(pname.as_bytes());
+                hh.update(&pid.to_le_bytes());
+            }
             if !body.is_none() {
                 weight = hash_body(&mut bh, file, *body);
             }
@@ -3195,6 +3219,22 @@ fn enc_item(e: &mut Enc, item: &OwnedItem) {
             e.u8(17);
             e.u32(b.0);
         }
+        OwnedItemKind::TestTemplateInstance {
+            template,
+            ports,
+            body,
+            span,
+        } => {
+            e.u8(20);
+            e.u32(template.0);
+            e.u32(ports.len() as u32);
+            for (pname, ploc) in ports {
+                e.str(pname);
+                e.u32(*ploc);
+            }
+            e.u32(body.0);
+            e.span(*span);
+        }
         OwnedItemKind::Other => e.u8(18),
         OwnedItemKind::Derive {
             is_comptime,
@@ -3448,6 +3488,22 @@ fn dec_item(d: &mut Dec<'_>) -> Result<OwnedItem, String> {
                 self_ty: OwnedExprId(d.u32()?),
                 clause_params: dec_clause_params(d)?,
                 clause_constraints: dec_clause_constraints(d)?,
+            }
+        }
+        20 => {
+            let template = OwnedExprId(d.u32()?);
+            let pn = d.u32()? as usize;
+            let mut ports = Vec::with_capacity(pn);
+            for _ in 0..pn {
+                ports.push((d.str()?, d.u32()?));
+            }
+            let body = OwnedBodyId(d.u32()?);
+            let span = d.span()?;
+            OwnedItemKind::TestTemplateInstance {
+                template,
+                ports,
+                body,
+                span,
             }
         }
         _ => return Err(format!("invalid item kind tag {tag}")),

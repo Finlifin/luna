@@ -706,6 +706,18 @@ impl FcuElabExecutor {
             return Ok(BodyIrHandle::NONE.0);
         };
 
+        if let OwnedItemKind::TestTemplateInstance {
+            template,
+            ports,
+            body: inst_body,
+            span,
+        } = &item.kind
+        {
+            return self.elaborate_test_template_instance_body(
+                pt, decl, unit, &file, *template, ports, *inst_body, *span,
+            );
+        }
+
         let (fn_sig, body_id) = match &item.kind {
             OwnedItemKind::Fn(s, b) | OwnedItemKind::Case(s, b) => (s, *b),
             OwnedItemKind::FnDeclaration(_) => return Ok(BodyIrHandle::NONE.0),
@@ -765,6 +777,10 @@ impl FcuElabExecutor {
         }
         if meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_TRANSPARENT)) {
             elab.body.header.flags |= BodyFlags::TRANSPARENT_BODY;
+        }
+        if fn_sig.modifiers.is_test_template || fn_sig.modifiers.is_function_template {
+            elab.modal
+                .insert(crate::undo::UnitModalFlags::ALLOW_OPEN_DEFER);
         }
 
         // Collect parent `impl` / `trait` / `derive fn` clause parameters first (matching
@@ -1179,6 +1195,194 @@ impl FcuElabExecutor {
         Ok(handle.0)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn elaborate_test_template_instance_body(
+        &self,
+        pt: &mut PerThread<'_>,
+        decl: DeclId,
+        unit: AnalUnit,
+        inst_file: &Arc<OwnedFileHir>,
+        template_expr: crate::hir_repr::OwnedExprId,
+        ports: &[(String, u32)],
+        inst_body_id: crate::hir_repr::OwnedBodyId,
+        span: fcu::SourceSpan,
+    ) -> ElabResult<u32> {
+        let (head_expr, explicit_args): (
+            crate::hir_repr::OwnedExprId,
+            &[crate::hir_repr::OwnedArg],
+        ) = match &inst_file.expr(template_expr).kind {
+            crate::hir_repr::OwnedExprKind::NFApplication(callee, args)
+            | crate::hir_repr::OwnedExprKind::Application(callee, args) => {
+                (*callee, args.as_slice())
+            }
+            _ => (template_expr, &[]),
+        };
+        let Some(tpl_decl) = crate::sigs::resolve_expr_to_decl(pt, inst_file, head_expr) else {
+            let diag = pt.fcu.diags.emit(
+                unit,
+                inst_file.file_id,
+                span,
+                fcu::Severity::Error,
+                Some(2201),
+                "cannot resolve test template declaration".to_string(),
+            );
+            return Err(ElabError::Failed(diag));
+        };
+        let Some((tpl_file, tpl_item)) = self.load_decl_hir(pt.fcu, tpl_decl) else {
+            return Ok(BodyIrHandle::NONE.0);
+        };
+        let (tpl_sig, tpl_body_id) = match &tpl_item.kind {
+            OwnedItemKind::Fn(s, b) => (s, *b),
+            _ => return Ok(BodyIrHandle::NONE.0),
+        };
+
+        let inf_bump = semantic_pool::BumpArena::new();
+        let mut elab = UnitElab::new(
+            pt,
+            &inf_bump,
+            unit,
+            decl,
+            tpl_file.pkg,
+            tpl_file.file_id,
+            tpl_file.module,
+            FunctionPhase::Runtime,
+            SafetyLevel::Safe,
+            ContractBoundary::Private,
+            UnitElab::to_range(span),
+        );
+        elab.expected_return_ty = Some(TypeRef::from_closed(TermId::VOID));
+
+        // Bind template clause parameters (explicit args from `use tpl<...>` or defaults from `tpl`).
+        let mut body_param_name = String::from("body");
+        let mut preamble_stmts = Vec::<body_ir::ExprId>::new();
+        let mut pos_cursor = 0usize;
+        let range = UnitElab::to_range(span);
+        for cp in &tpl_sig.clause_params {
+            let (cp_ty_opt, cp_default, cp_is_optional) = match cp.kind {
+                crate::hir_repr::OwnedClauseParamKind::Type => (None, None, false),
+                crate::hir_repr::OwnedClauseParamKind::Positional(t) => (Some(t), None, false),
+                crate::hir_repr::OwnedClauseParamKind::Optional(t, d) => (Some(t), Some(d), true),
+                crate::hir_repr::OwnedClauseParamKind::Variadic(t) => (Some(t), None, false),
+                crate::hir_repr::OwnedClauseParamKind::TraitBound(_) => (None, None, false),
+            };
+            let is_body_port = cp_ty_opt.is_some_and(|t| {
+                matches!(
+                    tpl_file.expr(t).kind,
+                    crate::hir_repr::OwnedExprKind::ContextualExprType(..)
+                )
+            }) || cp.name == "body";
+            if is_body_port {
+                body_param_name = cp.name.clone();
+                continue;
+            }
+            let sym = elab.intern_sym(&cp.name);
+            let mut eval_scope = crate::sigs::TypeEvalScope::new();
+            for &(csym, cdid, cterm, cdom) in &elab.clause_scope {
+                let cname = elab.pool().sym_str(csym).to_string();
+                let sort = elab.pool().sort(cterm);
+                eval_scope.params.push((cname, cdid, cterm, cdom, sort));
+            }
+            let dom_ty = match cp_ty_opt {
+                Some(t) => crate::sigs::eval_type_expr(self, elab.pt, &tpl_file, t, &eval_scope)
+                    .unwrap_or(TermId::ANY_TYPE),
+                None => TermId::TYPE,
+            };
+
+            let supplied_expr: Option<(&OwnedFileHir, crate::hir_repr::OwnedExprId)> =
+                if let Some(arg_e) = explicit_args.iter().find_map(|a| match a {
+                    crate::hir_repr::OwnedArg::Named(n, e) if n == &cp.name => Some(*e),
+                    _ => None,
+                }) {
+                    Some((inst_file.as_ref(), arg_e))
+                } else if !cp_is_optional {
+                    let pos = explicit_args
+                        .iter()
+                        .filter_map(|a| match a {
+                            crate::hir_repr::OwnedArg::Positional(e) => Some(*e),
+                            _ => None,
+                        })
+                        .nth(pos_cursor);
+                    if let Some(arg_e) = pos {
+                        pos_cursor += 1;
+                        Some((inst_file.as_ref(), arg_e))
+                    } else {
+                        cp_default.map(|d| (tpl_file.as_ref(), d))
+                    }
+                } else {
+                    cp_default.map(|d| (tpl_file.as_ref(), d))
+                };
+
+            if dom_ty == TermId::TYPE {
+                let val_ty = if let Some((src_file, arg_e)) = supplied_expr {
+                    crate::sigs::eval_type_expr(self, elab.pt, src_file, arg_e, &eval_scope)
+                        .unwrap_or(TermId::ANY_TYPE)
+                } else {
+                    TermId::ANY_TYPE
+                };
+                elab.clause_scope
+                    .push((sym, cp.def_id, val_ty, TermId::TYPE));
+            } else if let Some((src_file, arg_e)) = supplied_expr {
+                let prev_f = (elab.file, elab.pkg, elab.module);
+                elab.file = src_file.file_id;
+                elab.pkg = src_file.pkg;
+                elab.module = src_file.module;
+                let exp = if dom_ty != TermId::ANY_TYPE {
+                    Some(TypeRef::from_closed(dom_ty))
+                } else {
+                    None
+                };
+                let (init_e, init_ty) =
+                    crate::exprs::elaborate_expr(self, &mut elab, src_file, arg_e, exp)?;
+                elab.file = prev_f.0;
+                elab.pkg = prev_f.1;
+                elab.module = prev_f.2;
+                let loc = elab.alloc_local(
+                    init_ty,
+                    crate::locals::LocalSlotFlags::IMMUTABLE
+                        | crate::locals::LocalSlotFlags::ENV_PARAM,
+                    cp.local_id,
+                    OptSymId::some(sym),
+                );
+                let let_e =
+                    elab.body
+                        .emit_let(loc, init_e, TypeRef::from_closed(TermId::VOID), range);
+                preamble_stmts.push(let_e);
+            }
+        }
+
+        elab.active_template_body = Some(crate::unit_elab::ActiveTemplateBody {
+            param_name: body_param_name,
+            inst_file: Arc::clone(inst_file),
+            inst_body: inst_body_id,
+            ports: ports.to_vec(),
+        });
+
+        let tpl_root = elaborate_body_in_unit(self, &mut elab, &tpl_file, tpl_body_id)?;
+        let root_expr = if preamble_stmts.is_empty() {
+            tpl_root
+        } else {
+            elab.body.emit_block(
+                &preamble_stmts,
+                tpl_root,
+                TypeRef::from_closed(TermId::VOID),
+                range,
+            )
+        };
+        if let Some(first_diag) = elab.had_body_error {
+            elab.flush_warnings();
+            return Err(ElabError::Failed(first_diag));
+        }
+        let _ = elab.drive_comptime_continuations(self);
+        elab.validate_and_emit_freeze_boundary()?;
+        elab.flush_warnings();
+        let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
+
+        let body_ir = Arc::new(elab.body.finish(root_expr));
+        let handle = elab.pt.fcu.body_store.insert(body_ir);
+        elab.pt.fcu.decls.bodies.set(decl.0, handle);
+        Ok(handle.0)
+    }
+
     /// Elaborate a concrete monomorphic specialization of `decl` with concrete `type_args`
     /// (`[clause_args..., comptime_value_args...]`) and `is_default_allocator` env hint directly
     /// from `decl`'s `OwnedFileHir` (in-memory or demand-paged from `.flimg`) into a concrete
@@ -1256,6 +1460,10 @@ impl FcuElabExecutor {
         }
         if meta.is_some_and(|m| m.flags.contains(DeclFlags::IS_TRANSPARENT)) {
             elab.body.header.flags |= BodyFlags::TRANSPARENT_BODY;
+        }
+        if fn_sig.modifiers.is_test_template || fn_sig.modifiers.is_function_template {
+            elab.modal
+                .insert(crate::undo::UnitModalFlags::ALLOW_OPEN_DEFER);
         }
 
         let parent_item = meta

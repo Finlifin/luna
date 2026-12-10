@@ -804,18 +804,25 @@ fn decode_package_object(
         ),
         None => None,
     };
-    let bin = opt_string_field(display_path, obj, "bin")?.map(PathBuf::from);
-    let bins = opt_string_map_field(display_path, obj, "bins")?
-        .into_iter()
-        .map(|(k, v)| (k, PathBuf::from(v)))
-        .collect();
-    let examples = opt_string_map_field(display_path, obj, "examples")?
-        .into_iter()
-        .map(|(k, v)| (k, PathBuf::from(v)))
-        .collect();
+    let bin = opt_string_field(display_path, obj, "bin")?
+        .map(|raw| validate_package_relative_path(display_path, root_dir, "bin", &raw))
+        .transpose()?;
+    let mut bins = BTreeMap::new();
+    for (k, v) in opt_string_map_field(display_path, obj, "bins")? {
+        let p = validate_package_relative_path(display_path, root_dir, "bins", &v)?;
+        bins.insert(k, p);
+    }
+    let mut examples = BTreeMap::new();
+    for (k, v) in opt_string_map_field(display_path, obj, "examples")? {
+        let p = validate_package_relative_path(display_path, root_dir, "examples", &v)?;
+        examples.insert(k, p);
+    }
 
     let (entry, entry_explicit) = match opt_string_field(display_path, obj, "entry")? {
-        Some(raw) => (PathBuf::from(raw), true),
+        Some(raw) => (
+            validate_package_relative_path(display_path, root_dir, "entry", &raw)?,
+            true,
+        ),
         None => (smart_default_entry(root_dir, bin.as_deref()), false),
     };
 
@@ -928,6 +935,49 @@ fn decode_package_object(
         opt_level,
         umbrella,
     })
+}
+
+fn validate_package_relative_path(
+    display_path: &Path,
+    root_dir: &Path,
+    field: &str,
+    raw: &str,
+) -> Result<PathBuf, String> {
+    use std::path::Component;
+    if raw.trim().is_empty() {
+        return Err(format!(
+            "package manifest '{}' field `{field}` must not be empty",
+            display_path.display()
+        ));
+    }
+    let rel = PathBuf::from(raw);
+    if rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!(
+            "package manifest '{}' field `{field}` path '{raw}' must be relative to the package root without `..`",
+            display_path.display()
+        ));
+    }
+    let joined = root_dir.join(&rel);
+    if joined.exists() {
+        if let (Ok(canon_root), Ok(canon_target)) =
+            (fs::canonicalize(root_dir), fs::canonicalize(&joined))
+        {
+            if !canon_target.starts_with(&canon_root) {
+                return Err(format!(
+                    "package manifest '{}' field `{field}` path '{raw}' escapes package root",
+                    display_path.display()
+                ));
+            }
+        }
+    }
+    Ok(rel)
 }
 
 fn smart_default_entry(root_dir: &Path, bin: Option<&Path>) -> PathBuf {

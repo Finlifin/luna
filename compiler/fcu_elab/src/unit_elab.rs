@@ -94,6 +94,15 @@ pub struct CallArgDiagContext {
     pub callee_file: FileId,
 }
 
+/// Active template test body waiting to be spliced at `~<body>` inside the expanded template.
+#[derive(Clone, Debug)]
+pub struct ActiveTemplateBody {
+    pub param_name: String,
+    pub inst_file: std::sync::Arc<crate::hir_repr::OwnedFileHir>,
+    pub inst_body: crate::hir_repr::OwnedBodyId,
+    pub ports: Vec<(String, u32)>,
+}
+
 /// Stack-allocated per-`AnalUnit` elaborator (`02-fcu-and-concurrency.md` §2.4).
 pub struct UnitElab<'pt, 'fcu, 'bump> {
     pub pt: &'pt mut PerThread<'fcu>,
@@ -164,6 +173,8 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     pub active_call_context: Option<CallArgDiagContext>,
     /// First committed error recorded during multi-error recovery inside this unit body.
     pub had_body_error: Option<DiagId>,
+    pub expr_depth: u32,
+    pub active_template_body: Option<ActiveTemplateBody>,
     pub modal: UnitModalFlags,
     pub warnings: Vec<Diagnostic>,
     pub budgets: UnitBudgets,
@@ -233,6 +244,8 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             exited_refinements: Vec::new(),
             active_call_context: None,
             had_body_error: None,
+            expr_depth: 0,
+            active_template_body: None,
             modal,
             warnings: Vec::new(),
             budgets: UnitBudgets::default(),

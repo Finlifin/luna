@@ -635,25 +635,59 @@ impl CguDiskCache {
         self.root.join(key.relative_cache_path(kind))
     }
 
-    /// Return the path if a cached `.flobj`/`.flbc` already exists on disk.
-    pub fn lookup(&self, key: CguCacheKey, kind: CguArtifactKind) -> Option<PathBuf> {
-        let path = self.artifact_path(key, kind);
-        path.is_file().then_some(path)
+    /// Sidecar integrity checksum path for `(key, kind)`.
+    fn checksum_path(&self, key: CguCacheKey, kind: CguArtifactKind) -> PathBuf {
+        let mut p = self.artifact_path(key, kind).into_os_string();
+        p.push(".sha256");
+        PathBuf::from(p)
     }
 
-    /// Read cached artifact bytes if present.
-    pub fn read(&self, key: CguCacheKey, kind: CguArtifactKind) -> io::Result<Option<Vec<u8>>> {
+    fn verify_artifact_file(&self, key: CguCacheKey, kind: CguArtifactKind) -> Option<Vec<u8>> {
         let path = self.artifact_path(key, kind);
-        match fs::read(&path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+        let chk_path = self.checksum_path(key, kind);
+        let bytes = match fs::read(&path) {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) => {
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(&chk_path);
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let expected = match fs::read(&chk_path) {
+            Ok(d) if d.len() == 32 => d,
+            _ => {
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(&chk_path);
+                return None;
+            }
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        let actual = hasher.finalize();
+        if actual.as_slice() != expected.as_slice() {
+            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(&chk_path);
+            return None;
         }
+        Some(bytes)
     }
 
-    /// Write `bytes` atomically into `<root>/cgu/<hex[0..2]>/<hex>.{flobj,flbc}` using a unique
-    /// sibling temp file + atomic `rename()`, guaranteeing concurrent readers never observe
-    /// truncated files.
+    /// Return the path if a verified cached `.flobj`/`.flbc` exists on disk.
+    /// Evicts truncated or bit-flipped artifacts automatically so callers recompile cleanly.
+    pub fn lookup(&self, key: CguCacheKey, kind: CguArtifactKind) -> Option<PathBuf> {
+        self.verify_artifact_file(key, kind)?;
+        Some(self.artifact_path(key, kind))
+    }
+
+    /// Read verified cached artifact bytes if present.
+    pub fn read(&self, key: CguCacheKey, kind: CguArtifactKind) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.verify_artifact_file(key, kind))
+    }
+
+    /// Write `bytes` and its SHA-256 sidecar atomically into `<root>/cgu/<hex[0..2]>/<hex>.{flobj,flbc}`
+    /// using unique sibling temp files + atomic `rename()`, guaranteeing concurrent readers never
+    /// observe truncated or corrupt artifacts.
     pub fn write_atomic(
         &self,
         key: CguCacheKey,
@@ -661,16 +695,27 @@ impl CguDiskCache {
         bytes: &[u8],
     ) -> io::Result<PathBuf> {
         let final_path = self.artifact_path(key, kind);
+        let chk_path = self.checksum_path(key, kind);
         if let Some(parent) = final_path.parent() {
             fs::create_dir_all(parent)?;
         }
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let digest = hasher.finalize();
+
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
+        let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
+        let tmp_chk = parent.join(format!(
+            ".{}.{}.sha256.tmp.{pid}.{seq}",
+            key.hex(),
+            kind.extension()
+        ));
+        fs::write(&tmp_chk, digest)?;
+        fs::rename(&tmp_chk, &chk_path)?;
+
         let tmp_name = format!(".{}.{}.tmp.{pid}.{seq}", key.hex(), kind.extension());
-        let tmp_path = final_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(tmp_name);
+        let tmp_path = parent.join(tmp_name);
         fs::write(&tmp_path, bytes)?;
         fs::rename(&tmp_path, &final_path)?;
         Ok(final_path)

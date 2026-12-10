@@ -260,6 +260,33 @@ pub fn elaborate_decl_sig(
             &parent_tparams,
             &parent_caps,
         )?,
+        OwnedItemKind::TestTemplateInstance { span, .. } => {
+            let fn_sig = crate::hir_repr::OwnedFnSig {
+                params: Vec::new(),
+                return_ty: None,
+                return_bind: None,
+                return_binding_local: None,
+                modifiers: crate::hir_repr::OwnedFnModifiers {
+                    is_test: true,
+                    ..crate::hir_repr::OwnedFnModifiers::default()
+                },
+                clause_params: Vec::new(),
+                clause_constraints: Vec::new(),
+                span: *span,
+            };
+            elaborate_fn_sig_data(
+                exec,
+                pt,
+                &file,
+                decl,
+                &item,
+                &fn_sig,
+                attrs,
+                &mut scope,
+                &parent_tparams,
+                &parent_caps,
+            )?
+        }
         OwnedItemKind::TypeAlias {
             target,
             clause_params,

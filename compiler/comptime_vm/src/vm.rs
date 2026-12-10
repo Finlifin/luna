@@ -4238,7 +4238,13 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         },
                     ));
                 };
-                let mut combined: Vec<TermId> = Vec::new();
+                let est_elems =
+                    crate::val_ops::estimate_list_term_len_rec(self.pool(), a, 0).saturating_add(
+                        crate::val_ops::estimate_list_term_len_rec(self.pool(), b, 0),
+                    );
+                let est_bytes = est_elems.saturating_mul(std::mem::size_of::<TermId>());
+                self.arena.charge_bytes(est_bytes)?;
+                let mut combined: Vec<TermId> = Vec::with_capacity(est_elems);
                 for list_t in [a, b] {
                     match self.pool().view(list_t) {
                         TermData::ValListConcat { .. } => {
@@ -4252,6 +4258,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         TermData::ValTuple(elems) => combined.extend(elems),
                         _ => {}
                     }
+                }
+                let actual_bytes = combined.len().saturating_mul(std::mem::size_of::<TermId>());
+                if actual_bytes > est_bytes {
+                    self.arena.charge_bytes(actual_bytes - est_bytes)?;
                 }
                 Ok(self.pool().intern_term(
                     tid,
@@ -4322,7 +4332,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 }
             }
             "str_concat" => {
-                let mut out = String::new();
+                let mut total_len = 0usize;
+                for &a in args {
+                    if let TermData::ValString(sym) = self.pool().view(a) {
+                        total_len = total_len.saturating_add(self.pool().sym_str(sym).len());
+                    }
+                }
+                self.arena.charge_bytes(total_len)?;
+                let mut out = String::with_capacity(total_len);
                 for &a in args {
                     if let TermData::ValString(sym) = self.pool().view(a) {
                         out.push_str(self.pool().sym_str(sym));

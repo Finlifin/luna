@@ -215,7 +215,18 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         if kind == NodeKind::Id {
             return self.lower_id_expr(ctx, node);
         }
+        const MAX_LOWER_EXPR_DEPTH: u32 = 512;
         let depth = self.recursion_depth;
+        if depth >= MAX_LOWER_EXPR_DEPTH {
+            let span = self.ast.get_span(node).unwrap_or(rustc_span::DUMMY_SP);
+            if depth == MAX_LOWER_EXPR_DEPTH {
+                self.emit_malformed(
+                    &format!("expression nesting depth exceeded limit ({MAX_LOWER_EXPR_DEPTH})"),
+                    span,
+                );
+            }
+            return self.make_invalid_expr(span);
+        }
         self.recursion_depth = depth + 1;
         let out = if depth & 15 == 15 {
             stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {

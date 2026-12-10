@@ -237,6 +237,33 @@ pub fn elaborate_expr(
     expr_id: OwnedExprId,
     expected: Option<TypeRef>,
 ) -> ElabResult<(ExprId, TypeRef)> {
+    const MAX_ELAB_EXPR_DEPTH: u32 = 512;
+    if elab.expr_depth >= MAX_ELAB_EXPR_DEPTH {
+        let span = if expr_id.is_none() {
+            SourceSpan::DUMMY
+        } else {
+            file.expr(expr_id).span
+        };
+        let diag = elab.emit_error(
+            span,
+            Some(2290),
+            format!("expression nesting depth exceeded limit ({MAX_ELAB_EXPR_DEPTH})"),
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    elab.expr_depth += 1;
+    let res = elaborate_expr_guarded(exec, elab, file, expr_id, expected);
+    elab.expr_depth -= 1;
+    res
+}
+
+fn elaborate_expr_guarded(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    expr_id: OwnedExprId,
+    expected: Option<TypeRef>,
+) -> ElabResult<(ExprId, TypeRef)> {
     if expr_id.is_none() {
         let ty = TypeRef::from_closed(TermId::VOID);
         let e = elab.body.emit_unit(ty, SourceRange::DUMMY);
@@ -1763,7 +1790,7 @@ pub fn elaborate_expr(
             elaborate_code_pattern_quote(exec, elab, file, *quoted_pat, subs, expected, span)
         }
         OwnedExprKind::CodeSplice(code_e, subs) => {
-            elaborate_code_splice(exec, elab, file, *code_e, subs, span)
+            elaborate_code_splice(exec, elab, file, *code_e, subs, expected, span)
         }
         OwnedExprKind::Assumes(cond) => {
             elab.body.header.flags |= BodyFlags::HAS_SPEC_OPS;
@@ -12972,7 +12999,7 @@ fn apply_occurrence_refinement(
     }
 }
 
-fn unify_expected(
+pub(crate) fn unify_expected(
     elab: &mut UnitElab<'_, '_, '_>,
     found: TypeRef,
     expected: TypeRef,
