@@ -83,7 +83,7 @@ impl Map<K, V> where K, V {
         let keys = self.raw_keys;
         let values = self.raw_values;
         let count = keys.length();
-        inline for index in 0..count {
+        for index in 0..count {
             visit(keys[index], values[index]);
         }
     }
@@ -95,7 +95,7 @@ impl Map<K, V> where K, V {
         let keys = self.raw_keys;
         let values = self.raw_values;
         let count = keys.length();
-        inline for index in 0..count {
+        for index in 0..count {
             visit(keys[index], values[index]) match {
                 _! => {},
                 error failure => {

@@ -951,10 +951,35 @@ pub fn elaborate_expr(
             cond,
             then_expr,
             else_expr,
-        } => elaborate_inline_if_expr(
-            exec, elab, file, *cond, *then_expr, *else_expr, expected, span,
-        ),
+        } => {
+            if is_in_comptime_context(elab) {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2231),
+                    "`inline if` is not allowed in `comptime` context; use regular `if` instead",
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            elaborate_inline_if_expr(
+                exec, elab, file, *cond, *then_expr, *else_expr, expected, span,
+            )
+        }
         OwnedExprKind::InlineControl(inner) => {
+            if is_in_comptime_context(elab) {
+                let kind_name = match &file.expr(*inner).kind {
+                    OwnedExprKind::When(_) => "inline when",
+                    OwnedExprKind::For { .. } => "inline for",
+                    _ => "inline if",
+                };
+                let diag = elab.emit_error(
+                    span,
+                    Some(2231),
+                    format!(
+                        "`{kind_name}` is not allowed in `comptime` context; use regular `if`, `when`, or `for` instead"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
             let prev = elab.modal;
             elab.modal |= UnitModalFlags::IN_INLINE_CONTROL;
             let res = match &file.expr(*inner).kind {
@@ -2033,7 +2058,17 @@ pub fn elaborate_expr(
         }
         OwnedExprKind::InlineFor {
             pat, iter, body, ..
-        } => elaborate_inline_for_expr(exec, elab, file, *pat, *iter, *body, span),
+        } => {
+            if is_in_comptime_context(elab) {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2231),
+                    "`inline for` is not allowed in `comptime` context; use regular `for` instead",
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            elaborate_inline_for_expr(exec, elab, file, *pat, *iter, *body, span)
+        }
         OwnedExprKind::For {
             pat,
             guard,
@@ -2044,11 +2079,12 @@ pub fn elaborate_expr(
         OwnedExprKind::TakeTupleIndexed(inner) | OwnedExprKind::TakeTupleEnumerate(inner) => {
             if !elab.in_symbolic_inline_fallback
                 && !elab.modal.contains(UnitModalFlags::IN_INLINE_CONTROL)
+                && !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
             {
                 let diag = elab.emit_error(
                     span,
                     Some(2229),
-                    "`'tuple_indexed` and `'tuple_enumerate` are only valid as `inline for` iterators",
+                    "`'tuple_indexed` and `'tuple_enumerate` are only valid as `inline for` (or `comptime` `for`) iterators",
                 );
                 return Err(ElabError::Failed(diag));
             }
@@ -2376,7 +2412,9 @@ fn try_eval_const_local_init(
 
     let prev_modal = elab.modal;
     let prev_probe = elab.in_const_eval_probe;
+    let prev_rt_probe = elab.in_runtime_const_probe;
     let mut probe_handles = rustc_hash::FxHashMap::default();
+    elab.in_runtime_const_probe = !prev_modal.contains(UnitModalFlags::IN_COMPTIME);
     elab.modal |= UnitModalFlags::IN_COMPTIME;
     elab.in_const_eval_probe = true;
     std::mem::swap(&mut elab.body, &mut ct_builder);
@@ -2387,6 +2425,7 @@ fn try_eval_const_local_init(
     std::mem::swap(&mut elab.locals, &mut ct_locals);
     std::mem::swap(&mut elab.body, &mut ct_builder);
     elab.in_const_eval_probe = prev_probe;
+    elab.in_runtime_const_probe = prev_rt_probe;
     elab.modal = prev_modal;
 
     let (root, ty) = expr_res.ok()?;
@@ -2636,6 +2675,52 @@ fn elaborate_comptime_block_expr(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Returns `true` when elaboration is genuinely inside a `comptime` context (`comptime fn`,
+/// `pure comptime fn`, `comptime impl`, or `comptime { ... }` block) where `inline` control
+/// flow is forbidden and regular `if`/`when`/`for` already execute at compile time.
+/// Excludes `const` evaluation probes inside runtime functions (e.g., `const n = inline if ...`).
+fn is_in_comptime_context(elab: &UnitElab<'_, '_, '_>) -> bool {
+    elab.modal.contains(UnitModalFlags::IN_COMPTIME) && !elab.in_runtime_const_probe
+}
+
+/// Returns `true` when `cond_id` is a type-level or compile-time reflection predicate (such as
+/// `Type.predicates.is_struct(Self)`, `T :- Trait`, `Dst == u8`, `Type.size_of(usize) == 8`,
+/// `NAMES.length() == 0`) that may legitimately guard type-incompatible branches in `comptime`
+/// context. Plain boolean literals (`if false { ... }`) return `false` so dead branches are
+/// still type- and phase-checked (e.g. rejecting comptime pointers in unreachable branches).
+fn is_comptime_type_or_reflection_cond(
+    file: &OwnedFileHir,
+    cond_id: OwnedExprId,
+    depth: u32,
+) -> bool {
+    if cond_id.is_none() || depth > 12 {
+        return false;
+    }
+    match &file.expr(cond_id).kind {
+        OwnedExprKind::Lit(OwnedLit::Bool(_)) => false,
+        OwnedExprKind::TraitBound(..) => true,
+        OwnedExprKind::Unary(OwnedUnOp::Not, inner) => {
+            is_comptime_type_or_reflection_cond(file, *inner, depth + 1)
+        }
+        OwnedExprKind::Binary(OwnedBinOp::And | OwnedBinOp::Or, l, r) => {
+            is_comptime_type_or_reflection_cond(file, *l, depth + 1)
+                || is_comptime_type_or_reflection_cond(file, *r, depth + 1)
+        }
+        OwnedExprKind::Binary(
+            OwnedBinOp::Eq
+            | OwnedBinOp::Ne
+            | OwnedBinOp::Lt
+            | OwnedBinOp::Le
+            | OwnedBinOp::Gt
+            | OwnedBinOp::Ge,
+            _,
+            _,
+        ) => true,
+        OwnedExprKind::Application(..) | OwnedExprKind::NFApplication(..) => true,
+        _ => false,
+    }
+}
+
 fn elaborate_if_expr(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -2648,7 +2733,11 @@ fn elaborate_if_expr(
     span: SourceSpan,
 ) -> ElabResult<(ExprId, TypeRef)> {
     let range = UnitElab::to_range(span);
-    if is_inline {
+    let can_fold_static = is_inline
+        || (elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+            && !expr_has_comptime_side_effects(file, cond_id, 0)
+            && is_comptime_type_or_reflection_cond(file, cond_id, 0));
+    if can_fold_static {
         if let Some(cond_val) = try_eval_comptime_bool(exec, elab, file, cond_id) {
             if cond_val {
                 let cp = elab.begin_attempt(AttemptMode::RetainCode);
@@ -2683,7 +2772,7 @@ fn elaborate_if_expr(
                 return Ok((elab.body.emit_unit(ty, range), ty));
             }
         }
-        if expr_uses_runtime_local(elab, file, cond_id) {
+        if is_inline && expr_uses_runtime_local(elab, file, cond_id) {
             let diag = elab.emit_error(
                 span,
                 Some(2223),
@@ -2942,10 +3031,10 @@ fn elaborate_when_expr(
         }
     }
 
-    if is_inline {
-        // `inline when`: evaluate arm conditions in source order at comptime; select the FIRST
-        // arm whose condition is provably true (or fallback `cond == None`), pushing negations
-        // of prior arms into `LocalPtcStack` for full occurrence typing!
+    if is_inline || elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
+        // `inline when` (or regular `when` in `comptime`): evaluate pure arm conditions in source
+        // order at comptime; select the FIRST arm whose condition is provably true (or fallback
+        // `cond == None`), pushing negations of prior arms into `LocalPtcStack`!
         let outer_cp = elab.begin_attempt(AttemptMode::RetainCode);
         for arm in arms {
             match arm.cond {
@@ -2963,6 +3052,12 @@ fn elaborate_when_expr(
                     };
                 }
                 Some(cond_id) => {
+                    if !is_inline
+                        && (expr_has_comptime_side_effects(file, cond_id, 0)
+                            || !is_comptime_type_or_reflection_cond(file, cond_id, 0))
+                    {
+                        break;
+                    }
                     match try_eval_comptime_bool(exec, elab, file, cond_id) {
                         Some(true) => {
                             apply_occurrence_refinement(exec, elab, file, cond_id, true);
@@ -2984,7 +3079,7 @@ fn elaborate_when_expr(
                             continue;
                         }
                         None => {
-                            if expr_uses_runtime_local(elab, file, cond_id) {
+                            if is_inline && expr_uses_runtime_local(elab, file, cond_id) {
                                 elab.rollback_attempt(outer_cp, false);
                                 let diag = elab.emit_error(
                                     arm.span,
@@ -2993,7 +3088,7 @@ fn elaborate_when_expr(
                                 );
                                 return Err(ElabError::Failed(diag));
                             }
-                            break; // Open comptime condition: fall back to parametric nested `if`.
+                            break; // Open/dynamic comptime condition: fall back to nested `if`.
                         }
                     }
                 }
@@ -6755,6 +6850,13 @@ fn finish_decl_call_full(
                 _ => None,
             });
 
+    let variadic_is_collector = |pool: &semantic_pool::SemanticPool, pt: TermId| -> bool {
+        matches!(
+            pool.view(pt),
+            TermData::Tuple(_) | TermData::NormalForm { .. } | TermData::Record(_)
+        )
+    };
+
     // Helper: compute contextual expected `TypeRef` for positional argument `param_idx`.
     let compute_param_expected = |elab: &mut UnitElab<'_, '_, '_>,
                                   param_idx: usize,
@@ -6762,13 +6864,13 @@ fn finish_decl_call_full(
                                   dep_vals: &[TermId],
                                   has_dep: bool|
      -> Option<TypeRef> {
-        // Individual variadic elements are packed into the collector (`...varargs`) AFTER all
-        // positional arguments are elaborated; never check a single element against the whole
-        // variadic collector type (e.g. `Tuple<_>`).
-        if variadic_param_idx.is_some_and(|v_idx| param_idx >= v_idx) {
-            return None;
-        }
-        let &pt = param_tys.get(param_idx)?;
+        let is_variadic_slot = variadic_param_idx.is_some_and(|v_idx| param_idx >= v_idx);
+        let lookup_idx = if is_variadic_slot {
+            variadic_param_idx.unwrap()
+        } else {
+            param_idx
+        };
+        let &pt = param_tys.get(lookup_idx)?;
         if pt == TermId::ANY_TYPE {
             return None;
         }
@@ -6777,6 +6879,9 @@ fn finish_decl_call_full(
         } else {
             (pt, 1u32)
         };
+        if is_variadic_slot && variadic_is_collector(elab.pool(), pt_dep) {
+            return None;
+        }
         let raw_tr = if clause_metas.is_empty() {
             Some(TypeRef::from_closed(pt_dep))
         } else if allow_partial_clauses {
@@ -6807,8 +6912,11 @@ fn finish_decl_call_full(
                 .instantiate(shifted, fcu::RuntimeEnvId::EMPTY, &clause_metas);
             freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), inst).ok()
         };
-        raw_tr.map(|tr| {
+        raw_tr.and_then(|tr| {
             let norm_core = crate::sigs::normalize_deferred_error_result(exec, elab.pt, tr.core);
+            if is_variadic_slot && variadic_is_collector(elab.pool(), norm_core) {
+                return None;
+            }
             let env = if tr.env != fcu::RuntimeEnvId::EMPTY
                 && term_contains_hole(elab.pool(), norm_core, 0)
             {
@@ -6816,7 +6924,7 @@ fn finish_decl_call_full(
             } else {
                 fcu::RuntimeEnvId::EMPTY
             };
-            TypeRef::new(norm_core, env)
+            Some(TypeRef::new(norm_core, env))
         })
     };
 
@@ -6880,16 +6988,18 @@ fn finish_decl_call_full(
                 *has_dep = true;
             }
         }
-        if !variadic_param_idx.is_some_and(|v_idx| param_idx >= v_idx) {
-            if let Some(&param_template) = param_tys.get(param_idx) {
-                let (pt_dep, clause_depth) = if *has_dep {
-                    (
-                        subst_term(elab.pool(), elab.tid(), param_template, 0, dep_vals),
-                        0u32,
-                    )
-                } else {
-                    (param_template, 1u32)
-                };
+        if let Some(&param_template) = param_tys.get(param_idx) {
+            let (pt_dep, clause_depth) = if *has_dep {
+                (
+                    subst_term(elab.pool(), elab.tid(), param_template, 0, dep_vals),
+                    0u32,
+                )
+            } else {
+                (param_template, 1u32)
+            };
+            if !(variadic_param_idx.is_some_and(|v_idx| param_idx >= v_idx)
+                && variadic_is_collector(elab.pool(), pt_dep))
+            {
                 let param_inf = if clause_metas.is_empty() {
                     elab.inf.frozen(TypeRef::from_closed(pt_dep))
                 } else {
@@ -11054,7 +11164,7 @@ fn elaborate_inline_for_impl(
             OwnedExprKind::TakeTupleIndexed(_) | OwnedExprKind::TakeTupleEnumerate(_)
         )
     {
-        return elaborate_for_impl(exec, elab, file, pat_id, None, iter_id, body, span);
+        return elaborate_for_impl(exec, elab, file, pat_id, None, iter_id, body, false, span);
     }
 
     // Fallback (open/parametric `inline for` in unspecialized check mode): elaborate iter & body once.
@@ -11126,8 +11236,52 @@ fn elaborate_for_expr(
         guard_opt,
         iter_id,
         InlineForBody::Block(body),
+        true,
         span,
     )
+}
+
+fn for_body_has_const_decl(file: &OwnedFileHir, expr_id: OwnedExprId, depth: u32) -> bool {
+    if expr_id.is_none() || depth > 24 {
+        return false;
+    }
+    match &file.expr(expr_id).kind {
+        OwnedExprKind::Let(decl) if decl.comptime => true,
+        OwnedExprKind::Semi(inner) => for_body_has_const_decl(file, *inner, depth + 1),
+        OwnedExprKind::Block(blk) => {
+            blk.stmts
+                .iter()
+                .any(|&s| for_body_has_const_decl(file, s, depth + 1))
+                || blk
+                    .expr
+                    .is_some_and(|e| for_body_has_const_decl(file, e, depth + 1))
+        }
+        OwnedExprKind::If(_, then_blk, else_opt) => {
+            then_blk
+                .stmts
+                .iter()
+                .any(|&s| for_body_has_const_decl(file, s, depth + 1))
+                || then_blk
+                    .expr
+                    .is_some_and(|e| for_body_has_const_decl(file, e, depth + 1))
+                || else_opt.is_some_and(|e| for_body_has_const_decl(file, e, depth + 1))
+        }
+        OwnedExprKind::When(arms) => arms
+            .iter()
+            .any(|a| for_body_has_const_decl(file, a.body, depth + 1)),
+        OwnedExprKind::Match(_, arms) => arms
+            .iter()
+            .any(|a| for_body_has_const_decl(file, a.body, depth + 1)),
+        OwnedExprKind::For { body, .. } | OwnedExprKind::Loop(body) => {
+            body.stmts
+                .iter()
+                .any(|&s| for_body_has_const_decl(file, s, depth + 1))
+                || body
+                    .expr
+                    .is_some_and(|e| for_body_has_const_decl(file, e, depth + 1))
+        }
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11139,8 +11293,43 @@ fn elaborate_for_impl(
     guard_opt: Option<OwnedExprId>,
     iter_id: OwnedExprId,
     body: InlineForBody<'_>,
+    allow_comptime_unroll: bool,
     span: SourceSpan,
 ) -> ElabResult<(ExprId, TypeRef)> {
+    // In `comptime` context, regular `for` handles heterogeneous `'tuple_indexed` /
+    // `'tuple_enumerate` iteration and elaboration-time unrolled `const`-bearing ranges directly
+    // (since `inline for` is disallowed inside `comptime`).
+    if allow_comptime_unroll
+        && elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+        && guard_opt.is_none()
+    {
+        let is_tuple_view = matches!(
+            &file.expr(iter_id).kind,
+            OwnedExprKind::TakeTupleIndexed(_) | OwnedExprKind::TakeTupleEnumerate(_)
+        );
+        let is_const_unroll_range = matches!(
+            &file.expr(iter_id).kind,
+            OwnedExprKind::Range {
+                start: Some(_),
+                end: Some(_),
+                ..
+            }
+        ) && match body {
+            InlineForBody::Expr(eid) => for_body_has_const_decl(file, eid, 0),
+            InlineForBody::Block(blk) => {
+                blk.stmts
+                    .iter()
+                    .any(|&s| for_body_has_const_decl(file, s, 0))
+                    || blk
+                        .expr
+                        .is_some_and(|e| for_body_has_const_decl(file, e, 0))
+            }
+        };
+        if is_tuple_view || is_const_unroll_range {
+            return elaborate_inline_for_impl(exec, elab, file, pat_id, iter_id, body, span);
+        }
+    }
+
     let range = UnitElab::to_range(span);
     let void_ty = TypeRef::from_closed(TermId::VOID);
     let bool_ty = TypeRef::from_closed(TermId::BOOL);

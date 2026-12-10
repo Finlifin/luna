@@ -88,7 +88,7 @@ impl List<T> where T {
             right_count
         }
         var output: List<ListPair<T, U>> = [];
-        inline for index in 0..count {
+        for index in 0..count {
             output.append(ListPair<T, U> {
                 first: self[index],
                 second: other[index],
@@ -100,7 +100,7 @@ impl List<T> where T {
     pub pure comptime fn enumerate(self) -> List<IndexedItem<T>> {
         let count = self.length();
         var output: List<IndexedItem<T>> = [];
-        inline for index in 0..count {
+        for index in 0..count {
             output.append(IndexedItem<T> {
                 index: index,
                 value: self[index],
@@ -191,7 +191,7 @@ impl List<T> where T {
         let input = self;
         let count = input.length();
         var output: List<U> = [];
-        inline for index in 0..count {
+        for index in 0..count {
             transform(input[index]) match {
                 inner! => output.append_all(inner),
                 error failure => {
@@ -210,7 +210,7 @@ impl List<T> where T {
     pub comptime fn foreach(self, visit: %c comptime fn(T)) where c: Type.vars.Closure {
         let input = self;
         let count = input.length();
-        inline for index in 0..count {
+        for index in 0..count {
             visit(input[index]);
         }
     }
@@ -226,7 +226,7 @@ impl List<T> where T {
     ) -> !E void where E, c: Type.vars.Closure {
         let input = self;
         let count = input.length();
-        inline for index in 0..count {
+        for index in 0..count {
             visit(input[index]) match {
                 _! => {},
                 error failure => {
@@ -243,7 +243,7 @@ impl List<T> where T {
         let input = self;
         let count = input.length();
         var output: List<U> = [];
-        inline for index in 0..count {
+        for index in 0..count {
             transform(input[index]) match {
                 value! => output.append(value),
                 error failure => {
@@ -262,7 +262,7 @@ impl List<T> where T {
         let input = self;
         let count = input.length();
         var accumulator = initial;
-        inline for index in 0..count {
+        for index in 0..count {
             accumulator = combine(accumulator, input[index]) match {
                 value! => value,
                 error failure => {
@@ -281,7 +281,7 @@ impl List<T> where T {
         let input = self;
         let count = input.length();
         var accumulator = initial;
-        inline for index in 0..count {
+        for index in 0..count {
             accumulator = combine(accumulator, input[index]);
         }
         accumulator
@@ -303,7 +303,7 @@ impl List<T> where T {
         let count = input.length();
         var accumulator = initial;
         var output: List<A> = [];
-        inline for index in 0..count {
+        for index in 0..count {
             accumulator = combine(accumulator, input[index]);
             output.append(accumulator);
         }
@@ -319,7 +319,7 @@ impl List<T> where T {
         let count = input.length();
         var accumulator = initial;
         var output: List<A> = [];
-        inline for index in 0..count {
+        for index in 0..count {
             output.append(accumulator);
             accumulator = combine(accumulator, input[index]);
         }
@@ -341,7 +341,7 @@ impl List<T> where T {
             return null;
         }
         var accumulator = input[0];
-        inline for index in 1..count {
+        for index in 1..count {
             accumulator = combine(accumulator, input[index]);
         }
         accumulator
@@ -363,7 +363,7 @@ impl List<T> where T {
             return null;
         }
         var accumulator = input[0];
-        inline for index in 1..count {
+        for index in 1..count {
             accumulator = combine(accumulator, input[index]) match {
                 value! => value,
                 error failure => {
@@ -386,7 +386,7 @@ impl List<T> where T {
         let input = self;
         let count = input.length();
         var output: List<U> = [];
-        inline for index in 0..count {
+        for index in 0..count {
             output.append(transform(input[index]));
         }
         output
@@ -400,7 +400,7 @@ impl List<T> where T {
         let input = self;
         let count = input.length();
         var output: List<U> = [];
-        inline for index in 0..count {
+        for index in 0..count {
             output.append(transform(index, input[index]));
         }
         output
@@ -426,7 +426,7 @@ impl List<T> where T {
             right_count
         }
         var output: List<V> = [];
-        inline for index in 0..count {
+        for index in 0..count {
             output.append(combine(left[index], right[index]));
         }
         output
@@ -439,7 +439,7 @@ impl List<T> where T {
     ) -> ?Integer where c: Type.vars.Closure {
         let input = self;
         let count = input.length();
-        inline for index in 0..count {
+        for index in 0..count {
             if pred(input[index]) {
                 return index;
             }
@@ -459,7 +459,7 @@ impl List<T> where T {
         let input = self;
         let count = input.length();
         var output: List<U> = [];
-        inline for index in 0..count {
+        for index in 0..count {
             transform(input[index]) match {
                 value? => output.append(value),
                 null => {},
@@ -475,7 +475,7 @@ impl List<T> where T {
         let input = self;
         let count = input.length();
         var output: List<U> = [];
-        inline for index in 0..count {
+        for index in 0..count {
             let inner = transform(input[index]);
             output.append_all(inner);
         }
@@ -490,7 +490,7 @@ impl List<T> where T {
     pub comptime fn any(self, pred: %c comptime fn(T) -> bool) -> bool where c: Type.vars.Closure {
         let input = self;
         let count = input.length();
-        inline for index in 0..count {
+        for index in 0..count {
             if pred(input[index]) {
                 return true;
             }
@@ -501,7 +501,7 @@ impl List<T> where T {
     pub comptime fn all(self, pred: %c comptime fn(T) -> bool) -> bool where c: Type.vars.Closure {
         let input = self;
         let count = input.length();
-        inline for index in 0..count {
+        for index in 0..count {
             if not pred(input[index]) {
                 return false;
             }
@@ -512,7 +512,7 @@ impl List<T> where T {
     pub comptime fn find(self, pred: %c comptime fn(T) -> bool) -> ?T where c: Type.vars.Closure {
         let input = self;
         let count = input.length();
-        inline for index in 0..count {
+        for index in 0..count {
             let value = input[index];
             if pred(value) {
                 return value;
@@ -528,7 +528,7 @@ impl List<T> where T {
     ) -> ?U where U, c: Type.vars.Closure {
         let input = self;
         let count = input.length();
-        inline for index in 0..count {
+        for index in 0..count {
             transform(input[index]) match {
                 value? => {
                     return value;
@@ -550,7 +550,7 @@ impl List<T> where T {
         let input = self;
         let count = input.length();
         var output: List<T> = [];
-        inline for index in 0..count {
+        for index in 0..count {
             let value = input[index];
             if pred(value) {
                 output.append(value);
@@ -613,7 +613,7 @@ impl List<T> where T {
         }
         var previous = input[0];
         var output: List<T> = [previous];
-        inline for index in 1..count {
+        for index in 1..count {
             let candidate = input[index];
             if not equivalent(previous, candidate) {
                 output.append(candidate);
@@ -637,7 +637,7 @@ impl List<T> where T {
         if count < 2 {
             return true;
         }
-        inline for index in 1..count {
+        for index in 1..count {
             if less(input[index], input[index - 1]) {
                 return false;
             }
@@ -741,7 +741,7 @@ impl List<T> where T {
 
     -- Callers establish the half-open interval bounds before this traversal.
     comptime fn append_range(self, values: List<T>, start: Integer, end: Integer) {
-        inline for index in start..end {
+        for index in start..end {
             self.append(values[index]);
         }
     }
@@ -782,9 +782,9 @@ impl List<T> where T :- ComptimeOrd {
 comptime impl VariadicCollector for List<T> where T {
     comptime fn comptime_variadic_collect(args: S) -> List<T> where S {
         var out: List<T> = [];
-        inline if Type.predicates.is_tuple(S) {
-            inline for (_idx, elem) in args'tuple_indexed {
-                inline if elem'type == T {
+        if Type.predicates.is_tuple(S) {
+            for (_idx, elem) in args'tuple_indexed {
+                if elem'type == T {
                     out.append(elem);
                 } else {
                     assumes false;

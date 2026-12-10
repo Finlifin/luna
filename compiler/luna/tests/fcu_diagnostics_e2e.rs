@@ -220,3 +220,86 @@ fn main() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rejects_inline_control_flow_in_comptime_and_inline_post_match() {
+    let dir = fresh_temp_dir("comptime_inline_reject");
+    let cache_dir = dir.join("cache");
+    let sysroot = repo_root().join("library");
+
+    // 1. `inline if`, `inline when`, `inline for` inside `pure comptime fn` and `comptime { ... }`
+    let ct_src = dir.join("ct_inline.fl");
+    fs::write(
+        &ct_src,
+        r#"pure comptime fn bad_if(flag: bool) -> u32 {
+    inline if flag { 1u32 } else { 2u32 }
+}
+
+pure comptime fn bad_when(flag: bool) -> u32 {
+    inline when {
+        flag => 1u32,
+        else => 2u32,
+    }
+}
+
+pure comptime fn bad_for() -> u32 {
+    var acc = 0u32;
+    inline for _ in 0..3 {
+        acc += 1u32;
+    }
+    acc
+}
+
+fn bad_ct_block() -> u32 {
+    comptime {
+        inline if true { 1u32 } else { 2u32 }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let rep = check_path_fcu(&ct_src, &sysroot, &cache_dir, 2).unwrap();
+    assert!(
+        rep.error_count >= 4,
+        "expected 4 E2231 errors for inline control flow in comptime, got {}:\n{}",
+        rep.error_count,
+        rep.diagnostics.join("\n")
+    );
+    let combined = rep.diagnostics.join("\n");
+    assert!(combined.contains("[E2231]"), "{combined}");
+    assert!(
+        combined.contains("not allowed in `comptime` context"),
+        "{combined}"
+    );
+
+    // 2. Non-standard `inline expr match { ... }` must be rejected with hint to use `inline if expr is do`.
+    let pm_src = dir.join("inline_post_match.fl");
+    fs::write(
+        &pm_src,
+        r#"fn bad_match(v: T) -> u32 where T: Type {
+    inline T match {
+        'u32 => v,
+        _ => 0u32,
+    }
+}
+"#,
+    )
+    .unwrap();
+    let pm_res = check_path_fcu(&pm_src, &sysroot, &cache_dir, 2);
+    match pm_res {
+        Err(msg) => assert!(
+            msg.contains("inline if expr is do"),
+            "expected inline-if-is-do hint, got: {msg}"
+        ),
+        Ok(r) => {
+            assert!(
+                r.error_count > 0,
+                "expected `inline T match` to be rejected"
+            );
+            let txt = r.diagnostics.join("\n");
+            assert!(txt.contains("inline if expr is do"), "{txt}");
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

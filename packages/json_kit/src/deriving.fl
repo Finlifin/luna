@@ -1318,8 +1318,8 @@ pub derive fn without_allocation for Serialize<.json> {
                         const encode_payload: Any = comptime {
                             const v_field_count = variant_field_types[v].length();
                             var chain: Any = '(ok_serialize<W>());
-                            inline if variant_shape == .tuple {
-                                inline for f in 0..v_field_count {
+                            if variant_shape == .tuple {
+                                for f in 0..v_field_count {
                                     const field_index: usize = meta.enums.to_usize(f);
                                     const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
                                     const need_comma: bool = f > 0;
@@ -1338,7 +1338,7 @@ pub derive fn without_allocation for Serialize<.json> {
                                 }
                             } else {
                                 const leading_comma: bool = repr == .internal;
-                                inline for f in 0..v_field_count {
+                                for f in 0..v_field_count {
                                     const field_index: usize = meta.enums.to_usize(f);
                                     const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
                                     const field_key: str = variant_fields[f]'tag_name;
@@ -1838,7 +1838,7 @@ pub derive fn from_json for Deserialize<.json> {
                                 inline if Type.predicates.has_field(Self, sym) {
                                     let fptr = meta.structs.field_ptr(slow_ptr, sym);
                                     const SKIP_SLOW: Any = comptime {
-                                        inline if attr_is_skipped(field_attr) { '(field_write_default(fptr)) } else { '(()) }
+                                        if attr_is_skipped(field_attr) { '(field_write_default(fptr)) } else { '(()) }
                                     }
                                     if builtin.math.bit_and(seen_mask, bit_i) == 0u64 {
                                         ~<SKIP_SLOW>;
@@ -1941,7 +1941,7 @@ pub derive fn from_json for Deserialize<.json> {
                                 const idx_sz: usize = i.as(usize);
                                 let fptr = meta.structs.field_ptr(slow_ptr, sym);
                                 const SKIP_SLOW: Any = comptime {
-                                    inline if attr_is_skipped(field_attr) { '(field_write_default(fptr)) } else { '(()) }
+                                    if attr_is_skipped(field_attr) { '(field_write_default(fptr)) } else { '(()) }
                                 }
                                 let slot_p = unsafe { builtin.mem.raw_ptr<bool>(present_addr).padding_add(idx_sz) }
                                 if not slot_p.* {
@@ -2010,7 +2010,7 @@ pub derive fn from_json for Deserialize<.json> {
                     const init_slots: Any = comptime {
                         const v_field_count = variant_field_types[v].length();
                         var acc: Any = '(DecodeNil {});
-                        inline for f in 0..v_field_count {
+                        for f in 0..v_field_count {
                             const field_index: usize = meta.enums.to_usize(f);
                             const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
                             let tail_code = acc;
@@ -2082,7 +2082,7 @@ pub derive fn from_json for Deserialize<.json> {
                                     let single_depth = inline if repr == .untagged { depth } else { next_depth }
                                     const decode_single_tuple: Any = comptime {
                                         var acc: Any = '(ok_empty_tuple());
-                                        inline if field_count == 1 {
+                                        if field_count == 1 {
                                             const SingleFT: Type = meta.enums.VariantFieldType(Self, variant_index, 0usize);
                                             acc = '(decode_single_tuple_val<SingleFT>(reader.ref, single_depth, max_depth));
                                         }
@@ -2122,8 +2122,8 @@ pub derive fn from_json for Deserialize<.json> {
                                     const fill_tuple_slots: Any = comptime {
                                         const v_field_count = variant_field_types[v].length();
                                         var acc: Any = '(ok_decode_nil());
-                                        inline if variant_shape == .tuple {
-                                            inline for f in 0..v_field_count {
+                                        if variant_shape == .tuple {
+                                            for f in 0..v_field_count {
                                                 const field_index: usize = meta.enums.to_usize(f);
                                                 const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
                                                 const need_comma: bool = f > 0;
@@ -2223,8 +2223,8 @@ pub derive fn from_json for Deserialize<.json> {
                                                     const match_named_u: Any = comptime {
                                                         const v_field_count = variant_field_types[v].length();
                                                         var chain: Any = '(ok_false());
-                                                        inline if variant_shape != .tuple {
-                                                            inline for f in 0..v_field_count {
+                                                        if variant_shape != .tuple {
+                                                            for f in 0..v_field_count {
                                                                 const field_index: usize = meta.enums.to_usize(f);
                                                                 const field_key: str = variant_fields[f]'tag_name;
                                                                 const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
@@ -2302,8 +2302,8 @@ pub derive fn from_json for Deserialize<.json> {
                                         const match_named_field: Any = comptime {
                                             const v_field_count = variant_field_types[v].length();
                                             var chain: Any = '(ok_false());
-                                            inline if variant_shape != .tuple {
-                                                inline for f in 0..v_field_count {
+                                            if variant_shape != .tuple {
+                                                for f in 0..v_field_count {
                                                     const field_index: usize = meta.enums.to_usize(f);
                                                     const field_key: str = variant_fields[f]'tag_name;
                                                     const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
@@ -2394,13 +2394,13 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                     const fast_chain: Any = comptime {
                         var acc: Any = '(fast_init_tuple());
                         var emitted_any: bool = false;
-                        inline for i in 0..field_count {
+                        for i in 0..field_count {
                             const sym: Symbol = field_names[i];
                             const fa = member_attr_obj(field_attrs, i);
-                            inline if Type.predicates.has_field(Self, sym) {
+                            if Type.predicates.has_field(Self, sym) {
                                 const FieldType: Type = meta.structs.FieldType(Self, sym);
                                 let prev_code = acc;
-                                inline if attr_is_skipped(fa) {
+                                if attr_is_skipped(fa) {
                                     acc = '(fast_skip_field_step<FieldType>(~<prev_code>));
                                 } else {
                                     const wk: str = attr_wire_name(fa, sym);
@@ -2456,13 +2456,13 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
 
                 const init_slots: Any = comptime {
                     var acc: Any = '(DecodeNil {});
-                    inline for i in 0..field_count {
+                    for i in 0..field_count {
                         const sym: Symbol = field_names[i];
                         const field_attr: meta.Object = member_attr_obj(field_attrs, i);
-                        inline if Type.predicates.has_field(Self, sym) {
+                        if Type.predicates.has_field(Self, sym) {
                             const FieldType: Type = meta.structs.FieldType(Self, sym);
                             let tail_code = acc;
-                            inline if attr_is_skipped(field_attr) {
+                            if attr_is_skipped(field_attr) {
                                 acc = '(make_decode_pair(DecodeSkipSlot<FieldType>.empty(), ~<tail_code>));
                             } else {
                                 acc = '(make_decode_pair(DecodeSlot<FieldType>.empty(), ~<tail_code>));
@@ -2527,13 +2527,13 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                     const fast_chain: Any = comptime {
                         var acc: Any = '(fast_init_tuple());
                         var emitted_any: bool = false;
-                        inline for i in 0..field_count {
+                        for i in 0..field_count {
                             const sym: Symbol = field_names[i];
                             const fa = member_attr_obj(field_attrs, i);
-                            inline if Type.predicates.has_field(Self, sym) {
+                            if Type.predicates.has_field(Self, sym) {
                                 const FieldType: Type = meta.structs.FieldType(Self, sym);
                                 let prev_code = acc;
-                                inline if attr_is_skipped(fa) {
+                                if attr_is_skipped(fa) {
                                     acc = '(fast_skip_field_step<FieldType>(~<prev_code>));
                                 } else {
                                     const wk: str = attr_wire_name(fa, sym);
@@ -2589,13 +2589,13 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
 
                 const init_slots: Any = comptime {
                     var acc: Any = '(DecodeNil {});
-                    inline for i in 0..field_count {
+                    for i in 0..field_count {
                         const sym: Symbol = field_names[i];
                         const field_attr: meta.Object = member_attr_obj(field_attrs, i);
-                        inline if Type.predicates.has_field(Self, sym) {
+                        if Type.predicates.has_field(Self, sym) {
                             const FieldType: Type = meta.structs.FieldType(Self, sym);
                             let tail_code = acc;
-                            inline if attr_is_skipped(field_attr) {
+                            if attr_is_skipped(field_attr) {
                                 acc = '(make_decode_pair(DecodeSkipSlot<FieldType>.empty(), ~<tail_code>));
                             } else {
                                 acc = '(make_decode_pair(DecodeSlot<FieldType>.empty(), ~<tail_code>));

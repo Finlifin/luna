@@ -16,7 +16,7 @@ use simd_impl.x86;
 -- Reports the active compile-time SIMD vector width in bytes:
 -- 64 for AVX-512BW, 32 for AVX2, 16 for SSE2, 1 for portable scalar.
 pub pure comptime fn simd_lane_bytes() -> usize {
-    inline when {
+    when {
         x86.has_avx512bw() => 64usize,
         x86.has_avx2() => 32usize,
         x86.has_sse2() => 16usize,

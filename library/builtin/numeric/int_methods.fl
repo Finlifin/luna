@@ -49,13 +49,13 @@ pure fn isize_max_val() -> isize {
 }
 
 pure comptime fn comptime_usize_bits() -> u32 {
-    inline if Type.size_of(usize) == 8 {
+    if Type.size_of(usize) == 8 {
         64
     } else {
-        inline if Type.size_of(usize) == 4 {
+        if Type.size_of(usize) == 4 {
             32
         } else {
-            inline if Type.size_of(usize) == 16 {
+            if Type.size_of(usize) == 16 {
                 128
             } else {
                 16
@@ -65,10 +65,10 @@ pure comptime fn comptime_usize_bits() -> u32 {
 }
 
 pure comptime fn comptime_usize_max() -> usize {
-    inline if Type.size_of(usize) == 8 {
+    if Type.size_of(usize) == 8 {
         18446744073709551615
     } else {
-        inline if Type.size_of(usize) == 4 {
+        if Type.size_of(usize) == 4 {
             4294967295
         } else {
             65535
@@ -77,10 +77,10 @@ pure comptime fn comptime_usize_max() -> usize {
 }
 
 pure comptime fn comptime_isize_min() -> isize {
-    inline if Type.size_of(isize) == 8 {
+    if Type.size_of(isize) == 8 {
         -9223372036854775808
     } else {
-        inline if Type.size_of(isize) == 4 {
+        if Type.size_of(isize) == 4 {
             -2147483648
         } else {
             -32768
@@ -89,10 +89,10 @@ pure comptime fn comptime_isize_min() -> isize {
 }
 
 pure comptime fn comptime_isize_max() -> isize {
-    inline if Type.size_of(isize) == 8 {
+    if Type.size_of(isize) == 8 {
         9223372036854775807
     } else {
-        inline if Type.size_of(isize) == 4 {
+        if Type.size_of(isize) == 4 {
             2147483647
         } else {
             32767

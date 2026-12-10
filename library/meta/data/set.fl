@@ -45,7 +45,7 @@ impl Set<T> where T {
     pub comptime fn foreach(self, visit: %c comptime fn(T)) where c: Type.vars.Closure {
         let items = self.raw_elements;
         let count = items.length();
-        inline for index in 0..count {
+        for index in 0..count {
             visit(items[index]);
         }
     }

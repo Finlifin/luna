@@ -21,16 +21,16 @@ where
     comptime fn fmt(self, .format: str = "") -> str {
         const FULL_TYPE_NAME: str = type_name(Self);
         const TYPE_NAME: str = short_name_from_type_name(FULL_TYPE_NAME);
-        inline if Type.predicates.is_struct(Self) {
+        if Type.predicates.is_struct(Self) {
             const NAMES = struct_field_names(Self);
-            inline if NAMES.length() == 0 {
+            if NAMES.length() == 0 {
                 TYPE_NAME.as(ComptimeTextBytes).concat(" {}")
             } else {
                 var out = TYPE_NAME.as(ComptimeTextBytes).concat(" { ");
                 var wrote = false;
-                inline for i in 0..NAMES.length() {
+                for i in 0..NAMES.length() {
                     const sym: Symbol = NAMES[i];
-                    inline if Type.predicates.has_field(Self, sym) {
+                    if Type.predicates.has_field(Self, sym) {
                         if wrote {
                             out = out.as(ComptimeTextBytes).concat(", ");
                         }
@@ -53,12 +53,12 @@ where
             const VF_TYPES = enum_variant_field_types(Self);
             let v_idx = enums.comptime_enum_variant_index(self);
             let fvals = enums.comptime_enum_variant_field_values(self);
-            inline for v in 0..VF_TYPES.length() {
+            for v in 0..VF_TYPES.length() {
                 if v_idx == v {
                     const V_USIZE: usize = enums.to_usize(v);
                     var out = TYPE_NAME;
                     const V_PATH = V_PATHS[v];
-                    inline for seg_i in 0..V_PATH.length() {
+                    for seg_i in 0..V_PATH.length() {
                         const SEG: Symbol = V_PATH[seg_i];
                         out = out
                             .as(ComptimeTextBytes)
@@ -67,16 +67,16 @@ where
                             .concat(SEG'tag_name);
                     }
                     const FIELD_COUNT = VF_TYPES[v].length();
-                    inline if FIELD_COUNT > 0 {
+                    if FIELD_COUNT > 0 {
                         const V_SHAPE: Symbol = V_SHAPES[v];
-                        inline if V_SHAPE == .named {
+                        if V_SHAPE == .named {
                             const F_NAMES = VF_NAMES[v];
                             out = out.as(ComptimeTextBytes).concat(" { ");
-                            inline for f in 0..FIELD_COUNT {
+                            for f in 0..FIELD_COUNT {
                                 const F_USIZE: usize = enums.to_usize(f);
                                 const F_NAME: Symbol = F_NAMES[f];
                                 const fty = enums.VariantFieldType(Self, V_USIZE, F_USIZE);
-                                inline if f > 0 {
+                                if f > 0 {
                                     out = out.as(ComptimeTextBytes).concat(", ");
                                 }
                                 out = out
@@ -96,10 +96,10 @@ where
                             out = out.as(ComptimeTextBytes).concat(" }");
                         } else {
                             out = out.as(ComptimeTextBytes).concat("(");
-                            inline for f in 0..FIELD_COUNT {
+                            for f in 0..FIELD_COUNT {
                                 const F_USIZE: usize = enums.to_usize(f);
                                 const fty = enums.VariantFieldType(Self, V_USIZE, F_USIZE);
-                                inline if f > 0 {
+                                if f > 0 {
                                     out = out.as(ComptimeTextBytes).concat(", ");
                                 }
                                 fvals.value<fty>(f) match {

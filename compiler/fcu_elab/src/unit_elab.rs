@@ -141,6 +141,8 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     pub comptime_block_runtime_local_limit: Option<usize>,
     /// True while inside `try_eval_const_local_init` to prevent recursive const-eval probes.
     pub in_const_eval_probe: bool,
+    /// True while `try_eval_const_local_init` is probing a `const` local inside a runtime function.
+    pub in_runtime_const_probe: bool,
     /// True while elaborating an unreduced symbolic branch/loop fallback (`inline if` / `inline for`
     /// whose condition/range is still parametric) where mutating a CMTT `code_handle` must not
     /// escape to enclosing scopes.
@@ -221,6 +223,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             in_comptime_block: false,
             comptime_block_runtime_local_limit: None,
             in_const_eval_probe: false,
+            in_runtime_const_probe: false,
             in_symbolic_inline_fallback: false,
             expected_return_ty: None,
             handled_effect_ops: Vec::new(),

@@ -507,7 +507,7 @@ pub pure comptime fn reflect_tuple(subject: Type) -> !ReflectErr TupleInfo {
         },
     };
     var elems: List<Type> = [];
-    inline for index in 0..len {
+    for index in 0..len {
         let elem = tuple_elem(subject, bindings.to_usize(index)) match {
             t? => t,
             null => {

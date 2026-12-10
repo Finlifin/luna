@@ -1264,7 +1264,24 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             NodeKind::Arrow => self.lower_arrow_type_expr(children[0], children[1], span),
             NodeKind::ExprStatement => self.lower_expr(ctx, children[0]),
             NodeKind::InlineStatement => {
-                let control = self.lower_expr(ctx, children[0]);
+                let inner_node = children[0];
+                let unwrapped = match self.ast.get_node(inner_node) {
+                    Some((NodeKind::ExprStatement, _, inner_children)) => {
+                        inner_children.first().copied().unwrap_or(inner_node)
+                    }
+                    _ => inner_node,
+                };
+                if matches!(
+                    self.ast.get_node(unwrapped),
+                    Some((NodeKind::PostMatch, _, _))
+                ) {
+                    self.emit_unsupported_node(
+                        "`inline expr match` is not valid Flurry syntax; use `inline if expr is do { ... }` instead",
+                        span,
+                    );
+                    return self.make_invalid_expr(span);
+                }
+                let control = self.lower_expr(ctx, inner_node);
                 if !matches!(
                     &control.kind,
                     ExprKind::If(..)

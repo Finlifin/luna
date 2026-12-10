@@ -265,7 +265,7 @@ impl RecordInfo {
 
     pub pure comptime fn field_by_name(self, target: Symbol) -> ?FieldInfo {
         let count = self.raw_fields.length();
-        inline for index in 0..count {
+        for index in 0..count {
             let field = self.raw_fields[index];
             field.raw_name match {
                 sym? => {
@@ -322,7 +322,7 @@ impl StructInfo {
 
     pub pure comptime fn field_by_name(self, target: Symbol) -> ?FieldInfo {
         let count = self.raw_fields.length();
-        inline for index in 0..count {
+        for index in 0..count {
             let field = self.raw_fields[index];
             field.raw_name match {
                 sym? => {
@@ -415,7 +415,7 @@ impl VariantInfo {
 
     pub pure comptime fn field_by_name(self, target: Symbol) -> ?FieldInfo {
         let count = self.raw_fields.length();
-        inline for index in 0..count {
+        for index in 0..count {
             let field = self.raw_fields[index];
             field.raw_name match {
                 sym? => {
@@ -492,7 +492,7 @@ impl EnumInfo {
 
     pub pure comptime fn variant_by_name(self, target: Symbol) -> ?VariantInfo {
         let count = self.raw_variants.length();
-        inline for index in 0..count {
+        for index in 0..count {
             let variant = self.raw_variants[index];
             if variant.raw_name == target {
                 return variant;
@@ -595,7 +595,7 @@ pure comptime fn build_field_list(
 ) -> List<FieldInfo> {
     var fields: List<FieldInfo> = [];
     let count = types.length();
-    inline for index in 0..count {
+    for index in 0..count {
         let span = spans.get(index) match {
             s? => s,
             null => fallback_span,
@@ -675,7 +675,7 @@ pub pure comptime fn reflect_enum(subject: Type) -> !ReflectErr EnumInfo {
     let vf_spans = bindings.enum_variant_field_spans(subject);
     var variants: List<VariantInfo> = [];
     let vcount = paths.length();
-    inline for v in 0..vcount {
+    for v in 0..vcount {
         let path = paths[v];
         let vname = path.last() match {
             sym? => sym,
@@ -723,7 +723,7 @@ pub pure comptime fn reflect_symbol_enum(subject: Type) -> !ReflectErr EnumInfo 
     let codes = bindings.enum_symbol_values(subject);
     var variants: List<VariantInfo> = [];
     let count = base.raw_variants.length();
-    inline for v in 0..count {
+    for v in 0..count {
         let item = base.raw_variants[v];
         variants.append(VariantInfo {
             raw_path: item.raw_path,
@@ -762,7 +762,7 @@ pub pure comptime fn reflect_bits_enum(subject: Type) -> !ReflectErr EnumInfo {
     let offsets = bindings.enum_bit_offsets(subject);
     var variants: List<VariantInfo> = [];
     let count = base.raw_variants.length();
-    inline for v in 0..count {
+    for v in 0..count {
         let item = base.raw_variants[v];
         let v_offsets = offsets.get(v) match {
             ls? => ls,
@@ -880,7 +880,7 @@ pub pure comptime fn reflect_callable(subject: Type) -> CallableReflection {
 pure comptime fn field_object(names: List<Symbol>, types: List<Type>) -> Object {
     var fields: Object = {}
     let count = types.length();
-    inline for index in 0..count {
+    for index in 0..count {
         fields = fields.append(types[index], .key = names.get(index));
     }
     fields
@@ -967,7 +967,7 @@ impl Type {
         let types = self.enum_variant_field_types();
         var variants: List<Object> = [];
         let count = types.length();
-        inline for index in 0..count {
+        for index in 0..count {
             variants.append(field_object(names[index], types[index]));
         }
         variants
@@ -1087,7 +1087,7 @@ impl Type {
             let field_types = self.struct_field_types();
             let count = field_types.length();
             var sum: Integer = 0;
-            inline for index in 0..count {
+            for index in 0..count {
                 let field_ty = field_types[index];
                 if field_ty.has_padding() {
                     return true;
@@ -1100,7 +1100,7 @@ impl Type {
             let field_types = self.record_field_types();
             let count = field_types.length();
             var sum: Integer = 0;
-            inline for index in 0..count {
+            for index in 0..count {
                 let field_ty = field_types[index];
                 if field_ty.has_padding() {
                     return true;

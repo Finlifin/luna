@@ -39,7 +39,7 @@ pub pure comptime fn first_expr(head: <|- T>, ...tail: <|- T>) -> <|- T> where T
 {- Return the final closed expression code element from a non-empty variadic sequence. -}
 pub pure comptime fn last_expr(head: <|- T>, ...tail: <|- T>) -> <|- T> where T {
     var current: <|- T> = head;
-    inline for elem in tail'tuple_enumerate {
+    for elem in tail'tuple_enumerate {
         current = elem;
     }
     current
@@ -48,7 +48,7 @@ pub pure comptime fn last_expr(head: <|- T>, ...tail: <|- T>) -> <|- T> where T 
 {- Count the number of expression code witnesses supplied to a variadic code call. -}
 pub pure comptime fn count_exprs(...items: <|- T>) -> Integer where T {
     var count: Integer = 0;
-    inline for _ in items'tuple_enumerate {
+    for _ in items'tuple_enumerate {
         count += 1;
     }
     count

@@ -131,7 +131,7 @@ pub comptime fn comptime_format(
     let specs = FormatPlan.argument_specs_for(format);
     let debug_flags = FormatPlan.argument_is_debug_for(format);
     var out = "";
-    inline for (i, value) in varargs'tuple_indexed {
+    for (i, value) in varargs'tuple_indexed {
         let segment = str_at(segments, i);
         out = out.as(ComptimeTextBytes).concat(segment);
         let field_fmt = str_at(specs, i);
@@ -139,7 +139,7 @@ pub comptime fn comptime_format(
         let debug_disallowed = not is_debug;
         assumes debug_disallowed;
         const T = value'type;
-        inline if T :- meta.ComptimeDisplay {
+        if T :- meta.ComptimeDisplay {
             out = out.as(ComptimeTextBytes).concat(value.as(meta.ComptimeDisplay).fmt(.format = field_fmt));
         }
     }
