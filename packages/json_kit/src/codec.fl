@@ -20,6 +20,7 @@ use simd;
 use std.mem.{AllocErr, Allocator, Box, DecideAllocErr, DefaultAllocator, Id}
 use std.prelude.*;
 use std.string.CowStr as JsonStr;
+use std.text.encode_utf8_raw;
 use writer.{
     JsonRawSink,
     sink_advance,
@@ -296,54 +297,12 @@ derive JsonEncode.use(numeric_json_encode), JsonDecode.use(numeric_json_decode) 
 derive JsonEncode.use(numeric_json_encode), JsonDecode.use(numeric_json_decode) for f32;
 derive JsonEncode.use(numeric_json_encode), JsonDecode.use(numeric_json_decode) for f64;
 
-const HEX_LOWER_CODEC: str = "0123456789abcdef";
-
-fn hex_nibble_codec(n: u8) -> u8 {
-    HEX_LOWER_CODEC.byte(n'bitvec[0..4].as(u8).as(u64)) match {
-        b? => b,
-        null => 48u8,
-    }
-}
-
 impl JsonEncode for char {
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
-        let cp = self.*.as(u32);
-        sink_write_byte(out, 34u8)!;
-        if cp == 34u32 {
-            sink_write_word_u64(out, 0x225Cu64, 2usize)!;
-        } else if cp == 92u32 {
-            sink_write_word_u64(out, 0x5C5Cu64, 2usize)!;
-        } else if cp == 8u32 {
-            sink_write_word_u64(out, 0x625Cu64, 2usize)!;
-        } else if cp == 12u32 {
-            sink_write_word_u64(out, 0x665Cu64, 2usize)!;
-        } else if cp == 10u32 {
-            sink_write_word_u64(out, 0x6E5Cu64, 2usize)!;
-        } else if cp == 13u32 {
-            sink_write_word_u64(out, 0x725Cu64, 2usize)!;
-        } else if cp == 9u32 {
-            sink_write_word_u64(out, 0x745Cu64, 2usize)!;
-        } else if cp < 32u32 {
-            let b = cp'bitvec[0..8].as(u8);
-            sink_write_word_u64(out, 0x3030755Cu64, 4usize)!;
-            sink_write_byte(out, hex_nibble_codec(b'bitvec[4..8].as(u8)))!;
-            sink_write_byte(out, hex_nibble_codec(b'bitvec[0..4].as(u8)))!;
-        } else if cp <= 127u32 {
-            sink_write_byte(out, cp'bitvec[0..7].as(u8))!;
-        } else if cp <= 2047u32 {
-            sink_write_byte(out, 192u8.wrapping_add(cp'bitvec[6..11].as(u8)))!;
-            sink_write_byte(out, 128u8.wrapping_add(cp'bitvec[0..6].as(u8)))!;
-        } else if cp <= 65535u32 {
-            sink_write_byte(out, 224u8.wrapping_add(cp'bitvec[12..16].as(u8)))!;
-            sink_write_byte(out, 128u8.wrapping_add(cp'bitvec[6..12].as(u8)))!;
-            sink_write_byte(out, 128u8.wrapping_add(cp'bitvec[0..6].as(u8)))!;
-        } else {
-            sink_write_byte(out, 240u8.wrapping_add(cp'bitvec[18..21].as(u8)))!;
-            sink_write_byte(out, 128u8.wrapping_add(cp'bitvec[12..18].as(u8)))!;
-            sink_write_byte(out, 128u8.wrapping_add(cp'bitvec[6..12].as(u8)))!;
-            sink_write_byte(out, 128u8.wrapping_add(cp'bitvec[0..6].as(u8)))!;
-        }
-        sink_write_byte(out, 34u8)!;
+        var buf = Array<u8, 4>.from_repeat(0u8);
+        let p = unsafe { buf.as_ptr().as(*u8) }
+        let n = unsafe { encode_utf8_raw(p, self.*.as(u32)) }
+        unsafe { sink_write_escaped_bytes(out, p, n) }!;
     }
 }
 
