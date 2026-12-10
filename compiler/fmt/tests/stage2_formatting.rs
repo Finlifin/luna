@@ -392,9 +392,9 @@ fn demo() {
     @@@ completely unparseable dsl inside off @@@
     --% .on
     --% .max_width 35
-    {
+    do {
         let wrapped = alpha_one + beta_two + gamma_three;
-    }
+    };
 }
 ";
     let got = fmt_ok(src);

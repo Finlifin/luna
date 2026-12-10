@@ -189,7 +189,7 @@ fn warm_flimg_cache_runs_upstream_comptime_calls_cleanly() {
     let source = r#"use std.prelude.*;
 
 fn main() {
-    println("hello {}", 42u32);
+    println("hello {}", 42u32)! { _ => builtin.control.runtime_abort() };
 }
 "#;
     fs::write(&src_path, source).unwrap();
@@ -821,8 +821,8 @@ pub fn main() -> i32 {
     let direct_ok = direct.cur.* == 100u8 and direct.end.* == 66u8 and direct.base.* == 22u8 and direct_unaligned_read.* == 22u8;
 
     var v = Vec<u8>.new();
-    v.ref.push(7u8);
-    v.ref.push(8u8);
+    v.ref.push(7u8)! { _ => builtin.control.runtime_abort() };
+    v.ref.push(8u8)! { _ => builtin.control.runtime_abort() };
     let vp_autoref = v.as_ptr();
     var vcur = Cursor.for_vec<DefaultAllocator, DefaultAllocator.default>(v.ref);
     unsafe {

@@ -75,9 +75,9 @@ use std.prelude.*;
 
 pub fn main() -> i32 {
     var nums = Vec<i64>.new();
-    nums.ref.push(10i64);
-    nums.ref.push(20i64);
-    nums.ref.push(12i64);
+    nums.ref.push(10i64)! { _ => builtin.control.runtime_abort() };
+    nums.ref.push(20i64)! { _ => builtin.control.runtime_abort() };
+    nums.ref.push(12i64)! { _ => builtin.control.runtime_abort() };
 
     var sum: i64 = 0i64;
     var i: usize = 0usize;
@@ -88,7 +88,7 @@ pub fn main() -> i32 {
     }
 
     var msg = String.from_str("hello flurry fcu")! { _ => builtin.control.runtime_abort() };
-    println("msg={}, sum={}, len={}", msg.ref.as_str(), sum, nums.ref.len());
+    println("msg={}, sum={}, len={}", msg.ref.as_str(), sum, nums.ref.len())! { _ => builtin.control.runtime_abort() };
     0i32
 }
 "#;

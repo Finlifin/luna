@@ -7864,7 +7864,7 @@ where
     if not JsonRawSink.is_alloc_supported<A>() {
         let max_unesc = end.wrapping_sub(base).wrapping_add(64);
         inline if Id<allocator> == Id<DefaultAllocator.default> {
-            unescape_slab.ref.reserve(max_unesc);
+            unescape_slab.ref.reserve(max_unesc)! { _ => builtin.control.runtime_abort() };
         } else {
             unescape_slab.ref.reserve(max_unesc)!;
         }
