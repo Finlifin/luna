@@ -217,13 +217,18 @@ impl FcuElabExecutor {
                 Ok(committed_term)
             }
             Err(vm_err) => {
+                let decl_name = crate::type_display::format_decl_name(pt.fcu, decl);
+                let err_msg = crate::type_display::format_vm_error(pt.fcu, &vm_err);
+                let span = self
+                    .load_decl_hir(pt.fcu, decl)
+                    .map_or(fcu::SourceSpan::DUMMY, |(_, item)| item.span);
                 let diag = pt.fcu.diags.emit(
                     unit,
                     file,
-                    fcu::SourceSpan::DUMMY,
+                    span,
                     Severity::Error,
                     Some(2502),
-                    format!("comptime call to decl {} failed: {vm_err}", decl.0),
+                    format!("comptime call to `{decl_name}` failed: {err_msg}"),
                 );
                 Err(ElabError::Failed(diag))
             }
@@ -493,13 +498,14 @@ impl FcuElabExecutor {
             match vm.eval_body(&ct_body, &[]) {
                 Ok(term) => term,
                 Err(vm_err) => {
+                    let err_msg = crate::type_display::format_vm_error(pt.fcu, &vm_err);
                     let diag = pt.fcu.diags.emit(
                         unit,
                         file.file_id,
                         item.span,
                         Severity::Error,
                         Some(2503),
-                        format!("const evaluation failed for `{}`: {vm_err}", item.name),
+                        format!("const evaluation failed for `{}`: {err_msg}", item.name),
                     );
                     return Err(ElabError::Failed(diag));
                 }
@@ -669,13 +675,14 @@ impl FcuElabExecutor {
             &mut diags,
         );
         if let Err(vm_err) = vm.eval_body(&ct_body, &[]) {
+            let err_msg = crate::type_display::format_vm_error(pt.fcu, &vm_err);
             let diag = pt.fcu.diags.emit(
                 unit,
                 file.file_id,
                 item.span,
                 Severity::Error,
                 Some(2504),
-                format!("comptime block failed: {vm_err}"),
+                format!("comptime block failed: {err_msg}"),
             );
             return Err(ElabError::Failed(diag));
         }

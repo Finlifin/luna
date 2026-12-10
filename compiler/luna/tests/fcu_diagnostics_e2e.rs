@@ -178,3 +178,45 @@ fn multi_err(b: Bar, n: u64) -> u32 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn warm_flimg_cache_runs_upstream_comptime_calls_cleanly() {
+    let dir = fresh_temp_dir("warm_flimg_comptime");
+    let src_path = dir.join("warm_println.fl");
+    let cache_dir = dir.join("cache");
+    let sysroot = repo_root().join("library");
+
+    let source = r#"use std.prelude.*;
+
+fn main() {
+    println("hello {}", 42u32);
+}
+"#;
+    fs::write(&src_path, source).unwrap();
+
+    // 1. Cold check populates `<cache_dir>/flimg/` with upstream sysroot `.flimg`s.
+    let cold = check_path_fcu(&src_path, &sysroot, &cache_dir, 2).unwrap();
+    assert_eq!(
+        cold.error_count,
+        0,
+        "cold check failed:\n{}",
+        cold.diagnostics.join("\n")
+    );
+
+    // 2. Warm check mounts cached `std.flimg` and still resolves `std.fmt_impl.arguments.Parse`
+    //    via demand-paged `FHF1` HIR bodies (never failing with E2502 unresolved-decl).
+    let warm = check_path_fcu(&src_path, &sysroot, &cache_dir, 2).unwrap();
+    assert_eq!(
+        warm.error_count,
+        0,
+        "warm check failed:\n{}",
+        warm.diagnostics.join("\n")
+    );
+    assert!(
+        warm.mounted_flimg_packages.iter().any(|p| p == "std"),
+        "expected warm check to mount cached std.flimg, got {:?}",
+        warm.mounted_flimg_packages
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

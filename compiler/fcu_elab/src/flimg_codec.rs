@@ -43,8 +43,8 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v20: DeclSigData::result_guarantees + ContractData + full FnVerificationSummary slices in FSM3).
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4963; // "FCU_FLIc"
+/// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v21: always embed demand-paged FHF1 HIR files for warm check/build comptime calls).
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4964; // "FCU_FLId"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM3`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.

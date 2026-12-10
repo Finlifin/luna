@@ -2613,10 +2613,11 @@ fn elaborate_comptime_block_expr(
             }
             Err(vm_err) => {
                 if !elab.undo.in_speculative_probe() {
+                    let err_msg = crate::type_display::format_vm_error(elab.pt.fcu, &vm_err);
                     let diag = elab.emit_error(
                         span,
                         Some(2501),
-                        format!("comptime evaluation failed: {vm_err}"),
+                        format!("comptime evaluation failed: {err_msg}"),
                     );
                     return Err(ElabError::Failed(diag));
                 }
@@ -6741,6 +6742,19 @@ fn finish_decl_call_full(
         }
     }
 
+    let variadic_param_idx: Option<usize> =
+        exec.load_decl_hir(elab.pt.fcu, decl)
+            .and_then(|(_, item)| match &item.kind {
+                crate::hir_repr::OwnedItemKind::Fn(s, _)
+                | crate::hir_repr::OwnedItemKind::Case(s, _)
+                | crate::hir_repr::OwnedItemKind::FnDeclaration(s) => {
+                    s.params.iter().position(|p| {
+                        matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Variadic(..))
+                    })
+                }
+                _ => None,
+            });
+
     // Helper: compute contextual expected `TypeRef` for positional argument `param_idx`.
     let compute_param_expected = |elab: &mut UnitElab<'_, '_, '_>,
                                   param_idx: usize,
@@ -6748,6 +6762,12 @@ fn finish_decl_call_full(
                                   dep_vals: &[TermId],
                                   has_dep: bool|
      -> Option<TypeRef> {
+        // Individual variadic elements are packed into the collector (`...varargs`) AFTER all
+        // positional arguments are elaborated; never check a single element against the whole
+        // variadic collector type (e.g. `Tuple<_>`).
+        if variadic_param_idx.is_some_and(|v_idx| param_idx >= v_idx) {
+            return None;
+        }
         let &pt = param_tys.get(param_idx)?;
         if pt == TermId::ANY_TYPE {
             return None;
@@ -6860,82 +6880,116 @@ fn finish_decl_call_full(
                 *has_dep = true;
             }
         }
-        if let Some(&param_template) = param_tys.get(param_idx) {
-            let (pt_dep, clause_depth) = if *has_dep {
-                (
-                    subst_term(elab.pool(), elab.tid(), param_template, 0, dep_vals),
-                    0u32,
-                )
-            } else {
-                (param_template, 1u32)
-            };
-            let param_inf = if clause_metas.is_empty() {
-                elab.inf.frozen(TypeRef::from_closed(pt_dep))
-            } else {
-                let shifted = if clause_depth == 1 {
-                    semantic_pool::shift_bound(elab.pool(), elab.tid(), pt_dep, -1, 1)
+        if !variadic_param_idx.is_some_and(|v_idx| param_idx >= v_idx) {
+            if let Some(&param_template) = param_tys.get(param_idx) {
+                let (pt_dep, clause_depth) = if *has_dep {
+                    (
+                        subst_term(elab.pool(), elab.tid(), param_template, 0, dep_vals),
+                        0u32,
+                    )
                 } else {
-                    pt_dep
+                    (param_template, 1u32)
                 };
-                elab.inf
-                    .instantiate(shifted, fcu::RuntimeEnvId::EMPTY, &clause_metas)
-            };
-            let arg_inf = elab.inf.frozen(a_ty);
-            let pool = elab.pool();
-            let tid = elab.tid();
-            let mut world = FcuPtcWorld::new(elab.pt.fcu);
-            let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, tid);
-            let mut budget = TyBudget::default();
-            let _ = unify_with_ptc(
-                &mut elab.inf,
-                pool,
-                tid,
-                param_inf,
-                arg_inf,
-                &mut ptc_adapter,
-                UnifyOptions::default(),
-                &mut budget,
-            );
-            // Bridge `ContextualClosure` AND plain `Function` parameter templates against
-            // `Closure` / `Function` arguments so multi-hop sibling chains (e.g.
-            // `pipe(|a| a + 1, |b| b + 2, 41i32)`) solve both input and return `clause_metas`!
-            let (param_ctx_opt, param_sig_opt) = match elab.pool().view(pt_dep) {
-                TermData::ContextualClosure { context, signature } => {
-                    (Some(context), Some(signature))
-                }
-                TermData::Function { .. }
-                | TermData::PureFunction(_)
-                | TermData::UnsafeFunction(_) => (None, Some(pt_dep)),
-                _ => (None, None),
-            };
-            if let Some(param_sig) = param_sig_opt {
-                let (env_elems, arg_sig_opt): (SmallVec<[TermId; 4]>, Option<TermId>) =
-                    match elab.pool().view(a_ty.core) {
-                        TermData::Closure {
-                            environment,
-                            signature,
-                        } => (environment.into_iter().collect(), Some(signature)),
-                        TermData::Function { .. }
-                        | TermData::PureFunction(_)
-                        | TermData::UnsafeFunction(_) => (SmallVec::new(), Some(a_ty.core)),
-                        _ => (SmallVec::new(), None),
+                let param_inf = if clause_metas.is_empty() {
+                    elab.inf.frozen(TypeRef::from_closed(pt_dep))
+                } else {
+                    let shifted = if clause_depth == 1 {
+                        semantic_pool::shift_bound(elab.pool(), elab.tid(), pt_dep, -1, 1)
+                    } else {
+                        pt_dep
                     };
-                if let Some(arg_sig) = arg_sig_opt {
-                    if let Some(param_ctx) = param_ctx_opt {
-                        let ctx_val = elab
-                            .pool()
-                            .intern_term(elab.tid(), &TermKey::ClosureContextValue(&env_elems));
-                        let shift_ctx = if clause_depth == 1 {
-                            semantic_pool::shift_bound(elab.pool(), elab.tid(), param_ctx, -1, 1)
-                        } else {
-                            param_ctx
+                    elab.inf
+                        .instantiate(shifted, fcu::RuntimeEnvId::EMPTY, &clause_metas)
+                };
+                let arg_inf = elab.inf.frozen(a_ty);
+                let pool = elab.pool();
+                let tid = elab.tid();
+                let mut world = FcuPtcWorld::new(elab.pt.fcu);
+                let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, tid);
+                let mut budget = TyBudget::default();
+                let _ = unify_with_ptc(
+                    &mut elab.inf,
+                    pool,
+                    tid,
+                    param_inf,
+                    arg_inf,
+                    &mut ptc_adapter,
+                    UnifyOptions::default(),
+                    &mut budget,
+                );
+                // Bridge `ContextualClosure` AND plain `Function` parameter templates against
+                // `Closure` / `Function` arguments so multi-hop sibling chains (e.g.
+                // `pipe(|a| a + 1, |b| b + 2, 41i32)`) solve both input and return `clause_metas`!
+                let (param_ctx_opt, param_sig_opt) = match elab.pool().view(pt_dep) {
+                    TermData::ContextualClosure { context, signature } => {
+                        (Some(context), Some(signature))
+                    }
+                    TermData::Function { .. }
+                    | TermData::PureFunction(_)
+                    | TermData::UnsafeFunction(_) => (None, Some(pt_dep)),
+                    _ => (None, None),
+                };
+                if let Some(param_sig) = param_sig_opt {
+                    let (env_elems, arg_sig_opt): (SmallVec<[TermId; 4]>, Option<TermId>) =
+                        match elab.pool().view(a_ty.core) {
+                            TermData::Closure {
+                                environment,
+                                signature,
+                            } => (environment.into_iter().collect(), Some(signature)),
+                            TermData::Function { .. }
+                            | TermData::PureFunction(_)
+                            | TermData::UnsafeFunction(_) => (SmallVec::new(), Some(a_ty.core)),
+                            _ => (SmallVec::new(), None),
                         };
-                        let ctx_inf = elab.inf.instantiate(
-                            shift_ctx,
+                    if let Some(arg_sig) = arg_sig_opt {
+                        if let Some(param_ctx) = param_ctx_opt {
+                            let ctx_val = elab
+                                .pool()
+                                .intern_term(elab.tid(), &TermKey::ClosureContextValue(&env_elems));
+                            let shift_ctx = if clause_depth == 1 {
+                                semantic_pool::shift_bound(
+                                    elab.pool(),
+                                    elab.tid(),
+                                    param_ctx,
+                                    -1,
+                                    1,
+                                )
+                            } else {
+                                param_ctx
+                            };
+                            let ctx_inf = elab.inf.instantiate(
+                                shift_ctx,
+                                fcu::RuntimeEnvId::EMPTY,
+                                &clause_metas,
+                            );
+                            let ctx_val_inf = elab.inf.frozen(TypeRef::from_closed(ctx_val));
+                            let pool = elab.pool();
+                            let tid = elab.tid();
+                            let mut world = FcuPtcWorld::new(elab.pt.fcu);
+                            let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, tid);
+                            let mut budget = TyBudget::default();
+                            let _ = unify_with_ptc(
+                                &mut elab.inf,
+                                pool,
+                                tid,
+                                ctx_inf,
+                                ctx_val_inf,
+                                &mut ptc_adapter,
+                                UnifyOptions::default(),
+                                &mut budget,
+                            );
+                        }
+                        let shift_sig = if clause_depth == 1 {
+                            semantic_pool::shift_bound(elab.pool(), elab.tid(), param_sig, -1, 1)
+                        } else {
+                            param_sig
+                        };
+                        let sig_inf = elab.inf.instantiate(
+                            shift_sig,
                             fcu::RuntimeEnvId::EMPTY,
                             &clause_metas,
                         );
-                        let ctx_val_inf = elab.inf.frozen(TypeRef::from_closed(ctx_val));
+                        let arg_sig_inf = elab.inf.frozen(TypeRef::new(arg_sig, a_ty.env));
                         let pool = elab.pool();
                         let tid = elab.tid();
                         let mut world = FcuPtcWorld::new(elab.pt.fcu);
@@ -6945,100 +6999,76 @@ fn finish_decl_call_full(
                             &mut elab.inf,
                             pool,
                             tid,
-                            ctx_inf,
-                            ctx_val_inf,
+                            sig_inf,
+                            arg_sig_inf,
                             &mut ptc_adapter,
                             UnifyOptions::default(),
                             &mut budget,
                         );
-                    }
-                    let shift_sig = if clause_depth == 1 {
-                        semantic_pool::shift_bound(elab.pool(), elab.tid(), param_sig, -1, 1)
-                    } else {
-                        param_sig
-                    };
-                    let sig_inf =
-                        elab.inf
-                            .instantiate(shift_sig, fcu::RuntimeEnvId::EMPTY, &clause_metas);
-                    let arg_sig_inf = elab.inf.frozen(TypeRef::new(arg_sig, a_ty.env));
-                    let pool = elab.pool();
-                    let tid = elab.tid();
-                    let mut world = FcuPtcWorld::new(elab.pt.fcu);
-                    let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, tid);
-                    let mut budget = TyBudget::default();
-                    let _ = unify_with_ptc(
-                        &mut elab.inf,
-                        pool,
-                        tid,
-                        sig_inf,
-                        arg_sig_inf,
-                        &mut ptc_adapter,
-                        UnifyOptions::default(),
-                        &mut budget,
-                    );
-                    let fn_inner_depth = clause_depth + 1;
-                    let (p_fn_params, p_fn_res) = extract_callable_sig(elab.pool(), param_sig);
-                    let (a_fn_params, a_fn_res) = extract_callable_sig(elab.pool(), arg_sig);
-                    for (&pp, &ap) in p_fn_params.iter().zip(a_fn_params.iter()) {
-                        let sh_p = semantic_pool::shift_bound(
-                            elab.pool(),
-                            elab.tid(),
-                            pp,
-                            -(fn_inner_depth as i32),
-                            fn_inner_depth,
-                        );
-                        let p_inf =
-                            elab.inf
-                                .instantiate(sh_p, fcu::RuntimeEnvId::EMPTY, &clause_metas);
-                        let a_inf = elab.inf.frozen(TypeRef::new(ap, a_ty.env));
-                        let pool = elab.pool();
-                        let tid = elab.tid();
-                        let mut world = FcuPtcWorld::new(elab.pt.fcu);
-                        let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, tid);
-                        let mut budget = TyBudget::default();
-                        let _ = unify_with_ptc(
-                            &mut elab.inf,
-                            pool,
-                            tid,
-                            p_inf,
-                            a_inf,
-                            &mut ptc_adapter,
-                            UnifyOptions::default(),
-                            &mut budget,
-                        );
-                    }
-                    if p_fn_res != TermId::ANY_TYPE && a_fn_res != TermId::ANY_TYPE {
-                        let sh_r = semantic_pool::shift_bound(
-                            elab.pool(),
-                            elab.tid(),
-                            p_fn_res,
-                            -(fn_inner_depth as i32),
-                            fn_inner_depth,
-                        );
-                        let r_inf =
-                            elab.inf
-                                .instantiate(sh_r, fcu::RuntimeEnvId::EMPTY, &clause_metas);
-                        let ar_inf = elab.inf.frozen(TypeRef::new(a_fn_res, a_ty.env));
-                        let pool = elab.pool();
-                        let tid = elab.tid();
-                        let mut world = FcuPtcWorld::new(elab.pt.fcu);
-                        let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, tid);
-                        let mut budget = TyBudget::default();
-                        let _ = unify_with_ptc(
-                            &mut elab.inf,
-                            pool,
-                            tid,
-                            r_inf,
-                            ar_inf,
-                            &mut ptc_adapter,
-                            UnifyOptions::default(),
-                            &mut budget,
-                        );
+                        let fn_inner_depth = clause_depth + 1;
+                        let (p_fn_params, p_fn_res) = extract_callable_sig(elab.pool(), param_sig);
+                        let (a_fn_params, a_fn_res) = extract_callable_sig(elab.pool(), arg_sig);
+                        for (&pp, &ap) in p_fn_params.iter().zip(a_fn_params.iter()) {
+                            let sh_p = semantic_pool::shift_bound(
+                                elab.pool(),
+                                elab.tid(),
+                                pp,
+                                -(fn_inner_depth as i32),
+                                fn_inner_depth,
+                            );
+                            let p_inf =
+                                elab.inf
+                                    .instantiate(sh_p, fcu::RuntimeEnvId::EMPTY, &clause_metas);
+                            let a_inf = elab.inf.frozen(TypeRef::new(ap, a_ty.env));
+                            let pool = elab.pool();
+                            let tid = elab.tid();
+                            let mut world = FcuPtcWorld::new(elab.pt.fcu);
+                            let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, tid);
+                            let mut budget = TyBudget::default();
+                            let _ = unify_with_ptc(
+                                &mut elab.inf,
+                                pool,
+                                tid,
+                                p_inf,
+                                a_inf,
+                                &mut ptc_adapter,
+                                UnifyOptions::default(),
+                                &mut budget,
+                            );
+                        }
+                        if p_fn_res != TermId::ANY_TYPE && a_fn_res != TermId::ANY_TYPE {
+                            let sh_r = semantic_pool::shift_bound(
+                                elab.pool(),
+                                elab.tid(),
+                                p_fn_res,
+                                -(fn_inner_depth as i32),
+                                fn_inner_depth,
+                            );
+                            let r_inf =
+                                elab.inf
+                                    .instantiate(sh_r, fcu::RuntimeEnvId::EMPTY, &clause_metas);
+                            let ar_inf = elab.inf.frozen(TypeRef::new(a_fn_res, a_ty.env));
+                            let pool = elab.pool();
+                            let tid = elab.tid();
+                            let mut world = FcuPtcWorld::new(elab.pt.fcu);
+                            let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, tid);
+                            let mut budget = TyBudget::default();
+                            let _ = unify_with_ptc(
+                                &mut elab.inf,
+                                pool,
+                                tid,
+                                r_inf,
+                                ar_inf,
+                                &mut ptc_adapter,
+                                UnifyOptions::default(),
+                                &mut budget,
+                            );
+                        }
                     }
                 }
+                // Wake any `WaitTicket`s in `UnitElab::norm_cont` watching newly solved `MetaId`s!
+                elab.poll_watched_metas();
             }
-            // Wake any `WaitTicket`s in `UnitElab::norm_cont` watching newly solved `MetaId`s!
-            elab.poll_watched_metas();
         }
         Ok((ir_a, a_ty))
     };

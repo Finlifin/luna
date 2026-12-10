@@ -458,11 +458,10 @@ fn prepare_fcu_session(
         ));
     }
 
-    let flimg_dir = cache_dir.join(if include_bodies {
-        "flimg_build"
-    } else {
-        "flimg"
-    });
+    // Share one unified `.flimg` cache across `check`, `build`, and `test`: every `.flimg`
+    // embeds demand-paged `FHF1` HIR payloads (zero-copy mmap'd; never decoded unless a
+    // downstream package actually invokes an upstream `comptime fn`/`derive fn`/generic body).
+    let flimg_dir = cache_dir.join("flimg");
     let flimg_objects_dir = flimg_dir.join("objects");
     fs::create_dir_all(&flimg_objects_dir).map_err(|e| {
         format!(
@@ -980,7 +979,7 @@ fn prepare_fcu_session(
                 fcu_pkg_id,
                 pkg_merkles[pkg_idx],
                 &decl_to_def,
-                include_bodies,
+                true,
             );
             let (obj_path, _digest) = builder
                 .write_content_addressed(&flimg_objects_dir)

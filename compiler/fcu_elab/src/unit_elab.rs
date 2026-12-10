@@ -1026,10 +1026,11 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
                     self.norm_cont.queue.park_on(gid, key, obs_gen);
                 }
                 Err(vm_err) => {
+                    let err_msg = crate::type_display::format_vm_error(self.pt.fcu, &vm_err);
                     let diag = self.emit_error(
                         span,
                         Some(2510),
-                        format!("resumed comptime continuation failed: {vm_err}"),
+                        format!("resumed comptime continuation failed: {err_msg}"),
                     );
                     self.norm_cont.queue.mark_failed(gid, Some(diag));
                 }

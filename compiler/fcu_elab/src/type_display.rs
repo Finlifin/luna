@@ -95,6 +95,116 @@ pub fn rigid_param_name(
     None
 }
 
+pub fn format_decl_name(fcu: &Fcu, decl: DeclId) -> String {
+    if let Some(path) = fcu.cold_meta.decl_path(decl) {
+        if !path.is_empty() {
+            return path;
+        }
+    }
+    if let Some(meta) = fcu.decls.meta(decl) {
+        let name = fcu.pool.sym_str(meta.name);
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    "<unknown>".to_string()
+}
+
+/// Format a `comptime_vm::VmError` into a human-readable message using `Fcu` metadata
+/// (never leaking raw `DeclId` numbers or internal `(vm-error ...)` S-expressions).
+pub fn format_vm_error(fcu: &Fcu, err: &comptime_vm::VmError) -> String {
+    use comptime_vm::VmError;
+    match err {
+        VmError::PhaseMismatch { op, detail } => format!("phase mismatch in `{op}`: {detail}"),
+        VmError::EscapedValueReference => {
+            "comptime value reference cannot escape into an immutable value".to_string()
+        }
+        VmError::EscapedCodeHandle => {
+            "quoted code value cannot escape into an ordinary value".to_string()
+        }
+        VmError::AbstractParameterNotClosed(decl) => {
+            format!(
+                "abstract parameter `{}` is not concretely bound at comptime",
+                format_decl_name(fcu, *decl)
+            )
+        }
+        VmError::UninitLocal(_) => "read of uninitialized comptime local".to_string(),
+        VmError::NoRebindAllowed(_) => {
+            "cannot rebind immutable comptime receiver reference as a whole".to_string()
+        }
+        VmError::AliasedMutableBorrow => "aliased mutable access to comptime value".to_string(),
+        VmError::ReferenceDepthExceeded => {
+            "comptime value-reference nesting depth exceeded".to_string()
+        }
+        VmError::BudgetExhausted => "comptime evaluation step budget exhausted".to_string(),
+        VmError::ArenaBudgetExhausted {
+            requested,
+            live,
+            limit,
+        } => format!(
+            "comptime memory budget exhausted (requested {requested} bytes, live {live}, limit {limit})"
+        ),
+        VmError::CallDepthExceeded { limit } => {
+            format!("comptime call recursion depth exceeded (limit {limit})")
+        }
+        VmError::SlotLimitExceeded { limit } => {
+            format!("comptime slot limit exceeded (limit {limit})")
+        }
+        VmError::SynthLimitExceeded { limit } => {
+            format!("synthesized comptime definition limit exceeded (limit {limit})")
+        }
+        VmError::DivisionByZero => "division by zero during comptime evaluation".to_string(),
+        VmError::IntegerOverflow => "integer overflow during comptime evaluation".to_string(),
+        VmError::SizeLimitExceeded => "comptime numeric size limit exceeded".to_string(),
+        VmError::InvalidLiteral(msg) => format!("invalid literal: {msg}"),
+        VmError::BitVecError(msg) => format!("bitvec error: {msg}"),
+        VmError::TypeMismatch { expected, detail } => {
+            format!("type mismatch (expected {expected}): {detail}")
+        }
+        VmError::FieldOutOfBounds { index, len } => {
+            format!("field index {index} out of bounds for length {len}")
+        }
+        VmError::FieldOwnerMismatch { expected, found } => {
+            let exp = expected
+                .map(|d| format_decl_name(fcu, d))
+                .unwrap_or_else(|| "<anonymous>".to_string());
+            let fnd = found
+                .map(|d| format_decl_name(fcu, d))
+                .unwrap_or_else(|| "<anonymous>".to_string());
+            format!("field owner mismatch: expected `{exp}`, found `{fnd}`")
+        }
+        VmError::UnknownField(sym) => format!("unknown field `{}`", fcu.pool.sym_str(*sym)),
+        VmError::IndexOutOfBounds { index, len } => {
+            format!("index {index} out of bounds for length {len}")
+        }
+        VmError::NonExhaustiveMatch => "non-exhaustive pattern match".to_string(),
+        VmError::CompileError(msg) => msg.clone(),
+        VmError::UnresolvedDecl(decl) => {
+            format!(
+                "missing comptime body for `{}`",
+                format_decl_name(fcu, *decl)
+            )
+        }
+        VmError::HostError(msg) => msg.clone(),
+        VmError::LayoutError(msg) => format!("layout error: {msg}"),
+        VmError::TypeIdError(msg) => format!("type identity error: {msg}"),
+        VmError::SynthError(msg) => format!("type synthesis error: {msg}"),
+        VmError::CmttError(msg) => format!("code quotation/splicing error: {msg}"),
+        VmError::UnhandledEffect(decl) => {
+            format!(
+                "unhandled effect `{}` in comptime context",
+                format_decl_name(fcu, *decl)
+            )
+        }
+        VmError::InvalidControlFlow(msg) => format!("invalid control flow: {msg}"),
+        VmError::UnsupportedOp(op) => format!("unsupported comptime operation `{op:?}`"),
+        VmError::Suspended(_) => {
+            "comptime evaluation suspended awaiting unresolved dependency".to_string()
+        }
+        VmError::InvalidOperation(msg) => msg.clone(),
+    }
+}
+
 fn short_decl_name(fcu: &Fcu, decl: DeclId) -> String {
     if let Some(meta) = fcu.decls.meta(decl) {
         let name = fcu.pool.sym_str(meta.name);
