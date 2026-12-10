@@ -1,7 +1,7 @@
 use builtin.fmt.Debug;
 use mem_impl.layout.Layout;
 use mem_impl.slab;
-use std.os.linux;
+use sys;
 
 {-
     Allocator errors, raw memory block metadata, Allocator protocol, and the
@@ -192,7 +192,15 @@ fn fallback_allocate(layout: Layout) -> !AllocErr RawBlock {
             null => error AllocErr.InvalidLayout,
         }
     }
-    let addr = unsafe { linux.alloc(layout.byte_size(), layout.byte_alignment()) }
+    let size = layout.byte_size_usize() match {
+        s? => s,
+        null => return error AllocErr.InvalidLayout,
+    };
+    let align = layout.byte_alignment_usize() match {
+        a? => a,
+        null => return error AllocErr.InvalidLayout,
+    };
+    let addr = unsafe { sys.heap_alloc(size, align) }
     if addr == 0 {
         return error AllocErr.OutOfMemory;
     }
@@ -203,12 +211,19 @@ fn fallback_allocate(layout: Layout) -> !AllocErr RawBlock {
 }
 
 fn fallback_deallocate(block: RawBlock) {
-    let size = block.layout().byte_size();
+    let size = block.layout().byte_size_usize() match {
+        s? => s,
+        null => return,
+    };
     if size == 0 or block.address() == 0 {
         return;
     }
+    let align = block.layout().byte_alignment_usize() match {
+        a? => a,
+        null => return,
+    };
     unsafe {
-        linux.dealloc(block.address(), size, block.layout().byte_alignment());
+        sys.heap_dealloc(block.address(), size, align);
     }
 }
 
@@ -264,7 +279,7 @@ impl Allocator for SystemAllocator {
     }
 
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
-        inline if build.target.is_arch(.x86_64) {
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
             slab.mim_allocate(layout)
         } else {
             fallback_allocate(layout)
@@ -272,7 +287,7 @@ impl Allocator for SystemAllocator {
     }
 
     fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
-        inline if build.target.is_arch(.x86_64) {
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
             slab.mim_allocate_zeroed(layout)
         } else {
             let block = fallback_allocate(layout)!;
@@ -293,7 +308,7 @@ impl Allocator for SystemAllocator {
     }
 
     unsafe fn deallocate(*self, block: RawBlock) {
-        inline if build.target.is_arch(.x86_64) {
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
             slab.mim_deallocate(block);
         } else {
             fallback_deallocate(block);
@@ -301,7 +316,7 @@ impl Allocator for SystemAllocator {
     }
 
     unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !ReallocErr RawBlock {
-        inline if build.target.is_arch(.x86_64) {
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
             slab.mim_reallocate(block, new_layout)
         } else {
             fallback_reallocate(block, new_layout)

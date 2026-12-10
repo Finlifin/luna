@@ -1,7 +1,7 @@
 use builtin.fmt.{ByteWriter, Debug, Display}
-use std.os.linux;
 use sync_impl.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64}
 use sync_impl.marker.{Send, Sync}
+use sys;
 use time_impl.duration.{Duration, ZERO}
 
 {-
@@ -106,28 +106,19 @@ pure fn sub_duration_parts(base_secs: u64, base_nanos: u32, duration: Duration) 
 
 impl Instant {
     pub fn now() -> Instant {
-        inline if build.target.is_arch(.x86_64) {
-            var ts = linux.Timespec.zero();
-            let rc = unsafe { linux.clock_gettime(linux.CLOCK_MONOTONIC, ts.ref) };
-            if rc == 0 {
-                let raw_secs = ts.secs();
-                let raw_nanos = ts.nanos();
-                if raw_secs >= 0 and raw_nanos >= 0 and raw_nanos < 1000000000 {
-                    let secs = u64.as(TryFrom<i64>).try_from(raw_secs)! { _ => 0u64 };
-                    let nanos = u32.as(TryFrom<i64>).try_from(raw_nanos)! { _ => 0u32 };
-                    return Instant {
-                        raw_secs: secs,
-                        raw_nanos: nanos,
-                    };
-                }
-            }
+        let (secs, nanos) = sys.monotonic_now();
+        if secs != 0u64 or nanos != 0u32 {
+            return Instant {
+                raw_secs: secs,
+                raw_nanos: nanos,
+            };
         }
         let tick = monotonic_clock_nanos.fetch_add(1, AtomicOrdering.relaxed);
-        let secs = tick / 1000000000;
-        let nanos = tick % 1000000000;
+        let fb_secs = tick / 1000000000;
+        let fb_nanos = tick % 1000000000;
         Instant {
-            raw_secs: secs,
-            raw_nanos: nanos'bitvec[0..32].as(u32),
+            raw_secs: fb_secs,
+            raw_nanos: fb_nanos'bitvec[0..32].as(u32),
         }
     }
 

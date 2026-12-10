@@ -231,6 +231,7 @@ pub fn ingest_packages_into(
                     }
 
                     let mut c_abi_owners: FxHashSet<u32> = FxHashSet::default();
+                    let mut system_abi_owners: FxHashSet<u32> = FxHashSet::default();
                     let mut volatile_owners: FxHashSet<u32> = FxHashSet::default();
                     for attr in &file_in.hir.definition_attributes {
                         if let hir::AttributeTarget::Definition(def_ow) = attr.target {
@@ -243,6 +244,9 @@ pub fn ingest_packages_into(
                                 || s.contains("export_c")
                             {
                                 c_abi_owners.insert(def_ow.def_id.raw());
+                                if s.contains(".system") {
+                                    system_abi_owners.insert(def_ow.def_id.raw());
+                                }
                             }
                             if s.contains("volatile") {
                                 volatile_owners.insert(def_ow.def_id.raw());
@@ -272,6 +276,9 @@ pub fn ingest_packages_into(
                         );
                         if c_abi_owners.contains(&ow.def_id.raw()) {
                             flags |= DeclFlags::C_ABI;
+                        }
+                        if system_abi_owners.contains(&ow.def_id.raw()) {
+                            flags |= DeclFlags::SYSTEM_ABI;
                         }
                         if volatile_owners.contains(&ow.def_id.raw()) {
                             flags |= DeclFlags::VOLATILE;

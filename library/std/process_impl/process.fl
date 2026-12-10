@@ -1,17 +1,9 @@
 use builtin.fmt.{ByteWriter, Debug, Display}
-use std.os.linux;
-use std.os.unix;
+use sys;
 
 {- Return the OS process identifier of the current process. -}
 pub fn id() -> u32 {
-    let raw = unix.getpid();
-    if raw < 0 {
-        return 0;
-    }
-    if raw > 4294967295 {
-        return 4294967295;
-    }
-    raw'bitvec[0..32].as(u32)
+    sys.pid()
 }
 
 {- Status code value for process termination reporting. -}
@@ -60,6 +52,5 @@ pub fn abort() -> NoReturn {
 }
 
 pub fn exit(code: i32) -> NoReturn {
-    linux.exit_group(code);
-    builtin.control.runtime_abort()
+    sys.exit(code)
 }

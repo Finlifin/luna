@@ -1,0 +1,458 @@
+{-
+    Unified Multi-Platform Abstraction Layer (`std.sys`).
+
+    Statically selects the platform backend at compile time via `inline if build.target.*`:
+    - `linux`: x86_64 direct syscalls + x86/arm/aarch64/riscv32/riscv64 POSIX
+    - `windows`: x86_64/x86/aarch64 Win32 API (`kernel32.dll`)
+    - `macos` / `unix` (`freebsd`/`openbsd`/`netbsd`/`unix`): POSIX C-ABI
+    - fallback: clean `ENOSYS` unsupported stubs
+-}
+use io_impl.errors.IoErr;
+use mem_impl.allocator.AllocErr;
+
+pub pure comptime fn os_page_size() -> usize {
+    if build.target.is_macos() and build.target.is_arch(.aarch64) {
+        16384usize
+    } else {
+        4096usize
+    }
+}
+
+pub fn stdin_handle() -> i64 {
+    inline if build.target.is_linux() {
+        linux.stdin_handle()
+    } else {
+        inline if build.target.is_windows() {
+            windows.stdin_handle()
+        } else {
+            inline if build.target.is_unix() {
+                unix.stdin_handle()
+            } else {
+                unsupported.stdin_handle()
+            }
+        }
+    }
+}
+
+pub fn stdout_handle() -> i64 {
+    inline if build.target.is_linux() {
+        linux.stdout_handle()
+    } else {
+        inline if build.target.is_windows() {
+            windows.stdout_handle()
+        } else {
+            inline if build.target.is_unix() {
+                unix.stdout_handle()
+            } else {
+                unsupported.stdout_handle()
+            }
+        }
+    }
+}
+
+pub fn stderr_handle() -> i64 {
+    inline if build.target.is_linux() {
+        linux.stderr_handle()
+    } else {
+        inline if build.target.is_windows() {
+            windows.stderr_handle()
+        } else {
+            inline if build.target.is_unix() {
+                unix.stderr_handle()
+            } else {
+                unsupported.stderr_handle()
+            }
+        }
+    }
+}
+
+pub unsafe fn write_raw(handle: i64, addr: usize, count: usize) -> !IoErr usize {
+    inline if build.target.is_linux() {
+        linux.write_raw(handle, addr, count)
+    } else {
+        inline if build.target.is_windows() {
+            windows.write_raw(handle, addr, count)
+        } else {
+            inline if build.target.is_unix() {
+                unix.write_raw(handle, addr, count)
+            } else {
+                unsupported.write_raw(handle, addr, count)
+            }
+        }
+    }
+}
+
+pub unsafe fn read_raw(handle: i64, addr: usize, count: usize) -> !IoErr usize {
+    inline if build.target.is_linux() {
+        linux.read_raw(handle, addr, count)
+    } else {
+        inline if build.target.is_windows() {
+            windows.read_raw(handle, addr, count)
+        } else {
+            inline if build.target.is_unix() {
+                unix.read_raw(handle, addr, count)
+            } else {
+                unsupported.read_raw(handle, addr, count)
+            }
+        }
+    }
+}
+
+pub fn open_file(
+    path: str,
+    read_flag: bool,
+    write_flag: bool,
+    create_flag: bool,
+    truncate_flag: bool,
+    append_flag: bool,
+) -> !IoErr i64 {
+    inline if build.target.is_linux() {
+        linux.open_file(path, read_flag, write_flag, create_flag, truncate_flag, append_flag)
+    } else {
+        inline if build.target.is_windows() {
+            windows.open_file(path, read_flag, write_flag, create_flag, truncate_flag, append_flag)
+        } else {
+            inline if build.target.is_unix() {
+                unix.open_file(path, read_flag, write_flag, create_flag, truncate_flag, append_flag)
+            } else {
+                unsupported.open_file(path, read_flag, write_flag, create_flag, truncate_flag, append_flag)
+            }
+        }
+    }
+}
+
+pub fn close_handle(handle: i64) -> !IoErr void {
+    inline if build.target.is_linux() {
+        linux.close_handle(handle)
+    } else {
+        inline if build.target.is_windows() {
+            windows.close_handle(handle)
+        } else {
+            inline if build.target.is_unix() {
+                unix.close_handle(handle)
+            } else {
+                unsupported.close_handle(handle)
+            }
+        }
+    }
+}
+
+pub fn flush_handle(handle: i64) -> !IoErr void {
+    inline if build.target.is_linux() {
+        linux.flush_handle(handle)
+    } else {
+        inline if build.target.is_windows() {
+            windows.flush_handle(handle)
+        } else {
+            inline if build.target.is_unix() {
+                unix.flush_handle(handle)
+            } else {
+                unsupported.flush_handle(handle)
+            }
+        }
+    }
+}
+
+pub fn seek_handle(handle: i64, offset: i64, whence: i32) -> !IoErr u64 {
+    inline if build.target.is_linux() {
+        linux.seek_handle(handle, offset, whence)
+    } else {
+        inline if build.target.is_windows() {
+            windows.seek_handle(handle, offset, whence)
+        } else {
+            inline if build.target.is_unix() {
+                unix.seek_handle(handle, offset, whence)
+            } else {
+                unsupported.seek_handle(handle, offset, whence)
+            }
+        }
+    }
+}
+
+pub fn set_file_len(handle: i64, size: u64) -> !IoErr void {
+    inline if build.target.is_linux() {
+        linux.set_file_len(handle, size)
+    } else {
+        inline if build.target.is_windows() {
+            windows.set_file_len(handle, size)
+        } else {
+            inline if build.target.is_unix() {
+                unix.set_file_len(handle, size)
+            } else {
+                unsupported.set_file_len(handle, size)
+            }
+        }
+    }
+}
+
+pub fn unlink_file(path: str) -> !IoErr void {
+    inline if build.target.is_linux() {
+        linux.unlink_file(path)
+    } else {
+        inline if build.target.is_windows() {
+            windows.unlink_file(path)
+        } else {
+            inline if build.target.is_unix() {
+                unix.unlink_file(path)
+            } else {
+                unsupported.unlink_file(path)
+            }
+        }
+    }
+}
+
+pub fn create_dir(path: str) -> !IoErr void {
+    inline if build.target.is_linux() {
+        linux.create_dir(path)
+    } else {
+        inline if build.target.is_windows() {
+            windows.create_dir(path)
+        } else {
+            inline if build.target.is_unix() {
+                unix.create_dir(path)
+            } else {
+                unsupported.create_dir(path)
+            }
+        }
+    }
+}
+
+pub fn remove_dir(path: str) -> !IoErr void {
+    inline if build.target.is_linux() {
+        linux.remove_dir(path)
+    } else {
+        inline if build.target.is_windows() {
+            windows.remove_dir(path)
+        } else {
+            inline if build.target.is_unix() {
+                unix.remove_dir(path)
+            } else {
+                unsupported.remove_dir(path)
+            }
+        }
+    }
+}
+
+pub fn rename_path(from: str, to: str) -> !IoErr void {
+    inline if build.target.is_linux() {
+        linux.rename_path(from, to)
+    } else {
+        inline if build.target.is_windows() {
+            windows.rename_path(from, to)
+        } else {
+            inline if build.target.is_unix() {
+                unix.rename_path(from, to)
+            } else {
+                unsupported.rename_path(from, to)
+            }
+        }
+    }
+}
+
+pub unsafe fn alloc_pages(bytes: usize) -> !AllocErr usize {
+    inline if build.target.is_linux() {
+        linux.alloc_pages(bytes)
+    } else {
+        inline if build.target.is_windows() {
+            windows.alloc_pages(bytes)
+        } else {
+            inline if build.target.is_unix() {
+                unix.alloc_pages(bytes)
+            } else {
+                unsupported.alloc_pages(bytes)
+            }
+        }
+    }
+}
+
+pub unsafe fn free_pages(addr: usize, bytes: usize) {
+    inline if build.target.is_linux() {
+        linux.free_pages(addr, bytes);
+    } else {
+        inline if build.target.is_windows() {
+            windows.free_pages(addr, bytes);
+        } else {
+            inline if build.target.is_unix() {
+                unix.free_pages(addr, bytes);
+            } else {
+                unsupported.free_pages(addr, bytes);
+            }
+        }
+    }
+}
+
+pub unsafe fn heap_alloc(size: usize, align: usize) -> usize {
+    inline if build.target.is_linux() {
+        linux.heap_alloc(size, align)
+    } else {
+        inline if build.target.is_windows() {
+            windows.heap_alloc(size, align)
+        } else {
+            inline if build.target.is_unix() {
+                unix.heap_alloc(size, align)
+            } else {
+                unsupported.heap_alloc(size, align)
+            }
+        }
+    }
+}
+
+pub unsafe fn heap_dealloc(addr: usize, size: usize, align: usize) {
+    inline if build.target.is_linux() {
+        linux.heap_dealloc(addr, size, align);
+    } else {
+        inline if build.target.is_windows() {
+            windows.heap_dealloc(addr, size, align);
+        } else {
+            inline if build.target.is_unix() {
+                unix.heap_dealloc(addr, size, align);
+            } else {
+                unsupported.heap_dealloc(addr, size, align);
+            }
+        }
+    }
+}
+
+pub fn pid() -> u32 {
+    inline if build.target.is_linux() {
+        linux.pid()
+    } else {
+        inline if build.target.is_windows() {
+            windows.pid()
+        } else {
+            inline if build.target.is_unix() {
+                unix.pid()
+            } else {
+                unsupported.pid()
+            }
+        }
+    }
+}
+
+pub fn exit(code: i32) -> NoReturn {
+    inline if build.target.is_linux() {
+        linux.exit(code)
+    } else {
+        inline if build.target.is_windows() {
+            windows.exit(code)
+        } else {
+            inline if build.target.is_unix() {
+                unix.exit(code)
+            } else {
+                unsupported.exit(code)
+            }
+        }
+    }
+}
+
+pub fn yield_now() {
+    inline if build.target.is_linux() {
+        linux.yield_now();
+    } else {
+        inline if build.target.is_windows() {
+            windows.yield_now();
+        } else {
+            inline if build.target.is_unix() {
+                unix.yield_now();
+            } else {
+                unsupported.yield_now();
+            }
+        }
+    }
+}
+
+pub fn sleep_ns(secs: u64, nanos: u32) {
+    inline if build.target.is_linux() {
+        linux.sleep_ns(secs, nanos);
+    } else {
+        inline if build.target.is_windows() {
+            windows.sleep_ns(secs, nanos);
+        } else {
+            inline if build.target.is_unix() {
+                unix.sleep_ns(secs, nanos);
+            } else {
+                unsupported.sleep_ns(secs, nanos);
+            }
+        }
+    }
+}
+
+pub fn monotonic_now() -> Tuple<u64, u32> {
+    inline if build.target.is_linux() {
+        linux.monotonic_now()
+    } else {
+        inline if build.target.is_windows() {
+            windows.monotonic_now()
+        } else {
+            inline if build.target.is_unix() {
+                unix.monotonic_now()
+            } else {
+                unsupported.monotonic_now()
+            }
+        }
+    }
+}
+
+pub fn realtime_now() -> Tuple<u64, u32> {
+    inline if build.target.is_linux() {
+        linux.realtime_now()
+    } else {
+        inline if build.target.is_windows() {
+            windows.realtime_now()
+        } else {
+            inline if build.target.is_unix() {
+                unix.realtime_now()
+            } else {
+                unsupported.realtime_now()
+            }
+        }
+    }
+}
+
+pub unsafe fn getcwd(buf_addr: usize, cap: usize) -> !IoErr usize {
+    inline if build.target.is_linux() {
+        linux.getcwd(buf_addr, cap)
+    } else {
+        inline if build.target.is_windows() {
+            windows.getcwd(buf_addr, cap)
+        } else {
+            inline if build.target.is_unix() {
+                unix.getcwd(buf_addr, cap)
+            } else {
+                unsupported.getcwd(buf_addr, cap)
+            }
+        }
+    }
+}
+
+pub fn chdir(path: str) -> !IoErr void {
+    inline if build.target.is_linux() {
+        linux.chdir(path)
+    } else {
+        inline if build.target.is_windows() {
+            windows.chdir(path)
+        } else {
+            inline if build.target.is_unix() {
+                unix.chdir(path)
+            } else {
+                unsupported.chdir(path)
+            }
+        }
+    }
+}
+
+pub unsafe fn getenv_into(name: str, buf_addr: usize, cap: usize) -> ?usize {
+    inline if build.target.is_linux() {
+        linux.getenv_into(name, buf_addr, cap)
+    } else {
+        inline if build.target.is_windows() {
+            windows.getenv_into(name, buf_addr, cap)
+        } else {
+            inline if build.target.is_unix() {
+                unix.getenv_into(name, buf_addr, cap)
+            } else {
+                unsupported.getenv_into(name, buf_addr, cap)
+            }
+        }
+    }
+}

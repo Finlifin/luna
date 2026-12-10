@@ -1,8 +1,8 @@
 use builtin.fmt.{ByteWriter, Debug, Display}
-use std.os.linux;
 use sync_impl.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64}
 use sync_impl.marker.{Send, Sync}
 use sync_impl.thread;
+use sys;
 use time_impl.duration.Duration;
 use time_impl.errors.TimeErr;
 
@@ -63,28 +63,19 @@ pure fn raw_diff(
 
 impl SystemTime {
     pub fn now() -> SystemTime {
-        inline if build.target.is_arch(.x86_64) {
-            var ts = linux.Timespec.zero();
-            let rc = unsafe { linux.clock_gettime(linux.CLOCK_REALTIME, ts.ref) };
-            if rc == 0 {
-                let raw_secs = ts.secs();
-                let raw_nanos = ts.nanos();
-                if raw_secs >= 0 and raw_nanos >= 0 and raw_nanos < 1000000000 {
-                    let secs = u64.as(TryFrom<i64>).try_from(raw_secs)! { _ => 0u64 };
-                    let nanos = u32.as(TryFrom<i64>).try_from(raw_nanos)! { _ => 0u32 };
-                    return SystemTime {
-                        raw_secs: secs,
-                        raw_nanos: nanos,
-                    };
-                }
-            }
+        let (secs, nanos) = sys.realtime_now();
+        if secs != 0u64 or nanos != 0u32 {
+            return SystemTime {
+                raw_secs: secs,
+                raw_nanos: nanos,
+            };
         }
         let tick = wall_clock_nanos.fetch_add(1, AtomicOrdering.relaxed);
-        let secs = tick / 1000000000;
-        let nanos = tick % 1000000000;
+        let fb_secs = tick / 1000000000;
+        let fb_nanos = tick % 1000000000;
         SystemTime {
-            raw_secs: secs,
-            raw_nanos: nanos'bitvec[0..32].as(u32),
+            raw_secs: fb_secs,
+            raw_nanos: fb_nanos'bitvec[0..32].as(u32),
         }
     }
 

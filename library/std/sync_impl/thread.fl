@@ -10,6 +10,7 @@ use runtime_impl.task.TaskErr;
 use string_impl.string.String;
 use sync_impl.atomics.{AtomicBool, AtomicOrdering, AtomicU64, AtomicUsize, static_atomic_u64}
 use sync_impl.marker.{Send, Sync}
+use sys;
 use time_impl.duration.Duration;
 
 {-
@@ -440,7 +441,7 @@ where
 }
 
 pub fn current() -> Thread {
-    inline if build.target.is_arch(.x86_64) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         let tid = std.os.linux.gettid();
         let tid_u64: u64 = if tid > 0 { tid'bitvec.as(u64) } else { 1 }
         Thread { raw_id: ThreadId.new(tid_u64), raw_thread_handle: 0 }
@@ -450,35 +451,14 @@ pub fn current() -> Thread {
 }
 
 pub fn sleep(dur: Duration) {
-    inline if build.target.is_arch(.x86_64) {
-        if dur.is_zero() {
-            return;
-        }
-        let secs_u64 = dur.as_secs();
-        let secs_i64: i64 = i64.as(TryFrom<u64>).try_from(secs_u64)! {
-            _ => 9223372036854775807,
-        }
-        let nanos_i64: i64 = dur.subsec_nanos().as(i64);
-        var req = std.os.linux.Timespec.new(secs_i64, nanos_i64);
-        var rem = std.os.linux.Timespec.zero();
-        while true {
-            let rc = unsafe { std.os.linux.nanosleep(req.ref, rem.ref) }
-            if rc == std.os.linux.interrupted {
-                req = rem;
-                rem = std.os.linux.Timespec.zero();
-            } else {
-                return;
-            }
-        }
-    } else {
-        let _ = dur;
+    if dur.is_zero() {
+        return;
     }
+    sys.sleep_ns(dur.as_secs(), dur.subsec_nanos());
 }
 
 pub fn yield_now() {
-    inline if build.target.is_arch(.x86_64) {
-        let _ = std.os.linux.sched_yield();
-    }
+    sys.yield_now();
 }
 
 pub fn park() {

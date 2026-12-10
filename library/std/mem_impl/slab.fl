@@ -197,13 +197,13 @@ pub pure fn layout_to_bin(size: usize, align: usize) -> ?usize {
 -- ── Lightweight Atomic TTAS Spinlock ─────────────────────────────────────────
 
 unsafe fn cpu_pause() {
-    inline if build.target.is_arch(.x86_64) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         X86.pause'intrinsic();
     }
 }
 
 unsafe fn prefetch_addr(addr: usize) {
-    inline if build.target.is_arch(.x86_64) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         if addr != 0 {
             X86.prefetch_t0'intrinsic(addr);
         }
@@ -254,7 +254,7 @@ fn ensure_global_heap() -> !AllocErr usize {
         },
     };
     -- Kernel anonymous mmap returns zeroed bytes, so all locks and heads start at 0.
-    inline if not build.target.is_arch(.x86_64) {
+    inline if not (build.target.is_linux() and build.target.is_arch(.x86_64)) {
         unsafe { builtin.mem.set_bytes(mapped, 0, page.OS_PAGE_SIZE); }
     }
     mim_heap_addr.store(usize_to_u64_raw(mapped), AtomicOrdering.release);
@@ -673,7 +673,7 @@ fn mim_large_allocate(layout: Layout, size: usize, align: usize, zero_needed: bo
     }
     let fresh = page.page_allocate(layout)!;
     -- Note: kernel anonymous mmap on x86-64 is already zero-filled; on non-x86-64 zero explicitly.
-    inline if not build.target.is_arch(.x86_64) {
+    inline if not (build.target.is_linux() and build.target.is_arch(.x86_64)) {
         if zero_needed and size > 0 {
             unsafe { builtin.mem.set_bytes(fresh.address(), 0, size); }
         }

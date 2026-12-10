@@ -383,6 +383,7 @@ bitflags! {
         const C_ABI                      = 1 << 15;
         const PACKED                     = 1 << 16;
         const IS_SYNTHETIC               = 1 << 17;
+        const SYSTEM_ABI                 = 1 << 18;
     }
 }
 

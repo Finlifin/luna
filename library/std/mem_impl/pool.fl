@@ -264,7 +264,7 @@ where
         if head != 0 {
             let next = unsafe { builtin.mem.raw_read<usize>(head) };
             self.free_head.* = next;
-            inline if build.target.is_arch(.x86_64) {
+            inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
                 if next != 0 {
                     unsafe { X86.prefetch_t0'intrinsic(next); }
                 }

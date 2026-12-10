@@ -280,7 +280,9 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
 
     ResolvedCalleeSpec {
         symbol,
-        abi: if is_c {
+        abi: if flags.contains(DeclFlags::SYSTEM_ABI) {
+            CallConv::System
+        } else if is_c {
             CallConv::C
         } else {
             CallConv::FlurryFast
@@ -435,6 +437,7 @@ mod imp {
     const LLVM_VERIFIER_RETURN_STATUS: c_int = 2;
 
     const LLVM_C_CALL_CONV: c_uint = 0;
+    const LLVM_X86_STDCALL_CALL_CONV: c_uint = 64;
 
     const LLVM_FAST_CALL_CONV: c_uint = 8;
 
@@ -1969,9 +1972,19 @@ mod imp {
             })
         }
 
-        fn call_conv_code(abi: CallConv) -> c_uint {
+        fn call_conv_code(&self, abi: CallConv) -> c_uint {
             match abi {
                 CallConv::C => LLVM_C_CALL_CONV,
+                CallConv::System => {
+                    let is_win32 = self.options.target.pointer_bits == 32
+                        && crate::host::tools::TargetTripleInfo::parse(&self.options.target.triple)
+                            .is_windows;
+                    if is_win32 {
+                        LLVM_X86_STDCALL_CALL_CONV
+                    } else {
+                        LLVM_C_CALL_CONV
+                    }
+                }
                 CallConv::FlurryFast => LLVM_FAST_CALL_CONV,
             }
         }
@@ -2085,7 +2098,7 @@ mod imp {
             } else {
                 unsafe { (sym.add_function)(active.module, c_sym.as_ptr(), fn_ty) }
             };
-            let cc = Self::call_conv_code(abi);
+            let cc = self.call_conv_code(abi);
             unsafe {
                 (sym.set_function_call_conv)(fn_val, cc);
                 (sym.set_linkage)(fn_val, LLVM_EXTERNAL_LINKAGE);
@@ -2550,7 +2563,7 @@ mod imp {
                     fn_ty: null_mut(),
                     ret_ty: eff_ret_ty,
                     ret_is_void: eff_ret_is_void,
-                    call_conv: Self::call_conv_code(eff_abi),
+                    call_conv: self.call_conv_code(eff_abi),
                 });
 
             let id = LlvmFnId(self.functions.len() as u32);
@@ -2590,7 +2603,7 @@ mod imp {
                     fn_ty: null_mut(),
                     ret_ty: ret_llvm,
                     ret_is_void,
-                    call_conv: Self::call_conv_code(eff_abi),
+                    call_conv: self.call_conv_code(eff_abi),
                 });
 
             let id = LlvmFnId(self.functions.len() as u32);

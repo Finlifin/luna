@@ -528,6 +528,7 @@ pub enum CallConv {
     #[default]
     FlurryFast = 0,
     C = 1,
+    System = 2,
 }
 
 impl CallConv {
@@ -536,6 +537,7 @@ impl CallConv {
         match self {
             Self::FlurryFast => "fastcc",
             Self::C => "ccc",
+            Self::System => "system",
         }
     }
 }
@@ -574,7 +576,9 @@ pub struct FunctionLinkAttrs {
 
 impl FunctionLinkAttrs {
     pub fn from_decl(flags: DeclFlags, attrs: DeclAttrBits, is_test: bool) -> Self {
-        let abi = if flags.contains(DeclFlags::C_ABI) || attrs.contains(DeclAttrBits::EXPORT_C) {
+        let abi = if flags.contains(DeclFlags::SYSTEM_ABI) {
+            CallConv::System
+        } else if flags.contains(DeclFlags::C_ABI) || attrs.contains(DeclAttrBits::EXPORT_C) {
             CallConv::C
         } else {
             CallConv::FlurryFast

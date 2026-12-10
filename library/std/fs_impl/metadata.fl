@@ -4,6 +4,7 @@ use io_impl.errors.{IoErr, check}
 use mem_impl.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 use std.os.linux;
 use string_impl.string.String;
+use sys;
 
 {-
     Filesystem metadata, directory iteration (`getdents64`), open options,
@@ -303,11 +304,16 @@ pub fn path_exists(path: str) -> bool {
 }
 
 pub fn mkdir(path: str, .mode: u32 = 493) -> !IoErr void {
-    let _ = check(linux.mkdir_str(path, mode))!;
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        let _ = check(linux.mkdir_str(path, mode))!;
+    } else {
+        let _ = mode;
+        sys.create_dir(path)!;
+    }
 }
 
 pub fn create_dir(path: str) -> !IoErr void {
-    mkdir(path)
+    sys.create_dir(path)
 }
 
 pub fn create_dir_all(path: str) -> !IoErr void {
@@ -340,11 +346,11 @@ pub fn create_dir_all(path: str) -> !IoErr void {
 }
 
 pub fn remove_dir(path: str) -> !IoErr void {
-    let _ = check(linux.rmdir_str(path))!;
+    sys.remove_dir(path)
 }
 
 pub fn rename(from: str, to: str) -> !IoErr void {
-    let _ = check(linux.rename_str(from, to))!;
+    sys.rename_path(from, to)
 }
 
 fn read_dir_alloc(

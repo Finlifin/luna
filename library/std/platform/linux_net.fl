@@ -64,7 +64,7 @@ pure fn usize_arg(v: usize) -> u64 {
 }
 
 pub fn socket(domain: i32, sock_type: i32, protocol: i32) -> i64 {
-    inline if build.target.is_arch(.x86_64) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         unsafe {
             X86
                 .syscall3'intrinsic(SYS_SOCKET, i32_arg(domain), i32_arg(sock_type), i32_arg(protocol))
@@ -76,7 +76,7 @@ pub fn socket(domain: i32, sock_type: i32, protocol: i32) -> i64 {
 }
 
 pub unsafe fn connect(fd: i32, addr: usize, addrlen: u32) -> i64 {
-    inline if build.target.is_arch(.x86_64) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         X86
             .syscall3'intrinsic(SYS_CONNECT, i32_arg(fd), usize_arg(addr), u32_arg(addrlen))
             .as(i64)
@@ -86,7 +86,7 @@ pub unsafe fn connect(fd: i32, addr: usize, addrlen: u32) -> i64 {
 }
 
 pub unsafe fn accept(fd: i32, addr: usize, addrlen_ptr: usize) -> i64 {
-    inline if build.target.is_arch(.x86_64) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         X86
             .syscall3'intrinsic(SYS_ACCEPT, i32_arg(fd), usize_arg(addr), usize_arg(addrlen_ptr))
             .as(i64)
@@ -96,7 +96,7 @@ pub unsafe fn accept(fd: i32, addr: usize, addrlen_ptr: usize) -> i64 {
 }
 
 pub unsafe fn accept4(fd: i32, addr: usize, addrlen_ptr: usize, flags: i32) -> i64 {
-    inline if build.target.is_arch(.x86_64) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         X86
             .syscall4'intrinsic(
                 SYS_ACCEPT4,
@@ -119,7 +119,7 @@ pub unsafe fn sendto(
     dest_addr: usize,
     addrlen: u32,
 ) -> i64 {
-    inline if build.target.is_arch(.x86_64) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         X86
             .syscall6'intrinsic(
                 SYS_SENDTO,
@@ -144,7 +144,7 @@ pub unsafe fn recvfrom(
     src_addr: usize,
     addrlen_ptr: usize,
 ) -> i64 {
-    inline if build.target.is_arch(.x86_64) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         X86
             .syscall6'intrinsic(
                 SYS_RECVFROM,
@@ -162,7 +162,7 @@ pub unsafe fn recvfrom(
 }
 
 pub fn shutdown(fd: i32, how: i32) -> i64 {
-    inline if build.target.is_arch(.x86_64) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         unsafe { X86.syscall2'intrinsic(SYS_SHUTDOWN, i32_arg(fd), i32_arg(how)).as(i64) }
     } else {
         ENOSYS_ERR
@@ -170,7 +170,7 @@ pub fn shutdown(fd: i32, how: i32) -> i64 {
 }
 
 pub unsafe fn bind(fd: i32, addr: usize, addrlen: u32) -> i64 {
-    inline if build.target.is_arch(.x86_64) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         X86
             .syscall3'intrinsic(SYS_BIND, i32_arg(fd), usize_arg(addr), u32_arg(addrlen))
             .as(i64)
@@ -180,7 +180,7 @@ pub unsafe fn bind(fd: i32, addr: usize, addrlen: u32) -> i64 {
 }
 
 pub fn listen(fd: i32, backlog: i32) -> i64 {
-    inline if build.target.is_arch(.x86_64) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         unsafe { X86.syscall2'intrinsic(SYS_LISTEN, i32_arg(fd), i32_arg(backlog)).as(i64) }
     } else {
         ENOSYS_ERR
@@ -188,7 +188,7 @@ pub fn listen(fd: i32, backlog: i32) -> i64 {
 }
 
 pub unsafe fn getsockname(fd: i32, addr: usize, addrlen_ptr: usize) -> i64 {
-    inline if build.target.is_arch(.x86_64) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         X86
             .syscall3'intrinsic(SYS_GETSOCKNAME, i32_arg(fd), usize_arg(addr), usize_arg(addrlen_ptr))
             .as(i64)
@@ -198,7 +198,7 @@ pub unsafe fn getsockname(fd: i32, addr: usize, addrlen_ptr: usize) -> i64 {
 }
 
 pub unsafe fn getpeername(fd: i32, addr: usize, addrlen_ptr: usize) -> i64 {
-    inline if build.target.is_arch(.x86_64) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         X86
             .syscall3'intrinsic(SYS_GETPEERNAME, i32_arg(fd), usize_arg(addr), usize_arg(addrlen_ptr))
             .as(i64)
@@ -208,7 +208,7 @@ pub unsafe fn getpeername(fd: i32, addr: usize, addrlen_ptr: usize) -> i64 {
 }
 
 pub unsafe fn socketpair(domain: i32, sock_type: i32, protocol: i32, sv_addr: usize) -> i64 {
-    inline if build.target.is_arch(.x86_64) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         X86
             .syscall4'intrinsic(
                 SYS_SOCKETPAIR,
@@ -230,7 +230,7 @@ pub unsafe fn setsockopt(
     optval_addr: usize,
     optlen: u32,
 ) -> i64 {
-    inline if build.target.is_arch(.x86_64) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         X86
             .syscall5'intrinsic(
                 SYS_SETSOCKOPT,
@@ -253,7 +253,7 @@ pub unsafe fn getsockopt(
     optval_addr: usize,
     optlen_ptr: usize,
 ) -> i64 {
-    inline if build.target.is_arch(.x86_64) {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         X86
             .syscall5'intrinsic(
                 SYS_GETSOCKOPT,

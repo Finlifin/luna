@@ -1,0 +1,538 @@
+{-
+    Windows (Win32) Platform Abstraction Layer (`std.sys.windows`).
+    Supports `x86_64`, `x86` (32-bit), and `aarch64` Windows targets via
+    direct `kernel32.dll` C-ABI FFI declarations (`^attrs.abi(.system)`).
+-}
+use builtin.text.str_data_addr;
+use io_impl.errors.IoErr;
+use mem_impl.allocator.AllocErr;
+
+pub const OS_PAGE_SIZE: usize = 4096;
+
+-- Win32 standard handle IDs
+const STD_INPUT_HANDLE: u32 = 4294967286u32;   -- (DWORD)-10
+const STD_OUTPUT_HANDLE: u32 = 4294967285u32;  -- (DWORD)-11
+const STD_ERROR_HANDLE: u32 = 4294967284u32;   -- (DWORD)-12
+
+-- Win32 file access / share / creation flags
+const GENERIC_READ: u32 = 2147483648u32;       -- 0x80000000
+const GENERIC_WRITE: u32 = 1073741824u32;      -- 0x40000000
+const FILE_APPEND_DATA: u32 = 4u32;
+const FILE_SHARE_ALL: u32 = 7u32;              -- READ | WRITE | DELETE
+const CREATE_ALWAYS: u32 = 2u32;
+const OPEN_EXISTING: u32 = 3u32;
+const OPEN_ALWAYS: u32 = 4u32;
+const TRUNCATE_EXISTING: u32 = 5u32;
+const FILE_ATTRIBUTE_NORMAL: u32 = 128u32;
+const MOVEFILE_REPLACE_EXISTING: u32 = 1u32;
+
+-- Win32 virtual memory flags
+const MEM_COMMIT_RESERVE: u32 = 12288u32;      -- 0x1000 | 0x2000
+const MEM_RELEASE: u32 = 32768u32;             -- 0x8000
+const PAGE_READWRITE: u32 = 4u32;
+
+-- Windows FILETIME epoch (1601-01-01) to Unix epoch (1970-01-01) in 100ns ticks
+const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116444736000000000u64;
+
+^attrs.abi(.system)
+fn GetStdHandle(nStdHandle: u32) -> usize;
+
+^attrs.abi(.system)
+fn WriteFile(
+    hFile: usize,
+    lpBuffer: usize,
+    nNumberOfBytesToWrite: u32,
+    lpNumberOfBytesWritten: *u32,
+    lpOverlapped: usize,
+) -> i32;
+
+^attrs.abi(.system)
+fn ReadFile(
+    hFile: usize,
+    lpBuffer: usize,
+    nNumberOfBytesToRead: u32,
+    lpNumberOfBytesRead: *u32,
+    lpOverlapped: usize,
+) -> i32;
+
+^attrs.abi(.system)
+fn CreateFileA(
+    lpFileName: usize,
+    dwDesiredAccess: u32,
+    dwShareMode: u32,
+    lpSecurityAttributes: usize,
+    dwCreationDisposition: u32,
+    dwFlagsAndAttributes: u32,
+    hTemplateFile: usize,
+) -> usize;
+
+^attrs.abi(.system)
+fn CloseHandle(hObject: usize) -> i32;
+
+^attrs.abi(.system)
+fn FlushFileBuffers(hFile: usize) -> i32;
+
+^attrs.abi(.system)
+fn SetFilePointerEx(
+    hFile: usize,
+    liDistanceToMove: i64,
+    lpNewFilePointer: *i64,
+    dwMoveMethod: u32,
+) -> i32;
+
+^attrs.abi(.system)
+fn SetEndOfFile(hFile: usize) -> i32;
+
+^attrs.abi(.system)
+fn DeleteFileA(lpFileName: usize) -> i32;
+
+^attrs.abi(.system)
+fn CreateDirectoryA(lpPathName: usize, lpSecurityAttributes: usize) -> i32;
+
+^attrs.abi(.system)
+fn RemoveDirectoryA(lpPathName: usize) -> i32;
+
+^attrs.abi(.system)
+fn MoveFileExA(lpExistingFileName: usize, lpNewFileName: usize, dwFlags: u32) -> i32;
+
+^attrs.abi(.system)
+fn VirtualAlloc(
+    lpAddress: usize,
+    dwSize: usize,
+    flAllocationType: u32,
+    flProtect: u32,
+) -> usize;
+
+^attrs.abi(.system)
+fn VirtualFree(lpAddress: usize, dwSize: usize, dwFreeType: u32) -> i32;
+
+^attrs.abi(.system)
+fn GetProcessHeap() -> usize;
+
+^attrs.abi(.system)
+fn HeapAlloc(hHeap: usize, dwFlags: u32, dwBytes: usize) -> usize;
+
+^attrs.abi(.system)
+fn HeapFree(hHeap: usize, dwFlags: u32, lpMem: usize) -> i32;
+
+^attrs.abi(.system)
+fn GetCurrentProcessId() -> u32;
+
+^attrs.abi(.system)
+fn ExitProcess(uExitCode: u32);
+
+^attrs.abi(.system)
+fn SwitchToThread() -> i32;
+
+^attrs.abi(.system)
+fn Sleep(dwMilliseconds: u32);
+
+^attrs.abi(.system)
+fn QueryPerformanceCounter(lpPerformanceCount: *i64) -> i32;
+
+^attrs.abi(.system)
+fn QueryPerformanceFrequency(lpFrequency: *i64) -> i32;
+
+^attrs.abi(.system)
+fn GetSystemTimeAsFileTime(lpSystemTimeAsFileTime: *u64);
+
+^attrs.abi(.system)
+fn GetCurrentDirectoryA(nBufferLength: u32, lpBuffer: usize) -> u32;
+
+^attrs.abi(.system)
+fn SetCurrentDirectoryA(lpPathName: usize) -> i32;
+
+^attrs.abi(.system)
+fn GetEnvironmentVariableA(lpName: usize, lpBuffer: usize, nSize: u32) -> u32;
+
+^attrs.abi(.system)
+fn GetLastError() -> u32;
+
+pure fn invalid_handle_value() -> usize {
+    0usize -% 1usize
+}
+
+fn last_os_err() -> IoErr {
+    let code = unsafe { GetLastError() };
+    IoErr.Os(code.as(i64))
+}
+
+pure fn handle_to_raw(h: usize) -> i64 {
+    h.as(i64)
+}
+
+pure fn raw_to_handle(raw: i64) -> usize {
+    raw.as(usize)
+}
+
+fn fill_cstr_buf(text: str, buf_addr: usize, buf_cap: usize) -> !IoErr usize {
+    let len = builtin.compiler.str_byte_length(text).as(usize);
+    if len + 1usize > buf_cap {
+        return error IoErr.Os(206); -- ERROR_FILENAME_EXCED_RANGE
+    }
+    if len > 0usize {
+        let src = unsafe { str_data_addr(text) };
+        var i: usize = 0;
+        while i < len {
+            let b = unsafe { builtin.mem.raw_read<u8>(src +% i) };
+            if b == 0u8 {
+                return error IoErr.Os(87); -- ERROR_INVALID_PARAMETER
+            }
+            unsafe { builtin.mem.raw_write<u8>(buf_addr +% i, b) };
+            i = i + 1usize;
+        }
+    }
+    unsafe { builtin.mem.raw_write<u8>(buf_addr +% len, 0u8) };
+    len
+}
+
+pub fn stdin_handle() -> i64 {
+    handle_to_raw(unsafe { GetStdHandle(STD_INPUT_HANDLE) })
+}
+
+pub fn stdout_handle() -> i64 {
+    handle_to_raw(unsafe { GetStdHandle(STD_OUTPUT_HANDLE) })
+}
+
+pub fn stderr_handle() -> i64 {
+    handle_to_raw(unsafe { GetStdHandle(STD_ERROR_HANDLE) })
+}
+
+pub unsafe fn write_raw(handle: i64, addr: usize, count: usize) -> !IoErr usize {
+    if count == 0usize {
+        return 0usize;
+    }
+    let chunk: u32 = if count > 2147483647usize {
+        2147483647u32
+    } else {
+        count.as(u32)
+    };
+    var written: u32 = 0u32;
+    let ok = WriteFile(raw_to_handle(handle), addr, chunk, written.ref, 0usize);
+    if ok == 0 {
+        return error last_os_err();
+    }
+    written.as(usize)
+}
+
+pub unsafe fn read_raw(handle: i64, addr: usize, count: usize) -> !IoErr usize {
+    if count == 0usize {
+        return 0usize;
+    }
+    let chunk: u32 = if count > 2147483647usize {
+        2147483647u32
+    } else {
+        count.as(u32)
+    };
+    var got: u32 = 0u32;
+    let ok = ReadFile(raw_to_handle(handle), addr, chunk, got.ref, 0usize);
+    if ok == 0 {
+        let code = GetLastError();
+        -- ERROR_BROKEN_PIPE (109) signals clean EOF on anonymous pipes
+        if code == 109u32 {
+            return 0usize;
+        }
+        return error IoErr.Os(code.as(i64));
+    }
+    got.as(usize)
+}
+
+pub fn open_file(
+    path: str,
+    read: bool,
+    write: bool,
+    create: bool,
+    truncate: bool,
+    append: bool,
+) -> !IoErr i64 {
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
+    let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
+
+    var access: u32 = 0u32;
+    if read {
+        access = builtin.math.bit_or<u32>(access, GENERIC_READ);
+    }
+    if append {
+        access = builtin.math.bit_or<u32>(access, FILE_APPEND_DATA);
+    } else if write {
+        access = builtin.math.bit_or<u32>(access, GENERIC_WRITE);
+    }
+    let disposition: u32 = if create and truncate {
+        CREATE_ALWAYS
+    } else if create {
+        OPEN_ALWAYS
+    } else if truncate {
+        TRUNCATE_EXISTING
+    } else {
+        OPEN_EXISTING
+    };
+
+    let h = unsafe {
+        CreateFileA(
+            buf_addr,
+            access,
+            FILE_SHARE_ALL,
+            0usize,
+            disposition,
+            FILE_ATTRIBUTE_NORMAL,
+            0usize,
+        )
+    };
+    if h == invalid_handle_value() or h == 0usize {
+        return error last_os_err();
+    }
+    handle_to_raw(h)
+}
+
+pub fn close_handle(handle: i64) -> !IoErr void {
+    let h = raw_to_handle(handle);
+    if h == 0usize or h == invalid_handle_value() {
+        return;
+    }
+    if unsafe { CloseHandle(h) } == 0 {
+        return error last_os_err();
+    }
+}
+
+pub fn flush_handle(handle: i64) -> !IoErr void {
+    if unsafe { FlushFileBuffers(raw_to_handle(handle)) } == 0 {
+        return error last_os_err();
+    }
+}
+
+pub fn seek_handle(handle: i64, offset: i64, whence: i32) -> !IoErr u64 {
+    var new_pos: i64 = 0;
+    let method: u32 = if whence == 0 {
+        0u32
+    } else if whence == 1 {
+        1u32
+    } else {
+        2u32
+    };
+    if unsafe { SetFilePointerEx(raw_to_handle(handle), offset, new_pos.ref, method) } == 0 {
+        return error last_os_err();
+    }
+    if new_pos < 0 {
+        return error IoErr.Os(87);
+    }
+    new_pos.as(u64)
+}
+
+pub fn set_file_len(handle: i64, size: u64) -> !IoErr void {
+    let signed = size'bitvec.as(i64);
+    if signed < 0 {
+        return error IoErr.Os(87);
+    }
+    let h = raw_to_handle(handle);
+    var old_pos: i64 = 0;
+    var tmp_pos: i64 = 0;
+    if unsafe { SetFilePointerEx(h, 0, old_pos.ref, 1u32) } == 0 {
+        return error last_os_err();
+    }
+    if unsafe { SetFilePointerEx(h, signed, tmp_pos.ref, 0u32) } == 0 {
+        return error last_os_err();
+    }
+    let ok = unsafe { SetEndOfFile(h) };
+    let _ = unsafe { SetFilePointerEx(h, old_pos, tmp_pos.ref, 0u32) };
+    if ok == 0 {
+        return error last_os_err();
+    }
+}
+
+pub fn unlink_file(path: str) -> !IoErr void {
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
+    let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
+    if unsafe { DeleteFileA(buf_addr) } == 0 {
+        return error last_os_err();
+    }
+}
+
+pub fn create_dir(path: str) -> !IoErr void {
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
+    let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
+    if unsafe { CreateDirectoryA(buf_addr, 0usize) } == 0 {
+        return error last_os_err();
+    }
+}
+
+pub fn remove_dir(path: str) -> !IoErr void {
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
+    let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
+    if unsafe { RemoveDirectoryA(buf_addr) } == 0 {
+        return error last_os_err();
+    }
+}
+
+pub fn rename_path(from: str, to: str) -> !IoErr void {
+    var src_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
+    var dst_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
+    let src_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(src_buf.ref.as_mut_ptr()) };
+    let dst_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(dst_buf.ref.as_mut_ptr()) };
+    let _ = fill_cstr_buf(from, src_addr, 4096usize)!;
+    let _ = fill_cstr_buf(to, dst_addr, 4096usize)!;
+    if unsafe { MoveFileExA(src_addr, dst_addr, MOVEFILE_REPLACE_EXISTING) } == 0 {
+        return error last_os_err();
+    }
+}
+
+pub unsafe fn alloc_pages(bytes: usize) -> !AllocErr usize {
+    if bytes == 0usize {
+        return error AllocErr.InvalidLayout;
+    }
+    let addr = VirtualAlloc(0usize, bytes, MEM_COMMIT_RESERVE, PAGE_READWRITE);
+    if addr == 0usize {
+        return error AllocErr.OutOfMemory;
+    }
+    addr
+}
+
+pub unsafe fn free_pages(addr: usize, _bytes: usize) {
+    if addr == 0usize {
+        return;
+    }
+    let _ = VirtualFree(addr, 0usize, MEM_RELEASE);
+}
+
+pub unsafe fn heap_alloc(size: usize, align: usize) -> usize {
+    let header_bytes = Type.size_of(usize);
+    let eff_align = if align < header_bytes { header_bytes } else { align };
+    let extra = builtin.mem.checked_add_usize(eff_align, header_bytes) match {
+        v? => v,
+        null => return 0usize,
+    };
+    let total = builtin.mem.checked_add_usize(size, extra) match {
+        v? => v,
+        null => return 0usize,
+    };
+    let heap = GetProcessHeap();
+    if heap == 0usize {
+        return 0usize;
+    }
+    let raw = HeapAlloc(heap, 0u32, total);
+    if raw == 0usize {
+        return 0usize;
+    }
+    let min_aligned = raw +% header_bytes;
+    let aligned = builtin.mem.align_up_usize(min_aligned, eff_align) match {
+        v? => v,
+        null => {
+            let _ = HeapFree(heap, 0u32, raw);
+            return 0usize;
+        },
+    };
+    -- Store original HeapAlloc pointer immediately before the returned aligned block.
+    builtin.mem.raw_write<usize>(aligned -% header_bytes, raw);
+    aligned
+}
+
+pub unsafe fn heap_dealloc(addr: usize, _size: usize, _align: usize) {
+    if addr == 0usize {
+        return;
+    }
+    let header_bytes = Type.size_of(usize);
+    let raw = builtin.mem.raw_read<usize>(addr -% header_bytes);
+    let heap = GetProcessHeap();
+    if heap != 0usize and raw != 0usize {
+        let _ = HeapFree(heap, 0u32, raw);
+    }
+}
+
+pub fn pid() -> u32 {
+    unsafe { GetCurrentProcessId() }
+}
+
+pub fn exit(code: i32) -> NoReturn {
+    unsafe { ExitProcess(code.as(u32)) };
+    builtin.control.runtime_abort()
+}
+
+pub fn yield_now() {
+    let _ = unsafe { SwitchToThread() };
+}
+
+pub fn sleep_ns(secs: u64, nanos: u32) {
+    let ms_from_secs = secs *% 1000u64;
+    let ms_from_nanos = (nanos.as(u64) + 999999u64) / 1000000u64;
+    var rem = ms_from_secs +% ms_from_nanos;
+    if rem == 0u64 and (secs > 0u64 or nanos > 0u32) {
+        rem = 1u64;
+    }
+    while rem > 0u64 {
+        let step: u32 = if rem > 2147483647u64 {
+            2147483647u32
+        } else {
+            rem.as(u32)
+        };
+        unsafe { Sleep(step) };
+        rem = rem - step.as(u64);
+    }
+}
+
+pub fn monotonic_now() -> Tuple<u64, u32> {
+    var freq: i64 = 0;
+    var counter: i64 = 0;
+    let ok1 = unsafe { QueryPerformanceFrequency(freq.ref) };
+    let ok2 = unsafe { QueryPerformanceCounter(counter.ref) };
+    if ok1 == 0 or ok2 == 0 or freq <= 0 or counter < 0 {
+        return (0u64, 0u32);
+    }
+    let f = freq.as(u64);
+    let c = counter.as(u64);
+    let secs = c / f;
+    let rem = c % f;
+    let subsec_nanos = (rem *% 1000000000u64) / f;
+    (secs, subsec_nanos.as(u32))
+}
+
+pub fn realtime_now() -> Tuple<u64, u32> {
+    var ft: u64 = 0u64;
+    unsafe { GetSystemTimeAsFileTime(ft.ref) };
+    if ft < WINDOWS_TO_UNIX_EPOCH_100NS {
+        return (0u64, 0u32);
+    }
+    let unix_100ns = ft - WINDOWS_TO_UNIX_EPOCH_100NS;
+    let secs = unix_100ns / 10000000u64;
+    let rem_100ns = unix_100ns % 10000000u64;
+    let nanos = (rem_100ns * 100u64).as(u32);
+    (secs, nanos)
+}
+
+pub unsafe fn getcwd(buf_addr: usize, cap: usize) -> !IoErr usize {
+    if cap == 0usize {
+        return error IoErr.Os(87);
+    }
+    let cap_u32: u32 = if cap > 65536usize { 65536u32 } else { cap.as(u32) };
+    let n = GetCurrentDirectoryA(cap_u32, buf_addr);
+    if n == 0u32 or n >= cap_u32 {
+        return error last_os_err();
+    }
+    n.as(usize)
+}
+
+pub fn chdir(path: str) -> !IoErr void {
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
+    let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
+    if unsafe { SetCurrentDirectoryA(buf_addr) } == 0 {
+        return error last_os_err();
+    }
+}
+
+pub unsafe fn getenv_into(name: str, buf_addr: usize, cap: usize) -> ?usize {
+    var name_buf = builtin.mem.MaybeUninit<Array<u8, 512>>.uninit();
+    let name_addr = builtin.mem.ptr_addr<Array<u8, 512>>(name_buf.ref.as_mut_ptr());
+    fill_cstr_buf(name, name_addr, 512usize) match {
+        _! => {},
+        error _ => return null,
+    };
+    let cap_u32: u32 = if cap > 65536usize { 65536u32 } else { cap.as(u32) };
+    let n = GetEnvironmentVariableA(name_addr, buf_addr, cap_u32);
+    if n == 0u32 or n >= cap_u32 {
+        return null;
+    }
+    n.as(usize)
+}

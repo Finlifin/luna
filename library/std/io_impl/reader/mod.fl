@@ -1,8 +1,9 @@
 use collections_impl.vec.Vec;
 use io_impl.errors.IoErr;
+use io_impl.writer.read_byte_handle;
 use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator}
-use std.os.unix;
 use string_impl.string.{String, Utf8Err}
+use sys;
 
 {-
     Synchronous byte source Reader protocol, non-owning Stdin descriptor
@@ -119,13 +120,13 @@ pub trait Reader {
 }
 
 pub struct Stdin {
-    descriptor: i32,
+    handle: i64,
 }
 
 derive Clone, Copy for Stdin;
 
 pub fn stdin() -> Stdin {
-    Stdin { descriptor: unix.stdin }
+    Stdin { handle: sys.stdin_handle() }
 }
 
 impl Reader for Stdin {
@@ -135,23 +136,11 @@ impl Reader for Stdin {
         if len == 0 {
             return 0;
         }
-        let len_u64 = builtin.compiler.try_usize_to_u64(len) match {
-            v? => v,
-            null => return error IoErr.Os(22),
-        }
-        let n = unix.read_raw(self.descriptor.*, dst, len_u64)!;
-        let n_usize = builtin.compiler.try_u64_to_usize(n) match {
-            v? => v,
-            null => return error IoErr.Os(5),
-        }
-        if n_usize > len {
-            return error IoErr.Os(5);
-        }
-        n_usize
+        sys.read_raw(self.handle.*, dst, len)
     }
 
     fn read_byte(*self) -> !IoErr ?u8 {
-        unix.read_byte(self.descriptor.*)
+        read_byte_handle(self.handle.*)
     }
 }
 

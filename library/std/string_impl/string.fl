@@ -4,29 +4,7 @@ use builtin.fmt.options.{compute_pad_counts, parse_text_options, write_char_repe
 use collections_impl.vec.Vec;
 use mem_impl.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 
-{-
-    Byte offset at which UTF-8 validation first failed. All preceding bytes in
-    [0, valid_up_to()) form valid UTF-8.
--}
-pub struct Utf8Err {
-    valid_up_to_offset: usize,
-}
-
-derive Clone, Copy, Eq for Utf8Err;
-
-impl Utf8Err {
-    pub pure fn valid_up_to(self) -> usize {
-        self.valid_up_to_offset
-    }
-}
-
-impl Debug for Utf8Err {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
-        output.write_str("Utf8Err { valid_up_to: ")!;
-        self.valid_up_to_offset.as(Display).fmt(output)!;
-        output.write_str(" }")
-    }
-}
+pub use builtin.text.Utf8Err;
 
 fn is_cont(byte: u8) -> bool {
     byte >= 128 and byte <= 191
@@ -361,7 +339,7 @@ where
     pub fn from_utf8(bytes: Vec<u8, .A = A, .allocator = a>) -> !Utf8Err Self {
         var owned = bytes;
         validate_utf8(owned.ref) match {
-            offset? => return error Utf8Err { valid_up_to_offset: offset },
+            offset? => return error Utf8Err.InvalidByte { valid_up_to: offset, error_len: 1u8 },
             null => {},
         }
         String<.A = A, .allocator = a> { bytes: owned }

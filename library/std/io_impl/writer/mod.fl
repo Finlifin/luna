@@ -1,78 +1,77 @@
 use builtin.fmt.ByteWriter;
+use builtin.text.str_data_addr;
 use collections_impl.vec.Vec;
 use io_impl.errors.IoErr;
 use mem_impl.allocator.{AllocErr, Allocator}
-use std.os.unix;
 use string_impl.string.String;
+use sys;
+
+pub unsafe fn write_all_raw_handle(handle: i64, addr: usize, count: usize) -> !IoErr void {
+    var written: usize = 0;
+    while written < count {
+        let remaining = count - written;
+        let ptr = builtin.mem.checked_add_usize(addr, written) match {
+            p? => p,
+            null => return error IoErr.Os(22),
+        };
+        let n = sys.write_raw(handle, ptr, remaining)!;
+        if n == 0 {
+            return error IoErr.WriteZero;
+        }
+        if n > remaining {
+            return error IoErr.Os(5);
+        }
+        written = written + n;
+    }
+}
+
+pub fn write_all_str_handle(handle: i64, text: str) -> !IoErr void {
+    let len = builtin.compiler.str_byte_length(text).as(usize);
+    if len == 0usize {
+        return;
+    }
+    unsafe { write_all_raw_handle(handle, str_data_addr(text), len) }
+}
+
+pub fn write_byte_handle(handle: i64, byte: u8) -> !IoErr void {
+    var b: u8 = byte;
+    let addr = unsafe { builtin.mem.ptr_addr<u8>(b.ref) };
+    unsafe { write_all_raw_handle(handle, addr, 1usize) }
+}
+
+pub fn read_byte_handle(handle: i64) -> !IoErr ?u8 {
+    var b: u8 = 0u8;
+    let addr = unsafe { builtin.mem.ptr_addr<u8>(b.ref) };
+    let n = unsafe { sys.read_raw(handle, addr, 1usize) }!;
+    if n == 0usize {
+        return null;
+    }
+    b
+}
 
 {- A complete text write retries short transfers and EINTR. A zero transfer
    fails rather than spinning. Errors may follow an already written prefix. -}
 pub fn write_all(fd: i32) -> !IoErr void where text: str {
-    let length: u64 = builtin.compiler.str_byte_length(text);
-    var offset: u64 = 0;
-    while offset < length {
-        let count = unix.write<text>(fd, offset)!;
-        if count == 0 {
-            return error IoErr.WriteZero;
-        }
-        assumes count <= length - offset;
-        offset = offset + count;
-    }
+    write_all_str_handle(fd.as(i64), text)
 }
 
 pub fn write_all_str(fd: i32, text: str) -> !IoErr void {
-    let length: u64 = builtin.compiler.str_byte_length(text);
-    var offset: u64 = 0;
-    while offset < length {
-        let count = unix.write_str(fd, text, offset)!;
-        if count == 0 {
-            return error IoErr.WriteZero;
-        }
-        assumes count <= length - offset;
-        offset = offset + count;
-    }
+    write_all_str_handle(fd.as(i64), text)
 }
 
 pub unsafe fn write_all_raw(fd: i32, addr: usize, count: usize) -> !IoErr void {
-    var written: usize = 0;
-    while written < count {
-        let remaining_usize = count - written;
-        let remaining = builtin.compiler.try_usize_to_u64(remaining_usize) match {
-            v? => v,
-            null => return error IoErr.Os(22),
-        }
-        let ptr = builtin.mem.checked_add_usize(addr, written) match {
-            p? => p,
-            null => return error IoErr.Os(22),
-        }
-        let n = unix.write_raw(fd, ptr, remaining)!;
-        if n == 0 {
-            return error IoErr.WriteZero;
-        }
-        let n_usize = builtin.compiler.try_u64_to_usize(n) match {
-            v? => v,
-            null => return error IoErr.Os(5),
-        }
-        let next_written = builtin.mem.checked_add_usize(written, n_usize) match {
-            v? => v,
-            null => return error IoErr.Os(5),
-        }
-        if next_written > count {
-            return error IoErr.Os(5);
-        }
-        written = next_written;
-    }
+    write_all_raw_handle(fd.as(i64), addr, count)
 }
 
 pub struct Writer {
-    descriptor: i32,
+    handle: i64,
 }
 
 derive Clone, Copy for Writer;
 
 impl Writer {
     pub fn write_all(self) -> !IoErr void where text: str {
-        io_impl.writer.write_all<text>(self.descriptor)
+        write_all_str_handle(self.handle, text)
     }
 
     pub fn write_bytes(
@@ -88,7 +87,7 @@ impl Writer {
         if len == 0 {
             return;
         }
-        unsafe { write_all_raw(self.descriptor, bytes.as_addr(), len) }
+        unsafe { write_all_raw_handle(self.handle, bytes.as_addr(), len) }
     }
 
     pub fn write_string(
@@ -105,7 +104,7 @@ impl Writer {
             return;
         }
         unsafe {
-            write_all_raw(self.descriptor, text.as_bytes_addr(), len)
+            write_all_raw_handle(self.handle, text.as_bytes_addr(), len)
         }
     }
 }
@@ -114,24 +113,24 @@ impl ByteWriter for Writer {
     assoc Err: Type = io_impl.errors.IoErr;
 
     fn write_byte(*self, byte: u8) -> !IoErr void {
-        unix.write_byte(self.descriptor.*, byte)
+        write_byte_handle(self.handle.*, byte)
     }
 
     unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !IoErr void {
-        write_all_raw(self.descriptor.*, src, len)
+        write_all_raw_handle(self.handle.*, src, len)
     }
 
     fn write_str(*self, text: str) -> !IoErr void {
-        write_all_str(self.descriptor.*, text)
+        write_all_str_handle(self.handle.*, text)
     }
 }
 
 pub fn stdout() -> Writer {
-    Writer { descriptor: unix.stdout }
+    Writer { handle: sys.stdout_handle() }
 }
 
 pub fn stderr() -> Writer {
-    Writer { descriptor: unix.stderr }
+    Writer { handle: sys.stderr_handle() }
 }
 
 {-
@@ -189,23 +188,11 @@ impl Write for Writer {
         if len == 0 {
             return 0;
         }
-        let len_u64 = builtin.compiler.try_usize_to_u64(len) match {
-            v? => v,
-            null => return error IoErr.Os(22),
-        }
-        let n = unix.write_raw(self.descriptor.*, src, len_u64)!;
-        let n_usize = builtin.compiler.try_u64_to_usize(n) match {
-            v? => v,
-            null => return error IoErr.Os(5),
-        }
-        if n_usize > len {
-            return error IoErr.Os(5);
-        }
-        n_usize
+        sys.write_raw(self.handle.*, src, len)
     }
 
     unsafe fn write_all_raw(*self, src: usize, len: usize) -> !IoErr void {
-        io_impl.writer.write_all_raw(self.descriptor.*, src, len)
+        write_all_raw_handle(self.handle.*, src, len)
     }
 }
 

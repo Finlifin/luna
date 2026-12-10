@@ -1,0 +1,100 @@
+{-
+    Unsupported target fallback PAL (`std.sys.unsupported`).
+-}
+use io_impl.errors.IoErr;
+use mem_impl.allocator.AllocErr;
+
+pub const OS_PAGE_SIZE: usize = 4096;
+
+pub fn stdin_handle() -> i64 { -1 }
+pub fn stdout_handle() -> i64 { -1 }
+pub fn stderr_handle() -> i64 { -1 }
+
+pub unsafe fn write_raw(_handle: i64, _addr: usize, _count: usize) -> !IoErr usize {
+    error IoErr.Os(38)
+}
+
+pub unsafe fn read_raw(_handle: i64, _addr: usize, _count: usize) -> !IoErr usize {
+    error IoErr.Os(38)
+}
+
+pub fn open_file(
+    _path: str,
+    _read: bool,
+    _write: bool,
+    _create: bool,
+    _truncate: bool,
+    _append: bool,
+) -> !IoErr i64 {
+    error IoErr.Os(38)
+}
+
+pub fn close_handle(_handle: i64) -> !IoErr void {
+    error IoErr.Os(38)
+}
+
+pub fn flush_handle(_handle: i64) -> !IoErr void {
+    error IoErr.Os(38)
+}
+
+pub fn seek_handle(_handle: i64, _offset: i64, _whence: i32) -> !IoErr u64 {
+    error IoErr.Os(38)
+}
+
+pub fn set_file_len(_handle: i64, _size: u64) -> !IoErr void {
+    error IoErr.Os(38)
+}
+
+pub fn unlink_file(_path: str) -> !IoErr void {
+    error IoErr.Os(38)
+}
+
+pub fn create_dir(_path: str) -> !IoErr void {
+    error IoErr.Os(38)
+}
+
+pub fn remove_dir(_path: str) -> !IoErr void {
+    error IoErr.Os(38)
+}
+
+pub fn rename_path(_from: str, _to: str) -> !IoErr void {
+    error IoErr.Os(38)
+}
+
+pub unsafe fn alloc_pages(_bytes: usize) -> !AllocErr usize {
+    error AllocErr.OutOfMemory
+}
+
+pub unsafe fn free_pages(_addr: usize, _bytes: usize) {}
+
+pub unsafe fn heap_alloc(_size: usize, _align: usize) -> usize {
+    0usize
+}
+
+pub unsafe fn heap_dealloc(_addr: usize, _size: usize, _align: usize) {}
+
+pub fn pid() -> u32 { 0u32 }
+
+pub fn exit(_code: i32) -> NoReturn {
+    builtin.control.runtime_abort()
+}
+
+pub fn yield_now() {}
+
+pub fn sleep_ns(_secs: u64, _nanos: u32) {}
+
+pub fn monotonic_now() -> Tuple<u64, u32> { (0u64, 0u32) }
+
+pub fn realtime_now() -> Tuple<u64, u32> { (0u64, 0u32) }
+
+pub unsafe fn getcwd(_buf_addr: usize, _cap: usize) -> !IoErr usize {
+    error IoErr.Os(38)
+}
+
+pub fn chdir(_path: str) -> !IoErr void {
+    error IoErr.Os(38)
+}
+
+pub unsafe fn getenv_into(_name: str, _buf_addr: usize, _cap: usize) -> ?usize {
+    null
+}
