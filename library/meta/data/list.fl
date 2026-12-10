@@ -1,4 +1,3 @@
-use bindings;
 use builtin.{Integer, Type, bool, void}
 
 use List;
@@ -6,6 +5,11 @@ use integer.div_trunc;
 use numeric.equality.ComptimeEq;
 use numeric.ordering.ComptimeOrd;
 use ops_impl.ComptimeIndex;
+
+const compiler_list_length: comptime fn(comptime T: Type, List<T>) -> Integer =
+    .list_length'builtin;
+const compiler_list_concat: comptime fn(comptime T: Type, List<T>, List<T>) -> List<T> =
+    .list_concat'builtin;
 
 {- Ordered element pair produced by `List.zip`, avoiding a circular dependency on `builtin.Tuple`. -}
 pub struct ListPair where A, B {
@@ -37,11 +41,11 @@ impl List<T> where T {
     }
 
     pub pure comptime fn length(self) -> Integer {
-        bindings.compiler_list_length(T, self)
+        compiler_list_length(T, self)
     }
 
     pub pure comptime fn is_empty(self) -> bool {
-        bindings.compiler_list_length(T, self) == 0
+        compiler_list_length(T, self) == 0
     }
 
     {-
@@ -65,7 +69,7 @@ impl List<T> where T {
     }
 
     pub pure comptime fn concat(self, right: List<T>) -> List<T> {
-        bindings.compiler_list_concat(T, self, right)
+        compiler_list_concat(T, self, right)
     }
 
     pub pure comptime fn reverse(self) -> List<T> {
@@ -115,7 +119,7 @@ impl List<T> where T {
       replacing the receiver; element and representation limits still apply.
     -}
     pub comptime fn append(self, value: T) {
-        self = bindings.compiler_list_concat(T, self, [value]);
+        self = compiler_list_concat(T, self, [value]);
     }
 
     {-
@@ -123,11 +127,11 @@ impl List<T> where T {
         argument evaluation finishes before replacement, including self-extension.
     -}
     pub comptime fn append_all(self, values: List<T>) {
-        self = bindings.compiler_list_concat(T, self, values);
+        self = compiler_list_concat(T, self, values);
     }
 
     pub comptime fn prepend(self, value: T) {
-        self = bindings.compiler_list_concat(T, [value], self);
+        self = compiler_list_concat(T, [value], self);
     }
 
     pub comptime fn insert(self, index: Integer, value: T) -> bool {

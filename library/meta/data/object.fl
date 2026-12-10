@@ -7,6 +7,23 @@ use structs_impl;
 
 pub use bindings.Object;
 
+const compiler_object_length: comptime fn(Object) -> Integer = .object_length'builtin;
+const compiler_object_key: comptime fn(Object, Integer) -> ?Symbol = .object_key'builtin;
+const CompilerObjectEntryType: comptime fn(Object, Integer) -> Type =
+    .object_entry_type'builtin;
+const compiler_object_value: comptime fn(comptime T: Type, Object, Integer) -> ?T =
+    .object_value'builtin;
+const compiler_object_get: comptime fn(comptime T: Type, Object, Symbol) -> ?T =
+    .object_get'builtin;
+const compiler_object_concat: comptime fn(Object, Object) -> Object = .object_concat'builtin;
+const compiler_object_append: comptime fn(comptime T: Type, Object, ?Symbol, T) -> Object =
+    .object_append'builtin;
+const compiler_object_replace: comptime fn(comptime T: Type, Object, Integer, T) -> Object =
+    .object_replace'builtin;
+const compiler_object_remove: comptime fn(Object, Integer) -> Object = .object_remove'builtin;
+const compiler_object_slice: comptime fn(Object, Integer, Integer) -> Object =
+    .object_slice'builtin;
+
 impl Object {
     pub pure comptime fn empty() -> Object {
         let out: Object = {}
@@ -159,27 +176,27 @@ impl Object {
         has no key. Typed reads return null only for a domain mismatch.
     -}
     pub pure comptime fn length(self) -> Integer {
-        bindings.compiler_object_length(self)
+        compiler_object_length(self)
     }
 
     pub pure comptime fn key(self, index: Integer) -> ?Symbol {
-        bindings.compiler_object_key(self, index)
+        compiler_object_key(self, index)
     }
 
     pub pure comptime fn key_at(self, index: Integer) -> ?Symbol {
-        bindings.compiler_object_key(self, index)
+        compiler_object_key(self, index)
     }
 
     pub pure comptime fn EntryType(self, index: Integer) -> Type {
-        bindings.CompilerObjectEntryType(self, index)
+        CompilerObjectEntryType(self, index)
     }
 
     pub pure comptime fn value(self, index: Integer) -> ?T where T {
-        bindings.compiler_object_value(T, self, index)
+        compiler_object_value(T, self, index)
     }
 
     pub pure comptime fn value_at(self, index: Integer) -> ?T where T {
-        bindings.compiler_object_value(T, self, index)
+        compiler_object_value(T, self, index)
     }
 
     {-
@@ -187,7 +204,7 @@ impl Object {
         returns null; a mismatched last entry never reveals an earlier duplicate.
     -}
     pub pure comptime fn get(self, key: Symbol, comptime T: Type) -> ?T {
-        bindings.compiler_object_get(T, self, key)
+        compiler_object_get(T, self, key)
     }
 
     {-
@@ -196,15 +213,15 @@ impl Object {
         key and position while recording the new value's domain.
     -}
     pub pure comptime fn concat(self, right: Object) -> Object {
-        bindings.compiler_object_concat(self, right)
+        compiler_object_concat(self, right)
     }
 
     pub pure comptime fn append(self, value: T, .key: ?Symbol = null) -> Object where T {
-        bindings.compiler_object_append(T, self, key, value)
+        compiler_object_append(T, self, key, value)
     }
 
     pub pure comptime fn replace(self, index: Integer, value: T) -> Object where T {
-        bindings.compiler_object_replace(T, self, index, value)
+        compiler_object_replace(T, self, index, value)
     }
 
     {-
@@ -212,22 +229,22 @@ impl Object {
         replacement is prepared before writeback; saved Objects stay unchanged.
     -}
     pub comptime fn set(self, index: Integer, value: T) where T {
-        self = bindings.compiler_object_replace(T, self, index, value);
+        self = compiler_object_replace(T, self, index, value);
     }
 
     pub comptime fn push(self, value: T, .key: ?Symbol = null) where T {
-        self = bindings.compiler_object_append(T, self, key, value);
+        self = compiler_object_append(T, self, key, value);
     }
 
     pub comptime fn extend_with(self, other: Object) {
-        self = bindings.compiler_object_concat(self, other);
+        self = compiler_object_concat(self, other);
     }
 
     pub comptime fn set_at(self, index: Integer, value: T) -> bool where T {
         if index < 0 or index >= self.length() {
             return false;
         }
-        self = bindings.compiler_object_replace(T, self, index, value);
+        self = compiler_object_replace(T, self, index, value);
         true
     }
 
@@ -235,7 +252,7 @@ impl Object {
         if index < 0 or index >= self.length() {
             return false;
         }
-        self = bindings.compiler_object_remove(self, index);
+        self = compiler_object_remove(self, index);
         true
     }
 
@@ -245,7 +262,7 @@ impl Object {
     }
 
     pub pure comptime fn remove(self, index: Integer) -> Object {
-        bindings.compiler_object_remove(self, index)
+        compiler_object_remove(self, index)
     }
 
     {-
@@ -254,7 +271,7 @@ impl Object {
         Negative, reversed or out-of-range bounds fail the invocation.
     -}
     pub pure comptime fn slice(self, start: Integer, end: Integer) -> Object {
-        bindings.compiler_object_slice(self, start, end)
+        compiler_object_slice(self, start, end)
     }
 
     {-
