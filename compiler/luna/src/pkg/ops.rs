@@ -1904,6 +1904,7 @@ impl WorkspaceRequest {
             filter,
             list_only,
             include_dev_dependencies: true,
+            ..FcuBuildOptions::default()
         };
         test_path_fcu(&entry, &sysroot, &cache_dir, &test_out_dir, fcu_opts)
     }

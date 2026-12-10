@@ -97,24 +97,21 @@ fn malformed_strategy_headers_and_bodies_are_rejected() {
 }
 
 #[test]
-fn default_is_an_ordinary_identifier_across_declarations_and_imports() {
+fn default_is_reserved_as_binding_and_allowed_as_qualified_member() {
     let (ast, root) = declaration("attrs.derivation.default").unwrap();
     assert_eq!(ast.get_node_kind(root), Some(NodeKind::ExprStatement));
     assert_eq!(
         ast.get_node_kind(ast.get_children(root)[0]),
         Some(NodeKind::Projection)
     );
+    // Reserved keyword `default` is forbidden as an ordinary local binding or import alias
+    // per docs/basics/lexical.md:37-42.
     for text in [
-        "fn default() {}",
-        "derive fn default for Hash {}",
-        "default",
-        "use default",
         "use attrs.derivation.default as default",
         "use attrs.derivation.{default as default}",
-        "const default = true;",
         "let default = true;",
     ] {
-        declaration(text).unwrap_or_else(|error| panic!("{text}: {error}"));
+        assert!(declaration(text).is_err(), "expected rejection for: {text}");
     }
 }
 

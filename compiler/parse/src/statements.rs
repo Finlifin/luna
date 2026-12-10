@@ -1402,7 +1402,20 @@ impl Parser<'_> {
         let Some(name) = self.ast.source_content(id_node, self.source_map) else {
             return Ok(());
         };
-        if name == "Itself" {
+        if matches!(
+            name.as_str(),
+            "Itself"
+                | "Fn"
+                | "axiom"
+                | "default"
+                | "extend"
+                | "ghost"
+                | "lemma"
+                | "move"
+                | "opaque"
+                | "opens"
+                | "static"
+        ) {
             let span = self
                 .ast
                 .get_span(id_node)

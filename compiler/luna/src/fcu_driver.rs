@@ -119,6 +119,8 @@ pub struct FcuBuildOptions {
     pub filter: Option<String>,
     pub list_only: bool,
     pub include_dev_dependencies: bool,
+    pub copy_protocol: Option<String>,
+    pub drop_protocol: Option<String>,
 }
 
 impl Default for FcuBuildOptions {
@@ -133,6 +135,8 @@ impl Default for FcuBuildOptions {
             filter: None,
             list_only: false,
             include_dev_dependencies: false,
+            copy_protocol: None,
+            drop_protocol: None,
         }
     }
 }
@@ -383,7 +387,7 @@ pub fn invoke_comptime_entry_fcu(
     jobs: usize,
     entry_name: &str,
 ) -> Result<String, String> {
-    let sess = prepare_fcu_session(entry, sysroot, cache_dir, jobs, true, false)?;
+    let sess = prepare_fcu_session(entry, sysroot, cache_dir, jobs, true, false, None)?;
     if sess.error_count > 0 {
         emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
         release_all_remaining_bodies(&sess.fcu);
@@ -492,7 +496,7 @@ pub fn check_path_fcu(
     jobs: usize,
 ) -> Result<FcuCheckReport, String> {
     let t_total = Instant::now();
-    let sess = prepare_fcu_session(entry, sysroot, cache_dir, jobs, false, false)?;
+    let sess = prepare_fcu_session(entry, sysroot, cache_dir, jobs, false, false, None)?;
 
     // Capture streaming BodyIr telemetry before releasing remaining transparent bodies.
     let live_bodies_after_verify = sess.fcu.body_store.live_count();
@@ -569,6 +573,7 @@ fn prepare_fcu_session(
     jobs: usize,
     include_bodies: bool,
     include_dev_dependencies: bool,
+    protocol_overrides: Option<(&str, &str)>,
 ) -> Result<PreparedFcuSession, String> {
     match prepare_fcu_session_once(
         entry,
@@ -577,6 +582,7 @@ fn prepare_fcu_session(
         jobs,
         include_bodies,
         include_dev_dependencies,
+        protocol_overrides,
         false,
     ) {
         Ok(sess) => Ok(sess),
@@ -590,6 +596,7 @@ fn prepare_fcu_session(
                 jobs,
                 include_bodies,
                 include_dev_dependencies,
+                protocol_overrides,
                 true,
             )
             .map_err(|e| match e {
@@ -603,6 +610,7 @@ fn prepare_fcu_session(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_fcu_session_once(
     entry: &Path,
     sysroot: &Path,
@@ -610,6 +618,7 @@ fn prepare_fcu_session_once(
     jobs: usize,
     include_bodies: bool,
     include_dev_dependencies: bool,
+    protocol_overrides: Option<(&str, &str)>,
     verify_all_flimg_chunks: bool,
 ) -> Result<PreparedFcuSession, SessionPrepError> {
     let effective_jobs = jobs.clamp(1, fcu::MAX_THREADS);
@@ -1218,6 +1227,45 @@ fn prepare_fcu_session_once(
         }
     }
 
+    // Apply explicit CLI `--copy-protocol` / `--drop-protocol` trait bindings after upstream
+    // sysroot packages have verified against `builtin.Copy` / `builtin.Drop`, right before
+    // verifying and lowering the primary package.
+    if let Some((copy_sel, drop_sel)) = protocol_overrides {
+        let primary_fcu = pkg_idx_to_fcu_id[primary_idx];
+        let resolve_trait_selector = |sel: &str| -> Option<DeclId> {
+            let stripped_input = sel.strip_prefix("input.");
+            let last_seg = sel.rsplit('.').next().unwrap_or(sel);
+            for (&(pkg_id, ref name), &decl_id) in &ingest_report.name_to_decl {
+                if fcu
+                    .decls
+                    .meta(decl_id)
+                    .is_none_or(|m| m.kind != fcu::DeclKind::Trait)
+                {
+                    continue;
+                }
+                if let Some(target_in_primary) = stripped_input
+                    && Some(pkg_id) == primary_fcu
+                    && name == target_in_primary
+                {
+                    return Some(decl_id);
+                }
+                if fcu.cold_meta.decl_path(decl_id).is_some_and(|p| p == sel) {
+                    return Some(decl_id);
+                }
+                if Some(pkg_id) == primary_fcu && name == last_seg {
+                    return Some(decl_id);
+                }
+            }
+            None
+        };
+        if let Some(d) = resolve_trait_selector(copy_sel) {
+            fcu.protocols.copy_trait = Some(d);
+        }
+        if let Some(d) = resolve_trait_selector(drop_sel) {
+            fcu.protocols.drop_trait = Some(d);
+        }
+    }
+
     // 6b. Elaborate & verify the primary package!
     let primary_fcu_id = pkg_idx_to_fcu_id[primary_idx]
         .ok_or_else(|| "primary package missing from FCU".to_string())?;
@@ -1283,6 +1331,10 @@ pub fn build_path_fcu(
 ) -> Result<FcuBuildReport, String> {
     let t_total = Instant::now();
     let t_fe = Instant::now();
+    let protos = options
+        .copy_protocol
+        .as_deref()
+        .zip(options.drop_protocol.as_deref());
     let sess = prepare_fcu_session(
         entry,
         sysroot,
@@ -1290,6 +1342,7 @@ pub fn build_path_fcu(
         options.jobs,
         true,
         options.include_dev_dependencies,
+        protos,
     )?;
     let frontend_ms = elapsed_ms(t_fe);
 
@@ -1470,6 +1523,10 @@ pub fn emit_artifact_path_fcu(
     options: FcuBuildOptions,
     kind: crate::host::fcu_codegen::SingleModuleArtifact,
 ) -> Result<Vec<u8>, String> {
+    let protos = options
+        .copy_protocol
+        .as_deref()
+        .zip(options.drop_protocol.as_deref());
     let sess = prepare_fcu_session(
         entry,
         sysroot,
@@ -1477,6 +1534,7 @@ pub fn emit_artifact_path_fcu(
         options.jobs,
         true,
         options.include_dev_dependencies,
+        protos,
     )?;
     if sess.error_count > 0 {
         emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
@@ -1503,7 +1561,7 @@ pub fn dump_iir_path_fcu(
     cache_dir: &Path,
     jobs: usize,
 ) -> Result<String, String> {
-    let sess = prepare_fcu_session(entry, sysroot, cache_dir, jobs, true, false)?;
+    let sess = prepare_fcu_session(entry, sysroot, cache_dir, jobs, true, false, None)?;
     if sess.error_count > 0 {
         emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
         return Err(sess.diagnostics.join(""));
@@ -1527,7 +1585,11 @@ pub fn test_path_fcu(
 ) -> Result<FcuTestReport, String> {
     let t_total = Instant::now();
     let t_fe = Instant::now();
-    let sess = prepare_fcu_session(entry, sysroot, cache_dir, options.jobs, true, true)?;
+    let protos = options
+        .copy_protocol
+        .as_deref()
+        .zip(options.drop_protocol.as_deref());
+    let sess = prepare_fcu_session(entry, sysroot, cache_dir, options.jobs, true, true, protos)?;
     let frontend_ms = elapsed_ms(t_fe);
 
     if sess.error_count > 0 {

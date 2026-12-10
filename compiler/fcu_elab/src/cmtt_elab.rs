@@ -205,9 +205,11 @@ pub fn elaborate_code_quote(
     // Swap `elab.body`, `elab.locals`, and `elab.expr_code_handles` temporarily with the
     // synchronized fragment builder & table!
     let prev_modal = elab.modal;
+    let prev_in_comptime_block = elab.in_comptime_block;
     let mut frag_expr_handles = rustc_hash::FxHashMap::default();
     elab.modal.remove(crate::undo::UnitModalFlags::IN_COMPTIME);
     elab.modal.insert(crate::undo::UnitModalFlags::IN_QUOTE);
+    elab.in_comptime_block = false;
     std::mem::swap(&mut elab.body, &mut frag_builder);
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
@@ -215,6 +217,7 @@ pub fn elaborate_code_quote(
     std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.body, &mut frag_builder);
+    elab.in_comptime_block = prev_in_comptime_block;
     elab.modal = prev_modal;
 
     let (frag_root, raw_result_ty) = quoted_res?;
@@ -622,9 +625,11 @@ pub fn elaborate_code_pattern_quote(
     let mirror_count = frag_locals.slots.len();
 
     let prev_modal = elab.modal;
+    let prev_in_comptime_block = elab.in_comptime_block;
     let mut frag_expr_handles = rustc_hash::FxHashMap::default();
     elab.modal.remove(crate::undo::UnitModalFlags::IN_COMPTIME);
     elab.modal.insert(crate::undo::UnitModalFlags::IN_QUOTE);
+    elab.in_comptime_block = false;
     std::mem::swap(&mut elab.body, &mut frag_builder);
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
@@ -633,6 +638,7 @@ pub fn elaborate_code_pattern_quote(
     std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.body, &mut frag_builder);
+    elab.in_comptime_block = prev_in_comptime_block;
     elab.modal = prev_modal;
 
     let elab_pat = pat_res?;
@@ -645,6 +651,9 @@ pub fn elaborate_code_pattern_quote(
             continue;
         }
         if let Some(raw_sym) = slot.name.get() {
+            if frag_locals.lookup_name(raw_sym) != Some(LocalIdx(idx as u32)) {
+                continue;
+            }
             let raw_name = elab.pool().sym_str(raw_sym).to_string();
             // Apply explicit pattern-quote output port renames (`'[out = inner]<inner>`).
             let exported_sym = subs

@@ -107,15 +107,17 @@ fn main() -> ExitCode {
             entry,
             output_kind,
             optimization,
+            protocols,
             ..
-        } => run_fcu_build(&options, &entry, output_kind, optimization),
+        } => run_fcu_build(&options, &entry, output_kind, optimization, protocols),
         Command::Test {
             options,
             optimization,
             list_only,
             filter,
+            protocols,
             ..
-        } => run_fcu_test(&options, optimization, list_only, filter),
+        } => run_fcu_test(&options, optimization, list_only, filter, protocols),
         Command::Compile(options) => match options.emit {
             Emit::Ast => dump_ast_or_hir(&options.input, true)
                 .and_then(|dump| write_text_output(&options, &dump)),
@@ -201,12 +203,16 @@ fn run_fcu_build(
     entry: &str,
     output_kind: HostOutput,
     optimization: Option<luna::host::OptimizationLevel>,
+    protocols: Option<(String, String)>,
 ) -> Result<(), String> {
     let sysroot = resolve_bare_sysroot(options)?;
     let cache_dir = options.incremental.effective_cache_dir();
     let jobs = options.incremental.effective_jobs();
     let opt_level = fcu_opt_level(optimization);
     let explicit_entry = (entry != "main").then(|| entry.to_string());
+    let (copy_protocol, drop_protocol) = protocols
+        .map(|(c, d)| (Some(c), Some(d)))
+        .unwrap_or((None, None));
 
     if matches!(output_kind, HostOutput::Llvm | HostOutput::Assembly) {
         let fcu_opts = FcuBuildOptions {
@@ -216,6 +222,8 @@ fn run_fcu_build(
             verify_modules: true,
             target_cpu: options.build_targets.target_cpu.clone(),
             entry_fn: explicit_entry,
+            copy_protocol,
+            drop_protocol,
             ..FcuBuildOptions::default()
         };
         let kind = if output_kind == HostOutput::Assembly {
@@ -263,6 +271,8 @@ fn run_fcu_build(
             verify_modules: true,
             target_cpu: options.build_targets.target_cpu.clone(),
             entry_fn: explicit_entry,
+            copy_protocol,
+            drop_protocol,
             ..FcuBuildOptions::default()
         };
         let kind = if output_kind == HostOutput::Bitcode {
@@ -290,6 +300,8 @@ fn run_fcu_build(
         verify_modules: true,
         target_cpu: options.build_targets.target_cpu.clone(),
         entry_fn: Some(entry.to_string()),
+        copy_protocol,
+        drop_protocol,
         ..FcuBuildOptions::default()
     };
     build_path_fcu(&options.input, &sysroot, &cache_dir, &out_path, fcu_opts)?;
@@ -301,10 +313,14 @@ fn run_fcu_test(
     optimization: Option<luna::host::OptimizationLevel>,
     list_only: bool,
     filter: Option<String>,
+    protocols: Option<(String, String)>,
 ) -> Result<(), String> {
     let sysroot = resolve_bare_sysroot(options)?;
     let cache_dir = options.incremental.effective_cache_dir();
     let jobs = options.incremental.effective_jobs();
+    let (copy_protocol, drop_protocol) = protocols
+        .map(|(c, d)| (Some(c), Some(d)))
+        .unwrap_or((None, None));
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
     let out_dir = std::env::temp_dir().join(format!(
         "luna-test-{}-{}",
@@ -322,6 +338,8 @@ fn run_fcu_test(
         filter,
         list_only,
         include_dev_dependencies: true,
+        copy_protocol,
+        drop_protocol,
     };
     let report = test_path_fcu(&options.input, &sysroot, &cache_dir, &out_dir, fcu_opts);
     let _ = std::fs::remove_dir_all(&out_dir);

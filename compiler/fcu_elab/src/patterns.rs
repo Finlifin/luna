@@ -115,7 +115,10 @@ pub fn elaborate_pattern(
         }
         OwnedPatternKind::ErrorOk(inner_id) => {
             let ok_ty = match elab.pool().view(scrutinee_ty.core) {
-                TermData::ErrorResult { result, .. } => TypeRef::new(result, scrutinee_ty.env),
+                TermData::ErrorResult { result, .. }
+                | TermData::DeferredErrorResult { result, .. } => {
+                    TypeRef::new(result, scrutinee_ty.env)
+                }
                 _ => scrutinee_ty,
             };
             let inner = elaborate_pattern(exec, elab, file, *inner_id, ok_ty, mutable)?;

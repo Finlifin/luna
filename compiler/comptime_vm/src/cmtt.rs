@@ -248,6 +248,9 @@ pub fn splice_pattern_fragment(
     splice_site: SourceRange,
 ) -> VmResult<(PatId, Vec<(LocalIdx, LocalIdx)>)> {
     let mut local_map: Vec<(LocalIdx, LocalIdx)> = Vec::with_capacity(fragment.outputs.len());
+    let mut guard_ports: Vec<body_ir::FragmentPortEntry> =
+        Vec::with_capacity(fragment.outputs.len());
+    let mut guard_pairs: Vec<(SymId, LocalIdx)> = Vec::with_capacity(fragment.outputs.len());
     for out in fragment.outputs.iter() {
         let new_local = target.push_local(body_ir::LocalMeta::new(
             out.ty,
@@ -256,6 +259,50 @@ pub fn splice_pattern_fragment(
             0,
         ));
         local_map.push((out.local, new_local));
+        guard_ports.push(body_ir::FragmentPortEntry {
+            name: out.name,
+            fragment_local: out.local,
+            default_caller_local: LocalIdx::NONE,
+        });
+        guard_pairs.push((out.name, new_local));
+    }
+
+    // Also allocate and map any internal pattern-bound locals not exported as output ports
+    // (for example bindings inside negated pattern guards like `not .some(value if cond)`).
+    let pat_count_scan = fragment.patterns.len();
+    for i in 0..pat_count_scan {
+        let pid = PatId(i as u32);
+        let bound_opt = match fragment.patterns.view(pid) {
+            PatView::Binding { local, .. } | PatView::Observe { local, .. } => Some(local),
+            _ => None,
+        };
+        if let Some(old_loc) = bound_opt
+            && !local_map.iter().any(|&(from, _)| from == old_loc)
+        {
+            let (ty, name) = fragment
+                .guard_ir
+                .as_ref()
+                .and_then(|gir| gir.locals.get(old_loc.index()))
+                .map(|m| (m.ty, m.name))
+                .unwrap_or((
+                    semantic_pool::TypeRef::from_closed(TermId::ANY_TYPE),
+                    semantic_pool::OptSymId::NONE,
+                ));
+            let new_local = target.push_local(body_ir::LocalMeta::new(
+                ty,
+                name,
+                body_ir::LocalFlags::empty(),
+                0,
+            ));
+            local_map.push((old_loc, new_local));
+            let port_sym = name.get().unwrap_or(SymId(0xF000_0000 | old_loc.0));
+            guard_ports.push(body_ir::FragmentPortEntry {
+                name: port_sym,
+                fragment_local: old_loc,
+                default_caller_local: LocalIdx::NONE,
+            });
+            guard_pairs.push((port_sym, new_local));
+        }
     }
 
     let map_local = |old: LocalIdx| -> LocalIdx {
@@ -267,24 +314,9 @@ pub fn splice_pattern_fragment(
     };
 
     // If the pattern fragment carries guard expressions, splice its guard_ir nodes first,
-    // mapping every pattern-output local (`out.local`) onto its rebased `new_local` in `target`!
+    // mapping every pattern-bound local onto its rebased `new_local` in `target`!
     let guard_expr_base = if let Some(guard_ir) = &fragment.guard_ir {
         let base = target.expr_count() as u32;
-        let guard_ports: Vec<body_ir::FragmentPortEntry> = fragment
-            .outputs
-            .iter()
-            .map(|out| body_ir::FragmentPortEntry {
-                name: out.name,
-                fragment_local: out.local,
-                default_caller_local: LocalIdx::NONE,
-            })
-            .collect();
-        let guard_pairs: Vec<(SymId, LocalIdx)> = fragment
-            .outputs
-            .iter()
-            .zip(local_map.iter())
-            .map(|(out, &(_, new_loc))| (out.name, new_loc))
-            .collect();
         let guard_frag = BodyFragment {
             ir: guard_ir.clone(),
             context: Box::new([]),

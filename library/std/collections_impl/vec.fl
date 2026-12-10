@@ -1,6 +1,6 @@
 use builtin.fmt.{ByteWriter, Debug}
 use collections_impl.slice.{Slice, SliceBounds};
-use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock, ReallocErr}
+use mem_impl.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, ReallocErr, deliver_alloc}
 use mem_impl.layout.Layout;
 
 {-
@@ -177,7 +177,7 @@ where
         }
     }
 
-    pub fn with_capacity(capacity: usize) -> !AllocErr Self {
+    pub fn with_capacity_raw(capacity: usize) -> !AllocErr Self {
         if capacity == 0 {
             return Vec<T, .A = A, .allocator = alloc>.new();
         }
@@ -198,6 +198,10 @@ where
             raw_len: 0,
             raw_cap: capacity,
         }
+    }
+
+    pub fn with_capacity(capacity: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Vec<T, .A = A, .allocator = alloc>.with_capacity_raw(capacity))
     }
 
     pub fn len(*self) -> usize {
@@ -373,7 +377,7 @@ where
         self.raw_cap.* = len;
     }
 
-    pub fn push(*self, value: T) -> !AllocErr void
+    pub fn push_raw(*self, value: T) -> !AllocErr void
     where
         outcomes
             case:within_cap self.length() < self.cap() =>
@@ -412,6 +416,22 @@ where
             }
             self.raw_len.* = builtin.math.wrapping_add<usize>(len, 1);
         }
+    }
+
+    pub fn push(*self, value: T) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            case:within_cap self.length() < self.cap() =>
+                modify(self) and write(self.at_view(self.length())),
+            case:need_realloc else =>
+                modify(self, A.as(Allocator).alloc_state_view(alloc))
+                    and read(.heap)
+                    and write(.heap)
+                    and kill(self.buffer())
+                    and kill(.heap)
+                    and system(),
+    {
+        deliver_alloc<alloc>(self.push_raw(value))
     }
 
     pub fn pop(*self) -> ?T {
@@ -1044,7 +1064,7 @@ where
     assoc Err: Type = AllocErr;
 
     fn write_byte(*self, byte: u8) -> !AllocErr void {
-        self.push(byte)
+        self.push_raw(byte)
     }
 
     unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !AllocErr void {

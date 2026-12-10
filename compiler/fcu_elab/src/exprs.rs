@@ -7269,9 +7269,7 @@ fn resolve_error_arm_type(
     pat_id: crate::hir_repr::OwnedPatId,
     scrut_errors: &[TermId],
 ) -> Option<TermId> {
-    if scrut_errors.len() == 1 {
-        return Some(scrut_errors[0]);
-    }
+    let fallback_single = || (scrut_errors.len() == 1).then(|| scrut_errors[0]);
     match &file.pat(pat_id).kind {
         OwnedPatternKind::ErrorErr(inner)
         | OwnedPatternKind::Binding {
@@ -7283,7 +7281,11 @@ fn resolve_error_arm_type(
         OwnedPatternKind::Typed(_, ty_expr) => {
             let scope = current_type_scope(elab);
             let t = eval_type_expr(exec, elab.pt, file, *ty_expr, &scope).ok()?;
-            if t != TermId::ANY_TYPE { Some(t) } else { None }
+            if t != TermId::ANY_TYPE {
+                Some(t)
+            } else {
+                fallback_single()
+            }
         }
         OwnedPatternKind::AppTuple(head, _)
         | OwnedPatternKind::AppStruct(head, _)
@@ -7294,9 +7296,6 @@ fn resolve_error_arm_type(
             // Check exact parameterized nominal error head first (e.g. `TaggedErr<u8>.Failed(_)`
             // must select `TaggedErr<u8>`, NOT conflate with `TaggedErr<u64>`!).
             if let Some(exact_ty) = eval_hir_pat_error_head_type(exec, elab, file, *base) {
-                if scrut_errors.contains(&exact_ty) {
-                    return Some(exact_ty);
-                }
                 return Some(exact_ty);
             }
             // Check base type name first (e.g. `AllocErr.OutOfMemory` -> `AllocErr`).
@@ -7326,6 +7325,27 @@ fn resolve_error_arm_type(
                         }
                     }
                 }
+                let sym = elab.intern_sym(bn);
+                let (m_id, p_id) = elab
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(elab.body.header.decl)
+                    .map(|m| (m.module, m.pkg))
+                    .unwrap_or((fcu::ModuleId(0), fcu::PackageId(0)));
+                if let Some(d) = lookup_module_or_prelude_export(elab.pt, m_id, p_id, sym)
+                    && elab.pt.fcu.decls.meta(d).is_some_and(|m| {
+                        matches!(
+                            m.kind,
+                            DeclKind::Enum | DeclKind::Struct | DeclKind::Newtype
+                        )
+                    })
+                {
+                    return Some(
+                        elab.pool()
+                            .intern_term(elab.tid(), &TermKey::Nominal { decl: d, args: &[] }),
+                    );
+                }
             }
             // Fallback: match by enum variant name across `scrut_errors` (e.g. `.OutOfMemory`).
             let vsym = elab.intern_sym(vname);
@@ -7340,7 +7360,7 @@ fn resolve_error_arm_type(
                     }
                 }
             }
-            None
+            fallback_single()
         }
         OwnedPatternKind::Const(expr_id) => match &file.expr(*expr_id).kind {
             OwnedExprKind::Projection(base_e, vname) => {
@@ -7349,6 +7369,17 @@ fn resolve_error_arm_type(
                         matches!(elab.pool().view(et), TermData::Nominal { decl, .. } if decl == d)
                     }) {
                         return Some(et);
+                    }
+                    if elab.pt.fcu.decls.meta(d).is_some_and(|m| {
+                        matches!(
+                            m.kind,
+                            DeclKind::Enum | DeclKind::Struct | DeclKind::Newtype
+                        )
+                    }) {
+                        return Some(
+                            elab.pool()
+                                .intern_term(elab.tid(), &TermKey::Nominal { decl: d, args: &[] }),
+                        );
                     }
                 }
                 let vsym = elab.intern_sym(vname);
@@ -7363,11 +7394,11 @@ fn resolve_error_arm_type(
                         }
                     }
                 }
-                None
+                fallback_single()
             }
-            _ => None,
+            _ => fallback_single(),
         },
-        _ => None,
+        _ => fallback_single(),
     }
 }
 

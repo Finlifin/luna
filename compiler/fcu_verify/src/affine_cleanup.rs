@@ -538,14 +538,24 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 let mut kept_drop_parent_live = false;
                 if let ExprView::Local(src_local) = self.body.expr_view(value) {
                     let src_idx = src_local.index();
-                    let pat_sub_count = match self.body.pat_view(pattern) {
-                        PatView::Tuple(fs) | PatView::Record { fields: fs, .. } => Some(fs.len()),
-                        PatView::AnonRecord(fs) => Some(fs.len()),
+                    let pat_sub_info = match self.body.pat_view(pattern) {
+                        PatView::Tuple(fs) | PatView::Record { fields: fs, .. } => {
+                            let has_wild = fs
+                                .iter()
+                                .any(|sp| matches!(self.body.pat_view(sp), PatView::Wild));
+                            Some((fs.len(), has_wild))
+                        }
+                        PatView::AnonRecord(fs) => {
+                            let has_wild = fs
+                                .iter()
+                                .any(|(_, sp)| matches!(self.body.pat_view(sp), PatView::Wild));
+                            Some((fs.len(), has_wild))
+                        }
                         _ => None,
                     };
                     if src_idx < self.local_needs_drop.len()
                         && self.local_needs_drop[src_idx]
-                        && pat_sub_count.is_some()
+                        && let Some((pat_sub_count, has_wild)) = pat_sub_info
                         && pattern_all_bindings_copy(self, pattern)
                     {
                         let src_ty = self.body.locals[src_idx].ty.core;
@@ -565,7 +575,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                             .lookup_bucket(dt, fcu::TypeHeadKey::nominal(decl))
                                             .is_empty()
                                     });
-                                (pat_sub_count.unwrap_or(0) < total_fields, custom_drop)
+                                (pat_sub_count < total_fields || has_wild, custom_drop)
                             }
                             _ => (false, false),
                         };
