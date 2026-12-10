@@ -11,7 +11,7 @@ where
     fn cmp(*self, other: *Self) -> Order {
         inline if Type.predicates.is_struct(Self) {
             const names = meta.reflection.struct_field_names(Self);
-            inline for i in 0..names.length() {
+            inline for i in 0..names.len() {
                 const sym: Symbol = names[i];
                 inline if Type.predicates.has_field(Self, sym) {
                     let lhs = meta.structs.field_ptr(self, sym);
@@ -35,10 +35,10 @@ where
             if lv > rv {
                 return .greater;
             }
-            inline for v in 0..vf_types.length() {
+            inline for v in 0..vf_types.len() {
                 const v_u: usize = v.as(usize);
                 if lv == v_u {
-                    const field_count = vf_types[v].length();
+                    const field_count = vf_types[v].len();
                     inline if field_count > 0 {
                         inline for f in 0..field_count {
                             const f_u: usize = f.as(usize);

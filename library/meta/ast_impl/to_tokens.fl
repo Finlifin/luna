@@ -304,7 +304,7 @@ where
 {
     pure comptime fn to_tokens(self) -> TokenBuffer {
         var out: List<TokenBuffer> = [];
-        let count = self.length();
+        let count = self.len();
         var i: Integer = 0;
         while i < count {
             out.append(self[i].as(ToTokens).to_tokens());

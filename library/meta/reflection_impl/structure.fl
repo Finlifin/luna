@@ -260,11 +260,11 @@ impl RecordInfo {
     }
 
     pub pure comptime fn field_count(self) -> Integer {
-        self.raw_fields.length()
+        self.raw_fields.len()
     }
 
     pub pure comptime fn field_by_name(self, target: Symbol) -> ?FieldInfo {
-        let count = self.raw_fields.length();
+        let count = self.raw_fields.len();
         for index in 0..count {
             let field = self.raw_fields[index];
             field.raw_name match {
@@ -317,11 +317,11 @@ impl StructInfo {
     }
 
     pub pure comptime fn field_count(self) -> Integer {
-        self.raw_fields.length()
+        self.raw_fields.len()
     }
 
     pub pure comptime fn field_by_name(self, target: Symbol) -> ?FieldInfo {
-        let count = self.raw_fields.length();
+        let count = self.raw_fields.len();
         for index in 0..count {
             let field = self.raw_fields[index];
             field.raw_name match {
@@ -410,11 +410,11 @@ impl VariantInfo {
     }
 
     pub pure comptime fn field_count(self) -> Integer {
-        self.raw_fields.length()
+        self.raw_fields.len()
     }
 
     pub pure comptime fn field_by_name(self, target: Symbol) -> ?FieldInfo {
-        let count = self.raw_fields.length();
+        let count = self.raw_fields.len();
         for index in 0..count {
             let field = self.raw_fields[index];
             field.raw_name match {
@@ -487,11 +487,11 @@ impl EnumInfo {
     }
 
     pub pure comptime fn variant_count(self) -> Integer {
-        self.raw_variants.length()
+        self.raw_variants.len()
     }
 
     pub pure comptime fn variant_by_name(self, target: Symbol) -> ?VariantInfo {
-        let count = self.raw_variants.length();
+        let count = self.raw_variants.len();
         for index in 0..count {
             let variant = self.raw_variants[index];
             if variant.raw_name == target {
@@ -569,7 +569,7 @@ pub pure comptime fn attributes_of(subject: Type) -> List<AttributeInfo> {
 {- Look up the last merged attribute entry matching `key` on `subject`. -}
 pub pure comptime fn get_attribute(subject: Type, key: Symbol) -> ?AttributeInfo {
     let attrs = attributes_of(subject);
-    let count = attrs.length();
+    let count = attrs.len();
     var found: ?AttributeInfo = null;
     var index: Integer = 0;
     while index < count {
@@ -594,7 +594,7 @@ pure comptime fn build_field_list(
     fallback_span: SourceSpan,
 ) -> List<FieldInfo> {
     var fields: List<FieldInfo> = [];
-    let count = types.length();
+    let count = types.len();
     for index in 0..count {
         let span = spans.get(index) match {
             s? => s,
@@ -674,7 +674,7 @@ pub pure comptime fn reflect_enum(subject: Type) -> !ReflectErr EnumInfo {
     let v_spans = bindings.enum_variant_spans(subject);
     let vf_spans = bindings.enum_variant_field_spans(subject);
     var variants: List<VariantInfo> = [];
-    let vcount = paths.length();
+    let vcount = paths.len();
     for v in 0..vcount {
         let path = paths[v];
         let vname = path.last() match {
@@ -722,7 +722,7 @@ pub pure comptime fn reflect_symbol_enum(subject: Type) -> !ReflectErr EnumInfo 
     let base = reflect_enum(subject)!;
     let codes = bindings.enum_symbol_values(subject);
     var variants: List<VariantInfo> = [];
-    let count = base.raw_variants.length();
+    let count = base.raw_variants.len();
     for v in 0..count {
         let item = base.raw_variants[v];
         variants.append(VariantInfo {
@@ -761,7 +761,7 @@ pub pure comptime fn reflect_bits_enum(subject: Type) -> !ReflectErr EnumInfo {
     let values = bindings.enum_bit_values(subject);
     let offsets = bindings.enum_bit_offsets(subject);
     var variants: List<VariantInfo> = [];
-    let count = base.raw_variants.length();
+    let count = base.raw_variants.len();
     for v in 0..count {
         let item = base.raw_variants[v];
         let v_offsets = offsets.get(v) match {
@@ -879,7 +879,7 @@ pub pure comptime fn reflect_callable(subject: Type) -> CallableReflection {
 -}
 pure comptime fn field_object(names: List<Symbol>, types: List<Type>) -> Object {
     var fields: Object = {}
-    let count = types.length();
+    let count = types.len();
     for index in 0..count {
         fields = fields.append(types[index], .key = names.get(index));
     }
@@ -966,7 +966,7 @@ impl Type {
         let names = self.enum_variant_field_names();
         let types = self.enum_variant_field_types();
         var variants: List<Object> = [];
-        let count = types.length();
+        let count = types.len();
         for index in 0..count {
             variants.append(field_object(names[index], types[index]));
         }
@@ -1085,7 +1085,7 @@ impl Type {
                 return false;
             }
             let field_types = self.struct_field_types();
-            let count = field_types.length();
+            let count = field_types.len();
             var sum: Integer = 0;
             for index in 0..count {
                 let field_ty = field_types[index];
@@ -1098,7 +1098,7 @@ impl Type {
         }
         if Type.predicates.is_anonymous_record(self) {
             let field_types = self.record_field_types();
-            let count = field_types.length();
+            let count = field_types.len();
             var sum: Integer = 0;
             for index in 0..count {
                 let field_ty = field_types[index];

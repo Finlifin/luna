@@ -155,7 +155,7 @@ pure comptime fn render_diagnostic(diag: Diagnostic) -> str {
     out = append_str(help_prefix, out);
 
     var i = 0;
-    let label_count = diag.raw_labels.length();
+    let label_count = diag.raw_labels.len();
     while i < label_count {
         let label = diag.raw_labels[i];
         let tag = label.raw_style match {
@@ -169,14 +169,14 @@ pure comptime fn render_diagnostic(diag: Diagnostic) -> str {
     }
 
     var n = 0;
-    let note_count = diag.raw_notes.length();
+    let note_count = diag.raw_notes.len();
     while n < note_count {
         out = append_str(append_str(out, " | note: "), diag.raw_notes[n]);
         n = n + 1;
     }
 
     var s = 0;
-    let sug_count = diag.raw_suggestions.length();
+    let sug_count = diag.raw_suggestions.len();
     while s < sug_count {
         let sug = diag.raw_suggestions[s];
         out = append_str(append_str(out, " | help: "), sug.raw_message);
@@ -190,7 +190,7 @@ pure comptime fn render_diagnostic(diag: Diagnostic) -> str {
 
 pure comptime fn primary_span(diag: Diagnostic) -> ?SourceSpan {
     var i = 0;
-    let count = diag.raw_labels.length();
+    let count = diag.raw_labels.len();
     while i < count {
         let label = diag.raw_labels[i];
         let is_primary = label.raw_style match {
@@ -205,7 +205,7 @@ pure comptime fn primary_span(diag: Diagnostic) -> ?SourceSpan {
     if count > 0 {
         return diag.raw_labels[0].raw_span;
     }
-    if diag.raw_suggestions.length() > 0 {
+    if diag.raw_suggestions.len() > 0 {
         return diag.raw_suggestions[0].raw_span;
     }
     null

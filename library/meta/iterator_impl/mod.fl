@@ -2401,7 +2401,7 @@ comptime impl PureComptimeIterator for ComptimeListIterator<T> where T {
     assoc Item: Type = T;
 
     comptime fn next(self) -> ?T {
-        let len = self.items.length();
+        let len = self.items.len();
         if self.index >= len {
             return null;
         }

@@ -48,7 +48,7 @@ pub comptime fn SoaTuple() -> Type
 where
     ...Ts: meta.List<Type>,
 {
-    SoaTupleVec<Tuple<.Es = Ts>, Ts.length().as(usize), .A = DefaultAllocator, .allocator = DefaultAllocator.default>
+    SoaTupleVec<Tuple<.Es = Ts>, Ts.len().as(usize), .A = DefaultAllocator, .allocator = DefaultAllocator.default>
 }
 
 fn dealloc_tuple_block(alloc: *A, addr: usize, cap: usize)

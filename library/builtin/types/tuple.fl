@@ -28,12 +28,12 @@ pub pure comptime fn tuple_slice_types(
 
 impl Tuple<.Es = Es> where Es: meta.List<Type> {
     pub pure fn len(*self) -> usize {
-        const N: usize = integer_to_usize(Es.length());
+        const N: usize = integer_to_usize(Es.len());
         N
     }
 
     pub pure fn is_empty(*self) -> bool {
-        const N: usize = integer_to_usize(Es.length());
+        const N: usize = integer_to_usize(Es.len());
         N == 0
     }
 }

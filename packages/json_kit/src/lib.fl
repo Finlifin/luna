@@ -732,7 +732,7 @@ test json_derive_schema_and_top_level_collections {
         let fields: meta.List<SchemaField> = UserRecord.as(Schema<.json>).schema_fields()! {
             _ => [],
         }
-        fields.length() == 4
+        fields.len() == 4
             and fields[0].wire_name() == "user_id"
             and fields[0].is_required()
             and fields[1].wire_name() == "nickname"

@@ -45,11 +45,11 @@ impl Map<K, V> where K, V {
     }
 
     pub pure comptime fn length(self) -> Integer {
-        self.raw_keys.length()
+        self.raw_keys.len()
     }
 
     pub pure comptime fn is_empty(self) -> bool {
-        self.raw_keys.length() == 0
+        self.raw_keys.len() == 0
     }
 
     pub comptime fn keys(self) -> List<K> {
@@ -61,7 +61,7 @@ impl Map<K, V> where K, V {
     }
 
     pub comptime fn entries(self) -> List<MapEntry<K, V>> {
-        let count = self.raw_keys.length();
+        let count = self.raw_keys.len();
         var result: List<MapEntry<K, V>> = [];
         var index: Integer = 0;
         while index < count {
@@ -82,7 +82,7 @@ impl Map<K, V> where K, V {
     pub comptime fn foreach(self, visit: %c comptime fn(K, V)) where c: Type.vars.Closure {
         let keys = self.raw_keys;
         let values = self.raw_values;
-        let count = keys.length();
+        let count = keys.len();
         for index in 0..count {
             visit(keys[index], values[index]);
         }
@@ -94,7 +94,7 @@ impl Map<K, V> where K, V {
     ) -> !E void where E, c: Type.vars.Closure {
         let keys = self.raw_keys;
         let values = self.raw_values;
-        let count = keys.length();
+        let count = keys.len();
         for index in 0..count {
             visit(keys[index], values[index]) match {
                 _! => {},
@@ -108,7 +108,7 @@ impl Map<K, V> where K, V {
 
 impl Map<K, V> where K :- ComptimeEq, V {
     comptime fn find_index(self, key: K) -> ?Integer {
-        let count = self.raw_keys.length();
+        let count = self.raw_keys.len();
         var index: Integer = 0;
         while index < count {
             if self.raw_keys[index].as(ComptimeEq).eq(key) {
@@ -202,7 +202,7 @@ impl Map<K, V> where K :- ComptimeEq, V {
     {- Insert all entries from `other` in order, overwriting matching keys. -}
     pub comptime fn insert_all(self, other: Map<K, V>) {
         let source = other;
-        let count = source.raw_keys.length();
+        let count = source.raw_keys.len();
         var index: Integer = 0;
         while index < count {
             self.insert(source.raw_keys[index], source.raw_values[index]);
@@ -241,8 +241,8 @@ comptime impl ComptimeEq for Map<K, V> where K :- ComptimeEq, V :- ComptimeEq {
     comptime fn eq(self, other: Self) -> bool {
         let left = self;
         let right = other;
-        let count = left.raw_keys.length();
-        if count != right.raw_keys.length() {
+        let count = left.raw_keys.len();
+        if count != right.raw_keys.len() {
             return false;
         }
         var index: Integer = 0;
@@ -271,7 +271,7 @@ comptime impl ComptimeHash for Map<K, V> where K :- ComptimeHash, V :- ComptimeH
         requires H :- ComptimeHasher,
     {
         let input = self;
-        let count = input.raw_keys.length();
+        let count = input.raw_keys.len();
         var combined: u64 = 0;
         var index: Integer = 0;
         while index < count {

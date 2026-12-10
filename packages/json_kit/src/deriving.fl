@@ -119,26 +119,28 @@ pub pure comptime fn field_fixed_scalar_budget(FieldType: Type) -> usize {
 
 pub pure comptime fn struct_all_plain_keys(field_names: meta.List<Symbol>, field_attrs: meta.List<meta.Object>) -> bool {
     field_names
-        .enumerate()
         .iter()
+        .enumerate()
         .all(
-            |e: meta.IndexedItem<Symbol>| {
-                let fa = member_attr_obj(field_attrs, e.index);
-                attr_is_skipped(fa) or not str_needs_json_escape(attr_wire_name(fa, e.value))
+            |e: Tuple<Integer, Symbol>| {
+                let (idx, sym) = e;
+                let fa = member_attr_obj(field_attrs, idx);
+                attr_is_skipped(fa) or not str_needs_json_escape(attr_wire_name(fa, sym))
             },
         )
 }
 
 pub pure comptime fn struct_max_fixed_budget_from(field_names: meta.List<Symbol>, field_attrs: meta.List<meta.Object>, start_idx: Integer) -> usize {
     field_names
-        .enumerate()
         .iter()
+        .enumerate()
         .skip(start_idx)
         .fold(
             16usize,
-            |b: usize, e: meta.IndexedItem<Symbol>| {
-                let fa = member_attr_obj(field_attrs, e.index);
-                if attr_is_skipped(fa) { b } else { b + baked_key_len(attr_wire_name(fa, e.value), 123).as(usize) + 40 }
+            |b: usize, e: Tuple<Integer, Symbol>| {
+                let (idx, sym) = e;
+                let fa = member_attr_obj(field_attrs, idx);
+                if attr_is_skipped(fa) { b } else { b + baked_key_len(attr_wire_name(fa, sym), 123).as(usize) + 40 }
             },
         )
 }
@@ -178,7 +180,10 @@ pub pure comptime fn struct_has_dynamic_skip(field_attrs: meta.List<meta.Object>
 }
 
 pub pure comptime fn struct_first_active_idx(field_names: meta.List<Symbol>, field_attrs: meta.List<meta.Object>) -> Integer {
-    field_names.enumerate().iter().position(|e: meta.IndexedItem<Symbol>| not attr_is_skipped(member_attr_obj(field_attrs, e.index))) match {
+    field_names.iter().enumerate().position(|e: Tuple<Integer, Symbol>| {
+        let (idx, _) = e;
+        not attr_is_skipped(member_attr_obj(field_attrs, idx))
+    }) match {
         idx? => idx,
         null => -1,
     }
@@ -186,13 +191,14 @@ pub pure comptime fn struct_first_active_idx(field_names: meta.List<Symbol>, fie
 
 pub pure comptime fn struct_estimated_budget(field_names: meta.List<Symbol>, field_attrs: meta.List<meta.Object>) -> usize {
     field_names
-        .enumerate()
         .iter()
+        .enumerate()
         .fold(
             32usize,
-            |b: usize, e: meta.IndexedItem<Symbol>| {
-                let fa = member_attr_obj(field_attrs, e.index);
-                if attr_is_skipped(fa) { b } else { b + baked_key_len(attr_wire_name(fa, e.value), 123).as(usize) + 24 }
+            |b: usize, e: Tuple<Integer, Symbol>| {
+                let (idx, sym) = e;
+                let fa = member_attr_obj(field_attrs, idx);
+                if attr_is_skipped(fa) { b } else { b + baked_key_len(attr_wire_name(fa, sym), 123).as(usize) + 24 }
             },
         )
 }
@@ -204,13 +210,14 @@ pub pure comptime fn struct_all_fixed_scalars(
 ) -> bool {
     return false while struct_has_dynamic_skip(field_attrs) or struct_first_active_idx(field_names, field_attrs) < 0;
     field_names
-        .enumerate()
         .iter()
+        .enumerate()
         .all(
-            |e: meta.IndexedItem<Symbol>| {
-                let fa = member_attr_obj(field_attrs, e.index);
+            |e: Tuple<Integer, Symbol>| {
+                let (idx, sym) = e;
+                let fa = member_attr_obj(field_attrs, idx);
                 attr_is_skipped(fa)
-                    or (not str_needs_json_escape(attr_wire_name(fa, e.value)) and field_fixed_scalar_budget(field_types[e.index]) != 0)
+                    or (not str_needs_json_escape(attr_wire_name(fa, sym)) and field_fixed_scalar_budget(field_types[idx]) != 0)
             },
         )
 }
@@ -221,16 +228,17 @@ pub pure comptime fn struct_fixed_total_budget(
     field_attrs: meta.List<meta.Object>,
 ) -> usize {
     field_names
-        .enumerate()
         .iter()
+        .enumerate()
         .fold(
             24usize,
-            |b: usize, e: meta.IndexedItem<Symbol>| {
-                let fa = member_attr_obj(field_attrs, e.index);
+            |b: usize, e: Tuple<Integer, Symbol>| {
+                let (idx, sym) = e;
+                let fa = member_attr_obj(field_attrs, idx);
                 if attr_is_skipped(fa) {
                     b
                 } else {
-                    b + baked_key_len(attr_wire_name(fa, e.value), 123).as(usize) + field_fixed_scalar_budget(field_types[e.index])
+                    b + baked_key_len(attr_wire_name(fa, sym), 123).as(usize) + field_fixed_scalar_budget(field_types[idx])
                 }
             },
         )
@@ -239,13 +247,14 @@ pub pure comptime fn struct_fixed_total_budget(
 pub pure comptime fn struct_can_swar_fast(field_names: meta.List<Symbol>, field_attrs: meta.List<meta.Object>) -> bool {
     not field_names.is_empty()
         and field_names
-            .enumerate()
             .iter()
+            .enumerate()
             .all(
-                |e: meta.IndexedItem<Symbol>| {
-                    let fa = member_attr_obj(field_attrs, e.index);
+                |e: Tuple<Integer, Symbol>| {
+                    let (idx, sym) = e;
+                    let fa = member_attr_obj(field_attrs, idx);
                     return false while attr_is_skipped(fa) or attr_skip_if_null(fa);
-                    let wk = attr_wire_name(fa, e.value);
+                    let wk = attr_wire_name(fa, sym);
                     not str_needs_json_escape(wk) and baked_key_word_count(baked_key_len(wk, 123)) <= 3
                 },
             )
@@ -967,7 +976,7 @@ where
     return while mask == 0u64;
     let ptr = unsafe { builtin.mem.raw_ptr<T>(addr) }
     const field_names: meta.List<Symbol> = meta.reflection.struct_field_names(T);
-    const field_count: Integer = field_names.length();
+    const field_count: Integer = field_names.len();
     inline for j in 0..field_count {
         const sym_j: Symbol = field_names[j];
         inline if Type.predicates.has_field(T, sym_j) {
@@ -985,7 +994,7 @@ where
 {
     let ptr = unsafe { builtin.mem.raw_ptr<T>(addr) }
     const field_names: meta.List<Symbol> = meta.reflection.struct_field_names(T);
-    const field_count: Integer = field_names.length();
+    const field_count: Integer = field_names.len();
     inline for j in 0..field_count {
         const sym_j: Symbol = field_names[j];
         inline if Type.predicates.has_field(T, sym_j) {
@@ -1207,7 +1216,7 @@ pub derive fn without_allocation for Serialize<.json> {
                     }
                 }
                 var wrote_any = false;
-                inline for i in 0..field_names.length() {
+                inline for i in 0..field_names.len() {
                     const sym: Symbol = field_names[i];
                     const fa: meta.Object = member_attr_obj(field_attrs, i);
                     inline if not attr_is_skipped(fa) {
@@ -1308,15 +1317,15 @@ pub derive fn without_allocation for Serialize<.json> {
                 const content_key: str = attr_content_field(Self).unwrap_or("content");
 
                 let active = meta.enums.enum_variant_index(self);
-                inline for v in 0..variant_field_types.length() {
+                inline for v in 0..variant_field_types.len() {
                     const variant_index: usize = v.as(usize);
                     if active == variant_index {
                         const variant_wire: str = variant_wire_name(variant_paths, variant_attrs, v);
-                        const field_count = variant_field_types[v].length();
+                        const field_count = variant_field_types[v].len();
                         const variant_shape: Symbol = variant_shapes[v];
                         const variant_fields = variant_field_names[v];
                         const encode_payload: Any = comptime {
-                            const v_field_count = variant_field_types[v].length();
+                            const v_field_count = variant_field_types[v].len();
                             var chain: Any = '(ok_serialize<W>());
                             if variant_shape == .tuple {
                                 for f in 0..v_field_count {
@@ -1564,7 +1573,7 @@ pub derive fn serialize_json(.wrap_key: ?str = null) for Serialize<.json> {
             const field_attrs = meta.reflection.struct_field_attributes(Self);
             sink_write_byte(writer, 123u8)!;
             var wrote_any = false;
-            inline for i in 0..field_names.length() {
+            inline for i in 0..field_names.len() {
                 const sym: Symbol = field_names[i];
                 const field_attr: meta.Object = member_attr_obj(field_attrs, i);
                 inline if not attr_is_skipped(field_attr) {
@@ -1608,7 +1617,7 @@ pub derive fn from_json for Deserialize<.json> {
                 return error DeserializeErr.DepthLimitExceeded while depth >= max_depth;
                 const field_names = meta.reflection.struct_field_names(Self);
                 const field_attrs = meta.reflection.struct_field_attributes(Self);
-                const field_count = field_names.length();
+                const field_count = field_names.len();
                 let next_depth = depth.wrapping_add(1usize);
                 const first_active: Integer = struct_first_active_idx(field_names, field_attrs);
                 const can_swar_fast: bool = struct_can_swar_fast(field_names, field_attrs) and first_active >= 0;
@@ -2002,13 +2011,13 @@ pub derive fn from_json for Deserialize<.json> {
                     },
                 }
 
-                inline for v in 0..variant_field_types.length() {
+                inline for v in 0..variant_field_types.len() {
                     const variant_index: usize = v.as(usize);
                     const variant_wire: str = variant_wire_name(variant_paths, variant_attrs, v);
-                    const field_count = variant_field_types[v].length();
+                    const field_count = variant_field_types[v].len();
                     const variant_shape: Symbol = variant_shapes[v];
                     const init_slots: Any = comptime {
-                        const v_field_count = variant_field_types[v].length();
+                        const v_field_count = variant_field_types[v].len();
                         var acc: Any = '(DecodeNil {});
                         for f in 0..v_field_count {
                             const field_index: usize = f.as(usize);
@@ -2120,7 +2129,7 @@ pub derive fn from_json for Deserialize<.json> {
                                         else => next_depth,
                                     }
                                     const fill_tuple_slots: Any = comptime {
-                                        const v_field_count = variant_field_types[v].length();
+                                        const v_field_count = variant_field_types[v].len();
                                         var acc: Any = '(ok_decode_nil());
                                         if variant_shape == .tuple {
                                             for f in 0..v_field_count {
@@ -2221,7 +2230,7 @@ pub derive fn from_json for Deserialize<.json> {
                                                 while obj_ok {
                                                     let raw_k? = f_key else { break; }
                                                     const match_named_u: Any = comptime {
-                                                        const v_field_count = variant_field_types[v].length();
+                                                        const v_field_count = variant_field_types[v].len();
                                                         var chain: Any = '(ok_false());
                                                         if variant_shape != .tuple {
                                                             for f in 0..v_field_count {
@@ -2300,7 +2309,7 @@ pub derive fn from_json for Deserialize<.json> {
                                     while true {
                                         let raw_k? = f_key else { break; }
                                         const match_named_field: Any = comptime {
-                                            const v_field_count = variant_field_types[v].length();
+                                            const v_field_count = variant_field_types[v].len();
                                             var chain: Any = '(ok_false());
                                             if variant_shape != .tuple {
                                                 for f in 0..v_field_count {
@@ -2383,7 +2392,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                 return error DeserializeErr.DepthLimitExceeded while cur_depth >= max_depth;
                 const field_names = meta.reflection.struct_field_names(Self);
                 const field_attrs = meta.reflection.struct_field_attributes(Self);
-                const field_count = field_names.length();
+                const field_count = field_names.len();
                 let next_depth = 1usize;
                 const can_swar_fast: bool = struct_can_swar_fast(field_names, field_attrs);
 
@@ -2516,7 +2525,7 @@ pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: u
                 return error DeserializeErr.DepthLimitExceeded while cur_depth >= eff_max;
                 const field_names = meta.reflection.struct_field_names(Self);
                 const field_attrs = meta.reflection.struct_field_attributes(Self);
-                const field_count = field_names.length();
+                const field_count = field_names.len();
                 let next_depth = cur_depth.wrapping_add(1usize);
                 const can_swar_fast: bool = struct_can_swar_fast(field_names, field_attrs);
 
@@ -2656,13 +2665,14 @@ pure comptime fn struct_schema_fields(T: Type) -> meta.List<SchemaField> {
     let field_types = meta.reflection.struct_field_types(T);
     let field_attrs = meta.reflection.struct_field_attributes(T);
     var out: meta.List<SchemaField> = [];
-    var it = field_names.enumerate().iter();
+    var it = field_names.iter().enumerate();
     while true {
         let e? = it.next() else { break; }
-        let field_attr = member_attr_obj(field_attrs, e.index);
+        let (idx, sym) = e;
+        let field_attr = member_attr_obj(field_attrs, idx);
         if not attr_is_skipped(field_attr) {
-            let wire_key = attr_wire_name(field_attr, e.value);
-            let field_ty = field_types[e.index];
+            let wire_key = attr_wire_name(field_attr, sym);
+            let field_ty = field_types[idx];
             let required = not attr_skip_if_null(field_attr) and not Type.predicates.is_optional(field_ty);
             out.append(SchemaField.new(wire_key, required, meta.reflection.type_name(field_ty)));
         }

@@ -11,7 +11,7 @@ where
         const code: < |- Any > = do {
             const names = meta.reflection.struct_field_names(Self);
             var acc: < |- Any > = '( () );
-            inline for i in 0..names.length() {
+            inline for i in 0..names.len() {
                 const sym: Symbol = names[i];
                 inline if Type.predicates.has_field(Self, sym) {
                     const fty = meta.structs.FieldType(Self, sym);

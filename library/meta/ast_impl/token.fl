@@ -121,7 +121,7 @@ pub pure comptime fn nonneg_integer_decimal(value: Integer) -> str {
         n = n.div_trunc(10);
     }
     var out: str = "";
-    var i = digits.length();
+    var i = digits.len();
     while i > 0 {
         i = i - 1;
         out = out.as(ComptimeTextBytes).concat(digits[i]);

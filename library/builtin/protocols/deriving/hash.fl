@@ -14,7 +14,7 @@ where
     {
         inline if Type.predicates.is_struct(Self) {
             const names = meta.reflection.struct_field_names(Self);
-            inline for i in 0..names.length() {
+            inline for i in 0..names.len() {
                 const sym: Symbol = names[i];
                 inline if Type.predicates.has_field(Self, sym) {
                     meta.structs.field_ptr(self, sym).as(Hash).hash(state);
@@ -24,10 +24,10 @@ where
             const vf_types = meta.reflection.enum_variant_field_types(Self);
             let lv = meta.enums.enum_variant_index(self);
             state.as(Hasher).write_usize(lv);
-            inline for v in 0..vf_types.length() {
+            inline for v in 0..vf_types.len() {
                 const v_u: usize = v.as(usize);
                 if lv == v_u {
-                    const field_count = vf_types[v].length();
+                    const field_count = vf_types[v].len();
                     inline if field_count > 0 {
                         inline for f in 0..field_count {
                             const f_u: usize = f.as(usize);

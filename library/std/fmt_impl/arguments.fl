@@ -98,7 +98,7 @@ fn write_fmt_tuple(output: *W, comptime format: str, values: defer Parse(format)
             }
         }
     }
-    const tail: str = str_at(segments, specs.length());
+    const tail: str = str_at(segments, specs.len());
     output.write_str(tail)
 }
 
@@ -123,7 +123,7 @@ pub comptime fn comptime_format(comptime format: str, ...varargs: defer Comptime
             out = out.as(ComptimeTextBytes).concat(value.as(meta.ComptimeDisplay).fmt(.format = field_fmt));
         }
     }
-    let tail = str_at(segments, specs.length());
+    let tail = str_at(segments, specs.len());
     out.as(ComptimeTextBytes).concat(tail)
 }
 

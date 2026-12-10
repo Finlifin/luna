@@ -43,14 +43,14 @@ where
     requires Type.predicates.is_struct(Self),
 {
     fn soa_field_count() -> usize {
-        const count: usize = meta.reflection.struct_field_names(Self).length().as(usize);
+        const count: usize = meta.reflection.struct_field_names(Self).len().as(usize);
         count
     }
 
     fn soa_is_all_zst() -> bool {
         const names = meta.reflection.struct_field_names(Self);
         var any_nonzero = false;
-        inline for i in 0..names.length() {
+        inline for i in 0..names.len() {
             const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
@@ -66,7 +66,7 @@ where
         const names = meta.reflection.struct_field_names(Self);
         var off: usize = 0usize;
         var max_align: usize = 1usize;
-        inline for i in 0..names.length() {
+        inline for i in 0..names.len() {
             const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
@@ -100,7 +100,7 @@ where
     fn soa_col_offset_by_name(cap: usize, field_name: str) -> usize {
         const names = meta.reflection.struct_field_names(Self);
         var off: usize = 0usize;
-        inline for i in 0..names.length() {
+        inline for i in 0..names.len() {
             const sym: Symbol = names[i];
             const fname: str = sym'tag_name;
             inline if Type.predicates.has_field(Self, sym) {
@@ -133,7 +133,7 @@ where
         const names = meta.reflection.struct_field_names(Self);
         var old_off: usize = 0usize;
         var new_off: usize = 0usize;
-        inline for i in 0..names.length() {
+        inline for i in 0..names.len() {
             const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
@@ -167,7 +167,7 @@ where
         }
         const names = meta.reflection.struct_field_names(Self);
         var off: usize = 0usize;
-        inline for i in 0..names.length() {
+        inline for i in 0..names.len() {
             const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
@@ -190,7 +190,7 @@ where
         let src_ptr = unsafe { wrapped.ref.as_ptr() };
         const names = meta.reflection.struct_field_names(Self);
         var off: usize = 0usize;
-        inline for i in 0..names.length() {
+        inline for i in 0..names.len() {
             const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
@@ -217,7 +217,7 @@ where
         let dst_ptr = unsafe { out.ref.as_mut_ptr() };
         const names = meta.reflection.struct_field_names(Self);
         var off: usize = 0usize;
-        inline for i in 0..names.length() {
+        inline for i in 0..names.len() {
             const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
@@ -246,7 +246,7 @@ where
         }
         const names = meta.reflection.struct_field_names(Self);
         var off: usize = 0usize;
-        inline for i in 0..names.length() {
+        inline for i in 0..names.len() {
             const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
@@ -270,7 +270,7 @@ where
         }
         const names = meta.reflection.struct_field_names(Self);
         var off: usize = 0usize;
-        inline for i in 0..names.length() {
+        inline for i in 0..names.len() {
             const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);

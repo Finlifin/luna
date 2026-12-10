@@ -16,7 +16,7 @@ impl FieldDescription {
     pub comptime fn from_object(fields: Object) -> ?Self {
         var names: List<Symbol> = [];
         var types: List<Type> = [];
-        let length = fields.length();
+        let length = fields.len();
         var index: Integer = 0;
         while index < length {
             let name = fields.key(index) match {
@@ -198,7 +198,7 @@ pub pure comptime fn is_reserved_name(name: Symbol) -> bool {
         "false",
         "Type",
     ];
-    let count = reserved.length();
+    let count = reserved.len();
     var i: Integer = 0;
     while i < count {
         if symbol_equals_str(name, reserved[i]) {
@@ -210,7 +210,7 @@ pub pure comptime fn is_reserved_name(name: Symbol) -> bool {
 }
 
 pub pure comptime fn has_duplicate_symbols(names: List<Symbol>) -> bool {
-    let count = names.length();
+    let count = names.len();
     var i: Integer = 0;
     while i < count {
         var j = i + 1;
@@ -226,8 +226,8 @@ pub pure comptime fn has_duplicate_symbols(names: List<Symbol>) -> bool {
 }
 
 pub pure comptime fn symbol_list_eq(left: List<Symbol>, right: List<Symbol>) -> bool {
-    let count = left.length();
-    if count != right.length() {
+    let count = left.len();
+    if count != right.len() {
         return false;
     }
     var i: Integer = 0;
@@ -241,7 +241,7 @@ pub pure comptime fn symbol_list_eq(left: List<Symbol>, right: List<Symbol>) -> 
 }
 
 pub pure comptime fn has_duplicate_paths(paths: List<List<Symbol>>) -> bool {
-    let count = paths.length();
+    let count = paths.len();
     var i: Integer = 0;
     while i < count {
         var j = i + 1;
@@ -257,7 +257,7 @@ pub pure comptime fn has_duplicate_paths(paths: List<List<Symbol>>) -> bool {
 }
 
 pub pure comptime fn validate_symbol_names(names: List<Symbol>) -> !BuildErr void {
-    let count = names.length();
+    let count = names.len();
     var i: Integer = 0;
     while i < count {
         if is_reserved_name(names[i]) {

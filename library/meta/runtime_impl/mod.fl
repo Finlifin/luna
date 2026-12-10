@@ -84,7 +84,7 @@ impl HostInvocationPolicy {
 
     pub pure comptime fn permits(self, capability: HostCapability) -> bool {
         var i = 0;
-        let count = self.raw_allowed.length();
+        let count = self.raw_allowed.len();
         while i < count {
             if self.raw_allowed[i].as(ComptimeEq).eq(capability) {
                 return true;

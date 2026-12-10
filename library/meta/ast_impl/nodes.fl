@@ -75,7 +75,7 @@ impl SyntaxTree {
             null => return [],
         }
         var out: List<SyntaxNode> = [];
-        let child_count = target.children.length();
+        let child_count = target.children.len();
         var i: Integer = 0;
         while i < child_count {
             self.nodes.get(target.children[i]) match {
@@ -554,7 +554,7 @@ impl PegNode {
             null => return [],
         }
         var out: List<PegNode> = [];
-        let count = entry.child_indices.length();
+        let count = entry.child_indices.len();
         var i: Integer = 0;
         while i < count {
             out.append(PegNode {
@@ -665,7 +665,7 @@ impl AstPath {
         if self.raw_leading_dot {
             out.append(Token.punct(.dot, ".").with_spacing(.joint));
         }
-        let count = self.raw_segments.length();
+        let count = self.raw_segments.len();
         var i: Integer = 0;
         while i < count {
             if i > 0 {
@@ -871,7 +871,7 @@ impl AstFieldDef {
     pub pure comptime fn to_tokens(self) -> TokenBuffer {
         var buf = TokenBuffer.empty();
         var i: Integer = 0;
-        let attr_count = self.raw_attrs.length();
+        let attr_count = self.raw_attrs.len();
         while i < attr_count {
             buf = buf.concat(self.raw_attrs[i].to_tokens());
             i = i + 1;
@@ -942,7 +942,7 @@ impl AstVariantDef {
     pub pure comptime fn to_tokens(self) -> TokenBuffer {
         var buf = TokenBuffer.empty();
         var i: Integer = 0;
-        let attr_count = self.raw_attrs.length();
+        let attr_count = self.raw_attrs.len();
         while i < attr_count {
             buf = buf.concat(self.raw_attrs[i].to_tokens());
             i = i + 1;
@@ -957,7 +957,7 @@ impl AstVariantDef {
             AstVariantShape.struct_fields(fields) => {
                 var field_bufs: List<TokenBuffer> = [];
                 var f: Integer = 0;
-                let fcount = fields.length();
+                let fcount = fields.len();
                 while f < fcount {
                     field_bufs.append(fields[f].to_tokens());
                     f = f + 1;

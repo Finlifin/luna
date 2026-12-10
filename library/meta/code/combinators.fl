@@ -99,7 +99,7 @@ pub pure comptime fn code_sequence(
     stmts: List<ExprCode>,
     .tail: ?ExprCode = null,
 ) -> !CodeErr ExprCode {
-    let stmt_count = stmts.length();
+    let stmt_count = stmts.len();
     if stmt_count == 0 {
         return tail match {
             tail_expr? => tail_expr,
@@ -136,7 +136,7 @@ pub pure comptime fn code_let(
     let _ = is_var;
     var body_outer = CodeContext.empty();
     var i = 0;
-    let count = body_expr.context().entries().length();
+    let count = body_expr.context().entries().len();
     while i < count {
         let entry = body_expr.context().entries()[i];
         if entry.name() == binding_name {
@@ -190,7 +190,7 @@ pub pure comptime fn code_match(
     subject: ExprCode,
     arms: List<ArmCode>,
 ) -> !CodeErr ExprCode {
-    let arm_count = arms.length();
+    let arm_count = arms.len();
     if arm_count == 0 {
         return error CodeErr.EmptySequence;
     }

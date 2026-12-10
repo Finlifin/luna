@@ -15,7 +15,7 @@ comptime impl ComptimeHash for List<T> where T :- ComptimeHash {
     {
         var acc = state;
         let input = self;
-        let count = input.length();
+        let count = input.len();
         acc.as(ComptimeHasher).write_u8(76);
         acc = count.as(ComptimeHash).hash(acc);
         T.as(ComptimeHash).hash_slice(input, acc)

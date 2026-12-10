@@ -27,11 +27,11 @@ impl Set<T> where T {
     }
 
     pub pure comptime fn length(self) -> Integer {
-        self.raw_elements.length()
+        self.raw_elements.len()
     }
 
     pub pure comptime fn is_empty(self) -> bool {
-        self.raw_elements.length() == 0
+        self.raw_elements.len() == 0
     }
 
     pub comptime fn to_list(self) -> List<T> {
@@ -44,7 +44,7 @@ impl Set<T> where T {
 
     pub comptime fn foreach(self, visit: %c comptime fn(T)) where c: Type.vars.Closure {
         let items = self.raw_elements;
-        let count = items.length();
+        let count = items.len();
         for index in 0..count {
             visit(items[index]);
         }
@@ -54,7 +54,7 @@ impl Set<T> where T {
 impl Set<T> where T :- ComptimeEq {
     pub comptime fn from_list(items: List<T>) -> Set<T> {
         var result = Set<T>.new();
-        let count = items.length();
+        let count = items.len();
         var index: Integer = 0;
         while index < count {
             result.insert(items[index]);
@@ -64,7 +64,7 @@ impl Set<T> where T :- ComptimeEq {
     }
 
     comptime fn find_index(self, value: T) -> ?Integer {
-        let count = self.raw_elements.length();
+        let count = self.raw_elements.len();
         var index: Integer = 0;
         while index < count {
             if self.raw_elements[index].as(ComptimeEq).eq(value) {
@@ -110,7 +110,7 @@ impl Set<T> where T :- ComptimeEq {
     pub comptime fn union_with(self, other: Set<T>) -> Set<T> {
         var result = self;
         let rhs = other;
-        let count = rhs.raw_elements.length();
+        let count = rhs.raw_elements.len();
         var index: Integer = 0;
         while index < count {
             result.insert(rhs.raw_elements[index]);
@@ -123,7 +123,7 @@ impl Set<T> where T :- ComptimeEq {
         var result = Set<T>.new();
         let lhs = self;
         let rhs = other;
-        let count = lhs.raw_elements.length();
+        let count = lhs.raw_elements.len();
         var index: Integer = 0;
         while index < count {
             let item = lhs.raw_elements[index];
@@ -139,7 +139,7 @@ impl Set<T> where T :- ComptimeEq {
         var result = Set<T>.new();
         let lhs = self;
         let rhs = other;
-        let count = lhs.raw_elements.length();
+        let count = lhs.raw_elements.len();
         var index: Integer = 0;
         while index < count {
             let item = lhs.raw_elements[index];
@@ -157,7 +157,7 @@ impl Set<T> where T :- ComptimeEq {
 
     pub comptime fn extend_with(self, other: Set<T>) {
         let rhs = other;
-        let count = rhs.raw_elements.length();
+        let count = rhs.raw_elements.len();
         var index: Integer = 0;
         while index < count {
             self.insert(rhs.raw_elements[index]);
@@ -172,7 +172,7 @@ impl Set<T> where T :- ComptimeEq {
     pub comptime fn is_subset(self, other: Set<T>) -> bool {
         let lhs = self;
         let rhs = other;
-        let count = lhs.raw_elements.length();
+        let count = lhs.raw_elements.len();
         var index: Integer = 0;
         while index < count {
             if not rhs.contains(lhs.raw_elements[index]) {
@@ -190,7 +190,7 @@ impl Set<T> where T :- ComptimeEq {
     pub comptime fn is_disjoint(self, other: Set<T>) -> bool {
         let lhs = self;
         let rhs = other;
-        let count = lhs.raw_elements.length();
+        let count = lhs.raw_elements.len();
         var index: Integer = 0;
         while index < count {
             if rhs.contains(lhs.raw_elements[index]) {
@@ -206,7 +206,7 @@ comptime impl ComptimeEq for Set<T> where T :- ComptimeEq {
     comptime fn eq(self, other: Self) -> bool {
         let left = self;
         let right = other;
-        if left.raw_elements.length() != right.raw_elements.length() {
+        if left.raw_elements.len() != right.raw_elements.len() {
             return false;
         }
         left.is_subset(right)
@@ -220,7 +220,7 @@ comptime impl ComptimeHash for Set<T> where T :- ComptimeHash {
         requires H :- ComptimeHasher,
     {
         let input = self;
-        let count = input.raw_elements.length();
+        let count = input.raw_elements.len();
         var combined: u64 = 0;
         var index: Integer = 0;
         while index < count {

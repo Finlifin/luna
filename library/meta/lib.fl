@@ -201,7 +201,6 @@ pub use iterator_impl.{
     successors,
     zip,
 };
-pub use list.{IndexedItem, ListPair};
 pub use map.{Map, MapEntry}
 pub use newtypes.NewtypeBuilder;
 pub use object.Object;

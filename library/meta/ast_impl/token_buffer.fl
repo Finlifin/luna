@@ -94,11 +94,11 @@ impl TokenBuffer {
     }
 
     pub pure comptime fn length(self) -> Integer {
-        self.tokens.length()
+        self.tokens.len()
     }
 
     pub pure comptime fn is_empty(self) -> bool {
-        self.tokens.length() == 0
+        self.tokens.len() == 0
     }
 
     pub pure comptime fn get(self, index: Integer) -> ?Token {
@@ -118,7 +118,7 @@ impl TokenBuffer {
     }
 
     pub pure comptime fn slice(self, start: Integer, end: Integer) -> TokenBuffer {
-        let len = self.tokens.length();
+        let len = self.tokens.len();
         let lo = if start < 0 { 0 } else if start > len { len } else { start }
         let hi = if end < lo { lo } else if end > len { len } else { end }
         var out: List<Token> = [];
@@ -135,7 +135,7 @@ impl TokenBuffer {
             tok? => tok,
             null => return null,
         }
-        ParseStep<Token>.new(head, self.slice(1, self.tokens.length()))
+        ParseStep<Token>.new(head, self.slice(1, self.tokens.len()))
     }
 
     pub pure comptime fn parse_as(self) -> !ParseErr T
@@ -169,7 +169,7 @@ impl TokenBuffer {
 
     pub pure comptime fn concat_all(parts: List<TokenBuffer>) -> TokenBuffer {
         var out: List<Token> = [];
-        let count = parts.length();
+        let count = parts.len();
         var i: Integer = 0;
         while i < count {
             out.append_all(parts[i].tokens);
@@ -179,7 +179,7 @@ impl TokenBuffer {
     }
 
     pub pure comptime fn with_trailing_spacing(self, spacing: Symbol) -> TokenBuffer {
-        let count = self.tokens.length();
+        let count = self.tokens.len();
         if count == 0 {
             return self;
         }
@@ -197,7 +197,7 @@ impl TokenBuffer {
         parts: List<TokenBuffer>,
         separator: TokenBuffer,
     ) -> TokenBuffer {
-        let count = parts.length();
+        let count = parts.len();
         if count == 0 {
             return TokenBuffer.empty();
         }
@@ -220,7 +220,9 @@ impl TokenBuffer {
     where
         c: Type.vars.Closure,
     {
-        self.tokens.foreach(visit);
+        for i in 0..self.tokens.len() {
+            visit(self.tokens[i]);
+        }
     }
 
     pub comptime fn map(
@@ -231,7 +233,11 @@ impl TokenBuffer {
         U,
         c: Type.vars.Closure,
     {
-        self.tokens.map(transform)
+        var out: List<U> = [];
+        for i in 0..self.tokens.len() {
+            out.append(transform(self.tokens[i]));
+        }
+        out
     }
 
     pub comptime fn filter(
@@ -241,9 +247,14 @@ impl TokenBuffer {
     where
         c: Type.vars.Closure,
     {
-        TokenBuffer {
-            tokens: self.tokens.filter(pred),
+        var out: List<Token> = [];
+        for i in 0..self.tokens.len() {
+            let tok = self.tokens[i];
+            if pred(tok) {
+                out.append(tok);
+            }
         }
+        TokenBuffer { tokens: out }
     }
 
     pub comptime fn fold(
@@ -255,7 +266,11 @@ impl TokenBuffer {
         A,
         c: Type.vars.Closure,
     {
-        self.tokens.fold(initial, combine)
+        var acc = initial;
+        for i in 0..self.tokens.len() {
+            acc = combine(acc, self.tokens[i]);
+        }
+        acc
     }
 }
 

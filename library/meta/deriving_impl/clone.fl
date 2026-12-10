@@ -15,7 +15,7 @@ where
         if Type.predicates.is_struct(Self) {
             const names = struct_field_names(Self);
             var acc: Object = {}
-            for i in 0..names.length() {
+            for i in 0..names.len() {
                 const sym: Symbol = names[i];
                 if Type.predicates.has_field(Self, sym) {
                     const fty = structs.FieldType(Self, sym);
@@ -28,11 +28,11 @@ where
             const vf_types = enum_variant_field_types(Self);
             let v_idx = enums.comptime_enum_variant_index(self);
             let fvals = enums.comptime_enum_variant_field_values(self);
-            for v in 0..vf_types.length() {
+            for v in 0..vf_types.len() {
                 if v_idx == v {
                     const v_usize: usize = v.as(usize);
                     var acc: Object = {}
-                    const field_count = vf_types[v].length();
+                    const field_count = vf_types[v].len();
                     if field_count > 0 {
                         for f in 0..field_count {
                             const f_usize: usize = f.as(usize);

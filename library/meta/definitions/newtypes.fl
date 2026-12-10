@@ -61,7 +61,7 @@ impl NewtypeBuilder {
         if is_reserved_name(self.name) {
             return error BuildErr.ReservedName;
         }
-        if self.clauses.length() > 0 {
+        if self.clauses.len() > 0 {
             return error BuildErr.UnresolvedClause;
         }
         bindings.BuildNewtype(self.name, self.representation)

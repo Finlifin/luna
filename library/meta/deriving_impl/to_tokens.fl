@@ -24,7 +24,7 @@ where
             const names = struct_field_names(Self);
             parts.append(TokenBuffer.from_token(Token.punct(.lbrace, "{")));
             var wrote = false;
-            for i in 0..names.length() {
+            for i in 0..names.len() {
                 const sym: Symbol = names[i];
                 if Type.predicates.has_field(Self, sym) {
                     if wrote {
@@ -49,18 +49,18 @@ where
             const vf_types = enum_variant_field_types(Self);
             let v_idx = enums.comptime_enum_variant_index(self);
             let fvals = enums.comptime_enum_variant_field_values(self);
-            for v in 0..vf_types.length() {
+            for v in 0..vf_types.len() {
                 if v_idx == v {
                     const v_usize: usize = v.as(usize);
                     const v_path = v_paths[v];
-                    for seg_i in 0..v_path.length() {
+                    for seg_i in 0..v_path.len() {
                         const seg: Symbol = v_path[seg_i];
                         parts.append(TokenBuffer.from_tokens([
                             Token.punct(.dot, ".").with_spacing(.joint),
                             Token.ident(seg'tag_name),
                         ]));
                     }
-                    const field_count = vf_types[v].length();
+                    const field_count = vf_types[v].len();
                     if field_count > 0 {
                         const v_shape: Symbol = v_shapes[v];
                         if v_shape == .named {
