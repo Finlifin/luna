@@ -568,30 +568,22 @@ impl<'a> Formatter<'a> {
         while cursor < slot.last {
             let tk = self.parsed.sig_tokens[cursor].kind;
             let is_mod_tok = match tk {
-                TokenKind::Pub | TokenKind::Private => true,
-                TokenKind::Template if inner_kind != Some(NodeKind::TestTemplateDef) => true,
-                TokenKind::Pure
-                | TokenKind::KwQuote
-                | TokenKind::Comptime
-                | TokenKind::Async
-                | TokenKind::Inline
-                | TokenKind::Unsafe
-                | TokenKind::Spec
-                | TokenKind::Verified
-                | TokenKind::Atomic => {
-                    // Don't eat `async`/`unsafe`/`comptime`/`atomic` if the node itself IS a block expr!
-                    !matches!(
-                        inner_kind,
-                        Some(
-                            NodeKind::ExprStatement
-                                | NodeKind::AsyncBlock
-                                | NodeKind::UnsafeBlock
-                                | NodeKind::ComptimeBlock
-                                | NodeKind::AtomicBlock
-                                | NodeKind::InlineStatement
-                        )
-                    )
+                TokenKind::Pub => mods.vis == Some("pub"),
+                TokenKind::Private => mods.vis == Some("private"),
+                TokenKind::Template => {
+                    mods.is_template && inner_kind != Some(NodeKind::TestTemplateDef)
                 }
+                TokenKind::Pure => mods.is_pure || inner_kind == Some(NodeKind::NormalFormHeadDef),
+                TokenKind::KwQuote => mods.is_quote,
+                TokenKind::Comptime => {
+                    mods.is_comptime || inner_kind == Some(NodeKind::NormalFormHeadDef)
+                }
+                TokenKind::Async => mods.is_async,
+                TokenKind::Inline => mods.is_inline,
+                TokenKind::Unsafe => mods.is_unsafe,
+                TokenKind::Spec => mods.is_spec,
+                TokenKind::Verified => mods.is_verified,
+                TokenKind::Atomic => mods.is_atomic,
                 _ => false,
             };
             if is_mod_tok {

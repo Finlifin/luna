@@ -441,6 +441,17 @@ pub fn check_path_fcu(
     })
 }
 
+enum SessionPrepError {
+    CorruptFlimgCache,
+    Fatal(String),
+}
+
+impl From<String> for SessionPrepError {
+    fn from(s: String) -> Self {
+        Self::Fatal(s)
+    }
+}
+
 fn prepare_fcu_session(
     entry: &Path,
     sysroot: &Path,
@@ -449,13 +460,55 @@ fn prepare_fcu_session(
     include_bodies: bool,
     include_dev_dependencies: bool,
 ) -> Result<PreparedFcuSession, String> {
+    match prepare_fcu_session_once(
+        entry,
+        sysroot,
+        cache_dir,
+        jobs,
+        include_bodies,
+        include_dev_dependencies,
+        false,
+    ) {
+        Ok(sess) => Ok(sess),
+        Err(SessionPrepError::CorruptFlimgCache) => {
+            // One automatic retry after corrupt `.flimg`/`.flres` entries have been evicted,
+            // performing full chunk verification on any remaining cached `.flimg` files.
+            prepare_fcu_session_once(
+                entry,
+                sysroot,
+                cache_dir,
+                jobs,
+                include_bodies,
+                include_dev_dependencies,
+                true,
+            )
+            .map_err(|e| match e {
+                SessionPrepError::CorruptFlimgCache => {
+                    "persistent .flimg cache corruption after eviction".to_string()
+                }
+                SessionPrepError::Fatal(msg) => msg,
+            })
+        }
+        Err(SessionPrepError::Fatal(msg)) => Err(msg),
+    }
+}
+
+fn prepare_fcu_session_once(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    jobs: usize,
+    include_bodies: bool,
+    include_dev_dependencies: bool,
+    verify_all_flimg_chunks: bool,
+) -> Result<PreparedFcuSession, SessionPrepError> {
     let effective_jobs = jobs.clamp(1, fcu::MAX_THREADS);
 
     if !intrinsic::sysroot::Sysroot::is_valid_minimal_dir(sysroot) {
-        return Err(format!(
+        return Err(SessionPrepError::Fatal(format!(
             "invalid sysroot '{}': expected a directory containing builtin/",
             sysroot.display()
-        ));
+        )));
     }
 
     // Share one unified `.flimg` cache across `check`, `build`, and `test`: every `.flimg`
@@ -480,14 +533,63 @@ fn prepare_fcu_session(
     let upstream_resolve_key = compute_upstream_resolve_key(&graph, &pkg_merkles, upstream_count);
     let discover_ms = elapsed_ms(t_disc);
 
-    // Check which upstream packages already have immutable `.flimg` images on disk.
+    // Check which upstream packages already have valid immutable `.flimg` images on disk.
+    // O(1) header + chunk-table validation evicts truncated, corrupt, or ABI-mismatched
+    // `.flimg` files automatically so they rebuild cleanly from source.
     let mut upstream_flimg_paths: Vec<Option<PathBuf>> = Vec::with_capacity(upstream_count);
+    let mut evicted_corrupt_flimg = false;
     for idx in 0..upstream_count {
         let p = flimg_merkle_path(&flimg_dir, &pkg_merkles[idx]);
         if p.is_file() {
-            upstream_flimg_paths.push(Some(p));
+            let valid = match fcu::MappedFlimg::open_standalone(&p) {
+                Ok(mapped) if mapped.header().compiler_abi_hash == FLIMG_COMPILER_ABI_HASH => {
+                    if verify_all_flimg_chunks {
+                        mapped.verify_all_chunks().is_ok()
+                    } else {
+                        true
+                    }
+                }
+                _ => false,
+            };
+            if valid {
+                upstream_flimg_paths.push(Some(p));
+            } else {
+                let _ = fs::remove_file(&p);
+                evicted_corrupt_flimg = true;
+                upstream_flimg_paths.push(None);
+            }
         } else {
             upstream_flimg_paths.push(None);
+        }
+    }
+    // Propagate cache misses across `graph.dependencies` (including mutual sysroot edges)
+    // so no mounted `.flimg` ever precedes an uncached dependency in `Fcu` ingestion.
+    let res_id_to_idx: std::collections::HashMap<u32, usize> = graph
+        .packages
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.resolution_id, i))
+        .collect();
+    loop {
+        let mut changed = false;
+        for edge in &graph.dependencies {
+            let (Some(&req_idx), Some(&prov_idx)) = (
+                res_id_to_idx.get(&edge.requester),
+                res_id_to_idx.get(&edge.provider),
+            ) else {
+                continue;
+            };
+            if req_idx < upstream_count
+                && prov_idx < upstream_count
+                && upstream_flimg_paths[req_idx].is_some()
+                && upstream_flimg_paths[prov_idx].is_none()
+            {
+                upstream_flimg_paths[req_idx] = None;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
     let all_upstream_flimg_hit = upstream_flimg_paths.iter().all(|p| p.is_some());
@@ -497,8 +599,11 @@ fn prepare_fcu_session(
         "{}.flres",
         flurry_hash::hex_encode(&upstream_resolve_key)
     ));
+    if evicted_corrupt_flimg && flres_path.is_file() {
+        let _ = fs::remove_file(&flres_path);
+    }
     let cached_resolve_base = if all_upstream_flimg_hit && flres_path.is_file() {
-        fs::read(&flres_path)
+        let decoded = fs::read(&flres_path)
             .ok()
             .and_then(|bytes| resolve::decode_package_set_base(&bytes).ok())
             .filter(|base| {
@@ -508,7 +613,11 @@ fn prepare_fcu_session(
                         .iter()
                         .enumerate()
                         .all(|(i, &id)| id == graph.packages[i].resolution_id)
-            })
+            });
+        if decoded.is_none() {
+            let _ = fs::remove_file(&flres_path);
+        }
+        decoded
     } else {
         None
     };
@@ -644,9 +753,8 @@ fn prepare_fcu_session(
                 err.emit(&instance.diag_ctx, sf.start_pos);
             }
             if instance.diag_ctx.has_errors() {
-                return Err(crate::diagnostic_render::failure_summary(
-                    &instance.diag_ctx,
-                    "lexing",
+                return Err(SessionPrepError::Fatal(
+                    crate::diagnostic_render::failure_summary(&instance.diag_ctx, "lexing"),
                 ));
             }
             let mut parser = parse::parser::Parser::new(
@@ -657,9 +765,8 @@ fn prepare_fcu_session(
             );
             parser.parse(&instance.diag_ctx);
             if instance.diag_ctx.has_errors() {
-                return Err(crate::diagnostic_render::failure_summary(
-                    &instance.diag_ctx,
-                    "parsing",
+                return Err(SessionPrepError::Fatal(
+                    crate::diagnostic_render::failure_summary(&instance.diag_ctx, "parsing"),
                 ));
             }
             let ast = parser.finalize();
@@ -744,9 +851,8 @@ fn prepare_fcu_session(
         error.emit(&instance.diag_ctx, rustc_span::BytePos(0));
     }
     if instance.diag_ctx.has_errors() {
-        return Err(crate::diagnostic_render::failure_summary(
-            &instance.diag_ctx,
-            "package resolution",
+        return Err(SessionPrepError::Fatal(
+            crate::diagnostic_render::failure_summary(&instance.diag_ctx, "package resolution"),
         ));
     }
     let frontend_resolve_ms = elapsed_ms(t_resolve);
@@ -823,9 +929,8 @@ fn prepare_fcu_session(
         }
 
         if instance.diag_ctx.has_errors() {
-            return Err(crate::diagnostic_render::failure_summary(
-                &instance.diag_ctx,
-                "HIR lowering",
+            return Err(SessionPrepError::Fatal(
+                crate::diagnostic_render::failure_summary(&instance.diag_ctx, "HIR lowering"),
             ));
         }
 
@@ -854,7 +959,7 @@ fn prepare_fcu_session(
         if let Some(flimg_path) = &upstream_flimg_paths[pkg_idx] {
             let pkg = &graph.packages[pkg_idx];
             let flags = default_package_flags(&pkg.name, false, true);
-            let fcu_pkg_id = mount_upstream_flimg(
+            let fcu_pkg_id = match mount_upstream_flimg(
                 &mut fcu,
                 &pkg.name,
                 pkg.identity,
@@ -862,14 +967,21 @@ fn prepare_fcu_session(
                 pkg_merkles[pkg_idx],
                 flimg_path,
                 &mut ingest_report,
-            )
-            .map_err(|e| {
-                format!(
-                    "failed to mount upstream .flimg '{}' for package '{}': {e}",
-                    flimg_path.display(),
-                    pkg.name
-                )
-            })?;
+            ) {
+                Ok(id) => id,
+                Err(e) => {
+                    let _ = fs::remove_file(flimg_path);
+                    let _ = fs::remove_file(&flres_path);
+                    if !verify_all_flimg_chunks {
+                        return Err(SessionPrepError::CorruptFlimgCache);
+                    }
+                    return Err(SessionPrepError::Fatal(format!(
+                        "failed to mount upstream .flimg '{}' for package '{}': {e}",
+                        flimg_path.display(),
+                        pkg.name
+                    )));
+                }
+            };
             pkg_idx_to_fcu_id[pkg_idx] = Some(fcu_pkg_id);
             mounted_flimg_packages.push(pkg.name.clone());
         }
@@ -3215,9 +3327,6 @@ fn release_all_remaining_bodies(fcu: &Fcu) {
 }
 
 fn link_or_copy_atomic(src: &Path, dest: &Path) -> Result<(), String> {
-    if dest.exists() {
-        return Ok(());
-    }
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| format!("cannot create '{}': {e}", parent.display()))?;
     let tmp = parent.join(format!(

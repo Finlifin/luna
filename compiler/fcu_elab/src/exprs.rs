@@ -3799,13 +3799,15 @@ fn effect_op_abi(
             is_direct_passing = mods.is_direct_passing;
         }
         if !is_direct_passing {
-            if let Some(meta) = elab.pt.fcu.decls.meta(op_decl) {
-                if let Some(attrs) = op_file.item_attrs.get(&meta.hir_item) {
-                    is_direct_passing = attrs.iter().any(|a| {
-                        a.expression.contains("direct_passing")
-                            || a.config_key.as_deref() == Some("direct_passing")
-                    });
-                }
+            if let Some(attrs) = op_file
+                .decl_to_item
+                .get(&op_decl)
+                .and_then(|item_idx| op_file.item_attrs.get(item_idx))
+            {
+                is_direct_passing = attrs.iter().any(|a| {
+                    a.expression.contains("direct_passing")
+                        || a.config_key.as_deref() == Some("direct_passing")
+                });
             }
         }
     }

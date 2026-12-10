@@ -508,6 +508,11 @@ fn token_can_start_node(node_kind: Option<NodeKind>, tok: TokenKind) -> bool {
         Some(
             NodeKind::Block | NodeKind::Object | NodeKind::TokenBuffer | NodeKind::StructPattern,
         ) => tok == TokenKind::LBrace,
+        Some(NodeKind::DoBlock) => tok == TokenKind::Do,
+        Some(NodeKind::AsyncBlock) => tok == TokenKind::Async,
+        Some(NodeKind::UnsafeBlock) => tok == TokenKind::Unsafe,
+        Some(NodeKind::ComptimeBlock) => tok == TokenKind::Comptime,
+        Some(NodeKind::AtomicBlock) => tok == TokenKind::Atomic,
         Some(NodeKind::ListOf | NodeKind::ListPattern) => tok == TokenKind::LBracket,
         Some(NodeKind::Tuple | NodeKind::TuplePattern | NodeKind::Unit) => tok == TokenKind::LParen,
         Some(NodeKind::StructDef) => tok == TokenKind::Struct,

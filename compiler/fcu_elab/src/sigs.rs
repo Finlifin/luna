@@ -3381,8 +3381,9 @@ pub fn elaborate_impl_header(
                     continue;
                 };
                 let member_is_comptime_phase = tm_file
-                    .item_attrs
-                    .get(&tm_meta.hir_item)
+                    .decl_to_item
+                    .get(&tm)
+                    .and_then(|item_idx| tm_file.item_attrs.get(item_idx))
                     .is_some_and(|attrs| {
                         attrs.iter().any(|a| {
                             a.expression.contains("comptime_phase")

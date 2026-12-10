@@ -637,7 +637,11 @@ impl FlimgBuilder {
         let sub_dir = cache_dir.join(&hex[0..2]);
         fs::create_dir_all(&sub_dir)?;
         let dest = sub_dir.join(format!("{hex}.flimg"));
-        if !dest.exists() {
+        let existing_valid = dest.exists()
+            && MappedFlimg::open_standalone(&dest)
+                .and_then(|m| m.verify_all_chunks())
+                .is_ok();
+        if !existing_valid {
             write_bytes_atomic(&dest, &bytes)?;
         }
         Ok((dest, digest))
@@ -971,6 +975,12 @@ impl MappedFlimg {
     ) -> Result<Self, FlimgError> {
         let mmap = MmapRegion::map_readonly(path)?;
         let all = mmap.as_bytes();
+        if all.len() < FLIMG_PAGE_SIZE {
+            return Err(FlimgError::FileLengthMismatch {
+                header: FLIMG_PAGE_SIZE as u64,
+                actual: all.len() as u64,
+            });
+        }
 
         // 1. Copy & validate 4 KiB header.
         let mut page = [0u8; FLIMG_PAGE_SIZE];
@@ -1099,6 +1109,11 @@ impl MappedFlimg {
             return false;
         }
         (self.verified_chunks[word].load(Ordering::Acquire) & (1u64 << bit)) != 0
+    }
+
+    /// Verify every 64 KiB chunk checksum in the entire image.
+    pub fn verify_all_chunks(&self) -> Result<(), FlimgError> {
+        self.ensure_range_verified(0, self.header.file_byte_len)
     }
 
     /// Demand-verify every 64 KiB chunk overlapping `[byte_offset .. byte_offset + byte_len)`.

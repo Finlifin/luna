@@ -2539,7 +2539,10 @@ impl<'a> Formatter<'a> {
                 &mut self.cfg_stack,
             );
             if i > 0 {
-                let user_blank = self.parsed.blank_lines_in_gap(prev_end, lo) > 0;
+                // Leading comments handle their own preceding blank line via `take_leading_before`;
+                // only inspect raw gap newlines when no comment sits between arms.
+                let user_blank =
+                    matches!(lead, Doc::Nil) && self.parsed.blank_lines_in_gap(prev_end, lo) > 0;
                 if user_blank {
                     docs.push(Doc::BlankLine);
                 } else {

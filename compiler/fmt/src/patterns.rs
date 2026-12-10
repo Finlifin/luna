@@ -144,7 +144,10 @@ impl<'a> Formatter<'a> {
                 forced_multiline = true;
             }
             if i > 0 {
-                let user_blank = self.parsed.blank_lines_in_gap(prev_end, lo) > 0;
+                // Leading comments handle their own preceding blank line via `take_leading_before`;
+                // only inspect raw gap newlines when no comment sits between elements.
+                let user_blank =
+                    matches!(lead, Doc::Nil) && self.parsed.blank_lines_in_gap(prev_end, lo) > 0;
                 if user_blank {
                     forced_multiline = true;
                     item_docs.push(Doc::BlankLine);
