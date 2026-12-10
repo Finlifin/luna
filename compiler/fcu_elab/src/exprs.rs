@@ -301,17 +301,192 @@ fn elaborate_expr_guarded(
         }
         OwnedExprKind::Lit(lit) => elaborate_literal(exec, elab, lit, expected, range),
         OwnedExprKind::LiteralConversion { literal, suffix } => {
-            let suffix_ty = crate::ingest::builtin_name_to_primitive(suffix).map(|prim| {
-                let t = elab
-                    .pool()
-                    .intern_term(elab.tid(), &TermKey::Primitive(prim));
-                TypeRef::from_closed(t)
-            });
-            let (e, ty) = elaborate_expr(exec, elab, file, *literal, suffix_ty.or(expected))?;
-            if let Some(exp) = expected {
-                unify_expected(elab, ty, exp, span)?;
+            let lit_kind_is_int = matches!(
+                file.expr(*literal).kind,
+                OwnedExprKind::Lit(OwnedLit::Integer(_))
+            );
+            let lit_kind_is_float = matches!(
+                file.expr(*literal).kind,
+                OwnedExprKind::Lit(OwnedLit::Float(_))
+            );
+            if let Some(prim) = crate::ingest::builtin_name_to_primitive(suffix) {
+                let prim_is_int = matches!(
+                    prim,
+                    Primitive::I8
+                        | Primitive::I16
+                        | Primitive::I32
+                        | Primitive::I64
+                        | Primitive::I128
+                        | Primitive::Isize
+                        | Primitive::U8
+                        | Primitive::U16
+                        | Primitive::U32
+                        | Primitive::U64
+                        | Primitive::U128
+                        | Primitive::Usize
+                );
+                let prim_is_float = matches!(
+                    prim,
+                    Primitive::F16 | Primitive::Bf16 | Primitive::F32 | Primitive::F64
+                );
+                if (lit_kind_is_int && (prim_is_int || prim_is_float))
+                    || (lit_kind_is_float && prim_is_float)
+                {
+                    let t = elab
+                        .pool()
+                        .intern_term(elab.tid(), &TermKey::Primitive(prim));
+                    let suffix_ty = TypeRef::from_closed(t);
+                    if lit_kind_is_int && prim_is_float {
+                        if let OwnedExprKind::Lit(OwnedLit::Integer(raw)) =
+                            &file.expr(*literal).kind
+                        {
+                            let clean = raw.replace('_', "");
+                            if let Ok(v) = clean.parse::<f64>() {
+                                let e = if prim == Primitive::F32 {
+                                    elab.body
+                                        .emit_lit_f32((v as f32).to_bits(), suffix_ty, range)
+                                } else {
+                                    elab.body.emit_lit_f64(v.to_bits(), suffix_ty, range)
+                                };
+                                return Ok((e, suffix_ty));
+                            }
+                            let sym = elab.intern_sym(&clean);
+                            let e = elab.body.emit_lit_pending_num(
+                                true,
+                                clean.starts_with('-'),
+                                sym,
+                                suffix_ty,
+                                range,
+                            );
+                            return Ok((e, suffix_ty));
+                        }
+                    }
+                    return elaborate_expr(exec, elab, file, *literal, Some(suffix_ty));
+                }
             }
-            Ok((e, ty))
+
+            // Custom literal suffix: resolve `LiteralInto<.<suffix>, R> for S`.
+            let src_ty = match &file.expr(*literal).kind {
+                OwnedExprKind::Lit(OwnedLit::Integer(_)) => TypeRef::from_closed(TermId::INTEGER),
+                OwnedExprKind::Lit(OwnedLit::Float(_)) => TypeRef::from_closed(TermId::FLOAT),
+                OwnedExprKind::Lit(OwnedLit::String(_)) => TypeRef::from_closed(TermId::STR),
+                OwnedExprKind::Lit(OwnedLit::Char(_)) => TypeRef::from_closed(TermId::CHAR),
+                OwnedExprKind::Lit(OwnedLit::Bool(_)) => TypeRef::from_closed(TermId::BOOL),
+                OwnedExprKind::Lit(OwnedLit::Symbol(_)) => TypeRef::from_closed(TermId::SYMBOL),
+                _ => TypeRef::from_closed(TermId::ANY_TYPE),
+            };
+            let lit_into_sym = elab.intern_sym("LiteralInto");
+            let lit_into_trait = (0..elab.pt.fcu.decls.decl_count()).map(DeclId).find(|&d| {
+                elab.pt
+                    .fcu
+                    .decls
+                    .meta(d)
+                    .is_some_and(|m| m.kind == DeclKind::Trait && m.name == lit_into_sym)
+            });
+            let suffix_sym = elab.intern_sym(suffix);
+            let suffix_val_term = elab
+                .pool()
+                .intern_term(elab.tid(), &TermKey::ValSymbol(suffix_sym));
+            let in_ct = elab.modal.contains(UnitModalFlags::IN_COMPTIME);
+            let method_name = if in_ct {
+                elab.intern_sym("comptime_literal_into")
+            } else {
+                elab.intern_sym("literal_into")
+            };
+            let fallback_method_name = elab.intern_sym("literal_into");
+
+            let mut matched_impl: Option<(DeclId, TermId)> = None;
+            if let Some(tr_decl) = lit_into_trait {
+                let src_inf = elab.inf.frozen(src_ty);
+                let head = fcu_tyres::type_head_key_of_infer(&elab.inf, elab.pool(), src_inf);
+                let mut cands = elab.pt.fcu.impl_index.lookup_bucket(tr_decl, head);
+                cands.extend(elab.pt.fcu.impl_index.lookup_blankets(tr_decl));
+                for impl_decl in cands {
+                    let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec) else {
+                        continue;
+                    };
+                    if hdr.subject != src_ty.core
+                        && !matches!(
+                            elab.pool().view(hdr.subject),
+                            TermData::Bound { .. } | TermData::Rigid { .. }
+                        )
+                    {
+                        continue;
+                    }
+                    let clauses = fcu_tyres::decode_clauses(elab.pool(), hdr.clauses);
+                    let mut tr_args: SmallVec<[TermId; 2]> = SmallVec::new();
+                    for c in clauses {
+                        if let fcu_tyres::ClauseItem::TraitArg(a) = c {
+                            tr_args.push(a);
+                        }
+                    }
+                    if tr_args.first().copied() == Some(suffix_val_term) {
+                        let res_t = tr_args.get(1).copied().unwrap_or(TermId::ANY_TYPE);
+                        if let Some(exp) = expected
+                            && exp.core != TermId::ANY_TYPE
+                            && res_t != TermId::ANY_TYPE
+                            && res_t != exp.core
+                        {
+                            continue;
+                        }
+                        matched_impl = Some((impl_decl, res_t));
+                        break;
+                    }
+                }
+            }
+
+            if let Some((impl_decl, res_t)) = matched_impl {
+                let methods = elab
+                    .pt
+                    .ensure_impl_header(impl_decl, exec)
+                    .map(|hdr| decode_decl_slice(elab.pool(), hdr.methods))
+                    .unwrap_or_default();
+                let method_decl = methods
+                    .iter()
+                    .copied()
+                    .find(|&c| {
+                        elab.pt
+                            .fcu
+                            .decls
+                            .meta(c)
+                            .is_some_and(|m| m.name == method_name)
+                    })
+                    .or_else(|| {
+                        methods.iter().copied().find(|&c| {
+                            elab.pt
+                                .fcu
+                                .decls
+                                .meta(c)
+                                .is_some_and(|m| m.name == fallback_method_name)
+                        })
+                    });
+                if let Some(mdecl) = method_decl {
+                    let (lit_e, lit_ty) = elaborate_expr(exec, elab, file, *literal, Some(src_ty))?;
+                    let (call_e, call_ty) = finish_decl_call(
+                        exec,
+                        elab,
+                        file,
+                        mdecl,
+                        vec![(lit_e, lit_ty)],
+                        &[],
+                        &[],
+                        expected.or_else(|| {
+                            (res_t != TermId::ANY_TYPE).then_some(TypeRef::from_closed(res_t))
+                        }),
+                        span,
+                    )?;
+                    return Ok((call_e, call_ty));
+                }
+            }
+
+            let diag = elab.emit_error(
+                span,
+                Some(2239),
+                format!(
+                    "unknown literal suffix `{suffix}`: no `LiteralInto<.{suffix}, _>` implementation found"
+                ),
+            );
+            Err(ElabError::Failed(diag))
         }
 
         OwnedExprKind::ResolvedLocal(name, hir_local)
@@ -969,12 +1144,56 @@ fn elaborate_expr_guarded(
             Ok((e, res_ty))
         }
         OwnedExprKind::Unary(op, inner) => {
+            if *op == OwnedUnOp::Neg {
+                match &file.expr(*inner).kind {
+                    OwnedExprKind::Lit(OwnedLit::Integer(raw)) => {
+                        return elaborate_int_literal(elab, raw, true, expected, range);
+                    }
+                    OwnedExprKind::LiteralConversion { literal, suffix } => {
+                        if let OwnedExprKind::Lit(OwnedLit::Integer(raw)) =
+                            &file.expr(*literal).kind
+                            && let Some(prim) = crate::ingest::builtin_name_to_primitive(suffix)
+                            && matches!(
+                                prim,
+                                Primitive::I8
+                                    | Primitive::I16
+                                    | Primitive::I32
+                                    | Primitive::I64
+                                    | Primitive::I128
+                                    | Primitive::Isize
+                                    | Primitive::U8
+                                    | Primitive::U16
+                                    | Primitive::U32
+                                    | Primitive::U64
+                                    | Primitive::U128
+                                    | Primitive::Usize
+                            )
+                        {
+                            let t = elab
+                                .pool()
+                                .intern_term(elab.tid(), &TermKey::Primitive(prim));
+                            let prim_ty = TypeRef::from_closed(t);
+                            return elaborate_int_literal(elab, raw, true, Some(prim_ty), range);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let inner_exp = if *op == OwnedUnOp::Not {
                 None
             } else {
                 expected
             };
             let (v_e, v_ty) = elaborate_expr(exec, elab, file, *inner, inner_exp)?;
+            if *op == OwnedUnOp::Neg && is_unsigned_int_type(elab.pool(), v_ty.core) {
+                let ty_str = elab.format_type_ref(v_ty);
+                let diag = elab.emit_error(
+                    span,
+                    Some(2269),
+                    format!("cannot apply unary `-` to unsigned integer type `{ty_str}`"),
+                );
+                return Err(ElabError::Failed(diag));
+            }
             let is_bitvec = matches!(
                 elab.pool().view(v_ty.core),
                 TermData::Primitive(Primitive::BitVec(_))
@@ -1799,6 +2018,9 @@ fn elaborate_expr_guarded(
                     (elab.body.emit_unit(t, range), t)
                 }
             };
+            if let Some(exp) = resume_exp {
+                unify_expected(elab, v_ty, exp, span)?;
+            }
             let res_ty = resume_out_ty.unwrap_or(v_ty);
             let e = elab.body.emit_effect_resume(v_e, res_ty, range);
             Ok((e, res_ty))
@@ -2350,101 +2572,7 @@ fn elaborate_literal(
             let ty = TypeRef::from_closed(TermId::SYMBOL);
             Ok((elab.body.emit_lit_sym(sym, ty, range), ty))
         }
-        OwnedLit::Integer(raw) => {
-            let (digits, suffix_ty) = split_numeric_suffix(raw);
-            let ty = suffix_ty
-                .map(TypeRef::from_closed)
-                .or_else(|| {
-                    expected.and_then(|mut e| {
-                        for _ in 0..4 {
-                            if is_integer_type(elab.pool(), e.core)
-                                || matches!(
-                                    elab.pool().view(e.core),
-                                    TermData::Primitive(Primitive::BitVec(_))
-                                )
-                            {
-                                return Some(e);
-                            }
-                            match elab.pool().view(e.core) {
-                                TermData::Optional(inner)
-                                | TermData::ErrorResult { result: inner, .. }
-                                | TermData::DeferredErrorResult { result: inner, .. }
-                                | TermData::Computation { result: inner, .. } => {
-                                    e = TypeRef::new(inner, e.env);
-                                }
-                                _ => break,
-                            }
-                        }
-                        None
-                    })
-                })
-                .unwrap_or_else(|| {
-                    if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
-                        TypeRef::from_closed(TermId::INTEGER)
-                    } else {
-                        TypeRef::from_closed(TermId::I32)
-                    }
-                });
-            let clean = digits.replace('_', "");
-            let (neg, body) = match clean.strip_prefix('-') {
-                Some(rest) => (true, rest),
-                None => (false, clean.as_str()),
-            };
-            let (radix, num_digits) = if let Some(h) =
-                body.strip_prefix("0x").or_else(|| body.strip_prefix("0X"))
-            {
-                (16, h)
-            } else if let Some(b) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
-                (2, b)
-            } else if let Some(o) = body.strip_prefix("0o").or_else(|| body.strip_prefix("0O")) {
-                (8, o)
-            } else {
-                (10, body)
-            };
-            if is_unsigned_int_type(elab.pool(), ty.core)
-                || matches!(
-                    elab.pool().view(ty.core),
-                    TermData::Primitive(Primitive::BitVec(_))
-                )
-            {
-                if !neg {
-                    if let Ok(v) = u64::from_str_radix(num_digits, radix) {
-                        let max_opt = match elab.pool().view(ty.core) {
-                            TermData::Primitive(Primitive::U8) => Some(u8::MAX as u64),
-                            TermData::Primitive(Primitive::U16) => Some(u16::MAX as u64),
-                            TermData::Primitive(Primitive::U32) => Some(u32::MAX as u64),
-                            _ => None,
-                        };
-                        if let Some(max_v) = max_opt {
-                            if v > max_v {
-                                let diag = elab.emit_error(
-                                    SourceSpan::new(range.start, range.end),
-                                    Some(2238),
-                                    format!(
-                                        "integer literal `{raw}` is out of range for target integer type"
-                                    ),
-                                );
-                                return Err(ElabError::Failed(diag));
-                            }
-                        }
-                        return Ok((elab.body.emit_lit_u64(v, ty, range), ty));
-                    }
-                }
-            } else if let Ok(mag) = u64::from_str_radix(num_digits, radix) {
-                if !neg && mag <= i64::MAX as u64 {
-                    return Ok((elab.body.emit_lit_i64(mag as i64, ty, range), ty));
-                } else if neg && mag <= (i64::MAX as u64) + 1 {
-                    let v = (-(mag as i128)) as i64;
-                    return Ok((elab.body.emit_lit_i64(v, ty, range), ty));
-                }
-            }
-            let sym = elab.intern_sym(&clean);
-            Ok((
-                elab.body
-                    .emit_lit_pending_num(false, clean.starts_with('-'), sym, ty, range),
-                ty,
-            ))
-        }
+        OwnedLit::Integer(raw) => elaborate_int_literal(elab, raw, false, expected, range),
         OwnedLit::Float(raw) => {
             let (digits, suffix_ty) = split_float_suffix(raw);
             let ty = suffix_ty
@@ -2466,6 +2594,178 @@ fn elaborate_literal(
             ))
         }
     }
+}
+
+fn elaborate_int_literal(
+    elab: &mut UnitElab<'_, '_, '_>,
+    raw: &str,
+    neg_prefix: bool,
+    expected: Option<TypeRef>,
+    range: SourceRange,
+) -> ElabResult<(ExprId, TypeRef)> {
+    let (digits, suffix_ty) = split_numeric_suffix(raw);
+    let ty = suffix_ty
+        .map(TypeRef::from_closed)
+        .or_else(|| {
+            expected.and_then(|mut e| {
+                for _ in 0..4 {
+                    if is_integer_type(elab.pool(), e.core)
+                        || matches!(
+                            elab.pool().view(e.core),
+                            TermData::Primitive(Primitive::BitVec(_))
+                        )
+                    {
+                        return Some(e);
+                    }
+                    match elab.pool().view(e.core) {
+                        TermData::Optional(inner)
+                        | TermData::ErrorResult { result: inner, .. }
+                        | TermData::DeferredErrorResult { result: inner, .. }
+                        | TermData::Computation { result: inner, .. } => {
+                            e = TypeRef::new(inner, e.env);
+                        }
+                        _ => break,
+                    }
+                }
+                None
+            })
+        })
+        .unwrap_or_else(|| {
+            if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
+                TypeRef::from_closed(TermId::INTEGER)
+            } else {
+                TypeRef::from_closed(TermId::I32)
+            }
+        });
+
+    let clean = digits.replace('_', "");
+    let (raw_neg, body) = match clean.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, clean.as_str()),
+    };
+    let neg = neg_prefix ^ raw_neg;
+    let (radix, num_digits) =
+        if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+            (16, h)
+        } else if let Some(b) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
+            (2, b)
+        } else if let Some(o) = body.strip_prefix("0o").or_else(|| body.strip_prefix("0O")) {
+            (8, o)
+        } else {
+            (10, body)
+        };
+    let trimmed = num_digits.trim_start_matches('0');
+    let trimmed = if trimmed.is_empty() { "0" } else { trimmed };
+    let mag_opt = u128::from_str_radix(trimmed, radix).ok();
+
+    let ptr_bits = (elab.pt.fcu.target_pointer_bits as u32).clamp(8, 128);
+    let display_lit = if neg_prefix && !raw.starts_with('-') {
+        format!("-{raw}")
+    } else {
+        raw.to_string()
+    };
+
+    match elab.pool().view(ty.core) {
+        TermData::Primitive(
+            prim @ (Primitive::U8
+            | Primitive::U16
+            | Primitive::U32
+            | Primitive::U64
+            | Primitive::U128
+            | Primitive::Usize),
+        ) => {
+            let max_u128 = match prim {
+                Primitive::U8 => u8::MAX as u128,
+                Primitive::U16 => u16::MAX as u128,
+                Primitive::U32 => u32::MAX as u128,
+                Primitive::U64 => u64::MAX as u128,
+                Primitive::U128 => u128::MAX,
+                Primitive::Usize => {
+                    if ptr_bits >= 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << ptr_bits) - 1
+                    }
+                }
+                _ => unreachable!(),
+            };
+            if neg || mag_opt.is_none_or(|m| m > max_u128) {
+                let diag = elab.emit_error(
+                    SourceSpan::new(range.start, range.end),
+                    Some(2238),
+                    format!(
+                        "integer literal `{display_lit}` is out of range for target integer type"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
+        TermData::Primitive(
+            prim @ (Primitive::I8
+            | Primitive::I16
+            | Primitive::I32
+            | Primitive::I64
+            | Primitive::I128
+            | Primitive::Isize),
+        ) => {
+            let bits: u32 = match prim {
+                Primitive::I8 => 8,
+                Primitive::I16 => 16,
+                Primitive::I32 => 32,
+                Primitive::I64 => 64,
+                Primitive::I128 => 128,
+                Primitive::Isize => ptr_bits,
+                _ => unreachable!(),
+            };
+            let max_pos: u128 = (1u128 << (bits - 1)) - 1;
+            let max_neg_mag: u128 = 1u128 << (bits - 1);
+            let overflow = if neg {
+                mag_opt.is_none_or(|m| m > max_neg_mag)
+            } else {
+                mag_opt.is_none_or(|m| m > max_pos)
+            };
+            if overflow {
+                let diag = elab.emit_error(
+                    SourceSpan::new(range.start, range.end),
+                    Some(2238),
+                    format!(
+                        "integer literal `{display_lit}` is out of range for target integer type"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
+        _ => {}
+    }
+
+    if is_unsigned_int_type(elab.pool(), ty.core)
+        || matches!(
+            elab.pool().view(ty.core),
+            TermData::Primitive(Primitive::BitVec(_))
+        )
+    {
+        if !neg
+            && let Some(mag) = mag_opt
+            && mag <= u64::MAX as u128
+        {
+            return Ok((elab.body.emit_lit_u64(mag as u64, ty, range), ty));
+        }
+    } else if let Some(mag) = mag_opt {
+        if !neg && mag <= i64::MAX as u128 {
+            return Ok((elab.body.emit_lit_i64(mag as i64, ty, range), ty));
+        } else if neg && mag <= (i64::MAX as u128) + 1 {
+            return Ok((
+                elab.body.emit_lit_i64(mag.wrapping_neg() as i64, ty, range),
+                ty,
+            ));
+        }
+    }
+
+    let sym = elab.intern_sym(body);
+    Ok((
+        elab.body.emit_lit_pending_num(false, neg, sym, ty, range),
+        ty,
+    ))
 }
 
 fn elaborate_block(
@@ -4013,8 +4313,17 @@ fn elaborate_effect_handle_expr(
                 return Err(e);
             }
         };
-        let (body_e, _) =
+        let (body_e, coerced_ty) =
             coerce_to_expected_wrapper(elab, raw_body_e, body_ty, Some(arm_expected), arm_range);
+        if coerced_ty.core != TermId::NEVER
+            && (coerced_ty.core != TermId::VOID || arm_expected.core == TermId::VOID)
+        {
+            if let Err(e) = unify_expected(elab, coerced_ty, arm_expected, file.expr(arm.body).span)
+            {
+                elab.locals.pop_scope();
+                return Err(e);
+            }
+        }
         elab.locals.pop_scope();
 
         let arm_ref = MatchArmRef {

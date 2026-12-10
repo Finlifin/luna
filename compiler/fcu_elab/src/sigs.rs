@@ -3308,7 +3308,55 @@ pub fn elaborate_impl_header(
                 .decls
                 .meta(trait_decl)
                 .is_some_and(|m| m.pkg == impl_pkg);
-            if !trait_is_local && !is_subject_local && !(is_builtin_pkg && subject_is_builtin) {
+            fn term_contains_local_type(
+                fcu: &fcu::Fcu,
+                term: TermId,
+                impl_pkg: fcu::PackageId,
+                depth: u32,
+            ) -> bool {
+                if depth > 16 {
+                    return false;
+                }
+                match fcu.pool.view(term) {
+                    TermData::Nominal { decl, args } => {
+                        fcu.decls.meta(decl).is_some_and(|m| m.pkg == impl_pkg)
+                            || args
+                                .into_iter()
+                                .any(|a| term_contains_local_type(fcu, a, impl_pkg, depth + 1))
+                    }
+                    TermData::NormalForm { head, args, .. } => {
+                        fcu.decls.meta(head).is_some_and(|m| m.pkg == impl_pkg)
+                            || args
+                                .into_iter()
+                                .any(|a| term_contains_local_type(fcu, a, impl_pkg, depth + 1))
+                    }
+                    TermData::Pointer(t) | TermData::Optional(t) | TermData::Lift(t) => {
+                        term_contains_local_type(fcu, t, impl_pkg, depth + 1)
+                    }
+                    TermData::Tuple(ts) => ts
+                        .into_iter()
+                        .any(|t| term_contains_local_type(fcu, t, impl_pkg, depth + 1)),
+                    _ => false,
+                }
+            }
+            let mut has_ordered_local = false;
+            for t in std::iter::once(subject).chain(derive_trait_args.iter().copied()) {
+                if matches!(
+                    pt.fcu.pool.view(t),
+                    TermData::Bound { .. } | TermData::Rigid { .. }
+                ) {
+                    break;
+                }
+                if term_contains_local_type(pt.fcu, t, impl_pkg, 0) {
+                    has_ordered_local = true;
+                    break;
+                }
+            }
+            if !trait_is_local
+                && !is_subject_local
+                && !has_ordered_local
+                && !(is_builtin_pkg && subject_is_builtin)
+            {
                 return Err(sig_error(
                     pt.fcu,
                     AnalUnit::impl_header(decl),
@@ -3813,7 +3861,7 @@ const KNOWN_RESERVED_ATTR_KEYS: &[&str] = &[
     "__flurry_volatile",
 ];
 
-fn validate_item_attrs(
+pub(crate) fn validate_item_attrs(
     pt: &mut PerThread<'_>,
     file: &OwnedFileHir,
     decl: DeclId,
@@ -3825,6 +3873,31 @@ fn validate_item_attrs(
     };
     let unit = AnalUnit::decl_sig(decl);
     for attr in attrs {
+        match &file.expr(attr.value).kind {
+            OwnedExprKind::UnresolvedIdent(name) => {
+                return Err(sig_error(
+                    pt.fcu,
+                    unit,
+                    file.file_id,
+                    attr.span,
+                    format!("unresolved attribute `{name}`"),
+                ));
+            }
+            OwnedExprKind::Lit(_)
+            | OwnedExprKind::Unit
+            | OwnedExprKind::Null
+            | OwnedExprKind::Tuple(_)
+            | OwnedExprKind::List(_) => {
+                return Err(sig_error(
+                    pt.fcu,
+                    unit,
+                    file.file_id,
+                    attr.span,
+                    "attribute expression must evaluate to an `Object`",
+                ));
+            }
+            _ => {}
+        }
         if let Some(ref k) = attr.config_key {
             if k.starts_with("__flurry_") && !KNOWN_RESERVED_ATTR_KEYS.contains(&k.as_str()) {
                 return Err(sig_error(
