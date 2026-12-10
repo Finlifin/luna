@@ -625,7 +625,11 @@ fn every_expression_variant_keeps_its_tag_and_payload() {
         (ExprKind::When(&conds), "when", vec![]),
         (ExprKind::Block(&block), "block-expr", vec![]),
         (ExprKind::UnsafeBlock(&block), "unsafe-block-expr", vec![]),
-        (ExprKind::ComptimeBlock(&block), "comptime-block-expr", vec![]),
+        (
+            ExprKind::ComptimeBlock(&block),
+            "comptime-block-expr",
+            vec![],
+        ),
         (ExprKind::Loop(&block), "loop", vec![]),
         (
             ExprKind::For {
@@ -1034,7 +1038,7 @@ fn every_pattern_variant_preserves_nested_patterns_and_range_boundaries() {
             PatternKind::Range(Some(&value), None, BoundType::Inclusive),
             "range",
         ),
-        (PatternKind::Async, "async"),
+        (PatternKind::Async(&wild), "async"),
         (
             PatternKind::BitVec {
                 radix: 2,
@@ -1783,14 +1787,10 @@ fn definition_publication_diagnostics_escape_semantic_messages() {
 
 #[test]
 fn delivered_type_dump_preserves_stable_description_and_escaping() {
-    let ty = nir::Term::Record(vec![(
-        "field\n\"".into(),
-        nir::Term::Primitive(nir::Primitive::Bool),
-    )]);
-    let expr = hir::ExprKind::DeliveredType(std::sync::Arc::new(ty));
+    let expr = hir::ExprKind::DeliveredType(semantic_pool::TermId::BOOL);
     let dump = expr.to_string();
     assert!(dump.starts_with("(delivered-type (type "), "{dump}");
-    assert!(dump.contains("field\\n\\\""), "{dump}");
+    assert!(dump.contains("term#"), "{dump}");
 }
 
 #[test]

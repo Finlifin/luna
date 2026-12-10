@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-nir = { path = "../nir" }
+flurry_hash = { workspace = true }
+semantic_pool = { path = "../semantic_pool" }
 symbol = { workspace = true }
 rustc_span = { workspace = true }
 rustc_data_structures = { workspace = true }

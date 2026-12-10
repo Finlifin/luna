@@ -974,9 +974,7 @@ mod imp {
                 .any(|line| line.trim_start().starts_with("target datalayout"));
             let stamped_ir: std::borrow::Cow<'_, str> =
                 if !has_explicit_datalayout && !target.data_layout.is_empty() {
-                    let mut buf = String::with_capacity(
-                        ir.len() + target.data_layout.len() + 32,
-                    );
+                    let mut buf = String::with_capacity(ir.len() + target.data_layout.len() + 32);
                     buf.push_str("target datalayout = \"");
                     buf.push_str(&target.data_layout);
                     buf.push_str("\"\n");

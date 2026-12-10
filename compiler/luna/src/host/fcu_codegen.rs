@@ -171,6 +171,24 @@ pub struct CguCodegenReport {
     pub lto_mode: LtoMode,
 }
 
+impl Default for CguCodegenReport {
+    fn default() -> Self {
+        Self {
+            artifacts: Vec::new(),
+            cache_hits: 0,
+            cache_misses: 0,
+            worker_threads_used: 0,
+            target: TargetLayout {
+                triple: String::new(),
+                data_layout: String::new(),
+                pointer_bits: usize::BITS,
+            },
+            opt_level: FcuOptLevel::O0,
+            lto_mode: LtoMode::None,
+        }
+    }
+}
+
 impl CguCodegenReport {
     /// All on-disk `.flobj`/`.flbc` paths in deterministic CGU order.
     pub fn artifact_paths(&self) -> Vec<PathBuf> {

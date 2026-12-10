@@ -964,6 +964,7 @@ fn classify_hir_item(
             boundary = ContractBoundary::CaseDef;
             DeclKind::Function
         }
+        hir::ItemKind::TestTemplateInstance { .. } => DeclKind::Test,
         hir::ItemKind::Effect(..) => DeclKind::EffectOp,
         hir::ItemKind::EffectGroup(..) => DeclKind::Effect,
         hir::ItemKind::Struct(s) => {

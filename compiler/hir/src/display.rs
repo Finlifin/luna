@@ -1044,7 +1044,9 @@ impl Display for ExprKind<'_> {
             Self::TyPlaceholder => form!(f, "ty-placeholder"),
             Self::TyNoReturn => form!(f, "ty-no-return"),
             Self::TyVoid => form!(f, "ty-void"),
-            Self::DeliveredType(ty) => form!(f, "delivered-type", "type" => ty),
+            Self::DeliveredType(ty) => {
+                form!(f, "delivered-type", "type" => format!("term#{}", ty.0))
+            }
             Self::ConstantObjectEntry(value, index) => {
                 form!(f, "constant-object-entry", "value" => value, "index" => index)
             }

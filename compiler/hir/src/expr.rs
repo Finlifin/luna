@@ -39,7 +39,7 @@ pub enum ExprKind<'hir> {
     /// A stable Type description delivered by generated code, never source
     /// syntax or an inference variable. Candidate elaboration must admit it in
     /// the destination declaration world before publication.
-    DeliveredType(std::sync::Arc<nir::Term>),
+    DeliveredType(semantic_pool::TermId),
     /// Compiler-generated extraction from a completed heterogeneous input group.
     /// There is no source-level field or indexing syntax for this operation.
     ConstantObjectEntry(&'hir Expr<'hir>, usize),

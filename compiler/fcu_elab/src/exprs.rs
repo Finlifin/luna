@@ -10651,22 +10651,45 @@ fn elaborate_inline_for_impl(
         &file.expr(iter_id).kind
     {
         let (tup_e, tup_ty) = elaborate_expr(exec, elab, file, *inner, None)?;
-        let elem_tys: SmallVec<[TermId; 8]> = match elab.pool().view(tup_ty.core) {
-            TermData::Tuple(ts) => ts.iter().copied().collect(),
-            TermData::NormalForm { args, .. } => {
-                if args.len() == 1 {
-                    match elab.pool().view(args[0]) {
-                        TermData::ValTuple(items) => items.iter().copied().collect(),
-                        TermData::ValListConcat { parts, .. } => parts.iter().copied().collect(),
-                        TermData::ValNominal { fields, .. } => fields.iter().copied().collect(),
-                        _ => args.iter().copied().collect(),
+        let (is_known_tuple, elem_tys): (bool, SmallVec<[TermId; 8]>) =
+            if tup_ty.core == TermId::VOID {
+                (true, SmallVec::new())
+            } else {
+                match elab.pool().view(tup_ty.core) {
+                    TermData::Tuple(ts) => (true, ts.iter().copied().collect()),
+                    TermData::NormalForm { args, .. } => {
+                        if args.len() == 1 {
+                            match elab.pool().view(args[0]) {
+                                TermData::Tuple(items) | TermData::ValTuple(items) => {
+                                    (true, items.iter().copied().collect())
+                                }
+                                TermData::ValListConcat { parts, .. } => {
+                                    (true, parts.iter().copied().collect())
+                                }
+                                TermData::ValNominal { fields, .. } => {
+                                    (true, fields.iter().copied().collect())
+                                }
+                                TermData::ValUnit => (true, SmallVec::new()),
+                                _ => (false, args.iter().copied().collect()),
+                            }
+                        } else {
+                            (true, args.iter().copied().collect())
+                        }
                     }
-                } else {
-                    args.iter().copied().collect()
+                    _ => (false, SmallVec::new()),
                 }
-            }
-            _ => SmallVec::new(),
-        };
+            };
+        if is_known_tuple && elem_tys.is_empty() {
+            let tup_loc = elab.alloc_local(
+                tup_ty,
+                LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+                u32::MAX,
+                OptSymId::NONE,
+            );
+            let let_e = elab.body.emit_let(tup_loc, tup_e, void_ty, range);
+            let blk = elab.body.emit_block(&[let_e], ExprId::NONE, void_ty, range);
+            return Ok((blk, void_ty));
+        }
         if !elem_tys.is_empty() {
             let mut stmts = SmallVec::<[ExprId; 8]>::with_capacity(elem_tys.len() + 1);
             let tup_loc = elab.alloc_local(

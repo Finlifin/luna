@@ -1,3 +1,4 @@
+#[allow(dead_code)]
 #[path = "llvm_capi.rs"]
 mod llvm_capi;
 
@@ -33,27 +34,17 @@ impl OptimizationLevel {
 }
 
 /// Controls debug-only `assumes` emission during native LLVM lowering.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HostEmitOptions {
     pub optimization: OptimizationLevel,
     pub build_modes: std::collections::BTreeMap<u64, String>,
-    pub source_locator: Option<std::sync::Arc<elaboration::program::CallSourceLocator>>,
 }
-
-impl PartialEq for HostEmitOptions {
-    fn eq(&self, other: &Self) -> bool {
-        self.optimization == other.optimization && self.build_modes == other.build_modes
-    }
-}
-
-impl Eq for HostEmitOptions {}
 
 impl HostEmitOptions {
     pub fn from_optimization(optimization: OptimizationLevel) -> Self {
         Self {
             optimization,
             build_modes: Default::default(),
-            source_locator: None,
         }
     }
 
@@ -64,16 +55,7 @@ impl HostEmitOptions {
         Self {
             optimization: toolchain.optimization,
             build_modes: build_modes.clone(),
-            source_locator: None,
         }
-    }
-
-    pub fn with_source_locator(
-        mut self,
-        source_locator: Option<std::sync::Arc<elaboration::program::CallSourceLocator>>,
-    ) -> Self {
-        self.source_locator = source_locator;
-        self
     }
 
     /// Resolve whether `assumes` runtime checks are emitted for `package_identity`:
@@ -85,6 +67,15 @@ impl HostEmitOptions {
             None => self.optimization == OptimizationLevel::O0,
         }
     }
+}
+
+/// Native host `build.target` snapshot (arch, os, pointer layout, and CPU features).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeBuildTarget {
+    pub arch: String,
+    pub os: String,
+    pub layout: semantic_pool::TargetData,
+    pub features: std::collections::BTreeMap<String, bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -159,8 +150,8 @@ pub struct TargetLayout {
 impl TargetLayout {
     /// Checked semantic facts for front-end invocation configuration. Do not
     /// infer them from the compiler process or change primitive type identity.
-    pub fn semantic_target(&self) -> Result<nir::target::TargetData, String> {
-        nir::target::TargetData::new(self.pointer_bits).map_err(str::to_owned)
+    pub fn semantic_target(&self) -> Result<semantic_pool::TargetData, String> {
+        semantic_pool::TargetData::new(self.pointer_bits).map_err(str::to_owned)
     }
 }
 
@@ -521,6 +512,7 @@ impl CompiledExecutable {
     /// process, applying the same bounded stdout/stderr capture, `ETXTBSY`
     /// launch retry, and process-group timeout enforcement as
     /// [`Toolchain::execute_test`].
+    #[allow(dead_code)]
     pub(crate) fn run_test_with_args(
         &self,
         args: &[&str],
@@ -1083,6 +1075,7 @@ impl Toolchain {
     }
 
     /// Effective `(cpu, attrs)` used for binary cache key discrimination.
+    #[allow(dead_code)]
     pub(crate) fn effective_cache_cpu_and_attrs(&self) -> (Option<String>, Option<String>) {
         if self.is_implicit_native_host()
             || (self.target_cpu.as_deref() == Some("native") && self.target_triple.is_none())
@@ -1096,7 +1089,7 @@ impl Toolchain {
 
     /// Construct the host pipeline's `build.target` snapshot (arch, os, pointer layout,
     /// and detected host CPU features) for native compilation.
-    pub fn native_build_target(&self) -> Result<elaboration::program::build_context::Target, String> {
+    pub fn native_build_target(&self) -> Result<NativeBuildTarget, String> {
         let layout_info = self.target_layout()?;
         let semantic_layout = layout_info.semantic_target()?;
         let triple_info = TargetTripleInfo::parse(&layout_info.triple);
@@ -1128,7 +1121,7 @@ impl Toolchain {
         if let Some(ref explicit_attrs) = self.target_attrs {
             populate_build_features_from_llvm_attrs(explicit_attrs, &mut features);
         }
-        Ok(elaboration::program::build_context::Target {
+        Ok(NativeBuildTarget {
             arch,
             os,
             layout: semantic_layout,
@@ -1264,8 +1257,7 @@ impl Toolchain {
                 .any(|line| line.trim_start().starts_with("target datalayout"))
         {
             let stamped_path = output.with_extension("datalayout.ll");
-            let mut stamped =
-                String::with_capacity(text_src.len() + target.data_layout.len() + 32);
+            let mut stamped = String::with_capacity(text_src.len() + target.data_layout.len() + 32);
             stamped.push_str("target datalayout = \"");
             stamped.push_str(&target.data_layout);
             stamped.push_str("\"\n");
@@ -1365,6 +1357,7 @@ impl Toolchain {
         Ok(optimized)
     }
 
+    #[allow(dead_code)]
     pub(super) fn bitcode(&self, ir: &str) -> Result<Vec<u8>, String> {
         let directory = self.directory()?;
         if let Some(capi) = self.in_process_engine(&directory) {
@@ -1451,6 +1444,7 @@ impl Toolchain {
         std::fs::read_to_string(path).map_err(|e| format!("cannot read native assembly: {e}"))
     }
 
+    #[allow(dead_code)]
     pub(super) fn object(&self, ir: &str) -> Result<Vec<u8>, String> {
         let directory = self.directory()?;
         if let Some(capi) = self.in_process_engine(&directory) {
@@ -1578,6 +1572,7 @@ impl Toolchain {
         Ok(executable)
     }
 
+    #[allow(dead_code)]
     pub(super) fn compile(&self, ir: &str) -> Result<Vec<u8>, String> {
         let work = Workspace::new()?;
         let executable = self.compile_executable_in(ir, &work)?;
@@ -1668,8 +1663,9 @@ fn split_batched_cgu_modules(ir: &str) -> Option<Vec<String>> {
         modules.push(unit_mod);
     }
 
-    let mut dispatch_mod =
-        String::with_capacity(header.len() + dispatch_decls.len() + dispatch.len() + attrs.len() + 16);
+    let mut dispatch_mod = String::with_capacity(
+        header.len() + dispatch_decls.len() + dispatch.len() + attrs.len() + 16,
+    );
     dispatch_mod.push_str(header);
     dispatch_mod.push_str(&dispatch_decls);
     dispatch_mod.push_str(dispatch);
@@ -1789,18 +1785,17 @@ fn linux_proc_cpuinfo_llvm_attrs() -> Option<String> {
 }
 
 /// Cached native host pipeline `build.target` snapshot for default host builds.
-pub fn default_native_build_target() -> Option<elaboration::program::build_context::Target> {
-    static NATIVE_TARGET: OnceLock<Option<elaboration::program::build_context::Target>> =
-        OnceLock::new();
+pub fn default_native_build_target() -> Option<NativeBuildTarget> {
+    static NATIVE_TARGET: OnceLock<Option<NativeBuildTarget>> = OnceLock::new();
     NATIVE_TARGET
         .get_or_init(|| {
             if let Ok(target) = Toolchain::default().native_build_target() {
                 return Some(target);
             }
-            let layout = nir::target::TargetData::new(usize::BITS).ok()?;
+            let layout = semantic_pool::TargetData::new(usize::BITS).ok()?;
             let mut features = std::collections::BTreeMap::new();
             populate_build_features_from_linux_cpuinfo(&mut features);
-            Some(elaboration::program::build_context::Target {
+            Some(NativeBuildTarget {
                 arch: std::env::consts::ARCH.to_owned(),
                 os: std::env::consts::OS.to_owned(),
                 layout,
@@ -2382,7 +2377,7 @@ mod capture_tests {
                 layout
                     .semantic_target()
                     .unwrap()
-                    .integer_layout(nir::Primitive::Usize),
+                    .integer_layout(semantic_pool::Primitive::Usize),
                 Some((false, width))
             );
             assert_eq!(layout.triple, triple);
@@ -2982,7 +2977,9 @@ attributes #0 = { nounwind }
 ";
         let modules = split_batched_cgu_modules(batched).expect("should split into 3 CGUs");
         assert_eq!(modules.len(), 3);
-        assert!(modules[0].contains("declare void @flurry_task_init(ptr nonnull %task, ptr %pool)"));
+        assert!(
+            modules[0].contains("declare void @flurry_task_init(ptr nonnull %task, ptr %pool)")
+        );
         assert!(!modules[0].contains("define void @flurry_task_init"));
         assert!(modules[0].contains("define i32 @__flurry_test_0()"));
         assert!(modules[0].contains("attributes #0 = { nounwind }"));

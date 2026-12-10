@@ -370,7 +370,7 @@ impl<'hir> Package<'hir> {
     }
 
     /// Retrieve a body while propagating any lazy cold-body decode error.
-    pub fn body_checked(&self, body_id: BodyId) -> nir::codec::CodecResult<Option<&Body<'hir>>> {
+    pub fn body_checked(&self, body_id: BodyId) -> codec::CodecResult<Option<&Body<'hir>>> {
         if let Some(body) = self.bodies.get(&body_id) {
             return Ok(Some(body));
         }
@@ -381,13 +381,13 @@ impl<'hir> Package<'hir> {
     }
 
     /// Return the first decode error observed by the lazy body loader, if any.
-    pub fn lazy_decode_error(&self) -> Option<nir::codec::CodecError> {
+    pub fn lazy_decode_error(&self) -> Option<codec::CodecError> {
         self.lazy_bodies.as_ref()?.decode_error()
     }
 
     /// Materialize any remaining cold bodies from `lazy_bodies` into `self.bodies`,
     /// failing with `CodecError` if any cold payload is corrupt.
-    pub fn materialize_lazy_bodies_checked(&mut self) -> nir::codec::CodecResult<()> {
+    pub fn materialize_lazy_bodies_checked(&mut self) -> codec::CodecResult<()> {
         if let Some(lazy) = self.lazy_bodies.as_ref() {
             lazy.materialize_into_checked(&mut self.bodies)?;
             self.lazy_bodies = None;

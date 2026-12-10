@@ -2,10 +2,12 @@
 //! `lock`, `metadata`, `run`) and workspace-aware orchestration for `check`,
 //! `build`, `test`, `dump`, `interpret`, `comptime`, and `analyze`.
 
-use crate::cli::{HostOutput, Options};
-use crate::frontend;
-use crate::host::{BinaryOutput, HostEmitOptions, OptimizationLevel, Toolchain};
-use crate::package_cli::{self, Action as PkgAction, Request as PkgRequest};
+use crate::cli::{Emit, HostOutput, Options};
+use crate::fcu_driver::{
+    FcuBuildOptions, build_path_fcu, check_path_fcu, dump_ast_or_hir, fcu_opt_level,
+    format_test_report, test_path_fcu,
+};
+use crate::host::OptimizationLevel;
 use crate::pkg::lockfile;
 use crate::pkg::manifest::{
     IMPLICIT_BUILTIN_PACKAGES, LoadedManifest, LoadedUmbrella, PackageManifest, ResolveOptions,
@@ -1230,7 +1232,7 @@ pub enum WorkspaceAction {
         host_fma: Option<String>,
         host_sqrt: Option<String>,
         host_copysign: Option<String>,
-        host_intrinsics: Vec<(nir::intrinsics::Operation, String)>,
+        host_intrinsics: Vec<(String, String)>,
         discard: bool,
         entry: String,
         explicit_entry: bool,
@@ -1244,7 +1246,7 @@ pub enum WorkspaceAction {
         host_fma: Option<String>,
         host_sqrt: Option<String>,
         host_copysign: Option<String>,
-        host_intrinsics: Vec<(nir::intrinsics::Operation, String)>,
+        host_intrinsics: Vec<(String, String)>,
         discard: bool,
         entry: String,
         fuel: u64,
@@ -1261,7 +1263,7 @@ pub enum WorkspaceAction {
         host_fma: Option<String>,
         host_sqrt: Option<String>,
         host_copysign: Option<String>,
-        host_intrinsics: Vec<(nir::intrinsics::Operation, String)>,
+        host_intrinsics: Vec<(String, String)>,
         timeout: std::time::Duration,
         optimization: Option<OptimizationLevel>,
         native: bool,
@@ -1325,7 +1327,7 @@ pub struct RunRequest {
     pub host_fma: Option<String>,
     pub host_sqrt: Option<String>,
     pub host_copysign: Option<String>,
-    pub host_intrinsics: Vec<(nir::intrinsics::Operation, String)>,
+    pub host_intrinsics: Vec<(String, String)>,
     pub discard: bool,
     pub fuel: u64,
     pub inline: bool,
@@ -1577,51 +1579,57 @@ impl WorkspaceRequest {
         let mut total_filtered = 0usize;
         let mut failed_packages: Vec<String> = Vec::new();
 
+        let (list_only, filter) = match &self.action {
+            WorkspaceAction::Test {
+                list_only, filter, ..
+            } => (*list_only, filter.clone()),
+            _ => (false, None),
+        };
+
         for pkg in &selection.packages {
             total_pkgs += 1;
-            let mut request = self.build_pkg_request(
+            match self.run_fcu_tests_for_pkg(
                 pkg,
                 selection.umbrella.as_ref(),
                 TargetSelection::Default,
-                true,
-            )?;
-            request.options.incremental.single_shot = false;
-            match request.run() {
+                list_only,
+                filter.clone(),
+            ) {
                 Ok(report) => {
-                    let (count, fails, filtered) = parse_test_report_counts(&report);
-                    let passed = count.saturating_sub(fails);
+                    let count = report.total_tests;
+                    let fails = report.failed_tests;
+                    let filtered = report.filtered_out;
+                    let passed = report.passed_tests;
                     total_tests += count;
                     total_failures += fails;
                     total_filtered += filtered;
-                    passed_pkgs += 1;
-                    let _ = writeln!(
-                        io::stdout().lock(),
-                        "Testing {} v{} ... ok ({passed} passed, {fails} failed, {filtered} filtered)",
-                        pkg.name,
-                        pkg.version_display()
-                    );
-                }
-                Err(err) => {
-                    let (count, fails, filtered) = parse_test_report_counts(&err);
-                    if count > 0 || fails > 0 {
-                        let passed = count.saturating_sub(fails);
-                        total_tests += count;
-                        total_failures += fails;
-                        total_filtered += filtered;
+                    if fails == 0 {
+                        passed_pkgs += 1;
                         let _ = writeln!(
                             io::stdout().lock(),
-                            "Testing {} v{} ... FAILED ({passed} passed, {fails} failed, {filtered} filtered)",
+                            "Testing {} v{} ... ok ({passed} passed, {fails} failed, {filtered} filtered)",
                             pkg.name,
                             pkg.version_display()
                         );
                     } else {
                         let _ = writeln!(
                             io::stdout().lock(),
-                            "Testing {} v{} ... FAILED (error)",
+                            "Testing {} v{} ... FAILED ({passed} passed, {fails} failed, {filtered} filtered)",
                             pkg.name,
                             pkg.version_display()
                         );
+                        let rendered = format_test_report(&report, list_only);
+                        let _ = writeln!(io::stderr().lock(), "  {rendered}");
+                        failed_packages.push(pkg.name.clone());
                     }
+                }
+                Err(err) => {
+                    let _ = writeln!(
+                        io::stdout().lock(),
+                        "Testing {} v{} ... FAILED (error)",
+                        pkg.name,
+                        pkg.version_display()
+                    );
                     let _ = writeln!(io::stderr().lock(), "  {err}");
                     failed_packages.push(pkg.name.clone());
                 }
@@ -1665,8 +1673,12 @@ impl WorkspaceRequest {
                 if is_batch && !has_bin && !explicit_entry && *output_kind == HostOutput::Executable
                 {
                     // Library-only member during `luna build --workspace`: type-check it.
-                    let check_req = self.build_check_request(pkg, umbrella)?;
-                    check_req.check()?;
+                    let (entry, sysroot, cache_dir, jobs) =
+                        self.resolve_fcu_inputs(pkg, umbrella, TargetSelection::Default, false)?;
+                    let report = check_path_fcu(&entry, &sysroot, &cache_dir, jobs)?;
+                    if report.has_errors() {
+                        return Err(format_fcu_errors(&report.diagnostics));
+                    }
                     let _ = writeln!(
                         io::stdout().lock(),
                         "Checked library {} v{} ... ok",
@@ -1683,111 +1695,124 @@ impl WorkspaceRequest {
         let include_dev = matches!(self.action, WorkspaceAction::Test { .. })
             || matches!(effective_target, TargetSelection::Example(_));
 
-        // Special case: `dump --emit ast` on a single package uses `frontend::compile`
-        // directly because `package_cli` starts at HIR.
-        if matches!(self.action, WorkspaceAction::DumpIr)
-            && self.options.emit == crate::cli::Emit::Ast
-        {
-            let (entry_path, _) = pkg.resolve_target(&effective_target)?;
-            let mut opts = self.options.clone();
-            opts.input = entry_path;
-            opts.sysroot = resolve_sysroot(
-                opts.sysroot.as_deref(),
-                self.no_sysroot,
-                SysrootContext::Package,
-                Some(&pkg.root_dir),
-            )?;
-            let artifact = frontend::compile(&opts)?;
-            let dump = artifact.to_string();
-            return emit_text_output(opts.output.as_deref(), &dump);
-        }
-
-        if matches!(self.action, WorkspaceAction::Check) {
-            let mut req = self.build_pkg_request(pkg, umbrella, effective_target, include_dev)?;
-            if is_batch {
-                req.options.incremental.single_shot = false;
+        match &self.action {
+            WorkspaceAction::Check => {
+                let (entry, sysroot, cache_dir, jobs) =
+                    self.resolve_fcu_inputs(pkg, umbrella, effective_target, include_dev)?;
+                let report = check_path_fcu(&entry, &sysroot, &cache_dir, jobs)?;
+                if report.has_errors() {
+                    return Err(format_fcu_errors(&report.diagnostics));
+                }
+                Ok(())
             }
-            return req.check();
-        }
-
-        if let WorkspaceAction::Build { output_kind, .. } = &self.action {
-            let (mut request, target_name) =
-                self.build_pkg_request_with_name(pkg, umbrella, effective_target, include_dev)?;
-            if is_batch {
-                request.options.incremental.single_shot = false;
+            WorkspaceAction::Build { output_kind, .. } => {
+                if *output_kind != HostOutput::Executable {
+                    return Err(format!(
+                        "pure-FCU build emits native executables directly (unsupported output kind {output_kind:?})"
+                    ));
+                }
+                let graph = resolve_graph_for_manifest(
+                    &pkg.manifest_path,
+                    &ResolveOptions {
+                        include_dev_dependencies: include_dev,
+                        target: effective_target,
+                    },
+                    umbrella,
+                )?;
+                let target_name = graph.target_name.clone();
+                let entry = graph.primary_node().selected_entry.clone();
+                let sysroot = self.resolve_pkg_sysroot(pkg)?;
+                let cache_dir = self.options.incremental.effective_cache_dir();
+                let jobs = self.options.incremental.effective_jobs();
+                let out_path = match &self.options.output {
+                    Some(p) => p.clone(),
+                    None => default_build_output_path(&pkg.root_dir, &target_name, *output_kind),
+                };
+                let effective_opt = self.effective_opt_level(pkg);
+                let fcu_opts = FcuBuildOptions {
+                    opt_level: fcu_opt_level(effective_opt),
+                    lto_mode: fcu_iir::LtoMode::None,
+                    jobs,
+                    verify_modules: true,
+                    target_cpu: self.options.build_targets.target_cpu.clone(),
+                    include_dev_dependencies: include_dev,
+                    ..FcuBuildOptions::default()
+                };
+                build_path_fcu(&entry, &sysroot, &cache_dir, &out_path, fcu_opts)?;
+                if is_batch {
+                    let _ = writeln!(
+                        io::stdout().lock(),
+                        "Built {} v{} -> {}",
+                        pkg.name,
+                        pkg.version_display(),
+                        out_path.display()
+                    );
+                }
+                Ok(())
             }
-            let out_path = match &self.options.output {
-                Some(p) => p.clone(),
-                None => default_build_output_path(&pkg.root_dir, &target_name, *output_kind),
-            };
-            let bytes = request.build()?;
-            let is_exec = *output_kind == HostOutput::Executable;
-            publish_binary_output(&out_path, &bytes, is_exec)?;
-            if is_batch {
-                let _ = writeln!(
-                    io::stdout().lock(),
-                    "Built {} v{} -> {}",
-                    pkg.name,
-                    pkg.version_display(),
-                    out_path.display()
-                );
+            WorkspaceAction::Test {
+                list_only, filter, ..
+            } => {
+                let report = self.run_fcu_tests_for_pkg(
+                    pkg,
+                    umbrella,
+                    effective_target,
+                    *list_only,
+                    filter.clone(),
+                )?;
+                let rendered = format_test_report(&report, *list_only);
+                if !*list_only && report.failed_tests > 0 {
+                    return Err(rendered);
+                }
+                emit_text_output(self.options.output.as_deref(), &rendered)?;
+                Ok(())
             }
-            return Ok(());
+            WorkspaceAction::DumpIr => {
+                let (entry_path, _) = pkg.resolve_target(&effective_target)?;
+                match self.options.emit {
+                    Emit::Ast => {
+                        let dump = dump_ast_or_hir(&entry_path, true)?;
+                        emit_text_output(self.options.output.as_deref(), &dump)
+                    }
+                    Emit::Hir => {
+                        let dump = dump_ast_or_hir(&entry_path, false)?;
+                        emit_text_output(self.options.output.as_deref(), &dump)
+                    }
+                    other => Err(format!(
+                        "`luna dump --emit {other:?}` was retired with the legacy NIR pipeline; use `--emit ast` or `--emit hir`"
+                    )),
+                }
+            }
+            WorkspaceAction::DumpHost { .. }
+            | WorkspaceAction::Instantiate { .. }
+            | WorkspaceAction::Invoke { .. }
+            | WorkspaceAction::Interpret { .. }
+            | WorkspaceAction::AnalyzeTextRegions { .. }
+            | WorkspaceAction::AnalyzeResources { .. } => Err(
+                "legacy NIR inspection/interpreter subcommands were retired in the pure-FCU architecture; use `luna check`, `luna build`, `luna test`, or `luna run`".into(),
+            ),
         }
-
-        let mut req = self.build_pkg_request(pkg, umbrella, effective_target, include_dev)?;
-        if is_batch {
-            req.options.incremental.single_shot = false;
-        }
-        let dump = req.run()?;
-        emit_text_output(self.options.output.as_deref(), &dump)
     }
 
-    fn build_check_request(
-        &self,
-        pkg: &PackageManifest,
-        umbrella: Option<&LoadedUmbrella>,
-    ) -> Result<PkgRequest, String> {
-        let graph = resolve_graph_for_manifest(
-            &pkg.manifest_path,
-            &ResolveOptions {
-                include_dev_dependencies: false,
-                target: TargetSelection::Default,
-            },
-            umbrella,
-        )?;
-        let options = self.prepare_options(pkg, &graph, None)?;
-        Ok(PkgRequest {
-            packages: graph.packages,
-            dependencies: graph.dependencies,
-            primary: graph.primary,
-            builtin: None,
-            builtin_implementation_packages: BTreeSet::new(),
-            options,
-            action: PkgAction::Compile,
-            with_inputs: false,
-            metadata: None,
+    fn resolve_pkg_sysroot(&self, pkg: &PackageManifest) -> Result<PathBuf, String> {
+        resolve_sysroot(
+            self.options.sysroot.as_deref(),
+            self.no_sysroot,
+            SysrootContext::Package,
+            Some(&pkg.root_dir),
+        )?
+        .ok_or_else(|| {
+            "cannot locate Flurry sysroot; pass `--sysroot <dir>` or set LUNA_SYSROOT".into()
         })
     }
 
-    fn build_pkg_request(
+    fn resolve_fcu_inputs(
         &self,
         pkg: &PackageManifest,
         umbrella: Option<&LoadedUmbrella>,
         target: TargetSelection,
         include_dev: bool,
-    ) -> Result<PkgRequest, String> {
-        let (req, _) = self.build_pkg_request_with_name(pkg, umbrella, target, include_dev)?;
-        Ok(req)
-    }
-
-    fn build_pkg_request_with_name(
-        &self,
-        pkg: &PackageManifest,
-        umbrella: Option<&LoadedUmbrella>,
-        target: TargetSelection,
-        include_dev: bool,
-    ) -> Result<(PkgRequest, String), String> {
+    ) -> Result<(PathBuf, PathBuf, PathBuf, usize), String> {
         let graph = resolve_graph_for_manifest(
             &pkg.manifest_path,
             &ResolveOptions {
@@ -1796,153 +1821,42 @@ impl WorkspaceRequest {
             },
             umbrella,
         )?;
-        let target_name = graph.target_name.clone();
+        let entry = graph.primary_node().selected_entry.clone();
+        let sysroot = self.resolve_pkg_sysroot(pkg)?;
+        let cache_dir = self.options.incremental.effective_cache_dir();
+        let jobs = self.options.incremental.effective_jobs();
+        Ok((entry, sysroot, cache_dir, jobs))
+    }
+
+    fn run_fcu_tests_for_pkg(
+        &self,
+        pkg: &PackageManifest,
+        umbrella: Option<&LoadedUmbrella>,
+        target: TargetSelection,
+        list_only: bool,
+        filter: Option<String>,
+    ) -> Result<crate::fcu_driver::FcuTestReport, String> {
+        let (entry, sysroot, cache_dir, jobs) =
+            self.resolve_fcu_inputs(pkg, umbrella, target, true)?;
         let effective_opt = self.effective_opt_level(pkg);
-        let options = self.prepare_options(pkg, &graph, None)?;
-        let action = match &self.action {
-            WorkspaceAction::Check | WorkspaceAction::DumpIr => PkgAction::Compile,
-            WorkspaceAction::Build {
-                output_kind,
-                host_fma,
-                host_sqrt,
-                host_copysign,
-                host_intrinsics,
-                discard,
-                entry,
-                fuel,
-                inline,
-                protocols,
-                ..
-            } => PkgAction::Build {
-                output: match output_kind {
-                    HostOutput::Object => BinaryOutput::Object,
-                    HostOutput::Bitcode => BinaryOutput::Bitcode,
-                    _ => BinaryOutput::Executable,
-                },
-                host_fma: host_fma.clone(),
-                host_sqrt: host_sqrt.clone(),
-                host_copysign: host_copysign.clone(),
-                host_intrinsics: host_intrinsics.clone(),
-                discard: *discard,
-                entry: entry.clone(),
-                fuel: *fuel,
-                inline: *inline,
-                optimization: effective_opt,
-                protocols: protocols.clone(),
-            },
-            WorkspaceAction::DumpHost {
-                assembly,
-                host_fma,
-                host_sqrt,
-                host_copysign,
-                host_intrinsics,
-                discard,
-                entry,
-                fuel,
-                inline,
-                protocols,
-                ..
-            } => PkgAction::EmitHost {
-                assembly: *assembly,
-                host_fma: host_fma.clone(),
-                host_sqrt: host_sqrt.clone(),
-                host_copysign: host_copysign.clone(),
-                host_intrinsics: host_intrinsics.clone(),
-                discard: *discard,
-                entry: entry.clone(),
-                fuel: *fuel,
-                inline: *inline,
-                optimization: effective_opt,
-                protocols: protocols.clone(),
-            },
-            WorkspaceAction::Instantiate { entry, fuel } => PkgAction::Instantiate {
-                entry: entry.clone(),
-                fuel: *fuel,
-            },
-            WorkspaceAction::Test {
-                host_fma,
-                host_sqrt,
-                host_copysign,
-                host_intrinsics,
-                timeout,
-                native,
-                list_only,
-                filter,
-                fuel,
-                inline,
-                protocols,
-                ..
-            } => PkgAction::Tests {
-                host_fma: host_fma.clone(),
-                host_sqrt: host_sqrt.clone(),
-                host_copysign: host_copysign.clone(),
-                host_intrinsics: host_intrinsics.clone(),
-                timeout: *timeout,
-                optimization: if *native { effective_opt } else { None },
-                native: *native,
-                list_only: *list_only,
-                filter: filter.clone(),
-                fuel: *fuel,
-                inline: *inline,
-                protocols: protocols.clone(),
-            },
-            WorkspaceAction::Invoke {
-                definition_fuel,
-                protocols,
-                entry,
-                fuel,
-            } => PkgAction::Invoke {
-                definition_fuel: *definition_fuel,
-                protocols: protocols.clone(),
-                entry: entry.clone(),
-                fuel: *fuel,
-            },
-            WorkspaceAction::Interpret {
-                entry,
-                fuel,
-                inline,
-                protocols,
-            } => PkgAction::Interpret {
-                entry: entry.clone(),
-                fuel: *fuel,
-                inline: *inline,
-                protocols: protocols.clone(),
-            },
-            WorkspaceAction::AnalyzeTextRegions {
-                entry,
-                fuel,
-                inline,
-            } => PkgAction::AnalyzeTextRegions {
-                entry: entry.clone(),
-                fuel: *fuel,
-                inline: *inline,
-            },
-            WorkspaceAction::AnalyzeResources {
-                entry,
-                fuel,
-                copy,
-                drop,
-            } => PkgAction::Analyze {
-                entry: entry.clone(),
-                fuel: *fuel,
-                copy: copy.clone(),
-                drop: drop.clone(),
-            },
+        let test_out_dir = pkg.root_dir.join("target").join("luna").join("tests");
+        fs::create_dir_all(&test_out_dir).map_err(|e| {
+            format!(
+                "cannot create test output directory '{}': {e}",
+                test_out_dir.display()
+            )
+        })?;
+        let fcu_opts = FcuBuildOptions {
+            opt_level: fcu_opt_level(effective_opt),
+            lto_mode: fcu_iir::LtoMode::None,
+            jobs,
+            verify_modules: true,
+            target_cpu: self.options.build_targets.target_cpu.clone(),
+            filter,
+            list_only,
+            include_dev_dependencies: true,
         };
-        Ok((
-            PkgRequest {
-                packages: graph.packages,
-                dependencies: graph.dependencies,
-                primary: graph.primary,
-                builtin: None,
-                builtin_implementation_packages: BTreeSet::new(),
-                options,
-                action,
-                with_inputs: false,
-                metadata: None,
-            },
-            target_name,
-        ))
+        test_path_fcu(&entry, &sysroot, &cache_dir, &test_out_dir, fcu_opts)
     }
 
     fn effective_opt_level(&self, pkg: &PackageManifest) -> Option<OptimizationLevel> {
@@ -1962,37 +1876,6 @@ impl WorkspaceRequest {
             return Some(opt);
         }
         pkg.opt_level.and_then(opt_level_from_u8)
-    }
-
-    fn prepare_options(
-        &self,
-        pkg: &PackageManifest,
-        graph: &ResolvedGraph,
-        override_output: Option<PathBuf>,
-    ) -> Result<Options, String> {
-        let mut options = self.options.clone();
-        options.input = graph.primary_node().selected_entry.clone();
-        if let Some(out) = override_output {
-            options.output = Some(out);
-        }
-        options.sysroot = resolve_sysroot(
-            options.sysroot.as_deref(),
-            self.no_sysroot,
-            SysrootContext::Package,
-            Some(&pkg.root_dir),
-        )?;
-        if !self.explicit_build_mode
-            && !self.release
-            && let Some(mode) = &pkg.build_mode
-        {
-            let _ = options.build_modes.set_primary(mode.clone());
-        }
-        for feat in &pkg.default_features {
-            let _ = options
-                .build_targets
-                .add_feature(None, &format!("{feat}=true"));
-        }
-        Ok(options)
     }
 }
 
@@ -2054,26 +1937,18 @@ impl RunRequest {
             selection.umbrella.as_ref(),
         )?;
 
-        let mut options = self.options.clone();
-        options.input = graph.primary_node().selected_entry.clone();
-        options.sysroot = resolve_sysroot(
-            options.sysroot.as_deref(),
+        let entry = graph.primary_node().selected_entry.clone();
+        let sysroot = resolve_sysroot(
+            self.options.sysroot.as_deref(),
             self.no_sysroot,
             SysrootContext::Package,
             Some(&pkg.root_dir),
-        )?;
-        if !self.explicit_build_mode
-            && !self.release
-            && let Some(mode) = &pkg.build_mode
-        {
-            let _ = options.build_modes.set_primary(mode.clone());
-        }
-        for feat in &pkg.default_features {
-            let _ = options
-                .build_targets
-                .add_feature(None, &format!("{feat}=true"));
-        }
-
+        )?
+        .ok_or_else(|| {
+            "cannot locate Flurry sysroot; pass `--sysroot <dir>` or set LUNA_SYSROOT".to_string()
+        })?;
+        let cache_dir = self.options.incremental.effective_cache_dir();
+        let jobs = self.options.incremental.effective_jobs();
         let effective_opt = if self.explicit_opt_level {
             self.optimization
         } else if self.release {
@@ -2082,48 +1957,33 @@ impl RunRequest {
             self.optimization
                 .or_else(|| pkg.opt_level.and_then(opt_level_from_u8))
         };
-
-        let request = PkgRequest {
-            packages: graph.packages,
-            dependencies: graph.dependencies,
-            primary: graph.primary,
-            builtin: None,
-            builtin_implementation_packages: BTreeSet::new(),
-            options,
-            action: PkgAction::Build {
-                output: BinaryOutput::Executable,
-                host_fma: self.host_fma.clone(),
-                host_sqrt: self.host_sqrt.clone(),
-                host_copysign: self.host_copysign.clone(),
-                host_intrinsics: self.host_intrinsics.clone(),
-                discard: self.discard,
-                entry: self.entry.clone(),
-                fuel: self.fuel,
-                inline: self.inline,
-                optimization: effective_opt,
-                protocols: self.protocols.clone(),
-            },
-            with_inputs: false,
-            metadata: None,
-        };
-
-        let bytes = request.build()?;
         let bin_path =
             default_build_output_path(&pkg.root_dir, &graph.target_name, HostOutput::Executable);
-        publish_binary_output(&bin_path, &bytes, true)?;
+        let fcu_opts = FcuBuildOptions {
+            opt_level: fcu_opt_level(effective_opt),
+            lto_mode: fcu_iir::LtoMode::None,
+            jobs,
+            verify_modules: true,
+            target_cpu: self.options.build_targets.target_cpu.clone(),
+            include_dev_dependencies: include_dev,
+            ..FcuBuildOptions::default()
+        };
+        build_path_fcu(&entry, &sysroot, &cache_dir, &bin_path, fcu_opts)?;
         run_executable_and_forward_status(&bin_path, &self.program_args)
     }
 
     fn execute_bare_source(&self, input: &Path) -> Result<i32, String> {
-        let mut options = self.options.clone();
-        options.input = input.to_path_buf();
-        options.sysroot = resolve_sysroot(
-            options.sysroot.as_deref(),
+        let sysroot = resolve_sysroot(
+            self.options.sysroot.as_deref(),
             self.no_sysroot,
-            SysrootContext::BareSource,
+            SysrootContext::Package,
             input.parent(),
-        )?;
-
+        )?
+        .ok_or_else(|| {
+            "cannot locate Flurry sysroot; pass `--sysroot <dir>` or set LUNA_SYSROOT".to_string()
+        })?;
+        let cache_dir = self.options.incremental.effective_cache_dir();
+        let jobs = self.options.incremental.effective_jobs();
         let optimization = if self.explicit_opt_level {
             self.optimization
         } else if self.release {
@@ -2131,84 +1991,32 @@ impl RunRequest {
         } else {
             self.optimization
         };
-
-        let (artifact, bindings, prepared_catalog) =
-            frontend::compile_bound_for_native_host_with_catalog(
-                &options,
-                self.protocols.as_ref().map(|(c, _)| c.as_str()),
-                self.protocols.as_ref().map(|(_, d)| d.as_str()),
-                self.host_fma.as_deref(),
-                self.host_sqrt.as_deref(),
-                self.host_copysign.as_deref(),
-                &self.host_intrinsics,
-            )?;
-        let frontend::Artifact::Nir(package) = artifact else {
-            return Err("host pipeline requires NIR".into());
-        };
-        let mut toolchain = Toolchain {
-            optimization: optimization.unwrap_or_default(),
-            ..Default::default()
-        };
-        if let Some(cpu) = &options.build_targets.target_cpu {
-            toolchain.target_cpu = Some(cpu.clone());
-        }
-        let emit_options =
-            HostEmitOptions::from_toolchain_and_modes(&toolchain, &bindings.build_modes)
-                .with_source_locator(bindings.source_locator.clone());
-        let ir = if self.discard {
-            crate::host::llvm_ir_discarding_result_with_options_and_catalog(
-                &package,
-                Some(0),
-                &self.entry,
-                self.fuel,
-                (
-                    bindings.copy.ok_or("host Copy binding is missing")?,
-                    bindings.drop.ok_or("host Drop binding is missing")?,
-                ),
-                self.inline,
-                &emit_options,
-                prepared_catalog,
-            )?
-        } else {
-            let selected = if self.inline
-                || self.protocols.is_some()
-                || bindings.copy.is_some()
-                || bindings.drop.is_some()
-            {
-                Some((
-                    bindings.copy.ok_or("host Copy binding is missing")?,
-                    bindings.drop.ok_or("host Drop binding is missing")?,
-                ))
-            } else {
-                None
-            };
-            crate::host::llvm_ir_in_package_with_options_and_catalog(
-                &package,
-                0,
-                &self.entry,
-                self.fuel,
-                selected,
-                self.inline,
-                &emit_options,
-                prepared_catalog,
-            )?
-        };
-        let bytes = package_cli::cached_host_binary(
-            &ir,
-            &toolchain,
-            BinaryOutput::Executable,
-            &options.incremental,
-        )?;
         static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
         let tmp_bin = std::env::temp_dir().join(format!(
             "luna-run-{}-{}",
             std::process::id(),
             NEXT_TMP.fetch_add(1, Ordering::Relaxed)
         ));
-        publish_binary_output(&tmp_bin, &bytes, true)?;
+        let fcu_opts = FcuBuildOptions {
+            opt_level: fcu_opt_level(optimization),
+            lto_mode: fcu_iir::LtoMode::None,
+            jobs,
+            verify_modules: true,
+            target_cpu: self.options.build_targets.target_cpu.clone(),
+            ..FcuBuildOptions::default()
+        };
+        build_path_fcu(input, &sysroot, &cache_dir, &tmp_bin, fcu_opts)?;
         let res = run_executable_and_forward_status(&tmp_bin, &self.program_args);
         let _ = fs::remove_file(&tmp_bin);
         res
+    }
+}
+
+fn format_fcu_errors(diagnostics: &[String]) -> String {
+    if diagnostics.is_empty() {
+        "compilation failed".into()
+    } else {
+        diagnostics.join("\n")
     }
 }
 
@@ -2309,23 +2117,6 @@ fn emit_text_output(output: Option<&Path>, text: &str) -> Result<(), String> {
             })
             .map_err(|e| format!("cannot write stdout: {e}"))
     }
-}
-
-fn parse_test_report_counts(report: &str) -> (usize, usize, usize) {
-    let extract = |tag: &str| -> usize {
-        let needle = format!("({tag} ");
-        let Some(pos) = report.rfind(&needle) else {
-            return 0;
-        };
-        let rest = &report[pos + needle.len()..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        digits.parse().unwrap_or(0)
-    };
-    (
-        extract("count"),
-        extract("failures"),
-        extract("filtered-out"),
-    )
 }
 
 fn opt_level_from_u8(n: u8) -> Option<OptimizationLevel> {

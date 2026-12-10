@@ -187,7 +187,7 @@ class CargoCacheTests(unittest.TestCase):
         runner = cargo.Runner(Path("/repo"), Path("/tmp/test-target"))
         with patch.object(cargo.subprocess, "run") as execute:
             runner.clean()
-            command = ["cargo", "clean", "--target-dir", "/tmp/test-target", "-p", "elaboration", "-p", "luna"]
+            command = ["cargo", "clean", "--target-dir", "/tmp/test-target", "-p", "fcu_elab", "-p", "luna"]
             self.assertEqual([call.args[0] for call in execute.call_args_list],
                              [command, command + ["--release"]])
             execute.reset_mock()
@@ -200,7 +200,7 @@ class CargoCacheTests(unittest.TestCase):
         runner.pressure = Mock(side_effect=[True, True, True])
         runner.clean = Mock()
         runner.reclaim()
-        self.assertEqual(runner.clean.call_args_list, [unittest.mock.call(packages=("luna",)), unittest.mock.call(packages=("elaboration",)), unittest.mock.call(full=True)])
+        self.assertEqual(runner.clean.call_args_list, [unittest.mock.call(packages=("luna",)), unittest.mock.call(packages=("fcu_elab",)), unittest.mock.call(full=True)])
 
     def test_cleanup_still_runs_when_its_status_message_cannot_be_written(self):
         runner = cargo.Runner(Path('/repo'), Path('/tmp/test-target'))
@@ -242,7 +242,7 @@ class CargoCacheTests(unittest.TestCase):
         runner.reclaim()
         self.assertEqual(runner.clean.call_args_list,
                          [unittest.mock.call(packages=("luna",)),
-                          unittest.mock.call(packages=("elaboration",))])
+                          unittest.mock.call(packages=("fcu_elab",))])
 
     def test_no_pressure_keeps_all_build_outputs(self):
         runner = cargo.Runner(Path("/repo"), Path("/tmp/test-target"))

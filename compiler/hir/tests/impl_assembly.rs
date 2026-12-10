@@ -1,15 +1,16 @@
 use hir::{definitions::assemble_inherent_impl, *};
 use rustc_span::DUMMY_SP;
-use std::sync::Arc;
 
 fn owner(local: u32) -> OwnerId {
     OwnerId::new(LocalDefId::new(local))
 }
+
 fn name() -> Ident {
     Ident::new(Symbol::intern("generated_impl"), DUMMY_SP)
 }
-fn ty() -> Arc<nir::Term> {
-    Arc::new(nir::Term::Primitive(nir::Primitive::Bool))
+
+fn ty() -> semantic_pool::TermId {
+    semantic_pool::TermId::BOOL
 }
 
 #[test]
@@ -41,9 +42,7 @@ fn inherent_impl_retains_member_order_and_indexes_receiver_type() {
             .parent,
         ItemLocalId::new(0)
     );
-    assert!(
-        matches!(&definition.self_ty.kind, ExprKind::DeliveredType(ty) if Arc::ptr_eq(ty, &input))
-    );
+    assert!(matches!(&definition.self_ty.kind, ExprKind::DeliveredType(ty) if *ty == input));
     assert!(
         matches!(info.nodes.get(ItemLocalId::new(0)).unwrap().node, Node::Item(root) if std::ptr::eq(root, info.node.expect_item()))
     );

@@ -156,6 +156,7 @@ pub fn main() -> i32 {
             lto_mode: LtoMode::None,
             jobs: 1,
             verify_modules: true,
+            ..FcuBuildOptions::default()
         },
     );
     let rt_cold = rep_o0_cold
@@ -173,6 +174,7 @@ pub fn main() -> i32 {
             lto_mode: LtoMode::None,
             jobs: 1,
             verify_modules: true,
+            ..FcuBuildOptions::default()
         },
     );
     let rt_warm = rep_o0_warm
@@ -193,6 +195,7 @@ pub fn main() -> i32 {
             lto_mode: LtoMode::ThinLto,
             jobs: 1,
             verify_modules: true,
+            ..FcuBuildOptions::default()
         },
     );
     assert!(rep_o3.codegen.find_by_cgu_name("flurry_cont_rt").is_some());
@@ -285,6 +288,7 @@ pub fn main() -> i32 {
                 lto_mode: lto,
                 jobs: 1,
                 verify_modules: true,
+                ..FcuBuildOptions::default()
             },
         );
         let out = proj.run(name);
@@ -364,6 +368,7 @@ pub fn main() -> i32 {
                 lto_mode: lto,
                 jobs: 1,
                 verify_modules: true,
+                ..FcuBuildOptions::default()
             },
         );
         assert_exit_code(&proj.run(name), 0, name);
@@ -423,6 +428,7 @@ pub fn main() -> i32 {
             lto_mode: LtoMode::None,
             jobs: 1,
             verify_modules: true,
+            ..FcuBuildOptions::default()
         },
     );
     assert!(
@@ -511,6 +517,7 @@ pub fn main() -> i32 {
                 lto_mode: lto,
                 jobs: 1,
                 verify_modules: true,
+                ..FcuBuildOptions::default()
             },
         );
         assert_exit_code(&proj.run(name), 0, name);

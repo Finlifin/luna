@@ -2,7 +2,7 @@
 use super::{DefinitionNodes, Error, charge, error};
 use crate::*;
 use rustc_span::Span;
-use std::{fmt, sync::Arc};
+use std::fmt;
 
 /// Assemble a struct whose fields may depend on declaration-side clauses.
 /// The callback reserves fields directly under the root and registers all
@@ -44,16 +44,17 @@ pub fn assemble_struct_definition<'hir>(
 #[derive(Clone, Debug)]
 pub struct TypedField {
     pub name: Ident,
-    pub ty: Arc<nir::Term>,
+    pub ty: semantic_pool::TermId,
     pub span: Span,
 }
+
 impl fmt::Display for TypedField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "(typed-field (name {:?}) (type {}))",
+            "(typed-field (name {:?}) (type term#{}))",
             self.name.name.as_str(),
-            self.ty
+            self.ty.0
         )
     }
 }

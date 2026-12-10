@@ -1,12 +1,12 @@
 //! Deterministic `luna.lock` (v1) generation, parsing, serialization, and
 //! SHA-256 integrity verification.
 
-use crate::package_cache::Sha256;
 use crate::pkg::manifest::{
     LoadedManifest, LoadedUmbrella, PackageManifest, ResolveOptions, TargetSelection,
     canonical_or_absolute, discover_umbrella, find_nearest_manifest, parse_manifest_file,
     relative_posix_path, resolve_graph_for_manifest,
 };
+use flurry_hash::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;

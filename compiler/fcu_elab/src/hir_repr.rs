@@ -1060,6 +1060,24 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 let b = self.lower_body(*body_id);
                 OwnedItemKind::Case(s, b)
             }
+            hir::ItemKind::TestTemplateInstance { body, .. } => {
+                let b = self.lower_body(*body);
+                let span = self.out.expr(self.out.body(b).value).span;
+                let s = OwnedFnSig {
+                    params: Vec::new(),
+                    return_ty: None,
+                    return_bind: None,
+                    return_binding_local: None,
+                    modifiers: OwnedFnModifiers {
+                        is_test: true,
+                        ..OwnedFnModifiers::default()
+                    },
+                    clause_params: Vec::new(),
+                    clause_constraints: Vec::new(),
+                    span,
+                };
+                OwnedItemKind::Fn(s, b)
+            }
             hir::ItemKind::Effect(sig, mods) => OwnedItemKind::Effect(
                 self.lower_fn_sig(sig),
                 OwnedEffectModifiers {

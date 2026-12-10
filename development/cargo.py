@@ -70,7 +70,7 @@ MIN_AVAILABLE_MEM_FLOOR = 1024**3
 TEST_THREAD_MEM_BYTES = 2 * 1024**3
 MEMORY_POLL_INTERVAL = 0.25
 MEMINFO_PATH = Path("/proc/meminfo")
-REBUILDABLE_PACKAGES = ("elaboration", "luna")
+REBUILDABLE_PACKAGES = ("fcu_elab", "luna")
 SPACE_ERRORS = ("quota exceeded", "no space left on device", "os error 122", "os error 28")
 SPACE_ERRNOS = (errno.EDQUOT, errno.ENOSPC)
 TRUTHY_FLAGS = frozenset({"1", "true", "yes", "on"})
@@ -447,11 +447,11 @@ class Runner:
         if not self.pressure():
             return
         # Test harnesses are cheaper to rebuild than the compiler. Keep the
-        # elaboration archive whenever removing luna outputs supplies headroom.
+        # fcu_elab archive whenever removing luna outputs supplies headroom.
         self.clean(packages=("luna",))
         if not self.pressure():
             return
-        self.clean(packages=("elaboration",))
+        self.clean(packages=("fcu_elab",))
         if self.pressure():
             self.clean(full=True)
 

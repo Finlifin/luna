@@ -18,13 +18,336 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use nir::codec::{CodecError, CodecResult, Decoder, Encoder};
 use rustc_data_structures::fx::FxHashMap;
 use rustc_span::{BytePos, DUMMY_SP, Span};
 use symbol::{DefId, PathAnchor, Symbol};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CodecError {
+    UnexpectedEof,
+    InvalidTag(&'static str, u32),
+    InvalidUtf8,
+    InvalidValue(&'static str),
+    LimitExceeded(&'static str),
+    Unserializable(&'static str),
+    TrailingBytes,
+}
+
+impl fmt::Display for CodecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnexpectedEof => f.write_str("unexpected end of HIR binary stream"),
+            Self::InvalidTag(kind, tag) => write!(f, "invalid {kind} tag: {tag}"),
+            Self::InvalidUtf8 => f.write_str("invalid UTF-8 string in HIR binary stream"),
+            Self::InvalidValue(detail) => write!(f, "invalid HIR binary value: {detail}"),
+            Self::LimitExceeded(detail) => write!(f, "HIR binary limit exceeded: {detail}"),
+            Self::Unserializable(kind) => write!(f, "unserializable HIR node: {kind}"),
+            Self::TrailingBytes => f.write_str("trailing bytes after HIR binary payload"),
+        }
+    }
+}
+
+impl std::error::Error for CodecError {}
+
+pub type CodecResult<T = ()> = Result<T, CodecError>;
+
+#[derive(Clone, Debug, Default)]
+pub struct Encoder {
+    buf: Vec<u8>,
+}
+
+impl Encoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(capacity),
+        }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
+    pub fn write_u8(&mut self, value: u8) {
+        self.buf.push(value);
+    }
+
+    pub fn write_bool(&mut self, value: bool) {
+        self.buf.push(u8::from(value));
+    }
+
+    pub fn write_u16(&mut self, value: u16) {
+        self.buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    pub fn write_u32(&mut self, value: u32) {
+        self.buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    pub fn write_u64(&mut self, value: u64) {
+        self.buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    pub fn write_i64(&mut self, value: i64) {
+        self.buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    pub fn write_u128(&mut self, value: u128) {
+        self.buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    pub fn write_i128(&mut self, value: i128) {
+        self.buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    pub fn write_var_u64(&mut self, mut value: u64) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            self.buf.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    pub fn write_var_u32(&mut self, value: u32) {
+        self.write_var_u64(u64::from(value));
+    }
+
+    pub fn write_usize(&mut self, value: usize) {
+        self.write_var_u64(value as u64);
+    }
+
+    pub fn write_char(&mut self, value: char) {
+        self.write_var_u32(u32::from(value));
+    }
+
+    pub fn write_raw_bytes(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        self.write_usize(bytes.len());
+        self.buf.extend_from_slice(bytes);
+    }
+
+    pub fn write_str(&mut self, text: &str) {
+        self.write_bytes(text.as_bytes());
+    }
+
+    pub fn write_option<T>(
+        &mut self,
+        value: Option<&T>,
+        mut f: impl FnMut(&mut Self, &T) -> CodecResult,
+    ) -> CodecResult {
+        match value {
+            None => {
+                self.write_u8(0);
+                Ok(())
+            }
+            Some(inner) => {
+                self.write_u8(1);
+                f(self, inner)
+            }
+        }
+    }
+
+    pub fn write_slice<T>(
+        &mut self,
+        items: &[T],
+        mut f: impl FnMut(&mut Self, &T) -> CodecResult,
+    ) -> CodecResult {
+        self.write_usize(items.len());
+        for item in items {
+            f(self, item)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Decoder<'a> {
+    data: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Decoder<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data, offset: 0 }
+    }
+
+    pub fn position(&self) -> usize {
+        self.offset
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.offset)
+    }
+
+    pub fn finish(self) -> CodecResult {
+        if self.offset == self.data.len() {
+            Ok(())
+        } else {
+            Err(CodecError::TrailingBytes)
+        }
+    }
+
+    pub fn read_raw_bytes(&mut self, len: usize) -> CodecResult<&'a [u8]> {
+        let end = self
+            .offset
+            .checked_add(len)
+            .ok_or(CodecError::UnexpectedEof)?;
+        if end > self.data.len() {
+            return Err(CodecError::UnexpectedEof);
+        }
+        let slice = &self.data[self.offset..end];
+        self.offset = end;
+        Ok(slice)
+    }
+
+    pub fn read_u8(&mut self) -> CodecResult<u8> {
+        Ok(self.read_raw_bytes(1)?[0])
+    }
+
+    pub fn read_bool(&mut self) -> CodecResult<bool> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            tag => Err(CodecError::InvalidTag("bool", u32::from(tag))),
+        }
+    }
+
+    pub fn read_u16(&mut self) -> CodecResult<u16> {
+        let b = self.read_raw_bytes(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    pub fn read_u32(&mut self) -> CodecResult<u32> {
+        let b = self.read_raw_bytes(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    pub fn read_u64(&mut self) -> CodecResult<u64> {
+        let b = self.read_raw_bytes(8)?;
+        Ok(u64::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    pub fn read_i64(&mut self) -> CodecResult<i64> {
+        let b = self.read_raw_bytes(8)?;
+        Ok(i64::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    pub fn read_u128(&mut self) -> CodecResult<u128> {
+        let b = self.read_raw_bytes(16)?;
+        Ok(u128::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    pub fn read_i128(&mut self) -> CodecResult<i128> {
+        let b = self.read_raw_bytes(16)?;
+        Ok(i128::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    pub fn read_var_u64(&mut self) -> CodecResult<u64> {
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let byte = self.read_u8()?;
+            if shift == 63 && (byte & 0xfe) != 0 {
+                return Err(CodecError::InvalidValue("varint u64 overflow"));
+            }
+            value |= u64::from(byte & 0x7f) << shift;
+            if (byte & 0x80) == 0 {
+                return Ok(value);
+            }
+            shift += 7;
+            if shift > 63 {
+                return Err(CodecError::InvalidValue("varint u64 overflow"));
+            }
+        }
+    }
+
+    pub fn read_var_u32(&mut self) -> CodecResult<u32> {
+        u32::try_from(self.read_var_u64()?)
+            .map_err(|_| CodecError::InvalidValue("varint u32 overflow"))
+    }
+
+    pub fn read_usize(&mut self) -> CodecResult<usize> {
+        usize::try_from(self.read_var_u64()?)
+            .map_err(|_| CodecError::InvalidValue("varint usize overflow"))
+    }
+
+    pub fn read_char(&mut self) -> CodecResult<char> {
+        char::from_u32(self.read_var_u32()?).ok_or(CodecError::InvalidValue("invalid char scalar"))
+    }
+
+    pub fn read_bounded_len(&mut self, min_item_bytes: usize) -> CodecResult<usize> {
+        let len = self.read_usize()?;
+        if len > MAX_COLLECTION_LEN {
+            return Err(CodecError::LimitExceeded("collection length"));
+        }
+        if min_item_bytes > 0 && len.saturating_mul(min_item_bytes) > self.remaining() {
+            return Err(CodecError::UnexpectedEof);
+        }
+        Ok(len)
+    }
+
+    pub fn read_bytes(&mut self) -> CodecResult<&'a [u8]> {
+        let len = self.read_bounded_len(1)?;
+        self.read_raw_bytes(len)
+    }
+
+    pub fn read_str(&mut self) -> CodecResult<&'a str> {
+        let bytes = self.read_bytes()?;
+        std::str::from_utf8(bytes).map_err(|_| CodecError::InvalidUtf8)
+    }
+
+    pub fn read_string(&mut self) -> CodecResult<String> {
+        Ok(self.read_str()?.to_owned())
+    }
+
+    pub fn read_option<T>(
+        &mut self,
+        mut f: impl FnMut(&mut Self) -> CodecResult<T>,
+    ) -> CodecResult<Option<T>> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(f(self)?)),
+            tag => Err(CodecError::InvalidTag("Option", u32::from(tag))),
+        }
+    }
+
+    pub fn read_vec<T>(
+        &mut self,
+        min_item_bytes: usize,
+        mut f: impl FnMut(&mut Self) -> CodecResult<T>,
+    ) -> CodecResult<Vec<T>> {
+        let len = self.read_bounded_len(min_item_bytes)?;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            out.push(f(self)?);
+        }
+        Ok(out)
+    }
+}
 
 use crate::arena::HirArena;
 use crate::body::{Body, BodyId, BodyParam};
@@ -833,7 +1156,7 @@ impl HirWriter {
         match &expr.kind {
             ExprKind::DeliveredType(term) => {
                 self.enc.write_u8(0);
-                self.enc.write_term(term)?;
+                self.enc.write_var_u32(term.0);
             }
             ExprKind::ConstantObjectEntry(e, idx) => {
                 self.enc.write_u8(1);
@@ -2882,7 +3205,7 @@ impl<'a, 'hir> HirReader<'a, 'hir> {
         let hir_id = self.read_hir_id()?;
         let span = self.read_span()?;
         let kind = match self.dec.read_u8()? {
-            0 => ExprKind::DeliveredType(Arc::new(self.dec.read_term()?)),
+            0 => ExprKind::DeliveredType(semantic_pool::TermId(self.dec.read_var_u32()?)),
             1 => ExprKind::ConstantObjectEntry(
                 self.read_expr_alloc()?,
                 self.dec.read_var_u32()? as usize,
@@ -4770,9 +5093,8 @@ mod tests {
 
         let mut encoded = encode_hir_base(&pkg, 40).expect("encode");
         let probe_arena = HirArena::new();
-        let probe_pkg =
-            decode_hir_base(Arc::from(encoded.clone()), &probe_arena, Some(40), false)
-                .expect("probe decode");
+        let probe_pkg = decode_hir_base(Arc::from(encoded.clone()), &probe_arena, Some(40), false)
+            .expect("probe decode");
         let cold_base = probe_pkg
             .lazy_bodies
             .as_ref()

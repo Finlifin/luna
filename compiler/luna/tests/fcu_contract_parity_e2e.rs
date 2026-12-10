@@ -86,6 +86,7 @@ fn shared_cache_dir() -> &'static PathBuf {
                 lto_mode: LtoMode::None,
                 jobs: 4,
                 verify_modules: true,
+                ..FcuBuildOptions::default()
             },
         )
         .expect("warmup build_path_fcu must succeed");
@@ -297,6 +298,7 @@ fn build_and_run_ok(tag: &str, source: &str) -> Output {
             lto_mode: LtoMode::None,
             jobs: 2,
             verify_modules: true,
+            ..FcuBuildOptions::default()
         },
     )
     .unwrap_or_else(|err| {

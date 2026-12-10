@@ -20,12 +20,14 @@ pub fn write_file(input: &Path, output: &Path, dump: &str) -> Result<(), String>
         .map_err(|error| format!("cannot write output '{}': {error}", output.display()))
 }
 
+#[allow(dead_code)]
 pub fn write_executable(input: &Path, output: &Path, bytes: &[u8]) -> Result<(), String> {
     write_file_inner(input, output, bytes, true)
         .map_err(|error| format!("cannot publish executable '{}': {error}", output.display()))
 }
 
 /// Publish a binary object without text normalization or executable permissions.
+#[allow(dead_code)]
 pub fn write_object(input: &Path, output: &Path, bytes: &[u8]) -> Result<(), String> {
     write_file_inner(input, output, bytes, false)
         .map_err(|error| format!("cannot publish object '{}': {error}", output.display()))

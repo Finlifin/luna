@@ -570,23 +570,15 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
     }
 
     let result = if packages {
-        crate::package_cli::parse(action).map(|request| Command::Packages(Box::new(request)))?
+        return Err(
+            "`luna packages` wire mode has been retired; use `luna check|build|test|run` directly"
+                .into(),
+        );
     } else {
         action.push("--".into());
         action.push(input.clone().unwrap_or_else(|| OsString::from(".")));
         super::parse_options(action)?
     };
-
-    if packages {
-        return Ok(if command == "check" {
-            match result {
-                Command::Packages(request) => Command::CheckPackages(request),
-                other => other,
-            }
-        } else {
-            result
-        });
-    }
 
     if is_package_mode {
         let target = if let Some(bin) = bin_target {

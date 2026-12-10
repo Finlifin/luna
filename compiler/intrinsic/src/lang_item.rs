@@ -137,99 +137,12 @@ pub enum LangItemDef {
     /// A compiler-synthesised built-in (no user-visible source location).
     Builtin,
     /// A user-provided definition
-    UserDef(nir::DeclarationId),
+    UserDef(semantic_pool::DeclId),
 }
 
 impl LangItems {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Bind source trait identities supplied by the trusted compilation driver.
-    /// Names, imports and aliases never implicitly designate language items.
-    /// Validate the entire batch before publishing any registration. This checks
-    /// identity/kind only; protocol-specific method and resource contracts must
-    /// still be checked by each consuming pass.
-    pub fn bind_source_traits(
-        &mut self,
-        package: &nir::program::Package,
-        bindings: &[(LangItem, nir::DeclarationId)],
-    ) -> Result<(), SourceBindingError> {
-        let mut staged = self.clone();
-        for &(item, declaration) in bindings {
-            if !matches!(
-                item,
-                LangItem::Once
-                    | LangItem::Clone
-                    | LangItem::Copy
-                    | LangItem::Drop
-                    | LangItem::Debug
-                    | LangItem::Display
-                    | LangItem::Eq
-                    | LangItem::Ord
-                    | LangItem::Hash
-                    | LangItem::Iter
-                    | LangItem::IntoIterator
-                    | LangItem::Into
-                    | LangItem::From
-                    | LangItem::Splice
-            ) {
-                return Err(SourceBindingError::NotTraitItem(item));
-            }
-            let count = package
-                .traits
-                .iter()
-                .filter(|t| t.declaration == declaration)
-                .count();
-            if count != 1 {
-                return Err(SourceBindingError::InvalidTraitIdentity { item, declaration });
-            }
-            staged
-                .set(item, LangItemDef::UserDef(declaration))
-                .map_err(SourceBindingError::Conflict)?;
-        }
-        *self = staged;
-        Ok(())
-    }
-
-    /// Bind opaque source heads without inspecting their bodies or using names.
-    /// This validates declaration kind and purity only. Consumers must validate
-    /// the particular head's input telescope and collection protocol separately.
-    /// External head metadata is allowed without transporting executable bodies.
-    pub fn bind_source_normal_form_heads(
-        &mut self,
-        package: &nir::program::Package,
-        bindings: &[(LangItem, nir::DeclarationId)],
-    ) -> Result<(), SourceBindingError> {
-        let mut staged = self.clone();
-        for &(item, declaration) in bindings {
-            if item != LangItem::Tuple {
-                return Err(SourceBindingError::NotNormalFormItem(item));
-            }
-            let count = package
-                .normal_forms
-                .iter()
-                .filter(|head| head.declaration == declaration)
-                .count();
-            let functions: Vec<_> = package
-                .functions
-                .iter()
-                .filter(|function| function.declaration == declaration)
-                .collect();
-            if count != 1
-                || functions.len() > 1
-                || functions.first().is_some_and(|function| {
-                    function.phase != nir::program::FunctionPhase::NormalForm || !function.pure
-                })
-            {
-                return Err(SourceBindingError::InvalidNormalFormIdentity { item, declaration });
-            }
-            staged
-                .set(item, LangItemDef::UserDef(declaration))
-                .map_err(SourceBindingError::Conflict)?;
-        }
-        *self = staged;
-        Ok(())
     }
 
     /// Register one identity. Re-registering the same binding is idempotent;
@@ -288,7 +201,7 @@ impl fmt::Display for LangItemDef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Builtin => f.write_str("builtin"),
-            Self::UserDef(id) => write!(f, "(definition {id})"),
+            Self::UserDef(id) => write!(f, "(definition decl#{})", id.0),
         }
     }
 }
@@ -321,11 +234,11 @@ pub enum SourceBindingError {
     NotNormalFormItem(LangItem),
     InvalidNormalFormIdentity {
         item: LangItem,
-        declaration: nir::DeclarationId,
+        declaration: semantic_pool::DeclId,
     },
     InvalidTraitIdentity {
         item: LangItem,
-        declaration: nir::DeclarationId,
+        declaration: semantic_pool::DeclId,
     },
     Conflict(RegistrationConflict),
 }
@@ -338,14 +251,16 @@ impl fmt::Display for SourceBindingError {
             }
             Self::InvalidNormalFormIdentity { item, declaration } => write!(
                 f,
-                "language item {item} requires exactly one pure normal-form head at {declaration}"
+                "language item {item} requires exactly one pure normal-form head at decl#{}",
+                declaration.0
             ),
             Self::NotTraitItem(item) => {
                 write!(f, "language item {item} is not a source trait item")
             }
             Self::InvalidTraitIdentity { item, declaration } => write!(
                 f,
-                "language item {item} requires exactly one declared trait at {declaration}"
+                "language item {item} requires exactly one declared trait at decl#{}",
+                declaration.0
             ),
             Self::Conflict(error) => error.fmt(f),
         }

@@ -3,15 +3,15 @@ use hir::{
     *,
 };
 use rustc_span::DUMMY_SP;
-use std::sync::Arc;
 
 fn field(name: &str) -> TypedField {
     TypedField {
         name: Ident::new(Symbol::intern(name), DUMMY_SP),
-        ty: Arc::new(nir::Term::Primitive(nir::Primitive::Bool)),
+        ty: semantic_pool::TermId::BOOL,
         span: DUMMY_SP,
     }
 }
+
 fn name() -> Ident {
     Ident::new(Symbol::intern("Generated"), DUMMY_SP)
 }
@@ -44,7 +44,7 @@ fn assembly_indexes_every_field_and_type_with_the_right_parents() {
         let ExprKind::DeliveredType(ty) = &field.ty.kind else {
             panic!()
         };
-        assert!(Arc::ptr_eq(ty, &input.ty));
+        assert_eq!(*ty, input.ty);
         assert!(field.default.is_none());
     }
     assert!(

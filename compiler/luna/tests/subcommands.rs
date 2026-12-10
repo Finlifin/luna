@@ -2,8 +2,14 @@
 use luna::cli::{self, Command, Emit, HostOutput};
 use std::{ffi::OsString, process::Command as Process};
 
-#[path = "support/primitive_bindings.rs"]
-mod primitive_bindings;
+mod primitive_bindings {
+    pub(crate) fn write_fixture(
+        path: impl AsRef<std::path::Path>,
+        contents: impl AsRef<[u8]>,
+    ) -> std::io::Result<()> {
+        std::fs::write(path, contents)
+    }
+}
 
 fn parse(args: &[&str]) -> Result<Command, String> {
     cli::parse(args.iter().map(OsString::from))
@@ -127,7 +133,7 @@ fn misplaced_duplicate_and_conflicting_actions_are_rejected() {
 
 #[test]
 fn package_and_stream_commands_keep_versioned_input_contracts() {
-    assert!(matches!(
+    assert!(
         parse(&[
             "packages",
             "dump",
@@ -141,9 +147,8 @@ fn package_and_stream_commands_keep_versioned_input_contracts() {
             "--emit",
             "hir"
         ])
-        .unwrap(),
-        Command::Packages(_)
-    ));
+        .is_err()
+    );
     assert!(matches!(
         parse(&["serve", "packages-v1", "--cache-entries", "0"]).unwrap(),
         Command::PackageStream { capacity: 0 }
@@ -200,10 +205,8 @@ fn executable_subcommands_check_dump_invoke_interpret_and_test() {
     for args in [
         vec!["check"],
         vec!["dump", "--emit", "ast"],
-        vec!["comptime", "--entry", "inspect"],
-        vec!["interpret"],
+        vec!["dump", "--emit", "hir"],
         vec!["test", "--list"],
-        vec!["test", "--engine", "reference"],
         vec!["test"],
     ] {
         let output = Process::new(env!("CARGO_BIN_EXE_luna"))
@@ -253,18 +256,6 @@ fn executable_native_build_and_package_check_use_subcommands() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(Process::new(&executable).output().unwrap().status.success());
-    let output = Process::new(env!("CARGO_BIN_EXE_luna"))
-        .args(["packages", "check", "--package", "1", "101", "app"])
-        .arg(&input)
-        .args(["--primary", "1"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.stdout.is_empty());
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -348,23 +339,6 @@ fn test_subcommand_accepts_empty_filter_and_rejects_missing_or_flag_values() {
     assert!(matches!(
         parse(&["test", "input.fl", "--filter", ""]).unwrap(),
         Command::Test { filter: Some(ref f), .. } if f.is_empty()
-    ));
-    assert!(matches!(
-        parse(&[
-            "packages",
-            "test",
-            "--package",
-            "1",
-            "101",
-            "app",
-            "input.fl",
-            "--primary",
-            "1",
-            "--filter",
-            "",
-        ])
-        .unwrap(),
-        Command::Packages(_)
     ));
     assert!(parse(&["test", "input.fl", "--filter"]).is_err());
     assert!(parse(&["test", "input.fl", "--filter", "--list"]).is_err());
@@ -501,53 +475,6 @@ test failing { assumes false; }
         "failing test run must preserve pre-existing --output report"
     );
 
-    let pkg_list = Process::new(luna)
-        .args(["packages", "test", "--package", "1", "101", "app"])
-        .arg(&input)
-        .args(["--primary", "1", "--list", "--filter", ""])
-        .output()
-        .unwrap();
-    assert!(
-        pkg_list.status.success(),
-        "{}",
-        String::from_utf8_lossy(&pkg_list.stderr)
-    );
-    let pkg_list_stdout = String::from_utf8_lossy(&pkg_list.stdout);
-    for expected in [
-        "\"anonymous\"",
-        "\"passing\"",
-        "\"templated\"",
-        "\"failing\"",
-    ] {
-        assert!(pkg_list_stdout.contains(expected), "{pkg_list_stdout}");
-    }
-
-    for engine in ["reference", "native"] {
-        let pkg_run = Process::new(luna)
-            .args(["packages", "test", "--package", "1", "101", "app"])
-            .arg(&input)
-            .args([
-                "--primary",
-                "1",
-                "--engine",
-                engine,
-                "--filter",
-                "templated",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            pkg_run.status.success(),
-            "packages {engine}: {}",
-            String::from_utf8_lossy(&pkg_run.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&pkg_run.stdout);
-        assert!(
-            stdout.contains("(test-results ") && stdout.contains("\"templated\""),
-            "packages {engine}: {stdout}"
-        );
-    }
-
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -575,16 +502,10 @@ fn clean_subcommand_removes_cached_flpkg_artifacts_and_validates_args() {
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     let cache_dir = directory.join("cache");
-    let cache = luna::package_cache::DiskPackageCache::new(cache_dir.clone());
-    let key = luna::package_cache::PackageSnapshotKey([0x42; 32]);
-    let stored = cache
-        .store(
-            &key,
-            luna::package_cache::ArtifactKind::ParsedPackage,
-            b"payload",
-        )
-        .unwrap()
-        .unwrap();
+    let flimg_dir = cache_dir.join("flimg");
+    std::fs::create_dir_all(&flimg_dir).unwrap();
+    let stored = flimg_dir.join("dummy.flimg");
+    std::fs::write(&stored, b"payload").unwrap();
     assert!(stored.is_file());
 
     // Unrelated file outside v* cache subdirectories is never touched.

@@ -45,14 +45,13 @@ use flurry_hash::Sha256;
 use interface::{CompilerConfig, CompilerInstance, Session};
 use semantic_pool::{TermData, TermKey};
 
-use crate::frontend::{discover_sources_excluding, sysroot_package_may_depend_on};
 use crate::host::fcu_codegen::{
     CguCodegenReport, FcuCodegenConfig, build_executable_from_iir,
     build_test_suite_with_shared_libs,
 };
 use crate::host::llvm_capi_builder::LlvmBuilderEngine;
 use crate::package_cache::parallel_map_ordered;
-use crate::packages::SourcePackage;
+use crate::packages::{SourcePackage, discover_sources_excluding, sysroot_package_may_depend_on};
 use crate::pkg::manifest::{ResolveOptions, resolve_graph_for_input};
 
 /// Layered sysroot package order matching `frontend::sysroot_package_may_depend_on`:
@@ -115,6 +114,10 @@ pub struct FcuBuildOptions {
     pub lto_mode: LtoMode,
     pub jobs: usize,
     pub verify_modules: bool,
+    pub target_cpu: Option<String>,
+    pub filter: Option<String>,
+    pub list_only: bool,
+    pub include_dev_dependencies: bool,
 }
 
 impl Default for FcuBuildOptions {
@@ -124,6 +127,10 @@ impl Default for FcuBuildOptions {
             lto_mode: LtoMode::None,
             jobs: 4,
             verify_modules: true,
+            target_cpu: None,
+            filter: None,
+            list_only: false,
+            include_dev_dependencies: false,
         }
     }
 }
@@ -164,6 +171,7 @@ pub struct FcuTestReport {
     pub total_tests: usize,
     pub passed_tests: usize,
     pub failed_tests: usize,
+    pub filtered_out: usize,
     pub cases: Vec<FcuTestCaseResult>,
     pub mono_units_count: usize,
     pub drop_glue_units_count: usize,
@@ -175,6 +183,154 @@ pub struct FcuTestReport {
     pub codegen_and_link_ms: f64,
     pub run_tests_ms: f64,
     pub total_ms: f64,
+}
+
+/// Map host CLI `OptimizationLevel` into `fcu_iir::OptimizationLevel`.
+pub fn fcu_opt_level(opt: Option<crate::host::OptimizationLevel>) -> OptimizationLevel {
+    match opt {
+        None | Some(crate::host::OptimizationLevel::O0) => OptimizationLevel::O0,
+        Some(crate::host::OptimizationLevel::O1) => OptimizationLevel::O1,
+        Some(crate::host::OptimizationLevel::O2) => OptimizationLevel::O2,
+        Some(crate::host::OptimizationLevel::O3) => OptimizationLevel::O3,
+    }
+}
+
+/// Format an [`FcuTestReport`] in the canonical CLI output format for both `--list`
+/// inventory runs and native test executions.
+pub fn format_test_report(report: &FcuTestReport, list_only: bool) -> String {
+    let mut out = String::new();
+    if list_only {
+        if report.cases.is_empty() {
+            out.push_str(&format!(
+                "(test-inventory (count 0) (filtered-out {}))\n",
+                report.filtered_out
+            ));
+        } else {
+            out.push_str(&format!(
+                "(test-inventory (count {}) (filtered-out {})\n",
+                report.total_tests, report.filtered_out
+            ));
+            for c in &report.cases {
+                out.push_str(&format!("  (test {:?})\n", c.name));
+            }
+            out.push_str(")\n");
+        }
+        return out;
+    }
+
+    out.push_str(&format!(
+        "(test-results (count {}) (failures {}) (filtered-out {})",
+        report.total_tests, report.failed_tests, report.filtered_out
+    ));
+    if report.cases.is_empty() {
+        out.push_str(")\n");
+    } else {
+        out.push('\n');
+        for c in &report.cases {
+            if c.passed {
+                out.push_str(&format!("  (test {:?} ok)\n", c.name));
+            } else {
+                let code = c.exit_code.unwrap_or(-1);
+                out.push_str(&format!("  (test {:?} FAILED (exit {code}))\n", c.name));
+                if !c.stderr.trim().is_empty() {
+                    out.push_str(&format!("    stderr: {}\n", c.stderr.trim()));
+                }
+            }
+        }
+        out.push_str(")\n");
+    }
+    out
+}
+
+/// Parse a single Flurry file (and optionally lower to HIR) for `luna dump --emit ast|hir`.
+pub fn dump_ast_or_hir(input: &Path, emit_ast: bool) -> Result<String, String> {
+    let src =
+        fs::read_to_string(input).map_err(|e| format!("cannot read '{}': {e}", input.display()))?;
+    let cwd =
+        std::env::current_dir().map_err(|e| format!("cannot determine current directory: {e}"))?;
+    let session = Session::new(CompilerConfig::new("fcu-dump", cwd));
+    let _ = session
+        .source_map
+        .new_source_file(rustc_span::FileName::Custom("dummy".into()), " ".into());
+    let sf = session.source_map.new_source_file(
+        rustc_span::FileName::Real(rustc_span::RealFileName::LocalPath(input.to_path_buf())),
+        src,
+    );
+    let mut budget = macro_expander::MacroBudget::default();
+    let (expanded, lex_errors) =
+        macro_expander::expand_source_file(&session.source_map, &sf, &mut budget)
+            .map_err(|e| format!("macro expansion failed for '{}': {e:?}", input.display()))?;
+    if !lex_errors.is_empty() {
+        return Err(format!("lex errors in '{}'", input.display()));
+    }
+    let mut parser = parse::parser::Parser::new(
+        &session.source_map,
+        expanded.tokens,
+        expanded.symbols,
+        expanded.start_pos,
+    );
+    let diag = diagnostic::DiagnosticContext::new(&session.source_map);
+    if !parser.parse(&diag) || diag.has_errors() {
+        return Err(format!("parse failed for '{}'", input.display()));
+    }
+    let ast = parser.finalize();
+    if emit_ast {
+        return Ok(format!("{ast:#?}\n"));
+    }
+    let mut vfs = vfs::Vfs::new(
+        "dump",
+        input
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf(),
+    );
+    let fid = vfs.add_file(
+        input
+            .file_name()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("main.fl")),
+        sf,
+    );
+    vfs.selected_root = Some(fid);
+    vfs.set_ast(fid, ast);
+    let mut vfs_refs = vec![(0u32, &mut vfs)];
+    let resolved = resolve::build_package_set_with_preludes(
+        &session.source_map,
+        &diag,
+        &mut vfs_refs,
+        &[],
+        None,
+        &[],
+    )
+    .map_err(|e| format!("resolve failed for '{}': {e:?}", input.display()))?;
+    let file_scope = *resolved
+        .tree
+        .file_scopes
+        .get(&fid)
+        .ok_or_else(|| format!("missing file scope for '{}'", input.display()))?;
+    let ast_ref = vfs
+        .get_ast(fid)
+        .ok_or_else(|| format!("AST unavailable for '{}'", input.display()))?;
+    let sm_ref = &session.source_map;
+    let diag_ref = &diag;
+    let tree_ref = &resolved.tree;
+    let hir_box = middle::HirPackageBox::new(|arena| {
+        let mut hir_pkg = hir::Package::new();
+        let mut resolver = resolve::Resolver::new(tree_ref);
+        ast_lowering::lower_to_hir(
+            ast_ref,
+            fid,
+            arena,
+            sm_ref,
+            diag_ref,
+            &mut hir_pkg,
+            &mut resolver,
+            file_scope,
+        );
+        hir_pkg
+    });
+    Ok(format!("{}\n", hir_box.package()))
 }
 
 struct PreparedFcuSession {
@@ -213,7 +369,7 @@ pub fn check_path_fcu(
     jobs: usize,
 ) -> Result<FcuCheckReport, String> {
     let t_total = Instant::now();
-    let sess = prepare_fcu_session(entry, sysroot, cache_dir, jobs, false)?;
+    let sess = prepare_fcu_session(entry, sysroot, cache_dir, jobs, false, false)?;
 
     // Capture streaming BodyIr telemetry before releasing remaining transparent bodies.
     let live_bodies_after_verify = sess.fcu.body_store.live_count();
@@ -278,6 +434,7 @@ fn prepare_fcu_session(
     cache_dir: &Path,
     jobs: usize,
     include_bodies: bool,
+    include_dev_dependencies: bool,
 ) -> Result<PreparedFcuSession, String> {
     let effective_jobs = jobs.clamp(1, fcu::MAX_THREADS);
 
@@ -303,7 +460,7 @@ fn prepare_fcu_session(
 
     // ── Phase 1: Discover package DAG, source files, and content-addressed Merkle keys ──
     let t_disc = Instant::now();
-    let graph = discover_fcu_package_graph(entry, sysroot)?;
+    let graph = discover_fcu_package_graph(entry, sysroot, include_dev_dependencies)?;
     let pkg_sources = discover_and_hash_package_sources(&graph, effective_jobs)?;
     let pkg_merkles = compute_package_merkle_keys(&graph, &pkg_sources);
     let upstream_count = graph.packages.len().saturating_sub(1);
@@ -910,7 +1067,14 @@ pub fn build_path_fcu(
 ) -> Result<FcuBuildReport, String> {
     let t_total = Instant::now();
     let t_fe = Instant::now();
-    let sess = prepare_fcu_session(entry, sysroot, cache_dir, options.jobs, true)?;
+    let sess = prepare_fcu_session(
+        entry,
+        sysroot,
+        cache_dir,
+        options.jobs,
+        true,
+        options.include_dev_dependencies,
+    )?;
     let frontend_ms = elapsed_ms(t_fe);
 
     if sess.error_count > 0 {
@@ -966,6 +1130,9 @@ pub fn build_path_fcu(
         verify_modules: options.verify_modules,
         ..FcuCodegenConfig::fast_debug(options.jobs)
     };
+    if let Some(cpu) = &options.target_cpu {
+        cg_cfg.toolchain.target_cpu = Some(cpu.clone());
+    }
     if options.lto_mode == LtoMode::ThinLto {
         cg_cfg.thinlto_cache_dir = Some(cache_dir.join("thinlto"));
     }
@@ -973,6 +1140,12 @@ pub fn build_path_fcu(
     let planner_cfg = cg_cfg.planner_config(engine)?;
     let cgu_plan = plan_cgus(&sess.fcu, &lowered.units, &planner_cfg);
     let cgu_cache_dir = cache_dir.join("cgu");
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create output directory '{}': {e}", parent.display()))?;
+    }
     let codegen = build_executable_from_iir(
         &sess.fcu,
         &lowered.units,
@@ -1009,7 +1182,7 @@ pub fn test_path_fcu(
 ) -> Result<FcuTestReport, String> {
     let t_total = Instant::now();
     let t_fe = Instant::now();
-    let sess = prepare_fcu_session(entry, sysroot, cache_dir, options.jobs, true)?;
+    let sess = prepare_fcu_session(entry, sysroot, cache_dir, options.jobs, true, true)?;
     let frontend_ms = elapsed_ms(t_fe);
 
     if sess.error_count > 0 {
@@ -1020,12 +1193,67 @@ pub fn test_path_fcu(
         ));
     }
 
-    let test_decls = collect_primary_test_decls(&sess.fcu, sess.primary_fcu_id);
+    let mut test_decls = collect_primary_test_decls(&sess.fcu, sess.primary_fcu_id);
+    let discovered_total = test_decls.len();
+    if let Some(pat) = &options.filter
+        && !pat.is_empty()
+    {
+        test_decls.retain(|(_, name)| name.contains(pat.as_str()));
+    }
+    let filtered_out = discovered_total.saturating_sub(test_decls.len());
     if test_decls.is_empty() {
-        return Err(format!(
-            "no `test` declarations found in primary package `{}`",
-            sess.primary_package
-        ));
+        return Ok(FcuTestReport {
+            entry_path: entry.to_path_buf(),
+            primary_package: sess.primary_package,
+            total_tests: 0,
+            passed_tests: 0,
+            failed_tests: 0,
+            filtered_out,
+            cases: Vec::new(),
+            mono_units_count: 0,
+            drop_glue_units_count: 0,
+            codegen: CguCodegenReport::default(),
+            shared_lib_path: None,
+            shared_lib_reused: false,
+            frontend_ms,
+            mono_lower_ms: 0.0,
+            codegen_and_link_ms: 0.0,
+            run_tests_ms: 0.0,
+            total_ms: elapsed_ms(t_total),
+        });
+    }
+    if options.list_only {
+        let cases: Vec<FcuTestCaseResult> = test_decls
+            .into_iter()
+            .map(|(_, name)| FcuTestCaseResult {
+                name,
+                passed: true,
+                exit_code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 0.0,
+            })
+            .collect();
+        let total_tests = cases.len();
+        return Ok(FcuTestReport {
+            entry_path: entry.to_path_buf(),
+            primary_package: sess.primary_package,
+            total_tests,
+            passed_tests: total_tests,
+            failed_tests: 0,
+            filtered_out,
+            cases,
+            mono_units_count: 0,
+            drop_glue_units_count: 0,
+            codegen: CguCodegenReport::default(),
+            shared_lib_path: None,
+            shared_lib_reused: false,
+            frontend_ms,
+            mono_lower_ms: 0.0,
+            codegen_and_link_ms: 0.0,
+            run_tests_ms: 0.0,
+            total_ms: elapsed_ms(t_total),
+        });
     }
 
     let t_mono = Instant::now();
@@ -1062,13 +1290,16 @@ pub fn test_path_fcu(
     let mono_lower_ms = elapsed_ms(t_mono);
 
     let t_cg = Instant::now();
-    let cg_cfg = FcuCodegenConfig {
+    let mut cg_cfg = FcuCodegenConfig {
         opt_level: options.opt_level,
         lto_mode: options.lto_mode,
         jobs: options.jobs,
         verify_modules: options.verify_modules,
         ..FcuCodegenConfig::fast_test(options.jobs)
     };
+    if let Some(cpu) = &options.target_cpu {
+        cg_cfg.toolchain.target_cpu = Some(cpu.clone());
+    }
     let engine = LlvmBuilderEngine::load_for_toolchain(&cg_cfg.toolchain)?;
     let mut planner_cfg = cg_cfg.planner_config(engine)?;
     // Keep all primary-package tests + synthesized `main` dispatcher in one test shard so every
@@ -1134,6 +1365,7 @@ pub fn test_path_fcu(
         total_tests: test_entries.len(),
         passed_tests,
         failed_tests,
+        filtered_out,
         cases,
         mono_units_count: lowered.units.len(),
         drop_glue_units_count: lowered.drop_glue_count,
@@ -1186,6 +1418,33 @@ fn find_primary_main_decl(fcu: &Fcu, primary_pkg: PackageId) -> Option<DeclId> {
     fallback
 }
 
+fn format_test_display_name(raw_name: &str, decl_path: Option<&str>) -> String {
+    let clean_leaf = if let Some(rest) = raw_name.strip_prefix("$test$") {
+        // Synthesized test names have shape `$test$<start>$<end>` or `$test$<start>$<end>$<name>`.
+        let mut parts = rest.splitn(3, '$');
+        let _start = parts.next();
+        let _end = parts.next();
+        match parts.next() {
+            Some(user_name) if !user_name.is_empty() => user_name,
+            _ => "anonymous",
+        }
+    } else if raw_name.is_empty() {
+        "anonymous"
+    } else {
+        raw_name
+    };
+    if let Some(path) = decl_path {
+        // Drop leading `<pkg>.` and trailing `.<raw_name>` to preserve any submodule prefix.
+        let mut segs: Vec<&str> = path.split('.').collect();
+        if segs.len() > 2 {
+            segs.remove(0);
+            segs.pop();
+            return format!("{}.{clean_leaf}", segs.join("."));
+        }
+    }
+    clean_leaf.to_string()
+}
+
 fn collect_primary_test_decls(fcu: &Fcu, primary_pkg: PackageId) -> Vec<(DeclId, String)> {
     let mut out = Vec::new();
     for raw in 0..fcu.decls.decl_count() {
@@ -1196,10 +1455,9 @@ fn collect_primary_test_decls(fcu: &Fcu, primary_pkg: PackageId) -> Vec<(DeclId,
         if meta.pkg != primary_pkg || meta.kind != DeclKind::Test {
             continue;
         }
-        let name = fcu
-            .cold_meta
-            .decl_path(decl)
-            .unwrap_or_else(|| fcu.pool.sym_str(meta.name).to_string());
+        let raw_name = fcu.pool.sym_str(meta.name);
+        let decl_path = fcu.cold_meta.decl_path(decl);
+        let name = format_test_display_name(raw_name, decl_path.as_deref());
         out.push((decl, name));
     }
     out
@@ -2418,8 +2676,18 @@ struct FcuPackageGraph {
     _sysroot_count: usize,
 }
 
-fn discover_fcu_package_graph(entry: &Path, sysroot: &Path) -> Result<FcuPackageGraph, String> {
-    let manifest_graph = resolve_graph_for_input(entry, &ResolveOptions::default())?;
+fn discover_fcu_package_graph(
+    entry: &Path,
+    sysroot: &Path,
+    include_dev_dependencies: bool,
+) -> Result<FcuPackageGraph, String> {
+    let manifest_graph = resolve_graph_for_input(
+        entry,
+        &ResolveOptions {
+            include_dev_dependencies,
+            ..ResolveOptions::default()
+        },
+    )?;
 
     let mut packages: Vec<SourcePackage> = Vec::new();
     let mut name_to_new_id: HashMap<String, u32> = HashMap::new();
@@ -2514,12 +2782,29 @@ fn discover_fcu_package_graph(entry: &Path, sysroot: &Path) -> Result<FcuPackage
         }
         ordered_old.push(mg.primary);
 
+        let explicit_entry_file = entry.is_file()
+            && entry.extension().and_then(|e| e.to_str()) == Some("fl")
+            && entry
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_none_or(|n| n != "package.fl" && n != "umbrella.fl");
+        let explicit_entry_path = if explicit_entry_file {
+            Some(fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf()))
+        } else {
+            None
+        };
+
         let mut old_to_new: HashMap<u32, u32> = HashMap::new();
         for old_id in ordered_old {
             let mut pkg = old_to_pkg.remove(&old_id).unwrap();
             if let Some(&existing_sys) = name_to_new_id.get(&pkg.name) {
                 old_to_new.insert(old_id, existing_sys);
                 continue;
+            }
+            if old_id == mg.primary
+                && let Some(ref explicit_path) = explicit_entry_path
+            {
+                pkg.entry = explicit_path.clone();
             }
             let new_id = packages.len() as u32;
             pkg.resolution_id = new_id;
@@ -2666,7 +2951,7 @@ fn discover_and_hash_package_sources(
                     .filter(|(id, _)| *id != pkg.resolution_id)
                     .map(|(_, p)| p.clone())
                     .collect();
-                if let Some(scripts_dir) = crate::macro_host::scripts_exclusion(&pkg.entry) {
+                if let Some(scripts_dir) = scripts_exclusion(&pkg.entry) {
                     exclusions.push(scripts_dir);
                 }
                 if let Some(bin_dir) = crate::pkg::manifest::package_bin_dir_exclusion(&pkg.entry) {
@@ -2949,4 +3234,28 @@ fn parse_kib_field(s: &str) -> u64 {
         .next()
         .and_then(|tok| tok.parse::<u64>().ok())
         .unwrap_or(0)
+}
+
+fn scripts_exclusion(package_entry: &Path) -> Option<PathBuf> {
+    let file_name = package_entry.file_name().and_then(|n| n.to_str())?;
+    if !matches!(file_name, "main.fl" | "lib.fl") {
+        return None;
+    }
+    let dir = package_entry
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let direct = dir.join("scripts");
+    if direct.is_dir() {
+        return fs::canonicalize(direct).ok();
+    }
+    if dir.file_name().and_then(|n| n.to_str()) == Some("src")
+        && let Some(parent) = dir.parent()
+    {
+        let sibling = parent.join("scripts");
+        if sibling.is_dir() {
+            return fs::canonicalize(sibling).ok();
+        }
+    }
+    None
 }

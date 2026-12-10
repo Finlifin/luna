@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
-use nir::Sha256;
+use flurry_hash::Sha256;
 use symbol::{DefId, PathAnchor};
 
 use crate::body::{Body, BodyId, BodyParam};
@@ -1460,7 +1460,7 @@ impl<'a> HashCtx<'a> {
         match &expr.kind {
             ExprKind::DeliveredType(term) => {
                 self.tag(b"e:delivered-type");
-                self.str(&term.to_string());
+                self.u32(term.0);
             }
             ExprKind::ConstantObjectEntry(base, index) => {
                 self.tag(b"e:const-obj-entry");

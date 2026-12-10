@@ -2,7 +2,6 @@
 use super::{DefinitionNodes, Error, charge, error};
 use crate::*;
 use rustc_span::Span;
-use std::sync::Arc;
 
 /// Assemble an inherent impl and its receiver type node. Members may be forward
 /// reservations in the same batch; publication checks their existence and normal
@@ -14,7 +13,7 @@ pub fn assemble_inherent_impl<'hir>(
     arena: &'hir HirArena,
     owner: OwnerId,
     name: Ident,
-    self_ty: Arc<nir::Term>,
+    self_ty: semantic_pool::TermId,
     members: &[OwnerId],
     span: Span,
     fuel: &mut usize,

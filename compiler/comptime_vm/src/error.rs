@@ -75,10 +75,15 @@ pub struct VmBudgetConfig {
     pub max_limbs: usize,
 }
 
+impl VmBudgetConfig {
+    /// Default step budget shared across Tier 0, Tier 1, and Tier 2 execution.
+    pub const DEFAULT_MAX_STEPS: u64 = 100_000_000;
+}
+
 impl Default for VmBudgetConfig {
     fn default() -> Self {
         Self {
-            max_steps: 100_000_000,
+            max_steps: Self::DEFAULT_MAX_STEPS,
             max_arena_bytes: default_max_arena_bytes_from_env(),
             max_call_depth: 256,
             max_slots: 65_536,

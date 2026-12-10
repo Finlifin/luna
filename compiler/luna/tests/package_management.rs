@@ -545,12 +545,12 @@ test app_computes_84 {
     .unwrap();
     fs::write(
         dir.join("crates/app/src/bin/alt.fl"),
-        "use builtin.u64;\nuse math_ext.doubled;\npub fn main() -> u64 { doubled() + 1u64 }\n",
+        "use builtin.i32;\nuse math_ext.doubled;\npub fn main() -> i32 { (doubled() + 1u64).as(i32) }\n",
     )
     .unwrap();
     fs::write(
         dir.join("crates/app/examples/demo.fl"),
-        "use builtin.u64;\nuse test_kit.expected_magic;\npub fn main() -> u64 { expected_magic() }\n",
+        "use builtin.i32;\nuse test_kit.expected_magic;\npub fn main() -> i32 { expected_magic().as(i32) }\n",
     )
     .unwrap();
 
@@ -639,25 +639,25 @@ test dev_dep_works_in_test {
 
     // 5. `luna run -p app --bin alt` and `luna run -p app --example demo` (dev_dependencies!).
     let run_alt = luna(&["run", "-p", "app", "--bin", "alt"], &dir);
-    assert_ok(&run_alt, "luna run --bin alt");
-    assert!(
-        String::from_utf8_lossy(&run_alt.stdout).contains("85"),
-        "expected 85 from alt bin: {}",
-        String::from_utf8_lossy(&run_alt.stdout)
+    assert_eq!(
+        run_alt.status.code(),
+        Some(85),
+        "expected exit 85 from alt bin, stderr:\n{}",
+        String::from_utf8_lossy(&run_alt.stderr)
     );
 
     let run_demo = luna(&["run", "-p", "app", "--example", "demo"], &dir);
-    assert_ok(&run_demo, "luna run --example demo");
-    assert!(
-        String::from_utf8_lossy(&run_demo.stdout).contains("42"),
-        "expected 42 from demo example: {}",
-        String::from_utf8_lossy(&run_demo.stdout)
+    assert_eq!(
+        run_demo.status.code(),
+        Some(42),
+        "expected exit 42 from demo example, stderr:\n{}",
+        String::from_utf8_lossy(&run_demo.stderr)
     );
 
-    // 6. `luna interpret -p app` and `luna dump -p core --emit nir` work with auto-sysroot.
-    let interp = luna(&["interpret", "-p", "app"], &dir);
-    assert_ok(&interp, "luna interpret -p app");
-    assert!(String::from_utf8_lossy(&interp.stdout).contains("84"));
+    // 6. `luna dump -p core --emit hir` works with auto-sysroot.
+    let dump = luna(&["dump", "-p", "core", "--emit", "hir"], &dir);
+    assert_ok(&dump, "luna dump -p core --emit hir");
+    assert!(String::from_utf8_lossy(&dump.stdout).contains("magic"));
 
     // 7. Sibling isolation: adding a sibling member WITHOUT declaring `core` in `dependencies`
     //    must NOT grant access to `core`!

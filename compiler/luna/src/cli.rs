@@ -8,7 +8,7 @@ mod subcommands;
 pub use help::{HELP, USAGE};
 
 /// Source preparation and execution share the same action allowance.
-pub const DEFAULT_COMPTIME_FUEL: u64 = comptime_interpretor::Budget::DEFAULT_STEPS;
+pub const DEFAULT_COMPTIME_FUEL: u64 = comptime_vm::VmBudgetConfig::DEFAULT_MAX_STEPS;
 
 /// Host, test, interpretation, instantiation, and analysis actions share the
 /// comptime default step budget unless overridden by `--fuel`.
@@ -26,7 +26,7 @@ pub enum Emit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub dispatch_fuel: Option<usize>,
-    pub comptime_intrinsics: Vec<(nir::intrinsics::Operation, String)>,
+    pub comptime_intrinsics: Vec<(String, String)>,
     pub build_modes: crate::build_context::ModeOptions,
     pub build_targets: crate::build_context::TargetOptions,
     pub list_pattern_protocol: Option<String>,
@@ -114,14 +114,12 @@ pub enum Command {
         cache_dir: Option<PathBuf>,
     },
     Check(Options),
-    CheckPackages(Box<crate::package_cli::Request>),
-    Packages(Box<crate::package_cli::Request>),
     Compile(Options),
     Host {
         host_fma: Option<String>,
         host_sqrt: Option<String>,
         host_copysign: Option<String>,
-        host_intrinsics: Vec<(nir::intrinsics::Operation, String)>,
+        host_intrinsics: Vec<(String, String)>,
         options: Options,
         entry: String,
         fuel: u64,
@@ -148,7 +146,7 @@ pub enum Command {
         host_fma: Option<String>,
         host_sqrt: Option<String>,
         host_copysign: Option<String>,
-        host_intrinsics: Vec<(nir::intrinsics::Operation, String)>,
+        host_intrinsics: Vec<(String, String)>,
         timeout: std::time::Duration,
         optimization: Option<crate::host::OptimizationLevel>,
         native: bool,
@@ -224,8 +222,9 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
         if args.len() == 2 && args[1] == "--help" {
             return Ok(Command::Help);
         }
-        return crate::package_cli::parse(args.into_iter().skip(1))
-            .map(|request| Command::Packages(Box::new(request)));
+        return Err(
+            "--packages-v1 has been retired; use `luna check|build|test|run` directly".into(),
+        );
     }
     if args.len() == 1 && args[0] == "--help" {
         return Ok(Command::Help);
@@ -444,22 +443,15 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
                     let (operation, selector) = value
                         .split_once('=')
                         .ok_or("--host-intrinsic requires operation=package.Enum.variant")?;
-                    let operation =
-                        nir::intrinsics::Operation::from_name(operation).ok_or_else(|| {
-                            let names = nir::intrinsics::Operation::ALL
-                                .iter()
-                                .map(|operation| operation.name())
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            format!("unknown host intrinsic operation (expected one of: {names})")
-                        })?;
-                    if selector.is_empty() {
-                        return Err("host intrinsic selector must not be empty".into());
+                    if operation.is_empty() || selector.is_empty() {
+                        return Err(
+                            "host intrinsic operation and selector must not be empty".into()
+                        );
                     }
                     if flag == "--comptime-intrinsic" {
-                        comptime_intrinsics.push((operation, selector.to_owned()));
+                        comptime_intrinsics.push((operation.to_owned(), selector.to_owned()));
                     } else {
-                        host_intrinsics.push((operation, selector.to_owned()));
+                        host_intrinsics.push((operation.to_owned(), selector.to_owned()));
                     }
                     continue;
                 }
@@ -1594,7 +1586,6 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
     };
     options.build_modes.validate_stage(options.emit)?;
     options.build_targets.validate_stage(options.emit)?;
-    crate::frontend::source_protocols(&options).validate_stage(options.emit)?;
     if let Some(entry) = text_regions {
         return Ok(Command::AnalyzeTextRegions {
             options,
