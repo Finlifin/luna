@@ -1189,10 +1189,51 @@ pub fn elaborate_expr(
             Ok((e, pointee))
         }
         OwnedExprKind::Tuple(items) => {
+            let expected_elems: SmallVec<[TypeRef; 8]> = expected
+                .map(|exp| {
+                    let mut core = exp.core;
+                    let env = exp.env;
+                    for _ in 0..4 {
+                        match elab.pool().view(core) {
+                            TermData::Computation { result, .. }
+                            | TermData::ErrorResult { result, .. }
+                            | TermData::DeferredErrorResult { result, .. }
+                            | TermData::Optional(result) => core = result,
+                            _ => break,
+                        }
+                    }
+                    match elab.pool().view(core) {
+                        TermData::Tuple(ts) => {
+                            ts.into_iter().map(|t| TypeRef::new(t, env)).collect()
+                        }
+                        TermData::NormalForm { head, args, .. }
+                            if elab
+                                .pt
+                                .fcu
+                                .cold_meta
+                                .decl_path(head)
+                                .is_some_and(|p| p == "builtin.Tuple") =>
+                        {
+                            if args.len() == 1 {
+                                match elab.pool().view(args[0]) {
+                                    TermData::Tuple(ts) | TermData::ValTuple(ts) => {
+                                        ts.into_iter().map(|t| TypeRef::new(t, env)).collect()
+                                    }
+                                    _ => args.into_iter().map(|t| TypeRef::new(t, env)).collect(),
+                                }
+                            } else {
+                                args.into_iter().map(|t| TypeRef::new(t, env)).collect()
+                            }
+                        }
+                        _ => SmallVec::new(),
+                    }
+                })
+                .unwrap_or_default();
             let mut ir_items = SmallVec::<[ExprId; 8]>::with_capacity(items.len());
             let mut item_tys = SmallVec::<[TermId; 8]>::with_capacity(items.len());
-            for &it in items {
-                let (ie, ity) = elaborate_expr(exec, elab, file, it, None)?;
+            for (idx, &it) in items.iter().enumerate() {
+                let elem_exp = expected_elems.get(idx).copied();
+                let (ie, ity) = elaborate_expr(exec, elab, file, it, elem_exp)?;
                 ir_items.push(ie);
                 item_tys.push(ity.core);
             }
@@ -11686,6 +11727,14 @@ fn unify_expected(
                     return Ok(());
                 }
                 cur_exp = inner_exp;
+            }
+            if let TermData::Computation { result, .. } = elab.pool().view(found_unwrapped.core) {
+                let fnd_res = TypeRef::new(result, found_unwrapped.env);
+                if fnd_res == expected_unwrapped
+                    || try_unify(elab, fnd_res, expected_unwrapped).is_ok()
+                {
+                    return Ok(());
+                }
             }
             if !elab.undo.in_speculative_probe() {
                 let exp_view = elab.pool().view(expected_unwrapped.core);
