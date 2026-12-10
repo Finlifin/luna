@@ -371,6 +371,7 @@ fn no_rebind_reference_rejects_whole_reassignment_but_allows_field_write() {
         },
     );
 
+    let mut arena = comptime_vm::ComptimeArena::default();
     let mut slots = ComptimeSlots::new();
     let cell = slots
         .alloc_cell(
@@ -384,7 +385,14 @@ fn no_rebind_reference_rejects_whole_reassignment_but_allows_field_write() {
 
     // Whole rebind MUST be rejected!
     let err = slots
-        .write_ref(&fcu.pool, no_rebind_ref, &[], replacement, LocalIdx(0))
+        .write_ref_val(
+            &mut arena,
+            &fcu.pool,
+            no_rebind_ref,
+            &[],
+            VmVal::term(replacement),
+            LocalIdx(0),
+        )
         .unwrap_err();
     assert_eq!(err, VmError::NoRebindAllowed(LocalIdx(0)));
 
@@ -393,17 +401,18 @@ fn no_rebind_reference_rejects_whole_reassignment_but_allows_field_write() {
         .pool
         .intern_term(ThreadId::MAIN, &TermKey::ValIntI32(42));
     slots
-        .write_ref(
+        .write_ref_val(
+            &mut arena,
             &fcu.pool,
             no_rebind_ref,
             &[FieldPathSeg::nominal(s_decl, 0)],
-            forty_two,
+            VmVal::term(forty_two),
             LocalIdx(0),
         )
         .expect("field write should succeed");
 
     let frozen = slots
-        .read_cell_term(&fcu.pool, ThreadId::MAIN, cell, LocalIdx(0))
+        .read_cell_term(&arena, &fcu.pool, ThreadId::MAIN, cell, LocalIdx(0))
         .unwrap();
     match fcu.pool.view(frozen) {
         TermData::ValNominal { fields, .. } => assert_eq!(fields.as_slice(), &[forty_two]),
@@ -414,6 +423,7 @@ fn no_rebind_reference_rejects_whole_reassignment_but_allows_field_write() {
 #[test]
 fn freeze_to_term_strictly_rejects_escaped_slot_ref_and_code_handle() {
     let fcu = Fcu::new(1);
+    let arena = comptime_vm::ComptimeArena::default();
     let mut slots = ComptimeSlots::new();
     let cell = slots
         .alloc_cell(
@@ -428,6 +438,7 @@ fn freeze_to_term_strictly_rejects_escaped_slot_ref_and_code_handle() {
     // Strict freeze rejects escaped SlotRef!
     assert_eq!(
         slots.freeze_to_term(
+            &arena,
             &fcu.pool,
             ThreadId::MAIN,
             VmVal::slot_ref(r),
@@ -438,6 +449,7 @@ fn freeze_to_term_strictly_rejects_escaped_slot_ref_and_code_handle() {
     // Strict freeze rejects escaped CMTT Code handle!
     assert_eq!(
         slots.freeze_to_term(
+            &arena,
             &fcu.pool,
             ThreadId::MAIN,
             VmVal::code(CodeHandleId(0)),
@@ -448,6 +460,7 @@ fn freeze_to_term_strictly_rejects_escaped_slot_ref_and_code_handle() {
     // Materializing read succeeds and returns canonical TermId.
     assert_eq!(
         slots.freeze_to_term(
+            &arena,
             &fcu.pool,
             ThreadId::MAIN,
             VmVal::slot_ref(r),

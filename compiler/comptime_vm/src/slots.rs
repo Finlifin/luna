@@ -1,37 +1,24 @@
 //! Flat unit-local [`ComptimeSlots`] implementing no-pointer comptime value-reference
-//! semantics (`03-body-ir-and-comptime.md` §三.3.2 & `AGENTS.md` §5).
+//! semantics (`03-body-ir-and-comptime.md` §三.3.4 & `AGENTS.md` §5).
 //!
 //! Key invariants:
 //! - ZERO comptime pointers (`*self`, `.ref`, `.*` never exist here).
 //! - ZERO `Arc<Mutex<_>>` heap locks per local variable.
 //! - ZERO runtime `Copy`/`Clone` trait requirements for comptime `self` mutable receivers.
-//! - In-place mutation of nested struct/record/tuple/list slots via lazy `MutAggregate`
-//!   promotion, eliminating O(N^2) re-interning on loops while freezing cleanly back to
-//!   canonical `TermId` on boundary crossing (`freeze_to_term`).
+//! - Direct 64-bit [`ComptimeVal`] storage in [`SlotCell`]; nested struct/record/tuple/list
+//!   mutations promote lazily ONCE from immutable `TermId` into the evaluation-local
+//!   [`ComptimeArena`], eliminating O(N^2) re-interning and `SemanticPool` pollution in loops!
 
 use body_ir::{FieldOwner, LocalIdx, PlaceField};
-use semantic_pool::{
-    DeclId, OptDeclId, SemanticPool, Sort, SymId, TermData, TermId, TermKey, ThreadId, TypeRef,
-};
+use semantic_pool::{DeclId, OptDeclId, SemanticPool, TermData, TermId, ThreadId, TypeRef};
 use smallvec::SmallVec;
 
+use crate::arena::{ArenaObj, ComptimeArena};
 use crate::error::{VmError, VmResult};
-use crate::value::{SlotRefId, VmVal, VmValTag};
+use crate::value::{ArenaObjKind, ComptimeVal, SlotRefId, VmVal};
 
 /// Maximum nested projection depth for a [`SlotRefMeta`] path (matching legacy depth budget).
 pub const MAX_REF_PATH_DEPTH: usize = 128;
-
-/// Index into [`ComptimeSlots::mut_aggs`].
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct MutAggId(pub u32);
-
-impl MutAggId {
-    #[inline(always)]
-    pub const fn index(self) -> usize {
-        self.0 as usize
-    }
-}
 
 /// Index into [`ComptimeSlots::cells`].
 #[repr(transparent)]
@@ -89,7 +76,7 @@ impl FieldPathSeg {
     }
 }
 
-/// Descriptor for an active comptime value-reference (`16 B`, Pod).
+/// Descriptor for an active comptime value-reference (`12 B`, Pod).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlotRefMeta {
@@ -102,58 +89,37 @@ pub struct SlotRefMeta {
     pub _pad: u8,
 }
 
-/// Storage state of a [`SlotCell`].
+/// Compatibility initial-state wrapper for [`ComptimeSlots::alloc_cell`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CellState {
     Uninit,
     Frozen(TermId),
-    Mutable(MutAggId),
+    Val(ComptimeVal),
 }
 
-/// Single mutable local cell in [`ComptimeSlots`].
+impl CellState {
+    #[inline(always)]
+    pub const fn into_val(self) -> ComptimeVal {
+        match self {
+            Self::Uninit => ComptimeVal::UNINIT,
+            Self::Frozen(t) => ComptimeVal::term(t),
+            Self::Val(v) => v,
+        }
+    }
+}
+
+/// Single mutable local cell in [`ComptimeSlots`], holding a 64-bit [`ComptimeVal`] directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlotCell {
-    pub state: CellState,
+    pub val: ComptimeVal,
     pub ty: TypeRef,
     pub frame_depth: u16,
     /// Anti-reentrancy borrow lock (replaces `Mutex::try_lock` with an O(1) boolean).
     pub locked: bool,
 }
 
-/// Child element stored inside an in-place mutable [`MutAggregate`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MutFieldVal {
-    Frozen(TermId),
-    Nested(MutAggId),
-}
-
-/// Lazily promoted in-place mutable aggregate container inside [`ComptimeSlots`].
-///
-/// Allows O(1) field/element writes and list pushes in comptime loops without
-/// O(N^2) re-interning into `SemanticPool` on every step.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MutAggregate {
-    Nominal {
-        ty: TermId,
-        decl: OptDeclId,
-        variant: Option<u32>,
-        fields: Vec<MutFieldVal>,
-    },
-    Record {
-        names: SmallVec<[SymId; 4]>,
-        fields: Vec<MutFieldVal>,
-    },
-    Tuple {
-        elems: Vec<MutFieldVal>,
-    },
-    List {
-        ty: TermId,
-        elems: Vec<MutFieldVal>,
-    },
-}
-
-/// Policy controlling how [`ComptimeSlots::freeze_to_term`] handles [`VmValTag::SlotRef`]
-/// and [`VmValTag::AbstractParam`].
+/// Policy controlling how [`ComptimeSlots::freeze_to_term`] handles `IMM_SLOT_REF`
+/// and `IMM_ABSTRACT_PARAM`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FreezeMode {
     /// Strict boundary (e.g. escaping return value of non-value position, memo key, or
@@ -162,8 +128,8 @@ pub enum FreezeMode {
     /// Strict boundary allowing definition-side `AbstractParam` (encoded as `TermKey::Rigid`),
     /// but strictly rejecting `SlotRef` and `Code`.
     StrictAllowAbstract,
-    /// Reads/materializes a `SlotRef` by value into an immutable `TermId`, caching the frozen
-    /// `TermId` on full-cell freeze; still strictly rejects `Code`, `AbstractParam`, `Uninit`.
+    /// Reads/materializes a `SlotRef` by value into an immutable `TermId`; still strictly
+    /// rejects `Code`, `AbstractParam`, `Uninit`.
     MaterializeClosed,
     /// Reads/materializes a `SlotRef` by value and permits `AbstractParam` as `Rigid`.
     MaterializeAllowAbstract,
@@ -183,7 +149,6 @@ pub struct ComptimeSlots {
     cells: Vec<SlotCell>,
     refs: Vec<SlotRefMeta>,
     path_segs: Vec<FieldPathSeg>,
-    mut_aggs: Vec<MutAggregate>,
 }
 
 impl ComptimeSlots {
@@ -195,7 +160,6 @@ impl ComptimeSlots {
         self.cells.clear();
         self.refs.clear();
         self.path_segs.clear();
-        self.mut_aggs.clear();
     }
 
     #[inline]
@@ -208,9 +172,6 @@ impl ComptimeSlots {
     }
 
     /// Reclaim cells/refs allocated by an exiting frame in O(1).
-    ///
-    /// Note: `mut_aggs` may be referenced by surviving caller cells updated during the callee,
-    /// so `mut_aggs` lives until the top-level unit completes (or `clear()`).
     #[inline]
     pub fn rollback_frame(&mut self, cp: SlotsCheckpoint) {
         self.cells.truncate(cp.cells_len);
@@ -228,10 +189,10 @@ impl ComptimeSlots {
         self.refs.len()
     }
 
-    /// Allocate a new mutable local cell in the current frame.
-    pub fn alloc_cell(
+    /// Allocate a new mutable local cell holding `initial` [`ComptimeVal`].
+    pub fn alloc_cell_val(
         &mut self,
-        initial: CellState,
+        initial: ComptimeVal,
         ty: TypeRef,
         frame_depth: u16,
         max_slots: usize,
@@ -241,12 +202,23 @@ impl ComptimeSlots {
         }
         let id = SlotCellId(self.cells.len() as u32);
         self.cells.push(SlotCell {
-            state: initial,
+            val: initial,
             ty,
             frame_depth,
             locked: false,
         });
         Ok(id)
+    }
+
+    /// Compatibility constructor taking [`CellState`].
+    pub fn alloc_cell(
+        &mut self,
+        initial: CellState,
+        ty: TypeRef,
+        frame_depth: u16,
+        max_slots: usize,
+    ) -> VmResult<SlotCellId> {
+        self.alloc_cell_val(initial.into_val(), ty, frame_depth, max_slots)
     }
 
     /// Create a root [`SlotRefId`] pointing directly to `cell` with empty projection path.
@@ -263,8 +235,6 @@ impl ComptimeSlots {
     }
 
     /// Project a nested field/element reference from an existing [`SlotRefId`].
-    ///
-    /// Preserves the root cell and concatenates `extra_segs`, enforcing `MAX_REF_PATH_DEPTH`.
     pub fn project_ref(
         &mut self,
         base: SlotRefId,
@@ -342,33 +312,28 @@ impl ComptimeSlots {
         &self.path_segs[start..end]
     }
 
-    /// Read the immutable `TermId` currently held in a whole [`SlotCellId`].
-    ///
-    /// If the cell is `Mutable(agg)`, freezes it into `SemanticPool` and caches `Frozen(term)`.
-    pub fn read_cell_term(
-        &mut self,
-        pool: &SemanticPool,
-        tid: ThreadId,
+    // ── Direct ComptimeVal Read / Write (ZERO SemanticPool Interning!) ──────
+
+    /// Read the raw [`ComptimeVal`] stored in `cell_id` (ZERO `SemanticPool` interning!).
+    #[inline]
+    pub fn read_cell_val(
+        &self,
         cell_id: SlotCellId,
         local_hint: LocalIdx,
-    ) -> VmResult<TermId> {
-        let cell = *self
+    ) -> VmResult<ComptimeVal> {
+        let cell = self
             .cells
             .get(cell_id.index())
             .ok_or(VmError::UninitLocal(local_hint))?;
-        match cell.state {
-            CellState::Uninit => Err(VmError::UninitLocal(local_hint)),
-            CellState::Frozen(term) => Ok(term),
-            CellState::Mutable(agg_id) => {
-                let term = self.freeze_agg(pool, tid, agg_id)?;
-                self.cells[cell_id.index()].state = CellState::Frozen(term);
-                Ok(term)
-            }
+        if cell.val.is_uninit() {
+            return Err(VmError::UninitLocal(local_hint));
         }
+        Ok(cell.val)
     }
 
-    /// Write a whole immutable `TermId` directly into a [`SlotCellId`].
-    pub fn write_cell_term(&mut self, cell_id: SlotCellId, value: TermId) -> VmResult<()> {
+    /// Write a whole [`ComptimeVal`] directly into `cell_id` (ZERO `SemanticPool` interning!).
+    #[inline]
+    pub fn write_cell_val(&mut self, cell_id: SlotCellId, value: ComptimeVal) -> VmResult<()> {
         let cell = self
             .cells
             .get_mut(cell_id.index())
@@ -376,77 +341,55 @@ impl ComptimeSlots {
         if cell.locked {
             return Err(VmError::AliasedMutableBorrow);
         }
-        cell.state = CellState::Frozen(value);
+        cell.val = value;
         Ok(())
     }
 
-    /// Read the current immutable `TermId` at a [`SlotRefId`] (following any field path).
-    pub fn read_ref_term(
-        &mut self,
+    /// Read the current [`ComptimeVal`] at a [`SlotRefId`] without interning into `SemanticPool`.
+    pub fn read_ref_val(
+        &self,
+        arena: &ComptimeArena,
         pool: &SemanticPool,
-        tid: ThreadId,
         ref_id: SlotRefId,
-    ) -> VmResult<TermId> {
+    ) -> VmResult<ComptimeVal> {
         let meta = self.ref_meta(ref_id)?;
         let cell_id = SlotCellId(meta.cell);
+        let mut cur = self.read_cell_val(cell_id, LocalIdx::NONE)?;
         if meta.path_len == 0 {
-            return self.read_cell_term(pool, tid, cell_id, LocalIdx::NONE);
+            return Ok(cur);
         }
-        let path: SmallVec<[FieldPathSeg; 8]> = self.ref_path(meta).iter().copied().collect();
-        self.read_cell_path_term(pool, tid, cell_id, &path)
+        for &seg in self.ref_path(meta) {
+            cur = read_val_field(arena, pool, cur, seg)?;
+        }
+        Ok(cur)
     }
 
-    /// Read a nested field path from `cell_id` as an immutable `TermId`.
-    pub fn read_cell_path_term(
-        &mut self,
+    /// Read a nested field path from `cell_id` as a [`ComptimeVal`] (ZERO interning).
+    pub fn read_cell_path_val(
+        &self,
+        arena: &ComptimeArena,
         pool: &SemanticPool,
-        tid: ThreadId,
         cell_id: SlotCellId,
         path: &[FieldPathSeg],
-    ) -> VmResult<TermId> {
-        let state = self
-            .cells
-            .get(cell_id.index())
-            .ok_or(VmError::EscapedValueReference)?
-            .state;
-        match state {
-            CellState::Uninit => Err(VmError::UninitLocal(LocalIdx::NONE)),
-            CellState::Frozen(mut cur) => {
-                for &seg in path {
-                    cur = read_term_field(pool, cur, seg)?;
-                }
-                Ok(cur)
-            }
-            CellState::Mutable(mut agg_id) => {
-                for (i, &seg) in path.iter().enumerate() {
-                    let child = self.read_agg_field(agg_id, seg)?;
-                    match child {
-                        MutFieldVal::Frozen(mut cur) => {
-                            for &rest_seg in &path[i + 1..] {
-                                cur = read_term_field(pool, cur, rest_seg)?;
-                            }
-                            return Ok(cur);
-                        }
-                        MutFieldVal::Nested(next_agg) => {
-                            agg_id = next_agg;
-                        }
-                    }
-                }
-                self.freeze_agg(pool, tid, agg_id)
-            }
+    ) -> VmResult<ComptimeVal> {
+        let mut cur = self.read_cell_val(cell_id, LocalIdx::NONE)?;
+        for &seg in path {
+            cur = read_val_field(arena, pool, cur, seg)?;
         }
+        Ok(cur)
     }
 
-    /// Assign `value` through a [`SlotRefId`] (optionally appending `extra_path` field steps).
+    /// Assign a [`ComptimeVal`] through a [`SlotRefId`] (optionally appending `extra_path`).
     ///
-    /// Enforces `rebind` permission when writing the whole reference (`path_len == 0 && extra_path.is_empty()`),
-    /// checks anti-aliasing lock, validates every `FieldOwner` + index step, and mutates in-place!
-    pub fn write_ref(
+    /// Mutates in place inside `ComptimeArena` (promoting immutable `IMM_TERM_ID` ONCE on first write),
+    /// with ZERO `SemanticPool` writes!
+    pub fn write_ref_val(
         &mut self,
+        arena: &mut ComptimeArena,
         pool: &SemanticPool,
         ref_id: SlotRefId,
         extra_path: &[FieldPathSeg],
-        value: TermId,
+        value: ComptimeVal,
         local_hint: LocalIdx,
     ) -> VmResult<()> {
         let meta = self.ref_meta(ref_id)?;
@@ -458,30 +401,29 @@ impl ComptimeSlots {
             if !meta.rebind {
                 return Err(VmError::NoRebindAllowed(local_hint));
             }
-            return self.write_cell_term(SlotCellId(meta.cell), value);
+            return self.write_cell_val(SlotCellId(meta.cell), value);
         }
         let mut full_path: SmallVec<[FieldPathSeg; 8]> = SmallVec::with_capacity(total_len);
         full_path.extend_from_slice(self.ref_path(meta));
         full_path.extend_from_slice(extra_path);
-        self.write_cell_path(pool, SlotCellId(meta.cell), &full_path, value)
+        self.write_cell_path_val(arena, pool, SlotCellId(meta.cell), &full_path, value)
     }
 
-    /// Mutate a nested field/element path inside `cell_id` in-place (promoting `Frozen`
-    /// aggregates lazily into `MutAggregate` without copying unrelated fields or re-interning).
-    pub fn write_cell_path(
+    /// Mutate a nested field/element path inside `cell_id` in place in `ComptimeArena`.
+    pub fn write_cell_path_val(
         &mut self,
+        arena: &mut ComptimeArena,
         pool: &SemanticPool,
         cell_id: SlotCellId,
         path: &[FieldPathSeg],
-        value: TermId,
+        value: ComptimeVal,
     ) -> VmResult<()> {
         if path.is_empty() {
-            return self.write_cell_term(cell_id, value);
+            return self.write_cell_val(cell_id, value);
         }
         if path.len() > MAX_REF_PATH_DEPTH {
             return Err(VmError::ReferenceDepthExceeded);
         }
-
         let cell_idx = cell_id.index();
         if cell_idx >= self.cells.len() {
             return Err(VmError::EscapedValueReference);
@@ -490,54 +432,49 @@ impl ComptimeSlots {
             return Err(VmError::AliasedMutableBorrow);
         }
         self.cells[cell_idx].locked = true;
-
-        let res = self.write_cell_path_locked(pool, cell_idx, path, value);
+        let res = self.write_cell_path_locked(arena, pool, cell_idx, path, value);
         self.cells[cell_idx].locked = false;
         res
     }
 
     fn write_cell_path_locked(
         &mut self,
+        arena: &mut ComptimeArena,
         pool: &SemanticPool,
         cell_idx: usize,
         path: &[FieldPathSeg],
-        value: TermId,
+        value: ComptimeVal,
     ) -> VmResult<()> {
-        let root_agg = match self.cells[cell_idx].state {
-            CellState::Uninit => return Err(VmError::UninitLocal(LocalIdx::NONE)),
-            CellState::Mutable(id) => id,
-            CellState::Frozen(term) => {
-                let agg_id = self.promote_term_to_mut_agg(pool, term)?;
-                self.cells[cell_idx].state = CellState::Mutable(agg_id);
-                agg_id
-            }
-        };
-
-        let mut cur_agg = root_agg;
-        for &seg in &path[..path.len() - 1] {
-            let child = self.read_agg_field(cur_agg, seg)?;
-            let next_agg = match child {
-                MutFieldVal::Nested(id) => id,
-                MutFieldVal::Frozen(child_term) => {
-                    let promoted = self.promote_term_to_mut_agg(pool, child_term)?;
-                    self.write_agg_field(cur_agg, seg, MutFieldVal::Nested(promoted))?;
-                    promoted
-                }
-            };
-            cur_agg = next_agg;
+        let root_val = self.cells[cell_idx].val;
+        if root_val.is_uninit() {
+            return Err(VmError::UninitLocal(LocalIdx::NONE));
+        }
+        let root_handle = ensure_arena_mutable_agg(arena, pool, root_val)?;
+        if root_handle != root_val {
+            self.cells[cell_idx].val = root_handle;
         }
 
+        let mut cur = root_handle;
+        for &seg in &path[..path.len() - 1] {
+            let child = read_arena_agg_field(arena, cur, seg)?;
+            let next = ensure_arena_mutable_agg(arena, pool, child)?;
+            if next != child {
+                write_arena_agg_field(arena, cur, seg, next)?;
+            }
+            cur = next;
+        }
         let last = path[path.len() - 1];
-        self.write_agg_field(cur_agg, last, MutFieldVal::Frozen(value))
+        write_arena_agg_field(arena, cur, last, value)
     }
 
-    /// Push an element in-place onto a comptime list stored in a `SlotRef` (O(1) amortized,
-    /// zero O(N^2) re-interning, zero runtime `Copy`/`Clone`).
-    pub fn list_push_ref(
+    /// Push a [`ComptimeVal`] in place onto a comptime list behind a `SlotRef` (O(1) amortized,
+    /// ZERO `SemanticPool` writes, enforced by `ComptimeArena` memory guardrail).
+    pub fn list_push_ref_val(
         &mut self,
+        arena: &mut ComptimeArena,
         pool: &SemanticPool,
         ref_id: SlotRefId,
-        elem: TermId,
+        elem: ComptimeVal,
     ) -> VmResult<()> {
         let meta = self.ref_meta(ref_id)?;
         let cell_idx = meta.cell as usize;
@@ -549,42 +486,31 @@ impl ComptimeSlots {
         }
         let path: SmallVec<[FieldPathSeg; 8]> = self.ref_path(meta).iter().copied().collect();
         self.cells[cell_idx].locked = true;
-        let res = self.list_push_locked(pool, cell_idx, &path, elem);
+        let res = (|| -> VmResult<()> {
+            let target = self.ensure_arena_agg_at_path(arena, pool, cell_idx, &path)?;
+            arena.charge_bytes(std::mem::size_of::<ComptimeVal>())?;
+            match arena.get_mut(target) {
+                Some(ArenaObj::List { elems, .. }) | Some(ArenaObj::Tuple { elems }) => {
+                    elems.push(elem);
+                    Ok(())
+                }
+                _ => Err(VmError::TypeMismatch {
+                    expected: "list or tuple aggregate",
+                    detail: "cannot push element to non-list aggregate".into(),
+                }),
+            }
+        })();
         self.cells[cell_idx].locked = false;
         res
     }
 
-    fn list_push_locked(
+    /// Pop the last [`ComptimeVal`] in place from a comptime list behind a `SlotRef` (ZERO interning).
+    pub fn list_pop_ref_val(
         &mut self,
+        arena: &mut ComptimeArena,
         pool: &SemanticPool,
-        cell_idx: usize,
-        path: &[FieldPathSeg],
-        elem: TermId,
-    ) -> VmResult<()> {
-        let target_agg = self.ensure_mut_agg_at_path(pool, cell_idx, path)?;
-        match &mut self.mut_aggs[target_agg.index()] {
-            MutAggregate::List { elems, .. } => {
-                elems.push(MutFieldVal::Frozen(elem));
-                Ok(())
-            }
-            MutAggregate::Tuple { elems } => {
-                elems.push(MutFieldVal::Frozen(elem));
-                Ok(())
-            }
-            _ => Err(VmError::TypeMismatch {
-                expected: "list or tuple aggregate",
-                detail: "cannot push element to non-list aggregate".into(),
-            }),
-        }
-    }
-
-    /// Pop the last element in-place from a comptime list stored in a `SlotRef`.
-    pub fn list_pop_ref(
-        &mut self,
-        pool: &SemanticPool,
-        tid: ThreadId,
         ref_id: SlotRefId,
-    ) -> VmResult<Option<TermId>> {
+    ) -> VmResult<Option<ComptimeVal>> {
         let meta = self.ref_meta(ref_id)?;
         let cell_idx = meta.cell as usize;
         if cell_idx >= self.cells.len() {
@@ -595,10 +521,12 @@ impl ComptimeSlots {
         }
         let path: SmallVec<[FieldPathSeg; 8]> = self.ref_path(meta).iter().copied().collect();
         self.cells[cell_idx].locked = true;
-        let popped = (|| -> VmResult<Option<MutFieldVal>> {
-            let target_agg = self.ensure_mut_agg_at_path(pool, cell_idx, &path)?;
-            match &mut self.mut_aggs[target_agg.index()] {
-                MutAggregate::List { elems, .. } | MutAggregate::Tuple { elems } => Ok(elems.pop()),
+        let res = (|| -> VmResult<Option<ComptimeVal>> {
+            let target = self.ensure_arena_agg_at_path(arena, pool, cell_idx, &path)?;
+            match arena.get_mut(target) {
+                Some(ArenaObj::List { elems, .. }) | Some(ArenaObj::Tuple { elems }) => {
+                    Ok(elems.pop())
+                }
                 _ => Err(VmError::TypeMismatch {
                     expected: "list or tuple aggregate",
                     detail: "cannot pop element from non-list aggregate".into(),
@@ -606,125 +534,141 @@ impl ComptimeSlots {
             }
         })();
         self.cells[cell_idx].locked = false;
-        match popped? {
-            None => Ok(None),
-            Some(MutFieldVal::Frozen(t)) => Ok(Some(t)),
-            Some(MutFieldVal::Nested(agg)) => Ok(Some(self.freeze_agg(pool, tid, agg)?)),
-        }
+        res
     }
 
-    /// Return the current length of a list/tuple/aggregate stored behind a `SlotRef` without
-    /// forcing full re-interning.
-    pub fn list_len_ref(&self, pool: &SemanticPool, ref_id: SlotRefId) -> VmResult<usize> {
-        let meta = self.ref_meta(ref_id)?;
-        let cell = self.cell(SlotCellId(meta.cell))?;
-        let path = self.ref_path(meta);
-        match cell.state {
-            CellState::Uninit => Err(VmError::UninitLocal(LocalIdx::NONE)),
-            CellState::Frozen(mut cur) => {
-                for &seg in path {
-                    cur = read_term_field(pool, cur, seg)?;
-                }
-                term_sequence_len(pool, cur)
-            }
-            CellState::Mutable(mut agg_id) => {
-                for (i, &seg) in path.iter().enumerate() {
-                    match self.read_agg_field(agg_id, seg)? {
-                        MutFieldVal::Frozen(mut cur) => {
-                            for &rest in &path[i + 1..] {
-                                cur = read_term_field(pool, cur, rest)?;
-                            }
-                            return term_sequence_len(pool, cur);
-                        }
-                        MutFieldVal::Nested(next) => agg_id = next,
-                    }
-                }
-                match &self.mut_aggs[agg_id.index()] {
-                    MutAggregate::List { elems, .. } | MutAggregate::Tuple { elems } => {
-                        Ok(elems.len())
-                    }
-                    MutAggregate::Nominal { fields, .. } | MutAggregate::Record { fields, .. } => {
-                        Ok(fields.len())
-                    }
-                }
-            }
-        }
+    /// Return the current length of a list/tuple/aggregate behind a `SlotRef` (ZERO interning).
+    pub fn list_len_ref_val(
+        &self,
+        arena: &ComptimeArena,
+        pool: &SemanticPool,
+        ref_id: SlotRefId,
+    ) -> VmResult<usize> {
+        let cur = self.read_ref_val(arena, pool, ref_id)?;
+        val_sequence_len(arena, pool, cur)
     }
 
-    fn ensure_mut_agg_at_path(
+    fn ensure_arena_agg_at_path(
         &mut self,
+        arena: &mut ComptimeArena,
         pool: &SemanticPool,
         cell_idx: usize,
         path: &[FieldPathSeg],
-    ) -> VmResult<MutAggId> {
-        let root_agg = match self.cells[cell_idx].state {
-            CellState::Uninit => return Err(VmError::UninitLocal(LocalIdx::NONE)),
-            CellState::Mutable(id) => id,
-            CellState::Frozen(term) => {
-                let agg_id = self.promote_term_to_mut_agg(pool, term)?;
-                self.cells[cell_idx].state = CellState::Mutable(agg_id);
-                agg_id
-            }
-        };
-        let mut cur_agg = root_agg;
-        for &seg in path {
-            let child = self.read_agg_field(cur_agg, seg)?;
-            let next_agg = match child {
-                MutFieldVal::Nested(id) => id,
-                MutFieldVal::Frozen(child_term) => {
-                    let promoted = self.promote_term_to_mut_agg(pool, child_term)?;
-                    self.write_agg_field(cur_agg, seg, MutFieldVal::Nested(promoted))?;
-                    promoted
-                }
-            };
-            cur_agg = next_agg;
+    ) -> VmResult<ComptimeVal> {
+        let root_val = self.cells[cell_idx].val;
+        if root_val.is_uninit() {
+            return Err(VmError::UninitLocal(LocalIdx::NONE));
         }
-        Ok(cur_agg)
+        let root_handle = ensure_arena_mutable_agg(arena, pool, root_val)?;
+        if root_handle != root_val {
+            self.cells[cell_idx].val = root_handle;
+        }
+        let mut cur = root_handle;
+        for &seg in path {
+            let child = read_arena_agg_field(arena, cur, seg)?;
+            let next = ensure_arena_mutable_agg(arena, pool, child)?;
+            if next != child {
+                write_arena_agg_field(arena, cur, seg, next)?;
+            }
+            cur = next;
+        }
+        Ok(cur)
+    }
+
+    // ── Boundary Freeze & Term Compatibility Wrappers ───────────────────────
+
+    /// Read the immutable `TermId` currently held in `cell_id` (freezes via `arena` if needed).
+    pub fn read_cell_term(
+        &mut self,
+        arena: &ComptimeArena,
+        pool: &SemanticPool,
+        tid: ThreadId,
+        cell_id: SlotCellId,
+        local_hint: LocalIdx,
+    ) -> VmResult<TermId> {
+        let val = self.read_cell_val(cell_id, local_hint)?;
+        arena.freeze_val_to_term(pool, tid, val, false)
+    }
+
+    /// Write a whole `TermId` into `cell_id`.
+    pub fn write_cell_term(&mut self, cell_id: SlotCellId, value: TermId) -> VmResult<()> {
+        self.write_cell_val(cell_id, ComptimeVal::term(value))
+    }
+
+    /// Read the current immutable `TermId` at a [`SlotRefId`].
+    pub fn read_ref_term(
+        &mut self,
+        arena: &ComptimeArena,
+        pool: &SemanticPool,
+        tid: ThreadId,
+        ref_id: SlotRefId,
+    ) -> VmResult<TermId> {
+        let val = self.read_ref_val(arena, pool, ref_id)?;
+        arena.freeze_val_to_term(pool, tid, val, false)
     }
 
     /// Strict freeze boundary converting a [`VmVal`] to a canonical immutable [`TermId`].
     ///
-    /// Enforces `03-body-ir-and-comptime.md` §三.3.2 & `AGENTS.md` §5:
+    /// Enforces `03-body-ir-and-comptime.md` §三.3.3 & `AGENTS.md` §5:
     /// - Rejects escaped `SlotRef` under `Strict*` modes (`VmError::EscapedValueReference`).
     /// - Rejects `Code` handles unconditionally (`VmError::EscapedCodeHandle`).
     /// - Rejects `Uninit` unconditionally.
     pub fn freeze_to_term(
         &mut self,
+        arena: &ComptimeArena,
         pool: &SemanticPool,
         tid: ThreadId,
         val: VmVal,
         mode: FreezeMode,
     ) -> VmResult<TermId> {
-        match val.tag {
-            VmValTag::Term => Ok(TermId(val.payload)),
-            VmValTag::SlotRef => match mode {
+        if let Some(ref_id) = val.as_slot_ref() {
+            return match mode {
                 FreezeMode::StrictClosed | FreezeMode::StrictAllowAbstract => {
                     Err(VmError::EscapedValueReference)
                 }
-                FreezeMode::MaterializeClosed | FreezeMode::MaterializeAllowAbstract => {
-                    self.read_ref_term(pool, tid, SlotRefId(val.payload))
+                FreezeMode::MaterializeClosed => {
+                    let v = self.read_ref_val(arena, pool, ref_id)?;
+                    arena.freeze_val_to_term(pool, tid, v, false)
                 }
-            },
-            VmValTag::Code => Err(VmError::EscapedCodeHandle),
-            VmValTag::AbstractParam => match mode {
-                FreezeMode::StrictAllowAbstract | FreezeMode::MaterializeAllowAbstract => Ok(pool
-                    .intern_term(
-                        tid,
-                        &TermKey::Rigid {
-                            decl: DeclId(val.payload),
-                            sort: Sort::ComptimeValue,
-                        },
-                    )),
-                FreezeMode::StrictClosed | FreezeMode::MaterializeClosed => {
-                    Err(VmError::AbstractParameterNotClosed(DeclId(val.payload)))
+                FreezeMode::MaterializeAllowAbstract => {
+                    let v = self.read_ref_val(arena, pool, ref_id)?;
+                    arena.freeze_val_to_term(pool, tid, v, true)
                 }
-            },
-            VmValTag::Uninit => Err(VmError::UninitLocal(LocalIdx::NONE)),
+            };
+        }
+        let allow_abstract = matches!(
+            mode,
+            FreezeMode::StrictAllowAbstract | FreezeMode::MaterializeAllowAbstract
+        );
+        arena.freeze_val_to_term(pool, tid, val, allow_abstract)
+    }
+}
+
+/// Promote a `ComptimeVal` representing an aggregate (`IMM_TERM_ID` or `ArenaHandle`)
+/// into a mutable `ComptimeArena` object (idempotent if already an arena aggregate!).
+fn ensure_arena_mutable_agg(
+    arena: &mut ComptimeArena,
+    pool: &SemanticPool,
+    val: ComptimeVal,
+) -> VmResult<ComptimeVal> {
+    if let Some((kind, _)) = val.as_arena_handle() {
+        if matches!(
+            kind,
+            ArenaObjKind::Struct
+                | ArenaObjKind::AnonRecord
+                | ArenaObjKind::Tuple
+                | ArenaObjKind::List
+                | ArenaObjKind::Enum
+                | ArenaObjKind::Object
+        ) {
+            if arena.is_shared(val) {
+                return arena.clone_agg_shallow(val);
+            }
+            return Ok(val);
         }
     }
-
-    fn promote_term_to_mut_agg(&mut self, pool: &SemanticPool, term: TermId) -> VmResult<MutAggId> {
-        let agg = match pool.view(term) {
+    if let Some(term) = val.as_term() {
+        return match pool.view(term) {
             TermData::ValNominal {
                 ty,
                 variant,
@@ -734,230 +678,188 @@ impl ComptimeSlots {
                     TermData::Nominal { decl, .. } => decl.some(),
                     _ => OptDeclId::NONE,
                 };
-                MutAggregate::Nominal {
-                    ty,
-                    decl,
-                    variant,
-                    fields: fields.into_iter().map(MutFieldVal::Frozen).collect(),
+                let fvals: Vec<ComptimeVal> = fields.into_iter().map(ComptimeVal::term).collect();
+                if let Some(vidx) = variant {
+                    arena.alloc_enum(ty, decl, vidx, fvals)
+                } else {
+                    arena.alloc_struct(ty, decl, fvals)
                 }
             }
             TermData::ValRecord(entries) => {
                 let mut names = SmallVec::with_capacity(entries.len());
                 let mut fields = Vec::with_capacity(entries.len());
-                for (name, val) in entries {
+                for (name, v) in entries {
                     names.push(name);
-                    fields.push(MutFieldVal::Frozen(val));
+                    fields.push(ComptimeVal::term(v));
                 }
-                MutAggregate::Record { names, fields }
+                arena.alloc_anon_record(names, fields)
             }
-            TermData::ValTuple(items) => MutAggregate::Tuple {
-                elems: items.into_iter().map(MutFieldVal::Frozen).collect(),
-            },
+            TermData::ValTuple(items) => {
+                let elems: Vec<ComptimeVal> = items.into_iter().map(ComptimeVal::term).collect();
+                arena.alloc_tuple(elems)
+            }
             TermData::ValListConcat { ty, parts } => {
                 let mut elems = Vec::new();
-                flatten_list_parts(pool, &parts, &mut elems);
-                MutAggregate::List { ty, elems }
+                flatten_list_parts_to_vals(pool, &parts, &mut elems);
+                arena.alloc_list(ty, elems)
             }
-            other => {
-                return Err(VmError::TypeMismatch {
-                    expected: "mutable aggregate (struct/record/tuple/list)",
-                    detail: format!("cannot project/mutate into {other:?}"),
-                });
-            }
+            other => Err(VmError::TypeMismatch {
+                expected: "mutable aggregate (struct/record/tuple/list)",
+                detail: format!("cannot project/mutate into {other:?}"),
+            }),
         };
-        let id = MutAggId(self.mut_aggs.len() as u32);
-        self.mut_aggs.push(agg);
-        Ok(id)
     }
+    Err(VmError::TypeMismatch {
+        expected: "mutable aggregate (struct/record/tuple/list)",
+        detail: format!("cannot project/mutate into {val}"),
+    })
+}
 
-    fn read_agg_field(&self, agg_id: MutAggId, seg: FieldPathSeg) -> VmResult<MutFieldVal> {
-        let agg = self
-            .mut_aggs
-            .get(agg_id.index())
-            .ok_or(VmError::EscapedValueReference)?;
-        let idx = seg.field_index as usize;
-        match agg {
-            MutAggregate::Nominal { decl, fields, .. } => {
-                if let (Some(expected), Some(actual)) = (seg.owner_opt(), decl.get()) {
-                    if expected != actual {
-                        return Err(VmError::FieldOwnerMismatch {
-                            expected: Some(expected),
-                            found: Some(actual),
-                        });
-                    }
-                }
-                fields.get(idx).copied().ok_or(VmError::FieldOutOfBounds {
-                    index: seg.field_index,
-                    len: fields.len(),
-                })
+fn flatten_list_parts_to_vals(pool: &SemanticPool, parts: &[TermId], out: &mut Vec<ComptimeVal>) {
+    for &p in parts {
+        match pool.view(p) {
+            TermData::ValListConcat { parts: nested, .. } => {
+                flatten_list_parts_to_vals(pool, &nested, out);
             }
-            MutAggregate::Record { fields, .. } => {
-                if let Some(expected) = seg.owner_opt() {
-                    return Err(VmError::FieldOwnerMismatch {
-                        expected: Some(expected),
-                        found: None,
-                    });
-                }
-                fields.get(idx).copied().ok_or(VmError::FieldOutOfBounds {
-                    index: seg.field_index,
-                    len: fields.len(),
-                })
-            }
-            MutAggregate::Tuple { elems } | MutAggregate::List { elems, .. } => {
-                if let Some(expected) = seg.owner_opt() {
-                    return Err(VmError::FieldOwnerMismatch {
-                        expected: Some(expected),
-                        found: None,
-                    });
-                }
-                elems.get(idx).copied().ok_or(VmError::FieldOutOfBounds {
-                    index: seg.field_index,
-                    len: elems.len(),
-                })
-            }
-        }
-    }
-
-    fn write_agg_field(
-        &mut self,
-        agg_id: MutAggId,
-        seg: FieldPathSeg,
-        val: MutFieldVal,
-    ) -> VmResult<()> {
-        let agg = self
-            .mut_aggs
-            .get_mut(agg_id.index())
-            .ok_or(VmError::EscapedValueReference)?;
-        let idx = seg.field_index as usize;
-        match agg {
-            MutAggregate::Nominal { decl, fields, .. } => {
-                if let (Some(expected), Some(actual)) = (seg.owner_opt(), decl.get()) {
-                    if expected != actual {
-                        return Err(VmError::FieldOwnerMismatch {
-                            expected: Some(expected),
-                            found: Some(actual),
-                        });
-                    }
-                }
-                let len = fields.len();
-                let slot = fields.get_mut(idx).ok_or(VmError::FieldOutOfBounds {
-                    index: seg.field_index,
-                    len,
-                })?;
-                *slot = val;
-                Ok(())
-            }
-            MutAggregate::Record { fields, .. } => {
-                if let Some(expected) = seg.owner_opt() {
-                    return Err(VmError::FieldOwnerMismatch {
-                        expected: Some(expected),
-                        found: None,
-                    });
-                }
-                let len = fields.len();
-                let slot = fields.get_mut(idx).ok_or(VmError::FieldOutOfBounds {
-                    index: seg.field_index,
-                    len,
-                })?;
-                *slot = val;
-                Ok(())
-            }
-            MutAggregate::Tuple { elems } | MutAggregate::List { elems, .. } => {
-                if let Some(expected) = seg.owner_opt() {
-                    return Err(VmError::FieldOwnerMismatch {
-                        expected: Some(expected),
-                        found: None,
-                    });
-                }
-                let len = elems.len();
-                let slot = elems.get_mut(idx).ok_or(VmError::FieldOutOfBounds {
-                    index: seg.field_index,
-                    len,
-                })?;
-                *slot = val;
-                Ok(())
-            }
-        }
-    }
-
-    fn freeze_agg(&self, pool: &SemanticPool, tid: ThreadId, agg_id: MutAggId) -> VmResult<TermId> {
-        let agg = self
-            .mut_aggs
-            .get(agg_id.index())
-            .ok_or(VmError::EscapedValueReference)?;
-        match agg {
-            MutAggregate::Nominal {
-                ty,
-                variant,
-                fields,
-                ..
-            } => {
-                let mut frozen: SmallVec<[TermId; 8]> = SmallVec::with_capacity(fields.len());
-                for &fv in fields {
-                    frozen.push(self.freeze_field_val(pool, tid, fv)?);
-                }
-                Ok(pool.intern_term(
-                    tid,
-                    &TermKey::ValNominal {
-                        ty: *ty,
-                        variant: *variant,
-                        fields: &frozen,
-                    },
-                ))
-            }
-            MutAggregate::Record { names, fields } => {
-                let mut pairs: SmallVec<[(SymId, TermId); 8]> =
-                    SmallVec::with_capacity(fields.len());
-                for (&name, &fv) in names.iter().zip(fields.iter()) {
-                    pairs.push((name, self.freeze_field_val(pool, tid, fv)?));
-                }
-                Ok(pool.intern_term(tid, &TermKey::ValRecord(&pairs)))
-            }
-            MutAggregate::Tuple { elems } => {
-                let mut items: SmallVec<[TermId; 8]> = SmallVec::with_capacity(elems.len());
-                for &fv in elems {
-                    items.push(self.freeze_field_val(pool, tid, fv)?);
-                }
-                Ok(pool.intern_term(tid, &TermKey::ValTuple(&items)))
-            }
-            MutAggregate::List { ty, elems } => {
-                let mut items: SmallVec<[TermId; 8]> = SmallVec::with_capacity(elems.len());
-                for &fv in elems {
-                    items.push(self.freeze_field_val(pool, tid, fv)?);
-                }
-                Ok(pool.intern_term(
-                    tid,
-                    &TermKey::ValListConcat {
-                        ty: *ty,
-                        parts: &items,
-                    },
-                ))
-            }
-        }
-    }
-
-    fn freeze_field_val(
-        &self,
-        pool: &SemanticPool,
-        tid: ThreadId,
-        fv: MutFieldVal,
-    ) -> VmResult<TermId> {
-        match fv {
-            MutFieldVal::Frozen(t) => Ok(t),
-            MutFieldVal::Nested(agg_id) => self.freeze_agg(pool, tid, agg_id),
+            _ => out.push(ComptimeVal::term(p)),
         }
     }
 }
 
-fn flatten_list_parts(pool: &SemanticPool, parts: &[TermId], out: &mut Vec<MutFieldVal>) {
-    for &p in parts {
-        match pool.view(p) {
-            TermData::ValListConcat { parts: nested, .. } => {
-                flatten_list_parts(pool, &nested, out);
+fn read_arena_agg_field(
+    arena: &ComptimeArena,
+    handle: ComptimeVal,
+    seg: FieldPathSeg,
+) -> VmResult<ComptimeVal> {
+    let obj = arena.get(handle).ok_or(VmError::EscapedValueReference)?;
+    let idx = seg.field_index as usize;
+    match obj {
+        ArenaObj::Struct { decl, fields, .. } | ArenaObj::Enum { decl, fields, .. } => {
+            if let (Some(expected), Some(actual)) = (seg.owner_opt(), decl.get()) {
+                if expected != actual {
+                    return Err(VmError::FieldOwnerMismatch {
+                        expected: Some(expected),
+                        found: Some(actual),
+                    });
+                }
             }
-            _ => out.push(MutFieldVal::Frozen(p)),
+            fields.get(idx).copied().ok_or(VmError::FieldOutOfBounds {
+                index: seg.field_index,
+                len: fields.len(),
+            })
         }
+        ArenaObj::AnonRecord { fields, .. } | ArenaObj::Object { fields, .. } => {
+            if let Some(expected) = seg.owner_opt() {
+                return Err(VmError::FieldOwnerMismatch {
+                    expected: Some(expected),
+                    found: None,
+                });
+            }
+            fields.get(idx).copied().ok_or(VmError::FieldOutOfBounds {
+                index: seg.field_index,
+                len: fields.len(),
+            })
+        }
+        ArenaObj::Tuple { elems } | ArenaObj::List { elems, .. } => {
+            if let Some(expected) = seg.owner_opt() {
+                return Err(VmError::FieldOwnerMismatch {
+                    expected: Some(expected),
+                    found: None,
+                });
+            }
+            elems.get(idx).copied().ok_or(VmError::FieldOutOfBounds {
+                index: seg.field_index,
+                len: elems.len(),
+            })
+        }
+        other => Err(VmError::TypeMismatch {
+            expected: "aggregate with fields",
+            detail: format!("cannot project field {} on {other:?}", seg.field_index),
+        }),
     }
+}
+
+fn write_arena_agg_field(
+    arena: &mut ComptimeArena,
+    handle: ComptimeVal,
+    seg: FieldPathSeg,
+    val: ComptimeVal,
+) -> VmResult<()> {
+    let obj = arena
+        .get_mut(handle)
+        .ok_or(VmError::EscapedValueReference)?;
+    let idx = seg.field_index as usize;
+    match obj {
+        ArenaObj::Struct { decl, fields, .. } | ArenaObj::Enum { decl, fields, .. } => {
+            if let (Some(expected), Some(actual)) = (seg.owner_opt(), decl.get()) {
+                if expected != actual {
+                    return Err(VmError::FieldOwnerMismatch {
+                        expected: Some(expected),
+                        found: Some(actual),
+                    });
+                }
+            }
+            let len = fields.len();
+            let slot = fields.get_mut(idx).ok_or(VmError::FieldOutOfBounds {
+                index: seg.field_index,
+                len,
+            })?;
+            *slot = val;
+            Ok(())
+        }
+        ArenaObj::AnonRecord { fields, .. } | ArenaObj::Object { fields, .. } => {
+            if let Some(expected) = seg.owner_opt() {
+                return Err(VmError::FieldOwnerMismatch {
+                    expected: Some(expected),
+                    found: None,
+                });
+            }
+            let len = fields.len();
+            let slot = fields.get_mut(idx).ok_or(VmError::FieldOutOfBounds {
+                index: seg.field_index,
+                len,
+            })?;
+            *slot = val;
+            Ok(())
+        }
+        ArenaObj::Tuple { elems } | ArenaObj::List { elems, .. } => {
+            if let Some(expected) = seg.owner_opt() {
+                return Err(VmError::FieldOwnerMismatch {
+                    expected: Some(expected),
+                    found: None,
+                });
+            }
+            let len = elems.len();
+            let slot = elems.get_mut(idx).ok_or(VmError::FieldOutOfBounds {
+                index: seg.field_index,
+                len,
+            })?;
+            *slot = val;
+            Ok(())
+        }
+        other => Err(VmError::TypeMismatch {
+            expected: "aggregate with fields",
+            detail: format!("cannot write field {} on {other:?}", seg.field_index),
+        }),
+    }
+}
+
+pub(crate) fn read_val_field(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    val: ComptimeVal,
+    seg: FieldPathSeg,
+) -> VmResult<ComptimeVal> {
+    if val.is_arena_handle() {
+        return read_arena_agg_field(arena, val, seg);
+    }
+    if let Some(term) = val.as_term() {
+        return Ok(ComptimeVal::term(read_term_field(pool, term, seg)?));
+    }
+    Err(VmError::TypeMismatch {
+        expected: "aggregate with fields",
+        detail: format!("cannot project field {} on {val}", seg.field_index),
+    })
 }
 
 fn read_term_field(pool: &SemanticPool, term: TermId, seg: FieldPathSeg) -> VmResult<TermId> {
@@ -1014,10 +916,10 @@ fn read_term_field(pool: &SemanticPool, term: TermId, seg: FieldPathSeg) -> VmRe
                 });
             }
             let mut flat = Vec::new();
-            flatten_list_parts(pool, &parts, &mut flat);
-            match flat.get(idx) {
-                Some(&MutFieldVal::Frozen(t)) => Ok(t),
-                _ => Err(VmError::FieldOutOfBounds {
+            flatten_list_parts_to_vals(pool, &parts, &mut flat);
+            match flat.get(idx).and_then(|v| v.as_term()) {
+                Some(t) => Ok(t),
+                None => Err(VmError::FieldOutOfBounds {
                     index: seg.field_index,
                     len: flat.len(),
                 }),
@@ -1030,16 +932,45 @@ fn read_term_field(pool: &SemanticPool, term: TermId, seg: FieldPathSeg) -> VmRe
     }
 }
 
+pub(crate) fn val_sequence_len(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    val: ComptimeVal,
+) -> VmResult<usize> {
+    if let Some(obj) = arena.get(val) {
+        return match obj {
+            ArenaObj::List { elems, .. } | ArenaObj::Tuple { elems } => Ok(elems.len()),
+            ArenaObj::Struct { fields, .. }
+            | ArenaObj::AnonRecord { fields, .. }
+            | ArenaObj::Enum { fields, .. }
+            | ArenaObj::Object { fields, .. } => Ok(fields.len()),
+            ArenaObj::Str { len, .. } => Ok(*len as usize),
+            other => Err(VmError::TypeMismatch {
+                expected: "sequence/aggregate",
+                detail: format!("cannot get length of {other:?}"),
+            }),
+        };
+    }
+    if let Some(term) = val.as_term() {
+        return term_sequence_len(pool, term);
+    }
+    Err(VmError::TypeMismatch {
+        expected: "sequence/aggregate",
+        detail: format!("cannot get length of {val}"),
+    })
+}
+
 fn term_sequence_len(pool: &SemanticPool, term: TermId) -> VmResult<usize> {
     match pool.view(term) {
         TermData::ValListConcat { parts, .. } => {
             let mut flat = Vec::new();
-            flatten_list_parts(pool, &parts, &mut flat);
+            flatten_list_parts_to_vals(pool, &parts, &mut flat);
             Ok(flat.len())
         }
         TermData::ValTuple(items) => Ok(items.len()),
         TermData::ValRecord(entries) => Ok(entries.len()),
         TermData::ValNominal { fields, .. } => Ok(fields.len()),
+        TermData::ValString(sym) => Ok(pool.sym_str(sym).len()),
         other => Err(VmError::TypeMismatch {
             expected: "sequence/aggregate",
             detail: format!("cannot get length of {other:?}"),

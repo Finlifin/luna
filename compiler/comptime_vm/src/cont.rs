@@ -14,11 +14,12 @@ use std::sync::Arc;
 use body_ir::LocalIdx;
 use semantic_pool::{DeclId, MetaId, SymId, TermId};
 
-use crate::bytecode::ComptimeBytecode;
+use crate::arena::ComptimeArena;
+use crate::bytecode::ComptimeBc;
 use crate::cmtt::CodeStore;
 use crate::error::{VmBudget, VmError};
 use crate::slots::ComptimeSlots;
-use crate::value::VmVal;
+use crate::value::{ComptimeVal, VmVal};
 use crate::vm::{ActiveEffectHandler, LiveClosure, VmFrame};
 
 /// Request emitted by a suspended [`crate::ComptimeVm`] when comptime evaluation needs an
@@ -128,20 +129,22 @@ pub enum ResumeAction {
 /// One active bytecode call frame saved inside a [`SuspendedVmFrame`].
 #[derive(Clone, Debug)]
 pub struct BytecodeActivation {
-    pub bytecode: Arc<ComptimeBytecode>,
+    pub bytecode: Arc<ComptimeBc>,
     pub pc: usize,
-    pub regs: Vec<VmVal>,
+    pub regs: [ComptimeVal; 32],
+    pub local_slots: Vec<ComptimeVal>,
     /// Register index in the caller activation that receives this frame's return value.
     pub return_dst: usize,
-    /// Optional declaration ID if entered via `call_decl_step` / `CALL_SIMPLE`.
+    /// Optional declaration ID if entered via `call_decl_step` / `CALL_DIRECT`.
     pub callee_decl: Option<DeclId>,
 }
 
 /// Self-contained `'static` snapshot of a suspended [`crate::ComptimeVm`] execution.
 ///
-/// Owns its entire bytecode call stack, local variable bindings, `ComptimeSlots` mutable cells,
-/// `CodeStore`, closures, effect handlers, and remaining `VmBudget` so it can be parked inside
-/// `UnitElab`'s `GoalQueue` without borrowing `&mut PerThread` or `&mut UnitElab`.
+/// Owns its entire bytecode call stack, local variable bindings, evaluation-local
+/// [`ComptimeArena`], [`ComptimeSlots`] mutable cells, [`CodeStore`], closures, effect handlers,
+/// and remaining [`VmBudget`] so it can be parked inside `UnitElab`'s `GoalQueue` without
+/// borrowing `&mut PerThread` or `&mut UnitElab`.
 ///
 /// Resuming this frame picks up at the exact suspended instruction/cursor — earlier side effects
 /// in the prefix are NEVER re-executed!
@@ -149,6 +152,7 @@ pub struct BytecodeActivation {
 pub struct SuspendedVmFrame {
     pub activations: Vec<BytecodeActivation>,
     pub(crate) frames: Vec<VmFrame>,
+    pub arena: ComptimeArena,
     pub slots: ComptimeSlots,
     pub budget: VmBudget,
     pub code_store: CodeStore,

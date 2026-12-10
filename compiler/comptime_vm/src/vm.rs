@@ -10,51 +10,46 @@
 use std::sync::Arc;
 
 use body_ir::{
-    ArgumentPassing, BitSelection, BodyFlags, BodyIr, BuildNominalKind, ExprId, ExprView, FloatOp,
-    FunctionPhase, IntegerOp, LocalFlags, LocalIdx, MatchArmRef, NfArgView, RawOp, TypeUnaryOp,
-    UnaryConvOp,
+    ArgumentPassing, BitSelection, BodyFlags, BodyIr, BuildNominalKind, ExprId, ExprView,
+    FunctionPhase, IntegerOp, LocalIdx, MatchArmRef, NfArgView, RawOp, TypeUnaryOp,
 };
 use fcu::{AnalUnit, DeclFlags, Dependee};
 use rustc_hash::FxHashMap;
-use semantic_pool::{
-    BigIntData, DeclId, MetaId, OptDeclId, ParamSpec, SemanticPool, SymId, TermData, TermId,
-    TermKey, TypeRef,
-};
+use semantic_pool::{DeclId, ParamSpec, SemanticPool, SymId, TermData, TermId, TermKey, TypeRef};
 use smallvec::SmallVec;
 
-use crate::bytecode::{
-    ComptimeBytecode, bc_op, compile_body_ir, decode_a, decode_b, decode_dst, decode_imm16,
-    decode_op, read_wide_reg_list, unpack_wide_abc,
-};
+use crate::arena::{ArenaObj, ComptimeArena};
+use crate::bytecode::{ComptimeBc, ComptimeBytecode, compile_body_ir};
 use crate::cmtt::{CodeStore, validate_runtime_interface};
 use crate::cont::{
-    BytecodeActivation, HostObserve, HostReply, HostRequest, ResumeAction, SuspendedVmFrame,
-    VmStepOutcome,
+    BytecodeActivation, HostObserve, HostReply, ResumeAction, SuspendedVmFrame, VmStepOutcome,
 };
 use crate::error::{
     DiagnosticSeverity, EmittedDiagnostic, ImplicitCallSite, VmBudget, VmError, VmResult,
 };
 use crate::memo::{is_memo_eligible, lookup_pure_memo, publish_pure_memo};
 use crate::ops_kernel::{
-    eval_bit_concat, eval_bit_eq, eval_bit_index, eval_bit_replace, eval_bit_slice,
-    eval_bit_window, eval_error_convert, eval_field_read, eval_float_binary, eval_float_neg,
-    eval_function_type, eval_int_binary, eval_int_neg, eval_list_concat, eval_match_plan_dag,
-    eval_named_field_read, eval_normal_form_type, eval_optional_absent, eval_optional_present,
-    eval_pending_num, eval_scalar_cmp, eval_scalar_eq, eval_tuple_append, eval_type_equal,
-    eval_type_list_index, eval_type_unary, eval_unary_conv, extract_message_text, match_pattern,
-    parse_build_enum_packet, parse_build_newtype_packet, parse_build_struct_packet,
-    reject_pointer_op,
+    eval_bit_replace, eval_function_type, eval_match_plan_dag, eval_named_field_read,
+    eval_normal_form_type, eval_optional_absent, eval_pending_num, eval_type_equal,
+    eval_type_unary, extract_message_text, match_pattern, parse_build_enum_packet,
+    parse_build_newtype_packet, parse_build_struct_packet, reject_pointer_op,
 };
 use crate::reflection::{
     eval_enum_structure, eval_field_type, eval_implicit_query, eval_object_edit, eval_object_query,
     eval_reflect_unary, eval_text_query, eval_type_has_field, eval_type_kind, eval_type_layout,
     eval_type_qualified, eval_variant_field_type, nominal_or_record_fields, term_to_usize,
 };
-use crate::slots::{
-    CellState, ComptimeSlots, FieldPathSeg, FreezeMode, SlotCellId, SlotsCheckpoint,
-};
+use crate::slots::{ComptimeSlots, FieldPathSeg, FreezeMode, SlotCellId, SlotsCheckpoint};
 use crate::synth::{StagedSynthDefs, SynthDeclKind, is_staged_decl};
-use crate::value::{SlotRefId, VmVal, VmValTag};
+use crate::val_ops::{
+    IntDomain, eval_bit_concat_val, eval_bit_eq_val, eval_bit_index_val, eval_bit_slice_val,
+    eval_bit_window_val, eval_error_convert_val, eval_field_read_val, eval_float_binary_val,
+    eval_float_neg_val, eval_int_binary_val, eval_int_neg_val, eval_list_concat_val,
+    eval_named_field_read_val, eval_optional_absent_val, eval_optional_present_val,
+    eval_scalar_cmp_val, eval_scalar_eq_val, eval_tuple_append_val, eval_type_list_index_val,
+    eval_unary_conv_val, nominal_decl_of, read_usize_val, try_read_bitvec_val,
+};
+use crate::value::{ComptimeVal, SlotRefId, VmVal};
 use crate::world::ComptimeHost;
 
 /// Store tag distinguishing VM-local live closures stored via `TermKey::ValStoreHandle`.
@@ -149,14 +144,14 @@ pub(crate) enum LocalBinding {
 /// Active call frame shared by Tier 0 and Tier 1.
 #[derive(Clone, Debug)]
 pub(crate) struct VmFrame {
-    locals: Vec<LocalBinding>,
-    frame_depth: u16,
-    slots_cp: SlotsCheckpoint,
+    pub(crate) locals: Vec<LocalBinding>,
+    pub(crate) frame_depth: u16,
+    pub(crate) slots_cp: SlotsCheckpoint,
 }
 
 /// Control-flow transfer signal inside Tier-0 evaluation.
 #[derive(Clone, Copy, Debug)]
-enum EvalFlow {
+pub(crate) enum EvalFlow {
     Value(VmVal),
     Break(LocalIdx),
     Continue(LocalIdx),
@@ -166,20 +161,20 @@ enum EvalFlow {
 /// Live comptime closure value captured during evaluation.
 #[derive(Clone, Debug)]
 pub(crate) struct LiveClosure {
-    source_body: Arc<BodyIr>,
-    body_expr: ExprId,
-    parameters: SmallVec<[LocalIdx; 4]>,
-    captures: SmallVec<[(LocalIdx, VmVal); 4]>,
+    pub(crate) source_body: Arc<BodyIr>,
+    pub(crate) body_expr: ExprId,
+    pub(crate) parameters: SmallVec<[LocalIdx; 4]>,
+    pub(crate) captures: SmallVec<[(LocalIdx, VmVal); 4]>,
 }
 
 /// Active algebraic effect handler installed by `Op::EffectHandle`.
 #[derive(Clone, Debug)]
 pub(crate) struct ActiveEffectHandler {
-    source_body: Arc<BodyIr>,
-    op_decl: DeclId,
-    arms: SmallVec<[MatchArmRef; 4]>,
+    pub(crate) source_body: Arc<BodyIr>,
+    pub(crate) op_decl: DeclId,
+    pub(crate) arms: SmallVec<[MatchArmRef; 4]>,
     /// Snapshot of enclosing frame locals visible to the handler arms.
-    enclosing_locals: Vec<LocalBinding>,
+    pub(crate) enclosing_locals: Vec<LocalBinding>,
 }
 
 /// Unified Direct Comptime VM (`03-body-ir-and-comptime.md` §三.4).
@@ -190,6 +185,8 @@ pub struct ComptimeVm<'a, H: ComptimeHost + ?Sized> {
     pub host: &'a mut H,
     pub owner_unit: AnalUnit,
     pub budget: VmBudget,
+    /// Evaluation-local reclaimable arena (ZERO `SemanticPool` writes in loops, hard memory guardrail).
+    pub arena: ComptimeArena,
     pub slots: ComptimeSlots,
     pub staged_synth: &'a mut StagedSynthDefs,
     pub diagnostics: &'a mut Vec<EmittedDiagnostic>,
@@ -197,14 +194,14 @@ pub struct ComptimeVm<'a, H: ComptimeHost + ?Sized> {
     pub implicit_call_site: Option<ImplicitCallSite>,
     pub tier: ExecutionTier,
 
-    frames: Vec<VmFrame>,
-    closures: Vec<LiveClosure>,
-    effect_handlers: Vec<ActiveEffectHandler>,
+    pub(crate) frames: Vec<VmFrame>,
+    pub(crate) closures: Vec<LiveClosure>,
+    pub(crate) effect_handlers: Vec<ActiveEffectHandler>,
     call_counts: FxHashMap<DeclId, u32>,
     /// Tracks whether the current evaluation remains pure & eligible for `MemoizedCall`.
-    allow_memoize: bool,
+    pub(crate) allow_memoize: bool,
     /// Tracks whether the current evaluation touched target-dependent layout / `usize`/`isize`.
-    target_sensitive: bool,
+    pub(crate) target_sensitive: bool,
     /// Collected `Dependee`s for nested memoized calls.
     recorded_deps_stack: Vec<Vec<Dependee>>,
 }
@@ -217,10 +214,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         staged_synth: &'a mut StagedSynthDefs,
         diagnostics: &'a mut Vec<EmittedDiagnostic>,
     ) -> Self {
+        let arena = ComptimeArena::new(budget.max_arena_bytes);
         Self {
             host,
             owner_unit,
             budget,
+            arena,
             slots: ComptimeSlots::new(),
             staged_synth,
             diagnostics,
@@ -263,18 +262,39 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         self.allow_memoize
     }
 
-    /// Strict freeze boundary converting a [`VmVal`] to an immutable [`TermId`].
+    /// Reclaim all evaluation-local temporary objects in O(1) amortized time.
+    #[inline]
+    pub fn reset_arena(&mut self) {
+        self.arena.reset();
+    }
+
+    /// Materialize a `SlotRef` into its current [`ComptimeVal`] without writing to `SemanticPool`.
+    #[inline]
+    pub(crate) fn materialize_val(&self, val: ComptimeVal) -> VmResult<ComptimeVal> {
+        if let Some(ref_id) = val.as_slot_ref() {
+            self.slots
+                .read_ref_val(&self.arena, self.host.pool(), ref_id)
+        } else {
+            Ok(val)
+        }
+    }
+
+    /// Strict freeze boundary converting a [`ComptimeVal`] to an immutable [`TermId`].
     pub fn freeze_to_term(&mut self, val: VmVal, mode: FreezeMode) -> VmResult<TermId> {
         let tid = self.host.tid();
         let pool = self.host.pool();
-        self.slots.freeze_to_term(pool, tid, val, mode)
+        self.slots.freeze_to_term(&self.arena, pool, tid, val, mode)
     }
 
     /// Evaluate a `BodyIr` with explicit argument `VmVal`s according to `self.tier`,
-    /// returning the frozen closed `TermId`.
+    /// returning the frozen closed `TermId` and reclaiming temporary arena memory at top-level exit.
     pub fn eval_body(&mut self, body: &Arc<BodyIr>, args: &[VmVal]) -> VmResult<TermId> {
         let val = self.eval_body_val(body, args)?;
-        self.freeze_to_term(val, FreezeMode::StrictClosed)
+        let term = self.freeze_to_term(val, FreezeMode::StrictClosed)?;
+        if self.frames.is_empty() {
+            self.arena.reset();
+        }
+        Ok(term)
     }
 
     /// Evaluate a `BodyIr` and return its raw [`VmVal`] (preserving `Code` or `SlotRef` if
@@ -300,13 +320,21 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     /// Explicitly evaluate a `BodyIr` using **Tier 0** (direct `&BodyIr` interpreter).
     pub fn eval_body_tier0(&mut self, body: &Arc<BodyIr>, args: &[VmVal]) -> VmResult<TermId> {
         let val = self.eval_body_tier0_val(body, args)?;
-        self.freeze_to_term(val, FreezeMode::StrictClosed)
+        let term = self.freeze_to_term(val, FreezeMode::StrictClosed)?;
+        if self.frames.is_empty() {
+            self.arena.reset();
+        }
+        Ok(term)
     }
 
-    /// Explicitly evaluate a compiled [`ComptimeBytecode`] using **Tier 1** (compact 32-bit VM).
+    /// Explicitly evaluate a compiled [`ComptimeBc`] using **Tier 1** (fixed 32-bit register VM).
     pub fn eval_body_tier1(&mut self, bc: &ComptimeBytecode, args: &[VmVal]) -> VmResult<TermId> {
         let val = self.exec_bytecode_val(bc, args)?;
-        self.freeze_to_term(val, FreezeMode::StrictClosed)
+        let term = self.freeze_to_term(val, FreezeMode::StrictClosed)?;
+        if self.frames.is_empty() {
+            self.arena.reset();
+        }
+        Ok(term)
     }
 
     // ── Suspendable Continuation Execution (`HostRequest` / `HostReply`) ────
@@ -343,8 +371,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let tid = self.host.tid();
         let bc = Arc::new(compile_body_ir(Arc::clone(body), self.host.pool(), tid)?);
         self.push_frame(body, args)?;
+        let local_slots = self.init_bc_local_slots(&bc);
         let activation = BytecodeActivation {
-            regs: vec![VmVal::UNINIT; bc.reg_count as usize],
+            regs: [ComptimeVal::UNINIT; 32],
+            local_slots,
             bytecode: bc,
             pc: 0,
             return_dst: 0,
@@ -362,6 +392,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         match self.call_decl_val_step(decl, args)? {
             VmStepOutcome::Completed(val) => {
                 let term = self.freeze_to_term(val, FreezeMode::StrictClosed)?;
+                if self.frames.is_empty() {
+                    self.arena.reset();
+                }
                 Ok(VmStepOutcome::Completed(term))
             }
             VmStepOutcome::Suspended { frame, request } => {
@@ -379,8 +412,6 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let body = match self.host.ensure_comptime_body(decl) {
             Ok(b) => b,
             Err(VmError::Suspended(req)) => {
-                // Build a minimal 1-instruction trampoline calling `decl`? Or let host retry directly:
-                // Synthesize a single-call body so resuming with `Ready` retries `decl` transparently.
                 let mut builder = body_ir::BodyIrBuilder::new(
                     body_ir::AnalUnitId(self.owner_unit.pack_u64()),
                     decl,
@@ -422,8 +453,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     tid,
                 )?);
                 self.push_frame(&trampoline, args)?;
+                let local_slots = self.init_bc_local_slots(&bc);
                 let activation = BytecodeActivation {
-                    regs: vec![VmVal::UNINIT; bc.reg_count as usize],
+                    regs: [ComptimeVal::UNINIT; 32],
+                    local_slots,
                     bytecode: bc,
                     pc: 0,
                     return_dst: 0,
@@ -451,8 +484,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             Arc::new(compile_body_ir(Arc::clone(&body), self.host.pool(), tid)?)
         };
         self.push_frame(&body, args)?;
+        let local_slots = self.init_bc_local_slots(&bc);
         let activation = BytecodeActivation {
-            regs: vec![VmVal::UNINIT; bc.reg_count as usize],
+            regs: [ComptimeVal::UNINIT; 32],
+            local_slots,
             bytecode: bc,
             pc: 0,
             return_dst: 0,
@@ -471,6 +506,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         match self.resume_val_step(frame, reply)? {
             VmStepOutcome::Completed(val) => {
                 let term = self.freeze_to_term(val, FreezeMode::StrictClosed)?;
+                if self.frames.is_empty() {
+                    self.arena.reset();
+                }
                 Ok(VmStepOutcome::Completed(term))
             }
             VmStepOutcome::Suspended { frame, request } => {
@@ -496,6 +534,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
 
         // Restore full VM state captured at suspension (zero re-execution of prefix!).
         self.frames = frame.frames;
+        self.arena = frame.arena;
         self.slots = frame.slots;
         self.budget = frame.budget;
         self.code_store = frame.code_store;
@@ -552,7 +591,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     /// `DepGraph` edge tracking, Tier-0/Tier-1 dispatch, and `SemanticPool` `MemoizedCall` caching!
     pub fn call_decl(&mut self, decl: DeclId, args: &[VmVal]) -> VmResult<TermId> {
         let val = self.call_decl_val(decl, args)?;
-        self.freeze_to_term(val, FreezeMode::StrictClosed)
+        let term = self.freeze_to_term(val, FreezeMode::StrictClosed)?;
+        if self.frames.is_empty() {
+            self.arena.reset();
+        }
+        Ok(term)
     }
 
     /// Call a `comptime fn` declaration by `DeclId`, returning raw [`VmVal`] (supports
@@ -618,15 +661,27 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             })
             .unwrap_or(false);
 
-        // Extract closed `TermId`s if all arguments are closed `Term`s (no `SlotRef`/`Code`).
+        // Extract closed `TermId`s if all arguments can be closed cleanly (no `SlotRef`/`Code`/`AbstractParam`).
+        // Notice: pure memo lookup is one of the 3 sanctioned `freeze_to_term` boundaries!
         let mut closed_args: SmallVec<[TermId; 8]> = SmallVec::with_capacity(args.len());
-        let mut all_closed = true;
-        for &a in args {
-            match a.tag {
-                VmValTag::Term => closed_args.push(TermId(a.payload)),
-                _ => {
+        let mut all_closed =
+            is_pure_comptime_decl && self.implicit_call_site.is_none() && self.allow_memoize;
+        if all_closed {
+            for &a in args {
+                if a.is_slot_ref()
+                    || a.is_code()
+                    || a.is_uninit()
+                    || a.as_abstract_param().is_some()
+                {
                     all_closed = false;
                     break;
+                }
+                match self.freeze_to_term(a, FreezeMode::StrictClosed) {
+                    Ok(t) => closed_args.push(t),
+                    Err(_) => {
+                        all_closed = false;
+                        break;
+                    }
                 }
             }
         }
@@ -798,10 +853,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     }
 
     // ========================================================================
-    // Frame Management & Local Access (No-Pointer ComptimeSlots Integration)
+    // Frame Management & Local Access (No-Pointer ComptimeSlots + ComptimeArena)
     // ========================================================================
 
-    fn push_frame(&mut self, body: &BodyIr, args: &[VmVal]) -> VmResult<()> {
+    pub(crate) fn push_frame(&mut self, body: &BodyIr, args: &[VmVal]) -> VmResult<()> {
         self.budget.enter_call()?;
         let frame_depth = self.frames.len() as u16;
         let slots_cp = self.slots.checkpoint();
@@ -809,27 +864,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let mut locals = vec![LocalBinding::Val(VmVal::UNINIT); local_count];
 
         for (i, &arg) in args.iter().enumerate() {
-            let meta = body.locals.get(i).copied();
-            let is_mut = meta.is_some_and(|m| m.flags.contains(LocalFlags::MUTABLE));
-            match arg.tag {
-                // Incoming `SlotRef` stays directly bound as a value-reference to caller's cell!
-                VmValTag::SlotRef => {
-                    locals[i] = LocalBinding::Val(arg);
-                }
-                VmValTag::Term if is_mut => {
-                    let ty = meta.map_or(TypeRef::from_closed(TermId::ANY_TYPE), |m| m.ty);
-                    let cell = self.slots.alloc_cell(
-                        CellState::Frozen(TermId(arg.payload)),
-                        ty,
-                        frame_depth,
-                        self.budget.max_slots,
-                    )?;
-                    locals[i] = LocalBinding::Cell(cell);
-                }
-                _ => {
-                    locals[i] = LocalBinding::Val(arg);
-                }
-            }
+            locals[i] = LocalBinding::Val(arg);
         }
 
         self.frames.push(VmFrame {
@@ -840,14 +875,47 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         Ok(())
     }
 
-    fn pop_frame(&mut self) {
+    /// Initialize Tier-1 `local_slots` mirrored from the active `VmFrame` (for fast direct access
+    /// in Tier 1 and Tier 2 JIT; `SlotCell` / `SlotRef` locals keep `UNINIT` / `SlotRef` sentinel).
+    pub(crate) fn init_bc_local_slots(&self, bc: &ComptimeBc) -> Vec<ComptimeVal> {
+        let mut slots = vec![ComptimeVal::UNINIT; bc.slot_count as usize];
+        if let Some(frame) = self.frames.last() {
+            let n = (bc.body_local_count as usize)
+                .min(frame.locals.len())
+                .min(slots.len());
+            for i in 0..n {
+                if let LocalBinding::Val(v) = frame.locals[i] {
+                    slots[i] = v;
+                }
+            }
+        }
+        slots
+    }
+
+    /// Refresh `local_slots[0..body_local_count]` from `self.frames.last()` after an op that may
+    /// have modified `VmFrame.locals` (e.g. `MATCH_TEST_PAT`, `borrow_local_as_ref`, `assign_place`).
+    pub(crate) fn sync_frame_to_bc_slots(&self, bc: &ComptimeBc, local_slots: &mut [ComptimeVal]) {
+        if let Some(frame) = self.frames.last() {
+            let n = (bc.body_local_count as usize)
+                .min(frame.locals.len())
+                .min(local_slots.len());
+            for i in 0..n {
+                local_slots[i] = match frame.locals[i] {
+                    LocalBinding::Val(v) => v,
+                    LocalBinding::Cell(_) => ComptimeVal::UNINIT,
+                };
+            }
+        }
+    }
+
+    pub(crate) fn pop_frame(&mut self) {
         if let Some(frame) = self.frames.pop() {
             self.slots.rollback_frame(frame.slots_cp);
         }
         self.budget.exit_call();
     }
 
-    fn ensure_local_capacity(&mut self, local: LocalIdx) {
+    pub(crate) fn ensure_local_capacity(&mut self, local: LocalIdx) {
         let frame = self.frames.last_mut().expect("active frame");
         let idx = local.index();
         if idx >= frame.locals.len() {
@@ -857,8 +925,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         }
     }
 
-    /// Read a local variable by value (materializing `SlotCell` or `SlotRef` to a `TermId`).
-    fn read_local_val(&mut self, local: LocalIdx) -> VmResult<VmVal> {
+    /// Read a local variable by value (ZERO `SemanticPool` writes: stays in `ComptimeVal`/`ComptimeArena`!).
+    pub(crate) fn read_local_val(&mut self, local: LocalIdx) -> VmResult<VmVal> {
         let binding = {
             let frame = self.frames.last().expect("active frame");
             frame
@@ -867,28 +935,28 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 .copied()
                 .ok_or(VmError::UninitLocal(local))?
         };
-        match binding {
-            LocalBinding::Val(v) => match v.tag {
-                VmValTag::Uninit => Err(VmError::UninitLocal(local)),
-                VmValTag::SlotRef => {
-                    let tid = self.host.tid();
+        let val = match binding {
+            LocalBinding::Val(v) => {
+                if v.is_uninit() {
+                    return Err(VmError::UninitLocal(local));
+                } else if let Some(ref_id) = v.as_slot_ref() {
                     let pool = self.host.pool();
-                    let term = self.slots.read_ref_term(pool, tid, SlotRefId(v.payload))?;
-                    Ok(VmVal::term(term))
+                    self.slots.read_ref_val(&self.arena, pool, ref_id)?
+                } else {
+                    v
                 }
-                _ => Ok(v),
-            },
-            LocalBinding::Cell(cell_id) => {
-                let tid = self.host.tid();
-                let pool = self.host.pool();
-                let term = self.slots.read_cell_term(pool, tid, cell_id, local)?;
-                Ok(VmVal::term(term))
             }
+            LocalBinding::Cell(cell_id) => self.slots.read_cell_val(cell_id, local)?,
+        };
+        if val.is_arena_handle() {
+            self.arena.mark_shared(val);
         }
+        Ok(val)
     }
 
-    /// Obtain a [`SlotRefId`] pointing to `local` (promoting an immutable local cell lazily
-    /// when passed via `ArgumentPassing::ComptimeReference*`, or forwarding an existing `SlotRef`!).
+    /// Obtain a [`SlotRefId`] pointing to `local` (promoting an unaliased local lazily into a
+    /// `SlotCell` ONLY when passed by `ArgumentPassing::ComptimeReference*`, or forwarding an
+    /// existing `SlotRef`!).
     fn borrow_local_as_ref(
         &mut self,
         body: &BodyIr,
@@ -902,98 +970,84 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         };
         match binding {
             LocalBinding::Cell(cell_id) => Ok(self.slots.make_root_ref(cell_id, rebind)),
-            LocalBinding::Val(v) => match v.tag {
-                VmValTag::SlotRef => {
-                    // Forward caller's SlotRef, tightening `rebind` permission if needed.
-                    let existing = SlotRefId(v.payload);
+            LocalBinding::Val(v) => {
+                if let Some(existing) = v.as_slot_ref() {
                     let meta = self.slots.ref_meta(existing)?;
                     let effective_rebind = meta.rebind && rebind;
-                    self.slots.project_ref(existing, &[], effective_rebind)
+                    return self.slots.project_ref(existing, &[], effective_rebind);
                 }
-                VmValTag::Term => {
-                    let ty = body
-                        .locals
-                        .get(local.index())
-                        .map_or(TypeRef::from_closed(TermId::ANY_TYPE), |m| m.ty);
-                    let cell = self.slots.alloc_cell(
-                        CellState::Frozen(TermId(v.payload)),
-                        ty,
-                        frame_depth,
-                        self.budget.max_slots,
-                    )?;
-                    self.frames.last_mut().expect("active frame").locals[local.index()] =
-                        LocalBinding::Cell(cell);
-                    Ok(self.slots.make_root_ref(cell, rebind))
+                if v.is_uninit() {
+                    return Err(VmError::UninitLocal(local));
                 }
-                VmValTag::Uninit => Err(VmError::UninitLocal(local)),
-                VmValTag::Code => Err(VmError::EscapedCodeHandle),
-                VmValTag::AbstractParam => {
-                    Err(VmError::AbstractParameterNotClosed(DeclId(v.payload)))
+                if v.is_code() {
+                    return Err(VmError::EscapedCodeHandle);
                 }
-            },
-        }
-    }
-
-    /// Initialize a `let` local binding in the current frame.
-    fn init_local(&mut self, body: &BodyIr, local: LocalIdx, val: VmVal) -> VmResult<()> {
-        self.ensure_local_capacity(local);
-        let meta = body.locals.get(local.index()).copied();
-        let is_mut = meta.is_some_and(|m| m.flags.contains(LocalFlags::MUTABLE));
-        let frame_depth = self.frames.last().expect("active frame").frame_depth;
-
-        let binding = match val.tag {
-            VmValTag::Term if is_mut => {
-                let ty = meta.map_or(TypeRef::from_closed(TermId::ANY_TYPE), |m| m.ty);
-                let cell = self.slots.alloc_cell(
-                    CellState::Frozen(TermId(val.payload)),
-                    ty,
-                    frame_depth,
-                    self.budget.max_slots,
-                )?;
-                LocalBinding::Cell(cell)
-            }
-            _ => LocalBinding::Val(val),
-        };
-        self.frames.last_mut().expect("active frame").locals[local.index()] = binding;
-        Ok(())
-    }
-
-    /// Assign `value` to `local` (supporting both local `SlotCell` and incoming `SlotRef`
-    /// with strict `rebind` permission enforcement!).
-    fn assign_local(&mut self, body: &BodyIr, local: LocalIdx, val: VmVal) -> VmResult<()> {
-        self.ensure_local_capacity(local);
-        let term = self.freeze_to_term(val, FreezeMode::MaterializeClosed)?;
-        let (binding, frame_depth) = {
-            let frame = self.frames.last().expect("active frame");
-            (frame.locals[local.index()], frame.frame_depth)
-        };
-        match binding {
-            LocalBinding::Cell(cell_id) => self.slots.write_cell_term(cell_id, term),
-            LocalBinding::Val(v) if v.tag == VmValTag::SlotRef => {
-                let pool = self.host.pool();
-                self.slots
-                    .write_ref(pool, SlotRefId(v.payload), &[], term, local)
-            }
-            LocalBinding::Val(_) => {
+                if let Some(decl) = v.as_abstract_param() {
+                    return Err(VmError::AbstractParameterNotClosed(decl));
+                }
                 let ty = body
                     .locals
                     .get(local.index())
                     .map_or(TypeRef::from_closed(TermId::ANY_TYPE), |m| m.ty);
-                let cell = self.slots.alloc_cell(
-                    CellState::Frozen(term),
-                    ty,
-                    frame_depth,
-                    self.budget.max_slots,
-                )?;
+                let cell = self
+                    .slots
+                    .alloc_cell_val(v, ty, frame_depth, self.budget.max_slots)?;
                 self.frames.last_mut().expect("active frame").locals[local.index()] =
                     LocalBinding::Cell(cell);
-                Ok(())
+                Ok(self.slots.make_root_ref(cell, rebind))
             }
         }
     }
 
-    /// Assign `value` to a nested field path `(root, fields)` in-place via `ComptimeSlots`!
-    fn assign_place(
+    /// Initialize a `let` local binding in the current frame (ZERO `SlotCell` allocation unless aliased!).
+    pub(crate) fn init_local(
+        &mut self,
+        _body: &BodyIr,
+        local: LocalIdx,
+        val: VmVal,
+    ) -> VmResult<()> {
+        self.ensure_local_capacity(local);
+        self.frames.last_mut().expect("active frame").locals[local.index()] =
+            LocalBinding::Val(val);
+        Ok(())
+    }
+
+    /// Assign `value` to `local` (ZERO `SemanticPool` writes! Supports direct `LocalBinding::Val`,
+    /// `SlotCell`, and incoming `SlotRef` with strict `rebind` enforcement!).
+    pub(crate) fn assign_local(
+        &mut self,
+        _body: &BodyIr,
+        local: LocalIdx,
+        val: VmVal,
+    ) -> VmResult<()> {
+        self.ensure_local_capacity(local);
+        let materialized = self.materialize_val(val)?;
+        let binding = self.frames.last().expect("active frame").locals[local.index()];
+        match binding {
+            LocalBinding::Cell(cell_id) => self.slots.write_cell_val(cell_id, materialized),
+            LocalBinding::Val(v) => {
+                if let Some(ref_id) = v.as_slot_ref() {
+                    let pool = self.host.pool();
+                    self.slots.write_ref_val(
+                        &mut self.arena,
+                        pool,
+                        ref_id,
+                        &[],
+                        materialized,
+                        local,
+                    )
+                } else {
+                    self.frames.last_mut().expect("active frame").locals[local.index()] =
+                        LocalBinding::Val(materialized);
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// Assign `value` to a nested field path `(root, fields)` in-place via `ComptimeSlots` +
+    /// `ComptimeArena` (ZERO `SemanticPool` writes!).
+    pub(crate) fn assign_place(
         &mut self,
         body: &BodyIr,
         root: LocalIdx,
@@ -1004,7 +1058,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             return self.assign_local(body, root, val);
         }
         self.ensure_local_capacity(root);
-        let term = self.freeze_to_term(val, FreezeMode::MaterializeClosed)?;
+        let materialized = self.materialize_val(val)?;
         let (binding, frame_depth) = {
             let frame = self.frames.last().expect("active frame");
             (frame.locals[root.index()], frame.frame_depth)
@@ -1012,35 +1066,46 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         match binding {
             LocalBinding::Cell(cell_id) => {
                 let pool = self.host.pool();
-                self.slots.write_cell_path(pool, cell_id, fields, term)
-            }
-            LocalBinding::Val(v) if v.tag == VmValTag::SlotRef => {
-                let pool = self.host.pool();
                 self.slots
-                    .write_ref(pool, SlotRefId(v.payload), fields, term, root)
+                    .write_cell_path_val(&mut self.arena, pool, cell_id, fields, materialized)
             }
-            LocalBinding::Val(v) if v.tag == VmValTag::Term => {
+            LocalBinding::Val(v) => {
+                if let Some(ref_id) = v.as_slot_ref() {
+                    let pool = self.host.pool();
+                    return self.slots.write_ref_val(
+                        &mut self.arena,
+                        pool,
+                        ref_id,
+                        fields,
+                        materialized,
+                        root,
+                    );
+                }
+                if v.is_uninit() {
+                    return Err(VmError::UninitLocal(root));
+                }
                 let ty = body
                     .locals
                     .get(root.index())
                     .map_or(TypeRef::from_closed(TermId::ANY_TYPE), |m| m.ty);
-                let cell = self.slots.alloc_cell(
-                    CellState::Frozen(TermId(v.payload)),
-                    ty,
-                    frame_depth,
-                    self.budget.max_slots,
-                )?;
+                let cell = self
+                    .slots
+                    .alloc_cell_val(v, ty, frame_depth, self.budget.max_slots)?;
                 self.frames.last_mut().expect("active frame").locals[root.index()] =
                     LocalBinding::Cell(cell);
                 let pool = self.host.pool();
-                self.slots.write_cell_path(pool, cell, fields, term)
+                self.slots
+                    .write_cell_path_val(&mut self.arena, pool, cell, fields, materialized)
             }
-            _ => Err(VmError::UninitLocal(root)),
         }
     }
 
     /// Read a nested place `(root, fields)` as an immutable `TermId`.
-    fn read_place_term(&mut self, root: LocalIdx, fields: &[FieldPathSeg]) -> VmResult<TermId> {
+    pub(crate) fn read_place_term(
+        &mut self,
+        root: LocalIdx,
+        fields: &[FieldPathSeg],
+    ) -> VmResult<TermId> {
         let binding = {
             let frame = self.frames.last().expect("active frame");
             frame
@@ -1051,30 +1116,37 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         };
         let tid = self.host.tid();
         let pool = self.host.pool();
-        match binding {
+        let val = match binding {
             LocalBinding::Cell(cell_id) => {
                 if fields.is_empty() {
-                    self.slots.read_cell_term(pool, tid, cell_id, root)
+                    self.slots.read_cell_val(cell_id, root)?
                 } else {
-                    self.slots.read_cell_path_term(pool, tid, cell_id, fields)
+                    self.slots
+                        .read_cell_path_val(&self.arena, pool, cell_id, fields)?
                 }
             }
-            LocalBinding::Val(v) if v.tag == VmValTag::SlotRef => {
-                let mut cur = self.slots.read_ref_term(pool, tid, SlotRefId(v.payload))?;
+            LocalBinding::Val(v) => {
+                if v.is_uninit() {
+                    return Err(VmError::UninitLocal(root));
+                }
+                let mut cur = if let Some(ref_id) = v.as_slot_ref() {
+                    self.slots.read_ref_val(&self.arena, pool, ref_id)?
+                } else {
+                    v
+                };
                 for &seg in fields {
-                    cur = eval_field_read(pool, cur, seg.field_index, seg.owner_opt())?;
+                    cur = eval_field_read_val(
+                        &self.arena,
+                        pool,
+                        cur,
+                        seg.field_index,
+                        seg.owner_opt(),
+                    )?;
                 }
-                Ok(cur)
+                cur
             }
-            LocalBinding::Val(v) if v.tag == VmValTag::Term => {
-                let mut cur = TermId(v.payload);
-                for &seg in fields {
-                    cur = eval_field_read(pool, cur, seg.field_index, seg.owner_opt())?;
-                }
-                Ok(cur)
-            }
-            _ => Err(VmError::UninitLocal(root)),
-        }
+        };
+        self.arena.freeze_val_to_term(pool, tid, val, false)
     }
 
     // ========================================================================
@@ -1108,7 +1180,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         res
     }
 
-    fn eval_expr_tier0(&mut self, body: &Arc<BodyIr>, expr: ExprId) -> VmResult<EvalFlow> {
+    pub(crate) fn eval_expr_tier0(
+        &mut self,
+        body: &Arc<BodyIr>,
+        expr: ExprId,
+    ) -> VmResult<EvalFlow> {
         self.budget.charge(1)?;
         let raw_op = body.op(expr);
         if raw_op.is_runtime_pointer_op() {
@@ -1133,53 +1209,50 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let ty = body.ty(expr).core;
         let tid = self.host.tid();
         match body.expr_view(expr) {
-            // --- A. Literals, locals, functions, frozen/staged values ---
+            // --- A. Literals, locals, functions, frozen/staged values (ZERO SemanticPool writes!) ---
             ExprView::Unit => Ok(EvalFlow::Value(VmVal::UNIT)),
             ExprView::LitBool(b) => Ok(EvalFlow::Value(VmVal::bool(b))),
-            ExprView::LitChar(c) => Ok(EvalFlow::Value(VmVal::term(
-                self.pool().intern_term(tid, &TermKey::ValChar(c)),
-            ))),
-            ExprView::LitF16(b) => Ok(EvalFlow::Value(VmVal::term(
-                self.pool().intern_term(tid, &TermKey::ValFloat16(b)),
-            ))),
-            ExprView::LitBf16(b) => Ok(EvalFlow::Value(VmVal::term(
-                self.pool().intern_term(tid, &TermKey::ValBFloat16(b)),
-            ))),
-            ExprView::LitF32(b) => Ok(EvalFlow::Value(VmVal::term(
-                self.pool().intern_term(tid, &TermKey::ValFloat32(b)),
-            ))),
-            ExprView::LitF64(b) => Ok(EvalFlow::Value(VmVal::term(
-                self.pool().intern_term(tid, &TermKey::ValFloat64(b)),
-            ))),
+            ExprView::LitChar(c) => Ok(EvalFlow::Value(ComptimeVal::from_char(c))),
+            ExprView::LitF16(b) => Ok(EvalFlow::Value(ComptimeVal::from_f16_bits(b))),
+            ExprView::LitBf16(b) => Ok(EvalFlow::Value(ComptimeVal::from_bf16_bits(b))),
+            ExprView::LitF32(b) => Ok(EvalFlow::Value(ComptimeVal::from_f32_bits(b))),
+            ExprView::LitF64(b) => Ok(EvalFlow::Value(self.arena.from_f64_bits(b)?)),
             ExprView::LitI64(v) => {
-                let term = if let Ok(i) = i32::try_from(v) {
-                    self.pool().intern_term(tid, &TermKey::ValIntI32(i))
-                } else {
-                    let big = BigIntData::from_i128(i128::from(v));
-                    self.pool().intern_term(
-                        tid,
-                        &TermKey::ValIntBig {
-                            negative: big.negative,
-                            limbs: &big.limbs,
-                        },
-                    )
+                let dom = IntDomain::from_type_term(self.pool(), ty);
+                let val = match dom {
+                    IntDomain::I8 if i8::try_from(v).is_ok() => ComptimeVal::from_i8(v as i8),
+                    IntDomain::I16 if i16::try_from(v).is_ok() => ComptimeVal::from_i16(v as i16),
+                    IntDomain::I32 if i32::try_from(v).is_ok() => ComptimeVal::from_i32(v as i32),
+                    IntDomain::U8 if u8::try_from(v).is_ok() => ComptimeVal::from_u8(v as u8),
+                    IntDomain::U16 if u16::try_from(v).is_ok() => ComptimeVal::from_u16(v as u16),
+                    IntDomain::U32 if u32::try_from(v).is_ok() => ComptimeVal::from_u32(v as u32),
+                    IntDomain::U64 if v >= 0 => self.arena.from_u64(v as u64)?,
+                    IntDomain::Usize if usize::try_from(v).is_ok() => {
+                        self.arena.from_usize(v as usize)?
+                    }
+                    IntDomain::Isize if isize::try_from(v).is_ok() => {
+                        self.arena.from_isize(v as isize)?
+                    }
+                    _ => self.arena.from_i64(v)?,
                 };
-                Ok(EvalFlow::Value(VmVal::term(term)))
+                Ok(EvalFlow::Value(val))
             }
             ExprView::LitU64(v) => {
-                let term = if let Ok(i) = i32::try_from(v) {
-                    self.pool().intern_term(tid, &TermKey::ValIntI32(i))
-                } else {
-                    let big = BigIntData::from_u128(u128::from(v));
-                    self.pool().intern_term(
-                        tid,
-                        &TermKey::ValIntBig {
-                            negative: false,
-                            limbs: &big.limbs,
-                        },
-                    )
+                let dom = IntDomain::from_type_term(self.pool(), ty);
+                let val = match dom {
+                    IntDomain::U8 if u8::try_from(v).is_ok() => ComptimeVal::from_u8(v as u8),
+                    IntDomain::U16 if u16::try_from(v).is_ok() => ComptimeVal::from_u16(v as u16),
+                    IntDomain::U32 if u32::try_from(v).is_ok() => ComptimeVal::from_u32(v as u32),
+                    IntDomain::Usize if usize::try_from(v).is_ok() => {
+                        self.arena.from_usize(v as usize)?
+                    }
+                    IntDomain::I8 if i8::try_from(v).is_ok() => ComptimeVal::from_i8(v as i8),
+                    IntDomain::I16 if i16::try_from(v).is_ok() => ComptimeVal::from_i16(v as i16),
+                    IntDomain::I32 if i32::try_from(v).is_ok() => ComptimeVal::from_i32(v as i32),
+                    IntDomain::I64 if i64::try_from(v).is_ok() => self.arena.from_i64(v as i64)?,
+                    _ => self.arena.from_u64(v)?,
                 };
-                Ok(EvalFlow::Value(VmVal::term(term)))
+                Ok(EvalFlow::Value(val))
             }
             ExprView::LitStr(s) => Ok(EvalFlow::Value(VmVal::term(
                 self.pool().intern_term(tid, &TermKey::ValString(s)),
@@ -1226,35 +1299,38 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     }
 
     #[inline(never)]
-    fn eval_tier0_opt_err_eff(&mut self, body: &Arc<BodyIr>, expr: ExprId) -> VmResult<EvalFlow> {
+    pub(crate) fn eval_tier0_opt_err_eff(
+        &mut self,
+        body: &Arc<BodyIr>,
+        expr: ExprId,
+    ) -> VmResult<EvalFlow> {
         let ty = body.ty(expr).core;
         let tid = self.host.tid();
         match body.expr_view(expr) {
             // --- B. Optional, error results & algebraic effects ---
             ExprView::OptionalPresent(inner) => {
                 let v = match self.eval_expr_tier0(body, inner)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
-                Ok(EvalFlow::Value(VmVal::term(eval_optional_present(
-                    self.pool(),
-                    tid,
-                    ty,
+                Ok(EvalFlow::Value(eval_optional_present_val(
+                    &mut self.arena,
                     v,
-                ))))
+                    ty,
+                )?))
             }
-            ExprView::OptionalAbsent => Ok(EvalFlow::Value(VmVal::term(eval_optional_absent(
-                self.pool(),
-                tid,
+            ExprView::OptionalAbsent => Ok(EvalFlow::Value(eval_optional_absent_val(
+                &mut self.arena,
                 ty,
-            )))),
+            )?)),
             ExprView::ErrorConvert { conversion, value } => {
                 let v = match self.eval_expr_tier0(body, value)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
-                let res = eval_error_convert(self.pool(), tid, conversion, v, ty)?;
-                Ok(EvalFlow::Value(VmVal::term(res)))
+                let pool = self.host.pool();
+                let res = eval_error_convert_val(&mut self.arena, pool, tid, conversion, v, ty)?;
+                Ok(EvalFlow::Value(res))
             }
             ExprView::EffectResume(inner) => self.eval_expr_tier0(body, inner),
             ExprView::EffectComputation {
@@ -1394,23 +1470,23 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 then_branch,
                 else_branch,
             } => {
-                let cond = match self.eval_expr_tier0(body, condition)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                let cond_val = match self.eval_expr_tier0(body, condition)? {
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
-                if cond == TermId::VAL_TRUE {
-                    self.eval_expr_tier0(body, then_branch)
-                } else if cond == TermId::VAL_FALSE {
-                    if else_branch.is_none() {
-                        Ok(EvalFlow::Value(VmVal::UNIT))
-                    } else {
-                        self.eval_expr_tier0(body, else_branch)
+                match self.arena.read_bool(self.pool(), cond_val) {
+                    Some(true) => self.eval_expr_tier0(body, then_branch),
+                    Some(false) => {
+                        if else_branch.is_none() {
+                            Ok(EvalFlow::Value(VmVal::UNIT))
+                        } else {
+                            self.eval_expr_tier0(body, else_branch)
+                        }
                     }
-                } else {
-                    Err(VmError::TypeMismatch {
+                    None => Err(VmError::TypeMismatch {
                         expected: "bool",
-                        detail: format!("if condition was {:?}", self.pool().view(cond)),
-                    })
+                        detail: format!("if condition was {cond_val}"),
+                    }),
                 }
             }
             ExprView::Match {
@@ -1511,19 +1587,17 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             } => {
                 if family == DeclId(0x4249_4C54) {
                     let bname = self.pool().sym_str(SymId(variant)).to_string();
-                    let mut arg_terms: SmallVec<[TermId; 4]> =
+                    let mut arg_vals: SmallVec<[ComptimeVal; 4]> =
                         SmallVec::with_capacity(inputs.len());
                     for a in inputs.iter() {
                         let v = match self.eval_expr_tier0(body, a)? {
-                            EvalFlow::Value(v) => {
-                                self.freeze_to_term(v, FreezeMode::MaterializeClosed)?
-                            }
+                            EvalFlow::Value(v) => self.materialize_val(v)?,
                             flow => return Ok(flow),
                         };
-                        arg_terms.push(v);
+                        arg_vals.push(v);
                     }
-                    let res = self.eval_named_builtin_intrinsic(&bname, &arg_terms, ty)?;
-                    return Ok(EvalFlow::Value(VmVal::term(res)));
+                    let res = self.eval_named_builtin_intrinsic_val(&bname, &arg_vals, ty)?;
+                    return Ok(EvalFlow::Value(res));
                 }
                 let op_id = if family == DeclId(0xFFFF_FFFE) {
                     0x2000_0000 | (variant & 0x0FFF_FFFF)
@@ -1541,128 +1615,103 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     }
 
     #[inline(never)]
-    fn eval_tier0_aggregates(&mut self, body: &Arc<BodyIr>, expr: ExprId) -> VmResult<EvalFlow> {
+    pub(crate) fn eval_tier0_aggregates(
+        &mut self,
+        body: &Arc<BodyIr>,
+        expr: ExprId,
+    ) -> VmResult<EvalFlow> {
         let ty = body.ty(expr).core;
         let tid = self.host.tid();
         match body.expr_view(expr) {
-            // --- D. Aggregates, field projection, closures & callable instances ---
+            // --- D. Aggregates, field projection, closures & callable instances (Arena-allocated!) ---
             ExprView::Tuple(items) => {
-                let mut vals: SmallVec<[TermId; 8]> = SmallVec::with_capacity(items.len());
+                let mut vals = Vec::with_capacity(items.len());
                 for e in items.iter() {
                     let v = match self.eval_expr_tier0(body, e)? {
-                        EvalFlow::Value(v) => {
-                            self.freeze_to_term(v, FreezeMode::MaterializeClosed)?
-                        }
+                        EvalFlow::Value(v) => self.materialize_val(v)?,
                         flow => return Ok(flow),
                     };
                     vals.push(v);
                 }
-                Ok(EvalFlow::Value(VmVal::term(
-                    self.pool().intern_term(tid, &TermKey::ValTuple(&vals)),
-                )))
+                Ok(EvalFlow::Value(self.arena.alloc_tuple(vals)?))
             }
             ExprView::Array(items) | ExprView::TypeList(items) => {
-                let mut vals: SmallVec<[TermId; 8]> = SmallVec::with_capacity(items.len());
+                let mut vals = Vec::with_capacity(items.len());
                 for e in items.iter() {
                     let v = match self.eval_expr_tier0(body, e)? {
-                        EvalFlow::Value(v) => {
-                            self.freeze_to_term(v, FreezeMode::MaterializeClosed)?
-                        }
+                        EvalFlow::Value(v) => self.materialize_val(v)?,
                         flow => return Ok(flow),
                     };
                     vals.push(v);
                 }
-                Ok(EvalFlow::Value(VmVal::term(self.pool().intern_term(
-                    tid,
-                    &TermKey::ValListConcat { ty, parts: &vals },
-                ))))
+                Ok(EvalFlow::Value(self.arena.alloc_list(ty, vals)?))
             }
             ExprView::Record { fields, .. } => {
-                let mut vals: SmallVec<[TermId; 8]> = SmallVec::with_capacity(fields.len());
+                let mut vals = Vec::with_capacity(fields.len());
                 for e in fields.iter() {
                     let v = match self.eval_expr_tier0(body, e)? {
-                        EvalFlow::Value(v) => {
-                            self.freeze_to_term(v, FreezeMode::MaterializeClosed)?
-                        }
+                        EvalFlow::Value(v) => self.materialize_val(v)?,
                         flow => return Ok(flow),
                     };
                     vals.push(v);
                 }
-                Ok(EvalFlow::Value(VmVal::term(self.pool().intern_term(
-                    tid,
-                    &TermKey::ValNominal {
-                        ty,
-                        variant: None,
-                        fields: &vals,
-                    },
-                ))))
+                let decl = nominal_decl_of(self.pool(), ty);
+                Ok(EvalFlow::Value(self.arena.alloc_struct(ty, decl, vals)?))
             }
             ExprView::AnonRecord(fields) => {
-                let names: SmallVec<[SymId; 8]> = match self.pool().view(ty) {
+                let names: SmallVec<[SymId; 4]> = match self.pool().view(ty) {
                     TermData::Record(entries) => entries.into_iter().map(|(n, _)| n).collect(),
                     _ => SmallVec::new(),
                 };
-                let mut pairs: SmallVec<[(SymId, TermId); 8]> =
-                    SmallVec::with_capacity(fields.len());
+                let mut vals = Vec::with_capacity(fields.len());
+                let mut full_names: SmallVec<[SymId; 4]> = SmallVec::with_capacity(fields.len());
                 for (i, e) in fields.iter().enumerate() {
                     let v = match self.eval_expr_tier0(body, e)? {
-                        EvalFlow::Value(v) => {
-                            self.freeze_to_term(v, FreezeMode::MaterializeClosed)?
-                        }
+                        EvalFlow::Value(v) => self.materialize_val(v)?,
                         flow => return Ok(flow),
                     };
-                    let name = names.get(i).copied().unwrap_or(SymId::EMPTY);
-                    pairs.push((name, v));
+                    full_names.push(names.get(i).copied().unwrap_or(SymId::EMPTY));
+                    vals.push(v);
                 }
-                Ok(EvalFlow::Value(VmVal::term(
-                    self.pool().intern_term(tid, &TermKey::ValRecord(&pairs)),
-                )))
+                Ok(EvalFlow::Value(
+                    self.arena.alloc_anon_record(full_names, vals)?,
+                ))
             }
             ExprView::Object(entries) => {
-                let mut pairs: SmallVec<[(SymId, TermId); 8]> =
-                    SmallVec::with_capacity(entries.len());
+                let mut names = Vec::with_capacity(entries.len());
+                let mut vals = Vec::with_capacity(entries.len());
                 for entry in entries.iter() {
                     let v = match self.eval_expr_tier0(body, entry.value)? {
-                        EvalFlow::Value(v) => {
-                            self.freeze_to_term(v, FreezeMode::MaterializeClosed)?
-                        }
+                        EvalFlow::Value(v) => self.materialize_val(v)?,
                         flow => return Ok(flow),
                     };
-                    pairs.push((entry.name.get().unwrap_or(SymId::EMPTY), v));
+                    names.push(entry.name.get());
+                    vals.push(v);
                 }
-                Ok(EvalFlow::Value(VmVal::term(
-                    self.pool().intern_term(tid, &TermKey::ValRecord(&pairs)),
-                )))
+                Ok(EvalFlow::Value(self.arena.alloc_object(names, vals)?))
             }
             ExprView::VariantUnit { index, .. } => {
-                Ok(EvalFlow::Value(VmVal::term(self.pool().intern_term(
-                    tid,
-                    &TermKey::ValNominal {
-                        ty,
-                        variant: Some(index),
-                        fields: &[],
-                    },
-                ))))
+                let decl = nominal_decl_of(self.pool(), ty);
+                Ok(EvalFlow::Value(self.arena.alloc_enum(
+                    ty,
+                    decl,
+                    index,
+                    Vec::new(),
+                )?))
             }
             ExprView::Variant { index, fields, .. } => {
-                let mut vals: SmallVec<[TermId; 8]> = SmallVec::with_capacity(fields.len());
+                let mut vals = Vec::with_capacity(fields.len());
                 for e in fields.iter() {
                     let v = match self.eval_expr_tier0(body, e)? {
-                        EvalFlow::Value(v) => {
-                            self.freeze_to_term(v, FreezeMode::MaterializeClosed)?
-                        }
+                        EvalFlow::Value(v) => self.materialize_val(v)?,
                         flow => return Ok(flow),
                     };
                     vals.push(v);
                 }
-                Ok(EvalFlow::Value(VmVal::term(self.pool().intern_term(
-                    tid,
-                    &TermKey::ValNominal {
-                        ty,
-                        variant: Some(index),
-                        fields: &vals,
-                    },
-                ))))
+                let decl = nominal_decl_of(self.pool(), ty);
+                Ok(EvalFlow::Value(
+                    self.arena.alloc_enum(ty, decl, index, vals)?,
+                ))
             }
             ExprView::Field {
                 value,
@@ -1670,27 +1719,27 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 index,
             } => {
                 let v = match self.eval_expr_tier0(body, value)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
-                let f = eval_field_read(self.pool(), v, index, declaration.get())?;
-                Ok(EvalFlow::Value(VmVal::term(f)))
+                let f = eval_field_read_val(&self.arena, self.pool(), v, index, declaration.get())?;
+                Ok(EvalFlow::Value(f))
             }
             ExprView::AnonField { value, index, .. } => {
                 let v = match self.eval_expr_tier0(body, value)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
-                let f = eval_field_read(self.pool(), v, index, None)?;
-                Ok(EvalFlow::Value(VmVal::term(f)))
+                let f = eval_field_read_val(&self.arena, self.pool(), v, index, None)?;
+                Ok(EvalFlow::Value(f))
             }
             ExprView::NamedField { value, name } => {
                 let v = match self.eval_expr_tier0(body, value)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
-                let field_val = self.read_named_field_resolved(v, name)?;
-                Ok(EvalFlow::Value(VmVal::term(field_val)))
+                let field_val = self.read_named_field_val_resolved(v, name)?;
+                Ok(EvalFlow::Value(field_val))
             }
             ExprView::Closure {
                 body: cl_body,
@@ -1874,180 +1923,219 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let ty = body.ty(expr).core;
         let tid = self.host.tid();
         match body.expr_view(expr) {
-            // --- E. Scalar arithmetic, comparisons, logic & bit vectors ---
+            // --- E. Scalar arithmetic, comparisons, logic & bit vectors (ZERO SemanticPool writes!) ---
             ExprView::IntNeg(inner) => {
                 let v = match self.eval_expr_tier0(body, inner)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
                 let target = self.host.target_data();
-                let res = eval_int_neg(
+                let dom = IntDomain::from_type_term(self.host.pool(), ty);
+                let res = eval_int_neg_val(
+                    &mut self.arena,
                     self.host.pool(),
-                    tid,
                     target,
                     &mut self.budget,
                     &mut self.target_sensitive,
                     v,
-                    ty,
+                    dom,
                 )?;
-                Ok(EvalFlow::Value(VmVal::term(res)))
+                Ok(EvalFlow::Value(res))
             }
             ExprView::IntBinary { op, left, right } => {
                 let l = match self.eval_expr_tier0(body, left)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
                 let r = match self.eval_expr_tier0(body, right)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
                 let target = self.host.target_data();
-                let res = eval_int_binary(
+                let dom = IntDomain::from_type_term(self.host.pool(), ty);
+                let res = eval_int_binary_val(
+                    &mut self.arena,
                     self.host.pool(),
-                    tid,
                     target,
                     &mut self.budget,
                     &mut self.target_sensitive,
                     op,
                     l,
                     r,
-                    ty,
+                    dom,
                 )?;
-                Ok(EvalFlow::Value(VmVal::term(res)))
+                Ok(EvalFlow::Value(res))
             }
             ExprView::FloatNeg(inner) => {
                 let v = match self.eval_expr_tier0(body, inner)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
-                let res = eval_float_neg(self.host.pool(), tid, &mut self.budget, v)?;
-                Ok(EvalFlow::Value(VmVal::term(res)))
+                let res =
+                    eval_float_neg_val(&mut self.arena, self.host.pool(), &mut self.budget, v)?;
+                Ok(EvalFlow::Value(res))
             }
             ExprView::FloatBinary { op, left, right } => {
                 let l = match self.eval_expr_tier0(body, left)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
                 let r = match self.eval_expr_tier0(body, right)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
-                let res = eval_float_binary(self.host.pool(), tid, &mut self.budget, op, l, r)?;
-                Ok(EvalFlow::Value(VmVal::term(res)))
+                let res = eval_float_binary_val(
+                    &mut self.arena,
+                    self.host.pool(),
+                    &mut self.budget,
+                    op,
+                    l,
+                    r,
+                )?;
+                Ok(EvalFlow::Value(res))
             }
             ExprView::ScalarEq(l_e, r_e) => {
-                let (l, r) = match self.eval_pair_terms(body, l_e, r_e)? {
+                let (l, r) = match self.eval_pair_vals(body, l_e, r_e)? {
                     Ok(p) => p,
                     Err(flow) => return Ok(flow),
                 };
-                let res = eval_scalar_eq(self.host.pool(), &mut self.budget, l, r)?;
-                Ok(EvalFlow::Value(VmVal::term(res)))
+                let res =
+                    eval_scalar_eq_val(&self.arena, self.host.pool(), &mut self.budget, l, r)?;
+                Ok(EvalFlow::Value(res))
             }
             ExprView::TemplateEq(l_e, r_e) | ExprView::TypeEqual(l_e, r_e) => {
                 let (l, r) = match self.eval_pair_terms(body, l_e, r_e)? {
                     Ok(p) => p,
                     Err(flow) => return Ok(flow),
                 };
-                Ok(EvalFlow::Value(VmVal::term(eval_type_equal(l, r))))
+                Ok(EvalFlow::Value(VmVal::bool(
+                    eval_type_equal(l, r) == TermId::VAL_TRUE,
+                )))
             }
             ExprView::ScalarLe(l_e, r_e)
             | ExprView::ScalarLt(l_e, r_e)
             | ExprView::ScalarGt(l_e, r_e)
             | ExprView::ScalarGe(l_e, r_e) => {
-                let (l, r) = match self.eval_pair_terms(body, l_e, r_e)? {
+                let (l, r) = match self.eval_pair_vals(body, l_e, r_e)? {
                     Ok(p) => p,
                     Err(flow) => return Ok(flow),
                 };
-                let ord = eval_scalar_cmp(self.host.pool(), &mut self.budget, l, r)?;
-                let res = match (raw_op, ord) {
-                    (RawOp::SCALAR_LE, Some(o)) => o != std::cmp::Ordering::Greater,
-                    (RawOp::SCALAR_LT, Some(o)) => o == std::cmp::Ordering::Less,
-                    (RawOp::SCALAR_GT, Some(o)) => o == std::cmp::Ordering::Greater,
-                    (RawOp::SCALAR_GE, Some(o)) => o != std::cmp::Ordering::Less,
-                    _ => false,
+                let cmp_op = match raw_op {
+                    RawOp::SCALAR_LE => IntegerOp::LessEqual,
+                    RawOp::SCALAR_LT => IntegerOp::Less,
+                    RawOp::SCALAR_GT => IntegerOp::Greater,
+                    _ => IntegerOp::GreaterEqual,
                 };
-                Ok(EvalFlow::Value(VmVal::bool(res)))
+                let res = eval_scalar_cmp_val(
+                    &self.arena,
+                    self.host.pool(),
+                    &mut self.budget,
+                    cmp_op,
+                    l,
+                    r,
+                )?;
+                Ok(EvalFlow::Value(res))
             }
             ExprView::BitEq(l_e, r_e) => {
-                let (l, r) = match self.eval_pair_terms(body, l_e, r_e)? {
+                let (l, r) = match self.eval_pair_vals(body, l_e, r_e)? {
                     Ok(p) => p,
                     Err(flow) => return Ok(flow),
                 };
-                Ok(EvalFlow::Value(VmVal::term(eval_bit_eq(
+                Ok(EvalFlow::Value(eval_bit_eq_val(
+                    &self.arena,
                     self.pool(),
                     l,
                     r,
-                )?)))
+                )?))
             }
             ExprView::Not(inner) => {
                 let v = match self.eval_expr_tier0(body, inner)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
-                if v == TermId::VAL_TRUE {
-                    Ok(EvalFlow::Value(VmVal::FALSE))
-                } else if v == TermId::VAL_FALSE {
-                    Ok(EvalFlow::Value(VmVal::TRUE))
+                if let Some(b) = self.arena.read_bool(self.pool(), v) {
+                    Ok(EvalFlow::Value(VmVal::bool(!b)))
                 } else {
-                    let bv =
-                        crate::ops_kernel::term_to_bitvec(self.host.pool(), v, &mut self.budget)?;
+                    let bv = try_read_bitvec_val(&self.arena, self.pool(), v).ok_or_else(|| {
+                        VmError::TypeMismatch {
+                            expected: "bool or BitVec",
+                            detail: format!("got {v}"),
+                        }
+                    })?;
                     let inv = self.budget.with_runtime_budget(|b| bv.not(b))?;
-                    Ok(EvalFlow::Value(VmVal::term(
-                        crate::ops_kernel::bitvec_to_term(self.pool(), tid, &inv),
-                    )))
+                    Ok(EvalFlow::Value(self.arena.alloc_bitvec(&inv)?))
                 }
             }
             ExprView::And(l_e, r_e) => {
                 let l = match self.eval_expr_tier0(body, l_e)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
-                if l == TermId::VAL_FALSE {
-                    return Ok(EvalFlow::Value(VmVal::FALSE));
-                }
-                if l == TermId::VAL_TRUE {
-                    return self.eval_expr_tier0(body, r_e);
+                if let Some(lb) = self.arena.read_bool(self.pool(), l) {
+                    return if !lb {
+                        Ok(EvalFlow::Value(VmVal::FALSE))
+                    } else {
+                        self.eval_expr_tier0(body, r_e)
+                    };
                 }
                 let r = match self.eval_expr_tier0(body, r_e)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
-                let lbv = crate::ops_kernel::term_to_bitvec(self.host.pool(), l, &mut self.budget)?;
-                let rbv = crate::ops_kernel::term_to_bitvec(self.host.pool(), r, &mut self.budget)?;
+                let lbv = try_read_bitvec_val(&self.arena, self.pool(), l).ok_or_else(|| {
+                    VmError::TypeMismatch {
+                        expected: "bool or BitVec",
+                        detail: format!("got {l}"),
+                    }
+                })?;
+                let rbv = try_read_bitvec_val(&self.arena, self.pool(), r).ok_or_else(|| {
+                    VmError::TypeMismatch {
+                        expected: "bool or BitVec",
+                        detail: format!("got {r}"),
+                    }
+                })?;
                 let res = self.budget.with_runtime_budget(|b| lbv.and(&rbv, b))?;
-                Ok(EvalFlow::Value(VmVal::term(
-                    crate::ops_kernel::bitvec_to_term(self.pool(), tid, &res),
-                )))
+                Ok(EvalFlow::Value(self.arena.alloc_bitvec(&res)?))
             }
             ExprView::Or(l_e, r_e) => {
                 let l = match self.eval_expr_tier0(body, l_e)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
-                if l == TermId::VAL_TRUE {
-                    return Ok(EvalFlow::Value(VmVal::TRUE));
-                }
-                if l == TermId::VAL_FALSE {
-                    return self.eval_expr_tier0(body, r_e);
+                if let Some(lb) = self.arena.read_bool(self.pool(), l) {
+                    return if lb {
+                        Ok(EvalFlow::Value(VmVal::TRUE))
+                    } else {
+                        self.eval_expr_tier0(body, r_e)
+                    };
                 }
                 let r = match self.eval_expr_tier0(body, r_e)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
-                let lbv = crate::ops_kernel::term_to_bitvec(self.host.pool(), l, &mut self.budget)?;
-                let rbv = crate::ops_kernel::term_to_bitvec(self.host.pool(), r, &mut self.budget)?;
+                let lbv = try_read_bitvec_val(&self.arena, self.pool(), l).ok_or_else(|| {
+                    VmError::TypeMismatch {
+                        expected: "bool or BitVec",
+                        detail: format!("got {l}"),
+                    }
+                })?;
+                let rbv = try_read_bitvec_val(&self.arena, self.pool(), r).ok_or_else(|| {
+                    VmError::TypeMismatch {
+                        expected: "bool or BitVec",
+                        detail: format!("got {r}"),
+                    }
+                })?;
                 let res = self.budget.with_runtime_budget(|b| lbv.or(&rbv, b))?;
-                Ok(EvalFlow::Value(VmVal::term(
-                    crate::ops_kernel::bitvec_to_term(self.pool(), tid, &res),
-                )))
+                Ok(EvalFlow::Value(self.arena.alloc_bitvec(&res)?))
             }
             ExprView::UnaryConv { op, operand } => {
                 let v = match self.eval_expr_tier0(body, operand)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
                 let target = self.host.target_data();
-                let res = eval_unary_conv(
+                let res = eval_unary_conv_val(
+                    &mut self.arena,
                     self.host.pool(),
                     tid,
                     target,
@@ -2057,47 +2145,63 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     v,
                     ty,
                 )?;
-                Ok(EvalFlow::Value(VmVal::term(res)))
+                Ok(EvalFlow::Value(res))
             }
             ExprView::BitIndex(v_e, i_e) => {
-                let (v, i) = match self.eval_pair_terms(body, v_e, i_e)? {
+                let (v, i) = match self.eval_pair_vals(body, v_e, i_e)? {
                     Ok(p) => p,
                     Err(flow) => return Ok(flow),
                 };
-                let res = eval_bit_index(self.host.pool(), tid, &mut self.budget, v, i)?;
-                Ok(EvalFlow::Value(VmVal::term(res)))
+                let res =
+                    eval_bit_index_val(&mut self.arena, self.host.pool(), &mut self.budget, v, i)?;
+                Ok(EvalFlow::Value(res))
             }
             ExprView::BitConcat(l_e, r_e) => {
-                let (l, r) = match self.eval_pair_terms(body, l_e, r_e)? {
+                let (l, r) = match self.eval_pair_vals(body, l_e, r_e)? {
                     Ok(p) => p,
                     Err(flow) => return Ok(flow),
                 };
-                let res = eval_bit_concat(self.host.pool(), tid, &mut self.budget, l, r)?;
-                Ok(EvalFlow::Value(VmVal::term(res)))
+                let res =
+                    eval_bit_concat_val(&mut self.arena, self.host.pool(), &mut self.budget, l, r)?;
+                Ok(EvalFlow::Value(res))
             }
             ExprView::BitSlice { value, start, end } => {
                 let v = match self.eval_expr_tier0(body, value)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
-                let res = eval_bit_slice(self.host.pool(), tid, &mut self.budget, v, start, end)?;
-                Ok(EvalFlow::Value(VmVal::term(res)))
+                let res = eval_bit_slice_val(
+                    &mut self.arena,
+                    self.host.pool(),
+                    &mut self.budget,
+                    v,
+                    start,
+                    end,
+                )?;
+                Ok(EvalFlow::Value(res))
             }
             ExprView::BitWindow { value, start, end } => {
                 let v = match self.eval_expr_tier0(body, value)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
                 let s = match self.eval_expr_tier0(body, start)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
                 let e = match self.eval_expr_tier0(body, end)? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
-                let res = eval_bit_window(self.host.pool(), tid, &mut self.budget, v, s, e)?;
-                Ok(EvalFlow::Value(VmVal::term(res)))
+                let res = eval_bit_window_val(
+                    &mut self.arena,
+                    self.host.pool(),
+                    &mut self.budget,
+                    v,
+                    s,
+                    e,
+                )?;
+                Ok(EvalFlow::Value(res))
             }
             ExprView::BitAssign {
                 place,
@@ -2176,7 +2280,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     }
 
     #[inline(never)]
-    fn eval_tier0_types(&mut self, body: &Arc<BodyIr>, expr: ExprId) -> VmResult<EvalFlow> {
+    pub(crate) fn eval_tier0_types(
+        &mut self,
+        body: &Arc<BodyIr>,
+        expr: ExprId,
+    ) -> VmResult<EvalFlow> {
         let tid = self.host.tid();
         match body.expr_view(expr) {
             // --- G. Type constructors & generic normal forms (ZERO Tuple/List special-casing!) ---
@@ -2430,7 +2538,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
 
     /// Canonicalize variadic collector arguments of any `NormalFormFunction` (e.g.
     /// `F<.Es = list>` vs `F<A, B, C>`) so both forms intern to the exact same `TermId`.
-    fn canonicalize_variadic_nf_args(
+    pub(crate) fn canonicalize_variadic_nf_args(
         &mut self,
         head: DeclId,
         args: &[TermId],
@@ -2588,40 +2696,44 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 Ok(EvalFlow::Value(VmVal::term(res)))
             }
             ExprView::TypeListIndex(l_e, i_e) => {
-                let (l, i) = match self.eval_pair_terms(body, l_e, i_e)? {
+                let (l, i) = match self.eval_pair_vals(body, l_e, i_e)? {
                     Ok(p) => p,
                     Err(flow) => return Ok(flow),
                 };
-                Ok(EvalFlow::Value(VmVal::term(eval_type_list_index(
+                Ok(EvalFlow::Value(eval_type_list_index_val(
+                    &self.arena,
                     self.pool(),
                     l,
                     i,
-                )?)))
+                )?))
             }
             ExprView::ListConcat(l_e, r_e) => {
-                let (l, r) = match self.eval_pair_terms(body, l_e, r_e)? {
+                let (l, r) = match self.eval_pair_vals(body, l_e, r_e)? {
                     Ok(p) => p,
                     Err(flow) => return Ok(flow),
                 };
-                Ok(EvalFlow::Value(VmVal::term(eval_list_concat(
-                    self.pool(),
-                    tid,
+                let pool = self.host.pool();
+                Ok(EvalFlow::Value(eval_list_concat_val(
+                    &mut self.arena,
+                    pool,
                     l,
                     r,
                     ty,
-                )?)))
+                )?))
             }
             ExprView::TupleAppend { tuple, element } => {
-                let (t, e) = match self.eval_pair_terms(body, tuple, element)? {
+                let (t, e) = match self.eval_pair_vals(body, tuple, element)? {
                     Ok(p) => p,
                     Err(flow) => return Ok(flow),
                 };
-                Ok(EvalFlow::Value(VmVal::term(eval_tuple_append(
-                    self.pool(),
+                let pool = self.host.pool();
+                Ok(EvalFlow::Value(eval_tuple_append_val(
+                    &mut self.arena,
+                    pool,
                     tid,
                     t,
                     e,
-                )?)))
+                )?))
             }
             ExprView::TypeHasField { subject, field } => {
                 let (s, f) = match self.eval_pair_terms(body, subject, field)? {
@@ -2826,7 +2938,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     }
 
     #[inline(never)]
-    fn eval_tier0_spec_cmtt(&mut self, body: &Arc<BodyIr>, expr: ExprId) -> VmResult<EvalFlow> {
+    pub(crate) fn eval_tier0_spec_cmtt(
+        &mut self,
+        body: &Arc<BodyIr>,
+        expr: ExprId,
+    ) -> VmResult<EvalFlow> {
         match body.expr_view(expr) {
             // --- I. Verification predicates, memory spec & CMTT boundaries ---
             ExprView::Predicate { condition, .. } => {
@@ -2877,1202 +2993,25 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     }
 
     // ========================================================================
-    // TIER 1: Compact 32-bit `ComptimeBytecode` Register VM Loop
-    // ========================================================================
-
-    fn exec_bytecode_val(&mut self, bc: &ComptimeBytecode, args: &[VmVal]) -> VmResult<VmVal> {
-        self.exec_bytecode_val_with_captures(bc, args, &[])
-    }
-
-    fn exec_bytecode_val_with_captures(
-        &mut self,
-        bc: &ComptimeBytecode,
-        args: &[VmVal],
-        captures: &[(LocalIdx, TermId)],
-    ) -> VmResult<VmVal> {
-        let body = Arc::clone(&bc.source_body);
-        self.push_frame(&body, args)?;
-        for &(loc, term) in captures {
-            self.init_local(&body, loc, VmVal::term(term))?;
-        }
-        let res = self.exec_bytecode_loop(bc, &body);
-        self.pop_frame();
-        res
-    }
-
-    fn exec_bytecode_loop(&mut self, bc: &ComptimeBytecode, body: &Arc<BodyIr>) -> VmResult<VmVal> {
-        let mut regs: Vec<VmVal> = vec![VmVal::UNINIT; bc.reg_count as usize];
-        let mut pc: usize = 0;
-        let code = &bc.code;
-        let wide = &bc.wide_imm;
-        let consts = &bc.const_terms;
-        let tid = self.host.tid();
-
-        while pc < code.len() {
-            self.budget.charge(1)?;
-            let word = code[pc];
-            pc += 1;
-
-            let raw_op = decode_op(word);
-            let (op, dst, a, b, imm16) = if raw_op == bc_op::WIDE_OP {
-                let is_ad = decode_dst(word) != 0;
-                let widx = decode_imm16(word) as usize;
-                let (real_op, r_dst, r_a, r_b) = unpack_wide_abc(wide[widx]);
-                if is_ad {
-                    (real_op, r_dst as usize, 0usize, 0usize, r_a)
-                } else {
-                    (real_op, r_dst as usize, r_a as usize, r_b as usize, 0u16)
-                }
-            } else {
-                (
-                    raw_op,
-                    decode_dst(word) as usize,
-                    decode_a(word) as usize,
-                    decode_b(word) as usize,
-                    decode_imm16(word),
-                )
-            };
-
-            match op {
-                bc_op::NOP => {}
-                bc_op::LOAD_CONST => {
-                    regs[dst] = VmVal::term(consts[imm16 as usize]);
-                }
-                bc_op::LOAD_UNIT => {
-                    regs[dst] = VmVal::UNIT;
-                }
-                bc_op::LOAD_BOOL => {
-                    regs[dst] = VmVal::bool(imm16 != 0);
-                }
-                bc_op::LOAD_LOCAL => {
-                    regs[dst] = self.read_local_val(LocalIdx(u32::from(imm16)))?;
-                }
-                bc_op::STORE_LOCAL => {
-                    self.init_local(body, LocalIdx(u32::from(imm16)), regs[dst])?;
-                }
-                bc_op::ASSIGN_LOCAL => {
-                    self.assign_local(body, LocalIdx(u32::from(imm16)), regs[dst])?;
-                }
-                bc_op::MOV => {
-                    regs[dst] = regs[a];
-                }
-                bc_op::JUMP => {
-                    pc = wide[imm16 as usize] as usize;
-                }
-                bc_op::JUMP_IF_FALSE => {
-                    let cond = self.freeze_to_term(regs[dst], FreezeMode::MaterializeClosed)?;
-                    if cond == TermId::VAL_FALSE {
-                        pc = wide[imm16 as usize] as usize;
-                    } else if cond != TermId::VAL_TRUE {
-                        return Err(VmError::TypeMismatch {
-                            expected: "bool",
-                            detail: format!("branch condition was {:?}", self.pool().view(cond)),
-                        });
-                    }
-                }
-                bc_op::JUMP_IF_TRUE => {
-                    let cond = self.freeze_to_term(regs[dst], FreezeMode::MaterializeClosed)?;
-                    if cond == TermId::VAL_TRUE {
-                        pc = wide[imm16 as usize] as usize;
-                    } else if cond != TermId::VAL_FALSE {
-                        return Err(VmError::TypeMismatch {
-                            expected: "bool",
-                            detail: format!("branch condition was {:?}", self.pool().view(cond)),
-                        });
-                    }
-                }
-                bc_op::RET => {
-                    return Ok(regs[dst]);
-                }
-                bc_op::RET_UNIT => {
-                    return Ok(VmVal::UNIT);
-                }
-                bc_op::INT_NEG => {
-                    let w = wide[imm16 as usize];
-                    let src = (w & 0xFFFF) as usize;
-                    let ty = TermId((w >> 32) as u32);
-                    let v = self.freeze_to_term(regs[src], FreezeMode::MaterializeClosed)?;
-                    let target = self.host.target_data();
-                    let r = eval_int_neg(
-                        self.host.pool(),
-                        tid,
-                        target,
-                        &mut self.budget,
-                        &mut self.target_sensitive,
-                        v,
-                        ty,
-                    )?;
-                    regs[dst] = VmVal::term(r);
-                }
-                bc_op::INT_BIN => {
-                    let idx = imm16 as usize;
-                    let w0 = wide[idx];
-                    let ty = TermId(wide[idx + 1] as u32);
-                    let int_op =
-                        IntegerOp::from_raw_op(RawOp(RawOp::INT_ADD.0 + (w0 & 0xFF) as u8))
-                            .ok_or(VmError::UnsupportedOp(RawOp::INT_ADD))?;
-                    let lr = ((w0 >> 8) & 0xFFFF) as usize;
-                    let rr = ((w0 >> 24) & 0xFFFF) as usize;
-                    let l = self.freeze_to_term(regs[lr], FreezeMode::MaterializeClosed)?;
-                    let r = self.freeze_to_term(regs[rr], FreezeMode::MaterializeClosed)?;
-                    let target = self.host.target_data();
-                    let res = eval_int_binary(
-                        self.host.pool(),
-                        tid,
-                        target,
-                        &mut self.budget,
-                        &mut self.target_sensitive,
-                        int_op,
-                        l,
-                        r,
-                        ty,
-                    )?;
-                    regs[dst] = VmVal::term(res);
-                }
-                bc_op::FLOAT_NEG => {
-                    let v = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                    let res = eval_float_neg(self.host.pool(), tid, &mut self.budget, v)?;
-                    regs[dst] = VmVal::term(res);
-                }
-                bc_op::FLOAT_BIN => {
-                    let w0 = wide[imm16 as usize];
-                    let flt_op =
-                        FloatOp::from_raw_op(RawOp(RawOp::FLOAT_ADD.0 + (w0 & 0xFF) as u8))
-                            .ok_or(VmError::UnsupportedOp(RawOp::FLOAT_ADD))?;
-                    let lr = ((w0 >> 8) & 0xFFFF) as usize;
-                    let rr = ((w0 >> 24) & 0xFFFF) as usize;
-                    let l = self.freeze_to_term(regs[lr], FreezeMode::MaterializeClosed)?;
-                    let r = self.freeze_to_term(regs[rr], FreezeMode::MaterializeClosed)?;
-                    let res =
-                        eval_float_binary(self.host.pool(), tid, &mut self.budget, flt_op, l, r)?;
-                    regs[dst] = VmVal::term(res);
-                }
-                bc_op::SCALAR_EQ => {
-                    let l = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                    let r = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
-                    let res = eval_scalar_eq(self.host.pool(), &mut self.budget, l, r)?;
-                    regs[dst] = VmVal::term(res);
-                }
-                bc_op::TEMPLATE_EQ | bc_op::TYPE_EQUAL => {
-                    let l = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                    let r = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
-                    regs[dst] = VmVal::term(eval_type_equal(l, r));
-                }
-                bc_op::SCALAR_LE | bc_op::SCALAR_LT | bc_op::SCALAR_GT | bc_op::SCALAR_GE => {
-                    let l = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                    let r = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
-                    let ord = eval_scalar_cmp(self.host.pool(), &mut self.budget, l, r)?;
-                    let hit = match (op, ord) {
-                        (bc_op::SCALAR_LE, Some(o)) => o != std::cmp::Ordering::Greater,
-                        (bc_op::SCALAR_LT, Some(o)) => o == std::cmp::Ordering::Less,
-                        (bc_op::SCALAR_GT, Some(o)) => o == std::cmp::Ordering::Greater,
-                        (bc_op::SCALAR_GE, Some(o)) => o != std::cmp::Ordering::Less,
-                        _ => false,
-                    };
-                    regs[dst] = VmVal::bool(hit);
-                }
-                bc_op::BIT_EQ => {
-                    let l = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                    let r = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
-                    regs[dst] = VmVal::term(eval_bit_eq(self.pool(), l, r)?);
-                }
-                bc_op::NOT => {
-                    let v = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                    if v == TermId::VAL_TRUE {
-                        regs[dst] = VmVal::FALSE;
-                    } else if v == TermId::VAL_FALSE {
-                        regs[dst] = VmVal::TRUE;
-                    } else {
-                        let bv = crate::ops_kernel::term_to_bitvec(
-                            self.host.pool(),
-                            v,
-                            &mut self.budget,
-                        )?;
-                        let inv = self.budget.with_runtime_budget(|bud| bv.not(bud))?;
-                        regs[dst] =
-                            VmVal::term(crate::ops_kernel::bitvec_to_term(self.pool(), tid, &inv));
-                    }
-                }
-                bc_op::BIT_INDEX => {
-                    let v = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                    let i = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
-                    let res = eval_bit_index(self.host.pool(), tid, &mut self.budget, v, i)?;
-                    regs[dst] = VmVal::term(res);
-                }
-                bc_op::BIT_CONCAT => {
-                    let l = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                    let r = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
-                    let res = eval_bit_concat(self.host.pool(), tid, &mut self.budget, l, r)?;
-                    regs[dst] = VmVal::term(res);
-                }
-                bc_op::BIT_SLICE => {
-                    let idx = imm16 as usize;
-                    let vr = wide[idx] as usize;
-                    let bounds = wide[idx + 1];
-                    let start = bounds as u32;
-                    let end = (bounds >> 32) as u32;
-                    let v = self.freeze_to_term(regs[vr], FreezeMode::MaterializeClosed)?;
-                    let res =
-                        eval_bit_slice(self.host.pool(), tid, &mut self.budget, v, start, end)?;
-                    regs[dst] = VmVal::term(res);
-                }
-                bc_op::BIT_WINDOW => {
-                    let w = wide[imm16 as usize];
-                    let vr = (w & 0xFFFF) as usize;
-                    let sr = ((w >> 16) & 0xFFFF) as usize;
-                    let er = ((w >> 32) & 0xFFFF) as usize;
-                    let v = self.freeze_to_term(regs[vr], FreezeMode::MaterializeClosed)?;
-                    let s = self.freeze_to_term(regs[sr], FreezeMode::MaterializeClosed)?;
-                    let e = self.freeze_to_term(regs[er], FreezeMode::MaterializeClosed)?;
-                    let res = eval_bit_window(self.host.pool(), tid, &mut self.budget, v, s, e)?;
-                    regs[dst] = VmVal::term(res);
-                }
-                bc_op::OPT_PRESENT => {
-                    let w = wide[imm16 as usize];
-                    let sr = (w & 0xFFFF) as usize;
-                    let ty = TermId((w >> 32) as u32);
-                    let v = self.freeze_to_term(regs[sr], FreezeMode::MaterializeClosed)?;
-                    regs[dst] = VmVal::term(eval_optional_present(self.pool(), tid, ty, v));
-                }
-                bc_op::OPT_ABSENT => {
-                    let ty = consts[imm16 as usize];
-                    regs[dst] = VmVal::term(eval_optional_absent(self.pool(), tid, ty));
-                }
-                bc_op::ERR_CONVERT => {
-                    let w = wide[imm16 as usize];
-                    let conv = body_ir::ErrorConversion::from_u8((w & 0xFF) as u8)
-                        .ok_or(VmError::UnsupportedOp(RawOp::ERROR_CONVERT))?;
-                    let sr = ((w >> 8) & 0xFFFF) as usize;
-                    let ty = TermId((w >> 32) as u32);
-                    let v = self.freeze_to_term(regs[sr], FreezeMode::MaterializeClosed)?;
-                    let res = eval_error_convert(self.pool(), tid, conv, v, ty)?;
-                    regs[dst] = VmVal::term(res);
-                }
-                bc_op::MAKE_TUPLE => {
-                    let (_, arg_regs) = read_wide_reg_list(wide, imm16 as usize);
-                    let mut vals: SmallVec<[TermId; 8]> = SmallVec::with_capacity(arg_regs.len());
-                    for r in arg_regs {
-                        vals.push(
-                            self.freeze_to_term(regs[r as usize], FreezeMode::MaterializeClosed)?,
-                        );
-                    }
-                    regs[dst] =
-                        VmVal::term(self.pool().intern_term(tid, &TermKey::ValTuple(&vals)));
-                }
-                bc_op::MAKE_LIST => {
-                    let (ty_raw, arg_regs) = read_wide_reg_list(wide, imm16 as usize);
-                    let ty = TermId(ty_raw as u32);
-                    let mut vals: SmallVec<[TermId; 8]> = SmallVec::with_capacity(arg_regs.len());
-                    for r in arg_regs {
-                        vals.push(
-                            self.freeze_to_term(regs[r as usize], FreezeMode::MaterializeClosed)?,
-                        );
-                    }
-                    regs[dst] = VmVal::term(
-                        self.pool()
-                            .intern_term(tid, &TermKey::ValListConcat { ty, parts: &vals }),
-                    );
-                }
-                bc_op::MAKE_RECORD => {
-                    let (ty_raw, arg_regs) = read_wide_reg_list(wide, imm16 as usize);
-                    let ty = TermId(ty_raw as u32);
-                    let mut vals: SmallVec<[TermId; 8]> = SmallVec::with_capacity(arg_regs.len());
-                    for r in arg_regs {
-                        vals.push(
-                            self.freeze_to_term(regs[r as usize], FreezeMode::MaterializeClosed)?,
-                        );
-                    }
-                    regs[dst] = VmVal::term(self.pool().intern_term(
-                        tid,
-                        &TermKey::ValNominal {
-                            ty,
-                            variant: None,
-                            fields: &vals,
-                        },
-                    ));
-                }
-                bc_op::MAKE_VARIANT => {
-                    let (meta, arg_regs) = read_wide_reg_list(wide, imm16 as usize);
-                    let ty = TermId(meta as u32);
-                    let index = (meta >> 32) as u32;
-                    let mut vals: SmallVec<[TermId; 8]> = SmallVec::with_capacity(arg_regs.len());
-                    for r in arg_regs {
-                        vals.push(
-                            self.freeze_to_term(regs[r as usize], FreezeMode::MaterializeClosed)?,
-                        );
-                    }
-                    regs[dst] = VmVal::term(self.pool().intern_term(
-                        tid,
-                        &TermKey::ValNominal {
-                            ty,
-                            variant: Some(index),
-                            fields: &vals,
-                        },
-                    ));
-                }
-                bc_op::FIELD => {
-                    let idx = imm16 as usize;
-                    let w0 = wide[idx];
-                    let sr = (w0 & 0xFFFF) as usize;
-                    let field_idx = (w0 >> 32) as u32;
-                    let opt_decl = OptDeclId(wide[idx + 1] as u32);
-                    let v = self.freeze_to_term(regs[sr], FreezeMode::MaterializeClosed)?;
-                    let f = eval_field_read(self.pool(), v, field_idx, opt_decl.get())?;
-                    regs[dst] = VmVal::term(f);
-                }
-                bc_op::NAMED_FIELD => {
-                    let w = wide[imm16 as usize];
-                    let sr = (w & 0xFFFF) as usize;
-                    let sym = SymId((w >> 32) as u32);
-                    let v = self.freeze_to_term(regs[sr], FreezeMode::MaterializeClosed)?;
-                    let f = self.read_named_field_resolved(v, sym)?;
-                    regs[dst] = VmVal::term(f);
-                }
-                bc_op::LIST_INDEX => {
-                    let l = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                    let i = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
-                    regs[dst] = VmVal::term(eval_type_list_index(self.pool(), l, i)?);
-                }
-                bc_op::LIST_CONCAT => {
-                    let w = wide[imm16 as usize];
-                    let lr = (w & 0xFFFF) as usize;
-                    let rr = ((w >> 16) & 0xFFFF) as usize;
-                    let ty = TermId((w >> 32) as u32);
-                    let l = self.freeze_to_term(regs[lr], FreezeMode::MaterializeClosed)?;
-                    let r = self.freeze_to_term(regs[rr], FreezeMode::MaterializeClosed)?;
-                    regs[dst] = VmVal::term(eval_list_concat(self.pool(), tid, l, r, ty)?);
-                }
-                bc_op::TUPLE_APPEND => {
-                    let t = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                    let e = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
-                    regs[dst] = VmVal::term(eval_tuple_append(self.pool(), tid, t, e)?);
-                }
-                bc_op::UNARY_CONV => {
-                    let w = wide[imm16 as usize];
-                    let conv = UnaryConvOp::from_u8((w & 0xFF) as u8)
-                        .ok_or(VmError::UnsupportedOp(RawOp::UNARY_CONV))?;
-                    let sr = ((w >> 8) & 0xFFFF) as usize;
-                    let ty = TermId((w >> 32) as u32);
-                    let v = self.freeze_to_term(regs[sr], FreezeMode::MaterializeClosed)?;
-                    let target = self.host.target_data();
-                    let res = eval_unary_conv(
-                        self.host.pool(),
-                        tid,
-                        target,
-                        &mut self.budget,
-                        &mut self.target_sensitive,
-                        conv,
-                        v,
-                        ty,
-                    )?;
-                    regs[dst] = VmVal::term(res);
-                }
-                bc_op::CALL_SIMPLE => {
-                    let (callee_reg, arg_regs) = read_wide_reg_list(wide, imm16 as usize);
-                    let callee_val = regs[callee_reg as usize];
-                    let mut call_args: SmallVec<[VmVal; 8]> =
-                        SmallVec::with_capacity(arg_regs.len());
-                    for r in arg_regs {
-                        call_args.push(regs[r as usize]);
-                    }
-                    regs[dst] = self.call_vm_value(callee_val, &call_args)?;
-                }
-                bc_op::EVAL_EXPR_NODE => {
-                    let inst_pc = (pc - 1) as u32;
-                    let expr_id = ExprId(wide[imm16 as usize] as u32);
-                    match self.eval_expr_tier0(body, expr_id)? {
-                        EvalFlow::Value(v) => regs[dst] = v,
-                        EvalFlow::Return(v) => return Ok(v),
-                        EvalFlow::Break(lbl) => {
-                            if let Some(desc) = bc.find_enclosing_loop(inst_pc, lbl) {
-                                pc = desc.exit_pc as usize;
-                            } else {
-                                return Err(VmError::InvalidControlFlow("break from bridged node"));
-                            }
-                        }
-                        EvalFlow::Continue(lbl) => {
-                            if let Some(desc) = bc.find_enclosing_loop(inst_pc, lbl) {
-                                pc = desc.header_pc as usize;
-                            } else {
-                                return Err(VmError::InvalidControlFlow(
-                                    "continue from bridged node",
-                                ));
-                            }
-                        }
-                    }
-                }
-                bc_op::REJECT_PTR => {
-                    return Err(reject_pointer_op(RawOp(imm16 as u8)));
-                }
-                bc_op::HOST_OBSERVE => {
-                    let (op_id_raw, arg_regs) = read_wide_reg_list(wide, imm16 as usize);
-                    let mut arg_terms: SmallVec<[TermId; 4]> =
-                        SmallVec::with_capacity(arg_regs.len());
-                    for r in arg_regs {
-                        arg_terms.push(
-                            self.freeze_to_term(regs[r as usize], FreezeMode::MaterializeClosed)?,
-                        );
-                    }
-                    let req = self.decode_host_request(op_id_raw as u32, &arg_terms)?;
-                    match self.host.observe_host_request(&req) {
-                        HostObserve::Ready(reply) => {
-                            regs[dst] = self.apply_host_reply_to_val(reply)?;
-                        }
-                        HostObserve::Suspend(sreq) => {
-                            return Err(VmError::Suspended(Box::new(sreq)));
-                        }
-                    }
-                }
-                other => {
-                    return Err(VmError::UnsupportedOp(RawOp(other)));
-                }
-            }
-        }
-
-        Ok(VmVal::UNIT)
-    }
-
-    /// Capture the full active VM state into an owned `'static` [`SuspendedVmFrame`]
-    /// (zero-copy moves of `frames`, `slots`, `code_store`, `closures`, `effect_handlers`).
-    fn capture_suspended_frame(
-        &mut self,
-        activations: Vec<BytecodeActivation>,
-        resume_action: ResumeAction,
-        suspend_count: u32,
-    ) -> SuspendedVmFrame {
-        SuspendedVmFrame {
-            activations,
-            frames: std::mem::take(&mut self.frames),
-            slots: std::mem::take(&mut self.slots),
-            budget: self.budget.clone(),
-            code_store: std::mem::take(&mut self.code_store),
-            closures: std::mem::take(&mut self.closures),
-            effect_handlers: std::mem::take(&mut self.effect_handlers),
-            allow_memoize: self.allow_memoize,
-            target_sensitive: self.target_sensitive,
-            resume_action,
-            suspend_count,
-        }
-    }
-
-    /// Decode a `comptime_intrinsic::HOST_OBSERVE_*` call into a typed [`HostRequest`].
-    fn decode_host_request(&self, op_id: u32, arg_terms: &[TermId]) -> VmResult<HostRequest> {
-        let read_u32 = |idx: usize, label: &str| -> VmResult<u32> {
-            let t = *arg_terms.get(idx).ok_or_else(|| {
-                VmError::InvalidOperation(format!("host observe missing {label} argument"))
-            })?;
-            Ok(term_to_usize(self.pool(), t)? as u32)
-        };
-        match op_id {
-            comptime_intrinsic::HOST_OBSERVE_INFER_VAR => {
-                let meta_id = read_u32(0, "meta_id")?;
-                Ok(HostRequest::ResolveInferVar {
-                    meta: MetaId(meta_id),
-                })
-            }
-            comptime_intrinsic::HOST_OBSERVE_TYPE_INPUT => {
-                let (call_site, slot, label) = if arg_terms.len() == 1 {
-                    (0u32, read_u32(0, "slot")?, None)
-                } else {
-                    let cs = read_u32(0, "call_site")?;
-                    let sl = read_u32(1, "slot")?;
-                    let lbl = arg_terms.get(2).and_then(|&t| match self.pool().view(t) {
-                        TermData::ValSymbol(sym) => Some(sym),
-                        _ => None,
-                    });
-                    (cs, sl, lbl)
-                };
-                Ok(HostRequest::ResolveTypeInput {
-                    call_site,
-                    slot,
-                    label,
-                })
-            }
-            comptime_intrinsic::HOST_OBSERVE_TRAIT_OBLIGATION => {
-                let trait_decl = DeclId(read_u32(0, "trait_decl")?);
-                let subject = *arg_terms.get(1).ok_or_else(|| {
-                    VmError::InvalidOperation(
-                        "host observe trait obligation missing subject".into(),
-                    )
-                })?;
-                let member = if arg_terms.len() >= 3 {
-                    Some(DeclId(read_u32(2, "member")?))
-                } else {
-                    None
-                };
-                Ok(HostRequest::ResolveTraitObligation {
-                    trait_decl,
-                    subject,
-                    member,
-                })
-            }
-            comptime_intrinsic::HOST_OBSERVE_PENDING_DECL => {
-                let decl = DeclId(read_u32(0, "decl")?);
-                Ok(HostRequest::ResolvePendingDecl { decl })
-            }
-            comptime_intrinsic::HOST_OBSERVE_LOCAL_VALUE => {
-                let local = LocalIdx(read_u32(0, "local")?);
-                Ok(HostRequest::ResolveLocalValue { local })
-            }
-            comptime_intrinsic::HOST_OBSERVE_CUSTOM => {
-                let tag = read_u32(0, "tag")?;
-                let payload = arg_terms.get(1).copied().unwrap_or(TermId::VAL_UNIT);
-                Ok(HostRequest::Custom { tag, payload })
-            }
-            _ => Err(VmError::InvalidOperation(format!(
-                "unknown host observe op_id {op_id}"
-            ))),
-        }
-    }
-
-    fn apply_host_reply_to_val(&self, reply: HostReply) -> VmResult<VmVal> {
-        match reply {
-            HostReply::Term(t) => Ok(VmVal::term(t)),
-            HostReply::Val(v) => Ok(v),
-            HostReply::Decl(decl) => {
-                let tid = self.host.tid();
-                let fn_t = self
-                    .pool()
-                    .intern_term(tid, &TermKey::ValFunction { decl, args: &[] });
-                Ok(VmVal::term(fn_t))
-            }
-            HostReply::Ready => Ok(VmVal::UNIT),
-            HostReply::Failed(e) => Err(e),
-        }
-    }
-
-    /// Execute one non-control-flow bytecode instruction on `regs`.
-    #[allow(clippy::too_many_arguments)]
-    fn exec_bc_data_inst(
-        &mut self,
-        op: u8,
-        dst: usize,
-        a: usize,
-        b: usize,
-        imm16: u16,
-        body: &Arc<BodyIr>,
-        wide: &[u64],
-        consts: &[TermId],
-        regs: &mut [VmVal],
-    ) -> VmResult<()> {
-        let tid = self.host.tid();
-        match op {
-            bc_op::NOP => {}
-            bc_op::LOAD_CONST => {
-                regs[dst] = VmVal::term(consts[imm16 as usize]);
-            }
-            bc_op::LOAD_UNIT => {
-                regs[dst] = VmVal::UNIT;
-            }
-            bc_op::LOAD_BOOL => {
-                regs[dst] = VmVal::bool(imm16 != 0);
-            }
-            bc_op::LOAD_LOCAL => {
-                regs[dst] = self.read_local_val(LocalIdx(u32::from(imm16)))?;
-            }
-            bc_op::STORE_LOCAL => {
-                self.init_local(body, LocalIdx(u32::from(imm16)), regs[dst])?;
-            }
-            bc_op::ASSIGN_LOCAL => {
-                self.assign_local(body, LocalIdx(u32::from(imm16)), regs[dst])?;
-            }
-            bc_op::MOV => {
-                regs[dst] = regs[a];
-            }
-            bc_op::INT_NEG => {
-                let w = wide[imm16 as usize];
-                let src = (w & 0xFFFF) as usize;
-                let ty = TermId((w >> 32) as u32);
-                let v = self.freeze_to_term(regs[src], FreezeMode::MaterializeClosed)?;
-                let target = self.host.target_data();
-                let r = eval_int_neg(
-                    self.host.pool(),
-                    tid,
-                    target,
-                    &mut self.budget,
-                    &mut self.target_sensitive,
-                    v,
-                    ty,
-                )?;
-                regs[dst] = VmVal::term(r);
-            }
-            bc_op::INT_BIN => {
-                let idx = imm16 as usize;
-                let w0 = wide[idx];
-                let ty = TermId(wide[idx + 1] as u32);
-                let int_op = IntegerOp::from_raw_op(RawOp(RawOp::INT_ADD.0 + (w0 & 0xFF) as u8))
-                    .ok_or(VmError::UnsupportedOp(RawOp::INT_ADD))?;
-                let lr = ((w0 >> 8) & 0xFFFF) as usize;
-                let rr = ((w0 >> 24) & 0xFFFF) as usize;
-                let l = self.freeze_to_term(regs[lr], FreezeMode::MaterializeClosed)?;
-                let r = self.freeze_to_term(regs[rr], FreezeMode::MaterializeClosed)?;
-                let target = self.host.target_data();
-                let res = eval_int_binary(
-                    self.host.pool(),
-                    tid,
-                    target,
-                    &mut self.budget,
-                    &mut self.target_sensitive,
-                    int_op,
-                    l,
-                    r,
-                    ty,
-                )?;
-                regs[dst] = VmVal::term(res);
-            }
-            bc_op::FLOAT_NEG => {
-                let v = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                let res = eval_float_neg(self.host.pool(), tid, &mut self.budget, v)?;
-                regs[dst] = VmVal::term(res);
-            }
-            bc_op::FLOAT_BIN => {
-                let w0 = wide[imm16 as usize];
-                let flt_op = FloatOp::from_raw_op(RawOp(RawOp::FLOAT_ADD.0 + (w0 & 0xFF) as u8))
-                    .ok_or(VmError::UnsupportedOp(RawOp::FLOAT_ADD))?;
-                let lr = ((w0 >> 8) & 0xFFFF) as usize;
-                let rr = ((w0 >> 24) & 0xFFFF) as usize;
-                let l = self.freeze_to_term(regs[lr], FreezeMode::MaterializeClosed)?;
-                let r = self.freeze_to_term(regs[rr], FreezeMode::MaterializeClosed)?;
-                let res = eval_float_binary(self.host.pool(), tid, &mut self.budget, flt_op, l, r)?;
-                regs[dst] = VmVal::term(res);
-            }
-            bc_op::SCALAR_EQ => {
-                let l = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                let r = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
-                let res = eval_scalar_eq(self.host.pool(), &mut self.budget, l, r)?;
-                regs[dst] = VmVal::term(res);
-            }
-            bc_op::TEMPLATE_EQ | bc_op::TYPE_EQUAL => {
-                let l = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                let r = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
-                regs[dst] = VmVal::term(eval_type_equal(l, r));
-            }
-            bc_op::SCALAR_LE | bc_op::SCALAR_LT | bc_op::SCALAR_GT | bc_op::SCALAR_GE => {
-                let l = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                let r = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
-                let ord = eval_scalar_cmp(self.host.pool(), &mut self.budget, l, r)?;
-                let hit = match (op, ord) {
-                    (bc_op::SCALAR_LE, Some(o)) => o != std::cmp::Ordering::Greater,
-                    (bc_op::SCALAR_LT, Some(o)) => o == std::cmp::Ordering::Less,
-                    (bc_op::SCALAR_GT, Some(o)) => o == std::cmp::Ordering::Greater,
-                    (bc_op::SCALAR_GE, Some(o)) => o != std::cmp::Ordering::Less,
-                    _ => false,
-                };
-                regs[dst] = VmVal::bool(hit);
-            }
-            bc_op::BIT_EQ => {
-                let l = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                let r = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
-                regs[dst] = VmVal::term(eval_bit_eq(self.pool(), l, r)?);
-            }
-            bc_op::NOT => {
-                let v = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                if v == TermId::VAL_TRUE {
-                    regs[dst] = VmVal::FALSE;
-                } else if v == TermId::VAL_FALSE {
-                    regs[dst] = VmVal::TRUE;
-                } else {
-                    let bv =
-                        crate::ops_kernel::term_to_bitvec(self.host.pool(), v, &mut self.budget)?;
-                    let inv = self.budget.with_runtime_budget(|bud| bv.not(bud))?;
-                    regs[dst] =
-                        VmVal::term(crate::ops_kernel::bitvec_to_term(self.pool(), tid, &inv));
-                }
-            }
-            bc_op::BIT_INDEX => {
-                let v = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                let i = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
-                let res = eval_bit_index(self.host.pool(), tid, &mut self.budget, v, i)?;
-                regs[dst] = VmVal::term(res);
-            }
-            bc_op::BIT_CONCAT => {
-                let l = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                let r = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
-                let res = eval_bit_concat(self.host.pool(), tid, &mut self.budget, l, r)?;
-                regs[dst] = VmVal::term(res);
-            }
-            bc_op::BIT_SLICE => {
-                let idx = imm16 as usize;
-                let vr = wide[idx] as usize;
-                let bounds = wide[idx + 1];
-                let start = bounds as u32;
-                let end = (bounds >> 32) as u32;
-                let v = self.freeze_to_term(regs[vr], FreezeMode::MaterializeClosed)?;
-                let res = eval_bit_slice(self.host.pool(), tid, &mut self.budget, v, start, end)?;
-                regs[dst] = VmVal::term(res);
-            }
-            bc_op::BIT_WINDOW => {
-                let w = wide[imm16 as usize];
-                let vr = (w & 0xFFFF) as usize;
-                let sr = ((w >> 16) & 0xFFFF) as usize;
-                let er = ((w >> 32) & 0xFFFF) as usize;
-                let v = self.freeze_to_term(regs[vr], FreezeMode::MaterializeClosed)?;
-                let s = self.freeze_to_term(regs[sr], FreezeMode::MaterializeClosed)?;
-                let e = self.freeze_to_term(regs[er], FreezeMode::MaterializeClosed)?;
-                let res = eval_bit_window(self.host.pool(), tid, &mut self.budget, v, s, e)?;
-                regs[dst] = VmVal::term(res);
-            }
-            bc_op::OPT_PRESENT => {
-                let w = wide[imm16 as usize];
-                let sr = (w & 0xFFFF) as usize;
-                let ty = TermId((w >> 32) as u32);
-                let v = self.freeze_to_term(regs[sr], FreezeMode::MaterializeClosed)?;
-                regs[dst] = VmVal::term(eval_optional_present(self.pool(), tid, ty, v));
-            }
-            bc_op::OPT_ABSENT => {
-                let ty = consts[imm16 as usize];
-                regs[dst] = VmVal::term(eval_optional_absent(self.pool(), tid, ty));
-            }
-            bc_op::ERR_CONVERT => {
-                let w = wide[imm16 as usize];
-                let conv = body_ir::ErrorConversion::from_u8((w & 0xFF) as u8)
-                    .ok_or(VmError::UnsupportedOp(RawOp::ERROR_CONVERT))?;
-                let sr = ((w >> 8) & 0xFFFF) as usize;
-                let ty = TermId((w >> 32) as u32);
-                let v = self.freeze_to_term(regs[sr], FreezeMode::MaterializeClosed)?;
-                let res = eval_error_convert(self.pool(), tid, conv, v, ty)?;
-                regs[dst] = VmVal::term(res);
-            }
-            bc_op::MAKE_TUPLE => {
-                let (_, arg_regs) = read_wide_reg_list(wide, imm16 as usize);
-                let mut vals: SmallVec<[TermId; 8]> = SmallVec::with_capacity(arg_regs.len());
-                for r in arg_regs {
-                    vals.push(
-                        self.freeze_to_term(regs[r as usize], FreezeMode::MaterializeClosed)?,
-                    );
-                }
-                regs[dst] = VmVal::term(self.pool().intern_term(tid, &TermKey::ValTuple(&vals)));
-            }
-            bc_op::MAKE_LIST => {
-                let (ty_raw, arg_regs) = read_wide_reg_list(wide, imm16 as usize);
-                let ty = TermId(ty_raw as u32);
-                let mut vals: SmallVec<[TermId; 8]> = SmallVec::with_capacity(arg_regs.len());
-                for r in arg_regs {
-                    vals.push(
-                        self.freeze_to_term(regs[r as usize], FreezeMode::MaterializeClosed)?,
-                    );
-                }
-                regs[dst] = VmVal::term(
-                    self.pool()
-                        .intern_term(tid, &TermKey::ValListConcat { ty, parts: &vals }),
-                );
-            }
-            bc_op::MAKE_RECORD => {
-                let (ty_raw, arg_regs) = read_wide_reg_list(wide, imm16 as usize);
-                let ty = TermId(ty_raw as u32);
-                let mut vals: SmallVec<[TermId; 8]> = SmallVec::with_capacity(arg_regs.len());
-                for r in arg_regs {
-                    vals.push(
-                        self.freeze_to_term(regs[r as usize], FreezeMode::MaterializeClosed)?,
-                    );
-                }
-                regs[dst] = VmVal::term(self.pool().intern_term(
-                    tid,
-                    &TermKey::ValNominal {
-                        ty,
-                        variant: None,
-                        fields: &vals,
-                    },
-                ));
-            }
-            bc_op::MAKE_VARIANT => {
-                let (meta, arg_regs) = read_wide_reg_list(wide, imm16 as usize);
-                let ty = TermId(meta as u32);
-                let index = (meta >> 32) as u32;
-                let mut vals: SmallVec<[TermId; 8]> = SmallVec::with_capacity(arg_regs.len());
-                for r in arg_regs {
-                    vals.push(
-                        self.freeze_to_term(regs[r as usize], FreezeMode::MaterializeClosed)?,
-                    );
-                }
-                regs[dst] = VmVal::term(self.pool().intern_term(
-                    tid,
-                    &TermKey::ValNominal {
-                        ty,
-                        variant: Some(index),
-                        fields: &vals,
-                    },
-                ));
-            }
-            bc_op::FIELD => {
-                let idx = imm16 as usize;
-                let w0 = wide[idx];
-                let sr = (w0 & 0xFFFF) as usize;
-                let field_idx = (w0 >> 32) as u32;
-                let opt_decl = OptDeclId(wide[idx + 1] as u32);
-                let v = self.freeze_to_term(regs[sr], FreezeMode::MaterializeClosed)?;
-                let f = eval_field_read(self.pool(), v, field_idx, opt_decl.get())?;
-                regs[dst] = VmVal::term(f);
-            }
-            bc_op::NAMED_FIELD => {
-                let w = wide[imm16 as usize];
-                let sr = (w & 0xFFFF) as usize;
-                let sym = SymId((w >> 32) as u32);
-                let v = self.freeze_to_term(regs[sr], FreezeMode::MaterializeClosed)?;
-                let f = self.read_named_field_resolved(v, sym)?;
-                regs[dst] = VmVal::term(f);
-            }
-            bc_op::LIST_INDEX => {
-                let l = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                let i = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
-                regs[dst] = VmVal::term(eval_type_list_index(self.pool(), l, i)?);
-            }
-            bc_op::LIST_CONCAT => {
-                let w = wide[imm16 as usize];
-                let lr = (w & 0xFFFF) as usize;
-                let rr = ((w >> 16) & 0xFFFF) as usize;
-                let ty = TermId((w >> 32) as u32);
-                let l = self.freeze_to_term(regs[lr], FreezeMode::MaterializeClosed)?;
-                let r = self.freeze_to_term(regs[rr], FreezeMode::MaterializeClosed)?;
-                regs[dst] = VmVal::term(eval_list_concat(self.pool(), tid, l, r, ty)?);
-            }
-            bc_op::TUPLE_APPEND => {
-                let t = self.freeze_to_term(regs[a], FreezeMode::MaterializeClosed)?;
-                let e = self.freeze_to_term(regs[b], FreezeMode::MaterializeClosed)?;
-                regs[dst] = VmVal::term(eval_tuple_append(self.pool(), tid, t, e)?);
-            }
-            bc_op::UNARY_CONV => {
-                let w = wide[imm16 as usize];
-                let conv = UnaryConvOp::from_u8((w & 0xFF) as u8)
-                    .ok_or(VmError::UnsupportedOp(RawOp::UNARY_CONV))?;
-                let sr = ((w >> 8) & 0xFFFF) as usize;
-                let ty = TermId((w >> 32) as u32);
-                let v = self.freeze_to_term(regs[sr], FreezeMode::MaterializeClosed)?;
-                let target = self.host.target_data();
-                let res = eval_unary_conv(
-                    self.host.pool(),
-                    tid,
-                    target,
-                    &mut self.budget,
-                    &mut self.target_sensitive,
-                    conv,
-                    v,
-                    ty,
-                )?;
-                regs[dst] = VmVal::term(res);
-            }
-            bc_op::REJECT_PTR => {
-                return Err(reject_pointer_op(RawOp(imm16 as u8)));
-            }
-            other => {
-                return Err(VmError::UnsupportedOp(RawOp(other)));
-            }
-        }
-        Ok(())
-    }
-
-    /// Resumable multi-frame bytecode execution loop.
-    ///
-    /// Maintains an explicit heap-owned `Vec<BytecodeActivation>` call stack so nested
-    /// `comptime fn` calls, mutable `ComptimeSlots`, and `HostRequest` observations can suspend
-    /// cleanly at any depth and resume later with zero re-execution of earlier prefixes!
-    fn step_bytecode_activations(
-        &mut self,
-        mut activations: Vec<BytecodeActivation>,
-        suspend_count: u32,
-    ) -> VmResult<VmStepOutcome<VmVal>> {
-        loop {
-            let Some(top_idx) = activations.len().checked_sub(1) else {
-                return Ok(VmStepOutcome::Completed(VmVal::UNIT));
-            };
-
-            let bc = Arc::clone(&activations[top_idx].bytecode);
-            let body = Arc::clone(&bc.source_body);
-            let pc = activations[top_idx].pc;
-
-            if pc >= bc.code.len() {
-                // Implicit fallthrough return `()` from current activation.
-                let finished = activations.pop().expect("top activation");
-                self.pop_frame();
-                if let Some(caller) = activations.last_mut() {
-                    caller.regs[finished.return_dst] = VmVal::UNIT;
-                    continue;
-                } else {
-                    return Ok(VmStepOutcome::Completed(VmVal::UNIT));
-                }
-            }
-
-            if let Err(err) = self.budget.charge(1) {
-                while activations.pop().is_some() {
-                    self.pop_frame();
-                }
-                return Err(err);
-            }
-
-            let inst_pc = pc;
-            let word = bc.code[inst_pc];
-            activations[top_idx].pc = inst_pc + 1;
-
-            let raw_op = decode_op(word);
-            let (op, dst, a, b, imm16) = if raw_op == bc_op::WIDE_OP {
-                let is_ad = decode_dst(word) != 0;
-                let widx = decode_imm16(word) as usize;
-                let (real_op, r_dst, r_a, r_b) = unpack_wide_abc(bc.wide_imm[widx]);
-                if is_ad {
-                    (real_op, r_dst as usize, 0usize, 0usize, r_a)
-                } else {
-                    (real_op, r_dst as usize, r_a as usize, r_b as usize, 0u16)
-                }
-            } else {
-                (
-                    raw_op,
-                    decode_dst(word) as usize,
-                    decode_a(word) as usize,
-                    decode_b(word) as usize,
-                    decode_imm16(word),
-                )
-            };
-
-            match op {
-                bc_op::JUMP => {
-                    activations[top_idx].pc = bc.wide_imm[imm16 as usize] as usize;
-                }
-                bc_op::JUMP_IF_FALSE => {
-                    let val = activations[top_idx].regs[dst];
-                    let cond = self.freeze_to_term(val, FreezeMode::MaterializeClosed)?;
-                    if cond == TermId::VAL_FALSE {
-                        activations[top_idx].pc = bc.wide_imm[imm16 as usize] as usize;
-                    } else if cond != TermId::VAL_TRUE {
-                        return Err(VmError::TypeMismatch {
-                            expected: "bool",
-                            detail: format!("branch condition was {:?}", self.pool().view(cond)),
-                        });
-                    }
-                }
-                bc_op::JUMP_IF_TRUE => {
-                    let val = activations[top_idx].regs[dst];
-                    let cond = self.freeze_to_term(val, FreezeMode::MaterializeClosed)?;
-                    if cond == TermId::VAL_TRUE {
-                        activations[top_idx].pc = bc.wide_imm[imm16 as usize] as usize;
-                    } else if cond != TermId::VAL_FALSE {
-                        return Err(VmError::TypeMismatch {
-                            expected: "bool",
-                            detail: format!("branch condition was {:?}", self.pool().view(cond)),
-                        });
-                    }
-                }
-                bc_op::RET => {
-                    let ret_val = activations[top_idx].regs[dst];
-                    let finished = activations.pop().expect("top activation");
-                    self.pop_frame();
-                    if let Some(caller) = activations.last_mut() {
-                        caller.regs[finished.return_dst] = ret_val;
-                    } else {
-                        return Ok(VmStepOutcome::Completed(ret_val));
-                    }
-                }
-                bc_op::RET_UNIT => {
-                    let finished = activations.pop().expect("top activation");
-                    self.pop_frame();
-                    if let Some(caller) = activations.last_mut() {
-                        caller.regs[finished.return_dst] = VmVal::UNIT;
-                    } else {
-                        return Ok(VmStepOutcome::Completed(VmVal::UNIT));
-                    }
-                }
-                bc_op::HOST_OBSERVE => {
-                    let (op_id_raw, arg_regs) = read_wide_reg_list(&bc.wide_imm, imm16 as usize);
-                    let mut arg_terms: SmallVec<[TermId; 4]> =
-                        SmallVec::with_capacity(arg_regs.len());
-                    for r in arg_regs {
-                        let rv = activations[top_idx].regs[r as usize];
-                        arg_terms.push(self.freeze_to_term(rv, FreezeMode::MaterializeClosed)?);
-                    }
-                    let req = self.decode_host_request(op_id_raw as u32, &arg_terms)?;
-                    match self.host.observe_host_request(&req) {
-                        HostObserve::Ready(reply) => {
-                            let val = self.apply_host_reply_to_val(reply)?;
-                            activations[top_idx].regs[dst] = val;
-                        }
-                        HostObserve::Suspend(sreq) => {
-                            // `pc` already advanced past `HOST_OBSERVE`; resume delivers directly to `dst`!
-                            let frame = self.capture_suspended_frame(
-                                activations,
-                                ResumeAction::DeliverToReg { dst },
-                                suspend_count + 1,
-                            );
-                            return Ok(VmStepOutcome::Suspended {
-                                frame,
-                                request: sreq,
-                            });
-                        }
-                    }
-                }
-                bc_op::CALL_SIMPLE => {
-                    let (callee_reg, arg_regs) = read_wide_reg_list(&bc.wide_imm, imm16 as usize);
-                    let callee_val = activations[top_idx].regs[callee_reg as usize];
-                    let mut call_args: SmallVec<[VmVal; 8]> =
-                        SmallVec::with_capacity(arg_regs.len());
-                    for r in arg_regs {
-                        call_args.push(activations[top_idx].regs[r as usize]);
-                    }
-
-                    // For ordinary `comptime fn` declarations, push a resumable nested
-                    // `BytecodeActivation` so suspensions inside callees preserve the entire stack!
-                    let direct_fn_decl =
-                        callee_val
-                            .as_term()
-                            .and_then(|t| match self.pool().view(t) {
-                                TermData::ValFunction { decl, args } if args.is_empty() => {
-                                    let is_fn = self
-                                        .host
-                                        .ensure_decl_meta(decl)
-                                        .map(|m| m.kind != fcu::DeclKind::Const)
-                                        .unwrap_or(true);
-                                    is_fn.then_some(decl)
-                                }
-                                _ => None,
-                            });
-
-                    if let Some(callee_decl) = direct_fn_decl {
-                        match self.host.ensure_comptime_body(callee_decl) {
-                            Ok(callee_body) => {
-                                let tid = self.host.tid();
-                                let callee_bc = if let Some(cache) = self.host.bytecode_cache() {
-                                    cache.get_or_compile(
-                                        callee_decl,
-                                        &callee_body,
-                                        self.host.pool(),
-                                        tid,
-                                    )?
-                                } else {
-                                    Arc::new(compile_body_ir(
-                                        Arc::clone(&callee_body),
-                                        self.host.pool(),
-                                        tid,
-                                    )?)
-                                };
-                                self.push_frame(&callee_body, &call_args)?;
-                                activations.push(BytecodeActivation {
-                                    regs: vec![VmVal::UNINIT; callee_bc.reg_count as usize],
-                                    bytecode: callee_bc,
-                                    pc: 0,
-                                    return_dst: dst,
-                                    callee_decl: Some(callee_decl),
-                                });
-                            }
-                            Err(VmError::Suspended(req)) => {
-                                let frame = self.capture_suspended_frame(
-                                    activations,
-                                    ResumeAction::RetryInstruction {
-                                        inst_pc,
-                                        dst: Some(dst),
-                                    },
-                                    suspend_count + 1,
-                                );
-                                return Ok(VmStepOutcome::Suspended {
-                                    frame,
-                                    request: *req,
-                                });
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    } else {
-                        match self.call_vm_value(callee_val, &call_args) {
-                            Ok(val) => activations[top_idx].regs[dst] = val,
-                            Err(VmError::Suspended(req)) => {
-                                let frame = self.capture_suspended_frame(
-                                    activations,
-                                    ResumeAction::RetryInstruction {
-                                        inst_pc,
-                                        dst: Some(dst),
-                                    },
-                                    suspend_count + 1,
-                                );
-                                return Ok(VmStepOutcome::Suspended {
-                                    frame,
-                                    request: *req,
-                                });
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
-                }
-                bc_op::EVAL_EXPR_NODE => {
-                    let expr_id = ExprId(bc.wide_imm[imm16 as usize] as u32);
-                    match self.eval_expr_tier0(&body, expr_id) {
-                        Ok(EvalFlow::Value(v)) => activations[top_idx].regs[dst] = v,
-                        Ok(EvalFlow::Return(v)) => {
-                            let finished = activations.pop().expect("top activation");
-                            self.pop_frame();
-                            if let Some(caller) = activations.last_mut() {
-                                caller.regs[finished.return_dst] = v;
-                            } else {
-                                return Ok(VmStepOutcome::Completed(v));
-                            }
-                        }
-                        Ok(EvalFlow::Break(lbl)) => {
-                            if let Some(desc) = bc.find_enclosing_loop(inst_pc as u32, lbl) {
-                                activations[top_idx].pc = desc.exit_pc as usize;
-                            } else {
-                                return Err(VmError::InvalidControlFlow("break from bridged node"));
-                            }
-                        }
-                        Ok(EvalFlow::Continue(lbl)) => {
-                            if let Some(desc) = bc.find_enclosing_loop(inst_pc as u32, lbl) {
-                                activations[top_idx].pc = desc.header_pc as usize;
-                            } else {
-                                return Err(VmError::InvalidControlFlow(
-                                    "continue from bridged node",
-                                ));
-                            }
-                        }
-                        Err(VmError::Suspended(req)) => {
-                            let frame = self.capture_suspended_frame(
-                                activations,
-                                ResumeAction::RetryInstruction {
-                                    inst_pc,
-                                    dst: Some(dst),
-                                },
-                                suspend_count + 1,
-                            );
-                            return Ok(VmStepOutcome::Suspended {
-                                frame,
-                                request: *req,
-                            });
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                _ => {
-                    let res = self.exec_bc_data_inst(
-                        op,
-                        dst,
-                        a,
-                        b,
-                        imm16,
-                        &body,
-                        &bc.wide_imm,
-                        &bc.const_terms,
-                        &mut activations[top_idx].regs,
-                    );
-                    if let Err(err) = res {
-                        match err {
-                            VmError::Suspended(req) => {
-                                let frame = self.capture_suspended_frame(
-                                    activations,
-                                    ResumeAction::RetryInstruction {
-                                        inst_pc,
-                                        dst: Some(dst),
-                                    },
-                                    suspend_count + 1,
-                                );
-                                return Ok(VmStepOutcome::Suspended {
-                                    frame,
-                                    request: *req,
-                                });
-                            }
-                            other => return Err(other),
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // ========================================================================
     // Shared Helper Kernels (Used by Both Tier 0 and Tier 1)
     // ========================================================================
+
+    fn eval_pair_vals(
+        &mut self,
+        body: &Arc<BodyIr>,
+        left: ExprId,
+        right: ExprId,
+    ) -> VmResult<Result<(ComptimeVal, ComptimeVal), EvalFlow>> {
+        let l = match self.eval_expr_tier0(body, left)? {
+            EvalFlow::Value(v) => self.materialize_val(v)?,
+            flow => return Ok(Err(flow)),
+        };
+        let r = match self.eval_expr_tier0(body, right)? {
+            EvalFlow::Value(v) => self.materialize_val(v)?,
+            flow => return Ok(Err(flow)),
+        };
+        Ok(Ok((l, r)))
+    }
 
     fn eval_pair_terms(
         &mut self,
@@ -4091,7 +3030,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         Ok(Ok((l, r)))
     }
 
-    fn eval_expr_as_slot_ref(
+    pub(crate) fn eval_expr_as_slot_ref(
         &mut self,
         body: &Arc<BodyIr>,
         expr: ExprId,
@@ -4170,14 +3109,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     }
                     // Fallback: allocate an ephemeral cell if field could not be projected.
                     let val = match self.eval_expr_tier0(body, expr)? {
-                        EvalFlow::Value(v) => {
-                            self.freeze_to_term(v, FreezeMode::MaterializeClosed)?
-                        }
+                        EvalFlow::Value(v) => self.materialize_val(v)?,
                         _ => return Err(VmError::InvalidControlFlow("control flow in ref arg")),
                     };
                     let frame_depth = self.frames.last().expect("active frame").frame_depth;
-                    let cell = self.slots.alloc_cell(
-                        CellState::Frozen(val),
+                    let cell = self.slots.alloc_cell_val(
+                        val,
                         body.ty(expr),
                         frame_depth,
                         self.budget.max_slots,
@@ -4188,14 +3125,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     // Temporary rvalue passed by comptime reference: allocate an ephemeral cell
                     // in the current frame so the callee receives a valid value-reference!
                     let val = match self.eval_expr_tier0(body, expr)? {
-                        EvalFlow::Value(v) => {
-                            self.freeze_to_term(v, FreezeMode::MaterializeClosed)?
-                        }
+                        EvalFlow::Value(v) => self.materialize_val(v)?,
                         _ => return Err(VmError::InvalidControlFlow("control flow in ref arg")),
                     };
                     let frame_depth = self.frames.last().expect("active frame").frame_depth;
-                    let cell = self.slots.alloc_cell(
-                        CellState::Frozen(val),
+                    let cell = self.slots.alloc_cell_val(
+                        val,
                         body.ty(expr),
                         frame_depth,
                         self.budget.max_slots,
@@ -4206,7 +3141,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         }
     }
 
-    fn call_vm_value(&mut self, callee: VmVal, args: &[VmVal]) -> VmResult<VmVal> {
+    pub(crate) fn call_vm_value(&mut self, callee: VmVal, args: &[VmVal]) -> VmResult<VmVal> {
         let callee_term = self.freeze_to_term(callee, FreezeMode::MaterializeClosed)?;
         match self.pool().view(callee_term) {
             TermData::ValFunction {
@@ -4293,21 +3228,52 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     }
 
     fn infer_vm_val_type(&mut self, val: VmVal) -> Option<TermId> {
-        let term = match val.tag {
-            VmValTag::Term => TermId(val.payload),
-            VmValTag::SlotRef => {
-                let ref_id = SlotRefId(val.payload);
-                if let Ok(t) = self
-                    .slots
-                    .read_ref_term(self.host.pool(), self.host.tid(), ref_id)
-                {
-                    t
-                } else {
-                    return None;
-                }
-            }
-            _ => return None,
-        };
+        let materialized = self.materialize_val(val).ok()?;
+        if let Some(obj) = self.arena.get(materialized) {
+            return match obj {
+                ArenaObj::Struct { ty, .. }
+                | ArenaObj::Enum { ty, .. }
+                | ArenaObj::List { ty, .. }
+                | ArenaObj::Optional { ty, .. }
+                | ArenaObj::ErrorResult { ty, .. } => Some(*ty),
+                ArenaObj::Str { .. } => Some(TermId::STR),
+                ArenaObj::BoxedI64(_) => Some(TermId::I64),
+                ArenaObj::BoxedU64(_) => Some(TermId::U64),
+                ArenaObj::BoxedIsize(_) => Some(TermId::ISIZE),
+                ArenaObj::BoxedUsize(_) => Some(TermId::USIZE),
+                ArenaObj::BoxedI128(_) => Some(TermId::I128),
+                ArenaObj::BoxedU128(_) => Some(TermId::U128),
+                ArenaObj::BoxedF64(_) => Some(TermId::F64),
+                ArenaObj::BigInt { .. } => Some(TermId::INTEGER),
+                ArenaObj::DecimalFloat(_) => Some(TermId::FLOAT),
+                _ => None,
+            };
+        }
+        if materialized.as_i64_small().is_some() {
+            return Some(TermId::I64);
+        }
+        if materialized.as_u64_small().is_some() {
+            return Some(TermId::U64);
+        }
+        if materialized.as_usize_small().is_some() {
+            return Some(TermId::USIZE);
+        }
+        if materialized.as_isize_small().is_some() {
+            return Some(TermId::ISIZE);
+        }
+        if materialized.as_f64_bits_inline().is_some() {
+            return Some(TermId::F64);
+        }
+        if materialized.as_bool().is_some() {
+            return Some(TermId::BOOL);
+        }
+        if materialized.as_char().is_some() {
+            return Some(TermId::CHAR);
+        }
+        if materialized.is_unit() {
+            return Some(TermId::UNIT);
+        }
+        let term = materialized.as_term()?;
         match self.pool().view(term) {
             TermData::ValNominal { ty, .. }
             | TermData::ValListConcat { ty, .. }
@@ -4345,7 +3311,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         res
     }
 
-    fn invoke_effect_handler(
+    pub(crate) fn invoke_effect_handler(
         &mut self,
         handler: &ActiveEffectHandler,
         scrutinee: TermId,
@@ -4439,11 +3405,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 }
                 let list_ref = self.eval_expr_as_slot_ref(body, inputs.get(0).unwrap(), false)?;
                 let elem = match self.eval_expr_tier0(body, inputs.get(1).unwrap())? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
                 let pool = self.host.pool();
-                self.slots.list_push_ref(pool, list_ref, elem)?;
+                self.slots
+                    .list_push_ref_val(&mut self.arena, pool, list_ref, elem)?;
                 Ok(EvalFlow::Value(VmVal::UNIT))
             }
             comptime_intrinsic::LIST_POP => {
@@ -4454,15 +3421,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 }
                 let list_ref = self.eval_expr_as_slot_ref(body, inputs.get(0).unwrap(), false)?;
                 let pool = self.host.pool();
-                let popped = self.slots.list_pop_ref(pool, tid, list_ref)?;
-                let opt = pool.intern_term(
-                    tid,
-                    &TermKey::ValOptional {
-                        ty: result_ty,
-                        value: popped,
-                    },
-                );
-                Ok(EvalFlow::Value(VmVal::term(opt)))
+                let popped = self
+                    .slots
+                    .list_pop_ref_val(&mut self.arena, pool, list_ref)?;
+                let opt = self.arena.alloc_optional(result_ty, popped)?;
+                Ok(EvalFlow::Value(opt))
             }
             comptime_intrinsic::LIST_LEN => {
                 if inputs.len() != 1 {
@@ -4471,9 +3434,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     ));
                 }
                 let list_ref = self.eval_expr_as_slot_ref(body, inputs.get(0).unwrap(), false)?;
-                let len = self.slots.list_len_ref(self.host.pool(), list_ref)?;
-                let term = crate::ops_kernel::intern_u64_term(self.pool(), tid, len as u64);
-                Ok(EvalFlow::Value(VmVal::term(term)))
+                let len = self
+                    .slots
+                    .list_len_ref_val(&self.arena, self.host.pool(), list_ref)?;
+                Ok(EvalFlow::Value(self.arena.from_usize(len)?))
             }
             comptime_intrinsic::LIST_SET => {
                 if inputs.len() != 3 {
@@ -4482,17 +3446,18 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     ));
                 }
                 let list_ref = self.eval_expr_as_slot_ref(body, inputs.get(0).unwrap(), false)?;
-                let idx_t = match self.eval_expr_tier0(body, inputs.get(1).unwrap())? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                let idx_v = match self.eval_expr_tier0(body, inputs.get(1).unwrap())? {
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
-                let idx = term_to_usize(self.pool(), idx_t)? as u32;
+                let idx = read_usize_val(&self.arena, self.pool(), idx_v)? as u32;
                 let val = match self.eval_expr_tier0(body, inputs.get(2).unwrap())? {
-                    EvalFlow::Value(v) => self.freeze_to_term(v, FreezeMode::MaterializeClosed)?,
+                    EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
                 let pool = self.host.pool();
-                self.slots.write_ref(
+                self.slots.write_ref_val(
+                    &mut self.arena,
                     pool,
                     list_ref,
                     &[FieldPathSeg::anonymous(idx)],
@@ -4598,6 +3563,116 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 "unknown comptime intrinsic op_id {op_id}"
             ))),
         }
+    }
+
+    /// Zero-`SemanticPool`-pollution fast path for hot builtin intrinsics (`str_concat`,
+    /// `str_slice`, `str_byte_length`, `str_byte`, `str_from_char`, `list_length`, `list_concat`,
+    /// `comptime_integer_div_trunc`, `comptime_integer_rem_trunc`), falling back to
+    /// `eval_named_builtin_intrinsic` for reflection/synthesis builtins.
+    pub(crate) fn eval_named_builtin_intrinsic_val(
+        &mut self,
+        bname: &str,
+        args: &[ComptimeVal],
+        result_ty: TermId,
+    ) -> VmResult<ComptimeVal> {
+        match bname {
+            "str_concat" if args.len() >= 2 => {
+                if let (Some(a), Some(b)) = (
+                    self.arena.read_str(self.pool(), args[0]).map(str::to_owned),
+                    self.arena.read_str(self.pool(), args[1]).map(str::to_owned),
+                ) {
+                    return self.arena.alloc_str_concat(&a, &b);
+                }
+            }
+            "str_byte_length" if !args.is_empty() => {
+                if let Some(s) = self.arena.read_str(self.pool(), args[0]) {
+                    let len = s.len();
+                    return self.arena.from_usize(len);
+                }
+            }
+            "str_byte" if args.len() >= 2 => {
+                if let Some(s) = self.arena.read_str(self.pool(), args[0]) {
+                    let idx = read_usize_val(&self.arena, self.pool(), args[1])?;
+                    let b = *s.as_bytes().get(idx).ok_or(VmError::IndexOutOfBounds {
+                        index: idx as i128,
+                        len: s.len(),
+                    })?;
+                    return Ok(ComptimeVal::from_u8(b));
+                }
+            }
+            "str_from_char" if !args.is_empty() => {
+                if let Some(ch) = crate::val_ops::read_char_val(self.pool(), args[0]) {
+                    let mut buf = [0u8; 4];
+                    let s = ch.encode_utf8(&mut buf);
+                    return self.arena.alloc_str(s);
+                }
+            }
+            "str_slice" if args.len() >= 3 => {
+                if let Some(s) = self.arena.read_str(self.pool(), args[0]).map(str::to_owned) {
+                    let start = read_usize_val(&self.arena, self.pool(), args[1])?;
+                    let end = read_usize_val(&self.arena, self.pool(), args[2])?;
+                    if start <= end
+                        && end <= s.len()
+                        && s.is_char_boundary(start)
+                        && s.is_char_boundary(end)
+                    {
+                        return self.arena.alloc_str(&s[start..end]);
+                    }
+                    return Err(VmError::InvalidOperation(format!(
+                        "invalid str_slice range {start}..{end} for len {}",
+                        s.len()
+                    )));
+                }
+            }
+            "list_length" if !args.is_empty() => {
+                if let Some(ArenaObj::List { elems, .. } | ArenaObj::Tuple { elems }) =
+                    self.arena.get(args[0])
+                {
+                    let len = elems.len();
+                    return self.arena.from_usize(len);
+                }
+            }
+            "list_concat" if args.len() >= 2 => {
+                let pool = self.host.pool();
+                return eval_list_concat_val(&mut self.arena, pool, args[0], args[1], result_ty);
+            }
+            "comptime_integer_div_trunc" if args.len() >= 2 => {
+                let target = self.host.target_data();
+                return eval_int_binary_val(
+                    &mut self.arena,
+                    self.host.pool(),
+                    target,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    IntegerOp::DivideTrunc,
+                    args[0],
+                    args[1],
+                    IntDomain::BigInt,
+                );
+            }
+            "comptime_integer_rem_trunc" if args.len() >= 2 => {
+                let target = self.host.target_data();
+                return eval_int_binary_val(
+                    &mut self.arena,
+                    self.host.pool(),
+                    target,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    IntegerOp::RemainderTrunc,
+                    args[0],
+                    args[1],
+                    IntDomain::BigInt,
+                );
+            }
+            _ => {}
+        }
+
+        let mut arg_terms: SmallVec<[TermId; 8]> = SmallVec::with_capacity(args.len());
+        for &a in args {
+            arg_terms.push(self.freeze_to_term(a, FreezeMode::MaterializeClosed)?);
+        }
+        let res = self.eval_named_builtin_intrinsic(bname, &arg_terms, result_ty)?;
+        Ok(ComptimeVal::term(res))
     }
 
     fn eval_named_builtin_intrinsic(
@@ -5982,7 +5057,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         Err(VmError::NonExhaustiveMatch)
     }
 
-    fn match_pat_in_body(
+    pub(crate) fn match_pat_in_body(
         &mut self,
         body: &Arc<BodyIr>,
         pat_id: body_ir::PatId,
@@ -6075,7 +5150,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         res
     }
 
-    fn eval_nf_arg(&mut self, body: &Arc<BodyIr>, arg: NfArgView<'_>) -> VmResult<TermId> {
+    pub(crate) fn eval_nf_arg(
+        &mut self,
+        body: &Arc<BodyIr>,
+        arg: NfArgView<'_>,
+    ) -> VmResult<TermId> {
         let tid = self.host.tid();
         match arg {
             NfArgView::Value(e) | NfArgView::ListSpread(e) => {
@@ -6196,6 +5275,40 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             NfArgView::Invalid => Err(VmError::InvalidOperation("invalid NF argument".into())),
         }
+    }
+
+    pub(crate) fn read_named_field_val_resolved(
+        &mut self,
+        value: ComptimeVal,
+        name: SymId,
+    ) -> VmResult<ComptimeVal> {
+        let nominal_ty = if let Some(obj) = self.arena.get(value) {
+            match obj {
+                ArenaObj::Struct { ty, .. } | ArenaObj::Enum { ty, .. } => Some(*ty),
+                _ => None,
+            }
+        } else if let Some(t) = value.as_term() {
+            if let TermData::ValNominal { ty, .. } = self.pool().view(t) {
+                Some(ty)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(ty) = nominal_ty {
+            if let Ok(fields) = nominal_or_record_fields(self.host, self.staged_synth, ty) {
+                let names: SmallVec<[SymId; 8]> = fields.into_iter().map(|f| f.name).collect();
+                return eval_named_field_read_val(
+                    &self.arena,
+                    self.pool(),
+                    value,
+                    name,
+                    Some(&names),
+                );
+            }
+        }
+        eval_named_field_read_val(&self.arena, self.pool(), value, name, None)
     }
 
     fn read_named_field_resolved(&mut self, value: TermId, name: SymId) -> VmResult<TermId> {

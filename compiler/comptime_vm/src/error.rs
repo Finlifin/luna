@@ -48,10 +48,27 @@ pub struct ImplicitCallSite {
     pub span: SourceRange,
 }
 
+/// Default per-evaluation arena memory guardrail (`64 MiB`, overridable via `LUNA_COMPTIME_MAX_ARENA_MB`).
+pub const DEFAULT_MAX_ARENA_BYTES: usize = 64 * 1024 * 1024;
+
+/// Resolve the default arena memory budget from `LUNA_COMPTIME_MAX_ARENA_MB` (in MiB),
+/// falling back to [`DEFAULT_MAX_ARENA_BYTES`] (`64 MiB`).
+pub fn default_max_arena_bytes_from_env() -> usize {
+    if let Ok(raw) = std::env::var("LUNA_COMPTIME_MAX_ARENA_MB") {
+        if let Ok(mb) = raw.trim().parse::<usize>() {
+            if mb > 0 {
+                return mb.saturating_mul(1024 * 1024);
+            }
+        }
+    }
+    DEFAULT_MAX_ARENA_BYTES
+}
+
 /// Configuration limits for a [`VmBudget`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VmBudgetConfig {
     pub max_steps: u64,
+    pub max_arena_bytes: usize,
     pub max_call_depth: u32,
     pub max_slots: usize,
     pub max_synth_defs: usize,
@@ -62,6 +79,7 @@ impl Default for VmBudgetConfig {
     fn default() -> Self {
         Self {
             max_steps: 100_000_000,
+            max_arena_bytes: default_max_arena_bytes_from_env(),
             max_call_depth: 256,
             max_slots: 65_536,
             max_synth_defs: 4_096,
@@ -70,11 +88,12 @@ impl Default for VmBudgetConfig {
     }
 }
 
-/// Deterministic fuel/step and resource budget shared identically by Tier 0 and Tier 1.
+/// Deterministic fuel/step and resource budget shared identically by Tier 0, Tier 1, and Tier 2.
 #[derive(Clone, Debug)]
 pub struct VmBudget {
     pub remaining_steps: u64,
     pub steps_spent: u64,
+    pub max_arena_bytes: usize,
     pub call_depth: u32,
     pub max_call_depth: u32,
     pub max_slots: usize,
@@ -93,6 +112,7 @@ impl VmBudget {
         Self {
             remaining_steps: config.max_steps,
             steps_spent: 0,
+            max_arena_bytes: config.max_arena_bytes,
             call_depth: 0,
             max_call_depth: config.max_call_depth,
             max_slots: config.max_slots,
@@ -105,12 +125,18 @@ impl VmBudget {
         Self {
             remaining_steps: max_steps,
             steps_spent: 0,
+            max_arena_bytes: DEFAULT_MAX_ARENA_BYTES,
             call_depth: 0,
             max_call_depth: 256,
             max_slots: 65_536,
             max_synth_defs: 4_096,
             max_limbs: 4_096,
         }
+    }
+
+    pub const fn with_arena_bytes(mut self, max_arena_bytes: usize) -> Self {
+        self.max_arena_bytes = max_arena_bytes;
+        self
     }
 
     /// Charge `cost` execution steps. Consumes remaining fuel even on exhaustion.
@@ -192,6 +218,12 @@ pub enum VmError {
     ReferenceDepthExceeded,
     /// Step/fuel budget exhausted.
     BudgetExhausted,
+    /// Evaluation-local `ComptimeArena` hard memory budget exceeded before allocation.
+    ArenaBudgetExhausted {
+        requested: usize,
+        live: usize,
+        limit: usize,
+    },
     /// Call stack recursion depth exceeded.
     CallDepthExceeded { limit: u32 },
     /// Slot capacity limit exceeded.
@@ -320,6 +352,14 @@ impl fmt::Display for VmError {
             Self::AliasedMutableBorrow => f.write_str("(vm-error aliased-mutable-borrow)"),
             Self::ReferenceDepthExceeded => f.write_str("(vm-error reference-depth-exceeded)"),
             Self::BudgetExhausted => f.write_str("(vm-error budget-exhausted)"),
+            Self::ArenaBudgetExhausted {
+                requested,
+                live,
+                limit,
+            } => write!(
+                f,
+                "(vm-error arena-budget-exhausted (requested {requested}) (live {live}) (limit {limit}))"
+            ),
             Self::CallDepthExceeded { limit } => {
                 write!(f, "(vm-error call-depth-exceeded (limit {limit}))")
             }

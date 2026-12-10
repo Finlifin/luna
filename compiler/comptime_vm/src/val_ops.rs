@@ -1,0 +1,1365 @@
+//! Zero-`SemanticPool`-pollution semantic operations over 64-bit [`ComptimeVal`] +
+//! evaluation-local reclaimable [`ComptimeArena`] (`03-body-ir-and-comptime.md` §三.2–§三.3).
+//!
+//! Invoked identically by BOTH Tier 0 (direct `&BodyIr`) and Tier 1 (`ComptimeBc`), and matched
+//! bit-for-bit by the Tier-2 `x86_64` Baseline + Loop-OSR JIT!
+//!
+//! Hard invariant: ZERO calls to `SemanticPool::intern_term` or `SemanticPool::intern_sym`
+//! inside any arithmetic, comparison, conversion, string, list, tuple, struct, enum, bitvec,
+//! optional, or error-result operation!
+
+use std::cmp::Ordering;
+
+use body_ir::{ErrorConversion, FloatOp, IntegerOp, UnaryConvOp};
+use comptime_runtime::{
+    Integer,
+    bitvec::BitVec,
+    decimal::DecimalValue,
+    float16::{Float16Format, Float16Op},
+    machine::MachineInteger,
+};
+use semantic_pool::{
+    DeclId, OptDeclId, Primitive, SemanticPool, SymId, TargetData, TermData, TermId,
+};
+
+use crate::arena::{ArenaObj, ComptimeArena};
+use crate::error::{VmBudget, VmError, VmResult};
+use crate::value::{ArenaObjKind, ComptimeVal, NarrowKind};
+
+/// Numeric domain encoded into `ComptimeBc` Format-R `sub[6:0]` bits so Tier 1 and Tier 2 JIT
+/// know the exact integer arithmetic semantics from the single 32-bit instruction word without
+/// consulting `SemanticPool`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntDomain {
+    BigInt = 0,
+    I8 = 1,
+    I16 = 2,
+    I32 = 3,
+    I64 = 4,
+    I128 = 5,
+    Isize = 6,
+    U8 = 7,
+    U16 = 8,
+    U32 = 9,
+    U64 = 10,
+    U128 = 11,
+    Usize = 12,
+}
+
+impl IntDomain {
+    #[inline(always)]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::I8,
+            2 => Self::I16,
+            3 => Self::I32,
+            4 => Self::I64,
+            5 => Self::I128,
+            6 => Self::Isize,
+            7 => Self::U8,
+            8 => Self::U16,
+            9 => Self::U32,
+            10 => Self::U64,
+            11 => Self::U128,
+            12 => Self::Usize,
+            _ => Self::BigInt,
+        }
+    }
+
+    #[inline]
+    pub fn from_type_term(pool: &SemanticPool, ty: TermId) -> Self {
+        match pool.view(ty) {
+            TermData::Primitive(Primitive::I8) => Self::I8,
+            TermData::Primitive(Primitive::I16) => Self::I16,
+            TermData::Primitive(Primitive::I32) => Self::I32,
+            TermData::Primitive(Primitive::I64) => Self::I64,
+            TermData::Primitive(Primitive::I128) => Self::I128,
+            TermData::Primitive(Primitive::Isize) => Self::Isize,
+            TermData::Primitive(Primitive::U8) => Self::U8,
+            TermData::Primitive(Primitive::U16) => Self::U16,
+            TermData::Primitive(Primitive::U32) => Self::U32,
+            TermData::Primitive(Primitive::U64) => Self::U64,
+            TermData::Primitive(Primitive::U128) => Self::U128,
+            TermData::Primitive(Primitive::Usize) => Self::Usize,
+            _ => Self::BigInt,
+        }
+    }
+
+    #[inline]
+    pub fn layout(
+        self,
+        target: TargetData,
+        target_sensitive: &mut bool,
+    ) -> Option<(bool, u32, bool)> {
+        match self {
+            Self::BigInt => None,
+            Self::I8 => Some((true, 8, false)),
+            Self::I16 => Some((true, 16, false)),
+            Self::I32 => Some((true, 32, false)),
+            Self::I64 => Some((true, 64, false)),
+            Self::I128 => Some((true, 128, false)),
+            Self::Isize => {
+                *target_sensitive = true;
+                Some((true, target.pointer_bits(), true))
+            }
+            Self::U8 => Some((false, 8, false)),
+            Self::U16 => Some((false, 16, false)),
+            Self::U32 => Some((false, 32, false)),
+            Self::U64 => Some((false, 64, false)),
+            Self::U128 => Some((false, 128, false)),
+            Self::Usize => {
+                *target_sensitive = true;
+                Some((false, target.pointer_bits(), true))
+            }
+        }
+    }
+}
+
+/// Float domain encoded into Format-R `sub[6:0]` for float arithmetic instructions.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloatDomain {
+    Auto = 0,
+    F64 = 1,
+    F32 = 2,
+    F16 = 3,
+    Bf16 = 4,
+    Decimal = 5,
+}
+
+impl FloatDomain {
+    #[inline(always)]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::F64,
+            2 => Self::F32,
+            3 => Self::F16,
+            4 => Self::Bf16,
+            5 => Self::Decimal,
+            _ => Self::Auto,
+        }
+    }
+
+    #[inline]
+    pub fn from_type_term(pool: &SemanticPool, ty: TermId) -> Self {
+        match pool.view(ty) {
+            TermData::Primitive(Primitive::F64) => Self::F64,
+            TermData::Primitive(Primitive::F32) => Self::F32,
+            TermData::Primitive(Primitive::F16) => Self::F16,
+            TermData::Primitive(Primitive::Bf16) => Self::Bf16,
+            TermData::Primitive(Primitive::Float) => Self::Decimal,
+            _ => Self::Auto,
+        }
+    }
+}
+
+// ============================================================================
+// Integer Arithmetic & Comparisons (Zero SemanticPool Pollution!)
+// ============================================================================
+
+#[inline]
+pub fn eval_int_neg_val(
+    arena: &mut ComptimeArena,
+    pool: &SemanticPool,
+    target: TargetData,
+    budget: &mut VmBudget,
+    target_sensitive: &mut bool,
+    operand: ComptimeVal,
+    domain: IntDomain,
+) -> VmResult<ComptimeVal> {
+    if let Some((signed, width, is_ptr)) = domain.layout(target, target_sensitive) {
+        budget.charge(1)?;
+        if let Some(v) = arena.read_i128(pool, operand) {
+            let neg = v.checked_neg().ok_or(VmError::IntegerOverflow)?;
+            if signed {
+                let m = MachineInteger::from_signed(neg, width as u16)?;
+                let s = m.signed_value().ok_or(VmError::IntegerOverflow)?;
+                return arena.from_machine_int(true, width, is_ptr, s, 0);
+            } else {
+                let u = u128::try_from(neg).map_err(|_| VmError::IntegerOverflow)?;
+                let m = MachineInteger::from_unsigned(u, width as u16)?;
+                return arena.from_machine_int(false, width, is_ptr, 0, m.bits());
+            }
+        }
+        let int = arena.read_integer(pool, operand)?;
+        let negated = budget.with_runtime_budget(|b| int.negate(b))?;
+        if signed {
+            let v = negated.to_i128().map_err(|_| VmError::IntegerOverflow)?;
+            let m = MachineInteger::from_signed(v, width as u16)?;
+            let s = m.signed_value().ok_or(VmError::IntegerOverflow)?;
+            return arena.from_machine_int(true, width, is_ptr, s, 0);
+        } else {
+            let v = negated.to_u128().map_err(|_| VmError::IntegerOverflow)?;
+            let m = MachineInteger::from_unsigned(v, width as u16)?;
+            return arena.from_machine_int(false, width, is_ptr, 0, m.bits());
+        }
+    }
+
+    let int = arena.read_integer(pool, operand)?;
+    let negated = budget.with_runtime_budget(|b| int.negate(b))?;
+    arena.alloc_bigint(&negated)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_int_binary_val(
+    arena: &mut ComptimeArena,
+    pool: &SemanticPool,
+    target: TargetData,
+    budget: &mut VmBudget,
+    target_sensitive: &mut bool,
+    op: IntegerOp,
+    left: ComptimeVal,
+    right: ComptimeVal,
+    domain: IntDomain,
+) -> VmResult<ComptimeVal> {
+    if op.is_comparison() {
+        budget.charge(1)?;
+        if let (Some(l), Some(r)) = (arena.read_i128(pool, left), arena.read_i128(pool, right)) {
+            let res = match op {
+                IntegerOp::Equal => l == r,
+                IntegerOp::NotEqual => l != r,
+                IntegerOp::Less => l < r,
+                IntegerOp::LessEqual => l <= r,
+                IntegerOp::Greater => l > r,
+                IntegerOp::GreaterEqual => l >= r,
+                _ => unreachable!(),
+            };
+            return Ok(ComptimeVal::bool(res));
+        }
+        if matches!(op, IntegerOp::Equal | IntegerOp::NotEqual) {
+            let l_is_int = is_integer_val(arena, pool, left);
+            let r_is_int = is_integer_val(arena, pool, right);
+            if !l_is_int || !r_is_int {
+                let eq = eval_scalar_eq_val(arena, pool, budget, left, right)?;
+                let is_eq = eq == ComptimeVal::TRUE;
+                return Ok(ComptimeVal::bool(if op == IntegerOp::Equal {
+                    is_eq
+                } else {
+                    !is_eq
+                }));
+            }
+        }
+        let l = arena.read_integer(pool, left)?;
+        let r = arena.read_integer(pool, right)?;
+        let ord = l.cmp(&r);
+        let res = match op {
+            IntegerOp::Equal => ord == Ordering::Equal,
+            IntegerOp::NotEqual => ord != Ordering::Equal,
+            IntegerOp::Less => ord == Ordering::Less,
+            IntegerOp::LessEqual => ord != Ordering::Greater,
+            IntegerOp::Greater => ord == Ordering::Greater,
+            IntegerOp::GreaterEqual => ord != Ordering::Less,
+            _ => unreachable!(),
+        };
+        return Ok(ComptimeVal::bool(res));
+    }
+
+    if let Some((signed, width, is_ptr)) = domain.layout(target, target_sensitive) {
+        // Ultra-fast native path for <=64-bit signed & unsigned machine integers!
+        if width <= 64 {
+            if let (Some(li), Some(ri)) =
+                (arena.read_i128(pool, left), arena.read_i128(pool, right))
+            {
+                budget.charge(1)?;
+                if signed {
+                    let min = -(1i128 << (width - 1));
+                    let max = (1i128 << (width - 1)) - 1;
+                    if li < min || li > max || ri < min || ri > max {
+                        return Err(VmError::IntegerOverflow);
+                    }
+                    let res = match op {
+                        IntegerOp::Add => li.checked_add(ri).ok_or(VmError::IntegerOverflow)?,
+                        IntegerOp::Subtract => {
+                            li.checked_sub(ri).ok_or(VmError::IntegerOverflow)?
+                        }
+                        IntegerOp::Multiply => {
+                            li.checked_mul(ri).ok_or(VmError::IntegerOverflow)?
+                        }
+                        IntegerOp::DivideTrunc => {
+                            if ri == 0 {
+                                return Err(VmError::DivisionByZero);
+                            }
+                            li.checked_div(ri).ok_or(VmError::IntegerOverflow)?
+                        }
+                        IntegerOp::RemainderTrunc => {
+                            if ri == 0 {
+                                return Err(VmError::DivisionByZero);
+                            }
+                            li.checked_rem(ri).ok_or(VmError::IntegerOverflow)?
+                        }
+                        _ => unreachable!(),
+                    };
+                    if res < min || res > max {
+                        return Err(VmError::IntegerOverflow);
+                    }
+                    return arena.from_machine_int(true, width, is_ptr, res, 0);
+                } else {
+                    let max = if width == 64 {
+                        u64::MAX as u128
+                    } else {
+                        (1u128 << width) - 1
+                    };
+                    if li < 0 || ri < 0 {
+                        return Err(VmError::IntegerOverflow);
+                    }
+                    let lu = li as u128;
+                    let ru = ri as u128;
+                    if lu > max || ru > max {
+                        return Err(VmError::IntegerOverflow);
+                    }
+                    let res = match op {
+                        IntegerOp::Add => lu.checked_add(ru).ok_or(VmError::IntegerOverflow)?,
+                        IntegerOp::Subtract => {
+                            lu.checked_sub(ru).ok_or(VmError::IntegerOverflow)?
+                        }
+                        IntegerOp::Multiply => {
+                            lu.checked_mul(ru).ok_or(VmError::IntegerOverflow)?
+                        }
+                        IntegerOp::DivideTrunc => {
+                            if ru == 0 {
+                                return Err(VmError::DivisionByZero);
+                            }
+                            lu / ru
+                        }
+                        IntegerOp::RemainderTrunc => {
+                            if ru == 0 {
+                                return Err(VmError::DivisionByZero);
+                            }
+                            lu % ru
+                        }
+                        _ => unreachable!(),
+                    };
+                    if res > max {
+                        return Err(VmError::IntegerOverflow);
+                    }
+                    return arena.from_machine_int(false, width, is_ptr, 0, res);
+                }
+            }
+        }
+
+        // General 128-bit or BigInt-operand machine integer path
+        let lm = to_machine_int_val(arena, pool, left, signed, width)?;
+        let rm = to_machine_int_val(arena, pool, right, signed, width)?;
+        let res = budget.with_runtime_budget(|b| match op {
+            IntegerOp::Add => lm.add(rm, b),
+            IntegerOp::Subtract => lm.subtract(rm, b),
+            IntegerOp::Multiply => lm.multiply(rm, b),
+            IntegerOp::DivideTrunc => lm.div_rem_trunc(rm, b).map(|(q, _)| q),
+            IntegerOp::RemainderTrunc => lm.div_rem_trunc(rm, b).map(|(_, r)| r),
+            _ => unreachable!(),
+        })?;
+        return if let Some(s) = res.signed_value() {
+            arena.from_machine_int(true, width, is_ptr, s, 0)
+        } else {
+            arena.from_machine_int(false, width, is_ptr, 0, res.bits())
+        };
+    }
+
+    // Exact arbitrary-precision `Integer` — result goes into `ComptimeArena::BigInt`
+    // (recycled limb pool, ZERO `SemanticPool` writes!)
+    let l = arena.read_integer(pool, left)?;
+    let r = arena.read_integer(pool, right)?;
+    let res = budget.with_runtime_budget(|b| match op {
+        IntegerOp::Add => l.add(&r, b),
+        IntegerOp::Subtract => l.subtract(&r, b),
+        IntegerOp::Multiply => l.multiply(&r, b),
+        IntegerOp::DivideTrunc => l.div_rem_trunc(&r, b).map(|(q, _)| q),
+        IntegerOp::RemainderTrunc => l.div_rem_trunc(&r, b).map(|(_, rem)| rem),
+        _ => unreachable!(),
+    })?;
+    arena.alloc_bigint(&res)
+}
+
+#[inline]
+pub fn is_integer_val(_arena: &ComptimeArena, pool: &SemanticPool, val: ComptimeVal) -> bool {
+    if val.as_inline_i128().is_some() {
+        return true;
+    }
+    if let Some((kind, _)) = val.as_arena_handle() {
+        return matches!(
+            kind,
+            ArenaObjKind::BoxedI64
+                | ArenaObjKind::BoxedU64
+                | ArenaObjKind::BoxedIsize
+                | ArenaObjKind::BoxedUsize
+                | ArenaObjKind::BoxedI128
+                | ArenaObjKind::BoxedU128
+                | ArenaObjKind::BigInt
+        );
+    }
+    if let Some(t) = val.as_term() {
+        return matches!(pool.view(t), TermData::ValInt(_));
+    }
+    false
+}
+
+fn to_machine_int_val(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    val: ComptimeVal,
+    signed: bool,
+    width: u32,
+) -> VmResult<MachineInteger> {
+    let int = arena.read_integer(pool, val)?;
+    if signed {
+        let v = int.to_signed(width)?;
+        Ok(MachineInteger::from_signed(v, width as u16)?)
+    } else {
+        let v = int.to_unsigned(width)?;
+        Ok(MachineInteger::from_unsigned(v, width as u16)?)
+    }
+}
+
+// ============================================================================
+// Float & Exact Decimal Arithmetic (Zero SemanticPool Pollution!)
+// ============================================================================
+
+enum DecodedFloat {
+    F64(u64),
+    F32(u32),
+    F16(u16),
+    Bf16(u16),
+    Decimal(DecimalValue),
+}
+
+fn decode_float_val(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    budget: &mut VmBudget,
+    val: ComptimeVal,
+) -> VmResult<DecodedFloat> {
+    if let Some(bits) = val.as_f64_bits_inline() {
+        return Ok(DecodedFloat::F64(bits));
+    }
+    if let Some((kind, raw)) = val.as_narrow() {
+        return match kind {
+            NarrowKind::F32 => Ok(DecodedFloat::F32(raw)),
+            NarrowKind::F16 => Ok(DecodedFloat::F16(raw as u16)),
+            NarrowKind::Bf16 => Ok(DecodedFloat::Bf16(raw as u16)),
+            _ => Err(VmError::TypeMismatch {
+                expected: "floating-point value",
+                detail: format!("got {val}"),
+            }),
+        };
+    }
+    if let Some(obj) = arena.get(val) {
+        return match obj {
+            ArenaObj::BoxedF64(bits) => Ok(DecodedFloat::F64(*bits)),
+            ArenaObj::DecimalFloat(d) => Ok(DecodedFloat::Decimal(d.clone())),
+            _ => Err(VmError::TypeMismatch {
+                expected: "floating-point value",
+                detail: format!("got arena {obj:?}"),
+            }),
+        };
+    }
+    if let Some(t) = val.as_term() {
+        return match pool.view(t) {
+            TermData::ValFloat64(bits) => Ok(DecodedFloat::F64(bits)),
+            TermData::ValFloat32(bits) => Ok(DecodedFloat::F32(bits)),
+            TermData::ValFloat16(bits) => Ok(DecodedFloat::F16(bits)),
+            TermData::ValBFloat16(bits) => Ok(DecodedFloat::Bf16(bits)),
+            TermData::ValDecimal(d) => {
+                let digits = pool.sym_str(d.digits);
+                let exp = Integer::from_sign_and_limbs(d.exp_negative, d.exp_limbs.to_vec());
+                let exp_str = budget.with_runtime_budget(|b| exp.to_decimal_literal(b))?;
+                let mut spelling = String::new();
+                if d.negative {
+                    spelling.push('-');
+                }
+                spelling.push_str(digits);
+                spelling.push_str(".0e");
+                spelling.push_str(&exp_str);
+                let dec =
+                    budget.with_runtime_budget(|b| DecimalValue::parse_literal(&spelling, b))?;
+                Ok(DecodedFloat::Decimal(dec))
+            }
+            other => Err(VmError::TypeMismatch {
+                expected: "floating-point value",
+                detail: format!("got {other:?}"),
+            }),
+        };
+    }
+    Err(VmError::TypeMismatch {
+        expected: "floating-point value",
+        detail: format!("got {val}"),
+    })
+}
+
+pub fn eval_float_neg_val(
+    arena: &mut ComptimeArena,
+    pool: &SemanticPool,
+    budget: &mut VmBudget,
+    operand: ComptimeVal,
+) -> VmResult<ComptimeVal> {
+    budget.charge(1)?;
+    match decode_float_val(arena, pool, budget, operand)? {
+        DecodedFloat::F64(bits) => arena.from_f64_bits(bits ^ (1u64 << 63)),
+        DecodedFloat::F32(bits) => Ok(ComptimeVal::from_f32_bits(bits ^ (1u32 << 31))),
+        DecodedFloat::F16(bits) => Ok(ComptimeVal::from_f16_bits(bits ^ (1u16 << 15))),
+        DecodedFloat::Bf16(bits) => Ok(ComptimeVal::from_bf16_bits(bits ^ (1u16 << 15))),
+        DecodedFloat::Decimal(d) => {
+            let neg = budget.with_runtime_budget(|b| d.negate(b))?;
+            arena.alloc_decimal(neg)
+        }
+    }
+}
+
+pub fn eval_float_binary_val(
+    arena: &mut ComptimeArena,
+    pool: &SemanticPool,
+    budget: &mut VmBudget,
+    op: FloatOp,
+    left: ComptimeVal,
+    right: ComptimeVal,
+) -> VmResult<ComptimeVal> {
+    budget.charge(1)?;
+    // Ultra-fast f64 inline path (matches Tier-2 JIT SSE2 path!)
+    if let (Some(lb), Some(rb)) = (
+        arena.read_f64_bits(pool, left),
+        arena.read_f64_bits(pool, right),
+    ) {
+        let a = f64::from_bits(lb);
+        let b = f64::from_bits(rb);
+        let r = match op {
+            FloatOp::Add => a + b,
+            FloatOp::Subtract => a - b,
+            FloatOp::Multiply => a * b,
+            FloatOp::Divide => a / b,
+            FloatOp::Remainder => a % b,
+        };
+        return arena.from_f64(r);
+    }
+
+    match (
+        decode_float_val(arena, pool, budget, left)?,
+        decode_float_val(arena, pool, budget, right)?,
+    ) {
+        (DecodedFloat::F32(lb), DecodedFloat::F32(rb)) => {
+            let a = f32::from_bits(lb);
+            let b = f32::from_bits(rb);
+            let r = match op {
+                FloatOp::Add => a + b,
+                FloatOp::Subtract => a - b,
+                FloatOp::Multiply => a * b,
+                FloatOp::Divide => a / b,
+                FloatOp::Remainder => a % b,
+            };
+            Ok(ComptimeVal::from_f32_bits(r.to_bits()))
+        }
+        (DecodedFloat::F16(lb), DecodedFloat::F16(rb)) => {
+            let f16_op = match op {
+                FloatOp::Add => Float16Op::Add,
+                FloatOp::Subtract => Float16Op::Subtract,
+                FloatOp::Multiply => Float16Op::Multiply,
+                FloatOp::Divide => Float16Op::Divide,
+                FloatOp::Remainder => Float16Op::Remainder,
+            };
+            let bits = budget
+                .with_runtime_budget(|b| Float16Format::Binary16.arithmetic(f16_op, lb, rb, b))?;
+            Ok(ComptimeVal::from_f16_bits(bits))
+        }
+        (DecodedFloat::Bf16(lb), DecodedFloat::Bf16(rb)) => {
+            let f16_op = match op {
+                FloatOp::Add => Float16Op::Add,
+                FloatOp::Subtract => Float16Op::Subtract,
+                FloatOp::Multiply => Float16Op::Multiply,
+                FloatOp::Divide => Float16Op::Divide,
+                FloatOp::Remainder => Float16Op::Remainder,
+            };
+            let bits = budget
+                .with_runtime_budget(|b| Float16Format::BFloat16.arithmetic(f16_op, lb, rb, b))?;
+            Ok(ComptimeVal::from_bf16_bits(bits))
+        }
+        (DecodedFloat::Decimal(l), DecodedFloat::Decimal(r)) => {
+            let res = budget.with_runtime_budget(|b| match op {
+                FloatOp::Add => l.add(&r, b),
+                FloatOp::Subtract => l.subtract(&r, b),
+                FloatOp::Multiply => l.multiply(&r, b),
+                FloatOp::Divide | FloatOp::Remainder => Err(comptime_runtime::Error::OutOfRange),
+            })?;
+            arena.alloc_decimal(res)
+        }
+        _ => Err(VmError::TypeMismatch {
+            expected: "matching floating-point operands",
+            detail: format!("left={left}, right={right}"),
+        }),
+    }
+}
+
+// ============================================================================
+// Scalar Comparisons, Equality & BitVec Operations (Zero SemanticPool Pollution!)
+// ============================================================================
+
+pub fn eval_scalar_cmp_val(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    budget: &mut VmBudget,
+    op: IntegerOp,
+    left: ComptimeVal,
+    right: ComptimeVal,
+) -> VmResult<ComptimeVal> {
+    budget.charge(1)?;
+    if let (Some(l), Some(r)) = (arena.read_i128(pool, left), arena.read_i128(pool, right)) {
+        return Ok(ComptimeVal::bool(cmp_ord(op, l.cmp(&r))));
+    }
+    if let (Some(lb), Some(rb)) = (
+        arena.read_f64_bits(pool, left),
+        arena.read_f64_bits(pool, right),
+    ) {
+        let ord = f64::from_bits(lb).partial_cmp(&f64::from_bits(rb));
+        return Ok(ComptimeVal::bool(cmp_partial_ord(op, ord)));
+    }
+    if let (Some(a), Some(b)) = (arena.read_bool(pool, left), arena.read_bool(pool, right)) {
+        return Ok(ComptimeVal::bool(cmp_ord(op, a.cmp(&b))));
+    }
+    if let (Some(a), Some(b)) = (read_char_val(pool, left), read_char_val(pool, right)) {
+        return Ok(ComptimeVal::bool(cmp_ord(op, a.cmp(&b))));
+    }
+    if let (Some(a), Some(b)) = (arena.read_str(pool, left), arena.read_str(pool, right)) {
+        return Ok(ComptimeVal::bool(cmp_ord(op, a.cmp(b))));
+    }
+    if is_integer_val(arena, pool, left) && is_integer_val(arena, pool, right) {
+        let l = arena.read_integer(pool, left)?;
+        let r = arena.read_integer(pool, right)?;
+        return Ok(ComptimeVal::bool(cmp_ord(op, l.cmp(&r))));
+    }
+    if let (Ok(lf), Ok(rf)) = (
+        decode_float_val(arena, pool, budget, left),
+        decode_float_val(arena, pool, budget, right),
+    ) {
+        let ord = match (lf, rf) {
+            (DecodedFloat::F32(a), DecodedFloat::F32(b)) => {
+                f32::from_bits(a).partial_cmp(&f32::from_bits(b))
+            }
+            (DecodedFloat::F16(a), DecodedFloat::F16(b)) => Float16Format::Binary16.compare(a, b),
+            (DecodedFloat::Bf16(a), DecodedFloat::Bf16(b)) => Float16Format::BFloat16.compare(a, b),
+            (DecodedFloat::Decimal(a), DecodedFloat::Decimal(b)) => {
+                Some(budget.with_runtime_budget(|bud| a.compare(&b, bud))?)
+            }
+            _ => None,
+        };
+        return Ok(ComptimeVal::bool(cmp_partial_ord(op, ord)));
+    }
+    Err(VmError::TypeMismatch {
+        expected: "ordered scalar operands",
+        detail: format!("left={left}, right={right}"),
+    })
+}
+
+pub fn eval_scalar_eq_val(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    budget: &mut VmBudget,
+    left: ComptimeVal,
+    right: ComptimeVal,
+) -> VmResult<ComptimeVal> {
+    budget.charge(1)?;
+    if let (Some(lb), Some(rb)) = (
+        arena.read_f64_bits(pool, left),
+        arena.read_f64_bits(pool, right),
+    ) {
+        return Ok(ComptimeVal::bool(f64::from_bits(lb) == f64::from_bits(rb)));
+    }
+    if left == right {
+        if let Some((NarrowKind::F32, bits)) = left.as_narrow() {
+            return Ok(ComptimeVal::bool(!f32::from_bits(bits).is_nan()));
+        }
+        if let Some((NarrowKind::F16, bits)) = left.as_narrow() {
+            return Ok(ComptimeVal::bool(
+                Float16Format::Binary16.compare(bits as u16, bits as u16) == Some(Ordering::Equal),
+            ));
+        }
+        if let Some((NarrowKind::Bf16, bits)) = left.as_narrow() {
+            return Ok(ComptimeVal::bool(
+                Float16Format::BFloat16.compare(bits as u16, bits as u16) == Some(Ordering::Equal),
+            ));
+        }
+        if let Some(t) = left.as_term() {
+            return match pool.view(t) {
+                TermData::ValFloat32(bits) => Ok(ComptimeVal::bool(!f32::from_bits(bits).is_nan())),
+                TermData::ValFloat16(bits) => Ok(ComptimeVal::bool(
+                    Float16Format::Binary16.compare(bits, bits) == Some(Ordering::Equal),
+                )),
+                TermData::ValBFloat16(bits) => Ok(ComptimeVal::bool(
+                    Float16Format::BFloat16.compare(bits, bits) == Some(Ordering::Equal),
+                )),
+                _ => Ok(ComptimeVal::TRUE),
+            };
+        }
+        return Ok(ComptimeVal::TRUE);
+    }
+    if let (Some(l), Some(r)) = (arena.read_i128(pool, left), arena.read_i128(pool, right)) {
+        return Ok(ComptimeVal::bool(l == r));
+    }
+    if let (Some(a), Some(b)) = (arena.read_bool(pool, left), arena.read_bool(pool, right)) {
+        return Ok(ComptimeVal::bool(a == b));
+    }
+    if let (Some(a), Some(b)) = (read_char_val(pool, left), read_char_val(pool, right)) {
+        return Ok(ComptimeVal::bool(a == b));
+    }
+    if let (Some(a), Some(b)) = (arena.read_str(pool, left), arena.read_str(pool, right)) {
+        return Ok(ComptimeVal::bool(a == b));
+    }
+    if is_integer_val(arena, pool, left) && is_integer_val(arena, pool, right) {
+        let l = arena.read_integer(pool, left)?;
+        let r = arena.read_integer(pool, right)?;
+        return Ok(ComptimeVal::bool(l == r));
+    }
+    if (left.is_unit() || left.as_term() == Some(TermId::VAL_UNIT))
+        && (right.is_unit() || right.as_term() == Some(TermId::VAL_UNIT))
+    {
+        return Ok(ComptimeVal::TRUE);
+    }
+    if let (Ok(lf), Ok(rf)) = (
+        decode_float_val(arena, pool, budget, left),
+        decode_float_val(arena, pool, budget, right),
+    ) {
+        let eq = match (lf, rf) {
+            (DecodedFloat::F32(a), DecodedFloat::F32(b)) => f32::from_bits(a) == f32::from_bits(b),
+            (DecodedFloat::F16(a), DecodedFloat::F16(b)) => {
+                Float16Format::Binary16.compare(a, b) == Some(Ordering::Equal)
+            }
+            (DecodedFloat::Bf16(a), DecodedFloat::Bf16(b)) => {
+                Float16Format::BFloat16.compare(a, b) == Some(Ordering::Equal)
+            }
+            (DecodedFloat::Decimal(a), DecodedFloat::Decimal(b)) => {
+                budget.with_runtime_budget(|bud| a.compare(&b, bud))? == Ordering::Equal
+            }
+            _ => false,
+        };
+        return Ok(ComptimeVal::bool(eq));
+    }
+    if let (Some(l_bv), Some(r_bv)) = (
+        try_read_bitvec_val(arena, pool, left),
+        try_read_bitvec_val(arena, pool, right),
+    ) {
+        return Ok(ComptimeVal::bool(l_bv == r_bv));
+    }
+    // Structural equality for arena aggregates vs Term aggregates
+    val_structural_eq(arena, pool, budget, left, right)
+}
+
+fn val_structural_eq(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    budget: &mut VmBudget,
+    left: ComptimeVal,
+    right: ComptimeVal,
+) -> VmResult<ComptimeVal> {
+    if left == right {
+        return Ok(ComptimeVal::TRUE);
+    }
+    if let (Some(lt), Some(rt)) = (left.as_term(), right.as_term()) {
+        return Ok(ComptimeVal::bool(lt == rt));
+    }
+    match (arena.get(left), arena.get(right)) {
+        (Some(ArenaObj::Tuple { elems: a }), Some(ArenaObj::Tuple { elems: b }))
+        | (Some(ArenaObj::List { elems: a, .. }), Some(ArenaObj::List { elems: b, .. })) => {
+            if a.len() != b.len() {
+                return Ok(ComptimeVal::FALSE);
+            }
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                if eval_scalar_eq_val(arena, pool, budget, x, y)? != ComptimeVal::TRUE {
+                    return Ok(ComptimeVal::FALSE);
+                }
+            }
+            Ok(ComptimeVal::TRUE)
+        }
+        (
+            Some(ArenaObj::Struct {
+                ty: ta, fields: fa, ..
+            }),
+            Some(ArenaObj::Struct {
+                ty: tb, fields: fb, ..
+            }),
+        ) => {
+            if ta != tb || fa.len() != fb.len() {
+                return Ok(ComptimeVal::FALSE);
+            }
+            for (&x, &y) in fa.iter().zip(fb.iter()) {
+                if eval_scalar_eq_val(arena, pool, budget, x, y)? != ComptimeVal::TRUE {
+                    return Ok(ComptimeVal::FALSE);
+                }
+            }
+            Ok(ComptimeVal::TRUE)
+        }
+        (
+            Some(ArenaObj::Enum {
+                ty: ta,
+                variant: va,
+                fields: fa,
+                ..
+            }),
+            Some(ArenaObj::Enum {
+                ty: tb,
+                variant: vb,
+                fields: fb,
+                ..
+            }),
+        ) => {
+            if ta != tb || va != vb || fa.len() != fb.len() {
+                return Ok(ComptimeVal::FALSE);
+            }
+            for (&x, &y) in fa.iter().zip(fb.iter()) {
+                if eval_scalar_eq_val(arena, pool, budget, x, y)? != ComptimeVal::TRUE {
+                    return Ok(ComptimeVal::FALSE);
+                }
+            }
+            Ok(ComptimeVal::TRUE)
+        }
+        (Some(ArenaObj::Optional { inner: a, .. }), Some(ArenaObj::Optional { inner: b, .. })) => {
+            match (a, b) {
+                (None, None) => Ok(ComptimeVal::TRUE),
+                (Some(x), Some(y)) => eval_scalar_eq_val(arena, pool, budget, *x, *y),
+                _ => Ok(ComptimeVal::FALSE),
+            }
+        }
+        _ => Ok(ComptimeVal::FALSE),
+    }
+}
+
+#[inline]
+pub fn eval_bit_eq_val(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    left: ComptimeVal,
+    right: ComptimeVal,
+) -> VmResult<ComptimeVal> {
+    if let (Some(lb), Some(rb)) = (
+        arena.read_f64_bits(pool, left),
+        arena.read_f64_bits(pool, right),
+    ) {
+        return Ok(ComptimeVal::bool(lb == rb));
+    }
+    if left == right {
+        return Ok(ComptimeVal::TRUE);
+    }
+    if let (Some(a), Some(b)) = (
+        try_read_bitvec_val(arena, pool, left),
+        try_read_bitvec_val(arena, pool, right),
+    ) {
+        return Ok(ComptimeVal::bool(a == b));
+    }
+    if let (Some(l), Some(r)) = (arena.read_i128(pool, left), arena.read_i128(pool, right)) {
+        return Ok(ComptimeVal::bool(l == r));
+    }
+    Ok(ComptimeVal::FALSE)
+}
+
+#[inline]
+pub fn eval_not_val(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    val: ComptimeVal,
+) -> VmResult<ComptimeVal> {
+    match arena.read_bool(pool, val) {
+        Some(b) => Ok(ComptimeVal::bool(!b)),
+        None => Err(VmError::TypeMismatch {
+            expected: "bool",
+            detail: format!("got {val}"),
+        }),
+    }
+}
+
+#[inline]
+pub fn read_char_val(pool: &SemanticPool, val: ComptimeVal) -> Option<char> {
+    if let Some(c) = val.as_char() {
+        return Some(c);
+    }
+    if let Some(t) = val.as_term() {
+        if let TermData::ValChar(c) = pool.view(t) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+#[inline]
+pub fn read_usize_val(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    val: ComptimeVal,
+) -> VmResult<usize> {
+    if let Some(v) = val.as_usize_small() {
+        return Ok(v);
+    }
+    if let Some(v) = arena.read_i128(pool, val) {
+        return usize::try_from(v).map_err(|_| VmError::IntegerOverflow);
+    }
+    let int = arena.read_integer(pool, val)?;
+    let u = int.to_u128().map_err(|_| VmError::IntegerOverflow)?;
+    usize::try_from(u).map_err(|_| VmError::IntegerOverflow)
+}
+
+#[inline]
+fn cmp_ord(op: IntegerOp, ord: Ordering) -> bool {
+    match op {
+        IntegerOp::Equal => ord == Ordering::Equal,
+        IntegerOp::NotEqual => ord != Ordering::Equal,
+        IntegerOp::Less => ord == Ordering::Less,
+        IntegerOp::LessEqual => ord != Ordering::Greater,
+        IntegerOp::Greater => ord == Ordering::Greater,
+        IntegerOp::GreaterEqual => ord != Ordering::Less,
+        _ => false,
+    }
+}
+
+#[inline]
+fn cmp_partial_ord(op: IntegerOp, ord: Option<Ordering>) -> bool {
+    match (op, ord) {
+        (IntegerOp::Equal, Some(Ordering::Equal)) => true,
+        (IntegerOp::NotEqual, Some(Ordering::Equal)) => false,
+        (IntegerOp::NotEqual, _) => true,
+        (IntegerOp::Less, Some(Ordering::Less)) => true,
+        (IntegerOp::LessEqual, Some(Ordering::Less | Ordering::Equal)) => true,
+        (IntegerOp::Greater, Some(Ordering::Greater)) => true,
+        (IntegerOp::GreaterEqual, Some(Ordering::Greater | Ordering::Equal)) => true,
+        _ => false,
+    }
+}
+
+// ============================================================================
+// BitVec Operations (Zero SemanticPool Pollution!)
+// ============================================================================
+
+pub fn try_read_bitvec_val(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    val: ComptimeVal,
+) -> Option<BitVec> {
+    let mut b = comptime_runtime::Budget {
+        steps: usize::MAX,
+        max_limbs: 4096,
+    };
+    if let Some(ArenaObj::BitVec { width, words }) = arena.get(val) {
+        return BitVec::from_words(*width as usize, words, &mut b).ok();
+    }
+    if let Some(t) = val.as_term() {
+        if let TermData::ValBitVec(bv) = pool.view(t) {
+            return BitVec::from_words(bv.width as usize, &bv.words, &mut b).ok();
+        }
+    }
+    None
+}
+
+pub fn read_bitvec_val(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    val: ComptimeVal,
+) -> VmResult<BitVec> {
+    try_read_bitvec_val(arena, pool, val).ok_or_else(|| VmError::TypeMismatch {
+        expected: "BitVec",
+        detail: format!("got {val}"),
+    })
+}
+
+pub fn eval_bit_index_val(
+    arena: &mut ComptimeArena,
+    pool: &SemanticPool,
+    budget: &mut VmBudget,
+    val: ComptimeVal,
+    idx_val: ComptimeVal,
+) -> VmResult<ComptimeVal> {
+    let bv = read_bitvec_val(arena, pool, val)?;
+    let idx = read_usize_val(arena, pool, idx_val)?;
+    let bit = budget.with_runtime_budget(|b| bv.bit(idx, b))?;
+    arena.alloc_bitvec(&bit)
+}
+
+pub fn eval_bit_concat_val(
+    arena: &mut ComptimeArena,
+    pool: &SemanticPool,
+    budget: &mut VmBudget,
+    left: ComptimeVal,
+    right: ComptimeVal,
+) -> VmResult<ComptimeVal> {
+    let l = read_bitvec_val(arena, pool, left)?;
+    let r = read_bitvec_val(arena, pool, right)?;
+    let out = budget.with_runtime_budget(|b| l.concat(&r, b))?;
+    arena.alloc_bitvec(&out)
+}
+
+pub fn eval_bit_slice_val(
+    arena: &mut ComptimeArena,
+    pool: &SemanticPool,
+    budget: &mut VmBudget,
+    val: ComptimeVal,
+    start: u32,
+    end: u32,
+) -> VmResult<ComptimeVal> {
+    let bv = read_bitvec_val(arena, pool, val)?;
+    let out = budget.with_runtime_budget(|b| bv.slice(start as usize, end as usize, b))?;
+    arena.alloc_bitvec(&out)
+}
+
+pub fn eval_bit_window_val(
+    arena: &mut ComptimeArena,
+    pool: &SemanticPool,
+    budget: &mut VmBudget,
+    val: ComptimeVal,
+    start_val: ComptimeVal,
+    end_val: ComptimeVal,
+) -> VmResult<ComptimeVal> {
+    let bv = read_bitvec_val(arena, pool, val)?;
+    let start = read_usize_val(arena, pool, start_val)?;
+    let end = read_usize_val(arena, pool, end_val)?;
+    let out = budget.with_runtime_budget(|b| bv.slice(start, end, b))?;
+    arena.alloc_bitvec(&out)
+}
+
+// ============================================================================
+// Aggregates, Lists, Tuples, Optionals & ErrorResults (Zero SemanticPool Pollution!)
+// ============================================================================
+
+pub fn eval_field_read_val(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    val: ComptimeVal,
+    index: u32,
+    expected_decl: Option<DeclId>,
+) -> VmResult<ComptimeVal> {
+    let idx = index as usize;
+    if let Some(obj) = arena.get(val) {
+        return match obj {
+            ArenaObj::Struct { decl, fields, .. } | ArenaObj::Enum { decl, fields, .. } => {
+                if let (Some(exp), Some(actual)) = (expected_decl, decl.get()) {
+                    if exp != actual {
+                        return Err(VmError::FieldOwnerMismatch {
+                            expected: Some(exp),
+                            found: Some(actual),
+                        });
+                    }
+                }
+                fields.get(idx).copied().ok_or(VmError::FieldOutOfBounds {
+                    index,
+                    len: fields.len(),
+                })
+            }
+            ArenaObj::AnonRecord { fields, .. } | ArenaObj::Object { fields, .. } => {
+                fields.get(idx).copied().ok_or(VmError::FieldOutOfBounds {
+                    index,
+                    len: fields.len(),
+                })
+            }
+            ArenaObj::Tuple { elems } | ArenaObj::List { elems, .. } => {
+                elems.get(idx).copied().ok_or(VmError::FieldOutOfBounds {
+                    index,
+                    len: elems.len(),
+                })
+            }
+            other => Err(VmError::TypeMismatch {
+                expected: "aggregate with fields",
+                detail: format!("Field({index}) on arena {other:?}"),
+            }),
+        };
+    }
+    if let Some(term) = val.as_term() {
+        let t = crate::ops_kernel::eval_field_read(pool, term, index, expected_decl)?;
+        return Ok(ComptimeVal::term(t));
+    }
+    Err(VmError::TypeMismatch {
+        expected: "aggregate with fields",
+        detail: format!("Field({index}) on {val}"),
+    })
+}
+
+pub fn eval_named_field_read_val(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    val: ComptimeVal,
+    name: SymId,
+    nominal_field_names: Option<&[SymId]>,
+) -> VmResult<ComptimeVal> {
+    if let Some(obj) = arena.get(val) {
+        return match obj {
+            ArenaObj::AnonRecord { names, fields } => names
+                .iter()
+                .rposition(|&k| k == name)
+                .and_then(|idx| fields.get(idx).copied())
+                .ok_or(VmError::UnknownField(name)),
+            ArenaObj::Object { names, fields } => names
+                .iter()
+                .rposition(|&k| k == Some(name))
+                .and_then(|idx| fields.get(idx).copied())
+                .ok_or(VmError::UnknownField(name)),
+            ArenaObj::Struct { fields, .. } | ArenaObj::Enum { fields, .. } => {
+                if let Some(names) = nominal_field_names {
+                    if let Some(idx) = names.iter().position(|&n| n == name) {
+                        return fields.get(idx).copied().ok_or(VmError::FieldOutOfBounds {
+                            index: idx as u32,
+                            len: fields.len(),
+                        });
+                    }
+                }
+                Err(VmError::UnknownField(name))
+            }
+            other => Err(VmError::TypeMismatch {
+                expected: "record or nominal struct",
+                detail: format!("NamedField on arena {other:?}"),
+            }),
+        };
+    }
+    if let Some(term) = val.as_term() {
+        let t = crate::ops_kernel::eval_named_field_read(pool, term, name, nominal_field_names)?;
+        return Ok(ComptimeVal::term(t));
+    }
+    Err(VmError::TypeMismatch {
+        expected: "record or nominal struct",
+        detail: format!("NamedField on {val}"),
+    })
+}
+
+pub fn flatten_list_val(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    val: ComptimeVal,
+    out: &mut Vec<ComptimeVal>,
+) -> VmResult<()> {
+    if let Some(obj) = arena.get(val) {
+        return match obj {
+            ArenaObj::List { elems, .. } | ArenaObj::Tuple { elems } => {
+                out.extend_from_slice(elems);
+                Ok(())
+            }
+            other => Err(VmError::TypeMismatch {
+                expected: "list or tuple",
+                detail: format!("got arena {other:?}"),
+            }),
+        };
+    }
+    if let Some(term) = val.as_term() {
+        let mut flat = Vec::new();
+        crate::reflection::flatten_list_term(pool, term, &mut flat)?;
+        out.extend(flat.into_iter().map(ComptimeVal::term));
+        return Ok(());
+    }
+    Err(VmError::TypeMismatch {
+        expected: "list or tuple",
+        detail: format!("got {val}"),
+    })
+}
+
+pub fn eval_type_list_index_val(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    list: ComptimeVal,
+    idx_val: ComptimeVal,
+) -> VmResult<ComptimeVal> {
+    let idx = read_usize_val(arena, pool, idx_val)?;
+    if let Some(ArenaObj::List { elems, .. } | ArenaObj::Tuple { elems }) = arena.get(list) {
+        return elems.get(idx).copied().ok_or(VmError::IndexOutOfBounds {
+            index: idx as i128,
+            len: elems.len(),
+        });
+    }
+    let mut flat = Vec::new();
+    flatten_list_val(arena, pool, list, &mut flat)?;
+    flat.get(idx).copied().ok_or(VmError::IndexOutOfBounds {
+        index: idx as i128,
+        len: flat.len(),
+    })
+}
+
+pub fn eval_list_concat_val(
+    arena: &mut ComptimeArena,
+    pool: &SemanticPool,
+    left: ComptimeVal,
+    right: ComptimeVal,
+    result_ty: TermId,
+) -> VmResult<ComptimeVal> {
+    let mut flat = Vec::new();
+    flatten_list_val(arena, pool, left, &mut flat)?;
+    flatten_list_val(arena, pool, right, &mut flat)?;
+    arena.alloc_list(result_ty, flat)
+}
+
+pub fn eval_tuple_append_val(
+    arena: &mut ComptimeArena,
+    pool: &SemanticPool,
+    tid: semantic_pool::ThreadId,
+    tuple: ComptimeVal,
+    element: ComptimeVal,
+) -> VmResult<ComptimeVal> {
+    if let Some(ArenaObj::Tuple { elems }) = arena.get(tuple) {
+        let mut next = Vec::with_capacity(elems.len() + 1);
+        next.extend_from_slice(elems);
+        next.push(element);
+        return arena.alloc_tuple(next);
+    }
+    if let Some(t) = tuple.as_term() {
+        match pool.view(t) {
+            TermData::ValTuple(items) => {
+                let mut next: Vec<ComptimeVal> = items.into_iter().map(ComptimeVal::term).collect();
+                next.push(element);
+                return arena.alloc_tuple(next);
+            }
+            _ => {
+                let elem_term = arena.freeze_val_to_term(pool, tid, element, false)?;
+                let res = crate::ops_kernel::eval_tuple_append(pool, tid, t, elem_term)?;
+                return Ok(ComptimeVal::term(res));
+            }
+        }
+    }
+    Err(VmError::TypeMismatch {
+        expected: "tuple",
+        detail: format!("TupleAppend on {tuple}"),
+    })
+}
+
+pub fn eval_optional_present_val(
+    arena: &mut ComptimeArena,
+    value: ComptimeVal,
+    result_ty: TermId,
+) -> VmResult<ComptimeVal> {
+    arena.alloc_optional(result_ty, Some(value))
+}
+
+pub fn eval_optional_absent_val(
+    arena: &mut ComptimeArena,
+    result_ty: TermId,
+) -> VmResult<ComptimeVal> {
+    arena.alloc_optional(result_ty, None)
+}
+
+pub fn eval_error_convert_val(
+    arena: &mut ComptimeArena,
+    pool: &SemanticPool,
+    tid: semantic_pool::ThreadId,
+    conversion: ErrorConversion,
+    value: ComptimeVal,
+    result_ty: TermId,
+) -> VmResult<ComptimeVal> {
+    match conversion {
+        ErrorConversion::Success => arena.alloc_error_result(result_ty, None, value),
+        ErrorConversion::Failure => {
+            let label = infer_error_label_val(arena, pool, value, result_ty);
+            arena.alloc_error_result(result_ty, Some(label), value)
+        }
+        ErrorConversion::Embed | ErrorConversion::Product => {
+            if let Some(ArenaObj::ErrorResult { label, payload, .. }) = arena.get(value).cloned() {
+                return arena.alloc_error_result(result_ty, label, payload);
+            }
+            let vt = arena.freeze_val_to_term(pool, tid, value, false)?;
+            let res = crate::ops_kernel::eval_error_convert(pool, tid, conversion, vt, result_ty)?;
+            Ok(ComptimeVal::term(res))
+        }
+    }
+}
+
+fn infer_error_label_val(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    value: ComptimeVal,
+    result_ty: TermId,
+) -> TermId {
+    if let Some(obj) = arena.get(value) {
+        match obj {
+            ArenaObj::Struct { ty, .. } | ArenaObj::Enum { ty, .. } => return *ty,
+            _ => {}
+        }
+    }
+    if let Some(t) = value.as_term() {
+        if let TermData::ValNominal { ty, .. } = pool.view(t) {
+            return ty;
+        }
+    }
+    if let TermData::ErrorResult { errors, .. } = pool.view(result_ty) {
+        if let Some(&first) = errors.first() {
+            return first;
+        }
+    }
+    TermId::ANY_TYPE
+}
+
+/// Fast-path unary conversions staying inside `ComptimeVal` / `ComptimeArena` (zero `SemanticPool`
+/// interning for integer/float/char/bool/snapshot/newtype conversions!).
+pub fn eval_unary_conv_val(
+    arena: &mut ComptimeArena,
+    pool: &SemanticPool,
+    tid: semantic_pool::ThreadId,
+    target: TargetData,
+    budget: &mut VmBudget,
+    target_sensitive: &mut bool,
+    op: UnaryConvOp,
+    operand: ComptimeVal,
+    result_ty: TermId,
+) -> VmResult<ComptimeVal> {
+    match op {
+        UnaryConvOp::Snapshot => Ok(operand),
+        UnaryConvOp::PrimitiveConvert
+        | UnaryConvOp::TryIntegerConvert
+        | UnaryConvOp::ComptimeIntegerConvert => {
+            let domain = IntDomain::from_type_term(pool, result_ty);
+            if let Some((signed, width, is_ptr)) = domain.layout(target, target_sensitive) {
+                if let Some(v) = arena.read_i128(pool, operand) {
+                    budget.charge(1)?;
+                    if signed {
+                        let m = MachineInteger::from_signed(v, width as u16)?;
+                        let s = m.signed_value().ok_or(VmError::IntegerOverflow)?;
+                        return arena.from_machine_int(true, width, is_ptr, s, 0);
+                    } else {
+                        let u = u128::try_from(v).map_err(|_| VmError::IntegerOverflow)?;
+                        let m = MachineInteger::from_unsigned(u, width as u16)?;
+                        return arena.from_machine_int(false, width, is_ptr, 0, m.bits());
+                    }
+                }
+            }
+            if matches!(
+                pool.view(result_ty),
+                TermData::Primitive(Primitive::Integer)
+            ) && is_integer_val(arena, pool, operand)
+            {
+                budget.charge(1)?;
+                let int = arena.read_integer(pool, operand)?;
+                return arena.alloc_bigint(&int);
+            }
+            if matches!(pool.view(result_ty), TermData::Primitive(Primitive::F64)) {
+                if let Some(bits) = arena.read_f64_bits(pool, operand) {
+                    budget.charge(1)?;
+                    return arena.from_f64_bits(bits);
+                }
+                if let Some(v) = arena.read_i128(pool, operand) {
+                    budget.charge(1)?;
+                    return arena.from_f64(v as f64);
+                }
+            }
+            // Fall back to full `ops_kernel::eval_unary_conv` for rare float/bitvec/decimal conversions
+            let op_term = arena.freeze_val_to_term(pool, tid, operand, false)?;
+            let out = crate::ops_kernel::eval_unary_conv(
+                pool,
+                tid,
+                target,
+                budget,
+                target_sensitive,
+                op,
+                op_term,
+                result_ty,
+            )?;
+            Ok(ComptimeVal::term(out))
+        }
+        _ => {
+            let op_term = arena.freeze_val_to_term(pool, tid, operand, false)?;
+            let out = crate::ops_kernel::eval_unary_conv(
+                pool,
+                tid,
+                target,
+                budget,
+                target_sensitive,
+                op,
+                op_term,
+                result_ty,
+            )?;
+            Ok(ComptimeVal::term(out))
+        }
+    }
+}
+
+/// Helper for nominal struct/enum `OptDeclId` extraction from a `TermId`.
+#[inline]
+pub fn nominal_decl_of(pool: &SemanticPool, ty: TermId) -> OptDeclId {
+    match pool.view(ty) {
+        TermData::Nominal { decl, .. } => decl.some(),
+        _ => OptDeclId::NONE,
+    }
+}
