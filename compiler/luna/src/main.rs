@@ -2,8 +2,8 @@
 
 use luna::cli::{self, Command, Emit, HostOutput};
 use luna::fcu_driver::{
-    FcuBuildOptions, build_path_fcu, check_path_fcu, dump_ast_or_hir, fcu_opt_level,
-    format_test_report, test_path_fcu,
+    FcuBuildOptions, build_path_fcu, check_path_fcu, dump_ast_or_hir, fcu_default_lto_mode,
+    fcu_opt_level, format_test_report, test_path_fcu,
 };
 use luna::pkg::sysroot::{SysrootContext, resolve_sysroot};
 
@@ -206,9 +206,10 @@ fn run_fcu_build(
             Path::new("target").join("luna").join(stem)
         }
     };
+    let opt_level = fcu_opt_level(optimization);
     let fcu_opts = FcuBuildOptions {
-        opt_level: fcu_opt_level(optimization),
-        lto_mode: fcu_iir::LtoMode::None,
+        opt_level,
+        lto_mode: fcu_default_lto_mode(opt_level),
         jobs,
         verify_modules: true,
         target_cpu: options.build_targets.target_cpu.clone(),

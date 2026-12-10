@@ -523,6 +523,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     self.output.clears_no_free = true;
                 }
             }
+            (FootprintKind::Read, FootprintRootKind::EnvParam) => {
+                self.output.memory_effect =
+                    join_memory_effect(self.output.memory_effect, MemoryEffect::ArgMemRead);
+                self.output.purity_tier = join_purity_tier(self.output.purity_tier, PurityTier::P3);
+            }
+            (FootprintKind::Write | FootprintKind::Kill, FootprintRootKind::EnvParam) => {
+                self.output.memory_effect =
+                    join_memory_effect(self.output.memory_effect, MemoryEffect::ArgMemReadWrite);
+                self.output.purity_tier = join_purity_tier(self.output.purity_tier, PurityTier::P2);
+                if entry.kind == FootprintKind::Kill {
+                    self.output.clears_no_free = true;
+                }
+            }
             (
                 FootprintKind::Read,
                 FootprintRootKind::GlobalStatic | FootprintRootKind::RootRegion,
@@ -1337,9 +1350,87 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 binding,
                 inputs,
             } => {
+                let mut all_inp_deps = DepSet::new();
                 for inp in inputs.iter() {
-                    self.eval_expr(state, inp);
+                    let deps = self.eval_expr(state, inp);
+                    for d in deps {
+                        insert_dep(&mut all_inp_deps, d);
+                    }
                 }
+                let mark_inputs_captured = |param_captured: &mut [bool]| {
+                    for dep in &all_inp_deps {
+                        if let Some(node) = state.nodes.get(dep.node.0 as usize)
+                            && let ResourceOrigin::Param(idx) = node.origin
+                            && let Some(cap) = param_captured.get_mut(idx as usize)
+                        {
+                            *cap = true;
+                        }
+                    }
+                };
+
+                let canon_name = self.pt.fcu.pool.sym_str(semantic_pool::SymId(variant));
+                let op_short = canon_name.rsplit('.').next().unwrap_or(canon_name);
+
+                let is_syscall = op_short.starts_with("syscall") && op_short.len() == 8;
+                let is_system_by_name = is_syscall
+                    || canon_name.contains("System.")
+                    || matches!(
+                        op_short,
+                        "open"
+                            | "close"
+                            | "read"
+                            | "write"
+                            | "unlink"
+                            | "getpid"
+                            | "clock_gettime"
+                            | "stdout_write"
+                            | "stderr_write"
+                            | "mmap"
+                            | "munmap"
+                            | "mprotect"
+                    );
+                let is_alloc_by_name = matches!(op_short, "alloc" | "malloc" | "calloc" | "realloc");
+                let is_free_by_name =
+                    matches!(op_short, "free" | "dealloc" | "realloc" | "munmap");
+                let is_sync_by_name = canon_name.contains("Atomic.")
+                    || op_short.starts_with("atomic_")
+                    || matches!(
+                        op_short,
+                        "fence" | "cmpxchg" | "volatile_read" | "volatile_write"
+                    );
+                let is_abort_by_name = canon_name.contains("Control.")
+                    || matches!(
+                        op_short,
+                        "abort" | "panic" | "trap" | "runtime_abort" | "unreachable"
+                    );
+                let is_mem_write = matches!(
+                    op_short,
+                    "raw_write"
+                        | "ptr_write"
+                        | "volatile_write"
+                        | "write_unaligned"
+                        | "copy"
+                        | "copy_nonoverlapping"
+                        | "set_bytes"
+                );
+                let is_mem_read = matches!(
+                    op_short,
+                    "raw_read"
+                        | "ptr_read"
+                        | "volatile_read"
+                        | "read_unaligned"
+                        | "compare_bytes"
+                        | "enum_variant_index"
+                );
+                let is_ptr_escape = matches!(
+                    op_short,
+                    "ptr_addr"
+                        | "raw_ptr"
+                        | "ptr_cast"
+                        | "borrow_str"
+                        | "enum_variant_field_ptr"
+                );
+
                 if self.provider.is_system_intrinsic(family, variant, binding) {
                     self.record_footprint(FootprintEntry {
                         kind: FootprintKind::System,
@@ -1347,6 +1438,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         slot: MemoryRootKind::External as u32,
                         field_or_target: FootprintEntry::WHOLE_SLOT,
                     });
+                }
+                if is_system_by_name {
+                    mark_inputs_captured(&mut self.param_captured);
+                    self.output.memory_effect = MemoryEffect::Unknown;
+                    self.output.clears_no_sync = true;
                 }
                 if self.provider.is_alloc_intrinsic(family, variant, binding) {
                     let heap_id = state.alloc_heap_node(expr);
@@ -1371,17 +1467,40 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     );
                     return out;
                 }
-                if self.provider.is_free_intrinsic(family, variant, binding) {
-                    self.output.clears_no_free = true;
+                if is_alloc_by_name {
+                    self.output.memory_effect =
+                        join_memory_effect(self.output.memory_effect, MemoryEffect::Unknown);
                 }
-                if self.provider.is_sync_intrinsic(family, variant, binding) {
+                if self.provider.is_free_intrinsic(family, variant, binding) || is_free_by_name {
+                    mark_inputs_captured(&mut self.param_captured);
+                    self.output.clears_no_free = true;
+                    self.output.memory_effect = MemoryEffect::Unknown;
+                }
+                if self.provider.is_sync_intrinsic(family, variant, binding) || is_sync_by_name {
+                    mark_inputs_captured(&mut self.param_captured);
                     self.output.clears_no_sync = true;
+                    self.output.memory_effect = MemoryEffect::Unknown;
                 }
                 if self
                     .provider
                     .is_abort_or_trap_intrinsic(family, variant, binding)
+                    || is_abort_by_name
                 {
                     self.output.clears_no_trap = true;
+                    self.output.memory_effect = MemoryEffect::Unknown;
+                }
+                if is_mem_write {
+                    mark_inputs_captured(&mut self.param_captured);
+                    self.output.memory_effect = MemoryEffect::Unknown;
+                } else if op_short == "enum_variant_index" {
+                    self.output.memory_effect =
+                        join_memory_effect(self.output.memory_effect, MemoryEffect::ArgMemRead);
+                } else if is_mem_read {
+                    self.output.memory_effect =
+                        join_memory_effect(self.output.memory_effect, MemoryEffect::ReadOnly);
+                }
+                if is_ptr_escape {
+                    mark_inputs_captured(&mut self.param_captured);
                 }
                 DepSet::new()
             }
@@ -1508,14 +1627,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 cap_deps
             }
 
+            ExprView::UnaryConv { operand: e, .. } | ExprView::DynCast { value: e, .. } => {
+                self.eval_expr(state, e)
+            }
+
             // ── Arithmetic, Logic, BitVec & Misc ────────────────────────────
             ExprView::IntNeg(e)
             | ExprView::FloatNeg(e)
             | ExprView::Not(e)
-            | ExprView::UnaryConv { operand: e, .. }
             | ExprView::BitSlice { value: e, .. }
             | ExprView::TextQuery { subject: e, .. }
-            | ExprView::DynCast { value: e, .. }
             | ExprView::Predicate { condition: e, .. } => {
                 self.eval_expr(state, e);
                 DepSet::new()

@@ -4,8 +4,8 @@
 
 use crate::cli::{Emit, HostOutput, Options};
 use crate::fcu_driver::{
-    FcuBuildOptions, build_path_fcu, check_path_fcu, dump_ast_or_hir, fcu_opt_level,
-    format_test_report, test_path_fcu,
+    FcuBuildOptions, build_path_fcu, check_path_fcu, dump_ast_or_hir, fcu_default_lto_mode,
+    fcu_opt_level, format_test_report, test_path_fcu,
 };
 use crate::host::OptimizationLevel;
 use crate::pkg::lockfile;
@@ -1729,9 +1729,10 @@ impl WorkspaceRequest {
                     None => default_build_output_path(&pkg.root_dir, &target_name, *output_kind),
                 };
                 let effective_opt = self.effective_opt_level(pkg);
+                let opt_level = fcu_opt_level(effective_opt);
                 let fcu_opts = FcuBuildOptions {
-                    opt_level: fcu_opt_level(effective_opt),
-                    lto_mode: fcu_iir::LtoMode::None,
+                    opt_level,
+                    lto_mode: fcu_default_lto_mode(opt_level),
                     jobs,
                     verify_modules: true,
                     target_cpu: self.options.build_targets.target_cpu.clone(),
@@ -1959,9 +1960,10 @@ impl RunRequest {
         };
         let bin_path =
             default_build_output_path(&pkg.root_dir, &graph.target_name, HostOutput::Executable);
+        let opt_level = fcu_opt_level(effective_opt);
         let fcu_opts = FcuBuildOptions {
-            opt_level: fcu_opt_level(effective_opt),
-            lto_mode: fcu_iir::LtoMode::None,
+            opt_level,
+            lto_mode: fcu_default_lto_mode(opt_level),
             jobs,
             verify_modules: true,
             target_cpu: self.options.build_targets.target_cpu.clone(),
@@ -1997,9 +1999,10 @@ impl RunRequest {
             std::process::id(),
             NEXT_TMP.fetch_add(1, Ordering::Relaxed)
         ));
+        let opt_level = fcu_opt_level(optimization);
         let fcu_opts = FcuBuildOptions {
-            opt_level: fcu_opt_level(optimization),
-            lto_mode: fcu_iir::LtoMode::None,
+            opt_level,
+            lto_mode: fcu_default_lto_mode(opt_level),
             jobs,
             verify_modules: true,
             target_cpu: self.options.build_targets.target_cpu.clone(),

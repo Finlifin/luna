@@ -297,6 +297,10 @@ fn has_executable_on_path(program: &str) -> bool {
     std::env::split_paths(&path_env).any(|dir| dir.join(program).is_file())
 }
 
+pub(crate) fn has_lld_available() -> bool {
+    std::env::var_os("LUNA_DISABLE_LLD").is_none() && has_executable_on_path("ld.lld")
+}
+
 // ── Parallel Per-CGU Compilation Driver ──────────────────────────────────────
 
 /// Compile all CGUs in `cgu_plan` using `CguDiskCache` at `cache_dir`.
@@ -566,6 +570,13 @@ pub fn link_cgu_artifacts(
             }
         }
         if use_lld && thinlto_active {
+            let lto_opt = match config.opt_level {
+                FcuOptLevel::O3 => 3,
+                FcuOptLevel::O2 => 2,
+                FcuOptLevel::O1 => 1,
+                FcuOptLevel::O0 => 0,
+            };
+            args.push(format!("-Wl,--lto-O{lto_opt}").into());
             args.push(format!("-Wl,--thinlto-jobs={thinlto_jobs}").into());
             if let Some(ref lto_cache) = thinlto_cache_dir {
                 args.push(format!("-Wl,--thinlto-cache-dir={}", lto_cache.display()).into());

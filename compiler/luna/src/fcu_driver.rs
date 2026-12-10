@@ -195,6 +195,19 @@ pub fn fcu_opt_level(opt: Option<crate::host::OptimizationLevel>) -> Optimizatio
     }
 }
 
+/// Select the default LTO mode for a native executable build at `opt`:
+/// enable ThinLTO for `-O2`/`-O3` when `ld.lld` is available so cross-CGU
+/// inlining works across module and package boundaries.
+pub fn fcu_default_lto_mode(opt: OptimizationLevel) -> LtoMode {
+    if matches!(opt, OptimizationLevel::O2 | OptimizationLevel::O3)
+        && crate::host::fcu_codegen::has_lld_available()
+    {
+        LtoMode::ThinLto
+    } else {
+        LtoMode::None
+    }
+}
+
 /// Format an [`FcuTestReport`] in the canonical CLI output format for both `--list`
 /// inventory runs and native test executions.
 pub fn format_test_report(report: &FcuTestReport, list_only: bool) -> String {
