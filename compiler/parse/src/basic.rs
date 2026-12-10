@@ -159,7 +159,8 @@ impl Parser<'_> {
                 }
             }
             last_span = self.next_token_span();
-            leaves.push(NodeBuilder::new(NodeKind::Str, last_span).build(&mut self.ast));
+            let leaf = self.build_string_leaf(token, last_span)?;
+            leaves.push(leaf);
             last_end = token.to;
             self.eat_tokens(1);
         }
@@ -173,6 +174,177 @@ impl Parser<'_> {
             .add_multiple_children(leaves)
             .build(&mut self.ast))
         }
+    }
+
+    fn build_string_leaf(&mut self, token: lex::Token, span: Span) -> ParseResult {
+        let raw = self.token_text(&token).to_owned();
+        if !raw.contains('$') {
+            return Ok(NodeBuilder::new(NodeKind::Str, span).build(&mut self.ast));
+        }
+        let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+            return Ok(NodeBuilder::new(NodeKind::Str, span).build(&mut self.ast));
+        };
+        let is_interp_start = |ch: char| {
+            ch.is_alphabetic()
+                || matches!(
+                    ch,
+                    '{' | '_' | '\u{1F000}'..='\u{1F9FF}' | '\u{2600}'..='\u{26FF}' | '\u{2700}'..='\u{27BF}'
+                )
+        };
+        let is_id_cont = |ch: char| {
+            ch.is_alphanumeric()
+                || ch == '_'
+                || matches!(
+                    ch,
+                    '\u{1F000}'..='\u{1F9FF}' | '\u{2600}'..='\u{26FF}' | '\u{2700}'..='\u{27BF}'
+                )
+        };
+
+        let inner_base = span.lo().0 + 1;
+        let mut interp_exprs: Vec<NodeIndex> = Vec::new();
+        let mut iter = inner.char_indices().peekable();
+        while let Some((idx, ch)) = iter.next() {
+            if ch == '\\' {
+                iter.next();
+                continue;
+            }
+            if ch != '$' {
+                continue;
+            }
+            let Some(&(next_idx, next_ch)) = iter.peek() else {
+                continue;
+            };
+            if !is_interp_start(next_ch) {
+                continue;
+            }
+            if next_ch == '{' {
+                iter.next(); // consume '{'
+                let expr_start = next_idx + 1;
+                let mut depth = 1usize;
+                let mut in_str = false;
+                let mut expr_end = None;
+                while let Some((j, c)) = iter.next() {
+                    if in_str {
+                        if c == '\\' {
+                            iter.next();
+                        } else if c == '"' {
+                            in_str = false;
+                        }
+                        continue;
+                    }
+                    match c {
+                        '"' => in_str = true,
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                expr_end = Some(j);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(expr_end) = expr_end else {
+                    return Err(ParseError::invalid_syntax(
+                        "Unterminated string interpolation, expected `}`".to_string(),
+                        TokenKind::Str,
+                        span,
+                    ));
+                };
+                let expr_src = &inner[expr_start..expr_end];
+                let expr_base = rustc_span::BytePos(inner_base + expr_start as u32);
+                let expr_node = self.parse_interpolated_expr(expr_src, expr_base, span)?;
+                interp_exprs.push(expr_node);
+            } else {
+                let id_start = next_idx;
+                let mut id_end = next_idx;
+                while let Some(&(j, c)) = iter.peek() {
+                    if is_id_cont(c) {
+                        id_end = j + c.len_utf8();
+                        iter.next();
+                    } else {
+                        break;
+                    }
+                }
+                let id_str = &inner[id_start..id_end];
+                let sym = lex::Symbol::intern(id_str);
+                let (hi, lo) = sym.to_raw_parts();
+                let id_span = Span::new(
+                    rustc_span::BytePos(inner_base + id_start as u32),
+                    rustc_span::BytePos(inner_base + id_end as u32),
+                );
+                let id_node = NodeBuilder::new(NodeKind::Id, id_span)
+                    .add_single_child(hi)
+                    .add_single_child(lo)
+                    .build(&mut self.ast);
+                interp_exprs.push(id_node);
+                let _ = idx;
+            }
+        }
+
+        if interp_exprs.is_empty() {
+            Ok(NodeBuilder::new(NodeKind::Str, span).build(&mut self.ast))
+        } else {
+            Ok(NodeBuilder::new(NodeKind::StringInterpolation, span)
+                .add_multiple_children(interp_exprs)
+                .build(&mut self.ast))
+        }
+    }
+
+    fn parse_interpolated_expr(
+        &mut self,
+        expr_src: &str,
+        expr_base: rustc_span::BytePos,
+        outer_span: Span,
+    ) -> ParseResult {
+        let (raw_tokens, raw_symbols, lex_errors) = lex::lex(expr_src, expr_base);
+        if let Some(err) = lex_errors.first() {
+            return Err(ParseError::invalid_syntax(
+                format!(
+                    "invalid expression in string interpolation: {}",
+                    err.message()
+                ),
+                TokenKind::Str,
+                outer_span,
+            ));
+        }
+        let mut sub_tokens = Vec::with_capacity(raw_tokens.len());
+        let mut sub_symbols = std::collections::HashMap::with_capacity(raw_symbols.len());
+        for (old_idx, tok) in raw_tokens.into_iter().enumerate() {
+            if tok.kind == TokenKind::Comment {
+                continue;
+            }
+            let new_idx = sub_tokens.len();
+            sub_tokens.push(tok);
+            if let Some(&sym) = raw_symbols.get(&old_idx) {
+                sub_symbols.insert(new_idx, sym);
+            }
+        }
+        let saved_tokens = std::mem::replace(&mut self.tokens, sub_tokens);
+        let saved_symbols = std::mem::replace(&mut self.symbols, sub_symbols);
+        let saved_cursor = std::mem::replace(&mut self.cursor, 0);
+        let saved_stack = std::mem::take(&mut self.cursor_stack);
+        let saved_start = std::mem::replace(&mut self.start_pos, expr_base);
+
+        let res = self.try_expr();
+        let trailing = self.peek_next_token().kind;
+
+        self.tokens = saved_tokens;
+        self.symbols = saved_symbols;
+        self.cursor = saved_cursor;
+        self.cursor_stack = saved_stack;
+        self.start_pos = saved_start;
+
+        let expr = res?;
+        if expr == 0 || trailing != TokenKind::Eof {
+            return Err(ParseError::invalid_syntax(
+                "expected a single expression inside `${...}` string interpolation".to_string(),
+                trailing,
+                outer_span,
+            ));
+        }
+        Ok(expr)
     }
 
     pub fn try_id(&mut self) -> ParseResult {

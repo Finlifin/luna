@@ -195,6 +195,14 @@ impl Parser<'_> {
                     Err(e) => return Err(e),
 
                     _ => {
+                        if matches!(token.kind, TokenKind::LtEq | TokenKind::GtEq) {
+                            let (ls, rs) = p.spacing_around(token);
+                            if !(ls && rs)
+                                && let Some(err) = p.diagnose_unseparated_infix_op(current_left, token)
+                            {
+                                return Err(err);
+                            }
+                        }
                         let op_span = p.next_token_span();
                         let op_str = token.kind.lexme().trim();
                         // 消耗操作符标记

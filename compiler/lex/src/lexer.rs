@@ -30,11 +30,16 @@ pub struct Lexer<'a> {
 
 impl<'a> Lexer<'a> {
     pub fn new(src: &'a str, base_pos: BytePos) -> Self {
+        let (cursor, remaining) = if let Some(rest) = src.strip_prefix('\u{FEFF}') {
+            ('\u{FEFF}'.len_utf8(), rest)
+        } else {
+            (0, src)
+        };
         Self {
             src,
-            cursor: 0,
+            cursor,
             base_pos,
-            remaining: src,
+            remaining,
             previous_token: None,
             can_end_expression: false,
             recovery_delimiter: None,
@@ -575,7 +580,39 @@ impl<'a> Lexer<'a> {
         }
 
         let next = self.remaining.trim_start();
-        if next.chars().next().is_some_and(is_identifier_start)
+        let after_expr_op = matches!(
+            self.previous_token,
+            Some(
+                TokenKind::Eq
+                    | TokenKind::Return
+                    | TokenKind::PlusEq
+                    | TokenKind::MinusEq
+                    | TokenKind::StarEq
+                    | TokenKind::SlashEq
+                    | TokenKind::PercentEq
+                    | TokenKind::PlusPercentEq
+                    | TokenKind::MinusPercentEq
+                    | TokenKind::StarPercentEq
+                    | TokenKind::SlashPercentEq
+                    | TokenKind::SeparatedPlus
+                    | TokenKind::SeparatedMinus
+                    | TokenKind::SeparatedStar
+                    | TokenKind::SeparatedSlash
+                    | TokenKind::SeparatedPercent
+                    | TokenKind::PlusPercent
+                    | TokenKind::MinusPercent
+                    | TokenKind::StarPercent
+                    | TokenKind::SlashPercent
+                    | TokenKind::EqEq
+                    | TokenKind::BangEq
+                    | TokenKind::SeparatedLt
+                    | TokenKind::SeparatedGt
+                    | TokenKind::LtEq
+                    | TokenKind::GtEq
+            )
+        );
+        if !after_expr_op
+            && next.chars().next().is_some_and(is_identifier_start)
             && next
                 .chars()
                 .skip_while(|&c| is_identifier_continue(c))

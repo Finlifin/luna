@@ -297,7 +297,11 @@ impl Parser<'_> {
         )
     }
 
-    fn diagnose_unseparated_infix_op(&self, left: NodeIndex, op_tok: Token) -> Option<ParseError> {
+    pub(crate) fn diagnose_unseparated_infix_op(
+        &self,
+        left: NodeIndex,
+        op_tok: Token,
+    ) -> Option<ParseError> {
         let prev = self.current_token();
         let on_same_line = self.tokens_on_same_line(prev, op_tok);
 
@@ -323,6 +327,8 @@ impl Parser<'_> {
             TokenKind::Percent => "%",
             TokenKind::Gt => ">",
             TokenKind::Lt => "<",
+            TokenKind::LtEq => "<=",
+            TokenKind::GtEq => ">=",
             _ => return None,
         };
         let (left_space, right_space) = self.spacing_around(op_tok);

@@ -290,6 +290,8 @@ pub enum NodeKind {
     Str,
     /// Adjacent string leaves separated only by source whitespace.
     StringConcat,
+    /// Comptime-interpolated string literal whose children are the parsed interpolated expressions.
+    StringInterpolation,
     Int,
     Real,
     Char,
@@ -843,6 +845,7 @@ impl NodeKind {
             Id,
             Str,
             StringConcat,
+            StringInterpolation,
             Int,
             Real,
             Char,
@@ -1290,9 +1293,10 @@ impl NodeKind {
             }
 
             // Multi children (N)
-            StringConcat | ListOf | Tuple | Object | TokenBuffer | ClosureEnvironment | Block
-            | StructPattern | ListPattern | TuplePattern | WhenStatement | BitVecBinPattern
-            | BitVecOctPattern | BitVecHexPattern | FileScope => NodeType::MultiChildren,
+            StringConcat | StringInterpolation | ListOf | Tuple | Object | TokenBuffer
+            | ClosureEnvironment | Block | StructPattern | ListPattern | TuplePattern
+            | WhenStatement | BitVecBinPattern | BitVecOctPattern | BitVecHexPattern
+            | FileScope => NodeType::MultiChildren,
 
             // Single with multi children (a, N)
             ForallType

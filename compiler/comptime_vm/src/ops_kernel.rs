@@ -1227,6 +1227,28 @@ pub fn eval_list_concat(
     right: TermId,
     result_ty: TermId,
 ) -> VmResult<TermId> {
+    if result_ty == TermId::STR {
+        let fmt_term = |t: TermId| -> Option<String> {
+            if let Ok(int) = term_to_integer(pool, t) {
+                return Some(int.to_string());
+            }
+            match pool.view(t) {
+                TermData::ValString(sym) | TermData::ValSymbol(sym) => {
+                    Some(pool.sym_str(sym).to_owned())
+                }
+                TermData::ValBool(b) => Some(b.to_string()),
+                TermData::ValChar(c) => Some(c.to_string()),
+                _ => None,
+            }
+        };
+        if let (Some(a), Some(b)) = (fmt_term(left), fmt_term(right)) {
+            let mut combined = String::with_capacity(a.len() + b.len());
+            combined.push_str(&a);
+            combined.push_str(&b);
+            let sym = pool.intern_sym(tid, &combined);
+            return Ok(pool.intern_term(tid, &TermKey::ValString(sym)));
+        }
+    }
     let mut flat = Vec::new();
     flatten_list_term(pool, left, &mut flat)?;
     flatten_list_term(pool, right, &mut flat)?;

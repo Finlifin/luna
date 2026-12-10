@@ -703,7 +703,9 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             }
             NodeKind::Int => self.make_lit_expr(LitKind::Integer(self.source_text(node)), span),
             NodeKind::Real => self.make_lit_expr(LitKind::Float(self.source_text(node)), span),
-            NodeKind::Str | NodeKind::StringConcat => self.lower_string_literal(node, span),
+            NodeKind::Str | NodeKind::StringConcat | NodeKind::StringInterpolation => {
+                self.lower_string_literal(ctx, node, span)
+            }
             NodeKind::Char => match self
                 .with_source_text(node, decode_character_literal)
                 .unwrap_or_else(|| decode_character_literal(""))
@@ -3681,44 +3683,225 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         self.make_invalid_expr(span)
     }
 
-    fn lower_string_literal(&mut self, node: NodeIndex, span: Span) -> Expr<'hir> {
-        let mut value = String::new();
-        if self.ast.get_node_kind(node) == Some(NodeKind::Str) {
-            match self
-                .with_source_text(node, |text| decode_quoted_literal(text, '"'))
-                .unwrap_or_else(|| decode_quoted_literal("", '"'))
-            {
-                Ok(decoded) => value = decoded,
-                Err(error) => return self.invalid_literal(error, span),
+    fn lower_string_literal(
+        &mut self,
+        ctx: ExprContext,
+        node: NodeIndex,
+        span: Span,
+    ) -> Expr<'hir> {
+        let mut parts: Vec<Expr<'hir>> = Vec::new();
+
+        let leaves: Vec<NodeIndex> = match self.ast.get_node_kind(node) {
+            Some(NodeKind::Str | NodeKind::StringInterpolation) => vec![node],
+            _ => {
+                let children = self.ast.get_children(node);
+                let Some(slice) = children
+                    .first()
+                    .and_then(|&index| self.ast.get_multi_child_slice(index))
+                    .filter(|leaves| leaves.len() >= 2)
+                else {
+                    self.emit_malformed("string concatenation requires at least two leaves", span);
+                    return self.make_invalid_expr(span);
+                };
+                slice.to_vec()
             }
-        } else {
-            let children = self.ast.get_children(node);
-            let Some(leaves) = children
-                .first()
-                .and_then(|&index| self.ast.get_multi_child_slice(index))
-                .filter(|leaves| leaves.len() >= 2)
-            else {
-                self.emit_malformed("string concatenation requires at least two leaves", span);
-                return self.make_invalid_expr(span);
-            };
-            for &leaf in leaves {
-                if self.ast.get_node_kind(leaf) != Some(NodeKind::Str) {
+        };
+
+        let mut plain_acc = String::new();
+        for leaf in leaves {
+            let leaf_span = self.ast.get_span(leaf).unwrap_or(span);
+            match self.ast.get_node_kind(leaf) {
+                Some(NodeKind::Str) => {
+                    match self
+                        .with_source_text(leaf, |text| decode_quoted_literal(text, '"'))
+                        .unwrap_or_else(|| decode_quoted_literal("", '"'))
+                    {
+                        Ok(decoded) => plain_acc.push_str(&decoded),
+                        Err(error) => return self.invalid_literal(error, leaf_span),
+                    }
+                }
+                Some(NodeKind::StringInterpolation) => {
+                    let raw = self.source_text(leaf);
+                    let interp_nodes: Vec<NodeIndex> = self
+                        .ast
+                        .get_children(leaf)
+                        .first()
+                        .and_then(|&idx| self.ast.get_multi_child_slice(idx))
+                        .map(|s| s.to_vec())
+                        .unwrap_or_default();
+                    let Some(body) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+                        return self.invalid_literal(
+                            LiteralDecodeError::Invalid(
+                                "literal is missing its surrounding quotes",
+                            ),
+                            leaf_span,
+                        );
+                    };
+                    let mut chars = body.chars().peekable();
+                    let mut interp_idx = 0usize;
+                    while let Some(ch) = chars.next() {
+                        match ch {
+                            '\\' => {
+                                let escaped = match chars.next() {
+                                    Some('\\') => '\\',
+                                    Some('\'') => '\'',
+                                    Some('"') => '"',
+                                    Some('n') => '\n',
+                                    Some('r') => '\r',
+                                    Some('t') => '\t',
+                                    Some('0') => '\0',
+                                    Some('$') => '$',
+                                    Some('x') => {
+                                        if chars.next() != Some('{') {
+                                            return self.invalid_literal(
+                                                LiteralDecodeError::Invalid(
+                                                    "Unicode escape must use \\x{...}",
+                                                ),
+                                                leaf_span,
+                                            );
+                                        }
+                                        let mut scalar = 0u32;
+                                        let mut digits = 0usize;
+                                        loop {
+                                            match chars.next() {
+                                                Some('}') => break,
+                                                Some(d) if d.is_ascii_hexdigit() => {
+                                                    digits += 1;
+                                                    if digits > 6 {
+                                                        return self.invalid_literal(
+                                                            LiteralDecodeError::Invalid(
+                                                                "Unicode escape exceeds six hex digits",
+                                                            ),
+                                                            leaf_span,
+                                                        );
+                                                    }
+                                                    scalar = scalar * 16 + d.to_digit(16).unwrap();
+                                                }
+                                                Some(_) => {
+                                                    return self.invalid_literal(
+                                                        LiteralDecodeError::Invalid(
+                                                            "invalid Unicode escape digit",
+                                                        ),
+                                                        leaf_span,
+                                                    );
+                                                }
+                                                None => {
+                                                    return self.invalid_literal(
+                                                        LiteralDecodeError::Invalid(
+                                                            "unterminated Unicode escape",
+                                                        ),
+                                                        leaf_span,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        if digits == 0 {
+                                            return self.invalid_literal(
+                                                LiteralDecodeError::Invalid(
+                                                    "Unicode escape requires at least one hex digit",
+                                                ),
+                                                leaf_span,
+                                            );
+                                        }
+                                        match char::from_u32(scalar) {
+                                            Some(c) => c,
+                                            None => {
+                                                return self.invalid_literal(
+                                                    LiteralDecodeError::Invalid(
+                                                        "Unicode escape is not a Unicode scalar value",
+                                                    ),
+                                                    leaf_span,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        return self.invalid_literal(
+                                            LiteralDecodeError::Invalid(
+                                                "unsupported literal escape",
+                                            ),
+                                            leaf_span,
+                                        );
+                                    }
+                                };
+                                plain_acc.push(escaped);
+                            }
+                            '$' if chars.peek().is_some_and(|&c| begins_interpolation(c)) => {
+                                if !plain_acc.is_empty() {
+                                    let chunk = std::mem::take(&mut plain_acc);
+                                    parts.push(
+                                        self.make_lit_expr(LitKind::String(chunk), leaf_span),
+                                    );
+                                }
+                                if chars.peek() == Some(&'{') {
+                                    chars.next();
+                                    let mut depth = 1usize;
+                                    let mut in_str = false;
+                                    while let Some(c) = chars.next() {
+                                        if in_str {
+                                            if c == '\\' {
+                                                chars.next();
+                                            } else if c == '"' {
+                                                in_str = false;
+                                            }
+                                            continue;
+                                        }
+                                        match c {
+                                            '"' => in_str = true,
+                                            '{' => depth += 1,
+                                            '}' => {
+                                                depth -= 1;
+                                                if depth == 0 {
+                                                    break;
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                } else {
+                                    while chars.peek().is_some_and(|&c| {
+                                        c.is_alphanumeric()
+                                            || c == '_'
+                                            || begins_interpolation(c) && c != '{'
+                                    }) {
+                                        chars.next();
+                                    }
+                                }
+                                if let Some(&expr_node) = interp_nodes.get(interp_idx) {
+                                    interp_idx += 1;
+                                    let lowered = self.lower_expr(ctx, expr_node);
+                                    parts.push(lowered);
+                                }
+                            }
+                            other => plain_acc.push(other),
+                        }
+                    }
+                }
+                _ => {
                     self.emit_malformed("string concatenation requires string leaves", span);
                     return self.make_invalid_expr(span);
                 }
-                match self
-                    .with_source_text(leaf, |text| decode_quoted_literal(text, '"'))
-                    .unwrap_or_else(|| decode_quoted_literal("", '"'))
-                {
-                    Ok(decoded) => value.push_str(&decoded),
-                    Err(error) => {
-                        let leaf_span = self.ast.get_span(leaf).unwrap_or(span);
-                        return self.invalid_literal(error, leaf_span);
-                    }
-                }
             }
         }
-        self.make_lit_expr(LitKind::String(value), span)
+
+        if parts.is_empty() {
+            return self.make_lit_expr(LitKind::String(plain_acc), span);
+        }
+        if !plain_acc.is_empty() {
+            parts.push(self.make_lit_expr(LitKind::String(plain_acc), span));
+        }
+        let mut iter = parts.into_iter();
+        let mut acc = iter.next().unwrap();
+        for next in iter {
+            let lhs = self.arena.alloc_expr(acc);
+            let rhs = self.arena.alloc_expr(next);
+            acc = Expr {
+                hir_id: self.next_hir_id(),
+                kind: ExprKind::Binary(BinOp::Concat, lhs, rhs),
+                span,
+            };
+        }
+        acc
     }
 
     /// Create a wildcard pattern `_`.

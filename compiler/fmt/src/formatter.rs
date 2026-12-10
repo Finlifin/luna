@@ -45,6 +45,7 @@ pub fn format_source(
     config: &FormatConfig,
     emit_diagnostics: bool,
 ) -> Result<FormatResult, FormatError> {
+    let src = src.strip_prefix('\u{FEFF}').unwrap_or(src);
     let parsed =
         parse_and_bridge(src, display_name, emit_diagnostics).map_err(FormatError::Parse)?;
     let warnings = parsed.warnings.clone();

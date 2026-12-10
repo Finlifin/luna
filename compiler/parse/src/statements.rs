@@ -281,6 +281,7 @@ impl Parser<'_> {
                 )
                 .with_secondary_label(kw_span, format!("`{kw_name}` binding starts here")));
             }
+            p.check_reserved_binding_in_pattern(pattern)?;
 
             let mut expr: u32 = 0;
             if p.eat_token(TokenKind::Colon) {
@@ -534,6 +535,7 @@ impl Parser<'_> {
                         p.next_token_span(),
                     ));
                 }
+                p.check_reserved_binding_id(alias)?;
                 left = NodeBuilder::new(NodeKind::PathAsBind, p.current_span())
                     .add_single_child(left)
                     .add_single_child(alias)
@@ -1394,5 +1396,98 @@ impl Parser<'_> {
                 .add_multiple_children(nodes)
                 .build(&mut p.ast))
         })
+    }
+
+    pub(crate) fn check_reserved_binding_id(&self, id_node: NodeIndex) -> Result<(), ParseError> {
+        let Some(name) = self.ast.source_content(id_node, self.source_map) else {
+            return Ok(());
+        };
+        if name == "Itself" {
+            let span = self
+                .ast
+                .get_span(id_node)
+                .unwrap_or_else(|| self.current_span());
+            return Err(ParseError::invalid_syntax(
+                format!("`{name}` is a keyword and cannot be used as an ordinary binding name"),
+                TokenKind::Id,
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_reserved_binding_in_pattern(
+        &self,
+        node: NodeIndex,
+    ) -> Result<(), ParseError> {
+        if node == 0 {
+            return Ok(());
+        }
+        let Some(kind) = self.ast.get_node_kind(node) else {
+            return Ok(());
+        };
+        match kind {
+            NodeKind::Id => self.check_reserved_binding_id(node),
+            NodeKind::Symbol
+            | NodeKind::ExprAsPattern
+            | NodeKind::Projection
+            | NodeKind::Str
+            | NodeKind::Int
+            | NodeKind::Real
+            | NodeKind::Char
+            | NodeKind::Bool
+            | NodeKind::Wildcard => Ok(()),
+            NodeKind::PropertyPattern => {
+                let children = self.ast.get_children(node);
+                if children.len() >= 2 && children[1] != 0 {
+                    // Explicit `field: pat` -> only check the bound sub-pattern `pat`.
+                    self.check_reserved_binding_in_pattern(children[1])
+                } else if !children.is_empty() {
+                    // Shorthand `{ default }` binds a local variable of that name.
+                    self.check_reserved_binding_in_pattern(children[0])
+                } else {
+                    Ok(())
+                }
+            }
+            NodeKind::AsBindPattern => {
+                let children = self.ast.get_children(node);
+                for &c in children {
+                    self.check_reserved_binding_in_pattern(c)?;
+                }
+                Ok(())
+            }
+            _ => {
+                let children = self.ast.get_children(node);
+                match kind.node_type() {
+                    ast::NodeType::MultiChildren => {
+                        if let Some(&list) = children.first()
+                            && let Some(items) = self.ast.get_multi_child_slice(list)
+                        {
+                            for &item in items {
+                                self.check_reserved_binding_in_pattern(item)?;
+                            }
+                        }
+                    }
+                    ast::NodeType::SingleWithMultiChildren => {
+                        if let Some(&first) = children.first() {
+                            self.check_reserved_binding_in_pattern(first)?;
+                        }
+                        if let Some(&list) = children.get(1)
+                            && let Some(items) = self.ast.get_multi_child_slice(list)
+                        {
+                            for &item in items {
+                                self.check_reserved_binding_in_pattern(item)?;
+                            }
+                        }
+                    }
+                    _ => {
+                        for &c in children {
+                            self.check_reserved_binding_in_pattern(c)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 }

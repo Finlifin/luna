@@ -1269,6 +1269,39 @@ pub fn eval_list_concat_val(
     right: ComptimeVal,
     result_ty: TermId,
 ) -> VmResult<ComptimeVal> {
+    if result_ty == TermId::STR {
+        let fmt_part = |v: ComptimeVal| -> Option<String> {
+            if let Some(s) = arena.read_str(pool, v) {
+                return Some(s.to_owned());
+            }
+            if let Some(b) = v.as_bool() {
+                return Some(b.to_string());
+            }
+            if let Some(c) = v.as_char() {
+                return Some(c.to_string());
+            }
+            if let Some(i) = v.as_i64_small() {
+                return Some(i.to_string());
+            }
+            if let Some(t) = v.as_term() {
+                if let Ok(int) = crate::ops_kernel::term_to_integer(pool, t) {
+                    return Some(int.to_string());
+                }
+                match pool.view(t) {
+                    TermData::ValBool(b) => return Some(b.to_string()),
+                    TermData::ValChar(c) => return Some(c.to_string()),
+                    TermData::ValSymbol(sym) | TermData::ValString(sym) => {
+                        return Some(pool.sym_str(sym).to_owned());
+                    }
+                    _ => {}
+                }
+            }
+            None
+        };
+        if let (Some(a), Some(b)) = (fmt_part(left), fmt_part(right)) {
+            return arena.alloc_str_concat(&a, &b);
+        }
+    }
     let est_elems = estimate_list_val_len(arena, pool, left)
         .saturating_add(estimate_list_val_len(arena, pool, right));
     let est_bytes = est_elems.saturating_mul(std::mem::size_of::<ComptimeVal>());

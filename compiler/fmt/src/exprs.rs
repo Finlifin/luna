@@ -296,9 +296,12 @@ impl<'a> Formatter<'a> {
             NodeKind::SelfLower => (Doc::str("self"), false),
             NodeKind::SelfCap => (Doc::str("Self"), false),
             NodeKind::Wildcard => (Doc::str("_"), false),
-            NodeKind::Int | NodeKind::Real | NodeKind::Str | NodeKind::Char | NodeKind::Bool => {
-                (Doc::text(self.literal_slice(node, slot.first)), false)
-            }
+            NodeKind::Int
+            | NodeKind::Real
+            | NodeKind::Str
+            | NodeKind::StringInterpolation
+            | NodeKind::Char
+            | NodeKind::Bool => (Doc::text(self.literal_slice(node, slot.first)), false),
             NodeKind::StringConcat => (self.format_string_concat(node, slot), false),
             NodeKind::LiteralExtension => {
                 let left_slot = slot.child_slot_from(self.parsed, slot.first, ch[0]);
