@@ -913,3 +913,329 @@ pub fn main() -> i32 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn adversarial_runtime_and_comptime_regressions_execute_cleanly() {
+    let root = repo_root();
+    let sysroot = root.join("library");
+    let dir = fresh_temp_dir("adv_runtime_comptime");
+    let cache_dir = dir.join("cache");
+    let src_path = dir.join("adv_runtime_comptime.fl");
+
+    let source = r#"use std.mem;
+use std.string.String;
+
+enum Node {
+    leaf(u64),
+    link(*u64),
+}
+
+enum FirstErr {
+    Boom,
+}
+
+enum SecondErr {
+    Fail,
+}
+
+fn may_fail(flag: u64) -> ![FirstErr, SecondErr] u64 {
+    if flag == 1 {
+        return error FirstErr.Boom;
+    }
+    if flag == 2 {
+        return error SecondErr.Fail;
+    }
+    42
+}
+
+struct Sample {
+    a: u64,
+    b: u32,
+    c: u8,
+}
+
+comptime fn build_list_sum(n: u64) -> u64 {
+    var xs: meta.List<u64> = meta.List<u64>.empty();
+    var i: u64 = 0;
+    while i < n {
+        xs.append(i);
+        i += 1;
+    }
+    var sum: u64 = 0;
+    for v in xs.iter() {
+        sum += v;
+    }
+    sum
+}
+
+fn count_fields(comptime T: Type) -> u64 {
+    var n: u64 = 0;
+    inline for fty in meta.reflection.struct_field_types(T) {
+        let _ = fty;
+        n += 1;
+    }
+    n
+}
+
+fn main() -> i32 {
+    -- Stage 1a: -O3 tagged enum with pointer payload
+    var x: u64 = 1234;
+    let node = Node.link(x.ref);
+    let enum_val: u64 = node match {
+        .leaf(v) => v,
+        .link(p) => p.*,
+    };
+
+    -- Stage 1b: String + ArenaAllocator
+    var arena = mem.ArenaAllocator.new();
+    var s = String<.A = mem.ArenaAllocator, .allocator = arena.ref>.new();
+    let _ = s.ref.push_str("hello");
+    let _ = s.ref.push_str("_flurry");
+    let str_ok = s.ref.len() == 12;
+
+    -- Stage 1c: multi-error row dispatch
+    let e1: u64 = may_fail(1)! {
+        FirstErr.Boom => 10,
+        SecondErr.Fail => 20,
+    };
+    let e2: u64 = may_fail(2)! {
+        FirstErr.Boom => 10,
+        SecondErr.Fail => 20,
+    };
+    let e0: u64 = may_fail(0)! {
+        FirstErr.Boom => 10,
+        SecondErr.Fail => 20,
+    };
+
+    -- Stage 2: nested optional coercion
+    let o1: ??u64 = null;
+    let o2: ??u64 = 7u64;
+    let inner_none: ?u64 = null;
+    let o3: ??u64 = inner_none;
+    let opt_ok = (o1 match { null => 1u64, _? => 0u64 }) == 1u64
+        and (o2 match { inner? => inner match { v? => v, null => 0u64 }, null => 0u64 }) == 7u64
+        and (o3 match { inner? => inner match { _? => 0u64, null => 2u64 }, null => 0u64 }) == 2u64;
+
+    -- Stage 5: comptime List.iter() and inline-for over struct_field_types
+    let csum = comptime { build_list_sum(50) };
+    let nfields = count_fields(Sample);
+
+    if enum_val == 1234 and str_ok and e1 == 10 and e2 == 20 and e0 == 42 and opt_ok and csum == 1225 and nfields == 3 {
+        0i32
+    } else {
+        1i32
+    }
+}
+"#;
+    fs::write(&src_path, source).unwrap();
+
+    for (label, opt_level) in [
+        ("o0", fcu_iir::OptimizationLevel::O0),
+        ("o3", fcu_iir::OptimizationLevel::O3),
+    ] {
+        let bin = dir.join(format!("adv_rt_{label}"));
+        let opts = luna::fcu_driver::FcuBuildOptions {
+            jobs: 2,
+            opt_level,
+            ..Default::default()
+        };
+        luna::fcu_driver::build_path_fcu(&src_path, &sysroot, &cache_dir, &bin, opts)
+            .unwrap_or_else(|e| panic!("adv_runtime_comptime failed at -{label}: {e}"));
+        let out = Command::new(&bin).output().unwrap();
+        assert!(
+            out.status.success(),
+            "expected exit 0 at -{label}, got {:?}, stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn adversarial_soundness_rejects_invalid_programs_cleanly() {
+    let root = repo_root();
+    let sysroot = root.join("library");
+    let dir = fresh_temp_dir("adv_soundness_reject");
+    let cache_dir = dir.join("cache");
+
+    // Warm the sysroot .flimg cache once, then check every negative probe against the warm cache.
+    let warm_src = dir.join("warm.fl");
+    fs::write(&warm_src, "fn main() -> u64 { 0 }\n").unwrap();
+    let warm = luna::fcu_driver::check_path_fcu(&warm_src, &sysroot, &cache_dir, 2).unwrap();
+    assert_eq!(
+        warm.error_count, 0,
+        "warm baseline failed: {:?}",
+        warm.diagnostics
+    );
+
+    let probes: &[(&str, &str)] = &[
+        (
+            "immut_let_assign",
+            "fn f() -> u64 {\n    let x: u64 = 1;\n    x = 2;\n    x\n}\n",
+        ),
+        (
+            "unsafe_fn_outside_unsafe",
+            "unsafe fn danger() -> u64 { 1 }\nfn f() -> u64 { danger() }\n",
+        ),
+        (
+            "ptr_as_outside_unsafe",
+            "fn f(p: *u8) -> u64 { p.as(u64) }\n",
+        ),
+        (
+            "missing_field",
+            "struct S { a: u64 }\nfn f(s: S) -> u64 { s.nope }\n",
+        ),
+        (
+            "non_callable_value",
+            "fn f() -> u64 {\n    let x: u64 = 1;\n    x(2)\n}\n",
+        ),
+        (
+            "wrong_arity",
+            "fn g(a: u64, b: u64) -> u64 { a + b }\nfn f() -> u64 { g(1) }\n",
+        ),
+        (
+            "wrong_arg_type",
+            "fn g(a: u64) -> u64 { a }\nfn f() -> u64 { g(true) }\n",
+        ),
+        ("ptr_arith", "fn f(p: *u8) -> *u8 { p + 1 }\n"),
+        ("dup_struct_field", "struct Bad { a: u64, a: u32 }\n"),
+        ("dup_enum_variant", "enum Bad { x, x }\n"),
+        (
+            "struct_lit_unknown_field",
+            "struct S { a: u64 }\nfn f() -> S { S { a: 1, bogus: 2 } }\n",
+        ),
+        (
+            "struct_lit_missing_field",
+            "struct S { a: u64, b: u64 }\nfn f() -> S { S { a: 1 } }\n",
+        ),
+        (
+            "incomplete_trait_impl",
+            "trait Foo { fn bar(self) -> u64; }\nstruct S {}\nimpl Foo for S {}\n",
+        ),
+        (
+            "unsatisfied_trait_bound",
+            "trait Marker {}\nfn need(x: T) -> u64 where T :- Marker { 1 }\nstruct Plain {}\nfn f() -> u64 { need<Plain>(Plain {}) }\n",
+        ),
+        (
+            "error_row_narrowing",
+            "enum E1 { A }\nenum E2 { B }\nfn two() -> ![E1, E2] u64 { error E2.B }\nfn one() -> ![E1] u64 { two() }\n",
+        ),
+        (
+            "symbolic_disjunction_type_pat",
+            "fn accept_u8(x: u8) -> u8 { x }\nfn bad(v: T) -> u8 where T {\n    inline if T is do {\n        'u8 or 'u16 => accept_u8(v),\n        _ => 0u8,\n    }\n}\n",
+        ),
+        (
+            "capturing_closure_as_plain_fn",
+            "fn apply(f: fn(u64) -> u64, x: u64) -> u64 { f(x) }\nfn bad(k: u64) -> u64 {\n    let c = |x: u64| x + k;\n    apply(c, 1)\n}\n",
+        ),
+        (
+            "missing_comptime_list_new_no_raw_id_leak",
+            "comptime fn bad() -> u64 {\n    let xs = meta.List<u64>.new();\n    0\n}\nfn main() -> u64 { comptime { bad() } }\n",
+        ),
+    ];
+
+    for &(name, code) in probes {
+        let probe_path = dir.join(format!("{name}.fl"));
+        fs::write(&probe_path, code).unwrap();
+        let report =
+            luna::fcu_driver::check_path_fcu(&probe_path, &sysroot, &cache_dir, 2).unwrap();
+        assert!(
+            report.error_count > 0,
+            "probe `{name}` was unsoundly accepted with 0 errors"
+        );
+        let joined = report.diagnostics.join("\n");
+        assert!(
+            !joined.contains("DeclId(") && !joined.contains("TermId("),
+            "probe `{name}` leaked internal IDs in diagnostics:\n{joined}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn corrupt_flimg_and_flres_auto_recover_cleanly() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let root = repo_root();
+    let sysroot = root.join("library");
+    let dir = fresh_temp_dir("corrupt_flimg_recover");
+    let cache_dir = dir.join("cache");
+    let src_path = dir.join("main.fl");
+    fs::write(&src_path, "fn main() -> u64 { 42 }\n").unwrap();
+
+    // 1. Populate cold cache.
+    let cold = luna::fcu_driver::check_path_fcu(&src_path, &sysroot, &cache_dir, 2).unwrap();
+    assert_eq!(cold.error_count, 0);
+
+    let flimg_dir = cache_dir.join("flimg");
+    let mut flimgs: Vec<PathBuf> = fs::read_dir(&flimg_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("flimg"))
+        .collect();
+    flimgs.sort_by_key(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0));
+    assert!(!flimgs.is_empty());
+
+    // 2. Truncate smallest .flimg to 16 bytes (< 4 KiB header) -> must auto-evict & rebuild.
+    fs::write(&flimgs[0], b"TRUNCATED_16BYTE").unwrap();
+    let r1 = luna::fcu_driver::check_path_fcu(&src_path, &sysroot, &cache_dir, 2).unwrap();
+    assert_eq!(
+        r1.error_count, 0,
+        "truncated flimg recovery failed: {:?}",
+        r1.diagnostics
+    );
+    assert!(fs::metadata(&flimgs[0]).unwrap().len() >= 4096);
+
+    // 3. Flip bytes in-place inside the largest .flimg (corrupts hard-linked object too!).
+    let largest = flimgs.last().unwrap();
+    let sz = fs::metadata(largest).unwrap().len();
+    let offset = sz.saturating_sub(64).min(16384);
+    {
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(largest)
+            .unwrap();
+        f.seek(SeekFrom::Start(offset)).unwrap();
+        let mut buf = [0u8; 8];
+        f.read_exact(&mut buf).unwrap();
+        for b in &mut buf {
+            *b ^= 0x55;
+        }
+        f.seek(SeekFrom::Start(offset)).unwrap();
+        f.write_all(&buf).unwrap();
+        f.sync_all().unwrap();
+    }
+    let r2 = luna::fcu_driver::check_path_fcu(&src_path, &sysroot, &cache_dir, 2).unwrap();
+    assert_eq!(
+        r2.error_count, 0,
+        "midfile bitflip recovery failed: {:?}",
+        r2.diagnostics
+    );
+    // Subsequent warm check must also pass cleanly!
+    let r3 = luna::fcu_driver::check_path_fcu(&src_path, &sysroot, &cache_dir, 2).unwrap();
+    assert_eq!(
+        r3.error_count, 0,
+        "warm check after recovery failed: {:?}",
+        r3.diagnostics
+    );
+
+    // 4. Corrupt .flres file -> must auto-evict & rebuild.
+    for entry in fs::read_dir(&flimg_dir).unwrap().flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("flres") {
+            fs::write(&p, b"BAD_FLRES_BYTES").unwrap();
+        }
+    }
+    let r4 = luna::fcu_driver::check_path_fcu(&src_path, &sysroot, &cache_dir, 2).unwrap();
+    assert_eq!(
+        r4.error_count, 0,
+        "corrupt flres recovery failed: {:?}",
+        r4.diagnostics
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

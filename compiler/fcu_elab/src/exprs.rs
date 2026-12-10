@@ -534,56 +534,9 @@ pub fn elaborate_expr(
             let ann_ty = match decl.ty {
                 Some(ty_expr) => {
                     let scope = current_type_scope(elab);
-                    let core = eval_type_expr(exec, elab.pt, file, ty_expr, &scope)?;
-                    let env = if term_contains_hole(elab.pool(), core, 0) {
-                        let mut atoms: SmallVec<[RuntimeAtom; 4]> = SmallVec::new();
-                        let mut ce_hir = SmallVec::<[OwnedExprId; 4]>::new();
-                        collect_type_expr_runtime_args(exec, elab, file, ty_expr, &mut ce_hir, 0);
-                        for ce_id in ce_hir {
-                            let target_e = match &file.expr(ce_id).kind {
-                                OwnedExprKind::Ref(inner) => *inner,
-                                _ => ce_id,
-                            };
-                            if let Some(loc) = lookup_local_from_expr(elab, file, target_e) {
-                                let atom = elab
-                                    .locals
-                                    .extra(loc)
-                                    .and_then(|ex| ex.runtime_atom)
-                                    .unwrap_or_else(|| {
-                                        RuntimeAtom::local(elab.owner_decl.0, loc.0)
-                                    });
-                                atoms.push(atom);
-                            }
-                        }
-                        if atoms.is_empty() {
-                            for li in 0..elab.locals.slots.len() {
-                                let loc = LocalIdx(li as u32);
-                                if elab.locals.slots[li]
-                                    .flags
-                                    .contains(LocalSlotFlags::ENV_PARAM)
-                                {
-                                    if let Some(atom) =
-                                        elab.locals.extra(loc).and_then(|ex| ex.runtime_atom)
-                                    {
-                                        if matches!(
-                                            atom.as_entry(),
-                                            semantic_pool::RuntimeAtomKind::Local { .. }
-                                        ) {
-                                            atoms.push(atom);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if atoms.is_empty() {
-                            fcu::RuntimeEnvId::EMPTY
-                        } else {
-                            elab.intern_runtime_env(&atoms)
-                        }
-                    } else {
-                        fcu::RuntimeEnvId::EMPTY
-                    };
-                    Some(TypeRef::new(core, env))
+                    Some(eval_type_expr_to_type_ref(
+                        exec, elab, file, ty_expr, &scope,
+                    )?)
                 }
                 None => None,
             };
@@ -1988,8 +1941,7 @@ pub fn elaborate_expr(
         }
         OwnedExprKind::Cast(val, ty_expr) => {
             let scope = current_type_scope(elab);
-            let target_ty =
-                TypeRef::from_closed(eval_type_expr(exec, elab.pt, file, *ty_expr, &scope)?);
+            let target_ty = eval_type_expr_to_type_ref(exec, elab, file, *ty_expr, &scope)?;
             let val_is_intrinsic_call = matches!(
                 &file.expr(*val).kind,
                 OwnedExprKind::Application(callee, _)
@@ -9776,7 +9728,7 @@ fn elaborate_closure_expr(
     let scope = current_type_scope(elab);
     for (idx, p) in params.iter().enumerate() {
         let pty = if let Some(ty_e) = p.ty {
-            TypeRef::from_closed(eval_type_expr(exec, elab.pt, file, ty_e, &scope)?)
+            eval_type_expr_to_type_ref(exec, elab, file, ty_e, &scope)?
         } else if let Some((ref exp_params, _)) = expected_sig {
             exp_params
                 .get(idx)
@@ -9806,9 +9758,7 @@ fn elaborate_closure_expr(
     }
 
     let ret_exp = match ret_ty_opt {
-        Some(rt) => Some(TypeRef::from_closed(eval_type_expr(
-            exec, elab.pt, file, rt, &scope,
-        )?)),
+        Some(rt) => Some(eval_type_expr_to_type_ref(exec, elab, file, rt, &scope)?),
         None => expected_sig.and_then(|(_, r)| {
             if crate::sigs::term_contains_any_marker(elab.pool(), r, 0) {
                 None
@@ -13713,6 +13663,64 @@ fn unify_expected(
             Err(ElabError::TransitiveFail)
         }
     }
+}
+
+/// Evaluate a type expression in `elab` and attach the matching local runtime environment
+/// whenever the evaluated `core` term contains runtime `Hole`s (either directly referenced
+/// locals in `ty_expr` or carried `ENV_PARAM` slots of the enclosing specialized function).
+fn eval_type_expr_to_type_ref(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    ty_expr: OwnedExprId,
+    scope: &TypeEvalScope,
+) -> ElabResult<TypeRef> {
+    let core = eval_type_expr(exec, elab.pt, file, ty_expr, scope)?;
+    let env = if term_contains_hole(elab.pool(), core, 0) {
+        let mut atoms: SmallVec<[RuntimeAtom; 4]> = SmallVec::new();
+        let mut ce_hir = SmallVec::<[OwnedExprId; 4]>::new();
+        collect_type_expr_runtime_args(exec, elab, file, ty_expr, &mut ce_hir, 0);
+        for ce_id in ce_hir {
+            let target_e = match &file.expr(ce_id).kind {
+                OwnedExprKind::Ref(inner) => *inner,
+                _ => ce_id,
+            };
+            if let Some(loc) = lookup_local_from_expr(elab, file, target_e) {
+                let atom = elab
+                    .locals
+                    .extra(loc)
+                    .and_then(|ex| ex.runtime_atom)
+                    .unwrap_or_else(|| RuntimeAtom::local(elab.owner_decl.0, loc.0));
+                atoms.push(atom);
+            }
+        }
+        if atoms.is_empty() {
+            for li in 0..elab.locals.slots.len() {
+                let loc = LocalIdx(li as u32);
+                if elab.locals.slots[li]
+                    .flags
+                    .contains(LocalSlotFlags::ENV_PARAM)
+                {
+                    if let Some(atom) = elab.locals.extra(loc).and_then(|ex| ex.runtime_atom) {
+                        if matches!(
+                            atom.as_entry(),
+                            semantic_pool::RuntimeAtomKind::Local { .. }
+                        ) {
+                            atoms.push(atom);
+                        }
+                    }
+                }
+            }
+        }
+        if atoms.is_empty() {
+            fcu::RuntimeEnvId::EMPTY
+        } else {
+            elab.intern_runtime_env(&atoms)
+        }
+    } else {
+        fcu::RuntimeEnvId::EMPTY
+    };
+    Ok(TypeRef::new(core, env))
 }
 
 pub(crate) fn term_contains_hole(

@@ -468,3 +468,68 @@ fn classify() -> u8 where A: Type {
         res.formatted
     );
 }
+
+#[test]
+fn formats_unsafe_block_projection_idempotently() {
+    let src = "\
+fn f() -> bool {
+    let pick_a = if ia < na and ib < nb {
+        unsafe { load_run(base_a, ia) }.start <= unsafe { load_run(base_b, ib) }.start
+    } else {
+        ia < na
+    };
+    unsafe { load_run(base_a, ia) }.start <= unsafe { load_run(base_b, ib) }.start
+}
+";
+    let cfg = FormatConfig::default();
+    let pass1 = fmt::format_source(src, "unsafe_proj.fl", &cfg, false).expect("pass 1");
+    let pass2 =
+        fmt::format_source(&pass1.formatted, "unsafe_proj.fl", &cfg, false).expect("pass 2");
+    assert_eq!(
+        pass1.formatted, pass2.formatted,
+        "formatter must be idempotent"
+    );
+    assert!(
+        !pass1.formatted.contains("unsafe { (load_run"),
+        "unexpected spurious parens:\n{}",
+        pass1.formatted
+    );
+}
+
+#[test]
+fn formats_delimited_and_match_arm_comments_idempotently() {
+    let src = "\
+fn f(x: u8) -> u8 {
+    let arr = [
+        1,
+
+        -- section comment
+        2,
+        -- tight comment
+        3,
+    ];
+    x match {
+        0 => 1,
+
+        -- arm comment
+        1 => 2,
+        -- tight arm comment
+        _ => arr[0],
+    }
+}
+";
+    let cfg = FormatConfig::default();
+    let pass1 = fmt::format_source(src, "delim_comments.fl", &cfg, false).expect("pass 1");
+    let pass2 =
+        fmt::format_source(&pass1.formatted, "delim_comments.fl", &cfg, false).expect("pass 2");
+    assert_eq!(
+        pass1.formatted, pass2.formatted,
+        "comment blank-line preservation must be idempotent:\n--- pass1 ---\n{}\n--- pass2 ---\n{}",
+        pass1.formatted, pass2.formatted
+    );
+    assert!(
+        !pass1.formatted.contains("\n\n\n"),
+        "must not accumulate extra blank lines:\n{}",
+        pass1.formatted
+    );
+}

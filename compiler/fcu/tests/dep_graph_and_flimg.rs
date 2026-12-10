@@ -460,3 +460,20 @@ fn body_store_streaming_drop_reclaims_budget_bytes() {
     assert_eq!(fcu.body_store.in_flight_bytes(), 0);
     assert!(fcu.body_store.get(h).is_none());
 }
+
+#[test]
+fn truncated_flimg_returns_error_instead_of_panicking() {
+    let dir = unique_temp_dir("flimg_truncated");
+    let bad_path = dir.join("truncated.flimg");
+    std::fs::write(&bad_path, b"SHORT_CORRUPT_16").unwrap();
+    let err = MappedFlimg::open_standalone(&bad_path).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FlimgError::TooSmall { actual: 16, .. }
+                | FlimgError::FileLengthMismatch { actual: 16, .. }
+        ),
+        "expected TooSmall or FileLengthMismatch, got {err:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
