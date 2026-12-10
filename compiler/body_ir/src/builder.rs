@@ -126,6 +126,12 @@ impl BodyIrBuilder {
         }
     }
 
+    /// Decode a previously emitted pattern node.
+    #[inline]
+    pub fn pat_view(&self, pat: PatId) -> crate::patterns::PatView<'_> {
+        self.patterns.view(pat)
+    }
+
     /// Capture an O(1) rollback checkpoint.
     pub fn checkpoint(&self) -> BodyBuilderCheckpoint {
         BodyBuilderCheckpoint {
