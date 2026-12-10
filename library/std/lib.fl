@@ -642,31 +642,18 @@ pub mod time {
 }
 
 pub mod process {
-    pub use process_mod.{
-        CallerLocation,
-        ExitCode,
-        FAILURE,
-        PanicInfo,
-        PanicStrategy,
-        SUCCESS,
-        abort,
-        exit,
-        id,
-        panic,
-        set_hook,
-        set_panic_hook,
-        take_hook,
-    }
+    pub use process_mod.{ExitCode, FAILURE, SUCCESS, abort, exit, id}
+    pub use sync_thread.{CallerLocation, PanicInfo, PanicStrategy, panic, set_hook, set_panic_hook, take_hook}
 }
 
 pub mod panic {
-    pub typealias Location = process_mod.CallerLocation;
+    pub typealias Location = sync_thread.CallerLocation;
 
-    pub use process_mod.{
+    pub use process_mod.abort;
+    pub use sync_thread.{
         CallerLocation,
         PanicInfo,
         PanicStrategy,
-        abort,
         assert,
         assert_eq,
         assert_ne,
@@ -1151,22 +1138,77 @@ pub mod sync {
     }
 
     pub mod thread {
+        pub typealias Location = sync_thread.CallerLocation;
+
         pub use sync_thread.{
+            CallerLocation,
+            PanicInfo,
+            PanicStrategy,
             ScopedJoinHandle,
             Thread,
             ThreadBuilder,
             ThreadId,
             ThreadJoinHandle,
             ThreadScope,
+            assert,
+            assert_eq,
+            assert_ne,
             available_parallelism,
             current,
+            debug_assert,
+            debug_assert_eq,
+            debug_assert_ne,
+            panic,
             park,
             park_timeout,
             scope,
+            set_hook,
+            set_panic_hook,
             sleep,
             spawn,
+            take_hook,
+            todo,
+            unimplemented,
+            unreachable,
             yield_now,
         }
+    }
+}
+
+pub mod thread {
+    pub typealias Location = sync_thread.CallerLocation;
+
+    pub use sync_thread.{
+        CallerLocation,
+        PanicInfo,
+        PanicStrategy,
+        ScopedJoinHandle,
+        Thread,
+        ThreadBuilder,
+        ThreadId,
+        ThreadJoinHandle,
+        ThreadScope,
+        assert,
+        assert_eq,
+        assert_ne,
+        available_parallelism,
+        current,
+        debug_assert,
+        debug_assert_eq,
+        debug_assert_ne,
+        panic,
+        park,
+        park_timeout,
+        scope,
+        set_hook,
+        set_panic_hook,
+        sleep,
+        spawn,
+        take_hook,
+        todo,
+        unimplemented,
+        unreachable,
+        yield_now,
     }
 }
 
@@ -1338,9 +1380,10 @@ pub mod prelude {
     pub use builtin.prelude.{ErrorResultUnwrap, FromStr, OptionalUnwrap}
     pub use meta.ComptimeDisplay;
     pub use parse.FormatErr;
-    pub use process_mod.{abort, assert, assert_eq, assert_ne, debug_assert, debug_assert_eq, debug_assert_ne, panic, todo, unimplemented, unreachable}
+    pub use process_mod.abort;
     pub use slice_mod.{Slice, SliceBounds}
     pub use string_mod.String;
     pub use sync_marker.{Send, Sync}
+    pub use sync_thread.{assert, assert_eq, assert_ne, debug_assert, debug_assert_eq, debug_assert_ne, panic, todo, unimplemented, unreachable}
     pub use vec.Vec;
 }

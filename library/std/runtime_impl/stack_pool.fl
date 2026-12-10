@@ -4,7 +4,7 @@ use io_impl.errors.IoErr;
 use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock}
 use mem_impl.layout.Layout;
 use meta.{compilation, runtime};
-use process_impl.process.panic;
+use sync_impl.thread.panic;
 use sync_impl.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64}
 use sync_impl.marker.{Send, Sync}
 

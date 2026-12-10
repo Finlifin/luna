@@ -1,6 +1,6 @@
 use builtin.fmt.{ByteWriter, Debug}
 use builtin.mem.MaybeUninit;
-use process_impl.process.panic;
+use sync_impl.thread.panic;
 use sync_impl.atomics.{AtomicBool, AtomicOrdering, AtomicU32, AtomicUsize}
 use sync_impl.futex.{cpu_spin_hint, futex_wait, futex_wait_timeout, futex_wake_all, futex_wake_one}
 use sync_impl.marker.{Send, Sync}

@@ -1,5 +1,5 @@
 use builtin.fmt.{ByteWriter, Debug}
-use process_impl.process.panic;
+use sync_impl.thread.panic;
 
 {- Return the smaller of two ordered values (returns `a` on equality). -}
 pub fn min(a: T, b: T) -> T

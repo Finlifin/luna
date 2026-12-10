@@ -1,6 +1,8 @@
-use builtin.fmt.{ByteWriter, Debug}
+use builtin.fmt.{ByteWriter, Debug, Display}
 use builtin.mem.MaybeUninit;
 use collections_impl.vec.Vec;
+use fmt_impl.arguments;
+use fmt_impl.parse.Parse;
 use io_impl.errors.IoErr;
 use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock}
 use mem_impl.layout.Layout;
@@ -54,6 +56,7 @@ impl Debug for ThreadId {
 }
 
 impl Send for ThreadId {}
+
 impl Sync for ThreadId {}
 
 pub struct Thread {
@@ -72,26 +75,22 @@ impl Thread {
 
     pub fn unpark(*self) {
         let _ = self;
+
         -- HOOK(@llvm-effects): signal thread park token.
     }
 }
 
 impl Clone for Thread {
     fn clone(*self) -> Self {
-        Thread {
-            raw_id: self.raw_id.*,
-            raw_thread_handle: self.raw_thread_handle.*,
-        }
+        Thread { raw_id: self.raw_id.*, raw_thread_handle: self.raw_thread_handle.* }
     }
 }
 
 impl Send for Thread {}
+
 impl Sync for Thread {}
 
-struct ThreadPacket
-where
-    T: Type,
-{
+struct ThreadPacket where T: Type {
     thread_info: Thread,
     finished: AtomicBool,
     refs: AtomicUsize,
@@ -122,9 +121,7 @@ where
             null => return,
         }
         unsafe {
-            alloc
-                .as(Allocator)
-                .deallocate(RawBlock.from_raw_parts(addr, layout));
+            alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(addr, layout));
         }
     }
 }
@@ -308,24 +305,15 @@ where
     quote alloc: lift *A,
 {
     pub fn new() -> Self {
-        ThreadBuilder<.A = A, .allocator = alloc> {
-            thread_name: null,
-            thread_stack_size: null,
-        }
+        ThreadBuilder<.A = A, .allocator = alloc> { thread_name: null, thread_stack_size: null }
     }
 
     pub fn name(self, name: String<.A = A, .allocator = alloc>) -> Self {
-        ThreadBuilder<.A = A, .allocator = alloc> {
-            thread_name: name,
-            thread_stack_size: self.thread_stack_size,
-        }
+        ThreadBuilder<.A = A, .allocator = alloc> { thread_name: name, thread_stack_size: self.thread_stack_size }
     }
 
     pub fn stack_size(self, size: usize) -> Self {
-        ThreadBuilder<.A = A, .allocator = alloc> {
-            thread_name: self.thread_name,
-            thread_stack_size: size,
-        }
+        ThreadBuilder<.A = A, .allocator = alloc> { thread_name: self.thread_name, thread_stack_size: size }
     }
 
     -- TODO(auto-traits): enforce `Send` on captured closure environment `c`
@@ -344,6 +332,7 @@ where
         }
         let block = alloc.as(Allocator).allocate(layout)!;
         let tid = allocate_thread_id();
+
         -- HOOK(@llvm-effects): replace synchronous inline execution with OS
         -- thread spawn (`pthread_create`/`clone`) + panic unwind guard once
         -- OS thread & unwind intrinsics land.
@@ -359,10 +348,7 @@ where
         unsafe {
             builtin.mem.raw_write<ThreadPacket<T>>(block.address(), pkt);
         }
-        ThreadJoinHandle<T, .A = A, .allocator = alloc> {
-            raw_handle: 0,
-            state_addr: block.address(),
-        }
+        ThreadJoinHandle<T, .A = A, .allocator = alloc> { raw_handle: 0, state_addr: block.address() }
     }
 }
 
@@ -383,10 +369,7 @@ where
     quote alloc: lift *A,
 {
     pub fn new() -> Self {
-        ThreadScope<.A = A, .allocator = alloc> {
-            active_threads: AtomicUsize.new(0),
-            children: Vec<usize, .A = A, .allocator = alloc>.new(),
-        }
+        ThreadScope<.A = A, .allocator = alloc> { active_threads: AtomicUsize.new(0), children: Vec<usize, .A = A, .allocator = alloc>.new() }
     }
 
     pub fn spawn(*self, body: %c fn() -> T) -> ![IoErr, AllocErr] ScopedJoinHandle<T, .A = A, .allocator = alloc>
@@ -401,6 +384,7 @@ where
         }
         let block = alloc.as(Allocator).allocate(layout)!;
         let tid = allocate_thread_id();
+
         -- HOOK(@llvm-effects): spawn OS thread & track join handle in `self.children`.
         let value = body();
         let outcome_ok: !TaskErr T = value;
@@ -414,10 +398,7 @@ where
         unsafe {
             builtin.mem.raw_write<ThreadPacket<T>>(block.address(), pkt);
         }
-        ScopedJoinHandle<T, .A = A, .allocator = alloc> {
-            raw_handle: 0,
-            state_addr: block.address(),
-        }
+        ScopedJoinHandle<T, .A = A, .allocator = alloc> { raw_handle: 0, state_addr: block.address() }
     }
 }
 
@@ -429,8 +410,7 @@ where
 {
     fn drop(*self) {
         -- Wait for all unjoined scoped child threads before exiting scope.
-        while self.active_threads.load(AtomicOrdering.acquire) > 0 {
-        }
+        while self.active_threads.load(AtomicOrdering.acquire) > 0 {}
         self.children.clear();
     }
 }
@@ -462,16 +442,10 @@ where
 pub fn current() -> Thread {
     inline if build.target.is_arch(.x86_64) {
         let tid = std.os.linux.gettid();
-        let tid_u64: u64 = if tid > 0 { tid'bitvec.as(u64) } else { 1 };
-        Thread {
-            raw_id: ThreadId.new(tid_u64),
-            raw_thread_handle: 0,
-        }
+        let tid_u64: u64 = if tid > 0 { tid'bitvec.as(u64) } else { 1 }
+        Thread { raw_id: ThreadId.new(tid_u64), raw_thread_handle: 0 }
     } else {
-        Thread {
-            raw_id: ThreadId.new(1),
-            raw_thread_handle: 0,
-        }
+        Thread { raw_id: ThreadId.new(1), raw_thread_handle: 0 }
     }
 }
 
@@ -483,12 +457,12 @@ pub fn sleep(dur: Duration) {
         let secs_u64 = dur.as_secs();
         let secs_i64: i64 = i64.as(TryFrom<u64>).try_from(secs_u64)! {
             _ => 9223372036854775807,
-        };
+        }
         let nanos_i64: i64 = dur.subsec_nanos().as(i64);
         var req = std.os.linux.Timespec.new(secs_i64, nanos_i64);
         var rem = std.os.linux.Timespec.zero();
         while true {
-            let rc = unsafe { std.os.linux.nanosleep(req.ref, rem.ref) };
+            let rc = unsafe { std.os.linux.nanosleep(req.ref, rem.ref) }
             if rc == std.os.linux.interrupted {
                 req = rem;
                 rem = std.os.linux.Timespec.zero();
@@ -513,10 +487,260 @@ pub fn park() {
 
 pub fn park_timeout(dur: Duration) {
     let _ = dur;
+
     -- HOOK(@llvm-effects): park current thread with timeout `dur`.
 }
 
 pub fn available_parallelism() -> !IoErr usize {
     -- HOOK(@llvm-effects): query OS `sysconf(_SC_NPROCESSORS_ONLN)` / `sched_getaffinity`.
     error IoErr.Os(38)
+}
+
+-- ── Thread Panic & Assertion Facilities ──────────────────────────────────────
+
+{-
+    Source call-site location metadata for panic reporting.
+    `std.thread.panic` populates `.location` automatically from
+    `ImplicitPassing` (`__file__`, `__line__`) while permitting explicit override.
+-}
+pub struct CallerLocation {
+    raw_file: str,
+    raw_line: u32,
+    raw_column: u32,
+}
+
+impl AsCell for CallerLocation {
+    spec fn as_cell(self) -> MemoryView {
+        self.raw_file
+    }
+}
+
+pub spec fn opt_caller_location_view(loc: ?CallerLocation) -> MemoryView {
+    loc match {
+        l? => l,
+        null => empty_view(),
+    }
+}
+
+impl CallerLocation {
+    pub pure fn new(file: str, line: u32, column: u32) -> &file Self {
+        CallerLocation { raw_file: file, raw_line: line, raw_column: column }
+    }
+
+    pub pure fn file(self) -> &self str {
+        self.raw_file
+    }
+
+    pub pure fn line(self) -> u32 {
+        self.raw_line
+    }
+
+    pub pure fn column(self) -> u32 {
+        self.raw_column
+    }
+}
+
+derive Clone, Copy, Eq for CallerLocation;
+
+impl Debug for CallerLocation {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str(self.raw_file.*)!;
+        output.write_byte(58)!;
+        self.raw_line.as(Display).fmt(output)!;
+        output.write_byte(58)!;
+        self.raw_column.as(Display).fmt(output)
+    }
+}
+
+pub enum PanicStrategy {
+    unwind,
+    abort,
+}
+
+derive Clone, Copy, Eq, Debug for PanicStrategy;
+
+pub struct PanicInfo {
+    raw_message: str,
+    raw_location: ?CallerLocation,
+    raw_is_unwind: bool,
+}
+
+impl AsCell for PanicInfo {
+    spec fn as_cell(self) -> MemoryView {
+        union_view(self.raw_message, opt_caller_location_view(self.raw_location))
+    }
+}
+
+impl PanicInfo {
+    pub pure fn new(message: str, location: ?CallerLocation, is_unwind: bool) -> &(message, opt_caller_location_view(location)) Self {
+        PanicInfo { raw_message: message, raw_location: location, raw_is_unwind: is_unwind }
+    }
+
+    pub pure fn message(self) -> &self str {
+        self.raw_message
+    }
+
+    pub pure fn location(self) -> &self ?CallerLocation {
+        self.raw_location
+    }
+
+    pub pure fn is_unwind(self) -> bool {
+        self.raw_is_unwind
+    }
+}
+
+derive Clone, Copy for PanicInfo;
+
+impl Debug for PanicInfo {
+    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+        output.write_str("PanicInfo { message: ")!;
+        self.raw_message.as(Debug).write_debug(output)!;
+        output.write_str(", location: ")!;
+        self.raw_location.* match {
+            loc? => loc.ref.as(Debug).write_debug(output)!,
+            null => output.write_str("null")!,
+        }
+        output.write_str(", is_unwind: ")!;
+        self.raw_is_unwind.as(Display).fmt(output)!;
+        output.write_str(" }")
+    }
+}
+
+{-
+    Panic hook slot.
+    `panic` formats and prints the diagnostic via `eprintln`, runs any
+    registered panic hook, and then unwinds via `builtin.control.runtime_panic`.
+-}
+static panic_hook_slot: ?fn(*PanicInfo) = null;
+
+pub fn set_panic_hook(hook: fn(*PanicInfo)) -> void {
+    let wrapped: ?fn(*PanicInfo) = hook;
+    unsafe {
+        builtin.mem.raw_write<?fn(*PanicInfo)>(builtin.mem.ptr_addr(panic_hook_slot.ref), wrapped);
+    }
+}
+
+pub fn set_hook(hook: fn(*PanicInfo)) -> void {
+    set_panic_hook(hook);
+}
+
+pub fn take_hook() -> ?fn(*PanicInfo) {
+    let current = unsafe { builtin.mem.raw_read<?fn(*PanicInfo)>(builtin.mem.ptr_addr(panic_hook_slot.ref)) }
+    let cleared: ?fn(*PanicInfo) = null;
+    unsafe {
+        builtin.mem.raw_write<?fn(*PanicInfo)>(builtin.mem.ptr_addr(panic_hook_slot.ref), cleared);
+    }
+    current
+}
+
+pub fn panic_with_location(location: CallerLocation, comptime format: str, ...args: defer Parse(format)) -> NoReturn {
+    let info = PanicInfo { raw_message: format, raw_location: location, raw_is_unwind: true }
+    let _ = arguments.eprintln_tuple(format, args);
+    let current = unsafe { builtin.mem.raw_read<?fn(*PanicInfo)>(builtin.mem.ptr_addr(panic_hook_slot.ref)) }
+    let copy_for_restore = unsafe { builtin.mem.raw_read<?fn(*PanicInfo)>(builtin.mem.ptr_addr(panic_hook_slot.ref)) }
+    unsafe {
+        builtin.mem.raw_write<?fn(*PanicInfo)>(builtin.mem.ptr_addr(panic_hook_slot.ref), copy_for_restore);
+    }
+    current match {
+        hook? => hook(info.ref),
+        null => {},
+    }
+    builtin.control.runtime_panic(format)
+}
+
+pub fn panic(comptime format: str, ...args: defer Parse(format)) -> NoReturn {
+    let info = PanicInfo { raw_message: format, raw_location: null, raw_is_unwind: true }
+    let _ = arguments.eprintln_tuple(format, args);
+    let current = unsafe { builtin.mem.raw_read<?fn(*PanicInfo)>(builtin.mem.ptr_addr(panic_hook_slot.ref)) }
+    let copy_for_restore = unsafe { builtin.mem.raw_read<?fn(*PanicInfo)>(builtin.mem.ptr_addr(panic_hook_slot.ref)) }
+    unsafe {
+        builtin.mem.raw_write<?fn(*PanicInfo)>(builtin.mem.ptr_addr(panic_hook_slot.ref), copy_for_restore);
+    }
+    current match {
+        hook? => hook(info.ref),
+        null => {},
+    }
+    builtin.control.runtime_panic(format)
+}
+
+pub fn todo(.message: str = "not yet implemented", implicit __file__: str, implicit __line__: u32) -> NoReturn {
+    panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message)
+}
+
+pub fn unimplemented(.message: str = "not implemented", implicit __file__: str, implicit __line__: u32) -> NoReturn {
+    panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message)
+}
+
+pub fn unreachable(.message: str = "entered unreachable code", implicit __file__: str, implicit __line__: u32) -> NoReturn {
+    panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message)
+}
+
+pub fn assert(cond: bool, .message: str = "assertion failed", implicit __file__: str, implicit __line__: u32) -> void {
+    if not cond {
+        panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message);
+    }
+}
+
+pub fn assert_eq(left: T, right: T, .message: str = "assertion `left == right` failed", implicit __file__: str, implicit __line__: u32) -> void
+where
+    T: Type,
+    requires T :- Eq,
+{
+    if not left.ref.as(Eq).eq(right.ref) {
+        panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message);
+    }
+}
+
+pub fn assert_ne(left: T, right: T, .message: str = "assertion `left != right` failed", implicit __file__: str, implicit __line__: u32) -> void
+where
+    T: Type,
+    requires T :- Eq,
+{
+    if left.ref.as(Eq).eq(right.ref) {
+        panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message);
+    }
+}
+
+pub fn debug_assert(cond: bool, .message: str = "debug assertion failed", implicit __file__: str, implicit __line__: u32) -> void {
+    inline if not (build.mode matches .release) {
+        if not cond {
+            panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message);
+        }
+    }
+}
+
+pub fn debug_assert_eq(
+    left: T,
+    right: T,
+    .message: str = "debug assertion `left == right` failed",
+    implicit __file__: str,
+    implicit __line__: u32,
+) -> void
+where
+    T: Type,
+    requires T :- Eq,
+{
+    inline if not (build.mode matches .release) {
+        if not left.ref.as(Eq).eq(right.ref) {
+            panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message);
+        }
+    }
+}
+
+pub fn debug_assert_ne(
+    left: T,
+    right: T,
+    .message: str = "debug assertion `left != right` failed",
+    implicit __file__: str,
+    implicit __line__: u32,
+) -> void
+where
+    T: Type,
+    requires T :- Eq,
+{
+    inline if not (build.mode matches .release) {
+        if left.ref.as(Eq).eq(right.ref) {
+            panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message);
+        }
+    }
 }
