@@ -787,7 +787,7 @@ impl Toolchain {
         Some((resolved, stamp))
     }
 
-    fn directory(&self) -> Result<PathBuf, String> {
+    pub(crate) fn directory(&self) -> Result<PathBuf, String> {
         let key = self.config_cache_key();
         if let Some(ref key) = key {
             if let Ok(guard) = config_cache().read() {

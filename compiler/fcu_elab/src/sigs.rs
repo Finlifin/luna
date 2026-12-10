@@ -4296,7 +4296,10 @@ pub(crate) fn validate_item_attrs(
                 );
                 (std::sync::Arc::new(elab.body.finish(root_e)), ty, staged)
             };
-            if attr_ty.core != TermId::OBJECT && attr_ty.core != TermId::ANY_TYPE {
+            let is_object_ty = attr_ty.core == TermId::OBJECT
+                || attr_ty.core == TermId::ANY_TYPE
+                || matches!(pt.fcu.pool.view(attr_ty.core), TermData::Record(_));
+            if !is_object_ty {
                 return Err(sig_error(
                     pt.fcu,
                     unit,

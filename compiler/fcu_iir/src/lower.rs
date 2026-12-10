@@ -1743,6 +1743,34 @@ impl<'a> UnitLowerer<'a> {
         term_needs_drop_iir(self.fcu, ty, 0)
     }
 
+    fn pat_moves_non_copy(&self, pat: body_ir::PatId) -> bool {
+        match self.unit.patterns.view(pat) {
+            PatView::Binding { local, inner } => {
+                let binds_drop = self
+                    .unit
+                    .locals
+                    .get(local.0 as usize)
+                    .is_some_and(|meta| self.term_needs_drop_lower(meta.ty.core));
+                binds_drop || self.pat_moves_non_copy(inner)
+            }
+            PatView::Observe { inner, .. }
+            | PatView::OptionalPresent(inner)
+            | PatView::ErrorResult { inner, .. }
+            | PatView::Guard { pattern: inner, .. }
+            | PatView::Remap { pattern: inner, .. } => self.pat_moves_non_copy(inner),
+            PatView::Variant { fields, .. }
+            | PatView::Record { fields, .. }
+            | PatView::Tuple(fields)
+            | PatView::NominalType { fields, .. }
+            | PatView::Or(fields) => fields.iter().any(|p| self.pat_moves_non_copy(p)),
+            PatView::AnonRecord(fields) => fields.iter().any(|(_, p)| self.pat_moves_non_copy(p)),
+            PatView::Then { first, next, .. } => {
+                self.pat_moves_non_copy(first) || self.pat_moves_non_copy(next)
+            }
+            _ => false,
+        }
+    }
+
     fn wrap_cleanup_scope(
         &mut self,
         inner_iir: IirId,
@@ -2779,7 +2807,8 @@ impl<'a> UnitLowerer<'a> {
                 let mut is_error_elim =
                     matches!(self.fcu.pool.view(scrutinee_core), TermData::ErrorResult { .. });
                 let mut any_arm_binds_whole = false;
-                let mut lowered_arms: Vec<(body_ir::PatId, IirId, IirId)> = Vec::new();
+                let mut any_arm_moves_non_copy = false;
+                let mut lowered_arms: Vec<(body_ir::PatId, IirId, IirId, bool)> = Vec::new();
                 for arm in ExprView::match_arms(arms_raw) {
                     let pv = self.unit.patterns.view(arm.pattern);
                     if matches!(pv, PatView::ErrorResult { .. }) {
@@ -2788,9 +2817,13 @@ impl<'a> UnitLowerer<'a> {
                     if matches!(pv, PatView::Binding { .. }) {
                         any_arm_binds_whole = true;
                     }
+                    let arm_moves = self.pat_moves_non_copy(arm.pattern);
+                    if arm_moves {
+                        any_arm_moves_non_copy = true;
+                    }
                     let g = self.lower_combined_guard(arm.pattern, arm.guard, span)?;
                     let b = self.lower_expr(arm.body)?;
-                    lowered_arms.push((arm.pattern, g, b));
+                    lowered_arms.push((arm.pattern, g, b, arm_moves));
                 }
                 let drop_temp_scrutinee = !is_error_elim
                     && !any_arm_binds_whole
@@ -2810,10 +2843,33 @@ impl<'a> UnitLowerer<'a> {
                 } else {
                     (v, None)
                 };
+                // If any arm moves a non-Copy payload out of the temporary scrutinee (e.g. `x? => ...`
+                // on `?Noisy`), do NOT unconditionally drop `tmp` after the whole `Match` (which would
+                // double-drop the moved value). Instead, drop `tmp` only inside arms whose pattern does
+                // not move a non-Copy binding out (e.g. `null => ...` or `_ => ...`).
+                let per_arm_temp_drop = drop_temp_scrutinee && any_arm_moves_non_copy;
+                if per_arm_temp_drop
+                    && let Some((tmp, _)) = temp_scrut
+                {
+                    for (_, _, b, arm_moves) in &mut lowered_arms {
+                        if !*arm_moves {
+                            let drop_id = self.emit_temp_local_drop(tmp, v_ty, span);
+                            let scope_extra = self.unit.extra.len() as u32;
+                            self.unit.extra.extend_from_slice(&[1, drop_id.0]);
+                            let b_ty = self.unit.tys[b.index()];
+                            *b = self.unit.push_inst(
+                                IirOp::CleanupScope,
+                                pack2(b.0, scope_extra),
+                                b_ty,
+                                span,
+                            );
+                        }
+                    }
+                }
                 let extra_idx = self.unit.extra.len() as u32;
                 self.unit.extra.push(match_plan.0);
                 self.unit.extra.push(lowered_arms.len() as u32);
-                for (p, g, b) in lowered_arms {
+                for (p, g, b, _) in lowered_arms {
                     self.unit.extra.extend_from_slice(&[p.0, g.0, b.0]);
                 }
                 let op = if is_error_elim {
@@ -2825,20 +2881,24 @@ impl<'a> UnitLowerer<'a> {
                     .unit
                     .push_inst(op, pack2(scrut_iir.0, extra_idx), ty, span);
                 if let Some((tmp, let_id)) = temp_scrut {
-                    let drop_id = self.emit_temp_local_drop(tmp, v_ty, span);
-                    let scope_extra = self.unit.extra.len() as u32;
-                    self.unit.extra.extend_from_slice(&[1, drop_id.0]);
-                    let scoped = self.unit.push_inst(
-                        IirOp::CleanupScope,
-                        pack2(match_id.0, scope_extra),
-                        ty,
-                        span,
-                    );
+                    let body_id = if per_arm_temp_drop {
+                        match_id
+                    } else {
+                        let drop_id = self.emit_temp_local_drop(tmp, v_ty, span);
+                        let scope_extra = self.unit.extra.len() as u32;
+                        self.unit.extra.extend_from_slice(&[1, drop_id.0]);
+                        self.unit.push_inst(
+                            IirOp::CleanupScope,
+                            pack2(match_id.0, scope_extra),
+                            ty,
+                            span,
+                        )
+                    };
                     let blk_extra = self.unit.extra.len() as u32;
                     self.unit.extra.extend_from_slice(&[1, let_id.0]);
                     Ok(self
                         .unit
-                        .push_inst(IirOp::Block, pack2(scoped.0, blk_extra), ty, span))
+                        .push_inst(IirOp::Block, pack2(body_id.0, blk_extra), ty, span))
                 } else {
                     Ok(match_id)
                 }

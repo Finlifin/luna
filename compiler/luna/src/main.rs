@@ -104,10 +104,11 @@ fn main() -> ExitCode {
         Command::Check(options) => run_fcu_check(&options),
         Command::Host {
             options,
+            entry,
             output_kind,
             optimization,
             ..
-        } => run_fcu_build(&options, output_kind, optimization),
+        } => run_fcu_build(&options, &entry, output_kind, optimization),
         Command::Test {
             options,
             optimization,
@@ -197,6 +198,7 @@ fn run_fcu_check(options: &cli::Options) -> Result<(), String> {
 
 fn run_fcu_build(
     options: &cli::Options,
+    entry: &str,
     output_kind: HostOutput,
     optimization: Option<luna::host::OptimizationLevel>,
 ) -> Result<(), String> {
@@ -204,6 +206,7 @@ fn run_fcu_build(
     let cache_dir = options.incremental.effective_cache_dir();
     let jobs = options.incremental.effective_jobs();
     let opt_level = fcu_opt_level(optimization);
+    let explicit_entry = (entry != "main").then(|| entry.to_string());
 
     if matches!(output_kind, HostOutput::Llvm | HostOutput::Assembly) {
         let fcu_opts = FcuBuildOptions {
@@ -212,6 +215,7 @@ fn run_fcu_build(
             jobs,
             verify_modules: true,
             target_cpu: options.build_targets.target_cpu.clone(),
+            entry_fn: explicit_entry,
             ..FcuBuildOptions::default()
         };
         let kind = if output_kind == HostOutput::Assembly {
@@ -258,6 +262,7 @@ fn run_fcu_build(
             jobs,
             verify_modules: true,
             target_cpu: options.build_targets.target_cpu.clone(),
+            entry_fn: explicit_entry,
             ..FcuBuildOptions::default()
         };
         let kind = if output_kind == HostOutput::Bitcode {
@@ -284,6 +289,7 @@ fn run_fcu_build(
         jobs,
         verify_modules: true,
         target_cpu: options.build_targets.target_cpu.clone(),
+        entry_fn: Some(entry.to_string()),
         ..FcuBuildOptions::default()
     };
     build_path_fcu(&options.input, &sysroot, &cache_dir, &out_path, fcu_opts)?;
@@ -312,6 +318,7 @@ fn run_fcu_test(
         jobs,
         verify_modules: true,
         target_cpu: options.build_targets.target_cpu.clone(),
+        entry_fn: None,
         filter,
         list_only,
         include_dev_dependencies: true,

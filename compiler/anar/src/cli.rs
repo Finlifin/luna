@@ -138,7 +138,7 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
 }
 
 fn check(sysroot: Option<PathBuf>, target: PathBuf, ignore_resolve_errors: bool) -> ExitCode {
-    if let Err(error) = target.metadata() {
+    if let Err(error) = std::fs::read_to_string(&target) {
         eprintln!("luna lsp: cannot read {}: {error}", target.display());
         return ExitCode::FAILURE;
     }

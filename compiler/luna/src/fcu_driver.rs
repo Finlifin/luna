@@ -115,6 +115,7 @@ pub struct FcuBuildOptions {
     pub jobs: usize,
     pub verify_modules: bool,
     pub target_cpu: Option<String>,
+    pub entry_fn: Option<String>,
     pub filter: Option<String>,
     pub list_only: bool,
     pub include_dev_dependencies: bool,
@@ -128,6 +129,7 @@ impl Default for FcuBuildOptions {
             jobs: 4,
             verify_modules: true,
             target_cpu: None,
+            entry_fn: None,
             filter: None,
             list_only: false,
             include_dev_dependencies: false,
@@ -1296,12 +1298,14 @@ pub fn build_path_fcu(
         return Err(sess.diagnostics.join(""));
     }
 
-    let main_decl = find_primary_main_decl(&sess.fcu, sess.primary_fcu_id).ok_or_else(|| {
-        format!(
-            "no `main` function found in primary package `{}`",
-            sess.primary_package
-        )
-    })?;
+    let entry_name = options.entry_fn.as_deref().unwrap_or("main");
+    let main_decl = find_primary_entry_decl(&sess.fcu, sess.primary_fcu_id, entry_name)
+        .ok_or_else(|| {
+            format!(
+                "no `{entry_name}` entry function found in primary package `{}`",
+                sess.primary_package
+            )
+        })?;
 
     let t_mono = Instant::now();
     let main_key = MonoKey::monomorphic(main_decl);
@@ -1382,8 +1386,25 @@ pub fn build_path_fcu(
     })
 }
 
-fn lower_units_for_inspection(sess: &PreparedFcuSession) -> Result<LoweredMonoBatch, String> {
-    if let Some(main_decl) = find_primary_main_decl(&sess.fcu, sess.primary_fcu_id) {
+fn lower_units_for_inspection(
+    sess: &PreparedFcuSession,
+    entry_fn: Option<&str>,
+) -> Result<LoweredMonoBatch, String> {
+    let target_decl = if let Some(entry_name) = entry_fn {
+        Some(
+            find_primary_entry_decl(&sess.fcu, sess.primary_fcu_id, entry_name).ok_or_else(
+                || {
+                    format!(
+                        "no `{entry_name}` entry function found in primary package `{}`",
+                        sess.primary_package
+                    )
+                },
+            )?,
+        )
+    } else {
+        find_primary_entry_decl(&sess.fcu, sess.primary_fcu_id, "main")
+    };
+    if let Some(main_decl) = target_decl {
         let main_key = MonoKey::monomorphic(main_decl);
         let mut lowered = lower_reachable_mono_units(&sess.fcu, &sess.exec, &[main_key], false)?;
         if let Some(main_unit_idx) = lowered
@@ -1461,7 +1482,7 @@ pub fn emit_artifact_path_fcu(
         emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
         return Err(sess.diagnostics.join(""));
     }
-    let lowered = lower_units_for_inspection(&sess)?;
+    let lowered = lower_units_for_inspection(&sess, options.entry_fn.as_deref())?;
     let mut cg_cfg = FcuCodegenConfig {
         opt_level: options.opt_level,
         lto_mode: LtoMode::None,
@@ -1487,7 +1508,7 @@ pub fn dump_iir_path_fcu(
         emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
         return Err(sess.diagnostics.join(""));
     }
-    let lowered = lower_units_for_inspection(&sess)?;
+    let lowered = lower_units_for_inspection(&sess, None)?;
     let mut out = String::new();
     for unit in &lowered.units {
         out.push_str(&format!("{}\n", fcu_iir::IirUnitDisplay(&sess.fcu, unit)));
@@ -1717,17 +1738,27 @@ impl LoweredMonoBatch {
     }
 }
 
-fn find_primary_main_decl(fcu: &Fcu, primary_pkg: PackageId) -> Option<DeclId> {
+fn find_primary_entry_decl(fcu: &Fcu, primary_pkg: PackageId, entry_name: &str) -> Option<DeclId> {
     let mut fallback: Option<DeclId> = None;
     for raw in 0..fcu.decls.decl_count() {
         let decl = DeclId(raw);
         let Some(meta) = fcu.decls.meta(decl) else {
             continue;
         };
-        if meta.pkg != primary_pkg || meta.kind != DeclKind::Function || meta.parent.is_some() {
+        if meta.pkg != primary_pkg
+            || meta.kind != DeclKind::Function
+            || meta.parent.is_some()
+            || meta.flags.contains(DeclFlags::IS_COMPTIME)
+        {
             continue;
         }
-        if fcu.pool.sym_str(meta.name) == "main" {
+        let name_matches = fcu.pool.sym_str(meta.name) == entry_name;
+        let path_matches = !name_matches
+            && fcu
+                .cold_meta
+                .decl_path(decl)
+                .is_some_and(|p| p == entry_name || p.ends_with(&format!(".{entry_name}")));
+        if name_matches || path_matches {
             if meta.module == ModuleId(0) {
                 return Some(decl);
             }

@@ -249,6 +249,92 @@ pub struct TestSuiteLinkResult {
 
 // ── Target & Linker Resolution Helpers ───────────────────────────────────────
 
+fn validate_target_cpu_for_triple(
+    toolchain: &Toolchain,
+    triple: &str,
+    cpu: &str,
+) -> Result<(), String> {
+    if cpu.is_empty()
+        || !cpu
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.,+=".contains(&byte))
+    {
+        return Err(format!("invalid LLVM target CPU '{cpu}'"));
+    }
+    if cpu == "native" || cpu == "generic" {
+        return Ok(());
+    }
+
+    use std::collections::{HashMap, HashSet};
+    use std::sync::OnceLock;
+    static VALID_CPUS_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), HashSet<String>>>> =
+        OnceLock::new();
+
+    let llc_path = toolchain
+        .directory()
+        .map(|dir| dir.join("llc"))
+        .ok()
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("llc"));
+    let cache = VALID_CPUS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (llc_path.clone(), triple.to_owned());
+
+    if let Ok(guard) = cache.lock()
+        && let Some(known) = guard.get(&key)
+    {
+        if !known.is_empty() && !known.contains(cpu) {
+            return Err(format!(
+                "unknown target CPU '{cpu}' for target triple '{triple}'"
+            ));
+        }
+        return Ok(());
+    }
+
+    let mut known = HashSet::new();
+    if let Ok(output) = Command::new(&llc_path)
+        .arg(format!("-mtriple={triple}"))
+        .arg("-mcpu=help")
+        .output()
+    {
+        // LLVM prints `Available CPUs for this target:` to stderr (or stdout on some builds).
+        for text in [
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout),
+        ] {
+            let mut in_cpus = false;
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("Available CPUs for this target:") {
+                    in_cpus = true;
+                    continue;
+                }
+                if in_cpus {
+                    if trimmed.starts_with("Available ") {
+                        break;
+                    }
+                    if let Some(name) = trimmed.split_whitespace().next()
+                        && !name.is_empty()
+                        && !name.starts_with('-')
+                    {
+                        known.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let is_invalid = !known.is_empty() && !known.contains(cpu);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, known);
+    }
+    if is_invalid {
+        return Err(format!(
+            "unknown target CPU '{cpu}' for target triple '{triple}'"
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_target_and_cpu(
     engine: &LlvmBuilderEngine,
     toolchain: &Toolchain,
@@ -274,6 +360,9 @@ fn resolve_target_and_cpu(
                 .or_else(|| engine.host_cpu_features()),
         )
     } else {
+        if let Some(explicit_cpu) = toolchain.target_cpu.as_deref() {
+            validate_target_cpu_for_triple(toolchain, &layout.triple, explicit_cpu)?;
+        }
         (toolchain.target_cpu.clone(), toolchain.target_attrs.clone())
     };
 

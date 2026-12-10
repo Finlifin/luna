@@ -752,6 +752,37 @@ fn decode_package_object(
             display_path.display()
         ));
     }
+    const KNOWN_PACKAGE_FIELDS: &[&str] = &[
+        "name",
+        "namespace",
+        "version",
+        "description",
+        "license",
+        "authors",
+        "kind",
+        "bin",
+        "bins",
+        "examples",
+        "entry",
+        "dependencies",
+        "dev_dependencies",
+        "features",
+        "default_features",
+        "implicit_prelude",
+        "build_mode",
+        "opt_level",
+        "members",
+        "exclude",
+        "default_members",
+    ];
+    for key in obj.keys() {
+        if !KNOWN_PACKAGE_FIELDS.contains(&key.as_str()) {
+            return Err(format!(
+                "package manifest '{}' contains unknown field `{key}`",
+                display_path.display()
+            ));
+        }
+    }
 
     let default_name = root_dir
         .file_name()
@@ -1003,6 +1034,21 @@ fn decode_umbrella_object(
             display_path.display()
         ));
     }
+    const KNOWN_UMBRELLA_FIELDS: &[&str] = &[
+        "name",
+        "members",
+        "exclude",
+        "default_members",
+        "dependencies",
+    ];
+    for key in obj.keys() {
+        if !KNOWN_UMBRELLA_FIELDS.contains(&key.as_str()) {
+            return Err(format!(
+                "umbrella manifest '{}' contains unknown field `{key}`",
+                display_path.display()
+            ));
+        }
+    }
     let name = opt_string_field(display_path, obj, "name")?;
     let members = opt_string_list_field(display_path, obj, "members")?;
     let exclude = opt_string_list_field(display_path, obj, "exclude")?;
@@ -1053,6 +1099,25 @@ fn decode_dependency_table(
                 display_path.display(),
                 alias
             ));
+        }
+        const KNOWN_DEP_FIELDS: &[&str] = &[
+            "package",
+            "namespace",
+            "version",
+            "path",
+            "workspace",
+            "optional",
+            "features",
+            "default_features",
+        ];
+        for key in dep_obj.keys() {
+            if !KNOWN_DEP_FIELDS.contains(&key.as_str()) {
+                return Err(format!(
+                    "package manifest '{}' dependency '{}' contains unknown field `{key}`",
+                    display_path.display(),
+                    alias
+                ));
+            }
         }
         let package = opt_string_field(display_path, dep_obj, "package")?;
         if let Some(pkg_name) = &package {
@@ -1463,13 +1528,21 @@ fn eval_value(
                         })?;
                         let val =
                             eval_value(ast, source_map, consts, children[1], visiting_consts)?;
-                        map.insert(key, val);
+                        if map.insert(key.clone(), val).is_some() {
+                            return Err(format!(
+                                "duplicate key '{key}' in manifest object literal"
+                            ));
+                        }
                     }
                     Some(NodeKind::Id) => {
                         let key = ident_text(ast, source_map, entry)
                             .ok_or_else(|| "invalid shorthand property in manifest".to_owned())?;
                         let val = eval_value(ast, source_map, consts, entry, visiting_consts)?;
-                        map.insert(key, val);
+                        if map.insert(key.clone(), val).is_some() {
+                            return Err(format!(
+                                "duplicate key '{key}' in manifest object literal"
+                            ));
+                        }
                     }
                     Some(NodeKind::ExpandArg) => {
                         let inner = ast.get_children(entry).first().copied().unwrap_or(0);
@@ -2210,6 +2283,29 @@ fn register_package_recursive(
             path
         }
     };
+    if let Some(rel) = &parsed.bin {
+        let bin_path = parsed.root_dir.join(rel);
+        if !bin_path.is_file() {
+            return Err(format!(
+                "package '{}' bin '{}' does not exist (from '{}')",
+                parsed.name,
+                bin_path.display(),
+                manifest_path.display()
+            ));
+        }
+    }
+    for (bin_name, rel) in &parsed.bins {
+        let bin_path = parsed.root_dir.join(rel);
+        if !bin_path.is_file() {
+            return Err(format!(
+                "package '{}' bin '{}' ('{}') does not exist (from '{}')",
+                parsed.name,
+                bin_name,
+                bin_path.display(),
+                manifest_path.display()
+            ));
+        }
+    }
 
     let res_id = packages.len() as u32;
     let identity = res_id as u64;

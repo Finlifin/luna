@@ -1705,7 +1705,11 @@ impl WorkspaceRequest {
                 }
                 Ok(())
             }
-            WorkspaceAction::Build { output_kind, .. } => {
+            WorkspaceAction::Build {
+                output_kind,
+                entry: entry_fn,
+                ..
+            } => {
                 if *output_kind != HostOutput::Executable {
                     return Err(format!(
                         "pure-FCU build emits native executables directly (unsupported output kind {output_kind:?})"
@@ -1736,6 +1740,7 @@ impl WorkspaceRequest {
                     jobs,
                     verify_modules: true,
                     target_cpu: self.options.build_targets.target_cpu.clone(),
+                    entry_fn: Some(entry_fn.clone()),
                     include_dev_dependencies: include_dev,
                     ..FcuBuildOptions::default()
                 };
@@ -1895,6 +1900,7 @@ impl WorkspaceRequest {
             jobs,
             verify_modules: true,
             target_cpu: self.options.build_targets.target_cpu.clone(),
+            entry_fn: None,
             filter,
             list_only,
             include_dev_dependencies: true,
