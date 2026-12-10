@@ -18,8 +18,8 @@
 //! Pre-encoded 64-bit `consts: Box<[ComptimeVal]>` allows Tier-2 `x86_64` JIT to load constants
 //! directly via `[consts_ptr + idx * 8]` with zero runtime conversion.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::{Arc, OnceLock};
 
 use body_ir::{BodyIr, ExprId, ExprView, FieldOwner, FloatOp, IntegerOp, LocalIdx, PlaceField};
 use parking_lot::RwLock;
@@ -27,6 +27,7 @@ use rustc_hash::FxHashMap;
 use semantic_pool::{BigIntData, DeclId, SemanticPool, TermId, TermKey, ThreadId};
 
 use crate::error::{VmError, VmResult};
+use crate::jit::CompiledNativeFn;
 use crate::val_ops::{FloatDomain, IntDomain};
 use crate::value::ComptimeVal;
 
@@ -397,6 +398,11 @@ pub const fn decode_imm12(word: u32) -> u16 {
 }
 
 #[inline(always)]
+pub const fn sext_imm12(imm12: u16) -> i32 {
+    ((imm12 as i32) << 20) >> 20
+}
+
+#[inline(always)]
 pub const fn decode_offset17(word: u32) -> i32 {
     let raw = word & 0x1_FFFF;
     if (raw & 0x1_0000) != 0 {
@@ -454,6 +460,10 @@ pub struct ComptimeBc {
     pub hotness: AtomicU64,
     /// Cross-thread Tier-2 deoptimization counter (capped at `MAX_DEOPTS = 8`).
     pub deopt_count: AtomicU32,
+    /// Lock-free published Stage 2A Baseline native code (`OnceLock<Option<...>>`).
+    pub native: OnceLock<Option<Arc<CompiledNativeFn>>>,
+    /// Lock-free published Stage 2B Natural-Loop OSR native code (`OnceLock<Option<...>>`).
+    pub native_osr: OnceLock<Option<Arc<CompiledNativeFn>>>,
 }
 
 /// Backwards-compatible alias for [`ComptimeBc`].
@@ -561,6 +571,8 @@ pub fn compile_body_ir(
         source_body: body,
         hotness: AtomicU64::new(0),
         deopt_count: AtomicU32::new(0),
+        native: OnceLock::new(),
+        native_osr: OnceLock::new(),
     })
 }
 

@@ -21,6 +21,7 @@ use semantic_pool::{
 use crate::bytecode::BytecodeCache;
 use crate::cont::{HostObserve, HostRequest};
 use crate::error::{VmError, VmResult};
+use crate::jit::ComptimeJitEngine;
 use crate::memo::MemoDepStore;
 
 /// Abstract on-demand semantic host consumed by [`crate::vm::ComptimeVm`].
@@ -113,6 +114,10 @@ pub trait ComptimeHost {
     }
 
     fn memo_dep_store(&self) -> Option<&MemoDepStore> {
+        None
+    }
+
+    fn jit_engine(&self) -> Option<&ComptimeJitEngine> {
         None
     }
 
@@ -227,6 +232,7 @@ pub trait ComptimeHost {
 pub struct ComptimeServices {
     pub bytecode_cache: BytecodeCache,
     pub memo_deps: MemoDepStore,
+    pub jit: ComptimeJitEngine,
     nf_roles: RwLock<FxHashMap<DeclId, NormalFormRole>>,
     decl_attr_objects: RwLock<FxHashMap<DeclId, TermId>>,
     member_attr_objects: RwLock<FxHashMap<DeclId, Vec<TermId>>>,
@@ -243,6 +249,7 @@ impl ComptimeServices {
         Self {
             bytecode_cache: BytecodeCache::new(),
             memo_deps: MemoDepStore::new(),
+            jit: ComptimeJitEngine::default(),
             nf_roles: RwLock::new(FxHashMap::default()),
             decl_attr_objects: RwLock::new(FxHashMap::default()),
             member_attr_objects: RwLock::new(FxHashMap::default()),
@@ -452,6 +459,10 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
 
     fn memo_dep_store(&self) -> Option<&MemoDepStore> {
         self.services.map(|s| &s.memo_deps)
+    }
+
+    fn jit_engine(&self) -> Option<&ComptimeJitEngine> {
+        self.services.map(|s| &s.jit)
     }
 
     fn decl_attr_object(&self, decl: DeclId) -> Option<TermId> {

@@ -13,3 +13,6 @@ parking_lot = "0.12.4"
 rustc-hash = "1.1.0"
 semantic_pool = { path = "../semantic_pool" }
 smallvec = "1.15.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.176"

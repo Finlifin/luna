@@ -11,8 +11,9 @@
 //! - Shared instruction executor between synchronous `exec_bytecode_loop` and suspendable
 //!   `step_bytecode_activations` (`SuspendedVmFrame` Normalization Continuation).
 
+use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::Ordering as AtomicOrdering;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 
 use body_ir::{
     ArgumentPassing, BodyIr, BuildNominalKind, ErrorConversion, ExprId, ExprView, FloatOp,
@@ -31,6 +32,10 @@ use crate::cont::{
     VmStepOutcome,
 };
 use crate::error::{VmError, VmResult};
+use crate::jit::{
+    BASELINE_HOTNESS_THRESHOLD, JitExit, JitExitKind, JitRuntimeCtx, MAX_DEOPTS,
+    OSR_HOTNESS_THRESHOLD, helper_box_f64_arena,
+};
 use crate::ops_kernel::{
     eval_bit_replace, eval_function_type, eval_normal_form_type, eval_pending_num, eval_type_equal,
     eval_type_unary, extract_message_text, parse_build_enum_packet, parse_build_newtype_packet,
@@ -52,7 +57,9 @@ use crate::val_ops::{
     try_read_bitvec_val,
 };
 use crate::value::{ComptimeVal, VmVal};
-use crate::vm::{CLOSURE_STORE_TAG, ComptimeVm, LiveClosure, LocalBinding, comptime_intrinsic};
+use crate::vm::{
+    CLOSURE_STORE_TAG, ComptimeVm, ExecutionTier, LiveClosure, LocalBinding, comptime_intrinsic,
+};
 use crate::world::ComptimeHost;
 
 impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
@@ -76,7 +83,102 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         res
     }
 
-    /// Synchronous Tier-1 fixed-32-bit `ComptimeBc` register VM loop.
+    /// Attempt to enter Stage 2A Baseline or Stage 2B Natural-Loop OSR native `x86_64` code at
+    /// bytecode instruction `pc`. Returns `None` if JIT is disabled, below threshold, or code cache
+    /// is full; otherwise executes natively and synchronizes `VmBudget` and `VmFrame` before return.
+    fn try_enter_jit(
+        &mut self,
+        bc: &ComptimeBc,
+        regs: &mut [ComptimeVal; 32],
+        local_slots: &mut [ComptimeVal],
+        pc: usize,
+    ) -> Option<JitExit> {
+        let deopts = bc.deopt_count.load(AtomicOrdering::Relaxed);
+        let hot = bc.hotness.load(AtomicOrdering::Relaxed);
+
+        let (native, allow_tier_up, allow_osr_loops) = match self.tier {
+            ExecutionTier::Tier0Only | ExecutionTier::Tier1Only => return None,
+            ExecutionTier::JitBaseline => {
+                let engine = self.active_jit_engine();
+                let n = engine.get_or_compile_baseline(bc)?;
+                (n, false, false)
+            }
+            ExecutionTier::JitOsr => {
+                let engine = self.active_jit_engine();
+                let can_osr = deopts < MAX_DEOPTS;
+                if can_osr && let Some(n) = engine.get_or_compile_osr(bc) {
+                    (n, false, true)
+                } else {
+                    let n = engine.get_or_compile_baseline(bc)?;
+                    (n, false, false)
+                }
+            }
+            ExecutionTier::Auto { .. } => {
+                let engine = self.active_jit_engine();
+                if !engine.is_enabled() || hot < BASELINE_HOTNESS_THRESHOLD {
+                    return None;
+                }
+                let can_osr = engine.allows_osr() && deopts < MAX_DEOPTS;
+                if hot >= OSR_HOTNESS_THRESHOLD && can_osr {
+                    if let Some(n) = engine.get_or_compile_osr(bc) {
+                        (n, false, true)
+                    } else {
+                        let n = engine.get_or_compile_baseline(bc)?;
+                        (n, false, false)
+                    }
+                } else {
+                    let n = engine.get_or_compile_baseline(bc)?;
+                    let want_tier_up = can_osr && !bc.loop_headers.is_empty();
+                    (n, want_tier_up, false)
+                }
+            }
+        };
+
+        let initial_steps = self.budget.remaining_steps.min(i64::MAX as u64) as i64;
+        let hotness_ptr = (&bc.hotness as *const AtomicU64).cast_mut().cast::<u64>();
+        let deopt_ptr = (&bc.deopt_count as *const AtomicU32)
+            .cast_mut()
+            .cast::<u32>();
+
+        let mut ctx = JitRuntimeCtx {
+            regs_ptr: regs.as_mut_ptr().cast::<u64>(),
+            slots_ptr: local_slots.as_mut_ptr().cast::<u64>(),
+            slots_len: local_slots.len() as u64,
+            consts_ptr: bc.consts.as_ptr().cast::<u64>(),
+            steps_remaining: initial_steps,
+            hotness_ptr,
+            deopt_ptr,
+            arena_ptr: (&mut self.arena as *mut crate::arena::ComptimeArena).cast::<c_void>(),
+            box_f64_fn: helper_box_f64_arena,
+            allow_tier_up: u8::from(allow_tier_up),
+            allow_osr_loops: u8::from(allow_osr_loops),
+            _pad: [0; 6],
+        };
+
+        let exit = native.invoke(&mut ctx, regs, pc);
+
+        // Synchronize exact spent steps and local slot mutations back to VM state.
+        let after_steps = ctx.steps_remaining.max(0) as u64;
+        let spent = (initial_steps as u64).saturating_sub(after_steps);
+        self.budget.remaining_steps = self.budget.remaining_steps.saturating_sub(spent);
+        self.budget.steps_spent = self.budget.steps_spent.saturating_add(spent);
+        self.sync_bc_slots_to_frame(bc, local_slots);
+
+        Some(exit)
+    }
+
+    #[inline]
+    fn should_try_jit_now(&self, bc: &ComptimeBc) -> bool {
+        match self.tier {
+            ExecutionTier::Tier0Only | ExecutionTier::Tier1Only => false,
+            ExecutionTier::JitBaseline | ExecutionTier::JitOsr => true,
+            ExecutionTier::Auto { .. } => {
+                bc.hotness.load(AtomicOrdering::Relaxed) >= BASELINE_HOTNESS_THRESHOLD
+            }
+        }
+    }
+
+    /// Synchronous Tier-1 + Tier-2 JIT `ComptimeBc` register VM loop.
     pub(crate) fn exec_bytecode_loop(
         &mut self,
         bc: &ComptimeBc,
@@ -89,8 +191,33 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let mut local_slots = self.init_bc_local_slots(bc);
         let mut pc: usize = 0;
         let code = &bc.code;
+        let mut try_jit = self.should_try_jit_now(bc);
 
         while pc < code.len() {
+            if try_jit {
+                try_jit = false;
+                if let Some(exit) = self.try_enter_jit(bc, &mut regs, &mut local_slots, pc) {
+                    match exit.exit_kind() {
+                        JitExitKind::Return => return Ok(ComptimeVal::from_raw(exit.value)),
+                        JitExitKind::ReturnUnit | JitExitKind::Finished => {
+                            return Ok(ComptimeVal::UNIT);
+                        }
+                        JitExitKind::BudgetExhausted => return Err(VmError::BudgetExhausted),
+                        JitExitKind::TierUp => {
+                            pc = exit.pc as usize;
+                            try_jit = true;
+                            continue;
+                        }
+                        JitExitKind::InterpretAt | JitExitKind::HostObserve | JitExitKind::Trap => {
+                            pc = exit.pc as usize;
+                        }
+                    }
+                }
+            }
+            if pc >= code.len() {
+                break;
+            }
+
             let inst_pc = pc;
             let word = code[inst_pc];
             pc = inst_pc + 1;
@@ -110,6 +237,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     bc.hotness.fetch_add(1, AtomicOrdering::Relaxed);
                     let rel = decode_offset17(word);
                     pc = (inst_pc as isize + rel as isize) as usize;
+                    if self.should_try_jit_now(bc) {
+                        try_jit = true;
+                    }
                 }
                 bc_op::JMP_IF => {
                     let cond_reg = decode_dst(word) as usize;
@@ -209,6 +339,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         &mut regs,
                         &mut local_slots,
                     )?;
+                    if matches!(op, bc_op::STORE_SLOT) && self.should_try_jit_now(bc) {
+                        try_jit = true;
+                    }
                 }
             }
         }
@@ -331,13 +464,17 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         }
     }
 
-    /// Suspendable Tier-1 execution loop over an explicit `Vec<BytecodeActivation>` call stack.
+    /// Suspendable Tier-1 + Tier-2 JIT execution loop over an explicit `Vec<BytecodeActivation>`
+    /// call stack (`SuspendedVmFrame` Normalization Continuation).
     pub(crate) fn step_bytecode_activations(
         &mut self,
         mut activations: Vec<BytecodeActivation>,
         suspend_count: u32,
     ) -> VmResult<VmStepOutcome<VmVal>> {
         self.budget.charge(1)?;
+        let mut try_jit = activations
+            .last()
+            .is_some_and(|a| self.should_try_jit_now(&a.bytecode));
         loop {
             let Some(top_idx) = activations.len().checked_sub(1) else {
                 return Ok(VmStepOutcome::Completed(ComptimeVal::UNIT));
@@ -345,13 +482,65 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
 
             let bc = Arc::clone(&activations[top_idx].bytecode);
             let body = Arc::clone(&bc.source_body);
-            let pc = activations[top_idx].pc;
+            let mut pc = activations[top_idx].pc;
+
+            if try_jit && pc < bc.code.len() {
+                try_jit = false;
+                let mut regs = activations[top_idx].regs;
+                let mut local_slots = std::mem::take(&mut activations[top_idx].local_slots);
+                let jit_res = self.try_enter_jit(&bc, &mut regs, &mut local_slots, pc);
+                activations[top_idx].regs = regs;
+                activations[top_idx].local_slots = local_slots;
+                if let Some(exit) = jit_res {
+                    match exit.exit_kind() {
+                        JitExitKind::Return => {
+                            let ret_val = ComptimeVal::from_raw(exit.value);
+                            let finished = activations.pop().expect("top activation");
+                            self.pop_frame();
+                            if let Some(caller) = activations.last_mut() {
+                                caller.regs[finished.return_dst] = ret_val;
+                                try_jit = self.should_try_jit_now(&caller.bytecode);
+                                continue;
+                            } else {
+                                return Ok(VmStepOutcome::Completed(ret_val));
+                            }
+                        }
+                        JitExitKind::ReturnUnit | JitExitKind::Finished => {
+                            let finished = activations.pop().expect("top activation");
+                            self.pop_frame();
+                            if let Some(caller) = activations.last_mut() {
+                                caller.regs[finished.return_dst] = ComptimeVal::UNIT;
+                                try_jit = self.should_try_jit_now(&caller.bytecode);
+                                continue;
+                            } else {
+                                return Ok(VmStepOutcome::Completed(ComptimeVal::UNIT));
+                            }
+                        }
+                        JitExitKind::BudgetExhausted => {
+                            while activations.pop().is_some() {
+                                self.pop_frame();
+                            }
+                            return Err(VmError::BudgetExhausted);
+                        }
+                        JitExitKind::TierUp => {
+                            activations[top_idx].pc = exit.pc as usize;
+                            try_jit = true;
+                            continue;
+                        }
+                        JitExitKind::InterpretAt | JitExitKind::HostObserve | JitExitKind::Trap => {
+                            pc = exit.pc as usize;
+                            activations[top_idx].pc = pc;
+                        }
+                    }
+                }
+            }
 
             if pc >= bc.code.len() {
                 let finished = activations.pop().expect("top activation");
                 self.pop_frame();
                 if let Some(caller) = activations.last_mut() {
                     caller.regs[finished.return_dst] = ComptimeVal::UNIT;
+                    try_jit = self.should_try_jit_now(&caller.bytecode);
                     continue;
                 } else {
                     return Ok(VmStepOutcome::Completed(ComptimeVal::UNIT));
@@ -382,6 +571,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     bc.hotness.fetch_add(1, AtomicOrdering::Relaxed);
                     let rel = decode_offset17(word);
                     activations[top_idx].pc = (inst_pc as isize + rel as isize) as usize;
+                    if self.should_try_jit_now(&bc) {
+                        try_jit = true;
+                    }
                 }
                 bc_op::JMP_IF => {
                     let cond_reg = decode_dst(word) as usize;

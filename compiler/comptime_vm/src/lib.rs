@@ -21,6 +21,7 @@ pub mod bytecode;
 pub mod cmtt;
 pub mod cont;
 pub mod error;
+pub mod jit;
 pub mod memo;
 pub mod ops_kernel;
 pub mod reflection;
@@ -49,6 +50,11 @@ pub use cont::{
 pub use error::{
     DEFAULT_MAX_ARENA_BYTES, DiagnosticSeverity, EmittedDiagnostic, ImplicitCallSite, VmBudget,
     VmBudgetConfig, VmError, VmResult, default_max_arena_bytes_from_env,
+};
+pub use jit::{
+    BASELINE_HOTNESS_THRESHOLD, CodeCache, CompiledNativeFn, ComptimeJitEngine,
+    DEFAULT_MAX_CODE_BYTES, ExecutableBuffer, JitError, JitMode, JitStats, MAX_DEOPTS,
+    OSR_HOTNESS_THRESHOLD,
 };
 pub use memo::{
     CustomEqBucketKey, CustomEqMemoTable, FormingKeyGuard, MemoDepStore, is_memo_eligible,

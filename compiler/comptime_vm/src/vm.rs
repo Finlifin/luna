@@ -27,6 +27,7 @@ use crate::cont::{
 use crate::error::{
     DiagnosticSeverity, EmittedDiagnostic, ImplicitCallSite, VmBudget, VmError, VmResult,
 };
+use crate::jit::{ComptimeJitEngine, global_default_jit_engine};
 use crate::memo::{is_memo_eligible, lookup_pure_memo, publish_pure_memo};
 use crate::ops_kernel::{
     eval_bit_replace, eval_function_type, eval_match_plan_dag, eval_named_field_read,
@@ -115,17 +116,22 @@ pub mod comptime_intrinsic {
     }
 }
 
-/// Controls Tier-0 vs Tier-1 execution strategy (used for production auto-promotion
-/// and for strict Tier-0 vs Tier-1 parity testing).
+/// Controls Tier-0 / Tier-1 / Tier-2 JIT execution strategy (used for production auto-promotion
+/// and for strict `Tier0 == Tier1 == JitBaseline == JitOsr` parity testing).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionTier {
     /// Default: Tier 0 for one-shot/acyclic bodies; promotes to Tier 1 when
-    /// `BodyFlags::HAS_LOOPS` is set or `call_count >= tier1_threshold`.
+    /// `BodyFlags::HAS_LOOPS` is set or `call_count >= tier1_threshold`, and automatically
+    /// promotes hot bytecode loops to Stage 2A Baseline (`>= 64`) and Stage 2B Loop-OSR (`>= 512`).
     Auto { tier1_threshold: u32 },
     /// Always run Tier-0 direct `&BodyIr` interpreter.
     Tier0Only,
-    /// Always compile and run Tier-1 compact 32-bit `ComptimeBytecode`.
+    /// Always compile and run Tier-1 compact 32-bit `ComptimeBc` (no native JIT).
     Tier1Only,
+    /// Force Stage 2A Baseline native `x86_64` JIT immediately (no Tier-2 Loop-OSR).
+    JitBaseline,
+    /// Force Stage 2B Natural-Loop OSR native `x86_64` JIT immediately.
+    JitOsr,
 }
 
 impl Default for ExecutionTier {
@@ -193,6 +199,8 @@ pub struct ComptimeVm<'a, H: ComptimeHost + ?Sized> {
     pub code_store: CodeStore,
     pub implicit_call_site: Option<ImplicitCallSite>,
     pub tier: ExecutionTier,
+    /// Optional explicit JIT engine override (used by tests for custom `CodeCache` budgets).
+    pub jit_override: Option<&'a ComptimeJitEngine>,
 
     pub(crate) frames: Vec<VmFrame>,
     pub(crate) closures: Vec<LiveClosure>,
@@ -226,6 +234,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             code_store: CodeStore::new(),
             implicit_call_site: None,
             tier: ExecutionTier::default(),
+            jit_override: None,
             frames: Vec::new(),
             closures: Vec::new(),
             effect_handlers: Vec::new(),
@@ -239,6 +248,18 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     pub fn with_tier(mut self, tier: ExecutionTier) -> Self {
         self.tier = tier;
         self
+    }
+
+    pub fn with_jit_engine(mut self, jit: &'a ComptimeJitEngine) -> Self {
+        self.jit_override = Some(jit);
+        self
+    }
+
+    #[inline]
+    pub(crate) fn active_jit_engine(&self) -> &ComptimeJitEngine {
+        self.jit_override
+            .or_else(|| self.host.jit_engine())
+            .unwrap_or_else(|| global_default_jit_engine())
     }
 
     pub fn with_implicit_call_site(mut self, site: ImplicitCallSite) -> Self {
@@ -303,7 +324,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     pub fn eval_body_val(&mut self, body: &Arc<BodyIr>, args: &[VmVal]) -> VmResult<VmVal> {
         let use_tier1 = match self.tier {
             ExecutionTier::Tier0Only => false,
-            ExecutionTier::Tier1Only => true,
+            ExecutionTier::Tier1Only | ExecutionTier::JitBaseline | ExecutionTier::JitOsr => true,
             ExecutionTier::Auto { tier1_threshold } => {
                 body.header.flags.contains(BodyFlags::HAS_LOOPS) || tier1_threshold == 0
             }
@@ -325,6 +346,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             self.arena.reset();
         }
         Ok(term)
+    }
+
+    /// Explicitly evaluate a compiled [`ComptimeBc`] and return its raw [`VmVal`] without
+    /// freezing to `SemanticPool` (useful for zero-pool-pollution and JIT hotness tests).
+    pub fn eval_bc_val(&mut self, bc: &ComptimeBytecode, args: &[VmVal]) -> VmResult<VmVal> {
+        self.exec_bytecode_val(bc, args)
     }
 
     /// Explicitly evaluate a compiled [`ComptimeBc`] using **Tier 1** (fixed 32-bit register VM).
@@ -772,7 +799,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
 
         let use_tier1 = match self.tier {
             ExecutionTier::Tier0Only => false,
-            ExecutionTier::Tier1Only => true,
+            ExecutionTier::Tier1Only | ExecutionTier::JitBaseline | ExecutionTier::JitOsr => true,
             ExecutionTier::Auto { tier1_threshold } => {
                 body.header.flags.contains(BodyFlags::HAS_LOOPS) || call_count >= tier1_threshold
             }
@@ -904,6 +931,24 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     LocalBinding::Val(v) => v,
                     LocalBinding::Cell(_) => ComptimeVal::UNINIT,
                 };
+            }
+        }
+    }
+
+    /// Mirror direct scalar writes performed by Tier-2 JIT in `local_slots[0..body_local_count]`
+    /// back into `self.frames.last_mut().locals` upon any JIT exit.
+    pub(crate) fn sync_bc_slots_to_frame(&mut self, bc: &ComptimeBc, local_slots: &[ComptimeVal]) {
+        if let Some(frame) = self.frames.last_mut() {
+            let n = (bc.body_local_count as usize)
+                .min(frame.locals.len())
+                .min(local_slots.len());
+            for i in 0..n {
+                if let LocalBinding::Val(_) = frame.locals[i] {
+                    let v = local_slots[i];
+                    if !v.is_uninit() && !v.is_slot_ref() {
+                        frame.locals[i] = LocalBinding::Val(v);
+                    }
+                }
             }
         }
     }
