@@ -1926,6 +1926,13 @@ fn validate_binary_format(
     if expect_object && bytes.starts_with(b"!<arch>\n") {
         return Ok(());
     }
+    // Windows COFF object files (`IMAGE_FILE_MACHINE_*` little-endian 2-byte header or bigobj).
+    if expect_object && bytes.len() >= 20 {
+        let machine = u16::from_le_bytes([bytes[0], bytes[1]]);
+        if matches!(machine, 0x8664 | 0x014c | 0xaa64 | 0x01c4 | 0x5064 | 0x5032 | 0x0000) {
+            return Ok(());
+        }
+    }
     Err(format!(
         "{description} artifact does not have a recognized {} header",
         if expect_object {

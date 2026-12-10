@@ -24,7 +24,7 @@ use fcu::{
     TypeHeadKey, TypeHeadKind,
 };
 use flurry_hash::Sha256;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::hir_repr::{
     FileHirLowerer, OwnedExprId, OwnedExprKind, OwnedFileHir, OwnedItemKind, encode_owned_file_hir,
@@ -230,6 +230,26 @@ pub fn ingest_packages_into(
                         }
                     }
 
+                    let mut c_abi_owners: FxHashSet<u32> = FxHashSet::default();
+                    let mut volatile_owners: FxHashSet<u32> = FxHashSet::default();
+                    for attr in &file_in.hir.definition_attributes {
+                        if let hir::AttributeTarget::Definition(def_ow) = attr.target {
+                            let s = attr.expression.as_str();
+                            if (s.contains("abi(")
+                                && (s.contains(".c")
+                                    || s.contains(".system")
+                                    || s.contains(".win64")
+                                    || s.contains(".sysv64")))
+                                || s.contains("export_c")
+                            {
+                                c_abi_owners.insert(def_ow.def_id.raw());
+                            }
+                            if s.contains("volatile") {
+                                volatile_owners.insert(def_ow.def_id.raw());
+                            }
+                        }
+                    }
+
                     // Pre-assign DeclIds for every owner in this file in item order!
                     let mut local_owner_to_decl: FxHashMap<u32, DeclId> = FxHashMap::default();
                     let mut ordered_owners: Vec<(hir::OwnerId, DeclId, Option<DeclId>)> =
@@ -244,12 +264,18 @@ pub fn ingest_packages_into(
                         let is_public = file_in.hir.is_public(ow);
                         let is_named_impl = file_in.hir.impl_name(ow).is_some()
                             || file_in.hir.derive_name(ow).is_some();
-                        let (kind, flags, boundary) = classify_hir_item(
+                        let (kind, mut flags, boundary) = classify_hir_item(
                             item,
                             is_public,
                             is_named_impl,
                             owner_parent_raw.contains_key(&ow.def_id.raw()),
                         );
+                        if c_abi_owners.contains(&ow.def_id.raw()) {
+                            flags |= DeclFlags::C_ABI;
+                        }
+                        if volatile_owners.contains(&ow.def_id.raw()) {
+                            flags |= DeclFlags::VOLATILE;
+                        }
 
                         let parent_decl = owner_parent_raw
                             .get(&ow.def_id.raw())

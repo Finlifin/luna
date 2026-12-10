@@ -26,8 +26,8 @@ use std::time::Instant;
 use body_ir::{LocalIdx, SourceRange};
 use diagnostic::FlurryError;
 use fcu::{
-    BodyIrHandle, DeclFlags, DeclId, DeclKind, Fcu, FcuConfig, FnVerificationSummary, ModuleId,
-    PackageId, PerThread, TermId, ThreadId, TypeRef,
+    BodyIrHandle, DeclFlags, DeclId, DeclKind, Fcu, FcuConfig, FcuTargetSpec,
+    FnVerificationSummary, ModuleId, PackageId, PerThread, TermId, ThreadId, TypeRef,
 };
 use fcu_elab::{
     FLIMG_COMPILER_ABI_HASH, FcuElabExecutor, HirFileInput, IngestReport, PackageInput,
@@ -113,6 +113,8 @@ pub struct FcuBuildOptions {
     pub lto_mode: LtoMode,
     pub jobs: usize,
     pub verify_modules: bool,
+    pub target_triple: Option<String>,
+    pub target_spec: Option<FcuTargetSpec>,
     pub target_cpu: Option<String>,
     pub entry_fn: Option<String>,
     pub filter: Option<String>,
@@ -129,6 +131,8 @@ impl Default for FcuBuildOptions {
             lto_mode: LtoMode::None,
             jobs: 4,
             verify_modules: true,
+            target_triple: None,
+            target_spec: None,
             target_cpu: None,
             entry_fn: None,
             filter: None,
@@ -136,6 +140,18 @@ impl Default for FcuBuildOptions {
             include_dev_dependencies: false,
             copy_protocol: None,
             drop_protocol: None,
+        }
+    }
+}
+
+impl FcuBuildOptions {
+    fn resolved_target_spec(&self) -> FcuTargetSpec {
+        if let Some(ref spec) = self.target_spec {
+            spec.clone()
+        } else if let Some(ref triple) = self.target_triple {
+            FcuTargetSpec::from_triple(triple)
+        } else {
+            FcuTargetSpec::host()
         }
     }
 }
@@ -376,7 +392,16 @@ pub fn invoke_comptime_entry_fcu(
     jobs: usize,
     entry_name: &str,
 ) -> Result<String, String> {
-    let sess = prepare_fcu_session(entry, sysroot, cache_dir, jobs, true, false, None)?;
+    let sess = prepare_fcu_session(
+        entry,
+        sysroot,
+        cache_dir,
+        jobs,
+        true,
+        false,
+        None,
+        &FcuTargetSpec::host(),
+    )?;
     if sess.error_count > 0 {
         emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
         release_all_remaining_bodies(&sess.fcu);
@@ -484,8 +509,30 @@ pub fn check_path_fcu(
     cache_dir: &Path,
     jobs: usize,
 ) -> Result<FcuCheckReport, String> {
+    check_path_fcu_for_target(entry, sysroot, cache_dir, jobs, None)
+}
+
+/// Check a Flurry source file or package (`entry`) for an explicit target platform.
+pub fn check_path_fcu_for_target(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    jobs: usize,
+    target: Option<&FcuTargetSpec>,
+) -> Result<FcuCheckReport, String> {
     let t_total = Instant::now();
-    let sess = prepare_fcu_session(entry, sysroot, cache_dir, jobs, false, false, None)?;
+    let default_target = FcuTargetSpec::host();
+    let eff_target = target.unwrap_or(&default_target);
+    let sess = prepare_fcu_session(
+        entry,
+        sysroot,
+        cache_dir,
+        jobs,
+        false,
+        false,
+        None,
+        eff_target,
+    )?;
 
     // Capture streaming BodyIr telemetry before releasing remaining transparent bodies.
     let live_bodies_after_verify = sess.fcu.body_store.live_count();
@@ -555,6 +602,7 @@ impl From<String> for SessionPrepError {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_fcu_session(
     entry: &Path,
     sysroot: &Path,
@@ -563,6 +611,7 @@ fn prepare_fcu_session(
     include_bodies: bool,
     include_dev_dependencies: bool,
     protocol_overrides: Option<(&str, &str)>,
+    target: &FcuTargetSpec,
 ) -> Result<PreparedFcuSession, String> {
     match prepare_fcu_session_once(
         entry,
@@ -572,6 +621,7 @@ fn prepare_fcu_session(
         include_bodies,
         include_dev_dependencies,
         protocol_overrides,
+        target,
         false,
     ) {
         Ok(sess) => Ok(sess),
@@ -586,6 +636,7 @@ fn prepare_fcu_session(
                 include_bodies,
                 include_dev_dependencies,
                 protocol_overrides,
+                target,
                 true,
             )
             .map_err(|e| match e {
@@ -608,6 +659,7 @@ fn prepare_fcu_session_once(
     include_bodies: bool,
     include_dev_dependencies: bool,
     protocol_overrides: Option<(&str, &str)>,
+    target: &FcuTargetSpec,
     verify_all_flimg_chunks: bool,
 ) -> Result<PreparedFcuSession, SessionPrepError> {
     let effective_jobs = jobs.clamp(1, fcu::MAX_THREADS);
@@ -635,7 +687,7 @@ fn prepare_fcu_session_once(
     let t_disc = Instant::now();
     let graph = discover_fcu_package_graph(entry, sysroot, include_dev_dependencies)?;
     let pkg_sources = discover_and_hash_package_sources(&graph, effective_jobs)?;
-    let pkg_merkles = compute_package_merkle_keys(&graph, &pkg_sources);
+    let pkg_merkles = compute_package_merkle_keys(&graph, &pkg_sources, target);
     let upstream_count = graph.packages.len().saturating_sub(1);
     let primary_idx = upstream_count;
     let upstream_resolve_key = compute_upstream_resolve_key(&graph, &pkg_merkles, upstream_count);
@@ -1049,7 +1101,10 @@ fn prepare_fcu_session_once(
     let mut fcu = Fcu::with_config(FcuConfig {
         num_threads: effective_jobs,
         track_deps: true,
-        target_pointer_bits: usize::BITS,
+        target_pointer_bits: target.pointer_bits,
+        target_arch: target.arch.clone(),
+        target_os: target.os.clone(),
+        target_features: target.features.clone(),
         ..FcuConfig::default()
     });
     let mut ingest_report = IngestReport::default();
@@ -1319,6 +1374,7 @@ pub fn build_path_fcu(
         .copy_protocol
         .as_deref()
         .zip(options.drop_protocol.as_deref());
+    let target_spec = options.resolved_target_spec();
     let sess = prepare_fcu_session(
         entry,
         sysroot,
@@ -1327,6 +1383,7 @@ pub fn build_path_fcu(
         true,
         options.include_dev_dependencies,
         protos,
+        &target_spec,
     )?;
     let frontend_ms = elapsed_ms(t_fe);
 
@@ -1375,17 +1432,29 @@ pub fn build_path_fcu(
     let mono_lower_ms = elapsed_ms(t_mono);
 
     let t_cg = Instant::now();
+    let effective_lto = if options
+        .target_triple
+        .as_deref()
+        .is_some_and(|t| t.contains("windows") || t.contains("mingw") || t.contains("msvc"))
+    {
+        LtoMode::None
+    } else {
+        options.lto_mode
+    };
     let mut cg_cfg = FcuCodegenConfig {
         opt_level: options.opt_level,
-        lto_mode: options.lto_mode,
+        lto_mode: effective_lto,
         jobs: options.jobs,
         verify_modules: options.verify_modules,
         ..FcuCodegenConfig::fast_debug(options.jobs)
     };
+    if let Some(triple) = &options.target_triple {
+        cg_cfg.toolchain.target_triple = Some(triple.clone());
+    }
     if let Some(cpu) = &options.target_cpu {
         cg_cfg.toolchain.target_cpu = Some(cpu.clone());
     }
-    if options.lto_mode == LtoMode::ThinLto {
+    if effective_lto == LtoMode::ThinLto {
         cg_cfg.thinlto_cache_dir = Some(cache_dir.join("thinlto"));
     }
     let engine = LlvmBuilderEngine::load_for_toolchain(&cg_cfg.toolchain)?;
@@ -1511,6 +1580,7 @@ pub fn emit_artifact_path_fcu(
         .copy_protocol
         .as_deref()
         .zip(options.drop_protocol.as_deref());
+    let target_spec = options.resolved_target_spec();
     let sess = prepare_fcu_session(
         entry,
         sysroot,
@@ -1519,6 +1589,7 @@ pub fn emit_artifact_path_fcu(
         true,
         options.include_dev_dependencies,
         protos,
+        &target_spec,
     )?;
     if sess.error_count > 0 {
         emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
@@ -1532,6 +1603,9 @@ pub fn emit_artifact_path_fcu(
         verify_modules: options.verify_modules,
         ..FcuCodegenConfig::fast_debug(options.jobs)
     };
+    if let Some(triple) = &options.target_triple {
+        cg_cfg.toolchain.target_triple = Some(triple.clone());
+    }
     if let Some(cpu) = &options.target_cpu {
         cg_cfg.toolchain.target_cpu = Some(cpu.clone());
     }
@@ -1545,7 +1619,16 @@ pub fn dump_iir_path_fcu(
     cache_dir: &Path,
     jobs: usize,
 ) -> Result<String, String> {
-    let sess = prepare_fcu_session(entry, sysroot, cache_dir, jobs, true, false, None)?;
+    let sess = prepare_fcu_session(
+        entry,
+        sysroot,
+        cache_dir,
+        jobs,
+        true,
+        false,
+        None,
+        &FcuTargetSpec::host(),
+    )?;
     if sess.error_count > 0 {
         emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
         return Err(sess.diagnostics.join(""));
@@ -1573,7 +1656,17 @@ pub fn test_path_fcu(
         .copy_protocol
         .as_deref()
         .zip(options.drop_protocol.as_deref());
-    let sess = prepare_fcu_session(entry, sysroot, cache_dir, options.jobs, true, true, protos)?;
+    let target_spec = options.resolved_target_spec();
+    let sess = prepare_fcu_session(
+        entry,
+        sysroot,
+        cache_dir,
+        options.jobs,
+        true,
+        true,
+        protos,
+        &target_spec,
+    )?;
     let frontend_ms = elapsed_ms(t_fe);
 
     if sess.error_count > 0 {
@@ -3961,15 +4054,20 @@ fn discover_and_hash_package_sources(
 fn compute_package_merkle_keys(
     graph: &FcuPackageGraph,
     sources: &[PackageSources],
+    target: &FcuTargetSpec,
 ) -> Vec<[u8; 32]> {
     let n = graph.packages.len();
     let mut keys = vec![[0u8; 32]; n];
 
     // Joint input hash for `{builtin, meta, attrs}` core SCC so mutual dependencies stay acyclic.
     let mut scc_hasher = Sha256::new();
-    scc_hasher.update(b"flurry-fcu-core-scc-v1:");
+    scc_hasher.update(b"flurry-fcu-core-scc-v2:");
     scc_hasher.update(&FLIMG_COMPILER_ABI_HASH.to_le_bytes());
-    scc_hasher.update(&usize::BITS.to_le_bytes());
+    scc_hasher.update(&target.pointer_bits.to_le_bytes());
+    scc_hasher.update(target.arch.as_bytes());
+    scc_hasher.update(&[0u8]);
+    scc_hasher.update(target.os.as_bytes());
+    scc_hasher.update(&[0u8]);
     for (idx, pkg) in graph.packages.iter().enumerate() {
         if CORE_SCC_NAMES.contains(&pkg.name.as_str()) {
             scc_hasher.update(pkg.name.as_bytes());
@@ -3982,9 +4080,13 @@ fn compute_package_merkle_keys(
     for idx in 0..n {
         let pkg = &graph.packages[idx];
         let mut h = Sha256::new();
-        h.update(b"flurry-fcu-pkg-merkle-v1:");
+        h.update(b"flurry-fcu-pkg-merkle-v2:");
         h.update(&FLIMG_COMPILER_ABI_HASH.to_le_bytes());
-        h.update(&usize::BITS.to_le_bytes());
+        h.update(&target.pointer_bits.to_le_bytes());
+        h.update(target.arch.as_bytes());
+        h.update(&[0u8]);
+        h.update(target.os.as_bytes());
+        h.update(&[0u8]);
         h.update(&pkg.resolution_id.to_le_bytes());
         h.update(pkg.name.as_bytes());
         h.update(&[0u8]);

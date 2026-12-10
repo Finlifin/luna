@@ -2,7 +2,7 @@
 
 use luna::cli::{self, Command, Emit, HostOutput};
 use luna::fcu_driver::{
-    FcuBuildOptions, build_path_fcu, check_path_fcu, dump_ast_or_hir, emit_artifact_path_fcu,
+    FcuBuildOptions, build_path_fcu, dump_ast_or_hir, emit_artifact_path_fcu,
     fcu_default_lto_mode, fcu_opt_level, format_test_report, test_path_fcu,
 };
 use luna::host::fcu_codegen::SingleModuleArtifact;
@@ -186,7 +186,14 @@ fn run_fcu_check(options: &cli::Options) -> Result<(), String> {
     let sysroot = resolve_bare_sysroot(options)?;
     let cache_dir = options.incremental.effective_cache_dir();
     let jobs = options.incremental.effective_jobs();
-    let report = check_path_fcu(&options.input, &sysroot, &cache_dir, jobs)?;
+    let target = options.build_targets.effective_fcu_target();
+    let report = luna::fcu_driver::check_path_fcu_for_target(
+        &options.input,
+        &sysroot,
+        &cache_dir,
+        jobs,
+        Some(&target),
+    )?;
     if report.has_errors() {
         luna::fcu_driver::emit_fcu_diagnostics_to_stderr(&report.diagnostics);
         return Err(if report.diagnostics.is_empty() {
@@ -220,6 +227,8 @@ fn run_fcu_build(
             lto_mode: fcu_iir::LtoMode::None,
             jobs,
             verify_modules: true,
+            target_triple: options.build_targets.effective_llvm_triple(),
+            target_spec: Some(options.build_targets.effective_fcu_target()),
             target_cpu: options.build_targets.target_cpu.clone(),
             entry_fn: explicit_entry,
             copy_protocol,
@@ -269,6 +278,8 @@ fn run_fcu_build(
             lto_mode: fcu_iir::LtoMode::None,
             jobs,
             verify_modules: true,
+            target_triple: options.build_targets.effective_llvm_triple(),
+            target_spec: Some(options.build_targets.effective_fcu_target()),
             target_cpu: options.build_targets.target_cpu.clone(),
             entry_fn: explicit_entry,
             copy_protocol,
@@ -298,6 +309,8 @@ fn run_fcu_build(
         lto_mode: fcu_default_lto_mode(opt_level),
         jobs,
         verify_modules: true,
+        target_triple: options.build_targets.effective_llvm_triple(),
+        target_spec: Some(options.build_targets.effective_fcu_target()),
         target_cpu: options.build_targets.target_cpu.clone(),
         entry_fn: Some(entry.to_string()),
         copy_protocol,
@@ -333,6 +346,8 @@ fn run_fcu_test(
         lto_mode: fcu_iir::LtoMode::None,
         jobs,
         verify_modules: true,
+        target_triple: options.build_targets.effective_llvm_triple(),
+        target_spec: Some(options.build_targets.effective_fcu_target()),
         target_cpu: options.build_targets.target_cpu.clone(),
         entry_fn: None,
         filter,

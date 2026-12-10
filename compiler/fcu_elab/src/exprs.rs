@@ -15485,35 +15485,51 @@ fn try_eval_comptime_bool(
             }
         }
         OwnedExprKind::Application(callee, args) => {
-            // Recognize `build.target.is_arch(.x86_64)` and `build.target.is_os(.linux)`!
+            // Recognize `build.target.*` predicates against the configured compilation target!
             if let Some(canon) = resolve_intrinsic_canonical_name(file, *callee) {
                 if canon.ends_with("is_arch") {
                     if let Some(OwnedArg::Positional(ae)) = args.first() {
                         if let OwnedExprKind::Lit(OwnedLit::Symbol(sym)) = &file.expr(*ae).kind {
-                            let host_arch = if cfg!(target_arch = "x86_64") {
-                                "x86_64"
-                            } else if cfg!(target_arch = "aarch64") {
-                                "aarch64"
-                            } else {
-                                "unknown"
-                            };
-                            return Some(sym == host_arch);
+                            return Some(sym == elab.pt.fcu.target_arch.as_str());
                         }
                     }
                 }
                 if canon.ends_with("is_os") {
                     if let Some(OwnedArg::Positional(ae)) = args.first() {
                         if let OwnedExprKind::Lit(OwnedLit::Symbol(sym)) = &file.expr(*ae).kind {
-                            let host_os = if cfg!(target_os = "linux") {
-                                "linux"
-                            } else if cfg!(target_os = "macos") {
-                                "macos"
-                            } else if cfg!(target_os = "windows") {
-                                "windows"
-                            } else {
-                                "unknown"
-                            };
-                            return Some(sym == host_os);
+                            return Some(sym == elab.pt.fcu.target_os.as_str());
+                        }
+                    }
+                }
+                if canon.ends_with("is_unix") && args.is_empty() {
+                    return Some(elab.pt.fcu.is_target_unix());
+                }
+                if canon.ends_with("is_linux") && args.is_empty() {
+                    return Some(elab.pt.fcu.target_os == "linux");
+                }
+                if canon.ends_with("is_macos") && args.is_empty() {
+                    return Some(elab.pt.fcu.target_os == "macos");
+                }
+                if canon.ends_with("is_windows") && args.is_empty() {
+                    return Some(elab.pt.fcu.target_os == "windows");
+                }
+                if canon.ends_with("is_64_bit") && args.is_empty() {
+                    return Some(elab.pt.fcu.target_pointer_bits == 64);
+                }
+                if canon.ends_with("is_32_bit") && args.is_empty() {
+                    return Some(elab.pt.fcu.target_pointer_bits == 32);
+                }
+                if canon.ends_with("has_feature") {
+                    if let Some(OwnedArg::Positional(ae)) = args.first() {
+                        if let OwnedExprKind::Lit(OwnedLit::Symbol(sym)) = &file.expr(*ae).kind {
+                            let enabled = elab
+                                .pt
+                                .fcu
+                                .target_features
+                                .iter()
+                                .find(|(k, _)| k == sym)
+                                .is_some_and(|(_, v)| *v);
+                            return Some(enabled);
                         }
                     }
                 }

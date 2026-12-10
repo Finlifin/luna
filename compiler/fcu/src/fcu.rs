@@ -24,22 +24,166 @@ use crate::tables::{
 };
 use crate::wait_graph::WaitGraph;
 
+/// Target platform description carried by an [`Fcu`] for `build.target` and layout queries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FcuTargetSpec {
+    pub arch: String,
+    pub os: String,
+    pub pointer_bits: u32,
+    pub features: Vec<(String, bool)>,
+}
+
+impl FcuTargetSpec {
+    pub fn host() -> Self {
+        Self {
+            arch: Self::normalize_arch(std::env::consts::ARCH),
+            os: Self::normalize_os(std::env::consts::OS),
+            pointer_bits: usize::BITS,
+            features: Vec::new(),
+        }
+    }
+
+    pub fn normalize_arch(raw: &str) -> String {
+        let lower = raw.to_ascii_lowercase();
+        match lower.as_str() {
+            "x86_64" | "amd64" | "x86-64" => "x86_64".to_string(),
+            "x86" | "i386" | "i486" | "i586" | "i686" => "x86".to_string(),
+            "aarch64" | "aarch64_be" | "arm64" => "aarch64".to_string(),
+            s if s.starts_with("armv") || s.starts_with("thumb") || s == "arm" => "arm".to_string(),
+            s if s.starts_with("riscv64") => "riscv64".to_string(),
+            s if s.starts_with("riscv32") => "riscv32".to_string(),
+            _ => lower,
+        }
+    }
+
+    pub fn normalize_os(raw: &str) -> String {
+        let lower = raw.to_ascii_lowercase();
+        if lower.starts_with("linux") {
+            "linux".to_string()
+        } else if lower.starts_with("darwin") || lower.starts_with("macos") {
+            "macos".to_string()
+        } else if lower.starts_with("windows")
+            || lower.starts_with("mingw")
+            || lower.starts_with("msvc")
+            || lower.starts_with("cygwin")
+        {
+            "windows".to_string()
+        } else if lower.starts_with("freebsd") {
+            "freebsd".to_string()
+        } else if lower.starts_with("openbsd") {
+            "openbsd".to_string()
+        } else if lower.starts_with("netbsd") {
+            "netbsd".to_string()
+        } else if lower == "unix" || lower == "posix" {
+            "unix".to_string()
+        } else {
+            lower
+        }
+    }
+
+    pub fn default_pointer_bits_for_arch(arch: &str) -> u32 {
+        match arch {
+            "x86" | "arm" | "riscv32" | "wasm32" | "mips" | "mipsel" | "powerpc" => 32,
+            _ => 64,
+        }
+    }
+
+    pub fn from_triple(triple: &str) -> Self {
+        let mut parts = triple.split('-');
+        let raw_arch = parts.next().unwrap_or("");
+        let rest: Vec<&str> = parts.collect();
+        let arch = if raw_arch.is_empty() {
+            Self::normalize_arch(std::env::consts::ARCH)
+        } else {
+            Self::normalize_arch(raw_arch)
+        };
+        let mut os = None;
+        for part in &rest {
+            let norm = Self::normalize_os(part);
+            if matches!(
+                norm.as_str(),
+                "linux" | "macos" | "windows" | "freebsd" | "openbsd" | "netbsd" | "unix"
+            ) {
+                os = Some(norm);
+                break;
+            }
+        }
+        let os = os.unwrap_or_else(|| Self::normalize_os(std::env::consts::OS));
+        let pointer_bits = Self::default_pointer_bits_for_arch(&arch);
+        Self {
+            arch,
+            os,
+            pointer_bits,
+            features: Vec::new(),
+        }
+    }
+
+    pub fn is_unix(&self) -> bool {
+        matches!(
+            self.os.as_str(),
+            "linux" | "macos" | "freebsd" | "openbsd" | "netbsd" | "unix"
+        )
+    }
+
+    pub fn canonical_llvm_triple(&self) -> String {
+        match (self.arch.as_str(), self.os.as_str(), self.pointer_bits) {
+            ("x86_64", "windows", _) => "x86_64-pc-windows-gnu".to_string(),
+            ("x86", "windows", _) => "i686-pc-windows-gnu".to_string(),
+            ("aarch64", "windows", _) => "aarch64-pc-windows-gnullvm".to_string(),
+            ("x86_64", "macos", _) => "x86_64-apple-darwin".to_string(),
+            ("aarch64", "macos", _) => "aarch64-apple-darwin".to_string(),
+            ("x86_64", "linux", _) => "x86_64-unknown-linux-gnu".to_string(),
+            ("x86", "linux", _) => "i686-unknown-linux-gnu".to_string(),
+            ("aarch64", "linux", _) => "aarch64-unknown-linux-gnu".to_string(),
+            ("arm", "linux", _) => "armv7-unknown-linux-gnueabihf".to_string(),
+            ("riscv64", "linux", _) => "riscv64-unknown-linux-gnu".to_string(),
+            ("riscv32", "linux", _) => "riscv32-unknown-linux-gnu".to_string(),
+            ("x86_64", "unix", _) | ("x86_64", "freebsd", _) => {
+                "x86_64-unknown-freebsd".to_string()
+            }
+            ("aarch64", "unix", _) | ("aarch64", "freebsd", _) => {
+                "aarch64-unknown-freebsd".to_string()
+            }
+            ("riscv64", "unix", _) | ("riscv64", "freebsd", _) => {
+                "riscv64-unknown-freebsd".to_string()
+            }
+            ("arm", "unix", _) => "armv7-unknown-freebsd".to_string(),
+            ("x86", "unix", _) => "i686-unknown-freebsd".to_string(),
+            ("riscv32", "unix", _) => "riscv32-unknown-linux-gnu".to_string(),
+            (a, o, _) => format!("{a}-unknown-{o}"),
+        }
+    }
+}
+
+impl Default for FcuTargetSpec {
+    fn default() -> Self {
+        Self::host()
+    }
+}
+
 /// Configuration parameters for constructing an `Fcu`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct FcuConfig {
     pub num_threads: usize,
     pub track_deps: bool,
     pub body_ir_budget_bytes: usize,
     pub target_pointer_bits: u32,
+    pub target_arch: String,
+    pub target_os: String,
+    pub target_features: Vec<(String, bool)>,
 }
 
 impl Default for FcuConfig {
     fn default() -> Self {
+        let host = FcuTargetSpec::host();
         Self {
             num_threads: 1,
             track_deps: true,
             body_ir_budget_bytes: BodyStore::DEFAULT_BUDGET_BYTES,
-            target_pointer_bits: 64,
+            target_pointer_bits: host.pointer_bits,
+            target_arch: host.arch,
+            target_os: host.os,
+            target_features: host.features,
         }
     }
 }
@@ -75,6 +219,9 @@ pub struct PatternEnumLayout {
 pub struct Fcu {
     // ── Immutable configuration & metadata ───────────────────────────────────
     pub target_pointer_bits: u32,
+    pub target_arch: String,
+    pub target_os: String,
+    pub target_features: Vec<(String, bool)>,
     pub protocols: Protocols,
     pub packages: PackageTable,
     pub modules: ModuleTree,
@@ -136,6 +283,9 @@ impl Fcu {
         }
         Self {
             target_pointer_bits: config.target_pointer_bits,
+            target_arch: config.target_arch,
+            target_os: config.target_os,
+            target_features: config.target_features,
             protocols: Protocols::default(),
             packages: PackageTable::new(),
             modules: ModuleTree::new(),
@@ -166,6 +316,14 @@ impl Fcu {
     #[inline]
     pub fn num_threads(&self) -> usize {
         self.thread_scratches.len()
+    }
+
+    #[inline]
+    pub fn is_target_unix(&self) -> bool {
+        matches!(
+            self.target_os.as_str(),
+            "linux" | "macos" | "freebsd" | "openbsd" | "netbsd" | "unix"
+        )
     }
 
     #[inline]

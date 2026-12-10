@@ -1248,7 +1248,12 @@ pub fn mangle_physical_symbol(fcu: &Fcu, pkey: &PhysicalCodegenKey) -> String {
         .map(|s| s.attrs)
         .unwrap_or_default();
 
-    let is_unmangled_export = (attrs.contains(DeclAttrBits::NO_MANGLE)
+    let is_c_abi = fcu
+        .decls
+        .meta(pkey.decl)
+        .is_some_and(|m| m.flags.contains(fcu::DeclFlags::C_ABI));
+    let is_unmangled_export = (is_c_abi
+        || attrs.contains(DeclAttrBits::NO_MANGLE)
         || attrs.contains(DeclAttrBits::EXPORT_C))
         && pkey.erased_abi_args.is_empty()
         && pkey.env_abi_kind == EnvAbiKind::Empty;

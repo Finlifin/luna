@@ -34,6 +34,27 @@ impl Target {
         self.os == expected
     }
 
+    pub pure comptime fn is_linux(self) -> bool {
+        self.os == .linux
+    }
+
+    pub pure comptime fn is_macos(self) -> bool {
+        self.os == .macos
+    }
+
+    pub pure comptime fn is_windows(self) -> bool {
+        self.os == .windows
+    }
+
+    pub pure comptime fn is_unix(self) -> bool {
+        self.os == .linux
+            or self.os == .macos
+            or self.os == .freebsd
+            or self.os == .openbsd
+            or self.os == .netbsd
+            or self.os == .unix
+    }
+
     pub pure comptime fn has_feature(self, name: Symbol) -> bool {
         self.features.is_enabled(name)
     }

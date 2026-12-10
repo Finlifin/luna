@@ -42,6 +42,7 @@ impl ModeOptions {
 /// Explicit target architecture / OS / CPU / feature overrides.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TargetOptions {
+    pub target_triple: Option<String>,
     pub target_arch: Option<String>,
     pub target_os: Option<String>,
     pub target_pointer_bits: Option<u32>,
@@ -52,6 +53,55 @@ pub struct TargetOptions {
 }
 
 impl TargetOptions {
+    pub fn set_target_triple(&mut self, triple: String) -> Result<(), String> {
+        let trimmed = triple.trim();
+        if trimmed.is_empty() {
+            return Err("--target value must not be empty".into());
+        }
+        let spec = fcu::FcuTargetSpec::from_triple(trimmed);
+        self.target_triple = Some(trimmed.to_owned());
+        self.target_arch = Some(spec.arch);
+        self.target_os = Some(spec.os);
+        self.target_pointer_bits = Some(spec.pointer_bits);
+        Ok(())
+    }
+
+    pub fn effective_fcu_target(&self) -> fcu::FcuTargetSpec {
+        let mut spec = if let Some(ref triple) = self.target_triple {
+            fcu::FcuTargetSpec::from_triple(triple)
+        } else {
+            fcu::FcuTargetSpec::host()
+        };
+        if let Some(ref arch) = self.target_arch {
+            spec.arch = fcu::FcuTargetSpec::normalize_arch(arch);
+        }
+        if let Some(ref os) = self.target_os {
+            spec.os = fcu::FcuTargetSpec::normalize_os(os);
+        }
+        if let Some(bits) = self.target_pointer_bits {
+            spec.pointer_bits = bits;
+        }
+        spec.features = self
+            .target_features
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        spec
+    }
+
+    pub fn effective_llvm_triple(&self) -> Option<String> {
+        if let Some(ref triple) = self.target_triple {
+            return Some(triple.clone());
+        }
+        if self.target_arch.is_some()
+            || self.target_os.is_some()
+            || self.target_pointer_bits.is_some()
+        {
+            return Some(self.effective_fcu_target().canonical_llvm_triple());
+        }
+        None
+    }
+
     pub fn package_identity(value: &str) -> Result<String, String> {
         let trimmed = value.trim();
         if trimmed.is_empty() {

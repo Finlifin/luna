@@ -360,6 +360,13 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
                     }
                     continue;
                 }
+                Some("--target") => {
+                    let value = option_value(&mut args, "--target")?
+                        .into_string()
+                        .map_err(|_| "target triple must be UTF-8")?;
+                    build_targets.set_target_triple(value)?;
+                    continue;
+                }
                 Some("--target-cpu") => {
                     let value = option_value(&mut args, "--target-cpu")?
                         .into_string()

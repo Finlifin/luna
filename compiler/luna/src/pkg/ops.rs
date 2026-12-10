@@ -1699,7 +1699,14 @@ impl WorkspaceRequest {
             WorkspaceAction::Check => {
                 let (entry, sysroot, cache_dir, jobs) =
                     self.resolve_fcu_inputs(pkg, umbrella, effective_target, include_dev)?;
-                let report = check_path_fcu(&entry, &sysroot, &cache_dir, jobs)?;
+                let target = self.options.build_targets.effective_fcu_target();
+                let report = crate::fcu_driver::check_path_fcu_for_target(
+                    &entry,
+                    &sysroot,
+                    &cache_dir,
+                    jobs,
+                    Some(&target),
+                )?;
                 if report.has_errors() {
                     return Err(format_fcu_errors(&report.diagnostics));
                 }
@@ -1739,6 +1746,8 @@ impl WorkspaceRequest {
                     lto_mode: fcu_default_lto_mode(opt_level),
                     jobs,
                     verify_modules: true,
+                    target_triple: self.options.build_targets.effective_llvm_triple(),
+                    target_spec: Some(self.options.build_targets.effective_fcu_target()),
                     target_cpu: self.options.build_targets.target_cpu.clone(),
                     entry_fn: Some(entry_fn.clone()),
                     include_dev_dependencies: include_dev,
@@ -1802,6 +1811,8 @@ impl WorkspaceRequest {
                     lto_mode: fcu_iir::LtoMode::None,
                     jobs,
                     verify_modules: true,
+                    target_triple: self.options.build_targets.effective_llvm_triple(),
+                    target_spec: Some(self.options.build_targets.effective_fcu_target()),
                     target_cpu: self.options.build_targets.target_cpu.clone(),
                     include_dev_dependencies: include_dev,
                     ..FcuBuildOptions::default()

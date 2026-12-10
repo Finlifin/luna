@@ -30,8 +30,8 @@ use flurry_hash::{Sha256, hex_encode};
 
 use super::llvm_capi_builder::{LlvmBuilderEngine, LlvmBuilderOptions, LlvmCapiBuilderSink};
 use super::tools::{
-    ArtifactKind, TargetLayout, Toolchain, memory_bounded_workers, release_allocator_pages,
-    validate_artifact_bytes,
+    ArtifactKind, TargetLayout, TargetTripleInfo, Toolchain, memory_bounded_workers,
+    release_allocator_pages, validate_artifact_bytes,
 };
 
 // ── Configuration & Output Reports ───────────────────────────────────────────
@@ -706,6 +706,104 @@ pub fn link_cgu_artifacts(
     } else {
         config.jobs
     };
+
+    let target_is_windows = config
+        .toolchain
+        .target_triple
+        .as_deref()
+        .is_some_and(|t| TargetTripleInfo::parse(t).is_windows);
+
+    if target_is_windows {
+        let triple = config
+            .toolchain
+            .target_triple
+            .as_deref()
+            .unwrap_or("x86_64-pc-windows-gnu");
+        let spec = fcu::FcuTargetSpec::from_triple(triple);
+        let zig_target = match spec.arch.as_str() {
+            "x86" => "x86-windows-gnu",
+            "aarch64" => "aarch64-windows-gnu",
+            _ => "x86_64-windows-gnu",
+        };
+        let (prog, mut args): (PathBuf, Vec<OsString>) = if config.toolchain.linker
+            == Path::new("cc")
+            && has_executable_on_path("zig")
+        {
+            (
+                PathBuf::from("zig"),
+                vec!["cc".into(), "-target".into(), zig_target.into()],
+            )
+        } else {
+            (config.toolchain.linker.clone(), Vec::new())
+        };
+        if kind == LinkOutputKind::SharedLibrary {
+            args.push("-shared".into());
+        }
+        // `zig cc` only triggers its built-in MinGW+LLD COFF linker for `.o`/`.obj` inputs;
+        // `.flobj` triggers a fallback to host `/usr/bin/ld`. Stage cheap `.o` links in cache_dir.
+        let win_link_dir = cache_dir.join("win_link");
+        let _ = std::fs::create_dir_all(&win_link_dir);
+        let mut staged_objs: Vec<PathBuf> = Vec::with_capacity(artifacts.len());
+        for (idx, art) in artifacts.iter().enumerate() {
+            let ext = art.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if matches!(ext, "o" | "obj" | "a" | "lib") {
+                args.push(art.as_os_str().to_owned());
+            } else {
+                let stem = art
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("cgu");
+                let staged = win_link_dir.join(format!("{stem}_{idx}.o"));
+                let _ = std::fs::remove_file(&staged);
+                if std::fs::hard_link(art, &staged).is_err() {
+                    std::fs::copy(art, &staged).map_err(|e| {
+                        format!(
+                            "cannot stage Windows object {} -> {}: {e}",
+                            art.display(),
+                            staged.display()
+                        )
+                    })?;
+                }
+                args.push(staged.as_os_str().to_owned());
+                staged_objs.push(staged);
+            }
+        }
+        for extra in &config.extra_link_args {
+            args.push(extra.clone());
+        }
+        args.push("-lkernel32".into());
+        args.push("-lws2_32".into());
+        args.push("-lbcrypt".into());
+        args.push("-o".into());
+        args.push(output_path.as_os_str().to_owned());
+        let output = Command::new(&prog)
+            .args(&args)
+            .output()
+            .map_err(|e| format!("failed to invoke Windows linker `{}`: {e}", prog.display()))?;
+        for staged in staged_objs {
+            let _ = std::fs::remove_file(staged);
+        }
+        if !output.status.success() {
+            return Err(format!(
+                "Windows linker `{}` failed ({}):\nstdout: {}\nstderr: {}",
+                prog.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let linked_bytes = std::fs::read(output_path)
+            .map_err(|e| format!("cannot read linked artifact {}: {e}", output_path.display()))?;
+        validate_artifact_bytes(
+            &linked_bytes,
+            match kind {
+                LinkOutputKind::Executable => "linked CGU Windows executable",
+                LinkOutputKind::SharedLibrary => "linked CGU Windows shared library",
+            },
+            ArtifactKind::Executable,
+        )?;
+        return Ok(output_path.to_path_buf());
+    }
 
     // Prefer `clang` when linking ThinLTO bitcode if the configured linker is generic `cc`,
     // otherwise use `config.toolchain.linker` (`cc` + `-fuse-ld=lld` also forwards `.flbc` to lld).
