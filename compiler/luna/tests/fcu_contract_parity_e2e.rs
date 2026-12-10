@@ -384,7 +384,7 @@ where
     T,
     ...values: meta.List<T>,
 {
-    values.length()
+    values.len()
 }
 
 comptime fn first_item() -> T
@@ -533,7 +533,7 @@ fn pillar1_clause_order_defaults_and_occurrence_typing_rejections() {
             "p1_bad_contextual_literal",
             r#"
 comptime fn Byte() -> Type { u8 }
-comptime fn count() -> Integer where T, ...values: meta.List<T> { values.length() }
+comptime fn count() -> Integer where T, ...values: meta.List<T> { values.len() }
 const BAD: Integer = count<.values = [1, 256], Byte()>();
 pub fn main() -> i32 { 0i32 }
 "#,
@@ -864,7 +864,7 @@ comptime fn check_reflection() -> bool {
     let obj_ok = empty.is_empty()
         and left.has_key(.a)
         and not left.has_key(.missing)
-        and left.keys().length() == 2
+        and left.keys().len() == 2
         and (merged.get(.a, Integer) matches 1?)
         and (merged.get(.b, bool) matches true?)
         and (merged.get(.c, Symbol) matches .done?);
