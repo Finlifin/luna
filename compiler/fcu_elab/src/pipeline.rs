@@ -173,12 +173,18 @@ pub fn elaborate_and_check_fcu_with_executor(
     };
 
     let mut thread_stats: Vec<ThreadStats> = Vec::new();
-    for wave in [
+    for (wave_idx, wave) in [
         wave_type_headers,
         wave_nominal_and_fn_sigs,
         wave_layouts,
         body_wave,
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if wave_idx == 3 {
+            verify_trait_impls_and_coherence(fcu, exec, roots);
+        }
         let wave_stats = run_wave(wave, false);
         if wave_stats.is_empty() {
             continue;
@@ -352,5 +358,530 @@ fn estimate_unit_weight(fcu: &Fcu, unit: AnalUnit) -> u32 {
             .get(meta.hir_item as usize)
             .map_or(1, |it| it.body_weight.max(1)),
         FileHirBacking::MappedFlimg { .. } => 1,
+    }
+}
+
+/// Eagerly verify trait impl coherence (overlap), supertrait requirements, method signature
+/// conformance, and associated value types for all `ImplHeader` roots after header/sig waves.
+fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[AnalUnit]) {
+    use fcu::{FileId, Severity, SourceSpan, TermId, TypeRef};
+    use fcu_ptc::{FcuPtcWorld, LocalPtcStack};
+    use fcu_tyres::{
+        Budget as TyBudget, CapabilityEnv, ClauseItem, CoherenceConflict, FcuPtcAdapter,
+        ImplQueryContext, LocalImplOverlay, MountedNamedImpls, QueryPhase, TraitGoal,
+        check_bucket_coherence, decode_clauses, decode_decl_slice, decode_param_decls,
+        discharge_trait_goal,
+    };
+    use semantic_pool::{Primitive, TermData, TermKey};
+    use std::collections::{HashMap, HashSet};
+
+    let mut pt = fcu.per_thread(ThreadId::MAIN);
+    let mut checked_buckets: HashSet<(DeclId, fcu::TypeHeadKey)> = HashSet::new();
+    let empty_overlay = LocalImplOverlay::new();
+    let empty_named = MountedNamedImpls::new();
+
+    for &unit in roots {
+        if unit.kind != fcu::AnalUnitKind::ImplHeader {
+            continue;
+        }
+        let impl_decl = DeclId(unit.id);
+        let Some(impl_hdr) = fcu.decls.impls.get(impl_decl.0).copied() else {
+            continue;
+        };
+        let trait_decl = impl_hdr.trait_decl;
+        if trait_decl == DeclId(u32::MAX) {
+            continue;
+        }
+        let impl_meta = fcu.decls.meta(impl_decl).copied();
+        let impl_file = impl_meta.map_or(FileId(0), |m| m.file);
+        let impl_span = exec
+            .load_decl_hir(fcu, impl_decl)
+            .map_or(SourceSpan::DUMMY, |(_, it)| it.span);
+
+        // 1. Eager bucket coherence check (duplicate / overlapping anonymous trait impls, even uncalled).
+        if impl_hdr.named_impl.is_none() {
+            let head = fcu_tyres::type_head_key_of_term(&fcu.pool, impl_hdr.subject);
+            if checked_buckets.insert((trait_decl, head)) {
+                let mut impls = fcu.impl_index.lookup_bucket(trait_decl, head);
+                impls.extend(fcu.impl_index.lookup_blankets(trait_decl));
+                impls.sort_unstable_by_key(|d| d.0);
+                impls.dedup();
+                if impls.len() > 1 {
+                    let ptc_stack = LocalPtcStack::new();
+                    let mut world = FcuPtcWorld::new(fcu);
+                    let mut adapter = FcuPtcAdapter::new(&ptc_stack, &mut world, pt.tid);
+                    let mut budget = TyBudget::default();
+                    let report =
+                        check_bucket_coherence(fcu, pt.tid, &impls, &mut adapter, &mut budget);
+                    if let Some(conflict) = report.conflicts.first() {
+                        let target_decl = match conflict {
+                            CoherenceConflict::Overlap { impl_a, .. } => Some(*impl_a),
+                            CoherenceConflict::Ownership { impl_decl: d, .. } => Some(*d),
+                            CoherenceConflict::BudgetExhausted => None,
+                        };
+                        let cfile = target_decl
+                            .and_then(|d| fcu.decls.meta(d))
+                            .map_or(impl_file, |m| m.file);
+                        let cspan = target_decl
+                            .and_then(|d| exec.load_decl_hir(fcu, d))
+                            .map_or(impl_span, |(_, it)| it.span);
+                        fcu.diags.emit(
+                            unit,
+                            cfile,
+                            cspan,
+                            Severity::Error,
+                            Some(2601),
+                            format!("{conflict}"),
+                        );
+                    }
+                }
+            }
+        }
+
+        let Some(trait_hdr) = fcu.decls.traits.get(trait_decl.0).copied() else {
+            continue;
+        };
+        let trait_name = fcu
+            .decls
+            .meta(trait_decl)
+            .map(|m| fcu.pool.sym_str(m.name).to_string())
+            .unwrap_or_else(|| format!("trait#{}", trait_decl.0));
+
+        // 2. Supertrait requirement check on concrete trait impl subjects.
+        let subject = impl_hdr.subject;
+        let is_concrete_subj = subject != TermId::ANY_TYPE
+            && !crate::sigs::term_contains_any_marker(&fcu.pool, subject, 0)
+            && !matches!(
+                fcu.pool.view(subject),
+                TermData::Bound { .. } | TermData::Rigid { .. }
+            )
+            && decode_param_decls(&fcu.pool, impl_hdr.type_params).is_empty();
+        if is_concrete_subj && !trait_hdr.super_capabilities.is_empty() {
+            let phase = match impl_hdr.phase {
+                fcu::ImplPhase::Comptime => QueryPhase::Comptime,
+                fcu::ImplPhase::Runtime | fcu::ImplPhase::Both => QueryPhase::Runtime,
+            };
+            let qctx = ImplQueryContext::new(&empty_overlay, &empty_named);
+            let mut lex_caps = CapabilityEnv::new();
+            for clause in decode_clauses(&fcu.pool, impl_hdr.clauses) {
+                if let ClauseItem::TraitBound {
+                    subject: cs,
+                    trait_id: ct,
+                    trait_args: ca,
+                } = clause
+                {
+                    let ca4: smallvec::SmallVec<[TermId; 4]> = ca.into_iter().collect();
+                    lex_caps.push(TraitGoal::new(TypeRef::from_closed(cs), ct, ca4, phase));
+                }
+            }
+            for sup in decode_clauses(&fcu.pool, trait_hdr.super_capabilities) {
+                if let ClauseItem::TraitBound {
+                    trait_id: super_id,
+                    trait_args,
+                    ..
+                } = sup
+                {
+                    if super_id == trait_decl {
+                        continue;
+                    }
+                    let super_args_closed = trait_args.iter().all(|&a| {
+                        a != TermId::ANY_TYPE
+                            && !matches!(
+                                fcu.pool.view(a),
+                                TermData::Bound { .. } | TermData::Rigid { .. }
+                            )
+                    });
+                    if !super_args_closed {
+                        continue;
+                    }
+                    let ptc_stack = LocalPtcStack::new();
+                    let mut world = FcuPtcWorld::new(fcu);
+                    let mut adapter = FcuPtcAdapter::new(&ptc_stack, &mut world, pt.tid);
+                    let mut budget = TyBudget::default();
+                    let ta4: smallvec::SmallVec<[TermId; 4]> = trait_args.into_iter().collect();
+                    let goal = TraitGoal::new(TypeRef::from_closed(subject), super_id, ta4, phase);
+                    let outcome = discharge_trait_goal(
+                        &mut pt,
+                        Some(exec),
+                        &qctx,
+                        &lex_caps,
+                        &goal,
+                        &mut adapter,
+                        &mut budget,
+                    );
+                    if matches!(outcome, fcu_tyres::CapabilityOutcome::Unsatisfied) {
+                        let super_name = fcu
+                            .decls
+                            .meta(super_id)
+                            .map(|m| fcu.pool.sym_str(m.name).to_string())
+                            .unwrap_or_else(|| format!("trait#{}", super_id.0));
+                        let subj_str = crate::type_display::format_term(fcu, subject);
+                        fcu.diags.emit(
+                            unit,
+                            impl_file,
+                            impl_span,
+                            Severity::Error,
+                            Some(2237),
+                            format!(
+                                "cannot implement `{trait_name}` for `{subj_str}`: required supertrait `{super_name}` is not implemented"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Associated type map + associated value type checking (e.g. `assoc capacity: usize = true;`).
+        let mut assoc_map: HashMap<fcu::SymId, TermId> = HashMap::new();
+        let assoc_decls = decode_decl_slice(&fcu.pool, impl_hdr.assoc_recipes);
+        for &ad in &assoc_decls {
+            let Some(ameta) = fcu.decls.meta(ad) else {
+                continue;
+            };
+            if let Some(rec) = fcu.decls.assoc_recipes.get(ad.0)
+                && !rec.equation_term.is_none()
+            {
+                assoc_map.insert(ameta.name, TermId(rec.equation_term.0));
+            }
+            if let Some((afile, aitem)) = exec.load_decl_hir(fcu, ad)
+                && let crate::hir_repr::OwnedItemKind::Associated(assoc) = &aitem.kind
+                && let Some(def_expr) = assoc.default
+                && let Some(asig) = fcu
+                    .decls
+                    .sigs
+                    .get(ad.0)
+                    .copied()
+                    .or_else(|| pt.ensure_decl_sig(ad, exec).ok().copied())
+                && asig.sig != TermId::TYPE
+                && asig.sig != TermId::ANY_TYPE
+            {
+                let lit_ty_opt = match &afile.expr(def_expr).kind {
+                    crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Bool(_)) => {
+                        Some(TermId::BOOL)
+                    }
+                    crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::String(_)) => {
+                        Some(TermId::STR)
+                    }
+                    crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Char(_)) => {
+                        Some(TermId::CHAR)
+                    }
+                    crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Integer(_)) => {
+                        Some(TermId::INTEGER)
+                    }
+                    crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Float(_)) => {
+                        Some(TermId::FLOAT)
+                    }
+                    _ => None,
+                };
+                if let Some(lt) = lit_ty_opt {
+                    let ok = lt == asig.sig
+                        || (lt == TermId::INTEGER
+                            && matches!(
+                                fcu.pool.view(asig.sig),
+                                TermData::Primitive(
+                                    Primitive::I8
+                                        | Primitive::I16
+                                        | Primitive::I32
+                                        | Primitive::I64
+                                        | Primitive::I128
+                                        | Primitive::Isize
+                                        | Primitive::U8
+                                        | Primitive::U16
+                                        | Primitive::U32
+                                        | Primitive::U64
+                                        | Primitive::U128
+                                        | Primitive::Usize
+                                        | Primitive::Integer
+                                )
+                            ))
+                        || (lt == TermId::FLOAT
+                            && matches!(
+                                fcu.pool.view(asig.sig),
+                                TermData::Primitive(
+                                    Primitive::F16
+                                        | Primitive::Bf16
+                                        | Primitive::F32
+                                        | Primitive::F64
+                                        | Primitive::Float
+                                )
+                            ));
+                    if !ok {
+                        let exp_s = crate::type_display::format_term(fcu, asig.sig);
+                        let got_s = crate::type_display::format_term(fcu, lt);
+                        let aname = fcu.pool.sym_str(ameta.name).to_string();
+                        fcu.diags.emit(
+                            unit,
+                            ameta.file,
+                            aitem.span,
+                            Severity::Error,
+                            Some(2202),
+                            format!(
+                                "type mismatch in associated item `{aname}`: expected `{exp_s}`, found `{got_s}`"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Trait impl method signature conformance (arity, receiver, parameter types, return type).
+        let is_derive = exec.load_decl_hir(fcu, impl_decl).is_some_and(|(_, it)| {
+            matches!(it.kind, crate::hir_repr::OwnedItemKind::Derive { .. })
+        });
+        if is_derive {
+            continue;
+        }
+        let trait_members = decode_decl_slice(&fcu.pool, trait_hdr.members);
+        let impl_methods = decode_decl_slice(&fcu.pool, impl_hdr.methods);
+
+        fn unwrap_fn_sig(
+            pool: &semantic_pool::SemanticPool,
+            mut t: TermId,
+        ) -> Option<(smallvec::SmallVec<[TermId; 8]>, TermId)> {
+            for _ in 0..8 {
+                match pool.view(t) {
+                    TermData::PureFunction(inner)
+                    | TermData::UnsafeFunction(inner)
+                    | TermData::ComptimeFunction(inner)
+                    | TermData::NormalFormFunction { inner, .. } => t = inner,
+                    TermData::Function { params, result, .. } => {
+                        return Some((params.iter().map(|p| p.ty).collect(), result));
+                    }
+                    _ => return None,
+                }
+            }
+            None
+        }
+
+        fn subst_trait_self_and_assoc(
+            fcu: &Fcu,
+            tid: ThreadId,
+            term: TermId,
+            trait_decl: DeclId,
+            subject: TermId,
+            assoc_map: &HashMap<fcu::SymId, TermId>,
+            depth: u32,
+        ) -> TermId {
+            if depth > 16 {
+                return term;
+            }
+            match fcu.pool.view(term) {
+                TermData::Rigid { decl, .. } if decl == trait_decl => subject,
+                TermData::FieldType { subject: fs, field } => {
+                    let s2 = subst_trait_self_and_assoc(
+                        fcu,
+                        tid,
+                        fs,
+                        trait_decl,
+                        subject,
+                        assoc_map,
+                        depth + 1,
+                    );
+                    if s2 == subject
+                        && let TermData::ValSymbol(sym) = fcu.pool.view(field)
+                        && let Some(&bound_ty) = assoc_map.get(&sym)
+                    {
+                        return bound_ty;
+                    }
+                    term
+                }
+                TermData::AssociatedType {
+                    member,
+                    subject: asubj,
+                    ..
+                } => {
+                    let s2 = subst_trait_self_and_assoc(
+                        fcu,
+                        tid,
+                        asubj,
+                        trait_decl,
+                        subject,
+                        assoc_map,
+                        depth + 1,
+                    );
+                    if s2 == subject
+                        && let Some(mmeta) = fcu.decls.meta(member)
+                        && let Some(&bound_ty) = assoc_map.get(&mmeta.name)
+                    {
+                        return bound_ty;
+                    }
+                    term
+                }
+                TermData::Pointer(inner) => {
+                    let i2 = subst_trait_self_and_assoc(
+                        fcu,
+                        tid,
+                        inner,
+                        trait_decl,
+                        subject,
+                        assoc_map,
+                        depth + 1,
+                    );
+                    if i2 == inner {
+                        term
+                    } else {
+                        fcu.pool.intern_term(tid, &TermKey::Pointer(i2))
+                    }
+                }
+                TermData::Optional(inner) => {
+                    let i2 = subst_trait_self_and_assoc(
+                        fcu,
+                        tid,
+                        inner,
+                        trait_decl,
+                        subject,
+                        assoc_map,
+                        depth + 1,
+                    );
+                    if i2 == inner {
+                        term
+                    } else {
+                        fcu.pool.intern_term(tid, &TermKey::Optional(i2))
+                    }
+                }
+                TermData::Tuple(elems) => {
+                    let mapped: smallvec::SmallVec<[TermId; 8]> = elems
+                        .into_iter()
+                        .map(|e| {
+                            subst_trait_self_and_assoc(
+                                fcu,
+                                tid,
+                                e,
+                                trait_decl,
+                                subject,
+                                assoc_map,
+                                depth + 1,
+                            )
+                        })
+                        .collect();
+                    fcu.pool.intern_term(tid, &TermKey::Tuple(&mapped))
+                }
+                _ => term,
+            }
+        }
+
+        fn is_strictly_concrete_for_conformance(
+            pool: &semantic_pool::SemanticPool,
+            t: TermId,
+            depth: u32,
+        ) -> bool {
+            if depth > 12 || t == TermId::ANY_TYPE {
+                return false;
+            }
+            match pool.view(t) {
+                TermData::Bound { .. }
+                | TermData::Rigid { .. }
+                | TermData::Hole { .. }
+                | TermData::Lift(_)
+                | TermData::NormalForm { .. }
+                | TermData::AssociatedType { .. }
+                | TermData::FieldType { .. }
+                | TermData::ComptimeCall { .. }
+                | TermData::DomainMarker(_)
+                | TermData::DeferredErrorResult { .. } => false,
+                TermData::Pointer(i) | TermData::Optional(i) => {
+                    is_strictly_concrete_for_conformance(pool, i, depth + 1)
+                }
+                TermData::Tuple(es) => es
+                    .into_iter()
+                    .all(|e| is_strictly_concrete_for_conformance(pool, e, depth + 1)),
+                TermData::Nominal { args, .. } => args
+                    .into_iter()
+                    .all(|a| is_strictly_concrete_for_conformance(pool, a, depth + 1)),
+                TermData::ErrorResult { errors, result } => {
+                    is_strictly_concrete_for_conformance(pool, result, depth + 1)
+                        && errors
+                            .into_iter()
+                            .all(|e| is_strictly_concrete_for_conformance(pool, e, depth + 1))
+                }
+                TermData::Computation { result, .. } => {
+                    is_strictly_concrete_for_conformance(pool, result, depth + 1)
+                }
+                TermData::Primitive(_) => true,
+                _ => false,
+            }
+        }
+
+        for &im in &impl_methods {
+            let Some(im_meta) = fcu.decls.meta(im) else {
+                continue;
+            };
+            let Some(&tm) = trait_members
+                .iter()
+                .find(|&&tm| fcu.decls.meta(tm).is_some_and(|m| m.name == im_meta.name))
+            else {
+                continue;
+            };
+            let (Some(im_sig), Some(tm_sig)) = (fcu.decls.sigs.get(im.0), fcu.decls.sigs.get(tm.0))
+            else {
+                continue;
+            };
+            let (Some((im_params, im_ret)), Some((tm_params, tm_ret))) = (
+                unwrap_fn_sig(&fcu.pool, im_sig.sig),
+                unwrap_fn_sig(&fcu.pool, tm_sig.sig),
+            ) else {
+                continue;
+            };
+            let mname = fcu.pool.sym_str(im_meta.name).to_string();
+            let mspan = exec
+                .load_decl_hir(fcu, im)
+                .map_or(impl_span, |(_, it)| it.span);
+            if im_params.len() != tm_params.len() {
+                fcu.diags.emit(
+                    unit,
+                    im_meta.file,
+                    mspan,
+                    Severity::Error,
+                    Some(2202),
+                    format!(
+                        "method `{mname}` in `impl {trait_name}` has {} parameter(s), but trait `{trait_name}` declares {}",
+                        im_params.len(),
+                        tm_params.len()
+                    ),
+                );
+                continue;
+            }
+            for (pi, (&ip, &tp)) in im_params.iter().zip(tm_params.iter()).enumerate() {
+                let exp_p =
+                    subst_trait_self_and_assoc(fcu, pt.tid, tp, trait_decl, subject, &assoc_map, 0);
+                if is_strictly_concrete_for_conformance(&fcu.pool, exp_p, 0)
+                    && is_strictly_concrete_for_conformance(&fcu.pool, ip, 0)
+                    && exp_p != ip
+                {
+                    let exp_s = crate::type_display::format_term(fcu, exp_p);
+                    let got_s = crate::type_display::format_term(fcu, ip);
+                    fcu.diags.emit(
+                        unit,
+                        im_meta.file,
+                        mspan,
+                        Severity::Error,
+                        Some(2202),
+                        format!(
+                            "parameter {} of method `{mname}` in `impl {trait_name}` has incompatible type: expected `{exp_s}`, found `{got_s}`",
+                            pi + 1
+                        ),
+                    );
+                }
+            }
+            let exp_ret =
+                subst_trait_self_and_assoc(fcu, pt.tid, tm_ret, trait_decl, subject, &assoc_map, 0);
+            if is_strictly_concrete_for_conformance(&fcu.pool, exp_ret, 0)
+                && is_strictly_concrete_for_conformance(&fcu.pool, im_ret, 0)
+                && exp_ret != im_ret
+            {
+                let exp_s = crate::type_display::format_term(fcu, exp_ret);
+                let got_s = crate::type_display::format_term(fcu, im_ret);
+                fcu.diags.emit(
+                    unit,
+                    im_meta.file,
+                    mspan,
+                    Severity::Error,
+                    Some(2202),
+                    format!(
+                        "return type of method `{mname}` in `impl {trait_name}` does not match trait: expected `{exp_s}`, found `{got_s}`"
+                    ),
+                );
+            }
+        }
     }
 }

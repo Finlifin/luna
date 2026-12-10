@@ -847,7 +847,64 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         self.allow_memoize = outer_allow_memo && call_allow_memo;
         self.target_sensitive = outer_target_sens || call_target_sens;
 
-        let result_val = eval_res?;
+        let mut result_val = eval_res?;
+
+        // Generative nominal identity for local types declared inside a comptime function
+        // (e.g. `pure comptime fn PairOf(T: Type) -> Type { struct Pair { first: T, second: T }; Pair }`):
+        // attach the enclosing call's argument terms to the returned `Nominal` so distinct calls
+        // produce distinct nominal identities with instantiated field types.
+        if !args.is_empty()
+            && let Some(ret_term) = result_val.as_term()
+            && let TermData::Nominal {
+                decl: ret_decl,
+                args: ret_args,
+            } = self.pool().view(ret_term)
+        {
+            let mut is_local_to_decl = false;
+            let mut cur_opt = self
+                .host
+                .ensure_decl_meta(ret_decl)
+                .ok()
+                .and_then(|m| m.parent.get());
+            for _ in 0..8 {
+                let Some(p) = cur_opt else { break };
+                if p == decl {
+                    is_local_to_decl = true;
+                    break;
+                }
+                cur_opt = self
+                    .host
+                    .ensure_decl_meta(p)
+                    .ok()
+                    .and_then(|m| m.parent.get());
+            }
+            if is_local_to_decl {
+                let existing: SmallVec<[TermId; 4]> = ret_args.into_iter().collect();
+                let mut arg_terms: SmallVec<[TermId; 8]> =
+                    SmallVec::with_capacity(args.len() + existing.len());
+                let mut ok = true;
+                for &a in args {
+                    if let Ok(t) = self.freeze_to_term(a, FreezeMode::MaterializeClosed) {
+                        arg_terms.push(t);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    arg_terms.extend_from_slice(&existing);
+                    let tid = self.host.tid();
+                    let gen_term = self.pool().intern_term(
+                        tid,
+                        &TermKey::Nominal {
+                            decl: ret_decl,
+                            args: &arg_terms,
+                        },
+                    );
+                    result_val = VmVal::term(gen_term);
+                }
+            }
+        }
 
         // 3. Publish pure result into cross-thread `SemanticPool::put_memoized_call`!
         if memo_eligible_body && call_allow_memo {

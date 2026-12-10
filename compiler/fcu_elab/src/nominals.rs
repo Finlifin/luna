@@ -14,8 +14,8 @@ use fcu::{
 use fcu_tyres::encode_param_decls;
 use semantic_pool::{
     FieldLookup, GlobalRuntimeDescriptor, LayoutError, LayoutWorld, NominalKind, NominalLayoutIds,
-    NormalFormRole, PackedMode, SemanticPool, SymId, TargetData, TermData, TermKey, VariantShape,
-    bit_packed_struct_layout, compute_field_offset, compute_layout, subst_term,
+    NormalFormRole, PackedMode, SemanticPool, Sort, SymId, TargetData, TermData, TermKey,
+    VariantShape, bit_packed_struct_layout, compute_field_offset, compute_layout, subst_term,
 };
 use smallvec::SmallVec;
 
@@ -48,6 +48,62 @@ pub fn elaborate_nominal_header(
         params: Vec::new(),
         self_ty: Some(self_term),
     };
+    // If this nominal is nested inside a generic parent nominal or comptime function
+    // (e.g. `struct Holder where T { newtype Wrapped = T; }` or
+    // `pure comptime fn PairOf(T: Type) -> Type { struct Pair { first: T, second: T }; Pair }`),
+    // inherit the parent's parameters into `scope.params` at indices `0..parent_params.len()`.
+    if let Some(parent_decl) = pt.fcu.decls.meta(decl).and_then(|m| m.parent.get())
+        && let Some((_, parent_item)) = exec.load_decl_hir(pt.fcu, parent_decl)
+    {
+        match &parent_item.kind {
+            OwnedItemKind::Struct(ps) => {
+                for (i, cp) in ps.clause_params.iter().enumerate() {
+                    let b = pt.fcu.pool.intern_term(
+                        pt.tid,
+                        &TermKey::Bound {
+                            depth: 0,
+                            index: i as u32,
+                            sort: Sort::Type,
+                        },
+                    );
+                    scope
+                        .params
+                        .push((cp.name.clone(), cp.def_id, b, TermId::TYPE, Sort::Type));
+                }
+            }
+            OwnedItemKind::Enum(pe) => {
+                for (i, cp) in pe.clause_params.iter().enumerate() {
+                    let b = pt.fcu.pool.intern_term(
+                        pt.tid,
+                        &TermKey::Bound {
+                            depth: 0,
+                            index: i as u32,
+                            sort: Sort::Type,
+                        },
+                    );
+                    scope
+                        .params
+                        .push((cp.name.clone(), cp.def_id, b, TermId::TYPE, Sort::Type));
+                }
+            }
+            OwnedItemKind::Fn(pf, _) => {
+                for (i, p) in pf.params.iter().enumerate() {
+                    let b = pt.fcu.pool.intern_term(
+                        pt.tid,
+                        &TermKey::Bound {
+                            depth: 0,
+                            index: i as u32,
+                            sort: Sort::Type,
+                        },
+                    );
+                    scope
+                        .params
+                        .push((p.name.clone(), None, b, TermId::TYPE, Sort::Type));
+                }
+            }
+            _ => {}
+        }
+    }
 
     let header = match &item.kind {
         OwnedItemKind::Struct(s) => {
@@ -329,6 +385,126 @@ pub fn elaborate_nominal_header(
     Ok(decl.0)
 }
 
+/// Detect direct or mutual by-value recursive cycles on generic structs/enums/newtypes
+/// (e.g. `struct W where T { inner: W<T>, v: T }`, `enum List where T { nil, cons(T, List<T>) }`)
+/// which have infinite size regardless of type arguments.
+fn check_nominal_value_cycle(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    root: DeclId,
+) -> ElabResult<()> {
+    fn term_reaches_decl_by_value(
+        exec: &FcuElabExecutor,
+        pt: &mut PerThread<'_>,
+        term: TermId,
+        target: DeclId,
+        visiting: &mut SmallVec<[DeclId; 8]>,
+        depth: u32,
+    ) -> bool {
+        if depth > 24 {
+            return false;
+        }
+        match pt.fcu.pool.view(term) {
+            TermData::Nominal { decl, .. } => {
+                if decl == target {
+                    return true;
+                }
+                if visiting.contains(&decl) {
+                    return false;
+                }
+                visiting.push(decl);
+                let found =
+                    decl_reaches_target_by_value(exec, pt, decl, target, visiting, depth + 1);
+                visiting.pop();
+                found
+            }
+            TermData::Optional(inner) => {
+                term_reaches_decl_by_value(exec, pt, inner, target, visiting, depth + 1)
+            }
+            TermData::Tuple(elems) => {
+                let items: SmallVec<[TermId; 8]> = elems.into_iter().collect();
+                items
+                    .into_iter()
+                    .any(|e| term_reaches_decl_by_value(exec, pt, e, target, visiting, depth + 1))
+            }
+            TermData::ErrorResult { errors, result } => {
+                let errs: SmallVec<[TermId; 4]> = errors.into_iter().collect();
+                term_reaches_decl_by_value(exec, pt, result, target, visiting, depth + 1)
+                    || errs.into_iter().any(|e| {
+                        term_reaches_decl_by_value(exec, pt, e, target, visiting, depth + 1)
+                    })
+            }
+            TermData::DeferredErrorResult { result, .. } => {
+                term_reaches_decl_by_value(exec, pt, result, target, visiting, depth + 1)
+            }
+            TermData::NormalForm { head, args, .. } => {
+                // `Array<T, N>` stores `T` by value; `Slice<T>`, pointers, functions do not.
+                let is_array = pt.fcu.decls.meta(head).is_some_and(|m| {
+                    let n = pt.fcu.pool.sym_str(m.name);
+                    n == "Array" || n == "Tuple"
+                });
+                if is_array {
+                    let arg_list: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                    arg_list.into_iter().any(|a| {
+                        term_reaches_decl_by_value(exec, pt, a, target, visiting, depth + 1)
+                    })
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn decl_reaches_target_by_value(
+        exec: &FcuElabExecutor,
+        pt: &mut PerThread<'_>,
+        decl: DeclId,
+        target: DeclId,
+        visiting: &mut SmallVec<[DeclId; 8]>,
+        depth: u32,
+    ) -> bool {
+        let Ok(hdr) = pt.ensure_nominal_header(decl, exec).copied() else {
+            return false;
+        };
+        let fields = decode_nominal_fields(&pt.fcu.pool, hdr.fields);
+        for f in fields {
+            if term_reaches_decl_by_value(exec, pt, f.ty, target, visiting, depth + 1) {
+                return true;
+            }
+        }
+        let variants = decode_nominal_variants(&pt.fcu.pool, hdr.variants);
+        for v in variants {
+            for f in v.fields {
+                if term_reaches_decl_by_value(exec, pt, f.ty, target, visiting, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    let mut visiting = SmallVec::<[DeclId; 8]>::new();
+    visiting.push(root);
+    if decl_reaches_target_by_value(exec, pt, root, root, &mut visiting, 0) {
+        let meta = pt.fcu.decls.meta(root);
+        let file = meta.map_or(fcu::FileId(0), |m| m.file);
+        let name = meta
+            .map(|m| pt.fcu.pool.sym_str(m.name).to_string())
+            .unwrap_or_else(|| format!("decl#{}", root.0));
+        let diag = pt.fcu.diags.emit(
+            AnalUnit::nominal_layout(root),
+            file,
+            fcu::SourceSpan::DUMMY,
+            Severity::Error,
+            Some(2102),
+            format!("recursive type `{name}` has infinite size"),
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    Ok(())
+}
+
 /// Elaborate `AnalUnit::NominalLayout(decl)` using [`semantic_pool::compute_layout`] and
 /// [`semantic_pool::bit_packed_struct_layout`] via [`FcuLayoutWorld`].
 pub fn elaborate_nominal_layout(
@@ -343,8 +519,10 @@ pub fn elaborate_nominal_layout(
     let hdr = *pt.ensure_nominal_header(decl, exec)?;
     let is_nullary = hdr.type_params.is_empty();
 
-    // Generic / parameterized nominals compute concrete layout per instantiation site.
+    // Generic / parameterized nominals compute concrete layout per instantiation site,
+    // but must still reject direct or mutual by-value recursive cycles (infinite size).
     if !is_nullary {
+        check_nominal_value_cycle(exec, pt, decl)?;
         let layout_data = NominalLayoutData {
             size_bytes: 0,
             align_bytes: 1,

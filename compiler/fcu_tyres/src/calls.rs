@@ -880,7 +880,7 @@ fn infer_call_inner<'bump, E: UnitExecutor>(
         let mut queue = ObligationQueue::new();
         for req in &scheme.requirements {
             match req {
-                ClauseItem::TraitArg(_) => {}
+                ClauseItem::TraitArg(_) | ClauseItem::NotTraitBound { .. } => {}
                 ClauseItem::TraitBound {
                     subject,
                     trait_id,

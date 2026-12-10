@@ -108,6 +108,9 @@ pub mod clause_tag {
 
     /// `[5, sub_term_id, sup_term_id]` — `requires sub <: sup`.
     pub const SUBTYPE: u32 = 5;
+
+    /// `[6, subject_term_id, trait_decl_id, arg_count, arg_0, ...]` — `requires not (subject :- Trait<args>)`.
+    pub const NOT_TRAIT_BOUND: u32 = 6;
 }
 
 /// Decoded clause entry from `ImplHeaderData::clauses` or `TraitHeaderData::super_capabilities`.
@@ -117,6 +120,12 @@ pub enum ClauseItem {
     TraitArg(TermId),
     /// Capability requirement `requires subject :- Trait<args>`.
     TraitBound {
+        subject: TermId,
+        trait_id: DeclId,
+        trait_args: SmallVec<[TermId; 2]>,
+    },
+    /// Negated capability requirement `requires not (subject :- Trait<args>)`.
+    NotTraitBound {
         subject: TermId,
         trait_id: DeclId,
         trait_args: SmallVec<[TermId; 2]>,
@@ -176,6 +185,19 @@ pub fn encode_clauses(pool: &SemanticPool, tid: ThreadId, items: &[ClauseItem]) 
                 words.push(sub.0);
                 words.push(sup.0);
             }
+            ClauseItem::NotTraitBound {
+                subject,
+                trait_id,
+                trait_args,
+            } => {
+                words.push(clause_tag::NOT_TRAIT_BOUND);
+                words.push(subject.0);
+                words.push(trait_id.0);
+                words.push(trait_args.len() as u32);
+                for a in trait_args {
+                    words.push(a.0);
+                }
+            }
         }
     }
     pool.alloc_extra(tid, &words)
@@ -230,6 +252,24 @@ pub fn decode_clauses(pool: &SemanticPool, slice: ExtraSlice) -> SmallVec<[Claus
                     sup: TermId(words[i + 2]),
                 });
                 i += 3;
+            }
+            clause_tag::NOT_TRAIT_BOUND if i + 3 < words.len() => {
+                let subject = TermId(words[i + 1]);
+                let trait_id = DeclId(words[i + 2]);
+                let arg_len = words[i + 3] as usize;
+                if i + 4 + arg_len > words.len() {
+                    break;
+                }
+                let mut trait_args = SmallVec::with_capacity(arg_len);
+                for k in 0..arg_len {
+                    trait_args.push(TermId(words[i + 4 + k]));
+                }
+                out.push(ClauseItem::NotTraitBound {
+                    subject,
+                    trait_id,
+                    trait_args,
+                });
+                i += 4 + arg_len;
             }
             _ => break,
         }

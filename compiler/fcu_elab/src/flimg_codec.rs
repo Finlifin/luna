@@ -1668,6 +1668,19 @@ impl BlobWriter {
                     self.put_u32(enc.encode_term(sub, 0));
                     self.put_u32(enc.encode_term(sup, 0));
                 }
+                ClauseItem::NotTraitBound {
+                    subject,
+                    trait_id,
+                    trait_args,
+                } => {
+                    self.put_u8(6);
+                    self.put_u32(enc.encode_term(subject, 0));
+                    self.put_u32(enc.encode_decl_ref(trait_id));
+                    self.put_u32(trait_args.len() as u32);
+                    for a in trait_args {
+                        self.put_u32(enc.encode_term(a, 0));
+                    }
+                }
             }
         }
     }
@@ -1782,6 +1795,16 @@ impl<'a> BlobReader<'a> {
                 3 => out.push(RawClause::TypeEq(self.get_u32()?, self.get_u32()?)),
                 4 => out.push(RawClause::TypeNeq(self.get_u32()?, self.get_u32()?)),
                 5 => out.push(RawClause::Subtype(self.get_u32()?, self.get_u32()?)),
+                6 => {
+                    let subject = self.get_u32()?;
+                    let trait_disk = self.get_u32()?;
+                    let args = self.get_u32_vec()?;
+                    out.push(RawClause::NotTraitBound {
+                        subject,
+                        trait_disk,
+                        args,
+                    });
+                }
                 _ => return Err(FlimgError::CorruptSection("FSM1 invalid clause tag")),
             }
         }
@@ -1806,6 +1829,11 @@ enum RawClause {
     TypeEq(u32, u32),
     TypeNeq(u32, u32),
     Subtype(u32, u32),
+    NotTraitBound {
+        subject: u32,
+        trait_disk: u32,
+        args: Vec<u32>,
+    },
 }
 
 struct RawSigExtras {
@@ -2214,6 +2242,26 @@ fn materialize_clauses(
                 sub: terms.get(*s as usize).copied().unwrap_or(TermId::ANY_TYPE),
                 sup: terms.get(*u as usize).copied().unwrap_or(TermId::ANY_TYPE),
             }),
+            RawClause::NotTraitBound {
+                subject,
+                trait_disk,
+                args,
+            } => {
+                let subj = terms
+                    .get(*subject as usize)
+                    .copied()
+                    .unwrap_or(TermId::ANY_TYPE);
+                let trait_id = flimg.resolve_disk_decl(*trait_disk);
+                let trait_args: SmallVec<[TermId; 2]> = args
+                    .iter()
+                    .map(|&a| terms.get(a as usize).copied().unwrap_or(TermId::ANY_TYPE))
+                    .collect();
+                items.push(ClauseItem::NotTraitBound {
+                    subject: subj,
+                    trait_id,
+                    trait_args,
+                });
+            }
         }
     }
     encode_clauses(pool, ThreadId::MAIN, &items)

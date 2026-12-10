@@ -1123,6 +1123,37 @@ fn extract_type_clauses(
             let right = eval_type_expr(exec, pt, file, *r, scope)?;
             out.push(ClauseItem::TypeNeq { left, right });
         }
+        OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
+            extract_type_clauses(exec, pt, file, *l, scope, out)?;
+            extract_type_clauses(exec, pt, file, *r, scope, out)?;
+        }
+        OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Not, inner) => {
+            match &file.expr(*inner).kind {
+                OwnedExprKind::TraitBound(subj_expr, trait_expr) => {
+                    let subject = eval_type_expr(exec, pt, file, *subj_expr, scope)?;
+                    if let Some((trait_id, trait_args)) =
+                        eval_trait_application(exec, pt, file, *trait_expr, scope)?
+                    {
+                        out.push(ClauseItem::NotTraitBound {
+                            subject,
+                            trait_id,
+                            trait_args,
+                        });
+                    }
+                }
+                OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::Eq, l, r) => {
+                    let left = eval_type_expr(exec, pt, file, *l, scope)?;
+                    let right = eval_type_expr(exec, pt, file, *r, scope)?;
+                    out.push(ClauseItem::TypeNeq { left, right });
+                }
+                OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::Ne, l, r) => {
+                    let left = eval_type_expr(exec, pt, file, *l, scope)?;
+                    let right = eval_type_expr(exec, pt, file, *r, scope)?;
+                    out.push(ClauseItem::TypeEq { left, right });
+                }
+                _ => {}
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -1540,8 +1571,8 @@ pub fn eval_type_expr(
                 }
             }
             let mut args = SmallVec::<[TermId; 8]>::new();
-            if let Some(last) = segments.last() {
-                for a in &last.args {
+            for seg in segments {
+                for a in &seg.args {
                     if let OwnedArg::Positional(ae) | OwnedArg::Named(_, ae) = a {
                         args.push(eval_type_expr(exec, pt, file, *ae, scope)?);
                     }
@@ -1700,6 +1731,36 @@ pub fn eval_type_expr(
                             ));
                         }
                     }
+                }
+            }
+            if trait_view_expr.is_none()
+                && let TermData::Nominal {
+                    decl: parent_decl,
+                    args: parent_args,
+                } = pool.view(base_ty)
+            {
+                let pargs: SmallVec<[TermId; 8]> = parent_args.into_iter().collect();
+                let nested_child = (0..pt.fcu.decls.decl_count()).map(DeclId).find(|&cd| {
+                    pt.fcu.decls.meta(cd).is_some_and(|m| {
+                        m.parent.get() == Some(parent_decl)
+                            && m.name == sym
+                            && matches!(
+                                m.kind,
+                                DeclKind::Struct
+                                    | DeclKind::Enum
+                                    | DeclKind::Newtype
+                                    | DeclKind::TypeAlias
+                            )
+                    })
+                });
+                if let Some(child_decl) = nested_child {
+                    return resolve_decl_as_type_in_scope(
+                        exec,
+                        pt,
+                        child_decl,
+                        &pargs,
+                        scope.self_ty,
+                    );
                 }
             }
             let sym_term = pool.intern_term(tid, &TermKey::ValSymbol(sym));
@@ -3218,6 +3279,19 @@ pub fn elaborate_impl_header(
     let trait_decl = if let Some(tr_expr) = trait_ref_opt {
         if let Some((tid_decl, tr_args)) = eval_trait_application(exec, pt, &file, tr_expr, &scope)?
         {
+            if let Some(tm) = pt.fcu.decls.meta(tid_decl)
+                && tm.kind != DeclKind::Trait
+            {
+                let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+                let target_name = pt.fcu.pool.sym_str(tm.name).to_string();
+                return Err(sig_error(
+                    pt.fcu,
+                    AnalUnit::impl_header(decl),
+                    impl_file,
+                    item.span,
+                    format!("expected a trait in `impl`, found non-trait `{target_name}`"),
+                ));
+            }
             for a in tr_args {
                 derive_trait_args.push(a);
                 clauses.push(ClauseItem::TraitArg(a));

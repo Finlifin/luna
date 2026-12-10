@@ -339,7 +339,7 @@ pub fn discharge_clauses<E: UnitExecutor>(
     let mut witnesses = Vec::new();
     for clause in clauses {
         match clause {
-            ClauseItem::TraitArg(_) => {}
+            ClauseItem::TraitArg(_) | ClauseItem::NotTraitBound { .. } => {}
             ClauseItem::TraitBound {
                 subject,
                 trait_id,

@@ -203,6 +203,15 @@ pub fn ingest_packages_into(
                                         );
                                     }
                                 }
+                                hir::ItemKind::Fn(_, body_id) => {
+                                    if let Some(body) = file_in.hir.body(*body_id) {
+                                        collect_hir_expr_child_items(
+                                            body.value,
+                                            ow.def_id.raw(),
+                                            &mut owner_parent_raw,
+                                        );
+                                    }
+                                }
                                 _ => {
                                     let children: &[hir::OwnerId] = match &item.kind {
                                         hir::ItemKind::Trait(t) => &t.items,
