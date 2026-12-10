@@ -134,6 +134,20 @@ impl fmt::Display for TermDisplay<'_> {
                 write_term_list(f, pool, &args)?;
                 f.write_str("))")
             }
+            TermData::RefinedTrait {
+                base,
+                interface,
+                args,
+            } => {
+                write!(
+                    f,
+                    "(refined-trait (base {}) (interface (decl {})) (arguments ",
+                    TermDisplay(pool, base),
+                    interface.0
+                )?;
+                write_term_list(f, pool, &args)?;
+                f.write_str("))")
+            }
             TermData::NormalForm { head, sort, args } => {
                 write!(
                     f,

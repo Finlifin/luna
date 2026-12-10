@@ -2287,6 +2287,12 @@ pub(crate) fn push_children(data: TermData, depth: u32, stack: &mut SmallVec<[(T
                 stack.push((a, depth));
             }
         }
+        TermData::RefinedTrait { base, args, .. } => {
+            stack.push((base, depth));
+            for a in args {
+                stack.push((a, depth));
+            }
+        }
 
         TermData::Function { params, result } => {
             for p in params {

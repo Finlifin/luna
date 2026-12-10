@@ -353,6 +353,26 @@ fn write_term(
                 out.push('>');
             }
         }
+        TermData::RefinedTrait {
+            base,
+            interface,
+            args,
+        } => {
+            out.push_str("refines { Itself :- ");
+            out.push_str(&short_decl_name(fcu, interface));
+            if !args.is_empty() {
+                out.push('<');
+                for (i, a) in args.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_term(fcu, clause_scope, a, depth + 1, out);
+                }
+                out.push('>');
+            }
+            out.push_str(" } ");
+            write_term(fcu, clause_scope, base, depth + 1, out);
+        }
         TermData::NormalForm { head, args, .. } => {
             let head_name = short_decl_name(fcu, head);
             if head_name == "Tuple" && args.len() == 1 {

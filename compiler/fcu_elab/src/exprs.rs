@@ -2858,6 +2858,7 @@ fn elaborate_expr_guarded(
             }
         }
         OwnedExprKind::TyTraitObject(_)
+        | OwnedExprKind::RefinedType { .. }
         | OwnedExprKind::LiftType(_)
         | OwnedExprKind::TyFn { .. }
         | OwnedExprKind::TyFnArrow(..)
@@ -11019,6 +11020,254 @@ fn finish_decl_call_full(
         let arg_start = if has_method_receiver { 1 } else { 0 };
         for arg_idx in arg_start..pre_args.len() {
             if variadic_param_idx.is_some_and(|v_idx| arg_idx >= v_idx) {
+                if variadic_param_idx == Some(arg_idx)
+                    && let Some(&v_pt) = param_tys.get(arg_idx)
+                    && v_pt != TermId::ANY_TYPE
+                {
+                    let mut inst_vpt = if frozen_core_inputs.is_empty() {
+                        v_pt
+                    } else {
+                        subst_term(elab.pool(), elab.tid(), v_pt, 1, &frozen_core_inputs)
+                    };
+                    if has_dep_param_val {
+                        inst_vpt =
+                            subst_term(elab.pool(), elab.tid(), inst_vpt, 0, &dep_param_vals);
+                    }
+                    inst_vpt =
+                        crate::sigs::normalize_deferred_error_result(exec, elab.pt, inst_vpt);
+
+                    // Extract expected element types if the dependent variadic collector reduced
+                    // to a concrete tuple (e.g. `Parse("x = {}")` -> `Tuple<[refines { Itself :- Display } Any]>`).
+                    let expected_elems: Option<SmallVec<[TermId; 8]>> = if inst_vpt == TermId::VOID
+                    {
+                        Some(SmallVec::new())
+                    } else {
+                        match elab.pool().view(inst_vpt) {
+                            TermData::Tuple(elems) => Some(elems.into_iter().collect()),
+                            TermData::NormalForm { head, args, .. }
+                                if elab
+                                    .pt
+                                    .fcu
+                                    .cold_meta
+                                    .decl_path(head)
+                                    .is_some_and(|p| p == "builtin.Tuple") =>
+                            {
+                                let mut elems = SmallVec::<[TermId; 8]>::new();
+                                if args.len() == 1 {
+                                    if matches!(elab.pool().view(args[0]), TermData::ValUnit) {
+                                        Some(elems)
+                                    } else if collect_comptime_list_elements(
+                                        elab.pool(),
+                                        args[0],
+                                        &mut elems,
+                                        0,
+                                    ) {
+                                        Some(elems)
+                                    } else {
+                                        elems.push(args[0]);
+                                        Some(elems)
+                                    }
+                                } else {
+                                    elems.extend(args.into_iter());
+                                    Some(elems)
+                                }
+                            }
+                            _ => None,
+                        }
+                    };
+
+                    if let Some(exp_elems) = expected_elems {
+                        let (_, packed_ty) = pre_args[arg_idx];
+                        let actual_elems: Option<SmallVec<[TermId; 8]>> =
+                            if packed_ty.core == TermId::VOID {
+                                Some(SmallVec::new())
+                            } else {
+                                match elab.pool().view(packed_ty.core) {
+                                    TermData::Tuple(elems) => Some(elems.into_iter().collect()),
+                                    _ => None,
+                                }
+                            };
+                        if let Some(act_elems) = actual_elems {
+                            if act_elems.len() != exp_elems.len() {
+                                let fn_name = meta
+                                    .map(|m| elab.pool().sym_str(m.name).to_string())
+                                    .unwrap_or_else(|| format!("decl#{}", decl.0));
+                                let diag = elab.emit_error(
+                                    span,
+                                    Some(2267),
+                                    format!(
+                                        "argument count mismatch in call to `{fn_name}`: expected {} variadic argument(s), found {}",
+                                        exp_elems.len(),
+                                        act_elems.len()
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            }
+                            let q_phase = if elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+                                || matches!(
+                                    elab.body.header.phase(),
+                                    Some(
+                                        body_ir::FunctionPhase::Comptime
+                                            | body_ir::FunctionPhase::NormalForm
+                                    )
+                                ) {
+                                QueryPhase::Comptime
+                            } else {
+                                QueryPhase::Runtime
+                            };
+                            let lex_caps = build_lexical_capability_env(exec, elab, q_phase);
+                            for (&act_ty, &exp_ty) in act_elems.iter().zip(exp_elems.iter()) {
+                                if act_ty == TermId::ANY_TYPE
+                                    || act_ty == TermId::NEVER
+                                    || crate::sigs::term_contains_any_marker(elab.pool(), act_ty, 0)
+                                {
+                                    continue;
+                                }
+                                match elab.pool().view(exp_ty) {
+                                    TermData::RefinedTrait {
+                                        base,
+                                        interface,
+                                        args: t_args,
+                                    } => {
+                                        if base != TermId::ANY_TYPE
+                                            && !crate::sigs::term_contains_any_marker(
+                                                elab.pool(),
+                                                base,
+                                                0,
+                                            )
+                                        {
+                                            unify_expected(
+                                                elab,
+                                                TypeRef::from_closed(act_ty),
+                                                TypeRef::from_closed(base),
+                                                span,
+                                            )?;
+                                        }
+                                        // Default unsuffixed numeric literals (`42`, `1.5`) to `i32`/`f64`
+                                        // in runtime phase before checking trait satisfaction.
+                                        let check_ty = match elab.pool().view(act_ty) {
+                                            TermData::Primitive(Primitive::Integer)
+                                                if q_phase == QueryPhase::Runtime =>
+                                            {
+                                                TermId::I32
+                                            }
+                                            TermData::Primitive(Primitive::Float)
+                                                if q_phase == QueryPhase::Runtime =>
+                                            {
+                                                TermId::F64
+                                            }
+                                            _ => act_ty,
+                                        };
+                                        if is_closed_concrete_term(elab.pool(), check_ty) {
+                                            let qctx = ImplQueryContext::new(
+                                                &elab.local_impl_overlay,
+                                                &elab.mounted_named_impls,
+                                            );
+                                            let mut world = FcuPtcWorld::new(elab.pt.fcu);
+                                            let mut ptc_adapter = FcuPtcAdapter::new(
+                                                &elab.ptc,
+                                                &mut world,
+                                                elab.tid(),
+                                            );
+                                            let mut budget = TyBudget::default();
+                                            let goal_args: SmallVec<[TermId; 4]> =
+                                                t_args.into_iter().collect();
+                                            let goal = fcu_tyres::TraitGoal::new(
+                                                TypeRef::from_closed(check_ty),
+                                                interface,
+                                                goal_args.clone(),
+                                                q_phase,
+                                            );
+                                            let mut sat = !matches!(
+                                                fcu_tyres::discharge_trait_goal(
+                                                    elab.pt,
+                                                    Some(exec),
+                                                    &qctx,
+                                                    &lex_caps,
+                                                    &goal,
+                                                    &mut ptc_adapter,
+                                                    &mut budget,
+                                                ),
+                                                fcu_tyres::CapabilityOutcome::Unsatisfied
+                                            );
+                                            if !sat && q_phase == QueryPhase::Comptime {
+                                                let mut world2 = FcuPtcWorld::new(elab.pt.fcu);
+                                                let mut ptc_adapter2 = FcuPtcAdapter::new(
+                                                    &elab.ptc,
+                                                    &mut world2,
+                                                    elab.tid(),
+                                                );
+                                                let mut budget2 = TyBudget::default();
+                                                let rt_goal = fcu_tyres::TraitGoal::new(
+                                                    TypeRef::from_closed(check_ty),
+                                                    interface,
+                                                    goal_args,
+                                                    QueryPhase::Runtime,
+                                                );
+                                                sat = !matches!(
+                                                    fcu_tyres::discharge_trait_goal(
+                                                        elab.pt,
+                                                        Some(exec),
+                                                        &qctx,
+                                                        &lex_caps,
+                                                        &rt_goal,
+                                                        &mut ptc_adapter2,
+                                                        &mut budget2,
+                                                    ),
+                                                    fcu_tyres::CapabilityOutcome::Unsatisfied
+                                                );
+                                            }
+                                            if !sat {
+                                                let subj_s = elab
+                                                    .format_type_ref(TypeRef::from_closed(act_ty));
+                                                let trait_s = elab
+                                                    .pt
+                                                    .fcu
+                                                    .decls
+                                                    .meta(interface)
+                                                    .map(|m| {
+                                                        elab.pool().sym_str(m.name).to_string()
+                                                    })
+                                                    .unwrap_or_else(|| {
+                                                        format!("trait#{}", interface.0)
+                                                    });
+                                                let diag = elab.emit_error(
+                                                    span,
+                                                    Some(2237),
+                                                    format!(
+                                                        "trait bound not satisfied: `{subj_s}` does not implement `{trait_s}`"
+                                                    ),
+                                                );
+                                                return Err(ElabError::Failed(diag));
+                                            }
+                                        }
+                                    }
+                                    _ if exp_ty != TermId::ANY_TYPE
+                                        && !crate::sigs::term_contains_any_marker(
+                                            elab.pool(),
+                                            exp_ty,
+                                            0,
+                                        )
+                                        && !matches!(
+                                            elab.pool().view(act_ty),
+                                            TermData::Primitive(
+                                                Primitive::Integer | Primitive::Float
+                                            )
+                                        ) =>
+                                    {
+                                        unify_expected(
+                                            elab,
+                                            TypeRef::from_closed(act_ty),
+                                            TypeRef::from_closed(exp_ty),
+                                            span,
+                                        )?;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
                 break;
             }
             let Some(&pt) = param_tys.get(arg_idx) else {
@@ -11061,7 +11310,177 @@ fn finish_decl_call_full(
             let (coerced_e, coerced_ty) =
                 coerce_to_expected_wrapper(elab, arg_e, arg_ty, Some(inst_pt_tr), range);
             pre_args[arg_idx] = (coerced_e, coerced_ty);
-            unify_expected(elab, coerced_ty, inst_pt_tr, span)?;
+            // If the callee parameter expects a `Tuple<...>` normal form or refined tuple
+            // (e.g. `write_fmt_tuple(..., values: defer Parse(format))` receiving `(i64,)` against
+            // `Tuple<refines { Itself :- Display } Any>`), verify arity & per-element refinements.
+            let expected_tuple_elems: Option<SmallVec<[TermId; 8]>> =
+                match elab.pool().view(inst_pt) {
+                    TermData::NormalForm { head, args, .. }
+                        if elab
+                            .pt
+                            .fcu
+                            .cold_meta
+                            .decl_path(head)
+                            .is_some_and(|p| p == "builtin.Tuple") =>
+                    {
+                        let mut elems = SmallVec::<[TermId; 8]>::new();
+                        if args.len() == 1 {
+                            if matches!(elab.pool().view(args[0]), TermData::ValUnit) {
+                                Some(elems)
+                            } else if collect_comptime_list_elements(
+                                elab.pool(),
+                                args[0],
+                                &mut elems,
+                                0,
+                            ) {
+                                Some(elems)
+                            } else {
+                                elems.push(args[0]);
+                                Some(elems)
+                            }
+                        } else {
+                            elems.extend(args.into_iter());
+                            Some(elems)
+                        }
+                    }
+                    _ => None,
+                };
+            let actual_tuple_elems: Option<SmallVec<[TermId; 8]>> =
+                if coerced_ty.core == TermId::VOID {
+                    Some(SmallVec::new())
+                } else {
+                    match elab.pool().view(coerced_ty.core) {
+                        TermData::Tuple(elems) => Some(elems.into_iter().collect()),
+                        _ => None,
+                    }
+                };
+            if let (Some(exp_elems), Some(act_elems)) = (expected_tuple_elems, actual_tuple_elems) {
+                if act_elems.len() != exp_elems.len() {
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2202),
+                        format!(
+                            "type mismatch: expected tuple of {} element(s), found {}",
+                            exp_elems.len(),
+                            act_elems.len()
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                let q_phase = if elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+                    || matches!(
+                        elab.body.header.phase(),
+                        Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+                    ) {
+                    QueryPhase::Comptime
+                } else {
+                    QueryPhase::Runtime
+                };
+                let lex_caps = build_lexical_capability_env(exec, elab, q_phase);
+                for (&act_ty, &exp_ty) in act_elems.iter().zip(exp_elems.iter()) {
+                    if act_ty == TermId::ANY_TYPE
+                        || act_ty == TermId::NEVER
+                        || crate::sigs::term_contains_any_marker(elab.pool(), act_ty, 0)
+                    {
+                        continue;
+                    }
+                    match elab.pool().view(exp_ty) {
+                        TermData::RefinedTrait {
+                            base,
+                            interface,
+                            args: t_args,
+                        } => {
+                            if base != TermId::ANY_TYPE
+                                && !crate::sigs::term_contains_any_marker(elab.pool(), base, 0)
+                            {
+                                unify_expected(
+                                    elab,
+                                    TypeRef::from_closed(act_ty),
+                                    TypeRef::from_closed(base),
+                                    span,
+                                )?;
+                            }
+                            let check_ty = match elab.pool().view(act_ty) {
+                                TermData::Primitive(Primitive::Integer)
+                                    if q_phase == QueryPhase::Runtime =>
+                                {
+                                    TermId::I32
+                                }
+                                TermData::Primitive(Primitive::Float)
+                                    if q_phase == QueryPhase::Runtime =>
+                                {
+                                    TermId::F64
+                                }
+                                _ => act_ty,
+                            };
+                            if is_closed_concrete_term(elab.pool(), check_ty) {
+                                let qctx = ImplQueryContext::new(
+                                    &elab.local_impl_overlay,
+                                    &elab.mounted_named_impls,
+                                );
+                                let mut world = FcuPtcWorld::new(elab.pt.fcu);
+                                let mut ptc_adapter =
+                                    FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
+                                let mut budget = TyBudget::default();
+                                let goal_args: SmallVec<[TermId; 4]> = t_args.into_iter().collect();
+                                let goal = fcu_tyres::TraitGoal::new(
+                                    TypeRef::from_closed(check_ty),
+                                    interface,
+                                    goal_args,
+                                    q_phase,
+                                );
+                                let sat = !matches!(
+                                    fcu_tyres::discharge_trait_goal(
+                                        elab.pt,
+                                        Some(exec),
+                                        &qctx,
+                                        &lex_caps,
+                                        &goal,
+                                        &mut ptc_adapter,
+                                        &mut budget,
+                                    ),
+                                    fcu_tyres::CapabilityOutcome::Unsatisfied
+                                );
+                                if !sat {
+                                    let subj_s = elab.format_type_ref(TypeRef::from_closed(act_ty));
+                                    let trait_s = elab
+                                        .pt
+                                        .fcu
+                                        .decls
+                                        .meta(interface)
+                                        .map(|m| elab.pool().sym_str(m.name).to_string())
+                                        .unwrap_or_else(|| format!("trait#{}", interface.0));
+                                    let diag = elab.emit_error(
+                                        span,
+                                        Some(2237),
+                                        format!(
+                                            "trait bound not satisfied: `{subj_s}` does not implement `{trait_s}`"
+                                        ),
+                                    );
+                                    return Err(ElabError::Failed(diag));
+                                }
+                            }
+                        }
+                        _ if exp_ty != TermId::ANY_TYPE
+                            && !crate::sigs::term_contains_any_marker(elab.pool(), exp_ty, 0)
+                            && !matches!(
+                                elab.pool().view(act_ty),
+                                TermData::Primitive(Primitive::Integer | Primitive::Float)
+                            ) =>
+                        {
+                            unify_expected(
+                                elab,
+                                TypeRef::from_closed(act_ty),
+                                TypeRef::from_closed(exp_ty),
+                                span,
+                            )?;
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                unify_expected(elab, coerced_ty, inst_pt_tr, span)?;
+            }
         }
     }
 
@@ -11357,6 +11776,125 @@ fn finish_decl_call_full(
             return Ok((code_e, code_ty));
         }
     }
+    // Specialize dependent/variadic `comptime fn` calls (such as `comptime_format(format, ...varargs)`)
+    // when concrete comptime arguments are available so heterogeneous `'tuple_indexed` loops and
+    // `value'type` trait dispatch execute on the exact concrete tuple shape.
+    if callee_is_comptime_fn && variadic_param_idx.is_some() {
+        let mut vm_args: SmallVec<[comptime_vm::VmVal; 8]> =
+            SmallVec::with_capacity(pre_args.len());
+        let mut all_const = true;
+        for &(arg_e, _) in &pre_args {
+            if let Some(t) = extract_const_term_for_stage(elab, arg_e) {
+                let is_concrete_val = !matches!(
+                    elab.pool().view(t),
+                    TermData::Rigid { .. } | TermData::Bound { .. } | TermData::Hole { .. }
+                ) && t != TermId::ANY_TYPE;
+                if is_concrete_val {
+                    vm_args.push(comptime_vm::VmVal::term(t));
+                } else {
+                    all_const = false;
+                    break;
+                }
+            } else {
+                all_const = false;
+                break;
+            }
+        }
+        if all_const
+            && let Some((_, callee_item)) = exec.load_decl_hir(elab.pt.fcu, decl)
+            && let crate::hir_repr::OwnedItemKind::Fn(csig, _)
+            | crate::hir_repr::OwnedItemKind::Case(csig, _) = &callee_item.kind
+        {
+            let mut spec_args: SmallVec<[TermId; 8]> = frozen_core_inputs.clone();
+            let mut cursor_ok = true;
+            for (p_idx, bp) in csig.params.iter().enumerate() {
+                let is_ct = bp.ty.is_comptime();
+                let is_var = matches!(bp.ty.kind, crate::hir_repr::OwnedTyParamKind::Variadic(..));
+                if is_ct {
+                    if let Some(t) = pre_args
+                        .get(p_idx)
+                        .and_then(|&(e, _)| extract_const_term_for_stage(elab, e))
+                    {
+                        spec_args.push(t);
+                    } else {
+                        cursor_ok = false;
+                        break;
+                    }
+                } else if is_var
+                    || param_tys.get(p_idx).is_some_and(|&pt| {
+                        crate::sigs::term_contains_any_marker(elab.pool(), pt, 0)
+                            || matches!(elab.pool().view(pt), TermData::ComptimeCall { .. })
+                    })
+                {
+                    if let Some(&(_, pty)) = pre_args.get(p_idx) {
+                        spec_args.push(pty.core);
+                    } else {
+                        cursor_ok = false;
+                        break;
+                    }
+                }
+            }
+            if cursor_ok
+                && let Ok(Some(spec_body)) =
+                    exec.elaborate_specialized_fn_body(elab.pt, decl, &spec_args, false)
+            {
+                let mut staged =
+                    comptime_vm::StagedSynthDefs::new(elab.unit, elab.pkg, elab.file, elab.module);
+                let mut vm_diags = Vec::new();
+                let vm_res = {
+                    let mut host = comptime_vm::FcuComptimeHost::with_services(
+                        elab.pt,
+                        exec,
+                        &exec.comptime_services,
+                    );
+                    let mut vm = comptime_vm::ComptimeVm::new(
+                        &mut host,
+                        elab.unit,
+                        comptime_vm::VmBudget::default(),
+                        &mut staged,
+                        &mut vm_diags,
+                    );
+                    vm.eval_body(&spec_body, &vm_args)
+                };
+                match vm_res {
+                    Ok(val_term) => {
+                        let commit = staged.commit_to_fcu(elab.pt.fcu, elab.tid());
+                        let committed_term = if commit.staged_to_committed.is_empty() {
+                            val_term
+                        } else {
+                            crate::executor::remap_staged_decls_in_term(
+                                elab.pool(),
+                                elab.tid(),
+                                val_term,
+                                &commit.staged_to_committed,
+                            )
+                        };
+                        let e = elab.body.emit_comptime_value(
+                            TypeRef::from_closed(committed_term),
+                            final_ret,
+                            range,
+                        );
+                        return Ok((e, final_ret));
+                    }
+                    Err(vm_err) => {
+                        if !elab.undo.in_speculative_probe() && !elab.in_symbolic_inline_fallback {
+                            let fn_name = meta
+                                .map(|m| elab.pool().sym_str(m.name).to_string())
+                                .unwrap_or_else(|| format!("decl#{}", decl.0));
+                            let msg = crate::type_display::format_vm_error(elab.pt.fcu, &vm_err);
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2503),
+                                format!("comptime call to `{fn_name}` failed: {msg}"),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if !in_comptime_ctx && callee_is_comptime_fn {
         let mut vm_args: SmallVec<[comptime_vm::VmVal; 8]> =
             SmallVec::with_capacity(pre_args.len());
@@ -11418,7 +11956,23 @@ fn finish_decl_call_full(
                     );
                     return Ok((e, final_ret));
                 }
-                Err(_) => {}
+                Err(vm_err) => {
+                    if !elab.undo.in_speculative_probe()
+                        && !elab.in_symbolic_inline_fallback
+                        && !elab.in_const_eval_probe
+                    {
+                        let fn_name = meta
+                            .map(|m| elab.pool().sym_str(m.name).to_string())
+                            .unwrap_or_else(|| format!("decl#{}", decl.0));
+                        let msg = crate::type_display::format_vm_error(elab.pt.fcu, &vm_err);
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2503),
+                            format!("comptime call to `{fn_name}` failed: {msg}"),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                }
             }
         }
     }
@@ -14992,6 +15546,7 @@ fn elaborate_inline_for_impl(
                 let bind_e = if let OwnedPatternKind::Tuple(sub_pats) = &file.pat(pat_id).kind {
                     if sub_pats.len() == 2 {
                         let p0 = file.pat(sub_pats[0]);
+                        let mut idx_init: Option<ExprId> = None;
                         if let OwnedPatternKind::Binding { name, .. } = &p0.kind {
                             let sym = elab.intern_sym(name);
                             let idx_loc = elab.alloc_local(
@@ -15004,17 +15559,28 @@ fn elaborate_inline_for_impl(
                                 .pool()
                                 .intern_term(elab.tid(), &TermKey::ValIntI32(idx as i32));
                             elab.locals.extra_mut(idx_loc).comptime_const_val = Some(ct_idx);
+                            let ct_val_e = elab.body.emit_comptime_value(
+                                TypeRef::from_closed(ct_idx),
+                                TypeRef::from_closed(TermId::INTEGER),
+                                range,
+                            );
+                            idx_init = Some(elab.body.emit_let(idx_loc, ct_val_e, void_ty, range));
                         }
                         let el_pat =
                             elaborate_pattern(exec, elab, file, sub_pats[1], elem_ty, false)?;
-                        elab.body.emit_let_pattern(
+                        let elem_bind = elab.body.emit_let_pattern(
                             el_pat.pat_id,
                             elem_e,
                             ExprId::NONE,
                             ExprId::NONE,
                             void_ty,
                             range,
-                        )
+                        );
+                        if let Some(ii) = idx_init {
+                            elab.body.emit_block(&[ii], elem_bind, void_ty, range)
+                        } else {
+                            elem_bind
+                        }
                     } else {
                         let idx_e = elab.body.emit_lit_u64(
                             idx as u64,
@@ -16003,6 +16569,45 @@ pub(crate) fn unify_expected(
         elab.pool().view(found.core),
         elab.pool().view(expected.core),
     ) {
+        (_, TermData::RefinedTrait { base, .. }) => {
+            if base == TermId::ANY_TYPE {
+                return Ok(());
+            }
+            return unify_expected(elab, found, TypeRef::from_closed(base), span);
+        }
+        (found_v, TermData::NormalForm { head, args, .. })
+            if elab
+                .pt
+                .fcu
+                .cold_meta
+                .decl_path(head)
+                .is_some_and(|p| p == "builtin.Tuple")
+                && (found.core == TermId::VOID || matches!(found_v, TermData::Tuple(_))) =>
+        {
+            let act_elems: SmallVec<[TermId; 8]> = if found.core == TermId::VOID {
+                SmallVec::new()
+            } else if let TermData::Tuple(es) = found_v {
+                es.into_iter().collect()
+            } else {
+                SmallVec::new()
+            };
+            let mut exp_elems = SmallVec::<[TermId; 8]>::new();
+            if args.len() == 1 {
+                if !matches!(elab.pool().view(args[0]), TermData::ValUnit)
+                    && !collect_comptime_list_elements(elab.pool(), args[0], &mut exp_elems, 0)
+                {
+                    exp_elems.push(args[0]);
+                }
+            } else {
+                exp_elems.extend(args.into_iter());
+            }
+            if act_elems.len() == exp_elems.len() {
+                for (&a, &e) in act_elems.iter().zip(exp_elems.iter()) {
+                    unify_expected(elab, TypeRef::from_closed(a), TypeRef::from_closed(e), span)?;
+                }
+                return Ok(());
+            }
+        }
         (TermData::Pointer(a), TermData::Pointer(b))
         | (TermData::Optional(a), TermData::Optional(b))
             if a == TermId::ANY_TYPE || b == TermId::ANY_TYPE =>

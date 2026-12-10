@@ -479,6 +479,23 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
                 }
                 Ok(d.finish())
             }
+            TermData::RefinedTrait {
+                base,
+                interface,
+                args,
+            } => {
+                let mut d = CanonicalDigest::new(b"refined-trait");
+                d.u32(target_bits);
+                let bd = self.arg_digest(base, depth + 1)?;
+                d.digest32(&bd);
+                self.hash_decl_identity(interface, &mut d)?;
+                d.usize(args.len());
+                for &arg in &args {
+                    let ad = self.arg_digest(arg, depth + 1)?;
+                    d.digest32(&ad);
+                }
+                Ok(d.finish())
+            }
             TermData::NormalForm {
                 head,
                 sort: Sort::Type,

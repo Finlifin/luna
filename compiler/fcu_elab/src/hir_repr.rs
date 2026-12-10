@@ -846,6 +846,10 @@ pub enum OwnedExprKind {
     MultiDeref(OwnedExprId),
     HandlerApplication(OwnedExprId, OwnedExprId),
     Await(OwnedExprId),
+    RefinedType {
+        requirement: OwnedExprId,
+        base: OwnedExprId,
+    },
     Invalid,
 }
 
@@ -1833,10 +1837,10 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 OwnedExprKind::HandlerApplication(self.lower_expr(e), self.lower_expr(h))
             }
             hir::ExprKind::Await(e) => OwnedExprKind::Await(self.lower_expr(e)),
-            hir::ExprKind::RefinedType { base, .. } => {
-                let bid = self.lower_expr(base);
-                self.out.exprs[bid.0 as usize].kind.clone()
-            }
+            hir::ExprKind::RefinedType { requirement, base } => OwnedExprKind::RefinedType {
+                requirement: self.lower_expr(requirement),
+                base: self.lower_expr(base),
+            },
             hir::ExprKind::RefinementSubject => OwnedExprKind::TySelf,
             _ => OwnedExprKind::Invalid,
         };
@@ -4577,6 +4581,11 @@ fn enc_expr(e: &mut Enc, ex: &OwnedExpr) {
             e.u8(95);
             e.u32(x.0);
         }
+        OwnedExprKind::RefinedType { requirement, base } => {
+            e.u8(98);
+            e.u32(requirement.0);
+            e.u32(base.0);
+        }
         OwnedExprKind::Invalid => e.u8(81),
     }
 }
@@ -4863,6 +4872,10 @@ fn dec_expr(d: &mut Dec<'_>) -> Result<OwnedExpr, String> {
             }
             OwnedExprKind::TyClosureEnvironment(bindings)
         }
+        98 => OwnedExprKind::RefinedType {
+            requirement: OwnedExprId(d.u32()?),
+            base: OwnedExprId(d.u32()?),
+        },
         _ => return Err(format!("invalid expr tag {tag}")),
     };
     Ok(OwnedExpr {

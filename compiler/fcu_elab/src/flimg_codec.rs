@@ -44,7 +44,7 @@ use smallvec::SmallVec;
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
 /// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v21: always embed demand-paged FHF1 HIR files for warm check/build comptime calls).
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4964; // "FCU_FLId"
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4965; // "FCU_FLIe"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM3`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
@@ -181,6 +181,8 @@ const TTAG_VAL_LIST_CONCAT: u8 = 47;
 const TTAG_VAL_RECORD: u8 = 48;
 
 const TTAG_CLOSURE_CTX_VAL: u8 = 49;
+
+const TTAG_REFINED_TRAIT: u8 = 50;
 
 struct TermFlimgEncoder<'a> {
     fcu: &'a Fcu,
@@ -330,6 +332,24 @@ impl<'a> TermFlimgEncoder<'a> {
                     self.builder.term_extra.push(encoded_args.len() as u32);
                     self.builder.term_extra.extend_from_slice(&encoded_args);
                     self.push_node(TTAG_TRAIT_OBJ, off)
+                }
+                TermData::RefinedTrait {
+                    base,
+                    interface,
+                    args,
+                } => {
+                    let disk_base = self.encode_term(base, depth + 1);
+                    let disk_decl = self.encode_decl_ref(interface);
+                    let encoded_args: Vec<u32> = args
+                        .iter()
+                        .map(|&a| self.encode_term(a, depth + 1))
+                        .collect();
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(disk_base);
+                    self.builder.term_extra.push(disk_decl);
+                    self.builder.term_extra.push(encoded_args.len() as u32);
+                    self.builder.term_extra.extend_from_slice(&encoded_args);
+                    self.push_node(TTAG_REFINED_TRAIT, off)
                 }
                 TermData::NormalForm { head, sort, args } => {
                     let disk_decl = self.encode_decl_ref(head);
@@ -822,6 +842,35 @@ fn decode_flimg_term_table(
                     pool.intern_term(
                         ThreadId::MAIN,
                         &TermKey::TraitObject {
+                            interface,
+                            args: &args,
+                        },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_REFINED_TRAIT => {
+                let off = d as usize;
+                if off + 3 <= extra.len() {
+                    let base = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let interface = flimg.resolve_disk_decl(extra[off + 1]);
+                    let len = extra[off + 2] as usize;
+                    let mut args = Vec::with_capacity(len);
+                    for j in 0..len {
+                        let a = extra
+                            .get(off + 3 + j)
+                            .and_then(|&idx| decoded.get(idx as usize).copied())
+                            .unwrap_or(TermId::ANY_TYPE);
+                        args.push(a);
+                    }
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::RefinedTrait {
+                            base,
                             interface,
                             args: &args,
                         },

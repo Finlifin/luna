@@ -403,13 +403,19 @@ pub fn elaborate_open_instance(
     // Allocate explicit function parameters first (matching BodyIr convention `[0..param_count)`).
     if !body_id.is_none() {
         let owned_body = file.body(body_id);
+        let mut dep_param_rigids: SmallVec<[TermId; 8]> =
+            SmallVec::with_capacity(owned_body.params.len());
+        let mut has_dep_rigid = false;
         for (i, bp) in owned_body.params.iter().enumerate() {
             let pty = sig_params.get(i).copied().unwrap_or(TermId::ANY_TYPE);
-            let pty_subst = if decl_inputs.is_empty() {
+            let mut pty_subst = if decl_inputs.is_empty() {
                 pty
             } else {
                 subst_term(elab.pool(), elab.tid(), pty, 1, &decl_inputs)
             };
+            if has_dep_rigid {
+                pty_subst = subst_term(elab.pool(), elab.tid(), pty_subst, 0, &dep_param_rigids);
+            }
             let pty_subst = crate::sigs::normalize_deferred_error_result(exec, elab.pt, pty_subst);
             let name_sym = elab.intern_sym(&bp.name);
             let is_ct_param = fn_sig.params.get(i).is_some_and(|fp| fp.ty.is_comptime());
@@ -423,11 +429,10 @@ pub fn elaborate_open_instance(
                 if let Some(slot) = elab.locals.get_mut(loc) {
                     slot.flags |= crate::locals::LocalSlotFlags::COMPTIME;
                 }
-                let dep_bound = elab.pool().intern_term(
+                let dep_rigid = elab.pool().intern_term(
                     elab.tid(),
-                    &TermKey::Bound {
-                        depth: 0,
-                        index: i as u32,
+                    &TermKey::Rigid {
+                        decl: DeclId(key.owner.0.wrapping_mul(1024).wrapping_add(512 + loc.0)),
                         sort: if pty_subst == TermId::TYPE {
                             semantic_pool::Sort::Type
                         } else {
@@ -435,7 +440,19 @@ pub fn elaborate_open_instance(
                         },
                     },
                 );
-                elab.locals.extra_mut(loc).dep_rigid = Some(dep_bound);
+                elab.locals.extra_mut(loc).dep_rigid = Some(dep_rigid);
+                dep_param_rigids.push(dep_rigid);
+                has_dep_rigid = true;
+            } else {
+                let keep_bound = elab.pool().intern_term(
+                    elab.tid(),
+                    &TermKey::Bound {
+                        depth: 0,
+                        index: i as u32,
+                        sort: semantic_pool::Sort::Runtime,
+                    },
+                );
+                dep_param_rigids.push(keep_bound);
             }
         }
     }

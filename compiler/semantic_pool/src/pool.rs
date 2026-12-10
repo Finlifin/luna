@@ -667,6 +667,7 @@ impl SemanticPool {
             | RawTag::NOMINAL
             | RawTag::TRAIT_OBJ_NULLARY
             | RawTag::TRAIT_OBJ
+            | RawTag::REFINED_TRAIT
             | RawTag::NORMAL_FORM_TYPE
             | RawTag::FUNCTION
             | RawTag::ERROR_RESULT
@@ -856,6 +857,15 @@ impl SemanticPool {
                 TermData::TraitObject {
                     interface: rd(w[0]),
                     args: w[2..].iter().map(|&x| rt(x)).collect(),
+                }
+            }
+            RawTag::REFINED_TRAIT => {
+                let len = self.read_term_extra_word(id, data, 2);
+                let w = self.read_term_extra_exact(id, data, 3 + len);
+                TermData::RefinedTrait {
+                    base: rt(w[0]),
+                    interface: rd(w[1]),
+                    args: w[3..].iter().map(|&x| rt(x)).collect(),
                 }
             }
             RawTag::NORMAL_FORM_TYPE | RawTag::NORMAL_FORM_VALUE | RawTag::NORMAL_FORM_RUNTIME => {
@@ -1555,6 +1565,24 @@ impl SemanticPool {
                     h.write_u64(self.stable_hash(a));
                 }
                 (RawTag::TRAIT_OBJ, 0)
+            }
+            TermKey::RefinedTrait {
+                base,
+                interface,
+                args,
+            } => {
+                h.write_u8(RawTag::REFINED_TRAIT.0);
+                h.write_u64(self.stable_hash(base));
+                h.write_u32(interface.0);
+                h.write_u32(args.len() as u32);
+                extra.push(base.0);
+                extra.push(interface.0);
+                extra.push(args.len() as u32);
+                for &a in args {
+                    extra.push(a.0);
+                    h.write_u64(self.stable_hash(a));
+                }
+                (RawTag::REFINED_TRAIT, 0)
             }
             TermKey::NormalForm { head, sort, args } => {
                 let tag = match sort {
@@ -2357,6 +2385,19 @@ impl SemanticPool {
                 extra,
                 h,
             ),
+            TermData::RefinedTrait {
+                base,
+                interface,
+                args,
+            } => self.encode_term_key(
+                &TermKey::RefinedTrait {
+                    base: *base,
+                    interface: *interface,
+                    args,
+                },
+                extra,
+                h,
+            ),
             TermData::NormalForm { head, sort, args } => self.encode_term_key(
                 &TermKey::NormalForm {
                     head: *head,
@@ -2731,6 +2772,18 @@ impl SemanticPool {
             TermData::TraitObject { interface, args } => self.intern_term(
                 tid,
                 &TermKey::TraitObject {
+                    interface: *interface,
+                    args,
+                },
+            ),
+            TermData::RefinedTrait {
+                base,
+                interface,
+                args,
+            } => self.intern_term(
+                tid,
+                &TermKey::RefinedTrait {
+                    base: *base,
                     interface: *interface,
                     args,
                 },

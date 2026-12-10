@@ -795,6 +795,12 @@ impl<'a> VerifyCtx<'a> {
                     self.check_term(location, a, binder_depth);
                 }
             }
+            TermData::RefinedTrait { base, args, .. } => {
+                self.check_term(location, base, binder_depth);
+                for a in args {
+                    self.check_term(location, a, binder_depth);
+                }
+            }
             TermData::Function { params, result } => {
                 for p in params {
                     self.check_term(location, p.ty, binder_depth + 1);

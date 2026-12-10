@@ -396,6 +396,11 @@ pub enum TermKey<'a> {
         interface: DeclId,
         args: &'a [TermId],
     },
+    RefinedTrait {
+        base: TermId,
+        interface: DeclId,
+        args: &'a [TermId],
+    },
     NormalForm {
         head: DeclId,
         sort: Sort,
@@ -592,6 +597,11 @@ pub enum TermData {
     TraitObject {
         interface: DeclId,
         args: SmallVec<[TermId; 4]>,
+    },
+    RefinedTrait {
+        base: TermId,
+        interface: DeclId,
+        args: SmallVec<[TermId; 2]>,
     },
     NormalForm {
         head: DeclId,

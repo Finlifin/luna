@@ -1335,6 +1335,37 @@ pub fn eval_type_expr(
                 Ok(TermId::ANY_TYPE)
             }
         }
+        OwnedExprKind::RefinedType { requirement, base } => {
+            let base_ty = eval_type_expr(exec, pt, file, *base, scope)?;
+            // Unwrap `{ Itself :- Trait }` block/paren wrapper around the refinement proposition.
+            let mut req_id = *requirement;
+            for _ in 0..4 {
+                match &file.expr(req_id).kind {
+                    OwnedExprKind::Block(blk) if blk.stmts.is_empty() => {
+                        if let Some(tail) = blk.expr {
+                            req_id = tail;
+                        } else {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if let OwnedExprKind::TraitBound(_, trait_expr) = &file.expr(req_id).kind
+                && let Some((iface, args)) =
+                    eval_trait_application(exec, pt, file, *trait_expr, scope)?
+            {
+                return Ok(pool.intern_term(
+                    tid,
+                    &TermKey::RefinedTrait {
+                        base: base_ty,
+                        interface: iface,
+                        args: &args,
+                    },
+                ));
+            }
+            Ok(base_ty)
+        }
         OwnedExprKind::ErrorQualifiedType(err_expr, res_expr) => {
             let res_ty = eval_type_expr(exec, pt, file, *res_expr, scope)?;
             let mut errors: SmallVec<[TermId; 4]> = SmallVec::new();

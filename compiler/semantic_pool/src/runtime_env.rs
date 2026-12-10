@@ -587,6 +587,33 @@ pub(crate) fn map_children(
                 )
             }
         }
+        TermData::RefinedTrait {
+            base,
+            interface,
+            mut args,
+        } => {
+            let nb = f(base, 0);
+            let mut changed = nb != base;
+            for a in &mut args {
+                let na = f(*a, 0);
+                if na != *a {
+                    *a = na;
+                    changed = true;
+                }
+            }
+            if !changed {
+                orig
+            } else {
+                pool.intern_term(
+                    tid,
+                    &TermKey::RefinedTrait {
+                        base: nb,
+                        interface,
+                        args: &args,
+                    },
+                )
+            }
+        }
         TermData::NormalForm {
             head,
             sort,

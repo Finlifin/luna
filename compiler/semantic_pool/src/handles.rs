@@ -880,8 +880,10 @@ impl RawTag {
 
     pub const VAL_STORE_HANDLE: Self = Self(71);
 
+    pub const REFINED_TRAIT: Self = Self(72);
+
     /// Highest currently assigned tag value.
-    pub const MAX_KNOWN: u8 = 71;
+    pub const MAX_KNOWN: u8 = 72;
 
     #[inline(always)]
     pub const fn is_known(self) -> bool {

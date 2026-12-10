@@ -158,6 +158,9 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     /// whose condition/range is still parametric) where mutating a CMTT `code_handle` must not
     /// escape to enclosing scopes.
     pub in_symbolic_inline_fallback: bool,
+    /// Shared binding map active while elaborating an `OwnedPatternKind::Or` pattern so all
+    /// alternatives write identically-named bindings into the same `LocalIdx`.
+    pub or_pat_bindings: Option<std::collections::BTreeMap<fcu::SymId, LocalIdx>>,
 
     // ── Active function return expectation, clause parameter scope, modal flags, warnings ───
     pub expected_return_ty: Option<TypeRef>,
@@ -240,6 +243,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             in_const_eval_probe: false,
             in_runtime_const_probe: false,
             in_symbolic_inline_fallback: false,
+            or_pat_bindings: None,
             expected_return_ty: None,
             handled_effect_ops: Vec::new(),
             clause_scope: Vec::new(),
@@ -324,6 +328,16 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
         let local_idx = self.locals.push_slot(slot);
         debug_assert_eq!(body_idx, local_idx);
         local_idx
+    }
+
+    /// Alias an additional HIR local id (e.g. from a subsequent `or`-pattern alternative)
+    /// to an already-allocated `LocalIdx` so all `or` branches write to the same slot.
+    pub fn alias_hir_local(&mut self, hir_local: u32, existing: LocalIdx) {
+        if hir_local != crate::locals::NO_HIR_LOCAL {
+            let prev = self.locals.lookup_hir(hir_local);
+            self.undo.push_op(UndoOp::SetHirLocal { hir_local, prev });
+            self.locals.hir_to_local.insert(hir_local, existing);
+        }
     }
 
     /// Allocate an explicit function parameter synchronized across `LocalTable` and `BodyIrBuilder`.

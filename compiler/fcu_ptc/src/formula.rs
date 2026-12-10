@@ -803,6 +803,10 @@ pub fn term_has_bound_or_hole(pool: &SemanticPool, root: TermId) -> bool {
             | TermData::ClosureContextValue(args)
             | TermData::ValFunction { args, .. }
             | TermData::ValClosureSnapshot { args, .. } => stack.extend(args),
+            TermData::RefinedTrait { base, args, .. } => {
+                stack.push(base);
+                stack.extend(args);
+            }
             TermData::Function { params, result } => {
                 stack.push(result);
                 for p in params {

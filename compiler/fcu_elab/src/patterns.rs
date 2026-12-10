@@ -74,11 +74,24 @@ pub fn elaborate_pattern(
                 scrutinee_ty
             };
             let sym = elab.intern_sym(name);
-            let mut flags = LocalSlotFlags::empty();
-            if !mutable {
-                flags |= LocalSlotFlags::IMMUTABLE;
-            }
-            let local = elab.alloc_local(bind_ty, flags, pat.local_id, OptSymId::some(sym));
+            let local = if let Some(existing) = elab
+                .or_pat_bindings
+                .as_ref()
+                .and_then(|m| m.get(&sym).copied())
+            {
+                elab.alias_hir_local(pat.local_id, existing);
+                existing
+            } else {
+                let mut flags = LocalSlotFlags::empty();
+                if !mutable {
+                    flags |= LocalSlotFlags::IMMUTABLE;
+                }
+                let loc = elab.alloc_local(bind_ty, flags, pat.local_id, OptSymId::some(sym));
+                if let Some(map) = elab.or_pat_bindings.as_mut() {
+                    map.insert(sym, loc);
+                }
+                loc
+            };
             let body_pat = elab.body.pat_binding(local, inner.pat_id, span);
             Ok(ElabPattern {
                 pat_id: body_pat,
@@ -764,12 +777,30 @@ pub fn elaborate_pattern(
             elaborate_pattern(exec, elab, file, *p2, next_ty, mutable)
         }
         OwnedPatternKind::Or(alts) => {
+            let is_outer_or = elab.or_pat_bindings.is_none();
+            if is_outer_or {
+                elab.or_pat_bindings = Some(BTreeMap::new());
+            }
             let mut body_alts = SmallVec::<[PatId; 4]>::with_capacity(alts.len());
             let mut pa_alts = Vec::with_capacity(alts.len());
+            let mut err_out = None;
             for &ap in alts {
-                let el = elaborate_pattern(exec, elab, file, ap, scrutinee_ty, mutable)?;
-                body_alts.push(el.pat_id);
-                pa_alts.push(el.pa_pat);
+                match elaborate_pattern(exec, elab, file, ap, scrutinee_ty, mutable) {
+                    Ok(el) => {
+                        body_alts.push(el.pat_id);
+                        pa_alts.push(el.pa_pat);
+                    }
+                    Err(e) => {
+                        err_out = Some(e);
+                        break;
+                    }
+                }
+            }
+            if is_outer_or {
+                elab.or_pat_bindings = None;
+            }
+            if let Some(e) = err_out {
+                return Err(e);
             }
             Ok(ElabPattern {
                 pat_id: elab.body.pat_or(&body_alts, span),

@@ -2768,6 +2768,7 @@ fn term_contains_any_type(pool: &semantic_pool::SemanticPool, term: TermId, dept
         TermData::ValListConcat { parts, .. } => parts
             .into_iter()
             .any(|a| term_contains_any_type(pool, a, depth + 1)),
+        TermData::RefinedTrait { base, .. } => term_contains_any_type(pool, base, depth + 1),
         _ => false,
     }
 }
