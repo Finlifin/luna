@@ -3224,18 +3224,61 @@ fn collect_effect_row_ops(
     scope: &TypeEvalScope,
     out: &mut SmallVec<[EffectOp; 4]>,
 ) -> ElabResult<()> {
+    let push_decl_with_args = |pt: &PerThread<'_>,
+                               op_decl: DeclId,
+                               args: SmallVec<[TermId; 2]>,
+                               out: &mut SmallVec<[EffectOp; 4]>| {
+        // An `effect enum` (`DeclKind::Effect`) in an effect row authorizes all of its
+        // member operations (`DeclKind::EffectOp` with `parent == Some(op_decl)`).
+        if pt
+            .fcu
+            .decls
+            .meta(op_decl)
+            .is_some_and(|m| m.kind == DeclKind::Effect)
+        {
+            let mut found_child = false;
+            for idx in 0..pt.fcu.decls.decl_count() {
+                let cd = DeclId(idx);
+                if pt.fcu.decls.meta(cd).is_some_and(|m| {
+                    m.parent.get() == Some(op_decl) && m.kind == DeclKind::EffectOp
+                }) {
+                    out.push(EffectOp {
+                        decl: cd,
+                        args: args.clone(),
+                    });
+                    found_child = true;
+                }
+            }
+            if found_child {
+                return;
+            }
+        }
+        out.push(EffectOp {
+            decl: op_decl,
+            args,
+        });
+    };
+
     match &file.expr(expr_id).kind {
         OwnedExprKind::List(items) | OwnedExprKind::Tuple(items) => {
             for &it in items {
                 collect_effect_row_ops(exec, pt, file, it, scope, out)?;
             }
         }
+        OwnedExprKind::NFApplication(head, nf_args) => {
+            if let Some(op_decl) = resolve_expr_to_decl(pt, file, *head) {
+                let mut args: SmallVec<[TermId; 2]> = SmallVec::new();
+                for a in nf_args {
+                    if let OwnedArg::Positional(ae) | OwnedArg::Named(_, ae) = a {
+                        args.push(eval_type_expr(exec, pt, file, *ae, scope)?);
+                    }
+                }
+                push_decl_with_args(pt, op_decl, args, out);
+            }
+        }
         _ => {
             if let Some(op_decl) = resolve_expr_to_decl(pt, file, expr_id) {
-                out.push(EffectOp {
-                    decl: op_decl,
-                    args: SmallVec::new(),
-                });
+                push_decl_with_args(pt, op_decl, SmallVec::new(), out);
             }
         }
     }

@@ -5093,6 +5093,34 @@ fn resolve_effect_pat_op(
                         }
                         (decl, targs)
                     }
+                    OwnedExprKind::Projection(base_e, name) => {
+                        let sym = elab.intern_sym(name);
+                        let mut found = None;
+                        if let Some(parent_decl) = resolve_expr_to_decl(elab.pt, file, *base_e)
+                            && elab
+                                .pt
+                                .fcu
+                                .decls
+                                .meta(parent_decl)
+                                .is_some_and(|m| m.kind == DeclKind::Effect)
+                        {
+                            for idx in 0..elab.pt.fcu.decls.decl_count() {
+                                let cd = DeclId(idx);
+                                if elab.pt.fcu.decls.meta(cd).is_some_and(|m| {
+                                    m.parent.get() == Some(parent_decl)
+                                        && m.name == sym
+                                        && m.kind == DeclKind::EffectOp
+                                }) {
+                                    found = Some(cd);
+                                    break;
+                                }
+                            }
+                        }
+                        if found.is_none() {
+                            found = resolve_expr_to_decl(elab.pt, file, *expr_id);
+                        }
+                        (found, SmallVec::new())
+                    }
                     _ => (
                         resolve_expr_to_decl(elab.pt, file, *expr_id),
                         SmallVec::new(),
@@ -5114,13 +5142,71 @@ fn resolve_effect_pat_op(
                 }
                 (decl, targs)
             }
-            OwnedPatternKind::Binding { name, .. } | OwnedPatternKind::Projection(_, name) => {
+            OwnedPatternKind::Binding { name, .. } => {
                 let s = elab.intern_sym(name);
                 let mut found = None;
                 for (d, _) in comp_effects {
                     if elab.pt.fcu.decls.meta(*d).is_some_and(|m| m.name == s) {
                         found = Some(*d);
                         break;
+                    }
+                }
+                if found.is_none() {
+                    if let Some(d) =
+                        lookup_module_or_prelude_export(elab.pt, elab.module, elab.pkg, s)
+                    {
+                        if elab.pt.fcu.decls.meta(d).is_some_and(|m| {
+                            matches!(m.kind, DeclKind::Effect | DeclKind::EffectOp)
+                        }) {
+                            found = Some(d);
+                        }
+                    }
+                }
+                (found, SmallVec::new())
+            }
+            OwnedPatternKind::Projection(base_pat, name) => {
+                let s = elab.intern_sym(name);
+                let mut found = None;
+                // Resolve `EffectGroup.op` directly via parent `DeclKind::Effect` declaration so
+                // nested handlers also see `EffectGroup.op` during pre-scan (when `comp_effects` is empty).
+                let parent_decl = match &file.pat(*base_pat).kind {
+                    OwnedPatternKind::Const(e) | OwnedPatternKind::Comptime(e) => {
+                        resolve_expr_to_decl(elab.pt, file, *e)
+                    }
+                    OwnedPatternKind::Binding {
+                        name: base_name, ..
+                    } => {
+                        let bsym = elab.intern_sym(base_name);
+                        lookup_module_or_prelude_export(elab.pt, elab.module, elab.pkg, bsym)
+                    }
+                    _ => None,
+                };
+                if let Some(pdecl) = parent_decl
+                    && elab
+                        .pt
+                        .fcu
+                        .decls
+                        .meta(pdecl)
+                        .is_some_and(|m| m.kind == DeclKind::Effect)
+                {
+                    for idx in 0..elab.pt.fcu.decls.decl_count() {
+                        let cd = DeclId(idx);
+                        if elab.pt.fcu.decls.meta(cd).is_some_and(|m| {
+                            m.parent.get() == Some(pdecl)
+                                && m.name == s
+                                && m.kind == DeclKind::EffectOp
+                        }) {
+                            found = Some(cd);
+                            break;
+                        }
+                    }
+                }
+                if found.is_none() {
+                    for (d, _) in comp_effects {
+                        if elab.pt.fcu.decls.meta(*d).is_some_and(|m| m.name == s) {
+                            found = Some(*d);
+                            break;
+                        }
                     }
                 }
                 if found.is_none() {
@@ -5275,7 +5361,44 @@ fn check_effect_decls_allowed(
         return Ok(());
     }
     for &req in req_decls {
-        if !allowed_decls.contains(&req) {
+        let mut is_allowed = allowed_decls.contains(&req);
+        if !is_allowed
+            && let Some(parent_eff) = elab.pt.fcu.decls.meta(req).and_then(|m| m.parent.get())
+            && allowed_decls.contains(&parent_eff)
+        {
+            is_allowed = true;
+        }
+        if !is_allowed
+            && elab
+                .pt
+                .fcu
+                .decls
+                .meta(req)
+                .is_some_and(|m| m.kind == DeclKind::Effect)
+        {
+            let mut has_children = false;
+            let mut all_children_allowed = true;
+            for idx in 0..elab.pt.fcu.decls.decl_count() {
+                let cd = DeclId(idx);
+                if elab
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(cd)
+                    .is_some_and(|m| m.parent.get() == Some(req) && m.kind == DeclKind::EffectOp)
+                {
+                    has_children = true;
+                    if !allowed_decls.contains(&cd) {
+                        all_children_allowed = false;
+                        break;
+                    }
+                }
+            }
+            if has_children && all_children_allowed {
+                is_allowed = true;
+            }
+        }
+        if !is_allowed {
             let eff_name = elab
                 .pt
                 .fcu
@@ -5449,15 +5572,14 @@ fn elaborate_effect_handle_expr(
             Some(d) => d,
             None => continue,
         };
-        let comp_args: SmallVec<[TermId; 4]> = comp_effects
-            .iter()
-            .find(|(d, _)| *d == op_decl)
-            .map(|(_, args)| args.clone())
-            .unwrap_or_default();
-        let op_args: SmallVec<[TermId; 4]> = if !comp_args.is_empty() {
-            comp_args
-        } else {
+        let op_args: SmallVec<[TermId; 4]> = if !pat_targs.is_empty() {
             pat_targs
+        } else {
+            comp_effects
+                .iter()
+                .find(|(d, _)| *d == op_decl)
+                .map(|(_, args)| args.clone())
+                .unwrap_or_default()
         };
         let op_sig = elab.pt.ensure_decl_sig(op_decl, exec)?;
         let (mut op_param_tys, op_ret_ty) =
@@ -5552,7 +5674,10 @@ fn elaborate_effect_handle_expr(
             guard: guard_e,
             body: body_e,
         };
-        if let Some(g) = groups.iter_mut().find(|g| g.op_decl == op_decl) {
+        if let Some(g) = groups
+            .iter_mut()
+            .find(|g| g.op_decl == op_decl && g.op_args == op_args)
+        {
             g.arms.push(arm_ref);
         } else {
             let mut v = SmallVec::new();
@@ -5569,19 +5694,52 @@ fn elaborate_effect_handle_expr(
     }
 
     // Per `docs/algebraic-effect-and-delimited-continuation/algebraic-effect.md` ("部分处理与转发"):
-    // Any effect in `comp_effects` not exhaustively handled (including guarded arms or partial
-    // argument patterns) must forward to an enclosing outer handler or outer effect row.
-    let mut uneliminated: SmallVec<[DeclId; 4]> = SmallVec::new();
+    // Any effect in `comp_effects` not exhaustively handled (including guarded arms, partial
+    // argument patterns, or distinct generic instantiations) remains in the resulting computation's
+    // effect row and must be authorized by an enclosing handler or outer effect row.
+    let mut remaining_ops: SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]> = SmallVec::new();
+    let push_remaining = |rem: &mut SmallVec<[(DeclId, SmallVec<[TermId; 4]>); 4]>,
+                          decl: DeclId,
+                          args: &SmallVec<[TermId; 4]>| {
+        if !rem.iter().any(|(d, a)| *d == decl && a == args) {
+            rem.push((decl, args.clone()));
+        }
+    };
     for g in &groups {
-        if !is_effect_handler_group_exhaustive(&elab.body, elab.pt.fcu, &g.op_param_tys, &g.arms)
-            && !uneliminated.contains(&g.op_decl)
-        {
-            uneliminated.push(g.op_decl);
+        if !is_effect_handler_group_exhaustive(&elab.body, elab.pt.fcu, &g.op_param_tys, &g.arms) {
+            push_remaining(&mut remaining_ops, g.op_decl, &g.op_args);
         }
     }
-    for &(eff_decl, _) in &comp_effects {
+    let effect_args_match =
+        |pool: &semantic_pool::SemanticPool, g_args: &[TermId], e_args: &[TermId]| -> bool {
+            if g_args == e_args {
+                return true;
+            }
+            if g_args.len() != e_args.len() {
+                return false;
+            }
+            let is_sym = |t: TermId| {
+                t == TermId::ANY_TYPE
+                    || matches!(
+                        pool.view(t),
+                        TermData::Bound { .. }
+                            | TermData::Rigid { .. }
+                            | TermData::Hole { .. }
+                            | TermData::AssociatedType { .. }
+                            | TermData::FieldType { .. }
+                            | TermData::ComptimeCall { .. }
+                            | TermData::DomainMarker(_)
+                    )
+            };
+            g_args
+                .iter()
+                .zip(e_args.iter())
+                .all(|(&a, &b)| a == b || is_sym(a) || is_sym(b))
+        };
+    for (eff_decl, eff_args) in &comp_effects {
         let handled_exhaustively = groups.iter().any(|g| {
-            g.op_decl == eff_decl
+            g.op_decl == *eff_decl
+                && effect_args_match(elab.pool(), &g.op_args, eff_args)
                 && is_effect_handler_group_exhaustive(
                     &elab.body,
                     elab.pt.fcu,
@@ -5589,11 +5747,12 @@ fn elaborate_effect_handle_expr(
                     &g.arms,
                 )
         });
-        if !handled_exhaustively && !uneliminated.contains(&eff_decl) {
-            uneliminated.push(eff_decl);
+        if !handled_exhaustively {
+            push_remaining(&mut remaining_ops, *eff_decl, eff_args);
         }
     }
-    if !uneliminated.is_empty() {
+    if !remaining_ops.is_empty() {
+        let uneliminated: SmallVec<[DeclId; 4]> = remaining_ops.iter().map(|(d, _)| *d).collect();
         check_effect_decls_allowed(elab, &uneliminated, span)?;
     }
 
@@ -5618,10 +5777,26 @@ fn elaborate_effect_handle_expr(
         })
         .collect();
 
-    let final_ty = if handled_res_ty.core != TermId::ANY_TYPE {
+    let base_res_ty = if handled_res_ty.core != TermId::ANY_TYPE {
         handled_res_ty
     } else {
         expected.unwrap_or(handled_res_ty)
+    };
+    let final_ty = if !remaining_ops.is_empty() {
+        let rem_refs: SmallVec<[semantic_pool::EffectOpRef<'_>; 4]> = remaining_ops
+            .iter()
+            .map(|(decl, args)| semantic_pool::EffectOpRef { decl: *decl, args })
+            .collect();
+        let comp_core = elab.pool().intern_term(
+            elab.tid(),
+            &semantic_pool::TermKey::Computation {
+                effects: &rem_refs,
+                result: base_res_ty.core,
+            },
+        );
+        TypeRef::new(comp_core, base_res_ty.env)
+    } else {
+        base_res_ty
     };
     let e = elab
         .body
@@ -11601,7 +11776,18 @@ fn finish_decl_call_full(
             .pool()
             .alloc_term_slice(elab.tid(), &frozen_core_inputs);
         let eff_ret = unwrap_computation(elab.pool(), final_ret);
-        let op_abi = effect_op_abi(exec, elab, decl, sig_data.sig);
+        let inst_sig = if frozen_core_inputs.is_empty() {
+            sig_data.sig
+        } else {
+            subst_term(
+                elab.pool(),
+                elab.tid(),
+                sig_data.sig,
+                0,
+                &frozen_core_inputs,
+            )
+        };
+        let op_abi = effect_op_abi(exec, elab, decl, inst_sig);
         let e = elab.body.emit_effect_request(
             body_ir::EffectOp {
                 declaration: decl,
@@ -11609,7 +11795,7 @@ fn finish_decl_call_full(
             },
             op_abi,
             0,
-            TypeRef::from_closed(sig_data.sig),
+            TypeRef::from_closed(inst_sig),
             &arg_exprs,
             eff_ret,
             range,

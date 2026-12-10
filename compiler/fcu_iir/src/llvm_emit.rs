@@ -1115,7 +1115,63 @@ pub fn physical_type_size_align(ty: &PhysicalLlvmType, ptr_bits: u32) -> (u64, u
     }
 }
 
-fn enum_variant_field_terms(
+pub(crate) fn project_field_term_fcu(
+    fcu: &Fcu,
+    owner_term: TermId,
+    field_idx: u32,
+) -> Option<TermId> {
+    match fcu.pool.view(owner_term) {
+        TermData::Nominal { decl, args } => {
+            let hdr = fcu.decls.nominals.get(decl.0)?;
+            let words = fcu.pool.extra_slice(hdr.fields);
+            let chunk = words.chunks_exact(2).nth(field_idx as usize)?;
+            let arg_vec: Vec<TermId> = args.into_iter().collect();
+            Some(resolve_bound_term(fcu, TermId(chunk[1]), &arg_vec))
+        }
+        TermData::Tuple(ts) => ts.into_iter().nth(field_idx as usize),
+        TermData::NormalForm { head, args, .. }
+            if fcu
+                .decls
+                .meta(head)
+                .is_some_and(|m| fcu.pool.sym_str(m.name) == "Tuple") =>
+        {
+            let arg_vec: Vec<TermId> = args.into_iter().collect();
+            let mut elems = Vec::new();
+            if arg_vec.len() == 1 {
+                let arg0 = arg_vec[0];
+                match fcu.pool.view(arg0) {
+                    TermData::ValListConcat { .. }
+                    | TermData::ValTuple(_)
+                    | TermData::Tuple(_)
+                    | TermData::ValNominal { .. } => {
+                        collect_list_or_tuple_elems(fcu, arg0, &[], &mut elems, 0);
+                    }
+                    _ => elems.push(SubstTerm {
+                        term: arg0,
+                        env: Vec::new(),
+                    }),
+                }
+            } else {
+                for &arg in &arg_vec {
+                    match fcu.pool.view(arg) {
+                        TermData::ValListConcat { .. } => {
+                            collect_list_or_tuple_elems(fcu, arg, &[], &mut elems, 0);
+                        }
+                        _ => elems.push(SubstTerm {
+                            term: arg,
+                            env: Vec::new(),
+                        }),
+                    }
+                }
+            }
+            elems.get(field_idx as usize).map(|st| st.term)
+        }
+        TermData::Record(fs) => fs.into_iter().nth(field_idx as usize).map(|(_, t)| t),
+        _ => None,
+    }
+}
+
+pub(crate) fn enum_variant_field_terms(
     fcu: &Fcu,
     decl: DeclId,
     variant_idx: u32,
@@ -1309,6 +1365,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             active_cleanup_scopes: Vec::new(),
             capturing_resume: None,
             direct_resume: None,
+            active_wild_drops: FxHashMap::default(),
             pending_closures: Vec::new(),
             pending_effect_handlers: Vec::new(),
             pending_capturing_bodies: Vec::new(),
@@ -1405,6 +1462,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     active_cleanup_scopes: Vec::new(),
                     capturing_resume: None,
                     direct_resume: None,
+                    active_wild_drops: FxHashMap::default(),
                     pending_closures: Vec::new(),
                     pending_effect_handlers: Vec::new(),
                     pending_capturing_bodies: Vec::new(),
@@ -1432,7 +1490,24 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 self.sink.position_at_end(hdl_entry);
 
                 let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
-                let env_ptr = self.sink.fn_param(hdl_fn, 0);
+                let hdl_env_ptr = self.sink.fn_param(hdl_fn, 0);
+                // Unpack `{ outer_env_frame, prev_fn, prev_env, fn_glob, env_glob, self_fn }`.
+                let load_he = |sink: &mut S, fi: u32, name: &str| {
+                    let gep = sink.build_struct_gep(hdl.hdl_env_ty, hdl_env_ptr, fi, "eff_he_g");
+                    sink.build_load(ptr_ty, gep, name)
+                };
+                let env_ptr = load_he(&mut self.sink, 0, "eff_outer_env");
+                let prev_fn = load_he(&mut self.sink, 1, "eff_prev_fn");
+                let prev_env = load_he(&mut self.sink, 2, "eff_prev_env");
+                let fn_glob = load_he(&mut self.sink, 3, "eff_fn_glob");
+                let env_glob = load_he(&mut self.sink, 4, "eff_env_glob");
+                let self_fn = load_he(&mut self.sink, 5, "eff_self_fn");
+
+                // Restore outer handler while executing this handler's arm bodies so requesting the
+                // same effect inside an arm forwards to the enclosing handler instead of recursing.
+                self.sink.build_store(prev_fn, fn_glob);
+                self.sink.build_store(prev_env, env_glob);
+
                 let mut arm_bound = FxHashSet::default();
                 for arm in &hdl.arms {
                     collect_pat_locals(unit, arm.pattern, &mut arm_bound);
@@ -1518,7 +1593,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     capturing_resume: None,
                     direct_resume: Some(DirectResumeCtx {
                         is_void: is_void_ret,
+                        restore_fn_glob: fn_glob,
+                        restore_env_glob: env_glob,
+                        restore_self_fn: self_fn,
+                        restore_self_env: hdl_env_ptr,
                     }),
+                    active_wild_drops: FxHashMap::default(),
                     pending_closures: Vec::new(),
                     pending_effect_handlers: Vec::new(),
                     pending_capturing_bodies: Vec::new(),
@@ -1526,6 +1606,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 };
 
                 if hdl.arms.is_empty() {
+                    self.sink.build_store(self_fn, fn_glob);
+                    self.sink.build_store(hdl_env_ptr, env_glob);
                     if is_void_ret {
                         self.sink.build_ret_void();
                     } else {
@@ -1589,6 +1671,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         if !hdl_ctx.terminated {
                             let arm_val = self.emit_inst(&mut hdl_ctx, arm.body)?;
                             if !hdl_ctx.terminated {
+                                self.sink.build_store(self_fn, fn_glob);
+                                self.sink.build_store(hdl_env_ptr, env_glob);
                                 if is_void_ret {
                                     self.sink.build_ret_void();
                                 } else {
@@ -1601,9 +1685,47 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             self.sink.position_at_end(next_fail_bb);
                             hdl_ctx.current_bb = next_fail_bb;
                             if used_fail {
+                                // Partial handler miss: forward to enclosing handler if installed,
+                                // then re-install this handler before returning to inner computation.
+                                let null_ptr = self.sink.const_null(ptr_ty);
+                                let has_prev = self.sink.build_icmp(
+                                    LlvmCmpPred::Ne,
+                                    prev_fn,
+                                    null_ptr,
+                                    "eff_has_prev",
+                                );
+                                let fwd_lbl = self.fresh_label("eff_fwd");
+                                let trap_lbl = self.fresh_label("eff_notrap");
+                                let fwd_bb = self.sink.append_block(hdl_fn, &fwd_lbl);
+                                let trap_bb = self.sink.append_block(hdl_fn, &trap_lbl);
+                                self.sink.build_cond_br(has_prev, fwd_bb, trap_bb);
+
+                                self.sink.position_at_end(fwd_bb);
+                                let mut fwd_args = Vec::with_capacity(incoming_args.len() + 1);
+                                fwd_args.push(prev_env);
+                                for &(av, _) in &incoming_args {
+                                    fwd_args.push(av);
+                                }
+                                let fwd_res = self.sink.build_indirect_call(
+                                    prev_fn,
+                                    &fwd_args,
+                                    hdl.ret_ty,
+                                    "eff_fwd_res",
+                                );
+                                self.sink.build_store(self_fn, fn_glob);
+                                self.sink.build_store(hdl_env_ptr, env_glob);
+                                if is_void_ret {
+                                    self.sink.build_ret_void();
+                                } else {
+                                    self.sink.build_ret(fwd_res);
+                                }
+
+                                self.sink.position_at_end(trap_bb);
                                 self.sink.build_trap();
+                                self.sink.build_unreachable();
+                            } else {
+                                self.sink.build_unreachable();
                             }
-                            self.sink.build_unreachable();
                         } else if !used_fail {
                             self.sink.position_at_end(next_fail_bb);
                             self.sink.build_unreachable();
@@ -1676,6 +1798,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     active_cleanup_scopes: Vec::new(),
                     capturing_resume: None,
                     direct_resume: None,
+                    active_wild_drops: FxHashMap::default(),
                     pending_closures: Vec::new(),
                     pending_effect_handlers: Vec::new(),
                     pending_capturing_bodies: Vec::new(),
@@ -1836,6 +1959,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     active_cleanup_scopes: Vec::new(),
                     capturing_resume: None,
                     direct_resume: None,
+                    active_wild_drops: FxHashMap::default(),
                     pending_closures: Vec::new(),
                     pending_effect_handlers: Vec::new(),
                     pending_capturing_bodies: Vec::new(),
@@ -2981,6 +3105,31 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         self.sink.position_at_end(cur_test_bb);
                         ctx.current_bb = cur_test_bb;
                         ctx.terminated = false;
+                        let prev_wild_drops = std::mem::take(&mut ctx.active_wild_drops);
+                        let mut arm_wild_list: Vec<(LlvmValId, LlvmValId, u32)> = Vec::new();
+                        if self.pat_moves_non_copy_emit(ctx.unit, arm.pattern) {
+                            let mut targets = Vec::new();
+                            self.collect_wild_drop_targets(
+                                ctx.unit,
+                                arm.pattern,
+                                scrut_ty_term,
+                                false,
+                                &mut targets,
+                            );
+                            if !targets.is_empty() {
+                                let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+                                let zero_i8 = self.sink.const_int(i8_ty, 0, false);
+                                for (wpat, ft, glue_idx) in targets {
+                                    let flag_slot = self.sink.build_alloca(i8_ty, "wild_drop_flg");
+                                    self.sink.build_store(zero_i8, flag_slot);
+                                    let f_ty = self.lower_type(ft);
+                                    let val_slot = self.sink.build_alloca(f_ty, "wild_drop_val");
+                                    ctx.active_wild_drops
+                                        .insert(wpat, (flag_slot, val_slot, glue_idx));
+                                    arm_wild_list.push((flag_slot, val_slot, glue_idx));
+                                }
+                            }
+                        }
                         let mut used_fail = false;
                         self.emit_pattern_match(
                             ctx,
@@ -2990,6 +3139,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             next_fail_bb,
                             &mut used_fail,
                         )?;
+                        ctx.active_wild_drops = prev_wild_drops;
                         if arm.guard.is_some() && !ctx.terminated {
                             let gv = self.emit_inst(ctx, arm.guard)?;
                             let body_lbl = self.fresh_label("arm_body");
@@ -2999,6 +3149,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             self.sink.position_at_end(body_bb);
                             ctx.current_bb = body_bb;
                             ctx.terminated = false;
+                        }
+                        if !ctx.terminated && !arm_wild_list.is_empty() {
+                            self.emit_wild_drop_cleanups(ctx, &arm_wild_list);
                         }
                         if !ctx.terminated {
                             let arm_val = self.emit_inst(ctx, arm.body)?;
@@ -3979,7 +4132,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             IirInstView::EffectComputation { body, .. } => self.emit_inst(ctx, body),
             IirInstView::EffectRun { computation, .. } => self.emit_inst(ctx, computation),
             IirInstView::EffectRequest {
-                op_decl, abi, args, ..
+                op_decl,
+                op_args,
+                abi,
+                args,
+                ..
             } => {
                 let mut vals = Vec::with_capacity(args.len());
                 let mut arg_terms = Vec::with_capacity(args.len());
@@ -3993,7 +4150,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         .build_effect_request(op_decl, abi, &vals, inst_ty, "eff_req"));
                 }
                 let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
-                let (fn_glob_name, env_glob_name) = self.effect_global_names(op_decl);
+                let (fn_glob_name, env_glob_name) = self.effect_global_names(op_decl, op_args);
 
                 match abi {
                     EffectAbi::DirectPassing => {
@@ -4213,7 +4370,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let mut own_cap_pairs: Vec<(LlvmValId, LlvmValId)> = Vec::new();
 
                 for (hi, hd) in handlers.iter().enumerate() {
-                    let (fn_glob_name, env_glob_name) = self.effect_global_names(hd.op_decl);
+                    let (fn_glob_name, env_glob_name) =
+                        self.effect_global_names(hd.op_decl, hd.op_args);
                     match hd.abi {
                         EffectAbi::DirectPassing => {
                             // Evaluate provider arm ONCE at installation time and store into a
@@ -4333,8 +4491,29 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 self.sink.define_tls_zeroed_global(&env_glob_name, ptr_ty);
                             let prev_fn = self.sink.build_load(ptr_ty, fn_glob, "eff_prev_fn");
                             let prev_env = self.sink.build_load(ptr_ty, env_glob, "eff_prev_env");
+
+                            // Pack `{ outer_env_frame, prev_fn, prev_env, fn_glob, env_glob, self_fn }`.
+                            let hdl_env_ty = self.sink.define_type(LlvmTypeDesc::Struct {
+                                fields: vec![ptr_ty; 6],
+                                packed: false,
+                            });
+                            let hdl_env_slot = self.sink.build_alloca(hdl_env_ty, "eff_hdl_env");
+                            for (fi, fval) in
+                                [env_frame, prev_fn, prev_env, fn_glob, env_glob, hdl_fn_ptr]
+                                    .into_iter()
+                                    .enumerate()
+                            {
+                                let gep = self.sink.build_struct_gep(
+                                    hdl_env_ty,
+                                    hdl_env_slot,
+                                    fi as u32,
+                                    "eff_he_set",
+                                );
+                                self.sink.build_store(fval, gep);
+                            }
+
                             self.sink.build_store(hdl_fn_ptr, fn_glob);
-                            self.sink.build_store(env_frame, env_glob);
+                            self.sink.build_store(hdl_env_slot, env_glob);
                             saved.push((Some(fn_glob), env_glob, Some(prev_fn), prev_env));
 
                             ctx.pending_effect_handlers.push(PendingEffectHandler {
@@ -4344,6 +4523,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 ret_ty: hdl_ret_ty,
                                 ret_term,
                                 env_frame_ty,
+                                hdl_env_ty,
                                 outer_slot_count,
                                 early_return_env_slots,
                                 arms: hd.arms.clone(),
@@ -4608,6 +4788,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if let Some(dr) = ctx.direct_resume {
                     let yv = self.emit_inst(ctx, val)?;
                     if !ctx.terminated {
+                        self.sink
+                            .build_store(dr.restore_self_fn, dr.restore_fn_glob);
+                        self.sink
+                            .build_store(dr.restore_self_env, dr.restore_env_glob);
                         if dr.is_void {
                             self.sink.build_ret_void();
                         } else {
@@ -5019,55 +5203,156 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     }
 
     fn project_field_term(&self, owner_term: TermId, field_idx: u32) -> Option<TermId> {
-        match self.fcu.pool.view(owner_term) {
-            TermData::Nominal { decl, args } => {
-                let hdr = self.fcu.decls.nominals.get(decl.0)?;
-                let words = self.fcu.pool.extra_slice(hdr.fields);
-                let chunk = words.chunks_exact(2).nth(field_idx as usize)?;
-                let arg_vec: Vec<TermId> = args.into_iter().collect();
-                Some(resolve_bound_term(self.fcu, TermId(chunk[1]), &arg_vec))
+        project_field_term_fcu(self.fcu, owner_term, field_idx)
+    }
+
+    fn pat_moves_non_copy_emit(&self, unit: &IirUnit, pat: PatId) -> bool {
+        if pat.is_none() || pat.index() >= unit.patterns.len() {
+            return false;
+        }
+        match unit.patterns.view(pat) {
+            PatView::Binding { local, inner } => {
+                let binds_drop = unit
+                    .locals
+                    .get(local.0 as usize)
+                    .is_some_and(|meta| unit.drop_glues.iter().any(|g| g.ty == meta.ty.core));
+                binds_drop || self.pat_moves_non_copy_emit(unit, inner)
             }
-            TermData::Tuple(ts) => ts.into_iter().nth(field_idx as usize),
-            TermData::NormalForm { head, args, .. }
-                if self
-                    .fcu
-                    .decls
-                    .meta(head)
-                    .is_some_and(|m| self.fcu.pool.sym_str(m.name) == "Tuple") =>
-            {
-                let arg_vec: Vec<TermId> = args.into_iter().collect();
-                let mut elems = Vec::new();
-                if arg_vec.len() == 1 {
-                    let arg0 = arg_vec[0];
-                    match self.fcu.pool.view(arg0) {
-                        TermData::ValListConcat { .. }
-                        | TermData::ValTuple(_)
-                        | TermData::Tuple(_)
-                        | TermData::ValNominal { .. } => {
-                            collect_list_or_tuple_elems(self.fcu, arg0, &[], &mut elems, 0);
-                        }
-                        _ => elems.push(SubstTerm {
-                            term: arg0,
-                            env: Vec::new(),
-                        }),
-                    }
-                } else {
-                    for &arg in &arg_vec {
-                        match self.fcu.pool.view(arg) {
-                            TermData::ValListConcat { .. } => {
-                                collect_list_or_tuple_elems(self.fcu, arg, &[], &mut elems, 0);
-                            }
-                            _ => elems.push(SubstTerm {
-                                term: arg,
-                                env: Vec::new(),
-                            }),
-                        }
+            PatView::Observe { inner, .. }
+            | PatView::OptionalPresent(inner)
+            | PatView::ErrorResult { inner, .. }
+            | PatView::Guard { pattern: inner, .. }
+            | PatView::Remap { pattern: inner, .. } => self.pat_moves_non_copy_emit(unit, inner),
+            PatView::Variant { fields, .. }
+            | PatView::Record { fields, .. }
+            | PatView::Tuple(fields)
+            | PatView::NominalType { fields, .. }
+            | PatView::Or(fields) => fields.iter().any(|p| self.pat_moves_non_copy_emit(unit, p)),
+            PatView::AnonRecord(fields) => fields
+                .iter()
+                .any(|(_, p)| self.pat_moves_non_copy_emit(unit, p)),
+            PatView::Then { first, next, .. } => {
+                self.pat_moves_non_copy_emit(unit, first)
+                    || self.pat_moves_non_copy_emit(unit, next)
+            }
+            _ => false,
+        }
+    }
+
+    fn collect_wild_drop_targets(
+        &self,
+        unit: &IirUnit,
+        pat: PatId,
+        scrut_ty: TermId,
+        in_aggregate: bool,
+        out: &mut Vec<(PatId, TermId, u32)>,
+    ) {
+        if pat.is_none() || pat.index() >= unit.patterns.len() {
+            return;
+        }
+        match unit.patterns.view(pat) {
+            PatView::Wild => {
+                if in_aggregate
+                    && let Some(glue_idx) = unit.drop_glues.iter().position(|r| {
+                        r.ty == scrut_ty && r.env_shape == crate::mono::RuntimeEnvShapeId::EMPTY
+                    })
+                {
+                    out.push((pat, scrut_ty, glue_idx as u32));
+                }
+            }
+            PatView::Binding { .. } => {
+                // The binding owns the entire value at this position; do not drop any inner wildcards.
+            }
+            PatView::Observe { inner, .. }
+            | PatView::Guard { pattern: inner, .. }
+            | PatView::Remap { pattern: inner, .. } => {
+                self.collect_wild_drop_targets(unit, inner, scrut_ty, in_aggregate, out);
+            }
+            PatView::Or(alts) => {
+                for a in alts.iter() {
+                    self.collect_wild_drop_targets(unit, a, scrut_ty, in_aggregate, out);
+                }
+            }
+            PatView::Variant {
+                declaration,
+                index,
+                fields,
+            } => {
+                let args: Vec<TermId> = match self.fcu.pool.view(scrut_ty) {
+                    TermData::Nominal { args, .. } => args.into_iter().collect(),
+                    _ => Vec::new(),
+                };
+                let field_terms = enum_variant_field_terms(self.fcu, declaration, index, &args);
+                for (fi, sp) in fields.iter().enumerate() {
+                    if let Some(&ft) = field_terms.get(fi) {
+                        self.collect_wild_drop_targets(unit, sp, ft, true, out);
                     }
                 }
-                elems.get(field_idx as usize).map(|st| st.term)
             }
-            TermData::Record(fs) => fs.into_iter().nth(field_idx as usize).map(|(_, t)| t),
-            _ => None,
+            PatView::Tuple(fields)
+            | PatView::TypeTuple(fields)
+            | PatView::Record { fields, .. }
+            | PatView::NominalType { fields, .. }
+            | PatView::NormalForm {
+                arguments: fields, ..
+            } => {
+                for (fi, sp) in fields.iter().enumerate() {
+                    if let Some(ft) = self.project_field_term(scrut_ty, fi as u32) {
+                        self.collect_wild_drop_targets(unit, sp, ft, true, out);
+                    }
+                }
+            }
+            PatView::AnonRecord(fields) => {
+                for (fi, (_, sp)) in fields.iter().enumerate() {
+                    if let Some(ft) = self.project_field_term(scrut_ty, fi as u32) {
+                        self.collect_wild_drop_targets(unit, sp, ft, true, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_wild_drop_cleanups(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        wild_list: &[(LlvmValId, LlvmValId, u32)],
+    ) {
+        let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+        let zero_i8 = self.sink.const_int(i8_ty, 0, false);
+        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+        let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
+        for &(flag_slot, val_slot, glue_idx) in wild_list {
+            let flg = self.sink.build_load(i8_ty, flag_slot, "wd_flg");
+            let is_live = self
+                .sink
+                .build_icmp(LlvmCmpPred::Ne, flg, zero_i8, "wd_live");
+            let drop_lbl = self.fresh_label("wd_drop");
+            let cont_lbl = self.fresh_label("wd_cont");
+            let drop_bb = self.sink.append_block(ctx.func, &drop_lbl);
+            let cont_bb = self.sink.append_block(ctx.func, &cont_lbl);
+            self.sink.build_cond_br(is_live, drop_bb, cont_bb);
+
+            self.sink.position_at_end(drop_bb);
+            let root_opt = ctx.unit.drop_glues.get(glue_idx as usize).copied();
+            let sym = root_opt
+                .map(|root| crate::mono::mangle_drop_glue_symbol(self.fcu, &root))
+                .unwrap_or_else(|| format!("_FL_drop_glue_{glue_idx}"));
+            let fid = if let Some(&f) = self.fn_cache.get(&sym) {
+                f
+            } else {
+                let f =
+                    self.sink
+                        .declare_external_fn(&sym, CallConv::FlurryFast, &[ptr_ty], void_ty);
+                self.fn_cache.insert(sym, f);
+                f
+            };
+            self.sink
+                .build_call(fid, &[val_slot], void_ty, "wild_drop_call");
+            self.sink.build_br(cont_bb);
+
+            self.sink.position_at_end(cont_bb);
+            ctx.current_bb = cont_bb;
         }
     }
 
@@ -5086,9 +5371,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             return Ok(());
         }
         match ctx.unit.patterns.view(pat) {
-            PatView::Wild | PatView::Unit | PatView::CodeEvidence(_) | PatView::Unknown(_, _) => {
+            PatView::Wild => {
+                if let Some(&(flag_slot, val_slot, _)) = ctx.active_wild_drops.get(&pat) {
+                    let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+                    let one_i8 = self.sink.const_int(i8_ty, 1, false);
+                    self.sink.build_store(scrut_val, val_slot);
+                    self.sink.build_store(one_i8, flag_slot);
+                }
                 Ok(())
             }
+            PatView::Unit | PatView::CodeEvidence(_) | PatView::Unknown(_, _) => Ok(()),
             PatView::Binding { local, inner } | PatView::Observe { local, inner } => {
                 if local.index() < ctx.local_slots.len() {
                     self.sink
@@ -5462,9 +5754,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         packed: false,
                     });
                     let tup_val = self.sink.build_load(tup_ty, pptr, "ev_pay");
+                    let mut deferred_wilds = Vec::new();
                     for (fi, sp) in sub_pats.into_iter().enumerate() {
                         let fv = self.sink.build_extract_value(tup_val, fi as u32, "ev_f");
                         let ft = field_terms.get(fi).copied().unwrap_or(TermId::ANY_TYPE);
+                        if matches!(ctx.unit.patterns.view(sp), PatView::Wild) {
+                            deferred_wilds.push((sp, fv, ft));
+                        } else {
+                            self.emit_pattern_match(ctx, sp, fv, ft, fail_bb, used_fail)?;
+                        }
+                    }
+                    for (sp, fv, ft) in deferred_wilds {
                         self.emit_pattern_match(ctx, sp, fv, ft, fail_bb, used_fail)?;
                     }
                 }
@@ -5496,6 +5796,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                     return Ok(());
                 }
+                let mut deferred_wilds = Vec::new();
                 for (fi, sp) in sub_pats.into_iter().enumerate() {
                     let fv = self
                         .sink
@@ -5503,6 +5804,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let ft = self
                         .project_field_term(scrut_ty_term, fi as u32)
                         .unwrap_or(TermId::ANY_TYPE);
+                    if matches!(ctx.unit.patterns.view(sp), PatView::Wild) {
+                        deferred_wilds.push((sp, fv, ft));
+                    } else {
+                        self.emit_pattern_match(ctx, sp, fv, ft, fail_bb, used_fail)?;
+                    }
+                }
+                for (sp, fv, ft) in deferred_wilds {
                     self.emit_pattern_match(ctx, sp, fv, ft, fail_bb, used_fail)?;
                 }
                 Ok(())
@@ -5569,8 +5877,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
-    fn effect_global_names(&self, op_decl: DeclId) -> (String, String) {
-        let tag = if let Some(path) = self.fcu.cold_meta.decl_path(op_decl) {
+    fn effect_global_names(&self, op_decl: DeclId, op_args: fcu::ExtraSlice) -> (String, String) {
+        let mut tag = if let Some(path) = self.fcu.cold_meta.decl_path(op_decl) {
             let mut s = String::with_capacity(path.len());
             for ch in path.chars() {
                 if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -5583,6 +5891,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         } else {
             format!("decl_{}", op_decl.0)
         };
+        if !op_args.is_empty() {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &a in &self.fcu.pool.term_slice(op_args) {
+                h ^= crate::mono::hash_term_u64(&self.fcu.pool, a);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            use std::fmt::Write;
+            let _ = write!(&mut tag, "_{h:016x}");
+        }
         (format!("_FL_eff_fn_{tag}"), format!("_FL_eff_env_{tag}"))
     }
 
@@ -6136,6 +6453,7 @@ struct PendingEffectHandler {
     ret_ty: LlvmTypeId,
     ret_term: TermId,
     env_frame_ty: LlvmTypeId,
+    hdl_env_ty: LlvmTypeId,
     outer_slot_count: usize,
     early_return_env_slots: Option<(u32, Option<u32>, TermId)>,
     arms: Vec<crate::unit::IirMatchArm>,
@@ -6177,6 +6495,10 @@ struct CapturingResumeCtx {
 #[derive(Clone, Copy)]
 struct DirectResumeCtx {
     is_void: bool,
+    restore_fn_glob: LlvmValId,
+    restore_env_glob: LlvmValId,
+    restore_self_fn: LlvmValId,
+    restore_self_env: LlvmValId,
 }
 
 #[derive(Clone, Copy)]
@@ -6202,6 +6524,7 @@ struct FnEmitCtx<'a> {
     active_cleanup_scopes: Vec<Vec<IirId>>,
     capturing_resume: Option<CapturingResumeCtx>,
     direct_resume: Option<DirectResumeCtx>,
+    active_wild_drops: FxHashMap<PatId, (LlvmValId, LlvmValId, u32)>,
     pending_closures: Vec<PendingClosure>,
     pending_effect_handlers: Vec<PendingEffectHandler>,
     pending_capturing_bodies: Vec<PendingCapturingBody>,

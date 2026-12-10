@@ -764,6 +764,107 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                         .collect();
                     fcu.pool.intern_term(tid, &TermKey::Tuple(&mapped))
                 }
+                TermData::Nominal { decl, args } => {
+                    let mapped: smallvec::SmallVec<[TermId; 8]> = args
+                        .into_iter()
+                        .map(|a| {
+                            subst_trait_self_and_assoc(
+                                fcu,
+                                tid,
+                                a,
+                                trait_decl,
+                                subject,
+                                assoc_map,
+                                depth + 1,
+                            )
+                        })
+                        .collect();
+                    fcu.pool.intern_term(
+                        tid,
+                        &TermKey::Nominal {
+                            decl,
+                            args: &mapped,
+                        },
+                    )
+                }
+                TermData::ErrorResult { errors, result } => {
+                    let mapped_errs: smallvec::SmallVec<[TermId; 4]> = errors
+                        .into_iter()
+                        .map(|e| {
+                            subst_trait_self_and_assoc(
+                                fcu,
+                                tid,
+                                e,
+                                trait_decl,
+                                subject,
+                                assoc_map,
+                                depth + 1,
+                            )
+                        })
+                        .collect();
+                    let r2 = subst_trait_self_and_assoc(
+                        fcu,
+                        tid,
+                        result,
+                        trait_decl,
+                        subject,
+                        assoc_map,
+                        depth + 1,
+                    );
+                    fcu.pool.intern_term(
+                        tid,
+                        &TermKey::ErrorResult {
+                            errors: &mapped_errs,
+                            result: r2,
+                        },
+                    )
+                }
+                TermData::Computation { effects, result } => {
+                    let mapped_ops: smallvec::SmallVec<
+                        [(DeclId, smallvec::SmallVec<[TermId; 4]>); 4],
+                    > = effects
+                        .into_iter()
+                        .map(|op| {
+                            let args2: smallvec::SmallVec<[TermId; 4]> = op
+                                .args
+                                .iter()
+                                .map(|&a| {
+                                    subst_trait_self_and_assoc(
+                                        fcu,
+                                        tid,
+                                        a,
+                                        trait_decl,
+                                        subject,
+                                        assoc_map,
+                                        depth + 1,
+                                    )
+                                })
+                                .collect();
+                            (op.decl, args2)
+                        })
+                        .collect();
+                    let op_refs: smallvec::SmallVec<[semantic_pool::EffectOpRef<'_>; 4]> =
+                        mapped_ops
+                            .iter()
+                            .map(|(decl, args)| semantic_pool::EffectOpRef { decl: *decl, args })
+                            .collect();
+                    let r2 = subst_trait_self_and_assoc(
+                        fcu,
+                        tid,
+                        result,
+                        trait_decl,
+                        subject,
+                        assoc_map,
+                        depth + 1,
+                    );
+                    fcu.pool.intern_term(
+                        tid,
+                        &TermKey::Computation {
+                            effects: &op_refs,
+                            result: r2,
+                        },
+                    )
+                }
                 _ => term,
             }
         }
@@ -802,8 +903,13 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                             .into_iter()
                             .all(|e| is_strictly_concrete_for_conformance(pool, e, depth + 1))
                 }
-                TermData::Computation { result, .. } => {
+                TermData::Computation { effects, result } => {
                     is_strictly_concrete_for_conformance(pool, result, depth + 1)
+                        && effects.into_iter().all(|op| {
+                            op.args
+                                .iter()
+                                .all(|&a| is_strictly_concrete_for_conformance(pool, a, depth + 1))
+                        })
                 }
                 TermData::Primitive(_) => true,
                 _ => false,

@@ -245,6 +245,10 @@ struct AffineChecker<'a, 'fcu> {
     drop_glue_roots: Vec<TermId>,
     loop_stack: Vec<LoopFrame>,
     active_handler_continuations: Vec<LocalIdx>,
+    /// Minimum scope depth for `return` cleanup inside direct/async effect handler arms.
+    /// Outer enclosing scopes are unwound and dropped by the `EffectHandle` site after
+    /// the handled computation unwinds, so handler-arm `return` must only drop arm-local scopes.
+    effect_handler_min_scope_depth: Vec<usize>,
     last_expr_is_oneshot_closure: bool,
     first_error: Option<DiagId>,
 }
@@ -1319,6 +1323,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 for h in handlers.iter() {
                     for arm in h.arms() {
                         let mut arm_state = base_state.clone();
+                        let pushed_min_depth = h.abi != body_ir::EffectAbi::Capturing;
+                        if pushed_min_depth {
+                            self.effect_handler_min_scope_depth
+                                .push(arm_state.scopes.len());
+                        }
                         arm_state.push_scope();
                         let scope_before = arm_state.scopes.last().map_or(0, |f| f.locals.len());
                         self.bind_pattern(&mut arm_state, arm.pattern, expr);
@@ -1351,6 +1360,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         self.check_expr(&mut arm_state, arm.body);
                         if k_local_opt.is_some() {
                             self.active_handler_continuations.pop();
+                        }
+                        if pushed_min_depth {
+                            self.effect_handler_min_scope_depth.pop();
                         }
                         self.exit_top_scope(&mut arm_state, arm.body);
                     }
@@ -1831,12 +1843,74 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         }
     }
 
+    fn pat_binds_non_copy(&self, pat: PatId) -> bool {
+        if pat.is_none() || pat.index() >= self.body.patterns.len() {
+            return false;
+        }
+        match self.body.pat_view(pat) {
+            PatView::Binding { local, inner } => {
+                let is_non_copy = !self
+                    .local_is_copy
+                    .get(local.index())
+                    .copied()
+                    .unwrap_or(true);
+                is_non_copy || (inner.is_some() && self.pat_binds_non_copy(inner))
+            }
+            PatView::Observe { inner, .. }
+            | PatView::OptionalPresent(inner)
+            | PatView::ErrorResult { inner, .. }
+            | PatView::Remap { pattern: inner, .. }
+            | PatView::Guard { pattern: inner, .. } => self.pat_binds_non_copy(inner),
+            PatView::Variant { fields, .. }
+            | PatView::Record { fields, .. }
+            | PatView::Tuple(fields)
+            | PatView::TypeTuple(fields)
+            | PatView::NominalType { fields, .. }
+            | PatView::NormalForm {
+                arguments: fields, ..
+            }
+            | PatView::Or(fields) => fields.iter().any(|f| self.pat_binds_non_copy(f)),
+            PatView::AnonRecord(fields) => fields.iter().any(|(_, p)| self.pat_binds_non_copy(p)),
+            PatView::Then { first, next, .. } => {
+                self.pat_binds_non_copy(first) || self.pat_binds_non_copy(next)
+            }
+            _ => false,
+        }
+    }
+
     fn bind_pattern(&mut self, state: &mut FlowState, pat: PatId, site: ExprId) {
         if pat.is_none() || pat.index() >= self.body.patterns.len() {
             return;
         }
         match self.body.pat_view(pat) {
-            PatView::Binding { local, inner } | PatView::Observe { local, inner } => {
+            PatView::Binding { local, inner } => {
+                if inner.is_some()
+                    && !self
+                        .local_is_copy
+                        .get(local.index())
+                        .copied()
+                        .unwrap_or(true)
+                    && self.pat_binds_non_copy(inner)
+                {
+                    self.emit_error(
+                        site,
+                        diag_code::DOUBLE_MOVE,
+                        format!(
+                            "cannot bind both whole non-Copy value %{} and non-Copy subpattern in `as` pattern",
+                            local.0
+                        ),
+                    );
+                }
+                state.declare_in_scope(local);
+                if let Some(track) = state.locals.get_mut(local.index()) {
+                    track.state = InitState::Live;
+                    track.init_expr = Some(site);
+                }
+                if inner.is_some() {
+                    self.bind_pattern(state, inner, site);
+                }
+            }
+            PatView::Observe { local, inner } => {
                 state.declare_in_scope(local);
                 if let Some(track) = state.locals.get_mut(local.index()) {
                     track.state = InitState::Live;
@@ -2198,8 +2272,14 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
     }
 
     fn exit_all_scopes_for_return(&mut self, state: &mut FlowState, return_expr: ExprId) {
+        let min_depth = self
+            .effect_handler_min_scope_depth
+            .last()
+            .copied()
+            .unwrap_or(0);
         let scopes = state.scopes.clone();
-        for frame in scopes.iter().rev() {
+        let start = min_depth.min(scopes.len());
+        for frame in scopes[start..].iter().rev() {
             for &local in frame.locals.iter().rev() {
                 state.release_borrow_held_by(local);
                 let idx = local.index();
@@ -2344,6 +2424,7 @@ pub fn verify_affine_and_cleanup(
         drop_glue_roots: Vec::new(),
         loop_stack: Vec::new(),
         active_handler_continuations: Vec::new(),
+        effect_handler_min_scope_depth: Vec::new(),
         last_expr_is_oneshot_closure: false,
         first_error: None,
     };

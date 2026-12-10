@@ -1771,6 +1771,87 @@ impl<'a> UnitLowerer<'a> {
         }
     }
 
+    fn register_pat_wild_drop_glues(
+        &mut self,
+        pat: body_ir::PatId,
+        scrut_ty: TermId,
+        in_aggregate: bool,
+    ) {
+        if pat.is_none() || pat.index() >= self.unit.patterns.len() {
+            return;
+        }
+        match self.unit.patterns.view(pat) {
+            PatView::Wild => {
+                if in_aggregate
+                    && !self.is_comptime_erased_type(scrut_ty)
+                    && self.term_needs_drop_lower(scrut_ty)
+                {
+                    self.register_drop_glue(DropGlueRoot::new(scrut_ty, RuntimeEnvShapeId::EMPTY));
+                }
+            }
+            PatView::Binding { .. } => {
+                // The binding owns the entire value at this position; do not drop any inner wildcards.
+            }
+            PatView::Observe { inner, .. }
+            | PatView::Guard { pattern: inner, .. }
+            | PatView::Remap { pattern: inner, .. } => {
+                self.register_pat_wild_drop_glues(inner, scrut_ty, in_aggregate);
+            }
+            PatView::Or(alts) => {
+                let alt_vec: SmallVec<[body_ir::PatId; 4]> = alts.iter().collect();
+                for a in alt_vec {
+                    self.register_pat_wild_drop_glues(a, scrut_ty, in_aggregate);
+                }
+            }
+            PatView::Variant {
+                declaration,
+                index,
+                fields,
+            } => {
+                let args: SmallVec<[TermId; 4]> = match self.fcu.pool.view(scrut_ty) {
+                    TermData::Nominal { args, .. } => args.into_iter().collect(),
+                    _ => SmallVec::new(),
+                };
+                let field_terms =
+                    crate::llvm_emit::enum_variant_field_terms(self.fcu, declaration, index, &args);
+                let sub_pats: SmallVec<[body_ir::PatId; 8]> = fields.iter().collect();
+                for (fi, sp) in sub_pats.into_iter().enumerate() {
+                    if let Some(&ft) = field_terms.get(fi) {
+                        self.register_pat_wild_drop_glues(sp, ft, true);
+                    }
+                }
+            }
+            PatView::Tuple(fields)
+            | PatView::TypeTuple(fields)
+            | PatView::Record { fields, .. }
+            | PatView::NominalType { fields, .. }
+            | PatView::NormalForm {
+                arguments: fields, ..
+            } => {
+                let sub_pats: SmallVec<[body_ir::PatId; 8]> = fields.iter().collect();
+                for (fi, sp) in sub_pats.into_iter().enumerate() {
+                    if let Some(ft) =
+                        crate::llvm_emit::project_field_term_fcu(self.fcu, scrut_ty, fi as u32)
+                    {
+                        self.register_pat_wild_drop_glues(sp, ft, true);
+                    }
+                }
+            }
+            PatView::AnonRecord(fields) => {
+                let sub_pats: SmallVec<[body_ir::PatId; 8]> =
+                    fields.iter().map(|(_, p)| p).collect();
+                for (fi, sp) in sub_pats.into_iter().enumerate() {
+                    if let Some(ft) =
+                        crate::llvm_emit::project_field_term_fcu(self.fcu, scrut_ty, fi as u32)
+                    {
+                        self.register_pat_wild_drop_glues(sp, ft, true);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn wrap_cleanup_scope(
         &mut self,
         inner_iir: IirId,
@@ -2820,6 +2901,7 @@ impl<'a> UnitLowerer<'a> {
                     let arm_moves = self.pat_moves_non_copy(arm.pattern);
                     if arm_moves {
                         any_arm_moves_non_copy = true;
+                        self.register_pat_wild_drop_glues(arm.pattern, scrutinee_core, false);
                     }
                     let g = self.lower_combined_guard(arm.pattern, arm.guard, span)?;
                     let b = self.lower_expr(arm.body)?;
