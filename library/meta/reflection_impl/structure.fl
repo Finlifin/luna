@@ -1067,18 +1067,18 @@ impl Type {
 
     {- Report whether a concrete runtime-representable type occupies zero bytes. -}
     pub pure comptime fn is_zst(self) -> bool {
-        Type.size_of(self) == bindings.to_usize(0)
+        Type.size_of(self) == 0usize
     }
 
     {- Report whether a concrete runtime-representable type contains internal or trailing padding bytes. -}
     pub pure comptime fn has_padding(self) -> bool {
-        let total_size = bindings.from_usize(Type.size_of(self));
+        let total_size = Type.size_of(self).as(Integer);
         if total_size == 0 {
             return false;
         }
         if Type.predicates.is_newtype(self) {
             let inner = self.NewtypeRepresentation();
-            return total_size > bindings.from_usize(Type.size_of(inner)) or inner.has_padding();
+            return total_size > Type.size_of(inner).as(Integer) or inner.has_padding();
         }
         if Type.predicates.is_struct(self) {
             if self.is_bit_packed() {
@@ -1092,7 +1092,7 @@ impl Type {
                 if field_ty.has_padding() {
                     return true;
                 }
-                sum = sum + bindings.from_usize(Type.size_of(field_ty));
+                sum = sum + Type.size_of(field_ty).as(Integer);
             }
             return sum < total_size;
         }
@@ -1105,7 +1105,7 @@ impl Type {
                 if field_ty.has_padding() {
                     return true;
                 }
-                sum = sum + bindings.from_usize(Type.size_of(field_ty));
+                sum = sum + Type.size_of(field_ty).as(Integer);
             }
             return sum < total_size;
         }

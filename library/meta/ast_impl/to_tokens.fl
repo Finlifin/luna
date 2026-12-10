@@ -212,73 +212,73 @@ comptime impl ToTokens for Integer {
 
 comptime impl ToTokens for u8 {
     pure comptime fn to_tokens(self) -> TokenBuffer {
-        bindings.from_u8(self).as(ToTokens).to_tokens()
+        self.as(Integer).as(ToTokens).to_tokens()
     }
 }
 
 comptime impl ToTokens for u16 {
     pure comptime fn to_tokens(self) -> TokenBuffer {
-        bindings.from_u16(self).as(ToTokens).to_tokens()
+        self.as(Integer).as(ToTokens).to_tokens()
     }
 }
 
 comptime impl ToTokens for u32 {
     pure comptime fn to_tokens(self) -> TokenBuffer {
-        bindings.from_u32(self).as(ToTokens).to_tokens()
+        self.as(Integer).as(ToTokens).to_tokens()
     }
 }
 
 comptime impl ToTokens for u64 {
     pure comptime fn to_tokens(self) -> TokenBuffer {
-        bindings.from_u64(self).as(ToTokens).to_tokens()
+        self.as(Integer).as(ToTokens).to_tokens()
     }
 }
 
 comptime impl ToTokens for u128 {
     pure comptime fn to_tokens(self) -> TokenBuffer {
-        bindings.from_u128(self).as(ToTokens).to_tokens()
+        self.as(Integer).as(ToTokens).to_tokens()
     }
 }
 
 comptime impl ToTokens for usize {
     pure comptime fn to_tokens(self) -> TokenBuffer {
-        bindings.from_usize(self).as(ToTokens).to_tokens()
+        self.as(Integer).as(ToTokens).to_tokens()
     }
 }
 
 comptime impl ToTokens for i8 {
     pure comptime fn to_tokens(self) -> TokenBuffer {
-        bindings.from_i8(self).as(ToTokens).to_tokens()
+        self.as(Integer).as(ToTokens).to_tokens()
     }
 }
 
 comptime impl ToTokens for i16 {
     pure comptime fn to_tokens(self) -> TokenBuffer {
-        bindings.from_i16(self).as(ToTokens).to_tokens()
+        self.as(Integer).as(ToTokens).to_tokens()
     }
 }
 
 comptime impl ToTokens for i32 {
     pure comptime fn to_tokens(self) -> TokenBuffer {
-        bindings.from_i32(self).as(ToTokens).to_tokens()
+        self.as(Integer).as(ToTokens).to_tokens()
     }
 }
 
 comptime impl ToTokens for i64 {
     pure comptime fn to_tokens(self) -> TokenBuffer {
-        bindings.from_i64(self).as(ToTokens).to_tokens()
+        self.as(Integer).as(ToTokens).to_tokens()
     }
 }
 
 comptime impl ToTokens for i128 {
     pure comptime fn to_tokens(self) -> TokenBuffer {
-        bindings.from_i128(self).as(ToTokens).to_tokens()
+        self.as(Integer).as(ToTokens).to_tokens()
     }
 }
 
 comptime impl ToTokens for isize {
     pure comptime fn to_tokens(self) -> TokenBuffer {
-        bindings.from_isize(self).as(ToTokens).to_tokens()
+        self.as(Integer).as(ToTokens).to_tokens()
     }
 }
 

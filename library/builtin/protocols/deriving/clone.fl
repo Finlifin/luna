@@ -27,11 +27,11 @@ where
             const VF_TYPES = meta.reflection.enum_variant_field_types(Self);
             var acc: MemoryView = empty_view();
             inline for v in 0..VF_TYPES.length() {
-                const V_U: usize = meta.enums.to_usize(v);
+                const V_U: usize = v.as(usize);
                 const FIELD_COUNT = VF_TYPES[v].length();
                 inline if FIELD_COUNT > 0 {
                     inline for f in 0..FIELD_COUNT {
-                        const F_U: usize = meta.enums.to_usize(f);
+                        const F_U: usize = f.as(usize);
                         const fty = meta.enums.VariantFieldType(Self, V_U, F_U);
                         acc = union_view(
                             acc,
@@ -74,14 +74,14 @@ where
             const VF_TYPES = meta.reflection.enum_variant_field_types(Self);
             let lv = meta.enums.enum_variant_index(self);
             inline for v in 0..VF_TYPES.length() {
-                const V_U: usize = meta.enums.to_usize(v);
+                const V_U: usize = v.as(usize);
                 if lv == V_U {
                     const BUILD_VARIANT: < src: *Self |- Any > = do {
                         var acc: < src: *Self |- Any > = '( () );
                         const FIELD_COUNT = VF_TYPES[v].length();
                         inline if FIELD_COUNT > 0 {
                             inline for f in 0..FIELD_COUNT {
-                                const F_U: usize = meta.enums.to_usize(f);
+                                const F_U: usize = f.as(usize);
                                 const fty = meta.enums.VariantFieldType(Self, V_U, F_U);
                                 let prev: < src: *Self |- Any > = acc;
                                 acc = '(

@@ -295,7 +295,7 @@ comptime impl ComptimeTextBytes for str {
     }
 
     pure comptime fn len(self) -> Integer {
-        bindings.from_u64(str_bindings.byte_length(self))
+        str_bindings.byte_length(self).as(Integer)
     }
 
     pure comptime fn byte(self, index: u64) -> ?u8 {
@@ -722,7 +722,7 @@ comptime impl ComptimeTextBytes for str {
 
     pure comptime fn replace(self, from: str, to: str) -> str {
         let len = str_bindings.byte_length(self);
-        let max_replacements = bindings.from_u64(len) + 2;
+        let max_replacements = len.as(Integer) + 2;
         self.replacen(from, to, max_replacements)
     }
 
@@ -1146,7 +1146,7 @@ pure comptime fn ct_parse_integer_radix(input: str, radix: u32) -> !ParseIntErr 
     if i >= len {
         return error ParseIntErr.InvalidDigit;
     }
-    let base: Integer = bindings.from_u32(radix);
+    let base: Integer = radix.as(Integer);
     var acc: Integer = 0;
     while i < len {
         let byte = str_bindings.byte(input, i) match {
@@ -1157,7 +1157,7 @@ pure comptime fn ct_parse_integer_radix(input: str, radix: u32) -> !ParseIntErr 
             v? => v,
             null => return error ParseIntErr.InvalidDigit,
         };
-        acc = acc * base + bindings.from_u32(d32);
+        acc = acc * base + d32.as(Integer);
         i = i + 1;
     }
     if neg {

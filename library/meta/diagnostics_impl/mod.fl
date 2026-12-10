@@ -285,8 +285,8 @@ impl Diagnostic {
                     level_code,
                     rendered,
                     "",
-                    bindings.to_usize(0),
-                    bindings.to_usize(0),
+                    0usize,
+                    0usize,
                 );
             } else {
                 bindings.emit_diagnostic_raw(
@@ -301,8 +301,8 @@ impl Diagnostic {
                 level_code,
                 rendered,
                 "",
-                bindings.to_usize(0),
-                bindings.to_usize(0),
+                0usize,
+                0usize,
             ),
         }
     }

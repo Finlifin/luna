@@ -30,12 +30,12 @@ where
             let fvals = enums.comptime_enum_variant_field_values(self);
             for v in 0..VF_TYPES.length() {
                 if v_idx == v {
-                    const V_USIZE: usize = bindings.to_usize(v);
+                    const V_USIZE: usize = v.as(usize);
                     var acc: Object = {}
                     const FIELD_COUNT = VF_TYPES[v].length();
                     if FIELD_COUNT > 0 {
                         for f in 0..FIELD_COUNT {
-                            const F_USIZE: usize = bindings.to_usize(f);
+                            const F_USIZE: usize = f.as(usize);
                             const fty = enums.VariantFieldType(Self, V_USIZE, F_USIZE);
                             fvals.value<fty>(f) match {
                                 fv? => {

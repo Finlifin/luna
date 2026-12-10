@@ -55,7 +55,7 @@ where
             let fvals = enums.comptime_enum_variant_field_values(self);
             for v in 0..VF_TYPES.length() {
                 if v_idx == v {
-                    const V_USIZE: usize = enums.to_usize(v);
+                    const V_USIZE: usize = v.as(usize);
                     var out = TYPE_NAME;
                     const V_PATH = V_PATHS[v];
                     for seg_i in 0..V_PATH.length() {
@@ -73,7 +73,7 @@ where
                             const F_NAMES = VF_NAMES[v];
                             out = out.as(ComptimeTextBytes).concat(" { ");
                             for f in 0..FIELD_COUNT {
-                                const F_USIZE: usize = enums.to_usize(f);
+                                const F_USIZE: usize = f.as(usize);
                                 const F_NAME: Symbol = F_NAMES[f];
                                 const fty = enums.VariantFieldType(Self, V_USIZE, F_USIZE);
                                 if f > 0 {
@@ -97,7 +97,7 @@ where
                         } else {
                             out = out.as(ComptimeTextBytes).concat("(");
                             for f in 0..FIELD_COUNT {
-                                const F_USIZE: usize = enums.to_usize(f);
+                                const F_USIZE: usize = f.as(usize);
                                 const fty = enums.VariantFieldType(Self, V_USIZE, F_USIZE);
                                 if f > 0 {
                                     out = out.as(ComptimeTextBytes).concat(", ");

@@ -29,15 +29,6 @@ pub enum DataErr {
     DivisionByZero,
 }
 
-{-
-  Exact host-pipeline size conversion during comptime invocation. to_usize
-  rejects negatives and values outside the configured target width; from_usize
-  retains the complete value. Neither operation guesses the compiler's width.
--}
-pub use bindings.to_usize;
-
-pub use bindings.from_usize;
-
 pub use bindings.isize_representation;
 
 pub use bindings.usize_representation;
@@ -52,10 +43,6 @@ pub use bindings.div_trunc;
 pub use bindings.rem_trunc;
 
 impl Integer {
-    pub pure comptime fn from_usize(value: usize) -> Self {
-        bindings.from_usize(value)
-    }
-
     pub pure comptime fn div_trunc(self, divisor: Integer) -> Integer {
         bindings.div_trunc(self, divisor)
     }

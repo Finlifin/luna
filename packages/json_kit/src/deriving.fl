@@ -1309,7 +1309,7 @@ pub derive fn without_allocation for Serialize<.json> {
 
                 let active = meta.enums.enum_variant_index(self);
                 inline for v in 0..variant_field_types.length() {
-                    const variant_index: usize = meta.enums.to_usize(v);
+                    const variant_index: usize = v.as(usize);
                     if active == variant_index {
                         const variant_wire: str = variant_wire_name(variant_paths, variant_attrs, v);
                         const field_count = variant_field_types[v].length();
@@ -1320,7 +1320,7 @@ pub derive fn without_allocation for Serialize<.json> {
                             var chain: Any = '(ok_serialize<W>());
                             if variant_shape == .tuple {
                                 for f in 0..v_field_count {
-                                    const field_index: usize = meta.enums.to_usize(f);
+                                    const field_index: usize = f.as(usize);
                                     const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
                                     const need_comma: bool = f > 0;
                                     let prev_chain = chain;
@@ -1339,7 +1339,7 @@ pub derive fn without_allocation for Serialize<.json> {
                             } else {
                                 const leading_comma: bool = repr == .internal;
                                 for f in 0..v_field_count {
-                                    const field_index: usize = meta.enums.to_usize(f);
+                                    const field_index: usize = f.as(usize);
                                     const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
                                     const field_key: str = variant_fields[f]'tag_name;
                                     const need_comma: bool = leading_comma or f > 0;
@@ -2003,7 +2003,7 @@ pub derive fn from_json for Deserialize<.json> {
                 }
 
                 inline for v in 0..variant_field_types.length() {
-                    const variant_index: usize = meta.enums.to_usize(v);
+                    const variant_index: usize = v.as(usize);
                     const variant_wire: str = variant_wire_name(variant_paths, variant_attrs, v);
                     const field_count = variant_field_types[v].length();
                     const variant_shape: Symbol = variant_shapes[v];
@@ -2011,7 +2011,7 @@ pub derive fn from_json for Deserialize<.json> {
                         const v_field_count = variant_field_types[v].length();
                         var acc: Any = '(DecodeNil {});
                         for f in 0..v_field_count {
-                            const field_index: usize = meta.enums.to_usize(f);
+                            const field_index: usize = f.as(usize);
                             const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
                             let tail_code = acc;
                             acc = '(make_decode_pair(DecodeSlot<FieldType>.empty(), ~<tail_code>));
@@ -2124,7 +2124,7 @@ pub derive fn from_json for Deserialize<.json> {
                                         var acc: Any = '(ok_decode_nil());
                                         if variant_shape == .tuple {
                                             for f in 0..v_field_count {
-                                                const field_index: usize = meta.enums.to_usize(f);
+                                                const field_index: usize = f.as(usize);
                                                 const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
                                                 const need_comma: bool = f > 0;
                                                 let prev_code = acc;
@@ -2225,7 +2225,7 @@ pub derive fn from_json for Deserialize<.json> {
                                                         var chain: Any = '(ok_false());
                                                         if variant_shape != .tuple {
                                                             for f in 0..v_field_count {
-                                                                const field_index: usize = meta.enums.to_usize(f);
+                                                                const field_index: usize = f.as(usize);
                                                                 const field_key: str = variant_fields[f]'tag_name;
                                                                 const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
                                                                 const SlotIndexPath: Type = SlotPath(v_field_count - 1 - f);
@@ -2304,7 +2304,7 @@ pub derive fn from_json for Deserialize<.json> {
                                             var chain: Any = '(ok_false());
                                             if variant_shape != .tuple {
                                                 for f in 0..v_field_count {
-                                                    const field_index: usize = meta.enums.to_usize(f);
+                                                    const field_index: usize = f.as(usize);
                                                     const field_key: str = variant_fields[f]'tag_name;
                                                     const FieldType: Type = meta.enums.VariantFieldType(Self, variant_index, field_index);
                                                     const SlotIndexPath: Type = SlotPath(v_field_count - 1 - f);

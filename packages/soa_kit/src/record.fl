@@ -43,7 +43,7 @@ where
     requires Type.predicates.is_struct(Self),
 {
     fn soa_field_count() -> usize {
-        const COUNT: usize = meta.to_usize(meta.reflection.struct_field_names(Self).length());
+        const COUNT: usize = meta.reflection.struct_field_names(Self).length().as(usize);
         COUNT
     }
 

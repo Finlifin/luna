@@ -9,7 +9,7 @@ use protocols.traits.Default;
 pub const Tuple: pure comptime fn<...Es: meta.List<Type>> -> Type = .Tuple'builtin;
 
 pub pure comptime fn TupleElemType(es: meta.List<Type>, idx: usize) -> Type {
-    es.get(meta.from_usize(idx)) match {
+    es.get(idx.as(Integer)) match {
         elem? => elem,
         null => void,
     }
@@ -20,7 +20,7 @@ pub pure comptime fn tuple_slice_types(
     start: usize,
     end: usize,
 ) -> meta.List<Type> {
-    es.slice(meta.from_usize(start), meta.from_usize(end)) match {
+    es.slice(start.as(Integer), end.as(Integer)) match {
         sliced? => sliced,
         null => [],
     }

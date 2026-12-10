@@ -10,6 +10,5 @@ pub use bindings.{
     construct_enum,
     enum_variant_field_ptr,
     enum_variant_index,
-    to_usize,
 };
 pub use enums.EnumBuilder;

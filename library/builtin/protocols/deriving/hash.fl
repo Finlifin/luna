@@ -25,12 +25,12 @@ where
             let lv = meta.enums.enum_variant_index(self);
             state.as(Hasher).write_usize(lv);
             inline for v in 0..VF_TYPES.length() {
-                const V_U: usize = meta.enums.to_usize(v);
+                const V_U: usize = v.as(usize);
                 if lv == V_U {
                     const FIELD_COUNT = VF_TYPES[v].length();
                     inline if FIELD_COUNT > 0 {
                         inline for f in 0..FIELD_COUNT {
-                            const F_U: usize = meta.enums.to_usize(f);
+                            const F_U: usize = f.as(usize);
                             meta.enums.enum_variant_field_ptr(Self, self, V_U, F_U) match {
                                 fp? => fp.as(Hash).hash(state),
                                 null => {},

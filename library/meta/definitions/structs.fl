@@ -206,12 +206,12 @@ impl StructBuilder {
         }
         self.repr match {
             .bit_packed(width) => {
-                if width == bindings.to_usize(0) {
+                if width == 0usize {
                     return error BuildErr.InvalidLayout;
                 }
             },
             .custom_aligned(align) => {
-                if align == bindings.to_usize(0) {
+                if align == 0usize {
                     return error BuildErr.InvalidLayout;
                 }
             },

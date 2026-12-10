@@ -141,10 +141,8 @@ pub use hashing.{ComptimeBuildHasher, ComptimeHash, ComptimeHasher, DefaultCompt
 pub use integer.{
     DataErr,
     div_trunc,
-    from_usize,
     isize_representation,
     rem_trunc,
-    to_usize,
     usize_representation,
 };
 pub use iterator_impl.{
@@ -342,7 +340,6 @@ pub mod enums {
         construct_enum,
         enum_variant_field_ptr,
         enum_variant_index,
-        to_usize,
     };
 }
 

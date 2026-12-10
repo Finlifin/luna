@@ -34,11 +34,11 @@ where
             let rvals = enums.comptime_enum_variant_field_values(other);
             for v in 0..VF_TYPES.length() {
                 if lv == v {
-                    const V_USIZE: usize = enums.to_usize(v);
+                    const V_USIZE: usize = v.as(usize);
                     const FIELD_COUNT = VF_TYPES[v].length();
                     if FIELD_COUNT > 0 {
                         for f in 0..FIELD_COUNT {
-                            const F_USIZE: usize = enums.to_usize(f);
+                            const F_USIZE: usize = f.as(usize);
                             const fty = enums.VariantFieldType(Self, V_USIZE, F_USIZE);
                             let eq_ok = lvals.value<fty>(f) match {
                                 l? =>

@@ -81,7 +81,7 @@ where
             const VF_TYPES = meta.reflection.enum_variant_field_types(Self);
             let lv = meta.enums.enum_variant_index(self);
             inline for v in 0..VF_TYPES.length() {
-                const V_U: usize = meta.enums.to_usize(v);
+                const V_U: usize = v.as(usize);
                 if lv == V_U {
                     const FIELD_COUNT = VF_TYPES[v].length();
                     const V_SHAPE: Symbol = V_SHAPES[v];
@@ -94,7 +94,7 @@ where
                         const F_NAMES = VF_NAMES[v];
                         const IS_NAMED: bool = V_SHAPE == .named;
                         inline for f in 0..FIELD_COUNT {
-                            const F_U: usize = meta.enums.to_usize(f);
+                            const F_U: usize = f.as(usize);
                             const F_PREFIX: str = enum_field_prefix(f, IS_NAMED, F_NAMES.get(f));
                             inline if F_PREFIX != "" {
                                 output.write_str(F_PREFIX)!;

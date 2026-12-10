@@ -20,17 +20,17 @@ comptime impl ComptimeListPatternView for List<T> where T {
     assoc Rest: Type = Self;
 
     comptime fn list_pattern_view_get_len(self) -> usize {
-        to_usize(self.length())
+        self.length().as(usize)
     }
 
     comptime fn list_pattern_view_get_element(self, index: usize) -> T {
         -- A local index lets the VM copy only the selected element.
-        let position = from_usize(index);
+        let position = index.as(Integer);
         self[position]
     }
 
     comptime fn list_pattern_view_rest(self, start: usize) -> List<T> {
-        self.slice(from_usize(start), self.length()) match {
+        self.slice(start.as(Integer), self.length()) match {
             rest? => rest,
             null => [],
         }
