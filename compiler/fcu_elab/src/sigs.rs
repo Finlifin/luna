@@ -14,8 +14,8 @@ use fcu::{
     AliasDefData, AnalUnit, AssociatedRecipeData, BodyIrHandle, BucketId, ContractBoundary,
     ContractData, DeclAttrBits, DeclFlags, DeclId, DeclKind, DeclSigData, Dependee, ElabError,
     ElabResult, ExtraSlice, Fcu, ImplHeaderData, ImplPhase, ModuleId, OpenDefData, OptDeclId,
-    OptSymId, OptTermId, PackageId, PerThread, SafetyLevel, Severity, Sort, TermId, ThreadId,
-    TraitHeaderData,
+    OptSymId, OptTermId, PackageId, PerThread, SafetyLevel, Severity, Sort, SourceSpan, TermId,
+    ThreadId, TraitHeaderData,
 };
 use fcu_tyres::{
     ClauseItem, ParamDecl, encode_clauses, encode_decl_slice, encode_param_decls,
@@ -776,6 +776,7 @@ fn elaborate_fn_sig_data(
         if matches!(p.ty.kind, OwnedTyParamKind::Variadic(..)) {
             collector_index = Some(idx as u32);
         }
+        validate_is_type_term(pt, item_file, p.span, sig_unit, pty)?;
         param_specs.push(ParamSpec { ty: pty, sort });
         param_domains.push(pty);
 
@@ -794,7 +795,11 @@ fn elaborate_fn_sig_data(
     }
 
     let result_ty = match fn_sig.return_ty {
-        Some(ret_expr) => eval_type_expr(exec, pt, file, ret_expr, &fn_scope)?,
+        Some(ret_expr) => {
+            let rt = eval_type_expr(exec, pt, file, ret_expr, &fn_scope)?;
+            validate_is_type_term(pt, item_file, file.expr(ret_expr).span, sig_unit, rt)?;
+            rt
+        }
         None => TermId::VOID,
     };
 
@@ -1522,7 +1527,14 @@ pub fn eval_type_expr(
             for &it in items {
                 ts.push(eval_type_expr(exec, pt, file, it, scope)?);
             }
-            Ok(pool.intern_term(tid, &TermKey::Tuple(&ts)))
+            if ts.is_empty() {
+                Ok(pool.intern_term(tid, &TermKey::Tuple(&[])))
+            } else {
+                // Parenthesized `(a, b)` is always a tuple value (`ValTuple`), never a tuple type
+                // (`Tuple<A, B>`). Valid as a value argument (`Key<[bool], (true,)>`), rejected in
+                // type position (`fn f(x: (u32, bool))`) by `validate_is_type_term`.
+                Ok(pool.intern_term(tid, &TermKey::ValTuple(&ts)))
+            }
         }
         OwnedExprKind::ResolvedClauseParam(name, did) => {
             if let Some(t) = scope.lookup_clause_param(name, Some(*did)) {
@@ -1925,6 +1937,134 @@ pub fn eval_type_expr(
     }
 }
 
+/// Reject concrete comptime value terms (e.g. `3`, `true`, `"hi"`) when used in a type position.
+pub(crate) fn validate_is_type_term(
+    pt: &PerThread<'_>,
+    file: fcu::FileId,
+    span: SourceSpan,
+    unit: AnalUnit,
+    term: TermId,
+) -> ElabResult<()> {
+    let is_value_term = matches!(
+        pt.fcu.pool.view(term),
+        TermData::ValInt(_)
+            | TermData::ValBool(_)
+            | TermData::ValFloat16(_)
+            | TermData::ValFloat32(_)
+            | TermData::ValFloat64(_)
+            | TermData::ValChar(_)
+            | TermData::ValString(_)
+            | TermData::ValSymbol(_)
+            | TermData::ValTuple(_)
+            | TermData::ValNominal { .. }
+            | TermData::ValRecord(_)
+            | TermData::ValListConcat { .. }
+    );
+    if is_value_term {
+        let got = crate::type_display::format_term(pt.fcu, term);
+        let diag = pt.fcu.diags.emit(
+            unit,
+            file,
+            span,
+            Severity::Error,
+            Some(2202),
+            format!("expected a type, found value `{got}`"),
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    Ok(())
+}
+
+/// Validate a concrete comptime argument term against a declared parameter/clause domain type.
+pub(crate) fn validate_term_matches_domain(
+    pt: &PerThread<'_>,
+    file: fcu::FileId,
+    span: SourceSpan,
+    unit: AnalUnit,
+    arg: TermId,
+    domain: TermId,
+) -> ElabResult<()> {
+    if arg == TermId::ANY_TYPE
+        || domain == TermId::ANY_TYPE
+        || matches!(
+            pt.fcu.pool.view(arg),
+            TermData::Bound { .. }
+                | TermData::Rigid { .. }
+                | TermData::Hole { .. }
+                | TermData::ComptimeCall { .. }
+                | TermData::AssociatedType { .. }
+                | TermData::FieldType { .. }
+        )
+        || matches!(
+            pt.fcu.pool.view(domain),
+            TermData::Bound { .. }
+                | TermData::Rigid { .. }
+                | TermData::Hole { .. }
+                | TermData::ComptimeCall { .. }
+                | TermData::AssociatedType { .. }
+                | TermData::FieldType { .. }
+        )
+    {
+        return Ok(());
+    }
+    if domain == TermId::TYPE {
+        return validate_is_type_term(pt, file, span, unit, arg);
+    }
+    let mismatch = match pt.fcu.pool.view(domain) {
+        TermData::Primitive(Primitive::Bool) => {
+            !matches!(pt.fcu.pool.view(arg), TermData::ValBool(_))
+        }
+        TermData::Primitive(
+            Primitive::I8
+            | Primitive::I16
+            | Primitive::I32
+            | Primitive::I64
+            | Primitive::I128
+            | Primitive::Isize
+            | Primitive::U8
+            | Primitive::U16
+            | Primitive::U32
+            | Primitive::U64
+            | Primitive::U128
+            | Primitive::Usize
+            | Primitive::Integer,
+        ) => !matches!(pt.fcu.pool.view(arg), TermData::ValInt(_)),
+        TermData::Primitive(Primitive::Str) => {
+            !matches!(pt.fcu.pool.view(arg), TermData::ValString(_))
+        }
+        TermData::Primitive(Primitive::Char) => {
+            !matches!(pt.fcu.pool.view(arg), TermData::ValChar(_))
+        }
+        TermData::Primitive(Primitive::Symbol) => {
+            !matches!(pt.fcu.pool.view(arg), TermData::ValSymbol(_))
+        }
+        TermData::Primitive(
+            Primitive::F16 | Primitive::Bf16 | Primitive::F32 | Primitive::F64 | Primitive::Float,
+        ) => !matches!(
+            pt.fcu.pool.view(arg),
+            TermData::ValFloat16(_)
+                | TermData::ValFloat32(_)
+                | TermData::ValFloat64(_)
+                | TermData::ValInt(_)
+        ),
+        _ => false,
+    };
+    if mismatch {
+        let exp = crate::type_display::format_term(pt.fcu, domain);
+        let got = crate::type_display::format_term(pt.fcu, arg);
+        let diag = pt.fcu.diags.emit(
+            unit,
+            file,
+            span,
+            Severity::Error,
+            Some(2202),
+            format!("type mismatch in comptime argument: expected `{exp}`, found `{got}`"),
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    Ok(())
+}
+
 /// Resolve a declaration `decl` applied to type/value `args` into its semantic `TermId`:
 /// - `TypeAlias` -> ensures `AliasDef` and instantiates target (never unfolds `NormalFormHead`!).
 /// - `NormalFormHead` -> `TermKey::NormalForm { head: decl, sort: Type, args }` (NEVER unfolds!).
@@ -2038,8 +2178,25 @@ pub fn resolve_decl_as_type_in_scope(
             if !sig_in_progress {
                 if let Ok(sig_data) = pt.ensure_decl_sig(decl, exec) {
                     let tparams = fcu_tyres::decode_param_decls(pool, sig_data.type_params);
+                    let active_file = pt
+                        .fcu
+                        .decls
+                        .meta(DeclId(pt.active_unit.id))
+                        .map_or(fcu::FileId(0), |m| m.file);
                     let mut hole_idx = 0u16;
                     for (i, pd) in tparams.iter().enumerate() {
+                        if let Some(&arg) = full_args.get(i) {
+                            if pd.sort != Sort::Runtime {
+                                validate_term_matches_domain(
+                                    pt,
+                                    active_file,
+                                    SourceSpan::DUMMY,
+                                    pt.active_unit,
+                                    arg,
+                                    pd.domain,
+                                )?;
+                            }
+                        }
                         if pd.sort == Sort::Runtime {
                             if let Some(arg) = full_args.get_mut(i) {
                                 if *arg == TermId::ANY_TYPE {
@@ -2147,6 +2304,39 @@ pub fn resolve_decl_as_type_in_scope(
             }
             if let Some(v) = try_eval_mounted_allocator_error_row(pt, decl, args) {
                 return Ok(v);
+            }
+            // Validate concrete arguments against the comptime function's declared parameter domains
+            // (e.g. `Wrap(3)` where `pure comptime fn Wrap(T: Type) -> Type` must be rejected!).
+            if let Ok(callee_sig) = pt.ensure_decl_sig(decl, exec).copied() {
+                let mut inner = callee_sig.sig;
+                for _ in 0..4 {
+                    match pool.view(inner) {
+                        TermData::PureFunction(i)
+                        | TermData::UnsafeFunction(i)
+                        | TermData::ComptimeFunction(i)
+                        | TermData::NormalFormFunction { inner: i, .. } => inner = i,
+                        _ => break,
+                    }
+                }
+                if let TermData::Function { params, .. } = pool.view(inner) {
+                    let active_file = pt
+                        .fcu
+                        .decls
+                        .meta(DeclId(pt.active_unit.id))
+                        .map_or(fcu::FileId(0), |m| m.file);
+                    for (i, p) in params.iter().enumerate() {
+                        if let Some(&arg) = args.get(i) {
+                            validate_term_matches_domain(
+                                pt,
+                                active_file,
+                                SourceSpan::DUMMY,
+                                pt.active_unit,
+                                arg,
+                                p.ty,
+                            )?;
+                        }
+                    }
+                }
             }
             // Direct `ComptimeVm` evaluation of type-computing comptime fn (ZERO `nir::Package`!)
             // If the callee has a variadic clause parameter (e.g. `where ...Ts: meta.List<Type>`),

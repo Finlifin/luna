@@ -362,6 +362,39 @@ pub fn elaborate_open_instance(
                         TypeRef::from_closed(r),
                     ));
                 }
+                fcu_tyres::ClauseItem::TraitBound {
+                    subject,
+                    trait_id,
+                    trait_args,
+                } => {
+                    let s = if decl_inputs.is_empty() {
+                        subject
+                    } else {
+                        subst_term(elab.pool(), elab.tid(), subject, 0, &decl_inputs)
+                    };
+                    let targs: SmallVec<[TermId; 4]> = trait_args
+                        .into_iter()
+                        .map(|a| {
+                            if decl_inputs.is_empty() {
+                                a
+                            } else {
+                                subst_term(elab.pool(), elab.tid(), a, 0, &decl_inputs)
+                            }
+                        })
+                        .collect();
+                    let qphase =
+                        if matches!(phase, FunctionPhase::Comptime | FunctionPhase::NormalForm) {
+                            fcu_tyres::QueryPhase::Comptime
+                        } else {
+                            fcu_tyres::QueryPhase::Runtime
+                        };
+                    elab.capabilities.push(fcu_tyres::TraitGoal::new(
+                        TypeRef::from_closed(s),
+                        trait_id,
+                        targs,
+                        qphase,
+                    ));
+                }
                 _ => {}
             }
         }

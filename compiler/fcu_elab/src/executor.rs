@@ -959,8 +959,32 @@ impl FcuElabExecutor {
                         } else {
                             Some(TypeRef::from_closed(pty))
                         };
-                        let _ =
+                        let (def_e, def_ty) =
                             crate::exprs::elaborate_expr(self, &mut elab, &file, *def_expr, exp)?;
+                        if let Some(exp_tr) = exp
+                            && exp_tr.core != TermId::ANY_TYPE
+                            && def_ty.core != TermId::ANY_TYPE
+                            && def_ty.core != TermId::NEVER
+                            && !matches!(
+                                elab.pool().view(exp_tr.core),
+                                TermData::Rigid { .. } | TermData::Bound { .. }
+                            )
+                            && !matches!(
+                                elab.pool().view(def_ty.core),
+                                TermData::Primitive(semantic_pool::Primitive::Integer)
+                            )
+                        {
+                            let def_span = file.expr(*def_expr).span;
+                            let def_range = crate::unit_elab::UnitElab::to_range(def_span);
+                            let (_, cty) = crate::exprs::coerce_to_expected_wrapper(
+                                &mut elab,
+                                def_e,
+                                def_ty,
+                                Some(exp_tr),
+                                def_range,
+                            );
+                            crate::exprs::unify_expected(&mut elab, cty, exp_tr, def_span)?;
+                        }
                         check_default_supplier_termination(self, &mut elab, &file, *def_expr)?;
                     }
                 }
@@ -1068,7 +1092,173 @@ impl FcuElabExecutor {
                             TypeRef::from_closed(r),
                         ));
                     }
+                    fcu_tyres::ClauseItem::TraitBound {
+                        subject,
+                        trait_id,
+                        trait_args,
+                    } => {
+                        let s = if rigid_terms.is_empty() {
+                            subject
+                        } else {
+                            semantic_pool::subst_term(
+                                elab.pool(),
+                                elab.tid(),
+                                subject,
+                                0,
+                                &rigid_terms,
+                            )
+                        };
+                        let targs: smallvec::SmallVec<[TermId; 4]> = trait_args
+                            .into_iter()
+                            .map(|a| {
+                                if rigid_terms.is_empty() {
+                                    a
+                                } else {
+                                    semantic_pool::subst_term(
+                                        elab.pool(),
+                                        elab.tid(),
+                                        a,
+                                        0,
+                                        &rigid_terms,
+                                    )
+                                }
+                            })
+                            .collect();
+                        let qphase =
+                            if matches!(phase, FunctionPhase::Comptime | FunctionPhase::NormalForm)
+                            {
+                                fcu_tyres::QueryPhase::Comptime
+                            } else {
+                                fcu_tyres::QueryPhase::Runtime
+                            };
+                        elab.capabilities.push(fcu_tyres::TraitGoal::new(
+                            TypeRef::from_closed(s),
+                            trait_id,
+                            targs,
+                            qphase,
+                        ));
+                    }
                     _ => {}
+                }
+            }
+        }
+        // Seed enclosing trait / impl self capability into `elab.capabilities`.
+        let enclosing_parent = elab.pt.fcu.decls.meta(decl).and_then(|m| m.parent.get());
+        if let Some(pdecl) = enclosing_parent
+            && let Some(pmeta) = elab.pt.fcu.decls.meta(pdecl)
+        {
+            let qphase = if matches!(phase, FunctionPhase::Comptime | FunctionPhase::NormalForm) {
+                fcu_tyres::QueryPhase::Comptime
+            } else {
+                fcu_tyres::QueryPhase::Runtime
+            };
+            if pmeta.kind == fcu::DeclKind::Trait {
+                let self_rigid = elab.pool().intern_term(
+                    elab.tid(),
+                    &TermKey::Rigid {
+                        decl: pdecl,
+                        sort: fcu::Sort::Type,
+                    },
+                );
+                let trait_arg_rigids: smallvec::SmallVec<[TermId; 4]> = rigid_terms
+                    .iter()
+                    .skip(self_offset)
+                    .take(parent_clauses.len())
+                    .copied()
+                    .collect();
+                elab.capabilities.push(fcu_tyres::TraitGoal::new(
+                    TypeRef::from_closed(self_rigid),
+                    pdecl,
+                    trait_arg_rigids,
+                    qphase,
+                ));
+            } else if pmeta.kind == fcu::DeclKind::CodeGenerator {
+                let self_rigid = elab.pool().intern_term(
+                    elab.tid(),
+                    &TermKey::Rigid {
+                        decl: pdecl,
+                        sort: fcu::Sort::Type,
+                    },
+                );
+                if let Some(pi) = parent_item
+                    && let OwnedItemKind::Deriver { trait_ref, .. } = &pi.kind
+                {
+                    let mut scope = crate::sigs::TypeEvalScope::new();
+                    scope.self_ty = Some(self_rigid);
+                    for &(csym, cdid, term, dom) in &elab.clause_scope {
+                        let cname = elab.pool().sym_str(csym).to_string();
+                        let sort = elab.pool().sort(term);
+                        scope.params.push((cname, cdid, term, dom, sort));
+                    }
+                    if let Ok(Some((iface, targs))) = crate::sigs::eval_trait_application(
+                        self, elab.pt, &file, *trait_ref, &scope,
+                    ) {
+                        let ta4: smallvec::SmallVec<[TermId; 4]> = targs.into_iter().collect();
+                        elab.capabilities.push(fcu_tyres::TraitGoal::new(
+                            TypeRef::from_closed(self_rigid),
+                            iface,
+                            ta4,
+                            qphase,
+                        ));
+                    }
+                }
+            } else if pmeta.kind == fcu::DeclKind::Impl
+                && let Ok(ihdr) = elab.pt.ensure_impl_header(pdecl, self).copied()
+            {
+                let subj = if rigid_terms.is_empty() {
+                    ihdr.subject
+                } else {
+                    semantic_pool::subst_term(
+                        elab.pool(),
+                        elab.tid(),
+                        ihdr.subject,
+                        0,
+                        &rigid_terms,
+                    )
+                };
+                if ihdr.trait_decl != DeclId(u32::MAX) {
+                    elab.capabilities.push(fcu_tyres::TraitGoal::new(
+                        TypeRef::from_closed(subj),
+                        ihdr.trait_decl,
+                        smallvec::SmallVec::new(),
+                        qphase,
+                    ));
+                }
+                for ic in fcu_tyres::decode_clauses(elab.pool(), ihdr.clauses) {
+                    if let fcu_tyres::ClauseItem::TraitBound {
+                        subject: cs,
+                        trait_id: ct,
+                        trait_args: ca,
+                    } = ic
+                    {
+                        let s = if rigid_terms.is_empty() {
+                            cs
+                        } else {
+                            semantic_pool::subst_term(elab.pool(), elab.tid(), cs, 0, &rigid_terms)
+                        };
+                        let targs: smallvec::SmallVec<[TermId; 4]> = ca
+                            .into_iter()
+                            .map(|a| {
+                                if rigid_terms.is_empty() {
+                                    a
+                                } else {
+                                    semantic_pool::subst_term(
+                                        elab.pool(),
+                                        elab.tid(),
+                                        a,
+                                        0,
+                                        &rigid_terms,
+                                    )
+                                }
+                            })
+                            .collect();
+                        elab.capabilities.push(fcu_tyres::TraitGoal::new(
+                            TypeRef::from_closed(s),
+                            ct,
+                            targs,
+                            qphase,
+                        ));
+                    }
                 }
             }
         }

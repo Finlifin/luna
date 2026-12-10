@@ -118,10 +118,27 @@ impl CapabilityEnv {
                         trait_args: super_args,
                     } = clause
                     {
-                        let inst_subj = subst_term(pool, pt.tid, subject, 0, &subst_frame);
+                        let raw_subj = if matches!(
+                            pool.view(subject),
+                            TermData::Rigid { decl, .. } if decl == goal.trait_id
+                        ) {
+                            goal.subject.core
+                        } else {
+                            subst_term(pool, pt.tid, subject, 0, &subst_frame)
+                        };
+                        let inst_subj = raw_subj;
                         let inst_args: SmallVec<[TermId; 4]> = super_args
                             .iter()
-                            .map(|&a| subst_term(pool, pt.tid, a, 0, &subst_frame))
+                            .map(|&a| {
+                                if matches!(
+                                    pool.view(a),
+                                    TermData::Rigid { decl, .. } if decl == goal.trait_id
+                                ) {
+                                    goal.subject.core
+                                } else {
+                                    subst_term(pool, pt.tid, a, 0, &subst_frame)
+                                }
+                            })
                             .collect();
                         let super_goal = TraitGoal {
                             subject: TypeRef::new(inst_subj, goal.subject.env),
