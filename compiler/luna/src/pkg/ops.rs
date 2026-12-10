@@ -1816,8 +1816,19 @@ impl WorkspaceRequest {
                 let text = String::from_utf8_lossy(&bytes);
                 emit_text_output(self.options.output.as_deref(), &text)
             }
+            WorkspaceAction::Invoke { entry: fn_name, .. } => {
+                let (entry, sysroot, cache_dir, jobs) =
+                    self.resolve_fcu_inputs(pkg, umbrella, effective_target, include_dev)?;
+                let out = crate::fcu_driver::invoke_comptime_entry_fcu(
+                    &entry,
+                    &sysroot,
+                    &cache_dir,
+                    jobs,
+                    &fn_name,
+                )?;
+                emit_text_output(self.options.output.as_deref(), &out)
+            }
             WorkspaceAction::Instantiate { .. }
-            | WorkspaceAction::Invoke { .. }
             | WorkspaceAction::Interpret { .. }
             | WorkspaceAction::AnalyzeTextRegions { .. }
             | WorkspaceAction::AnalyzeResources { .. } => Err(

@@ -327,7 +327,7 @@ pub fn elaborate_nominal_header(
     // `struct_field_attributes(T)`, and `enum_variant_attributes(T)` fold accurately at comptime!
     if let Some(attrs) = file.item_attrs.get(&item_idx) {
         if !attrs.is_empty() {
-            crate::sigs::validate_item_attrs(pt, &file, decl, item_idx, &item)?;
+            crate::sigs::validate_item_attrs(exec, pt, &file, decl, item_idx, &item)?;
             let obj = eval_attr_list_to_object(exec, pt, &file, Some(decl), attrs, &scope)?;
             exec.comptime_services.register_decl_attr_object(decl, obj);
         }

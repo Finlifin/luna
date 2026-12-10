@@ -165,12 +165,14 @@ pub(crate) enum EvalFlow {
 }
 
 /// Live comptime closure value captured during evaluation.
+/// Captured variables use shared mutable cells (`Arc<Mutex<TermId>>`) so mutations
+/// persist across successive calls and across aliases of the same closure.
 #[derive(Clone, Debug)]
-pub(crate) struct LiveClosure {
+pub struct LiveClosure {
     pub(crate) source_body: Arc<BodyIr>,
     pub(crate) body_expr: ExprId,
     pub(crate) parameters: SmallVec<[LocalIdx; 4]>,
-    pub(crate) captures: SmallVec<[(LocalIdx, VmVal); 4]>,
+    pub(crate) captures: SmallVec<[(LocalIdx, Arc<parking_lot::Mutex<TermId>>); 4]>,
 }
 
 /// Active algebraic effect handler installed by `Op::EffectHandle`.
@@ -204,6 +206,7 @@ pub struct ComptimeVm<'a, H: ComptimeHost + ?Sized> {
 
     pub(crate) frames: Vec<VmFrame>,
     pub(crate) closures: Vec<LiveClosure>,
+    pub(crate) shared_capture_cells: FxHashMap<(usize, LocalIdx), Arc<parking_lot::Mutex<TermId>>>,
     pub(crate) effect_handlers: Vec<ActiveEffectHandler>,
     call_counts: FxHashMap<DeclId, u32>,
     /// Tracks whether the current evaluation remains pure & eligible for `MemoizedCall`.
@@ -239,6 +242,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             jit_override: None,
             frames: Vec::new(),
             closures: Vec::new(),
+            shared_capture_cells: FxHashMap::default(),
             effect_handlers: Vec::new(),
             call_counts: FxHashMap::default(),
             allow_memoize: true,
@@ -256,6 +260,15 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     pub fn with_jit_engine(mut self, jit: &'a ComptimeJitEngine) -> Self {
         self.jit_override = Some(jit);
         self
+    }
+
+    pub fn with_closures(mut self, closures: Vec<LiveClosure>) -> Self {
+        self.closures = closures;
+        self
+    }
+
+    pub fn into_closures(self) -> Vec<LiveClosure> {
+        self.closures
     }
 
     #[inline]
@@ -1014,6 +1027,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     }
 
     pub(crate) fn pop_frame(&mut self) {
+        let popped_idx = self.frames.len().saturating_sub(1);
+        self.shared_capture_cells
+            .retain(|&(fi, _), _| fi != popped_idx);
         if let Some(frame) = self.frames.pop() {
             self.slots.rollback_frame(frame.slots_cp);
         }
@@ -1866,7 +1882,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 parameters,
                 captures,
             } => {
-                let mut cap_vals: SmallVec<[(LocalIdx, VmVal); 4]> =
+                let frame_idx = self.frames.len().saturating_sub(1);
+                let mut cap_vals: SmallVec<[(LocalIdx, Arc<parking_lot::Mutex<TermId>>); 4]> =
                     SmallVec::with_capacity(captures.len());
                 for cap in captures.iter() {
                     let v = if cap.initializer.is_none() {
@@ -1877,7 +1894,19 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                             flow => return Ok(flow),
                         }
                     };
-                    cap_vals.push((cap.binding, v));
+                    let frozen = self.freeze_to_term(v, FreezeMode::MaterializeClosed)?;
+                    let cell = if let Some(existing) =
+                        self.shared_capture_cells.get(&(frame_idx, cap.binding))
+                    {
+                        *existing.lock() = frozen;
+                        Arc::clone(existing)
+                    } else {
+                        let c = Arc::new(parking_lot::Mutex::new(frozen));
+                        self.shared_capture_cells
+                            .insert((frame_idx, cap.binding), Arc::clone(&c));
+                        c
+                    };
+                    cap_vals.push((cap.binding, cell));
                 }
                 let cl_idx = self.closures.len() as u64;
                 self.closures.push(LiveClosure {
@@ -3431,8 +3460,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
 
     fn invoke_live_closure(&mut self, cl: &LiveClosure, args: &[VmVal]) -> VmResult<VmVal> {
         self.push_frame(&cl.source_body, &[])?;
-        for &(cap_local, cap_val) in &cl.captures {
-            self.init_local(&cl.source_body, cap_local, cap_val)?;
+        let new_frame_idx = self.frames.len().saturating_sub(1);
+        for (cap_local, cell) in &cl.captures {
+            let cur_term = *cell.lock();
+            self.init_local(&cl.source_body, *cap_local, VmVal::term(cur_term))?;
+            self.shared_capture_cells
+                .insert((new_frame_idx, *cap_local), Arc::clone(cell));
         }
         for (&param_local, &arg_val) in cl.parameters.iter().zip(args.iter()) {
             self.init_local(&cl.source_body, param_local, arg_val)?;
@@ -3442,6 +3475,16 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             EvalFlow::Break(_) => Err(VmError::InvalidControlFlow("break escaped closure")),
             EvalFlow::Continue(_) => Err(VmError::InvalidControlFlow("continue escaped closure")),
         };
+        // Persist any mutations made to captured variables back to the shared capture cells!
+        for (cap_local, cell) in &cl.captures {
+            if let Ok(updated_val) = self.read_local_val(*cap_local) {
+                if let Ok(updated_term) =
+                    self.freeze_to_term(updated_val, FreezeMode::MaterializeClosed)
+                {
+                    *cell.lock() = updated_term;
+                }
+            }
+        }
         self.pop_frame();
         res
     }
@@ -5047,7 +5090,11 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 if let Some(&t) = args.first() {
                     if let TermData::Nominal { decl, args: targs } = self.pool().view(t) {
                         let arg_vec: SmallVec<[TermId; 4]> = targs.into_iter().collect();
-                        if let Ok(hdr) = self.host.ensure_nominal_header(decl) {
+                        if let Some(staged) = self.staged_synth.lookup_nominal(decl) {
+                            for f in &staged.fields {
+                                types.push(f.ty);
+                            }
+                        } else if let Ok(hdr) = self.host.ensure_nominal_header(decl) {
                             let raw: Vec<u32> = self.pool().extra_slice(hdr.fields).to_vec();
                             for pair in raw.chunks_exact(2) {
                                 let mut ft = TermId(pair[1]);
@@ -5159,7 +5206,13 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 let mut names: SmallVec<[TermId; 8]> = SmallVec::new();
                 if let Some(&t) = args.first() {
                     if let TermData::Nominal { decl, .. } = self.pool().view(t) {
-                        if let Ok(hdr) = self.host.ensure_nominal_header(decl) {
+                        if let Some(staged) = self.staged_synth.lookup_nominal(decl) {
+                            let field_syms: SmallVec<[SymId; 8]> =
+                                staged.fields.iter().map(|f| f.name).collect();
+                            for fsym in field_syms {
+                                names.push(self.pool().intern_term(tid, &TermKey::ValSymbol(fsym)));
+                            }
+                        } else if let Ok(hdr) = self.host.ensure_nominal_header(decl) {
                             let raw: Vec<u32> = self.pool().extra_slice(hdr.fields).to_vec();
                             for pair in raw.chunks_exact(2) {
                                 names.push(
@@ -5696,6 +5749,132 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     self.host.pool(),
                     name,
                     rep,
+                    0,
+                    false,
+                    max_synth,
+                )?;
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::Nominal {
+                        decl: staged_decl,
+                        args: &[],
+                    },
+                ))
+            }
+            "build_enum_paths" => {
+                self.allow_memoize = false;
+                let name = args
+                    .first()
+                    .and_then(|&t| match self.pool().view(t) {
+                        TermData::ValSymbol(s) | TermData::ValString(s) => Some(s),
+                        _ => None,
+                    })
+                    .unwrap_or(SymId::EMPTY);
+                let mut path_lists = Vec::new();
+                if let Some(&t) = args.get(2) {
+                    crate::reflection::flatten_list_term(self.pool(), t, &mut path_lists)?;
+                }
+                let mut shape_terms = Vec::new();
+                if let Some(&t) = args.get(3) {
+                    crate::reflection::flatten_list_term(self.pool(), t, &mut shape_terms)?;
+                }
+                let mut fname_lists = Vec::new();
+                if let Some(&t) = args.get(4) {
+                    crate::reflection::flatten_list_term(self.pool(), t, &mut fname_lists)?;
+                }
+                let mut ftype_lists = Vec::new();
+                if let Some(&t) = args.get(5) {
+                    crate::reflection::flatten_list_term(self.pool(), t, &mut ftype_lists)?;
+                }
+                let mut variants = Vec::with_capacity(path_lists.len());
+                for (vi, &path_t) in path_lists.iter().enumerate() {
+                    let vname = match self.pool().view(path_t) {
+                        TermData::ValSymbol(sym) | TermData::ValString(sym) => sym,
+                        _ => {
+                            let mut segs = Vec::new();
+                            crate::reflection::flatten_list_term(self.pool(), path_t, &mut segs)?;
+                            segs.last()
+                                .and_then(|&s| match self.pool().view(s) {
+                                    TermData::ValSymbol(sym) | TermData::ValString(sym) => {
+                                        Some(sym)
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or(SymId::EMPTY)
+                        }
+                    };
+                    let shape = shape_terms
+                        .get(vi)
+                        .and_then(|&st| match self.pool().view(st) {
+                            TermData::ValSymbol(sym) | TermData::ValString(sym) => {
+                                match self.pool().sym_str(sym) {
+                                    "tuple" => Some(semantic_pool::VariantShape::Tuple),
+                                    "struct" => Some(semantic_pool::VariantShape::Struct),
+                                    _ => Some(semantic_pool::VariantShape::Unit),
+                                }
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(semantic_pool::VariantShape::Unit);
+                    let mut v_fnames = Vec::new();
+                    if let Some(&fnl) = fname_lists.get(vi) {
+                        if matches!(
+                            self.pool().view(fnl),
+                            TermData::ValSymbol(_) | TermData::ValString(_)
+                        ) {
+                            v_fnames.push(fnl);
+                        } else {
+                            let _ = crate::reflection::flatten_list_term(
+                                self.pool(),
+                                fnl,
+                                &mut v_fnames,
+                            );
+                        }
+                    }
+                    let mut v_ftypes = Vec::new();
+                    if let Some(&ftl) = ftype_lists.get(vi) {
+                        if matches!(
+                            self.pool().view(ftl),
+                            TermData::ValListConcat { .. }
+                                | TermData::ValTuple(_)
+                                | TermData::ValNominal { .. }
+                        ) {
+                            let _ = crate::reflection::flatten_list_term(
+                                self.pool(),
+                                ftl,
+                                &mut v_ftypes,
+                            );
+                        } else {
+                            v_ftypes.push(ftl);
+                        }
+                    }
+                    let mut fields = SmallVec::with_capacity(v_ftypes.len());
+                    for (fi, &ft) in v_ftypes.iter().enumerate() {
+                        let fsym = v_fnames
+                            .get(fi)
+                            .and_then(|&fn_t| match self.pool().view(fn_t) {
+                                TermData::ValSymbol(s) | TermData::ValString(s) => Some(s),
+                                _ => None,
+                            })
+                            .unwrap_or(SymId::EMPTY);
+                        fields.push(crate::synth::SynthFieldSpec { name: fsym, ty: ft });
+                    }
+                    variants.push(crate::synth::SynthVariantSpec {
+                        name: vname,
+                        shape,
+                        fields,
+                    });
+                }
+                if variants.is_empty() {
+                    return Err(VmError::SynthError(
+                        "enum must declare at least one variant".into(),
+                    ));
+                }
+                let max_synth = self.budget.max_synth_defs;
+                let staged_decl = self.staged_synth.stage_enum(
+                    self.host.pool(),
+                    name,
+                    variants,
                     0,
                     false,
                     max_synth,

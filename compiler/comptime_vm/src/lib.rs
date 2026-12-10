@@ -75,5 +75,5 @@ pub use val_ops::{FloatDomain, IntDomain};
 pub use value::{
     ArenaObjKind, CodeHandleId, ComptimeVal, NarrowKind, SlotRefId, VmVal, VmValTag, layout,
 };
-pub use vm::{CLOSURE_STORE_TAG, ComptimeVm, ExecutionTier, comptime_intrinsic};
+pub use vm::{CLOSURE_STORE_TAG, ComptimeVm, ExecutionTier, LiveClosure, comptime_intrinsic};
 pub use world::{ComptimeHost, ComptimeServices, FcuComptimeHost, type_head_key_for_term};

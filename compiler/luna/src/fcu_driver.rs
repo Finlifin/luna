@@ -372,6 +372,114 @@ struct PreparedFcuSession {
     diagnostics: Vec<String>,
 }
 
+/// Invoke a top-level `comptime fn` (or evaluate a top-level `const`) named `entry_name`
+/// on the pure-FCU `ComptimeVm`, returning a formatted result line for `luna comptime`.
+pub fn invoke_comptime_entry_fcu(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    jobs: usize,
+    entry_name: &str,
+) -> Result<String, String> {
+    let sess = prepare_fcu_session(entry, sysroot, cache_dir, jobs, true, false)?;
+    if sess.error_count > 0 {
+        emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
+        release_all_remaining_bodies(&sess.fcu);
+        return Err(if sess.diagnostics.is_empty() {
+            "compilation failed".into()
+        } else {
+            sess.diagnostics.join("")
+        });
+    }
+
+    let mut target: Option<(DeclId, DeclKind)> = None;
+    for raw in 0..sess.fcu.decls.decl_count() {
+        let d = DeclId(raw);
+        let Some(meta) = sess.fcu.decls.meta(d) else {
+            continue;
+        };
+        if meta.pkg != sess.primary_fcu_id {
+            continue;
+        }
+        let dname = sess.fcu.pool.sym_str(meta.name);
+        let path_matches = sess
+            .fcu
+            .cold_meta
+            .decl_path(d)
+            .is_some_and(|p| p == entry_name || p.ends_with(&format!(".{entry_name}")));
+        if dname != entry_name && !path_matches {
+            continue;
+        }
+        match meta.kind {
+            DeclKind::Function if meta.flags.contains(fcu::DeclFlags::IS_COMPTIME) => {
+                target = Some((d, DeclKind::Function));
+                break;
+            }
+            DeclKind::Const => {
+                target = Some((d, DeclKind::Const));
+            }
+            _ => {}
+        }
+    }
+
+    let Some((target_decl, kind)) = target else {
+        release_all_remaining_bodies(&sess.fcu);
+        return Err(format!(
+            "comptime entry `{entry_name}` not found in primary package"
+        ));
+    };
+
+    let mut pt = PerThread::new(&sess.fcu, ThreadId(0));
+    let val_res = match kind {
+        DeclKind::Function => sess.exec.eval_comptime_call(&mut pt, target_decl, &[]),
+        DeclKind::Const => pt
+            .ensure_const_val(target_decl, &sess.exec)
+            .map(|cv| cv.val),
+        _ => unreachable!(),
+    };
+    let rendered = match val_res {
+        Ok(term) => match sess.fcu.pool.view(term) {
+            TermData::ValInt(bi) => {
+                let mut val: u128 = 0;
+                for &limb in bi.limbs.iter().rev() {
+                    val = (val << 32) | (limb as u128);
+                }
+                if bi.negative && val != 0 {
+                    format!("-{val}\n")
+                } else {
+                    format!("{val}\n")
+                }
+            }
+            TermData::ValBool(b) => format!("{b}\n"),
+            TermData::ValChar(c) => format!("{c}\n"),
+            TermData::ValString(s) => format!("{}\n", sess.fcu.pool.sym_str(s)),
+            TermData::ValSymbol(s) => format!(".{}\n", sess.fcu.pool.sym_str(s)),
+            TermData::ValUnit => "()\n".to_string(),
+            TermData::ValFloat32(bits) => format!("{}\n", f32::from_bits(bits)),
+            TermData::ValFloat64(bits) => format!("{}\n", f64::from_bits(bits)),
+            _ => format!("{}\n", fcu_elab::type_display::format_term(&sess.fcu, term)),
+        },
+        Err(err) => {
+            let msgs: Vec<String> = sess
+                .fcu
+                .diags
+                .sorted_diagnostics()
+                .into_iter()
+                .map(|d| d.message)
+                .collect();
+            release_all_remaining_bodies(&sess.fcu);
+            if !msgs.is_empty() {
+                return Err(msgs.join("\n"));
+            }
+            return Err(format!(
+                "comptime invocation of `{entry_name}` failed: {err:?}"
+            ));
+        }
+    };
+    release_all_remaining_bodies(&sess.fcu);
+    Ok(rendered)
+}
+
 /// Check a Flurry source file or package (`entry`) against `sysroot` using the pure FCU pipeline
 /// (`fcu_elab` + `fcu_verify` + `comptime_vm` + `fcu::flimg`, zero `nir::Package`), caching
 /// immutable per-package `.flimg` images under `<cache_dir>/flimg/`.

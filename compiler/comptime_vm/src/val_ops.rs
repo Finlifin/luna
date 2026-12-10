@@ -810,6 +810,25 @@ pub fn eval_scalar_eq_val(
     val_structural_eq(arena, pool, budget, left, right)
 }
 
+fn extract_optional_payload(
+    arena: &ComptimeArena,
+    pool: &SemanticPool,
+    v: ComptimeVal,
+) -> Option<Option<ComptimeVal>> {
+    if v.is_null() {
+        return Some(None);
+    }
+    if let Some(ArenaObj::Optional { inner, .. }) = arena.get(v) {
+        return Some(*inner);
+    }
+    if let Some(t) = v.as_term() {
+        if let TermData::ValOptional { value, .. } = pool.view(t) {
+            return Some(value.map(ComptimeVal::term));
+        }
+    }
+    None
+}
+
 fn val_structural_eq(
     arena: &ComptimeArena,
     pool: &SemanticPool,
@@ -819,6 +838,16 @@ fn val_structural_eq(
 ) -> VmResult<ComptimeVal> {
     if left == right {
         return Ok(ComptimeVal::TRUE);
+    }
+    if let (Some(lo), Some(ro)) = (
+        extract_optional_payload(arena, pool, left),
+        extract_optional_payload(arena, pool, right),
+    ) {
+        return match (lo, ro) {
+            (None, None) => Ok(ComptimeVal::TRUE),
+            (Some(lv), Some(rv)) => eval_scalar_eq_val(arena, pool, budget, lv, rv),
+            _ => Ok(ComptimeVal::FALSE),
+        };
     }
     if let (Some(lt), Some(rt)) = (left.as_term(), right.as_term()) {
         return Ok(ComptimeVal::bool(lt == rt));

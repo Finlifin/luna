@@ -487,6 +487,16 @@ pub fn elaborate_code_splice(
                                 port: port.name,
                                 local: cur_loc,
                             });
+                        } else if port.default_caller_local.is_none() {
+                            let port_name = elab.pool().sym_str(port.name).to_string();
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2402),
+                                format!(
+                                    "CMTT splice failed: missing required splice port binding for `{port_name}`"
+                                ),
+                            );
+                            return Err(ElabError::Failed(diag));
                         }
                     }
                 }

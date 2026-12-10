@@ -122,7 +122,7 @@ pub fn elaborate_decl_sig(
 
     let item_idx = file.decl_to_item.get(&decl).copied().unwrap_or(0);
     let attrs = parse_item_attrs(&file, item_idx);
-    validate_item_attrs(pt, &file, decl, item_idx, &item)?;
+    validate_item_attrs(exec, pt, &file, decl, item_idx, &item)?;
 
     let mut scope = TypeEvalScope::new();
     let mut parent_tparams: SmallVec<[ParamDecl; 4]> = SmallVec::new();
@@ -4136,6 +4136,7 @@ const KNOWN_RESERVED_ATTR_KEYS: &[&str] = &[
 ];
 
 pub(crate) fn validate_item_attrs(
+    exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
     file: &OwnedFileHir,
     decl: DeclId,
@@ -4146,6 +4147,11 @@ pub(crate) fn validate_item_attrs(
         return Ok(());
     };
     let unit = AnalUnit::decl_sig(decl);
+    let is_builtin_pkg = pt
+        .fcu
+        .protocols
+        .builtin_implementation_packages
+        .contains(&file.pkg);
     for attr in attrs {
         match &file.expr(attr.value).kind {
             OwnedExprKind::UnresolvedIdent(name) => {
@@ -4253,6 +4259,127 @@ pub(crate) fn validate_item_attrs(
                 attr.span,
                 "`^attrs.compilation.pipeline` attribute is only valid on `comptime fn` declarations",
             ));
+        }
+
+        // Evaluate non-derive attribute expressions in comptime and verify `Object` result +
+        // official consumer rules (e.g. `__flurry_abi` requires `.c` on a runtime function).
+        let is_derive_attr = expr_s.contains("derive")
+            || expr_s.contains("derivation.")
+            || attr.config_key.as_deref() == Some("__flurry_derive")
+            || attr.config_key.as_deref() == Some("__flurry_derivation_default");
+        if !is_builtin_pkg && !is_derive_attr {
+            let inf_bump = semantic_pool::BumpArena::new();
+            let (ct_body, attr_ty, mut staged) = {
+                let mut elab = crate::unit_elab::UnitElab::new(
+                    pt,
+                    &inf_bump,
+                    unit,
+                    decl,
+                    file.pkg,
+                    file.file_id,
+                    file.module,
+                    body_ir::FunctionPhase::Comptime,
+                    body_ir::SafetyLevel::Safe,
+                    body_ir::ContractBoundary::Private,
+                    crate::unit_elab::UnitElab::to_range(attr.span),
+                );
+                let (root_e, ty) = crate::exprs::elaborate_expr(
+                    exec,
+                    &mut elab,
+                    file,
+                    attr.value,
+                    Some(fcu::TypeRef::from_closed(TermId::OBJECT)),
+                )?;
+                let staged = std::mem::replace(
+                    &mut elab.staged_synth,
+                    comptime_vm::StagedSynthDefs::new(unit, file.pkg, file.file_id, file.module),
+                );
+                (std::sync::Arc::new(elab.body.finish(root_e)), ty, staged)
+            };
+            if attr_ty.core != TermId::OBJECT && attr_ty.core != TermId::ANY_TYPE {
+                return Err(sig_error(
+                    pt.fcu,
+                    unit,
+                    file.file_id,
+                    attr.span,
+                    "attribute expression must evaluate to an `Object`",
+                ));
+            }
+            let mut host =
+                comptime_vm::FcuComptimeHost::with_services(pt, exec, &exec.comptime_services);
+            let mut diags = Vec::new();
+            let mut vm = comptime_vm::ComptimeVm::new(
+                &mut host,
+                unit,
+                comptime_vm::VmBudget::default(),
+                &mut staged,
+                &mut diags,
+            );
+            let val = match vm.eval_body(&ct_body, &[]) {
+                Ok(v) => v,
+                Err(vm_err) => {
+                    let msg = crate::type_display::format_vm_error(pt.fcu, &vm_err);
+                    return Err(sig_error(
+                        pt.fcu,
+                        unit,
+                        file.file_id,
+                        attr.span,
+                        format!("attribute evaluation failed: {msg}"),
+                    ));
+                }
+            };
+            if let TermData::ValRecord(entries) = pt.fcu.pool.view(val) {
+                let pairs: SmallVec<[(fcu::SymId, TermId); 8]> = entries.into_iter().collect();
+                for (ksym, vterm) in pairs {
+                    let k = pt.fcu.pool.sym_str(ksym);
+                    if k.starts_with("__flurry_") && !KNOWN_RESERVED_ATTR_KEYS.contains(&k) {
+                        return Err(sig_error(
+                            pt.fcu,
+                            unit,
+                            file.file_id,
+                            attr.span,
+                            format!("unknown reserved attribute key `{k}`"),
+                        ));
+                    }
+                    if k == "__flurry_abi" {
+                        let is_runtime_fn = matches!(
+                            &item.kind,
+                            OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig)
+                                if !sig.modifiers.is_comptime
+                        );
+                        if !is_runtime_fn {
+                            return Err(sig_error(
+                                pt.fcu,
+                                unit,
+                                file.file_id,
+                                attr.span,
+                                "`^attrs.abi` attribute is only valid on runtime function declarations",
+                            ));
+                        }
+                        let abi_ok = match pt.fcu.pool.view(vterm) {
+                            TermData::ValSymbol(asym) => pt.fcu.pool.sym_str(asym) == "c",
+                            _ => false,
+                        };
+                        if !abi_ok {
+                            return Err(sig_error(
+                                pt.fcu,
+                                unit,
+                                file.file_id,
+                                attr.span,
+                                "unsupported calling convention in `^attrs.abi` (expected `.c`)",
+                            ));
+                        }
+                    }
+                }
+            } else if val != TermId::ANY_TYPE {
+                return Err(sig_error(
+                    pt.fcu,
+                    unit,
+                    file.file_id,
+                    attr.span,
+                    "attribute expression must evaluate to an `Object`",
+                ));
+            }
         }
     }
     Ok(())

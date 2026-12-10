@@ -128,8 +128,20 @@ fn main() -> ExitCode {
             "`--packages-stream-v1` was retired in the pure-FCU architecture; use `luna check|build|test|run` directly"
                 .into(),
         ),
-        Command::Invoke { .. }
-        | Command::Interpret { .. }
+        Command::Invoke { options, entry, .. } => resolve_bare_sysroot(&options)
+            .and_then(|sysroot| {
+                let cache_dir = options.incremental.effective_cache_dir();
+                let jobs = options.incremental.effective_jobs();
+                luna::fcu_driver::invoke_comptime_entry_fcu(
+                    &options.input,
+                    &sysroot,
+                    &cache_dir,
+                    jobs,
+                    &entry,
+                )
+            })
+            .and_then(|out| write_text_output(&options, &out)),
+        Command::Interpret { .. }
         | Command::Instantiate { .. }
         | Command::AnalyzeTextRegions { .. }
         | Command::AnalyzeResources { .. } => Err(

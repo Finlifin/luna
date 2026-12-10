@@ -149,7 +149,10 @@ impl Parser<'_> {
                         continue;
                     }
                 }
-                let op_info = get_expr_op_info(token.kind);
+                let mut op_info = get_expr_op_info(token.kind);
+                if token.kind == TokenKind::Dot && p.peek(&[TokenKind::Dot, TokenKind::Dot]) {
+                    op_info.prec = 38;
+                }
 
                 // Check Flurry-sensitive spacing rules and cross-language operator habits
                 // at the appropriate precedence layer so `lhs` snippets match natural grouping.

@@ -923,7 +923,8 @@ fn elaborate_expr_guarded(
                 let effective_ty = ann_ty
                     .filter(|t| t.core != TermId::ANY_TYPE)
                     .unwrap_or(cv_ty);
-                let is_ct_only = is_comptime_only_term(elab.pt.fcu, effective_ty.core);
+                let is_ct_only = is_comptime_only_term(elab.pt.fcu, effective_ty.core)
+                    || term_contains_store_handle(elab.pool(), cv_term);
                 let e = if effective_ty.core == TermId::TYPE || is_ct_only {
                     elab.body.emit_unit(effective_ty, range)
                 } else {
@@ -3391,6 +3392,18 @@ fn elaborate_block(
     Ok((e, ty))
 }
 
+fn term_contains_store_handle(pool: &semantic_pool::SemanticPool, term: TermId) -> bool {
+    match pool.view(term) {
+        TermData::ValStoreHandle { .. } => true,
+        TermData::ValTuple(es) => es.into_iter().any(|e| term_contains_store_handle(pool, e)),
+        TermData::ValNominal { fields, .. } => fields
+            .into_iter()
+            .any(|e| term_contains_store_handle(pool, e)),
+        TermData::ValOptional { value: Some(v), .. } => term_contains_store_handle(pool, v),
+        _ => false,
+    }
+}
+
 pub(crate) fn is_comptime_only_term(fcu: &fcu::Fcu, term: TermId) -> bool {
     let mut visited = SmallVec::<[DeclId; 8]>::new();
     is_comptime_only_term_rec(fcu, term, 0, &mut visited)
@@ -3738,14 +3751,18 @@ fn eval_const_local_init_impl(
 
     let mut host = FcuComptimeHost::with_services(elab.pt, exec, &exec.comptime_services);
     let mut diags = Vec::new();
+    let saved_closures = std::mem::take(&mut elab.comptime_closures);
     let mut vm = ComptimeVm::new(
         &mut host,
         elab.unit,
         VmBudget::default(),
         &mut elab.staged_synth,
         &mut diags,
-    );
-    let val = match vm.eval_body(&ct_body, &[]) {
+    )
+    .with_closures(saved_closures);
+    let eval_res = vm.eval_body(&ct_body, &[]);
+    elab.comptime_closures = vm.into_closures();
+    let val = match eval_res {
         Ok(v) => v,
         Err(
             comptime_vm::VmError::AbstractParameterNotClosed(_)
@@ -4211,7 +4228,26 @@ fn elaborate_if_expr(
                         coerce_to_expected_wrapper(elab, then_e, then_ty, Some(join_ty), range);
                     let (celse, celse_ty) =
                         coerce_to_expected_wrapper(elab, ee, ety, Some(join_ty), range);
-                    if !is_inline
+                    let check_inline_against_expected = is_inline
+                        && expected.is_some_and(|e| {
+                            e.core != TermId::ANY_TYPE
+                                && e.core != TermId::VOID
+                                && !matches!(
+                                    elab.pool().view(e.core),
+                                    TermData::Rigid { .. }
+                                        | TermData::Bound { .. }
+                                        | TermData::DeferredErrorResult { .. }
+                                )
+                                && !matches!(
+                                    elab.pool().view(e.core),
+                                    TermData::ErrorResult { result, .. }
+                                        if matches!(
+                                            elab.pool().view(result),
+                                            TermData::DeferredErrorResult { .. }
+                                        )
+                                )
+                        });
+                    if (!is_inline || check_inline_against_expected)
                         && !elab.undo.in_speculative_probe()
                         && join_ty.core != TermId::VOID
                         && join_ty.core != TermId::ANY_TYPE
@@ -4222,7 +4258,12 @@ fn elaborate_if_expr(
                         && !crate::sigs::term_contains_any_marker(elab.pool(), cthen_ty.core, 0)
                         && !crate::sigs::term_contains_any_marker(elab.pool(), celse_ty.core, 0)
                     {
-                        unify_expected(elab, celse_ty, cthen_ty, file.expr(el_id).span)?;
+                        if check_inline_against_expected {
+                            unify_expected(elab, cthen_ty, join_ty, then_blk.span)?;
+                            unify_expected(elab, celse_ty, join_ty, file.expr(el_id).span)?;
+                        } else {
+                            unify_expected(elab, celse_ty, cthen_ty, file.expr(el_id).span)?;
+                        }
                     }
                     (cthen, celse, join_ty)
                 }
@@ -4356,10 +4397,14 @@ fn elaborate_inline_if_expr(
                                 then_ty
                             }
                         });
-                    let (cthen, _) =
+                    let (cthen, cthen_ty) =
                         coerce_to_expected_wrapper(elab, then_e, then_ty, Some(join_ty), range);
-                    let (celse, _) =
+                    let (celse, celse_ty) =
                         coerce_to_expected_wrapper(elab, ee, ety, Some(join_ty), range);
+                    if join_ty.core != TermId::ANY_TYPE {
+                        unify_expected(elab, cthen_ty, join_ty, file.expr(then_id).span)?;
+                        unify_expected(elab, celse_ty, join_ty, file.expr(el).span)?;
+                    }
                     (cthen, celse, join_ty)
                 }
                 Err(e @ (ElabError::Failed(_) | ElabError::TransitiveFail))
@@ -14600,6 +14645,60 @@ fn try_elaborate_comptime_clause_call(
     Ok(Some((out_e, final_ret)))
 }
 
+fn try_eval_comptime_i128(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    expr_id: OwnedExprId,
+) -> Option<i128> {
+    if let Some(u) = try_eval_comptime_u64(exec, elab, file, expr_id) {
+        return Some(u as i128);
+    }
+    match &file.expr(expr_id).kind {
+        OwnedExprKind::Unary(OwnedUnOp::Neg, inner) => {
+            let v = try_eval_comptime_i128(exec, elab, file, *inner)?;
+            v.checked_neg()
+        }
+        OwnedExprKind::Lit(OwnedLit::Integer(raw)) => {
+            let (digits, _) = split_numeric_suffix(raw);
+            let clean = digits.replace('_', "");
+            clean.parse::<i128>().ok()
+        }
+        _ => {
+            let (ct_val, _) = try_eval_const_local_init(
+                exec,
+                elab,
+                file,
+                expr_id,
+                None,
+                file.expr(expr_id).span,
+            )?;
+            match elab.pool().view(ct_val) {
+                TermData::ValInt(bi) => {
+                    if bi.limbs.len() <= 4 {
+                        let mut mag: u128 = 0;
+                        for &limb in bi.limbs.iter().rev() {
+                            mag = (mag << 32) | (limb as u128);
+                        }
+                        if bi.negative {
+                            if mag == (i128::MAX as u128) + 1 {
+                                Some(i128::MIN)
+                            } else {
+                                i128::try_from(mag).ok().map(|x| -x)
+                            }
+                        } else {
+                            i128::try_from(mag).ok()
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
 fn try_eval_comptime_u64(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -14960,7 +15059,7 @@ fn elaborate_inline_for_impl(
         }
     }
 
-    // Case 2: `inline for i in 0..N` (static integer range).
+    // Case 2: `inline for i in A..B` (static integer range, including negative bounds).
     if let OwnedExprKind::Range {
         start: Some(s),
         end: Some(e),
@@ -14968,13 +15067,29 @@ fn elaborate_inline_for_impl(
     } = &file.expr(iter_id).kind
     {
         if let (Some(sv), Some(ev)) = (
-            try_eval_comptime_u64(exec, elab, file, *s),
-            try_eval_comptime_u64(exec, elab, file, *e),
+            try_eval_comptime_i128(exec, elab, file, *s),
+            try_eval_comptime_i128(exec, elab, file, *e),
         ) {
+            const MAX_INLINE_FOR_UNROLL: u128 = 8192;
             let end_excl = if *inclusive { ev.saturating_add(1) } else { ev };
-            if end_excl <= sv + 1024 {
-                let mut stmts = SmallVec::<[ExprId; 8]>::new();
-                let is_usize_range = matches!(
+            let count = if end_excl <= sv {
+                0u128
+            } else {
+                (end_excl - sv) as u128
+            };
+            if count > MAX_INLINE_FOR_UNROLL {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2503),
+                    format!(
+                        "`inline for` range length ({count}) exceeds comptime unroll budget ({MAX_INLINE_FOR_UNROLL})"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            let mut stmts = SmallVec::<[ExprId; 8]>::new();
+            let is_usize_range = sv >= 0
+                && (matches!(
                     &file.expr(*s).kind,
                     OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Integer(lit))
                         if lit.ends_with("usize")
@@ -14982,50 +15097,45 @@ fn elaborate_inline_for_impl(
                     &file.expr(*e).kind,
                     OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Integer(lit))
                         if lit.ends_with("usize")
-                );
-                let idx_ty = TypeRef::from_closed(if is_usize_range {
-                    TermId::USIZE
+                ));
+            let idx_ty = TypeRef::from_closed(if is_usize_range {
+                TermId::USIZE
+            } else {
+                TermId::INTEGER
+            });
+            for idx in sv..end_excl {
+                elab.locals.push_scope();
+                let ct_idx = if let Ok(i32v) = i32::try_from(idx) {
+                    elab.pool()
+                        .intern_term(elab.tid(), &TermKey::ValIntI32(i32v))
                 } else {
-                    TermId::INTEGER
-                });
-                for idx in sv..end_excl {
-                    elab.locals.push_scope();
-                    let ct_idx = elab
-                        .pool()
-                        .intern_term(elab.tid(), &TermKey::ValIntI32(idx as i32));
-                    let bind_opt = if !is_usize_range {
-                        if let OwnedPatternKind::Binding { name, .. } = &file.pat(pat_id).kind {
-                            let sym = elab.intern_sym(name);
-                            let idx_loc = elab.alloc_local(
-                                idx_ty,
-                                LocalSlotFlags::IMMUTABLE | LocalSlotFlags::COMPTIME,
-                                file.pat(pat_id).local_id,
-                                OptSymId::some(sym),
-                            );
-                            elab.locals.extra_mut(idx_loc).comptime_const_val = Some(ct_idx);
-                            None
-                        } else {
-                            let idx_e = elab.body.emit_lit_u64(idx, idx_ty, range);
-                            let el_pat =
-                                elaborate_pattern(exec, elab, file, pat_id, idx_ty, false)?;
-                            Some(elab.body.emit_let_pattern(
-                                el_pat.pat_id,
-                                idx_e,
-                                ExprId::NONE,
-                                ExprId::NONE,
-                                void_ty,
-                                range,
-                            ))
-                        }
+                    let bi = semantic_pool::BigIntData::from_i128(idx);
+                    elab.pool().intern_term(
+                        elab.tid(),
+                        &TermKey::ValIntBig {
+                            negative: bi.negative,
+                            limbs: &bi.limbs,
+                        },
+                    )
+                };
+                let bind_opt = if !is_usize_range {
+                    if let OwnedPatternKind::Binding { name, .. } = &file.pat(pat_id).kind {
+                        let sym = elab.intern_sym(name);
+                        let idx_loc = elab.alloc_local(
+                            idx_ty,
+                            LocalSlotFlags::IMMUTABLE | LocalSlotFlags::COMPTIME,
+                            file.pat(pat_id).local_id,
+                            OptSymId::some(sym),
+                        );
+                        elab.locals.extra_mut(idx_loc).comptime_const_val = Some(ct_idx);
+                        None
                     } else {
-                        let idx_e = elab.body.emit_lit_u64(idx, idx_ty, range);
+                        let idx_e = elab.body.emit_comptime_value(
+                            TypeRef::from_closed(ct_idx),
+                            idx_ty,
+                            range,
+                        );
                         let el_pat = elaborate_pattern(exec, elab, file, pat_id, idx_ty, false)?;
-                        if let OwnedPatternKind::Binding { name, .. } = &file.pat(pat_id).kind {
-                            let sym = elab.intern_sym(name);
-                            if let Some(loc) = elab.locals.lookup_name(sym) {
-                                elab.locals.extra_mut(loc).comptime_const_val = Some(ct_idx);
-                            }
-                        }
                         Some(elab.body.emit_let_pattern(
                             el_pat.pat_id,
                             idx_e,
@@ -15034,20 +15144,37 @@ fn elaborate_inline_for_impl(
                             void_ty,
                             range,
                         ))
-                    };
-                    let (b_e, _) = elaborate_inline_for_body(exec, elab, file, body)?;
-                    elab.locals.pop_scope();
-                    if let Some(bind_e) = bind_opt {
-                        stmts.push(elab.body.emit_block(&[bind_e], b_e, void_ty, range));
-                    } else {
-                        stmts.push(b_e);
                     }
+                } else {
+                    let idx_e = elab.body.emit_lit_u64(idx as u64, idx_ty, range);
+                    let el_pat = elaborate_pattern(exec, elab, file, pat_id, idx_ty, false)?;
+                    if let OwnedPatternKind::Binding { name, .. } = &file.pat(pat_id).kind {
+                        let sym = elab.intern_sym(name);
+                        if let Some(loc) = elab.locals.lookup_name(sym) {
+                            elab.locals.extra_mut(loc).comptime_const_val = Some(ct_idx);
+                        }
+                    }
+                    Some(elab.body.emit_let_pattern(
+                        el_pat.pat_id,
+                        idx_e,
+                        ExprId::NONE,
+                        ExprId::NONE,
+                        void_ty,
+                        range,
+                    ))
+                };
+                let (b_e, _) = elaborate_inline_for_body(exec, elab, file, body)?;
+                elab.locals.pop_scope();
+                if let Some(bind_e) = bind_opt {
+                    stmts.push(elab.body.emit_block(&[bind_e], b_e, void_ty, range));
+                } else {
+                    stmts.push(b_e);
                 }
-                return Ok((
-                    elab.body.emit_block(&stmts, ExprId::NONE, void_ty, range),
-                    void_ty,
-                ));
             }
+            return Ok((
+                elab.body.emit_block(&stmts, ExprId::NONE, void_ty, range),
+                void_ty,
+            ));
         }
     }
 
@@ -16559,8 +16686,21 @@ pub(crate) fn unify_expected(
                 }
             }
             if !elab.undo.in_speculative_probe() {
-                let exp_str = elab.format_type_ref(expected_unwrapped);
-                let fnd_str = elab.format_type_ref(found_unwrapped);
+                let mut exp_str = elab.format_type_ref(expected_unwrapped);
+                let mut fnd_str = elab.format_type_ref(found_unwrapped);
+                if exp_str == fnd_str && expected_unwrapped.core != found_unwrapped.core {
+                    let disambig = |t: TermId| -> String {
+                        match elab.pool().view(t) {
+                            TermData::Nominal { decl, .. }
+                            | TermData::NormalForm { head: decl, .. } => {
+                                format!(" (def #{})", decl.0)
+                            }
+                            _ => format!(" (type #{})", t.0),
+                        }
+                    };
+                    exp_str.push_str(&disambig(expected_unwrapped.core));
+                    fnd_str.push_str(&disambig(found_unwrapped.core));
+                }
                 let fnd_core = found_unwrapped.core;
                 let exp_core = expected_unwrapped.core;
                 let mut notes: Vec<fcu::DiagNote> = Vec::new();

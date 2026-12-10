@@ -120,6 +120,7 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     pub ptc: LocalPtcStack,
     pub slots: ComptimeSlots,
     pub staged_synth: StagedSynthDefs,
+    pub comptime_closures: Vec<comptime_vm::LiveClosure>,
     pub body: BodyIrBuilder,
 
     // ── Dense 32B/slot local variable table & 100% unit-local speculative undo log ──────────
@@ -219,6 +220,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             ptc: LocalPtcStack::new(),
             slots: ComptimeSlots::new(),
             staged_synth,
+            comptime_closures: Vec::new(),
             body,
             locals: LocalTable::new(),
             undo: LocalUndoLog::new(),
