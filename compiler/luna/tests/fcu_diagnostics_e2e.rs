@@ -359,3 +359,72 @@ pub fn main() -> i32 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn forwarded_comptime_type_param_equality_and_size_of_work_natively() {
+    let dir = fresh_temp_dir("comptime_type_param_fwd");
+    let src_path = dir.join("comptime_type_param_fwd.fl");
+    let bin_path = dir.join("comptime_type_param_fwd_bin");
+    let cache_dir = dir.join("cache");
+    let sysroot = repo_root().join("library");
+
+    let source = r#"use std.mem.{ArenaAllocator, DefaultAllocator, FixedBufferAllocator};
+
+fn is_arena_direct(comptime T: Type) -> bool {
+    T == ArenaAllocator<>
+}
+
+fn classify_via_param(comptime T: Type) -> u32 {
+    inline when {
+        T == DefaultAllocator => 1u32,
+        T == ArenaAllocator<> => 2u32,
+        else => 3u32,
+    }
+}
+
+fn size_via_param(comptime T: Type) -> usize {
+    Type.size_of(T)
+}
+
+fn forward_is_arena() -> bool where A: Type {
+    is_arena_direct(A)
+}
+
+fn forward_classify() -> u32 where A: Type {
+    classify_via_param(A)
+}
+
+fn forward_size() -> usize where A: Type {
+    size_via_param(A)
+}
+
+pub fn main() -> i32 {
+    var code: i32 = 0i32;
+    if not forward_is_arena<ArenaAllocator<>>() { code += 1i32; }
+    if forward_is_arena<DefaultAllocator>() { code += 2i32; }
+    if forward_classify<DefaultAllocator>() != 1u32 { code += 4i32; }
+    if forward_classify<ArenaAllocator<>>() != 2u32 { code += 8i32; }
+    if forward_classify<FixedBufferAllocator>() != 3u32 { code += 16i32; }
+    if forward_size<u64>() != 8usize { code += 32i32; }
+    if forward_size<u32>() != 4usize { code += 64i32; }
+    code
+}
+"#;
+    fs::write(&src_path, source).unwrap();
+
+    let opts = luna::fcu_driver::FcuBuildOptions {
+        jobs: 2,
+        ..Default::default()
+    };
+    luna::fcu_driver::build_path_fcu(&src_path, &sysroot, &cache_dir, &bin_path, opts)
+        .expect("build comptime_type_param_fwd.fl succeeded");
+    let out = Command::new(&bin_path).output().unwrap();
+    assert!(
+        out.status.success(),
+        "expected exit 0, got {:?}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

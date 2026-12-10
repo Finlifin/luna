@@ -6298,24 +6298,7 @@ fn elaborate_call_expr(
                         nf_args.push(eval_type_expr(exec, elab.pt, file, *ae, &scope)?);
                     }
                 }
-                let term = if is_nominal_type {
-                    elab.pool().intern_term(
-                        elab.tid(),
-                        &TermKey::Nominal {
-                            decl,
-                            args: &nf_args,
-                        },
-                    )
-                } else {
-                    elab.pool().intern_term(
-                        elab.tid(),
-                        &TermKey::NormalForm {
-                            head: decl,
-                            sort: Sort::Type,
-                            args: &nf_args,
-                        },
-                    )
-                };
+                let term = crate::sigs::resolve_decl_as_type(exec, elab.pt, decl, &nf_args)?;
                 let e = elab
                     .body
                     .emit_type_value(TypeRef::from_closed(term), ty_ty, range);

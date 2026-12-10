@@ -2482,6 +2482,18 @@ impl<'a> UnitLowerer<'a> {
                 else_branch,
             } => {
                 let c = self.lower_expr(condition)?;
+                // Constant-fold statically decided branches (e.g. `T == ArenaAllocator<>` in
+                // generic functions forwarding `comptime T: Type`, or `comptime flag: bool`).
+                if self.unit.ops[c.index()].0 == IirOp::LitBool as u8 {
+                    let cond_val = self.unit.data[c.index()] != 0;
+                    return if cond_val {
+                        self.lower_expr(then_branch)
+                    } else if !else_branch.is_none() {
+                        self.lower_expr(else_branch)
+                    } else {
+                        Ok(self.unit.push_inst(IirOp::Unit, 0, ty, span))
+                    };
+                }
                 let t = self.lower_expr(then_branch)?;
                 let e = self.lower_expr(else_branch)?;
                 let extra_idx = self.unit.extra.len() as u32;
@@ -2580,13 +2592,8 @@ impl<'a> UnitLowerer<'a> {
                 // `variant` in `101..=108`) directly from the concrete lowered LLVM physical layout!
                 if family == DeclId(0) && (101..=108).contains(&variant) {
                     let raw_ty_arg = inputs.iter().next().and_then(|inp| {
-                        match self.body.expr_view(inp) {
-                            ExprView::TypeValue(tr)
-                            | ExprView::ComptimeValue(tr)
-                            | ExprView::StagedValue(tr) => Some(self.subst_term_concrete(tr.core)),
-                            ExprView::LitTerm(t) => Some(self.subst_term_concrete(t)),
-                            _ => None,
-                        }
+                        self.extract_comptime_arg_term(inp)
+                            .map(|t| self.subst_term_concrete(t))
                     });
                     if let Some(target_ty) = raw_ty_arg {
                         let phys = crate::llvm_emit::lower_term_to_physical_type(self.fcu, target_ty);
@@ -3083,6 +3090,24 @@ impl<'a> UnitLowerer<'a> {
                 Ok(self.unit.push_inst(IirOp::IntNeg, v.0 as u64, ty, span))
             }
             ExprView::IntBinary { op, left, right } => {
+                // Fold `Type == Type` and `Type != Type` at IIR specialization time (Issue 0005 #3):
+                // types have no runtime representation and must never reach LLVM as `icmp` between
+                // `LitConstTerm` (`i64`) and `TypeValue` (`{}` zeroinitializer).
+                if matches!(op, body_ir::IntegerOp::Equal | body_ir::IntegerOp::NotEqual)
+                    && (self.body.ty(left).core == TermId::TYPE
+                        || self.body.ty(right).core == TermId::TYPE)
+                {
+                    if let (Some(lt), Some(rt)) = (
+                        self.extract_comptime_arg_term(left),
+                        self.extract_comptime_arg_term(right),
+                    ) {
+                        let lc = self.subst_term_concrete(lt);
+                        let rc = self.subst_term_concrete(rt);
+                        let eq = lc == rc;
+                        let res = if op == body_ir::IntegerOp::Equal { eq } else { !eq };
+                        return Ok(self.unit.push_inst(IirOp::LitBool, res as u64, ty, span));
+                    }
+                }
                 let l = self.lower_expr(left)?;
                 let r = self.lower_expr(right)?;
                 let extra_idx = self.unit.extra.len() as u32;
@@ -3111,6 +3136,15 @@ impl<'a> UnitLowerer<'a> {
                 ))
             }
             ExprView::ScalarEq(l, r) | ExprView::TemplateEq(l, r) => {
+                if self.body.ty(l).core == TermId::TYPE || self.body.ty(r).core == TermId::TYPE {
+                    if let (Some(lt), Some(rt)) = (
+                        self.extract_comptime_arg_term(l),
+                        self.extract_comptime_arg_term(r),
+                    ) {
+                        let eq = self.subst_term_concrete(lt) == self.subst_term_concrete(rt);
+                        return Ok(self.unit.push_inst(IirOp::LitBool, eq as u64, ty, span));
+                    }
+                }
                 self.lower_cmp(ScalarCmpOp::Eq, l, r, ty, span)
             }
             ExprView::ScalarLt(l, r) => self.lower_cmp(ScalarCmpOp::Lt, l, r, ty, span),
@@ -3126,6 +3160,10 @@ impl<'a> UnitLowerer<'a> {
             }
             ExprView::Not(e) => {
                 let v = self.lower_expr(e)?;
+                if self.unit.ops[v.index()].0 == IirOp::LitBool as u8 {
+                    let b = self.unit.data[v.index()] != 0;
+                    return Ok(self.unit.push_inst(IirOp::LitBool, (!b) as u64, ty, span));
+                }
                 Ok(self.unit.push_inst(IirOp::Not, v.0 as u64, ty, span))
             }
             ExprView::And(l, r) => {
@@ -4075,6 +4113,9 @@ impl<'a> UnitLowerer<'a> {
     }
 
     fn extract_type_operand(&self, expr: ExprId) -> TermId {
+        if let Some(ct) = self.extract_comptime_arg_term(expr) {
+            return self.subst_term_concrete(ct);
+        }
         match self.body.expr_view(expr) {
             ExprView::TypeValue(tr) | ExprView::ComptimeValue(tr) | ExprView::StagedValue(tr) => {
                 self.subst_term_concrete(tr.core)
