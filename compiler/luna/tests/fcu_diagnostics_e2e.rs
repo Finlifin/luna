@@ -557,3 +557,359 @@ pub fn leaks_ok_view(b: *Buf) -> !MyErr ?*u8 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn writing_pointer_and_optional_pointer_struct_fields_works_natively() {
+    let dir = fresh_temp_dir("ptr_field_write_e2e");
+    let src_path = dir.join("ptr_field_write.fl");
+    let bin_path = dir.join("ptr_field_write_bin");
+    let cache_dir = dir.join("cache");
+    let sysroot = repo_root().join("library");
+
+    let source = r#"use builtin.fmt.ByteWriter;
+use std.mem.{AllocErr, Allocator, DefaultAllocator, Layout, RawBlock};
+use std.prelude.*;
+
+struct Cursor {
+    cur: *u8,
+    end: *u8,
+    base: *u8,
+}
+
+struct GenericCursor where T: Type {
+    cur: *T,
+    end: *T,
+    base: *T,
+}
+
+impl GenericCursor<T> where T: Type {
+    pub fn set_cur(*self, p: *T) {
+        self.cur.* = p;
+    }
+
+    pub unsafe fn set_end_via_write_ptr(*self, p: *T) {
+        self.end.write_ptr(p);
+    }
+
+    pub unsafe fn advance_bytes(*self, n: usize) {
+        self.cur.* = self.cur.*.padding_add(n);
+    }
+
+    pub unsafe fn read_cur(*self) -> *T {
+        self.cur.read_ptr()
+    }
+}
+
+fn grow_cursor_generic(sink: *Cursor, len: usize, cap: usize) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+{
+    let layout? = Layout.array<u8>(cap.as(u64)) else { return false; }
+    let block = alloc.as(Allocator).allocate(layout) match {
+        b! => b,
+        error _ => {
+            return false;
+        },
+    };
+    let new_base = unsafe { block.ptr() };
+    sink.base.* = new_base;
+    sink.cur.* = unsafe { new_base.padding_add(len) };
+    sink.end.* = unsafe { new_base.padding_add(cap) };
+    true
+}
+
+impl Cursor {
+    pub fn for_vec(vec: *Vec<u8, .A = A, .allocator = alloc>) -> &vec Self
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        let len = vec.len();
+        let cap = vec.capacity();
+        let base = vec.as_ptr();
+        Cursor {
+            cur: unsafe { base.padding_add(len) },
+            end: unsafe { base.padding_add(cap) },
+            base: base,
+        }
+    }
+
+    pub fn set_cur(*self, p: *u8) {
+        self.cur.* = p;
+    }
+
+    pub unsafe fn set_end_via_write_ptr(*self, p: *u8) {
+        self.end.write_ptr(p);
+    }
+
+    pub unsafe fn advance(*self, n: usize) {
+        self.cur.* = self.cur.*.padding_add(n);
+    }
+
+    pub unsafe fn written(*self) -> usize {
+        self.cur.*.byte_diff(self.base.*)
+    }
+
+    pub unsafe fn read_cur_via_read_ptr(*self) -> *u8 {
+        self.cur.read_ptr()
+    }
+
+    pub unsafe fn try_ensure(*self, additional: usize) -> ?*u8 {
+        let cur = self.cur.*;
+        return cur while self.end.*.byte_diff(cur) >= additional;
+        null
+    }
+
+    pub unsafe fn write_two_and_bump(*self, a: u8, b: u8) -> bool {
+        let dst? = self.try_ensure(2) else { return false; }
+        dst.* = a;
+        dst.padding_add(1).* = b;
+        self.cur.* = dst.padding_add(2);
+        true
+    }
+
+    pub fn cur_byte(*self) -> u8 {
+        self.cur.*.*
+    }
+
+    pub fn end_byte(*self) -> u8 {
+        self.end.*.*
+    }
+}
+
+impl ByteWriter for Cursor {
+    assoc Err: Type = AllocErr;
+
+    fn write_byte(*self, byte: u8) -> !AllocErr void {
+        unsafe {
+            let dst? = self.try_ensure(1) else { return error AllocErr.OutOfMemory; }
+            dst.* = byte;
+            self.advance(1);
+        }
+    }
+
+    ^attrs.experimental
+    unsafe fn reserve_spare(*self, min_bytes: usize) -> !AllocErr bool {
+        let _? = self.try_ensure(min_bytes) else { return error AllocErr.OutOfMemory; }
+        true
+    }
+
+    ^attrs.experimental
+    unsafe fn spare_ptr(*self) -> &Self.as(ByteWriter).spare_view(self) ?*u8 {
+        self.cur.*
+    }
+
+    ^attrs.experimental
+    unsafe fn advance_spare(*self, written: usize) -> void {
+        self.advance(written);
+    }
+}
+
+fn sink_set_cur(out: *W, new_cur: ?*u8) where W :- ByteWriter {
+    inline if W == Cursor {
+        let p? = new_cur else { return; }
+        out.set_cur(p);
+    }
+}
+
+struct OuterCursor {
+    inner: Cursor,
+}
+
+impl OuterCursor {
+    pub fn set_inner_cur(*self, p: *u8) {
+        self.inner.cur.* = p;
+    }
+}
+
+struct OptCursor {
+    cur: ?*u8,
+}
+
+impl OptCursor {
+    pub fn set_cur(*self, p: ?*u8) {
+        self.cur.* = p;
+    }
+
+    pub unsafe fn set_cur_write_ptr(*self, p: ?*u8) {
+        self.cur.write_ptr(p);
+    }
+
+    pub fn clear(*self) {
+        self.cur.* = null;
+    }
+
+    pub unsafe fn read_cur(*self) -> ?*u8 {
+        self.cur.read_ptr()
+    }
+}
+
+fn write_opt_ptr(out: *?*u8, p: *u8) {
+    out.* = p;
+}
+
+unsafe fn write_opt_ptr_via_write_ptr(out: *?*u8, p: ?*u8) {
+    out.write_ptr(p);
+}
+
+fn set_generic_cur_free(out: *GenericCursor<T>, p: *T) where T: Type {
+    out.cur.* = p;
+}
+
+pub fn main() -> i32 {
+    var buf: Array<u8, 8> = [11u8, 22u8, 33u8, 44u8, 55u8, 66u8, 77u8, 88u8];
+    let base_from_arr = buf.as_ptr();
+    let base = unsafe { buf.ref.as(*u8) };
+    let lit_ptr = "abcd".ptr();
+    let end = unsafe { base.padding_add(8) };
+    var cur = Cursor { cur: base, end: end, base: base };
+    unsafe {
+        cur.set_cur(base_from_arr.padding_add(1));
+        cur.ref.set_end_via_write_ptr(base.padding_add(6));
+        cur.ref.advance(1);
+    }
+    let pad_u16 = unsafe { cur.cur.read_padding<u16>(0, .aligned = false) };
+    let _ = pad_u16;
+    unsafe {
+        cur.ref.cur.*.write_padding<u16>(0, 0x6463u16, .aligned = false);
+        let _casted = cur.ref.cur.*.cast_ptr(u32, .align = 1);
+        let _as_u32 = cur.ref.cur.*.as(*u32);
+    }
+    var outer = OuterCursor { inner: Cursor { cur: base, end: end, base: base } };
+    outer.ref.set_inner_cur(lit_ptr);
+    let outer_ok = outer.inner.cur.* == 97u8;
+    let p_via_read = unsafe { cur.ref.read_cur_via_read_ptr() };
+    let ok_write = unsafe { cur.ref.write_two_and_bump(99u8, 100u8) };
+    let written = unsafe { cur.ref.written() };
+    sink_set_cur<Cursor>(cur.ref, unsafe { base.padding_add(4) });
+
+    var gcur = GenericCursor<u8> { cur: base, end: end, base: base };
+    unsafe {
+        gcur.ref.set_cur(base.padding_add(2));
+        gcur.ref.set_end_via_write_ptr(base.padding_add(7));
+        gcur.ref.advance_bytes(1);
+    }
+    let gp = unsafe { gcur.ref.read_cur() };
+
+    var heap_cur = Cursor { cur: base, end: end, base: base };
+    let grew = grow_cursor_generic<DefaultAllocator>(heap_cur.ref, 0, 64);
+
+    var ok_bw = false;
+    cur.ref.write_byte(101u8) match {
+        _! => {
+            ok_bw = true;
+        },
+        error _ => {},
+    };
+    let sp_ok = unsafe {
+        cur.ref.spare_ptr() match {
+            p? => p.* == 66u8,
+            null => false,
+        }
+    };
+
+    var direct = Cursor { cur: base, end: end, base: base };
+    direct.cur = unsafe { base.padding_add(3) };
+    unsafe {
+        builtin.mem.write_ptr<*u8>(direct.end.ref, base.padding_add(5));
+        direct.base.ref.write_ptr(base.padding_add(1), .aligned = false);
+    }
+    let direct_unaligned_read = unsafe { direct.base.ref.read_ptr(.aligned = false) };
+    let direct_ok = direct.cur.* == 100u8 and direct.end.* == 66u8 and direct.base.* == 22u8 and direct_unaligned_read.* == 22u8;
+
+    var v = Vec<u8>.new();
+    v.ref.push(7u8);
+    v.ref.push(8u8);
+    let vp_autoref = v.as_ptr();
+    var vcur = Cursor.for_vec<DefaultAllocator, DefaultAllocator.default>(v.ref);
+    unsafe {
+        vcur.ref.set_cur(vp_autoref);
+        vcur.ref.advance(1);
+    }
+    let v_ok = vcur.ref.cur_byte() == 8u8;
+
+    var local_p: *u8 = base;
+    local_p.ref.* = unsafe { base.padding_add(1) };
+    unsafe { local_p.ref.write_ptr(base.padding_add(2)); }
+    let pp: **u8 = cur.ref.cur;
+    pp.* = unsafe { base.padding_add(4) };
+    let local_pp_ok = local_p.* == 99u8 and cur.ref.cur_byte() == 101u8;
+
+    var opt_cur_box = Cursor { cur: base, end: end, base: base };
+    let maybe_cur: ?*Cursor = opt_cur_box.ref;
+    let opt_cur_ok = maybe_cur match {
+        c? => {
+            c.cur.* = unsafe { base.padding_add(3) };
+            c.cur.*.* == 100u8
+        },
+        null => false,
+    };
+
+    var opt_p: ?*u8 = null;
+    write_opt_ptr(opt_p.ref, p_via_read);
+    let ok_opt1 = opt_p match {
+        p? => p.* == 99u8,
+        null => false,
+    };
+    unsafe { write_opt_ptr_via_write_ptr(opt_p.ref, base); }
+    let ok_opt2 = opt_p match {
+        p? => p.* == 11u8,
+        null => false,
+    };
+    var oc = OptCursor { cur: null };
+    oc.ref.set_cur(base);
+    let oc_ok1 = oc.cur match {
+        p? => p.* == 11u8,
+        null => false,
+    };
+    unsafe { oc.ref.set_cur_write_ptr(base.padding_add(1)); }
+    let oc_ok2 = unsafe {
+        oc.ref.read_cur() match {
+            p? => p.* == 22u8,
+            null => false,
+        }
+    };
+    oc.ref.clear();
+    let oc_ok3 = oc.cur match {
+        _? => false,
+        null => true,
+    };
+    set_generic_cur_free<u8>(gcur.ref, unsafe { base.padding_add(1) });
+    let gf_ok = gcur.cur.* == 22u8;
+    let ok_opt = ok_opt1 and ok_opt2 and oc_ok1 and oc_ok2 and oc_ok3 and gf_ok;
+    if ok_write and ok_bw and sp_ok and direct_ok and v_ok and local_pp_ok and opt_cur_ok and outer_ok and grew and written == 4 and cur.ref.cur_byte() == 101u8 and cur.ref.end_byte() == 77u8 and gp.* == 100u8 and ok_opt {
+        0i32
+    } else {
+        1i32
+    }
+}
+"#;
+    fs::write(&src_path, source).unwrap();
+
+    for (label, opt_level) in [
+        ("o0", fcu_iir::OptimizationLevel::O0),
+        ("o3", fcu_iir::OptimizationLevel::O3),
+    ] {
+        let bin_opt = dir.join(format!("ptr_field_write_bin_{label}"));
+        let opts = luna::fcu_driver::FcuBuildOptions {
+            jobs: 2,
+            opt_level,
+            ..Default::default()
+        };
+        luna::fcu_driver::build_path_fcu(&src_path, &sysroot, &cache_dir, &bin_opt, opts)
+            .unwrap_or_else(|e| panic!("ptr_field_write.fl built cleanly at -{label}: {e}"));
+        let out = Command::new(&bin_opt).output().unwrap();
+        assert!(
+            out.status.success(),
+            "expected exit 0 at -{label}, got {:?}, stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let _ = bin_path;
+
+    let _ = fs::remove_dir_all(&dir);
+}
