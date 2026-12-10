@@ -2214,7 +2214,7 @@ where
                 return;
             }
             var p = unsafe { p0.addr() }
-            let sink = unsafe { out.cast_ptr(JsonRawSink) }
+            let sink = unsafe { out.as(*JsonRawSink) }
             let slab_addr = str_raw_addr(self.string_slab.as_str());
             let slab_len = self.string_slab.len();
             var ctx = EmitCtx {

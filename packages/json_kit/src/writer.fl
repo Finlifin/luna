@@ -236,7 +236,7 @@ pub pure comptime fn pack_raw_str_word(s: str, word_idx: Integer) -> u64 {
 -- ============================================================================
 ^inline_always
 unsafe fn write_single_escape_raw(dst: *u8, b: u8) -> usize {
-    let lut = ESC_CHAR_LUT.as_ptr().cast_ptr(u8);
+    let lut = unsafe { ESC_CHAR_LUT.as_ptr().as(*u8) }
     let esc = lut.padding_add(b.as(usize)).*;
     if esc != 0 {
         let pair: u16 = (92u16'bitvec or esc.as(u16).wrapping_shl(8)'bitvec).as(u16);
@@ -983,10 +983,10 @@ pub unsafe fn sink_write_escaped_bytes(out: *W, src: *u8, len: usize) -> !W.as(B
 
 ^inline_always
 pub fn sink_write_num(out: *W, v: T) -> !W.as(ByteWriter).Err void where W :- ByteWriter, T: Type {
-    const spare: usize = inline when {
-        T == u8 or T == u16 or T == u32 or T == i8 or T == i16 or T == i32 => 16,
-        T == u64 or T == usize or T == i64 or T == isize => 24,
-        else => 32,
+    const spare: usize = inline if T is do {
+        'u8 or 'u16 or 'u32 or 'i8 or 'i16 or 'i32 => 16,
+        'u64 or 'usize or 'i64 or 'isize => 24,
+        _ => 32,
     }
     unsafe {
         let has_spare = out.reserve_spare(spare)!;

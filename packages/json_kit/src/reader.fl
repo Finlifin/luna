@@ -50,23 +50,23 @@ impl JsonCursorAlloc {
 }
 
 pub fn cursor_begin(alloc: *A) -> Tuple<usize, usize> where A {
-    let cur = unsafe { alloc.cast_ptr(JsonCursorAlloc) }
+    let cur = unsafe { alloc.as(*JsonCursorAlloc) }
     cur.consumed.* = true;
     (cur.depth.*, cur.max_depth.*)
 }
 
 pub fn cursor_finish(alloc: *A, pos: usize) where A {
-    let cur = unsafe { alloc.cast_ptr(JsonCursorAlloc) }
+    let cur = unsafe { alloc.as(*JsonCursorAlloc) }
     cur.pos.* = pos;
 }
 
 pub fn cursor_batch_info() -> Tuple<usize, usize> where A: Type, quote alloc: lift *A {
-    let cur = unsafe { alloc.cast_ptr(JsonCursorAlloc) };
+    let cur = unsafe { alloc.as(*JsonCursorAlloc) };
     (cur.batch_dst.*, cur.batch_limit.*)
 }
 
 pub fn cursor_set_batch_count(written: usize) where A: Type, quote alloc: lift *A {
-    let cur = unsafe { alloc.cast_ptr(JsonCursorAlloc) }
+    let cur = unsafe { alloc.as(*JsonCursorAlloc) }
     cur.batch_count.* = written;
 }
 
@@ -157,7 +157,7 @@ fn cttz_usize(m: u64) -> usize {
 unsafe fn parse_hex4_fast(p: usize, end: usize) -> u32 {
     return 0xFFFFFFFF while end.wrapping_sub(p) < 4;
     let bp = builtin.mem.raw_ptr<u8>(p);
-    let lut = HEX_VAL_LUT.as_ptr().cast_ptr(u8);
+    let lut = unsafe { HEX_VAL_LUT.as_ptr().as(*u8) }
     let d0 = lut.padding_add(bp.*.as(usize)).*;
     let d1 = lut.padding_add(bp.padding_add(1).*.as(usize)).*;
     let d2 = lut.padding_add(bp.padding_add(2).*.as(usize)).*;
@@ -248,7 +248,7 @@ unsafe fn scan_string_clean_end_short(start: usize, e: usize) -> usize {
 
 unsafe fn skip_string_body_raw(start: usize, end: usize) -> !DeserializeErr usize {
     var p = start;
-    let unesc_lut = unsafe { UNESC_CHAR_LUT.as_ptr().cast_ptr(u8) }
+    let unesc_lut = unsafe { UNESC_CHAR_LUT.as_ptr().as(*u8) }
     while p < end {
         p = JsonRawReader.scan_string_clean_end(p, end);
         return error DeserializeErr.UnexpectedEof while p >= end;
@@ -373,7 +373,7 @@ where
     var base = buf.as_addr();
     var cap = buf.capacity();
     var out_len = out_len_in;
-    let unesc_lut = unsafe { UNESC_CHAR_LUT.as_ptr().cast_ptr(u8) }
+    let unesc_lut = unsafe { UNESC_CHAR_LUT.as_ptr().as(*u8) }
     var p = p_in;
     while p < e {
         var cur_b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
@@ -606,7 +606,7 @@ where
             }
         }
     }
-    let unesc_lut = unsafe { UNESC_CHAR_LUT.as_ptr().cast_ptr(u8) }
+    let unesc_lut = unsafe { UNESC_CHAR_LUT.as_ptr().as(*u8) }
     var p = hit;
     var done_pos: usize = 0;
 
@@ -845,8 +845,8 @@ impl JsonRawReader {
     pub fn read_num(*self) -> !DeserializeErr T where T: Type {
         let e = self.end.*;
         let p = unsafe { skip_ws_ptr(self.pos.*, e) }
-        inline when {
-            T == u64 => {
+        inline if T is do {
+            'u64 => {
                 var out: u64 = 0;
                 let fast_p = unsafe { parse_u64_fast_inline(p, e, out.ref) }
                 if fast_p != 0 {
@@ -857,7 +857,7 @@ impl JsonRawReader {
                 self.pos.* = np;
                 v
             },
-            T == i64 => {
+            'i64 => {
                 var out: i64 = 0;
                 let fast_p = unsafe { parse_i64_fast_inline(p, e, out.ref) }
                 if fast_p != 0 {
@@ -868,7 +868,7 @@ impl JsonRawReader {
                 self.pos.* = np;
                 v
             },
-            T == f64 => {
+            'f64 => {
                 var out: f64 = 0.0;
                 let fast_p = unsafe { parse_f64_fast_inline(p, e, out.ref) }
                 if fast_p != 0 {
@@ -879,12 +879,12 @@ impl JsonRawReader {
                 self.pos.* = np;
                 v
             },
-            T == f32 => {
+            'f32 => {
                 let (v, np) = unsafe { parse_f32_raw(p, e) }.use(num_err_to_deserialize_err)!;
                 self.pos.* = np;
                 v
             },
-            else => {
+            _ => {
                 let (v, np) = unsafe { parse_int_raw<T>(p, e) }.use(num_err_to_deserialize_err)!;
                 self.pos.* = np;
                 v

@@ -480,11 +480,11 @@ where
 }
 
 fn encode_vec_numeric_fast(base: usize, len: usize, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] bool where T: Type, W :- ByteWriter {
-    let max_per_elem: usize = inline when {
-        T == i64 or T == u64 => 22usize,
-        T == i32 or T == u32 => 12usize,
-        T == f64 => 34usize,
-        else => return false,
+    let max_per_elem: usize = inline if T is do {
+        'i64 or 'u64 => 22usize,
+        'i32 or 'u32 => 12usize,
+        'f64 => 34usize,
+        _ => return false,
     }
     return false while not sink_reserve_spare(out, len.wrapping_mul(max_per_elem).wrapping_add(4))!;
     let dst0? = sink_spare_ptr(out) else { return false; }
@@ -498,17 +498,17 @@ fn encode_vec_numeric_fast(base: usize, len: usize, out: *W) -> ![SerializeErr, 
                 p.* = 44;
                 p = p.padding_add(1);
             }
-            inline when {
-                T == f64 => {
+            inline if T is do {
+                'f64 => {
                     let n = write_f64_finite_raw(p.addr(), builtin.mem.raw_ptr<f64>(base.wrapping_add(i.wrapping_shl(3))).*);
                     return error SerializeErr.InvalidValue while n == 0;
                     p = p.padding_add(n);
                 },
-                T == i64 => p = p.padding_add(write_num_raw(p.addr(), builtin.mem.raw_ptr<i64>(base.wrapping_add(i.wrapping_shl(3))).*)),
-                T == u64 => p = p.padding_add(write_num_raw(p.addr(), builtin.mem.raw_ptr<u64>(base.wrapping_add(i.wrapping_shl(3))).*)),
-                T == i32 => p = p.padding_add(write_num_raw(p.addr(), builtin.mem.raw_ptr<i32>(base.wrapping_add(i.wrapping_shl(2))).*)),
-                T == u32 => p = p.padding_add(write_num_raw(p.addr(), builtin.mem.raw_ptr<u32>(base.wrapping_add(i.wrapping_shl(2))).*)),
-                else => return false,
+                'i64 => p = p.padding_add(write_num_raw(p.addr(), builtin.mem.raw_ptr<i64>(base.wrapping_add(i.wrapping_shl(3))).*)),
+                'u64 => p = p.padding_add(write_num_raw(p.addr(), builtin.mem.raw_ptr<u64>(base.wrapping_add(i.wrapping_shl(3))).*)),
+                'i32 => p = p.padding_add(write_num_raw(p.addr(), builtin.mem.raw_ptr<i32>(base.wrapping_add(i.wrapping_shl(2))).*)),
+                'u32 => p = p.padding_add(write_num_raw(p.addr(), builtin.mem.raw_ptr<u32>(base.wrapping_add(i.wrapping_shl(2))).*)),
+                _ => return false,
             }
             i = i.wrapping_add(1);
         }
@@ -1687,11 +1687,11 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    inline when {
-        T == i64 => try_decode_vec_int64_inline_alloc<i64, A, alloc>(true, p0, e, out_addr),
-        T == u64 => try_decode_vec_int64_inline_alloc<u64, A, alloc>(false, p0, e, out_addr),
-        T == f64 => try_decode_vec_f64_inline_alloc<A, alloc>(p0, e, out_addr),
-        else => 0usize,
+    inline if T is do {
+        'i64 => try_decode_vec_int64_inline_alloc<i64, A, alloc>(true, p0, e, out_addr),
+        'u64 => try_decode_vec_int64_inline_alloc<u64, A, alloc>(false, p0, e, out_addr),
+        'f64 => try_decode_vec_f64_inline_alloc<A, alloc>(p0, e, out_addr),
+        _ => 0usize,
     }
 }
 

@@ -1,8 +1,20 @@
 # Issue 0005: `json_kit` 重构与 sysroot 完善暴露的编译器缺陷汇总
 
-- **日期**：2026-12-09
-- **基线提交**：`6a48cb33`（`dev`）
-- **背景**：在重构 `packages/json_kit` 与完善 `builtin`/`std` 接口时，暴露出一组与语言正式设计不符的编译器缺陷。按作者要求暂不修改 `compiler/`，将所有最小复现、实际报错与预期行为集中记录于此，供上游修复。
+- **日期**：2026-12-09（2026-12-10 在纯 FCU `872f0b3b` 基线上复核）
+- **基线提交**：`6a48cb33` → `872f0b3b`（`dev`）
+- **背景**：在重构 `packages/json_kit` 与完善 `builtin`/`std` 接口时，暴露出一组与语言正式设计不符的编译器缺陷。
+
+### 纯 FCU（`872f0b3b`）复核状态摘要
+
+| # | 简述 | 状态 | 备注 |
+|---:|---|---|---|
+| 1 | `inline if T is do` 类型收窄 | **基本修复** | 基础类型/结构体分发与窄化已通过并在 `json_kit` 落地；但带泛型参数的类型模式（如 `'ArenaAllocator<>`）报 `[E5001] type bind pattern` 且触发 `luna fmt` 栈溢出 |
+| 2 | `unsafe { p.as(*OtherType) }` | **已修复** | 已在 `json_kit` 全面替换普通 `cast_ptr`；同步修复 `fcu_verify` `UnaryConv`/`DynCast` 丢 provenance 导致 ThinLTO 误标 `memory(none)` |
+| 3 | 运行时函数 `comptime T: Type` 参数 | **部分修复** | 具体实参直接调用已通过；在泛型函数内转发 `A` 并做 `A == ArenaAllocator<>` 仍触发 LLVM `%ibin = icmp eq i64 ..., {} zeroinitializer` |
+| 4 | `let x? = opt else { fail() };` | **部分修复** | 简单场景与 `lib.fl` 已通过；`conformance_tests.fl` 含视图借用时 `fcu_verify` 仍将 `NoReturn` 分支并入后续状态报 `[E7302]` |
+| 12 | `&view !Err T` 视图污染错误分支 | **未修复** | 仍报 `[E7304]` |
+| 13 | 写入 `*T` 字段（`self.cur.* = ...`） | **状态变化** | 旧 native-prep 报错已消失，但 LLVM-C 生成阶段报 `Called function must be a pointer! %icall = call addrspace(64) ptr 0(...)` |
+| 14 | `comptime` 上下文应拒绝 `inline` 控制流 | **未修复** | `pure comptime fn` 内仍允许 `inline if` |
 
 ---
 

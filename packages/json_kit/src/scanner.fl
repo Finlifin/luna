@@ -385,7 +385,7 @@ impl JsonScanner {
             self.pos.* = p.wrapping_add(1);
             return JsonTokenSpan.new(JsonTokenKind.colon, p.as(u64), 1);
         }
-        let lut = unsafe { SCAN_CLASS_LUT.as_ptr().cast_ptr(u8) }
+        let lut = unsafe { SCAN_CLASS_LUT.as_ptr().as(*u8) }
         var cls = unsafe { lut.padding_add(b.as(usize)).* }
         if cls == 9 {
             p = self.skip_ws_slow(bp, p, len);
