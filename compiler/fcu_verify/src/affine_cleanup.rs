@@ -97,6 +97,8 @@ struct LocalTrack {
     holds_borrow: Option<BorrowTarget>,
     /// True if this local holds a one-shot (`FnOnce`-like) closure that consumes an affine capture.
     is_oneshot_closure: bool,
+    /// True if this local holds a closure that captures a `Linear` value (must be called once).
+    is_linear_closure: bool,
 }
 
 impl Default for LocalTrack {
@@ -112,6 +114,7 @@ impl Default for LocalTrack {
             last_borrow_expr: ExprId::NONE,
             holds_borrow: None,
             is_oneshot_closure: false,
+            is_linear_closure: false,
         }
     }
 }
@@ -238,8 +241,10 @@ struct AffineChecker<'a, 'fcu> {
     provider: &'a dyn VerifyBodyProvider,
     oracle: &'a mut dyn CalleeOracle,
     local_is_copy: Vec<bool>,
+    local_is_linear: Vec<bool>,
     local_needs_drop: Vec<bool>,
     proven_copy_rigids: SmallVec<[TermId; 4]>,
+    proven_linear_rigids: SmallVec<[TermId; 4]>,
     param_dispositions: Vec<AffineParamDisposition>,
     cleanup_sites: Vec<CleanupSite>,
     drop_glue_roots: Vec<TermId>,
@@ -250,6 +255,7 @@ struct AffineChecker<'a, 'fcu> {
     /// the handled computation unwinds, so handler-arm `return` must only drop arm-local scopes.
     effect_handler_min_scope_depth: Vec<usize>,
     last_expr_is_oneshot_closure: bool,
+    last_expr_is_linear_closure: bool,
     first_error: Option<DiagId>,
 }
 
@@ -485,6 +491,35 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     if state.diverged {
                         break;
                     }
+                    if stmt.is_some()
+                        && stmt.index() < self.body.node_count()
+                        && !matches!(
+                            self.body.expr_view(stmt),
+                            ExprView::Let { .. }
+                                | ExprView::LetPattern { .. }
+                                | ExprView::AssignLocal { .. }
+                                | ExprView::AssignPlace { .. }
+                                | ExprView::Discard(_)
+                                | ExprView::Return(_)
+                                | ExprView::Break(_)
+                                | ExprView::Continue(_)
+                                | ExprView::Loop { .. }
+                        )
+                    {
+                        let stmt_ty = self.body.ty(stmt).core;
+                        if is_linear_with_proven_rigids(
+                            self.pt.fcu,
+                            stmt_ty,
+                            &self.proven_linear_rigids,
+                            0,
+                        ) {
+                            self.emit_error(
+                                stmt,
+                                diag_code::LINEAR_NOT_CONSUMED,
+                                "linear value discarded by statement; linear values must be consumed exactly once",
+                            );
+                        }
+                    }
                 }
                 let res_borrow = if !state.diverged && result.is_some() {
                     self.check_expr(state, result)
@@ -498,6 +533,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             // ── Let binding ─────────────────────────────────────────────────
             ExprView::Let { binding, value } => {
                 self.last_expr_is_oneshot_closure = false;
+                self.last_expr_is_linear_closure = false;
                 let borrow = self.check_expr(state, value);
                 let is_oneshot = std::mem::take(&mut self.last_expr_is_oneshot_closure)
                     || matches!(
@@ -508,6 +544,15 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 .get(src.index())
                                 .is_some_and(|t| t.is_oneshot_closure)
                     );
+                let is_lin_closure = std::mem::take(&mut self.last_expr_is_linear_closure)
+                    || matches!(
+                        self.body.expr_view(value),
+                        ExprView::Local(src)
+                            if state
+                                .locals
+                                .get(src.index())
+                                .is_some_and(|t| t.is_linear_closure)
+                    );
                 if state.diverged {
                     return None;
                 }
@@ -517,6 +562,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     track.init_expr = Some(expr);
                     track.holds_borrow = borrow;
                     track.is_oneshot_closure = is_oneshot;
+                    track.is_linear_closure = is_lin_closure;
                 }
                 None
             }
@@ -596,9 +642,16 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     return None;
                 }
                 let mut otherwise_state = state.clone();
+                let vty = self.body.ty(value).core;
                 if matches!(self.body.pat_view(pattern), PatView::Wild) {
-                    let vty = self.body.ty(value).core;
-                    if !is_copy_with_proven_rigids(
+                    if is_linear_with_proven_rigids(self.pt.fcu, vty, &self.proven_linear_rigids, 0)
+                    {
+                        self.emit_error(
+                            expr,
+                            diag_code::LINEAR_NOT_CONSUMED,
+                            "cannot discard `Linear` value with wildcard pattern `_`; linear values must be consumed exactly once",
+                        );
+                    } else if !is_copy_with_proven_rigids(
                         self.pt,
                         vty,
                         self.provider,
@@ -608,6 +661,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     {
                         self.record_drop_root(vty);
                     }
+                } else {
+                    self.check_pattern_wild_discards_linear(pattern, vty, expr);
                 }
                 self.bind_pattern(state, pattern, expr);
                 if let Some((drop_loc, drop_ty)) = immediate_drop_local {
@@ -653,6 +708,21 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 state.release_borrow_held_by(root);
 
                 if let Some(track) = state.locals.get(root.index()) {
+                    let is_lin = self
+                        .local_is_linear
+                        .get(root.index())
+                        .copied()
+                        .unwrap_or(false)
+                        || track.is_linear_closure;
+                    if is_lin {
+                        self.check_linear_local_consumed(
+                            root,
+                            root_ty,
+                            &track.state,
+                            expr,
+                            "before overwriting",
+                        );
+                    }
                     if !is_copy && track.is_borrowed() {
                         self.emit_error(
                             expr,
@@ -721,6 +791,18 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 });
                 if field_was_live && place.field_count() == 1 {
                     let field_ty = self.body.ty(value).core;
+                    if is_linear_with_proven_rigids(
+                        self.pt.fcu,
+                        field_ty,
+                        &self.proven_linear_rigids,
+                        0,
+                    ) {
+                        self.emit_error(
+                            expr,
+                            diag_code::LINEAR_NOT_CONSUMED,
+                            "cannot overwrite live `Linear` field before consuming its previous value",
+                        );
+                    }
                     if let Some(fidx) = first_field
                         && field_ty != TermId::ANY_TYPE
                         && !is_copy_with_proven_rigids(
@@ -971,10 +1053,21 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 if let Some(bt) = self.check_expr(state, inner) {
                     state.release_borrow_target(bt);
                 }
-                // If discarding a temporary of a needs-drop type, register its drop root.
+                // Linear values cannot be silently discarded by an expression statement.
                 if inner.is_some() && inner.index() < self.body.node_count() {
                     let inner_ty = self.body.ty(inner).core;
-                    if self.provider.needs_drop_type(self.pt, inner_ty) {
+                    if is_linear_with_proven_rigids(
+                        self.pt.fcu,
+                        inner_ty,
+                        &self.proven_linear_rigids,
+                        0,
+                    ) {
+                        self.emit_error(
+                            expr,
+                            diag_code::LINEAR_NOT_CONSUMED,
+                            "linear value discarded by expression statement; linear values must be consumed exactly once",
+                        );
+                    } else if self.provider.needs_drop_type(self.pt, inner_ty) {
                         self.record_drop_root(inner_ty);
                     }
                 }
@@ -1276,7 +1369,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
                 if conversion == ErrorConversion::Failure {
                     // Failure conversion unwinds current scope chain on error exit.
-                    self.record_exit_cleanup_roots(state);
+                    self.record_exit_cleanup_roots(state, expr);
                 }
                 None
             }
@@ -1319,7 +1412,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     }
                 }
                 // Effect request may suspend or abort to handler: ensure live locals have drop roots.
-                self.record_exit_cleanup_roots(state);
+                self.record_exit_cleanup_roots(state, expr);
                 None
             }
 
@@ -1432,18 +1525,27 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     }
                 }
                 self.check_expr(&mut closure_state, body);
-                let consumes_affine_capture = captures.iter().any(|cap| {
+                let captures_linear = captures.iter().any(|cap| {
                     let cidx = cap.binding.index();
-                    let is_copy = self.local_is_copy.get(cidx).copied().unwrap_or(false);
-                    !is_copy
-                        && closure_state
-                            .locals
-                            .get(cidx)
-                            .is_some_and(|t| !matches!(t.state, InitState::Live))
+                    self.local_is_linear.get(cidx).copied().unwrap_or(false)
+                        || state.locals.get(cidx).is_some_and(|t| t.is_linear_closure)
                 });
+                let consumes_affine_capture = captures_linear
+                    || captures.iter().any(|cap| {
+                        let cidx = cap.binding.index();
+                        let is_copy = self.local_is_copy.get(cidx).copied().unwrap_or(false);
+                        !is_copy
+                            && closure_state
+                                .locals
+                                .get(cidx)
+                                .is_some_and(|t| !matches!(t.state, InitState::Live))
+                    });
                 self.exit_top_scope(&mut closure_state, body);
                 if consumes_affine_capture {
                     self.last_expr_is_oneshot_closure = true;
+                }
+                if captures_linear {
+                    self.last_expr_is_linear_closure = true;
                 }
                 None
             }
@@ -2047,14 +2149,23 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         moved_fields: f2, ..
                     },
                 ) => {
-                    for f in f2 {
-                        if !f1.contains(&f) {
-                            f1.push(f);
+                    let is_lin = self.local_is_linear.get(i).copied().unwrap_or(false)
+                        || acc.locals[i].is_linear_closure;
+                    let same_set = f1.len() == f2.len() && f1.iter().all(|x| f2.contains(x));
+                    if is_lin && !same_set {
+                        InitState::MaybeMoved {
+                            move_expr: first_move,
                         }
-                    }
-                    InitState::PartialMoved {
-                        moved_fields: f1,
-                        first_move,
+                    } else {
+                        for f in f2 {
+                            if !f1.contains(&f) {
+                                f1.push(f);
+                            }
+                        }
+                        InitState::PartialMoved {
+                            moved_fields: f1,
+                            first_move,
+                        }
                     }
                 }
                 (InitState::Uninitialized, InitState::Live)
@@ -2153,10 +2264,21 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             if idx >= state.locals.len() {
                 continue;
             }
+            let ty = self.body.locals[idx].ty.core;
+            let is_lin = self.local_is_linear[idx] || state.locals[idx].is_linear_closure;
+            if is_lin {
+                let st_clone = state.locals[idx].state.clone();
+                self.check_linear_local_consumed(
+                    local,
+                    ty,
+                    &st_clone,
+                    exit_expr,
+                    "before leaving scope",
+                );
+            }
             if !self.local_needs_drop[idx] {
                 continue;
             }
-            let ty = self.body.locals[idx].ty.core;
             match &state.locals[idx].state {
                 InitState::Live => {
                     self.emit_cleanup_site(exit_expr, CleanupAction::ScopeExitDrop, local, ty);
@@ -2293,10 +2415,24 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             for &local in frame.locals.iter().rev() {
                 state.release_borrow_held_by(local);
                 let idx = local.index();
-                if idx >= state.locals.len() || !self.local_needs_drop[idx] {
+                if idx >= state.locals.len() {
                     continue;
                 }
                 let ty = self.body.locals[idx].ty.core;
+                let is_lin = self.local_is_linear[idx] || state.locals[idx].is_linear_closure;
+                if is_lin {
+                    let st_clone = state.locals[idx].state.clone();
+                    self.check_linear_local_consumed(
+                        local,
+                        ty,
+                        &st_clone,
+                        return_expr,
+                        "before returning",
+                    );
+                }
+                if !self.local_needs_drop[idx] {
+                    continue;
+                }
                 match state.locals[idx].state {
                     InitState::Live => {
                         self.emit_cleanup_site(
@@ -2327,21 +2463,212 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         }
     }
 
-    fn record_exit_cleanup_roots(&mut self, state: &FlowState) {
+    fn record_exit_cleanup_roots(&mut self, state: &FlowState, exit_expr: ExprId) {
         for frame in state.scopes.iter().rev() {
             for &local in frame.locals.iter().rev() {
                 let idx = local.index();
-                if idx < state.locals.len()
-                    && self.local_needs_drop[idx]
-                    && !matches!(
-                        state.locals[idx].state,
-                        InitState::Moved { .. } | InitState::Uninitialized
-                    )
-                {
+                if idx < state.locals.len() {
                     let ty = self.body.locals[idx].ty.core;
-                    self.record_drop_root(ty);
+                    let is_lin = self.local_is_linear[idx] || state.locals[idx].is_linear_closure;
+                    if is_lin {
+                        let st_clone = state.locals[idx].state.clone();
+                        self.check_linear_local_consumed(
+                            local,
+                            ty,
+                            &st_clone,
+                            exit_expr,
+                            "before early error/optional propagation",
+                        );
+                    }
+                    if self.local_needs_drop[idx]
+                        && !matches!(
+                            state.locals[idx].state,
+                            InitState::Moved { .. } | InitState::Uninitialized
+                        )
+                    {
+                        self.record_drop_root(ty);
+                    }
                 }
             }
+        }
+    }
+
+    fn check_linear_local_consumed(
+        &mut self,
+        local: LocalIdx,
+        ty: TermId,
+        st: &InitState,
+        site_expr: ExprId,
+        context: &str,
+    ) {
+        match st {
+            InitState::Live => {
+                self.emit_error(
+                    site_expr,
+                    diag_code::LINEAR_NOT_CONSUMED,
+                    format!(
+                        "`Linear` local %{} must be consumed exactly once ({context})",
+                        local.0
+                    ),
+                );
+            }
+            InitState::MaybeMoved { .. } => {
+                self.emit_error(
+                    site_expr,
+                    diag_code::LINEAR_NOT_CONSUMED,
+                    format!(
+                        "`Linear` local %{} is only consumed on some control-flow paths; every path must consume it ({context})",
+                        local.0
+                    ),
+                );
+            }
+            InitState::PartialMoved { moved_fields, .. } => {
+                if self.has_unmoved_linear_field(ty, moved_fields) {
+                    self.emit_error(
+                        site_expr,
+                        diag_code::LINEAR_NOT_CONSUMED,
+                        format!(
+                            "`Linear` local %{} still has unconsumed linear field(s) ({context})",
+                            local.0
+                        ),
+                    );
+                }
+            }
+            InitState::Moved { .. } | InitState::Uninitialized => {}
+        }
+    }
+
+    fn has_unmoved_linear_field(&self, ty: TermId, moved_fields: &[u32]) -> bool {
+        let fcu = self.pt.fcu;
+        match fcu.pool.view(ty) {
+            semantic_pool::TermData::Tuple(elems) => elems.iter().enumerate().any(|(i, &et)| {
+                !moved_fields.contains(&(i as u32))
+                    && is_linear_with_proven_rigids(fcu, et, &self.proven_linear_rigids, 0)
+            }),
+            semantic_pool::TermData::Record(fields) => {
+                fields.iter().enumerate().any(|(i, &(_, ft))| {
+                    !moved_fields.contains(&(i as u32))
+                        && is_linear_with_proven_rigids(fcu, ft, &self.proven_linear_rigids, 0)
+                })
+            }
+            semantic_pool::TermData::Nominal { decl, args } => {
+                let Some(nh) = fcu.decls.nominals.get(decl.0) else {
+                    return true;
+                };
+                if !matches!(
+                    nh.kind,
+                    fcu::DeclKind::Struct | fcu::DeclKind::SyntheticStruct | fcu::DeclKind::Newtype
+                ) {
+                    return true;
+                }
+                let fw = fcu.pool.extra_slice(nh.fields);
+                let field_count = fw.len() / 2;
+                let direct_linear = fcu.protocols.linear_trait.is_some_and(|lt| {
+                    !fcu.impl_index
+                        .lookup_bucket(lt, fcu::TypeHeadKey::nominal(decl))
+                        .is_empty()
+                });
+                // If the struct itself directly implements `Linear`, ALL of its fields must be
+                // destructured/moved (partial field move leaves the linear struct shell unconsumed).
+                if direct_linear && (0..field_count).any(|i| !moved_fields.contains(&(i as u32))) {
+                    return true;
+                }
+                for i in 0..field_count {
+                    if moved_fields.contains(&(i as u32)) {
+                        continue;
+                    }
+                    let raw_ft = TermId(fw[i * 2 + 1]);
+                    let ft = match fcu.pool.view(raw_ft) {
+                        semantic_pool::TermData::Bound { index, .. } => {
+                            args.get(index as usize).copied().unwrap_or(raw_ft)
+                        }
+                        _ => raw_ft,
+                    };
+                    if is_linear_with_proven_rigids(fcu, ft, &self.proven_linear_rigids, 0) {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => true,
+        }
+    }
+
+    fn check_pattern_wild_discards_linear(
+        &mut self,
+        pat: PatId,
+        scrut_ty: TermId,
+        site_expr: ExprId,
+    ) {
+        if pat.is_none() || pat.index() >= self.body.patterns.len() {
+            return;
+        }
+        let fcu = self.pt.fcu;
+        match self.body.pat_view(pat) {
+            PatView::Wild => {
+                if is_linear_with_proven_rigids(fcu, scrut_ty, &self.proven_linear_rigids, 0) {
+                    self.emit_error(
+                        site_expr,
+                        diag_code::LINEAR_NOT_CONSUMED,
+                        "cannot discard `Linear` field or value with wildcard `_` or `...`",
+                    );
+                }
+            }
+            PatView::Tuple(fields)
+            | PatView::Record { fields, .. }
+            | PatView::NominalType { fields, .. } => {
+                let f_vec: SmallVec<[PatId; 8]> = fields.iter().collect();
+                for (i, fp) in f_vec.into_iter().enumerate() {
+                    if let Some(ft) = self.project_field_ty_for_linear(scrut_ty, i) {
+                        self.check_pattern_wild_discards_linear(fp, ft, site_expr);
+                    }
+                }
+            }
+            PatView::AnonRecord(fields) => {
+                let f_vec: SmallVec<[PatId; 8]> = fields.iter().map(|(_, p)| p).collect();
+                for (i, fp) in f_vec.into_iter().enumerate() {
+                    if let Some(ft) = self.project_field_ty_for_linear(scrut_ty, i) {
+                        self.check_pattern_wild_discards_linear(fp, ft, site_expr);
+                    }
+                }
+            }
+            PatView::OptionalPresent(inner) => {
+                if let semantic_pool::TermData::Optional(inner_ty) = fcu.pool.view(scrut_ty) {
+                    self.check_pattern_wild_discards_linear(inner, inner_ty, site_expr);
+                }
+            }
+            PatView::ErrorResult { label, inner } => {
+                if let semantic_pool::TermData::ErrorResult { result, .. } = fcu.pool.view(scrut_ty)
+                {
+                    if label.is_none() {
+                        self.check_pattern_wild_discards_linear(inner, result, site_expr);
+                    }
+                }
+            }
+            PatView::Guard { pattern: inner, .. } | PatView::Remap { pattern: inner, .. } => {
+                self.check_pattern_wild_discards_linear(inner, scrut_ty, site_expr);
+            }
+            _ => {}
+        }
+    }
+
+    fn project_field_ty_for_linear(&self, scrut_ty: TermId, idx: usize) -> Option<TermId> {
+        let fcu = self.pt.fcu;
+        match fcu.pool.view(scrut_ty) {
+            semantic_pool::TermData::Tuple(elems) => elems.get(idx).copied(),
+            semantic_pool::TermData::Record(fields) => fields.get(idx).map(|&(_, ft)| ft),
+            semantic_pool::TermData::Nominal { decl, args } => {
+                let nh = fcu.decls.nominals.get(decl.0)?;
+                let fw = fcu.pool.extra_slice(nh.fields);
+                let raw_ft = TermId(*fw.get(idx * 2 + 1)?);
+                Some(match fcu.pool.view(raw_ft) {
+                    semantic_pool::TermData::Bound { index, .. } => {
+                        args.get(index as usize).copied().unwrap_or(raw_ft)
+                    }
+                    _ => raw_ft,
+                })
+            }
+            _ => None,
         }
     }
 }
@@ -2364,12 +2691,19 @@ pub fn verify_affine_and_cleanup(
     //    e.g., `T :- AtomicScalar` where `trait AtomicScalar :- Copy + Eq`), OR
     // 2. Disjunctive type-equality preconditions `requires T == u8 or T == u16 ...`.
     let mut proven_copy_rigids: SmallVec<[TermId; 4]> = SmallVec::new();
+    let mut proven_linear_rigids: SmallVec<[TermId; 4]> = SmallVec::new();
     if let Some(sig) = provider.resolve_decl_sig(pt, body.header.decl) {
         collect_copy_rigids_from_capabilities(
             pt,
             body.header.decl,
             sig.capabilities,
             &mut proven_copy_rigids,
+        );
+        collect_linear_rigids_from_capabilities(
+            pt,
+            body.header.decl,
+            sig.capabilities,
+            &mut proven_linear_rigids,
         );
     }
     let pre_range = body.contracts.preconditions;
@@ -2381,12 +2715,15 @@ pub fn verify_affine_and_cleanup(
     }
 
     let mut local_is_copy = Vec::with_capacity(local_count);
+    let mut local_is_linear = Vec::with_capacity(local_count);
     let mut local_needs_drop = Vec::with_capacity(local_count);
     for meta in body.locals {
         let ty = meta.ty.core;
-        let is_cp = is_copy_with_proven_rigids(pt, ty, provider, &proven_copy_rigids, 0);
+        let is_lin = is_linear_with_proven_rigids(pt.fcu, ty, &proven_linear_rigids, 0);
+        let is_cp = !is_lin && is_copy_with_proven_rigids(pt, ty, provider, &proven_copy_rigids, 0);
         local_is_copy.push(is_cp);
-        local_needs_drop.push(!is_cp && provider.needs_drop_type(pt, ty));
+        local_is_linear.push(is_lin);
+        local_needs_drop.push(!is_cp && !is_lin && provider.needs_drop_type(pt, ty));
     }
 
     let mut param_dispositions = Vec::with_capacity(param_count);
@@ -2427,8 +2764,10 @@ pub fn verify_affine_and_cleanup(
         provider,
         oracle,
         local_is_copy,
+        local_is_linear,
         local_needs_drop,
         proven_copy_rigids,
+        proven_linear_rigids,
         param_dispositions,
         cleanup_sites: Vec::new(),
         drop_glue_roots: Vec::new(),
@@ -2436,6 +2775,7 @@ pub fn verify_affine_and_cleanup(
         active_handler_continuations: Vec::new(),
         effect_handler_min_scope_depth: Vec::new(),
         last_expr_is_oneshot_closure: false,
+        last_expr_is_linear_closure: false,
         first_error: None,
     };
 
@@ -2669,6 +3009,188 @@ fn collect_copy_rigids_from_capabilities(
             3 | 4 | 5 if i + 2 < words.len() => i += 3,
             _ => break,
         }
+    }
+}
+
+fn trait_implies_linear(fcu: &fcu::Fcu, trait_id: fcu::DeclId, depth: u32) -> bool {
+    if depth > 12 {
+        return false;
+    }
+    if fcu.protocols.linear_trait == Some(trait_id) {
+        return true;
+    }
+    if let Some(meta) = fcu.decls.meta(trait_id) {
+        if fcu.pool.sym_str(meta.name) == "Linear" {
+            return true;
+        }
+    }
+    if let Some(hdr) = fcu.decls.traits.get(trait_id.0) {
+        let words = fcu.pool.extra_slice(hdr.super_capabilities);
+        let mut i = 0;
+        while i < words.len() {
+            match words[i] {
+                1 if i + 1 < words.len() => i += 2,
+                2 if i + 3 < words.len() => {
+                    let sup_trait = fcu::DeclId(words[i + 2]);
+                    let arg_len = words[i + 3] as usize;
+                    if trait_implies_linear(fcu, sup_trait, depth + 1) {
+                        return true;
+                    }
+                    i += 4 + arg_len;
+                }
+                3 | 4 | 5 if i + 2 < words.len() => i += 3,
+                _ => break,
+            }
+        }
+    }
+    false
+}
+
+fn collect_linear_rigids_from_capabilities(
+    pt: &mut PerThread<'_>,
+    owner_decl: fcu::DeclId,
+    caps: fcu::ExtraSlice,
+    out: &mut SmallVec<[TermId; 4]>,
+) {
+    if caps.is_empty() {
+        return;
+    }
+    let words: Vec<u32> = pt.fcu.pool.extra_slice(caps).to_vec();
+    let mut i = 0;
+    while i < words.len() {
+        match words[i] {
+            1 if i + 1 < words.len() => i += 2,
+            2 if i + 3 < words.len() => {
+                let subject = TermId(words[i + 1]);
+                let trait_id = fcu::DeclId(words[i + 2]);
+                let arg_len = words[i + 3] as usize;
+                if trait_implies_linear(pt.fcu, trait_id, 0) {
+                    if let semantic_pool::TermData::Bound { index, sort, .. } =
+                        pt.fcu.pool.view(subject)
+                    {
+                        let rigid = pt.fcu.pool.intern_term(
+                            pt.tid,
+                            &semantic_pool::TermKey::Rigid {
+                                decl: fcu::DeclId(
+                                    owner_decl.0.wrapping_mul(1024).wrapping_add(index + 1),
+                                ),
+                                sort,
+                            },
+                        );
+                        if !out.contains(&rigid) {
+                            out.push(rigid);
+                        }
+                    } else if matches!(
+                        pt.fcu.pool.view(subject),
+                        semantic_pool::TermData::Rigid { .. }
+                    ) && !out.contains(&subject)
+                    {
+                        out.push(subject);
+                    }
+                }
+                i += 4 + arg_len;
+            }
+            3 | 4 | 5 if i + 2 < words.len() => i += 3,
+            _ => break,
+        }
+    }
+}
+
+fn is_linear_with_proven_rigids(fcu: &fcu::Fcu, ty: TermId, proven: &[TermId], depth: u32) -> bool {
+    if depth > 12 {
+        return false;
+    }
+    if proven.contains(&ty) {
+        return true;
+    }
+    if crate::provider::default_is_linear_type(fcu, ty) {
+        return true;
+    }
+    match fcu.pool.view(ty) {
+        semantic_pool::TermData::Optional(inner) => {
+            is_linear_with_proven_rigids(fcu, inner, proven, depth + 1)
+        }
+        semantic_pool::TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| is_linear_with_proven_rigids(fcu, e, proven, depth + 1)),
+        semantic_pool::TermData::Record(fields) => fields
+            .iter()
+            .any(|&(_, ft)| is_linear_with_proven_rigids(fcu, ft, proven, depth + 1)),
+        semantic_pool::TermData::ErrorResult { errors, result } => {
+            is_linear_with_proven_rigids(fcu, result, proven, depth + 1)
+                || errors
+                    .iter()
+                    .any(|&e| is_linear_with_proven_rigids(fcu, e, proven, depth + 1))
+        }
+        semantic_pool::TermData::Nominal { decl, args } => {
+            if let Some(nh) = fcu.decls.nominals.get(decl.0) {
+                let resolve_field_ty = |fty: TermId| -> TermId {
+                    match fcu.pool.view(fty) {
+                        semantic_pool::TermData::Bound { index, .. } => {
+                            args.get(index as usize).copied().unwrap_or(fty)
+                        }
+                        _ => fty,
+                    }
+                };
+                match nh.kind {
+                    fcu::DeclKind::Struct
+                    | fcu::DeclKind::SyntheticStruct
+                    | fcu::DeclKind::Newtype => {
+                        let fw = fcu.pool.extra_slice(nh.fields);
+                        let mut i = 0;
+                        while i + 1 < fw.len() {
+                            if is_linear_with_proven_rigids(
+                                fcu,
+                                resolve_field_ty(TermId(fw[i + 1])),
+                                proven,
+                                depth + 1,
+                            ) {
+                                return true;
+                            }
+                            i += 2;
+                        }
+                    }
+                    fcu::DeclKind::Enum | fcu::DeclKind::SyntheticEnum => {
+                        let words = fcu.pool.extra_slice(nh.variants);
+                        if !words.is_empty() {
+                            let count = words[0] as usize;
+                            let mut cursor = 1usize;
+                            for _ in 0..count {
+                                if cursor + 3 > words.len() {
+                                    break;
+                                }
+                                let field_count = words[cursor + 2] as usize;
+                                cursor += 3;
+                                for _ in 0..field_count {
+                                    if cursor + 2 > words.len() {
+                                        break;
+                                    }
+                                    let fty = resolve_field_ty(TermId(words[cursor + 1]));
+                                    cursor += 2;
+                                    if is_linear_with_proven_rigids(fcu, fty, proven, depth + 1) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        semantic_pool::TermData::NormalForm { args, .. } => {
+            if args.len() == 1 {
+                if let semantic_pool::TermData::ValTuple(elems) = fcu.pool.view(args[0]) {
+                    return elems
+                        .iter()
+                        .any(|&e| is_linear_with_proven_rigids(fcu, e, proven, depth + 1));
+                }
+            }
+            args.iter()
+                .any(|&a| is_linear_with_proven_rigids(fcu, a, proven, depth + 1))
+        }
+        _ => false,
     }
 }
 

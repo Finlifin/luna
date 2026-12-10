@@ -2732,6 +2732,272 @@ pub fn main() -> i32 { 0i32 }
     });
 }
 
+#[test]
+fn pillar10_linear_trait_positive_native() {
+    let source = r#"
+struct Token {
+    id: u32,
+}
+
+impl Linear for Token {}
+
+impl Token {
+    fn open(id: u32) -> Self {
+        Token { id: id }
+    }
+
+    fn peek(*self) -> u32 {
+        self.id.*
+    }
+
+    fn finish(self) -> u32 {
+        let Token { id } = self;
+        id
+    }
+}
+
+struct Envelope {
+    tok: Token,
+    tag: u32,
+}
+
+fn forward_linear(x: T) -> T where T :- Linear {
+    x
+}
+
+fn observe_any_ptr(p: *T) -> bool where T {
+    let _ = p;
+    true
+}
+
+fn consume_branched(flag: bool, tok: Token) -> u32 {
+    if flag {
+        tok.finish() + 10u32
+    } else {
+        let moved = forward_linear(tok);
+        moved.finish() + 20u32
+    }
+}
+
+pub fn main() -> i32 {
+    let t1 = Token.open(5u32);
+    if t1.ref.peek() != 5u32 or not observe_any_ptr(t1.ref) {
+        let _ = t1.finish();
+        return 1i32;
+    }
+    let v1 = consume_branched(true, t1);
+
+    let env = Envelope { tok: Token.open(7u32), tag: 2u32 };
+    let Envelope { tok, tag } = env;
+    let v2 = consume_branched(false, tok) + tag;
+
+    -- Linear closure capturing a Linear value MUST be invoked exactly once
+    let t3 = Token.open(13u32);
+    let closer = | | -> u32 { t3.finish() };
+    let v3 = closer();
+
+    -- v1 = 15, v2 = 29, v3 = 13 -> sum = 57
+    if v1 + v2 + v3 != 57u32 {
+        return 2i32;
+    }
+    0i32
+}
+"#;
+    build_and_run_ok("pillar10_linear_pos", source);
+}
+
+#[test]
+fn pillar10_linear_trait_rejections() {
+    with_reject_batch("pillar10_linear", || {
+        // 1. Unconsumed Linear local at scope exit.
+        assert_rejects_semantic(
+            "p10_linear_unconsumed_scope_exit",
+            r#"
+struct Token { id: u32 }
+impl Linear for Token {}
+fn bad() { let _t = Token { id: 1u32 }; }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7409", "Linear", "consumed"],
+        );
+
+        // 2. Asymmetric branch consumption (consumed only in then branch).
+        assert_rejects_semantic(
+            "p10_linear_asymmetric_branch",
+            r#"
+struct Token { id: u32 }
+impl Linear for Token {}
+fn consume(t: Token) -> u32 { let Token { id } = t; id }
+fn bad(flag: bool) {
+    let tok = Token { id: 1u32 };
+    if flag { let _ = consume(tok); }
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7409", "Linear", "path"],
+        );
+
+        // 3. Discarding Linear via wildcard `let _ = tok;`.
+        assert_rejects_semantic(
+            "p10_linear_wildcard_discard",
+            r#"
+struct Token { id: u32 }
+impl Linear for Token {}
+fn bad() { let _ = Token { id: 1u32 }; }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7409", "Linear", "wildcard"],
+        );
+
+        // 4. Discarding Linear via bare expression statement.
+        assert_rejects_semantic(
+            "p10_linear_stmt_discard",
+            r#"
+struct Token { id: u32 }
+impl Linear for Token {}
+fn make() -> Token { Token { id: 1u32 } }
+fn bad() { make(); }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7409", "Linear", "discarded"],
+        );
+
+        // 5. Overwriting live Linear local before consuming previous value.
+        assert_rejects_semantic(
+            "p10_linear_overwrite_live",
+            r#"
+struct Token { id: u32 }
+impl Linear for Token {}
+fn consume(t: Token) -> u32 { let Token { id } = t; id }
+fn bad() -> u32 {
+    var tok = Token { id: 1u32 };
+    tok = Token { id: 2u32 };
+    consume(tok)
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7409", "Linear", "overwriting"],
+        );
+
+        // 6. Omitting a Linear field via `...` rest pattern.
+        assert_rejects_semantic(
+            "p10_linear_rest_omit",
+            r#"
+struct Token { id: u32 }
+impl Linear for Token {}
+struct Wrap { tok: Token, tag: u32 }
+fn bad(w: Wrap) -> u32 {
+    let Wrap { tag, ... } = w;
+    tag
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7409", "Linear", "wildcard"],
+        );
+
+        // 7. Early error propagation `!` while Linear local is live.
+        assert_rejects_semantic(
+            "p10_linear_early_error_prop",
+            r#"
+enum FailErr { Boom }
+struct Token { id: u32 }
+impl Linear for Token {}
+fn consume(t: Token) -> u32 { let Token { id } = t; id }
+fn may_fail() -> !FailErr u32 { error FailErr.Boom }
+fn bad() -> !FailErr u32 {
+    let tok = Token { id: 1u32 };
+    let x = may_fail()!;
+    consume(tok) + x
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7409", "Linear", "propagation"],
+        );
+
+        // 8. Dropping uncalled closure that captured a Linear value.
+        assert_rejects_semantic(
+            "p10_linear_uncalled_closure",
+            r#"
+struct Token { id: u32 }
+impl Linear for Token {}
+fn consume(t: Token) -> u32 { let Token { id } = t; id }
+fn bad() {
+    let tok = Token { id: 1u32 };
+    let f = | | -> u32 { consume(tok) };
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7409", "Linear", "consumed"],
+        );
+
+        // 9. Mutual exclusion: Linear + Drop, Linear + Copy, Linear + Clone.
+        assert_rejects_semantic(
+            "p10_linear_with_drop",
+            r#"
+struct Token { id: u32 }
+impl Linear for Token {}
+impl Drop for Token { fn drop(*self) {} }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["Linear", "Drop"],
+        );
+        assert_rejects_semantic(
+            "p10_linear_with_copy",
+            r#"
+struct Token { id: u32 }
+impl Linear for Token {}
+impl Copy for Token {}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["Linear", "Copy"],
+        );
+        assert_rejects_semantic(
+            "p10_linear_with_clone",
+            r#"
+struct Token { id: u32 }
+impl Linear for Token {}
+impl Clone for Token { fn clone(*self) -> Self { Token { id: self.id.* } } }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["Linear", "Clone"],
+        );
+
+        // 10. Linear cannot be passed to affine default generic `where T` or `where T :- Once`.
+        assert_rejects_semantic(
+            "p10_linear_into_affine_generic",
+            r#"
+struct Token { id: u32 }
+impl Linear for Token {}
+fn discard(x: T) where T {}
+fn bad() { discard(Token { id: 1u32 }); }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["Linear", "affine"],
+        );
+        assert_rejects_semantic(
+            "p10_linear_into_once_bound",
+            r#"
+struct Token { id: u32 }
+impl Linear for Token {}
+fn take_once(x: T) where T :- Once {}
+fn bad() { take_once(Token { id: 1u32 }); }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["Linear", "Once"],
+        );
+
+        // 11. Generic `where T :- Linear` function MUST consume its parameter.
+        assert_rejects_semantic(
+            "p10_linear_generic_unconsumed",
+            r#"
+fn bad_generic(x: T) where T :- Linear {}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7409", "Linear", "consumed"],
+        );
+    });
+}
+
 #[allow(dead_code)]
 fn _keep_assert_check_ok_used() {
     let _ = assert_check_ok as fn(&str, &str);

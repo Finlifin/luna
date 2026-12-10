@@ -11829,6 +11829,99 @@ fn finish_decl_call_full(
         )?;
     }
 
+    // Soundness boundary between `Linear` and default-affine (`Once`) generics:
+    // passing a `Linear` type into a runtime function's generic type parameter `P`
+    // that is taken by value (not exclusively behind `*P`) requires `P :- Linear`,
+    // otherwise the generic callee could silently drop the linear value.
+    if !frozen_core_inputs.is_empty()
+        && !elab.undo.in_speculative_probe()
+        && !meta.is_some_and(|m| {
+            m.flags.contains(DeclFlags::IS_COMPTIME)
+                || matches!(
+                    m.kind,
+                    DeclKind::NormalFormHead
+                        | DeclKind::Struct
+                        | DeclKind::SyntheticStruct
+                        | DeclKind::Enum
+                        | DeclKind::SyntheticEnum
+                        | DeclKind::Newtype
+                        | DeclKind::TypeAlias
+                )
+        })
+    {
+        let linear_tr = elab.pt.fcu.protocols.linear_trait;
+        let caps = fcu_tyres::decode_clauses(elab.pool(), sig_data.capabilities);
+        let param_has_linear_bound = |idx: u32| -> bool {
+            linear_tr.is_some_and(|lt| {
+                caps.iter().any(|c| {
+                    matches!(
+                        c,
+                        fcu_tyres::ClauseItem::TraitBound {
+                            subject,
+                            trait_id,
+                            ..
+                        } if *trait_id == lt
+                            && matches!(
+                                elab.pool().view(*subject),
+                                TermData::Bound { index, .. } if index == idx
+                            )
+                    )
+                })
+            })
+        };
+        fn term_uses_bound_by_value(
+            pool: &semantic_pool::SemanticPool,
+            t: TermId,
+            target_idx: u32,
+            depth: u32,
+        ) -> bool {
+            if depth > 16 {
+                return false;
+            }
+            match pool.view(t) {
+                TermData::Bound { index, .. } => index == target_idx,
+                TermData::Pointer(_) => false,
+                TermData::Optional(inner) => {
+                    term_uses_bound_by_value(pool, inner, target_idx, depth + 1)
+                }
+                TermData::Tuple(elems) => elems
+                    .iter()
+                    .any(|&e| term_uses_bound_by_value(pool, e, target_idx, depth + 1)),
+                TermData::Record(fields) => fields
+                    .iter()
+                    .any(|&(_, ft)| term_uses_bound_by_value(pool, ft, target_idx, depth + 1)),
+                TermData::ErrorResult { errors, result } => {
+                    term_uses_bound_by_value(pool, result, target_idx, depth + 1)
+                        || errors
+                            .iter()
+                            .any(|&e| term_uses_bound_by_value(pool, e, target_idx, depth + 1))
+                }
+                TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
+                    .iter()
+                    .any(|&a| term_uses_bound_by_value(pool, a, target_idx, depth + 1)),
+                _ => false,
+            }
+        }
+        for (idx, &arg_ty) in frozen_core_inputs.iter().enumerate() {
+            if crate::sigs::is_type_linear(elab.pt.fcu, arg_ty, 0)
+                && !param_has_linear_bound(idx as u32)
+                && param_tys
+                    .iter()
+                    .any(|&pt| term_uses_bound_by_value(elab.pool(), pt, idx as u32, 0))
+            {
+                let arg_str = elab.format_term(arg_ty);
+                let diag = elab.emit_error(
+                    span,
+                    Some(2237),
+                    format!(
+                        "cannot pass `Linear` type `{arg_str}` by value to affine generic parameter without `Linear` bound"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
+    }
+
     // Compute instantiated return type (`Bound(1, i)` inside the opened `Function` binder,
     // plus `Bound(0, k)` for dependent value/type parameters like `comptime T: Type -> List<T>`).
     let mut inst_ret_core = if frozen_core_inputs.is_empty() {
@@ -14458,6 +14551,9 @@ fn enforce_instantiated_capabilities(
     span: SourceSpan,
 ) -> ElabResult<()> {
     let copy_trait = elab.pt.fcu.protocols.copy_trait;
+    let clone_trait = elab.pt.fcu.protocols.clone_trait;
+    let once_trait = elab.pt.fcu.protocols.once_trait;
+    let linear_trait = elab.pt.fcu.protocols.linear_trait;
     let phase = if elab.modal.contains(UnitModalFlags::IN_COMPTIME)
         || matches!(
             elab.body.header.phase(),
@@ -14547,6 +14643,45 @@ fn enforce_instantiated_capabilities(
                 trait_args,
             } => {
                 let inst_subj = subst(elab, subject);
+                if once_trait == Some(trait_id)
+                    || clone_trait == Some(trait_id)
+                    || copy_trait == Some(trait_id)
+                {
+                    if crate::sigs::is_type_linear(elab.pt.fcu, inst_subj, 0) {
+                        let subj_str = elab.format_term(inst_subj);
+                        let req_name = if copy_trait == Some(trait_id) {
+                            "Copy"
+                        } else if clone_trait == Some(trait_id) {
+                            "Clone"
+                        } else {
+                            "Once"
+                        };
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2237),
+                            format!(
+                                "trait bound not satisfied: `{subj_str}` is `Linear` and does not satisfy affine `{req_name}`"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                }
+                if linear_trait == Some(trait_id) {
+                    if is_checkable_subj(elab.pool(), inst_subj)
+                        && !crate::sigs::is_type_linear(elab.pt.fcu, inst_subj, 0)
+                    {
+                        let subj_str = elab.format_term(inst_subj);
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2237),
+                            format!(
+                                "trait bound not satisfied: `{subj_str}` does not implement `Linear`"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                    continue;
+                }
                 if copy_trait == Some(trait_id) {
                     if is_type_provably_non_copy(exec, elab, inst_subj) {
                         let subj_str = elab.format_term(inst_subj);

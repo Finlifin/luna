@@ -1145,8 +1145,10 @@ impl Default for RefinementPool {
 #[derive(Clone, Debug, Default)]
 pub struct Protocols {
     pub copy_trait: Option<DeclId>,
+    pub clone_trait: Option<DeclId>,
     pub drop_trait: Option<DeclId>,
     pub once_trait: Option<DeclId>,
+    pub linear_trait: Option<DeclId>,
     pub default_allocator_decl: Option<DeclId>,
     pub runtime_abort_fn: Option<DeclId>,
     pub builtin_implementation_packages: BTreeSet<PackageId>,

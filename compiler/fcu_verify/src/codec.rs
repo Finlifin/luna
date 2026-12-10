@@ -53,6 +53,8 @@ pub mod diag_code {
 
     pub const PARTIAL_MOVE_USE: u32 = 7408;
 
+    pub const LINEAR_NOT_CONSUMED: u32 = 7409;
+
     // Purity, safety, flow arithmetic & text provenance (E7501..=E7505)
     pub const PURE_VIOLATION: u32 = 7501;
 

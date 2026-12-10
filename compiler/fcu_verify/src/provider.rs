@@ -720,6 +720,9 @@ fn default_is_copy_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
                     .all(|&e| default_is_copy_rec(fcu, e, depth + 1))
         }
         TermData::Nominal { decl, .. } => {
+            if default_is_linear_rec(fcu, ty, depth + 1) {
+                return false;
+            }
             if let Some(copy_trait) = fcu.protocols.copy_trait {
                 let impls = fcu
                     .impl_index
@@ -739,6 +742,109 @@ fn default_is_copy_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
                 }
             }
             !args.is_empty() && args.iter().all(|&e| default_is_copy_rec(fcu, e, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+/// Default `is_linear` classification over `SemanticPool` + `Fcu::impl_index`.
+///
+/// A type is linear if it directly implements `builtin.Linear` OR structurally
+/// contains a linear field/element/payload (struct, enum, newtype, tuple,
+/// record, optional, error result, or fixed array).
+pub fn default_is_linear_type(fcu: &Fcu, ty: TermId) -> bool {
+    default_is_linear_rec(fcu, ty, 0)
+}
+
+fn default_is_linear_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
+    if depth > 24 {
+        return false;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Primitive(_) | TermData::Pointer(_) => false,
+        TermData::Optional(inner) => default_is_linear_rec(fcu, inner, depth + 1),
+        TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| default_is_linear_rec(fcu, e, depth + 1)),
+        TermData::Record(fields) => fields
+            .iter()
+            .any(|&(_, fty)| default_is_linear_rec(fcu, fty, depth + 1)),
+        TermData::ErrorResult { errors, result } => {
+            default_is_linear_rec(fcu, result, depth + 1)
+                || errors
+                    .iter()
+                    .any(|&e| default_is_linear_rec(fcu, e, depth + 1))
+        }
+        TermData::Nominal { decl, args } => {
+            if let Some(linear_trait) = fcu.protocols.linear_trait {
+                if !fcu
+                    .impl_index
+                    .lookup_bucket(linear_trait, TypeHeadKey::nominal(decl))
+                    .is_empty()
+                {
+                    return true;
+                }
+            }
+            if let Some(nh) = fcu.decls.nominals.get(decl.0) {
+                let resolve_field_ty = |fty: TermId| -> TermId {
+                    match fcu.pool.view(fty) {
+                        TermData::Bound { index, .. } => {
+                            args.get(index as usize).copied().unwrap_or(fty)
+                        }
+                        _ => fty,
+                    }
+                };
+                match nh.kind {
+                    DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
+                        let fw = fcu.pool.extra_slice(nh.fields);
+                        let mut i = 0;
+                        while i + 1 < fw.len() {
+                            let fty = resolve_field_ty(TermId(fw[i + 1]));
+                            if default_is_linear_rec(fcu, fty, depth + 1) {
+                                return true;
+                            }
+                            i += 2;
+                        }
+                    }
+                    DeclKind::Enum | DeclKind::SyntheticEnum => {
+                        let words = fcu.pool.extra_slice(nh.variants);
+                        if !words.is_empty() {
+                            let count = words[0] as usize;
+                            let mut cursor = 1usize;
+                            for _ in 0..count {
+                                if cursor + 3 > words.len() {
+                                    break;
+                                }
+                                let field_count = words[cursor + 2] as usize;
+                                cursor += 3;
+                                for _ in 0..field_count {
+                                    if cursor + 2 > words.len() {
+                                        break;
+                                    }
+                                    let fty = resolve_field_ty(TermId(words[cursor + 1]));
+                                    cursor += 2;
+                                    if default_is_linear_rec(fcu, fty, depth + 1) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        TermData::NormalForm { args, .. } => {
+            if args.len() == 1 {
+                if let TermData::ValTuple(elems) = fcu.pool.view(args[0]) {
+                    return elems
+                        .iter()
+                        .any(|&e| default_is_linear_rec(fcu, e, depth + 1));
+                }
+            }
+            args.iter()
+                .any(|&e| default_is_linear_rec(fcu, e, depth + 1))
         }
         _ => false,
     }

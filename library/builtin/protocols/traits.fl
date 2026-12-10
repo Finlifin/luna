@@ -8,7 +8,7 @@
 pub use comparison.{Eq, Ord, Order, TotalFloat, TotalOrd}
 
 -- Resource protocols live separately from formatting and owned strings.
-pub use resources.{Clone, Copy, Drop, Once}
+pub use resources.{Clone, Copy, Drop, Linear, Once}
 
 -- Streaming hash protocols.
 pub use hash.{BuildHasher, Hash, Hasher}

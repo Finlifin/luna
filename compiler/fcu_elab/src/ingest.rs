@@ -1090,8 +1090,10 @@ pub(crate) fn register_protocol_if_match(
 ) {
     match (pkg_name, name, kind) {
         ("builtin", "Copy", DeclKind::Trait) => fcu.protocols.copy_trait = Some(decl),
+        ("builtin", "Clone", DeclKind::Trait) => fcu.protocols.clone_trait = Some(decl),
         ("builtin", "Drop", DeclKind::Trait) => fcu.protocols.drop_trait = Some(decl),
         ("builtin", "Once", DeclKind::Trait) => fcu.protocols.once_trait = Some(decl),
+        ("builtin", "Linear", DeclKind::Trait) => fcu.protocols.linear_trait = Some(decl),
         ("builtin", "runtime_abort", DeclKind::Function) => {
             fcu.protocols.runtime_abort_fn = Some(decl);
         }
@@ -1101,11 +1103,17 @@ pub(crate) fn register_protocol_if_match(
         (_, "Copy", DeclKind::Trait) if fcu.protocols.copy_trait.is_none() => {
             fcu.protocols.copy_trait = Some(decl);
         }
+        (_, "Clone", DeclKind::Trait) if fcu.protocols.clone_trait.is_none() => {
+            fcu.protocols.clone_trait = Some(decl);
+        }
         (_, "Drop", DeclKind::Trait) if fcu.protocols.drop_trait.is_none() => {
             fcu.protocols.drop_trait = Some(decl);
         }
         (_, "Once", DeclKind::Trait) if fcu.protocols.once_trait.is_none() => {
             fcu.protocols.once_trait = Some(decl);
+        }
+        (_, "Linear", DeclKind::Trait) if fcu.protocols.linear_trait.is_none() => {
+            fcu.protocols.linear_trait = Some(decl);
         }
         (_, "DefaultAllocator", _) if fcu.protocols.default_allocator_decl.is_none() => {
             fcu.protocols.default_allocator_decl = Some(decl);

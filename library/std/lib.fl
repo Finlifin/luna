@@ -54,6 +54,7 @@ pub use builtin.{
     Into,
     IntoIterator,
     Iterator,
+    Linear,
     ListPatternView,
     ListPatternViewEndless,
     LiteralInto,
@@ -686,7 +687,7 @@ pub mod clone {
 
 pub mod marker {
     pub use builtin.mem.{TypeMarker, make_type_marker}
-    pub use builtin.{Copy, Once}
+    pub use builtin.{Copy, Linear, Once}
     pub use sync_marker.{Send, Sync}
 }
 
@@ -1305,6 +1306,7 @@ pub mod prelude {
         Into,
         IntoIterator,
         Iterator,
+        Linear,
         ListPatternView,
         ListPatternViewEndless,
         LiteralInto,

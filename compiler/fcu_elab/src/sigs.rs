@@ -3782,19 +3782,21 @@ pub fn elaborate_impl_header(
             }
         }
 
-        // Enforce `Copy` and `Drop` mutual exclusion for nominal types.
+        // Enforce `Copy`/`Drop` and `Linear` vs `Copy`/`Clone`/`Drop` mutual exclusion.
         if let TermData::Nominal {
             decl: subj_decl, ..
         } = pt.fcu.pool.view(subject)
         {
             let copy_tr = pt.fcu.protocols.copy_trait;
+            let clone_tr = pt.fcu.protocols.clone_trait;
             let drop_tr = pt.fcu.protocols.drop_trait;
+            let linear_tr = pt.fcu.protocols.linear_trait;
             let head = fcu::TypeHeadKey::nominal(subj_decl);
-            let conflicts_copy_drop = (copy_tr == Some(trait_decl)
-                && drop_tr.is_some_and(|dt| !pt.fcu.impl_index.lookup_bucket(dt, head).is_empty()))
-                || (drop_tr == Some(trait_decl)
-                    && copy_tr
-                        .is_some_and(|ct| !pt.fcu.impl_index.lookup_bucket(ct, head).is_empty()));
+            let has_impl = |opt_tr: Option<DeclId>| {
+                opt_tr.is_some_and(|tr| !pt.fcu.impl_index.lookup_bucket(tr, head).is_empty())
+            };
+            let conflicts_copy_drop = (copy_tr == Some(trait_decl) && has_impl(drop_tr))
+                || (drop_tr == Some(trait_decl) && has_impl(copy_tr));
             if conflicts_copy_drop {
                 return Err(sig_error(
                     pt.fcu,
@@ -3803,6 +3805,37 @@ pub fn elaborate_impl_header(
                     item.span,
                     "type cannot implement both `Copy` and `Drop`",
                 ));
+            }
+            let is_subj_linear = linear_tr == Some(trait_decl)
+                || has_impl(linear_tr)
+                || is_nominal_structurally_linear(pt.fcu, subj_decl, 0);
+            if is_subj_linear {
+                let forbidden_with_linear = if copy_tr == Some(trait_decl)
+                    || (linear_tr == Some(trait_decl) && has_impl(copy_tr))
+                {
+                    Some("Copy")
+                } else if clone_tr == Some(trait_decl)
+                    || (linear_tr == Some(trait_decl) && has_impl(clone_tr))
+                {
+                    Some("Clone")
+                } else if drop_tr == Some(trait_decl)
+                    || (linear_tr == Some(trait_decl) && has_impl(drop_tr))
+                {
+                    Some("Drop")
+                } else {
+                    None
+                };
+                if let Some(conflicting) = forbidden_with_linear {
+                    return Err(sig_error(
+                        pt.fcu,
+                        AnalUnit::impl_header(decl),
+                        impl_file,
+                        item.span,
+                        format!(
+                            "linear type cannot implement `{conflicting}` (`Linear` requires exact-once consumption and is mutually exclusive with `Copy`, `Clone`, and `Drop`)"
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -5113,6 +5146,152 @@ fn impl_method_inherits_trait_system_outcome(
         }
     }
     false
+}
+
+/// Check whether a nominal declaration directly implements `Linear` or structurally
+/// contains a `Linear` field / variant payload.
+pub fn is_nominal_structurally_linear(fcu: &Fcu, decl: DeclId, depth: u32) -> bool {
+    if depth > 24 {
+        return false;
+    }
+    if let Some(linear_tr) = fcu.protocols.linear_trait {
+        if !fcu
+            .impl_index
+            .lookup_bucket(linear_tr, fcu::TypeHeadKey::nominal(decl))
+            .is_empty()
+        {
+            return true;
+        }
+    }
+    let Some(nh) = fcu.decls.nominals.get(decl.0) else {
+        return false;
+    };
+    match nh.kind {
+        DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
+            let fw = fcu.pool.extra_slice(nh.fields);
+            let mut i = 0;
+            while i + 1 < fw.len() {
+                if is_type_linear(fcu, TermId(fw[i + 1]), depth + 1) {
+                    return true;
+                }
+                i += 2;
+            }
+        }
+        DeclKind::Enum | DeclKind::SyntheticEnum => {
+            let words = fcu.pool.extra_slice(nh.variants);
+            if !words.is_empty() {
+                let count = words[0] as usize;
+                let mut cursor = 1usize;
+                for _ in 0..count {
+                    if cursor + 3 > words.len() {
+                        break;
+                    }
+                    let field_count = words[cursor + 2] as usize;
+                    cursor += 3;
+                    for _ in 0..field_count {
+                        if cursor + 2 > words.len() {
+                            break;
+                        }
+                        let fty = TermId(words[cursor + 1]);
+                        cursor += 2;
+                        if is_type_linear(fcu, fty, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+/// Check whether a type term is `Linear` (directly via `impl Linear` or structurally
+/// containing a linear component).
+pub fn is_type_linear(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
+    if depth > 24 {
+        return false;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Primitive(_) | TermData::Pointer(_) => false,
+        TermData::Optional(inner) => is_type_linear(fcu, inner, depth + 1),
+        TermData::Tuple(elems) => elems.iter().any(|&e| is_type_linear(fcu, e, depth + 1)),
+        TermData::Record(fields) => fields
+            .iter()
+            .any(|&(_, fty)| is_type_linear(fcu, fty, depth + 1)),
+        TermData::ErrorResult { errors, result } => {
+            is_type_linear(fcu, result, depth + 1)
+                || errors.iter().any(|&e| is_type_linear(fcu, e, depth + 1))
+        }
+        TermData::Nominal { decl, args } => {
+            if let Some(linear_tr) = fcu.protocols.linear_trait {
+                if !fcu
+                    .impl_index
+                    .lookup_bucket(linear_tr, fcu::TypeHeadKey::nominal(decl))
+                    .is_empty()
+                {
+                    return true;
+                }
+            }
+            if let Some(nh) = fcu.decls.nominals.get(decl.0) {
+                let resolve_field_ty = |fty: TermId| -> TermId {
+                    match fcu.pool.view(fty) {
+                        TermData::Bound { index, .. } => {
+                            args.get(index as usize).copied().unwrap_or(fty)
+                        }
+                        _ => fty,
+                    }
+                };
+                match nh.kind {
+                    DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
+                        let fw = fcu.pool.extra_slice(nh.fields);
+                        let mut i = 0;
+                        while i + 1 < fw.len() {
+                            if is_type_linear(fcu, resolve_field_ty(TermId(fw[i + 1])), depth + 1) {
+                                return true;
+                            }
+                            i += 2;
+                        }
+                    }
+                    DeclKind::Enum | DeclKind::SyntheticEnum => {
+                        let words = fcu.pool.extra_slice(nh.variants);
+                        if !words.is_empty() {
+                            let count = words[0] as usize;
+                            let mut cursor = 1usize;
+                            for _ in 0..count {
+                                if cursor + 3 > words.len() {
+                                    break;
+                                }
+                                let field_count = words[cursor + 2] as usize;
+                                cursor += 3;
+                                for _ in 0..field_count {
+                                    if cursor + 2 > words.len() {
+                                        break;
+                                    }
+                                    let fty = resolve_field_ty(TermId(words[cursor + 1]));
+                                    cursor += 2;
+                                    if is_type_linear(fcu, fty, depth + 1) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        TermData::NormalForm { args, .. } => {
+            if args.len() == 1 {
+                if let TermData::ValTuple(elems) = fcu.pool.view(args[0]) {
+                    return elems.iter().any(|&e| is_type_linear(fcu, e, depth + 1));
+                }
+            }
+            args.iter().any(|&e| is_type_linear(fcu, e, depth + 1))
+        }
+        _ => false,
+    }
 }
 
 /// Emit an elaboration error for an invalid signature item and return `Err(ElabError::Failed)`.

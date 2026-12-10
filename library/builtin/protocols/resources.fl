@@ -3,11 +3,16 @@ use protocols.memory.empty_view;
 
 -- Affine resource protocols, independent of allocation and formatting.
 
--- ── Once / Clone / Copy ────────────────────────────────────────────────────
+-- ── Once / Linear / Clone / Copy ───────────────────────────────────────────
 pub trait Once {}
 
--- Every type has affine transfer; copying and cloning require extra protocols.
+-- Every non-linear type has affine transfer; copying and cloning require extra protocols.
+-- Linear types are mutually exclusive with affine `Once` discardability, `Clone`, `Copy`, and `Drop`.
 impl Once for T where T {}
+
+-- Linear resource protocol: values of a `Linear` type MUST be consumed
+-- exactly once. Linear types cannot be implicitly dropped, copied, or cloned.
+pub trait Linear {}
 
 pub trait Clone :- Once {
     spec fn clone_view(*self) -> MemoryView {
