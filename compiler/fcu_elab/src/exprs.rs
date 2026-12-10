@@ -1076,8 +1076,17 @@ fn elaborate_expr_guarded(
                         if bind_ty.core == TermId::TYPE {
                             elab.clause_scope.push((sym, None, cv_term, TermId::TYPE));
                         }
-                    } else if elab.in_comptime_block && !elab.control.iter().any(|c| c.is_loop) {
-                        if let Some(cv_term) = extract_simple_const_term(elab, init_expr) {
+                    } else if elab.in_comptime_block
+                        && !elab.control.iter().any(|c| c.is_loop)
+                        && code_handle_opt.is_none()
+                    {
+                        let ct_opt = extract_simple_const_term(elab, init_expr).or_else(|| {
+                            decl.init.and_then(|init_id| {
+                                try_eval_const_local_init(exec, elab, file, init_id, ann_ty, span)
+                                    .map(|(t, _)| t)
+                            })
+                        });
+                        if let Some(cv_term) = ct_opt {
                             elab.locals.extra_mut(local).comptime_const_val = Some(cv_term);
                         }
                     }
@@ -1250,7 +1259,55 @@ fn elaborate_expr_guarded(
             let (lhs_e, lhs_ty) = elaborate_expr(exec, elab, file, *lhs, None)?;
             let (rhs_e, rhs_ty) = elaborate_expr(exec, elab, file, *rhs, Some(lhs_ty))?;
             check_binary_op_types(exec, elab, *op, lhs_ty, rhs_ty, span)?;
-            let bin = emit_binary_op(elab, *op, lhs_e, rhs_e, lhs_ty, range);
+            let mut bin = emit_binary_op(elab, *op, lhs_e, rhs_e, lhs_ty, range);
+            if elab.in_comptime_block && !elab.control.iter().any(|c| c.is_loop) {
+                if let (Some(lt), Some(rt)) = (
+                    extract_simple_const_term(elab, lhs_e),
+                    extract_simple_const_term(elab, rhs_e),
+                ) {
+                    if let (TermData::ValInt(lbi), TermData::ValInt(rbi)) =
+                        (elab.pool().view(lt), elab.pool().view(rt))
+                    {
+                        let to_i128 = |bi: semantic_pool::BigIntData| -> Option<i128> {
+                            bi.to_i32()
+                                .map(|v| v as i128)
+                                .or_else(|| bi.to_u64().map(|v| v as i128))
+                        };
+                        if let (Some(lv), Some(rv)) = (to_i128(lbi), to_i128(rbi)) {
+                            let folded = match op {
+                                OwnedBinOp::Add | OwnedBinOp::WrappingAdd => lv.checked_add(rv),
+                                OwnedBinOp::Sub | OwnedBinOp::WrappingSub => lv.checked_sub(rv),
+                                OwnedBinOp::Mul | OwnedBinOp::WrappingMul => lv.checked_mul(rv),
+                                OwnedBinOp::Div | OwnedBinOp::WrappingDiv if rv != 0 => {
+                                    lv.checked_div(rv)
+                                }
+                                OwnedBinOp::Rem if rv != 0 => lv.checked_rem(rv),
+                                _ => None,
+                            };
+                            if let Some(fv) = folded {
+                                let bi = semantic_pool::BigIntData::from_i128(fv);
+                                let fterm = if let Some(i32v) = bi.to_i32() {
+                                    elab.pool()
+                                        .intern_term(elab.tid(), &TermKey::ValIntI32(i32v))
+                                } else {
+                                    elab.pool().intern_term(
+                                        elab.tid(),
+                                        &TermKey::ValIntBig {
+                                            negative: bi.negative,
+                                            limbs: &bi.limbs,
+                                        },
+                                    )
+                                };
+                                bin = elab.body.emit_comptime_value(
+                                    TypeRef::from_closed(fterm),
+                                    lhs_ty,
+                                    range,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             elaborate_assign_target(exec, elab, file, *lhs, bin, lhs_ty, range)
         }
         OwnedExprKind::Binary(op, lhs, rhs) => {
@@ -1618,6 +1675,54 @@ fn elaborate_expr_guarded(
             elaborate_when_expr(exec, elab, file, arms, expected, is_inline, span)
         }
         OwnedExprKind::Loop(blk) => {
+            if elab.in_comptime_block
+                && !elab.control.iter().any(|c| c.is_loop)
+                && blk.stmts.len() == 1
+                && let Some(body_e) = blk.expr
+            {
+                let guard_expr_id = match &file.expr(blk.stmts[0]).kind {
+                    OwnedExprKind::Semi(inner) => *inner,
+                    _ => blk.stmts[0],
+                };
+                if let OwnedExprKind::If(not_cond, then_b, None) = &file.expr(guard_expr_id).kind
+                    && let OwnedExprKind::Unary(OwnedUnOp::Not, cond_id) =
+                        &file.expr(*not_cond).kind
+                    && then_b.stmts.is_empty()
+                    && then_b
+                        .expr
+                        .is_some_and(|e| matches!(file.expr(e).kind, OwnedExprKind::Break(..)))
+                    && let Some(first_cond) = try_eval_comptime_bool(exec, elab, file, *cond_id)
+                {
+                    let mut cur_cond = first_cond;
+                    let mut stmts_ir: SmallVec<[ExprId; 8]> = SmallVec::new();
+                    let mut iters = 0usize;
+                    while cur_cond {
+                        if iters >= 4096 {
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2503),
+                                "comptime `while` loop exceeded unroll budget (4096 iterations)",
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
+                        iters += 1;
+                        let (iter_e, _) = elaborate_expr(exec, elab, file, body_e, None)?;
+                        stmts_ir.push(iter_e);
+                        match try_eval_comptime_bool(exec, elab, file, *cond_id) {
+                            Some(b) => cur_cond = b,
+                            None => break,
+                        }
+                    }
+                    let ty = TypeRef::from_closed(TermId::VOID);
+                    let unit_e = elab.body.emit_unit(ty, range);
+                    let blk_e = if stmts_ir.is_empty() {
+                        unit_e
+                    } else {
+                        elab.body.emit_block(&stmts_ir, unit_e, ty, range)
+                    };
+                    return Ok((blk_e, ty));
+                }
+            }
             elab.body.header.flags |= BodyFlags::HAS_LOOPS;
             let loop_hir_id = file.expr(expr_id).local_id;
             let loop_owner_raw = file.expr(expr_id).owner_raw;
@@ -3898,6 +4003,9 @@ fn extract_simple_const_term(elab: &UnitElab<'_, '_, '_>, expr: ExprId) -> Optio
                     },
                 )
             })
+        }
+        body_ir::ExprView::Local(loc) => {
+            elab.locals.extra(loc).and_then(|ex| ex.comptime_const_val)
         }
         body_ir::ExprView::ComptimeValue(tr) | body_ir::ExprView::TypeValue(tr)
             if tr.core != TermId::ANY_TYPE =>
@@ -11439,10 +11547,13 @@ fn finish_decl_call_full(
         }
     }
     if callee_is_comptime_fn
-        && matches!(
+        && (matches!(
             elab.pool().view(final_ret.core),
             TermData::CodeExpr { .. } | TermData::CodePattern { .. }
-        )
+        ) || (final_ret.core == TermId::ANY_TYPE
+            && pre_args.iter().any(|&(arg_e, _)| {
+                crate::cmtt_elab::resolve_expr_code_handle(elab, arg_e).is_some()
+            })))
     {
         if let Some((code_e, code_ty)) =
             eval_code_producing_comptime_call(exec, elab, decl, &pre_args, final_ret, span)?
@@ -14630,10 +14741,46 @@ fn expr_uses_runtime_local(
         | OwnedExprKind::MultiDeref(inner)
         | OwnedExprKind::Ref(inner)
         | OwnedExprKind::Projection(inner, _)
-        | OwnedExprKind::Cast(inner, _) => expr_uses_runtime_local(elab, file, *inner),
+        | OwnedExprKind::Cast(inner, _)
+        | OwnedExprKind::Semi(inner) => expr_uses_runtime_local(elab, file, *inner),
         OwnedExprKind::Binary(_, l, r) => {
             expr_uses_runtime_local(elab, file, *l) || expr_uses_runtime_local(elab, file, *r)
         }
+        OwnedExprKind::If(cond, then_blk, else_opt) => {
+            expr_uses_runtime_local(elab, file, *cond)
+                || then_blk
+                    .stmts
+                    .iter()
+                    .any(|&s| expr_uses_runtime_local(elab, file, s))
+                || then_blk
+                    .expr
+                    .is_some_and(|e| expr_uses_runtime_local(elab, file, e))
+                || else_opt.is_some_and(|e| expr_uses_runtime_local(elab, file, e))
+        }
+        OwnedExprKind::Block(blk) => {
+            blk.stmts
+                .iter()
+                .any(|&s| expr_uses_runtime_local(elab, file, s))
+                || blk
+                    .expr
+                    .is_some_and(|e| expr_uses_runtime_local(elab, file, e))
+        }
+        OwnedExprKind::When(arms) => arms.iter().any(|arm| {
+            arm.cond
+                .is_some_and(|c| expr_uses_runtime_local(elab, file, c))
+                || expr_uses_runtime_local(elab, file, arm.body)
+        }),
+        OwnedExprKind::Match(scrut, arms) => {
+            expr_uses_runtime_local(elab, file, *scrut)
+                || arms.iter().any(|arm| {
+                    arm.guard
+                        .is_some_and(|g| expr_uses_runtime_local(elab, file, g))
+                        || expr_uses_runtime_local(elab, file, arm.body)
+                })
+        }
+        OwnedExprKind::Tuple(elems) | OwnedExprKind::List(elems) => elems
+            .iter()
+            .any(|&e| expr_uses_runtime_local(elab, file, e)),
         OwnedExprKind::Application(callee, args) => {
             // `is_default_allocator(alloc)` inspects runtime-dependent identity at comptime.
             let is_identity_query = match &file.expr(*callee).kind {

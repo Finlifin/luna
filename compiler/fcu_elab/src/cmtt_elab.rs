@@ -567,7 +567,7 @@ pub fn elaborate_code_pattern_quote(
     elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
     quoted_pat: OwnedPatId,
-    _subs: &[OwnedCodeSub],
+    subs: &[OwnedCodeSub],
     expected: Option<TypeRef>,
     span: SourceSpan,
 ) -> ElabResult<(ExprId, TypeRef)> {
@@ -644,13 +644,27 @@ pub fn elaborate_code_pattern_quote(
         if slot.flags.contains(LocalSlotFlags::SYNTHETIC) {
             continue;
         }
-        if let Some(name_sym) = slot.name.get() {
+        if let Some(raw_sym) = slot.name.get() {
+            let raw_name = elab.pool().sym_str(raw_sym).to_string();
+            // Apply explicit pattern-quote output port renames (`'[out = inner]<inner>`).
+            let exported_sym = subs
+                .iter()
+                .find_map(|sub| {
+                    let src_matches = match &file.expr(sub.binding).kind {
+                        crate::hir_repr::OwnedExprKind::UnresolvedIdent(n)
+                        | crate::hir_repr::OwnedExprKind::ResolvedLocal(n, _)
+                        | crate::hir_repr::OwnedExprKind::ResolvedFnParam(n, _) => n == &raw_name,
+                        _ => false,
+                    };
+                    src_matches.then(|| elab.intern_sym(&sub.port))
+                })
+                .unwrap_or(raw_sym);
             outputs.push(PatternOutputEntry {
-                name: name_sym,
+                name: exported_sym,
                 local: LocalIdx(idx as u32),
                 ty: slot.ty,
             });
-            code_ctx_pairs.push((name_sym, slot.ty.core));
+            code_ctx_pairs.push((exported_sym, slot.ty.core));
         }
     }
 
@@ -782,8 +796,10 @@ pub fn eval_code_producing_comptime_call(
 
     let prev_modal = elab.modal;
     let prev_exp_ret = elab.expected_return_ty;
+    let prev_ct_block = elab.in_comptime_block;
     let mut callee_expr_handles = rustc_hash::FxHashMap::default();
     elab.modal |= crate::undo::UnitModalFlags::IN_COMPTIME;
+    elab.in_comptime_block = true;
     elab.expected_return_ty = Some(final_ret);
     std::mem::swap(&mut elab.body, &mut callee_builder);
     std::mem::swap(&mut elab.locals, &mut callee_locals);
@@ -799,6 +815,7 @@ pub fn eval_code_producing_comptime_call(
     std::mem::swap(&mut elab.locals, &mut callee_locals);
     std::mem::swap(&mut elab.body, &mut callee_builder);
     elab.expected_return_ty = prev_exp_ret;
+    elab.in_comptime_block = prev_ct_block;
     elab.modal = prev_modal;
 
     let (ret_expr, ret_ty) = body_res?;

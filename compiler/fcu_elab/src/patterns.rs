@@ -848,68 +848,164 @@ pub fn elaborate_pattern(
             Err(ElabError::Failed(diag))
         }
         OwnedPatternKind::CodeSplice { expr, outputs } => {
-            let (code_ir, _code_ty) = elaborate_expr(exec, elab, file, *expr, None)?;
+            if !elab.modal.contains(crate::undo::UnitModalFlags::IN_QUOTE)
+                && (elab
+                    .modal
+                    .contains(crate::undo::UnitModalFlags::IN_COMPTIME)
+                    || matches!(
+                        elab.body.header.phase(),
+                        Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+                    ))
+            {
+                let diag = elab.emit_error(
+                    pat.span,
+                    Some(2405),
+                    "runtime pattern code cannot be spliced inside a `comptime` context",
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            let (code_ir, code_ty) = elaborate_expr(exec, elab, file, *expr, None)?;
             if !elab.in_symbolic_inline_fallback {
-                if let Some(handle) = crate::cmtt_elab::resolve_expr_code_handle(elab, code_ir) {
-                    if let Ok(pfrag) = elab.code_store.get_pattern(handle).cloned() {
-                        match comptime_vm::splice_pattern_fragment(&mut elab.body, &pfrag, span) {
-                            Ok((spliced_pat, local_map)) => {
-                                let mut out_by_new: rustc_hash::FxHashMap<
-                                    body_ir::LocalIdx,
-                                    (fcu::SymId, TypeRef),
-                                > = rustc_hash::FxHashMap::default();
-                                for (out, &(_, new_loc)) in
-                                    pfrag.outputs.iter().zip(local_map.iter())
-                                {
-                                    out_by_new.insert(new_loc, (out.name, out.ty));
-                                }
-                                while elab.locals.slots.len() < elab.body.local_count() {
-                                    let idx = body_ir::LocalIdx(elab.locals.slots.len() as u32);
-                                    if let Some(&(src_sym, out_ty)) = out_by_new.get(&idx) {
-                                        let src_name = elab.pool().sym_str(src_sym).to_string();
-                                        let mapped =
-                                            outputs.iter().find(|(s, _, _)| s == &src_name);
-                                        let (bind_sym, hir_loc) = match mapped {
-                                            Some((_, dst, hl)) => (elab.intern_sym(dst), *hl),
-                                            None => (src_sym, crate::locals::NO_HIR_LOCAL),
-                                        };
-                                        let flags = if mutable {
-                                            LocalSlotFlags::empty()
-                                        } else {
-                                            LocalSlotFlags::IMMUTABLE
-                                        };
-                                        elab.locals.push_slot(crate::locals::LocalSlot::new(
-                                            out_ty,
-                                            flags,
-                                            hir_loc,
-                                            OptSymId::some(bind_sym),
-                                        ));
-                                    } else {
-                                        elab.locals.push_slot(crate::locals::LocalSlot::new(
-                                            TypeRef::from_closed(TermId::ANY_TYPE),
-                                            LocalSlotFlags::SYNTHETIC,
-                                            crate::locals::NO_HIR_LOCAL,
-                                            OptSymId::NONE,
-                                        ));
-                                    }
-                                }
-                                return Ok(ElabPattern {
-                                    pat_id: spliced_pat,
-                                    pa_pat: PaPattern::EnumVariant {
-                                        tag: VariantTag::named(format!("pat_splice:{}", pat_id.0)),
-                                        payload: VariantPayloadPattern::Unit,
-                                    },
-                                });
-                            }
-                            Err(vm_err) => {
-                                let diag = elab.emit_error(
-                                    pat.span,
-                                    Some(2402),
-                                    format!("CMTT pattern splice failed: {vm_err}"),
-                                );
-                                return Err(ElabError::Failed(diag));
+                let Some(handle) = crate::cmtt_elab::resolve_expr_code_handle(elab, code_ir) else {
+                    if let TermData::CodePattern { subject, context } =
+                        elab.pool().view(code_ty.core)
+                        && elab.modal.contains(crate::undo::UnitModalFlags::IN_QUOTE)
+                    {
+                        if scrutinee_ty.core != TermId::ANY_TYPE
+                            && subject != TermId::ANY_TYPE
+                            && !elab.undo.in_speculative_probe()
+                        {
+                            crate::exprs::unify_expected(
+                                elab,
+                                scrutinee_ty,
+                                TypeRef::new(subject, code_ty.env),
+                                pat.span,
+                            )?;
+                        }
+                        let ctx_pairs: SmallVec<[(fcu::SymId, TermId); 4]> =
+                            context.into_iter().collect();
+                        for (src_sym, out_ty) in ctx_pairs {
+                            let src_name = elab.pool().sym_str(src_sym).to_string();
+                            let mapped = outputs.iter().find(|(s, _, _)| s == &src_name);
+                            let (bind_sym, hir_loc) = match mapped {
+                                Some((_, dst, hl)) => (elab.intern_sym(dst), *hl),
+                                None => (src_sym, crate::locals::NO_HIR_LOCAL),
+                            };
+                            let flags = if mutable {
+                                LocalSlotFlags::empty()
+                            } else {
+                                LocalSlotFlags::IMMUTABLE
+                            };
+                            let _ = elab.alloc_local(
+                                TypeRef::from_closed(out_ty),
+                                flags,
+                                hir_loc,
+                                OptSymId::some(bind_sym),
+                            );
+                        }
+                        return Ok(ElabPattern {
+                            pat_id: elab.body.pat_wild(span),
+                            pa_pat: PaPattern::EnumVariant {
+                                tag: VariantTag::named(format!("pat_splice:{}", pat_id.0)),
+                                payload: VariantPayloadPattern::Unit,
+                            },
+                        });
+                    }
+                    if !elab.undo.in_speculative_probe()
+                        && !matches!(
+                            elab.pool().view(code_ty.core),
+                            TermData::CodePattern { .. }
+                                | TermData::Rigid { .. }
+                                | TermData::Bound { .. }
+                        )
+                    {
+                        let ty_s = elab.format_type_ref(code_ty);
+                        let diag = elab.emit_error(
+                            pat.span,
+                            Some(2402),
+                            format!(
+                                "expected pattern code `< Subject -| ... >` in pattern splice `~<...>`, found `{ty_s}`"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                    let diag = elab.emit_error(
+                        pat.span,
+                        Some(2402),
+                        "pattern splice `~<...>` requires a statically known pattern code value",
+                    );
+                    return Err(ElabError::Failed(diag));
+                };
+                let pfrag = match elab.code_store.get_pattern(handle) {
+                    Ok(pf) => pf.clone(),
+                    Err(_) => {
+                        let diag = elab.emit_error(
+                            pat.span,
+                            Some(2402),
+                            "expected pattern code `< Subject -| ... >` in pattern splice `~<...>`, found expression code",
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                };
+                if scrutinee_ty.core != TermId::ANY_TYPE
+                    && pfrag.subject_ty.core != TermId::ANY_TYPE
+                    && !elab.undo.in_speculative_probe()
+                {
+                    crate::exprs::unify_expected(elab, scrutinee_ty, pfrag.subject_ty, pat.span)?;
+                }
+                match comptime_vm::splice_pattern_fragment(&mut elab.body, &pfrag, span) {
+                    Ok((spliced_pat, local_map)) => {
+                        let mut out_by_new: rustc_hash::FxHashMap<
+                            body_ir::LocalIdx,
+                            (fcu::SymId, TypeRef),
+                        > = rustc_hash::FxHashMap::default();
+                        for (out, &(_, new_loc)) in pfrag.outputs.iter().zip(local_map.iter()) {
+                            out_by_new.insert(new_loc, (out.name, out.ty));
+                        }
+                        while elab.locals.slots.len() < elab.body.local_count() {
+                            let idx = body_ir::LocalIdx(elab.locals.slots.len() as u32);
+                            if let Some(&(src_sym, out_ty)) = out_by_new.get(&idx) {
+                                let src_name = elab.pool().sym_str(src_sym).to_string();
+                                let mapped = outputs.iter().find(|(s, _, _)| s == &src_name);
+                                let (bind_sym, hir_loc) = match mapped {
+                                    Some((_, dst, hl)) => (elab.intern_sym(dst), *hl),
+                                    None => (src_sym, crate::locals::NO_HIR_LOCAL),
+                                };
+                                let flags = if mutable {
+                                    LocalSlotFlags::empty()
+                                } else {
+                                    LocalSlotFlags::IMMUTABLE
+                                };
+                                elab.locals.push_slot(crate::locals::LocalSlot::new(
+                                    out_ty,
+                                    flags,
+                                    hir_loc,
+                                    OptSymId::some(bind_sym),
+                                ));
+                            } else {
+                                elab.locals.push_slot(crate::locals::LocalSlot::new(
+                                    TypeRef::from_closed(TermId::ANY_TYPE),
+                                    LocalSlotFlags::SYNTHETIC,
+                                    crate::locals::NO_HIR_LOCAL,
+                                    OptSymId::NONE,
+                                ));
                             }
                         }
+                        return Ok(ElabPattern {
+                            pat_id: spliced_pat,
+                            pa_pat: PaPattern::EnumVariant {
+                                tag: VariantTag::named(format!("pat_splice:{}", pat_id.0)),
+                                payload: VariantPayloadPattern::Unit,
+                            },
+                        });
+                    }
+                    Err(vm_err) => {
+                        let diag = elab.emit_error(
+                            pat.span,
+                            Some(2402),
+                            format!("CMTT pattern splice failed: {vm_err}"),
+                        );
+                        return Err(ElabError::Failed(diag));
                     }
                 }
             }

@@ -5087,14 +5087,44 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             "struct_field_types" => {
                 let mut types: SmallVec<[TermId; 8]> = SmallVec::new();
-                if let Some(&t) = args.first() {
-                    if let TermData::Nominal { decl, args: targs } = self.pool().view(t) {
+                let Some(&t) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "struct_field_types requires a struct type argument".into(),
+                    ));
+                };
+                match self.pool().view(t) {
+                    TermData::Rigid { .. }
+                    | TermData::Bound { .. }
+                    | TermData::Hole { .. }
+                    | TermData::DomainMarker(_) => {}
+                    TermData::Nominal { decl, args: targs } => {
                         let arg_vec: SmallVec<[TermId; 4]> = targs.into_iter().collect();
                         if let Some(staged) = self.staged_synth.lookup_nominal(decl) {
+                            if !staged.variants.is_empty() {
+                                return Err(VmError::InvalidOperation(
+                                    "struct_field_types requires a struct type".into(),
+                                ));
+                            }
                             for f in &staged.fields {
                                 types.push(f.ty);
                             }
                         } else if let Ok(hdr) = self.host.ensure_nominal_header(decl) {
+                            if !matches!(
+                                hdr.kind,
+                                fcu::DeclKind::Struct | fcu::DeclKind::SyntheticStruct
+                            ) {
+                                return Err(VmError::InvalidOperation(
+                                    "struct_field_types requires a struct type".into(),
+                                ));
+                            }
+                            let expected_params =
+                                self.pool().extra_slice(hdr.type_params).len() / 4;
+                            if expected_params > 0 && arg_vec.len() < expected_params {
+                                return Err(VmError::InvalidOperation(
+                                    "struct_field_types cannot inspect an unapplied generic struct"
+                                        .into(),
+                                ));
+                            }
                             let raw: Vec<u32> = self.pool().extra_slice(hdr.fields).to_vec();
                             for pair in raw.chunks_exact(2) {
                                 let mut ft = TermId(pair[1]);
@@ -5109,7 +5139,16 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                 }
                                 types.push(ft);
                             }
+                        } else {
+                            return Err(VmError::InvalidOperation(
+                                "struct_field_types requires a concrete struct type".into(),
+                            ));
                         }
+                    }
+                    _ => {
+                        return Err(VmError::InvalidOperation(
+                            "struct_field_types requires a concrete struct type".into(),
+                        ));
                     }
                 }
                 Ok(self.pool().intern_term(
@@ -5211,15 +5250,46 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             "struct_field_names" => {
                 let mut names: SmallVec<[TermId; 8]> = SmallVec::new();
-                if let Some(&t) = args.first() {
-                    if let TermData::Nominal { decl, .. } = self.pool().view(t) {
+                let Some(&t) = args.first() else {
+                    return Err(VmError::InvalidOperation(
+                        "struct_field_names requires a struct type argument".into(),
+                    ));
+                };
+                match self.pool().view(t) {
+                    TermData::Rigid { .. }
+                    | TermData::Bound { .. }
+                    | TermData::Hole { .. }
+                    | TermData::DomainMarker(_) => {}
+                    TermData::Nominal { decl, args: targs } => {
+                        let arg_len = targs.len();
                         if let Some(staged) = self.staged_synth.lookup_nominal(decl) {
+                            if !staged.variants.is_empty() {
+                                return Err(VmError::InvalidOperation(
+                                    "struct_field_names requires a struct type".into(),
+                                ));
+                            }
                             let field_syms: SmallVec<[SymId; 8]> =
                                 staged.fields.iter().map(|f| f.name).collect();
                             for fsym in field_syms {
                                 names.push(self.pool().intern_term(tid, &TermKey::ValSymbol(fsym)));
                             }
                         } else if let Ok(hdr) = self.host.ensure_nominal_header(decl) {
+                            if !matches!(
+                                hdr.kind,
+                                fcu::DeclKind::Struct | fcu::DeclKind::SyntheticStruct
+                            ) {
+                                return Err(VmError::InvalidOperation(
+                                    "struct_field_names requires a struct type".into(),
+                                ));
+                            }
+                            let expected_params =
+                                self.pool().extra_slice(hdr.type_params).len() / 4;
+                            if expected_params > 0 && arg_len < expected_params {
+                                return Err(VmError::InvalidOperation(
+                                    "struct_field_names cannot inspect an unapplied generic struct"
+                                        .into(),
+                                ));
+                            }
                             let raw: Vec<u32> = self.pool().extra_slice(hdr.fields).to_vec();
                             for pair in raw.chunks_exact(2) {
                                 names.push(
@@ -5227,7 +5297,16 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                         .intern_term(tid, &TermKey::ValSymbol(SymId(pair[0]))),
                                 );
                             }
+                        } else {
+                            return Err(VmError::InvalidOperation(
+                                "struct_field_names requires a concrete struct type".into(),
+                            ));
                         }
+                    }
+                    _ => {
+                        return Err(VmError::InvalidOperation(
+                            "struct_field_names requires a concrete struct type".into(),
+                        ));
                     }
                 }
                 Ok(self.pool().intern_term(
