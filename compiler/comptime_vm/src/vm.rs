@@ -6128,6 +6128,46 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             TermData::ValNominal {
                 ty: nom_ty,
+                variant: Some(vidx),
+                fields,
+            } => {
+                let field_vals: SmallVec<[TermId; 8]> = fields.into_iter().collect();
+                let TermData::Nominal { decl, .. } = pool.view(nom_ty) else {
+                    return Ok(None);
+                };
+                let Some(pe) = self
+                    .host
+                    .fcu()
+                    .and_then(|f| f.pattern_enums.read().get(&decl).cloned())
+                else {
+                    return Ok(None);
+                };
+                let Some(vspec) = pe.variants.get(vidx as usize) else {
+                    return Ok(None);
+                };
+                let mut acc = vspec.fixed_value;
+                for (fi, &fv) in field_vals.iter().enumerate() {
+                    if let Some(fspec) = vspec.fields.get(fi) {
+                        let Some((fw, fbits)) =
+                            self.pack_val_bits_lsb(ComptimeVal::term(fv), fspec.ty)?
+                        else {
+                            return Ok(None);
+                        };
+                        let w = fspec.bit_width.min(fw);
+                        let mask = if w >= 128 {
+                            u128::MAX
+                        } else {
+                            (1u128 << w) - 1
+                        };
+                        if fspec.bit_start < 128 {
+                            acc |= (fbits & mask) << fspec.bit_start;
+                        }
+                    }
+                }
+                Ok(Some((pe.bit_width, acc)))
+            }
+            TermData::ValNominal {
+                ty: nom_ty,
                 variant: None,
                 fields,
             } => {

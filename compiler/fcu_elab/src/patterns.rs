@@ -427,7 +427,13 @@ pub fn elaborate_pattern(
                     let (enum_decl, vidx_opt) =
                         resolve_enum_variant(exec, elab, scrutinee_ty.core, s);
                     let pat_ir = if let Some(d) = enum_decl {
-                        let Some(vidx) = vidx_opt else {
+                        if let Some(vidx) = vidx_opt {
+                            elab.body.pat_variant(d, vidx, &[], span)
+                        } else if let Some(grp) =
+                            try_elaborate_enum_group_pattern(exec, elab, d, s, span)
+                        {
+                            return Ok(grp);
+                        } else {
                             if !elab.undo.in_speculative_probe() {
                                 let ename = elab
                                     .pt
@@ -447,8 +453,7 @@ pub fn elaborate_pattern(
                                 pat_id: elab.body.pat_wild(span),
                                 pa_pat: PaPattern::Wild,
                             });
-                        };
-                        elab.body.pat_variant(d, vidx, &[], span)
+                        }
                     } else {
                         let sym = elab.intern_sym(s);
                         let term = elab
@@ -611,7 +616,13 @@ pub fn elaborate_pattern(
         OwnedPatternKind::Projection(_base, vname) => {
             let (enum_decl, vidx_opt) = resolve_enum_variant(exec, elab, scrutinee_ty.core, vname);
             let pat_ir = if let Some(d) = enum_decl {
-                let Some(vidx) = vidx_opt else {
+                if let Some(vidx) = vidx_opt {
+                    elab.body.pat_variant(d, vidx, &[], span)
+                } else if let Some(grp) =
+                    try_elaborate_enum_group_pattern(exec, elab, d, vname, span)
+                {
+                    return Ok(grp);
+                } else {
                     if !elab.undo.in_speculative_probe() {
                         let ename = elab
                             .pt
@@ -631,8 +642,7 @@ pub fn elaborate_pattern(
                         pat_id: elab.body.pat_wild(span),
                         pa_pat: PaPattern::Wild,
                     });
-                };
-                elab.body.pat_variant(d, vidx, &[], span)
+                }
             } else {
                 let sym = elab.intern_sym(vname);
                 let term = elab
@@ -1858,6 +1868,58 @@ fn extract_tuple_elem_tys(pool: &semantic_pool::SemanticPool, ty: TermId) -> Sma
         }
         _ => SmallVec::new(),
     }
+}
+
+fn try_elaborate_enum_group_pattern(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    enum_decl: DeclId,
+    group_name: &str,
+    span: SourceRange,
+) -> Option<ElabPattern> {
+    let hdr = elab
+        .pt
+        .ensure_nominal_header(enum_decl, exec)
+        .ok()
+        .copied()?;
+    let variants = decode_nominal_variants(elab.pool(), hdr.variants);
+    let prefix = format!("{group_name}.");
+    let mut pat_alts = SmallVec::<[PatId; 8]>::new();
+    let mut pa_alts = Vec::new();
+    for (idx, v) in variants.iter().enumerate() {
+        let vname = elab.pool().sym_str(v.name).to_string();
+        if vname.starts_with(&prefix) {
+            let wilds: SmallVec<[PatId; 4]> = (0..v.fields.len())
+                .map(|_| elab.body.pat_wild(span))
+                .collect();
+            pat_alts.push(elab.body.pat_variant(enum_decl, idx as u32, &wilds, span));
+            let payload = match v.shape {
+                VariantShape::Unit => VariantPayloadPattern::Unit,
+                VariantShape::Tuple => {
+                    VariantPayloadPattern::Tuple(vec![PaPattern::Wild; v.fields.len()])
+                }
+                VariantShape::Struct => VariantPayloadPattern::Record(BTreeMap::new()),
+            };
+            pa_alts.push(PaPattern::EnumVariant {
+                tag: VariantTag::named(vname),
+                payload,
+            });
+        }
+    }
+    if pat_alts.is_empty() {
+        return None;
+    }
+    let pat_id = if pat_alts.len() == 1 {
+        pat_alts[0]
+    } else {
+        elab.body.pat_or(&pat_alts, span)
+    };
+    let pa_pat = if pa_alts.len() == 1 {
+        pa_alts.pop().unwrap()
+    } else {
+        PaPattern::Or(pa_alts)
+    };
+    Some(ElabPattern { pat_id, pa_pat })
 }
 
 fn try_elaborate_case_view_pattern(

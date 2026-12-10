@@ -271,6 +271,17 @@ impl<H: ComptimeHost + ?Sized> LayoutWorld for HostLayoutWorld<'_, H> {
                 }
             }
             NominalKind::Enum => {
+                if let Some(pe) = self
+                    .host
+                    .fcu()
+                    .and_then(|f| f.pattern_enums.read().get(&decl).cloned())
+                {
+                    return Ok(Some(NominalLayoutIds::EnumFixedBits {
+                        width: pe.bit_width,
+                        exhaustive: false,
+                        niche: None,
+                    }));
+                }
                 let variants = self.resolve_nominal_variants(decl)?;
                 if variants.iter().all(|v| v.fields.is_empty()) {
                     Ok(Some(NominalLayoutIds::EnumUnit(variants.len())))

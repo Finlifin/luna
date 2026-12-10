@@ -847,6 +847,9 @@ fn lower_term_with_subst(
                         };
                     }
                     DeclKind::Enum | DeclKind::SyntheticEnum => {
+                        if let Some(pe) = fcu.pattern_enums.read().get(&decl) {
+                            return PhysicalLlvmType::Int(pe.bit_width.max(1));
+                        }
                         let (variant_count, max_payload_bytes) =
                             enum_max_payload_bytes(fcu, hdr.variants, &resolved_args, depth + 1);
                         let tag_ty = if variant_count <= 256 {
@@ -2774,6 +2777,21 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         format!("{prefix}_{n}")
     }
 
+    fn const_int_u128(&mut self, ty: LlvmTypeId, bit_width: u32, val: u128) -> LlvmValId {
+        if bit_width <= 64 {
+            return self.sink.const_int(ty, val as u64, false);
+        }
+        let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+        let hi_v = self.sink.const_int(i64_ty, (val >> 64) as u64, false);
+        let lo_v = self.sink.const_int(i64_ty, val as u64, false);
+        let combined = self.sink.build_bit_concat(hi_v, lo_v, "pe_u128");
+        if bit_width < 128 {
+            self.sink.build_bit_extract(combined, 0, bit_width, "pe_tr")
+        } else {
+            combined
+        }
+    }
+
     fn emit_inst(&mut self, ctx: &mut FnEmitCtx<'_>, id: IirId) -> Result<LlvmValId, EmitError> {
         let inst_ty_term = ctx.unit.tys[id.index()].core;
         let inst_ty = self.lower_type(inst_ty_term);
@@ -3660,6 +3678,41 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 index,
                 fields,
             } => {
+                if let Some(pe) = self.fcu.pattern_enums.read().get(&declaration).cloned()
+                    && let Some(vspec) = pe.variants.get(index as usize)
+                {
+                    let mut acc = self.const_int_u128(inst_ty, pe.bit_width, vspec.fixed_value);
+                    for (fi, item) in fields.into_iter().enumerate() {
+                        let fv = self.emit_inst(ctx, item)?;
+                        if let Some(fspec) = vspec.fields.get(fi) {
+                            let f_int_ty = self
+                                .sink
+                                .define_type(LlvmTypeDesc::Int(fspec.bit_width.max(1)));
+                            let f_phys = lower_term_to_physical_type(
+                                self.fcu,
+                                ctx.unit.tys[item.index()].core,
+                            );
+                            let f_bits = if matches!(f_phys, PhysicalLlvmType::Int(_)) {
+                                fv
+                            } else {
+                                self.sink.build_conv(
+                                    UnaryConvOp::BitConvert,
+                                    fv,
+                                    f_int_ty,
+                                    "pe_fbits",
+                                )
+                            };
+                            acc = self.sink.build_bit_update(
+                                acc,
+                                fspec.bit_start,
+                                fspec.bit_width.max(1),
+                                f_bits,
+                                "pe_upd",
+                            );
+                        }
+                    }
+                    return Ok(acc);
+                }
                 let args: Vec<TermId> = match self.fcu.pool.view(inst_ty_term) {
                     TermData::Nominal { args, .. } => args.into_iter().collect(),
                     _ => Vec::new(),
@@ -3705,6 +3758,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 decl: declaration,
                 index,
             } => {
+                if let Some(pe) = self.fcu.pattern_enums.read().get(&declaration).cloned()
+                    && let Some(vspec) = pe.variants.get(index as usize)
+                {
+                    return Ok(self.const_int_u128(inst_ty, pe.bit_width, vspec.fixed_value));
+                }
                 let args: Vec<TermId> = match self.fcu.pool.view(inst_ty_term) {
                     TermData::Nominal { args, .. } => args.into_iter().collect(),
                     _ => Vec::new(),
@@ -5891,6 +5949,24 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
             }
             PatView::VariantUnit { declaration, index } => {
+                if let Some(pe) = self.fcu.pattern_enums.read().get(&declaration).cloned()
+                    && let Some(vspec) = pe.variants.get(index as usize)
+                {
+                    let scrut_ty = self.lower_type(scrut_ty_term);
+                    let mask_c = self.const_int_u128(scrut_ty, pe.bit_width, vspec.fixed_mask);
+                    let val_c = self.const_int_u128(scrut_ty, pe.bit_width, vspec.fixed_value);
+                    let masked = self.sink.build_and(scrut_val, mask_c, "pe_mask");
+                    let eq = self
+                        .sink
+                        .build_icmp(LlvmCmpPred::Eq, masked, val_c, "pe_eq");
+                    let ok_lbl = self.fresh_label("pe_ok");
+                    let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
+                    *used_fail = true;
+                    self.sink.build_cond_br(eq, ok_bb, fail_bb);
+                    self.sink.position_at_end(ok_bb);
+                    ctx.current_bb = ok_bb;
+                    return Ok(());
+                }
                 let args: Vec<TermId> = match self.fcu.pool.view(scrut_ty_term) {
                     TermData::Nominal { args, .. } => args.into_iter().collect(),
                     _ => Vec::new(),
@@ -5922,6 +5998,48 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 index,
                 fields,
             } => {
+                if let Some(pe) = self.fcu.pattern_enums.read().get(&declaration).cloned()
+                    && let Some(vspec) = pe.variants.get(index as usize)
+                {
+                    let scrut_ty = self.lower_type(scrut_ty_term);
+                    let mask_c = self.const_int_u128(scrut_ty, pe.bit_width, vspec.fixed_mask);
+                    let val_c = self.const_int_u128(scrut_ty, pe.bit_width, vspec.fixed_value);
+                    let masked = self.sink.build_and(scrut_val, mask_c, "pe_mask");
+                    let eq = self
+                        .sink
+                        .build_icmp(LlvmCmpPred::Eq, masked, val_c, "pe_eq");
+                    let ok_lbl = self.fresh_label("pe_ok");
+                    let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
+                    *used_fail = true;
+                    self.sink.build_cond_br(eq, ok_bb, fail_bb);
+                    self.sink.position_at_end(ok_bb);
+                    ctx.current_bb = ok_bb;
+                    let sub_pats: Vec<PatId> = fields.iter().collect();
+                    for (fi, sp) in sub_pats.into_iter().enumerate() {
+                        if let Some(fspec) = vspec.fields.get(fi) {
+                            let raw = self.sink.build_bit_extract(
+                                scrut_val,
+                                fspec.bit_start,
+                                fspec.bit_width.max(1),
+                                "pe_f",
+                            );
+                            let f_phys = lower_term_to_physical_type(self.fcu, fspec.ty);
+                            let fv = if matches!(f_phys, PhysicalLlvmType::Int(_)) {
+                                raw
+                            } else {
+                                let ft_llvm = self.lower_type(fspec.ty);
+                                self.sink.build_conv(
+                                    UnaryConvOp::BitConvert,
+                                    raw,
+                                    ft_llvm,
+                                    "pe_fval",
+                                )
+                            };
+                            self.emit_pattern_match(ctx, sp, fv, fspec.ty, fail_bb, used_fail)?;
+                        }
+                    }
+                    return Ok(());
+                }
                 let args: Vec<TermId> = match self.fcu.pool.view(scrut_ty_term) {
                     TermData::Nominal { args, .. } => args.into_iter().collect(),
                     _ => Vec::new(),

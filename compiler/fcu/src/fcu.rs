@@ -44,6 +44,30 @@ impl Default for FcuConfig {
     }
 }
 
+/// Per-field bit layout for a pattern-encoded enum variant (`add: 0b0000000 (rs2: BitVec<5>) ...`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatternEnumFieldSpec {
+    pub name: semantic_pool::SymId,
+    pub bit_start: u32,
+    pub bit_width: u32,
+    pub ty: semantic_pool::TermId,
+}
+
+/// Bit-mask/value encoding and field bit ranges for one variant of a pattern-encoded enum.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatternEnumVariantSpec {
+    pub fixed_mask: u128,
+    pub fixed_value: u128,
+    pub fields: Vec<PatternEnumFieldSpec>,
+}
+
+/// Bit-level encoding layout for a fixed-width pattern-encoded enum (`.base_type` / `.width`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatternEnumLayout {
+    pub bit_width: u32,
+    pub variants: Vec<PatternEnumVariantSpec>,
+}
+
 /// The Flurry Compilation Unit (`Fcu`) — Layer 1 shared compilation database.
 ///
 /// Strictly `Send + Sync` with zero `unsafe impl Sync` hacks and zero global cloning
@@ -74,6 +98,8 @@ pub struct Fcu {
     pub comptime_memo: ComptimeMemoTable,
     pub runtime_origins: GlobalRuntimeOrigins,
     pub refinements: RefinementPool,
+    pub pattern_enums:
+        parking_lot::RwLock<rustc_hash::FxHashMap<semantic_pool::DeclId, PatternEnumLayout>>,
 
     // ── Parallel single-flight execution & incremental dependency engine ─────
     pub units: UnitTable,
@@ -120,6 +146,7 @@ impl Fcu {
             comptime_memo: ComptimeMemoTable::new(),
             runtime_origins: GlobalRuntimeOrigins::new(),
             refinements: RefinementPool::new(),
+            pattern_enums: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             units: UnitTable::new(),
             wait_graph: Mutex::new(WaitGraph::new()),
             deps: DepGraph::new(config.track_deps),

@@ -2732,10 +2732,49 @@ fn elaborate_expr_guarded(
             Ok((e, ty))
         }
         OwnedExprKind::TakeTagName(inner) => {
-            let (v_e, _) = elaborate_expr(exec, elab, file, *inner, None)?;
+            let (v_e, v_ty) = elaborate_expr(exec, elab, file, *inner, None)?;
             let str_ty = TypeRef::from_closed(TermId::STR);
             if let body_ir::ExprView::LitSym(sym) = elab.body.expr_view(v_e) {
                 return Ok((elab.body.emit_lit_str(sym, str_ty, range), str_ty));
+            }
+            if let body_ir::ExprView::Variant {
+                declaration, index, ..
+            } = elab.body.expr_view(v_e)
+                && let Ok(hdr) = elab.pt.ensure_nominal_header(declaration, exec).copied()
+            {
+                let variants = decode_nominal_variants(elab.pool(), hdr.variants);
+                if let Some(v) = variants.get(index as usize) {
+                    return Ok((elab.body.emit_lit_str(v.name, str_ty, range), str_ty));
+                }
+            }
+            if let TermData::Nominal { decl, .. } = elab.pool().view(v_ty.core)
+                && let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec).copied()
+                && matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum)
+            {
+                let variants = decode_nominal_variants(elab.pool(), hdr.variants);
+                if !variants.is_empty() {
+                    let mut arms = SmallVec::<[body_ir::MatchArmRef; 8]>::new();
+                    for (idx, v) in variants.iter().enumerate() {
+                        let wilds: SmallVec<[body_ir::PatId; 4]> = (0..v.fields.len())
+                            .map(|_| elab.body.pat_wild(range))
+                            .collect();
+                        let pat = elab.body.pat_variant(decl, idx as u32, &wilds, range);
+                        let body = elab.body.emit_lit_str(v.name, str_ty, range);
+                        arms.push(body_ir::MatchArmRef {
+                            pattern: pat,
+                            guard: ExprId::NONE,
+                            body,
+                        });
+                    }
+                    let e = elab.body.emit_match(
+                        v_e,
+                        body_ir::MatchPlanIdx::NONE,
+                        &arms,
+                        str_ty,
+                        range,
+                    );
+                    return Ok((e, str_ty));
+                }
             }
             let e = elab.body.emit_unary_conv(
                 body_ir::UnaryConvOp::PrimitiveConvert,
@@ -2817,6 +2856,13 @@ fn elaborate_expr_guarded(
                                 }
                                 Some(total)
                             }
+                            DeclKind::Enum | DeclKind::SyntheticEnum => elab
+                                .pt
+                                .fcu
+                                .pattern_enums
+                                .read()
+                                .get(&decl)
+                                .map(|pe| pe.bit_width),
                             _ => None,
                         }
                     }
@@ -7991,8 +8037,33 @@ fn elaborate_call_expr(
             }
         }
 
-        // 1a. Type-level receiver: `Type.align_of(T)`, `Layout.new(...)`, `Self.of()`, `Enum.Variant(...)`.
-        if let Some(target_ty) = try_eval_type_receiver(exec, elab, file, *recv_id)? {
+        // 1a. Type-level receiver: `Type.align_of(T)`, `Layout.new(...)`, `Self.of()`, `Enum.Variant(...)`,
+        // or hierarchical enum sub-group variant constructor `Enum.group.variant(...)`.
+        let mut resolved_type_recv = try_eval_type_receiver(exec, elab, file, *recv_id)?;
+        let mut effective_method_sym = method_sym;
+        let mut effective_method_name = method_name.clone();
+        if resolved_type_recv.is_none()
+            && matches!(&file.expr(*recv_id).kind, OwnedExprKind::Projection(..))
+        {
+            let mut segs: Vec<String> = vec![method_name.clone()];
+            let mut cur = *recv_id;
+            while let OwnedExprKind::Projection(inner, seg) = &file.expr(cur).kind {
+                segs.push(seg.clone());
+                cur = *inner;
+            }
+            if let Some(root_ty) = try_eval_type_receiver(exec, elab, file, cur)?
+                && matches!(elab.pool().view(root_ty), TermData::Nominal { .. })
+            {
+                segs.reverse();
+                let full_name = segs.join(".");
+                effective_method_sym = elab.intern_sym(&full_name);
+                effective_method_name = full_name;
+                resolved_type_recv = Some(root_ty);
+            }
+        }
+        if let Some(target_ty) = resolved_type_recv {
+            let method_sym = effective_method_sym;
+            let method_name = effective_method_name;
             // Builtin `Type.*` layout & reflection queries (`Type.size_of`, `Type.align_of`, etc.).
             if target_ty == TermId::TYPE {
                 if let Some((variant_id, res_core)) = match method_name.as_str() {
@@ -12708,8 +12779,48 @@ fn elaborate_projection_inner(
         }
     }
 
-    // Type-level projection: `u64.MAX`, `Self.MIN`, `MyEnum.UnitVariant`, associated const/fn ref!
+    // Type-level projection: `u64.MAX`, `Self.MIN`, `MyEnum.UnitVariant`, `MyEnum.group.leaf`,
+    // and associated const/fn refs!
     let field_sym = elab.intern_sym(field_name);
+    // Unwind nested projection chain (`Event.network.nested.stalled`) for hierarchical enum groups.
+    let mut chain_root = base_id;
+    let mut chain_segs: SmallVec<[&str; 4]> = SmallVec::new();
+    chain_segs.push(field_name);
+    while let OwnedExprKind::Projection(inner_base, inner_seg) = &file.expr(chain_root).kind {
+        chain_segs.push(inner_seg.as_str());
+        chain_root = *inner_base;
+    }
+    if chain_segs.len() > 1 {
+        if let Some(root_ty) = try_eval_type_receiver(exec, elab, file, chain_root)?
+            && let TermData::Nominal { decl, .. } = elab.pool().view(root_ty)
+            && let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec).copied()
+            && matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum)
+        {
+            chain_segs.reverse();
+            let dotted = chain_segs.join(".");
+            let dotted_sym = elab.intern_sym(&dotted);
+            let variants = decode_nominal_variants(elab.pool(), hdr.variants);
+            if let Some(idx) = variants.iter().position(|v| v.name == dotted_sym) {
+                let res_ty = TypeRef::from_closed(root_ty);
+                let e = elab.body.emit_variant(decl, idx as u32, &[], res_ty, range);
+                return Ok((e, res_ty));
+            }
+            let prefix = format!("{dotted}.");
+            if variants
+                .iter()
+                .any(|v| elab.pool().sym_str(v.name).starts_with(&prefix))
+                && !elab.undo.in_speculative_probe()
+            {
+                let ename = elab.format_term(root_ty);
+                let diag = elab.emit_error(
+                    span,
+                    Some(2266),
+                    format!("enum group `{ename}.{dotted}` is not a value and cannot be constructed directly"),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
+    }
     if let Some(target_ty) = try_eval_type_receiver(exec, elab, file, base_id)? {
         if let TermData::Nominal { decl, .. } = elab.pool().view(target_ty) {
             if let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec).copied() {

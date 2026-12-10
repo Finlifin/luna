@@ -14,8 +14,9 @@ use fcu::{
 use fcu_tyres::encode_param_decls;
 use semantic_pool::{
     FieldLookup, GlobalRuntimeDescriptor, LayoutError, LayoutWorld, NominalKind, NominalLayoutIds,
-    NormalFormRole, PackedMode, SemanticPool, Sort, SymId, TargetData, TermData, TermKey,
-    VariantShape, bit_packed_struct_layout, compute_field_offset, compute_layout, subst_term,
+    NormalFormRole, PackedMode, Primitive, SemanticPool, Sort, SymId, TargetData, TermData,
+    TermKey, VariantShape, bit_packed_struct_layout, compute_field_offset, compute_layout,
+    subst_term,
 };
 use smallvec::SmallVec;
 
@@ -186,6 +187,76 @@ pub fn elaborate_nominal_header(
             )?;
             let mut variants = Vec::with_capacity(e.variants.len());
             let file_id = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+
+            // Parse enum configurations (`.base_type`, `.width`, `.discrete_tag`).
+            let mut base_ty_opt: Option<TermId> = None;
+            let mut explicit_width: Option<u32> = None;
+            for (cname, cexpr, _cspan) in &e.configurations {
+                match cname.as_str() {
+                    "base_type" => {
+                        if let Ok(bt) = eval_type_expr(exec, pt, &file, *cexpr, &scope) {
+                            base_ty_opt = Some(bt);
+                        }
+                    }
+                    "width" => {
+                        let eff = match &file.expr(*cexpr).kind {
+                            crate::hir_repr::OwnedExprKind::LiteralConversion {
+                                literal, ..
+                            } => *literal,
+                            _ => *cexpr,
+                        };
+                        if let crate::hir_repr::OwnedExprKind::Lit(
+                            crate::hir_repr::OwnedLit::Integer(s),
+                        ) = &file.expr(eff).kind
+                            && let Some(w) = crate::patterns::parse_uint_pattern_literal(s)
+                        {
+                            explicit_width = Some(w as u32);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let base_is_symbol = base_ty_opt.is_some_and(|t| {
+                matches!(pt.fcu.pool.view(t), TermData::Primitive(Primitive::Symbol))
+            });
+            let base_int_info: Option<(u32, i128, i128)> =
+                base_ty_opt.and_then(|t| match pt.fcu.pool.view(t) {
+                    TermData::Primitive(Primitive::Bool) => Some((1, 0, 1)),
+                    TermData::Primitive(Primitive::U8) => Some((8, 0, u8::MAX as i128)),
+                    TermData::Primitive(Primitive::I8) => {
+                        Some((8, i8::MIN as i128, i8::MAX as i128))
+                    }
+                    TermData::Primitive(Primitive::U16) => Some((16, 0, u16::MAX as i128)),
+                    TermData::Primitive(Primitive::I16) => {
+                        Some((16, i16::MIN as i128, i16::MAX as i128))
+                    }
+                    TermData::Primitive(Primitive::U32) => Some((32, 0, u32::MAX as i128)),
+                    TermData::Primitive(Primitive::I32) => {
+                        Some((32, i32::MIN as i128, i32::MAX as i128))
+                    }
+                    TermData::Primitive(Primitive::U64) => Some((64, 0, u64::MAX as i128)),
+                    TermData::Primitive(Primitive::I64) => {
+                        Some((64, i64::MIN as i128, i64::MAX as i128))
+                    }
+                    TermData::Primitive(Primitive::BitVec(w)) => {
+                        let max = if w >= 127 {
+                            i128::MAX
+                        } else {
+                            (1i128 << w) - 1
+                        };
+                        Some((w, 0, max))
+                    }
+                    _ => None,
+                });
+            let enum_bit_width: Option<u32> =
+                explicit_width.or_else(|| base_int_info.map(|(w, _, _)| w));
+
+            let mut seen_symbols: Vec<(String, String)> = Vec::new();
+            let mut pattern_checks: Vec<(u128, u128, String, fcu::SourceSpan)> = Vec::new();
+            let mut pattern_variant_specs: Vec<fcu::PatternEnumVariantSpec> = Vec::new();
+            let mut has_pattern_variants = false;
+
             for v in &e.variants {
                 let vname = pt.fcu.pool.intern_sym(pt.tid, &v.name);
                 if variants
@@ -203,9 +274,248 @@ pub fn elaborate_nominal_header(
                     return Err(ElabError::Failed(diag));
                 }
                 let (shape, fields) = match &v.kind {
-                    OwnedVariantKind::Unit
-                    | OwnedVariantKind::Const(_)
-                    | OwnedVariantKind::Pattern(_) => (VariantShape::Unit, Vec::new()),
+                    OwnedVariantKind::Unit => (VariantShape::Unit, Vec::new()),
+                    OwnedVariantKind::Const(cexpr) => {
+                        let eff = match &file.expr(*cexpr).kind {
+                            crate::hir_repr::OwnedExprKind::LiteralConversion {
+                                literal, ..
+                            } => *literal,
+                            _ => *cexpr,
+                        };
+                        if base_is_symbol {
+                            if let crate::hir_repr::OwnedExprKind::Lit(
+                                crate::hir_repr::OwnedLit::Symbol(sym_str),
+                            ) = &file.expr(eff).kind
+                            {
+                                if let Some((_, prev_v)) =
+                                    seen_symbols.iter().find(|(s, _)| s == sym_str)
+                                {
+                                    let diag = pt.fcu.diags.emit(
+                                        AnalUnit::nominal_header(decl),
+                                        file_id,
+                                        v.span,
+                                        Severity::Error,
+                                        Some(2105),
+                                        format!(
+                                            "duplicate Symbol encoding `.{sym_str}` on variant `{}` (already used by `{prev_v}`)",
+                                            v.name
+                                        ),
+                                    );
+                                    return Err(ElabError::Failed(diag));
+                                }
+                                seen_symbols.push((sym_str.clone(), v.name.clone()));
+                            }
+                        } else {
+                            let parsed_val: Option<i128> = match &file.expr(eff).kind {
+                                crate::hir_repr::OwnedExprKind::Lit(
+                                    crate::hir_repr::OwnedLit::Integer(s),
+                                ) => crate::patterns::parse_int_pattern_literal(s),
+                                crate::hir_repr::OwnedExprKind::Unary(
+                                    crate::hir_repr::OwnedUnOp::Neg,
+                                    inner_e,
+                                ) => {
+                                    let ie = match &file.expr(*inner_e).kind {
+                                        crate::hir_repr::OwnedExprKind::LiteralConversion {
+                                            literal,
+                                            ..
+                                        } => *literal,
+                                        _ => *inner_e,
+                                    };
+                                    if let crate::hir_repr::OwnedExprKind::Lit(
+                                        crate::hir_repr::OwnedLit::Integer(s),
+                                    ) = &file.expr(ie).kind
+                                    {
+                                        crate::patterns::parse_int_pattern_literal(s)
+                                            .map(|x| x.saturating_neg())
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(val) = parsed_val {
+                                if let Some((bw, lo, hi)) = base_int_info {
+                                    if val < lo || val > hi {
+                                        let diag = pt.fcu.diags.emit(
+                                            AnalUnit::nominal_header(decl),
+                                            file_id,
+                                            v.span,
+                                            Severity::Error,
+                                            Some(2105),
+                                            format!(
+                                                "explicit value `{val}` for variant `{}` is out of range for `.base_type` ({lo}..={hi})",
+                                                v.name
+                                            ),
+                                        );
+                                        return Err(ElabError::Failed(diag));
+                                    }
+                                    let full_mask = if bw >= 128 {
+                                        u128::MAX
+                                    } else {
+                                        (1u128 << bw) - 1
+                                    };
+                                    let masked = (val as u128) & full_mask;
+                                    pattern_checks.push((
+                                        full_mask,
+                                        masked,
+                                        v.name.clone(),
+                                        v.span,
+                                    ));
+                                    pattern_variant_specs.push(fcu::PatternEnumVariantSpec {
+                                        fixed_mask: full_mask,
+                                        fixed_value: masked,
+                                        fields: Vec::new(),
+                                    });
+                                }
+                            }
+                        }
+                        (VariantShape::Unit, Vec::new())
+                    }
+                    OwnedVariantKind::Pattern(pat_id) => {
+                        has_pattern_variants = true;
+                        let mut fs = Vec::new();
+                        let mut pe_fields = Vec::new();
+                        let mut fixed_mask: u128 = 0;
+                        let mut fixed_value: u128 = 0;
+                        if let crate::hir_repr::OwnedPatternKind::BitVec { radix, segments } =
+                            &file.pat(*pat_id).kind
+                        {
+                            let bits_per_digit: u32 = match *radix {
+                                2 => 1,
+                                8 => 3,
+                                16 => 4,
+                                _ => 1,
+                            };
+                            // First pass: evaluate segment widths & field metadata.
+                            enum SegInfo {
+                                Lit(u32, u128, u128), // (width, mask, val)
+                                Field(String, TermId, u32),
+                            }
+                            let mut seg_infos = Vec::with_capacity(segments.len());
+                            let mut total_bits = 0u32;
+                            for seg in segments {
+                                match seg {
+                                    crate::hir_repr::OwnedBitSegment::Literal {
+                                        spelling, ..
+                                    } => {
+                                        let stripped = spelling
+                                            .strip_prefix("0b")
+                                            .or_else(|| spelling.strip_prefix("0B"))
+                                            .or_else(|| spelling.strip_prefix("0o"))
+                                            .or_else(|| spelling.strip_prefix("0O"))
+                                            .or_else(|| spelling.strip_prefix("0x"))
+                                            .or_else(|| spelling.strip_prefix("0X"))
+                                            .unwrap_or(spelling.as_str());
+                                        let mut sw = 0u32;
+                                        let mut sm = 0u128;
+                                        let mut sv = 0u128;
+                                        let dmask = (1u128 << bits_per_digit) - 1;
+                                        for ch in stripped.chars() {
+                                            if ch == '_' {
+                                                continue;
+                                            }
+                                            if matches!(ch, 'x' | 'X' | '?') {
+                                                sm <<= bits_per_digit;
+                                                sv <<= bits_per_digit;
+                                                sw += bits_per_digit;
+                                            } else if let Some(d) = ch.to_digit(*radix) {
+                                                sm = (sm << bits_per_digit) | dmask;
+                                                sv = (sv << bits_per_digit) | (d as u128);
+                                                sw += bits_per_digit;
+                                            }
+                                        }
+                                        total_bits += sw;
+                                        seg_infos.push(SegInfo::Lit(sw, sm, sv));
+                                    }
+                                    crate::hir_repr::OwnedBitSegment::Typed {
+                                        pat: sub_p,
+                                        ty: ty_e,
+                                    } => {
+                                        let fty = eval_type_expr(exec, pt, &file, *ty_e, &scope)?;
+                                        let fw = match pt.fcu.pool.view(fty) {
+                                            TermData::Primitive(Primitive::BitVec(w)) => w,
+                                            TermData::Primitive(Primitive::Bool) => 1,
+                                            TermData::Primitive(Primitive::U8 | Primitive::I8) => 8,
+                                            TermData::Primitive(
+                                                Primitive::U16 | Primitive::I16,
+                                            ) => 16,
+                                            TermData::Primitive(
+                                                Primitive::U32 | Primitive::I32,
+                                            ) => 32,
+                                            TermData::Primitive(
+                                                Primitive::U64 | Primitive::I64,
+                                            ) => 64,
+                                            _ => 0,
+                                        };
+                                        let fname = match &file.pat(*sub_p).kind {
+                                            crate::hir_repr::OwnedPatternKind::Binding {
+                                                name,
+                                                ..
+                                            } => name.clone(),
+                                            _ => format!("_{}", seg_infos.len()),
+                                        };
+                                        total_bits += fw;
+                                        seg_infos.push(SegInfo::Field(fname, fty, fw));
+                                    }
+                                    crate::hir_repr::OwnedBitSegment::Computed(_) => {}
+                                }
+                            }
+                            if let Some(exp_w) = enum_bit_width
+                                && total_bits != exp_w
+                            {
+                                let diag = pt.fcu.diags.emit(
+                                    AnalUnit::nominal_header(decl),
+                                    file_id,
+                                    v.span,
+                                    Severity::Error,
+                                    Some(2105),
+                                    format!(
+                                        "pattern enum variant `{}` has width {} bits, expected {} bits",
+                                        v.name, total_bits, exp_w
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            }
+                            // Second pass: assign MSB-to-LSB bit offsets.
+                            let mut cur_bit = total_bits;
+                            for si in seg_infos {
+                                match si {
+                                    SegInfo::Lit(sw, sm, sv) => {
+                                        cur_bit = cur_bit.saturating_sub(sw);
+                                        if cur_bit < 128 {
+                                            fixed_mask |= sm << cur_bit;
+                                            fixed_value |= sv << cur_bit;
+                                        }
+                                    }
+                                    SegInfo::Field(fname, fty, fw) => {
+                                        cur_bit = cur_bit.saturating_sub(fw);
+                                        let fsym = pt.fcu.pool.intern_sym(pt.tid, &fname);
+                                        fs.push(SynthFieldSpec {
+                                            name: fsym,
+                                            ty: fty,
+                                        });
+                                        pe_fields.push(fcu::PatternEnumFieldSpec {
+                                            name: fsym,
+                                            bit_start: cur_bit,
+                                            bit_width: fw,
+                                            ty: fty,
+                                        });
+                                    }
+                                }
+                            }
+                            pattern_checks.push((fixed_mask, fixed_value, v.name.clone(), v.span));
+                            pattern_variant_specs.push(fcu::PatternEnumVariantSpec {
+                                fixed_mask,
+                                fixed_value,
+                                fields: pe_fields,
+                            });
+                        }
+                        if fs.is_empty() {
+                            (VariantShape::Unit, Vec::new())
+                        } else {
+                            (VariantShape::Struct, fs)
+                        }
+                    }
                     OwnedVariantKind::Tuple(exprs) => {
                         let mut fs = Vec::with_capacity(exprs.len());
                         for (idx, &ex) in exprs.iter().enumerate() {
@@ -250,6 +560,37 @@ pub fn elaborate_nominal_header(
                     shape,
                     fields: fields.into(),
                 });
+            }
+            // Pairwise overlap check across explicit & bitvec pattern encodings:
+            // two patterns `(m1, v1)` and `(m2, v2)` overlap iff `((v1 ^ v2) & (m1 & m2)) == 0`.
+            for i in 0..pattern_checks.len() {
+                for j in (i + 1)..pattern_checks.len() {
+                    let (m1, v1, ref n1, _) = pattern_checks[i];
+                    let (m2, v2, ref n2, s2) = pattern_checks[j];
+                    if ((v1 ^ v2) & (m1 & m2)) == 0 {
+                        let diag = pt.fcu.diags.emit(
+                            AnalUnit::nominal_header(decl),
+                            file_id,
+                            s2,
+                            Severity::Error,
+                            Some(2105),
+                            format!("enum variant `{n2}` bit pattern overlaps with variant `{n1}`"),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                }
+            }
+            if has_pattern_variants
+                && pattern_variant_specs.len() == variants.len()
+                && let Some(bw) = enum_bit_width
+            {
+                pt.fcu.pattern_enums.write().insert(
+                    decl,
+                    fcu::PatternEnumLayout {
+                        bit_width: bw,
+                        variants: pattern_variant_specs,
+                    },
+                );
             }
             let variants_slice = encode_synth_variants(&pt.fcu.pool, pt.tid, &variants);
             NominalHeaderData {
@@ -735,6 +1076,13 @@ impl LayoutWorld for FcuLayoutWorld<'_, '_, '_> {
                 Ok(Some(NominalLayoutIds::Newtype(inner)))
             }
             DeclKind::Enum | DeclKind::SyntheticEnum => {
+                if let Some(pe) = self.pt.fcu.pattern_enums.read().get(&decl) {
+                    return Ok(Some(NominalLayoutIds::EnumFixedBits {
+                        width: pe.bit_width,
+                        exhaustive: false,
+                        niche: None,
+                    }));
+                }
                 let variants = decode_nominal_variants(pool, hdr.variants);
                 let all_unit = variants.iter().all(|v| v.fields.is_empty());
                 if all_unit {

@@ -506,6 +506,7 @@ pub struct OwnedFieldDef {
 pub struct OwnedEnumDef {
     pub is_intrinsic: bool,
     pub variants: Vec<OwnedVariant>,
+    pub configurations: Vec<(String, OwnedExprId, SourceSpan)>,
     pub clause_params: Vec<OwnedClauseParam>,
     pub clause_constraints: Vec<OwnedClauseConstraint>,
     pub nested_items: Vec<DeclId>,
@@ -1136,17 +1137,33 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                     .filter_map(|o| self.owner_decl(*o))
                     .collect(),
             }),
-            hir::ItemKind::Enum(e) => OwnedItemKind::Enum(OwnedEnumDef {
-                is_intrinsic: e.is_intrinsic,
-                variants: e.variants.iter().map(|v| self.lower_variant(v)).collect(),
-                clause_params: self.lower_clause_params(e.clause_params),
-                clause_constraints: self.lower_clause_constraints(e.clause_constraints),
-                nested_items: e
-                    .nested_items
+            hir::ItemKind::Enum(e) => {
+                let mut variants = Vec::new();
+                self.lower_variants_into("", e.variants, &mut variants);
+                let configurations = e
+                    .configurations
                     .iter()
-                    .filter_map(|o| self.owner_decl(*o))
-                    .collect(),
-            }),
+                    .map(|c| {
+                        (
+                            c.ident.name.to_string(),
+                            self.lower_expr(c.value),
+                            span_to_source_span(c.span),
+                        )
+                    })
+                    .collect();
+                OwnedItemKind::Enum(OwnedEnumDef {
+                    is_intrinsic: e.is_intrinsic,
+                    variants,
+                    configurations,
+                    clause_params: self.lower_clause_params(e.clause_params),
+                    clause_constraints: self.lower_clause_constraints(e.clause_constraints),
+                    nested_items: e
+                        .nested_items
+                        .iter()
+                        .filter_map(|o| self.owner_decl(*o))
+                        .collect(),
+                })
+            }
             hir::ItemKind::Newtype(repr, cp, cc) => OwnedItemKind::Newtype {
                 repr: self.lower_expr(repr),
                 clause_params: self.lower_clause_params(cp),
@@ -1370,24 +1387,40 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
         }
     }
 
-    fn lower_variant(&mut self, v: &hir::Variant<'hir>) -> OwnedVariant {
-        let kind = match &v.kind {
-            hir::VariantKind::Unit => OwnedVariantKind::Unit,
-            hir::VariantKind::Tuple(exprs) => {
-                OwnedVariantKind::Tuple(exprs.iter().map(|e| self.lower_expr(e)).collect())
+    fn lower_variants_into(
+        &mut self,
+        prefix: &str,
+        variants: &[hir::Variant<'hir>],
+        out: &mut Vec<OwnedVariant>,
+    ) {
+        for v in variants {
+            let full_name = if prefix.is_empty() {
+                v.ident.name.to_string()
+            } else {
+                format!("{prefix}.{}", v.ident.name)
+            };
+            if let hir::VariantKind::SubEnum(children) = &v.kind {
+                self.lower_variants_into(&full_name, children, out);
+                continue;
             }
-            hir::VariantKind::Struct(fields) => {
-                OwnedVariantKind::Struct(fields.iter().map(|f| self.lower_field_def(f)).collect())
-            }
-            hir::VariantKind::Const(e) => OwnedVariantKind::Const(self.lower_expr(e)),
-            hir::VariantKind::Pattern(p) => OwnedVariantKind::Pattern(self.lower_pat(p)),
-            hir::VariantKind::SubEnum(_) => OwnedVariantKind::Unit,
-        };
-        OwnedVariant {
-            local_id: v.hir_id.local_id.raw(),
-            name: v.ident.name.to_string(),
-            kind,
-            span: span_to_source_span(v.span),
+            let kind = match &v.kind {
+                hir::VariantKind::Unit => OwnedVariantKind::Unit,
+                hir::VariantKind::Tuple(exprs) => {
+                    OwnedVariantKind::Tuple(exprs.iter().map(|e| self.lower_expr(e)).collect())
+                }
+                hir::VariantKind::Struct(fields) => OwnedVariantKind::Struct(
+                    fields.iter().map(|f| self.lower_field_def(f)).collect(),
+                ),
+                hir::VariantKind::Const(e) => OwnedVariantKind::Const(self.lower_expr(e)),
+                hir::VariantKind::Pattern(p) => OwnedVariantKind::Pattern(self.lower_pat(p)),
+                hir::VariantKind::SubEnum(_) => unreachable!(),
+            };
+            out.push(OwnedVariant {
+                local_id: v.hir_id.local_id.raw(),
+                name: full_name,
+                kind,
+                span: span_to_source_span(v.span),
+            });
         }
     }
 
@@ -3186,6 +3219,12 @@ fn enc_item(e: &mut Enc, item: &OwnedItem) {
                     }
                 }
             }
+            e.u32(en.configurations.len() as u32);
+            for (cname, cexpr, cspan) in &en.configurations {
+                e.str(cname);
+                e.u32(cexpr.0);
+                e.span(*cspan);
+            }
             enc_clause_params(e, &en.clause_params);
             enc_clause_constraints(e, &en.clause_constraints);
             e.u32(en.nested_items.len() as u32);
@@ -3429,6 +3468,14 @@ fn dec_item(d: &mut Dec<'_>) -> Result<OwnedItem, String> {
                     span: vspan,
                 });
             }
+            let nc = d.u32()? as usize;
+            let mut configurations = Vec::with_capacity(nc);
+            for _ in 0..nc {
+                let cname = d.str()?;
+                let cexpr = OwnedExprId(d.u32()?);
+                let cspan = d.span()?;
+                configurations.push((cname, cexpr, cspan));
+            }
             let clause_params = dec_clause_params(d)?;
             let clause_constraints = dec_clause_constraints(d)?;
             let nn = d.u32()? as usize;
@@ -3439,6 +3486,7 @@ fn dec_item(d: &mut Dec<'_>) -> Result<OwnedItem, String> {
             OwnedItemKind::Enum(OwnedEnumDef {
                 is_intrinsic,
                 variants,
+                configurations,
                 clause_params,
                 clause_constraints,
                 nested_items,
