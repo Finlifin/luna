@@ -3187,6 +3187,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         // 3. Public / CaseDef / TraitMethod `&r T` return reachability check (`reachability.md`).
         if self.boundary != ContractBoundary::Private {
             let mut declared_param_targets = FxHashSet::default();
+            // Custom `case` pattern views implicitly project views out of `*self` (param 0).
+            if self.boundary == ContractBoundary::CaseDef {
+                declared_param_targets.insert(0);
+            }
             let mut declared_any_external = false;
             for entry in self.body.contracts.reachability_targets(self.body.extra) {
                 let mut roots = Vec::new();

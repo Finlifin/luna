@@ -1282,9 +1282,12 @@ fn bit_packed_struct_layout_at(
         let (width, restricted) = match world.pool().view(field_ty) {
             TermData::Primitive(Primitive::Bool) => (1u32, false),
             TermData::Primitive(Primitive::I8 | Primitive::U8) => (8, false),
-            TermData::Primitive(Primitive::I16 | Primitive::U16) => (16, false),
-            TermData::Primitive(Primitive::I32 | Primitive::U32) => (32, false),
-            TermData::Primitive(Primitive::I64 | Primitive::U64) => (64, false),
+            TermData::Primitive(
+                Primitive::I16 | Primitive::U16 | Primitive::F16 | Primitive::Bf16,
+            ) => (16, false),
+            TermData::Primitive(Primitive::I32 | Primitive::U32 | Primitive::F32) => (32, false),
+            TermData::Primitive(Primitive::Char) => (32, true),
+            TermData::Primitive(Primitive::I64 | Primitive::U64 | Primitive::F64) => (64, false),
             TermData::Primitive(Primitive::I128 | Primitive::U128) => (128, false),
             TermData::Primitive(Primitive::BitVec(w)) if w <= MAX_BIT_WIDTH => (w, false),
             TermData::Nominal { .. } => {
@@ -1298,6 +1301,14 @@ fn bit_packed_struct_layout_at(
                     NominalLayoutIds::EnumFixedBits {
                         width, exhaustive, ..
                     } => (width, !exhaustive),
+                    NominalLayoutIds::Newtype(inner) => {
+                        visiting.push(field_ty);
+                        let sub_bp =
+                            bit_packed_struct_layout_at(world, &[inner], depth + 1, visiting, fuel);
+                        visiting.pop();
+                        let sub_bp = sub_bp?;
+                        (sub_bp.total_bits, sub_bp.restricted)
+                    }
                     NominalLayoutIds::BitPackedStruct(sub) => {
                         visiting.push(field_ty);
                         let sub_bp =
@@ -1310,7 +1321,7 @@ fn bit_packed_struct_layout_at(
                         return Err(BitPackedError::UnsupportedField {
                             field_index: index,
                             ty: field_ty,
-                            reason: "only integers, bool, BitVec, fixed-bit enums, and nested bit-packed structs are allowed",
+                            reason: "only integers, bool, char, floats, BitVec, POD newtypes, fixed-bit enums, and nested bit-packed structs are allowed",
                         });
                     }
                 }

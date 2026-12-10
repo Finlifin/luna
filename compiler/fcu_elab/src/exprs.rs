@@ -2759,25 +2759,71 @@ fn elaborate_expr_guarded(
         OwnedExprKind::TakeOld(inner) => elaborate_expr(exec, elab, file, *inner, expected),
         OwnedExprKind::TakeBitVec(inner) => {
             let (v_e, v_ty) = elaborate_expr(exec, elab, file, *inner, None)?;
-            let width = match elab.pool().view(v_ty.core) {
-                TermData::Primitive(Primitive::Bool | Primitive::I8 | Primitive::U8) => 8u32,
-                TermData::Primitive(
-                    Primitive::I16 | Primitive::U16 | Primitive::F16 | Primitive::Bf16,
-                ) => 16u32,
-                TermData::Primitive(
-                    Primitive::I32 | Primitive::U32 | Primitive::F32 | Primitive::Char,
-                ) => 32u32,
-                TermData::Primitive(
-                    Primitive::I64
-                    | Primitive::U64
-                    | Primitive::F64
-                    | Primitive::Isize
-                    | Primitive::Usize,
-                ) => 64u32,
-                TermData::Primitive(Primitive::I128 | Primitive::U128) => 128u32,
-                TermData::Primitive(Primitive::BitVec(w)) => w,
-                _ => 64u32,
-            };
+            fn bit_width_of_term(
+                exec: &FcuElabExecutor,
+                elab: &mut UnitElab<'_, '_, '_>,
+                ty: TermId,
+                depth: u32,
+            ) -> Option<u32> {
+                if depth > 12 {
+                    return None;
+                }
+                match elab.pool().view(ty) {
+                    TermData::Primitive(Primitive::Bool) => Some(if depth == 0 { 8 } else { 1 }),
+                    TermData::Primitive(Primitive::I8 | Primitive::U8) => Some(8),
+                    TermData::Primitive(
+                        Primitive::I16 | Primitive::U16 | Primitive::F16 | Primitive::Bf16,
+                    ) => Some(16),
+                    TermData::Primitive(
+                        Primitive::I32 | Primitive::U32 | Primitive::F32 | Primitive::Char,
+                    ) => Some(32),
+                    TermData::Primitive(
+                        Primitive::I64
+                        | Primitive::U64
+                        | Primitive::F64
+                        | Primitive::Isize
+                        | Primitive::Usize,
+                    ) => Some(64),
+                    TermData::Primitive(Primitive::I128 | Primitive::U128) => Some(128),
+                    TermData::Primitive(Primitive::BitVec(w)) => Some(w),
+                    TermData::Nominal { decl, args } => {
+                        let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                        let hdr = elab.pt.ensure_nominal_header(decl, exec).ok().copied()?;
+                        match hdr.kind {
+                            DeclKind::Newtype => {
+                                let fields =
+                                    comptime_vm::decode_nominal_fields(elab.pool(), hdr.fields);
+                                let ft = fields.first()?.ty;
+                                let inst = if arg_vec.is_empty() {
+                                    ft
+                                } else {
+                                    subst_term(elab.pool(), elab.tid(), ft, 0, &arg_vec)
+                                };
+                                bit_width_of_term(exec, elab, inst, depth + 1)
+                            }
+                            DeclKind::Struct | DeclKind::SyntheticStruct
+                                if hdr.packed_mode == semantic_pool::PackedMode::Bit as u8 =>
+                            {
+                                let fields =
+                                    comptime_vm::decode_nominal_fields(elab.pool(), hdr.fields);
+                                let mut total = 0u32;
+                                for f in fields {
+                                    let inst = if arg_vec.is_empty() {
+                                        f.ty
+                                    } else {
+                                        subst_term(elab.pool(), elab.tid(), f.ty, 0, &arg_vec)
+                                    };
+                                    total += bit_width_of_term(exec, elab, inst, depth + 1)?;
+                                }
+                                Some(total)
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            let width = bit_width_of_term(exec, elab, v_ty.core, 0).unwrap_or(64u32);
             let bv_core = elab
                 .pool()
                 .intern_term(elab.tid(), &TermKey::Primitive(Primitive::BitVec(width)));

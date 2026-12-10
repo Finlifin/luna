@@ -13,9 +13,11 @@ use body_ir::{
     ArgumentPassing, BitSelection, BodyFlags, BodyIr, BuildNominalKind, ExprId, ExprView,
     FunctionPhase, IntegerOp, LocalIdx, MatchArmRef, NfArgView, RawOp, TypeUnaryOp,
 };
-use fcu::{AnalUnit, DeclFlags, Dependee};
+use fcu::{AnalUnit, DeclFlags, DeclKind, Dependee};
 use rustc_hash::FxHashMap;
-use semantic_pool::{DeclId, ParamSpec, SemanticPool, SymId, TermData, TermId, TermKey, TypeRef};
+use semantic_pool::{
+    DeclId, ParamSpec, Primitive, SemanticPool, SymId, TermData, TermId, TermKey, TypeRef,
+};
 use smallvec::SmallVec;
 
 use crate::arena::{ArenaObj, ComptimeArena};
@@ -2287,6 +2289,15 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
+                if matches!(
+                    op,
+                    body_ir::UnaryConvOp::TakeBits | body_ir::UnaryConvOp::BitConvert
+                ) && let TermData::Primitive(Primitive::BitVec(width)) =
+                    self.host.pool().view(ty)
+                    && let Some(packed_term) = self.try_pack_val_to_bitvec(v, width)?
+                {
+                    return Ok(EvalFlow::Value(ComptimeVal::term(packed_term)));
+                }
                 let target = self.host.target_data();
                 let res = eval_unary_conv_val(
                     &mut self.arena,
@@ -6076,6 +6087,148 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             return self.eval_expr_tier0(body, arm.body);
         }
         Err(VmError::NonExhaustiveMatch)
+    }
+
+    fn pack_val_bits_lsb(&mut self, val: ComptimeVal, ty: TermId) -> VmResult<Option<(u32, u128)>> {
+        let term = self.freeze_to_term(val, FreezeMode::MaterializeClosed)?;
+        let pool = self.host.pool();
+        match pool.view(term) {
+            TermData::ValBool(b) => Ok(Some((1, u128::from(b)))),
+            TermData::ValChar(c) => Ok(Some((32, u128::from(c as u32)))),
+            TermData::ValFloat32(bits) => Ok(Some((32, u128::from(bits)))),
+            TermData::ValFloat64(bits) => Ok(Some((64, u128::from(bits)))),
+            TermData::ValBitVec(bv) => {
+                let mut acc = 0u128;
+                for (i, &w) in bv.words.iter().take(4).enumerate() {
+                    acc |= u128::from(w) << (i * 32);
+                }
+                Ok(Some((bv.width, acc)))
+            }
+            TermData::ValInt(bi) => {
+                let w = match pool.view(ty) {
+                    TermData::Primitive(Primitive::I8 | Primitive::U8) => 8,
+                    TermData::Primitive(Primitive::I16 | Primitive::U16) => 16,
+                    TermData::Primitive(Primitive::I32 | Primitive::U32) => 32,
+                    TermData::Primitive(Primitive::I64 | Primitive::U64) => 64,
+                    TermData::Primitive(Primitive::I128 | Primitive::U128) => 128,
+                    TermData::Primitive(Primitive::BitVec(bw)) => bw,
+                    _ => return Ok(None),
+                };
+                let mut mag = 0u128;
+                for (i, &l) in bi.limbs.iter().take(4).enumerate() {
+                    mag |= u128::from(l) << (i * 32);
+                }
+                let raw = if bi.negative { mag.wrapping_neg() } else { mag };
+                let mask = if w >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << w) - 1
+                };
+                Ok(Some((w, raw & mask)))
+            }
+            TermData::ValNominal {
+                ty: nom_ty,
+                variant: None,
+                fields,
+            } => {
+                let field_vals: SmallVec<[TermId; 8]> = fields.into_iter().collect();
+                let TermData::Nominal { decl, args } = pool.view(nom_ty) else {
+                    return Ok(None);
+                };
+                let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                let Ok(hdr) = self.host.ensure_nominal_header(decl) else {
+                    return Ok(None);
+                };
+                if hdr.kind == DeclKind::Newtype {
+                    let decl_fields = crate::decode_nominal_fields(self.host.pool(), hdr.fields);
+                    if let (Some(&fv), Some(df)) = (field_vals.first(), decl_fields.first()) {
+                        let fty = if arg_vec.is_empty() {
+                            df.ty
+                        } else {
+                            semantic_pool::subst_term(
+                                self.host.pool(),
+                                self.host.tid(),
+                                df.ty,
+                                0,
+                                &arg_vec,
+                            )
+                        };
+                        return self.pack_val_bits_lsb(ComptimeVal::term(fv), fty);
+                    }
+                    return Ok(None);
+                }
+                if !matches!(hdr.kind, DeclKind::Struct | DeclKind::SyntheticStruct)
+                    || hdr.packed_mode != semantic_pool::PackedMode::Bit as u8
+                {
+                    return Ok(None);
+                }
+                let decl_fields = crate::decode_nominal_fields(self.host.pool(), hdr.fields);
+                let mut acc = 0u128;
+                let mut bit_off = 0u32;
+                for (fi, &fv) in field_vals.iter().enumerate() {
+                    let fty = decl_fields
+                        .get(fi)
+                        .map(|df| {
+                            if arg_vec.is_empty() {
+                                df.ty
+                            } else {
+                                semantic_pool::subst_term(
+                                    self.host.pool(),
+                                    self.host.tid(),
+                                    df.ty,
+                                    0,
+                                    &arg_vec,
+                                )
+                            }
+                        })
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let Some((fw, fbits)) = self.pack_val_bits_lsb(ComptimeVal::term(fv), fty)?
+                    else {
+                        return Ok(None);
+                    };
+                    let mask = if fw >= 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << fw) - 1
+                    };
+                    if bit_off < 128 {
+                        acc |= (fbits & mask) << bit_off;
+                    }
+                    bit_off += fw;
+                }
+                Ok(Some((bit_off, acc)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn try_pack_val_to_bitvec(
+        &mut self,
+        val: ComptimeVal,
+        target_width: u32,
+    ) -> VmResult<Option<TermId>> {
+        let term = self.freeze_to_term(val, FreezeMode::MaterializeClosed)?;
+        if !matches!(self.host.pool().view(term), TermData::ValNominal { .. }) {
+            return Ok(None);
+        }
+        let Some((_w, bits)) = self.pack_val_bits_lsb(ComptimeVal::term(term), TermId::ANY_TYPE)?
+        else {
+            return Ok(None);
+        };
+        let word_count = (target_width as usize).div_ceil(32).max(1);
+        let mut words = SmallVec::<[u32; 4]>::new();
+        let mut rem = bits;
+        for _ in 0..word_count {
+            words.push((rem & 0xFFFF_FFFF) as u32);
+            rem >>= 32;
+        }
+        Ok(Some(self.host.pool().intern_term(
+            self.host.tid(),
+            &TermKey::ValBitVec {
+                width: target_width,
+                words: &words,
+            },
+        )))
     }
 
     pub(crate) fn match_pat_in_body(

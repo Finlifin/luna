@@ -300,6 +300,14 @@ pub fn ingest_packages_into(
                             .insert((pkg_id, name_str.clone()), decl_id);
 
                         // Register module exports & named impls (NEVER put named impls into FrozenImplIndex!).
+                        let is_fn_case_arm = matches!(
+                            &item.kind,
+                            hir::ItemKind::Fn(sig, _)
+                                if sig.params.iter().any(|p| matches!(
+                                    p.ty.kind,
+                                    hir::common::TyParamKind::Case(_)
+                                ))
+                        );
                         if let Some(named) = file_in
                             .hir
                             .impl_name(ow)
@@ -307,7 +315,9 @@ pub fn ingest_packages_into(
                         {
                             let named_sym = fcu.pool.intern_sym(ThreadId::MAIN, &named.to_string());
                             fcu.modules.insert_export(mod_id, named_sym, decl_id);
-                        } else if !matches!(kind, DeclKind::Impl | DeclKind::Module) {
+                        } else if !matches!(kind, DeclKind::Impl | DeclKind::Module)
+                            && !is_fn_case_arm
+                        {
                             fcu.modules.insert_export(mod_id, name_sym, decl_id);
                             if kind == DeclKind::Trait {
                                 fcu.modules.add_exported_trait(mod_id, decl_id);

@@ -652,6 +652,23 @@ pub fn elaborate_pattern(
             let vname = extract_pat_head_name(file, *head);
             let (enum_decl, vidx_opt, shape_opt, field_tys) =
                 resolve_enum_variant_with_fields(exec, elab, scrutinee_ty.core, &vname);
+            // Custom `case` pattern view on a struct/nominal (`pub case adult(*self) -> ?T`):
+            // when scrutinee is not an enum, look up an inherent `case` view method and desugar
+            // to `PatView::Then(Binding(s), CallDirect(case_decl, &s), OptionalPresent(args...))`!
+            if enum_decl.is_none()
+                && let Some(case_res) = try_elaborate_case_view_pattern(
+                    exec,
+                    elab,
+                    file,
+                    scrutinee_ty,
+                    &vname,
+                    args,
+                    mutable,
+                    span,
+                )?
+            {
+                return Ok(case_res);
+            }
             let vidx = if let Some(d) = enum_decl {
                 let vi = match vidx_opt {
                     Some(vi) => vi,
@@ -1841,6 +1858,140 @@ fn extract_tuple_elem_tys(pool: &semantic_pool::SemanticPool, ty: TermId) -> Sma
         }
         _ => SmallVec::new(),
     }
+}
+
+fn try_elaborate_case_view_pattern(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    scrutinee_ty: TypeRef,
+    vname: &str,
+    args: &[OwnedPatId],
+    mutable: bool,
+    span: SourceRange,
+) -> ElabResult<Option<ElabPattern>> {
+    let TermData::Nominal {
+        decl: nom_decl,
+        args: nom_args,
+    } = elab.pool().view(scrutinee_ty.core)
+    else {
+        return Ok(None);
+    };
+    let nom_args_vec: SmallVec<[TermId; 4]> = nom_args.into_iter().collect();
+    let sym = elab.intern_sym(vname);
+    let mut case_decl_opt = None;
+    for idx in 0..elab.pt.fcu.decls.decl_count() {
+        let cd = DeclId(idx);
+        if elab.pt.fcu.decls.meta(cd).is_some_and(|m| {
+            m.parent.get() == Some(nom_decl)
+                && m.name == sym
+                && m.boundary == fcu::ContractBoundary::CaseDef
+        }) {
+            case_decl_opt = Some(cd);
+            break;
+        }
+    }
+    let Some(case_decl) = case_decl_opt else {
+        return Ok(None);
+    };
+    let sig_data = elab.pt.ensure_decl_sig(case_decl, exec)?;
+    let inst_sig = if nom_args_vec.is_empty() {
+        sig_data.sig
+    } else {
+        semantic_pool::subst_term(elab.pool(), elab.tid(), sig_data.sig, 0, &nom_args_vec)
+    };
+    let (param_tys, ret_ty_core) = {
+        let mut cur = inst_sig;
+        let mut res = (SmallVec::<[TermId; 4]>::new(), TermId::ANY_TYPE);
+        for _ in 0..4 {
+            match elab.pool().view(cur) {
+                TermData::Function { params, result, .. } => {
+                    res = (params.into_iter().map(|p| p.ty).collect(), result);
+                    break;
+                }
+                TermData::PureFunction(i)
+                | TermData::UnsafeFunction(i)
+                | TermData::ComptimeFunction(i)
+                | TermData::NormalFormFunction { inner: i, .. } => cur = i,
+                _ => break,
+            }
+        }
+        res
+    };
+    let s_loc = elab.alloc_local(
+        scrutinee_ty,
+        LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+        crate::locals::NO_HIR_LOCAL,
+        OptSymId::NONE,
+    );
+    let s_ref = elab.body.emit_local(s_loc, scrutinee_ty, span);
+    let self_arg = if param_tys
+        .first()
+        .is_some_and(|&p| matches!(elab.pool().view(p), TermData::Pointer(_)))
+    {
+        let ptr_core = elab.pool().intern_term(
+            elab.tid(),
+            &semantic_pool::TermKey::Pointer(scrutinee_ty.core),
+        );
+        elab.body
+            .emit_address_of(s_ref, TypeRef::new(ptr_core, scrutinee_ty.env), span)
+    } else {
+        s_ref
+    };
+    let callee_e = if nom_args_vec.is_empty() {
+        elab.body
+            .emit_function(case_decl, TypeRef::from_closed(inst_sig), span)
+    } else {
+        let arg_slice = elab.pool().alloc_term_slice(elab.tid(), &nom_args_vec);
+        elab.body
+            .emit_function_instance(case_decl, arg_slice, TypeRef::from_closed(inst_sig), span)
+    };
+    let ret_ty = TypeRef::new(ret_ty_core, scrutinee_ty.env);
+    let call_arg = body_ir::CallArgument::value_arg(0, self_arg);
+    let call_e = elab
+        .body
+        .emit_call(callee_e, &[call_arg], &[], &[], ret_ty, span);
+
+    let (is_opt, inner_core) = match elab.pool().view(ret_ty_core) {
+        TermData::Optional(inner) => (true, inner),
+        other_core => {
+            let _ = other_core;
+            (false, ret_ty_core)
+        }
+    };
+    let inner_ty = TypeRef::new(inner_core, scrutinee_ty.env);
+    let payload_pat = if args.is_empty() {
+        elab.body.pat_wild(span)
+    } else if args.len() == 1 && extract_tuple_elem_tys(elab.pool(), inner_core).len() <= 1 {
+        elaborate_pattern(exec, elab, file, args[0], inner_ty, mutable)?.pat_id
+    } else {
+        let elem_tys = extract_tuple_elem_tys(elab.pool(), inner_core);
+        let mut sub_pats = SmallVec::<[PatId; 4]>::with_capacity(args.len());
+        for (i, &ap) in args.iter().enumerate() {
+            let ety = elem_tys
+                .get(i)
+                .copied()
+                .map(|c| TypeRef::new(c, scrutinee_ty.env))
+                .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
+            sub_pats.push(elaborate_pattern(exec, elab, file, ap, ety, mutable)?.pat_id);
+        }
+        elab.body.pat_tuple(&sub_pats, span)
+    };
+    let next_pat = if is_opt {
+        elab.body.pat_optional_present(payload_pat, span)
+    } else {
+        payload_pat
+    };
+    let s_wild = elab.body.pat_wild(span);
+    let s_bind = elab.body.pat_binding(s_loc, s_wild, span);
+    let then_pat = elab.body.pat_then(s_bind, call_e, next_pat, span);
+    Ok(Some(ElabPattern {
+        pat_id: then_pat,
+        pa_pat: PaPattern::EnumVariant {
+            tag: VariantTag::named(format!("case:{vname}")),
+            payload: VariantPayloadPattern::Unit,
+        },
+    }))
 }
 
 fn resolve_enum_variant(

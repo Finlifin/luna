@@ -734,8 +734,34 @@ impl FcuElabExecutor {
         }
 
         let (fn_sig, body_id) = match &item.kind {
-            OwnedItemKind::Fn(s, b) | OwnedItemKind::Case(s, b) => (s, *b),
-            OwnedItemKind::FnDeclaration(_) => return Ok(BodyIrHandle::NONE.0),
+            OwnedItemKind::Fn(s, b) => {
+                if s.params
+                    .iter()
+                    .any(|p| matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Case(_)))
+                {
+                    let has_decl_head = file.items.iter().any(|other| {
+                        other.name == item.name
+                            && matches!(other.kind, OwnedItemKind::FnDeclaration(_))
+                    });
+                    if has_decl_head {
+                        return Ok(BodyIrHandle::NONE.0);
+                    }
+                }
+                (s, *b)
+            }
+            OwnedItemKind::Case(s, b) => (s, *b),
+            OwnedItemKind::FnDeclaration(fn_sig) => {
+                return self.elaborate_case_arm_fn_declaration_body(
+                    pt,
+                    decl,
+                    unit,
+                    &file,
+                    &item,
+                    fn_sig,
+                    meta.as_ref(),
+                    sig_data,
+                );
+            }
             _ => return Ok(BodyIrHandle::NONE.0),
         };
 
@@ -1449,6 +1475,235 @@ impl FcuElabExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    fn elaborate_case_arm_fn_declaration_body(
+        &self,
+        pt: &mut PerThread<'_>,
+        decl: DeclId,
+        unit: AnalUnit,
+        file: &Arc<OwnedFileHir>,
+        item: &crate::hir_repr::OwnedItem,
+        fn_sig: &crate::hir_repr::OwnedFnSig,
+        meta: Option<&fcu::DeclMeta>,
+        sig_data: fcu::DeclSigData,
+    ) -> ElabResult<u32> {
+        let case_arms: Vec<(
+            &crate::hir_repr::OwnedFnSig,
+            crate::hir_repr::OwnedBodyId,
+            fcu::SourceSpan,
+        )> =
+            file.items
+                .iter()
+                .filter_map(|other| {
+                    if other.name != item.name {
+                        return None;
+                    }
+                    if let OwnedItemKind::Fn(arm_sig, arm_body) = &other.kind
+                        && arm_sig.params.len() == fn_sig.params.len()
+                        && arm_sig.params.iter().any(|p| {
+                            matches!(p.ty.kind, crate::hir_repr::OwnedTyParamKind::Case(_))
+                        })
+                        && !arm_body.is_none()
+                    {
+                        return Some((arm_sig, *arm_body, other.span));
+                    }
+                    None
+                })
+                .collect();
+        if case_arms.is_empty() {
+            return Ok(BodyIrHandle::NONE.0);
+        }
+
+        let phase = if fn_sig.modifiers.is_normal_form_head {
+            FunctionPhase::NormalForm
+        } else if fn_sig.modifiers.is_comptime {
+            FunctionPhase::Comptime
+        } else {
+            FunctionPhase::Runtime
+        };
+        let safety = if fn_sig.modifiers.is_unsafe {
+            SafetyLevel::Unsafe
+        } else if fn_sig.modifiers.is_spec {
+            SafetyLevel::Spec
+        } else if fn_sig.modifiers.is_verified {
+            SafetyLevel::Verified
+        } else {
+            SafetyLevel::Safe
+        };
+        let boundary = meta.map_or(ContractBoundary::Private, |m| match m.boundary {
+            fcu::ContractBoundary::Private => ContractBoundary::Private,
+            fcu::ContractBoundary::Public => ContractBoundary::Public,
+            fcu::ContractBoundary::CaseDef => ContractBoundary::CaseDef,
+            fcu::ContractBoundary::TraitMethod => ContractBoundary::TraitMethod,
+        });
+
+        let (param_tys, ret_ty) = unpack_fn_sig_types(&pt.fcu.pool, sig_data.sig);
+        let inf_bump = semantic_pool::BumpArena::new();
+        let mut elab = UnitElab::new(
+            pt,
+            &inf_bump,
+            unit,
+            decl,
+            file.pkg,
+            file.file_id,
+            file.module,
+            phase,
+            safety,
+            boundary,
+            UnitElab::to_range(item.span),
+        );
+        if fn_sig.modifiers.is_pure {
+            elab.body.header.flags |= BodyFlags::PURE;
+        }
+        if fn_sig.modifiers.is_inline {
+            elab.body.header.flags |= BodyFlags::INLINE | BodyFlags::TRANSPARENT_BODY;
+        }
+
+        let mut param_locals = Vec::with_capacity(fn_sig.params.len());
+        let mut param_refs = Vec::with_capacity(fn_sig.params.len());
+        for (idx, fp) in fn_sig.params.iter().enumerate() {
+            let pty = param_tys.get(idx).copied().unwrap_or(TermId::ANY_TYPE);
+            let sym = elab.intern_sym(&fp.name);
+            let loc = elab.alloc_param(
+                TypeRef::from_closed(pty),
+                false,
+                fp.local_id,
+                OptSymId::some(sym),
+            );
+            param_locals.push((loc, TypeRef::from_closed(pty)));
+        }
+
+        let ret_tr = TypeRef::from_closed(ret_ty);
+        elab.expected_return_ty = Some(ret_tr);
+        let range = UnitElab::to_range(item.span);
+
+        let (scrut_e, scrut_ty) = if param_locals.len() == 1 {
+            let (loc, ty) = param_locals[0];
+            (elab.body.emit_local(loc, ty, range), ty)
+        } else {
+            let mut tup_elem_tys = smallvec::SmallVec::<[TermId; 4]>::new();
+            for &(loc, ty) in &param_locals {
+                param_refs.push(elab.body.emit_local(loc, ty, range));
+                tup_elem_tys.push(ty.core);
+            }
+            let tup_core = elab
+                .pool()
+                .intern_term(elab.tid(), &TermKey::Tuple(&tup_elem_tys));
+            let tup_ty = TypeRef::from_closed(tup_core);
+            (elab.body.emit_tuple(&param_refs, tup_ty, range), tup_ty)
+        };
+
+        let mut match_arms = Vec::with_capacity(case_arms.len());
+        let mut pa_arms = Vec::with_capacity(case_arms.len());
+        for (arm_idx, (arm_sig, arm_body, arm_span)) in case_arms.into_iter().enumerate() {
+            let arm_range = UnitElab::to_range(arm_span);
+            elab.locals.push_scope();
+            let (arm_pat, pa_pat) = if param_locals.len() == 1 {
+                let (_, pty) = param_locals[0];
+                match arm_sig.params[0].ty.kind {
+                    crate::hir_repr::OwnedTyParamKind::Case(pat_id) => {
+                        let el = crate::patterns::elaborate_pattern(
+                            self, &mut elab, file, pat_id, pty, false,
+                        )?;
+                        (el.pat_id, el.pa_pat)
+                    }
+                    _ => {
+                        let sym = elab.intern_sym(&arm_sig.params[0].name);
+                        let loc = elab.alloc_local(
+                            pty,
+                            crate::locals::LocalSlotFlags::IMMUTABLE,
+                            arm_sig.params[0].local_id,
+                            OptSymId::some(sym),
+                        );
+                        let w = elab.body.pat_wild(arm_range);
+                        (
+                            elab.body.pat_binding(loc, w, arm_range),
+                            pattern_automata::Pattern::Wild,
+                        )
+                    }
+                }
+            } else {
+                let mut sub_pats = smallvec::SmallVec::<[body_ir::PatId; 4]>::new();
+                let mut sub_pa = Vec::with_capacity(param_locals.len());
+                for (pi, arm_p) in arm_sig.params.iter().enumerate() {
+                    let (_, pty) = param_locals[pi];
+                    match arm_p.ty.kind {
+                        crate::hir_repr::OwnedTyParamKind::Case(pat_id) => {
+                            let el = crate::patterns::elaborate_pattern(
+                                self, &mut elab, file, pat_id, pty, false,
+                            )?;
+                            sub_pats.push(el.pat_id);
+                            sub_pa.push(el.pa_pat);
+                        }
+                        _ => {
+                            let sym = elab.intern_sym(&arm_p.name);
+                            let loc = elab.alloc_local(
+                                pty,
+                                crate::locals::LocalSlotFlags::IMMUTABLE,
+                                arm_p.local_id,
+                                OptSymId::some(sym),
+                            );
+                            let w = elab.body.pat_wild(arm_range);
+                            sub_pats.push(elab.body.pat_binding(loc, w, arm_range));
+                            sub_pa.push(pattern_automata::Pattern::Wild);
+                        }
+                    }
+                }
+                (
+                    elab.body.pat_tuple(&sub_pats, arm_range),
+                    pattern_automata::Pattern::Tuple(sub_pa),
+                )
+            };
+            let arm_val_expr = file.body(arm_body).value;
+            let (body_e, body_ty) =
+                elaborate_expr(self, &mut elab, file, arm_val_expr, Some(ret_tr))?;
+            let (body_e, _) = crate::exprs::coerce_to_expected_wrapper(
+                &mut elab,
+                body_e,
+                body_ty,
+                Some(ret_tr),
+                arm_range,
+            );
+            elab.locals.pop_scope();
+            match_arms.push(body_ir::MatchArmRef {
+                pattern: arm_pat,
+                guard: body_ir::ExprId::NONE,
+                body: body_e,
+            });
+            pa_arms.push(pattern_automata::MatchArm {
+                arm_index: arm_idx,
+                pattern: pa_pat,
+                has_guard: false,
+                bindings: std::collections::BTreeSet::new(),
+            });
+        }
+
+        let match_plan = crate::patterns::compile_match_plan_opts(
+            self,
+            &mut elab,
+            scrut_ty,
+            pa_arms,
+            &[],
+            item.span,
+            false,
+        );
+        let root_expr = elab
+            .body
+            .emit_match(scrut_e, match_plan, &match_arms, ret_tr, range);
+        if let Some(first_diag) = elab.had_body_error {
+            elab.flush_warnings();
+            return Err(ElabError::Failed(first_diag));
+        }
+        let _ = elab.drive_comptime_continuations(self);
+        elab.validate_and_emit_freeze_boundary()?;
+        elab.flush_warnings();
+        let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
+
+        let body_ir = Arc::new(elab.body.finish(root_expr));
+        let handle = elab.pt.fcu.body_store.insert(body_ir);
+        Ok(handle.0)
+    }
+
     fn elaborate_test_template_instance_body(
         &self,
         pt: &mut PerThread<'_>,
