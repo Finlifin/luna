@@ -241,6 +241,7 @@ struct AffineChecker<'a, 'fcu> {
     cleanup_sites: Vec<CleanupSite>,
     drop_glue_roots: Vec<TermId>,
     loop_stack: Vec<LoopFrame>,
+    active_handler_continuations: Vec<LocalIdx>,
     first_error: Option<DiagId>,
 }
 
@@ -430,12 +431,81 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 guard,
                 otherwise,
             } => {
-                self.check_expr(state, value);
+                // When destructuring a local struct (`let Bag { keep, ... } = bag;` or
+                // `let Guarded { flag, ... } = guarded;`) where all bound fields are `Copy`:
+                // - If the struct implements `Drop`, copying only `Copy` fields leaves the parent
+                //   intact so its `Drop` runs at scope exit.
+                // - If the struct has NO custom `Drop` but has omitted droppable field(s), drop
+                //   the omitted field(s) immediately upon consuming the struct!
+                let mut immediate_drop_local: Option<(LocalIdx, TermId)> = None;
+                let mut kept_drop_parent_live = false;
+                if let ExprView::Local(src_local) = self.body.expr_view(value) {
+                    let src_idx = src_local.index();
+                    let pat_sub_count = match self.body.pat_view(pattern) {
+                        PatView::Tuple(fs) | PatView::Record { fields: fs, .. } => Some(fs.len()),
+                        PatView::AnonRecord(fs) => Some(fs.len()),
+                        _ => None,
+                    };
+                    if src_idx < self.local_needs_drop.len()
+                        && self.local_needs_drop[src_idx]
+                        && pat_sub_count.is_some()
+                        && pattern_all_bindings_copy(self, pattern)
+                    {
+                        let src_ty = self.body.locals[src_idx].ty.core;
+                        let (is_partial_rest, has_custom_drop) = match self.pt.fcu.pool.view(src_ty)
+                        {
+                            semantic_pool::TermData::Nominal { decl, .. } => {
+                                let total_fields =
+                                    self.pt.fcu.decls.nominals.get(decl.0).map_or(0, |h| {
+                                        self.pt.fcu.pool.extra_slice(h.fields).len() / 2
+                                    });
+                                let custom_drop =
+                                    self.pt.fcu.protocols.drop_trait.is_some_and(|dt| {
+                                        !self
+                                            .pt
+                                            .fcu
+                                            .impl_index
+                                            .lookup_bucket(dt, fcu::TypeHeadKey::nominal(decl))
+                                            .is_empty()
+                                    });
+                                (pat_sub_count.unwrap_or(0) < total_fields, custom_drop)
+                            }
+                            _ => (false, false),
+                        };
+                        if is_partial_rest {
+                            if has_custom_drop {
+                                self.check_local_readable(state, src_local, None, value);
+                                kept_drop_parent_live = true;
+                            } else {
+                                immediate_drop_local = Some((src_local, src_ty));
+                            }
+                        }
+                    }
+                }
+                if !kept_drop_parent_live {
+                    self.check_expr(state, value);
+                }
                 if state.diverged {
                     return None;
                 }
                 let mut otherwise_state = state.clone();
+                if matches!(self.body.pat_view(pattern), PatView::Wild) {
+                    let vty = self.body.ty(value).core;
+                    if !is_copy_with_proven_rigids(
+                        self.pt,
+                        vty,
+                        self.provider,
+                        &self.proven_copy_rigids,
+                        0,
+                    ) && self.provider.needs_drop_type(self.pt, vty)
+                    {
+                        self.record_drop_root(vty);
+                    }
+                }
                 self.bind_pattern(state, pattern, expr);
+                if let Some((drop_loc, drop_ty)) = immediate_drop_local {
+                    self.emit_cleanup_site(expr, CleanupAction::ScopeExitDrop, drop_loc, drop_ty);
+                }
                 if guard.is_some() {
                     self.check_expr(state, guard);
                 }
@@ -1063,7 +1133,28 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 None
             }
 
-            ExprView::EffectResume(inner) => self.check_expr(state, inner),
+            ExprView::EffectResume(inner) => {
+                let res = self.check_expr(state, inner);
+                if let Some(&k_local) = self.active_handler_continuations.last() {
+                    if let Some(track) = state.locals.get(k_local.index()) {
+                        if matches!(
+                            track.state,
+                            InitState::Moved { .. } | InitState::MaybeMoved { .. }
+                        ) {
+                            self.emit_error(
+                                expr,
+                                diag_code::USE_AFTER_MOVE,
+                                format!(
+                                    "cannot resume continuation %{}: continuation was already moved or resumed",
+                                    k_local.0
+                                ),
+                            );
+                        }
+                    }
+                    self.use_local_value(state, k_local, expr);
+                }
+                res
+            }
 
             ExprView::EffectComputation { body, .. } => {
                 let mut inner_state = state.clone();
@@ -1095,11 +1186,38 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     for arm in h.arms() {
                         let mut arm_state = base_state.clone();
                         arm_state.push_scope();
+                        let scope_before = arm_state.scopes.last().map_or(0, |f| f.locals.len());
                         self.bind_pattern(&mut arm_state, arm.pattern, expr);
+                        let k_local_opt = if h.abi == body_ir::EffectAbi::Capturing {
+                            arm_state.scopes.last().and_then(|f| {
+                                f.locals[scope_before..].iter().rev().copied().find(|l| {
+                                    let ty = self
+                                        .body
+                                        .locals
+                                        .get(l.index())
+                                        .map_or(TermId::VOID, |m| m.ty.core);
+                                    ty == TermId::CONTINUATION
+                                        || matches!(
+                                            self.pt.fcu.pool.view(ty),
+                                            semantic_pool::TermData::Primitive(
+                                                semantic_pool::Primitive::Continuation
+                                            )
+                                        )
+                                })
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(kl) = k_local_opt {
+                            self.active_handler_continuations.push(kl);
+                        }
                         if arm.guard.is_some() {
                             self.check_expr(&mut arm_state, arm.guard);
                         }
                         self.check_expr(&mut arm_state, arm.body);
+                        if k_local_opt.is_some() {
+                            self.active_handler_continuations.pop();
+                        }
                         self.exit_top_scope(&mut arm_state, arm.body);
                     }
                 }
@@ -1971,6 +2089,7 @@ pub fn verify_affine_and_cleanup(
         cleanup_sites: Vec::new(),
         drop_glue_roots: Vec::new(),
         loop_stack: Vec::new(),
+        active_handler_continuations: Vec::new(),
         first_error: None,
     };
 
@@ -2056,6 +2175,41 @@ pub fn verify_affine_and_cleanup(
     }
 
     out
+}
+
+fn pattern_all_bindings_copy(checker: &AffineChecker<'_, '_>, pat: PatId) -> bool {
+    if pat.is_none() || pat.index() >= checker.body.patterns.len() {
+        return true;
+    }
+    match checker.body.pat_view(pat) {
+        PatView::Binding { local, inner } => {
+            let is_cp = checker
+                .local_is_copy
+                .get(local.index())
+                .copied()
+                .unwrap_or(false);
+            is_cp && (inner.is_none() || pattern_all_bindings_copy(checker, inner))
+        }
+        PatView::Observe { inner, .. }
+        | PatView::OptionalPresent(inner)
+        | PatView::ErrorResult { inner, .. }
+        | PatView::Remap { pattern: inner, .. }
+        | PatView::Guard { pattern: inner, .. } => pattern_all_bindings_copy(checker, inner),
+        PatView::Tuple(fs)
+        | PatView::TypeTuple(fs)
+        | PatView::Record { fields: fs, .. }
+        | PatView::Variant { fields: fs, .. }
+        | PatView::NominalType { fields: fs, .. }
+        | PatView::NormalForm { arguments: fs, .. }
+        | PatView::Or(fs) => fs.iter().all(|f| pattern_all_bindings_copy(checker, f)),
+        PatView::AnonRecord(fs) => fs
+            .iter()
+            .all(|(_, f)| pattern_all_bindings_copy(checker, f)),
+        PatView::Then { first, next, .. } => {
+            pattern_all_bindings_copy(checker, first) && pattern_all_bindings_copy(checker, next)
+        }
+        _ => true,
+    }
 }
 
 fn pattern_consumes_scrutinee(body: BodyIrRef<'_>, pat: PatId) -> bool {
@@ -2180,6 +2334,14 @@ fn is_copy_with_proven_rigids(
     depth: u32,
 ) -> bool {
     if depth > 12 {
+        return false;
+    }
+    if ty == TermId::CONTINUATION
+        || matches!(
+            pt.fcu.pool.view(ty),
+            semantic_pool::TermData::Primitive(semantic_pool::Primitive::Continuation)
+        )
+    {
         return false;
     }
     if proven.contains(&ty) || provider.is_copy_type(pt, ty) {

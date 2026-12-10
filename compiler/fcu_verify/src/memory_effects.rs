@@ -96,11 +96,24 @@ enum AliveState {
     Dead { kill_expr: ExprId },
 }
 
+/// Sentinel `FootprintEntry::field_or_target` indicating an interior sub-view projection
+/// (such as `kill(self.buffer())` on container reallocation) that invalidates views derived
+/// via `&self...` reachability without invalidating the container handle pointer `*self` itself.
+pub(crate) const INTERIOR_SUBVIEW_FIELD: u32 = FootprintEntry::WHOLE_SLOT - 1;
+
+/// Sentinel `ReachabilityEdge::field_index` indicating `&param.*` (dereferenced value provenance),
+/// e.g. `Slice.as_ptr(*self) -> &self.* *T`: when the caller passes `local.ref`, the returned view
+/// reaches the provenance carried BY `local`'s value (`state.local_deps[local]`), not the stack
+/// slot of `local` itself.
+pub(crate) const DEREF_VALUE_PROVENANCE_FIELD: u32 = ReachabilityEdge::WHOLE_SLOT - 1;
+
 #[derive(Clone, Debug)]
 struct ResourceNode {
     origin: ResourceOrigin,
     alive: AliveState,
     generation: u32,
+    interior_generation: u32,
+    reallocated: bool,
     layout_epoch: u32,
     is_enum: bool,
     contains: SmallVec<[ResourceNodeId; 4]>,
@@ -111,6 +124,7 @@ struct ResourceNode {
 struct ViewDep {
     node: ResourceNodeId,
     generation: u32,
+    interior_generation: Option<u32>,
     layout_epoch: u32,
     field: u32,
     strength: DepStrength,
@@ -157,6 +171,8 @@ impl TwoGraphState {
                 origin,
                 alive: AliveState::Alive,
                 generation: 0,
+                interior_generation: 0,
+                reallocated: false,
                 layout_epoch: 0,
                 is_enum,
                 contains: SmallVec::new(),
@@ -241,6 +257,7 @@ impl TwoGraphState {
                         ViewDep {
                             node: pnode,
                             generation: 0,
+                            interior_generation: None,
                             layout_epoch: 0,
                             field: FootprintEntry::WHOLE_SLOT,
                             strength: DepStrength::Alive,
@@ -255,6 +272,7 @@ impl TwoGraphState {
                     ViewDep {
                         node: enode,
                         generation: 0,
+                        interior_generation: None,
                         layout_epoch: 0,
                         field: FootprintEntry::WHOLE_SLOT,
                         strength: DepStrength::Alive,
@@ -282,6 +300,8 @@ impl TwoGraphState {
             origin: ResourceOrigin::HeapAlloc(expr),
             alive: AliveState::Alive,
             generation: 0,
+            interior_generation: 0,
+            reallocated: false,
             layout_epoch: 0,
             is_enum: false,
             contains: SmallVec::new(),
@@ -298,12 +318,51 @@ impl TwoGraphState {
             origin: ResourceOrigin::GlobalStatic(decl),
             alive: AliveState::Alive,
             generation: 0,
+            interior_generation: 0,
+            reallocated: false,
             layout_epoch: 0,
             is_enum: false,
             contains: SmallVec::new(),
         });
         self.static_nodes.insert(decl, id);
         id
+    }
+
+    fn bump_generation(&mut self, id: ResourceNodeId) {
+        let mut worklist = SmallVec::<[ResourceNodeId; 8]>::new();
+        worklist.push(id);
+        let mut visited = FxHashSet::default();
+        while let Some(cur) = worklist.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(node) = self.nodes.get_mut(cur.0 as usize) {
+                node.generation = node.generation.wrapping_add(1);
+                node.interior_generation = node.interior_generation.wrapping_add(1);
+                node.reallocated = true;
+                for &child in &node.contains {
+                    worklist.push(child);
+                }
+            }
+        }
+    }
+
+    fn bump_interior_generation(&mut self, id: ResourceNodeId) {
+        let mut worklist = SmallVec::<[ResourceNodeId; 8]>::new();
+        worklist.push(id);
+        let mut visited = FxHashSet::default();
+        while let Some(cur) = worklist.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            if let Some(node) = self.nodes.get_mut(cur.0 as usize) {
+                node.interior_generation = node.interior_generation.wrapping_add(1);
+                node.reallocated = true;
+                for &child in &node.contains {
+                    worklist.push(child);
+                }
+            }
+        }
     }
 
     fn kill_node(&mut self, id: ResourceNodeId, kill_expr: ExprId) {
@@ -317,6 +376,7 @@ impl TwoGraphState {
             if let Some(node) = self.nodes.get_mut(cur.0 as usize) {
                 node.alive = AliveState::Dead { kill_expr };
                 node.generation = node.generation.wrapping_add(1);
+                node.interior_generation = node.interior_generation.wrapping_add(1);
                 for &child in &node.contains {
                     worklist.push(child);
                 }
@@ -371,6 +431,9 @@ impl TwoGraphState {
                 self.nodes[i].alive = other.nodes[i].alive;
             }
             self.nodes[i].generation = self.nodes[i].generation.max(other.nodes[i].generation);
+            self.nodes[i].interior_generation = self.nodes[i]
+                .interior_generation
+                .max(other.nodes[i].interior_generation);
             self.nodes[i].layout_epoch =
                 self.nodes[i].layout_epoch.max(other.nodes[i].layout_epoch);
         }
@@ -486,6 +549,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     }
 
     fn record_access_for_dep(&mut self, state: &TwoGraphState, dep: ViewDep, kind: FootprintKind) {
+        self.record_access_for_dep_with_field(state, dep, kind, dep.field);
+    }
+
+    fn record_access_for_dep_with_field(
+        &mut self,
+        state: &TwoGraphState,
+        dep: ViewDep,
+        kind: FootprintKind,
+        field_or_target: u32,
+    ) {
         let Some(node) = state.nodes.get(dep.node.0 as usize) else {
             return;
         };
@@ -495,7 +568,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     kind,
                     root_kind: FootprintRootKind::Param,
                     slot: idx,
-                    field_or_target: dep.field,
+                    field_or_target,
                 });
             }
             ResourceOrigin::EnvParam(idx) => {
@@ -503,7 +576,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     kind,
                     root_kind: FootprintRootKind::EnvParam,
                     slot: idx,
-                    field_or_target: dep.field,
+                    field_or_target,
                 });
             }
             ResourceOrigin::GlobalStatic(decl) => {
@@ -511,7 +584,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     kind,
                     root_kind: FootprintRootKind::GlobalStatic,
                     slot: decl.0,
-                    field_or_target: dep.field,
+                    field_or_target,
                 });
             }
             ResourceOrigin::RootRegion(root) => {
@@ -519,7 +592,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     kind,
                     root_kind: FootprintRootKind::RootRegion,
                     slot: root as u32,
-                    field_or_target: dep.field,
+                    field_or_target,
                 });
             }
             ResourceOrigin::Local(_) | ResourceOrigin::HeapAlloc(_) | ResourceOrigin::Constant => {
@@ -553,6 +626,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 ),
             );
             return;
+        }
+        if let Some(ig) = dep.interior_generation {
+            if ig != node.interior_generation {
+                self.emit_error(
+                    use_expr,
+                    diag_code::USE_AFTER_KILL,
+                    format!(
+                        "stale-generation memory view (origin e{}, gen {} != current gen {})",
+                        dep.origin_expr.0, ig, node.interior_generation
+                    ),
+                );
+                return;
+            }
         }
         if dep.strength == DepStrength::LayoutStable && dep.layout_epoch != node.layout_epoch {
             self.emit_error(
@@ -677,6 +763,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     ViewDep {
                         node: state.constant_node,
                         generation: 0,
+                        interior_generation: None,
                         layout_epoch: 0,
                         field: FootprintEntry::WHOLE_SLOT,
                         strength: DepStrength::Alive,
@@ -717,6 +804,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     ViewDep {
                         node: nid,
                         generation: state.nodes[nid.0 as usize].generation,
+                        interior_generation: None,
                         layout_epoch: state.nodes[nid.0 as usize].layout_epoch,
                         field: FootprintEntry::WHOLE_SLOT,
                         strength: DepStrength::Alive,
@@ -727,11 +815,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
 
             // ── Locals ──────────────────────────────────────────────────────
-            ExprView::Local(local) => state
-                .local_deps
-                .get(local.index())
-                .cloned()
-                .unwrap_or_default(),
+            ExprView::Local(local) => {
+                let mut deps = state
+                    .local_deps
+                    .get(local.index())
+                    .cloned()
+                    .unwrap_or_default();
+                let is_ptr_or_view = self.body.locals.get(local.index()).is_some_and(|m| {
+                    type_is_pointer(self.pt.fcu, m.ty.core) || m.ty.core == TermId::STR
+                });
+                if !is_ptr_or_view {
+                    deps.retain(|d| d.strength != DepStrength::LayoutStable);
+                }
+                deps
+            }
 
             // ── Control flow & blocks ───────────────────────────────────────
             ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
@@ -956,8 +1053,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 // Distinguish taking address of a local slot (`Local(l)` / `Field(Local(l), f)`)
                 // vs taking address of a variant payload bound via `LayoutStable`.
                 if let Some((local, field_opt)) = self.resolve_root_local(target) {
-                    // Check if `local` itself is a `LayoutStable` enum payload binding!
-                    if let Some(existing) = state.local_deps.get(local.index()) {
+                    // Check if `local` itself carries a `LayoutStable` enum payload binding or
+                    // an already-invalidated borrowed view (e.g. `old_slice.len()` auto-refing
+                    // an invalidated `Slice` after `Vec.push` -> `E7302`).
+                    if let Some(existing) = state.local_deps.get(local.index()).cloned() {
+                        let own_node = state.local_nodes[local.index()];
+                        for &d in &existing {
+                            if d.node != own_node {
+                                if let Some(n) = state.nodes.get(d.node.0 as usize) {
+                                    if n.reallocated && d.generation != n.generation {
+                                        self.check_dep_valid(state, d, expr);
+                                    }
+                                }
+                            }
+                        }
                         let layout_deps: DepSet = existing
                             .iter()
                             .copied()
@@ -975,6 +1084,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         ViewDep {
                             node: nid,
                             generation: node.generation,
+                            interior_generation: None,
                             layout_epoch: node.layout_epoch,
                             field: field_opt.unwrap_or(FootprintEntry::WHOLE_SLOT),
                             strength: DepStrength::Alive,
@@ -995,6 +1105,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     ViewDep {
                         node: state.constant_node,
                         generation: 0,
+                        interior_generation: None,
                         layout_epoch: 0,
                         field: FootprintEntry::WHOLE_SLOT,
                         strength: DepStrength::Alive,
@@ -1023,6 +1134,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     ViewDep {
                         node: nid,
                         generation: node.generation,
+                        interior_generation: None,
                         layout_epoch: node.layout_epoch,
                         field: FootprintEntry::WHOLE_SLOT,
                         strength: DepStrength::Alive,
@@ -1059,7 +1171,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         .get(dep.node.0 as usize)
                         .map(|n| (n.is_enum, !matches!(n.origin, ResourceOrigin::Local(_))));
                     if let Some((is_enum, target_is_external)) = node_info {
-                        if is_enum {
+                        if is_enum
+                            && dep.strength != DepStrength::LayoutStable
+                            && dep.field == FootprintEntry::WHOLE_SLOT
+                        {
                             state.invalidate_layout(dep.node);
                         }
                         if target_is_external {
@@ -1247,6 +1362,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         ViewDep {
                             node: heap_id,
                             generation: 0,
+                            interior_generation: None,
                             layout_epoch: 0,
                             field: FootprintEntry::WHOLE_SLOT,
                             strength: DepStrength::Alive,
@@ -1486,7 +1602,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         .nodes
                         .get(dep.node.0 as usize)
                         .is_some_and(|n| n.is_enum);
-                    if is_enum {
+                    if is_enum
+                        && dep.strength != DepStrength::LayoutStable
+                        && dep.field == FootprintEntry::WHOLE_SLOT
+                    {
                         state.invalidate_layout(dep.node);
                     }
                 }
@@ -1651,25 +1770,89 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             target_id: callee_decl.0,
         });
 
+        // Check that no argument passes a previously killed / layout-invalidated view
+        // (e.g., `old_view.len()` after `text.ref.push_str(...)` or `old_slice.len()` after `Vec.push`).
+        // When an argument passes `local.ref` to a non-writeonly parameter (e.g. `Slice.len(*self)`),
+        // also validate any view provenance carried inside `local` (`state.local_deps[local]`)!
+        for (slot_idx, deps) in arg_deps.iter().enumerate() {
+            let is_writeonly = contract
+                .param_contracts
+                .get(slot_idx)
+                .is_some_and(|pc| pc.ptr_attrs.contains(PointerParamAttrs::WRITEONLY));
+            for &adep in deps {
+                self.check_dep_valid(state, adep, call_expr);
+                if !is_writeonly {
+                    if let Some(node) = state.nodes.get(adep.node.0 as usize) {
+                        if let ResourceOrigin::Local(loc) = node.origin {
+                            if let Some(carried) = state.local_deps.get(loc.index()).cloned() {
+                                for cdep in carried {
+                                    self.check_dep_valid(state, cdep, call_expr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Enforce callee `requires separated(a, b)` disjointness obligations at the call site (`E7307`).
+        for pair in &contract.separated_pairs {
+            if let (Some(la), Some(rb)) = (
+                arg_deps.get(pair.param_a as usize),
+                arg_deps.get(pair.param_b as usize),
+            ) {
+                self.verify_separated(state, la, rb, call_expr);
+            }
+        }
+
         // Relocate callee footprints from `Param(k)` to caller's actual argument `ViewDep`s!
+        // Apply all validity checks and access recordings FIRST, and defer generation/layout
+        // invalidations (`Kill` / enum `Write`) until after the loop so a single call with both
+        // `Kill(Param(0))` and `Read(Param(0))`/`Write(Param(0))` does not self-invalidate!
         let mut relocated_any_param_only = false;
+        let mut written_param_slots: SmallVec<[u32; 4]> = SmallVec::new();
+        let mut nodes_to_bump_gen: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
+        let mut nodes_to_bump_interior_gen: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
+        let mut nodes_to_inval_layout: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
         for fp in &contract.footprint {
             match fp.root_kind {
                 FootprintRootKind::Param => {
                     relocated_any_param_only = true;
+                    if matches!(fp.kind, FootprintKind::Write | FootprintKind::Kill)
+                        && !written_param_slots.contains(&fp.slot)
+                    {
+                        written_param_slots.push(fp.slot);
+                    }
                     if let Some(actuals) = arg_deps.get(fp.slot as usize) {
                         for &adep in actuals {
                             self.check_dep_valid(state, adep, call_expr);
-                            self.record_access_for_dep(state, adep, fp.kind);
+                            let eff_field = if fp.kind == FootprintKind::Kill
+                                && fp.field_or_target == INTERIOR_SUBVIEW_FIELD
+                            {
+                                INTERIOR_SUBVIEW_FIELD
+                            } else {
+                                adep.field
+                            };
+                            self.record_access_for_dep_with_field(state, adep, fp.kind, eff_field);
                             if fp.kind == FootprintKind::Kill {
-                                state.kill_node(adep.node, call_expr);
+                                if fp.field_or_target == INTERIOR_SUBVIEW_FIELD {
+                                    if !nodes_to_bump_interior_gen.contains(&adep.node) {
+                                        nodes_to_bump_interior_gen.push(adep.node);
+                                    }
+                                } else if !nodes_to_bump_gen.contains(&adep.node) {
+                                    nodes_to_bump_gen.push(adep.node);
+                                }
                             } else if fp.kind == FootprintKind::Write {
                                 let is_enum = state
                                     .nodes
                                     .get(adep.node.0 as usize)
                                     .is_some_and(|n| n.is_enum);
-                                if is_enum {
-                                    state.invalidate_layout(adep.node);
+                                if is_enum
+                                    && adep.strength != DepStrength::LayoutStable
+                                    && adep.field == FootprintEntry::WHOLE_SLOT
+                                    && !nodes_to_inval_layout.contains(&adep.node)
+                                {
+                                    nodes_to_inval_layout.push(adep.node);
                                 }
                             }
                         }
@@ -1680,6 +1863,59 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 | FootprintRootKind::EnvParam
                 | FootprintRootKind::ReturnSlot => {
                     self.record_footprint(*fp);
+                }
+            }
+        }
+        for nid in nodes_to_bump_gen {
+            state.bump_generation(nid);
+        }
+        for nid in nodes_to_bump_interior_gen {
+            state.bump_interior_generation(nid);
+        }
+        for nid in nodes_to_inval_layout {
+            state.invalidate_layout(nid);
+        }
+
+        // Container write provenance propagation (`values.ref.push(local.ref)` -> `E7306` on return):
+        // when a mutating call writes to a local container argument (`dst_slot`) whose type can
+        // structurally store a pointer or view (e.g. `Vec<*i32>`, `Box<*i32>`, struct with `*T`),
+        // any non-mutated pointer/view argument's provenance flows into that container local.
+        for &dst_slot in &written_param_slots {
+            if dst_slot != 0 {
+                continue;
+            }
+            let mut local_targets: SmallVec<[LocalIdx; 4]> = SmallVec::new();
+            if let Some(dst_deps) = arg_deps.get(dst_slot as usize) {
+                for &adep in dst_deps {
+                    if let Some(node) = state.nodes.get(adep.node.0 as usize) {
+                        if let ResourceOrigin::Local(loc) = node.origin {
+                            let loc_ty = self
+                                .body
+                                .locals
+                                .get(loc.index())
+                                .map_or(TermId::VOID, |m| m.ty.core);
+                            if type_can_hold_pointer_or_view(self.pt.fcu, loc_ty, 0) {
+                                local_targets.push(loc);
+                            }
+                        }
+                    }
+                }
+            }
+            if !local_targets.is_empty() {
+                for (other_idx, other_deps) in arg_deps.iter().enumerate() {
+                    if other_idx as u32 == dst_slot
+                        || other_deps.is_empty()
+                        || written_param_slots.contains(&(other_idx as u32))
+                    {
+                        continue;
+                    }
+                    for &loc in &local_targets {
+                        if let Some(slot_deps) = state.local_deps.get_mut(loc.index()) {
+                            for &od in other_deps {
+                                insert_dep(slot_deps, od);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1712,8 +1948,35 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 ReachSourceKind::Param => {
                     if let Some(actuals) = arg_deps.get(edge.param_slot as usize) {
                         for &adep in actuals {
+                            if edge.field_index == DEREF_VALUE_PROVENANCE_FIELD {
+                                if let Some(node) = state.nodes.get(adep.node.0 as usize) {
+                                    if let ResourceOrigin::Local(loc) = node.origin {
+                                        if let Some(carried) = state.local_deps.get(loc.index()) {
+                                            for &cdep in carried {
+                                                let mut propagated = cdep;
+                                                if let Some(cnode) =
+                                                    state.nodes.get(cdep.node.0 as usize)
+                                                {
+                                                    propagated.interior_generation =
+                                                        Some(cnode.interior_generation);
+                                                }
+                                                if edge.strength == DepStrength::LayoutStable {
+                                                    propagated.strength = DepStrength::LayoutStable;
+                                                }
+                                                insert_dep(&mut ret_deps, propagated);
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
                             let mut propagated = adep;
-                            if edge.field_index != ReachabilityEdge::WHOLE_SLOT {
+                            if let Some(node) = state.nodes.get(adep.node.0 as usize) {
+                                propagated.interior_generation = Some(node.interior_generation);
+                            }
+                            if edge.field_index != ReachabilityEdge::WHOLE_SLOT
+                                && edge.field_index != DEREF_VALUE_PROVENANCE_FIELD
+                            {
                                 propagated.field = edge.field_index;
                             }
                             if edge.strength == DepStrength::LayoutStable {
@@ -1729,6 +1992,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         ViewDep {
                             node: state.constant_node,
                             generation: 0,
+                            interior_generation: None,
                             layout_epoch: 0,
                             field: FootprintEntry::WHOLE_SLOT,
                             strength: DepStrength::Alive,
@@ -1744,6 +2008,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         ViewDep {
                             node: nid,
                             generation: node.generation,
+                            interior_generation: Some(node.interior_generation),
                             layout_epoch: node.layout_epoch,
                             field: edge.field_index,
                             strength: edge.strength,
@@ -1758,6 +2023,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         ViewDep {
                             node: hid,
                             generation: 0,
+                            interior_generation: None,
                             layout_epoch: 0,
                             field: edge.field_index,
                             strength: edge.strength,
@@ -1868,6 +2134,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     ViewDep {
                                         node: nid,
                                         generation: node.generation,
+                                        interior_generation: None,
                                         layout_epoch: node.layout_epoch,
                                         field: FootprintEntry::WHOLE_SLOT,
                                         strength: DepStrength::LayoutStable,
@@ -1896,9 +2163,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             PatView::Binding { local, inner } => {
                 state.declare_local(local);
                 let mut deps: DepSet = scrutinee_deps.iter().copied().collect();
-                // A by-value `Binding` inherits `LayoutStable` only when destructuring through a
-                // pointer scrutinee; moving/copying a payload out of a value enum owns its slot.
-                if inside_variant && scrutinee_is_ptr {
+                // Any pattern binding inside an enum variant carries a `LayoutStable` dependency
+                // on the enclosing enum node so taking its address (`n.ref`) and overwriting the
+                // enclosing enum triggers `E7303 LayoutInvalidated`!
+                let _ = scrutinee_is_ptr;
+                if inside_variant {
                     if let Some(nid) = scrutinee_node {
                         if let Some(node) = state.nodes.get(nid.0 as usize) {
                             if node.is_enum {
@@ -1907,6 +2176,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     ViewDep {
                                         node: nid,
                                         generation: node.generation,
+                                        interior_generation: None,
                                         layout_epoch: node.layout_epoch,
                                         field: FootprintEntry::WHOLE_SLOT,
                                         strength: DepStrength::LayoutStable,
@@ -2081,6 +2351,32 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 }
             }
+            ExprView::CallSimple { callee, arguments } => {
+                if let Some(callee_decl) = extract_direct_callee_decl(self.body, callee) {
+                    if self
+                        .pt
+                        .fcu
+                        .decls
+                        .meta(callee_decl)
+                        .is_some_and(|m| self.pt.fcu.pool.sym_str(m.name) == "separated")
+                    {
+                        let args: SmallVec<[ExprId; 2]> = arguments.iter().collect();
+                        if args.len() == 2 {
+                            if let (Some(a), Some(b)) = (
+                                self.resolve_param_slot(state, args[0]),
+                                self.resolve_param_slot(state, args[1]),
+                            ) {
+                                if let Some(pair) = SeparatedPair::canonical(a as u16, b as u16) {
+                                    self.assumed_separated.insert(pair);
+                                    if !self.output.separated_pairs.contains(&pair) {
+                                        self.output.separated_pairs.push(pair);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2139,10 +2435,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     if let Some(meta) = self.pt.fcu.decls.meta(callee_decl) {
                         let name = self.pt.fcu.pool.sym_str(meta.name);
                         let mut views = Vec::new();
+                        let mut all_subview = true;
                         for a in arguments.iter() {
+                            if matches!(self.body.expr_view(a.value), ExprView::Local(_)) {
+                                all_subview = false;
+                            }
                             self.collect_spec_view_roots(state, a.value, &mut views);
                         }
-                        self.push_named_outcome_effect(name, &views, out);
+                        self.push_named_outcome_effect(name, &views, all_subview, out);
                     }
                 }
             }
@@ -2151,10 +2451,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     if let Some(meta) = self.pt.fcu.decls.meta(callee_decl) {
                         let name = self.pt.fcu.pool.sym_str(meta.name);
                         let mut views = Vec::new();
+                        let mut all_subview = true;
                         for a in arguments.iter() {
+                            if matches!(self.body.expr_view(a), ExprView::Local(_)) {
+                                all_subview = false;
+                            }
                             self.collect_spec_view_roots(state, a, &mut views);
                         }
-                        self.push_named_outcome_effect(name, &views, out);
+                        self.push_named_outcome_effect(name, &views, all_subview, out);
                     }
                 }
             }
@@ -2180,6 +2484,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     };
                     let mut views = Vec::new();
                     self.collect_spec_view_roots(state, view, &mut views);
+                    let is_subview = !matches!(self.body.expr_view(view), ExprView::Local(_));
                     let target_slot = if target.is_some() {
                         self.resolve_param_slot(state, target)
                             .unwrap_or(FootprintEntry::WHOLE_SLOT)
@@ -2193,6 +2498,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             slot,
                             field_or_target: if fk == FootprintKind::Connect {
                                 target_slot
+                            } else if fk == FootprintKind::Kill
+                                && rk == FootprintRootKind::Param
+                                && is_subview
+                            {
+                                INTERIOR_SUBVIEW_FIELD
                             } else {
                                 FootprintEntry::WHOLE_SLOT
                             },
@@ -2208,6 +2518,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         &self,
         name: &str,
         views: &[(FootprintRootKind, u32)],
+        kill_is_subview: bool,
         out: &mut Vec<FootprintEntry>,
     ) {
         match name {
@@ -2261,7 +2572,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         kind: FootprintKind::Kill,
                         root_kind: rk,
                         slot,
-                        field_or_target: FootprintEntry::WHOLE_SLOT,
+                        field_or_target: if rk == FootprintRootKind::Param && kill_is_subview {
+                            INTERIOR_SUBVIEW_FIELD
+                        } else {
+                            FootprintEntry::WHOLE_SLOT
+                        },
                     });
                 }
             }
@@ -2331,28 +2646,42 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     /// Enforce `ContractBoundary` (`Private | Public | CaseDef | TraitMethod`), `pure fn`
     /// promises, explicit `outcomes` upper bounds, and `&r T` return reachability declarations.
     fn enforce_contract_boundaries(&mut self, state: &TwoGraphState, declared_pure: bool) {
-        // 1. `pure fn` contract enforcement: strictly forbids `system()` and global writes (P4+).
+        // 1. `pure fn` contract enforcement (P4 runtime purity): strictly forbids `system()`,
+        //    ANY external pointer read/write/kill (even on `Param` pointers and even inside `unsafe`),
+        //    impure calls, impure `Drop`, and dropping unconstrained generic `T`.
         if declared_pure {
             let has_system = self
                 .output
                 .footprint
                 .iter()
                 .any(|e| e.kind == FootprintKind::System);
-            let has_global_write = self.output.footprint.iter().any(|e| {
-                matches!(e.kind, FootprintKind::Write | FootprintKind::Kill)
-                    && matches!(
-                        e.root_kind,
-                        FootprintRootKind::GlobalStatic | FootprintRootKind::RootRegion
-                    )
+            let has_external_access = self.output.footprint.iter().any(|e| {
+                if e.kind == FootprintKind::Read
+                    && e.root_kind == FootprintRootKind::RootRegion
+                    && e.slot == MemoryRootKind::Constant as u32
+                {
+                    return false;
+                }
+                matches!(
+                    e.kind,
+                    FootprintKind::Read | FootprintKind::Write | FootprintKind::Kill
+                ) && matches!(
+                    e.root_kind,
+                    FootprintRootKind::Param
+                        | FootprintRootKind::GlobalStatic
+                        | FootprintRootKind::RootRegion
+                )
             });
             if has_system
-                || has_global_write
-                || (self.output.purity_tier as u8) < (PurityTier::P2 as u8)
+                || has_external_access
+                || (self.output.purity_tier as u8) < (PurityTier::P4 as u8)
             {
                 let msg = if has_system {
-                    "`pure fn` cannot perform `system()` I/O or external side effects"
+                    "`pure fn` cannot perform `system()` I/O or external side effects (P4)"
+                } else if has_external_access {
+                    "`pure fn` cannot read or write external pointers or global state (P4)"
                 } else {
-                    "`pure fn` cannot mutate global/external state"
+                    "`pure fn` violates P4 purity contract (impure call or impure/unknown `Drop`)"
                 };
                 self.emit_error(self.body.root, diag_code::PURE_VIOLATION, msg);
             }
@@ -2405,6 +2734,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     );
                 }
             }
+            // For public/interface boundaries, publish declared `Kill` and `System` outcomes into
+            // the exported summary footprint so downstream callers observe reallocation kills!
+            if self.boundary != ContractBoundary::Private {
+                for a in allowed {
+                    if matches!(a.kind, FootprintKind::Kill | FootprintKind::System) {
+                        self.record_footprint(a);
+                    }
+                }
+            }
         }
 
         // 3. Public / CaseDef / TraitMethod `&r T` return reachability check (`reachability.md`).
@@ -2422,6 +2760,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     {
                         declared_any_external = true;
                     }
+                }
+            }
+            for &slot in &declared_param_targets {
+                let edge = ReachabilityEdge {
+                    source_kind: ReachSourceKind::Param,
+                    param_slot: slot,
+                    field_index: ReachabilityEdge::WHOLE_SLOT,
+                    strength: DepStrength::Alive,
+                };
+                if !self.output.reachability.contains(&edge) {
+                    self.output.reachability.push(edge);
                 }
             }
             if !declared_any_external {
@@ -2557,6 +2906,41 @@ pub fn verify_memory_effects(
         verifier.record_footprint(fp);
     }
 
+    // 2b. Propagate inherited trait/interface `system()` outcome guarantees from `DeclSig`
+    //     (e.g. open trait `outcomes Self.as(OpenEff).op_effect()` overridden to `system()`).
+    let sig_guarantees = verifier
+        .provider
+        .resolve_decl_sig(verifier.pt, body.header.decl)
+        .filter(|sig| !sig.result_guarantees.is_empty())
+        .map(|sig| {
+            verifier
+                .pt
+                .fcu
+                .pool
+                .extra_slice(sig.result_guarantees)
+                .to_vec()
+        });
+    if let Some(words) = &sig_guarantees {
+        let mut wi = 0usize;
+        while wi < words.len() {
+            match words[wi] {
+                1 => wi += 3,
+                2 => {
+                    verifier.record_footprint(FootprintEntry {
+                        kind: FootprintKind::System,
+                        root_kind: FootprintRootKind::RootRegion,
+                        slot: MemoryRootKind::External as u32,
+                        field_or_target: FootprintEntry::WHOLE_SLOT,
+                    });
+                    wi += 1;
+                }
+                3 | 4 | 6 | 7 => wi += 2,
+                5 => wi += 1,
+                _ => wi += 1,
+            }
+        }
+    }
+
     // 3. Forward flow-sensitive two-graph evaluation over `body.root`.
     if body.root.is_some() {
         let tail_deps = verifier.eval_expr(&mut state, body.root);
@@ -2568,6 +2952,73 @@ pub fn verify_memory_effects(
     // 4. Enforce `ContractBoundary`, `pure fn`, explicit `outcomes`, and `&r T` reachability.
     let is_pure_declared = declared_pure || body.header.flags.contains(BodyFlags::PURE);
     verifier.enforce_contract_boundaries(&state, is_pure_declared);
+
+    // 4b. Publish declared interface guarantees (`separated`, `kill(param)`, `kill(param.buffer())`,
+    //     `&param...` return reachability) into the exported summary so both in-memory callers and
+    //     `.flimg`-mounted downstream packages observe the exact interface contract.
+    if verifier.boundary != ContractBoundary::Private {
+        if let Some(words) = &sig_guarantees {
+            let mut wi = 0usize;
+            while wi < words.len() {
+                match words[wi] {
+                    1 if wi + 2 < words.len() => {
+                        if let Some(pair) =
+                            SeparatedPair::canonical(words[wi + 1] as u16, words[wi + 2] as u16)
+                        {
+                            if !verifier.output.separated_pairs.contains(&pair) {
+                                verifier.output.separated_pairs.push(pair);
+                            }
+                        }
+                        wi += 3;
+                    }
+                    2 | 5 => wi += 1,
+                    3 if wi + 1 < words.len() => {
+                        verifier.record_footprint(FootprintEntry {
+                            kind: FootprintKind::Kill,
+                            root_kind: FootprintRootKind::Param,
+                            slot: words[wi + 1],
+                            field_or_target: FootprintEntry::WHOLE_SLOT,
+                        });
+                        wi += 2;
+                    }
+                    4 if wi + 1 < words.len() => {
+                        let edge = ReachabilityEdge {
+                            source_kind: ReachSourceKind::Param,
+                            param_slot: words[wi + 1],
+                            field_index: ReachabilityEdge::WHOLE_SLOT,
+                            strength: DepStrength::Alive,
+                        };
+                        if !verifier.output.reachability.contains(&edge) {
+                            verifier.output.reachability.push(edge);
+                        }
+                        wi += 2;
+                    }
+                    6 if wi + 1 < words.len() => {
+                        verifier.record_footprint(FootprintEntry {
+                            kind: FootprintKind::Kill,
+                            root_kind: FootprintRootKind::Param,
+                            slot: words[wi + 1],
+                            field_or_target: INTERIOR_SUBVIEW_FIELD,
+                        });
+                        wi += 2;
+                    }
+                    7 if wi + 1 < words.len() => {
+                        let edge = ReachabilityEdge {
+                            source_kind: ReachSourceKind::Param,
+                            param_slot: words[wi + 1],
+                            field_index: DEREF_VALUE_PROVENANCE_FIELD,
+                            strength: DepStrength::Alive,
+                        };
+                        if !verifier.output.reachability.contains(&edge) {
+                            verifier.output.reachability.push(edge);
+                        }
+                        wi += 2;
+                    }
+                    _ => wi += 1,
+                }
+            }
+        }
+    }
 
     // 5. Certify `param_contracts` (`noalias`, `readonly`, `writeonly`, `nocapture`).
     verifier.finalize_param_contracts(&affine.param_contracts);
@@ -2622,9 +3073,9 @@ fn type_may_carry_view_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool {
         TermData::Optional(inner) | TermData::Lift(inner) => {
             type_may_carry_view_inner(fcu, inner, depth + 1)
         }
-        TermData::ErrorResult { result, .. } | TermData::Computation { result, .. } => {
-            type_may_carry_view_inner(fcu, result, depth + 1)
-        }
+        TermData::ErrorResult { result, .. }
+        | TermData::DeferredErrorResult { result, .. }
+        | TermData::Computation { result, .. } => type_may_carry_view_inner(fcu, result, depth + 1),
         TermData::Tuple(elems) => elems
             .iter()
             .any(|&e| type_may_carry_view_inner(fcu, e, depth + 1)),
@@ -2709,6 +3160,59 @@ fn type_may_carry_view_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool {
         | TermData::ValString(_)
         | TermData::ValSymbol(_) => false,
         _ => true,
+    }
+}
+
+/// Returns `true` iff a container/aggregate type `ty` can structurally store a borrowed pointer
+/// or view element (e.g. `Vec<*i32>`, `Box<*i32>`, `Holder { ptr: *i32 }`), while returning
+/// `false` for scalar primitives (`usize`, `u32`, `bool`) and byte/scalar containers (`Vec<u8>`,
+/// `String`) whose internal raw heap buffer pointer does NOT store caller stack pointers.
+fn type_can_hold_pointer_or_view(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool {
+    use semantic_pool::{Primitive, TermData};
+    if depth > 6 {
+        return false;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Pointer(_)
+        | TermData::Primitive(Primitive::Str | Primitive::MemoryView | Primitive::Object)
+        | TermData::TraitObject { .. } => true,
+        TermData::Optional(inner) | TermData::Lift(inner) => {
+            type_can_hold_pointer_or_view(fcu, inner, depth + 1)
+        }
+        TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| type_can_hold_pointer_or_view(fcu, e, depth + 1)),
+        TermData::Nominal { decl, args } => {
+            if !args.is_empty() {
+                return args
+                    .iter()
+                    .any(|&a| type_can_hold_pointer_or_view(fcu, a, depth + 1));
+            }
+            if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                if !hdr.fields.is_empty() {
+                    let words = fcu.pool.extra_slice(hdr.fields);
+                    for pair in words.chunks_exact(2) {
+                        let fty = TermId(pair[1]);
+                        if type_can_hold_pointer_or_view(fcu, fty, depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        TermData::NormalForm { args, .. } => {
+            if args.len() == 1 {
+                if let TermData::ValTuple(elems) = fcu.pool.view(args[0]) {
+                    return elems
+                        .iter()
+                        .any(|&e| type_can_hold_pointer_or_view(fcu, e, depth + 1));
+                }
+            }
+            args.iter()
+                .any(|&a| type_can_hold_pointer_or_view(fcu, a, depth + 1))
+        }
+        _ => false,
     }
 }
 

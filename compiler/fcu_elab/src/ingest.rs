@@ -595,6 +595,22 @@ pub fn ingest_packages_into(
                         }
                     }
                 }
+            } else if let OwnedItemKind::Struct(ref s) = item.kind {
+                let head = TypeHeadKey::nominal(decl);
+                for &member_decl in &s.nested_items {
+                    if let Some(member_meta) = fcu.decls.meta(member_decl) {
+                        fcu.inherent_index
+                            .insert(head, member_meta.name, member_decl);
+                    }
+                }
+            } else if let OwnedItemKind::Enum(ref e) = item.kind {
+                let head = TypeHeadKey::nominal(decl);
+                for &member_decl in &e.nested_items {
+                    if let Some(member_meta) = fcu.decls.meta(member_decl) {
+                        fcu.inherent_index
+                            .insert(head, member_meta.name, member_decl);
+                    }
+                }
             }
         }
 
@@ -1006,6 +1022,15 @@ fn classify_hir_item(
         hir::ItemKind::Static(..) => DeclKind::Static,
         hir::ItemKind::Mod(..) => DeclKind::Module,
         hir::ItemKind::Deriver(..) => DeclKind::CodeGenerator,
+        hir::ItemKind::Derive(d) => {
+            if matches!(d.phase, hir::ImplementationPhase::Comptime) {
+                flags |= DeclFlags::IS_COMPTIME;
+            }
+            if !d.clause_params.is_empty() {
+                flags |= DeclFlags::IS_GENERIC;
+            }
+            DeclKind::Impl
+        }
         _ => DeclKind::Function,
     };
 

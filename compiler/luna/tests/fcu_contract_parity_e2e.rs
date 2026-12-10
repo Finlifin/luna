@@ -1,0 +1,2736 @@
+//! Stage 5C-2B: Legacy Language Contract Parity Suite on the Pure-FCU Compiler
+//! (`fcu_driver` -> `fcu_elab` -> `fcu_verify` -> `fcu_iir` -> `fcu_codegen` -> native ELF,
+//! ZERO `nir::Package`, ZERO `iir::Package`, ZERO textual `.ll`).
+//!
+//! Proves that the new FCU compiler preserves every major Flurry language contract
+//! (BOTH positive native execution/checking AND negative must-reject diagnostics)
+//! against the real 6-package `library/` sysroot before Wave 6 deletes legacy crates:
+//!
+//! 1. Type input & clause execution order / dependent defaults / occurrence typing
+//! 2. CMTT / multi-stage `quote`, `BodyFragment`, and `splice`
+//! 3. Attributes, `derive`, `meta` reflection & synthesis
+//! 4. Affine `Once` resources, moves, LIFO drops, use-after-move rejection
+//! 5. Memory effects (`outcomes`, `read`/`write`, `&r T`, `separated`, escaping refs)
+//! 6. Runtime purity (`pure fn` & P3 finite default suppliers)
+//! 7. Pattern views, `...` rest patterns, orphan rules + 6-package builtin impl exemption
+//! 8. Error handling (`!Err` / `catch` / `HandleError` / `DefaultAllocator` zero-`AllocErr`)
+//!    vs algebraic effects (`Direct` / `DirectPassing` / `Capturing`) separation
+//! 9. Comptime value-reference semantics (no comptime pointers) & non-unfolding
+//!    `NormalForm` identity (`Identity<T> != T`)
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fcu_iir::{LtoMode, OptimizationLevel};
+use luna::fcu_driver::{FcuBuildOptions, FcuCheckReport, build_path_fcu, check_path_fcu};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("compiler dir")
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn sysroot_dir() -> PathBuf {
+    repo_root().join("library")
+}
+
+/// Shared process-local `.flimg` + `.flimg_build` + `.flobj` cache directory,
+/// pre-warmed ONCE single-threaded so every test in this suite mounts all 6 real
+/// sysroot packages via zero-copy `.flimg` without redundant cold sysroot builds.
+fn shared_cache_dir() -> &'static PathBuf {
+    static CACHE: OnceLock<PathBuf> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let cache = std::env::temp_dir().join(format!(
+            "luna_fcu_contract_parity_cache_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&cache);
+        fs::create_dir_all(&cache).expect("create shared FCU parity cache dir");
+
+        let warm = std::env::temp_dir().join(format!(
+            "luna_fcu_contract_parity_warm_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&warm);
+        fs::create_dir_all(&warm).expect("create warmup dir");
+        let warm_src = warm.join("main.fl");
+        let warm_exe = warm.join("warm_bin");
+        fs::write(
+            &warm_src,
+            "use std.prelude.*;\npub fn main() -> i32 { 0i32 }\n",
+        )
+        .expect("write warmup main.fl");
+
+        let sysroot = sysroot_dir();
+        let check_rep = check_path_fcu(&warm_src, &sysroot, &cache, 4)
+            .expect("warmup check_path_fcu must succeed");
+        assert_eq!(
+            check_rep.error_count, 0,
+            "warmup check_path_fcu produced errors: {:?}",
+            check_rep.diagnostics
+        );
+
+        let _build_rep = build_path_fcu(
+            &warm_src,
+            &sysroot,
+            &cache,
+            &warm_exe,
+            FcuBuildOptions {
+                opt_level: OptimizationLevel::O0,
+                lto_mode: LtoMode::None,
+                jobs: 4,
+                verify_modules: true,
+            },
+        )
+        .expect("warmup build_path_fcu must succeed");
+
+        let _ = fs::remove_dir_all(&warm);
+        cache
+    })
+}
+
+struct TempCase {
+    root: PathBuf,
+}
+
+impl TempCase {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("luna_fcu_parity_{tag}_{}_{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp parity dir");
+        Self { root }
+    }
+
+    fn write(&self, rel: &str, content: &str) -> PathBuf {
+        let p = self.root.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(&p, content).expect("write test file");
+        p
+    }
+}
+
+impl Drop for TempCase {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn check_entry(entry: &Path) -> Result<FcuCheckReport, String> {
+    check_path_fcu(entry, &sysroot_dir(), shared_cache_dir(), 2)
+}
+
+fn assert_check_ok(tag: &str, source: &str) {
+    let case = TempCase::new(tag);
+    let entry = case.write("main.fl", source);
+    let report = check_entry(&entry).unwrap_or_else(|err| {
+        panic!("[{tag}] expected check_path_fcu to succeed, got frontend Err:\n{err}\n--- source ---\n{source}")
+    });
+    assert_eq!(
+        report.error_count,
+        0,
+        "[{tag}] expected 0 check errors, got {}:\n{}\n--- source ---\n{source}",
+        report.error_count,
+        report.diagnostics.join("\n")
+    );
+    assert_eq!(
+        report.in_flight_body_bytes, 0,
+        "[{tag}] BodyIrBudget::in_flight_bytes() must return to 0 after check"
+    );
+}
+
+#[allow(dead_code)]
+fn collect_check_err(tag: &str, entry: &Path, source_for_msg: &str) -> String {
+    match check_entry(entry) {
+        Err(err) => err,
+        Ok(report) => {
+            if report.error_count == 0 {
+                panic!(
+                    "[{tag}] expected FCU rejection, but check_path_fcu succeeded with 0 errors!\n--- source ---\n{source_for_msg}"
+                );
+            }
+            report.diagnostics.join("\n")
+        }
+    }
+}
+
+use std::cell::RefCell;
+
+thread_local! {
+    static REJECT_BATCH: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+fn with_reject_batch(pillar: &str, f: impl FnOnce()) {
+    REJECT_BATCH.with(|b| *b.borrow_mut() = Some(Vec::new()));
+    f();
+    let failures = REJECT_BATCH
+        .with(|b| b.borrow_mut().take())
+        .unwrap_or_default();
+    if !failures.is_empty() {
+        panic!(
+            "[{pillar}] {} rejection subcase(s) failed:\n  - {}",
+            failures.len(),
+            failures.join("\n  - ")
+        );
+    }
+}
+
+fn record_or_panic(msg: String) {
+    let recorded = REJECT_BATCH.with(|b| {
+        if let Some(list) = b.borrow_mut().as_mut() {
+            list.push(msg.clone());
+            true
+        } else {
+            false
+        }
+    });
+    if !recorded {
+        panic!("{msg}");
+    }
+}
+
+/// Assert that `source` is rejected by FCU checking AND that the error is NOT a
+/// spurious lex/parse failure.
+fn assert_rejects_semantic(tag: &str, source: &str, expected_any: &[&str]) {
+    let case = TempCase::new(tag);
+    let entry = case.write("main.fl", source);
+    let err = match check_entry(&entry) {
+        Err(err) => err,
+        Ok(report) if report.error_count == 0 => {
+            record_or_panic(format!(
+                "[{tag}] ACCEPTED with 0 errors (expected rejection)"
+            ));
+            return;
+        }
+        Ok(report) => report.diagnostics.join("\n"),
+    };
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("parsing failed") || lower.contains("lexing failed") {
+        record_or_panic(format!("[{tag}] unexpected syntax/lex error: {err}"));
+        return;
+    }
+    if !expected_any.is_empty()
+        && !expected_any
+            .iter()
+            .any(|needle| lower.contains(&needle.to_ascii_lowercase()))
+    {
+        record_or_panic(format!(
+            "[{tag}] rejected, but did not match {expected_any:?}: {err}"
+        ));
+    }
+}
+
+/// Assert that `source` is rejected by FCU at lex/parse/HIR/elab (for syntax or surface rules).
+fn assert_rejects_any(tag: &str, source: &str, expected_any: &[&str]) {
+    let case = TempCase::new(tag);
+    let entry = case.write("main.fl", source);
+    let err = match check_entry(&entry) {
+        Err(err) => err,
+        Ok(report) if report.error_count == 0 => {
+            record_or_panic(format!(
+                "[{tag}] ACCEPTED with 0 errors (expected rejection)"
+            ));
+            return;
+        }
+        Ok(report) => report.diagnostics.join("\n"),
+    };
+    if !expected_any.is_empty() {
+        let lower = err.to_ascii_lowercase();
+        if !expected_any
+            .iter()
+            .any(|needle| lower.contains(&needle.to_ascii_lowercase()))
+        {
+            record_or_panic(format!(
+                "[{tag}] rejected, but did not match {expected_any:?}: {err}"
+            ));
+        }
+    }
+}
+
+fn assert_rejects_two_package(tag: &str, base_lib: &str, app_main: &str, expected_any: &[&str]) {
+    let (_case, app_dir) = make_two_package_case(tag, base_lib, app_main);
+    let err = match check_entry(&app_dir) {
+        Err(err) => err,
+        Ok(report) if report.error_count == 0 => {
+            record_or_panic(format!(
+                "[{tag}] ACCEPTED with 0 errors (expected rejection)"
+            ));
+            return;
+        }
+        Ok(report) => report.diagnostics.join("\n"),
+    };
+    if !expected_any.is_empty() {
+        let lower = err.to_ascii_lowercase();
+        if !expected_any
+            .iter()
+            .any(|needle| lower.contains(&needle.to_ascii_lowercase()))
+        {
+            record_or_panic(format!(
+                "[{tag}] rejected, but did not match {expected_any:?}: {err}"
+            ));
+        }
+    }
+}
+
+/// Build `source` natively via `build_path_fcu`, execute the ELF binary, and assert exit code 0.
+fn build_and_run_ok(tag: &str, source: &str) -> Output {
+    let case = TempCase::new(tag);
+    let entry = case.write("main.fl", source);
+    let exe = case.root.join("prog_bin");
+    let _report = build_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        &exe,
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O0,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            verify_modules: true,
+        },
+    )
+    .unwrap_or_else(|err| {
+        panic!("[{tag}] build_path_fcu failed:\n{err}\n--- source ---\n{source}")
+    });
+
+    let out = Command::new(&exe)
+        .current_dir(&case.root)
+        .output()
+        .unwrap_or_else(|e| panic!("[{tag}] failed to execute native binary: {e}"));
+    assert!(
+        out.status.success(),
+        "[{tag}] native binary exited with {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+/// Create a two-package workspace (`base` + `app` depending on `base` and `std`)
+/// and return the path to `app/` for `check_path_fcu`.
+fn make_two_package_case(tag: &str, base_lib: &str, app_main: &str) -> (TempCase, PathBuf) {
+    let case = TempCase::new(tag);
+    case.write(
+        "base/package.fl",
+        r#"pub const PACKAGE = {
+    namespace: "test.parity",
+    name: "base",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
+}
+"#,
+    );
+    case.write("base/src/lib.fl", base_lib);
+    case.write(
+        "app/package.fl",
+        r#"pub const PACKAGE = {
+    namespace: "test.parity",
+    name: "app",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+        base: {
+            namespace: "test.parity",
+            version: "^0.1.0",
+            path: "../base",
+        },
+    },
+}
+"#,
+    );
+    case.write("app/src/main.fl", app_main);
+    let app_dir = case.root.join("app");
+    (case, app_dir)
+}
+
+// =============================================================================
+// PILLAR 1: Type Input & Clause Execution Order / Dependent Defaults /
+//           Occurrence Typing (`inline if T is`, `inline when`, post-loop)
+// =============================================================================
+
+#[test]
+fn pillar1_clause_order_dependent_defaults_and_occurrence_typing_positive_native() {
+    let source = r#"
+use std.prelude.*;
+
+-- 1. Clause & type input source evaluation order + snapshot preservation + early return
+comptime fn Byte() -> Type { u8 }
+
+comptime fn count_items() -> Integer
+where
+    T,
+    ...values: meta.List<T>,
+{
+    values.length()
+}
+
+comptime fn first_item() -> T
+where
+    T,
+    ...values: meta.List<T>,
+{
+    values[0]
+}
+
+comptime fn check_clause_order() -> bool {
+    var trace: Integer = 0;
+    let size = count_items<
+        .values = do { trace = trace * 10 + 1; [1, 255] },
+        do { trace = trace * 10 + 2; Byte() }
+    >();
+
+    var byte: u8 = 7;
+    let snap = first_item<
+        .values = [byte],
+        do { byte = 9; Byte() }
+    >();
+
+    size == 2 and trace == 12 and snap == 7 and byte == 9
+}
+
+comptime fn check_clause_early_return() -> bool {
+    var ran_after = false;
+    let _unused = count_items<
+        .values = do { return true; [1, 255] },
+        do { ran_after = true; Byte() }
+    >();
+    not ran_after and false
+}
+
+-- 2. Dependent default arguments using `inline if` and `inline when`
+fn default_inline_if(
+    comptime .mode: bool = true,
+    value: bool,
+    .next: bool = inline if mode { not value } else { value },
+) -> bool {
+    next
+}
+
+fn default_inline_when(
+    comptime .mode: bool = true,
+    value: bool,
+    .next: bool = inline when { mode => not value, else => value },
+) -> bool {
+    next
+}
+
+-- 3. Occurrence typing (`inline if T is do { ... }` + fallthrough negation + post-loop)
+fn sum_u32_pair(pair: Tuple<u32, u32>) -> u32 {
+    let (left, right) = pair;
+    left + right
+}
+
+fn first_u32_element(arr: Array<u32, n>) -> u32
+where
+    n: usize,
+{
+    arr[0usize].*
+}
+
+fn inspect_container(value: T) -> u32 where T {
+    inline if T is do {
+        Array<'u32, length> => first_u32_element(value) + length.as(u32),
+        Tuple<'u32, 'u32> => sum_u32_pair(value),
+        'u32 => value,
+        _ => 0u32,
+    }
+}
+
+fn requires_not_pair(x: T) -> u32
+where
+    T,
+    requires T != Tuple<u32, u32>,
+{
+    99u32
+}
+
+fn classify_negated(value: T) -> u32 where T {
+    inline if T is do {
+        Tuple<'u32, 'u32> => 1u32,
+        _ => requires_not_pair(value),
+    }
+}
+
+comptime fn require_bool_type(comptime T: Type) -> bool
+where
+    requires T == bool,
+{
+    T == bool
+}
+
+comptime fn ensure_bool_post_loop(comptime T: Type) -> bool {
+    while not (T == bool) {
+        return false;
+    }
+    require_bool_type(T)
+}
+
+const CLAUSE_ORDER_OK: bool = check_clause_order();
+const EARLY_RETURN_OK: bool = check_clause_early_return();
+const POST_LOOP_OK: bool = ensure_bool_post_loop(bool) and not ensure_bool_post_loop(u8);
+
+pub fn main() -> i32 {
+    if not CLAUSE_ORDER_OK or not EARLY_RETURN_OK or not POST_LOOP_OK {
+        return 1i32;
+    }
+
+    if not default_inline_if(false) or default_inline_if(false, .mode = false) {
+        return 2i32;
+    }
+    if not default_inline_when(false) or default_inline_when(false, .mode = false) {
+        return 3i32;
+    }
+
+    let arr: Array<u32, 4> = [10u32, 20u32, 30u32, 40u32];
+    let pair: Tuple<u32, u32> = (15u32, 27u32);
+    if inspect_container(arr) != 14u32 {
+        return 4i32;
+    }
+    if inspect_container(pair) != 42u32 {
+        return 5i32;
+    }
+    if inspect_container(7u32) != 7u32 or inspect_container(true) != 0u32 {
+        return 6i32;
+    }
+    if classify_negated(pair) != 1u32 or classify_negated(true) != 99u32 {
+        return 7i32;
+    }
+
+    0i32
+}
+"#;
+    build_and_run_ok("pillar1_pos", source);
+}
+
+#[test]
+fn pillar1_clause_order_defaults_and_occurrence_typing_rejections() {
+    with_reject_batch("pillar1", || {
+        // 1. Contextual literal out of range for computed type `u8` (`256` does not fit `u8`).
+        assert_rejects_semantic(
+            "p1_bad_contextual_literal",
+            r#"
+comptime fn Byte() -> Type { u8 }
+comptime fn count() -> Integer where T, ...values: meta.List<T> { values.length() }
+const BAD: Integer = count<.values = [1, 256], Byte()>();
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["mismatch", "range", "u8", "256", "comptime"],
+        );
+
+        // 2. Pending type input domain conflict (`first: T` gets `bool`, `second: T` gets `u8`).
+        assert_rejects_semantic(
+            "p1_pending_domain_conflict",
+            r#"
+comptime fn Domain() -> Type { assumes false; u8 }
+comptime fn consume() -> bool where T, first: T, second: T { true }
+comptime fn unused(byte: u8) -> bool { consume<Domain(), true, byte>() }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["substitution", "mismatch", "conflict", "unify"],
+        );
+
+        // 3. Occurrence typing facts MUST NOT leak into fallback `_ =>` arm.
+        assert_rejects_semantic(
+            "p1_occ_no_leak_fallback",
+            r#"
+fn sum_u32_pair(pair: Tuple<u32, u32>) -> u32 {
+    let (l, r) = pair;
+    l + r
+}
+fn bad_fallback(value: T) -> u32 where T {
+    inline if T is do {
+        Tuple<'u32, 'u32> => sum_u32_pair(value),
+        _ => sum_u32_pair(value),
+    }
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["mismatch", "Tuple", "E6002"],
+        );
+
+        // 4. Runtime (non-comptime) selector in `inline when` must be rejected.
+        assert_rejects_semantic(
+            "p1_inline_when_runtime_cond",
+            r#"
+fn bad(flag: bool) -> bool {
+    inline when {
+        flag => true,
+        else => false,
+    }
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["comptime", "inline", "stage", "phase"],
+        );
+
+        // 5. Runtime selector in default argument's `inline if` must be rejected.
+        assert_rejects_semantic(
+            "p1_default_runtime_selector",
+            r#"
+fn take(.mode: bool = true, value: bool, .next: bool = inline if mode { not value } else { value }) -> bool {
+    next
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["comptime", "inline", "stage", "phase"],
+        );
+
+        // 6. Non-final `else` in `inline when` must be rejected.
+        assert_rejects_any(
+            "p1_inline_when_nonfinal_else",
+            r#"
+fn bad() -> bool {
+    inline when {
+        else => true,
+        true => false,
+    }
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["else", "last", "final", "when"],
+        );
+    });
+}
+
+// =============================================================================
+// PILLAR 2: CMTT / Multi-Stage `quote`, `BodyFragment`, and `splice`
+// =============================================================================
+
+#[test]
+fn pillar2_cmtt_quote_body_fragment_and_splice_positive_native() {
+    let source = r#"
+use std.prelude.*;
+
+-- 1. Contextual expression code quoting, multi-stage composition, and hygiene
+comptime fn affine_expr(scale: i64, bias: i64) -> <x: i64, y: i64 |- i64> {
+    '(do {
+        let tmp = x * scale;
+        tmp + y + bias
+    })
+}
+
+comptime fn compose_plus_one(inner: <x: i64, y: i64 |- i64>) -> <a: i64, b: i64 |- i64> {
+    let stage1 = '(do {
+        let tmp = ~[x = a, y = b]<inner>;
+        tmp
+    });
+    '(do {
+        let left = ~[a = a, b = b]<stage1>;
+        left + 1i64
+    })
+}
+
+-- 2. Contextual pattern code quoting + guards
+comptime fn guarded_pair(min_val: u32) -> <Tuple<bool, u32> -| flag: bool, n: u32> {
+    '<(flag, n if n >= min_val)>
+}
+
+-- 3. Quoted runtime pointer operations remain legal inside runtime code fragments
+comptime fn quoted_ptr_update() -> <|- i32> {
+    '(do {
+        var cell: i32 = 40i32;
+        cell.ref.* = cell + 2i32;
+        cell
+    })
+}
+
+-- 4. Error-qualified contextual code type parses & elaborates cleanly
+pub enum ParseErr {
+    UnexpectedEof,
+}
+
+pub typealias ParserCode = !ParseErr < input: str |- !ParseErr i32 >;
+
+pub comptime fn make_parser_code(ok: bool) -> !ParseErr < input: str |- !ParseErr i32 > {
+    if ok {
+        '(if input.len() > 0usize { 1i32 } else { error ParseErr.UnexpectedEof })
+    } else {
+        error ParseErr.UnexpectedEof
+    }
+}
+
+pub fn main() -> i32 {
+    const AFFINE_CODE = affine_expr(3i64, 1i64);
+    const COMPOSED_CODE = compose_plus_one(AFFINE_CODE);
+    const PAIR_PAT: <Tuple<bool, u32> -| flag: bool, n: u32> = guarded_pair(10u32);
+
+    -- Hygienic splice: local `tmp` must not clash with `tmp` inside the quoted BodyFragment!
+    let tmp: i64 = 1000i64;
+    let x1: i64 = 5i64;
+    let y1: i64 = 2i64;
+    let a1: i64 = 4i64;
+    let b1: i64 = 2i64;
+    let r1 = ~[x = x1, y = y1]<AFFINE_CODE>; -- 5*3 + 2 + 1 = 18
+    let r2 = ~[a = a1, b = b1]<COMPOSED_CODE>; -- (4*3+2+1) + 1 = 16
+    if tmp != 1000i64 or r1 != 18i64 or r2 != 16i64 {
+        return 1i32;
+    }
+
+    let ok_match = (true, 15u32) match {
+        ~<PAIR_PAT> => flag and n == 15u32,
+        _ => false,
+    };
+    let rejected_match = (true, 5u32) match {
+        ~<PAIR_PAT> => false,
+        _ => true,
+    };
+    if not ok_match or not rejected_match {
+        return 2i32;
+    }
+
+    let ptr_val = ~<quoted_ptr_update()>;
+    if ptr_val != 42i32 {
+        return 3i32;
+    }
+
+    0i32
+}
+"#;
+    build_and_run_ok("pillar2_pos", source);
+}
+
+#[test]
+fn pillar2_cmtt_phase_boundaries_and_context_rejections() {
+    with_reject_batch("pillar2", || {
+        // 1. Comptime-only storage (`Type`, `Integer`, `meta.Object`, `comptime fn`) cannot cross
+        //    into runtime code interfaces, even when wrapped inside a `newtype` or `struct`.
+        for (tag, underlying) in [
+            ("p2_hidden_type", "Type"),
+            ("p2_hidden_int", "Integer"),
+            ("p2_hidden_obj", "meta.Object"),
+            ("p2_hidden_ctfn", "comptime fn() -> bool"),
+        ] {
+            let src = format!(
+                r#"
+newtype Hidden = {underlying};
+comptime fn bad(code: <|- Hidden>) -> <|- Hidden> {{ code }}
+pub fn main() -> i32 {{ 0i32 }}
+"#
+            );
+            assert_rejects_semantic(tag, &src, &["runtime", "comptime", "phase", "interface"]);
+        }
+
+        // 2. Comptime-only storage inside a struct in a pattern code interface must be rejected.
+        assert_rejects_semantic(
+            "p2_hidden_struct_pat",
+            r#"
+struct Hidden { ty: Type }
+comptime fn bad(code: <Hidden -| value: Hidden>) -> <Hidden -| value: Hidden> { code }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["runtime", "comptime", "phase", "interface"],
+        );
+
+        // 3. Mismatched context variable name in splice `~[wrong = a]<code>` must be rejected.
+        assert_rejects_semantic(
+            "p2_bad_splice_binding",
+            r#"
+comptime fn make() -> <x: i32 |- i32> { '(x + 1i32) }
+pub fn main() -> i32 {
+    const c = make();
+    let v: i32 = 1i32;
+    ~[wrong = v]<c>
+}
+"#,
+            &["context", "binding", "x", "wrong", "splice"],
+        );
+
+        // 4. Mismatched pattern output binder name in code type annotation must be rejected.
+        assert_rejects_semantic(
+            "p2_bad_pattern_output_name",
+            r#"
+comptime fn make_pat() -> <bool -| value: bool> { '<value> }
+pub fn main() -> i32 {
+    const p: <bool -| other: bool> = make_pat();
+    let _ = p;
+    0i32
+}
+"#,
+            &["mismatch", "other", "value", "pattern", "output"],
+        );
+    });
+}
+
+// =============================================================================
+// PILLAR 3: Attributes, `derive`, `meta` Reflection & Synthesis
+// =============================================================================
+
+#[test]
+fn pillar3_attributes_derive_and_meta_reflection_positive_native() {
+    let source = r#"
+use std.prelude.*;
+
+-- 1. Default derivation strategies (non-parametric and parametric) + builtin derive
+trait Flag {
+    fn value() -> u64;
+}
+
+^attrs.derivation.default
+derive fn flag_default for Flag {
+    fn value() -> u64 {
+        41u64
+    }
+}
+
+struct Subject {}
+derive Flag for Subject;
+
+trait FormatLabel where format: Symbol {
+    fn label() -> u64;
+}
+
+^attrs.derivation.default
+derive fn label_text for FormatLabel<.text> {
+    fn label() -> u64 {
+        10u64
+    }
+}
+
+^attrs.derivation.default
+derive fn label_json for FormatLabel<.json> {
+    fn label() -> u64 {
+        20u64
+    }
+}
+
+struct Tagged {}
+derive FormatLabel<.text> for Tagged;
+derive FormatLabel<.json> for Tagged;
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+derive Clone, Copy, Eq for Point;
+
+-- 2. Packed struct layout + metadata + open Tier-2 domain attributes
+^attrs.metadata({ version: 2, author: .luna })
+^{ custom_domain_tag: "v1" }
+^attrs.packed.byte
+struct PackedPair {
+    a: u8,
+    b: u64,
+}
+derive Clone, Copy for PackedPair;
+
+struct PlainPair {
+    a: u8,
+    b: u64,
+}
+
+comptime fn check_reflection() -> bool {
+    let attrs_obj = PackedPair'attribute;
+    let packed_ok = PackedPair.is_packed()
+        and not PlainPair.is_packed()
+        and (PackedPair.packed_mode() matches .byte?)
+        and (PlainPair.packed_mode() matches null);
+    let meta_ok = attrs_obj.get(.__flurry_metadata, meta.Object) match {
+        m? => (m.get(.version, Integer) matches 2?)
+            and (m.get(.author, Symbol) matches .luna?),
+        null => false,
+    };
+    let domain_ok = attrs_obj.get(.custom_domain_tag, str) match {
+        s? => s == "v1",
+        null => false,
+    };
+
+    let empty: meta.Object = {};
+    let left: meta.Object = { a: 1, b: "old" };
+    let right: meta.Object = { b: true, c: .done };
+    let merged = left.merge(right);
+    let obj_ok = empty.is_empty()
+        and left.has_key(.a)
+        and not left.has_key(.missing)
+        and left.keys().length() == 2
+        and (merged.get(.a, Integer) matches 1?)
+        and (merged.get(.b, bool) matches true?)
+        and (merged.get(.c, Symbol) matches .done?);
+
+    let sym: Symbol = .hello;
+    let sym_ok = sym.byte_length() == 5
+        and (sym.byte(0) match { v? => v == 104, null => false })
+        and (sym.byte(5) matches null);
+
+    packed_ok and meta_ok and domain_ok and obj_ok and sym_ok
+}
+
+const REFLECTION_OK: bool = check_reflection();
+
+pub fn main() -> i32 {
+    if not REFLECTION_OK {
+        return 1i32;
+    }
+
+    if Subject.as(Flag).value() != 41u64
+        or Tagged.as(FormatLabel<.text>).label() != 10u64
+        or Tagged.as(FormatLabel<.json>).label() != 20u64
+    {
+        return 2i32;
+    }
+
+    let p1 = Point { x: 3i32, y: 4i32 };
+    let p2 = p1.as(Clone).clone();
+    if not p1.as(Eq).eq(p2.ref) {
+        return 3i32;
+    }
+
+    var pp = PackedPair { a: 7u8, b: 0x1122334455667788u64 };
+    pp.b = pp.b + 1u64;
+    let ptr: *PackedPair = pp.ref;
+    ptr.b.* = ptr.b.* + 2u64;
+
+    if Type.size_of(PackedPair) != 9usize
+        or Type.align_of(PackedPair) != 1usize
+        or Type.size_of(PlainPair) != 16usize
+        or Type.align_of(PlainPair) != 8usize
+        or pp.a != 7u8
+        or pp.b != 0x112233445566778Bu64
+    {
+        return 4i32;
+    }
+
+    0i32
+}
+"#;
+    build_and_run_ok("pillar3_pos", source);
+}
+
+#[test]
+fn pillar3_attributes_derive_and_meta_reflection_rejections() {
+    with_reject_batch("pillar3", || {
+        // 1. Taking an aligned pointer to a field of a packed struct must be rejected.
+        assert_rejects_semantic(
+            "p3_packed_aligned_field_ptr",
+            r#"
+^attrs.packed.byte
+struct PackedPair { a: u8, b: u64 }
+fn bad(p: *PackedPair) -> *u64 { p.b }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["packed", "aligned", "pointer"],
+        );
+
+        // 2. `^attrs.packed.byte` on wrong target (a function) must be rejected.
+        assert_rejects_semantic(
+            "p3_packed_wrong_target",
+            r#"
+^attrs.packed.byte
+fn bad() -> bool { true }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["packed", "struct"],
+        );
+
+        // 3. Unknown reserved `__flurry_*` attribute key must be rejected.
+        assert_rejects_semantic(
+            "p3_unknown_reserved_attr",
+            r#"
+^{ __flurry_unknown_key: true }
+struct Bad { x: u8 }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["__flurry_unknown_key", "attribute"],
+        );
+
+        // 4. `^attrs.compilation.pipeline` on runtime `fn` must be rejected.
+        assert_rejects_semantic(
+            "p3_pipeline_runtime_fn",
+            r#"
+^attrs.compilation.pipeline
+fn not_comptime() -> i32 { 1i32 }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["pipeline", "comptime"],
+        );
+
+        // 5. Attribute reflection cycle must be rejected.
+        assert_rejects_semantic(
+            "p3_attr_cycle",
+            r#"
+^attrs.metadata(SelfRef'attribute)
+struct SelfRef {}
+const BAD: bool = SelfRef'attribute.is_empty();
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["cycle", "SelfRef", "attribute"],
+        );
+
+        // 6. Unmatched parametric default derivation must be rejected.
+        assert_rejects_semantic(
+            "p3_unmatched_parametric_derive",
+            r#"
+trait FormatLabel where format: Symbol { fn label() -> u64; }
+^attrs.derivation.default
+derive fn label_text for FormatLabel<.text> { fn label() -> u64 { 10u64 } }
+struct Tagged {}
+derive FormatLabel<.xml> for Tagged;
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["derivation", "default", "strategy", "FormatLabel"],
+        );
+
+        // 7. Ambiguous default derivation strategies must be rejected.
+        assert_rejects_semantic(
+            "p3_ambiguous_default_derive",
+            r#"
+trait Flag { fn value() -> u64; }
+^attrs.derivation.default
+derive fn first for Flag { fn value() -> u64 { 1u64 } }
+^attrs.derivation.default
+derive fn second for Flag { fn value() -> u64 { 2u64 } }
+struct Subject {}
+derive Flag for Subject;
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["ambiguous", "derivation", "strategy"],
+        );
+
+        // 8. Cross-package orphan default derivation strategy must be rejected.
+        assert_rejects_two_package(
+            "p3_orphan_default_derive",
+            "pub trait ForeignFlag { fn val() -> u32; }\n",
+            r#"
+use base.ForeignFlag;
+^attrs.derivation.default
+derive fn bad_orphan for ForeignFlag { fn val() -> u32 { 1u32 } }
+struct Subject {}
+derive ForeignFlag for Subject;
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["orphan", "local trait", "default derivation"],
+        );
+    });
+}
+
+// =============================================================================
+// PILLAR 4: Affine `Once` Resources, Moves, LIFO Drops, Use-After-Move
+// =============================================================================
+
+#[test]
+fn pillar4_affine_once_moves_and_lifo_drops_positive_native() {
+    let source = r#"
+use std.prelude.*;
+use std.os.linux;
+
+struct TraceDrop {
+    id: u32,
+}
+
+impl Drop for TraceDrop {
+    fn drop(*self) {
+        let id = self.id.*;
+        if id == 1u32 {
+            let _ = linux.write_str(2, "drop:1\n", 0);
+        } else if id == 2u32 {
+            let _ = linux.write_str(2, "drop:2\n", 0);
+        } else if id == 3u32 {
+            let _ = linux.write_str(2, "drop:3\n", 0);
+        } else if id == 4u32 {
+            let _ = linux.write_str(2, "drop:4\n", 0);
+        }
+    }
+}
+
+fn require_once(v: T) -> T where T :- Once {
+    v
+}
+
+fn consume(t: TraceDrop) -> u32 {
+    t.id
+}
+
+fn early_return_lifo(flag: bool) -> u32 {
+    let d1 = TraceDrop { id: 1u32 };
+    let d2 = TraceDrop { id: 2u32 };
+    if flag {
+        let d3 = TraceDrop { id: 3u32 };
+        let _ = d3.id;
+        return 77u32;
+    }
+    let _ = d1.id;
+    let _ = d2.id;
+    0u32
+}
+
+struct CopyVal {
+    x: u32,
+}
+derive Clone, Copy for CopyVal;
+
+pub fn main() -> i32 {
+    -- Early return drops d3, then d2, then d1 (strict LIFO!)
+    if early_return_lifo(true) != 77u32 {
+        return 1i32;
+    }
+
+    -- Re-initializing a moved var and checking `val'type` does NOT consume Once ownership
+    var tok = TraceDrop { id: 4u32 };
+    const TOK_TY = tok'type;
+    let moved = require_once(tok);
+    let moved_id = consume(moved);
+    if moved_id != 4u32 or TOK_TY != TraceDrop {
+        return 2i32;
+    }
+
+    -- Copy struct duplicates without moving
+    let c = CopyVal { x: 9u32 };
+    let c1 = c;
+    let c2 = c;
+    if c1.x + c2.x != 18u32 {
+        return 3i32;
+    }
+
+    0i32
+}
+"#;
+    let out = build_and_run_ok("pillar4_pos", source);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr, "drop:3\ndrop:2\ndrop:1\ndrop:4\n",
+        "[pillar4_pos] expected strict LIFO drop sequence"
+    );
+}
+
+#[test]
+fn pillar4_affine_once_use_after_move_and_lifetime_rejections() {
+    with_reject_batch("pillar4", || {
+        // 1. Direct use-after-move of affine (`Once`) struct.
+        assert_rejects_semantic(
+            "p4_use_after_move",
+            r#"
+struct Token { id: u32 }
+fn consume(t: Token) {}
+fn bad() {
+    let t = Token { id: 1u32 };
+    consume(t);
+    consume(t);
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["move", "unavailable", "consumed", "use"],
+        );
+
+        // 2. Conditional use-after-move (moved in one branch of `if`, read after `if`).
+        assert_rejects_semantic(
+            "p4_conditional_use_after_move",
+            r#"
+struct Token { id: u32 }
+fn consume(t: Token) {}
+fn bad(flag: bool) {
+    let t = Token { id: 1u32 };
+    if flag {
+        consume(t);
+    }
+    consume(t);
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["move", "unavailable", "consumed", "use"],
+        );
+
+        // 3. Moving an outer affine binding inside a `while` loop must be rejected.
+        assert_rejects_semantic(
+            "p4_loop_use_after_move",
+            r#"
+struct Token { id: u32 }
+fn consume(t: Token) {}
+fn bad(n: u32) {
+    let t = Token { id: 1u32 };
+    var i: u32 = 0u32;
+    while i < n {
+        consume(t);
+        i = i + 1u32;
+    }
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["move", "unavailable", "loop", "consumed"],
+        );
+
+        // 4. `Copy` and `Drop` are mutually exclusive.
+        assert_rejects_semantic(
+            "p4_copy_and_drop_conflict",
+            r#"
+struct Both { x: u32 }
+impl Copy for Both {}
+impl Drop for Both { fn drop(*self) {} }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["Copy", "Drop"],
+        );
+
+        // 5. Dereferencing a pointer to a moved local must be rejected.
+        assert_rejects_semantic(
+            "p4_ptr_after_move",
+            r#"
+struct Cell { flag: bool }
+fn bad() -> bool {
+    let cell = Cell { flag: true };
+    let p = cell.ref;
+    let moved = cell;
+    let _ = moved;
+    p.flag.*
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &[
+                "move",
+                "dead",
+                "invalid",
+                "lifetime",
+                "E73",
+                "borrow",
+                "unavailable",
+            ],
+        );
+
+        // 6. Dereferencing `*Token` to move out a non-`Copy` value must be rejected.
+        assert_rejects_semantic(
+            "p4_deref_non_copy",
+            r#"
+struct Token { id: u32 }
+fn bad(p: *Token) -> Token { p.* }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["Copy", "pointer", "move"],
+        );
+    });
+}
+
+// =============================================================================
+// PILLAR 5: Memory Effects (`outcomes`, `read`/`write`, `&r T`, `separated`,
+//           Escaping Reference & Invalidation Rejection)
+// =============================================================================
+
+#[test]
+fn pillar5_memory_effects_reachability_and_separated_positive_native() {
+    let source = r#"
+use std.prelude.*;
+use std.collections.Vec;
+use std.mem.AllocErr;
+use std.string.String;
+
+struct Counters {
+    left: i32,
+    right: i32,
+
+    pub fn clear_right(*self)
+    where outcomes write(self.right)
+    {
+        self.right.* = 0i32;
+    }
+}
+
+fn preserve_left(counters: *Counters) -> i32 {
+    let left = counters.left;
+    counters.clear_right();
+    left.*
+}
+
+static total: i32 = 10i32;
+
+pub fn bump_total() -> i32
+where outcomes read(total'cell) and write(total'cell)
+{
+    total += 5i32;
+    total
+}
+
+pub fn set_if_zero(target: *i32, value: i32)
+where outcomes modify(target)
+{
+    if target.* == 0i32 {
+        target.* = value;
+    }
+}
+
+pub fn conditional_contract(target: *i32, flag: bool) -> i32
+where outcomes
+    case:fast flag => read(target),
+    case:slow else => modify(target)
+{
+    if flag {
+        target.*
+    } else {
+        target.* = target.* + 1i32;
+        target.*
+    }
+}
+
+struct PointerBox {
+    pointer: *i32,
+
+    pub fn pointer_value(*self) -> &self.pointer.* *i32
+    where outcomes read(self.pointer)
+    {
+        self.pointer.*
+    }
+}
+
+pub fn longer(a: str, b: str) -> &a &b str {
+    if a.len() > b.len() { a } else { b }
+}
+
+pub fn longer_grouped(a: str, b: str) -> &(a, b) str {
+    if a.len() > b.len() { a } else { b }
+}
+
+pub fn local_reach(a: *i32) -> &a *i32 {
+    let p: &a *i32 = a;
+    p
+}
+
+pub fn disjoint_add(a: *i32, b: *i32) -> i32
+where
+    requires:disjoint separated(a, b),
+    outcomes read(a, b) and write(a)
+{
+    a.* = a.* + b.*;
+    a.*
+}
+
+pub trait Reader {
+    spec fn read_view(*self) -> MemoryView;
+    fn peek(*self) -> i32
+    where outcomes read(self.read_view());
+}
+
+struct BoxedInt {
+    value: i32,
+}
+
+impl Reader for BoxedInt {
+    spec fn read_view(*self) -> MemoryView {
+        self.value
+    }
+
+    fn peek(*self) -> i32
+    where outcomes read(self.read_view())
+    {
+        self.value.*
+    }
+}
+
+fn heap_view_checks() -> !AllocErr usize {
+    var text = String.from_str("hello")!;
+    let view = text.ref.as_str();
+    let moved = text;
+    let len1 = view.len();
+    let _ = moved;
+
+    var grown = String.from_str("hi")!;
+    grown.ref.push_str(" there")!;
+    let len2 = grown.ref.as_str().len();
+
+    var nums = Vec<i32>.with_capacity(4usize)!;
+    nums.ref.push(1i32)!;
+    nums.ref.push(2i32)!;
+    let len3 = nums.ref.as_slice().len();
+
+    len1 + len2 + len3
+}
+
+pub fn main() -> i32 {
+    var c = Counters { left: 7i32, right: 3i32 };
+    let r1 = preserve_left(c.ref);
+    let r2 = bump_total();
+
+    var z = 0i32;
+    set_if_zero(z.ref, 4i32);
+    let r_cond1 = conditional_contract(z.ref, true);
+    let r_cond2 = conditional_contract(z.ref, false);
+
+    let num = 6i32;
+    let holder = PointerBox { pointer: num.ref };
+    let r3 = holder.ref.pointer_value().*;
+    let r4 = local_reach(num.ref).*;
+
+    let s1 = longer("ab", "wxyz").len();
+    let s2 = longer_grouped("hello", "no").len();
+
+    var a = 10i32;
+    var b = 20i32;
+    let r5 = disjoint_add(a.ref, b.ref);
+
+    let bi = BoxedInt { value: 8i32 };
+    let r6 = bi.ref.as(Reader).peek();
+
+    let heap_sum = heap_view_checks()! { _ => return 99i32 };
+
+    if r1 == 7i32
+        and r2 == 15i32
+        and r_cond1 == 4i32
+        and r_cond2 == 5i32
+        and r3 == 6i32
+        and r4 == 6i32
+        and s1 == 4usize
+        and s2 == 5usize
+        and r5 == 30i32
+        and r6 == 8i32
+        and heap_sum == 15usize
+    {
+        0i32
+    } else {
+        1i32
+    }
+}
+"#;
+    build_and_run_ok("pillar5_pos", source);
+}
+
+#[test]
+fn pillar5_memory_effects_reachability_and_escaping_ref_rejections() {
+    with_reject_batch("pillar5", || {
+        // 1. E7301: write under read-only outcomes.
+        assert_rejects_semantic(
+            "p5_e7301_write_under_read",
+            r#"
+pub fn wrong_read_only(target: *i32)
+where outcomes read(target)
+{
+    target.* = 0i32;
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7301", "footprint", "outcomes", "write"],
+        );
+
+        // 2. E7301: implicit Drop calling `system()` inside `outcomes empty_effect()`.
+        assert_rejects_semantic(
+            "p5_e7301_implicit_drop_system",
+            r#"
+struct Trace { id: u32 }
+pub fn emit_trace(id: u32) where outcomes system() { let _ = id; }
+impl Drop for Trace {
+    fn drop(*self) where outcomes read(self) and system() {
+        emit_trace(self.id.*);
+    }
+}
+pub fn quiet_body() where outcomes empty_effect() {
+    let value = Trace { id: 7u32 };
+    let _ = value;
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7301", "system", "outcomes", "footprint"],
+        );
+
+        // 3. E7302: String view used after `push_str` potential reallocation.
+        assert_rejects_semantic(
+            "p5_e7302_string_reallocation",
+            r#"
+use std.mem.AllocErr;
+use std.string.String;
+fn bad() -> !AllocErr usize {
+    var text = String.from_str("hello")!;
+    let old_view = text.ref.as_str();
+    text.ref.push_str(" more")!;
+    old_view.len()
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7302", "invalidated", "kill", "realloc", "stale"],
+        );
+
+        // 4. E7302: Vec slice view used after `push` potential reallocation.
+        assert_rejects_semantic(
+            "p5_e7302_vec_reallocation",
+            r#"
+use std.collections.Vec;
+use std.mem.AllocErr;
+fn bad() -> !AllocErr usize {
+    var nums = Vec<i32>.new();
+    nums.ref.push(1i32)!;
+    let old_slice = nums.ref.as_slice();
+    nums.ref.push(2i32)!;
+    old_slice.len()
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7302", "invalidated", "kill", "realloc", "stale"],
+        );
+
+        // 5. E7303: reading variant payload pointer after whole-enum overwrite.
+        assert_rejects_semantic(
+            "p5_e7303_enum_overwrite",
+            r#"
+use std.mem.AllocErr;
+use std.string.String;
+enum Value { num(i32), text(String) }
+fn bad() -> !AllocErr i32 {
+    var v = Value.num(42i32);
+    let p: *i32 = v match {
+        .num(n) => n.ref,
+        .text(_) => return 0i32,
+    };
+    v = Value.text(String.from_str("hello")!);
+    p.*
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7303", "enum", "overwrite", "invalidated"],
+        );
+
+        // 6. E7304: pub fn returning reference without explicit `&r` reachability.
+        assert_rejects_semantic(
+            "p5_e7304_missing_pub_reachability",
+            r#"
+pub fn longer_missing(a: str, b: str) -> str {
+    if a.len() > b.len() { a } else { b }
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7304", "reachability", "&a"],
+        );
+
+        // 7. E7305: local reachability annotation mismatch.
+        assert_rejects_semantic(
+            "p5_e7305_local_reach_mismatch",
+            r#"
+pub fn bad_local_reach(a: *i32, b: *i32) -> i32 {
+    let q: &a *i32 = b;
+    q.*
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7305", "reachability"],
+        );
+
+        // 8. E7306: direct local address escape.
+        assert_rejects_semantic(
+            "p5_e7306_direct_escape",
+            r#"
+fn escape_address() -> *i32 {
+    let local = 23i32;
+    local.ref
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7306", "escape", "local"],
+        );
+
+        // 9. E7306: local address escaping through heap `Vec<*i32>`.
+        assert_rejects_semantic(
+            "p5_e7306_vec_escape",
+            r#"
+use std.collections.Vec;
+use std.mem.AllocErr;
+fn make_addresses() -> !AllocErr Vec<*i32> {
+    var values = Vec<*i32>.new();
+    let local = 23i32;
+    values.ref.push(local.ref)!;
+    values
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7306", "escape", "local"],
+        );
+
+        // 10. E7307: aliased call to `requires separated(a, b)`.
+        assert_rejects_semantic(
+            "p5_e7307_aliased_separated",
+            r#"
+pub fn disjoint_add(a: *i32, b: *i32) -> i32
+where
+    requires:disjoint separated(a, b),
+    outcomes read(a, b) and write(a)
+{
+    a.* = a.* + b.*;
+    a.*
+}
+fn bad_alias() -> i32 {
+    var x = 10i32;
+    disjoint_add(x.ref, x.ref)
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7307", "separated", "alias", "disjoint"],
+        );
+
+        // 11. E7307: unproven arbitrary pointer params passed to `requires separated(a, b)`.
+        assert_rejects_semantic(
+            "p5_e7307_unproven_separated",
+            r#"
+pub fn disjoint_add(a: *i32, b: *i32) -> i32
+where
+    requires:disjoint separated(a, b),
+    outcomes read(a, b) and write(a)
+{
+    a.* = a.* + b.*;
+    a.*
+}
+pub fn bad_unproven(p: *i32, q: *i32) -> i32 {
+    disjoint_add(p, q)
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7307", "separated", "disjoint"],
+        );
+
+        // 12. Non-`AsCell` scalar without `'cell`, rvalue `'cell`, non-pointer `'refcell`,
+        //     invalid `or` on `MemoryEffect`, non-`spec` impl for `spec fn`, runtime `spec fn` call.
+        assert_rejects_semantic(
+            "p5_scalar_without_cell",
+            r#"
+pub fn bad(x: i32) where outcomes read(x) {}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["AsCell", "'cell", "MemoryView"],
+        );
+        assert_rejects_semantic(
+            "p5_rvalue_cell",
+            r#"
+pub fn bad(x: i32) where outcomes read((x + 1i32)'cell) {}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["'cell", "temporary", "place", "rvalue"],
+        );
+        assert_rejects_semantic(
+            "p5_non_ptr_refcell",
+            r#"
+pub fn bad(x: i32) where outcomes read(x'refcell) {}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["'refcell", "pointer"],
+        );
+        assert_rejects_semantic(
+            "p5_memory_effect_or",
+            r#"
+pub fn bad(a: *i32, b: *i32) where outcomes read(a) or write(b) {}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["MemoryEffect", "and", "or"],
+        );
+        assert_rejects_semantic(
+            "p5_non_spec_impl_for_spec_trait",
+            r#"
+pub trait SpecOnly { spec fn eff(self) -> MemoryEffect; }
+struct S {}
+impl SpecOnly for S { fn eff(self) -> MemoryEffect { empty_effect() } }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["spec"],
+        );
+        assert_rejects_semantic(
+            "p5_runtime_spec_call",
+            r#"
+fn bad(a: *i32) { let _ = read(a); }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["spec"],
+        );
+    });
+}
+
+// =============================================================================
+// PILLAR 6: Runtime Purity (`pure fn` & P3 Finite Default Suppliers)
+// =============================================================================
+
+#[test]
+fn pillar6_runtime_purity_positive_native() {
+    let source = r#"
+use std.prelude.*;
+
+fn unmarked_id(v: T) -> T where T { v }
+
+pure fn smaller(left: u8, right: u8) -> u8 {
+    var result = left;
+    if right < left {
+        result = right;
+    }
+    result
+}
+
+pure fn drain(value: u8) -> u8 {
+    var remaining = value;
+    while remaining > 0u8 {
+        remaining = remaining - 1u8;
+    }
+    remaining
+}
+
+pure fn even(v: u8) -> bool {
+    if v == 0u8 { true } else { odd(v - 1u8) }
+}
+
+fn odd(v: u8) -> bool {
+    if v == 0u8 { false } else { even(v - 1u8) }
+}
+
+pure fn invert(v: bool) -> bool {
+    unmarked_id(not v)
+}
+
+fn take_default(.flag: bool = invert(false)) -> bool {
+    flag
+}
+
+struct Ticket {
+    flag: bool,
+}
+
+pure fn reorder(first: T, second: T, flag: bool) -> Tuple<T, T> where T {
+    if flag {
+        return (first, second);
+    } else {
+        (second, first)
+    }
+}
+
+struct PureDrop {
+    tag: u8,
+}
+
+impl Drop for PureDrop {
+    fn drop(*self) where outcomes empty_effect() {
+        var x: u8 = 0u8;
+        x = 1u8;
+        let _ = x;
+    }
+}
+
+pure fn retire_pure(v: PureDrop) -> bool {
+    let _ = v;
+    true
+}
+
+pub fn main() -> i32 {
+    if smaller(7u8, 3u8) != 3u8 or drain(8u8) != 0u8 {
+        return 1i32;
+    }
+    if not even(8u8) or even(7u8) or not take_default() {
+        return 2i32;
+    }
+    let (a, b) = reorder(Ticket { flag: true }, Ticket { flag: false }, false);
+    if a.flag or not b.flag {
+        return 3i32;
+    }
+    if not retire_pure(PureDrop { tag: 1u8 }) {
+        return 4i32;
+    }
+    0i32
+}
+"#;
+    build_and_run_ok("pillar6_pos", source);
+}
+
+#[test]
+fn pillar6_runtime_purity_rejections() {
+    with_reject_batch("pillar6", || {
+        // 1. `pure fn` cannot write or read external pointers, even with `unsafe`.
+        for (tag, src) in [
+            (
+                "p6_pure_ptr_write",
+                "pure fn bad(p: *bool) -> bool { p.* = true; true }",
+            ),
+            ("p6_pure_ptr_read", "pure fn bad(p: *bool) -> bool { p.* }"),
+            (
+                "p6_pure_unsafe_write",
+                "pure fn bad(p: *bool) -> bool { unsafe { p.* = true; true } }",
+            ),
+            (
+                "p6_pure_unsafe_fn_read",
+                "pure unsafe fn bad(p: *bool) -> bool { p.* }",
+            ),
+            (
+                "p6_pure_call_callback",
+                "pure fn bad(action: fn() -> bool) -> bool { action() }",
+            ),
+            (
+                "p6_pure_call_impure",
+                "fn mutate(p: *bool) -> bool { p.* = true; true }\npure fn bad(p: *bool) -> bool { mutate(p) }",
+            ),
+        ] {
+            assert_rejects_semantic(
+                tag,
+                &format!("{src}\npub fn main() -> i32 {{ 0i32 }}\n"),
+                &["pure", "P4", "E7301", "outcomes", "impure", "read", "write"],
+            );
+        }
+
+        // 2. `pure fn` cannot discard an affine value whose `Drop` performs impure effects.
+        assert_rejects_semantic(
+            "p6_pure_impure_drop",
+            r#"
+struct Impure { flag: bool }
+fn write_flag(p: *bool) { p.* = true; }
+impl Drop for Impure {
+    fn drop(*self) { write_flag(self.flag); }
+}
+pure fn bad(v: Impure) {}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["pure", "P4", "E7301", "Drop", "impure", "outcomes"],
+        );
+
+        // 3. `pure fn` cannot silently drop an unconstrained generic `T` (unknown `Drop`).
+        assert_rejects_semantic(
+            "p6_pure_forget_generic",
+            r#"
+pure fn forget(value: T) where T {}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["pure", "P4", "Drop", "impure", "evidence", "outcomes"],
+        );
+
+        // 4. `pure fn` calling open trait method whose impl overrides `op_effect()` to `system()`.
+        assert_rejects_semantic(
+            "p6_pure_open_trait_system_override",
+            r#"
+pub trait OpenEff {
+    spec fn op_effect() -> MemoryEffect { empty_effect() }
+    fn run(comptime tag: u8, x: i64) -> i64
+    where outcomes Self.as(OpenEff).op_effect();
+}
+struct ImpureImpl {}
+impl OpenEff for ImpureImpl {
+    spec fn op_effect() -> MemoryEffect { system() }
+    fn run(comptime tag: u8, x: i64) -> i64 { x + tag.as(i64) }
+}
+pure fn bad_pure(x: i64) -> i64 {
+    ImpureImpl.as(OpenEff).run(1u8, x)
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7301", "system", "pure", "outcomes"],
+        );
+
+        // 5. Divergent default supplier must be rejected even if declared `pure`.
+        assert_rejects_semantic(
+            "p6_divergent_default",
+            r#"
+pure fn spin() -> bool { spin() }
+fn take(.flag: bool = spin()) -> bool { flag }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["P3", "termination", "stability", "default", "diverg"],
+        );
+    });
+}
+
+// =============================================================================
+// PILLAR 7: Pattern Views, `...` Rest Patterns, Orphan Rules + 6-Package
+//           Builtin Impl Exemption
+// =============================================================================
+
+#[test]
+fn pillar7_views_rest_patterns_and_orphan_exemption_positive_native() {
+    let source = r#"
+use std.prelude.*;
+use std.os.linux;
+
+-- 1. `...` rest patterns on structs, anonymous records, and enums + Drop cleanup
+comptime fn schema(...properties: T) -> T where T { properties }
+const SAMPLE = schema { a: true, b: false };
+typealias AnonPair = SAMPLE'type;
+fn build_rec(...properties: T) -> T where T { properties }
+
+struct Point3 { x: bool, y: bool, z: bool }
+enum Msg {
+    data { flag: bool, extra: bool },
+    empty,
+}
+
+struct OmittedTicket { id: u32 }
+impl Drop for OmittedTicket {
+    fn drop(*self) {
+        let _ = linux.write_str(2, "omitted_drop\n", 0);
+    }
+}
+
+struct Bag { keep: bool, omitted: OmittedTicket }
+
+struct Guarded { ticket: OmittedTicket, flag: bool }
+impl Drop for Guarded {
+    fn drop(*self) {
+        let _ = linux.write_str(2, "guarded_drop\n", 0);
+    }
+}
+
+-- 2. `ref` patterns and `'multi_deref`
+fn read_nested_ref(pp: **bool) -> bool {
+    let ref (ref x) = pp;
+    x
+}
+
+fn read_generic_multideref(pp: **T) -> T where T :- Copy {
+    pp'multi_deref
+}
+
+-- 3. `'tuple_enumerate` and `'tuple_indexed` in `inline for`
+fn check_tuple_views(rt: bool, n: i32) -> bool {
+    let het = (n, rt);
+    var enum_matched = false;
+    var enum_count: i32 = 0i32;
+    inline for elem in het'tuple_enumerate {
+        inline if elem'type == bool {
+            enum_matched = elem;
+        }
+        enum_count = enum_count + 1i32;
+    }
+
+    var idx_matched = false;
+    var idx_sum: i32 = 0i32;
+    inline for (idx, elem) in het'tuple_indexed {
+        inline if elem'type == bool {
+            inline if idx == 1 {
+                idx_matched = elem;
+            }
+        }
+        inline if idx == 1 {
+            idx_sum = idx_sum + 2i32;
+        } else {
+            idx_sum = idx_sum + 1i32;
+        }
+    }
+    enum_matched and enum_count == 2i32 and idx_matched and idx_sum == 3i32
+}
+
+-- 4. 6-package builtin impl exemption proven via real sysroot inherent/trait impls
+comptime fn check_sysroot_builtin_impls() -> bool {
+    let obj: meta.Object = { k: 1 };
+    obj.has_key(.k) and not obj.is_empty()
+}
+
+const SYSROOT_IMPL_OK: bool = check_sysroot_builtin_impls();
+
+pub fn main() -> i32 {
+    if not SYSROOT_IMPL_OK {
+        return 1i32;
+    }
+
+    let p = Point3 { x: true, y: false, z: false };
+    let Point3 { x, ... } = p;
+    let r = build_rec { a: true, b: false };
+    let { a, ... } = r;
+    let m = Msg.data { flag: true, extra: false };
+    let m_ok = m match {
+        .data { flag, ... } => flag,
+        .empty => false,
+    };
+    if not (x and a and m_ok) {
+        return 2i32;
+    }
+
+    -- Omitted affine field under `...` drops once when outer struct has no Drop
+    let bag = Bag { keep: true, omitted: OmittedTicket { id: 1u32 } };
+    let Bag { keep, ... } = bag;
+    if not keep {
+        return 3i32;
+    }
+
+    -- Binding only a Copy field under `...` on a Drop struct keeps parent intact for Drop
+    let guarded = Guarded { ticket: OmittedTicket { id: 2u32 }, flag: true };
+    let Guarded { flag, ... } = guarded;
+    if not flag {
+        return 4i32;
+    }
+
+    -- `ref` pattern & `'multi_deref`
+    var b = false;
+    var p1 = b.ref;
+    var p2 = p1.ref;
+    var p3 = p2.ref;
+    p3'multi_deref = true;
+    let ref_ok = read_nested_ref(p2) and read_generic_multideref(p2) and p3'multi_deref;
+    if not ref_ok {
+        return 5i32;
+    }
+
+    if not check_tuple_views(true, 7i32) {
+        return 6i32;
+    }
+
+    -- Real sysroot inherent methods on `str` and `u32` (builtin types implemented by builtin/std)
+    let text = "flurry";
+    let wrapped = 40u32.wrapping_add(2u32);
+    if text.len() != 6usize or wrapped != 42u32 {
+        return 7i32;
+    }
+
+    0i32
+}
+"#;
+    let out = build_and_run_ok("pillar7_pos", source);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr, "omitted_drop\nguarded_drop\nomitted_drop\n",
+        "[pillar7_pos] expected omitted Bag field drop followed by Guarded + inner field drop"
+    );
+}
+
+#[test]
+fn pillar7_views_rest_patterns_and_orphan_rule_rejections() {
+    with_reject_batch("pillar7", || {
+        // 1. Invalid rest pattern syntax (`..`, non-trailing `..., x`, duplicate `..., ...`).
+        assert_rejects_any(
+            "p7_two_dots_rest",
+            "struct P { x: bool, y: bool }\nfn f(p: P) -> bool { let P { x, .. } = p; x }\npub fn main() -> i32 { 0i32 }\n",
+            &["...", "..", "three dots"],
+        );
+        assert_rejects_any(
+            "p7_non_trailing_rest",
+            "struct P { x: bool, y: bool }\nfn f(p: P) -> bool { let P { ..., x } = p; x }\npub fn main() -> i32 { 0i32 }\n",
+            &["last", "trailing", "..."],
+        );
+        assert_rejects_any(
+            "p7_duplicate_rest",
+            "struct P { x: bool, y: bool }\nfn f(p: P) -> bool { let P { x, ..., ... } = p; x }\npub fn main() -> i32 { 0i32 }\n",
+            &["duplicate", "..."],
+        );
+
+        // 2. Partial move of non-Copy field under `...` from a Drop struct or Drop enum.
+        assert_rejects_semantic(
+            "p7_partial_move_drop_struct",
+            r#"
+struct Ticket { flag: bool }
+impl Drop for Ticket { fn drop(*self) {} }
+struct Guarded { ticket: Ticket, flag: bool }
+impl Drop for Guarded { fn drop(*self) {} }
+fn bad(g: Guarded) -> Ticket { let Guarded { ticket, ... } = g; ticket }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["Drop", "partial", "Copy", "..."],
+        );
+        assert_rejects_semantic(
+            "p7_partial_move_drop_enum",
+            r#"
+struct Ticket { flag: bool }
+impl Drop for Ticket { fn drop(*self) {} }
+enum GuardedEnum { pair { ticket: Ticket, flag: bool } }
+impl Drop for GuardedEnum { fn drop(*self) {} }
+fn bad(g: GuardedEnum) -> Ticket {
+    g match { .pair { ticket, ... } => ticket }
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["Drop", "partial", "Copy", "..."],
+        );
+
+        // 3. `ref` pattern on non-pointer, `ref` on `*NonCopy`, and unsupported `async` pattern.
+        assert_rejects_semantic(
+            "p7_ref_non_ptr",
+            "fn bad(b: bool) -> bool { let ref x = b; x }\npub fn main() -> i32 { 0i32 }\n",
+            &["pointer", "ref"],
+        );
+        assert_rejects_semantic(
+            "p7_ref_non_copy",
+            r#"
+struct OnceBox { flag: bool }
+impl Drop for OnceBox { fn drop(*self) {} }
+fn bad(p: *OnceBox) -> OnceBox { let ref x = p; x }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["Copy", "pointer"],
+        );
+        assert_rejects_any(
+            "p7_async_pattern",
+            "fn bad(b: bool) -> bool { b match { async x => x } }\npub fn main() -> i32 { 0i32 }\n",
+            &["async"],
+        );
+
+        // 4. `'multi_deref` on non-pointer / non-Copy, and `'tuple_indexed` outside `inline for`.
+        assert_rejects_semantic(
+            "p7_multideref_non_ptr",
+            "fn bad(b: bool) -> bool { b'multi_deref }\npub fn main() -> i32 { 0i32 }\n",
+            &["multi_deref", "pointer"],
+        );
+        assert_rejects_semantic(
+            "p7_multideref_non_copy",
+            "fn bad(pp: **T) -> T where T { pp'multi_deref }\npub fn main() -> i32 { 0i32 }\n",
+            &["Copy", "pointer"],
+        );
+        assert_rejects_semantic(
+            "p7_tuple_indexed_outside_inline_for",
+            "fn bad() { let tup = (true, false); let _v = tup'tuple_indexed; }\npub fn main() -> i32 { 0i32 }\n",
+            &["tuple_indexed", "inline for"],
+        );
+
+        // 5. Orphan rules & builtin impl boundary: user package MUST NOT add inherent impls on
+        //    builtin types (even inside a local `mod meta { ... }`) or implement foreign traits
+        //    for foreign/builtin types!
+        assert_rejects_semantic(
+            "p7_user_inherent_impl_builtin_u32",
+            r#"
+impl u32 {
+    pub fn bad_ext(self) -> u32 { self }
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["orphan", "builtin", "inherent", "local", "foreign"],
+        );
+        assert_rejects_semantic(
+            "p7_user_spoof_mod_meta_impl_object",
+            r#"
+mod meta {
+    impl u32 {
+        pub fn injected(self) -> u32 { self }
+    }
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["orphan", "builtin", "inherent", "local", "foreign"],
+        );
+
+        assert_rejects_two_package(
+            "p7_orphan_foreign_trait_for_foreign_type",
+            "pub trait ForeignTrait { fn ping(self) -> u32; }\npub struct ForeignStruct { pub v: u32 }\n",
+            r#"
+use base.{ForeignTrait, ForeignStruct};
+impl ForeignTrait for ForeignStruct {
+    fn ping(self) -> u32 { self.v }
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["orphan", "coherence", "local", "foreign"],
+        );
+
+        assert_rejects_two_package(
+            "p7_orphan_foreign_trait_for_builtin_u32",
+            "pub trait ForeignTrait { fn ping(self) -> u32; }\n",
+            r#"
+use base.ForeignTrait;
+impl ForeignTrait for u32 {
+    fn ping(self) -> u32 { self }
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["orphan", "coherence", "local", "builtin", "foreign"],
+        );
+    });
+}
+
+// =============================================================================
+// PILLAR 8: Error Handling (`!Err` / `catch` / `HandleError` / `DefaultAllocator`
+//           zero-`AllocErr`) vs Algebraic Effects (`Direct` / `DirectPassing` /
+//           `Capturing`) Separation
+// =============================================================================
+
+#[test]
+fn pillar8_errors_vs_effects_and_default_allocator_positive_native() {
+    let source = r#"
+use std.prelude.*;
+use std.mem.{
+    AllocErr, Allocator, DecideAllocErr, DefaultAllocator, FixedBufferAllocator, Layout,
+    SystemAllocator, deliver_alloc, is_default_allocator,
+};
+
+-- 1. Error rows, reordering, empty row erasure, nested merge, `catch`, and `HandleError.use`
+enum LimitErr {
+    TooLarge(u32),
+}
+
+enum AuditErr {
+    Rejected,
+}
+
+typealias PlainU32 = ![] u32;
+typealias MergedErr = !LimitErr !AuditErr u32;
+
+fn pass_plain(v: PlainU32) -> u32 { v }
+fn reorder_rows(v: ![LimitErr, AuditErr] u32) -> ![AuditErr, LimitErr] u32 { v }
+
+struct ClampTo {
+    max: u32,
+}
+
+impl HandleError<LimitErr, u32> for ClampTo {
+    fn handle_error(*self, value: LimitErr) -> u32 {
+        value match {
+            LimitErr.TooLarge(n) => if n > self.max.* { self.max.* } else { n },
+        }
+    }
+}
+
+fn check_both(v: u32) -> MergedErr {
+    if v == 0u32 {
+        error AuditErr.Rejected
+    } else if v <= 8u32 {
+        v
+    } else {
+        error LimitErr.TooLarge(v)
+    }
+}
+
+fn handle_limit_via_use(v: u32) -> !AuditErr u32 {
+    reorder_rows(check_both(v)).use(ClampTo { max: 8u32 })
+}
+
+-- 2. DefaultAllocator zero-`AllocErr` paradigm (`DecideAllocErr` + `deliver_alloc`)
+fn alloc_tagged(v: u64, bytes: u64) -> !DecideAllocErr(allocator) u64
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let layout = Layout.new(bytes, 8u64) match {
+        l? => l,
+        null => return deliver_alloc<.allocator = allocator>(error AllocErr.InvalidLayout),
+    };
+    let raw: !AllocErr u64 = allocator.as(Allocator).allocate(layout) match {
+        blk! => {
+            unsafe { allocator.as(Allocator).deallocate(blk); }
+            v
+        },
+        error e => error e,
+    };
+    deliver_alloc<.allocator = allocator>(raw)
+}
+
+-- 3. Algebraic effects (`Direct`, `DirectPassing`, `Capturing`) completely orthogonal to `!Err`
+effect direct_scale(x: u32) -> u32;
+
+^attrs.effects.direct_passing
+effect env_bias() -> u32;
+
+effect suspend_step(x: u32, catch k: builtin.Continuation) -> u32;
+
+fn combined_effects_and_errors(x: u32) -> #[direct_scale, env_bias, suspend_step] !LimitErr u32 {
+    let b = env_bias()#;
+    let s = direct_scale(x)#;
+    let r = suspend_step(s + b)#;
+    if r > 100u32 {
+        error LimitErr.TooLarge(r)
+    } else {
+        r
+    }
+}
+
+const DEFAULT_ALLOC_IS_DEFAULT: bool = is_default_allocator(DefaultAllocator.default);
+
+pub fn main() -> i32 {
+    if not DEFAULT_ALLOC_IS_DEFAULT {
+        return 1i32;
+    }
+
+    -- Error handling + catch before/after + HandleError.use
+    var before_seen = false;
+    var after_seen = false;
+    let caught_ok = handle_limit_via_use(12u32)! {
+        catch _ => { before_seen = true; },
+        AuditErr.Rejected => 0u32,
+        catch _ => { after_seen = true; 0u32 },
+    };
+    let caught_err = handle_limit_via_use(0u32)! {
+        AuditErr.Rejected => 77u32,
+    };
+    if pass_plain(5u32) != 5u32 or caught_ok != 8u32 or caught_err != 77u32 or before_seen or after_seen {
+        return 2i32;
+    }
+
+    -- DefaultAllocator zero-AllocErr: NO `!` or error handling needed!
+    let plain_default: u64 = alloc_tagged(42u64, 16u64);
+    if plain_default != 42u64 {
+        return 3i32;
+    }
+
+    -- Custom FixedBufferAllocator retains `!AllocErr` and reports OOM cleanly!
+    let backing_layout = Layout.new(32u64, 8u64) match {
+        l? => l,
+        null => return 4i32,
+    };
+    let backing = SystemAllocator.default.as(Allocator).allocate(backing_layout) match {
+        b! => b,
+        error _ => return 5i32,
+    };
+    var fba = FixedBufferAllocator.from_raw_block(backing);
+    let custom_ok = alloc_tagged<.A = FixedBufferAllocator, .allocator = fba.ref>(99u64, 16u64) match {
+        v! => v == 99u64,
+        error _ => false,
+    };
+    let custom_oom = alloc_tagged<.A = FixedBufferAllocator, .allocator = fba.ref>(99u64, 64u64) match {
+        _! => false,
+        error e => e match {
+            .OutOfMemory => true,
+            .InvalidLayout => false,
+        },
+    };
+    unsafe { SystemAllocator.default.as(Allocator).deallocate(backing); }
+    if not custom_ok or not custom_oom {
+        return 6i32;
+    }
+
+    -- Orthogonal effects + errors: `# { ... }` handles effects, `! { ... }` handles errors
+    var dp_count: u32 = 0u32;
+    let eff_err_res: !LimitErr u32 = combined_effects_and_errors(10u32)# {
+        env_bias() => {
+            dp_count = dp_count + 1u32;
+            5u32
+        },
+        direct_scale(x) => x * 2u32,
+        suspend_step(x, _k) => {
+            resume (x + 17u32);
+            0u32
+        },
+    };
+    -- env_bias = 5 (once), direct_scale(10) = 20, suspend_step(25) -> 42
+    let final_val = eff_err_res! {
+        LimitErr.TooLarge(_) => 0u32,
+    };
+    if final_val != 42u32 or dp_count != 1u32 {
+        return 7i32;
+    }
+
+    0i32
+}
+"#;
+    build_and_run_ok("pillar8_pos", source);
+}
+
+#[test]
+fn pillar8_errors_vs_effects_separation_and_contract_rejections() {
+    with_reject_batch("pillar8", || {
+        // 1. Error row mismatches: wrong error type, error in plain fn, dropping unhandled label.
+        assert_rejects_semantic(
+            "p8_error_row_mismatch",
+            r#"
+enum FirstErr { Bad }
+enum SecondErr { Bad }
+fn pass(v: !FirstErr bool) -> !SecondErr bool { v }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["mismatch", "FirstErr", "SecondErr", "error"],
+        );
+        assert_rejects_semantic(
+            "p8_error_in_plain_fn",
+            r#"
+enum FirstErr { Bad }
+fn bad() -> bool { error FirstErr.Bad }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["error", "mismatch"],
+        );
+        assert_rejects_semantic(
+            "p8_drop_unhandled_error_label",
+            r#"
+enum FirstErr { Bad }
+enum SecondErr { Bad }
+fn bad(v: ![FirstErr, SecondErr] bool) -> !FirstErr bool { v }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["mismatch", "SecondErr", "error"],
+        );
+
+        // 2. Custom allocator `DecideAllocErr` MUST NOT erase `AllocErr`!
+        assert_rejects_semantic(
+            "p8_custom_allocator_retains_alloc_err",
+            r#"
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, FixedBufferAllocator, deliver_alloc};
+fn alloc_val() -> !DecideAllocErr(allocator) u64
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<.allocator = allocator>(42u64)
+}
+fn bad(fba: *FixedBufferAllocator) -> u64 {
+    -- Must fail: custom allocator returns `!AllocErr u64`, not plain `u64`!
+    alloc_val<.A = FixedBufferAllocator, .allocator = fba>()
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["mismatch", "AllocErr", "error"],
+        );
+
+        // 3. Invalid `catch` positions/counts and leaking catch binding.
+        assert_rejects_any(
+            "p8_invalid_catch_position",
+            r#"
+enum MyErr { Fail }
+fn prod() -> !MyErr bool { error MyErr.Fail }
+fn bad() -> bool {
+    prod()! {
+        catch _ => true,
+        _ => false,
+    }
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["catch"],
+        );
+
+        // 4. `HandleError.use(...)` rejections: non-error operand and missing impl.
+        assert_rejects_semantic(
+            "p8_use_non_error",
+            r#"
+struct H {}
+fn plain() -> u32 { 1u32 }
+fn bad() -> u32 { plain().use(H {}) }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["error", "HandleError"],
+        );
+        assert_rejects_semantic(
+            "p8_use_missing_impl",
+            r#"
+enum LimitErr { TooLarge }
+struct Unrelated {}
+fn checked() -> !LimitErr u32 { error LimitErr.TooLarge }
+fn bad() -> u32 { checked().use(Unrelated {}) }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["HandleError"],
+        );
+
+        // 5. Effect declaration & continuation rejections (`catch` rules, `direct_passing`,
+        //    moving + resuming `k`, `Continuation` affine / not Copy or Clone).
+        assert_rejects_any(
+            "p8_catch_on_ordinary_fn",
+            "fn bad(x: u32, catch k: builtin.Continuation) {}\npub fn main() -> i32 { 0i32 }\n",
+            &["catch"],
+        );
+        assert_rejects_semantic(
+            "p8_direct_passing_with_catch",
+            "^attrs.effects.direct_passing\neffect bad(catch k: builtin.Continuation);\npub fn main() -> i32 { 0i32 }\n",
+            &["direct", "passing", "catch"],
+        );
+        assert_rejects_semantic(
+            "p8_direct_passing_with_param",
+            "^attrs.effects.direct_passing\neffect bad(x: u32) -> u32;\npub fn main() -> i32 { 0i32 }\n",
+            &["direct", "passing", "parameter"],
+        );
+        assert_rejects_semantic(
+            "p8_catch_non_continuation",
+            "effect bad(v: u32, catch k: u32);\npub fn main() -> i32 { 0i32 }\n",
+            &["Continuation"],
+        );
+        assert_rejects_semantic(
+            "p8_move_and_resume_continuation",
+            r#"
+effect yield_num(v: u32, catch k: builtin.Continuation);
+fn consume(k: builtin.Continuation) {}
+fn step() -> #yield_num u32 { yield_num(1u32)#; 42u32 }
+fn bad() -> u32 {
+    step()# {
+        yield_num(v, k) => {
+            consume(k);
+            resume;
+            v
+        },
+    }
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["continuation", "resume", "move"],
+        );
+        assert_rejects_semantic(
+            "p8_continuation_not_copy",
+            r#"
+fn require_copy(v: T) where T :- Copy {}
+fn bad(k: builtin.Continuation) { require_copy(k); }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["Copy", "Continuation", "trait", "impl"],
+        );
+
+        // 6. STRICT ERROR vs EFFECT SEPARATION:
+        //    - Unhandled effect in non-effectful `fn() -> u32` rejected.
+        //    - Cannot handle an error with `# { ... }` effect handler.
+        //    - Cannot handle an algebraic effect with `! { ... }` error handler.
+        //    - Cannot use an `effect` as an error type in `!my_eff u32`.
+        assert_rejects_semantic(
+            "p8_unhandled_effect",
+            r#"
+effect ping() -> u32;
+fn bad() -> u32 { ping()# }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["effect", "ping", "unhandled", "row"],
+        );
+        assert_rejects_semantic(
+            "p8_handle_error_with_effect_syntax",
+            r#"
+enum MyErr { Fail }
+fn fallible() -> !MyErr u32 { error MyErr.Fail }
+fn bad() -> u32 {
+    fallible()# {
+        MyErr.Fail => 0u32,
+    }
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["effect", "MyErr", "handler"],
+        );
+        assert_rejects_semantic(
+            "p8_handle_effect_with_error_syntax",
+            r#"
+effect ping() -> u32;
+fn effectful() -> #ping u32 { ping()# }
+fn bad() -> #ping u32 {
+    effectful()! {
+        _ => 0u32,
+    }
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["error", "effect", "operand", "qualified"],
+        );
+        assert_rejects_semantic(
+            "p8_effect_in_error_row",
+            r#"
+effect ping() -> u32;
+fn bad() -> !ping u32 { 0u32 }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["type", "effect", "ping", "error"],
+        );
+    });
+}
+
+// =============================================================================
+// PILLAR 9: Comptime Value-Reference Semantics (No Comptime Pointers) &
+//           Non-Unfolding `NormalForm` Identity (`Identity<T> != T`)
+// =============================================================================
+
+#[test]
+fn pillar9_comptime_value_ref_and_normal_form_identity_positive_native() {
+    let source = r#"
+use std.prelude.*;
+
+-- 1. Comptime value-reference `self` mutation (no pointers, no runtime Copy/Clone required!)
+struct AffineCounter {
+    count: Integer,
+}
+
+impl AffineCounter {
+    comptime fn bump(self, delta: Integer) -> Integer {
+        self.count = self.count + delta;
+        self.count
+    }
+}
+
+comptime fn check_comptime_value_ref() -> bool {
+    var counter = AffineCounter { count: 10 };
+    let snapshot = counter;
+    let first = counter.bump(5);
+    let second = counter.bump(7);
+    -- `snapshot` retained value 10 while `counter` mutated in place to 22 via value-ref `self`!
+    snapshot.count == 10 and first == 15 and second == 22 and counter.count == 22
+}
+
+-- 2. Comptime may construct runtime pointer TYPES (*T) without executing pointer ops
+comptime fn PtrTo(T: Type) -> Type {
+    *T
+}
+
+-- 3. Non-unfolding NormalForm identity (`Identity<T> != T`) + forward congruence + NF domains
+pure comptime fn Identity<T> -> Type { T }
+pure comptime fn Shape<T, count: Integer> -> Type { T }
+pure comptime fn Key<Es: meta.List<Type>, value: Tuple<.Es = Es>> -> Type { bool }
+
+fn forward_congruence(x: Identity<A>) -> Identity<B>
+where
+    A,
+    B,
+    requires A == B,
+{
+    x
+}
+
+fn shape_id(v: Shape<T, n>) -> Shape<T, n>
+where
+    T,
+    n: Integer,
+{
+    v
+}
+
+fn shape_forward(v: Shape<bool, 3>) -> Shape<bool, 3> {
+    shape_id(v)
+}
+
+comptime fn check_normal_form_identity() -> i32 {
+    if not (Identity<u32> != u32) {
+        return 21i32;
+    }
+    if not (Identity<u32> == Identity<u32>) {
+        return 22i32;
+    }
+    if not (PtrTo(u32) == *u32) {
+        return 23i32;
+    }
+    if not (Key<[bool], (true,)> == Key<[bool], (true,)>) {
+        return 24i32;
+    }
+    if not (Key<[bool], (true,)> != Key<[bool], (false,)>) {
+        return 25i32;
+    }
+    0i32
+}
+
+const VALUE_REF_OK: bool = check_comptime_value_ref();
+const NF_IDENTITY_CODE: i32 = check_normal_form_identity();
+
+pub fn main() -> i32 {
+    if not VALUE_REF_OK {
+        return 11i32;
+    }
+    if NF_IDENTITY_CODE != 0i32 {
+        return NF_IDENTITY_CODE;
+    }
+
+    var x: u32 = 41u32;
+    let p: PtrTo(u32) = x.ref;
+    p.* = p.* + 1u32;
+    if x != 42u32 {
+        return 2i32;
+    }
+
+    let _ = forward_congruence<bool, bool>;
+    let _ = shape_forward;
+    0i32
+}
+"#;
+    build_and_run_ok("pillar9_pos", source);
+}
+
+#[test]
+fn pillar9_comptime_pointers_and_normal_form_identity_rejections() {
+    with_reject_batch("pillar9", || {
+        // 1. Comptime pointer operations MUST be rejected before/during comptime evaluation.
+        for (tag, src) in [
+            (
+                "p9_ct_ref_deref",
+                "comptime fn bad() -> bool { let v = true; v.ref.* }",
+            ),
+            (
+                "p9_ct_ref_write",
+                "comptime fn bad() -> bool { var v = false; v.ref.* = true; v }",
+            ),
+            (
+                "p9_ct_dead_branch_ref_write",
+                "comptime fn bad() -> bool { var v = false; if false { v.ref.* = true; } v }",
+            ),
+            (
+                "p9_ct_ptr_param_deref",
+                "comptime fn bad(p: *bool) -> bool { p.* }",
+            ),
+            (
+                "p9_ct_ptr_field_proj",
+                "struct Cell { v: bool }\ncomptime fn bad(p: *Cell) -> *bool { p.v }",
+            ),
+            (
+                "p9_ct_ptr_in_quote_producer",
+                "comptime fn bad() -> <|- bool> { let v = true; let obs = v.ref.*; '(obs) }",
+            ),
+        ] {
+            assert_rejects_semantic(
+                tag,
+                &format!("{src}\npub fn main() -> i32 {{ 0i32 }}\n"),
+                &["pointer", "comptime", "phase", "immutable"],
+            );
+        }
+
+        // 2. Comptime pointer receiver (`*self`) MUST be rejected on both `impl` and `trait`.
+        assert_rejects_semantic(
+            "p9_ct_ptr_self_impl",
+            r#"
+struct Cell { v: bool }
+impl Cell {
+    comptime fn bad(*self) -> bool { true }
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["value-reference", "comptime", "self", "pointer"],
+        );
+        assert_rejects_semantic(
+            "p9_ct_ptr_self_trait",
+            r#"
+trait Build {
+    comptime fn bad(*self) -> bool;
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["value-reference", "comptime", "self", "pointer"],
+        );
+
+        // 3. Non-unfolding `NormalForm` identity rejections:
+        //    - `Identity<bool>` MUST NOT unify with `bool`!
+        assert_rejects_semantic(
+            "p9_nf_no_unfold_fn_ret",
+            r#"
+pure comptime fn Identity<T> -> Type { T }
+fn bad(x: Identity<bool>) -> bool { x }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["mismatch", "Identity", "bool"],
+        );
+        assert_rejects_semantic(
+            "p9_nf_no_unfold_domain_value",
+            r#"
+pure comptime fn Identity<T> -> Type { T }
+pure comptime fn Key<T, value: Identity<T>> -> Type { T }
+const BAD: Type = Key<bool, true>;
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["mismatch", "Identity", "bool"],
+        );
+        assert_rejects_semantic(
+            "p9_nf_shape_count_mismatch",
+            r#"
+pure comptime fn Shape<T, count: Integer> -> Type { T }
+fn bad(v: Shape<bool, 3>) -> Shape<bool, 4> { v }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["mismatch", "Shape"],
+        );
+
+        // 4. Opaque NormalForm heads do NOT imply injectivity (`Key<A> == Key<B>` does not prove `A == B`).
+        assert_rejects_semantic(
+            "p9_nf_no_inverse_congruence",
+            r#"
+pure comptime fn Key<T> -> Type { T }
+fn bad_inverse(x: A) -> B where A, B, requires Key<A> == Key<B> { x }
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["mismatch", "A", "B"],
+        );
+
+        // 5. Dependent `Tuple<.Es = Es>` domain rejects arity/type/container mismatches.
+        assert_rejects_semantic(
+            "p9_nf_dependent_tuple_arity_mismatch",
+            r#"
+pure comptime fn Key<Es: meta.List<Type>, value: Tuple<.Es = Es>> -> Type { bool }
+const BAD: Type = Key<[bool], (true, false)>;
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["mismatch", "Tuple", "arity", "comptime"],
+        );
+        assert_rejects_semantic(
+            "p9_nf_dependent_tuple_container_mismatch",
+            r#"
+pure comptime fn Key<Es: meta.List<Type>, value: Tuple<.Es = Es>> -> Type { bool }
+const BAD: Type = Key<[bool], [true]>;
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["mismatch", "Tuple", "List", "comptime"],
+        );
+    });
+}
+
+#[allow(dead_code)]
+fn _keep_assert_check_ok_used() {
+    let _ = assert_check_ok as fn(&str, &str);
+}

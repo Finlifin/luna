@@ -2839,6 +2839,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 }
                 Ok(EvalFlow::Value(VmVal::UNIT))
             }
+            ExprView::AssertReachability { value, .. } => self.eval_expr_tier0(body, value),
             ExprView::MemoryViewRoot(_)
             | ExprView::MemoryViewEmpty
             | ExprView::MemSpecUnary { .. }
@@ -2846,8 +2847,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             | ExprView::MemViewUnion(_)
             | ExprView::MemEffectAtomic { .. }
             | ExprView::MemEffectJoin(..)
-            | ExprView::MemSeparated(..)
-            | ExprView::AssertReachability { .. } => Ok(EvalFlow::Value(VmVal::UNIT)),
+            | ExprView::MemSeparated(..) => Ok(EvalFlow::Value(VmVal::UNIT)),
             ExprView::QuoteExpr { fragment, .. } => {
                 let frag = body
                     .quote_fragments
@@ -5428,15 +5428,152 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     .is_some_and(|&t| matches!(self.pool().view(t), TermData::Record(_)));
                 Ok(self.pool().intern_term(tid, &TermKey::ValBool(res)))
             }
+            "object_length" => {
+                let obj_arg = args.last().copied().unwrap_or(TermId::VAL_UNIT);
+                let rec_term = match self.pool().view(obj_arg) {
+                    TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
+                    _ => obj_arg,
+                };
+                let len = match self.pool().view(rec_term) {
+                    TermData::ValRecord(entries) => entries.len() as u64,
+                    _ => 0,
+                };
+                Ok(crate::ops_kernel::intern_u64_term(self.pool(), tid, len))
+            }
+            "object_key" => {
+                let (obj_arg, idx_arg) = if args.len() >= 2 {
+                    (args[args.len() - 2], args[args.len() - 1])
+                } else {
+                    return Err(VmError::InvalidOperation(
+                        "object_key expects (Object, Integer)".into(),
+                    ));
+                };
+                let rec_term = match self.pool().view(obj_arg) {
+                    TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
+                    _ => obj_arg,
+                };
+                let TermData::ValRecord(entries) = self.pool().view(rec_term) else {
+                    return Err(VmError::TypeMismatch {
+                        expected: "Object",
+                        detail: format!("object_key on {:?}", self.pool().view(rec_term)),
+                    });
+                };
+                let idx = term_to_usize(self.pool(), idx_arg)?;
+                let (name, _) = entries.get(idx).copied().ok_or(VmError::IndexOutOfBounds {
+                    index: idx as i128,
+                    len: entries.len(),
+                })?;
+                let opt_val = if name == SymId::EMPTY {
+                    None
+                } else {
+                    Some(self.pool().intern_term(tid, &TermKey::ValSymbol(name)))
+                };
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValOptional {
+                        ty: _result_ty,
+                        value: opt_val,
+                    },
+                ))
+            }
+            "object_entry_type" => {
+                let (obj_arg, idx_arg) = if args.len() >= 2 {
+                    (args[args.len() - 2], args[args.len() - 1])
+                } else {
+                    return Err(VmError::InvalidOperation(
+                        "object_entry_type expects (Object, Integer)".into(),
+                    ));
+                };
+                let rec_term = match self.pool().view(obj_arg) {
+                    TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
+                    _ => obj_arg,
+                };
+                let TermData::ValRecord(entries) = self.pool().view(rec_term) else {
+                    return Err(VmError::TypeMismatch {
+                        expected: "Object",
+                        detail: format!("object_entry_type on {:?}", self.pool().view(rec_term)),
+                    });
+                };
+                let idx = term_to_usize(self.pool(), idx_arg)?;
+                let (_, val) = entries.get(idx).copied().ok_or(VmError::IndexOutOfBounds {
+                    index: idx as i128,
+                    len: entries.len(),
+                })?;
+                Ok(crate::reflection::infer_value_type_basic(
+                    self.pool(),
+                    tid,
+                    val,
+                ))
+            }
+            "object_value" => {
+                let (ty_arg, obj_arg, idx_arg) = if args.len() >= 3 {
+                    (Some(args[0]), args[1], args[2])
+                } else if args.len() == 2 {
+                    (None, args[0], args[1])
+                } else {
+                    return Err(VmError::InvalidOperation(
+                        "object_value expects (T, Object, Integer)".into(),
+                    ));
+                };
+                let rec_term = match self.pool().view(obj_arg) {
+                    TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
+                    _ => obj_arg,
+                };
+                let TermData::ValRecord(entries) = self.pool().view(rec_term) else {
+                    return Err(VmError::TypeMismatch {
+                        expected: "Object",
+                        detail: format!("object_value on {:?}", self.pool().view(rec_term)),
+                    });
+                };
+                let idx = term_to_usize(self.pool(), idx_arg)?;
+                let (_, val) = entries.get(idx).copied().ok_or(VmError::IndexOutOfBounds {
+                    index: idx as i128,
+                    len: entries.len(),
+                })?;
+                let matches_ty = ty_arg.is_none_or(|wanted| {
+                    if wanted == TermId::ANY_TYPE {
+                        return true;
+                    }
+                    let actual = crate::reflection::infer_value_type_basic(self.pool(), tid, val);
+                    actual == wanted
+                        || actual == TermId::ANY_TYPE
+                        || (matches!(self.pool().view(val), TermData::ValInt(_))
+                            && matches!(
+                                self.pool().view(wanted),
+                                TermData::Primitive(
+                                    semantic_pool::Primitive::Integer
+                                        | semantic_pool::Primitive::U8
+                                        | semantic_pool::Primitive::U16
+                                        | semantic_pool::Primitive::U32
+                                        | semantic_pool::Primitive::U64
+                                        | semantic_pool::Primitive::U128
+                                        | semantic_pool::Primitive::Usize
+                                        | semantic_pool::Primitive::I8
+                                        | semantic_pool::Primitive::I16
+                                        | semantic_pool::Primitive::I32
+                                        | semantic_pool::Primitive::I64
+                                        | semantic_pool::Primitive::I128
+                                        | semantic_pool::Primitive::Isize
+                                )
+                            ))
+                });
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValOptional {
+                        ty: _result_ty,
+                        value: matches_ty.then_some(val),
+                    },
+                ))
+            }
             "object_get" => {
                 let mut found: Option<TermId> = None;
                 // `.object_get'builtin` takes `(T, self: Object, key: Symbol)` (3 args), or `(self, key)` (2 args).
-                let (obj_arg, key_arg) = if args.len() >= 3 {
-                    (Some(args[1]), Some(args[2]))
+                let (ty_arg, obj_arg, key_arg) = if args.len() >= 3 {
+                    (Some(args[0]), Some(args[1]), Some(args[2]))
                 } else if args.len() == 2 {
-                    (Some(args[0]), Some(args[1]))
+                    (None, Some(args[0]), Some(args[1]))
                 } else {
-                    (None, None)
+                    (None, None, None)
                 };
                 if let (Some(obj_t), Some(key_t)) = (obj_arg, key_arg) {
                     let key_sym = match self.pool().view(key_t) {
@@ -5452,7 +5589,40 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                             // Last-write-wins matching attribute merge precedence.
                             for (ek, ev) in entries.into_iter().rev() {
                                 if ek == ks {
-                                    found = Some(ev);
+                                    let matches_ty = ty_arg.is_none_or(|wanted| {
+                                        if wanted == TermId::ANY_TYPE {
+                                            return true;
+                                        }
+                                        let actual = crate::reflection::infer_value_type_basic(
+                                            self.pool(),
+                                            tid,
+                                            ev,
+                                        );
+                                        actual == wanted
+                                            || actual == TermId::ANY_TYPE
+                                            || (matches!(self.pool().view(ev), TermData::ValInt(_))
+                                                && matches!(
+                                                    self.pool().view(wanted),
+                                                    TermData::Primitive(
+                                                        semantic_pool::Primitive::Integer
+                                                            | semantic_pool::Primitive::U8
+                                                            | semantic_pool::Primitive::U16
+                                                            | semantic_pool::Primitive::U32
+                                                            | semantic_pool::Primitive::U64
+                                                            | semantic_pool::Primitive::U128
+                                                            | semantic_pool::Primitive::Usize
+                                                            | semantic_pool::Primitive::I8
+                                                            | semantic_pool::Primitive::I16
+                                                            | semantic_pool::Primitive::I32
+                                                            | semantic_pool::Primitive::I64
+                                                            | semantic_pool::Primitive::I128
+                                                            | semantic_pool::Primitive::Isize
+                                                    )
+                                                ))
+                                    });
+                                    if matches_ty {
+                                        found = Some(ev);
+                                    }
                                     break;
                                 }
                             }
@@ -5466,6 +5636,173 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         value: found,
                     },
                 ))
+            }
+            "object_concat" => {
+                if args.len() < 2 {
+                    return Err(VmError::InvalidOperation(
+                        "object_concat expects (Object, Object)".into(),
+                    ));
+                }
+                let unwrap_obj = |t: TermId| match self.pool().view(t) {
+                    TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
+                    _ => t,
+                };
+                let l_rec = unwrap_obj(args[args.len() - 2]);
+                let r_rec = unwrap_obj(args[args.len() - 1]);
+                let mut entries = match self.pool().view(l_rec) {
+                    TermData::ValRecord(e) => e,
+                    other => {
+                        return Err(VmError::TypeMismatch {
+                            expected: "Object",
+                            detail: format!("object_concat lhs {other:?}"),
+                        });
+                    }
+                };
+                match self.pool().view(r_rec) {
+                    TermData::ValRecord(rhs) => entries.extend(rhs),
+                    other => {
+                        return Err(VmError::TypeMismatch {
+                            expected: "Object",
+                            detail: format!("object_concat rhs {other:?}"),
+                        });
+                    }
+                }
+                Ok(self.pool().intern_term(tid, &TermKey::ValRecord(&entries)))
+            }
+            "object_append" => {
+                // `(comptime T, Object, ?Symbol, T) -> Object` or `(Object, ?Symbol, T) -> Object`.
+                let (obj_arg, key_arg, val_arg) = if args.len() >= 4 {
+                    (args[1], args[2], args[3])
+                } else if args.len() == 3 {
+                    (args[0], args[1], args[2])
+                } else {
+                    return Err(VmError::InvalidOperation(
+                        "object_append expects (T, Object, ?Symbol, T)".into(),
+                    ));
+                };
+                let rec_term = match self.pool().view(obj_arg) {
+                    TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
+                    _ => obj_arg,
+                };
+                let mut entries = match self.pool().view(rec_term) {
+                    TermData::ValRecord(e) => e,
+                    other => {
+                        return Err(VmError::TypeMismatch {
+                            expected: "Object",
+                            detail: format!("object_append on {other:?}"),
+                        });
+                    }
+                };
+                let key = match self.pool().view(key_arg) {
+                    TermData::ValOptional { value: None, .. } => SymId::EMPTY,
+                    TermData::ValOptional { value: Some(v), .. } => {
+                        crate::reflection::extract_sym(self.pool(), v)?
+                    }
+                    _ => crate::reflection::extract_sym(self.pool(), key_arg)?,
+                };
+                entries.push((key, val_arg));
+                Ok(self.pool().intern_term(tid, &TermKey::ValRecord(&entries)))
+            }
+            "object_replace" => {
+                // `(comptime T, Object, Integer, T) -> Object` or `(Object, Integer, T) -> Object`.
+                let (obj_arg, idx_arg, val_arg) = if args.len() >= 4 {
+                    (args[1], args[2], args[3])
+                } else if args.len() == 3 {
+                    (args[0], args[1], args[2])
+                } else {
+                    return Err(VmError::InvalidOperation(
+                        "object_replace expects (T, Object, Integer, T)".into(),
+                    ));
+                };
+                let rec_term = match self.pool().view(obj_arg) {
+                    TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
+                    _ => obj_arg,
+                };
+                let mut entries = match self.pool().view(rec_term) {
+                    TermData::ValRecord(e) => e,
+                    other => {
+                        return Err(VmError::TypeMismatch {
+                            expected: "Object",
+                            detail: format!("object_replace on {other:?}"),
+                        });
+                    }
+                };
+                let idx = term_to_usize(self.pool(), idx_arg)?;
+                if idx >= entries.len() {
+                    return Err(VmError::IndexOutOfBounds {
+                        index: idx as i128,
+                        len: entries.len(),
+                    });
+                }
+                entries[idx].1 = val_arg;
+                Ok(self.pool().intern_term(tid, &TermKey::ValRecord(&entries)))
+            }
+            "object_remove" => {
+                let (obj_arg, idx_arg) = if args.len() >= 2 {
+                    (args[args.len() - 2], args[args.len() - 1])
+                } else {
+                    return Err(VmError::InvalidOperation(
+                        "object_remove expects (Object, Integer)".into(),
+                    ));
+                };
+                let rec_term = match self.pool().view(obj_arg) {
+                    TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
+                    _ => obj_arg,
+                };
+                let mut entries = match self.pool().view(rec_term) {
+                    TermData::ValRecord(e) => e,
+                    other => {
+                        return Err(VmError::TypeMismatch {
+                            expected: "Object",
+                            detail: format!("object_remove on {other:?}"),
+                        });
+                    }
+                };
+                let idx = term_to_usize(self.pool(), idx_arg)?;
+                if idx >= entries.len() {
+                    return Err(VmError::IndexOutOfBounds {
+                        index: idx as i128,
+                        len: entries.len(),
+                    });
+                }
+                entries.remove(idx);
+                Ok(self.pool().intern_term(tid, &TermKey::ValRecord(&entries)))
+            }
+            "object_slice" => {
+                if args.len() < 3 {
+                    return Err(VmError::InvalidOperation(
+                        "object_slice expects (Object, Integer, Integer)".into(),
+                    ));
+                }
+                let (obj_arg, start_arg, end_arg) = (
+                    args[args.len() - 3],
+                    args[args.len() - 2],
+                    args[args.len() - 1],
+                );
+                let rec_term = match self.pool().view(obj_arg) {
+                    TermData::ValNominal { fields, .. } if fields.len() == 1 => fields[0],
+                    _ => obj_arg,
+                };
+                let entries = match self.pool().view(rec_term) {
+                    TermData::ValRecord(e) => e,
+                    other => {
+                        return Err(VmError::TypeMismatch {
+                            expected: "Object",
+                            detail: format!("object_slice on {other:?}"),
+                        });
+                    }
+                };
+                let start = term_to_usize(self.pool(), start_arg)?;
+                let end = term_to_usize(self.pool(), end_arg)?;
+                if start > end || end > entries.len() {
+                    return Err(VmError::IndexOutOfBounds {
+                        index: end as i128,
+                        len: entries.len(),
+                    });
+                }
+                Ok(self
+                    .pool()
+                    .intern_term(tid, &TermKey::ValRecord(&entries[start..end])))
             }
             "build_struct" => {
                 self.allow_memoize = false;

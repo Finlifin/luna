@@ -254,6 +254,9 @@ pub fn collect_package_check_roots(fcu: &Fcu, target_pkg: PackageId) -> Vec<Anal
             DeclKind::Impl => {
                 roots.push(AnalUnit::impl_header(decl));
             }
+            DeclKind::Effect | DeclKind::EffectOp => {
+                roots.push(AnalUnit::decl_sig(decl));
+            }
             DeclKind::AssocType | DeclKind::AssocConst => {
                 roots.push(AnalUnit::trait_assoc(decl));
             }

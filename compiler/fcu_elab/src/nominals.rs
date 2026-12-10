@@ -230,7 +230,7 @@ pub fn elaborate_nominal_header(
     // `struct_field_attributes(T)`, and `enum_variant_attributes(T)` fold accurately at comptime!
     if let Some(attrs) = file.item_attrs.get(&item_idx) {
         if !attrs.is_empty() {
-            let obj = eval_attr_list_to_object(exec, pt, &file, attrs, &scope);
+            let obj = eval_attr_list_to_object(exec, pt, &file, Some(decl), attrs, &scope)?;
             exec.comptime_services.register_decl_attr_object(decl, obj);
         }
     }
@@ -242,7 +242,9 @@ pub fn elaborate_nominal_header(
                 if let Some(attrs) = file.member_attrs.get(&(item.owner_raw, f.local_id)) {
                     if !attrs.is_empty() {
                         any_nonempty = true;
-                        objs.push(eval_attr_list_to_object(exec, pt, &file, attrs, &scope));
+                        objs.push(eval_attr_list_to_object(
+                            exec, pt, &file, None, attrs, &scope,
+                        )?);
                         continue;
                     }
                 }
@@ -260,7 +262,9 @@ pub fn elaborate_nominal_header(
                 if let Some(attrs) = file.member_attrs.get(&(item.owner_raw, v.local_id)) {
                     if !attrs.is_empty() {
                         any_nonempty = true;
-                        objs.push(eval_attr_list_to_object(exec, pt, &file, attrs, &scope));
+                        objs.push(eval_attr_list_to_object(
+                            exec, pt, &file, None, attrs, &scope,
+                        )?);
                         continue;
                     }
                 }
@@ -558,14 +562,42 @@ impl LayoutWorld for FcuLayoutWorld<'_, '_, '_> {
     }
 }
 
+thread_local! {
+    static ACTIVE_ATTR_EVAL: std::cell::RefCell<Vec<DeclId>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn is_attr_eval_active(decl: DeclId) -> bool {
+    ACTIVE_ATTR_EVAL.with(|s| s.borrow().contains(&decl))
+}
+
+struct AttrEvalGuard(Option<DeclId>);
+
+impl Drop for AttrEvalGuard {
+    fn drop(&mut self) {
+        if let Some(d) = self.0 {
+            ACTIVE_ATTR_EVAL.with(|s| {
+                let mut v = s.borrow_mut();
+                if let Some(pos) = v.iter().rposition(|&x| x == d) {
+                    v.remove(pos);
+                }
+            });
+        }
+    }
+}
+
 fn eval_attr_list_to_object(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
     file: &crate::hir_repr::OwnedFileHir,
+    owner_decl: Option<DeclId>,
     attrs: &[crate::hir_repr::OwnedAttr],
     scope: &TypeEvalScope,
-) -> TermId {
+) -> ElabResult<TermId> {
     use crate::hir_repr::{OwnedArg, OwnedExprKind, OwnedObjectEntry};
+    if let Some(d) = owner_decl {
+        ACTIVE_ATTR_EVAL.with(|s| s.borrow_mut().push(d));
+    }
+    let _guard = AttrEvalGuard(owner_decl);
     let mut merged: Vec<(SymId, TermId)> = Vec::new();
     for attr in attrs {
         let val_term = match &file.expr(attr.value).kind {
@@ -574,16 +606,15 @@ fn eval_attr_list_to_object(
                 for ent in entries {
                     if let OwnedObjectEntry::Property(k, ve, _) = ent {
                         let ksym = pt.fcu.pool.intern_sym(pt.tid, k);
-                        if let Ok(v) = eval_type_expr(exec, pt, file, *ve, scope) {
-                            rec.push((ksym, v));
-                        }
+                        let v = eval_type_expr(exec, pt, file, *ve, scope)?;
+                        rec.push((ksym, v));
                     }
                 }
                 Some(pt.fcu.pool.intern_term(pt.tid, &TermKey::ValRecord(&rec)))
             }
             OwnedExprKind::Application(callee, args) => {
                 let callee_decl = crate::sigs::resolve_expr_to_decl(pt, file, *callee);
-                callee_decl.and_then(|fn_decl| {
+                if let Some(fn_decl) = callee_decl {
                     let mut vm_args = Vec::with_capacity(args.len());
                     for a in args {
                         let ae = match a {
@@ -593,7 +624,7 @@ fn eval_attr_list_to_object(
                             | OwnedArg::Expand(e)
                             | OwnedArg::PostLambda(e) => *e,
                         };
-                        let v = eval_type_expr(exec, pt, file, ae, scope).ok()?;
+                        let v = eval_type_expr(exec, pt, file, ae, scope)?;
                         vm_args.push(comptime_vm::VmVal::term(v));
                     }
                     let active_unit = pt.active_unit;
@@ -617,7 +648,9 @@ fn eval_attr_list_to_object(
                         &mut diags,
                     );
                     vm.call_decl(fn_decl, &vm_args).ok()
-                })
+                } else {
+                    None
+                }
             }
             _ => crate::sigs::resolve_expr_to_decl(pt, file, attr.value)
                 .and_then(|d| pt.ensure_const_val(d, exec).ok().map(|cv| cv.val)),
@@ -632,9 +665,10 @@ fn eval_attr_list_to_object(
             }
         }
     }
-    pt.fcu
+    Ok(pt
+        .fcu
         .pool
-        .intern_term(pt.tid, &TermKey::ValRecord(&merged))
+        .intern_term(pt.tid, &TermKey::ValRecord(&merged)))
 }
 
 fn parse_layout_attrs(file: &crate::hir_repr::OwnedFileHir, item_idx: u32) -> (PackedMode, u32) {

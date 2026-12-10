@@ -13,9 +13,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use semantic_pool::{Primitive, TermData};
 
 use crate::codec::{
-    AffineParamDisposition, FootprintEntry, FootprintKind, FootprintRootKind, ParamContractEntry,
-    PointerParamAttrs, ReachabilityEdge, SummaryDraft, TextRegionEntry, convert_boundary,
-    convert_safety,
+    AffineParamDisposition, DepStrength, FootprintEntry, FootprintKind, FootprintRootKind,
+    ParamContractEntry, PointerParamAttrs, ReachSourceKind, ReachabilityEdge, SeparatedPair,
+    SummaryDraft, TextRegionEntry, convert_boundary, convert_safety,
 };
 
 /// Default maximum Kleene iteration rounds for a local Tarjan SCC before conservative top fallback.
@@ -66,6 +66,7 @@ pub struct CalleeContractView {
     pub footprint: Vec<FootprintEntry>,
     pub reachability: Vec<ReachabilityEdge>,
     pub param_contracts: Vec<ParamContractEntry>,
+    pub separated_pairs: Vec<SeparatedPair>,
     pub text_regions: Vec<TextRegionEntry>,
     /// True if this contract came from a body-independent public/interface signature rather than
     /// a private body summary.
@@ -87,6 +88,7 @@ impl CalleeContractView {
             footprint: draft.footprint.clone(),
             reachability: draft.reachability.clone(),
             param_contracts: draft.param_contracts.clone(),
+            separated_pairs: draft.separated_pairs.clone(),
             text_regions: draft.text_regions.clone(),
             from_interface_only: false,
         }
@@ -205,6 +207,78 @@ impl CalleeContractView {
             flags = flags.with(VerifyFlags::HAS_TEXT_PROVENANCE);
         }
 
+        let mut reachability = Vec::new();
+        let mut separated_pairs = Vec::new();
+        let mut sig_declares_system = false;
+        let mut sig_declares_empty = false;
+        if let Some(s) = sig {
+            if !s.result_guarantees.is_empty() {
+                let words = fcu.pool.extra_slice(s.result_guarantees);
+                let mut wi = 0usize;
+                while wi < words.len() {
+                    match words[wi] {
+                        1 if wi + 2 < words.len() => {
+                            if let Some(pair) =
+                                SeparatedPair::canonical(words[wi + 1] as u16, words[wi + 2] as u16)
+                            {
+                                if !separated_pairs.contains(&pair) {
+                                    separated_pairs.push(pair);
+                                }
+                            }
+                            wi += 3;
+                        }
+                        2 => {
+                            sig_declares_system = true;
+                            wi += 1;
+                        }
+                        3 if wi + 1 < words.len() => {
+                            footprint.push(FootprintEntry {
+                                kind: FootprintKind::Kill,
+                                root_kind: FootprintRootKind::Param,
+                                slot: words[wi + 1],
+                                field_or_target: FootprintEntry::WHOLE_SLOT,
+                            });
+                            wi += 2;
+                        }
+                        4 if wi + 1 < words.len() => {
+                            reachability.push(ReachabilityEdge {
+                                source_kind: ReachSourceKind::Param,
+                                param_slot: words[wi + 1],
+                                field_index: ReachabilityEdge::WHOLE_SLOT,
+                                strength: DepStrength::Alive,
+                            });
+                            wi += 2;
+                        }
+                        5 => {
+                            sig_declares_empty = true;
+                            wi += 1;
+                        }
+                        6 if wi + 1 < words.len() => {
+                            footprint.push(FootprintEntry {
+                                kind: FootprintKind::Kill,
+                                root_kind: FootprintRootKind::Param,
+                                slot: words[wi + 1],
+                                field_or_target: crate::memory_effects::INTERIOR_SUBVIEW_FIELD,
+                            });
+                            wi += 2;
+                        }
+                        7 if wi + 1 < words.len() => {
+                            reachability.push(ReachabilityEdge {
+                                source_kind: ReachSourceKind::Param,
+                                param_slot: words[wi + 1],
+                                field_index: crate::memory_effects::DEREF_VALUE_PROVENANCE_FIELD,
+                                strength: DepStrength::Alive,
+                            });
+                            wi += 2;
+                        }
+                        _ => {
+                            wi += 1;
+                        }
+                    }
+                }
+            }
+        }
+
         let (purity_tier, memory_effect) = if is_pure {
             // `pure fn` promises P4: no `system()`, no global mutation.
             let mem = if has_ptr_param {
@@ -213,6 +287,18 @@ impl CalleeContractView {
                 MemoryEffect::None
             };
             (PurityTier::P4, mem)
+        } else if sig_declares_system {
+            footprint.push(FootprintEntry {
+                kind: FootprintKind::System,
+                root_kind: FootprintRootKind::RootRegion,
+                slot: body_ir::MemoryRootKind::External as u32,
+                field_or_target: FootprintEntry::WHOLE_SLOT,
+            });
+            (PurityTier::P0, MemoryEffect::Unknown)
+        } else if sig_declares_empty {
+            flags = flags.with(VerifyFlags::IS_PURE);
+            footprint.clear();
+            (PurityTier::P4, MemoryEffect::None)
         } else if has_explicit_outcomes {
             // Explicit outcomes declared on interface contract: read/write bounded to params
             // unless outcomes explicitly list system/global (conservatively ArgMemReadWrite).
@@ -250,8 +336,9 @@ impl CalleeContractView {
             error_row,
             effect_row,
             footprint,
-            reachability: Vec::new(),
+            reachability,
             param_contracts,
+            separated_pairs,
             text_regions: Vec::new(),
             from_interface_only: true,
         }
@@ -684,7 +771,7 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
                     .iter()
                     .any(|&e| default_needs_drop_rec(fcu, e, depth + 1))
         }
-        TermData::Nominal { decl, .. } => {
+        TermData::Nominal { decl, args } => {
             if let Some(drop_trait) = fcu.protocols.drop_trait {
                 if !fcu
                     .impl_index
@@ -694,7 +781,57 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
                     return true;
                 }
             }
-            // Any non-Copy nominal defaults to requiring cleanup tracking unless proven trivial.
+            // Without an explicit `impl Drop`, a nominal struct/newtype/enum requires drop glue
+            // only if at least one of its fields or variant payloads requires drop.
+            if let Some(nh) = fcu.decls.nominals.get(decl.0) {
+                let resolve_field_ty = |fty: TermId| -> TermId {
+                    match fcu.pool.view(fty) {
+                        TermData::Bound { index, .. } => {
+                            args.get(index as usize).copied().unwrap_or(fty)
+                        }
+                        _ => fty,
+                    }
+                };
+                match nh.kind {
+                    DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
+                        let words = fcu.pool.extra_slice(nh.fields);
+                        for pair in words.chunks_exact(2) {
+                            let fty = resolve_field_ty(TermId(pair[1]));
+                            if default_needs_drop_rec(fcu, fty, depth + 1) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    DeclKind::Enum | DeclKind::SyntheticEnum => {
+                        let words = fcu.pool.extra_slice(nh.variants);
+                        if !words.is_empty() {
+                            let count = words[0] as usize;
+                            let mut cursor = 1usize;
+                            for _ in 0..count {
+                                if cursor + 3 > words.len() {
+                                    break;
+                                }
+                                let field_count = words[cursor + 2] as usize;
+                                cursor += 3;
+                                for _ in 0..field_count {
+                                    if cursor + 2 > words.len() {
+                                        break;
+                                    }
+                                    let fty = resolve_field_ty(TermId(words[cursor + 1]));
+                                    cursor += 2;
+                                    if default_needs_drop_rec(fcu, fty, depth + 1) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            // Any opaque/unelaborated non-Copy nominal defaults to requiring cleanup tracking.
             true
         }
         TermData::Closure { environment, .. } => environment
@@ -933,6 +1070,7 @@ pub fn extract_direct_callee_decl(body: BodyIrRef<'_>, callee: ExprId) -> Option
         ExprView::FunctionInstance { declaration, .. } => Some(declaration),
         ExprView::ComptimeFnInstance { declaration, .. } => Some(declaration),
         ExprView::PlannedFnInstance { declaration, .. } => Some(declaration),
+        ExprView::TraitMethod { member, .. } => Some(member),
         _ => None,
     }
 }

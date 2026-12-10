@@ -43,8 +43,8 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v19: ContractData + full FnVerificationSummary slices in FSM3).
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4961; // "FCU_FLIa"
+/// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v20: DeclSigData::result_guarantees + ContractData + full FnVerificationSummary slices in FSM3).
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4962; // "FCU_FLIb"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM3`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
@@ -1816,6 +1816,7 @@ struct RawSigExtras {
     param_domains: Vec<u32>,
     capabilities: Vec<RawClause>,
     requirements: Vec<RawClause>,
+    result_guarantees: Vec<u32>,
     defaults: Vec<u32>,
 }
 
@@ -1943,6 +1944,7 @@ fn decode_semantic_meta_blob(bytes: &[u8]) -> Result<Vec<RawDeclMetaRec>, FlimgE
                 param_domains: r.get_u32_vec()?,
                 capabilities: r.get_raw_clauses()?,
                 requirements: r.get_raw_clauses()?,
+                result_guarantees: r.get_u32_vec()?,
                 defaults: r.get_u32_vec()?,
             })
         } else {
@@ -2383,6 +2385,7 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
                 meta_blob.put_term_slice(&mut encoder, s.param_domains);
                 meta_blob.put_clauses(&mut encoder, s.capabilities);
                 meta_blob.put_clauses(&mut encoder, s.requirements);
+                meta_blob.put_raw_u32_slice(&fcu.pool, s.result_guarantees);
                 meta_blob.put_raw_u32_slice(&fcu.pool, s.defaults);
             }
             if let Some(a) = alias_opt {
@@ -2838,7 +2841,11 @@ pub fn mount_upstream_flimg(
                         &fcu.pool,
                         &term_table,
                     ),
-                    result_guarantees: ExtraSlice::EMPTY,
+                    result_guarantees: if se.result_guarantees.is_empty() {
+                        ExtraSlice::EMPTY
+                    } else {
+                        fcu.pool.alloc_extra(ThreadId::MAIN, &se.result_guarantees)
+                    },
                     defaults: if se.defaults.is_empty() {
                         ExtraSlice::EMPTY
                     } else {

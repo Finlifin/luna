@@ -314,6 +314,111 @@ fn verify_drop_glue_claimed(
         return Ok(id);
     }
 
+    // Check for unconstrained generic parameter (`Rigid` / `Bound`): unknown `Drop` is NOT pure!
+    if matches!(
+        pt.fcu.pool.view(ty),
+        semantic_pool::TermData::Rigid { .. } | semantic_pool::TermData::Bound { .. }
+    ) && !provider.is_copy_type(pt, ty)
+    {
+        let mut draft = SummaryDraft {
+            flags: VerifyFlags::EMPTY
+                .with(VerifyFlags::NO_SYNC)
+                .with(VerifyFlags::AFFINE_ONCE_VERIFIED),
+            safety_level: SafetyLevel::Safe,
+            purity_tier: PurityTier::P1,
+            memory_effect: MemoryEffect::Unknown,
+            boundary: ContractBoundary::Private,
+            stack_bytes: 0,
+            stack_bound_kind: StackBoundKind::Unbounded,
+            error_row: TermId::EMPTY_ROW,
+            effect_row: TermId::EMPTY_ROW,
+            footprint: Vec::new(),
+            reachability: Vec::new(),
+            param_contracts: Vec::new(),
+            separated_pairs: Vec::new(),
+            cleanup_sites: Vec::new(),
+            drop_glue_roots: Vec::new(),
+            flow_elisions: Default::default(),
+            text_regions: Vec::new(),
+            callsite_behaviors: Vec::new(),
+        };
+        return Ok(draft.publish_to(pt.fcu));
+    }
+
+    // If `ty` is a nominal type with an explicit `impl Drop for ty`, inspect its `drop` method
+    // summary/interface contract so `DropGlue(ty)` accurately propagates `system()`, `Write`,
+    // and pure `outcomes empty_effect()` drops (`p5_e7301_implicit_drop_system`, `p6_pure_impure_drop`).
+    if let semantic_pool::TermData::Nominal { decl, .. } = pt.fcu.pool.view(ty) {
+        if let Some(drop_trait) = pt.fcu.protocols.drop_trait {
+            let impl_decls = pt
+                .fcu
+                .impl_index
+                .lookup_bucket(drop_trait, fcu::TypeHeadKey::nominal(decl));
+            let mut drop_method_decl = None;
+            for imp_decl in impl_decls {
+                if let Some(hdr) = pt.fcu.decls.impls.get(imp_decl.0) {
+                    for &raw_m in pt.fcu.pool.extra_slice(hdr.methods) {
+                        let m_decl = DeclId(raw_m);
+                        if pt
+                            .fcu
+                            .decls
+                            .meta(m_decl)
+                            .is_some_and(|m| pt.fcu.pool.sym_str(m.name) == "drop")
+                        {
+                            drop_method_decl = Some(m_decl);
+                            break;
+                        }
+                    }
+                }
+                if drop_method_decl.is_some() {
+                    break;
+                }
+            }
+            if let Some(drop_fn) = drop_method_decl {
+                let drop_view = if let Ok(drop_sid) =
+                    ensure_fn_verify_or_diag(pt, VerifyKey::Decl(drop_fn), provider)
+                {
+                    if let Some(s) = pt.fcu.summaries.get(drop_sid) {
+                        CalleeContractView::from_published(pt.fcu, s)
+                    } else {
+                        let meta = provider.resolve_meta(pt.fcu, drop_fn);
+                        let sig = provider.resolve_decl_sig(pt, drop_fn);
+                        let contract = provider.resolve_contract(pt, drop_fn);
+                        CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract)
+                    }
+                } else {
+                    let meta = provider.resolve_meta(pt.fcu, drop_fn);
+                    let sig = provider.resolve_decl_sig(pt, drop_fn);
+                    let contract = provider.resolve_contract(pt, drop_fn);
+                    CalleeContractView::from_interface_signature(pt.fcu, meta, sig, contract)
+                };
+                // Filter out `Param(0)` reads on `self` when `drop` is pure/empty_effect, while
+                // preserving `System`, global writes, and impure `Param` writes!
+                let mut draft = SummaryDraft {
+                    flags: drop_view.flags.with(VerifyFlags::AFFINE_ONCE_VERIFIED),
+                    safety_level: drop_view.safety_level,
+                    purity_tier: drop_view.purity_tier,
+                    memory_effect: drop_view.memory_effect,
+                    boundary: ContractBoundary::Private,
+                    stack_bytes: drop_view.stack_bytes,
+                    stack_bound_kind: drop_view.stack_bound_kind,
+                    error_row: TermId::EMPTY_ROW,
+                    effect_row: TermId::EMPTY_ROW,
+                    footprint: drop_view.footprint,
+                    reachability: Vec::new(),
+                    param_contracts: Vec::new(),
+                    separated_pairs: Vec::new(),
+                    cleanup_sites: Vec::new(),
+                    drop_glue_roots: Vec::new(),
+                    flow_elisions: Default::default(),
+                    text_regions: drop_view.text_regions,
+                    callsite_behaviors: Vec::new(),
+                };
+                return Ok(draft.publish_to(pt.fcu));
+            }
+        }
+    }
+
     // Trivial Copy / no-drop type vs structural non-Copy drop glue.
     let trivial = provider.is_copy_type(pt, ty) || !provider.needs_drop_type(pt, ty);
     let mut draft = if trivial {
@@ -497,7 +602,9 @@ impl CalleeOracle for SingleFlightOracle<'_> {
 
         // Strict interface boundary isolation (`04-downstream-no-package.md` §2.3):
         // Public / CaseDef / TraitMethod / cross-module callees read ONLY declared `DeclSig` /
-        // `ContractData` without inspecting or waiting on the callee's body!
+        // `ContractData` without inspecting or waiting on the callee's body! Using the interface
+        // view identically for both in-session source packages and mounted `.flimg` packages also
+        // guarantees 100% cold-vs-warm `IirUnit`/`CguCacheKey` determinism.
         if !is_same_module_private {
             pt.record_dep(Dependee::DeclSig(callee));
             let sig = self.provider.resolve_decl_sig(pt, callee);

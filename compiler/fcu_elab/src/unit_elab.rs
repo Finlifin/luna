@@ -112,6 +112,10 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     /// True while inside `elaborate_comptime_block_expr` (a `comptime { ... }` block inside a
     /// runtime function where `inline for` unrolling tracks sequential `var` updates).
     pub in_comptime_block: bool,
+    /// When elaborating inside a `comptime { ... }` block embedded in a runtime function, holds
+    /// the number of locals belonging to the enclosing runtime function so quotes inside the
+    /// `comptime` block bridge those outer runtime locals (and never comptime-block-local vars).
+    pub comptime_block_runtime_local_limit: Option<usize>,
     /// True while inside `try_eval_const_local_init` to prevent recursive const-eval probes.
     pub in_const_eval_probe: bool,
     /// True while elaborating an unreduced symbolic branch/loop fallback (`inline if` / `inline for`
@@ -121,6 +125,8 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
 
     // ── Active function return expectation, clause parameter scope, modal flags, warnings ───
     pub expected_return_ty: Option<TypeRef>,
+    /// Effect operation declarations currently handled by enclosing `# { ... }` handlers.
+    pub handled_effect_ops: Vec<DeclId>,
     /// Clause parameters in scope for the current declaration: `(name, def_id, rigid_term, domain_ty)`.
     pub clause_scope: Vec<(SymId, Option<(u32, u32)>, TermId, TermId)>,
     pub modal: UnitModalFlags,
@@ -180,9 +186,11 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             code_store: CodeStore::new(),
             expr_code_handles: rustc_hash::FxHashMap::default(),
             in_comptime_block: false,
+            comptime_block_runtime_local_limit: None,
             in_const_eval_probe: false,
             in_symbolic_inline_fallback: false,
             expected_return_ty: None,
+            handled_effect_ops: Vec::new(),
             clause_scope: Vec::new(),
             modal,
             warnings: Vec::new(),

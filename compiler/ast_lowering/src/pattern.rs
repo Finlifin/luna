@@ -158,6 +158,15 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             hir::ExprKind::ResolvedLocal(_, id) | hir::ExprKind::ResolvedFnParam(_, id) => {
                 self.pattern_code_outputs.get(id).cloned()
             }
+            hir::ExprKind::ResolvedDef { def_id, .. } => {
+                let owner = self.package.definition_owner(*def_id)?;
+                if let hir::ItemKind::Const(ty, _) = &self.package.item(owner)?.kind {
+                    if let hir::ExprKind::ContextualPatternType(_, outputs) = &ty.kind {
+                        return Some(outputs.iter().map(|output| output.name).collect());
+                    }
+                }
+                None
+            }
             hir::ExprKind::CodePatternQuote(pattern, substitutions) => {
                 Some(if substitutions.is_empty() {
                     pattern_output_names(pattern)

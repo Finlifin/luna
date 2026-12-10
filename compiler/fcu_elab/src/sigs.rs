@@ -122,6 +122,7 @@ pub fn elaborate_decl_sig(
 
     let item_idx = file.decl_to_item.get(&decl).copied().unwrap_or(0);
     let attrs = parse_item_attrs(&file, item_idx);
+    validate_item_attrs(pt, &file, decl, item_idx, &item)?;
 
     let mut scope = TypeEvalScope::new();
     let mut parent_tparams: SmallVec<[ParamDecl; 4]> = SmallVec::new();
@@ -493,6 +494,44 @@ pub fn elaborate_decl_sig(
             let target_sig = if let Some((td, targs)) =
                 eval_trait_application(exec, pt, &file, *trait_ref, &scope)?
             {
+                // Default derivation strategies (`^attrs.derivation.default`) must be defined
+                // in the trait's defining package (or both in the 6 builtin packages).
+                let is_default_deriver = file
+                    .decl_to_item
+                    .get(&decl)
+                    .and_then(|idx| file.item_attrs.get(idx))
+                    .is_some_and(|as_| {
+                        as_.iter().any(|a| {
+                            a.expression.contains("__flurry_derivation_default")
+                                || a.expression.contains("derivation.default")
+                                || a.config_key.as_deref() == Some("__flurry_derivation_default")
+                        })
+                    });
+                if is_default_deriver {
+                    let deriver_pkg = pt.fcu.decls.meta(decl).map(|m| m.pkg);
+                    let trait_pkg = pt.fcu.decls.meta(td).map(|m| m.pkg);
+                    let both_builtin = deriver_pkg.is_some_and(|dp| {
+                        pt.fcu
+                            .protocols
+                            .builtin_implementation_packages
+                            .contains(&dp)
+                    }) && trait_pkg.is_some_and(|tp| {
+                        pt.fcu
+                            .protocols
+                            .builtin_implementation_packages
+                            .contains(&tp)
+                    });
+                    if deriver_pkg != trait_pkg && !both_builtin {
+                        let item_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+                        return Err(sig_error(
+                            pt.fcu,
+                            AnalUnit::decl_sig(decl),
+                            item_file,
+                            item.span,
+                            "orphan default derivation strategy: `^attrs.derivation.default` must be defined in the trait's package",
+                        ));
+                    }
+                }
                 pt.fcu.pool.intern_term(
                     pt.tid,
                     &TermKey::TraitObject {
@@ -551,7 +590,6 @@ pub fn elaborate_decl_sig(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn elaborate_fn_sig_data(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -591,8 +629,120 @@ fn elaborate_fn_sig_data(
     let mut default_param_indices: SmallVec<[u32; 4]> = SmallVec::new();
     let mut collector_index: Option<u32> = None;
 
+    let (is_effect_decl, eff_mods) = match &item.kind {
+        OwnedItemKind::Effect(_, m) => (true, *m),
+        _ => (
+            pt.fcu
+                .decls
+                .meta(decl)
+                .is_some_and(|m| matches!(m.kind, DeclKind::Effect | DeclKind::EffectOp)),
+            crate::hir_repr::OwnedEffectModifiers::default(),
+        ),
+    };
+    let is_direct_passing = eff_mods.is_direct_passing
+        || file
+            .decl_to_item
+            .get(&decl)
+            .and_then(|idx| file.item_attrs.get(idx))
+            .is_some_and(|as_| {
+                as_.iter().any(|a| {
+                    a.expression.contains("direct_passing")
+                        || a.config_key.as_deref() == Some("direct_passing")
+                })
+            });
+    let item_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+    let sig_unit = AnalUnit::decl_sig(decl);
+
+    if is_effect_decl && is_direct_passing {
+        if eff_mods.is_async {
+            return Err(sig_error(
+                pt.fcu,
+                sig_unit,
+                item_file,
+                item.span,
+                "direct passing effects must be synchronous and have no parameters",
+            ));
+        }
+        if !fn_sig.params.is_empty() {
+            return Err(sig_error(
+                pt.fcu,
+                sig_unit,
+                item_file,
+                item.span,
+                "direct passing effects must be synchronous and have no parameters",
+            ));
+        }
+    }
+
     for (idx, p) in fn_sig.params.iter().enumerate() {
         let (pty, sort) = elaborate_ty_param(exec, pt, file, &p.ty, &fn_scope)?;
+        if fn_sig.modifiers.is_comptime {
+            if matches!(p.ty.kind, OwnedTyParamKind::Itself { is_ref: true }) {
+                return Err(sig_error(
+                    pt.fcu,
+                    sig_unit,
+                    item_file,
+                    p.span,
+                    "comptime methods use value-reference self; pointer receiver `*self` is not allowed",
+                ));
+            }
+            if matches!(pt.fcu.pool.view(pty), TermData::Pointer(_)) {
+                return Err(sig_error(
+                    pt.fcu,
+                    sig_unit,
+                    item_file,
+                    p.span,
+                    "comptime functions require an immutable value domain; pointer parameters are not allowed at comptime",
+                ));
+            }
+        }
+        if p.ty.is_catch() {
+            if !is_effect_decl {
+                return Err(sig_error(
+                    pt.fcu,
+                    sig_unit,
+                    item_file,
+                    p.span,
+                    "`catch` continuation parameter is only allowed on effect declarations",
+                ));
+            }
+            if eff_mods.is_async {
+                return Err(sig_error(
+                    pt.fcu,
+                    sig_unit,
+                    item_file,
+                    p.span,
+                    "async effects cannot declare a `catch` continuation parameter",
+                ));
+            }
+            if is_direct_passing {
+                return Err(sig_error(
+                    pt.fcu,
+                    sig_unit,
+                    item_file,
+                    p.span,
+                    "direct passing effects cannot declare a `catch` continuation parameter",
+                ));
+            }
+            if idx + 1 != fn_sig.params.len() {
+                return Err(sig_error(
+                    pt.fcu,
+                    sig_unit,
+                    item_file,
+                    p.span,
+                    "`catch` continuation parameter must be the trailing parameter",
+                ));
+            }
+            if pty != TermId::CONTINUATION {
+                return Err(sig_error(
+                    pt.fcu,
+                    sig_unit,
+                    item_file,
+                    p.span,
+                    "`catch` parameter must have type `builtin.Continuation`",
+                ));
+            }
+        }
         if matches!(p.ty.kind, OwnedTyParamKind::Optional(..)) {
             default_param_indices.push(idx as u32);
         }
@@ -674,19 +824,89 @@ fn elaborate_fn_sig_data(
         SafetyLevel::Safe
     };
 
-    // Encode `ContractData` if any `requires`/`ensures`/`decreases`/`outcomes` constraints exist.
+    // Encode `ContractData` and interface-boundary guarantees (`result_guarantees`) strictly from
+    // declared signature clauses (NEVER inspecting callee bodies — preserving interface isolation!).
+    // Tag format in `result_guarantees`:
+    //   [1, param_a, param_b] => `requires separated(param_a, param_b)`
+    //   [2]                   => `outcomes` includes `system()` (incl. open-trait spec override)
+    //   [3, param_slot]       => `outcomes` includes whole-slot `kill(param_slot)`
+    //   [4, param_slot]       => return type declares `&param_slot...` reachability
+    //   [5]                   => `outcomes` is explicitly `empty_effect()`
+    //   [6, param_slot]       => `outcomes` includes interior sub-view `kill(param_slot.buffer())`
+    //   [7, param_slot]       => return type declares `&param_slot.*` dereferenced value provenance
     let mut pre_words = Vec::new();
     let mut post_words = Vec::new();
     let mut dec_words = Vec::new();
     let mut outcome_words = Vec::new();
+    let mut guarantee_words: Vec<u32> = Vec::new();
+    let param_names: SmallVec<[&str; 8]> = fn_sig.params.iter().map(|p| p.name.as_str()).collect();
+    let mut has_explicit_system = false;
+    let mut has_explicit_empty = false;
+    let mut has_explicit_kill = false;
     for (ci, c) in fn_sig.clause_constraints.iter().enumerate() {
         match &c.kind {
-            OwnedClauseConstraintKind::Requires(_) => pre_words.push(ci as u32),
+            OwnedClauseConstraintKind::Requires(e) => {
+                pre_words.push(ci as u32);
+                collect_sig_separated_pairs(file, *e, &param_names, &mut guarantee_words);
+            }
             OwnedClauseConstraintKind::Ensures(_) => post_words.push(ci as u32),
             OwnedClauseConstraintKind::Decreases(_) => dec_words.push(ci as u32),
-            OwnedClauseConstraintKind::OutcomeUnconditional(_)
-            | OwnedClauseConstraintKind::OutcomeCases(_) => outcome_words.push(ci as u32),
+            OwnedClauseConstraintKind::OutcomeUnconditional(e) => {
+                outcome_words.push(ci as u32);
+                collect_sig_outcome_guarantees(
+                    file,
+                    *e,
+                    &param_names,
+                    &mut guarantee_words,
+                    &mut has_explicit_system,
+                    &mut has_explicit_empty,
+                    &mut has_explicit_kill,
+                );
+            }
+            OwnedClauseConstraintKind::OutcomeCases(cases) => {
+                outcome_words.push(ci as u32);
+                for oc in cases {
+                    collect_sig_outcome_guarantees(
+                        file,
+                        oc.effect,
+                        &param_names,
+                        &mut guarantee_words,
+                        &mut has_explicit_system,
+                        &mut has_explicit_empty,
+                        &mut has_explicit_kill,
+                    );
+                }
+            }
         }
+    }
+    if let Some(ret_e) = fn_sig.return_ty {
+        collect_sig_return_reachability(file, ret_e, &param_names, &mut guarantee_words);
+    }
+    // If this method belongs to a `trait` `impl` and has no explicit `outcomes` of its own,
+    // check whether the trait method's `outcomes` calls an impl-overridden `spec fn` returning `system()`.
+    if outcome_words.is_empty() {
+        if let Some(meta) = pt.fcu.decls.meta(decl) {
+            if let Some(parent_impl) = meta.parent.get() {
+                if let Some(&p_idx) = file.decl_to_item.get(&parent_impl) {
+                    if let OwnedItemKind::Impl(imp) = &file.items[p_idx as usize].kind {
+                        if let Some(tr_expr) = imp.trait_ref {
+                            if let Some(tr_decl) = resolve_expr_to_decl(pt, file, tr_expr) {
+                                if impl_method_inherits_trait_system_outcome(
+                                    exec, pt, file, imp, tr_decl, meta.name,
+                                ) {
+                                    has_explicit_system = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if has_explicit_system {
+        guarantee_words.push(2);
+    } else if has_explicit_empty && !has_explicit_kill {
+        guarantee_words.push(5);
     }
 
     let boundary = pt
@@ -720,7 +940,11 @@ fn elaborate_fn_sig_data(
         param_domains: pt.fcu.pool.alloc_term_slice(pt.tid, &param_domains),
         capabilities: encode_clauses(&pt.fcu.pool, pt.tid, &capabilities),
         requirements: encode_clauses(&pt.fcu.pool, pt.tid, &capabilities),
-        result_guarantees: ExtraSlice::EMPTY,
+        result_guarantees: if guarantee_words.is_empty() {
+            ExtraSlice::EMPTY
+        } else {
+            pt.fcu.pool.alloc_extra(pt.tid, &guarantee_words)
+        },
         defaults: pt.fcu.pool.alloc_extra(pt.tid, &default_param_indices),
         lexical_plan_id: 0,
         safety_level,
@@ -1204,9 +1428,11 @@ pub fn eval_type_expr(
             for b in ctx {
                 let bsym = pool.intern_sym(tid, &b.name);
                 let bty = eval_type_expr(exec, pt, file, b.ty, scope)?;
+                validate_cmtt_runtime_interface_type(exec, pt, bty, file.expr(b.ty).span)?;
                 pairs.push((bsym, bty));
             }
             let res_ty = eval_type_expr(exec, pt, file, *result, scope)?;
+            validate_cmtt_runtime_interface_type(exec, pt, res_ty, file.expr(*result).span)?;
             Ok(pool.intern_term(
                 tid,
                 &TermKey::CodeExpr {
@@ -1217,10 +1443,12 @@ pub fn eval_type_expr(
         }
         OwnedExprKind::ContextualPatternType(subj, ctx) => {
             let subj_ty = eval_type_expr(exec, pt, file, *subj, scope)?;
+            validate_cmtt_runtime_interface_type(exec, pt, subj_ty, file.expr(*subj).span)?;
             let mut pairs = SmallVec::<[(fcu::SymId, TermId); 4]>::with_capacity(ctx.len());
             for b in ctx {
                 let bsym = pool.intern_sym(tid, &b.name);
                 let bty = eval_type_expr(exec, pt, file, b.ty, scope)?;
+                validate_cmtt_runtime_interface_type(exec, pt, bty, file.expr(b.ty).span)?;
                 pairs.push((bsym, bty));
             }
             Ok(pool.intern_term(
@@ -1333,20 +1561,25 @@ pub fn eval_type_expr(
                     }
                 }
             }
-            // BitVec<N> primitive type constructor
-            if let OwnedExprKind::UnresolvedIdent(n) | OwnedExprKind::Builtin(n) =
-                &file.expr(effective_head).kind
-            {
-                if n == "BitVec" {
-                    if let Some(&width_term) = eval_args.first() {
-                        if let TermData::ValInt(big) = pool.view(width_term) {
-                            if let Some(w) = big.to_i32() {
-                                if w > 0 {
-                                    return Ok(pool.intern_term(
-                                        tid,
-                                        &TermKey::Primitive(Primitive::BitVec(w as u32)),
-                                    ));
-                                }
+            // BitVec<N> primitive type constructor (handle UnresolvedIdent, Builtin, ResolvedDef, and Path).
+            let is_bitvec_head = match &file.expr(effective_head).kind {
+                OwnedExprKind::UnresolvedIdent(n)
+                | OwnedExprKind::Builtin(n)
+                | OwnedExprKind::ResolvedDef { name: n, .. } => n == "BitVec",
+                OwnedExprKind::Path { segments, .. } => {
+                    segments.last().is_some_and(|s| s.name == "BitVec")
+                }
+                _ => false,
+            };
+            if is_bitvec_head {
+                if let Some(&width_term) = eval_args.first() {
+                    if let TermData::ValInt(big) = pool.view(width_term) {
+                        if let Some(w) = big.to_i32() {
+                            if w > 0 {
+                                return Ok(pool.intern_term(
+                                    tid,
+                                    &TermKey::Primitive(Primitive::BitVec(w as u32)),
+                                ));
                             }
                         }
                     }
@@ -1563,6 +1796,42 @@ pub fn eval_type_expr(
                 }
                 _ => Ok(TermId::ANY_TYPE),
             }
+        }
+        OwnedExprKind::Object(entries) => {
+            let mut rec: SmallVec<[(fcu::SymId, TermId); 8]> =
+                SmallVec::with_capacity(entries.len());
+            for ent in entries {
+                if let crate::hir_repr::OwnedObjectEntry::Property(k, ve, _) = ent {
+                    let ksym = pt.fcu.pool.intern_sym(pt.tid, k);
+                    let v = eval_type_expr(exec, pt, file, *ve, scope)?;
+                    rec.push((ksym, v));
+                }
+            }
+            Ok(pt.fcu.pool.intern_term(pt.tid, &TermKey::ValRecord(&rec)))
+        }
+        OwnedExprKind::TakeAttribute(target) => {
+            if let Some(td) = resolve_expr_to_decl(pt, file, *target) {
+                if crate::nominals::is_attr_eval_active(td) {
+                    let name = pt
+                        .fcu
+                        .decls
+                        .meta(td)
+                        .map(|m| pt.fcu.pool.sym_str(m.name).to_string())
+                        .unwrap_or_else(|| format!("decl#{}", td.0));
+                    return Err(sig_error(
+                        pt.fcu,
+                        pt.active_unit,
+                        file.file_id,
+                        expr.span,
+                        format!("attribute evaluation cycle involving `{name}`"),
+                    ));
+                }
+                let _ = pt.ensure_nominal_header(td, exec)?;
+                if let Some(obj) = exec.comptime_services.decl_attr_object(td) {
+                    return Ok(obj);
+                }
+            }
+            Ok(pt.fcu.pool.intern_term(pt.tid, &TermKey::ValRecord(&[])))
         }
         _ => Ok(TermId::ANY_TYPE),
     }
@@ -2582,6 +2851,22 @@ fn collect_error_row_items(
     match &file.expr(expr_id).kind {
         OwnedExprKind::List(items) | OwnedExprKind::Tuple(items) => {
             for &it in items {
+                if let Some(d) = resolve_expr_to_decl(pt, file, it) {
+                    if pt
+                        .fcu
+                        .decls
+                        .meta(d)
+                        .is_some_and(|m| matches!(m.kind, DeclKind::Effect | DeclKind::EffectOp))
+                    {
+                        return Err(sig_error(
+                            pt.fcu,
+                            pt.active_unit,
+                            fcu::FileId(0),
+                            file.expr(it).span,
+                            "effect declaration cannot be used as an error type in an error row",
+                        ));
+                    }
+                }
                 let t = eval_type_expr(exec, pt, file, it, scope)?;
                 if t != TermId::VOID {
                     out.push(t);
@@ -2589,6 +2874,22 @@ fn collect_error_row_items(
             }
         }
         _ => {
+            if let Some(d) = resolve_expr_to_decl(pt, file, expr_id) {
+                if pt
+                    .fcu
+                    .decls
+                    .meta(d)
+                    .is_some_and(|m| matches!(m.kind, DeclKind::Effect | DeclKind::EffectOp))
+                {
+                    return Err(sig_error(
+                        pt.fcu,
+                        pt.active_unit,
+                        fcu::FileId(0),
+                        file.expr(expr_id).span,
+                        "effect declaration cannot be used as an error type in an error row",
+                    ));
+                }
+            }
             let t = eval_type_expr(exec, pt, file, expr_id, scope)?;
             flatten_error_row_term(&pt.fcu.pool, t, out, 0);
         }
@@ -2886,10 +3187,12 @@ pub fn elaborate_impl_header(
     let subject = eval_type_expr(exec, pt, &file, self_ty_expr, &scope)?;
     scope.self_ty = Some(subject);
 
+    let mut derive_trait_args: SmallVec<[TermId; 4]> = SmallVec::new();
     let trait_decl = if let Some(tr_expr) = trait_ref_opt {
         if let Some((tid_decl, tr_args)) = eval_trait_application(exec, pt, &file, tr_expr, &scope)?
         {
             for a in tr_args {
+                derive_trait_args.push(a);
                 clauses.push(ClauseItem::TraitArg(a));
             }
             tid_decl
@@ -2906,6 +3209,114 @@ pub fn elaborate_impl_header(
         .get(&item_idx)
         .map(|s| pt.fcu.pool.intern_sym(pt.tid, s));
 
+    // Enforce orphan rules & 6-package builtin impl exemption (`AGENTS.md` §3):
+    // - Inherent `impl T`: `T` must be local to this package, OR (`this_pkg` is one of the
+    //   6 builtin packages AND `T` is a builtin type).
+    // - Anonymous `impl Trait for T`: either `Trait` is local, or `T` is local, or (`this_pkg`
+    //   is one of the 6 builtin packages AND `T` is a builtin type).
+    if named_impl.is_none() && subject != TermId::ANY_TYPE {
+        let impl_pkg = file.pkg;
+        let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+        let is_builtin_pkg = pt
+            .fcu
+            .protocols
+            .builtin_implementation_packages
+            .contains(&impl_pkg);
+        let is_subject_builtin = |ty: TermId| -> bool {
+            match pt.fcu.pool.view(ty) {
+                TermData::Primitive(_)
+                | TermData::Pointer(_)
+                | TermData::Optional(_)
+                | TermData::Tuple(_)
+                | TermData::ErrorResult { .. }
+                | TermData::DeferredErrorResult { .. }
+                | TermData::Function { .. }
+                | TermData::PureFunction(_)
+                | TermData::UnsafeFunction(_)
+                | TermData::ComptimeFunction(_)
+                | TermData::NormalFormFunction { .. }
+                | TermData::CodeExpr { .. }
+                | TermData::CodePattern { .. } => true,
+                TermData::NormalForm { head, .. } => pt.fcu.decls.meta(head).is_some_and(|m| {
+                    pt.fcu
+                        .protocols
+                        .builtin_implementation_packages
+                        .contains(&m.pkg)
+                }),
+                TermData::Nominal { decl: sd, .. } => pt.fcu.decls.meta(sd).is_some_and(|m| {
+                    pt.fcu
+                        .protocols
+                        .builtin_implementation_packages
+                        .contains(&m.pkg)
+                }),
+                _ => false,
+            }
+        };
+        let is_subject_local = match pt.fcu.pool.view(subject) {
+            TermData::Nominal { decl: sd, .. } | TermData::NormalForm { head: sd, .. } => {
+                pt.fcu.decls.meta(sd).is_some_and(|m| m.pkg == impl_pkg)
+            }
+            // Blanket `impl Trait for T where T` has a bound/rigid subject (checked against trait locality).
+            TermData::Bound { .. } | TermData::Rigid { .. } => false,
+            _ => false,
+        };
+        let subject_is_builtin = is_subject_builtin(subject);
+        let subject_is_param = matches!(
+            pt.fcu.pool.view(subject),
+            TermData::Bound { .. } | TermData::Rigid { .. }
+        );
+        if trait_decl == DeclId(u32::MAX) {
+            if !subject_is_param && !is_subject_local && !(is_builtin_pkg && subject_is_builtin) {
+                return Err(sig_error(
+                    pt.fcu,
+                    AnalUnit::impl_header(decl),
+                    impl_file,
+                    item.span,
+                    "orphan inherent impl: cannot define inherent impl for foreign or builtin type outside its defining package",
+                ));
+            }
+        } else {
+            let trait_is_local = pt
+                .fcu
+                .decls
+                .meta(trait_decl)
+                .is_some_and(|m| m.pkg == impl_pkg);
+            if !trait_is_local && !is_subject_local && !(is_builtin_pkg && subject_is_builtin) {
+                return Err(sig_error(
+                    pt.fcu,
+                    AnalUnit::impl_header(decl),
+                    impl_file,
+                    item.span,
+                    "orphan trait impl: neither the trait nor the target type is local to this package",
+                ));
+            }
+        }
+
+        // Enforce `Copy` and `Drop` mutual exclusion for nominal types.
+        if let TermData::Nominal {
+            decl: subj_decl, ..
+        } = pt.fcu.pool.view(subject)
+        {
+            let copy_tr = pt.fcu.protocols.copy_trait;
+            let drop_tr = pt.fcu.protocols.drop_trait;
+            let head = fcu::TypeHeadKey::nominal(subj_decl);
+            let conflicts_copy_drop = (copy_tr == Some(trait_decl)
+                && drop_tr.is_some_and(|dt| !pt.fcu.impl_index.lookup_bucket(dt, head).is_empty()))
+                || (drop_tr == Some(trait_decl)
+                    && copy_tr
+                        .is_some_and(|ct| !pt.fcu.impl_index.lookup_bucket(ct, head).is_empty()));
+            if conflicts_copy_drop {
+                return Err(sig_error(
+                    pt.fcu,
+                    AnalUnit::impl_header(decl),
+                    impl_file,
+                    item.span,
+                    "type cannot implement both `Copy` and `Drop`",
+                ));
+            }
+        }
+    }
+
     let mut methods: SmallVec<[DeclId; 8]> = SmallVec::new();
     let mut assoc_recipes: SmallVec<[DeclId; 4]> = SmallVec::new();
     for &m_decl in imp_items {
@@ -2913,6 +3324,43 @@ pub fn elaborate_impl_header(
             match m_meta.kind {
                 DeclKind::AssocType | DeclKind::AssocConst => assoc_recipes.push(m_decl),
                 _ => methods.push(m_decl),
+            }
+        }
+    }
+    // Enforce `spec fn` trait method modifier parity: a trait method declared `spec fn`
+    // MUST be implemented as `spec fn` (cannot be weakened to a non-spec runtime `fn`).
+    if trait_decl != DeclId(u32::MAX) && !methods.is_empty() {
+        if let Ok(th) = pt.ensure_trait_header(trait_decl, exec) {
+            let trait_members = fcu_tyres::decode_decl_slice(&pt.fcu.pool, th.members);
+            for &m_decl in &methods {
+                let Some(m_meta) = pt.fcu.decls.meta(m_decl) else {
+                    continue;
+                };
+                if !m_meta.flags.contains(DeclFlags::IS_SPEC) {
+                    let matching_spec_trait_member = trait_members.iter().any(|&tm| {
+                        pt.fcu.decls.meta(tm).is_some_and(|tmm| {
+                            tmm.name == m_meta.name && tmm.flags.contains(DeclFlags::IS_SPEC)
+                        })
+                    });
+                    if matching_spec_trait_member {
+                        let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+                        let m_span = file
+                            .decl_to_item
+                            .get(&m_decl)
+                            .and_then(|&idx| file.items.get(idx as usize))
+                            .map_or(item.span, |it| it.span);
+                        return Err(sig_error(
+                            pt.fcu,
+                            AnalUnit::impl_header(decl),
+                            impl_file,
+                            m_span,
+                            format!(
+                                "trait method `{}` is declared `spec` and must be implemented as `spec fn`",
+                                pt.fcu.pool.sym_str(m_meta.name)
+                            ),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -2957,11 +3405,13 @@ pub fn elaborate_impl_header(
                 fallback
             })
         } else if trait_decl != DeclId(u32::MAX) {
-            // Default deriver lookup (`derive SoaRecord for Particle;`):
-            // locate the `DeclKind::CodeGenerator` targeting `trait_decl`, preferring one marked
-            // `^{__flurry_derivation_default: true}` or defined in the trait's package.
+            // Default deriver lookup (`derive SoaRecord for Particle;` / `derive FormatLabel<.json> for Tagged;`):
+            // locate all matching `DeclKind::CodeGenerator` targeting `trait_decl` with compatible
+            // trait arguments, checking for ambiguity and unmatched parametric targets!
             let trait_pkg = pt.fcu.decls.meta(trait_decl).map(|m| m.pkg);
-            let mut best: Option<(u8, DeclId)> = None;
+            let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+            let mut best_score = 0u8;
+            let mut best_cands: SmallVec<[DeclId; 4]> = SmallVec::new();
             for raw_id in 0..pt.fcu.decls.decl_count() {
                 let cand = DeclId(raw_id);
                 let Some(m) = pt.fcu.decls.meta(cand).copied() else {
@@ -2973,35 +3423,101 @@ pub fn elaborate_impl_header(
                 let Ok(csig) = pt.ensure_decl_sig(cand, exec) else {
                     continue;
                 };
-                let targets_trait = matches!(
-                    pt.fcu.pool.view(csig.sig),
-                    TermData::TraitObject { interface: td, .. } if td == trait_decl
-                );
-                if !targets_trait {
+                let (targets_trait, args_match, exact_args) = match pt.fcu.pool.view(csig.sig) {
+                    TermData::TraitObject {
+                        interface: td,
+                        args: cand_args,
+                    } if td == trait_decl => {
+                        let cvec: SmallVec<[TermId; 4]> = cand_args.into_iter().collect();
+                        if cvec.len() != derive_trait_args.len() {
+                            (true, false, false)
+                        } else {
+                            let mut all_ok = true;
+                            let mut all_exact = true;
+                            for (&ca, &da) in cvec.iter().zip(derive_trait_args.iter()) {
+                                if ca == da {
+                                    continue;
+                                }
+                                if matches!(
+                                    pt.fcu.pool.view(ca),
+                                    TermData::Bound { .. } | TermData::Rigid { .. }
+                                ) || ca == TermId::ANY_TYPE
+                                {
+                                    all_exact = false;
+                                } else {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            (true, all_ok, all_exact)
+                        }
+                    }
+                    _ => (false, false, false),
+                };
+                if !targets_trait || !args_match {
+                    continue;
+                }
+                let is_default_marked = exec
+                    .load_file_hir(pt.fcu, m.file)
+                    .and_then(|d_file| {
+                        let d_item_idx = *d_file.decl_to_item.get(&cand)?;
+                        Some(d_file.item_attrs.get(&d_item_idx).is_some_and(|as_| {
+                            as_.iter().any(|a| {
+                                a.expression.contains("__flurry_derivation_default")
+                                    || a.expression.contains("derivation.default")
+                                    || a.config_key.as_deref()
+                                        == Some("__flurry_derivation_default")
+                            })
+                        }))
+                    })
+                    .unwrap_or(false);
+                // Only `^attrs.derivation.default` strategies (or same-package strategies when
+                // no default marker exists) participate in default derivation.
+                if !is_default_marked && trait_pkg != Some(m.pkg) {
                     continue;
                 }
                 let mut score = 1u8;
                 if trait_pkg == Some(m.pkg) {
                     score += 1;
                 }
-                if let Some(d_file) = exec.load_file_hir(pt.fcu, m.file) {
-                    if let Some(&d_item_idx) = d_file.decl_to_item.get(&cand) {
-                        if d_file.item_attrs.get(&d_item_idx).is_some_and(|as_| {
-                            as_.iter().any(|a| {
-                                a.expression.contains("__flurry_derivation_default")
-                                    || a.config_key.as_deref()
-                                        == Some("__flurry_derivation_default")
-                            })
-                        }) {
-                            score += 2;
-                        }
-                    }
+                if is_default_marked {
+                    score += 2;
                 }
-                if best.is_none_or(|(bs, _)| score > bs) {
-                    best = Some((score, cand));
+                if exact_args && !derive_trait_args.is_empty() {
+                    score += 2;
+                }
+                if score > best_score {
+                    best_score = score;
+                    best_cands.clear();
+                    best_cands.push(cand);
+                } else if score == best_score {
+                    best_cands.push(cand);
                 }
             }
-            best.map(|(_, d)| d)
+            if best_cands.len() > 1 {
+                return Err(sig_error(
+                    pt.fcu,
+                    AnalUnit::impl_header(decl),
+                    impl_file,
+                    item.span,
+                    "ambiguous default derivation strategies for trait",
+                ));
+            }
+            if best_cands.is_empty() {
+                let trait_has_members = pt
+                    .ensure_trait_header(trait_decl, exec)
+                    .is_ok_and(|th| !th.members.is_empty());
+                if trait_has_members {
+                    return Err(sig_error(
+                        pt.fcu,
+                        AnalUnit::impl_header(decl),
+                        impl_file,
+                        item.span,
+                        "no default derivation strategy matches trait",
+                    ));
+                }
+            }
+            best_cands.first().copied()
         } else {
             None
         };
@@ -3187,6 +3703,129 @@ pub fn elaborate_package_attributes(
 
 // ── Shared Lookup & Fingerprint Helpers ─────────────────────────────────────
 
+const KNOWN_RESERVED_ATTR_KEYS: &[&str] = &[
+    "__flurry_abi",
+    "__flurry_align",
+    "__flurry_cold",
+    "__flurry_comptime_phase",
+    "__flurry_derivation_default",
+    "__flurry_direct_passing",
+    "__flurry_effect_strategy",
+    "__flurry_inline_always",
+    "__flurry_inline_never",
+    "__flurry_intrinsic_enum",
+    "__flurry_macro_grammar",
+    "__flurry_macro_kind",
+    "__flurry_macro_variadic",
+    "__flurry_metadata",
+    "__flurry_packed_mode",
+    "__flurry_pattern_stable",
+    "__flurry_pipeline",
+    "__flurry_purity",
+    "__flurry_quote_fn_template_allow_non_exhaustive_instance",
+    "__flurry_quote_fn_template_for_match_arms",
+    "__flurry_stable_since",
+    "__flurry_volatile",
+];
+
+fn validate_item_attrs(
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    decl: DeclId,
+    item_idx: u32,
+    item: &crate::hir_repr::OwnedItem,
+) -> ElabResult<()> {
+    let Some(attrs) = file.item_attrs.get(&item_idx) else {
+        return Ok(());
+    };
+    let unit = AnalUnit::decl_sig(decl);
+    for attr in attrs {
+        if let Some(ref k) = attr.config_key {
+            if k.starts_with("__flurry_") && !KNOWN_RESERVED_ATTR_KEYS.contains(&k.as_str()) {
+                return Err(sig_error(
+                    pt.fcu,
+                    unit,
+                    file.file_id,
+                    attr.span,
+                    format!("unknown reserved attribute key `{k}`"),
+                ));
+            }
+        }
+        if let OwnedExprKind::Object(entries) = &file.expr(attr.value).kind {
+            for ent in entries {
+                if let crate::hir_repr::OwnedObjectEntry::Property(k, _, _) = ent {
+                    if k.starts_with("__flurry_") && !KNOWN_RESERVED_ATTR_KEYS.contains(&k.as_str())
+                    {
+                        return Err(sig_error(
+                            pt.fcu,
+                            unit,
+                            file.file_id,
+                            attr.span,
+                            format!("unknown reserved attribute key `{k}`"),
+                        ));
+                    }
+                    if k == "__flurry_packed_mode" && !matches!(item.kind, OwnedItemKind::Struct(_))
+                    {
+                        return Err(sig_error(
+                            pt.fcu,
+                            unit,
+                            file.file_id,
+                            attr.span,
+                            "packed layout attribute is only valid on struct declarations",
+                        ));
+                    }
+                    if k == "__flurry_pipeline"
+                        && !matches!(
+                            &item.kind,
+                            OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig)
+                                if sig.modifiers.is_comptime
+                        )
+                    {
+                        return Err(sig_error(
+                            pt.fcu,
+                            unit,
+                            file.file_id,
+                            attr.span,
+                            "`^attrs.compilation.pipeline` attribute is only valid on `comptime fn` declarations",
+                        ));
+                    }
+                }
+            }
+        }
+        let expr_s = attr.expression.as_str();
+        if (expr_s.contains("packed.byte")
+            || expr_s.contains("packed.bit")
+            || attr.config_key.as_deref() == Some("__flurry_packed_mode"))
+            && !matches!(item.kind, OwnedItemKind::Struct(_))
+        {
+            return Err(sig_error(
+                pt.fcu,
+                unit,
+                file.file_id,
+                attr.span,
+                "packed layout attribute is only valid on struct declarations",
+            ));
+        }
+        if (expr_s.contains("compilation.pipeline")
+            || attr.config_key.as_deref() == Some("__flurry_pipeline"))
+            && !matches!(
+                &item.kind,
+                OwnedItemKind::Fn(sig, _) | OwnedItemKind::FnDeclaration(sig)
+                    if sig.modifiers.is_comptime
+            )
+        {
+            return Err(sig_error(
+                pt.fcu,
+                unit,
+                file.file_id,
+                attr.span,
+                "`^attrs.compilation.pipeline` attribute is only valid on `comptime fn` declarations",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_item_attrs(file: &OwnedFileHir, item_idx: u32) -> DeclAttrBits {
     let mut bits = DeclAttrBits::empty();
     let Some(attrs) = file.item_attrs.get(&item_idx) else {
@@ -3336,6 +3975,441 @@ fn fingerprint_decl_sig(pool: &semantic_pool::SemanticPool, sig: &DeclSigData) -
         d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13],
         d[14], d[15],
     ])
+}
+
+/// Validate that a type appearing in a CMTT runtime code interface (`<ctx |- T>` or `<S -| out>`)
+/// does not contain comptime-only storage (`Type`, `Integer`, `Float`, `Object`, `comptime fn`),
+/// including transitively through `newtype`, `struct`, `enum`, optional, pointer, tuple, or fn types.
+pub fn validate_cmtt_runtime_interface_type(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    ty: TermId,
+    span: fcu::SourceSpan,
+) -> ElabResult<()> {
+    let mut visited = Vec::<DeclId>::new();
+    validate_cmtt_runtime_type_rec(exec, pt, ty, span, 0, &mut visited)
+}
+
+fn validate_cmtt_runtime_type_rec(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    ty: TermId,
+    span: fcu::SourceSpan,
+    depth: u32,
+    visited: &mut Vec<DeclId>,
+) -> ElabResult<()> {
+    if depth > 16 {
+        return Ok(());
+    }
+    let view = pt.fcu.pool.view(ty);
+    match view {
+        TermData::Primitive(
+            Primitive::Type | Primitive::Integer | Primitive::Float | Primitive::Object,
+        ) => {
+            return Err(sig_error(
+                pt.fcu,
+                pt.active_unit,
+                fcu::FileId(0),
+                span,
+                "comptime-only storage cannot appear in a runtime code interface",
+            ));
+        }
+        TermData::ComptimeFunction(_) | TermData::NormalFormFunction { .. } => {
+            return Err(sig_error(
+                pt.fcu,
+                pt.active_unit,
+                fcu::FileId(0),
+                span,
+                "comptime function type cannot appear in a runtime code interface",
+            ));
+        }
+        TermData::Optional(inner) | TermData::Pointer(inner) | TermData::Lift(inner) => {
+            validate_cmtt_runtime_type_rec(exec, pt, inner, span, depth + 1, visited)?;
+        }
+        TermData::Tuple(elems) => {
+            let es: SmallVec<[TermId; 8]> = elems.into_iter().collect();
+            for e in es {
+                validate_cmtt_runtime_type_rec(exec, pt, e, span, depth + 1, visited)?;
+            }
+        }
+        TermData::Function { params, result } => {
+            let ps: SmallVec<[TermId; 8]> = params.iter().map(|p| p.ty).collect();
+            for pty in ps {
+                validate_cmtt_runtime_type_rec(exec, pt, pty, span, depth + 1, visited)?;
+            }
+            validate_cmtt_runtime_type_rec(exec, pt, result, span, depth + 1, visited)?;
+        }
+        TermData::PureFunction(inner)
+        | TermData::UnsafeFunction(inner)
+        | TermData::Computation { result: inner, .. } => {
+            validate_cmtt_runtime_type_rec(exec, pt, inner, span, depth + 1, visited)?;
+        }
+        TermData::ErrorResult { errors, result } => {
+            let errs: SmallVec<[TermId; 4]> = errors.into_iter().collect();
+            for e in errs {
+                validate_cmtt_runtime_type_rec(exec, pt, e, span, depth + 1, visited)?;
+            }
+            validate_cmtt_runtime_type_rec(exec, pt, result, span, depth + 1, visited)?;
+        }
+        TermData::Nominal { decl, args } => {
+            if visited.contains(&decl) {
+                return Ok(());
+            }
+            let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+            if let Ok(hdr) = pt.ensure_nominal_header(decl, exec).copied() {
+                if hdr.is_comptime_only {
+                    return Err(sig_error(
+                        pt.fcu,
+                        pt.active_unit,
+                        fcu::FileId(0),
+                        span,
+                        "comptime-only nominal storage cannot appear in a runtime code interface",
+                    ));
+                }
+                visited.push(decl);
+                let field_specs = comptime_vm::decode_nominal_fields(&pt.fcu.pool, hdr.fields);
+                for f in field_specs {
+                    let fty = if arg_vec.is_empty() {
+                        f.ty
+                    } else {
+                        semantic_pool::subst_term(&pt.fcu.pool, pt.tid, f.ty, 0, &arg_vec)
+                    };
+                    validate_cmtt_runtime_type_rec(exec, pt, fty, span, depth + 1, visited)?;
+                }
+                let variant_specs =
+                    comptime_vm::decode_nominal_variants(&pt.fcu.pool, hdr.variants);
+                for v in variant_specs {
+                    for f in v.fields {
+                        let fty = if arg_vec.is_empty() {
+                            f.ty
+                        } else {
+                            semantic_pool::subst_term(&pt.fcu.pool, pt.tid, f.ty, 0, &arg_vec)
+                        };
+                        validate_cmtt_runtime_type_rec(exec, pt, fty, span, depth + 1, visited)?;
+                    }
+                }
+                visited.pop();
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn sig_expr_head_name<'a>(file: &'a OwnedFileHir, expr: OwnedExprId) -> Option<&'a str> {
+    if expr.is_none() {
+        return None;
+    }
+    match &file.expr(expr).kind {
+        OwnedExprKind::UnresolvedIdent(n) => Some(n.as_str()),
+        OwnedExprKind::ResolvedDef { name, .. } => Some(name.as_str()),
+        OwnedExprKind::Path { segments, .. } => segments.last().map(|s| s.name.as_str()),
+        OwnedExprKind::Projection(_, n) => Some(n.as_str()),
+        _ => None,
+    }
+}
+
+fn sig_expr_root_param(file: &OwnedFileHir, mut expr: OwnedExprId, params: &[&str]) -> Option<u32> {
+    for _ in 0..12 {
+        if expr.is_none() {
+            return None;
+        }
+        match &file.expr(expr).kind {
+            OwnedExprKind::SelfValue => {
+                return params.iter().position(|&p| p == "self").map(|i| i as u32);
+            }
+            OwnedExprKind::UnresolvedIdent(n)
+            | OwnedExprKind::ResolvedLocal(n, _)
+            | OwnedExprKind::ResolvedFnParam(n, _) => {
+                return params
+                    .iter()
+                    .position(|&p| p == n.as_str())
+                    .map(|i| i as u32);
+            }
+            OwnedExprKind::ResolvedDef { name, .. } => {
+                return params
+                    .iter()
+                    .position(|&p| p == name.as_str())
+                    .map(|i| i as u32);
+            }
+            OwnedExprKind::Path { segments, .. } if segments.len() == 1 => {
+                let n = segments[0].name.as_str();
+                return params.iter().position(|&p| p == n).map(|i| i as u32);
+            }
+            OwnedExprKind::Projection(base, _)
+            | OwnedExprKind::Deref(base)
+            | OwnedExprKind::Ref(base)
+            | OwnedExprKind::TakeCell(base)
+            | OwnedExprKind::TakeRefCell { target: base, .. }
+            | OwnedExprKind::Application(base, _) => {
+                expr = *base;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn collect_sig_separated_pairs(
+    file: &OwnedFileHir,
+    expr: OwnedExprId,
+    params: &[&str],
+    out: &mut Vec<u32>,
+) {
+    if expr.is_none() {
+        return;
+    }
+    match &file.expr(expr).kind {
+        OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
+            collect_sig_separated_pairs(file, *l, params, out);
+            collect_sig_separated_pairs(file, *r, params, out);
+        }
+        OwnedExprKind::Application(head, args)
+            if sig_expr_head_name(file, *head) == Some("separated") && args.len() == 2 =>
+        {
+            let arg_expr = |a: &crate::hir_repr::OwnedArg| match a {
+                crate::hir_repr::OwnedArg::Positional(e)
+                | crate::hir_repr::OwnedArg::Named(_, e)
+                | crate::hir_repr::OwnedArg::Implicit(e)
+                | crate::hir_repr::OwnedArg::Expand(e)
+                | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
+            };
+            if let (Some(pa), Some(pb)) = (
+                sig_expr_root_param(file, arg_expr(&args[0]), params),
+                sig_expr_root_param(file, arg_expr(&args[1]), params),
+            ) {
+                if pa != pb {
+                    out.push(1);
+                    out.push(pa);
+                    out.push(pb);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_sig_outcome_guarantees(
+    file: &OwnedFileHir,
+    expr: OwnedExprId,
+    params: &[&str],
+    out: &mut Vec<u32>,
+    has_system: &mut bool,
+    has_empty: &mut bool,
+    has_kill: &mut bool,
+) {
+    if expr.is_none() {
+        return;
+    }
+    match &file.expr(expr).kind {
+        OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
+            collect_sig_outcome_guarantees(file, *l, params, out, has_system, has_empty, has_kill);
+            collect_sig_outcome_guarantees(file, *r, params, out, has_system, has_empty, has_kill);
+        }
+        OwnedExprKind::Application(head, args) => match sig_expr_head_name(file, *head) {
+            Some("system" | "mem_system_eff") => {
+                *has_system = true;
+            }
+            Some("empty_effect" | "mem_empty_eff") => {
+                *has_empty = true;
+            }
+            Some("kill" | "mem_kill_eff") => {
+                for a in args {
+                    let ae = match a {
+                        crate::hir_repr::OwnedArg::Positional(e)
+                        | crate::hir_repr::OwnedArg::Named(_, e)
+                        | crate::hir_repr::OwnedArg::Implicit(e)
+                        | crate::hir_repr::OwnedArg::Expand(e)
+                        | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
+                    };
+                    if let Some(slot) = sig_expr_root_param(file, ae, params) {
+                        let inner = match &file.expr(ae).kind {
+                            OwnedExprKind::TakeRefCell { target, .. }
+                            | OwnedExprKind::TakeCell(target) => *target,
+                            _ => ae,
+                        };
+                        let is_bare_param = matches!(
+                            file.expr(inner).kind,
+                            OwnedExprKind::ResolvedLocal(_, _)
+                                | OwnedExprKind::ResolvedFnParam(_, _)
+                                | OwnedExprKind::UnresolvedIdent(_)
+                                | OwnedExprKind::SelfValue
+                        );
+                        out.push(if is_bare_param { 3 } else { 6 });
+                        out.push(slot);
+                        *has_kill = true;
+                    }
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn collect_sig_return_reachability(
+    file: &OwnedFileHir,
+    mut expr: OwnedExprId,
+    params: &[&str],
+    out: &mut Vec<u32>,
+) {
+    for _ in 0..8 {
+        if expr.is_none() {
+            break;
+        }
+        match &file.expr(expr).kind {
+            OwnedExprKind::ReachabilityQualifiedType { targets, inner } => {
+                for &t in targets {
+                    if let Some(slot) = sig_expr_root_param(file, t, params) {
+                        let is_deref_value = matches!(file.expr(t).kind, OwnedExprKind::Deref(_));
+                        out.push(if is_deref_value { 7 } else { 4 });
+                        out.push(slot);
+                    }
+                }
+                expr = *inner;
+            }
+            OwnedExprKind::ErrorQualifiedType(_, res)
+            | OwnedExprKind::EffectQualifiedType(_, res) => {
+                expr = *res;
+            }
+            _ => break,
+        }
+    }
+}
+
+fn expr_contains_system_call(file: &OwnedFileHir, expr: OwnedExprId, depth: u32) -> bool {
+    if depth > 16 || expr.is_none() {
+        return false;
+    }
+    match &file.expr(expr).kind {
+        OwnedExprKind::Application(head, args) => {
+            if matches!(
+                sig_expr_head_name(file, *head),
+                Some("system" | "mem_system_eff")
+            ) {
+                return true;
+            }
+            args.iter().any(|a| {
+                let ae = match a {
+                    crate::hir_repr::OwnedArg::Positional(e)
+                    | crate::hir_repr::OwnedArg::Named(_, e)
+                    | crate::hir_repr::OwnedArg::Implicit(e)
+                    | crate::hir_repr::OwnedArg::Expand(e)
+                    | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
+                };
+                expr_contains_system_call(file, ae, depth + 1)
+            })
+        }
+        OwnedExprKind::Binary(_, l, r) => {
+            expr_contains_system_call(file, *l, depth + 1)
+                || expr_contains_system_call(file, *r, depth + 1)
+        }
+        OwnedExprKind::Block(b) => {
+            b.expr
+                .is_some_and(|t| expr_contains_system_call(file, t, depth + 1))
+                || b.stmts
+                    .iter()
+                    .any(|&s| expr_contains_system_call(file, s, depth + 1))
+        }
+        OwnedExprKind::Return(Some(v)) | OwnedExprKind::Semi(v) => {
+            expr_contains_system_call(file, *v, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn collect_spec_effect_call_names<'a>(
+    file: &'a OwnedFileHir,
+    expr: OwnedExprId,
+    out: &mut SmallVec<[&'a str; 4]>,
+    depth: u32,
+) {
+    if depth > 12 || expr.is_none() {
+        return;
+    }
+    match &file.expr(expr).kind {
+        OwnedExprKind::Binary(_, l, r) => {
+            collect_spec_effect_call_names(file, *l, out, depth + 1);
+            collect_spec_effect_call_names(file, *r, out, depth + 1);
+        }
+        OwnedExprKind::Application(head, _) => {
+            if let Some(n) = sig_expr_head_name(file, *head) {
+                out.push(n);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn impl_method_inherits_trait_system_outcome(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    impl_file: &OwnedFileHir,
+    imp: &crate::hir_repr::OwnedImplDef,
+    trait_decl: DeclId,
+    method_name: fcu::SymId,
+) -> bool {
+    let Some((tr_file, tr_item)) = exec.load_decl_hir(pt.fcu, trait_decl) else {
+        return false;
+    };
+    let OwnedItemKind::Trait(tr_def) = &tr_item.kind else {
+        return false;
+    };
+    let mut spec_names: SmallVec<[&str; 4]> = SmallVec::new();
+    for &tm_decl in &tr_def.items {
+        if pt.fcu.decls.meta(tm_decl).map(|m| m.name) != Some(method_name) {
+            continue;
+        }
+        let Some(&tm_idx) = tr_file.decl_to_item.get(&tm_decl) else {
+            continue;
+        };
+        let tm_sig = match &tr_file.items[tm_idx as usize].kind {
+            OwnedItemKind::Fn(s, _) | OwnedItemKind::FnDeclaration(s) => s,
+            _ => continue,
+        };
+        for c in &tm_sig.clause_constraints {
+            match &c.kind {
+                OwnedClauseConstraintKind::OutcomeUnconditional(e) => {
+                    if expr_contains_system_call(&tr_file, *e, 0) {
+                        return true;
+                    }
+                    collect_spec_effect_call_names(&tr_file, *e, &mut spec_names, 0);
+                }
+                OwnedClauseConstraintKind::OutcomeCases(cases) => {
+                    for oc in cases {
+                        if expr_contains_system_call(&tr_file, oc.effect, 0) {
+                            return true;
+                        }
+                        collect_spec_effect_call_names(&tr_file, oc.effect, &mut spec_names, 0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if spec_names.is_empty() {
+        return false;
+    }
+    for &im_decl in &imp.items {
+        let Some(im_meta) = pt.fcu.decls.meta(im_decl) else {
+            continue;
+        };
+        if !im_meta.flags.contains(DeclFlags::IS_SPEC) {
+            continue;
+        }
+        let im_name = pt.fcu.pool.sym_str(im_meta.name);
+        if !spec_names.iter().any(|&sn| sn == im_name) {
+            continue;
+        }
+        if let Some(&im_idx) = impl_file.decl_to_item.get(&im_decl) {
+            if let OwnedItemKind::Fn(_, body_id) = &impl_file.items[im_idx as usize].kind {
+                if expr_contains_system_call(impl_file, impl_file.body(*body_id).value, 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Emit an elaboration error for an invalid signature item and return `Err(ElabError::Failed)`.

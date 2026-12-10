@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 
 use body_ir::{CompactMatchPlan, MatchPlanFlags, MatchPlanIdx, PatId, PatInlineLit, SourceRange};
 use comptime_vm::decode_nominal_variants;
-use fcu::{DeclId, DeclKind, ElabResult, OptSymId, OptTermId, SourceSpan, TermId, TypeRef};
+use fcu::{
+    DeclId, DeclKind, ElabError, ElabResult, OptSymId, OptTermId, SourceSpan, TermId, TypeRef,
+};
 use pattern_automata::{
     CompileBudget, EnumType, ErrorRowType, ErrorTag, IntType, MatchArm as PaMatchArm,
     Pattern as PaPattern, TypeDesc, VariantPayloadPattern, VariantPayloadType, VariantSchema,
@@ -118,7 +120,7 @@ pub fn elaborate_pattern(
             };
             let inner_ty = err_label
                 .map(|e| TypeRef::new(e, scrutinee_ty.env))
-                .unwrap_or(scrutinee_ty);
+                .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
             let inner = elaborate_pattern(exec, elab, file, *inner_id, inner_ty, mutable)?;
             // `error e` / `error _` with a catch-all inner binding matches ANY error tag in the
             // error row (`tag: None`), whereas `error FooErr.Bar` narrows to a specific tag!
@@ -375,11 +377,49 @@ pub fn elaborate_pattern(
         OwnedPatternKind::Struct {
             head,
             fields,
-            has_rest: _,
+            has_rest,
         } => {
             let vname = extract_pat_head_name(file, *head);
             let (is_enum, enum_decl, vidx, field_map) =
                 resolve_struct_or_variant_fields(exec, elab, scrutinee_ty.core, &vname);
+            // Partial move out of a `Drop` struct or enum using `...` is forbidden unless
+            // every bound field is `Copy` (moving out a non-`Copy` field would leave the parent
+            // partially moved when `Drop` runs).
+            if *has_rest {
+                if let TermData::Nominal {
+                    decl: subj_decl, ..
+                } = elab.pool().view(scrutinee_ty.core)
+                {
+                    let has_drop = elab.pt.fcu.protocols.drop_trait.is_some_and(|dt| {
+                        !elab
+                            .pt
+                            .fcu
+                            .impl_index
+                            .lookup_bucket(dt, fcu::TypeHeadKey::nominal(subj_decl))
+                            .is_empty()
+                    });
+                    if has_drop {
+                        for fp in fields {
+                            if matches!(file.pat(fp.pat).kind, OwnedPatternKind::Wild) {
+                                continue;
+                            }
+                            if let Some(&fc) = field_map.get(&fp.name) {
+                                if crate::exprs::is_type_provably_non_copy(exec, elab, fc) {
+                                    let diag = elab.emit_error(
+                                        pat.span,
+                                        Some(2236),
+                                        format!(
+                                            "cannot partially move non-Copy field `{}` out of a `Drop` type using `...`",
+                                            fp.name
+                                        ),
+                                    );
+                                    return Err(ElabError::Failed(diag));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let mut body_fields = SmallVec::<[PatId; 4]>::with_capacity(fields.len());
             let mut pa_fields = BTreeMap::new();
             for fp in fields {
@@ -402,6 +442,16 @@ pub fn elaborate_pattern(
                         tag: VariantTag::named(vname),
                         payload: VariantPayloadPattern::Record(pa_fields),
                     },
+                })
+            } else if matches!(elab.pool().view(scrutinee_ty.core), TermData::Record(_)) {
+                let anon_fields: SmallVec<[(fcu::SymId, PatId); 4]> = fields
+                    .iter()
+                    .zip(body_fields.iter())
+                    .map(|(fp, &pid)| (elab.intern_sym(&fp.name), pid))
+                    .collect();
+                Ok(ElabPattern {
+                    pat_id: elab.body.pat_anon_record(&anon_fields, span),
+                    pa_pat: PaPattern::Record(pa_fields),
                 })
             } else {
                 Ok(ElabPattern {
@@ -540,6 +590,120 @@ pub fn elaborate_pattern(
             Ok(ElabPattern {
                 pat_id: elab.body.pat_guard(inner.pat_id, g_expr, span),
                 pa_pat: inner.pa_pat,
+            })
+        }
+        OwnedPatternKind::Ref(inner_id) => {
+            let pointee = match elab.pool().view(scrutinee_ty.core) {
+                TermData::Pointer(inner) => TypeRef::new(inner, scrutinee_ty.env),
+                _ => {
+                    let diag = elab.emit_error(
+                        pat.span,
+                        Some(2226),
+                        "`ref` pattern requires a pointer scrutinee",
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+            };
+            if crate::exprs::is_type_provably_non_copy(exec, elab, pointee.core) {
+                let diag = elab.emit_error(
+                    pat.span,
+                    Some(2227),
+                    "`ref` pattern cannot move out of a pointer to a non-`Copy` type",
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            elaborate_pattern(exec, elab, file, *inner_id, pointee, mutable)
+        }
+        OwnedPatternKind::Async(_) => {
+            let diag = elab.emit_error(pat.span, Some(2228), "async patterns are not supported");
+            Err(ElabError::Failed(diag))
+        }
+        OwnedPatternKind::CodeSplice { expr, outputs } => {
+            let (code_ir, _code_ty) = elaborate_expr(exec, elab, file, *expr, None)?;
+            if !elab.in_symbolic_inline_fallback {
+                if let Some(handle) = crate::cmtt_elab::resolve_expr_code_handle(elab, code_ir) {
+                    if let Ok(pfrag) = elab.code_store.get_pattern(handle).cloned() {
+                        match comptime_vm::splice_pattern_fragment(&mut elab.body, &pfrag, span) {
+                            Ok((spliced_pat, local_map)) => {
+                                let mut out_by_new: rustc_hash::FxHashMap<
+                                    body_ir::LocalIdx,
+                                    (fcu::SymId, TypeRef),
+                                > = rustc_hash::FxHashMap::default();
+                                for (out, &(_, new_loc)) in
+                                    pfrag.outputs.iter().zip(local_map.iter())
+                                {
+                                    out_by_new.insert(new_loc, (out.name, out.ty));
+                                }
+                                while elab.locals.slots.len() < elab.body.local_count() {
+                                    let idx = body_ir::LocalIdx(elab.locals.slots.len() as u32);
+                                    if let Some(&(src_sym, out_ty)) = out_by_new.get(&idx) {
+                                        let src_name = elab.pool().sym_str(src_sym).to_string();
+                                        let mapped =
+                                            outputs.iter().find(|(s, _, _)| s == &src_name);
+                                        let (bind_sym, hir_loc) = match mapped {
+                                            Some((_, dst, hl)) => (elab.intern_sym(dst), *hl),
+                                            None => (src_sym, crate::locals::NO_HIR_LOCAL),
+                                        };
+                                        let flags = if mutable {
+                                            LocalSlotFlags::empty()
+                                        } else {
+                                            LocalSlotFlags::IMMUTABLE
+                                        };
+                                        elab.locals.push_slot(crate::locals::LocalSlot::new(
+                                            out_ty,
+                                            flags,
+                                            hir_loc,
+                                            OptSymId::some(bind_sym),
+                                        ));
+                                    } else {
+                                        elab.locals.push_slot(crate::locals::LocalSlot::new(
+                                            TypeRef::from_closed(TermId::ANY_TYPE),
+                                            LocalSlotFlags::SYNTHETIC,
+                                            crate::locals::NO_HIR_LOCAL,
+                                            OptSymId::NONE,
+                                        ));
+                                    }
+                                }
+                                return Ok(ElabPattern {
+                                    pat_id: spliced_pat,
+                                    pa_pat: PaPattern::EnumVariant {
+                                        tag: VariantTag::named(format!("pat_splice:{}", pat_id.0)),
+                                        payload: VariantPayloadPattern::Unit,
+                                    },
+                                });
+                            }
+                            Err(vm_err) => {
+                                let diag = elab.emit_error(
+                                    pat.span,
+                                    Some(2402),
+                                    format!("CMTT pattern splice failed: {vm_err}"),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            }
+                        }
+                    }
+                }
+            }
+            for (_, dst_name, hir_loc) in outputs {
+                let sym = elab.intern_sym(dst_name);
+                let flags = if mutable {
+                    LocalSlotFlags::empty()
+                } else {
+                    LocalSlotFlags::IMMUTABLE
+                };
+                let _ = elab.alloc_local(
+                    TypeRef::from_closed(TermId::ANY_TYPE),
+                    flags,
+                    *hir_loc,
+                    OptSymId::some(sym),
+                );
+            }
+            Ok(ElabPattern {
+                pat_id: elab.body.pat_wild(span),
+                pa_pat: PaPattern::EnumVariant {
+                    tag: VariantTag::named(format!("pat_splice:{}", pat_id.0)),
+                    payload: VariantPayloadPattern::Unit,
+                },
             })
         }
         _ => Ok(ElabPattern {
@@ -841,6 +1005,13 @@ fn resolve_struct_or_variant_fields(
 ) -> (bool, Option<DeclId>, u32, BTreeMap<String, TermId>) {
     let (decl, args) = match elab.pool().view(scrutinee) {
         TermData::Nominal { decl, args } => (decl, args),
+        TermData::Record(rec_fields) => {
+            let mut map = BTreeMap::new();
+            for (fname_sym, fty) in rec_fields {
+                map.insert(elab.pool().sym_str(fname_sym).to_string(), fty);
+            }
+            return (false, None, 0, map);
+        }
         _ => return (false, None, 0, BTreeMap::new()),
     };
     let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec).copied() else {

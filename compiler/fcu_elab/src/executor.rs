@@ -837,9 +837,14 @@ impl FcuElabExecutor {
                     .get(idx)
                     .copied()
                     .unwrap_or(fcu_tyres::ParamDecl::ty());
+                let dom_ty = if rigid_terms.is_empty() {
+                    pd.domain
+                } else {
+                    semantic_pool::subst_term(elab.pool(), elab.tid(), pd.domain, 0, &rigid_terms)
+                };
                 let sym = elab.intern_sym(&cp.name);
                 let _ = elab.alloc_param(
-                    TypeRef::from_closed(pd.domain),
+                    TypeRef::from_closed(dom_ty),
                     true,
                     cp.local_id,
                     OptSymId::some(sym),
@@ -895,6 +900,41 @@ impl FcuElabExecutor {
                     },
                 );
                 dep_param_rigids.push(keep_bound);
+            }
+        }
+
+        // Type-check runtime/comptime parameter default expressions at definition time
+        // so invalid stage mixing (e.g. `inline if runtime_param`) or type mismatches in
+        // optional parameter defaults are caught even if the function has no local callers.
+        if !matches!(
+            phase,
+            body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm
+        ) {
+            for (idx, fp) in fn_sig.params.iter().enumerate() {
+                if let crate::hir_repr::OwnedTyParamKind::Optional(_, _, def_expr) = &fp.ty.kind {
+                    if !def_expr.is_none() {
+                        let raw_pty = param_tys.get(idx).copied().unwrap_or(TermId::ANY_TYPE);
+                        let pty = if rigid_terms.is_empty() {
+                            raw_pty
+                        } else {
+                            semantic_pool::subst_term(
+                                elab.pool(),
+                                elab.tid(),
+                                raw_pty,
+                                1,
+                                &rigid_terms,
+                            )
+                        };
+                        let exp = if pty == TermId::ANY_TYPE {
+                            None
+                        } else {
+                            Some(TypeRef::from_closed(pty))
+                        };
+                        let _ =
+                            crate::exprs::elaborate_expr(self, &mut elab, &file, *def_expr, exp)?;
+                        check_default_supplier_termination(self, &mut elab, &file, *def_expr)?;
+                    }
+                }
             }
         }
 
@@ -1004,7 +1044,12 @@ impl FcuElabExecutor {
             }
         }
 
-        // Elaborate return `&r T` reachability targets into `BodyContracts::result_reachability`.
+        // Elaborate return `&r T` reachability targets into `BodyContracts::result_reachability`,
+        // and `requires` / `ensures` / `decreases` / `outcomes` contracts under `IN_SPEC` mode
+        // so `spec fn` calls (`read`, `write`, `separated`, etc.) are valid in contracts while
+        // forbidden in ordinary runtime bodies.
+        let prev_spec_modal = elab.modal;
+        elab.modal.insert(crate::undo::UnitModalFlags::IN_SPEC);
         if let Some(ret_expr) = fn_sig.return_ty {
             let reach_targets = collect_return_reachability_targets(&file, ret_expr);
             if !reach_targets.is_empty() {
@@ -1094,6 +1139,7 @@ impl FcuElabExecutor {
                 }
             }
         }
+        elab.modal = prev_spec_modal;
         if !pre_exprs.is_empty() {
             elab.body.set_preconditions(&pre_exprs);
         }
@@ -1445,7 +1491,7 @@ impl FcuElabExecutor {
             pty = crate::sigs::normalize_deferred_error_result(self, elab.pt, pty);
             if !is_ct_param
                 && (is_variadic_param
-                    || pty == TermId::ANY_TYPE
+                    || term_contains_any_type(elab.pool(), pty, 0)
                     || matches!(elab.pool().view(pty), TermData::ComptimeCall { .. }))
             {
                 if let Some(&concrete_arg_ty) = type_args.get(comptime_arg_cursor) {
@@ -1471,6 +1517,9 @@ impl FcuElabExecutor {
                 OptSymId::some(name_sym),
             );
             if is_ct_param {
+                if let Some(slot) = elab.locals.get_mut(loc) {
+                    slot.flags |= crate::locals::LocalSlotFlags::COMPTIME;
+                }
                 if let Some(&ct_val) = type_args.get(comptime_arg_cursor) {
                     comptime_arg_cursor += 1;
                     dep_param_vals[idx] = ct_val;
@@ -1799,7 +1848,7 @@ impl VerifyBodyProvider for ElabVerifyProvider<'_> {
     }
 }
 
-fn collect_return_reachability_targets(
+pub(crate) fn collect_return_reachability_targets(
     file: &OwnedFileHir,
     mut expr: OwnedExprId,
 ) -> Vec<(OwnedExprId, fcu::SourceSpan)> {
@@ -1824,6 +1873,140 @@ fn collect_return_reachability_targets(
         }
     }
     out
+}
+
+/// P3 finite default supplier termination check: reject optional parameter defaults that invoke
+/// a directly or mutually recursive function lacking a `decreases` termination measure.
+fn check_default_supplier_termination(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    expr: OwnedExprId,
+) -> ElabResult<()> {
+    fn collect_called_decls(
+        pt: &mut PerThread<'_>,
+        file: &OwnedFileHir,
+        expr: OwnedExprId,
+        out: &mut Vec<(DeclId, fcu::SourceSpan)>,
+        depth: u32,
+    ) {
+        if depth > 16 || expr.is_none() {
+            return;
+        }
+        let node = file.expr(expr);
+        match &node.kind {
+            OwnedExprKind::Application(head, args) | OwnedExprKind::NFApplication(head, args) => {
+                if !matches!(file.expr(*head).kind, OwnedExprKind::Projection(..)) {
+                    if let Some(d) = crate::sigs::resolve_expr_to_decl(pt, file, *head) {
+                        out.push((d, node.span));
+                    }
+                }
+                collect_called_decls(pt, file, *head, out, depth + 1);
+                for a in args {
+                    let ae = match a {
+                        crate::hir_repr::OwnedArg::Positional(e)
+                        | crate::hir_repr::OwnedArg::Named(_, e)
+                        | crate::hir_repr::OwnedArg::Implicit(e)
+                        | crate::hir_repr::OwnedArg::Expand(e)
+                        | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
+                    };
+                    collect_called_decls(pt, file, ae, out, depth + 1);
+                }
+            }
+            OwnedExprKind::Binary(_, l, r) => {
+                collect_called_decls(pt, file, *l, out, depth + 1);
+                collect_called_decls(pt, file, *r, out, depth + 1);
+            }
+            OwnedExprKind::Unary(_, x)
+            | OwnedExprKind::Semi(x)
+            | OwnedExprKind::Return(Some(x)) => {
+                collect_called_decls(pt, file, *x, out, depth + 1);
+            }
+            OwnedExprKind::Block(b) => {
+                for &s in &b.stmts {
+                    collect_called_decls(pt, file, s, out, depth + 1);
+                }
+                if let Some(t) = b.expr {
+                    collect_called_decls(pt, file, t, out, depth + 1);
+                }
+            }
+            OwnedExprKind::If(cond, then_blk, else_expr) => {
+                collect_called_decls(pt, file, *cond, out, depth + 1);
+                for &s in &then_blk.stmts {
+                    collect_called_decls(pt, file, s, out, depth + 1);
+                }
+                if let Some(t) = then_blk.expr {
+                    collect_called_decls(pt, file, t, out, depth + 1);
+                }
+                if let Some(e) = else_expr {
+                    collect_called_decls(pt, file, *e, out, depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn callee_may_diverge(
+        exec: &FcuElabExecutor,
+        pt: &mut PerThread<'_>,
+        callee: DeclId,
+        stack: &mut Vec<DeclId>,
+    ) -> bool {
+        if stack.contains(&callee) {
+            return true;
+        }
+        if stack.len() > 8 {
+            return false;
+        }
+        let Some((cfile, citem)) = exec.load_decl_hir(pt.fcu, callee) else {
+            return false;
+        };
+        let OwnedItemKind::Fn(csig, cbody_id) = &citem.kind else {
+            return false;
+        };
+        if csig.modifiers.is_comptime {
+            return false;
+        }
+        let has_decreases = csig
+            .clause_constraints
+            .iter()
+            .any(|c| matches!(c.kind, OwnedClauseConstraintKind::Decreases(_)));
+        if has_decreases {
+            return false;
+        }
+        stack.push(callee);
+        let mut inner_calls = Vec::new();
+        collect_called_decls(pt, &cfile, cfile.body(*cbody_id).value, &mut inner_calls, 0);
+        let diverges = inner_calls
+            .into_iter()
+            .any(|(next_d, _)| callee_may_diverge(exec, pt, next_d, stack));
+        stack.pop();
+        diverges
+    }
+
+    let mut calls = Vec::new();
+    collect_called_decls(elab.pt, file, expr, &mut calls, 0);
+    for (callee_decl, cspan) in calls {
+        let mut stack = Vec::new();
+        if callee_may_diverge(exec, elab.pt, callee_decl, &mut stack) {
+            let name = elab
+                .pt
+                .fcu
+                .decls
+                .meta(callee_decl)
+                .map(|m| elab.pool().sym_str(m.name).to_string())
+                .unwrap_or_else(|| format!("fn#{}", callee_decl.0));
+            let diag = elab.emit_error(
+                cspan,
+                Some(2254),
+                format!(
+                    "default argument supplier `{name}` may diverge without `decreases` (violates P3 termination/stability)"
+                ),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+    }
+    Ok(())
 }
 
 fn unpack_fn_sig_types(pool: &semantic_pool::SemanticPool, sig: TermId) -> (Vec<TermId>, TermId) {
@@ -2063,6 +2246,33 @@ fn term_mentions_clause_indices(
                     term_mentions_clause_indices(pool, p.ty, next_d, indices, rec_depth + 1)
                 })
         }
+        _ => false,
+    }
+}
+
+fn term_contains_any_type(pool: &semantic_pool::SemanticPool, term: TermId, depth: u32) -> bool {
+    if term == TermId::ANY_TYPE {
+        return true;
+    }
+    if depth > 8 {
+        return false;
+    }
+    match pool.view(term) {
+        TermData::Pointer(inner) | TermData::Optional(inner) | TermData::Lift(inner) => {
+            term_contains_any_type(pool, inner, depth + 1)
+        }
+        TermData::Tuple(elems) => elems
+            .into_iter()
+            .any(|e| term_contains_any_type(pool, e, depth + 1)),
+        TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
+            .into_iter()
+            .any(|a| term_contains_any_type(pool, a, depth + 1)),
+        TermData::ValTuple(items) => items
+            .into_iter()
+            .any(|a| term_contains_any_type(pool, a, depth + 1)),
+        TermData::ValListConcat { parts, .. } => parts
+            .into_iter()
+            .any(|a| term_contains_any_type(pool, a, depth + 1)),
         _ => false,
     }
 }

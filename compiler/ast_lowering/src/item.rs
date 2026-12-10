@@ -1059,13 +1059,26 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             return owner_id;
         }
 
-        // A code result provides virtual runtime names to quoted bodies.
+        // A code result provides virtual runtime names to quoted bodies (including when wrapped
+        // in an error-qualified return type such as `!ParseErr < input: str |- !ParseErr i32 >`).
+        let mut ctx_ret_ty = return_ty;
+        let mut ctx_ret_node = return_type_node;
+        while let Some(hir::Expr {
+            kind: ExprKind::ErrorQualifiedType(_, inner),
+            ..
+        }) = ctx_ret_ty
+        {
+            ctx_ret_ty = Some(inner);
+            if self.ast.get_node_kind(ctx_ret_node) == Some(NodeKind::ErrorQualifiedType) {
+                ctx_ret_node = self.ast.get_children(ctx_ret_node)[1];
+            }
+        }
         if let Some(hir::Expr {
             kind: ExprKind::ContextualExprType(bindings, _),
             ..
-        }) = return_ty
+        }) = ctx_ret_ty
         {
-            let parts = self.ast.get_children(return_type_node);
+            let parts = self.ast.get_children(ctx_ret_node);
             for (binding, &node) in bindings
                 .iter()
                 .zip(self.ast.get_multi_child_slice(parts[1]).unwrap_or(&[]))

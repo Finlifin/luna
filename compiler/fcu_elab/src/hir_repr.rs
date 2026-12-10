@@ -419,6 +419,11 @@ impl OwnedTyParam {
     pub fn is_optional(&self) -> bool {
         self.flags & hir::common::TPARAM_OPTIONAL != 0
     }
+
+    #[inline]
+    pub fn is_catch(&self) -> bool {
+        self.flags & hir::common::TPARAM_CATCH != 0
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -900,6 +905,8 @@ pub enum OwnedPatternKind {
         head: OwnedExprId,
         args: Vec<(Option<String>, OwnedPatId)>,
     },
+    Ref(OwnedPatId),
+    Async(OwnedPatId),
     Invalid,
 }
 
@@ -1766,6 +1773,11 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 OwnedExprKind::HandlerApplication(self.lower_expr(e), self.lower_expr(h))
             }
             hir::ExprKind::Await(e) => OwnedExprKind::Await(self.lower_expr(e)),
+            hir::ExprKind::RefinedType { base, .. } => {
+                let bid = self.lower_expr(base);
+                self.out.exprs[bid.0 as usize].kind.clone()
+            }
+            hir::ExprKind::RefinementSubject => OwnedExprKind::TySelf,
             _ => OwnedExprKind::Invalid,
         };
         let id = OwnedExprId(self.out.exprs.len() as u32);
@@ -1892,6 +1904,8 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                     })
                     .collect(),
             },
+            hir::PatternKind::Ref(inner) => OwnedPatternKind::Ref(self.lower_pat(inner)),
+            hir::PatternKind::Async(inner) => OwnedPatternKind::Async(self.lower_pat(inner)),
             _ => OwnedPatternKind::Invalid,
         };
         let id = OwnedPatId(self.out.pats.len() as u32);
@@ -4860,6 +4874,14 @@ fn enc_pat(e: &mut Enc, p: &OwnedPattern) {
                 e.u32(p.0);
             }
         }
+        OwnedPatternKind::Ref(p) => {
+            e.u8(23);
+            e.u32(p.0);
+        }
+        OwnedPatternKind::Async(p) => {
+            e.u8(24);
+            e.u32(p.0);
+        }
         OwnedPatternKind::Invalid => e.u8(22),
     }
 }
@@ -4976,6 +4998,8 @@ fn dec_pat(d: &mut Dec<'_>) -> Result<OwnedPattern, String> {
             OwnedPatternKind::NormalForm { head, args }
         }
         22 => OwnedPatternKind::Invalid,
+        23 => OwnedPatternKind::Ref(OwnedPatId(d.u32()?)),
+        24 => OwnedPatternKind::Async(OwnedPatId(d.u32()?)),
         _ => return Err(format!("invalid pat tag {tag}")),
     };
     Ok(OwnedPattern {

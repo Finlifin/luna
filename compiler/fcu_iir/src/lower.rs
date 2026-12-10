@@ -1625,6 +1625,73 @@ impl<'a> UnitLowerer<'a> {
         }
     }
 
+    fn sort_cleanup_sites_lifo(sites: &mut [SummaryCleanupSite]) {
+        // `fcu_verify::SummaryDraft::canonicalize` sorts `cleanup_sites` by ascending
+        // `(expr_id, action, local)` for hash stability; restore LIFO drop order
+        // (descending `LocalIdx`, most-recently-bound local first) for scope-exit drops.
+        sites.sort_by(|a, b| {
+            let is_drop = |k: CleanupActionKind| {
+                matches!(
+                    k,
+                    CleanupActionKind::InvokeDrop
+                        | CleanupActionKind::ConditionalDrop
+                        | CleanupActionKind::DropPartialField
+                        | CleanupActionKind::ScopeExitDrop
+                        | CleanupActionKind::Release
+                        | CleanupActionKind::DropTraitObject
+                        | CleanupActionKind::SwitchVariant
+                )
+            };
+            if is_drop(a.action) && is_drop(b.action) {
+                b.local.0.cmp(&a.local.0)
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        });
+    }
+
+    fn wrap_cleanup_scope(
+        &mut self,
+        inner_iir: IirId,
+        result_ty: TypeRef,
+        sites: &[SummaryCleanupSite],
+        span: SourceRange,
+    ) -> IirId {
+        let mut drop_insts: SmallVec<[IirId; 4]> = SmallVec::with_capacity(sites.len());
+        let mut pending_records: SmallVec<
+            [(IirId, CleanupActionKind, LocalIdx, OptTermId, Option<u32>); 4],
+        > = SmallVec::with_capacity(sites.len());
+
+        for &site in sites {
+            let (inst_id, drop_ty, glue_idx) = self.lower_cleanup_site_inst(site, span);
+            drop_insts.push(inst_id);
+            pending_records.push((inst_id, site.action, site.local, drop_ty, glue_idx));
+        }
+
+        let scope_extra = self.unit.extra.len() as u32;
+        self.unit.extra.push(drop_insts.len() as u32);
+        for &d in &drop_insts {
+            self.unit.extra.push(d.0);
+        }
+        let scope_id = self.unit.push_inst(
+            IirOp::CleanupScope,
+            pack2(inner_iir.0, scope_extra),
+            result_ty,
+            span,
+        );
+        for (drop_inst, action, local, drop_ty, drop_glue_idx) in pending_records {
+            self.unit.cleanup_sites.push(LoweredCleanupSite {
+                scope_inst: scope_id,
+                drop_inst,
+                action,
+                local,
+                drop_ty,
+                drop_glue_idx,
+            });
+        }
+        scope_id
+    }
+
     // ── Expression Lowering ──────────────────────────────────────────────────
 
     fn lower_expr(&mut self, expr_id: ExprId) -> Result<IirId, DiagId> {
@@ -1743,67 +1810,98 @@ impl<'a> UnitLowerer<'a> {
             }
         }
 
+        // For control-transfer terminators (`Return`, `Break`, `Continue`) that carry scope-exit
+        // cleanup sites, the LIFO drops MUST execute BEFORE the terminator transfers control!
+        // Wrapping `IirOp::Return` inside `CleanupScope` would place drops after `ret`, where
+        // `llvm_emit` skips them because `ctx.terminated == true`.
+        match self.body.expr_view(expr_id) {
+            ExprView::Return(val) => {
+                if let Some(mut sites) = self.cleanup_by_expr.get(&expr_id.0).cloned() {
+                    let span = self.body.span(expr_id);
+                    let ret_ty = self.subst_type_ref_concrete(self.body.ty(expr_id));
+                    Self::sort_cleanup_sites_lifo(&mut sites);
+                    let ret_id = if val.is_none() {
+                        let unit_ty = TypeRef::from_closed(TermId::VOID);
+                        let unit_id = self.unit.push_inst(IirOp::Unit, 0, unit_ty, span);
+                        let scoped_u = self.wrap_cleanup_scope(unit_id, unit_ty, &sites, span);
+                        let r_id =
+                            self.unit
+                                .push_inst(IirOp::Return, IirId::NONE.0 as u64, ret_ty, span);
+                        let stmts_extra = self.unit.extra.len() as u32;
+                        self.unit.extra.push(1);
+                        self.unit.extra.push(scoped_u.0);
+                        self.unit
+                            .push_inst(IirOp::Block, pack2(r_id.0, stmts_extra), ret_ty, span)
+                    } else {
+                        let v = self.lower_expr(val)?;
+                        let v_ty = self.unit.tys[v.index()];
+                        let scoped_v = self.wrap_cleanup_scope(v, v_ty, &sites, span);
+                        self.unit
+                            .push_inst(IirOp::Return, scoped_v.0 as u64, ret_ty, span)
+                    };
+                    self.expr_map.insert(expr_id, ret_id);
+                    return Ok(ret_id);
+                }
+            }
+            ExprView::Break(label) => {
+                if let Some(mut sites) = self.cleanup_by_expr.get(&expr_id.0).cloned() {
+                    let span = self.body.span(expr_id);
+                    let term_ty = self.subst_type_ref_concrete(self.body.ty(expr_id));
+                    let unit_ty = TypeRef::from_closed(TermId::VOID);
+                    let unit_id = self.unit.push_inst(IirOp::Unit, 0, unit_ty, span);
+                    Self::sort_cleanup_sites_lifo(&mut sites);
+                    let scoped_u = self.wrap_cleanup_scope(unit_id, unit_ty, &sites, span);
+                    let brk_id = self
+                        .unit
+                        .push_inst(IirOp::Break, label.0 as u64, term_ty, span);
+                    let stmts_extra = self.unit.extra.len() as u32;
+                    self.unit.extra.push(1);
+                    self.unit.extra.push(scoped_u.0);
+                    let blk_id = self.unit.push_inst(
+                        IirOp::Block,
+                        pack2(brk_id.0, stmts_extra),
+                        term_ty,
+                        span,
+                    );
+                    self.expr_map.insert(expr_id, blk_id);
+                    return Ok(blk_id);
+                }
+            }
+            ExprView::Continue(label) => {
+                if let Some(mut sites) = self.cleanup_by_expr.get(&expr_id.0).cloned() {
+                    let span = self.body.span(expr_id);
+                    let term_ty = self.subst_type_ref_concrete(self.body.ty(expr_id));
+                    let unit_ty = TypeRef::from_closed(TermId::VOID);
+                    let unit_id = self.unit.push_inst(IirOp::Unit, 0, unit_ty, span);
+                    Self::sort_cleanup_sites_lifo(&mut sites);
+                    let scoped_u = self.wrap_cleanup_scope(unit_id, unit_ty, &sites, span);
+                    let cont_id =
+                        self.unit
+                            .push_inst(IirOp::Continue, label.0 as u64, term_ty, span);
+                    let stmts_extra = self.unit.extra.len() as u32;
+                    self.unit.extra.push(1);
+                    self.unit.extra.push(scoped_u.0);
+                    let blk_id = self.unit.push_inst(
+                        IirOp::Block,
+                        pack2(cont_id.0, stmts_extra),
+                        term_ty,
+                        span,
+                    );
+                    self.expr_map.insert(expr_id, blk_id);
+                    return Ok(blk_id);
+                }
+            }
+            _ => {}
+        }
+
         let inner_iir = self.lower_expr_inner(expr_id)?;
 
         // Inject verified cleanup/drop sites from `FnVerificationSummary::cleanup_sites`!
         let final_iir = if let Some(mut sites) = self.cleanup_by_expr.get(&expr_id.0).cloned() {
-            // `fcu_verify::SummaryDraft::canonicalize` sorts `cleanup_sites` by ascending
-            // `(expr_id, action, local)` for hash stability; restore LIFO drop order
-            // (descending `LocalIdx`, most-recently-bound local first) for scope-exit drops.
-            sites.sort_by(|a, b| {
-                let is_drop = |k: CleanupActionKind| {
-                    matches!(
-                        k,
-                        CleanupActionKind::InvokeDrop
-                            | CleanupActionKind::ConditionalDrop
-                            | CleanupActionKind::DropPartialField
-                            | CleanupActionKind::ScopeExitDrop
-                            | CleanupActionKind::Release
-                            | CleanupActionKind::DropTraitObject
-                            | CleanupActionKind::SwitchVariant
-                    )
-                };
-                if is_drop(a.action) && is_drop(b.action) {
-                    b.local.0.cmp(&a.local.0)
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            });
+            Self::sort_cleanup_sites_lifo(&mut sites);
             let span = self.body.span(expr_id);
             let result_ty = self.unit.tys[inner_iir.index()];
-            let mut drop_insts: SmallVec<[IirId; 4]> = SmallVec::with_capacity(sites.len());
-            let mut pending_records: SmallVec<
-                [(IirId, CleanupActionKind, LocalIdx, OptTermId, Option<u32>); 4],
-            > = SmallVec::with_capacity(sites.len());
-
-            for site in sites {
-                let (inst_id, drop_ty, glue_idx) = self.lower_cleanup_site_inst(site, span);
-                drop_insts.push(inst_id);
-                pending_records.push((inst_id, site.action, site.local, drop_ty, glue_idx));
-            }
-
-            let scope_extra = self.unit.extra.len() as u32;
-            self.unit.extra.push(drop_insts.len() as u32);
-            for &d in &drop_insts {
-                self.unit.extra.push(d.0);
-            }
-            let scope_id = self.unit.push_inst(
-                IirOp::CleanupScope,
-                pack2(inner_iir.0, scope_extra),
-                result_ty,
-                span,
-            );
-            for (drop_inst, action, local, drop_ty, drop_glue_idx) in pending_records {
-                self.unit.cleanup_sites.push(LoweredCleanupSite {
-                    scope_inst: scope_id,
-                    drop_inst,
-                    action,
-                    local,
-                    drop_ty,
-                    drop_glue_idx,
-                });
-            }
-            scope_id
+            self.wrap_cleanup_scope(inner_iir, result_ty, &sites, span)
         } else {
             inner_iir
         };
@@ -1883,11 +1981,92 @@ impl<'a> UnitLowerer<'a> {
         })
     }
 
+    fn collect_pat_guards(&self, pat: body_ir::PatId, out: &mut SmallVec<[ExprId; 2]>) {
+        if pat.is_none() {
+            return;
+        }
+        match self.unit.patterns.view(pat) {
+            PatView::Guard { pattern, condition } => {
+                self.collect_pat_guards(pattern, out);
+                if condition.is_some() {
+                    out.push(condition);
+                }
+            }
+            PatView::Binding { inner, .. }
+            | PatView::Observe { inner, .. }
+            | PatView::OptionalPresent(inner)
+            | PatView::ErrorResult { inner, .. }
+            | PatView::Remap { pattern: inner, .. } => {
+                self.collect_pat_guards(inner, out);
+            }
+            PatView::Tuple(fs)
+            | PatView::TypeTuple(fs)
+            | PatView::Variant { fields: fs, .. }
+            | PatView::Record { fields: fs, .. }
+            | PatView::NominalType { fields: fs, .. }
+            | PatView::NormalForm { arguments: fs, .. } => {
+                for p in fs.iter() {
+                    self.collect_pat_guards(p, out);
+                }
+            }
+            PatView::AnonRecord(fs) => {
+                for (_, p) in fs.iter() {
+                    self.collect_pat_guards(p, out);
+                }
+            }
+            PatView::Then { first, next, .. } => {
+                self.collect_pat_guards(first, out);
+                self.collect_pat_guards(next, out);
+            }
+            _ => {}
+        }
+    }
+
+    fn lower_combined_guard(
+        &mut self,
+        pat: body_ir::PatId,
+        arm_guard: ExprId,
+        span: SourceRange,
+    ) -> Result<IirId, DiagId> {
+        let mut pat_guards: SmallVec<[ExprId; 2]> = SmallVec::new();
+        self.collect_pat_guards(pat, &mut pat_guards);
+        let mut combined = if arm_guard.is_some() {
+            self.lower_expr(arm_guard)?
+        } else {
+            IirId::NONE
+        };
+        let bool_ty = TypeRef::from_closed(TermId::BOOL);
+        for pg in pat_guards {
+            let lowered = self.lower_expr(pg)?;
+            combined = if combined.is_none() {
+                lowered
+            } else {
+                self.unit
+                    .push_inst(IirOp::And, pack2(lowered.0, combined.0), bool_ty, span)
+            };
+        }
+        Ok(combined)
+    }
+
     fn lower_expr_inner(&mut self, expr_id: ExprId) -> Result<IirId, DiagId> {
         let span = self.body.span(expr_id);
         let raw_ty = self.body.ty(expr_id);
-        let ty = self.subst_type_ref_concrete(raw_ty);
+        let mut ty = self.subst_type_ref_concrete(raw_ty);
         let view = self.body.expr_view(expr_id);
+        // Comptime code-fragment values (`CodeExpr`/`CodePattern`) are fully spliced at elaboration
+        // time and carry no runtime representation; erase residual code-typed placeholders to Void.
+        if matches!(
+            self.fcu.pool.view(ty.core),
+            TermData::CodeExpr { .. } | TermData::CodePattern { .. }
+        ) {
+            ty = TypeRef::from_closed(TermId::VOID);
+            if matches!(
+                view,
+                ExprView::Unit | ExprView::QuoteExpr { .. } | ExprView::Local(_)
+            ) {
+                return Ok(self.unit.push_inst(IirOp::Unit, 0, ty, span));
+            }
+        }
 
         match view {
             // --- A. Literals, locals, functions & frozen values ---
@@ -2270,7 +2449,7 @@ impl<'a> UnitLowerer<'a> {
                 otherwise,
             } => {
                 let v = self.lower_expr(value)?;
-                let g = self.lower_expr(guard)?;
+                let g = self.lower_combined_guard(pattern, guard, span)?;
                 let o = self.lower_expr(otherwise)?;
                 let extra_idx = self.unit.extra.len() as u32;
                 self.unit.extra.extend_from_slice(&[v.0, g.0, o.0]);
@@ -2325,7 +2504,7 @@ impl<'a> UnitLowerer<'a> {
                     if matches!(self.unit.patterns.view(arm.pattern), PatView::ErrorResult { .. }) {
                         is_error_elim = true;
                     }
-                    let g = self.lower_expr(arm.guard)?;
+                    let g = self.lower_combined_guard(arm.pattern, arm.guard, span)?;
                     let b = self.lower_expr(arm.body)?;
                     lowered_arms.push((arm.pattern, g, b));
                 }
@@ -3273,6 +3452,7 @@ impl<'a> UnitLowerer<'a> {
                     Ok(self.unit.push_inst(IirOp::Unit, 0, ty, span))
                 }
             }
+            ExprView::AssertReachability { value, .. } => self.lower_expr(value),
             ExprView::MemoryViewRoot(_)
             | ExprView::MemoryViewEmpty
             | ExprView::MemSpecUnary { .. }
@@ -3281,7 +3461,6 @@ impl<'a> UnitLowerer<'a> {
             | ExprView::MemEffectAtomic { .. }
             | ExprView::MemEffectJoin(_, _)
             | ExprView::MemSeparated(_, _)
-            | ExprView::AssertReachability { .. }
             | ExprView::QuoteExpr { .. } => Ok(self.unit.push_inst(
                 IirOp::Unit,
                 0,

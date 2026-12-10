@@ -1736,7 +1736,7 @@ fn extract_tuple_nf_args(pool: &SemanticPool, args: &[TermId]) -> Vec<TermId> {
     args.to_vec()
 }
 
-fn infer_value_type_basic(
+pub(crate) fn infer_value_type_basic(
     pool: &SemanticPool,
     tid: semantic_pool::ThreadId,
     val: TermId,

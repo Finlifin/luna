@@ -6,19 +6,20 @@ use std::sync::Arc;
 
 use body_ir::{
     AnalUnitId, BodyFlags, BodyFragment, BodyIrBuilder, ContractBoundary, ExprId,
-    FragmentContextEntry, FragmentPortEntry, FunctionPhase, LocalIdx, PortBinding, SafetyLevel,
+    FragmentContextEntry, FragmentPortEntry, FunctionPhase, LocalIdx, PatternFragment,
+    PatternOutputEntry, PortBinding, SafetyLevel,
 };
 use comptime_vm::{FcuComptimeHost, splice_body_fragment, validate_runtime_interface};
 use fcu::{
     BodyIrHandle, DeclId, DeclKind, ElabError, ElabResult, ExtraSlice, GeneratorData, OptSymId,
     PerThread, SourceSpan, TermId, TypeRef,
 };
-use semantic_pool::TermKey;
+use semantic_pool::{TermData, TermKey};
 use smallvec::SmallVec;
 
 use crate::executor::FcuElabExecutor;
 use crate::exprs::elaborate_expr;
-use crate::hir_repr::{OwnedCodeSub, OwnedExprId, OwnedFileHir};
+use crate::hir_repr::{OwnedCodeSub, OwnedExprId, OwnedFileHir, OwnedPatId};
 use crate::locals::LocalSlotFlags;
 use crate::unit_elab::UnitElab;
 
@@ -99,10 +100,21 @@ pub fn elaborate_code_quote(
         code_ctx_pairs.push((port_sym, val_ty.core));
     }
 
-    // Seed contextual quote binders from expected `CodeExpr { context, .. }` (`< src: *Self |- Any >`)
-    // that are not already supplied by explicit `subs`, so `'( ... src ... )` resolves them!
-    if let Some(exp) = expected {
-        if let semantic_pool::TermData::CodeExpr { context, .. } = elab.pool().view(exp.core) {
+    // Seed contextual quote binders from expected `CodeExpr { context, .. }` (`< src: *Self |- Any >`),
+    // unwrapping `ErrorResult` (`!ParseErr < input: str |- !ParseErr i32 >`) and falling back to the
+    // enclosing function's return type when a local `let stage1 = '(...)` omits a redundant annotation.
+    let mut ctx_source = expected.or(elab.expected_return_ty);
+    if let Some(exp) = ctx_source {
+        if let TermData::ErrorResult { result, .. } = elab.pool().view(exp.core) {
+            ctx_source = Some(TypeRef::new(result, exp.env));
+        }
+    }
+    let mut code_result_exp: Option<TypeRef> = None;
+    if let Some(exp) = ctx_source {
+        if let TermData::CodeExpr { context, result } = elab.pool().view(exp.core) {
+            if result != TermId::ANY_TYPE {
+                code_result_exp = Some(TypeRef::new(result, exp.env));
+            }
             let ctx_vec: SmallVec<[(fcu::SymId, TermId); 4]> = context.into_iter().collect();
             for (sym, ty) in ctx_vec {
                 if !code_ctx_pairs.iter().any(|&(s, _)| s == sym) {
@@ -132,8 +144,17 @@ pub fn elaborate_code_quote(
 
     // Mirror outer locals into `frag_builder` / `frag_locals` (preserving `LocalExtra` such as
     // `code_handle` and `comptime_const_val`, and registering `FragmentPortEntry` with
-    // `default_caller_local` so runtime references like `reader`, `fptr`, `writer` map straight
-    // back to the caller's live stack slots when spliced!).
+    // `default_caller_local` ONLY for outer runtime locals — never for standalone `comptime fn`
+    // locals or locals declared inside a `comptime { ... }` block, while bridging outer runtime
+    // locals like `reader`/`fptr`/`depth` into quotes inside `comptime { ... }` blocks!).
+    let bridge_runtime_local_limit: usize = if !matches!(
+        elab.body.header.phase(),
+        Some(FunctionPhase::Comptime | FunctionPhase::NormalForm)
+    ) {
+        elab.locals.slots.len()
+    } else {
+        elab.comptime_block_runtime_local_limit.unwrap_or(0)
+    };
     for (outer_idx, slot) in elab.locals.slots.iter().enumerate() {
         let shadowed = slot
             .name
@@ -155,13 +176,16 @@ pub fn elaborate_code_quote(
             slot.name,
         ));
         debug_assert_eq!(body_idx, tbl_idx);
-        if let Some(ex) = elab.locals.extra(LocalIdx(outer_idx as u32)).cloned() {
+        let outer_extra = elab.locals.extra(LocalIdx(outer_idx as u32)).cloned();
+        let has_ct_or_code = outer_extra
+            .as_ref()
+            .is_some_and(|ex| ex.comptime_const_val.is_some() || ex.code_handle.is_some());
+        if let Some(ex) = outer_extra {
             *frag_locals.extra_mut(tbl_idx) = ex;
         }
-        // Only expose runtime-representable outer locals as `FragmentPortEntry` ports;
-        // comptime locals (`Integer`, `Type`, `CodeExpr`, `meta.*`) are substituted/spliced
-        // at elaboration time and must not pollute the fragment's runtime interface!
-        if slot.ty.core != TermId::ANY_TYPE
+        if outer_idx < bridge_runtime_local_limit
+            && !has_ct_or_code
+            && slot.ty.core != TermId::ANY_TYPE
             && slot.ty.core != TermId::TYPE
             && !crate::exprs::is_comptime_only_term(elab.pt.fcu, slot.ty.core)
         {
@@ -187,13 +211,18 @@ pub fn elaborate_code_quote(
     std::mem::swap(&mut elab.body, &mut frag_builder);
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
-    let quoted_res = elaborate_expr(exec, elab, file, quoted_expr, None);
+    let quoted_res = elaborate_expr(exec, elab, file, quoted_expr, code_result_exp);
     std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
     std::mem::swap(&mut elab.locals, &mut frag_locals);
     std::mem::swap(&mut elab.body, &mut frag_builder);
     elab.modal = prev_modal;
 
-    let (frag_root, result_ty) = quoted_res?;
+    let (frag_root, raw_result_ty) = quoted_res?;
+    let result_ty = if raw_result_ty.core == TermId::NEVER {
+        code_result_exp.unwrap_or(raw_result_ty)
+    } else {
+        raw_result_ty
+    };
     let frag_ir = frag_builder.finish(frag_root);
 
     let fragment = BodyFragment {
@@ -297,6 +326,57 @@ pub fn elaborate_code_splice(
     let range = UnitElab::to_range(span);
     let (code_ir, code_ty) = elaborate_expr(exec, elab, file, code_expr, None)?;
 
+    // Validate splice context bindings against `CodeExpr { context, .. }`:
+    // every explicitly supplied port must exist in the code fragment's context, and no required
+    // context port may be left unbound when explicit substitutions are supplied.
+    let expected_ctx: SmallVec<[(fcu::SymId, TermId); 4]> = match elab.pool().view(code_ty.core) {
+        TermData::CodeExpr { context, .. } => context.into_iter().collect(),
+        _ => SmallVec::new(),
+    };
+    if !expected_ctx.is_empty() {
+        for sub in subs {
+            let port_sym = elab.intern_sym(&sub.port);
+            if !expected_ctx.iter().any(|&(s, _)| s == port_sym) {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2403),
+                    format!(
+                        "invalid CMTT splice context binding `{}`: not declared in code context",
+                        sub.port
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
+        if !subs.is_empty() {
+            for &(req_sym, _) in &expected_ctx {
+                if !subs.iter().any(|s| elab.intern_sym(&s.port) == req_sym) {
+                    let req_name = elab.pool().sym_str(req_sym).to_string();
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2403),
+                        format!(
+                            "missing CMTT splice context binding for required variable `{req_name}`"
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+            }
+        }
+    } else if !subs.is_empty()
+        && matches!(elab.pool().view(code_ty.core), TermData::CodeExpr { .. })
+    {
+        let diag = elab.emit_error(
+            span,
+            Some(2403),
+            format!(
+                "invalid CMTT splice context binding `{}`: code fragment has empty context",
+                subs[0].port
+            ),
+        );
+        return Err(ElabError::Failed(diag));
+    }
+
     let mut port_bindings: SmallVec<[PortBinding; 4]> = SmallVec::with_capacity(subs.len());
     let mut preamble_stmts: SmallVec<[ExprId; 4]> = SmallVec::new();
     for sub in subs {
@@ -356,16 +436,8 @@ pub fn elaborate_code_splice(
                         // Keep `elab.locals.slots` synchronized with any fresh hygienic locals pushed
                         // onto `elab.body` by `splice_fragment`.
                         while elab.locals.slots.len() < elab.body.local_count() {
-                            let idx = elab.locals.slots.len();
-                            let meta_ty = frag
-                                .ir
-                                .locals
-                                .iter()
-                                .find(|_| false)
-                                .map_or(TypeRef::from_closed(TermId::ANY_TYPE), |m| m.ty);
-                            let _ = idx;
                             elab.locals.push_slot(crate::locals::LocalSlot::new(
-                                meta_ty,
+                                TypeRef::from_closed(TermId::ANY_TYPE),
                                 LocalSlotFlags::SYNTHETIC,
                                 crate::locals::NO_HIR_LOCAL,
                                 OptSymId::NONE,
@@ -416,6 +488,271 @@ pub fn elaborate_code_splice(
             .emit_block(&preamble_stmts, spliced, result_ty, range)
     };
     Ok((final_e, result_ty))
+}
+
+/// Elaborate a `'<pattern>` pattern-code quote expression (`OwnedExprKind::CodePatternQuote`),
+/// producing a [`PatternFragment`] stored in `elab.code_store` and typed as
+/// `TermKey::CodePattern { subject, context }`.
+pub fn elaborate_code_pattern_quote(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    quoted_pat: OwnedPatId,
+    _subs: &[OwnedCodeSub],
+    expected: Option<TypeRef>,
+    span: SourceSpan,
+) -> ElabResult<(ExprId, TypeRef)> {
+    elab.body.header.flags |= BodyFlags::HAS_QUOTES;
+    let frag_span = UnitElab::to_range(span);
+
+    let mut ctx_source = expected.or(elab.expected_return_ty);
+    if let Some(exp) = ctx_source {
+        if let TermData::ErrorResult { result, .. } = elab.pool().view(exp.core) {
+            ctx_source = Some(TypeRef::new(result, exp.env));
+        }
+    }
+    let (subject_ty, expected_outputs): (TypeRef, SmallVec<[(fcu::SymId, TermId); 4]>) =
+        match ctx_source.map(|e| (e, elab.pool().view(e.core))) {
+            Some((exp, TermData::CodePattern { subject, context })) => (
+                TypeRef::new(subject, exp.env),
+                context.into_iter().collect(),
+            ),
+            _ => (TypeRef::from_closed(TermId::ANY_TYPE), SmallVec::new()),
+        };
+
+    let owner_id = AnalUnitId(elab.unit.pack_u64());
+    let mut frag_builder = BodyIrBuilder::new(
+        owner_id,
+        elab.owner_decl,
+        FunctionPhase::Runtime,
+        SafetyLevel::Safe,
+        ContractBoundary::Private,
+        frag_span,
+    );
+    let mut frag_locals = crate::locals::LocalTable::new();
+
+    // Mirror outer comptime locals (`min_val`, etc.) so pattern guards evaluate cross-stage values!
+    for (outer_idx, slot) in elab.locals.slots.iter().enumerate() {
+        let body_idx = frag_builder.push_local(body_ir::LocalMeta::new(
+            slot.ty,
+            slot.name,
+            body_ir::LocalFlags::empty(),
+            0,
+        ));
+        let tbl_idx = frag_locals.push_slot(crate::locals::LocalSlot::new(
+            slot.ty,
+            slot.flags,
+            slot.hir_local,
+            slot.name,
+        ));
+        debug_assert_eq!(body_idx, tbl_idx);
+        if let Some(ex) = elab.locals.extra(LocalIdx(outer_idx as u32)).cloned() {
+            *frag_locals.extra_mut(tbl_idx) = ex;
+        }
+    }
+    let mirror_count = frag_locals.slots.len();
+
+    let prev_modal = elab.modal;
+    let mut frag_expr_handles = rustc_hash::FxHashMap::default();
+    elab.modal.remove(crate::undo::UnitModalFlags::IN_COMPTIME);
+    elab.modal.insert(crate::undo::UnitModalFlags::IN_QUOTE);
+    std::mem::swap(&mut elab.body, &mut frag_builder);
+    std::mem::swap(&mut elab.locals, &mut frag_locals);
+    std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
+    let pat_res =
+        crate::patterns::elaborate_pattern(exec, elab, file, quoted_pat, subject_ty, false);
+    std::mem::swap(&mut elab.expr_code_handles, &mut frag_expr_handles);
+    std::mem::swap(&mut elab.locals, &mut frag_locals);
+    std::mem::swap(&mut elab.body, &mut frag_builder);
+    elab.modal = prev_modal;
+
+    let elab_pat = pat_res?;
+
+    let mut outputs: Vec<PatternOutputEntry> = Vec::new();
+    let mut code_ctx_pairs: SmallVec<[(fcu::SymId, TermId); 4]> = SmallVec::new();
+    for idx in mirror_count..frag_locals.slots.len() {
+        let slot = &frag_locals.slots[idx];
+        if slot.flags.contains(LocalSlotFlags::SYNTHETIC) {
+            continue;
+        }
+        if let Some(name_sym) = slot.name.get() {
+            outputs.push(PatternOutputEntry {
+                name: name_sym,
+                local: LocalIdx(idx as u32),
+                ty: slot.ty,
+            });
+            code_ctx_pairs.push((name_sym, slot.ty.core));
+        }
+    }
+
+    // If an expected pattern output context was given, validate output binder names match.
+    if !expected_outputs.is_empty() && !code_ctx_pairs.is_empty() {
+        for &(actual_sym, _) in &code_ctx_pairs {
+            if !expected_outputs.iter().any(|&(es, _)| es == actual_sym) {
+                let actual_name = elab.pool().sym_str(actual_sym).to_string();
+                let diag = elab.emit_error(
+                    span,
+                    Some(2404),
+                    format!(
+                        "pattern code output binder `{actual_name}` does not match expected pattern context"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
+    }
+
+    let has_guard_exprs = frag_builder.expr_count() > 0;
+    let dummy_root = frag_builder.emit_unit(TypeRef::from_closed(TermId::VOID), frag_span);
+    let frag_ir = frag_builder.finish(dummy_root);
+    let patterns = frag_ir.patterns.clone();
+    let guard_ir = if has_guard_exprs { Some(frag_ir) } else { None };
+
+    let pfrag = PatternFragment {
+        patterns,
+        guard_ir,
+        root: elab_pat.pat_id,
+        subject_ty,
+        outputs: outputs.into_boxed_slice(),
+    };
+
+    let code_handle = elab.code_store.insert_pattern(Arc::new(pfrag));
+    let code_ty_core = elab.pool().intern_term(
+        elab.tid(),
+        &TermKey::CodePattern {
+            subject: subject_ty.core,
+            context: &code_ctx_pairs,
+        },
+    );
+    let code_ty = TypeRef::from_closed(code_ty_core);
+    let expr_id = elab.body.emit_unit(code_ty, frag_span);
+    elab.expr_code_handles.insert(expr_id, code_handle);
+    Ok((expr_id, code_ty))
+}
+
+/// Specialize-elaborate a call to a `comptime fn` that produces a CMTT code fragment
+/// (`CodeExpr` or `CodePattern`), keeping `elab.code_store` shared so nested multi-stage
+/// quotes and splices (`compose_plus_one(AFFINE_CODE)`, `guarded_pair(10u32)`,
+/// `quoted_ptr_update()`) preserve their live `CodeHandleId`s across stages.
+pub fn eval_code_producing_comptime_call(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    callee_decl: DeclId,
+    pre_args: &[(ExprId, TypeRef)],
+    final_ret: TypeRef,
+    span: SourceSpan,
+) -> ElabResult<Option<(ExprId, TypeRef)>> {
+    let Some((callee_file, callee_item)) = exec.load_decl_hir(elab.pt.fcu, callee_decl) else {
+        return Ok(None);
+    };
+    let crate::hir_repr::OwnedItemKind::Fn(fn_sig, body_id) = &callee_item.kind else {
+        return Ok(None);
+    };
+
+    // Extract argument comptime values and/or live CMTT `CodeHandleId`s from `pre_args`.
+    let mut arg_handles: SmallVec<[Option<comptime_vm::CodeHandleId>; 4]> =
+        SmallVec::with_capacity(pre_args.len());
+    let mut arg_ct_vals: SmallVec<[Option<TermId>; 4]> = SmallVec::with_capacity(pre_args.len());
+    for &(arg_e, _) in pre_args {
+        let h = resolve_expr_code_handle(elab, arg_e);
+        let ct = crate::exprs::extract_const_term_for_stage(elab, arg_e);
+        arg_handles.push(h);
+        arg_ct_vals.push(ct);
+    }
+
+    let range = UnitElab::to_range(span);
+    let owner_id = AnalUnitId(elab.unit.pack_u64());
+    let mut callee_builder = BodyIrBuilder::new(
+        owner_id,
+        callee_decl,
+        FunctionPhase::Comptime,
+        SafetyLevel::Safe,
+        ContractBoundary::Private,
+        range,
+    );
+    let mut callee_locals = crate::locals::LocalTable::new();
+    let scope = crate::sigs::TypeEvalScope::new();
+    let callee_body_hir = callee_file.body(*body_id);
+    for (idx, p) in fn_sig.params.iter().enumerate() {
+        let p_ty = pre_args
+            .get(idx)
+            .map(|&(_, t)| t)
+            .or_else(|| {
+                let ty_e = match p.ty.kind {
+                    crate::hir_repr::OwnedTyParamKind::Positional(e)
+                    | crate::hir_repr::OwnedTyParamKind::PositionalDependencyCatched(_, e)
+                    | crate::hir_repr::OwnedTyParamKind::Optional(_, e, _)
+                    | crate::hir_repr::OwnedTyParamKind::Variadic(_, e) => Some(e),
+                    _ => None,
+                }?;
+                crate::sigs::eval_type_expr(exec, elab.pt, &callee_file, ty_e, &scope)
+                    .ok()
+                    .map(TypeRef::from_closed)
+            })
+            .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
+        let p_sym = elab.intern_sym(&p.name);
+        let p_hir_local = callee_body_hir
+            .params
+            .get(idx)
+            .map_or(crate::locals::NO_HIR_LOCAL, |bp| bp.local_id);
+        let body_idx = callee_builder.push_param(p_ty, OptSymId::some(p_sym), false);
+        let tbl_idx = callee_locals.push_slot(crate::locals::LocalSlot::new(
+            p_ty,
+            LocalSlotFlags::PARAM | LocalSlotFlags::IMMUTABLE,
+            p_hir_local,
+            OptSymId::some(p_sym),
+        ));
+        debug_assert_eq!(body_idx, tbl_idx);
+        if let Some(Some(h)) = arg_handles.get(idx) {
+            callee_locals.extra_mut(tbl_idx).code_handle = Some(*h);
+        }
+        if let Some(Some(cv)) = arg_ct_vals.get(idx) {
+            callee_locals.extra_mut(tbl_idx).comptime_const_val = Some(*cv);
+        }
+    }
+
+    let prev_modal = elab.modal;
+    let prev_exp_ret = elab.expected_return_ty;
+    let mut callee_expr_handles = rustc_hash::FxHashMap::default();
+    elab.modal |= crate::undo::UnitModalFlags::IN_COMPTIME;
+    elab.expected_return_ty = Some(final_ret);
+    std::mem::swap(&mut elab.body, &mut callee_builder);
+    std::mem::swap(&mut elab.locals, &mut callee_locals);
+    std::mem::swap(&mut elab.expr_code_handles, &mut callee_expr_handles);
+    let body_res = elaborate_expr(
+        exec,
+        elab,
+        &callee_file,
+        callee_body_hir.value,
+        Some(final_ret),
+    );
+    std::mem::swap(&mut elab.expr_code_handles, &mut callee_expr_handles);
+    std::mem::swap(&mut elab.locals, &mut callee_locals);
+    std::mem::swap(&mut elab.body, &mut callee_builder);
+    elab.expected_return_ty = prev_exp_ret;
+    elab.modal = prev_modal;
+
+    let (ret_expr, ret_ty) = body_res?;
+    let Some(res_handle) = resolve_expr_code_handle_in(
+        &callee_builder,
+        &callee_locals,
+        &callee_expr_handles,
+        ret_expr,
+    ) else {
+        return Ok(None);
+    };
+
+    let eff_ty = if matches!(
+        elab.pool().view(final_ret.core),
+        TermData::CodeExpr { .. } | TermData::CodePattern { .. }
+    ) {
+        final_ret
+    } else {
+        ret_ty
+    };
+    let expr_id = elab.body.emit_unit(eff_ty, range);
+    elab.expr_code_handles.insert(expr_id, res_handle);
+    Ok(Some((expr_id, eff_ty)))
 }
 
 /// Elaborate `AnalUnit::{CodeGenerator, PatternGenerator, DataConsumer}(decl)` and publish

@@ -374,12 +374,31 @@ pub fn elaborate_open_instance(
             };
             let pty_subst = crate::sigs::normalize_deferred_error_result(exec, elab.pt, pty_subst);
             let name_sym = elab.intern_sym(&bp.name);
-            let _ = elab.alloc_param(
+            let is_ct_param = fn_sig.params.get(i).is_some_and(|fp| fp.ty.is_comptime());
+            let loc = elab.alloc_param(
                 TypeRef::from_closed(pty_subst),
                 false,
                 bp.local_id,
                 OptSymId::some(name_sym),
             );
+            if is_ct_param {
+                if let Some(slot) = elab.locals.get_mut(loc) {
+                    slot.flags |= crate::locals::LocalSlotFlags::COMPTIME;
+                }
+                let dep_bound = elab.pool().intern_term(
+                    elab.tid(),
+                    &TermKey::Bound {
+                        depth: 0,
+                        index: i as u32,
+                        sort: if pty_subst == TermId::TYPE {
+                            semantic_pool::Sort::Type
+                        } else {
+                            semantic_pool::Sort::ComptimeValue
+                        },
+                    },
+                );
+                elab.locals.extra_mut(loc).dep_rigid = Some(dep_bound);
+            }
         }
     }
 

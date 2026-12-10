@@ -266,16 +266,32 @@ pub fn splice_pattern_fragment(
             .unwrap_or(old)
     };
 
-    // If the pattern fragment carries guard expressions, splice its guard_ir nodes first.
+    // If the pattern fragment carries guard expressions, splice its guard_ir nodes first,
+    // mapping every pattern-output local (`out.local`) onto its rebased `new_local` in `target`!
     let guard_expr_base = if let Some(guard_ir) = &fragment.guard_ir {
         let base = target.expr_count() as u32;
+        let guard_ports: Vec<body_ir::FragmentPortEntry> = fragment
+            .outputs
+            .iter()
+            .map(|out| body_ir::FragmentPortEntry {
+                name: out.name,
+                fragment_local: out.local,
+                default_caller_local: LocalIdx::NONE,
+            })
+            .collect();
+        let guard_pairs: Vec<(SymId, LocalIdx)> = fragment
+            .outputs
+            .iter()
+            .zip(local_map.iter())
+            .map(|(out, &(_, new_loc))| (out.name, new_loc))
+            .collect();
         let guard_frag = BodyFragment {
             ir: guard_ir.clone(),
             context: Box::new([]),
-            ports: Box::new([]),
+            ports: guard_ports.into_boxed_slice(),
             result_ty: fragment.subject_ty,
         };
-        let _ = target.splice_fragment(&guard_frag, &[], splice_site);
+        let _ = target.splice_fragment(&guard_frag, &guard_pairs, splice_site);
         Some(base)
     } else {
         None
