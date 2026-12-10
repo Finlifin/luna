@@ -1,0 +1,180 @@
+//! End-to-end diagnostic quality tests for the pure-FCU pipeline (`ariadne` source rendering,
+//! human-readable Flurry `TypePrinter`, multi-error recovery, and PTC/call-argument provenance).
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use luna::fcu_driver::check_path_fcu;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn fresh_temp_dir(label: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "luna-fcu-diag-{label}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn assert_no_internal_debug_leaks(rendered: &str) {
+    for forbidden in [
+        "TermId(",
+        "DeclId(",
+        "Primitive(",
+        "Rigid {",
+        "[FnBody#",
+        "luna: error: Error:",
+    ] {
+        assert!(
+            !rendered.contains(forbidden),
+            "diagnostic leaked internal representation `{forbidden}`:\n{rendered}"
+        );
+    }
+}
+
+#[test]
+fn inline_if_branch_type_assumption_reports_both_errors_with_ariadne_and_ptc_notes() {
+    let dir = fresh_temp_dir("branch_type");
+    let src_path = dir.join("branch_diag.fl");
+    let cache_dir = dir.join("cache");
+    let sysroot = repo_root().join("library");
+
+    let source = r#"fn accept_u32(x: u32) -> u32 {
+    x + 1u32
+}
+
+fn broken_branch_type_assumption(value: T) -> u32 where T {
+    inline if T == u32 {
+        let _ = accept_u32(value);
+    } else {
+        return accept_u32(value);
+    }
+
+    accept_u32(value)
+}
+"#;
+    fs::write(&src_path, source).unwrap();
+
+    // 1. Direct FCU driver check: must report BOTH independent errors with rich ariadne output.
+    let report = check_path_fcu(&src_path, &sysroot, &cache_dir, 2).unwrap();
+    assert_eq!(
+        report.error_count,
+        2,
+        "expected both else-branch and post-merge errors in one pass, got:\n{}",
+        report.diagnostics.join("\n")
+    );
+    let combined = report.diagnostics.join("\n");
+    assert_no_internal_debug_leaks(&combined);
+
+    // Exact source locations (line 9 col 27 for else branch, line 12 col 16 for post-merge).
+    assert!(combined.contains(":9:27"), "{combined}");
+    assert!(combined.contains(":12:16"), "{combined}");
+    assert!(
+        combined.contains("type mismatch: expected `u32`, found `T`"),
+        "{combined}"
+    );
+    assert!(
+        combined.contains("parameter `x` of `accept_u32` expects `u32`"),
+        "{combined}"
+    );
+    assert!(
+        combined.contains("type parameter `T` is declared here"),
+        "{combined}"
+    );
+    assert!(
+        combined.contains("in this `else` branch, `T != u32` is known from this condition"),
+        "{combined}"
+    );
+    assert!(
+        combined.contains(
+            "type refinement `T == u32` only holds inside the `then` branch and is no longer in scope here"
+        ),
+        "{combined}"
+    );
+
+    // 2. Real CLI `luna check`: must print crisp ariadne diagnostics directly to stderr with no double prefix.
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_luna"))
+        .arg("check")
+        .arg(&src_path)
+        .arg("--sysroot")
+        .arg(&sysroot)
+        .arg("--cache-dir")
+        .arg(&cache_dir)
+        .output()
+        .unwrap();
+    assert!(!cli_out.status.success());
+    let stderr = String::from_utf8_lossy(&cli_out.stderr);
+    assert_no_internal_debug_leaks(&stderr);
+    assert!(stderr.contains("[E2202]"), "{stderr}");
+    assert!(stderr.contains(":9:27"), "{stderr}");
+    assert!(stderr.contains(":12:16"), "{stderr}");
+    assert!(stderr.contains("`T != u32`"), "{stderr}");
+    assert!(
+        stderr.contains("only holds inside the `then` branch"),
+        "{stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_statement_block_recovers_and_reports_all_type_mismatches_with_readable_types() {
+    let dir = fresh_temp_dir("multi_stmt");
+    let src_path = dir.join("multi_stmt.fl");
+    let cache_dir = dir.join("cache");
+    let sysroot = repo_root().join("library");
+
+    let source = r#"struct Foo { a: u32 }
+struct Bar { b: u64 }
+
+fn takes_foo(f: Foo) -> u32 { f.a }
+fn takes_str(s: str) -> u32 { 0u32 }
+
+fn multi_err(b: Bar, n: u64) -> u32 {
+    let _ = takes_foo(b);
+    takes_str(n)
+}
+"#;
+    fs::write(&src_path, source).unwrap();
+
+    let report = check_path_fcu(&src_path, &sysroot, &cache_dir, 2).unwrap();
+    assert_eq!(
+        report.error_count,
+        2,
+        "expected both statement errors in one pass, got:\n{}",
+        report.diagnostics.join("\n")
+    );
+    let combined = report.diagnostics.join("\n");
+    assert_no_internal_debug_leaks(&combined);
+    assert!(
+        combined.contains("type mismatch: expected `Foo`, found `Bar`"),
+        "{combined}"
+    );
+    assert!(
+        combined.contains("type mismatch: expected `str`, found `u64`"),
+        "{combined}"
+    );
+    assert!(
+        combined.contains("parameter `f` of `takes_foo` expects `Foo`"),
+        "{combined}"
+    );
+    assert!(
+        combined.contains("parameter `s` of `takes_str` expects `str`"),
+        "{combined}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -387,10 +387,17 @@ impl<'a> DiagnosticContext<'a> {
         DiagnosticBuilder::help(message)
     }
 
-    /// Render a diagnostic to a UTF-8 string (useful for testing and plain callers).
+    /// Render a diagnostic to a UTF-8 string (uses color only when stderr is a TTY and `NO_COLOR` is unset).
     pub fn render_to_string(&self, diagnostic: &Diagnostic) -> String {
         let mut buf = Vec::new();
         self.render_diagnostic(diagnostic, &mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// Render a diagnostic to an ANSI-free UTF-8 string with box-drawing source snippets.
+    pub fn render_to_plain_string(&self, diagnostic: &Diagnostic) -> String {
+        let mut buf = Vec::new();
+        self.render_diagnostic_with_color(diagnostic, &mut buf, false);
         String::from_utf8_lossy(&buf).into_owned()
     }
 
@@ -432,7 +439,8 @@ impl<'a> DiagnosticContext<'a> {
     }
 
     fn render_diagnostic(&self, diagnostic: &Diagnostic, writer: &mut dyn Write) {
-        let use_color = std::env::var_os("NO_COLOR").is_none();
+        use std::io::IsTerminal;
+        let use_color = std::env::var_os("NO_COLOR").is_none() && io::stderr().is_terminal();
         self.render_diagnostic_with_color(diagnostic, writer, use_color);
     }
 

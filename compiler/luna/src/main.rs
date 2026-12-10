@@ -172,10 +172,11 @@ fn run_fcu_check(options: &cli::Options) -> Result<(), String> {
     let jobs = options.incremental.effective_jobs();
     let report = check_path_fcu(&options.input, &sysroot, &cache_dir, jobs)?;
     if report.has_errors() {
+        luna::fcu_driver::emit_fcu_diagnostics_to_stderr(&report.diagnostics);
         return Err(if report.diagnostics.is_empty() {
             "compilation failed".into()
         } else {
-            report.diagnostics.join("\n")
+            report.diagnostics.join("")
         });
     }
     Ok(())

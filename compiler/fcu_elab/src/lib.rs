@@ -23,6 +23,7 @@ pub mod open_fn;
 pub mod patterns;
 pub mod pipeline;
 pub mod sigs;
+pub mod type_display;
 pub mod undo;
 pub mod unit_elab;
 

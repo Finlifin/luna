@@ -71,6 +71,29 @@ pub struct OccurrenceFact {
     pub refined_ty: TypeRef,
 }
 
+/// Source provenance of a branch-scoped type equality/inequality refinement (used to attach
+/// contextual `DiagNote` labels when a type mismatch occurs in an `else` branch or after a
+/// branch exits scope).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefinementOrigin {
+    pub lhs: TermId,
+    pub rhs: TermId,
+    pub eq_branch: bool,
+    pub cond_span: SourceSpan,
+    pub branch_label: &'static str,
+}
+
+/// Active call-argument context while checking a function/method argument so type-mismatch
+/// diagnostics can identify the callee and parameter cleanly.
+#[derive(Clone, Debug)]
+pub struct CallArgDiagContext {
+    pub callee_name: String,
+    pub param_name: Option<String>,
+    pub param_index: usize,
+    pub callee_span: SourceSpan,
+    pub callee_file: FileId,
+}
+
 /// Stack-allocated per-`AnalUnit` elaborator (`02-fcu-and-concurrency.md` §2.4).
 pub struct UnitElab<'pt, 'fcu, 'bump> {
     pub pt: &'pt mut PerThread<'fcu>,
@@ -129,6 +152,16 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     pub handled_effect_ops: Vec<DeclId>,
     /// Clause parameters in scope for the current declaration: `(name, def_id, rigid_term, domain_ty)`.
     pub clause_scope: Vec<(SymId, Option<(u32, u32)>, TermId, TermId)>,
+    /// Source declaration spans for rigid clause parameters `(rigid_term, name, span)`.
+    pub rigid_param_spans: Vec<(TermId, SymId, SourceSpan)>,
+    /// Branch-scoped type refinements currently active in the enclosing `then`/`else` branch.
+    pub active_refinements: Vec<RefinementOrigin>,
+    /// Positive type refinements from recently exited branches in this unit (for diagnostics).
+    pub exited_refinements: Vec<RefinementOrigin>,
+    /// Active call-argument context for richer type-mismatch notes.
+    pub active_call_context: Option<CallArgDiagContext>,
+    /// First committed error recorded during multi-error recovery inside this unit body.
+    pub had_body_error: Option<DiagId>,
     pub modal: UnitModalFlags,
     pub warnings: Vec<Diagnostic>,
     pub budgets: UnitBudgets,
@@ -192,6 +225,11 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             expected_return_ty: None,
             handled_effect_ops: Vec::new(),
             clause_scope: Vec::new(),
+            rigid_param_spans: Vec::new(),
+            active_refinements: Vec::new(),
+            exited_refinements: Vec::new(),
+            active_call_context: None,
+            had_body_error: None,
             modal,
             warnings: Vec::new(),
             budgets: UnitBudgets::default(),
@@ -409,6 +447,16 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
         });
     }
 
+    /// Format a `TermId` into human-readable Flurry syntax for diagnostics.
+    pub fn format_term(&self, term: TermId) -> String {
+        crate::type_display::format_term_with_scope(self.pt.fcu, &self.clause_scope, term)
+    }
+
+    /// Format a `TypeRef` into human-readable Flurry syntax for diagnostics.
+    pub fn format_type_ref(&self, tr: TypeRef) -> String {
+        crate::type_display::format_type_ref(self.pt.fcu, &self.clause_scope, tr)
+    }
+
     /// Emit a committed error diagnostic directly to `Fcu::diags` (forbidden inside `Probe`!).
     pub fn emit_error(
         &mut self,
@@ -416,10 +464,48 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
         code: Option<u32>,
         message: impl Into<String>,
     ) -> DiagId {
-        self.pt
+        let id = self
+            .pt
             .fcu
             .diags
-            .emit(self.unit, self.file, span, Severity::Error, code, message)
+            .emit(self.unit, self.file, span, Severity::Error, code, message);
+        if self.had_body_error.is_none() {
+            self.had_body_error = Some(id);
+        }
+        id
+    }
+
+    /// Emit a committed error diagnostic with secondary source labels / explanatory notes.
+    pub fn emit_error_with_notes(
+        &mut self,
+        span: SourceSpan,
+        code: Option<u32>,
+        message: impl Into<String>,
+        notes: Vec<fcu::DiagNote>,
+    ) -> DiagId {
+        let id = self.pt.fcu.diags.emit_with_notes(
+            self.unit,
+            self.file,
+            span,
+            Severity::Error,
+            code,
+            message,
+            notes,
+        );
+        if self.had_body_error.is_none() {
+            self.had_body_error = Some(id);
+        }
+        id
+    }
+
+    /// Record a recovered body error so elaboration can continue checking sibling statements
+    /// and branches while still failing the unit cleanly at the end.
+    pub fn record_recovered_error(&mut self, err: ElabError) {
+        if let ElabError::Failed(id) = err
+            && self.had_body_error.is_none()
+        {
+            self.had_body_error = Some(id);
+        }
     }
 
     /// Flush all committed unit-local warnings into `Fcu::diags` when finishing the unit.
@@ -453,6 +539,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             local_impls_len: self.local_impl_overlay.checkpoint(),
             mounted_named_len: self.mounted_named_impls.checkpoint(),
             occurrence_facts_len: self.occurrence_facts.len(),
+            active_refinements_len: self.active_refinements.len(),
             runtime_atoms_len: self.runtime_atoms.len(),
             code_store_len: self.code_store.len(),
             control_depth: self.control.len(),
@@ -528,6 +615,14 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
         self.local_impl_overlay.rollback(cp.local_impls_len);
         self.mounted_named_impls.rollback(cp.mounted_named_len);
         self.occurrence_facts.truncate(cp.occurrence_facts_len);
+        if self.active_refinements.len() > cp.active_refinements_len {
+            let record_exited = cp.prev_probe_depth == 0 && !self.undo.in_speculative_probe();
+            for origin in self.active_refinements.drain(cp.active_refinements_len..) {
+                if record_exited && origin.eq_branch && !self.exited_refinements.contains(&origin) {
+                    self.exited_refinements.push(origin);
+                }
+            }
+        }
         self.runtime_atoms.truncate(cp.runtime_atoms_len);
         self.control.truncate(cp.control_depth);
         self.effects.truncate(cp.effect_depth);

@@ -1019,25 +1019,7 @@ fn prepare_fcu_session(
         .count();
     let diagnostics: Vec<String> = sorted_diags
         .iter()
-        .map(|d| {
-            let code_str = d.code.map_or_else(String::new, |c| format!("[E{c}] "));
-            let resolved_decl = if d.unit.kind == fcu::AnalUnitKind::OpenInstance {
-                fcu.open_instances
-                    .key(fcu::OpenInstanceId(d.unit.id))
-                    .map(|k| k.owner)
-                    .unwrap_or(DeclId(d.unit.id))
-            } else {
-                DeclId(d.unit.id)
-            };
-            let decl_name = fcu
-                .cold_meta
-                .decl_path(resolved_decl)
-                .unwrap_or_else(|| format!("unit:{:?}", d.unit));
-            format!(
-                "{:?}: {code_str}{} ({decl_name} [{:?}#{}])",
-                d.severity, d.message, d.unit.kind, d.unit.id
-            )
-        })
+        .map(|d| render_fcu_diagnostic(&fcu, &session.source_map, &instance.diag_ctx, d))
         .collect();
 
     Ok(PreparedFcuSession {
@@ -1091,11 +1073,8 @@ pub fn build_path_fcu(
     let frontend_ms = elapsed_ms(t_fe);
 
     if sess.error_count > 0 {
-        return Err(format!(
-            "FCU check failed with {} error(s) before build:\n{}",
-            sess.error_count,
-            sess.diagnostics.join("\n")
-        ));
+        emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
+        return Err(sess.diagnostics.join(""));
     }
 
     let main_decl = find_primary_main_decl(&sess.fcu, sess.primary_fcu_id).ok_or_else(|| {
@@ -1199,11 +1178,8 @@ pub fn test_path_fcu(
     let frontend_ms = elapsed_ms(t_fe);
 
     if sess.error_count > 0 {
-        return Err(format!(
-            "FCU check failed with {} error(s) before test:\n{}",
-            sess.error_count,
-            sess.diagnostics.join("\n")
-        ));
+        emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
+        return Err(sess.diagnostics.join(""));
     }
 
     let mut test_decls = collect_primary_test_decls(&sess.fcu, sess.primary_fcu_id);
@@ -3247,6 +3223,94 @@ fn parse_kib_field(s: &str) -> u64 {
         .next()
         .and_then(|tok| tok.parse::<u64>().ok())
         .unwrap_or(0)
+}
+
+/// Write already-rendered ariadne FCU diagnostics directly to stderr and mark the CLI run as
+/// having emitted diagnostics so `main.rs` does not prepend a redundant `luna: error:` wrapper.
+pub fn emit_fcu_diagnostics_to_stderr(diagnostics: &[String]) {
+    use std::io::Write as _;
+    if diagnostics.is_empty() {
+        return;
+    }
+    let mut stderr = std::io::stderr().lock();
+    for d in diagnostics {
+        let _ = stderr.write_all(d.as_bytes());
+        if !d.ends_with('\n') {
+            let _ = stderr.write_all(b"\n");
+        }
+    }
+    let _ = stderr.flush();
+    crate::diagnostic_render::mark_emitted_diagnostic();
+}
+
+fn fcu_span_to_rustc_span(
+    source_map: &rustc_span::source_map::SourceMap,
+    span: fcu::SourceSpan,
+) -> Option<rustc_span::Span> {
+    if span == fcu::SourceSpan::DUMMY || span.start > span.end || (span.start == 0 && span.end == 0)
+    {
+        return None;
+    }
+    let fits = source_map.files().iter().any(|sf| {
+        sf.src.as_ref().is_some_and(|src| {
+            let start = sf.start_pos.0;
+            let end = start.saturating_add(src.len() as u32);
+            start <= span.start && span.end <= end
+        })
+    });
+    if !fits {
+        return None;
+    }
+    Some(rustc_span::Span::new(
+        rustc_span::BytePos(span.start),
+        rustc_span::BytePos(span.end),
+    ))
+}
+
+fn render_fcu_diagnostic(
+    fcu: &Fcu,
+    source_map: &rustc_span::source_map::SourceMap,
+    diag_ctx: &diagnostic::DiagnosticContext<'_>,
+    d: &fcu::Diagnostic,
+) -> String {
+    let level = match d.severity {
+        fcu::Severity::Error => diagnostic::Level::Error,
+        fcu::Severity::Warning => diagnostic::Level::Warning,
+        fcu::Severity::Note => diagnostic::Level::Note,
+    };
+    let mut builder = diagnostic::DiagnosticBuilder::new(level, d.message.clone());
+    if let Some(code) = d.code {
+        builder = builder.with_code(code);
+    }
+    let inline_label = d
+        .message
+        .split_once(": ")
+        .map_or(d.message.as_str(), |(_, rest)| rest)
+        .to_string();
+    if let Some(primary) = fcu_span_to_rustc_span(source_map, d.span) {
+        builder = builder.with_primary_label(primary, inline_label);
+    } else {
+        // Fallback: attach declaration path context if no valid source span is available.
+        let resolved_decl = if d.unit.kind == fcu::AnalUnitKind::OpenInstance {
+            fcu.open_instances
+                .key(fcu::OpenInstanceId(d.unit.id))
+                .map(|k| k.owner)
+                .unwrap_or(DeclId(d.unit.id))
+        } else {
+            DeclId(d.unit.id)
+        };
+        if let Some(decl_path) = fcu.cold_meta.decl_path(resolved_decl) {
+            builder = builder.with_note(format!("in `{decl_path}`"));
+        }
+    }
+    for note in &d.notes {
+        if let Some(note_span) = fcu_span_to_rustc_span(source_map, note.span) {
+            builder = builder.with_note_label(note_span, note.message.clone());
+        } else {
+            builder = builder.with_note(note.message.clone());
+        }
+    }
+    diag_ctx.render_to_string(&builder.build())
 }
 
 fn scripts_exclusion(package_entry: &Path) -> Option<PathBuf> {

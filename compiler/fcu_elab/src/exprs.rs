@@ -1015,10 +1015,16 @@ pub fn elaborate_expr(
                 .expected_return_ty
                 .map(|e| unwrap_computation(elab.pool(), e));
             let val_e = match opt_val {
-                Some(v) => {
-                    let (ve, vty) = elaborate_expr(exec, elab, file, *v, ret_exp)?;
-                    coerce_to_expected_wrapper(elab, ve, vty, ret_exp, range).0
-                }
+                Some(v) => match elaborate_expr(exec, elab, file, *v, ret_exp) {
+                    Ok((ve, vty)) => coerce_to_expected_wrapper(elab, ve, vty, ret_exp, range).0,
+                    Err(e @ (ElabError::Failed(_) | ElabError::TransitiveFail))
+                        if !elab.undo.in_speculative_probe() =>
+                    {
+                        elab.record_recovered_error(e);
+                        ExprId::NONE
+                    }
+                    Err(e) => return Err(e),
+                },
                 None => match ret_exp {
                     Some(exp)
                         if matches!(
@@ -1153,12 +1159,12 @@ pub fn elaborate_expr(
                     && !elab.modal.contains(UnitModalFlags::IN_SPEC)
                     && is_type_provably_non_copy(exec, elab, pointee.core)
                 {
+                    let pt_str = elab.format_type_ref(pointee);
                     let diag = elab.emit_error(
                         span,
                         Some(2225),
                         format!(
-                            "cannot move out of a pointer via `.*`: pointee type `{:?}` does not implement `Copy`",
-                            elab.pool().view(pointee.core)
+                            "cannot move out of a pointer via `.*`: pointee type `{pt_str}` does not implement `Copy`"
                         ),
                     );
                     return Err(ElabError::Failed(diag));
@@ -1175,12 +1181,12 @@ pub fn elaborate_expr(
                 && !elab.modal.contains(UnitModalFlags::IN_SPEC)
                 && is_type_provably_non_copy(exec, elab, pointee.core)
             {
+                let pt_str = elab.format_type_ref(pointee);
                 let diag = elab.emit_error(
                     span,
                     Some(2225),
                     format!(
-                        "cannot move out of a pointer via `.*`: pointee type `{:?}` does not implement `Copy`",
-                        elab.pool().view(pointee.core)
+                        "cannot move out of a pointer via `.*`: pointee type `{pt_str}` does not implement `Copy`"
                     ),
                 );
                 return Err(ElabError::Failed(diag));
@@ -1417,12 +1423,13 @@ pub fn elaborate_expr(
                                     )
                             })
                         {
+                            let err_str = elab.format_type_ref(v_ty);
+                            let exp_str = elab.format_type_ref(exp);
                             let diag = elab.emit_error(
                                 span,
                                 Some(2202),
                                 format!(
-                                    "error type mismatch: `{:?}` is not in expected error row",
-                                    elab.pool().view(v_ty.core)
+                                    "error type mismatch: `{err_str}` is not in expected error row `{exp_str}`"
                                 ),
                             );
                             return Err(ElabError::Failed(diag));
@@ -1434,12 +1441,12 @@ pub fn elaborate_expr(
                     | TermData::Rigid { .. } => exp,
                     _ if exp.core == TermId::ANY_TYPE => exp,
                     _ => {
+                        let exp_str = elab.format_type_ref(exp);
                         let diag = elab.emit_error(
                             span,
                             Some(2202),
                             format!(
-                                "cannot construct `error` value in non-error expected type `{:?}`",
-                                elab.pool().view(exp.core)
+                                "cannot construct `error` value in non-error expected type `{exp_str}`"
                             ),
                         );
                         return Err(ElabError::Failed(diag));
@@ -1779,13 +1786,11 @@ pub fn elaborate_expr(
                     TermData::Pointer(_) | TermData::Bound { .. } | TermData::Rigid { .. }
                 )
             {
+                let got_str = elab.format_type_ref(t_ty);
                 let diag = elab.emit_error(
                     span,
                     Some(2251),
-                    format!(
-                        "`'refcell` requires a pointer operand, found `{:?}`",
-                        elab.pool().view(t_ty.core)
-                    ),
+                    format!("`'refcell` requires a pointer operand, found `{got_str}`"),
                 );
                 return Err(ElabError::Failed(diag));
             }
@@ -2251,18 +2256,42 @@ fn elaborate_block(
     elab.locals.push_scope();
     let mut stmts = SmallVec::<[ExprId; 8]>::with_capacity(blk.stmts.len());
     for &s in &blk.stmts {
-        let (se, _) = elaborate_expr(exec, elab, file, s, None)?;
-        stmts.push(se);
-    }
-    let (tail, ty) = match blk.expr {
-        Some(te) => {
-            let (e, t) = elaborate_expr(exec, elab, file, te, expected)?;
-            if let Some(exp) = expected {
-                coerce_to_expected_wrapper(elab, e, t, Some(exp), UnitElab::to_range(blk.span))
-            } else {
-                (e, t)
+        match elaborate_expr(exec, elab, file, s, None) {
+            Ok((se, _)) => stmts.push(se),
+            Err(e @ (ElabError::Failed(_) | ElabError::TransitiveFail))
+                if !elab.undo.in_speculative_probe() =>
+            {
+                elab.record_recovered_error(e);
+            }
+            Err(e) => {
+                elab.locals.pop_scope();
+                return Err(e);
             }
         }
+    }
+    let (tail, ty) = match blk.expr {
+        Some(te) => match elaborate_expr(exec, elab, file, te, expected) {
+            Ok((e, t)) => {
+                if let Some(exp) = expected {
+                    coerce_to_expected_wrapper(elab, e, t, Some(exp), UnitElab::to_range(blk.span))
+                } else {
+                    (e, t)
+                }
+            }
+            Err(e @ (ElabError::Failed(_) | ElabError::TransitiveFail))
+                if !elab.undo.in_speculative_probe() =>
+            {
+                elab.record_recovered_error(e);
+                (
+                    ExprId::NONE,
+                    expected.unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE)),
+                )
+            }
+            Err(e) => {
+                elab.locals.pop_scope();
+                return Err(e);
+            }
+        },
         None => (ExprId::NONE, TypeRef::from_closed(TermId::VOID)),
     };
     elab.locals.pop_scope();
@@ -2685,6 +2714,14 @@ fn elaborate_if_expr(
             elab.rollback_attempt(then_cp, true);
             v
         }
+        Err(e @ (ElabError::Failed(_) | ElabError::TransitiveFail))
+            if !elab.undo.in_speculative_probe() =>
+        {
+            elab.rollback_attempt(then_cp, false);
+            elab.record_recovered_error(e);
+            let ty = expected.unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
+            (elab.body.emit_unit(ty, range), ty)
+        }
         Err(e) => {
             elab.rollback_attempt(then_cp, false);
             return Err(e);
@@ -2718,6 +2755,16 @@ fn elaborate_if_expr(
                     let (celse, _) =
                         coerce_to_expected_wrapper(elab, ee, ety, Some(join_ty), range);
                     (cthen, celse, join_ty)
+                }
+                Err(e @ (ElabError::Failed(_) | ElabError::TransitiveFail))
+                    if !elab.undo.in_speculative_probe() =>
+                {
+                    elab.rollback_attempt(else_cp, false);
+                    elab.record_recovered_error(e);
+                    let join_ty = expected
+                        .filter(|e| e.core != TermId::ANY_TYPE)
+                        .unwrap_or(then_ty);
+                    (then_e, ExprId::NONE, join_ty)
                 }
                 Err(e) => {
                     elab.rollback_attempt(else_cp, false);
@@ -2806,6 +2853,14 @@ fn elaborate_inline_if_expr(
             elab.rollback_attempt(then_cp, true);
             v
         }
+        Err(e @ (ElabError::Failed(_) | ElabError::TransitiveFail))
+            if !elab.undo.in_speculative_probe() =>
+        {
+            elab.rollback_attempt(then_cp, false);
+            elab.record_recovered_error(e);
+            let ty = expected.unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
+            (elab.body.emit_unit(ty, range), ty)
+        }
         Err(e) => {
             elab.rollback_attempt(then_cp, false);
             return Err(e);
@@ -2836,6 +2891,16 @@ fn elaborate_inline_if_expr(
                     let (celse, _) =
                         coerce_to_expected_wrapper(elab, ee, ety, Some(join_ty), range);
                     (cthen, celse, join_ty)
+                }
+                Err(e @ (ElabError::Failed(_) | ElabError::TransitiveFail))
+                    if !elab.undo.in_speculative_probe() =>
+                {
+                    elab.rollback_attempt(else_cp, false);
+                    elab.record_recovered_error(e);
+                    let join_ty = expected
+                        .filter(|e| e.core != TermId::ANY_TYPE)
+                        .unwrap_or(then_ty);
+                    (then_e, ExprId::NONE, join_ty)
                 }
                 Err(e) => {
                     elab.rollback_attempt(else_cp, false);
@@ -3474,12 +3539,12 @@ fn elaborate_effect_handle_expr(
                         TermData::Bound { .. } | TermData::Rigid { .. }
                     )
                 {
+                    let got_str = elab.format_type_ref(comp_ty);
                     let diag = elab.emit_error(
                         span,
                         Some(2240),
                         format!(
-                            "effect handler `# {{ ... }}` requires an effectful computation operand, found `{:?}`",
-                            elab.pool().view(comp_ty.core)
+                            "effect handler `# {{ ... }}` requires an effectful computation operand, found `{got_str}`"
                         ),
                     );
                     return Err(ElabError::Failed(diag));
@@ -6747,7 +6812,47 @@ fn finish_decl_call_full(
         let param_idx = base_offset + i;
         let param_exp =
             compute_param_expected(elab, param_idx, allow_partial_clauses, dep_vals, *has_dep);
-        let (raw_ir_a, raw_a_ty) = elaborate_expr(exec, elab, file, arg_expr, param_exp)?;
+        let prev_call_ctx = if !elab.undo.in_speculative_probe() {
+            let callee_name = meta
+                .map(|m| elab.pool().sym_str(m.name).to_string())
+                .unwrap_or_else(|| "function".to_string());
+            let (param_name, param_span, callee_file) =
+                if let Some((_, callee_item)) = exec.load_decl_hir(elab.pt.fcu, decl) {
+                    let f_id = meta.map_or(elab.file, |m| m.file);
+                    let fallback_span = callee_item.span;
+                    match &callee_item.kind {
+                        crate::hir_repr::OwnedItemKind::Fn(s, _)
+                        | crate::hir_repr::OwnedItemKind::FnDeclaration(s)
+                        | crate::hir_repr::OwnedItemKind::Case(s, _)
+                        | crate::hir_repr::OwnedItemKind::Effect(s, _) => {
+                            if let Some(p) = s.params.get(param_idx) {
+                                let p_name = (!p.name.is_empty()).then(|| p.name.clone());
+                                (p_name, p.span, f_id)
+                            } else {
+                                (None, fallback_span, f_id)
+                            }
+                        }
+                        _ => (None, fallback_span, f_id),
+                    }
+                } else {
+                    (None, SourceSpan::DUMMY, meta.map_or(elab.file, |m| m.file))
+                };
+            elab.active_call_context
+                .replace(crate::unit_elab::CallArgDiagContext {
+                    callee_name,
+                    param_name,
+                    param_index: param_idx,
+                    callee_span: param_span,
+                    callee_file,
+                })
+        } else {
+            None
+        };
+        let arg_res = elaborate_expr(exec, elab, file, arg_expr, param_exp);
+        if !elab.undo.in_speculative_probe() {
+            elab.active_call_context = prev_call_ctx;
+        }
+        let (raw_ir_a, raw_a_ty) = arg_res?;
         let (ir_a, a_ty) = coerce_to_expected_wrapper(elab, raw_ir_a, raw_a_ty, param_exp, range);
         if param_idx < dep_vals.len() {
             if let Some(dt) = extract_dep_param_term(elab, ir_a) {
@@ -7791,12 +7896,12 @@ fn finish_decl_call_full(
                             subst_term(elab.pool(), elab.tid(), subject, 0, &frozen_core_inputs)
                         };
                         if is_type_provably_non_copy(exec, elab, inst_subj) {
+                            let subj_str = elab.format_term(inst_subj);
                             let diag = elab.emit_error(
                                 span,
                                 Some(2237),
                                 format!(
-                                    "trait bound not satisfied: `{:?}` does not implement `Copy`",
-                                    elab.pool().view(inst_subj)
+                                    "trait bound not satisfied: `{subj_str}` does not implement `Copy`"
                                 ),
                             );
                             return Err(ElabError::Failed(diag));
@@ -8330,13 +8435,13 @@ fn finish_decl_call_full(
                         | TermData::Rigid { .. }
                 )
             {
+                let got_str = elab.format_type_ref(final_ret);
+                let exp_str = elab.format_type_ref(exp);
                 let diag = elab.emit_error(
                     span,
                     Some(2202),
                     format!(
-                        "type mismatch: unhandled error result `{:?}` cannot be used where `{:?}` is expected",
-                        elab.pool().view(final_ret.core),
-                        elab.pool().view(exp.core)
+                        "type mismatch: unhandled error result `{got_str}` cannot be used where `{exp_str}` is expected"
                     ),
                 );
                 return Err(ElabError::Failed(diag));
@@ -8546,12 +8651,12 @@ fn elaborate_projection_inner(
                                         && !elab.modal.contains(UnitModalFlags::IN_SPEC)
                                         && is_type_provably_non_copy(exec, elab, fty.core)
                                     {
+                                        let fty_str = elab.format_type_ref(fty);
                                         let diag = elab.emit_error(
                                             span,
                                             Some(2225),
                                             format!(
-                                                "cannot move out of a pointer field via `.*`: field type `{:?}` does not implement `Copy`",
-                                                elab.pool().view(fty.core)
+                                                "cannot move out of a pointer field via `.*`: field type `{fty_str}` does not implement `Copy`"
                                             ),
                                         );
                                         return Err(ElabError::Failed(diag));
@@ -11256,6 +11361,8 @@ fn assume_type_equality_refinement(
     lt: TermId,
     rt: TermId,
     eq_branch: bool,
+    cond_span: SourceSpan,
+    branch_label: &'static str,
 ) {
     if lt == TermId::ANY_TYPE
         || rt == TermId::ANY_TYPE
@@ -11266,6 +11373,14 @@ fn assume_type_equality_refinement(
     }
     let lhs = TypeRef::from_closed(lt);
     let rhs = TypeRef::from_closed(rt);
+    elab.active_refinements
+        .push(crate::unit_elab::RefinementOrigin {
+            lhs: lt,
+            rhs: rt,
+            eq_branch,
+            cond_span,
+            branch_label,
+        });
     if eq_branch {
         elab.ptc.assume(Formula::type_eq(lhs, rhs));
         let pair = match (elab.pool().view(lt), elab.pool().view(rt)) {
@@ -11355,7 +11470,9 @@ fn apply_occurrence_refinement(
                 eval_type_expr(exec, elab.pt, file, *l, &scope),
                 eval_type_expr(exec, elab.pt, file, *r, &scope),
             ) {
-                assume_type_equality_refinement(elab, lt, rt, eq_branch);
+                let cond_span = file.expr(cond_id).span;
+                let branch_label = if truth { "then" } else { "else" };
+                assume_type_equality_refinement(elab, lt, rt, eq_branch, cond_span, branch_label);
             }
         }
         OwnedExprKind::TraitBound(subj_expr, trait_expr) => {
@@ -11400,7 +11517,16 @@ fn apply_occurrence_refinement(
                         eval_type_expr(exec, elab.pt, file, a0, &scope),
                         eval_type_expr(exec, elab.pt, file, a1, &scope),
                     ) {
-                        assume_type_equality_refinement(elab, lt, rt, truth);
+                        let cond_span = file.expr(cond_id).span;
+                        let branch_label = if truth { "then" } else { "else" };
+                        assume_type_equality_refinement(
+                            elab,
+                            lt,
+                            rt,
+                            truth,
+                            cond_span,
+                            branch_label,
+                        );
                     }
                 }
             } else {
@@ -11657,7 +11783,7 @@ fn unify_expected(
 
     match try_unify(elab, expected_unwrapped, found_unwrapped) {
         Ok(()) => Ok(()),
-        Err(err) => {
+        Err(_err) => {
             // Flurry error-row subtyping (`!E1 R1 <: !E2 R2` whenever `E1 ⊆ E2` and `R1 <: R2`,
             // e.g. `![SerializeErr] void` widens into `![AllocErr, SerializeErr] void`).
             if let (
@@ -11737,12 +11863,106 @@ fn unify_expected(
                 }
             }
             if !elab.undo.in_speculative_probe() {
-                let exp_view = elab.pool().view(expected_unwrapped.core);
-                let fnd_view = elab.pool().view(found_unwrapped.core);
-                let diag = elab.emit_error(
+                let exp_str = elab.format_type_ref(expected_unwrapped);
+                let fnd_str = elab.format_type_ref(found_unwrapped);
+                let fnd_core = found_unwrapped.core;
+                let exp_core = expected_unwrapped.core;
+                let mut notes: Vec<fcu::DiagNote> = Vec::new();
+
+                // 1. Call-site parameter context (`expected `u32` for parameter `x` of `accept_u32``).
+                if let Some(ref call_ctx) = elab.active_call_context {
+                    let msg = match &call_ctx.param_name {
+                        Some(p) => format!(
+                            "parameter `{p}` of `{}` expects `{exp_str}`",
+                            call_ctx.callee_name
+                        ),
+                        None => format!(
+                            "argument #{} of `{}` expects `{exp_str}`",
+                            call_ctx.param_index + 1,
+                            call_ctx.callee_name
+                        ),
+                    };
+                    notes.push(fcu::DiagNote {
+                        file: call_ctx.callee_file,
+                        span: call_ctx.callee_span,
+                        message: msg,
+                    });
+                }
+
+                // 2. Branch-scoped PTC / occurrence-typing provenance:
+                //    - Active negative refinement (`else` branch knows `T != u32`)
+                //    - Recently exited positive refinement (`then` branch's `T == u32` left scope)
+                let pair_matches = |a: TermId, b: TermId| {
+                    (a == fnd_core && b == exp_core) || (a == exp_core && b == fnd_core)
+                };
+                if let Some(neg_origin) = elab
+                    .active_refinements
+                    .iter()
+                    .rev()
+                    .find(|o| !o.eq_branch && pair_matches(o.lhs, o.rhs))
+                {
+                    notes.push(fcu::DiagNote {
+                        file: elab.file,
+                        span: neg_origin.cond_span,
+                        message: format!(
+                            "in this `{}` branch, `{fnd_str} != {exp_str}` is known from this condition",
+                            neg_origin.branch_label
+                        ),
+                    });
+                } else if let Some(exited_origin) = elab
+                    .exited_refinements
+                    .iter()
+                    .rev()
+                    .find(|o| o.eq_branch && pair_matches(o.lhs, o.rhs))
+                {
+                    notes.push(fcu::DiagNote {
+                        file: elab.file,
+                        span: exited_origin.cond_span,
+                        message: format!(
+                            "type refinement `{fnd_str} == {exp_str}` only holds inside the `{}` branch and is no longer in scope here",
+                            exited_origin.branch_label
+                        ),
+                    });
+                }
+
+                // 3. Rigid generic parameter declaration provenance (`where T`).
+                if matches!(elab.pool().view(fnd_core), TermData::Rigid { .. }) {
+                    if let Some(&(_, _, param_span)) = elab
+                        .rigid_param_spans
+                        .iter()
+                        .rev()
+                        .find(|&&(t, _, _)| t == fnd_core)
+                    {
+                        notes.push(fcu::DiagNote {
+                            file: elab.file,
+                            span: param_span,
+                            message: format!(
+                                "type parameter `{fnd_str}` is declared here and is not guaranteed to equal `{exp_str}`"
+                            ),
+                        });
+                    }
+                } else if matches!(elab.pool().view(exp_core), TermData::Rigid { .. }) {
+                    if let Some(&(_, _, param_span)) = elab
+                        .rigid_param_spans
+                        .iter()
+                        .rev()
+                        .find(|&&(t, _, _)| t == exp_core)
+                    {
+                        notes.push(fcu::DiagNote {
+                            file: elab.file,
+                            span: param_span,
+                            message: format!(
+                                "type parameter `{exp_str}` is declared here and is not guaranteed to equal `{fnd_str}`"
+                            ),
+                        });
+                    }
+                }
+
+                let diag = elab.emit_error_with_notes(
                     span,
                     Some(2202),
-                    format!("type mismatch: {err} (expected {exp_view:?}, found {fnd_view:?})"),
+                    format!("type mismatch: expected `{exp_str}`, found `{fnd_str}`"),
+                    notes,
                 );
                 return Err(ElabError::Failed(diag));
             }
@@ -13301,13 +13521,11 @@ fn check_nf_arg_against_domain(
                 _ => None,
             };
             let Some(actual_elems) = actual_elems_opt else {
+                let got_str = elab.format_term(actual_ty);
                 let diag = elab.emit_error(
                     span,
                     Some(2202),
-                    format!(
-                        "type mismatch in Tuple domain: expected Tuple, found {:?}",
-                        elab.pool().view(actual_ty)
-                    ),
+                    format!("type mismatch in Tuple domain: expected Tuple, found `{got_str}`"),
                 );
                 return Err(ElabError::Failed(diag));
             };
@@ -13377,22 +13595,13 @@ fn check_nf_arg_against_domain(
         }
     }
 
-    let head_hint = match elab.pool().view(expected_dom) {
-        TermData::NormalForm { head, .. } => elab
-            .pt
-            .fcu
-            .decls
-            .meta(head)
-            .map(|m| elab.pool().sym_str(m.name).to_string())
-            .unwrap_or_else(|| "NormalForm".to_string()),
-        _ => format!("{:?}", elab.pool().view(expected_dom)),
-    };
+    let head_hint = elab.format_term(expected_dom);
+    let actual_str = elab.format_term(actual_ty);
     let diag = elab.emit_error(
         span,
         Some(2202),
         format!(
-            "type mismatch in normal-form argument: expected `{head_hint}`, found `{:?}`",
-            elab.pool().view(actual_ty)
+            "type mismatch in normal-form argument: expected `{head_hint}`, found `{actual_str}`"
         ),
     );
     Err(ElabError::Failed(diag))

@@ -2019,7 +2019,8 @@ fn format_fcu_errors(diagnostics: &[String]) -> String {
     if diagnostics.is_empty() {
         "compilation failed".into()
     } else {
-        diagnostics.join("\n")
+        crate::fcu_driver::emit_fcu_diagnostics_to_stderr(diagnostics);
+        diagnostics.join("")
     }
 }
 

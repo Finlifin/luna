@@ -818,6 +818,7 @@ impl FcuElabExecutor {
             );
             let sym = elab.intern_sym(&cp.name);
             elab.clause_scope.push((sym, cp.def_id, rigid, pd.domain));
+            elab.rigid_param_spans.push((rigid, sym, cp.span));
             rigid_terms.push(rigid);
         }
 
@@ -1151,6 +1152,10 @@ impl FcuElabExecutor {
         }
 
         let root_expr = elaborate_body_in_unit(self, &mut elab, &file, body_id)?;
+        if let Some(first_diag) = elab.had_body_error {
+            elab.flush_warnings();
+            return Err(ElabError::Failed(first_diag));
+        }
         let _ = elab.drive_comptime_continuations(self);
         elab.validate_and_emit_freeze_boundary()?;
         elab.flush_warnings();
@@ -1727,6 +1732,10 @@ impl FcuElabExecutor {
         elab.expected_return_ty = Some(TypeRef::new(inst_ret_ty, ret_env));
 
         let root_expr = elaborate_body_in_unit(self, &mut elab, &file, body_id)?;
+        if let Some(first_diag) = elab.had_body_error {
+            elab.flush_warnings();
+            return Err(ElabError::Failed(first_diag));
+        }
         let _ = elab.drive_comptime_continuations(self);
         elab.validate_and_emit_freeze_boundary()?;
         let _synth_commit = elab.staged_synth.commit_to_fcu(elab.pt.fcu, elab.pt.tid);
@@ -1771,15 +1780,25 @@ impl VerifyBodyProvider for ElabVerifyProvider<'_> {
                     match pt.ensure_fn_body(d, self.exec) {
                         Ok(h2) => h2,
                         Err(ElabError::Failed(diag)) => return Err(diag),
+                        Err(ElabError::TransitiveFail) => return Err(DiagId(0)),
                         Err(other) => {
                             let file = pt.fcu.decls.meta(d).map_or(FileId(0), |m| m.file);
+                            let name = pt
+                                .fcu
+                                .cold_meta
+                                .decl_path(d)
+                                .unwrap_or_else(|| format!("declaration #{}", d.0));
+                            let reason = match other {
+                                ElabError::MissingData(_) => "unresolved dependency",
+                                _ => "elaboration failed",
+                            };
                             let diag = pt.fcu.diags.emit(
                                 AnalUnit::fn_verify(key),
                                 file,
                                 fcu::SourceSpan::DUMMY,
                                 Severity::Error,
                                 Some(2901),
-                                format!("body elaboration failed for decl {}: {other:?}", d.0),
+                                format!("body elaboration failed for `{name}`: {reason}"),
                             );
                             return Err(diag);
                         }
