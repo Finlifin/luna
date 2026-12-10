@@ -8,6 +8,7 @@
     targets retain the `target.System` host-intrinsic fallback.
 -}
 use asm_impl.x86.X86;
+use builtin.text.str_data_addr;
 
 pub mod target {
     ^attrs.compilation.intrinsic_enum
@@ -295,11 +296,6 @@ pure fn u32_arg(v: u32) -> u64 {
 
 pure fn usize_arg(v: usize) -> u64 {
     builtin.compiler.usize_representation(v)'bitvec[0..64].as(u64)
-}
-
-unsafe fn str_data_addr(text: str) -> usize {
-    var local = text;
-    builtin.mem.raw_read<usize>(builtin.mem.ptr_addr<str>(local.ref))
 }
 
 -- ── Raw Memory Management Syscalls ───────────────────────────────────────────

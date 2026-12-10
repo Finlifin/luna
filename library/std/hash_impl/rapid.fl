@@ -9,17 +9,14 @@
     - Passes full SMHasher avalanche and collision quality tests.
 -}
 
+use builtin.text.str_data_addr;
+
 -- Official RapidHash / WyHash high-entropy odd secrets
 const SECRET0: u64 = 3270296086371170211;   -- 0x2d358dccaa6c78a5
 const SECRET1: u64 = 10040575333952328541;  -- 0x8bb84b93962eacc9
 const SECRET2: u64 = 5571211397240905297;   -- 0x4b33a62ed433d4a3
 const SECRET3: u64 = 12362646850211619753;  -- 0xab9063386b420ba9
 const DEFAULT_SEED: u64 = 13684210772503513961; -- 0xbdd89aa982704029
-
-unsafe fn str_data_addr(text: str) -> usize {
-    var local = text;
-    builtin.mem.raw_read<usize>(builtin.mem.ptr_addr<str>(local.ref))
-}
 
 pure fn xor64(a: u64, b: u64) -> u64 {
     builtin.math.bit_xor<u64>(a, b)

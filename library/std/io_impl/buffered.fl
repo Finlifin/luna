@@ -1,4 +1,5 @@
 use builtin.fmt.ByteWriter;
+use builtin.text.str_data_addr;
 use collections_impl.slice.Slice;
 use collections_impl.vec.Vec;
 use io_impl.reader.Reader;
@@ -6,11 +7,6 @@ use io_impl.scan.find_byte_fast;
 use io_impl.writer.Write;
 use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator}
 use string_impl.string.{String, Utf8Err}
-
-unsafe fn str_data_addr(text: str) -> usize {
-    var local = text;
-    builtin.mem.raw_read<usize>(builtin.mem.ptr_addr<str>(local.ref))
-}
 
 {-
     Buffered byte reader wrapping any R :- Reader using a runtime-dependent

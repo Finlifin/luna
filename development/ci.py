@@ -29,14 +29,17 @@ FULL_COMPILER_UNIT_CRATES = (
     'parse',
     'resolve',
     'hir',
-    'nir',
-    'iir',
-    'query',
+    'ast_lowering',
+    'semantic_pool',
+    'body_ir',
+    'fcu',
+    'comptime_vm',
+    'fcu_ptc',
+    'fcu_tyres',
+    'fcu_verify',
+    'fcu_elab',
+    'fcu_iir',
     'anar',
-    'elaboration',
-    'program_verification',
-    'materialization',
-    'comptime_interpretor',
 )
 
 
@@ -55,9 +58,9 @@ def build_gate_commands(tier, *, release=False, luna_bin=None, strict_ecosystem=
                 sys.executable, '-B', '-m', 'unittest',
                 *[str(ROOT / 'development' / name) for name in DEV_UNIT_TESTS],
             ]),
-            ('sysroot-hygiene', cargo_test('-p', 'luna', '--test', 'gap08_sysroot_hygiene')),
+            ('sysroot-e2e', cargo_test('-p', 'luna', '--test', 'fcu_sysroot_e2e')),
             ('anar-tests', cargo_test('-p', 'anar')),
-            ('elaboration-lib-tests', cargo_test('-p', 'elaboration', '--lib')),
+            ('fcu-elab-lib-tests', cargo_test('-p', 'fcu_elab', '--lib')),
         ])
 
     if tier in ('library', 'full'):
@@ -75,7 +78,7 @@ def build_gate_commands(tier, *, release=False, luna_bin=None, strict_ecosystem=
 
     if tier == 'full':
         for crate in FULL_COMPILER_UNIT_CRATES:
-            if crate in ('anar', 'elaboration'):
+            if crate in ('anar', 'fcu_elab'):
                 continue
             gates.append((f'crate-{crate}', cargo_test('-p', crate, '--lib')))
 

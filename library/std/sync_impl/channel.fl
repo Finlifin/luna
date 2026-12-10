@@ -1,4 +1,5 @@
 use builtin.fmt.{ByteWriter, Debug}
+use builtin.mem.drop as retire_value;
 use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock}
 use mem_impl.layout.Layout;
 use sync_impl.thread.panic;
@@ -186,8 +187,6 @@ where
             .deallocate(RawBlock.from_raw_parts(addr, layout));
     }
 }
-
-fn retire_value(v: T) where T: Type {}
 
 -- ── 1. MPSC Channel (Unbounded / Bounded) ────────────────────────────────────
 

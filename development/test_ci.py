@@ -41,11 +41,11 @@ class CiGateTests(unittest.TestCase):
         labels = [label for label, _ in calls]
         self.assertEqual(
             labels,
-            ['dev-python-tests', 'sysroot-hygiene', 'anar-tests', 'elaboration-lib-tests'],
+            ['dev-python-tests', 'sysroot-e2e', 'anar-tests', 'fcu-elab-lib-tests'],
         )
-        hygiene_cmd = dict(calls)['sysroot-hygiene']
+        hygiene_cmd = dict(calls)['sysroot-e2e']
         self.assertIn('--release', hygiene_cmd)
-        self.assertIn('gap08_sysroot_hygiene', hygiene_cmd)
+        self.assertIn('fcu_sysroot_e2e', hygiene_cmd)
         self.assertTrue(summary['passed'])
 
     def test_library_tier_forwards_luna_bin_and_strict_flags(self):
@@ -68,17 +68,17 @@ class CiGateTests(unittest.TestCase):
         status, summary, calls = self.run_tier('full')
         self.assertEqual(status, 0)
         labels = [label for label, _ in calls]
-        self.assertIn('sysroot-hygiene', labels)
+        self.assertIn('sysroot-e2e', labels)
         self.assertIn('library-check', labels)
-        self.assertIn('crate-nir', labels)
-        self.assertIn('crate-program_verification', labels)
+        self.assertIn('crate-fcu', labels)
+        self.assertIn('crate-fcu_verify', labels)
         self.assertTrue(summary['passed'])
 
     def test_failed_gate_fails_summary_without_skipping_later_gates(self):
-        status, summary, calls = self.run_tier('smoke', failing='sysroot-hygiene')
+        status, summary, calls = self.run_tier('smoke', failing='sysroot-e2e')
         self.assertEqual(status, 1)
         self.assertFalse(summary['passed'])
         self.assertEqual(len(calls), 4)
         by_gate = {item['gate']: item['passed'] for item in summary['gates']}
-        self.assertFalse(by_gate['sysroot-hygiene'])
+        self.assertFalse(by_gate['sysroot-e2e'])
         self.assertTrue(by_gate['anar-tests'])

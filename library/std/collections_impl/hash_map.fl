@@ -1,4 +1,5 @@
 use builtin.fmt.{ByteWriter, Debug}
+use builtin.mem.{checked_stride_of as elem_stride, drop as retire_value, stride_of as elem_stride_fast}
 use collections_impl.swiss_group.{
     CTRL_DELETED,
     CTRL_EMPTY,
@@ -50,28 +51,6 @@ struct InsertProbe {
 }
 
 derive Clone, Copy for InsertProbe;
-
-fn retire_value(value: T) where T {}
-
-pure fn elem_stride_fast() -> usize where T {
-    let size = Type.size_of(T);
-    if size == 0 {
-        return 0;
-    }
-    let align = Type.align_of(T);
-    let mask = align - 1;
-    let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
-    builtin.math.bit_and<usize>(builtin.math.wrapping_add<usize>(size, mask), inv_mask)
-}
-
-fn elem_stride() -> ?usize where T {
-    let size = Type.size_of(T);
-    if size == 0 {
-        return 0;
-    }
-    let align = Type.align_of(T);
-    builtin.mem.align_up_usize(size, align)
-}
 
 pure fn max_usize(a: usize, b: usize) -> usize {
     if a >= b { a } else { b }

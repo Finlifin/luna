@@ -323,6 +323,12 @@ pub unsafe fn replace(dst: *T, value: T) -> T where T {
     old
 }
 
+pub fn drop(value: T)
+where
+    T,
+    outcomes empty_effect(),
+{}
+
 pub unsafe fn drop_in_place(ptr: *T) where T {
     let _dropped = read<T>(ptr);
 }
@@ -337,6 +343,29 @@ pub pure fn size_of() -> usize where T {
 
 pub pure fn align_of() -> usize where T {
     Type.align_of(T)
+}
+
+pub pure fn stride_of() -> usize where T {
+    let size = Type.size_of(T);
+    if size == 0 {
+        return 0;
+    }
+    if size == 1 {
+        return 1;
+    }
+    let align = Type.align_of(T);
+    let mask = align - 1;
+    let inv_mask = math_intrinsics.bit_xor<usize>(usize_max(), mask);
+    math_intrinsics.bit_and<usize>(size +% mask, inv_mask)
+}
+
+pub fn checked_stride_of() -> ?usize where T {
+    let size = Type.size_of(T);
+    if size == 0 {
+        return 0;
+    }
+    let align = Type.align_of(T);
+    align_up_usize(size, align)
 }
 
 pub pure fn size_of_val(_val: *T) -> usize where T {

@@ -133,6 +133,11 @@ pure fn matches_bytes_at(
     true
 }
 
+pub unsafe fn str_data_addr(text: str) -> usize {
+    var local = text;
+    raw_read<usize>(ptr_addr<str>(local.ref))
+}
+
 impl TextBytes for str {
     pure fn byte_length(self) -> u64 {
         text_str_byte_length(self)

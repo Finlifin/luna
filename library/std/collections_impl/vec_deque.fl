@@ -1,4 +1,5 @@
 use builtin.fmt.{ByteWriter, Debug}
+use builtin.mem.{checked_stride_of as elem_stride, drop as retire_value}
 use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock}
 use mem_impl.layout.Layout;
 use slice.Slice;
@@ -23,17 +24,6 @@ where
     raw_head: usize,
     raw_len: usize,
     raw_cap: usize,
-}
-
-fn retire_value(value: T) where T {}
-
-fn elem_stride() -> ?usize where T {
-    let size = Type.size_of(T);
-    if size == 0 {
-        return 0;
-    }
-    let align = Type.align_of(T);
-    builtin.mem.align_up_usize(size, align)
 }
 
 fn slot_address(base: usize, index: usize) -> usize where T {

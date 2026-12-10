@@ -6,6 +6,7 @@ use mem_impl.raw.{
     align_up_usize,
     checked_add_usize,
     checked_mul_usize,
+    checked_stride_of,
     copy_bytes,
     drop_in_place,
     raw_ptr,
@@ -47,17 +48,8 @@ where
     raw_len: usize,
 }
 
-fn elem_stride() -> ?usize where T {
-    let size = Type.size_of(T);
-    if size == 0 {
-        return 0;
-    }
-    let align = Type.align_of(T);
-    align_up_usize(size, align)
-}
-
 fn slot_address(base: usize, index: usize) -> usize where T {
-    let stride = elem_stride<T>() match {
+    let stride = checked_stride_of<T>() match {
         value? => value,
         null => runtime_abort(),
     };
@@ -770,7 +762,7 @@ impl Slice<T> where T {
         if len != other.raw_len.* {
             return null;
         }
-        let stride = elem_stride<T>() match {
+        let stride = checked_stride_of<T>() match {
             v? => v,
             null => return null,
         };
@@ -851,7 +843,7 @@ impl Slice<T> where T {
         if len != src.raw_len {
             return error SliceCopyLenErr.LengthMismatch;
         }
-        let stride = elem_stride<T>() match {
+        let stride = checked_stride_of<T>() match {
             v? => v,
             null => return (),
         };
@@ -1165,7 +1157,7 @@ impl MemoryView for Slice<T> where T {
     assoc Element: Type = T;
 
     fn view_range(*self) -> Tuple<usize, usize> {
-        let stride = elem_stride<T>() match {
+        let stride = checked_stride_of<T>() match {
             v? => v,
             null => return (self.as_addr(), 0),
         };

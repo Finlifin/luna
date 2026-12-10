@@ -1,35 +1,8 @@
-//! Package manifest (`package.fl`) AST discovery and dependency graph loading
-//! delegated to [`crate::pkg::manifest`].
-use crate::packages::SourcePackage;
-use crate::pkg::manifest::{self, ResolveOptions};
+//! Package manifest (`package.fl`) parsing tests delegated to [`crate::pkg::manifest`].
+#[cfg(test)]
+use crate::pkg::manifest;
+#[cfg(test)]
 use std::path::Path;
-
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub(super) struct DiscoveredPackageGraph {
-    pub(super) packages: Vec<SourcePackage>,
-    pub(super) dependencies: Vec<(u32, String, u32)>,
-    pub(super) primary: u32,
-    pub(super) input_was_directory: bool,
-}
-
-#[allow(dead_code)]
-pub(super) fn resolve_package_graph_for_input(
-    input: &Path,
-) -> Result<Option<DiscoveredPackageGraph>, String> {
-    let Some(graph) = manifest::resolve_graph_for_input(input, &ResolveOptions::default())? else {
-        return Ok(None);
-    };
-    if !graph.input_was_directory && graph.dependencies.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(DiscoveredPackageGraph {
-        packages: graph.packages,
-        dependencies: graph.dependencies,
-        primary: graph.primary,
-        input_was_directory: graph.input_was_directory,
-    }))
-}
 
 #[cfg(test)]
 fn parse_manifest(manifest_path: &Path) -> Result<manifest::PackageManifest, String> {

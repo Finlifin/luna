@@ -1,4 +1,6 @@
 use builtin.fmt.{ByteWriter, Debug}
+use builtin.mem.{checked_stride_of as elem_stride, drop as retire_value, stride_of as elem_stride_fast}
+use builtin.text.str_data_addr;
 use collections_impl.slice.{Slice, SliceBounds};
 use mem_impl.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, ReallocErr, deliver_alloc}
 use mem_impl.layout.Layout;
@@ -24,48 +26,15 @@ where
     raw_cap: usize,
 }
 
-fn retire_value(value: T) where T {}
-
-pure fn elem_stride_fast() -> usize where T {
-    let size = Type.size_of(T);
-    if size == 0 {
-        return 0;
-    }
-    if size == 1 {
-        return 1;
-    }
-    let align = Type.align_of(T);
-    let mask = align - 1;
-    let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
-    builtin.math.bit_and<usize>(builtin.math.wrapping_add<usize>(size, mask), inv_mask)
-}
-
-fn elem_stride() -> ?usize where T {
-    let size = Type.size_of(T);
-    if size == 0 {
-        return 0;
-    }
-    let align = Type.align_of(T);
-    builtin.mem.align_up_usize(size, align)
-}
-
 pure fn slot_address(base: usize, index: usize) -> usize where T {
     let size = Type.size_of(T);
     if size == 0 {
         return Type.align_of(T);
     }
     if size == 1 {
-        return builtin.math.wrapping_add<usize>(base, index);
+        return base +% index;
     }
-    builtin.math.wrapping_add<usize>(
-        base,
-        builtin.math.wrapping_mul<usize>(index, elem_stride_fast<T>()),
-    )
-}
-
-unsafe fn str_data_addr(text: str) -> usize {
-    var local = text;
-    builtin.mem.raw_read<usize>(builtin.mem.ptr_addr<str>(local.ref))
+    base +% (index *% elem_stride_fast<T>())
 }
 
 fn buffer_layout(cap: usize) -> ?Layout where T {

@@ -1,4 +1,5 @@
 use builtin.fmt.{ByteWriter, Debug, Display, FormatOptions}
+use builtin.text.str_data_addr;
 use builtin.fmt.options.{compute_pad_counts, parse_text_options, write_char_repeat}
 use collections_impl.vec.Vec;
 use mem_impl.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
@@ -29,11 +30,6 @@ impl Debug for Utf8Err {
 
 fn is_cont(byte: u8) -> bool {
     byte >= 128 and byte <= 191
-}
-
-unsafe fn str_data_addr(text: str) -> usize {
-    var local = text;
-    builtin.mem.raw_read<usize>(builtin.mem.ptr_addr<str>(local.ref))
 }
 
 unsafe fn validate_utf8_step_raw(base: usize, i: usize, len: usize) -> usize {

@@ -452,12 +452,14 @@ pub mod mem {
         borrow_str,
         checked_add_usize,
         checked_mul_usize,
+        checked_stride_of,
         checked_sub_usize,
         compare_bytes,
         copy,
         copy_bytes,
         copy_bytes_nonoverlapping,
         copy_nonoverlapping,
+        drop,
         drop_in_place,
         forget,
         null_ptr,
@@ -499,6 +501,7 @@ pub mod mem {
         set_bytes,
         size_of,
         size_of_val,
+        stride_of,
         swap,
         target,
         transmute,
@@ -639,7 +642,7 @@ pub mod text {
         ToLowercaseIter,
         ToUppercaseIter,
     };
-    pub use text_bytes.TextBytes;
+    pub use text_bytes.{TextBytes, str_data_addr};
     pub use text_iter.{
         BytesIter,
         CharIndicesIter,
