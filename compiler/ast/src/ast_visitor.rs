@@ -1641,7 +1641,10 @@ mod depth_and_invalid_tests {
         let ast = Ast::new(BytePos(0));
         let source_map = SourceMap::new(FilePathMapping::empty());
         let mut sexp = SExpressionVisitor;
-        assert_eq!(visit_ast(&mut sexp, &ast, 0, &source_map), "(<invalid node>)");
+        assert_eq!(
+            visit_ast(&mut sexp, &ast, 0, &source_map),
+            "(<invalid node>)"
+        );
         assert_eq!(
             visit_ast(&mut sexp, &ast, 9999, &source_map),
             "(<invalid node>)"

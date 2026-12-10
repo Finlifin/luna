@@ -525,7 +525,12 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             ExprView::IntBinary { op, left, right } => {
                 self.walk_expr(env, left);
                 self.walk_expr(env, right);
-                if matches!(op, IntegerOp::DivideTrunc | IntegerOp::RemainderTrunc) {
+                if matches!(
+                    op,
+                    IntegerOp::DivideTrunc
+                        | IntegerOp::RemainderTrunc
+                        | IntegerOp::WrappingDivideTrunc
+                ) {
                     match self.eval_scalar(env, right) {
                         ScalarVal::Int(0) | ScalarVal::Uint(0) => {
                             self.emit_error(

@@ -145,6 +145,10 @@ fn binary_operator(kind: NodeKind) -> Option<BinOp> {
         NodeKind::Mul => Some(BinOp::Mul),
         NodeKind::Div => Some(BinOp::Div),
         NodeKind::Mod => Some(BinOp::Rem),
+        NodeKind::WrappingAdd => Some(BinOp::WrappingAdd),
+        NodeKind::WrappingSub => Some(BinOp::WrappingSub),
+        NodeKind::WrappingMul => Some(BinOp::WrappingMul),
+        NodeKind::WrappingDiv => Some(BinOp::WrappingDiv),
         NodeKind::BoolEq => Some(BinOp::Eq),
         NodeKind::BoolNotEq => Some(BinOp::Ne),
         NodeKind::BoolGt => Some(BinOp::Gt),
@@ -1080,7 +1084,11 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             | NodeKind::SubAssign
             | NodeKind::MulAssign
             | NodeKind::DivAssign
-            | NodeKind::RemAssign => {
+            | NodeKind::RemAssign
+            | NodeKind::WrappingAddAssign
+            | NodeKind::WrappingSubAssign
+            | NodeKind::WrappingMulAssign
+            | NodeKind::WrappingDivAssign => {
                 self.lower_assign_op_expr(ctx, kind, children[0], children[1], span)
             }
             NodeKind::Assumes => {
@@ -2424,6 +2432,10 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             NodeKind::MulAssign => BinOp::Mul,
             NodeKind::DivAssign => BinOp::Div,
             NodeKind::RemAssign => BinOp::Rem,
+            NodeKind::WrappingAddAssign => BinOp::WrappingAdd,
+            NodeKind::WrappingSubAssign => BinOp::WrappingSub,
+            NodeKind::WrappingMulAssign => BinOp::WrappingMul,
+            NodeKind::WrappingDivAssign => BinOp::WrappingDiv,
             _ => unreachable!(),
         };
         let lhs = self.lower_expr(ExprContext::Location, lhs_node);

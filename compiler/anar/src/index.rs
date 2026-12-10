@@ -2659,9 +2659,7 @@ impl<'a> IndexBuilder<'a> {
             PatternKind::Async(inner) => {
                 self.walk_pattern_inner(ctx, inner, None, prefix, "", is_mutable);
             }
-            PatternKind::Wild
-            | PatternKind::OptionNull
-            | PatternKind::Invalid => {}
+            PatternKind::Wild | PatternKind::OptionNull | PatternKind::Invalid => {}
         }
     }
 
@@ -3861,6 +3859,8 @@ fn classify_token(
         k if is_keyword_token(k) => Some((semantic_token_type::KEYWORD, 0)),
         TokenKind::Plus
         | TokenKind::PlusEq
+        | TokenKind::PlusPercent
+        | TokenKind::PlusPercentEq
         | TokenKind::PlusPlus
         | TokenKind::SeparatedPlus
         | TokenKind::LtEq
@@ -3872,14 +3872,20 @@ fn classify_token(
         | TokenKind::Minus
         | TokenKind::Arrow
         | TokenKind::MinusEq
+        | TokenKind::MinusPercent
+        | TokenKind::MinusPercentEq
         | TokenKind::SeparatedMinus
         | TokenKind::ColonTilde
         | TokenKind::ColonMinus
         | TokenKind::Star
         | TokenKind::StarEq
+        | TokenKind::StarPercent
+        | TokenKind::StarPercentEq
         | TokenKind::SeparatedStar
         | TokenKind::Slash
         | TokenKind::SlashEq
+        | TokenKind::SlashPercent
+        | TokenKind::SlashPercentEq
         | TokenKind::SeparatedSlash
         | TokenKind::Percent
         | TokenKind::PercentEq

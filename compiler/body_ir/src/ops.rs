@@ -347,8 +347,17 @@ impl RawOp {
 
     pub const PTR_ANON_FIELD_EXPLICIT: Self = Self(0x9E);
 
+    // --- Wrapping integer arithmetic (fixed-width two's-complement modulo 2^N) ---
+    pub const INT_WRAPPING_ADD: Self = Self(0x9F);
+
+    pub const INT_WRAPPING_SUB: Self = Self(0xA0);
+
+    pub const INT_WRAPPING_MUL: Self = Self(0xA1);
+
+    pub const INT_WRAPPING_DIV: Self = Self(0xA2);
+
     /// Highest defined opcode tag.
-    pub const MAX_DEFINED: u8 = 0x9E;
+    pub const MAX_DEFINED: u8 = 0xA2;
 
     /// Returns `true` if `self` is a valid defined opcode tag.
     #[inline]
@@ -532,6 +541,10 @@ impl RawOp {
             Self::ASSERT_REACHABILITY => "assert-reachability",
             Self::QUOTE_EXPR => "quote-expr",
             Self::SPLICE_EXPR => "splice-expr",
+            Self::INT_WRAPPING_ADD => "int-wrapping-add",
+            Self::INT_WRAPPING_SUB => "int-wrapping-sub",
+            Self::INT_WRAPPING_MUL => "int-wrapping-mul",
+            Self::INT_WRAPPING_DIV => "int-wrapping-div",
             _ => "unknown-op",
         }
     }
@@ -657,7 +670,7 @@ impl fmt::Display for ArgumentPassing {
     }
 }
 
-/// Exact comptime `Integer` binary operations (`0x40..=0x4A`).
+/// Exact comptime/runtime `Integer` binary operations (`0x40..=0x4A`, `0x9F..=0xA2`).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IntegerOp {
@@ -672,12 +685,22 @@ pub enum IntegerOp {
     LessEqual = 8,
     Greater = 9,
     GreaterEqual = 10,
+    WrappingAdd = 11,
+    WrappingSubtract = 12,
+    WrappingMultiply = 13,
+    WrappingDivideTrunc = 14,
 }
 
 impl IntegerOp {
     #[inline]
     pub const fn to_raw_op(self) -> RawOp {
-        RawOp(RawOp::INT_ADD.0 + self as u8)
+        match self {
+            Self::WrappingAdd => RawOp::INT_WRAPPING_ADD,
+            Self::WrappingSubtract => RawOp::INT_WRAPPING_SUB,
+            Self::WrappingMultiply => RawOp::INT_WRAPPING_MUL,
+            Self::WrappingDivideTrunc => RawOp::INT_WRAPPING_DIV,
+            other => RawOp(RawOp::INT_ADD.0 + other as u8),
+        }
     }
 
     #[inline]
@@ -694,13 +717,58 @@ impl IntegerOp {
             0x48 => Some(Self::LessEqual),
             0x49 => Some(Self::Greater),
             0x4A => Some(Self::GreaterEqual),
+            0x9F => Some(Self::WrappingAdd),
+            0xA0 => Some(Self::WrappingSubtract),
+            0xA1 => Some(Self::WrappingMultiply),
+            0xA2 => Some(Self::WrappingDivideTrunc),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn from_discriminant(sub: u8) -> Option<Self> {
+        match sub {
+            0 => Some(Self::Add),
+            1 => Some(Self::Subtract),
+            2 => Some(Self::Multiply),
+            3 => Some(Self::DivideTrunc),
+            4 => Some(Self::RemainderTrunc),
+            5 => Some(Self::Equal),
+            6 => Some(Self::NotEqual),
+            7 => Some(Self::Less),
+            8 => Some(Self::LessEqual),
+            9 => Some(Self::Greater),
+            10 => Some(Self::GreaterEqual),
+            11 => Some(Self::WrappingAdd),
+            12 => Some(Self::WrappingSubtract),
+            13 => Some(Self::WrappingMultiply),
+            14 => Some(Self::WrappingDivideTrunc),
             _ => None,
         }
     }
 
     #[inline]
     pub const fn is_comparison(self) -> bool {
-        (self as u8) >= 5
+        matches!(
+            self,
+            Self::Equal
+                | Self::NotEqual
+                | Self::Less
+                | Self::LessEqual
+                | Self::Greater
+                | Self::GreaterEqual
+        )
+    }
+
+    #[inline]
+    pub const fn is_wrapping(self) -> bool {
+        matches!(
+            self,
+            Self::WrappingAdd
+                | Self::WrappingSubtract
+                | Self::WrappingMultiply
+                | Self::WrappingDivideTrunc
+        )
     }
 
     #[inline]
@@ -717,6 +785,10 @@ impl IntegerOp {
             Self::LessEqual => "less-equal",
             Self::Greater => "greater",
             Self::GreaterEqual => "greater-equal",
+            Self::WrappingAdd => "wrapping-add",
+            Self::WrappingSubtract => "wrapping-sub",
+            Self::WrappingMultiply => "wrapping-mul",
+            Self::WrappingDivideTrunc => "wrapping-div-trunc",
         }
     }
 }

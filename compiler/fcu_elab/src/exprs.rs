@@ -11029,6 +11029,10 @@ fn check_binary_op_types(
         OwnedBinOp::Mul => "*",
         OwnedBinOp::Div => "/",
         OwnedBinOp::Rem => "%",
+        OwnedBinOp::WrappingAdd => "+%",
+        OwnedBinOp::WrappingSub => "-%",
+        OwnedBinOp::WrappingMul => "*%",
+        OwnedBinOp::WrappingDiv => "/%",
         OwnedBinOp::Lt => "<",
         OwnedBinOp::Le => "<=",
         OwnedBinOp::Gt => ">",
@@ -11041,6 +11045,47 @@ fn check_binary_op_types(
         OwnedBinOp::Concat => "++",
     };
     match op {
+        OwnedBinOp::WrappingAdd
+        | OwnedBinOp::WrappingSub
+        | OwnedBinOp::WrappingMul
+        | OwnedBinOp::WrappingDiv => {
+            let is_fixed_width_int = |t: TermId| -> bool {
+                matches!(
+                    elab.pool().view(t),
+                    TermData::Primitive(
+                        Primitive::I8
+                            | Primitive::I16
+                            | Primitive::I32
+                            | Primitive::I64
+                            | Primitive::I128
+                            | Primitive::Isize
+                            | Primitive::U8
+                            | Primitive::U16
+                            | Primitive::U32
+                            | Primitive::U64
+                            | Primitive::U128
+                            | Primitive::Usize
+                    )
+                )
+            };
+            let lhs_ok = is_unresolved(elab.pool(), l_ty.core) || is_fixed_width_int(l_ty.core);
+            let rhs_ok = is_unresolved(elab.pool(), r_ty.core) || is_fixed_width_int(r_ty.core);
+            if !lhs_ok || !rhs_ok {
+                let l_str = elab.format_type_ref(l_ty);
+                let r_str = elab.format_type_ref(r_ty);
+                let diag = elab.emit_error(
+                    span,
+                    Some(2269),
+                    format!(
+                        "wrapping operator `{op_str}` requires a fixed-width integer type, cannot be applied to `{l_str}` and `{r_str}`"
+                    ),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            if !is_unresolved(elab.pool(), l_ty.core) && !is_unresolved(elab.pool(), r_ty.core) {
+                unify_expected(elab, r_ty, l_ty, span)?;
+            }
+        }
         OwnedBinOp::Add | OwnedBinOp::Sub | OwnedBinOp::Mul | OwnedBinOp::Div | OwnedBinOp::Rem => {
             let op_method = match op {
                 OwnedBinOp::Add => "add",
@@ -11144,6 +11189,22 @@ fn emit_binary_op(
         OwnedBinOp::Rem => {
             elab.body
                 .emit_int_binary(IntegerOp::RemainderTrunc, lhs, rhs, ty, range)
+        }
+        OwnedBinOp::WrappingAdd => {
+            elab.body
+                .emit_int_binary(IntegerOp::WrappingAdd, lhs, rhs, ty, range)
+        }
+        OwnedBinOp::WrappingSub => {
+            elab.body
+                .emit_int_binary(IntegerOp::WrappingSubtract, lhs, rhs, ty, range)
+        }
+        OwnedBinOp::WrappingMul => {
+            elab.body
+                .emit_int_binary(IntegerOp::WrappingMultiply, lhs, rhs, ty, range)
+        }
+        OwnedBinOp::WrappingDiv => {
+            elab.body
+                .emit_int_binary(IntegerOp::WrappingDivideTrunc, lhs, rhs, ty, range)
         }
         OwnedBinOp::Eq => elab
             .body

@@ -449,6 +449,10 @@ impl<'a> Formatter<'a> {
             | NodeKind::Mul
             | NodeKind::Div
             | NodeKind::Mod
+            | NodeKind::WrappingAdd
+            | NodeKind::WrappingSub
+            | NodeKind::WrappingMul
+            | NodeKind::WrappingDiv
             | NodeKind::AddAdd
             | NodeKind::BoolEq
             | NodeKind::BoolNotEq
@@ -811,7 +815,11 @@ impl<'a> Formatter<'a> {
             | NodeKind::SubAssign
             | NodeKind::MulAssign
             | NodeKind::DivAssign
-            | NodeKind::RemAssign => {
+            | NodeKind::RemAssign
+            | NodeKind::WrappingAddAssign
+            | NodeKind::WrappingSubAssign
+            | NodeKind::WrappingMulAssign
+            | NodeKind::WrappingDivAssign => {
                 let op_str = match kind {
                     NodeKind::Assign => "=",
                     NodeKind::AddAssign => "+=",
@@ -819,6 +827,10 @@ impl<'a> Formatter<'a> {
                     NodeKind::MulAssign => "*=",
                     NodeKind::DivAssign => "/=",
                     NodeKind::RemAssign => "%=",
+                    NodeKind::WrappingAddAssign => "+%=",
+                    NodeKind::WrappingSubAssign => "-%=",
+                    NodeKind::WrappingMulAssign => "*%=",
+                    NodeKind::WrappingDivAssign => "/%=",
                     _ => unreachable!("unexpected assignment kind: {kind:?}"),
                 };
                 let lhs_slot = slot.child_slot_from(self.parsed, slot.first, ch[0]);
@@ -1427,6 +1439,10 @@ impl<'a> Formatter<'a> {
             NodeKind::Mul => "*",
             NodeKind::Div => "/",
             NodeKind::Mod => "%",
+            NodeKind::WrappingAdd => "+%",
+            NodeKind::WrappingSub => "-%",
+            NodeKind::WrappingMul => "*%",
+            NodeKind::WrappingDiv => "/%",
             NodeKind::AddAdd => "++",
             NodeKind::BoolEq => "==",
             NodeKind::BoolNotEq => "!=",
@@ -2790,8 +2806,13 @@ fn binary_prec(kind: NodeKind) -> i32 {
         | NodeKind::TraitBound
         | NodeKind::BoolMatches => 40,
         NodeKind::Arrow => 50,
-        NodeKind::Add | NodeKind::Sub => 60,
-        NodeKind::Mul | NodeKind::Div | NodeKind::Mod | NodeKind::AddAdd => 70,
+        NodeKind::Add | NodeKind::Sub | NodeKind::WrappingAdd | NodeKind::WrappingSub => 60,
+        NodeKind::Mul
+        | NodeKind::Div
+        | NodeKind::Mod
+        | NodeKind::WrappingMul
+        | NodeKind::WrappingDiv
+        | NodeKind::AddAdd => 70,
         NodeKind::Pipe => 80,
         _ => -1,
     }
@@ -2892,6 +2913,10 @@ fn requires_semi_in_single_line_block(kind: Option<NodeKind>) -> bool {
                 | NodeKind::MulAssign
                 | NodeKind::DivAssign
                 | NodeKind::RemAssign
+                | NodeKind::WrappingAddAssign
+                | NodeKind::WrappingSubAssign
+                | NodeKind::WrappingMulAssign
+                | NodeKind::WrappingDivAssign
                 | NodeKind::Asserts
                 | NodeKind::Assumes
                 | NodeKind::Axiom

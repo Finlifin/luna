@@ -325,3 +325,143 @@ fn complex_flurry_native() {
 
     let _ = fs::remove_dir_all(&work);
 }
+
+#[test]
+fn wrapping_arithmetic_operators_comptime_and_runtime() {
+    let sysroot = sysroot_dir();
+    let work = fresh_temp_dir("wrapping_ops");
+    let cache_dir = work.join("cache");
+    let out_dir = work.join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let src = r#"use std.prelude.*;
+
+struct Counter {
+    val: u8,
+}
+
+fn id_u8(x: u8) -> u8 { x }
+fn id_i8(x: i8) -> i8 { x }
+fn id_i64(x: i64) -> i64 { x }
+fn id_u128(x: u128) -> u128 { x }
+fn id_i128(x: i128) -> i128 { x }
+
+const CT_U8_ADD: u8 = 250u8 +% 10u8;
+const CT_U8_SUB: u8 = 0u8 -% 1u8;
+const CT_U8_MUL: u8 = 200u8 *% 2u8;
+const CT_U8_DIV: u8 = 250u8 /% 10u8;
+const CT_I8_DIV_WRAP: i8 = -128i8 /% -1i8;
+const CT_U128_MAX: u128 = 0u128 -% 1u128;
+const CT_U128_ADD_WRAP: u128 = CT_U128_MAX +% 1u128;
+const CT_I128_MIN: i128 = -170141183460469231731687303715884105727i128 -% 1i128;
+const CT_I128_DIV_WRAP: i128 = CT_I128_MIN /% -1i128;
+
+comptime fn ct_loop_wrapping() -> u8 {
+    var acc: u8 = 200u8;
+    var i: u32 = 0;
+    while i < 10 {
+        acc +%= 30u8;
+        i += 1;
+    }
+    acc -%= 250u8;
+    acc *%= 3u8;
+    acc /%= 2u8;
+    acc
+}
+
+comptime fn ct_signed_compound() -> i8 {
+    var x: i8 = -128i8;
+    x /%= -1i8;
+    x -%= 1i8;
+    x +%= 2i8;
+    x *%= 2i8;
+    x
+}
+
+const CT_LOOP_RES: u8 = ct_loop_wrapping();
+const CT_SIGNED_COMP: i8 = ct_signed_compound();
+
+test wrapping_comptime_and_runtime {
+    asserts CT_U8_ADD == 4u8;
+    asserts CT_U8_SUB == 255u8;
+    asserts CT_U8_MUL == 144u8;
+    asserts CT_U8_DIV == 25u8;
+    asserts CT_I8_DIV_WRAP == -128i8;
+    asserts CT_U128_ADD_WRAP == 0u128;
+    asserts CT_I128_DIV_WRAP == CT_I128_MIN;
+    asserts CT_LOOP_RES == 119u8;
+    asserts CT_SIGNED_COMP == 2i8;
+
+    asserts id_u8(250u8) +% id_u8(10u8) == 4u8;
+    asserts id_u8(0u8) -% id_u8(1u8) == 255u8;
+    asserts id_u8(200u8) *% id_u8(2u8) == 144u8;
+    asserts id_u8(250u8) /% id_u8(10u8) == 25u8;
+    asserts id_u8(250u8) +% id_u8(10u8) *% id_u8(2u8) == 14u8;
+
+    asserts id_i8(127i8) +% id_i8(1i8) == -128i8;
+    asserts id_i8(-128i8) -% id_i8(1i8) == 127i8;
+    asserts id_i8(100i8) *% id_i8(2i8) == -56i8;
+    asserts id_i8(-128i8) /% id_i8(-1i8) == -128i8;
+
+    let i64_min = id_i64(-9223372036854775807i64) -% 1i64;
+    asserts i64_min /% id_i64(-1i64) == i64_min;
+    let u128_max = id_u128(0u128) -% 1u128;
+    asserts u128_max +% 1u128 == 0u128;
+    let i128_min = id_i128(-170141183460469231731687303715884105727i128) -% 1i128;
+    asserts i128_min /% id_i128(-1i128) == i128_min;
+
+    var a: u8 = 250u8;
+    a +%= 10u8;
+    asserts a == 4u8;
+    a -%= 10u8;
+    asserts a == 250u8;
+    a *%= 2u8;
+    asserts a == 244u8;
+    a /%= 4u8;
+    asserts a == 61u8;
+
+    var c = Counter { val: 250u8 };
+    c.val +%= 10u8;
+    asserts c.val == 4u8;
+    let p = c.val.ref;
+    p.* -%= 5u8;
+    asserts c.val == 255u8;
+}
+"#;
+    let file = work.join("wrapping.fl");
+    fs::write(&file, src).unwrap();
+    let report = luna::fcu_driver::test_path_fcu(
+        &file,
+        &sysroot,
+        &cache_dir,
+        &out_dir,
+        FcuBuildOptions::default(),
+    )
+    .expect("wrapping operators test must compile and pass");
+    assert_eq!(report.failed_tests, 0);
+    assert_eq!(report.passed_tests, 1);
+
+    let bad_float = work.join("bad_float.fl");
+    fs::write(
+        &bad_float,
+        "use std.prelude.*;\nfn f(a: f64, b: f64) -> f64 { a +% b }\n",
+    )
+    .unwrap();
+    let check_float =
+        luna::fcu_driver::check_path_fcu(&bad_float, &sysroot, &cache_dir, 1).unwrap();
+    assert!(
+        check_float.has_errors(),
+        "wrapping op on f64 must be rejected"
+    );
+
+    let bad_ctint = work.join("bad_ctint.fl");
+    fs::write(&bad_ctint, "use std.prelude.*;\nconst X = 250 +% 10;\n").unwrap();
+    let check_ctint =
+        luna::fcu_driver::check_path_fcu(&bad_ctint, &sysroot, &cache_dir, 1).unwrap();
+    assert!(
+        check_ctint.has_errors(),
+        "wrapping op on unbounded comptime_int must be rejected"
+    );
+
+    let _ = fs::remove_dir_all(&work);
+}

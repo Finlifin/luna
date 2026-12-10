@@ -1378,6 +1378,10 @@ impl<'a> HashCtx<'a> {
             BinOp::And => 12,
             BinOp::Or => 13,
             BinOp::Implies => 14,
+            BinOp::WrappingAdd => 15,
+            BinOp::WrappingSub => 16,
+            BinOp::WrappingMul => 17,
+            BinOp::WrappingDiv => 18,
         });
     }
 

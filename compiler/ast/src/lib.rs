@@ -367,6 +367,10 @@ pub enum NodeKind {
     Mul,         // a, b
     Div,         // a, b
     Mod,         // a, b
+    WrappingAdd, // a, b
+    WrappingSub, // a, b
+    WrappingMul, // a, b
+    WrappingDiv, // a, b
     AddAdd,      // a, b
     BoolEq,      // a, b
     BoolNotEq,   // a, b
@@ -434,6 +438,14 @@ pub enum NodeKind {
     // expr /= expr
     DivAssign, // a, b
     RemAssign, // a, b
+    // expr +%= expr
+    WrappingAddAssign, // a, b
+    // expr -%= expr
+    WrappingSubAssign, // a, b
+    // expr *%= expr
+    WrappingMulAssign, // a, b
+    // expr /%= expr
+    WrappingDivAssign, // a, b
     // const pattern (: type)? = expr
     ConstDecl, // a, b, c, d
     // let pattern (: type)? = expr
@@ -890,6 +902,10 @@ impl NodeKind {
             Mul,
             Div,
             Mod,
+            WrappingAdd,
+            WrappingSub,
+            WrappingMul,
+            WrappingDiv,
             AddAdd,
             BoolEq,
             BoolNotEq,
@@ -940,6 +956,10 @@ impl NodeKind {
             MulAssign,
             DivAssign,
             RemAssign,
+            WrappingAddAssign,
+            WrappingSubAssign,
+            WrappingMulAssign,
+            WrappingDivAssign,
             ConstDecl,
             VarDecl,
             LetDecl,
@@ -1169,6 +1189,10 @@ impl NodeKind {
             | Mul
             | Div
             | Mod
+            | WrappingAdd
+            | WrappingSub
+            | WrappingMul
+            | WrappingDiv
             | AddAdd
             | BoolEq
             | BoolNotEq
@@ -1201,6 +1225,10 @@ impl NodeKind {
             | MulAssign
             | DivAssign
             | RemAssign
+            | WrappingAddAssign
+            | WrappingSubAssign
+            | WrappingMulAssign
+            | WrappingDivAssign
             | CaseArm
             | ConditionArm
             | CatchArm

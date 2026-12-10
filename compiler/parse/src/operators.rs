@@ -43,8 +43,12 @@ pub fn get_expr_op_info(token_kind: TokenKind) -> ExprOpInfo {
         // 算术操作符
         TokenKind::SeparatedPlus => ExprOpInfo::new(60, NodeKind::Add), // " + "
         TokenKind::SeparatedMinus => ExprOpInfo::new(60, NodeKind::Sub), // " - "
+        TokenKind::PlusPercent => ExprOpInfo::new(60, NodeKind::WrappingAdd), // +%
+        TokenKind::MinusPercent => ExprOpInfo::new(60, NodeKind::WrappingSub), // -%
         TokenKind::SeparatedSlash => ExprOpInfo::new(70, NodeKind::Div), // " / "
         TokenKind::SeparatedStar => ExprOpInfo::new(70, NodeKind::Mul), // " * "
+        TokenKind::StarPercent => ExprOpInfo::new(70, NodeKind::WrappingMul), // *%
+        TokenKind::SlashPercent => ExprOpInfo::new(70, NodeKind::WrappingDiv), // /%
         TokenKind::SeparatedPercent => ExprOpInfo::new(70, NodeKind::Mod), // " % "
         TokenKind::PlusPlus => ExprOpInfo::new(70, NodeKind::AddAdd),   // ++
 

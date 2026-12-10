@@ -64,6 +64,14 @@ pub mod bc_op {
 
     pub const INT_NEG: u8 = 0x05;
 
+    pub const INT_WRAPPING_ADD: u8 = 0x06;
+
+    pub const INT_WRAPPING_SUB: u8 = 0x07;
+
+    pub const INT_WRAPPING_MUL: u8 = 0x08;
+
+    pub const INT_WRAPPING_DIV: u8 = 0x09;
+
     pub const FLOAT_ADD: u8 = 0x10;
 
     pub const FLOAT_SUB: u8 = 0x11;
@@ -1457,6 +1465,10 @@ impl<'a> BcCompiler<'a> {
                     IntegerOp::Multiply => bc_op::INT_MUL,
                     IntegerOp::DivideTrunc => bc_op::INT_DIV,
                     IntegerOp::RemainderTrunc => bc_op::INT_REM,
+                    IntegerOp::WrappingAdd => bc_op::INT_WRAPPING_ADD,
+                    IntegerOp::WrappingSubtract => bc_op::INT_WRAPPING_SUB,
+                    IntegerOp::WrappingMultiply => bc_op::INT_WRAPPING_MUL,
+                    IntegerOp::WrappingDivideTrunc => bc_op::INT_WRAPPING_DIV,
                     IntegerOp::Equal => bc_op::CMP_EQ,
                     IntegerOp::NotEqual => bc_op::CMP_NE,
                     IntegerOp::Less => bc_op::CMP_LT,

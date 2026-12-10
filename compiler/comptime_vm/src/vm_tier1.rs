@@ -831,7 +831,15 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
 
         match op {
             // ── Format R: Arithmetic, Comparisons, Logic, BitVec & Moves ────
-            bc_op::INT_ADD | bc_op::INT_SUB | bc_op::INT_MUL | bc_op::INT_DIV | bc_op::INT_REM => {
+            bc_op::INT_ADD
+            | bc_op::INT_SUB
+            | bc_op::INT_MUL
+            | bc_op::INT_DIV
+            | bc_op::INT_REM
+            | bc_op::INT_WRAPPING_ADD
+            | bc_op::INT_WRAPPING_SUB
+            | bc_op::INT_WRAPPING_MUL
+            | bc_op::INT_WRAPPING_DIV => {
                 let l = self.materialize_val(regs[src1])?;
                 let r = self.materialize_val(regs[src2])?;
                 let int_op = match op {
@@ -839,10 +847,19 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     bc_op::INT_SUB => IntegerOp::Subtract,
                     bc_op::INT_MUL => IntegerOp::Multiply,
                     bc_op::INT_DIV => IntegerOp::DivideTrunc,
-                    _ => IntegerOp::RemainderTrunc,
+                    bc_op::INT_REM => IntegerOp::RemainderTrunc,
+                    bc_op::INT_WRAPPING_ADD => IntegerOp::WrappingAdd,
+                    bc_op::INT_WRAPPING_SUB => IntegerOp::WrappingSubtract,
+                    bc_op::INT_WRAPPING_MUL => IntegerOp::WrappingMultiply,
+                    _ => IntegerOp::WrappingDivideTrunc,
                 };
                 let target = self.host.target_data();
-                let dom = IntDomain::from_u8(sub);
+                let mut dom = IntDomain::from_u8(sub);
+                if dom == IntDomain::BigInt && int_op.is_wrapping() {
+                    if let Some(d) = self.resolve_active_int_domain() {
+                        dom = d;
+                    }
+                }
                 regs[dst] = eval_int_binary_val(
                     &mut self.arena,
                     self.host.pool(),

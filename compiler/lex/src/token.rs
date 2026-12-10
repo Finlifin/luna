@@ -7,6 +7,8 @@ pub enum TokenKind {
     // operators
     Plus,             // +
     PlusEq,           // +=
+    PlusPercent,      // +%
+    PlusPercentEq,    // +%=
     PlusPlus,         // ++
     SeparatedPlus,    // " + "
     Lt,               // <
@@ -20,6 +22,8 @@ pub enum TokenKind {
     Minus,            // -
     Arrow,            // ->
     MinusEq,          // -=
+    MinusPercent,     // -%
+    MinusPercentEq,   // -%=
     SeparatedMinus,   // " - "
     Dot,              // .
     Colon,            // :
@@ -28,9 +32,13 @@ pub enum TokenKind {
     ColonMinus,       // :-
     Star,             // *
     StarEq,           // *=
+    StarPercent,      // *%
+    StarPercentEq,    // *%=
     SeparatedStar,    // " * "
     Slash,            // /
     SlashEq,          // /=
+    SlashPercent,     // /%
+    SlashPercentEq,   // /%=
     SeparatedSlash,   // " / "
     Percent,          // %
     PercentEq,        // %=
@@ -191,6 +199,8 @@ impl TokenKind {
         match self {
             TokenKind::Plus => "+",
             TokenKind::PlusEq => "+=",
+            TokenKind::PlusPercent => "+%",
+            TokenKind::PlusPercentEq => "+%=",
             TokenKind::PlusPlus => "++",
             TokenKind::SeparatedPlus => " + ",
             TokenKind::Lt => "<",
@@ -204,6 +214,8 @@ impl TokenKind {
             TokenKind::Minus => "-",
             TokenKind::Arrow => "->",
             TokenKind::MinusEq => "-=",
+            TokenKind::MinusPercent => "-%",
+            TokenKind::MinusPercentEq => "-%=",
             TokenKind::SeparatedMinus => " - ",
             TokenKind::Dot => ".",
             TokenKind::Colon => ":",
@@ -212,9 +224,13 @@ impl TokenKind {
             TokenKind::ColonMinus => ":-",
             TokenKind::Star => "*",
             TokenKind::StarEq => "*=",
+            TokenKind::StarPercent => "*%",
+            TokenKind::StarPercentEq => "*%=",
             TokenKind::SeparatedStar => " * ",
             TokenKind::Slash => "/",
             TokenKind::SlashEq => "/=",
+            TokenKind::SlashPercent => "/%",
+            TokenKind::SlashPercentEq => "/%=",
             TokenKind::SeparatedSlash => " / ",
             TokenKind::Percent => "%",
             TokenKind::PercentEq => "%=",
@@ -358,6 +374,8 @@ impl TokenKind {
         match self {
             TokenKind::Plus => "plus",
             TokenKind::PlusEq => "plus_eq",
+            TokenKind::PlusPercent => "plus_percent",
+            TokenKind::PlusPercentEq => "plus_percent_eq",
             TokenKind::PlusPlus => "plus_plus",
             TokenKind::SeparatedPlus => "separated_plus",
             TokenKind::Lt => "lt",
@@ -371,6 +389,8 @@ impl TokenKind {
             TokenKind::Minus => "minus",
             TokenKind::Arrow => "arrow",
             TokenKind::MinusEq => "minus_eq",
+            TokenKind::MinusPercent => "minus_percent",
+            TokenKind::MinusPercentEq => "minus_percent_eq",
             TokenKind::SeparatedMinus => "separated_minus",
             TokenKind::Dot => "dot",
             TokenKind::Colon => "colon",
@@ -379,9 +399,13 @@ impl TokenKind {
             TokenKind::ColonMinus => "colon_minus",
             TokenKind::Star => "star",
             TokenKind::StarEq => "star_eq",
+            TokenKind::StarPercent => "star_percent",
+            TokenKind::StarPercentEq => "star_percent_eq",
             TokenKind::SeparatedStar => "separated_star",
             TokenKind::Slash => "slash",
             TokenKind::SlashEq => "slash_eq",
+            TokenKind::SlashPercent => "slash_percent",
+            TokenKind::SlashPercentEq => "slash_percent_eq",
             TokenKind::SeparatedSlash => "separated_slash",
             TokenKind::Percent => "percent",
             TokenKind::PercentEq => "percent_eq",
@@ -525,6 +549,8 @@ impl TokenKind {
         Some(match name {
             "plus" => TokenKind::Plus,
             "plus_eq" => TokenKind::PlusEq,
+            "plus_percent" => TokenKind::PlusPercent,
+            "plus_percent_eq" => TokenKind::PlusPercentEq,
             "plus_plus" => TokenKind::PlusPlus,
             "separated_plus" => TokenKind::SeparatedPlus,
             "lt" => TokenKind::Lt,
@@ -538,6 +564,8 @@ impl TokenKind {
             "minus" => TokenKind::Minus,
             "arrow" => TokenKind::Arrow,
             "minus_eq" => TokenKind::MinusEq,
+            "minus_percent" => TokenKind::MinusPercent,
+            "minus_percent_eq" => TokenKind::MinusPercentEq,
             "separated_minus" => TokenKind::SeparatedMinus,
             "dot" => TokenKind::Dot,
             "colon" => TokenKind::Colon,
@@ -546,9 +574,13 @@ impl TokenKind {
             "colon_minus" => TokenKind::ColonMinus,
             "star" => TokenKind::Star,
             "star_eq" => TokenKind::StarEq,
+            "star_percent" => TokenKind::StarPercent,
+            "star_percent_eq" => TokenKind::StarPercentEq,
             "separated_star" => TokenKind::SeparatedStar,
             "slash" => TokenKind::Slash,
             "slash_eq" => TokenKind::SlashEq,
+            "slash_percent" => TokenKind::SlashPercent,
+            "slash_percent_eq" => TokenKind::SlashPercentEq,
             "separated_slash" => TokenKind::SeparatedSlash,
             "percent" => TokenKind::Percent,
             "percent_eq" => TokenKind::PercentEq,
@@ -691,6 +723,8 @@ impl TokenKind {
     pub const ALL: &'static [Self] = &[
         TokenKind::Plus,
         TokenKind::PlusEq,
+        TokenKind::PlusPercent,
+        TokenKind::PlusPercentEq,
         TokenKind::PlusPlus,
         TokenKind::SeparatedPlus,
         TokenKind::Lt,
@@ -704,6 +738,8 @@ impl TokenKind {
         TokenKind::Minus,
         TokenKind::Arrow,
         TokenKind::MinusEq,
+        TokenKind::MinusPercent,
+        TokenKind::MinusPercentEq,
         TokenKind::SeparatedMinus,
         TokenKind::Dot,
         TokenKind::Colon,
@@ -712,9 +748,13 @@ impl TokenKind {
         TokenKind::ColonMinus,
         TokenKind::Star,
         TokenKind::StarEq,
+        TokenKind::StarPercent,
+        TokenKind::StarPercentEq,
         TokenKind::SeparatedStar,
         TokenKind::Slash,
         TokenKind::SlashEq,
+        TokenKind::SlashPercent,
+        TokenKind::SlashPercentEq,
         TokenKind::SeparatedSlash,
         TokenKind::Percent,
         TokenKind::PercentEq,

@@ -15,7 +15,7 @@ use symbol::DefId;
 /// Magic header for serialized per-file `OwnedFileHir` payloads inside `FileHirBacking::InMemory`.
 pub const OWNED_FILE_HIR_MAGIC: [u8; 4] = *b"FHIR";
 
-pub const OWNED_FILE_HIR_VERSION: u32 = 3;
+pub const OWNED_FILE_HIR_VERSION: u32 = 4;
 
 /// Dense expression index inside one [`OwnedFileHir`].
 #[repr(transparent)]
@@ -605,6 +605,10 @@ pub enum OwnedBinOp {
     And,
     Or,
     Implies,
+    WrappingAdd,
+    WrappingSub,
+    WrappingMul,
+    WrappingDiv,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1984,6 +1988,10 @@ fn lower_binop(op: hir::BinOp) -> OwnedBinOp {
         hir::BinOp::And => OwnedBinOp::And,
         hir::BinOp::Or => OwnedBinOp::Or,
         hir::BinOp::Implies => OwnedBinOp::Implies,
+        hir::BinOp::WrappingAdd => OwnedBinOp::WrappingAdd,
+        hir::BinOp::WrappingSub => OwnedBinOp::WrappingSub,
+        hir::BinOp::WrappingMul => OwnedBinOp::WrappingMul,
+        hir::BinOp::WrappingDiv => OwnedBinOp::WrappingDiv,
     }
 }
 
@@ -4011,6 +4019,10 @@ fn dec_binop(v: u8) -> Result<OwnedBinOp, String> {
         12 => Ok(OwnedBinOp::And),
         13 => Ok(OwnedBinOp::Or),
         14 => Ok(OwnedBinOp::Implies),
+        15 => Ok(OwnedBinOp::WrappingAdd),
+        16 => Ok(OwnedBinOp::WrappingSub),
+        17 => Ok(OwnedBinOp::WrappingMul),
+        18 => Ok(OwnedBinOp::WrappingDiv),
         _ => Err(format!("invalid binop {v}")),
     }
 }

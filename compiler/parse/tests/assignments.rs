@@ -31,6 +31,10 @@ fn assignments_keep_their_operator_and_two_operands() {
         ("*=", NodeKind::MulAssign),
         ("/=", NodeKind::DivAssign),
         ("%=", NodeKind::RemAssign),
+        ("+%=", NodeKind::WrappingAddAssign),
+        ("-%=", NodeKind::WrappingSubAssign),
+        ("*%=", NodeKind::WrappingMulAssign),
+        ("/%=", NodeKind::WrappingDivAssign),
     ] {
         for target in ["value", "pointer.*", "record.field", "value[1]"] {
             let (ast, root) = parse(&format!("{target} {operator} amount + 1;")).unwrap();

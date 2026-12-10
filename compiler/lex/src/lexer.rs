@@ -187,6 +187,15 @@ impl<'a> Lexer<'a> {
                         self.advance();
                         Ok(Token::new(TokenKind::PlusEq, start, self.cursor))
                     }
+                    Some('%') => {
+                        self.advance();
+                        if let Some('=') = self.current_char() {
+                            self.advance();
+                            Ok(Token::new(TokenKind::PlusPercentEq, start, self.cursor))
+                        } else {
+                            Ok(Token::new(TokenKind::PlusPercent, start, self.cursor))
+                        }
+                    }
                     Some('+') => {
                         self.advance();
                         Ok(Token::new(TokenKind::PlusPlus, start, self.cursor))
@@ -207,6 +216,15 @@ impl<'a> Lexer<'a> {
                     Some('=') => {
                         self.advance();
                         Ok(Token::new(TokenKind::MinusEq, start, self.cursor))
+                    }
+                    Some('%') => {
+                        self.advance();
+                        if let Some('=') = self.current_char() {
+                            self.advance();
+                            Ok(Token::new(TokenKind::MinusPercentEq, start, self.cursor))
+                        } else {
+                            Ok(Token::new(TokenKind::MinusPercent, start, self.cursor))
+                        }
                     }
                     Some('>') => {
                         self.advance();
@@ -229,25 +247,47 @@ impl<'a> Lexer<'a> {
 
             '*' => {
                 self.advance();
-                if let Some('=') = self.current_char() {
-                    self.advance();
-                    Ok(Token::new(TokenKind::StarEq, start, self.cursor))
-                } else if self.is_separated(start) {
-                    Ok(Token::new(TokenKind::SeparatedStar, start, self.cursor))
-                } else {
-                    Ok(Token::new(TokenKind::Star, start, self.cursor))
+                match self.current_char() {
+                    Some('=') => {
+                        self.advance();
+                        Ok(Token::new(TokenKind::StarEq, start, self.cursor))
+                    }
+                    Some('%') if self.peek_char() != Some('{') => {
+                        self.advance();
+                        if let Some('=') = self.current_char() {
+                            self.advance();
+                            Ok(Token::new(TokenKind::StarPercentEq, start, self.cursor))
+                        } else {
+                            Ok(Token::new(TokenKind::StarPercent, start, self.cursor))
+                        }
+                    }
+                    _ if self.is_separated(start) => {
+                        Ok(Token::new(TokenKind::SeparatedStar, start, self.cursor))
+                    }
+                    _ => Ok(Token::new(TokenKind::Star, start, self.cursor)),
                 }
             }
 
             '/' => {
                 self.advance();
-                if let Some('=') = self.current_char() {
-                    self.advance();
-                    Ok(Token::new(TokenKind::SlashEq, start, self.cursor))
-                } else if self.is_separated(start) {
-                    Ok(Token::new(TokenKind::SeparatedSlash, start, self.cursor))
-                } else {
-                    Ok(Token::new(TokenKind::Slash, start, self.cursor))
+                match self.current_char() {
+                    Some('=') => {
+                        self.advance();
+                        Ok(Token::new(TokenKind::SlashEq, start, self.cursor))
+                    }
+                    Some('%') => {
+                        self.advance();
+                        if let Some('=') = self.current_char() {
+                            self.advance();
+                            Ok(Token::new(TokenKind::SlashPercentEq, start, self.cursor))
+                        } else {
+                            Ok(Token::new(TokenKind::SlashPercent, start, self.cursor))
+                        }
+                    }
+                    _ if self.is_separated(start) => {
+                        Ok(Token::new(TokenKind::SeparatedSlash, start, self.cursor))
+                    }
+                    _ => Ok(Token::new(TokenKind::Slash, start, self.cursor)),
                 }
             }
 

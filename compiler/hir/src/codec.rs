@@ -756,6 +756,10 @@ impl HirWriter {
             BinOp::And => 12,
             BinOp::Or => 13,
             BinOp::Implies => 14,
+            BinOp::WrappingAdd => 15,
+            BinOp::WrappingSub => 16,
+            BinOp::WrappingMul => 17,
+            BinOp::WrappingDiv => 18,
         };
         self.enc.write_u8(tag);
     }
@@ -2800,6 +2804,10 @@ impl<'a, 'hir> HirReader<'a, 'hir> {
             12 => Ok(BinOp::And),
             13 => Ok(BinOp::Or),
             14 => Ok(BinOp::Implies),
+            15 => Ok(BinOp::WrappingAdd),
+            16 => Ok(BinOp::WrappingSub),
+            17 => Ok(BinOp::WrappingMul),
+            18 => Ok(BinOp::WrappingDiv),
             tag => Err(CodecError::InvalidTag("BinOp", u32::from(tag))),
         }
     }

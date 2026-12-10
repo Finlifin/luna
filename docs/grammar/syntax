@@ -109,6 +109,10 @@ infix -> expr + expr
     | expr * expr
     | expr / expr
     | expr % expr
+    | expr +% expr
+    | expr -% expr
+    | expr *% expr
+    | expr /% expr
     | expr == expr
     | expr != expr
     | expr < expr
@@ -416,6 +420,10 @@ statement -> expr_statement
     | mul_assignment
     | div_assignment
     | rem_assignment
+    | wrapping_add_assignment
+    | wrapping_sub_assignment
+    | wrapping_mul_assignment
+    | wrapping_div_assignment
     | let_decl
     | var_decl
     | const_decl
@@ -447,6 +455,10 @@ sub_assignment -> expr -= expr
 mul_assignment -> expr *= expr
 div_assignment -> expr /= expr
 rem_assignment -> expr %= expr
+wrapping_add_assignment -> expr +%= expr
+wrapping_sub_assignment -> expr -%= expr
+wrapping_mul_assignment -> expr *%= expr
+wrapping_div_assignment -> expr /%= expr
 const_decl -> const pattern (: expr)? = expr (else block)?
 assumes_statement -> assumes expr
 attributed_statement -> ^expr statement

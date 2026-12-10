@@ -891,7 +891,9 @@ impl Parser<'_> {
             | NodeKind::Pipe
             | NodeKind::PipePrepend
             | NodeKind::Add
-            | NodeKind::Sub => {
+            | NodeKind::Sub
+            | NodeKind::WrappingAdd
+            | NodeKind::WrappingSub => {
                 let children = self.ast.get_children(node);
                 children
                     .get(1)
@@ -1961,6 +1963,10 @@ impl Parser<'_> {
             NodeKind::Mul => ("*", InfixCat::Arithmetic),
             NodeKind::Div => ("/", InfixCat::Arithmetic),
             NodeKind::Mod => ("%", InfixCat::Arithmetic),
+            NodeKind::WrappingAdd => ("+%", InfixCat::Arithmetic),
+            NodeKind::WrappingSub => ("-%", InfixCat::Arithmetic),
+            NodeKind::WrappingMul => ("*%", InfixCat::Arithmetic),
+            NodeKind::WrappingDiv => ("/%", InfixCat::Arithmetic),
             NodeKind::AddAdd => ("++", InfixCat::Arithmetic),
             NodeKind::Pipe => ("|", InfixCat::Pipe),
             NodeKind::PipePrepend => ("|>", InfixCat::Pipe),

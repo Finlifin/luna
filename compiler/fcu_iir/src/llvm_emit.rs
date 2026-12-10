@@ -3225,14 +3225,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 if is_float_term(self.fcu, lt) {
                     return Ok(match op {
-                        IntegerOp::Add => self.sink.build_float_binop(FloatOp::Add, l, r, "fbin"),
-                        IntegerOp::Subtract => {
+                        IntegerOp::Add | IntegerOp::WrappingAdd => {
+                            self.sink.build_float_binop(FloatOp::Add, l, r, "fbin")
+                        }
+                        IntegerOp::Subtract | IntegerOp::WrappingSubtract => {
                             self.sink.build_float_binop(FloatOp::Subtract, l, r, "fbin")
                         }
-                        IntegerOp::Multiply => {
+                        IntegerOp::Multiply | IntegerOp::WrappingMultiply => {
                             self.sink.build_float_binop(FloatOp::Multiply, l, r, "fbin")
                         }
-                        IntegerOp::DivideTrunc => {
+                        IntegerOp::DivideTrunc | IntegerOp::WrappingDivideTrunc => {
                             self.sink.build_float_binop(FloatOp::Divide, l, r, "fbin")
                         }
                         IntegerOp::RemainderTrunc => {

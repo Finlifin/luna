@@ -202,6 +202,70 @@ pub fn eval_int_binary(
     {
         let lm = to_machine_int(pool, left, signed, width)?;
         let rm = to_machine_int(pool, right, signed, width)?;
+        if op.is_wrapping() {
+            budget.charge(1)?;
+            let mask: u128 = if width >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << width) - 1
+            };
+            let lb = lm.bits() & mask;
+            let rb = rm.bits() & mask;
+            if signed {
+                let min_s: i128 = if width >= 128 {
+                    i128::MIN
+                } else {
+                    -(1i128 << (width - 1))
+                };
+                let ls = lm.signed_value().unwrap_or(lb as i128);
+                let rs = rm.signed_value().unwrap_or(rb as i128);
+                let res_s: i128 = match op {
+                    IntegerOp::WrappingAdd
+                    | IntegerOp::WrappingSubtract
+                    | IntegerOp::WrappingMultiply => {
+                        let raw = match op {
+                            IntegerOp::WrappingAdd => lb.wrapping_add(rb),
+                            IntegerOp::WrappingSubtract => lb.wrapping_sub(rb),
+                            _ => lb.wrapping_mul(rb),
+                        } & mask;
+                        let sign_bit = 1u128 << (width - 1);
+                        if (raw & sign_bit) != 0 {
+                            (raw | (!mask)) as i128
+                        } else {
+                            raw as i128
+                        }
+                    }
+                    IntegerOp::WrappingDivideTrunc => {
+                        if rs == 0 {
+                            return Err(VmError::DivisionByZero);
+                        }
+                        if ls == min_s && rs == -1 {
+                            min_s
+                        } else {
+                            ls / rs
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                let int = Integer::from_i128(res_s);
+                return Ok(integer_to_term(pool, tid, &int));
+            } else {
+                let res_u: u128 = match op {
+                    IntegerOp::WrappingAdd => lb.wrapping_add(rb) & mask,
+                    IntegerOp::WrappingSubtract => lb.wrapping_sub(rb) & mask,
+                    IntegerOp::WrappingMultiply => lb.wrapping_mul(rb) & mask,
+                    IntegerOp::WrappingDivideTrunc => {
+                        if rb == 0 {
+                            return Err(VmError::DivisionByZero);
+                        }
+                        lb / rb
+                    }
+                    _ => unreachable!(),
+                };
+                let int = Integer::from_u128(res_u);
+                return Ok(integer_to_term(pool, tid, &int));
+            }
+        }
         let res = budget.with_runtime_budget(|b| match op {
             IntegerOp::Add => lm.add(rm, b),
             IntegerOp::Subtract => lm.subtract(rm, b),
@@ -211,6 +275,12 @@ pub fn eval_int_binary(
             _ => unreachable!(),
         })?;
         return Ok(machine_int_to_term(pool, tid, res));
+    }
+
+    if op.is_wrapping() {
+        return Err(VmError::InvalidOperation(
+            "wrapping arithmetic requires a fixed-width integer type".into(),
+        ));
     }
 
     let l = term_to_integer(pool, left)?;

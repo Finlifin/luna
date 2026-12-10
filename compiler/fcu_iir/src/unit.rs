@@ -1916,7 +1916,7 @@ impl IirUnit {
             IirOp::IntBinary => {
                 let (sub, idx) = unpack_sub(data);
                 let b = idx as usize;
-                let op = IntegerOp::from_raw_op(body_ir::RawOp(body_ir::RawOp::INT_ADD.0 + sub))?;
+                let op = IntegerOp::from_discriminant(sub)?;
                 IirInstView::IntBinary {
                     op,
                     left: IirId(*extra.get(b)?),

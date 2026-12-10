@@ -3350,14 +3350,65 @@ mod imp {
             let c_name = Self::to_cstring(name);
             let res = unsafe {
                 match op {
-                    IntegerOp::Add => (sym.build_add)(active.builder, l, r, c_name.as_ptr()),
-                    IntegerOp::Subtract => (sym.build_sub)(active.builder, l, r, c_name.as_ptr()),
-                    IntegerOp::Multiply => (sym.build_mul)(active.builder, l, r, c_name.as_ptr()),
+                    IntegerOp::Add | IntegerOp::WrappingAdd => {
+                        (sym.build_add)(active.builder, l, r, c_name.as_ptr())
+                    }
+                    IntegerOp::Subtract | IntegerOp::WrappingSubtract => {
+                        (sym.build_sub)(active.builder, l, r, c_name.as_ptr())
+                    }
+                    IntegerOp::Multiply | IntegerOp::WrappingMultiply => {
+                        (sym.build_mul)(active.builder, l, r, c_name.as_ptr())
+                    }
                     IntegerOp::DivideTrunc => {
                         if unsigned {
                             (sym.build_udiv)(active.builder, l, r, c_name.as_ptr())
                         } else {
                             (sym.build_sdiv)(active.builder, l, r, c_name.as_ptr())
+                        }
+                    }
+                    IntegerOp::WrappingDivideTrunc => {
+                        if unsigned {
+                            (sym.build_udiv)(active.builder, l, r, c_name.as_ptr())
+                        } else {
+                            // Branchless wrapping signed division: if `l == INT_MIN && r == -1`,
+                            // substitute divisor `1` so `sdiv(INT_MIN, 1) == INT_MIN` without UB/SIGFPE.
+                            let w = (sym.get_int_type_width)(l_ty);
+                            let one = (sym.const_int)(l_ty, 1, 0);
+                            let min_v = if w <= 64 {
+                                (sym.const_int)(l_ty, 1u64 << (w - 1), 0)
+                            } else {
+                                let sh = (sym.const_int)(l_ty, (w - 1) as c_ulonglong, 0);
+                                (sym.build_shl)(active.builder, one, sh, c"wdiv_min".as_ptr())
+                            };
+                            let neg1 = (sym.const_int)(l_ty, u64::MAX, 1);
+                            let is_min = (sym.build_icmp)(
+                                active.builder,
+                                LLVM_INT_EQ,
+                                l,
+                                min_v,
+                                c"wdiv_ismin".as_ptr(),
+                            );
+                            let is_neg1 = (sym.build_icmp)(
+                                active.builder,
+                                LLVM_INT_EQ,
+                                r,
+                                neg1,
+                                c"wdiv_isn1".as_ptr(),
+                            );
+                            let is_ovf = (sym.build_and)(
+                                active.builder,
+                                is_min,
+                                is_neg1,
+                                c"wdiv_ovf".as_ptr(),
+                            );
+                            let safe_r = (sym.build_select)(
+                                active.builder,
+                                is_ovf,
+                                one,
+                                r,
+                                c"wdiv_sr".as_ptr(),
+                            );
+                            (sym.build_sdiv)(active.builder, l, safe_r, c_name.as_ptr())
                         }
                     }
                     IntegerOp::RemainderTrunc => {

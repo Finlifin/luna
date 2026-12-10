@@ -866,12 +866,16 @@ impl<'a> Formatter<'a> {
                 | TokenKind::Matches
                 | TokenKind::Plus
                 | TokenKind::SeparatedPlus
+                | TokenKind::PlusPercent
                 | TokenKind::Minus
                 | TokenKind::SeparatedMinus
+                | TokenKind::MinusPercent
                 | TokenKind::Star
                 | TokenKind::SeparatedStar
+                | TokenKind::StarPercent
                 | TokenKind::Slash
                 | TokenKind::SeparatedSlash
+                | TokenKind::SlashPercent
                 | TokenKind::Percent
                 | TokenKind::SeparatedPercent
                 | TokenKind::PlusPlus
@@ -1153,6 +1157,10 @@ fn declaration_requires_semicolon_without_brace(kind: Option<NodeKind>) -> bool 
                 | NodeKind::MulAssign
                 | NodeKind::DivAssign
                 | NodeKind::RemAssign
+                | NodeKind::WrappingAddAssign
+                | NodeKind::WrappingSubAssign
+                | NodeKind::WrappingMulAssign
+                | NodeKind::WrappingDivAssign
                 | NodeKind::Asserts
                 | NodeKind::Assumes
                 | NodeKind::Axiom
@@ -1197,6 +1205,10 @@ fn ends_in_open_expr(base_kind: Option<NodeKind>, ast: &ast::Ast, mut node: Node
             | NodeKind::MulAssign
             | NodeKind::DivAssign
             | NodeKind::RemAssign
+            | NodeKind::WrappingAddAssign
+            | NodeKind::WrappingSubAssign
+            | NodeKind::WrappingMulAssign
+            | NodeKind::WrappingDivAssign
             | NodeKind::ReturnStatement
             | NodeKind::ResumeStatement
             | NodeKind::BreakStatement

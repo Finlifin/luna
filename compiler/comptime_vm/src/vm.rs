@@ -1244,7 +1244,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             0x12..=0x19 => self.eval_tier0_opt_err_eff(body, expr),
             0x1A..=0x2C => self.eval_tier0_control(body, expr),
             0x2D..=0x3E | 0x9B | 0x9C => self.eval_tier0_aggregates(body, expr),
-            0x3F..=0x63 | 0x75 => self.eval_tier0_ops(body, expr),
+            0x3F..=0x63 | 0x75 | 0x9F..=0xA2 => self.eval_tier0_ops(body, expr),
             0x6B..=0x74 => self.eval_tier0_types(body, expr),
             0x76..=0x8F => self.eval_tier0_reflect_synth(body, expr),
             0x90..=0x9A => self.eval_tier0_spec_cmtt(body, expr),
@@ -2015,7 +2015,12 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     flow => return Ok(flow),
                 };
                 let target = self.host.target_data();
-                let dom = IntDomain::from_type_term(self.host.pool(), ty);
+                let mut dom = IntDomain::from_type_term(self.host.pool(), ty);
+                if dom == IntDomain::BigInt && op.is_wrapping() {
+                    if let Some(d) = self.resolve_active_int_domain() {
+                        dom = d;
+                    }
+                }
                 let res = eval_int_binary_val(
                     &mut self.arena,
                     self.host.pool(),
@@ -3636,6 +3641,21 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 "unknown comptime intrinsic op_id {op_id}"
             ))),
         }
+    }
+
+    /// Recover a concrete machine integer `IntDomain` from active polymorphic type arguments
+    /// when a wrapping arithmetic instruction inside a generic `comptime fn` has an unresolved
+    /// `Rigid`/`Bound` expression type.
+    pub(crate) fn resolve_active_int_domain(&self) -> Option<IntDomain> {
+        for frame_tys in self.call_type_args.iter().rev() {
+            for &t in frame_tys {
+                let d = IntDomain::from_type_term(self.pool(), t);
+                if d != IntDomain::BigInt {
+                    return Some(d);
+                }
+            }
+        }
+        None
     }
 
     /// Evaluate a `target.Scalar.*` (or other `TARGET_INTRINSIC_FAMILY_ID`) intrinsic at comptime.

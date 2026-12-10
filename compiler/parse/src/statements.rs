@@ -1329,6 +1329,10 @@ impl Parser<'_> {
                 TokenKind::StarEq => Some(NodeKind::MulAssign),
                 TokenKind::SlashEq => Some(NodeKind::DivAssign),
                 TokenKind::PercentEq => Some(NodeKind::RemAssign),
+                TokenKind::PlusPercentEq => Some(NodeKind::WrappingAddAssign),
+                TokenKind::MinusPercentEq => Some(NodeKind::WrappingSubAssign),
+                TokenKind::StarPercentEq => Some(NodeKind::WrappingMulAssign),
+                TokenKind::SlashPercentEq => Some(NodeKind::WrappingDivAssign),
                 _ => None,
             };
             if let Some(kind) = assignment {
