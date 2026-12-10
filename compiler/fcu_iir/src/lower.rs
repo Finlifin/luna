@@ -5099,9 +5099,10 @@ fn is_rvalue_temp_body_expr(body: BodyIrRef<'_>, expr: ExprId) -> bool {
         | ExprView::PtrField { .. }
         | ExprView::PtrAnonField { .. }
         | ExprView::AddressOf(_) => false,
-        ExprView::AnonField { value, .. } | ExprView::NamedField { value, .. } => {
-            is_rvalue_temp_body_expr(body, value)
-        }
+        ExprView::Field { value, .. }
+        | ExprView::AnonField { value, .. }
+        | ExprView::NamedField { value, .. }
+        | ExprView::AssertReachability { value, .. } => is_rvalue_temp_body_expr(body, value),
         _ => true,
     }
 }

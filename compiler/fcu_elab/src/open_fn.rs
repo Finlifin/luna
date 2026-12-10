@@ -455,6 +455,15 @@ pub fn elaborate_open_instance(
                 dep_param_rigids.push(keep_bound);
             }
         }
+        if has_dep_rigid {
+            if let Some(exp_ret) = elab.expected_return_ty {
+                let ret_subst =
+                    subst_term(elab.pool(), elab.tid(), exp_ret.core, 0, &dep_param_rigids);
+                let ret_norm =
+                    crate::sigs::normalize_deferred_error_result(exec, elab.pt, ret_subst);
+                elab.expected_return_ty = Some(TypeRef::new(ret_norm, exp_ret.env));
+            }
+        }
     }
 
     // Allocate canonical runtime env parameters `[param_count..param_count + hole_domains.len())`

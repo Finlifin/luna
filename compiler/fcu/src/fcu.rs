@@ -174,15 +174,19 @@ impl Fcu {
 
         let mut all_stats = vec![ThreadStats::default(); num_threads];
         std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(num_threads - 1);
-            for tid_raw in 1..num_threads {
+            let mut handles = Vec::with_capacity(num_threads);
+            for tid_raw in 0..num_threads {
                 let tid = ThreadId(tid_raw as u16);
                 let term_ref = &term;
-                handles.push(s.spawn(move || self.run_worker_loop(tid, exec, term_ref)));
+                let h = std::thread::Builder::new()
+                    .name(format!("fcu-worker-{tid_raw}"))
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(s, move || self.run_worker_loop(tid, exec, term_ref))
+                    .expect("spawn FCU worker thread");
+                handles.push(h);
             }
-            all_stats[0] = self.run_worker_loop(ThreadId::MAIN, exec, &term);
             for (i, h) in handles.into_iter().enumerate() {
-                all_stats[i + 1] = h.join().expect("FCU worker thread panicked");
+                all_stats[i] = h.join().expect("FCU worker thread panicked");
             }
         });
         all_stats

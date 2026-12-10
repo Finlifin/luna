@@ -1477,6 +1477,52 @@ fn elaborate_expr_guarded(
             if *op == OwnedUnOp::Not
                 && v_ty.core != TermId::BOOL
                 && !is_bitvec
+                && matches!(elab.pool().view(v_ty.core), TermData::Nominal { .. })
+            {
+                let inv_sym = elab.intern_sym("invert");
+                let v_inf = elab.inf.frozen(v_ty);
+                if let Some(inv_decl) = find_trait_method_for_receiver(exec, elab, v_inf, inv_sym) {
+                    let mut clause_args: SmallVec<[TermId; 4]> = SmallVec::new();
+                    let m_parent = elab
+                        .pt
+                        .fcu
+                        .decls
+                        .meta(inv_decl)
+                        .and_then(|m| m.parent.get());
+                    if let Some(impl_hdr) = m_parent
+                        .and_then(|mp| elab.pt.ensure_impl_header(mp, exec).ok())
+                        .copied()
+                    {
+                        let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
+                        if crate::sigs::match_impl_subject_pattern_sigs(
+                            elab.pool(),
+                            impl_hdr.subject,
+                            v_ty.core,
+                            &mut matched,
+                        ) {
+                            clause_args.extend_from_slice(&matched);
+                        }
+                    }
+                    return finish_decl_call_full(
+                        exec,
+                        elab,
+                        file,
+                        inv_decl,
+                        vec![(v_e, v_ty)],
+                        &clause_args,
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        expected,
+                        Some(v_ty.core),
+                        span,
+                    );
+                }
+            }
+            if *op == OwnedUnOp::Not
+                && v_ty.core != TermId::BOOL
+                && !is_bitvec
                 && v_ty.core != TermId::ANY_TYPE
                 && v_ty.core != TermId::NEVER
                 && !matches!(
@@ -3430,8 +3476,8 @@ fn is_comptime_only_term_rec(
     }
     match fcu.pool.view(term) {
         TermData::Primitive(p) => p.is_comptime_only(),
-        TermData::DomainMarker(_)
-        | TermData::CodeExpr { .. }
+        TermData::DomainMarker(d) => d != semantic_pool::DomainMarker::Any,
+        TermData::CodeExpr { .. }
         | TermData::CodePattern { .. }
         | TermData::ComptimeFunction(_)
         | TermData::NormalFormFunction { .. } => true,
@@ -3525,8 +3571,8 @@ fn is_comptime_only_term_ensured_rec(
     }
     match pt.fcu.pool.view(term) {
         TermData::Primitive(p) => p.is_comptime_only(),
-        TermData::DomainMarker(_)
-        | TermData::CodeExpr { .. }
+        TermData::DomainMarker(d) => d != semantic_pool::DomainMarker::Any,
+        TermData::CodeExpr { .. }
         | TermData::CodePattern { .. }
         | TermData::ComptimeFunction(_)
         | TermData::NormalFormFunction { .. } => true,
@@ -5978,7 +6024,10 @@ fn validate_error_handle_arms(
     arms: &[OwnedPatternArm],
     span: SourceSpan,
 ) -> ElabResult<()> {
-    if elab.undo.in_speculative_probe() || scrut_errors.is_empty() {
+    if elab.undo.in_speculative_probe()
+        || elab.in_symbolic_inline_fallback
+        || scrut_errors.is_empty()
+    {
         return Ok(());
     }
     let is_sym_err = |pool: &semantic_pool::SemanticPool, e: TermId| -> bool {
@@ -7825,13 +7874,13 @@ fn elaborate_call_expr(
                     .copied()
                 {
                     let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
-                    if crate::sigs::match_impl_subject_pattern_sigs(
+                    let matched_impl = crate::sigs::match_impl_subject_pattern_sigs(
                         elab.pool(),
                         impl_hdr.subject,
                         target_ty,
                         &mut matched,
-                    ) && !matched.is_empty()
-                    {
+                    );
+                    if matched_impl && !matched.is_empty() {
                         if matches!(
                             elab.pool().view(target_ty),
                             TermData::Nominal { .. } | TermData::NormalForm { .. }
@@ -7846,10 +7895,12 @@ fn elaborate_call_expr(
                             combined_clauses.extend_from_slice(&matched);
                             fallback_clauses.extend_from_slice(&matched);
                         }
-                    } else if matches!(
-                        elab.pool().view(target_ty),
-                        TermData::Nominal { .. } | TermData::NormalForm { .. }
-                    ) {
+                    } else if !matched_impl
+                        && matches!(
+                            elab.pool().view(target_ty),
+                            TermData::Nominal { .. } | TermData::NormalForm { .. }
+                        )
+                    {
                         let nom_args =
                             crate::sigs::extract_subject_clause_args(elab.pool(), target_ty);
                         let take_n = positional_recv_count.min(nom_args.len());
@@ -7989,6 +8040,9 @@ fn elaborate_call_expr(
                         let is_self_dyn = matches!(
                             elab.pool().view(subj_for_check),
                             TermData::TraitObject { interface, .. } if interface == trait_decl
+                        ) || matches!(
+                            elab.pool().view(subj_for_check),
+                            TermData::Rigid { decl, .. } if decl == trait_decl
                         );
                         if !elab.undo.in_speculative_probe()
                             && !is_self_dyn
@@ -16930,64 +16984,143 @@ pub(crate) fn unify_expected(
             }
         }
     }
-    // Normalize unreduced `TupleAppend` terms (e.g. `TupleAppend<void, i32>` or
-    // `TupleAppend<Tuple<>, String>` -> `(String)`) before unifying.
-    let flatten_tuple_append = |pool: &semantic_pool::SemanticPool,
-                                tid: fcu::ThreadId,
-                                orig: TermId|
-     -> TermId {
-        if !matches!(pool.view(orig), TermData::TupleAppend { .. }) {
+    // Normalize unreduced `TupleAppend` terms (including inside `Nominal`, `ErrorResult`,
+    // `Optional`, `Pointer`, `Tuple`, e.g. `FastAcc<TupleAppend<Tuple<>, String>>` -> `FastAcc<(String)>`).
+    fn flatten_tuple_append_rec(
+        fcu: &fcu::Fcu,
+        tid: fcu::ThreadId,
+        orig: TermId,
+        depth: u32,
+    ) -> TermId {
+        if depth > 16 {
             return orig;
         }
-        let mut t = orig;
-        let mut rev_elems: SmallVec<[TermId; 8]> = SmallVec::new();
-        for _ in 0..32 {
-            match pool.view(t) {
-                TermData::TupleAppend { tuple, element } => {
-                    rev_elems.push(element);
-                    t = tuple;
-                }
-                TermData::Tuple(es) => {
-                    let mut out: SmallVec<[TermId; 8]> = es.into_iter().collect();
-                    out.extend(rev_elems.into_iter().rev());
-                    return pool.intern_term(tid, &TermKey::Tuple(&out));
-                }
-                TermData::Primitive(Primitive::Void | Primitive::Unit) => {
-                    let out: SmallVec<[TermId; 8]> = rev_elems.into_iter().rev().collect();
-                    return pool.intern_term(tid, &TermKey::Tuple(&out));
-                }
-                TermData::NormalForm { head, args, .. }
-                    if elab
-                        .pt
-                        .fcu
-                        .decls
-                        .meta(head)
-                        .is_some_and(|m| pool.sym_str(m.name) == "Tuple") =>
-                {
-                    let raw_args: SmallVec<[TermId; 8]> = args.into_iter().collect();
-                    let mut out: SmallVec<[TermId; 8]> = if raw_args.len() == 1 {
-                        match pool.view(raw_args[0]) {
-                            TermData::ValListConcat { parts, .. } => parts.into_iter().collect(),
-                            TermData::ValTuple(xs) => xs.into_iter().collect(),
-                            _ => raw_args,
+        let pool = &fcu.pool;
+        match pool.view(orig) {
+            TermData::TupleAppend { .. } => {
+                let mut t = orig;
+                let mut rev_elems: SmallVec<[TermId; 8]> = SmallVec::new();
+                for _ in 0..32 {
+                    match pool.view(t) {
+                        TermData::TupleAppend { tuple, element } => {
+                            rev_elems.push(flatten_tuple_append_rec(fcu, tid, element, depth + 1));
+                            t = tuple;
                         }
-                    } else {
-                        raw_args
-                    };
-                    out.extend(rev_elems.into_iter().rev());
-                    return pool.intern_term(tid, &TermKey::Tuple(&out));
+                        TermData::Tuple(es) => {
+                            let mut out: SmallVec<[TermId; 8]> = es
+                                .into_iter()
+                                .map(|e| flatten_tuple_append_rec(fcu, tid, e, depth + 1))
+                                .collect();
+                            out.extend(rev_elems.into_iter().rev());
+                            return pool.intern_term(tid, &TermKey::Tuple(&out));
+                        }
+                        TermData::Primitive(Primitive::Void | Primitive::Unit) => {
+                            let out: SmallVec<[TermId; 8]> = rev_elems.into_iter().rev().collect();
+                            return pool.intern_term(tid, &TermKey::Tuple(&out));
+                        }
+                        TermData::NormalForm { head, args, .. }
+                            if fcu
+                                .decls
+                                .meta(head)
+                                .is_some_and(|m| pool.sym_str(m.name) == "Tuple") =>
+                        {
+                            let raw_args: SmallVec<[TermId; 8]> = args.into_iter().collect();
+                            let mut out: SmallVec<[TermId; 8]> = if raw_args.len() == 1 {
+                                match pool.view(raw_args[0]) {
+                                    TermData::ValUnit => SmallVec::new(),
+                                    TermData::ValListConcat { parts, .. } => {
+                                        parts.into_iter().collect()
+                                    }
+                                    TermData::ValTuple(xs) => xs.into_iter().collect(),
+                                    _ => raw_args,
+                                }
+                            } else {
+                                raw_args
+                            };
+                            out.extend(rev_elems.into_iter().rev());
+                            return pool.intern_term(tid, &TermKey::Tuple(&out));
+                        }
+                        _ => return orig,
+                    }
                 }
-                _ => return orig,
+                orig
             }
+            TermData::Nominal { decl, args } => {
+                let raw: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                let mut changed = false;
+                let mut mapped: SmallVec<[TermId; 4]> = SmallVec::with_capacity(raw.len());
+                for a in raw {
+                    let na = flatten_tuple_append_rec(fcu, tid, a, depth + 1);
+                    changed |= na != a;
+                    mapped.push(na);
+                }
+                if changed {
+                    pool.intern_term(
+                        tid,
+                        &TermKey::Nominal {
+                            decl,
+                            args: &mapped,
+                        },
+                    )
+                } else {
+                    orig
+                }
+            }
+            TermData::ErrorResult { errors, result } => {
+                let nres = flatten_tuple_append_rec(fcu, tid, result, depth + 1);
+                if nres != result {
+                    let errs: SmallVec<[TermId; 4]> = errors.into_iter().collect();
+                    pool.intern_term(
+                        tid,
+                        &TermKey::ErrorResult {
+                            errors: &errs,
+                            result: nres,
+                        },
+                    )
+                } else {
+                    orig
+                }
+            }
+            TermData::Optional(inner) => {
+                let ni = flatten_tuple_append_rec(fcu, tid, inner, depth + 1);
+                if ni != inner {
+                    pool.intern_term(tid, &TermKey::Optional(ni))
+                } else {
+                    orig
+                }
+            }
+            TermData::Pointer(inner) => {
+                let ni = flatten_tuple_append_rec(fcu, tid, inner, depth + 1);
+                if ni != inner {
+                    pool.intern_term(tid, &TermKey::Pointer(ni))
+                } else {
+                    orig
+                }
+            }
+            TermData::Tuple(elems) => {
+                let raw: SmallVec<[TermId; 8]> = elems.into_iter().collect();
+                let mut changed = false;
+                let mut mapped: SmallVec<[TermId; 8]> = SmallVec::with_capacity(raw.len());
+                for e in raw {
+                    let ne = flatten_tuple_append_rec(fcu, tid, e, depth + 1);
+                    changed |= ne != e;
+                    mapped.push(ne);
+                }
+                if changed {
+                    pool.intern_term(tid, &TermKey::Tuple(&mapped))
+                } else {
+                    orig
+                }
+            }
+            _ => orig,
         }
-        orig
-    };
+    }
     let found_unwrapped = TypeRef::new(
-        flatten_tuple_append(elab.pool(), elab.tid(), found_unwrapped.core),
+        flatten_tuple_append_rec(elab.pt.fcu, elab.tid(), found_unwrapped.core, 0),
         found_unwrapped.env,
     );
     let expected_unwrapped = TypeRef::new(
-        flatten_tuple_append(elab.pool(), elab.tid(), expected_unwrapped.core),
+        flatten_tuple_append_rec(elab.pt.fcu, elab.tid(), expected_unwrapped.core, 0),
         expected_unwrapped.env,
     );
     if found_unwrapped == expected_unwrapped {
@@ -17132,7 +17265,7 @@ pub(crate) fn unify_expected(
                     break;
                 };
                 let inner_exp = TypeRef::new(
-                    flatten_tuple_append(elab.pool(), elab.tid(), raw_inner_exp.core),
+                    flatten_tuple_append_rec(elab.pt.fcu, elab.tid(), raw_inner_exp.core, 0),
                     raw_inner_exp.env,
                 );
                 if inner_exp == found_unwrapped

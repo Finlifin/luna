@@ -126,13 +126,24 @@ pub fn elaborate_and_check_fcu_with_executor(
             return Vec::new();
         }
         if effective_jobs == 1 {
-            let mut pt = fcu.per_thread(ThreadId::MAIN);
             let mut sorted = wave;
             sorted.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.unit.cmp(&b.unit)));
-            for wu in sorted {
-                let _ = pt.drive_unit(wu.unit, exec);
-            }
-            vec![pt.stats]
+            let stats = std::thread::scope(|s| {
+                std::thread::Builder::new()
+                    .name("fcu-elab-0".to_string())
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(s, move || {
+                        let mut pt = fcu.per_thread(ThreadId::MAIN);
+                        for wu in sorted {
+                            let _ = pt.drive_unit(wu.unit, exec);
+                        }
+                        pt.stats
+                    })
+                    .expect("spawn FCU elab worker thread")
+                    .join()
+                    .expect("FCU worker thread panicked")
+            });
+            vec![stats]
         } else {
             // Bounded N-worker pool using the exact single-flight `drive_unit` path.
             // In `body_wave` (`allow_steal = false`), disable nested cooperative root-stealing
@@ -142,30 +153,27 @@ pub fn elaborate_and_check_fcu_with_executor(
             fcu.scheduler.enqueue_lpt(wave);
             let mut stats = vec![ThreadStats::default(); effective_jobs];
             std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(effective_jobs - 1);
-                for raw_tid in 1..effective_jobs {
+                let mut handles = Vec::with_capacity(effective_jobs);
+                for raw_tid in 0..effective_jobs {
                     let tid = ThreadId(raw_tid as u16);
-                    handles.push(s.spawn(move || {
-                        let mut pt = fcu.per_thread(tid);
-                        if !allow_steal {
-                            pt.steal_depth = u16::MAX;
-                        }
-                        while let Some(u) = fcu.scheduler.next_work(tid) {
-                            let _ = pt.drive_unit(u, exec);
-                        }
-                        pt.stats
-                    }));
+                    let h = std::thread::Builder::new()
+                        .name(format!("fcu-elab-{raw_tid}"))
+                        .stack_size(16 * 1024 * 1024)
+                        .spawn_scoped(s, move || {
+                            let mut pt = fcu.per_thread(tid);
+                            if !allow_steal {
+                                pt.steal_depth = u16::MAX;
+                            }
+                            while let Some(u) = fcu.scheduler.next_work(tid) {
+                                let _ = pt.drive_unit(u, exec);
+                            }
+                            pt.stats
+                        })
+                        .expect("spawn FCU elab worker thread");
+                    handles.push(h);
                 }
-                let mut main_pt = fcu.per_thread(ThreadId::MAIN);
-                if !allow_steal {
-                    main_pt.steal_depth = u16::MAX;
-                }
-                while let Some(u) = fcu.scheduler.next_work(ThreadId::MAIN) {
-                    let _ = main_pt.drive_unit(u, exec);
-                }
-                stats[0] = main_pt.stats;
                 for (i, h) in handles.into_iter().enumerate() {
-                    stats[i + 1] = h.join().expect("FCU worker thread panicked");
+                    stats[i] = h.join().expect("FCU worker thread panicked");
                 }
             });
             stats

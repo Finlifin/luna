@@ -5124,63 +5124,70 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 let res = args.len() >= 2 && args[0] == args[1];
                 Ok(self.pool().intern_term(tid, &TermKey::ValBool(res)))
             }
-            "type_predicate_is_struct" => {
-                let res = args.first().copied().is_some_and(|t| {
-                    if let TermData::Nominal { decl, .. } = self.pool().view(t) {
-                        self.host.ensure_nominal_header(decl).is_ok_and(|hdr| {
-                            matches!(
-                                hdr.kind,
-                                fcu::DeclKind::Struct | fcu::DeclKind::SyntheticStruct
-                            )
-                        })
-                    } else {
-                        false
+            "type_predicate_is_struct"
+            | "type_predicate_is_enum"
+            | "type_predicate_is_optional"
+            | "type_predicate_is_error"
+            | "type_predicate_is_pointer"
+            | "type_predicate_is_tuple" => {
+                let Some(t) = args.first().copied() else {
+                    return Ok(self.pool().intern_term(tid, &TermKey::ValBool(false)));
+                };
+                if matches!(
+                    self.pool().view(t),
+                    TermData::Rigid { .. }
+                        | TermData::Bound { .. }
+                        | TermData::Hole { .. }
+                        | TermData::DomainMarker(_)
+                        | TermData::ComptimeCall { .. }
+                        | TermData::AssociatedType { .. }
+                        | TermData::FieldType { .. }
+                ) {
+                    return Err(VmError::InvalidOperation(format!(
+                        "{bname} cannot evaluate symbolic type argument"
+                    )));
+                }
+                let res = match bname {
+                    "type_predicate_is_struct" => {
+                        if let TermData::Nominal { decl, .. } = self.pool().view(t) {
+                            self.host.ensure_nominal_header(decl).is_ok_and(|hdr| {
+                                matches!(
+                                    hdr.kind,
+                                    fcu::DeclKind::Struct | fcu::DeclKind::SyntheticStruct
+                                )
+                            })
+                        } else {
+                            false
+                        }
                     }
-                });
-                Ok(self.pool().intern_term(tid, &TermKey::ValBool(res)))
-            }
-            "type_predicate_is_enum" => {
-                let res = args.first().copied().is_some_and(|t| {
-                    if let TermData::Nominal { decl, .. } = self.pool().view(t) {
-                        self.host.ensure_nominal_header(decl).is_ok_and(|hdr| {
-                            matches!(hdr.kind, fcu::DeclKind::Enum | fcu::DeclKind::SyntheticEnum)
-                        })
-                    } else {
-                        false
+                    "type_predicate_is_enum" => {
+                        if let TermData::Nominal { decl, .. } = self.pool().view(t) {
+                            self.host.ensure_nominal_header(decl).is_ok_and(|hdr| {
+                                matches!(
+                                    hdr.kind,
+                                    fcu::DeclKind::Enum | fcu::DeclKind::SyntheticEnum
+                                )
+                            })
+                        } else {
+                            false
+                        }
                     }
-                });
-                Ok(self.pool().intern_term(tid, &TermKey::ValBool(res)))
-            }
-            "type_predicate_is_optional" => {
-                let res = args
-                    .first()
-                    .copied()
-                    .is_some_and(|t| matches!(self.pool().view(t), TermData::Optional(_)));
-                Ok(self.pool().intern_term(tid, &TermKey::ValBool(res)))
-            }
-            "type_predicate_is_error" => {
-                let res = args.first().copied().is_some_and(|t| {
-                    matches!(
+                    "type_predicate_is_optional" => {
+                        matches!(self.pool().view(t), TermData::Optional(_))
+                    }
+                    "type_predicate_is_error" => matches!(
                         self.pool().view(t),
                         TermData::ErrorResult { .. } | TermData::DeferredErrorResult { .. }
-                    )
-                });
-                Ok(self.pool().intern_term(tid, &TermKey::ValBool(res)))
-            }
-            "type_predicate_is_pointer" => {
-                let res = args
-                    .first()
-                    .copied()
-                    .is_some_and(|t| matches!(self.pool().view(t), TermData::Pointer(_)));
-                Ok(self.pool().intern_term(tid, &TermKey::ValBool(res)))
-            }
-            "type_predicate_is_tuple" => {
-                let res = args.first().copied().is_some_and(|t| {
-                    matches!(
+                    ),
+                    "type_predicate_is_pointer" => {
+                        matches!(self.pool().view(t), TermData::Pointer(_))
+                    }
+                    "type_predicate_is_tuple" => matches!(
                         self.pool().view(t),
                         TermData::Tuple(_) | TermData::NormalForm { .. }
-                    )
-                });
+                    ),
+                    _ => false,
+                };
                 Ok(self.pool().intern_term(tid, &TermKey::ValBool(res)))
             }
             "type_predicate_has_field" => {
