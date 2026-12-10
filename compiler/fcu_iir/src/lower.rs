@@ -2482,9 +2482,12 @@ impl<'a> UnitLowerer<'a> {
                 else_branch,
             } => {
                 let c = self.lower_expr(condition)?;
-                // Constant-fold statically decided branches (e.g. `T == ArenaAllocator<>` in
-                // generic functions forwarding `comptime T: Type`, or `comptime flag: bool`).
-                if self.unit.ops[c.index()].0 == IirOp::LitBool as u8 {
+                // Constant-fold branches whose condition was resolved from a comptime expression
+                // (e.g. `T == ArenaAllocator<>` in generic functions forwarding `comptime T: Type`,
+                // or `comptime flag: bool`), while keeping literal runtime `if true / if false`
+                // lowering both branches for IIR verification.
+                let was_lit_bool = matches!(self.body.expr_view(condition), ExprView::LitBool(_));
+                if !was_lit_bool && self.unit.ops[c.index()].0 == IirOp::LitBool as u8 {
                     let cond_val = self.unit.data[c.index()] != 0;
                     return if cond_val {
                         self.lower_expr(then_branch)
