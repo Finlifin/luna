@@ -62,7 +62,6 @@ dependencies = [
  "diagnostic",
  "hir",
  "lex",
- "middle",
  "resolve",
  "rustc_span",
  "stacker",
@@ -466,33 +465,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "interface"
-version = "0.1.0"
-dependencies = [
- "diagnostic",
- "hir",
- "intrinsic",
- "middle",
- "query",
- "rustc_span",
- "vfs",
-]
-
-[[package]]
 name = "internment"
 version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "636d4b0f6a39fd684effe2a73f5310df16a3fa7954c26d36833e98f44d1977a2"
 dependencies = [
  "hashbrown 0.15.5",
-]
-
-[[package]]
-name = "intrinsic"
-version = "0.1.0"
-dependencies = [
- "rustc_data_structures",
- "semantic_pool",
 ]
 
 [[package]]
@@ -578,15 +556,11 @@ dependencies = [
  "flurry_hash",
  "fmt",
  "hir",
- "interface",
- "intrinsic",
  "lex",
  "macro_expander",
  "memmap2",
- "middle",
  "parse",
  "pkg_manifest",
- "query",
  "resolve",
  "rustc_span",
  "semantic_pool",
@@ -622,19 +596,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "723e3ebdcdc5c023db1df315364573789f8857c11b631a2fdfad7c00f5c046b4"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "middle"
-version = "0.1.0"
-dependencies = [
- "ast",
- "diagnostic",
- "hir",
- "query",
- "resolve",
- "rustc_span",
- "vfs",
 ]
 
 [[package]]
@@ -723,13 +684,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "200b9ff220857e53e184257720a14553b2f4aa02577d2ed9842d45d4b9654810"
 dependencies = [
  "cc",
-]
-
-[[package]]
-name = "query"
-version = "0.1.0"
-dependencies = [
- "flurry_hash",
 ]
 
 [[package]]

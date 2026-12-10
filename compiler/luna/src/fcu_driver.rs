@@ -42,7 +42,6 @@ use fcu_iir::{
     mangle_drop_glue_symbol, plan_cgus, resolve_runtime_env_shape,
 };
 use flurry_hash::Sha256;
-use interface::{CompilerConfig, CompilerInstance, Session};
 use semantic_pool::{TermData, TermKey};
 
 use crate::host::fcu_codegen::{
@@ -265,30 +264,26 @@ pub fn format_test_report(report: &FcuTestReport, list_only: bool) -> String {
 pub fn dump_ast_or_hir(input: &Path, emit_ast: bool) -> Result<String, String> {
     let src =
         fs::read_to_string(input).map_err(|e| format!("cannot read '{}': {e}", input.display()))?;
-    let cwd =
-        std::env::current_dir().map_err(|e| format!("cannot determine current directory: {e}"))?;
-    let session = Session::new(CompilerConfig::new("fcu-dump", cwd));
-    let _ = session
-        .source_map
-        .new_source_file(rustc_span::FileName::Custom("dummy".into()), " ".into());
-    let sf = session.source_map.new_source_file(
+    let source_map =
+        rustc_span::source_map::SourceMap::new(rustc_span::source_map::FilePathMapping::empty());
+    let _ = source_map.new_source_file(rustc_span::FileName::Custom("dummy".into()), " ".into());
+    let sf = source_map.new_source_file(
         rustc_span::FileName::Real(rustc_span::RealFileName::LocalPath(input.to_path_buf())),
         src,
     );
     let mut budget = macro_expander::MacroBudget::default();
-    let (expanded, lex_errors) =
-        macro_expander::expand_source_file(&session.source_map, &sf, &mut budget)
-            .map_err(|e| format!("macro expansion failed for '{}': {e:?}", input.display()))?;
+    let (expanded, lex_errors) = macro_expander::expand_source_file(&source_map, &sf, &mut budget)
+        .map_err(|e| format!("macro expansion failed for '{}': {e:?}", input.display()))?;
     if !lex_errors.is_empty() {
         return Err(format!("lex errors in '{}'", input.display()));
     }
     let mut parser = parse::parser::Parser::new(
-        &session.source_map,
+        &source_map,
         expanded.tokens,
         expanded.symbols,
         expanded.start_pos,
     );
-    let diag = diagnostic::DiagnosticContext::new(&session.source_map);
+    let diag = diagnostic::DiagnosticContext::new(&source_map);
     if !parser.parse(&diag) || diag.has_errors() {
         return Err(format!("parse failed for '{}'", input.display()));
     }
@@ -314,15 +309,9 @@ pub fn dump_ast_or_hir(input: &Path, emit_ast: bool) -> Result<String, String> {
     vfs.selected_root = Some(fid);
     vfs.set_ast(fid, ast);
     let mut vfs_refs = vec![(0u32, &mut vfs)];
-    let resolved = resolve::build_package_set_with_preludes(
-        &session.source_map,
-        &diag,
-        &mut vfs_refs,
-        &[],
-        None,
-        &[],
-    )
-    .map_err(|e| format!("resolve failed for '{}': {e:?}", input.display()))?;
+    let resolved =
+        resolve::build_package_set_with_preludes(&source_map, &diag, &mut vfs_refs, &[], None, &[])
+            .map_err(|e| format!("resolve failed for '{}': {e:?}", input.display()))?;
     let file_scope = *resolved
         .tree
         .file_scopes
@@ -331,10 +320,10 @@ pub fn dump_ast_or_hir(input: &Path, emit_ast: bool) -> Result<String, String> {
     let ast_ref = vfs
         .get_ast(fid)
         .ok_or_else(|| format!("AST unavailable for '{}'", input.display()))?;
-    let sm_ref = &session.source_map;
+    let sm_ref = &source_map;
     let diag_ref = &diag;
     let tree_ref = &resolved.tree;
-    let hir_box = middle::HirPackageBox::new(|arena| {
+    let hir_box = hir::HirPackageBox::new(|arena| {
         let mut hir_pkg = hir::Package::new();
         let mut resolver = resolve::Resolver::new(tree_ref);
         ast_lowering::lower_to_hir(
@@ -623,7 +612,7 @@ fn prepare_fcu_session_once(
 ) -> Result<PreparedFcuSession, SessionPrepError> {
     let effective_jobs = jobs.clamp(1, fcu::MAX_THREADS);
 
-    if !intrinsic::sysroot::Sysroot::is_valid_minimal_dir(sysroot) {
+    if !crate::pkg::sysroot::is_valid_minimal_sysroot_dir(sysroot) {
         return Err(SessionPrepError::Fatal(format!(
             "invalid sysroot '{}': expected a directory containing builtin/",
             sysroot.display()
@@ -744,14 +733,11 @@ fn prepare_fcu_session_once(
 
     // ── Phase 2: Front-End Lex + Builtin-Macro Expand + Parse ───────────────────────────
     let t_parse = Instant::now();
-    let cwd =
-        std::env::current_dir().map_err(|e| format!("cannot determine current directory: {e}"))?;
-    let session = Session::new(CompilerConfig::new("fcu-check", cwd));
+    let source_map =
+        rustc_span::source_map::SourceMap::new(rustc_span::source_map::FilePathMapping::empty());
     // Reserve BytePos(0)..BytePos(1) so zero-width spans at byte 0 never collide with DUMMY_SP.
-    let _ = session
-        .source_map
-        .new_source_file(rustc_span::FileName::Custom("dummy".into()), " ".into());
-    let instance = CompilerInstance::new(&session);
+    let _ = source_map.new_source_file(rustc_span::FileName::Custom("dummy".into()), " ".into());
+    let diag_ctx = diagnostic::DiagnosticContext::new(&source_map);
 
     let parse_start_idx = if warm_resolve_hit { primary_idx } else { 0 };
     let mut vfs_inputs: Vec<(u32, vfs::Vfs)> =
@@ -764,7 +750,7 @@ fn prepare_fcu_session_once(
         let mut vfs = vfs::Vfs::new(&pkg.name, src_info.directory.clone());
 
         for (file_i, file_rec) in src_info.files.iter().enumerate() {
-            let sf = session.source_map.new_source_file(
+            let sf = source_map.new_source_file(
                 rustc_span::FileName::Real(rustc_span::RealFileName::LocalPath(
                     file_rec.full_path.clone(),
                 )),
@@ -778,7 +764,7 @@ fn prepare_fcu_session_once(
         vfs.source_directories = src_info.directories.clone();
 
         if pkg_idx < upstream_count {
-            upstream_source_end_pos = session.source_map.files().last().map_or(0, |f| {
+            upstream_source_end_pos = source_map.files().last().map_or(0, |f| {
                 f.start_pos
                     .0
                     .saturating_add(f.src.as_deref().map_or(0, |s| s.len() as u32))
@@ -859,33 +845,31 @@ fn prepare_fcu_session_once(
                 .source_file
                 .clone();
             let mut budget = macro_expander::MacroBudget::default();
-            let (expanded, lex_errors) = macro_expander::expand_source_file(
-                &session.source_map,
-                &sf,
-                &mut budget,
-            )
-            .map_err(|err| {
-                err.emit(&instance.diag_ctx, sf.start_pos);
-                crate::diagnostic_render::failure_summary(&instance.diag_ctx, "macro expansion")
-            })?;
+            let (expanded, lex_errors) =
+                macro_expander::expand_source_file(&source_map, &sf, &mut budget).map_err(
+                    |err| {
+                        err.emit(&diag_ctx, sf.start_pos);
+                        crate::diagnostic_render::failure_summary(&diag_ctx, "macro expansion")
+                    },
+                )?;
             for err in &lex_errors {
-                err.emit(&instance.diag_ctx, sf.start_pos);
+                err.emit(&diag_ctx, sf.start_pos);
             }
-            if instance.diag_ctx.has_errors() {
+            if diag_ctx.has_errors() {
                 return Err(SessionPrepError::Fatal(
-                    crate::diagnostic_render::failure_summary(&instance.diag_ctx, "lexing"),
+                    crate::diagnostic_render::failure_summary(&diag_ctx, "lexing"),
                 ));
             }
             let mut parser = parse::parser::Parser::new(
-                &session.source_map,
+                &source_map,
                 expanded.tokens,
                 expanded.symbols,
                 expanded.start_pos,
             );
-            parser.parse(&instance.diag_ctx);
-            if instance.diag_ctx.has_errors() {
+            parser.parse(&diag_ctx);
+            if diag_ctx.has_errors() {
                 return Err(SessionPrepError::Fatal(
-                    crate::diagnostic_render::failure_summary(&instance.diag_ctx, "parsing"),
+                    crate::diagnostic_render::failure_summary(&diag_ctx, "parsing"),
                 ));
             }
             let ast = parser.finalize();
@@ -903,16 +887,16 @@ fn prepare_fcu_session_once(
     let resolved = if let Some(base) = cached_resolve_base {
         resolve::extend_package_set_with_downstream(
             base,
-            &session.source_map,
-            &instance.diag_ctx,
+            &source_map,
+            &diag_ctx,
             &mut vfs_refs,
             &graph.dependencies,
             graph.builtin_res_id,
             &graph.preludes,
         )
         .map_err(|e| {
-            e.emit(&instance.diag_ctx, rustc_span::BytePos(0));
-            crate::diagnostic_render::failure_summary(&instance.diag_ctx, "package resolution")
+            e.emit(&diag_ctx, rustc_span::BytePos(0));
+            crate::diagnostic_render::failure_summary(&diag_ctx, "package resolution")
         })?
     } else if upstream_count > 0 {
         let upstream_edges: Vec<resolve::DependencyEdge> = graph
@@ -922,8 +906,8 @@ fn prepare_fcu_session_once(
             .cloned()
             .collect();
         let base = resolve::build_package_set_base(
-            &session.source_map,
-            &instance.diag_ctx,
+            &source_map,
+            &diag_ctx,
             &mut vfs_refs[..upstream_count],
             &upstream_edges,
             graph.builtin_res_id,
@@ -931,47 +915,47 @@ fn prepare_fcu_session_once(
             upstream_source_end_pos,
         )
         .map_err(|e| {
-            e.emit(&instance.diag_ctx, rustc_span::BytePos(0));
-            crate::diagnostic_render::failure_summary(&instance.diag_ctx, "package resolution")
+            e.emit(&diag_ctx, rustc_span::BytePos(0));
+            crate::diagnostic_render::failure_summary(&diag_ctx, "package resolution")
         })?;
-        if base.tree.errors.is_empty() && !instance.diag_ctx.has_errors() {
+        if base.tree.errors.is_empty() && !diag_ctx.has_errors() {
             let encoded = resolve::encode_package_set_base(&base);
             let _ = write_bytes_atomic(&flres_path, &encoded);
         }
         resolve::extend_package_set_with_downstream(
             base,
-            &session.source_map,
-            &instance.diag_ctx,
+            &source_map,
+            &diag_ctx,
             &mut vfs_refs[upstream_count..],
             &graph.dependencies,
             graph.builtin_res_id,
             &graph.preludes,
         )
         .map_err(|e| {
-            e.emit(&instance.diag_ctx, rustc_span::BytePos(0));
-            crate::diagnostic_render::failure_summary(&instance.diag_ctx, "package resolution")
+            e.emit(&diag_ctx, rustc_span::BytePos(0));
+            crate::diagnostic_render::failure_summary(&diag_ctx, "package resolution")
         })?
     } else {
         resolve::build_package_set_with_preludes(
-            &session.source_map,
-            &instance.diag_ctx,
+            &source_map,
+            &diag_ctx,
             &mut vfs_refs,
             &graph.dependencies,
             graph.builtin_res_id,
             &graph.preludes,
         )
         .map_err(|e| {
-            e.emit(&instance.diag_ctx, rustc_span::BytePos(0));
-            crate::diagnostic_render::failure_summary(&instance.diag_ctx, "package resolution")
+            e.emit(&diag_ctx, rustc_span::BytePos(0));
+            crate::diagnostic_render::failure_summary(&diag_ctx, "package resolution")
         })?
     };
 
     for error in &resolved.tree.errors {
-        error.emit(&instance.diag_ctx, rustc_span::BytePos(0));
+        error.emit(&diag_ctx, rustc_span::BytePos(0));
     }
-    if instance.diag_ctx.has_errors() {
+    if diag_ctx.has_errors() {
         return Err(SessionPrepError::Fatal(
-            crate::diagnostic_render::failure_summary(&instance.diag_ctx, "package resolution"),
+            crate::diagnostic_render::failure_summary(&diag_ctx, "package resolution"),
         ));
     }
     let frontend_resolve_ms = elapsed_ms(t_resolve);
@@ -983,7 +967,7 @@ fn prepare_fcu_session_once(
         file_path: String,
         module_path: Vec<String>,
         is_pkg_root: bool,
-        hir_box: middle::HirPackageBox,
+        hir_box: hir::HirPackageBox,
     }
     struct LoweredPackage {
         pkg_idx: usize,
@@ -1021,10 +1005,10 @@ fn prepare_fcu_session_once(
             let module_path = derive_module_path(&rel_path, is_pkg_root);
             let file_path = rel_path.to_string_lossy().replace('\\', "/");
 
-            let sm_ref = &session.source_map;
-            let diag_ref = &instance.diag_ctx;
+            let sm_ref = &source_map;
+            let diag_ref = &diag_ctx;
             let tree_ref = &resolved.tree;
-            let hir_box = middle::HirPackageBox::new(|arena| {
+            let hir_box = hir::HirPackageBox::new(|arena| {
                 let mut hir_pkg = hir::Package::new();
                 let mut resolver = resolve::Resolver::new(tree_ref);
                 ast_lowering::lower_to_hir(
@@ -1047,9 +1031,9 @@ fn prepare_fcu_session_once(
             });
         }
 
-        if instance.diag_ctx.has_errors() {
+        if diag_ctx.has_errors() {
             return Err(SessionPrepError::Fatal(
-                crate::diagnostic_render::failure_summary(&instance.diag_ctx, "HIR lowering"),
+                crate::diagnostic_render::failure_summary(&diag_ctx, "HIR lowering"),
             ));
         }
 
@@ -1288,7 +1272,7 @@ fn prepare_fcu_session_once(
         .count();
     let diagnostics: Vec<String> = sorted_diags
         .iter()
-        .map(|d| render_fcu_diagnostic(&fcu, &session.source_map, &instance.diag_ctx, d))
+        .map(|d| render_fcu_diagnostic(&fcu, &source_map, &diag_ctx, d))
         .collect();
 
     Ok(PreparedFcuSession {

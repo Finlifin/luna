@@ -24,11 +24,7 @@ members = [
     "compiler/fcu_ptc",
     "compiler/fcu_tyres",
     "compiler/fcu_elab",
-    # Query / type / interface / tooling layer:
-    "compiler/query",
-    "compiler/middle",
-    "compiler/interface",
-    "compiler/intrinsic",
+    # Tooling & optimization layer:
     "compiler/bitvec_opt",
     "compiler/pattern_automata",
     "compiler/luna",

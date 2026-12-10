@@ -1,8 +1,0 @@
-[package]
-name = "intrinsic"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-semantic_pool = { path = "../semantic_pool" }
-rustc_data_structures = { workspace = true }

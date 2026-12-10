@@ -28,6 +28,11 @@ pub fn is_valid_sysroot_dir(dir: &Path) -> bool {
     dir.join("language-items.conf").is_file() && dir.join("builtin").is_dir()
 }
 
+/// Check whether `dir` is a minimal sysroot directory containing `builtin/`.
+pub fn is_valid_minimal_sysroot_dir(dir: &Path) -> bool {
+    dir.is_dir() && dir.join("builtin").is_dir()
+}
+
 /// Resolve the effective sysroot path according to the documented priority and
 /// bare-source compatibility boundary.
 pub fn resolve_sysroot(

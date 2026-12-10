@@ -19,7 +19,6 @@ use rustc_data_structures::fx::FxHashMap;
 pub mod arena;
 pub mod body;
 pub mod clause;
-pub mod codec;
 pub mod common;
 pub mod decl;
 pub mod definitions;
@@ -31,6 +30,7 @@ pub mod idx;
 pub mod item;
 pub mod node;
 pub mod owner;
+pub mod package_box;
 pub mod pattern;
 pub mod trait_sources;
 
@@ -51,6 +51,7 @@ pub use item::{
 };
 pub use node::Node;
 pub use owner::{OwnerInfo, OwnerNode, OwnerNodes, ParentedNode};
+pub use package_box::HirPackageBox;
 pub use pattern::{FieldPat, Pattern, PatternArm, PatternKind};
 
 /// Distinguish an enclosing definition from a specific member within it.
@@ -86,7 +87,6 @@ pub struct DeferredDefinitionAttribute<'hir> {
 pub struct Package<'hir> {
     owners: IndexVec<LocalDefId, Option<OwnerInfo<'hir>>>,
     bodies: FxHashMap<BodyId, Body<'hir>>,
-    lazy_bodies: Option<std::rc::Rc<codec::LazyHirBodies<'hir>>>,
     pub root_mod: OwnerId,
     /// Semantic information not yet represented by dedicated HIR nodes.
     pub pending_semantics: Vec<(rustc_span::Span, String)>,
@@ -156,7 +156,6 @@ impl<'hir> Package<'hir> {
         Package {
             owners: IndexVec::new(),
             bodies: FxHashMap::default(),
-            lazy_bodies: None,
             root_mod: OwnerId::INVALID,
             pending_semantics: Vec::new(),
             definition_attributes: Vec::new(),
@@ -363,43 +362,7 @@ impl<'hir> Package<'hir> {
     }
 
     pub fn body(&self, body_id: BodyId) -> Option<&Body<'hir>> {
-        if let Some(body) = self.bodies.get(&body_id) {
-            return Some(body);
-        }
-        self.lazy_bodies.as_ref()?.get(body_id)
-    }
-
-    /// Retrieve a body while propagating any lazy cold-body decode error.
-    pub fn body_checked(&self, body_id: BodyId) -> codec::CodecResult<Option<&Body<'hir>>> {
-        if let Some(body) = self.bodies.get(&body_id) {
-            return Ok(Some(body));
-        }
-        match &self.lazy_bodies {
-            Some(lazy) => lazy.get_checked(body_id),
-            None => Ok(None),
-        }
-    }
-
-    /// Return the first decode error observed by the lazy body loader, if any.
-    pub fn lazy_decode_error(&self) -> Option<codec::CodecError> {
-        self.lazy_bodies.as_ref()?.decode_error()
-    }
-
-    /// Materialize any remaining cold bodies from `lazy_bodies` into `self.bodies`,
-    /// failing with `CodecError` if any cold payload is corrupt.
-    pub fn materialize_lazy_bodies_checked(&mut self) -> codec::CodecResult<()> {
-        if let Some(lazy) = self.lazy_bodies.as_ref() {
-            lazy.materialize_into_checked(&mut self.bodies)?;
-            self.lazy_bodies = None;
-        }
-        Ok(())
-    }
-
-    /// Materialize any remaining cold bodies from `lazy_bodies` into `self.bodies`.
-    pub fn materialize_lazy_bodies(&mut self) {
-        if let Some(lazy) = self.lazy_bodies.take() {
-            lazy.materialize_into(&mut self.bodies);
-        }
+        self.bodies.get(&body_id)
     }
 
     pub fn bodies(&self) -> impl Iterator<Item = (&BodyId, &Body<'hir>)> {
@@ -407,113 +370,7 @@ impl<'hir> Package<'hir> {
     }
 
     pub fn num_bodies(&self) -> usize {
-        if let Some(lazy) = &self.lazy_bodies {
-            let mut count = self.bodies.len() + lazy.len();
-            for id in self.bodies.keys() {
-                if lazy.contains(*id) {
-                    count -= 1;
-                }
-            }
-            count
-        } else {
-            self.bodies.len()
-        }
-    }
-
-    pub(crate) fn raw_owners(&self) -> &IndexVec<LocalDefId, Option<OwnerInfo<'hir>>> {
-        &self.owners
-    }
-
-    pub(crate) fn raw_definitions(&self) -> &FxHashMap<symbol::DefId, OwnerId> {
-        &self.definitions
-    }
-
-    pub(crate) fn raw_owner_definitions(&self) -> &FxHashMap<OwnerId, symbol::DefId> {
-        &self.owner_definitions
-    }
-
-    pub(crate) fn raw_clause_definitions(&self) -> &FxHashMap<symbol::DefId, usize> {
-        &self.clause_definitions
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_decoded_parts(
-        owners: IndexVec<LocalDefId, Option<OwnerInfo<'hir>>>,
-        bodies: FxHashMap<BodyId, Body<'hir>>,
-        lazy_bodies: Option<std::rc::Rc<codec::LazyHirBodies<'hir>>>,
-        root_mod: OwnerId,
-        pending_semantics: Vec<(rustc_span::Span, String)>,
-        definition_attributes: Vec<DeferredDefinitionAttribute<'hir>>,
-        member_projections: FxHashMap<HirId, symbol::DefId>,
-        source_origins: FxHashMap<HirId, symbol::DefId>,
-        deferred_member_projections: FxHashMap<
-            HirId,
-            std::sync::Arc<[(symbol::DefId, symbol::DefId)]>,
-        >,
-        trait_sources: FxHashMap<HirId, std::sync::Arc<trait_sources::TraitSourcePlan>>,
-        member_access: FxHashMap<HirId, std::sync::Arc<[(symbol::DefId, symbol::DefId)]>>,
-        definitions: FxHashMap<symbol::DefId, OwnerId>,
-        owner_definitions: FxHashMap<OwnerId, symbol::DefId>,
-        clause_definitions: FxHashMap<symbol::DefId, usize>,
-        next_definition_index: u32,
-        lexical_parents: FxHashMap<OwnerId, OwnerId>,
-        derive_visible_strategies: FxHashMap<OwnerId, std::sync::Arc<[symbol::DefId]>>,
-        function_template_bodies: FxHashMap<OwnerId, item::FunctionTemplateBody<'hir>>,
-        function_template_applications: FxHashMap<OwnerId, item::FunctionTemplateApplication<'hir>>,
-        function_template_origins: std::collections::BTreeMap<OwnerId, OwnerId>,
-        staged_parameter_definitions: FxHashMap<HirId, symbol::DefId>,
-        match_arm_imports: std::collections::BTreeMap<HirId, &'hir Expr<'hir>>,
-        quote_fn_arms: std::collections::BTreeMap<OwnerId, item::QuoteFnArm<'hir>>,
-        pattern_fn_arms: Vec<item::PatternFnArm>,
-        lexical_call_locals: std::collections::BTreeMap<
-            HirId,
-            std::collections::BTreeMap<String, HirId>,
-        >,
-        named_impls: std::collections::HashMap<OwnerId, Symbol>,
-        named_derives: std::collections::HashMap<OwnerId, Symbol>,
-        public_owners: std::collections::HashSet<OwnerId>,
-        owner_modules: std::collections::HashMap<OwnerId, u32>,
-        module_parents: std::collections::HashMap<u32, u32>,
-        package_root_modules: std::collections::HashSet<u32>,
-        pattern_fn_arm_modules: std::collections::HashMap<HirId, u32>,
-        statement_labels: std::collections::BTreeMap<HirId, common::Ident>,
-    ) -> Self {
-        Self {
-            owners,
-            bodies,
-            lazy_bodies,
-            root_mod,
-            pending_semantics,
-            definition_attributes,
-            member_projections,
-            source_origins,
-            deferred_member_projections,
-            trait_sources,
-            member_access,
-            definitions,
-            owner_definitions,
-            clause_definitions,
-            next_definition_index,
-            lexical_parents,
-            derive_visible_strategies,
-            function_template_bodies,
-            function_template_applications,
-            function_template_origins,
-            staged_parameter_definitions,
-            match_arm_imports,
-            quote_fn_arms,
-            pattern_fn_arms,
-            lexical_call_locals,
-            named_impls,
-            named_derives,
-            public_owners,
-            owner_modules,
-            module_parents,
-            package_root_modules,
-            pattern_fn_arm_modules,
-            statement_labels,
-            upstream_owner_end: None,
-        }
+        self.bodies.len()
     }
 
     pub fn node(&self, hir_id: HirId) -> Option<&Node<'hir>> {

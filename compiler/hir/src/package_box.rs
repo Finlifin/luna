@@ -1,7 +1,7 @@
 //! An owned HIR package whose arena is constructed in a generative scope.
 //! The package can only borrow that arena or static data. Its references are
 //! exposed with the owner's borrow lifetime, never the erased storage lifetime.
-use hir::{HirArena, Package};
+use crate::{HirArena, Package};
 
 pub struct HirPackageBox {
     // Drop the package before its allocation owner.
@@ -16,8 +16,8 @@ impl HirPackageBox {
     /// arena from being smuggled into the owned result.
     ///
     /// ```compile_fail
-    /// fn detach<'hir>(foreign: hir::Package<'hir>) -> middle::HirPackageBox {
-    ///     middle::HirPackageBox::new(|_| foreign)
+    /// fn detach<'hir>(foreign: hir::Package<'hir>) -> hir::HirPackageBox {
+    ///     hir::HirPackageBox::new(|_| foreign)
     /// }
     /// ```
     ///
@@ -25,7 +25,7 @@ impl HirPackageBox {
     /// owner is governed separately by its natural auto traits.
     ///
     /// ```compile_fail
-    /// fn share(package: std::sync::Arc<middle::HirPackageBox>) {
+    /// fn share(package: std::sync::Arc<hir::HirPackageBox>) {
     ///     std::thread::spawn(move || drop(package));
     /// }
     /// ```

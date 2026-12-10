@@ -1,7 +1,0 @@
-[package]
-name = "query"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-flurry_hash = { workspace = true }

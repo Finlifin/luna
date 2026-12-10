@@ -95,9 +95,7 @@ pub fn fork_package<'hir>(
     fuel: &mut usize,
 ) -> Result<Package<'hir>, Error> {
     copy_budget::charge_package(package, fuel)?;
-    let mut forked = package.clone();
-    forked.materialize_lazy_bodies();
-    Ok(forked)
+    Ok(package.clone())
 }
 
 #[derive(Clone)]

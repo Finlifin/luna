@@ -39,13 +39,10 @@ mod expr;
 mod function_templates;
 mod item;
 mod pattern;
-pub mod providers;
-mod test_templates;
 
 use std::collections::HashMap;
 
 pub use error::{LoweringError, LoweringErrorKind};
-pub use providers::set_providers;
 
 use ast::{Ast, NodeIndex};
 use diagnostic::{DiagnosticContext, FlurryError};
@@ -93,16 +90,6 @@ pub(crate) fn populate_module_provenance_filtered(
     populate_module_provenance_matching(package, scope_tree, |pkg| {
         !skip_pkgs.is_some_and(|skip| skip.contains(&pkg))
     });
-}
-
-/// Populate `package.module_parents` and `package.package_root_modules` only
-/// for scopes whose owning package is in `keep_pkgs`.
-pub(crate) fn populate_module_provenance_for_pkgs(
-    package: &mut Package<'_>,
-    scope_tree: &resolve::scope::ScopeTree,
-    keep_pkgs: &std::collections::HashSet<u32>,
-) {
-    populate_module_provenance_matching(package, scope_tree, |pkg| keep_pkgs.contains(&pkg));
 }
 
 fn populate_module_provenance_matching(

@@ -576,10 +576,8 @@ fn stage5_hir_hash_classifies_opaque_vs_transparent_and_isolates_impl_method_bod
 }
 
 #[test]
-fn impl_use_codec_roundtrip_display_and_header_hash_sensitivity() {
-    use hir::codec::{decode_hir_base, encode_hir_base};
+fn impl_use_display_and_header_hash_sensitivity() {
     use hir::item::{ImplUse, UseKind, UsePath};
-    use std::sync::Arc;
 
     fn build_pkg<'hir>(
         arena: &'hir HirArena,
@@ -668,7 +666,7 @@ fn impl_use_codec_roundtrip_display_and_header_hash_sensitivity() {
     }
 
     let arena1 = HirArena::new();
-    let (pkg1, mod1, struct1, mount1) = build_pkg(&arena1, def(1, 50), 0);
+    let (pkg1, mod1, struct1, _) = build_pkg(&arena1, def(1, 50), 0);
 
     // 1. S-expression display includes `(impl-use`.
     let dump = pkg1.dump_to_lisp();
@@ -677,20 +675,7 @@ fn impl_use_codec_roundtrip_display_and_header_hash_sensitivity() {
         "expected `(impl-use` in HIR dump:\n{dump}"
     );
 
-    // 2. Binary FLHB codec round-trip preserves `ItemKind::ImplUse` targets, package, and enclosing_type.
-    let bytes = encode_hir_base(&pkg1, 128).expect("encode_hir_base should succeed");
-    let arena_dec = HirArena::new();
-    let decoded = decode_hir_base(Arc::from(bytes), &arena_dec, Some(128), true)
-        .expect("decode_hir_base should succeed");
-    let ItemKind::ImplUse(decoded_mod_mount) = &decoded.item(mount1).unwrap().kind else {
-        panic!("expected decoded ItemKind::ImplUse");
-    };
-    assert_eq!(decoded_mod_mount.package, 1);
-    assert_eq!(decoded_mod_mount.enclosing_type, None);
-    assert_eq!(decoded_mod_mount.targets.len(), 1);
-    assert_eq!(decoded_mod_mount.targets[0].0, def(1, 50));
-
-    // 3. Span-only shift preserves `Mod` and `Struct` header hashes, while target `DefId` change perturbs both!
+    // 2. Span-only shift preserves `Mod` and `Struct` header hashes, while target `DefId` change perturbs both!
     let arena2 = HirArena::new();
     let (pkg_shifted, mod2, struct2, _) = build_pkg(&arena2, def(1, 50), 25);
     let arena3 = HirArena::new();

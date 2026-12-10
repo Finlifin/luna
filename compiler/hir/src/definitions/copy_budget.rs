@@ -58,7 +58,6 @@ pub(super) fn charge_package(package: &Package<'_>, fuel: &mut usize) -> Result<
     let Package {
         owners,
         bodies,
-        lazy_bodies: _,
         root_mod: _,
         pending_semantics,
         definition_attributes,
