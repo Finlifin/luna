@@ -2,7 +2,7 @@ use meta;
 use primitives.{Any, Symbol, Type};
 use protocols.traits.Default;
 
-^{__flurry_derivation_default: true}
+^attrs.derivation.default
 pub derive fn by_fields for Default
 where
     requires Type.predicates.is_struct(Self),

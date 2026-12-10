@@ -37,7 +37,7 @@ pub trait SoaRecord {
     fn soa_swap_rows(base_addr: usize, cap: usize, a: usize, b: usize);
 }
 
-^{__flurry_derivation_default: true}
+^attrs.derivation.default
 pub derive fn by_fields for SoaRecord
 where
     requires Type.predicates.is_struct(Self),

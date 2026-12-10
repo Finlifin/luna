@@ -5,7 +5,7 @@ use numeric.ordering.ComptimeOrd;
 use reflection_impl.structure.{enum_variant_field_types, struct_field_names};
 use structs_impl as structs;
 
-^{__flurry_derivation_default: true}
+^attrs.derivation.default
 pub derive fn by_fields for ComptimeOrd
 where
     requires Self :- ComptimeEq,

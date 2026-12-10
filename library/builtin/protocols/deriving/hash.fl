@@ -2,7 +2,7 @@ use meta;
 use primitives.{Symbol, Type, usize, void};
 use protocols.hash.{Hash, Hasher};
 
-^{__flurry_derivation_default: true}
+^attrs.derivation.default
 pub derive fn by_fields for Hash
 where
     requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self),

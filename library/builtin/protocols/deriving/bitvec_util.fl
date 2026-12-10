@@ -86,7 +86,7 @@ pure fn bits_to_char(bits: u128) -> char {
     }
 }
 
-^{__flurry_derivation_default: true}
+^attrs.derivation.default
 pub derive fn by_bitvec for BitVecUtil {
     assoc BitsResult: for<r: Range<Integer>> Type = |r: Range<Integer>| -> Type {
         UnsignedInteger(r)

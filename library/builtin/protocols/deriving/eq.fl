@@ -2,7 +2,7 @@ use meta;
 use numeric.comparison.Eq;
 use primitives.{Symbol, Type, bool, usize};
 
-^{__flurry_derivation_default: true}
+^attrs.derivation.default
 pub derive fn by_fields for Eq
 where
     requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self),

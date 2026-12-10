@@ -3,7 +3,7 @@ use primitives.{Any, MemoryView, Symbol, Type, usize};
 use protocols.memory.{empty_view, union_view};
 use protocols.resources.Clone;
 
-^{__flurry_derivation_default: true}
+^attrs.derivation.default
 pub derive fn by_fields for Clone
 where
     requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self),

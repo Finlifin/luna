@@ -13,7 +13,7 @@ use reflection_impl.structure.{
 };
 use structs_impl as structs;
 
-^{__flurry_derivation_default: true}
+^attrs.derivation.default
 pub derive fn by_fields for ComptimeDisplay
 where
     requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self),

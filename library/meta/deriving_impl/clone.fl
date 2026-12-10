@@ -6,7 +6,7 @@ use enums_impl as enums;
 use reflection_impl.structure.{enum_variant_field_types, struct_field_names};
 use structs_impl as structs;
 
-^{__flurry_derivation_default: true}
+^attrs.derivation.default
 pub derive fn by_fields for ComptimeClone
 where
     requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self),

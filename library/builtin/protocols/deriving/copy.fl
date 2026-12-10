@@ -1,7 +1,7 @@
 use primitives.Type;
 use protocols.resources.{Clone, Copy};
 
-^{__flurry_derivation_default: true}
+^attrs.derivation.default
 pub derive fn by_fields for Copy
 where
     requires Self :- Clone,

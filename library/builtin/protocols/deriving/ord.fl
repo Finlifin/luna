@@ -2,7 +2,7 @@ use meta;
 use numeric.comparison.{Eq, Ord, Order};
 use primitives.{Symbol, Type, usize};
 
-^{__flurry_derivation_default: true}
+^attrs.derivation.default
 pub derive fn by_fields for Ord
 where
     requires Self :- Eq,
