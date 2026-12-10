@@ -19,7 +19,7 @@ use crate::impl_directive::ImplDirective;
 use crate::import::ImportDirective;
 use crate::scope::{Scope, ScopeKind, ScopeTree};
 
-use super::ast_scanner::AstScanner;
+use super::ast_scanner::{AstScanner, ModDeclDirective};
 
 /// Walks the VFS, parses source files, and builds the package scope tree.
 pub struct VfsScanner<'a> {
@@ -40,6 +40,10 @@ pub struct VfsScanner<'a> {
     pub imports: Vec<ImportDirective>,
     /// Collected impl directives.
     pub impls: Vec<ImplDirective>,
+    /// Collected `[pub|private] mod <name>;` visibility declarations for file/directory modules.
+    pub mod_decls: Vec<ModDeclDirective>,
+    /// File/directory modules reserved from the VFS (`(parent_scope, module_name)`).
+    vfs_modules: std::collections::HashSet<(ScopeId, Symbol)>,
     /// DefId → name mapping for diagnostics.
     pub def_names: Vec<(DefId, Symbol)>,
     /// VFS FileId → the scope that owns that file's top-level definitions.
@@ -65,6 +69,8 @@ impl<'a> VfsScanner<'a> {
             scope_gen,
             imports: Vec::new(),
             impls: Vec::new(),
+            mod_decls: Vec::new(),
+            vfs_modules: std::collections::HashSet::new(),
             def_names: Vec::new(),
             file_scopes: HashMap::new(),
         }
@@ -144,6 +150,109 @@ impl<'a> VfsScanner<'a> {
             }
         }
 
+        self.apply_mod_decls()?;
+
+        Ok(())
+    }
+
+    /// Apply `[pub|private] mod <name>;` visibility declarations to auto-discovered
+    /// file/directory modules in their parent scopes.
+    fn apply_mod_decls(&mut self) -> ResolveResult<()> {
+        let mut seen = std::collections::HashSet::new();
+        let mut first_err: Option<ResolveError> = None;
+        let decls = std::mem::take(&mut self.mod_decls);
+        for decl in decls {
+            if !seen.insert((decl.parent_scope, decl.name)) {
+                if first_err.is_none() {
+                    first_err = Some(ResolveError::DuplicateDefinition {
+                        name: decl.name.to_string(),
+                        first_span: rustc_span::DUMMY_SP,
+                        second_span: decl.span,
+                    });
+                }
+                continue;
+            }
+            let target_def = {
+                let Some(scope) = self.scope_tree.get(decl.parent_scope) else {
+                    continue;
+                };
+                match scope.items.get_local(decl.name) {
+                    Some(binding) => {
+                        // Only VFS-discovered file/directory modules accept `[pub|private] mod <name>;`;
+                        // inline `mod <name> { ... }` or other items already declare their own
+                        // visibility and conflict if repeated.
+                        if !self.vfs_modules.contains(&(decl.parent_scope, decl.name)) {
+                            if first_err.is_none() {
+                                first_err = Some(ResolveError::DuplicateDefinition {
+                                    name: decl.name.to_string(),
+                                    first_span: scope
+                                        .items
+                                        .get_declaration_span(decl.name)
+                                        .unwrap_or(rustc_span::DUMMY_SP),
+                                    second_span: decl.span,
+                                });
+                            }
+                            continue;
+                        }
+                        match binding.kind {
+                            BindingKind::Definition(def_id, _) => def_id,
+                            _ => {
+                                if first_err.is_none() {
+                                    first_err = Some(ResolveError::DuplicateDefinition {
+                                        name: decl.name.to_string(),
+                                        first_span: rustc_span::DUMMY_SP,
+                                        second_span: decl.span,
+                                    });
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    None => {
+                        if first_err.is_none() {
+                            first_err = Some(ResolveError::ModuleNotFound {
+                                message: format!(
+                                    "module `{}` not found: expected `{}.fl` or `{}/mod.fl`",
+                                    decl.name, decl.name, decl.name
+                                ),
+                                span: decl.span,
+                            });
+                        }
+                        continue;
+                    }
+                }
+            };
+            let is_child_module = self
+                .scope_tree
+                .get(decl.parent_scope)
+                .is_some_and(|parent| {
+                    parent.children.iter().any(|&cid| {
+                        self.scope_tree.get(cid).is_some_and(|child| {
+                            child.kind == ScopeKind::Module && child.owner_def == target_def
+                        })
+                    })
+                });
+            if !is_child_module {
+                if first_err.is_none() {
+                    first_err = Some(ResolveError::ModuleNotFound {
+                        message: format!(
+                            "`{}` is not a file or directory module in this scope",
+                            decl.name
+                        ),
+                        span: decl.span,
+                    });
+                }
+                continue;
+            }
+            if let Some(scope) = self.scope_tree.get_mut(decl.parent_scope)
+                && let Some(binding) = scope.items.get_local_mut(decl.name)
+            {
+                binding.vis = decl.vis;
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -209,6 +318,7 @@ impl<'a> VfsScanner<'a> {
             scope_gen: self.scope_gen,
             imports: &mut self.imports,
             impls: &mut self.impls,
+            mod_decls: &mut self.mod_decls,
             def_names: &mut self.def_names,
         };
 
@@ -247,6 +357,7 @@ impl<'a> VfsScanner<'a> {
             false,
         ));
         self.scope_tree.add_child(parent, id);
+        self.vfs_modules.insert((parent, name));
         self.def_names.push((definition, name));
         Ok(id)
     }

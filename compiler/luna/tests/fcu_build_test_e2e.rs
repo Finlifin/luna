@@ -465,3 +465,147 @@ test wrapping_comptime_and_runtime {
 
     let _ = fs::remove_dir_all(&work);
 }
+
+#[test]
+fn pub_mod_exports_file_and_dir_modules_native() {
+    let sysroot = sysroot_dir();
+    let work = fresh_temp_dir("pub_mod_e2e");
+    let cache_dir = work.join("cache");
+
+    // 1. Library package exporting file module `alpha.fl` and directory module `nested/mod.fl` -> `leaf.fl`
+    let mylib = work.join("mylib");
+    fs::create_dir_all(mylib.join("src/nested")).unwrap();
+    fs::write(
+        mylib.join("package.fl"),
+        r#"pub const PACKAGE = {
+    namespace: "test.local",
+    name: "mylib",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    dependencies: {},
+}
+"#,
+    )
+    .unwrap();
+    let lib_src = "pub mod alpha;\npub mod nested;\n";
+    fs::write(mylib.join("src/lib.fl"), lib_src).unwrap();
+    fs::write(
+        mylib.join("src/alpha.fl"),
+        "pub fn from_alpha() -> i32 { 30i32 }\n",
+    )
+    .unwrap();
+    fs::write(mylib.join("src/nested/mod.fl"), "pub mod leaf;\n").unwrap();
+    fs::write(
+        mylib.join("src/nested/leaf.fl"),
+        "pub fn from_leaf() -> i32 { 12i32 }\n",
+    )
+    .unwrap();
+    fs::write(
+        mylib.join("src/secret.fl"),
+        "pub fn hidden() -> i32 { 99i32 }\n",
+    )
+    .unwrap();
+
+    // 2. Consumer package importing exported modules (cold + warm cache).
+    let app_ok = work.join("app_ok");
+    fs::create_dir_all(app_ok.join("src")).unwrap();
+    fs::write(
+        app_ok.join("package.fl"),
+        format!(
+            r#"pub const PACKAGE = {{
+    namespace: "test.local",
+    name: "app_ok",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {{
+        std: {{
+            namespace: "lang.flurry",
+        }},
+        mylib: {{
+            namespace: "test.local",
+            version: "^0.1.0",
+            path: "{}",
+        }},
+    }},
+}}
+"#,
+            mylib.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app_ok.join("src/main.fl"),
+        r#"use std.prelude.*;
+use mylib.alpha.from_alpha;
+use mylib.nested.leaf.from_leaf;
+
+pub fn main() -> i32 {
+    println("sum={}", from_alpha() + from_leaf())! { _ => {} };
+    0i32
+}
+"#,
+    )
+    .unwrap();
+
+    let exe_path = work.join("app_ok_bin");
+    for pass in ["cold", "warm"] {
+        build_path_fcu(
+            &app_ok,
+            &sysroot,
+            &cache_dir,
+            &exe_path,
+            FcuBuildOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{pass} build_path_fcu for pub mod consumer failed: {e}"));
+        let out = Command::new(&exe_path)
+            .output()
+            .expect("execute pub mod consumer binary");
+        assert!(
+            out.status.success(),
+            "{pass} pub mod binary failed: stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "sum=42\n");
+    }
+
+    // 3. Consumer trying to import undeclared `secret.fl` must be rejected.
+    let app_bad = work.join("app_bad");
+    fs::create_dir_all(app_bad.join("src")).unwrap();
+    fs::write(
+        app_bad.join("package.fl"),
+        format!(
+            r#"pub const PACKAGE = {{
+    namespace: "test.local",
+    name: "app_bad",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {{
+        mylib: {{
+            namespace: "test.local",
+            version: "^0.1.0",
+            path: "{}",
+        }},
+    }},
+}}
+"#,
+            mylib.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app_bad.join("src/main.fl"),
+        "use mylib.secret.hidden;\npub fn main() -> i32 { hidden() }\n",
+    )
+    .unwrap();
+    let bad_check = luna::fcu_driver::check_path_fcu(&app_bad, &sysroot, &cache_dir, 1);
+    assert!(
+        bad_check.is_err() || bad_check.as_ref().is_ok_and(|r| r.has_errors()),
+        "expected undeclared file module `mylib.secret` to be rejected across packages"
+    );
+
+    let _ = fs::remove_dir_all(&work);
+}

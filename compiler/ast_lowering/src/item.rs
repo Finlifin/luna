@@ -76,7 +76,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 continue;
             }
 
-            if self.lower_definition_configuration(elem) {
+            if self.lower_definition_configuration(elem) || self.is_mod_statement(elem) {
                 continue;
             }
             let owner = self.lower_top_level_node(elem);
@@ -202,6 +202,27 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             }
             NodeKind::TypealiasDef | NodeKind::NewtypeDef => self.lower_named_type(node),
             NodeKind::ModuleDef => self.lower_module_def(node),
+            NodeKind::ModStatement => {
+                // External module visibility declaration (`[pub|private] mod foo;`) is resolved
+                // during VFS/AST scanning; emit an empty placeholder module without rebinding.
+                let owner_id = self.package.alloc_owner_id();
+                let id_node = children[0];
+                let ident = self.node_to_ident(id_node);
+                let item = self.arena.alloc_item(Item {
+                    owner_id,
+                    ident,
+                    kind: ItemKind::Mod(ModDef { items: Vec::new() }),
+                    span,
+                });
+                self.package.insert_owner(
+                    owner_id,
+                    OwnerInfo {
+                        node: OwnerNode::Item(item),
+                        nodes: OwnerNodes::new(),
+                    },
+                );
+                owner_id
+            }
             NodeKind::UseStatement => self.lower_use_statement(node),
             NodeKind::ImplUse => self.lower_impl_use(node),
 
@@ -1417,10 +1438,27 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         }
     }
 
+    fn is_mod_statement(&self, mut node: NodeIndex) -> bool {
+        loop {
+            match self.ast.get_node_kind(node) {
+                Some(NodeKind::ModStatement) => return true,
+                Some(NodeKind::Pub | NodeKind::Private) => {
+                    let Some(&inner) = self.ast.get_children(node).first() else {
+                        return false;
+                    };
+                    node = inner;
+                }
+                _ => return false,
+            }
+        }
+    }
+
     fn is_wrapped_namespace_member(&self, mut node: NodeIndex) -> bool {
         loop {
             match self.ast.get_node_kind(node) {
-                Some(NodeKind::UseStatement | NodeKind::ModuleDef) => return true,
+                Some(NodeKind::UseStatement | NodeKind::ModuleDef | NodeKind::ModStatement) => {
+                    return true;
+                }
                 Some(NodeKind::Pub | NodeKind::Private) => {
                     let Some(inner) = self.ast.get_children(node).first() else {
                         return false;
@@ -2752,7 +2790,10 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
         let mut item_ids = Vec::new();
         for &elem in &elem_nodes {
-            if elem != 0 && !self.lower_definition_configuration(elem) {
+            if elem != 0
+                && !self.lower_definition_configuration(elem)
+                && !self.is_mod_statement(elem)
+            {
                 let owner = self.lower_top_level_node(elem);
                 item_ids.push(owner);
             }

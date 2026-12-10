@@ -60,6 +60,7 @@ impl ItemScope {
                 .get(&name)
                 .is_some_and(|xs| xs.len() > 1)
     }
+
     pub fn unique_glob(&self, name: Symbol) -> Option<&Binding> {
         self.glob_candidates
             .get(&name)
@@ -93,6 +94,11 @@ impl ItemScope {
     /// Return the recorded declaration span for a direct definition, if known.
     pub fn get_declaration_span(&self, name: Symbol) -> Option<rustc_span::Span> {
         self.declaration_spans.get(&name).copied()
+    }
+
+    /// Look up a mutable reference to a direct definition binding in this scope.
+    pub fn get_local_mut(&mut self, name: Symbol) -> Option<&mut Binding> {
+        self.declarations.get_mut(&name)
     }
 
     pub(crate) fn declaration_spans(&self) -> &FxHashMap<Symbol, rustc_span::Span> {

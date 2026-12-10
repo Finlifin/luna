@@ -1,6 +1,7 @@
 use resolve::{BindingKind, DependencyEdge, build_package_set};
 use rustc_span::{FileName, SourceMap, source_map::FilePathMapping};
 use symbol::Symbol;
+
 fn package(map: &SourceMap, name: &str, source: &str) -> vfs::Vfs {
     let mut vfs = vfs::Vfs::new(name, format!("/{name}").into());
     let file = map.new_source_file(FileName::Custom(format!("{name}/lib.fl")), source.into());
@@ -8,6 +9,7 @@ fn package(map: &SourceMap, name: &str, source: &str) -> vfs::Vfs {
     vfs.selected_root = Some(root);
     vfs
 }
+
 fn edge(requester: u32, alias: &str, provider: u32) -> DependencyEdge {
     DependencyEdge {
         requester,
@@ -99,6 +101,7 @@ fn deferred_member_cache_keeps_private_module_permissions_separate() {
         }
     }
 }
+
 #[test]
 fn explicit_dependency_aliases_preserve_provider_identity_and_file_namespaces() {
     let map = SourceMap::new(FilePathMapping::empty());
@@ -137,6 +140,7 @@ fn explicit_dependency_aliases_preserve_provider_identity_and_file_namespaces() 
     assert_eq!(dump, result.tree.dump_scope_tree());
     std::fs::write("/tmp/luna-package-scopes.lisp", &dump).unwrap();
 }
+
 #[test]
 fn transitive_dependencies_are_not_implicitly_visible() {
     let map = SourceMap::new(FilePathMapping::empty());
@@ -159,6 +163,7 @@ fn transitive_dependencies_are_not_implicitly_visible() {
         .unwrap();
     assert!(middle.items.get_local(Symbol::intern("value")).is_some());
 }
+
 #[test]
 fn package_private_declarations_do_not_cross_dependency_boundaries() {
     for visibility in ["", "private "] {
@@ -176,6 +181,7 @@ fn package_private_declarations_do_not_cross_dependency_boundaries() {
         assert!(!result.tree.errors.is_empty(), "{visibility}");
     }
 }
+
 #[test]
 fn dependency_reexports_follow_original_public_declaration_identity() {
     let map = SourceMap::new(FilePathMapping::empty());
@@ -200,6 +206,7 @@ fn dependency_reexports_follow_original_public_declaration_identity() {
         matches!(root.items.get_local(Symbol::intern("value")).unwrap().kind,BindingKind::Definition(id,_) if id.pkg==3)
     );
 }
+
 #[test]
 fn malformed_dependency_inputs_are_rejected() {
     let map = SourceMap::new(FilePathMapping::empty());
@@ -384,5 +391,157 @@ fn super_path_cannot_escape_package_root_in_imports_or_resolver() {
                 if message.contains("escapes package root")
         ),
         "expected Resolver to block Super(1) escaping package root, got: {direct:?}"
+    );
+}
+
+#[test]
+fn pub_mod_statement_exports_file_and_directory_modules_across_packages() {
+    let map = SourceMap::new(FilePathMapping::empty());
+    let diagnostics = diagnostic::DiagnosticContext::new(&map);
+
+    let mut lib = vfs::Vfs::new("mylib", "/mylib".into());
+    // Add `aa.fl` BEFORE `lib.fl`, and `zz.fl` AFTER `lib.fl` to verify order independence!
+    let aa_file = map.new_source_file(
+        FileName::Custom("mylib/aa.fl".into()),
+        "pub fn from_aa() -> i32 { 1 }".into(),
+    );
+    lib.add_file("aa.fl".into(), aa_file);
+
+    let root_file = map.new_source_file(
+        FileName::Custom("mylib/lib.fl".into()),
+        "pub mod aa;\npub mod zz;\npub mod nested;\n".into(),
+    );
+    let root = lib.add_file("lib.fl".into(), root_file);
+    lib.selected_root = Some(root);
+
+    let zz_file = map.new_source_file(
+        FileName::Custom("mylib/zz.fl".into()),
+        "pub fn from_zz() -> i32 { 2 }".into(),
+    );
+    lib.add_file("zz.fl".into(), zz_file);
+
+    let nested_mod = map.new_source_file(
+        FileName::Custom("mylib/nested/mod.fl".into()),
+        "pub mod leaf;\n".into(),
+    );
+    lib.add_file("nested/mod.fl".into(), nested_mod);
+
+    let leaf_file = map.new_source_file(
+        FileName::Custom("mylib/nested/leaf.fl".into()),
+        "pub fn from_leaf() -> i32 { 3 }".into(),
+    );
+    lib.add_file("nested/leaf.fl".into(), leaf_file);
+
+    let hidden_file = map.new_source_file(
+        FileName::Custom("mylib/hidden.fl".into()),
+        "pub fn secret() -> i32 { 9 }".into(),
+    );
+    lib.add_file("hidden.fl".into(), hidden_file);
+
+    let mut app_ok = package(
+        &map,
+        "app_ok",
+        "use mylib.aa.from_aa;\nuse mylib.zz.from_zz;\nuse mylib.nested.leaf.from_leaf;\nfn main() {}\n",
+    );
+    let ok_res = build_package_set(
+        &map,
+        &diagnostics,
+        &mut [(1, &mut app_ok), (2, &mut lib)],
+        &[edge(1, "mylib", 2)],
+    )
+    .unwrap();
+    assert!(
+        ok_res.tree.errors.is_empty(),
+        "expected pub mod file/dir exports to resolve cleanly, got: {:?}",
+        ok_res.tree.errors
+    );
+    let resolver = resolve::resolver::Resolver::new(&ok_res.tree);
+    let app_scope = ok_res.package_scopes[&1];
+    for name in ["from_aa", "from_zz", "from_leaf"] {
+        assert!(
+            matches!(
+                resolver.resolve_name(Symbol::intern(name), app_scope, rustc_span::DUMMY_SP),
+                Ok(b) if matches!(b.kind, BindingKind::Definition(d, _) if d.pkg == 2)
+            ),
+            "expected `{name}` from package 2 to be imported into app_ok"
+        );
+    }
+
+    // Undeclared `hidden.fl` remains package-visible and MUST be rejected across packages.
+    let mut app_bad = package(&map, "app_bad", "use mylib.hidden.secret;\nfn main() {}\n");
+    let bad_res = build_package_set(
+        &map,
+        &diagnostics,
+        &mut [(3, &mut app_bad), (2, &mut lib)],
+        &[edge(3, "mylib", 2)],
+    )
+    .unwrap();
+    assert!(
+        bad_res
+            .tree
+            .errors
+            .iter()
+            .any(|e| matches!(e, resolve::error::ResolveError::Inaccessible { .. })),
+        "expected undeclared file module `hidden` to remain inaccessible across packages, got: {:?}",
+        bad_res.tree.errors
+    );
+}
+
+#[test]
+fn pub_mod_statement_rejects_missing_or_duplicate_modules() {
+    let map = SourceMap::new(FilePathMapping::empty());
+    let diagnostics = diagnostic::DiagnosticContext::new(&map);
+
+    let mut missing_pkg = package(&map, "missing_pkg", "pub mod does_not_exist;\n");
+    let missing_res =
+        build_package_set(&map, &diagnostics, &mut [(1, &mut missing_pkg)], &[]).unwrap();
+    assert!(
+        missing_res
+            .tree
+            .errors
+            .iter()
+            .any(|e| matches!(e, resolve::error::ResolveError::ModuleNotFound { .. })),
+        "expected ModuleNotFound for `pub mod does_not_exist;`, got: {:?}",
+        missing_res.tree.errors
+    );
+
+    let mut dup_pkg = vfs::Vfs::new("dup_pkg", "/dup_pkg".into());
+    let root_file = map.new_source_file(
+        FileName::Custom("dup_pkg/lib.fl".into()),
+        "pub mod sub;\npub mod sub;\n".into(),
+    );
+    let root = dup_pkg.add_file("lib.fl".into(), root_file);
+    dup_pkg.selected_root = Some(root);
+    let sub_file = map.new_source_file(
+        FileName::Custom("dup_pkg/sub.fl".into()),
+        "pub fn f() {}".into(),
+    );
+    dup_pkg.add_file("sub.fl".into(), sub_file);
+    let dup_res = build_package_set(&map, &diagnostics, &mut [(2, &mut dup_pkg)], &[]).unwrap();
+    assert!(
+        dup_res
+            .tree
+            .errors
+            .iter()
+            .any(|e| matches!(e, resolve::error::ResolveError::DuplicateDefinition { .. })),
+        "expected DuplicateDefinition for duplicate `pub mod sub;`, got: {:?}",
+        dup_res.tree.errors
+    );
+
+    let mut inline_conflict = package(
+        &map,
+        "inline_conflict",
+        "mod inner { pub fn f() {} }\npub mod inner;\n",
+    );
+    let conflict_res =
+        build_package_set(&map, &diagnostics, &mut [(3, &mut inline_conflict)], &[]).unwrap();
+    assert!(
+        conflict_res
+            .tree
+            .errors
+            .iter()
+            .any(|e| matches!(e, resolve::error::ResolveError::DuplicateDefinition { .. })),
+        "expected DuplicateDefinition when `pub mod inner;` conflicts with inline `mod inner {{}}`, got: {:?}",
+        conflict_res.tree.errors
     );
 }

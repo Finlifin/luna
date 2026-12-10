@@ -14,6 +14,16 @@ use crate::impl_directive::{ImplDirective, ImplKind};
 use crate::import::{ImportDirective, ImportKind};
 use crate::scope::{Scope, ScopeKind, ScopeTree};
 
+/// A `[pub|private] mod <name>;` visibility declaration targeting an auto-discovered
+/// file or directory module in `parent_scope`.
+#[derive(Debug, Clone)]
+pub struct ModDeclDirective {
+    pub parent_scope: ScopeId,
+    pub name: Symbol,
+    pub vis: Visibility,
+    pub span: rustc_span::Span,
+}
+
 /// Context carried through an AST scan of one file.
 pub struct AstScanner<'a> {
     /// The AST being scanned.
@@ -32,6 +42,8 @@ pub struct AstScanner<'a> {
     pub imports: &'a mut Vec<ImportDirective>,
     /// Collected impl directives.
     pub impls: &'a mut Vec<ImplDirective>,
+    /// Collected `[pub|private] mod <name>;` visibility directives for file/directory modules.
+    pub mod_decls: &'a mut Vec<ModDeclDirective>,
     /// Mapping from DefId → name (for debug / dump).
     pub def_names: &'a mut Vec<(DefId, Symbol)>,
 }
@@ -73,6 +85,17 @@ impl<'a> AstScanner<'a> {
             match item_kind {
                 NodeKind::ModuleDef => {
                     self.scan_module_def(parent_scope, inner, vis)?;
+                }
+                NodeKind::ModStatement => {
+                    let name_node = self.ast.get_children(inner)[0];
+                    let name = self.extract_name(name_node)?;
+                    let span = self.ast.get_span(inner).unwrap_or(rustc_span::DUMMY_SP);
+                    self.mod_decls.push(ModDeclDirective {
+                        parent_scope,
+                        name,
+                        vis,
+                        span,
+                    });
                 }
                 NodeKind::TraitDef => {
                     self.scan_adt_def(parent_scope, inner, ScopeKind::TraitBody, vis)?;

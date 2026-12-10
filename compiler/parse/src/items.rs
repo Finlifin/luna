@@ -1407,13 +1407,18 @@ impl Parser<'_> {
         self.scoped_with_expected_prefix(TokenKind::Mod.as_ref(), |p| {
             p.eat_tokens(1);
             let id = p.try_id()?;
-
-            if !p.peek(TokenKind::LBrace.as_ref()) {
+            if id == 0 {
                 return Err(ParseError::invalid_syntax(
-                    "Expected a block after `mod` declaration".to_string(),
+                    "Expected a module name after `mod`".to_string(),
                     p.peek_next_token().kind,
                     p.next_token_span(),
                 ));
+            }
+
+            if !p.peek(TokenKind::LBrace.as_ref()) {
+                return Ok(NodeBuilder::new(NodeKind::ModStatement, p.current_span())
+                    .add_single_child(id)
+                    .build(&mut p.ast));
             }
 
             let block = p.try_block_with_rules(&[
