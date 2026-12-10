@@ -2289,45 +2289,8 @@ fn elaborate_expr_guarded(
                     req_decls.push(op.decl);
                 }
             }
-            if !req_decls.is_empty() && !elab.undo.in_speculative_probe() {
-                let mut allowed_decls: SmallVec<[DeclId; 4]> =
-                    elab.handled_effect_ops.iter().copied().collect();
-                let mut has_symbolic_row = false;
-                if let Some(exp_ret) = elab.expected_return_ty {
-                    if let TermData::Computation { effects, .. } = elab.pool().view(exp_ret.core) {
-                        for op in effects {
-                            allowed_decls.push(op.decl);
-                        }
-                    } else if exp_ret.core == TermId::ANY_TYPE
-                        || matches!(
-                            elab.pool().view(exp_ret.core),
-                            TermData::Bound { .. } | TermData::Rigid { .. }
-                        )
-                    {
-                        has_symbolic_row = true;
-                    }
-                }
-                if !has_symbolic_row {
-                    for req in req_decls {
-                        if !allowed_decls.contains(&req) {
-                            let eff_name = elab
-                                .pt
-                                .fcu
-                                .decls
-                                .meta(req)
-                                .map(|m| elab.pool().sym_str(m.name).to_string())
-                                .unwrap_or_else(|| format!("effect#{}", req.0));
-                            let diag = elab.emit_error(
-                                span,
-                                Some(2243),
-                                format!(
-                                    "unhandled effect `{eff_name}`: enclosing function does not declare `#{eff_name}` in its effect row"
-                                ),
-                            );
-                            return Err(ElabError::Failed(diag));
-                        }
-                    }
-                }
+            if !req_decls.is_empty() {
+                check_effect_decls_allowed(elab, &req_decls, span)?;
             }
             let res_ty = unwrap_computation(elab.pool(), v_ty);
             if matches!(
@@ -2344,6 +2307,14 @@ fn elaborate_expr_guarded(
             elaborate_effect_handle_expr(exec, elab, file, *comp, arms, expected, span)
         }
         OwnedExprKind::Resume(opt) => {
+            if elab.effects.is_empty() && !elab.undo.in_speculative_probe() {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2244),
+                    "`resume` is only valid inside an effect handler arm",
+                );
+                return Err(ElabError::Failed(diag));
+            }
             let resume_exp = elab.effects.last().map(|f| f.resume_input_ty);
             let resume_out_ty = elab.effects.last().map(|f| f.resume_output_ty);
             let (v_e, v_ty) = match opt {
@@ -4675,6 +4646,130 @@ fn effect_op_abi(
     }
 }
 
+fn check_effect_decls_allowed(
+    elab: &mut UnitElab<'_, '_, '_>,
+    req_decls: &[DeclId],
+    span: SourceSpan,
+) -> ElabResult<()> {
+    if req_decls.is_empty() || elab.undo.in_speculative_probe() {
+        return Ok(());
+    }
+    let mut allowed_decls: SmallVec<[DeclId; 4]> =
+        elab.handled_effect_ops.iter().copied().collect();
+    let mut has_symbolic_row = false;
+    if let Some(exp_ret) = elab.expected_return_ty {
+        if let TermData::Computation { effects, .. } = elab.pool().view(exp_ret.core) {
+            for op in effects {
+                allowed_decls.push(op.decl);
+            }
+        } else if exp_ret.core == TermId::ANY_TYPE
+            || matches!(
+                elab.pool().view(exp_ret.core),
+                TermData::Bound { .. } | TermData::Rigid { .. }
+            )
+        {
+            has_symbolic_row = true;
+        }
+    }
+    if has_symbolic_row {
+        return Ok(());
+    }
+    for &req in req_decls {
+        if !allowed_decls.contains(&req) {
+            let eff_name = elab
+                .pt
+                .fcu
+                .decls
+                .meta(req)
+                .map(|m| elab.pool().sym_str(m.name).to_string())
+                .unwrap_or_else(|| format!("effect#{}", req.0));
+            let diag = elab.emit_error(
+                span,
+                Some(2243),
+                format!(
+                    "unhandled effect `{eff_name}`: enclosing function does not declare `#{eff_name}` in its effect row"
+                ),
+            );
+            return Err(ElabError::Failed(diag));
+        }
+    }
+    Ok(())
+}
+
+fn is_irrefutable_body_pat(body: &body_ir::BodyIrBuilder, pat: body_ir::PatId) -> bool {
+    if pat.is_none() {
+        return true;
+    }
+    match body.pat_view(pat) {
+        body_ir::PatView::Wild | body_ir::PatView::Unit => true,
+        body_ir::PatView::Binding { inner, .. } | body_ir::PatView::Observe { inner, .. } => {
+            is_irrefutable_body_pat(body, inner)
+        }
+        body_ir::PatView::Tuple(items) => items.iter().all(|p| is_irrefutable_body_pat(body, p)),
+        _ => false,
+    }
+}
+
+fn is_effect_handler_group_exhaustive(
+    body: &body_ir::BodyIrBuilder,
+    fcu: &fcu::Fcu,
+    op_param_tys: &[TermId],
+    arms: &[MatchArmRef],
+) -> bool {
+    let mut saw_true = false;
+    let mut saw_false = false;
+    let mut covered_variants: SmallVec<[u32; 8]> = SmallVec::new();
+
+    for arm in arms {
+        // Guarded arms may fail at runtime and forward to an outer handler.
+        if arm.guard.is_some() {
+            continue;
+        }
+        if is_irrefutable_body_pat(body, arm.pattern) {
+            return true;
+        }
+        if op_param_tys.len() == 1 {
+            match body.pat_view(arm.pattern) {
+                body_ir::PatView::LitInline(body_ir::PatInlineLit::Bool(true)) => saw_true = true,
+                body_ir::PatView::LitInline(body_ir::PatInlineLit::Bool(false)) => saw_false = true,
+                body_ir::PatView::VariantUnit { index, .. } => {
+                    if !covered_variants.contains(&index) {
+                        covered_variants.push(index);
+                    }
+                }
+                body_ir::PatView::Variant { index, fields, .. } => {
+                    if fields.iter().all(|p| is_irrefutable_body_pat(body, p))
+                        && !covered_variants.contains(&index)
+                    {
+                        covered_variants.push(index);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if op_param_tys.len() == 1 {
+        if op_param_tys[0] == TermId::BOOL && saw_true && saw_false {
+            return true;
+        }
+        if let TermData::Nominal { decl, .. } = fcu.pool.view(op_param_tys[0])
+            && let Some(hdr) = fcu.decls.nominals.get(decl.0)
+            && !hdr.variants.is_empty()
+        {
+            let variant_count = fcu
+                .pool
+                .extra_slice(hdr.variants)
+                .first()
+                .copied()
+                .unwrap_or(0) as usize;
+            if variant_count > 0 && covered_variants.len() >= variant_count {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn elaborate_effect_handle_expr(
     exec: &FcuElabExecutor,
@@ -4739,6 +4834,7 @@ fn elaborate_effect_handle_expr(
     struct HandlerGroup {
         op_decl: DeclId,
         op_args: SmallVec<[TermId; 4]>,
+        op_param_tys: SmallVec<[TermId; 4]>,
         abi: body_ir::EffectAbi,
         sig_term: TermId,
         arms: SmallVec<[MatchArmRef; 4]>,
@@ -4864,11 +4960,41 @@ fn elaborate_effect_handle_expr(
             groups.push(HandlerGroup {
                 op_decl,
                 op_args,
+                op_param_tys,
                 abi: op_abi,
                 sig_term: inst_sig,
                 arms: v,
             });
         }
+    }
+
+    // Per `docs/algebraic-effect-and-delimited-continuation/algebraic-effect.md` ("部分处理与转发"):
+    // Any effect in `comp_effects` not exhaustively handled (including guarded arms or partial
+    // argument patterns) must forward to an enclosing outer handler or outer effect row.
+    let mut uneliminated: SmallVec<[DeclId; 4]> = SmallVec::new();
+    for g in &groups {
+        if !is_effect_handler_group_exhaustive(&elab.body, elab.pt.fcu, &g.op_param_tys, &g.arms)
+            && !uneliminated.contains(&g.op_decl)
+        {
+            uneliminated.push(g.op_decl);
+        }
+    }
+    for &(eff_decl, _) in &comp_effects {
+        let handled_exhaustively = groups.iter().any(|g| {
+            g.op_decl == eff_decl
+                && is_effect_handler_group_exhaustive(
+                    &elab.body,
+                    elab.pt.fcu,
+                    &g.op_param_tys,
+                    &g.arms,
+                )
+        });
+        if !handled_exhaustively && !uneliminated.contains(&eff_decl) {
+            uneliminated.push(eff_decl);
+        }
+    }
+    if !uneliminated.is_empty() {
+        check_effect_decls_allowed(elab, &uneliminated, span)?;
     }
 
     let handler_inputs: Vec<body_ir::EffectHandlerInput<'_>> = groups
@@ -15936,7 +16062,13 @@ pub(crate) fn unify_expected(
                 }
                 cur_exp = inner_exp;
             }
-            if let TermData::Computation { result, .. } = elab.pool().view(found_unwrapped.core) {
+            if let TermData::Computation { effects, result } =
+                elab.pool().view(found_unwrapped.core)
+            {
+                let req_decls: SmallVec<[DeclId; 4]> = effects.iter().map(|op| op.decl).collect();
+                if !req_decls.is_empty() {
+                    check_effect_decls_allowed(elab, &req_decls, span)?;
+                }
                 let fnd_res = TypeRef::new(result, found_unwrapped.env);
                 if fnd_res == expected_unwrapped
                     || try_unify(elab, fnd_res, expected_unwrapped).is_ok()

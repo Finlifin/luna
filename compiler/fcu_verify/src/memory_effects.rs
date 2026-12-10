@@ -8,17 +8,17 @@ use body_ir::{
 };
 use fcu::{
     AnalUnit, ContractBoundary, DeclFlags, DeclId, DiagId, FileId, MemoryEffect, ModuleId,
-    PerThread, PurityTier, Severity, SourceSpan, StackBoundKind, TermId, VerifyFlags,
+    PerThread, PurityTier, Severity, SourceSpan, StackBoundKind, TermId, VerifyFlags, VerifyKey,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::affine_cleanup::AffineCleanupOutput;
 use crate::codec::{
-    CallsiteBehaviorEntry, CallsiteBehaviorFlags, DepStrength, FootprintEntry, FootprintKind,
-    FootprintRootKind, ParamContractEntry, PointerParamAttrs, ReachSourceKind, ReachabilityEdge,
-    SeparatedPair, TextRegionEntry, diag_code, join_memory_effect, join_purity_tier,
-    join_stack_bound_kind,
+    CallsiteBehaviorEntry, CallsiteBehaviorFlags, CleanupAction, DepStrength, FootprintEntry,
+    FootprintKind, FootprintRootKind, ParamContractEntry, PointerParamAttrs, ReachSourceKind,
+    ReachabilityEdge, SeparatedPair, TextRegionEntry, diag_code, join_memory_effect,
+    join_purity_tier, join_stack_bound_kind,
 };
 use crate::provider::{
     CalleeOracle, VerifyBodyProvider, extract_direct_callee_decl, type_is_enum, type_is_pointer,
@@ -84,6 +84,7 @@ enum ResourceOrigin {
     Param(u32),
     EnvParam(u32),
     Local(LocalIdx),
+    Temporary(ExprId),
     HeapAlloc(ExprId),
     GlobalStatic(DeclId),
     Constant,
@@ -156,6 +157,10 @@ struct TwoGraphState {
     local_nodes: Vec<ResourceNodeId>,
     /// Maps static `DeclId` -> its `ResourceNodeId`.
     static_nodes: FxHashMap<DeclId, ResourceNodeId>,
+    /// Statics initialized along all paths reaching this point in the current function.
+    initialized_statics: FxHashSet<DeclId>,
+    /// Statement-scoped rvalue temporary nodes killed at the end of the enclosing statement.
+    stmt_temps: Vec<ResourceNodeId>,
     /// Fixed root region nodes (`MemoryRootKind`).
     root_region_nodes: [ResourceNodeId; 6],
     constant_node: ResourceNodeId,
@@ -288,9 +293,34 @@ impl TwoGraphState {
             scopes: vec![SmallVec::new()],
             local_nodes,
             static_nodes: FxHashMap::default(),
+            initialized_statics: FxHashSet::default(),
+            stmt_temps: Vec::new(),
             root_region_nodes,
             constant_node,
             diverged: false,
+        }
+    }
+
+    fn alloc_temp_node(&mut self, expr: ExprId) -> ResourceNodeId {
+        let id = ResourceNodeId(self.nodes.len() as u32);
+        self.nodes.push(ResourceNode {
+            origin: ResourceOrigin::Temporary(expr),
+            alive: AliveState::Alive,
+            generation: 0,
+            interior_generation: 0,
+            reallocated: false,
+            layout_epoch: 0,
+            is_enum: false,
+            contains: SmallVec::new(),
+        });
+        self.stmt_temps.push(id);
+        id
+    }
+
+    fn kill_stmt_temps(&mut self, kill_expr: ExprId) {
+        let temps = std::mem::take(&mut self.stmt_temps);
+        for nid in temps {
+            self.kill_node(nid, kill_expr);
         }
     }
 
@@ -441,6 +471,8 @@ impl TwoGraphState {
         for i in 0..l {
             union_deps(&mut self.local_deps[i], &other.local_deps[i]);
         }
+        self.initialized_statics
+            .retain(|d| other.initialized_statics.contains(d));
     }
 }
 
@@ -458,9 +490,156 @@ struct MemoryVerifier<'a, 'fcu> {
     param_read: Vec<bool>,
     param_written: Vec<bool>,
     param_captured: Vec<bool>,
+    /// Set of `(exit_expr, local)` pairs where Sub-Verifier 1 scheduled a drop cleanup.
+    scheduled_drops: FxHashSet<(ExprId, LocalIdx)>,
+    /// Nesting depth of `unsafe { ... }` blocks.
+    unsafe_depth: u32,
 }
 
 impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
+    /// Exit the top lexical scope in reverse declaration order: for each local scheduled to be
+    /// dropped at `exit_expr`, run dropck (`docs/resource-management/drop-elaboration.md`) to
+    /// verify that any stored pointers dereferenced by user `Drop.drop(*self)` still target live
+    /// storage, then kill the local's resource node.
+    fn exit_top_scope_with_dropck(&mut self, state: &mut TwoGraphState, exit_expr: ExprId) {
+        let Some(frame) = state.scopes.pop() else {
+            return;
+        };
+        for &local in frame.iter().rev() {
+            let idx = local.index();
+            if self.scheduled_drops.contains(&(exit_expr, local))
+                && let Some(meta) = self.body.locals.get(idx)
+            {
+                let ty = meta.ty.core;
+                if self.type_drop_derefs_stored_pointer(ty, 0) {
+                    if let Some(deps) = state.local_deps.get(idx).cloned() {
+                        let own_node = state.local_nodes.get(idx).copied();
+                        for dep in deps {
+                            if Some(dep.node) != own_node {
+                                self.check_dep_valid(state, dep, exit_expr);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(&nid) = state.local_nodes.get(idx) {
+                state.kill_node(nid, exit_expr);
+            }
+        }
+    }
+
+    /// Returns `true` iff `ty` (or any field/element inside `ty`) has an explicit user `impl Drop`
+    /// whose `drop(*self)` dereferences a pointer stored inside `self` (or passes `self` to a call).
+    fn type_drop_derefs_stored_pointer(&mut self, ty: TermId, depth: usize) -> bool {
+        use semantic_pool::TermData;
+        if depth > 8 || ty == TermId::ANY_TYPE || ty == TermId::VOID {
+            return false;
+        }
+        match self.pt.fcu.pool.view(ty) {
+            TermData::Optional(inner) | TermData::Lift(inner) => {
+                self.type_drop_derefs_stored_pointer(inner, depth + 1)
+            }
+            TermData::Tuple(elems) => elems
+                .iter()
+                .any(|&e| self.type_drop_derefs_stored_pointer(e, depth + 1)),
+            TermData::Nominal { decl, .. } => {
+                if let Some(drop_trait) = self.pt.fcu.protocols.drop_trait {
+                    let impl_decls = self
+                        .pt
+                        .fcu
+                        .impl_index
+                        .lookup_bucket(drop_trait, fcu::TypeHeadKey::nominal(decl));
+                    let mut drop_method_decl = None;
+                    for imp_decl in impl_decls {
+                        if let Some(hdr) = self.pt.fcu.decls.impls.get(imp_decl.0) {
+                            for &raw_m in self.pt.fcu.pool.extra_slice(hdr.methods) {
+                                let m_decl = DeclId(raw_m);
+                                if self
+                                    .pt
+                                    .fcu
+                                    .decls
+                                    .meta(m_decl)
+                                    .is_some_and(|m| self.pt.fcu.pool.sym_str(m.name) == "drop")
+                                {
+                                    drop_method_decl = Some(m_decl);
+                                    break;
+                                }
+                            }
+                        }
+                        if drop_method_decl.is_some() {
+                            break;
+                        }
+                    }
+                    if let Some(drop_fn) = drop_method_decl {
+                        if let Ok(Some(drop_body)) =
+                            self.provider.body_for(self.pt, VerifyKey::Decl(drop_fn))
+                        {
+                            let b = drop_body.as_ref();
+                            let is_direct_self_slot = |e: ExprId| -> bool {
+                                match b.expr_view(e) {
+                                    ExprView::Local(l) => l.0 == 0,
+                                    ExprView::PtrField { pointer, .. }
+                                    | ExprView::PtrAnonField { pointer, .. } => {
+                                        matches!(b.expr_view(pointer), ExprView::Local(l) if l.0 == 0)
+                                    }
+                                    _ => false,
+                                }
+                            };
+                            for i in 0..b.node_count() {
+                                let eid = ExprId(i as u32);
+                                match b.expr_view(eid) {
+                                    ExprView::ReadPtr(ptr)
+                                    | ExprView::WritePtr { pointer: ptr, .. } => {
+                                        if !is_direct_self_slot(ptr) {
+                                            return true;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        } else if type_may_carry_view(self.pt.fcu, ty) {
+                            // `drop_fn` body was already verified and freed (`BodyIrHandle::DROPPED`)
+                            // or lives in a mounted `.flimg`. Dereferencing a stored pointer field
+                            // records `ArgMemRead`/`ArgMemReadWrite`/`ReadOnly`/`Unknown` in its
+                            // published `FnVerificationSummary` (unlike an empty `Drop` which has
+                            // `MemoryEffect::None`).
+                            let drop_mem = self
+                                .pt
+                                .fcu
+                                .decls
+                                .verify_summaries
+                                .get(drop_fn.0)
+                                .and_then(|sid| self.pt.fcu.summaries.get(*sid))
+                                .and_then(|s| MemoryEffect::from_u8(s.memory_effect));
+                            if !matches!(drop_mem, Some(MemoryEffect::None)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                if let Some(hdr) = self.pt.fcu.decls.nominals.get(decl.0) {
+                    if !hdr.fields.is_empty() {
+                        let field_tys: SmallVec<[TermId; 8]> = self
+                            .pt
+                            .fcu
+                            .pool
+                            .extra_slice(hdr.fields)
+                            .chunks_exact(2)
+                            .map(|pair| TermId(pair[1]))
+                            .collect();
+                        for fty in field_tys {
+                            if self.type_drop_derefs_stored_pointer(fty, depth + 1) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     fn emit_error(&mut self, expr: ExprId, code: u32, msg: impl Into<String>) -> DiagId {
         let span = self.expr_span(expr);
         let id = if self.oracle.suppress_diagnostics() {
@@ -629,7 +808,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     field_or_target,
                 });
             }
-            ResourceOrigin::Local(_) | ResourceOrigin::HeapAlloc(_) | ResourceOrigin::Constant => {
+            ResourceOrigin::Local(_)
+            | ResourceOrigin::Temporary(_)
+            | ResourceOrigin::HeapAlloc(_)
+            | ResourceOrigin::Constant => {
                 // Non-escaping private local storage / constant reads stay internal to the body!
             }
         }
@@ -693,12 +875,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             TermId::VOID
         };
         let returns_view_carrier = type_may_carry_view(self.pt.fcu, ret_ty);
+        let returns_local_escape_carrier =
+            returns_view_carrier || type_may_contain_closure(self.pt.fcu, ret_ty, 0);
         for &dep in deps {
             let Some(node) = state.nodes.get(dep.node.0 as usize) else {
                 continue;
             };
             if let ResourceOrigin::Local(l) = node.origin {
-                if returns_view_carrier {
+                if returns_local_escape_carrier {
                     // Returning a pointer/view into this function's local storage is always
                     // `E7306 LocalAddressEscape` (whether via `return` or block tail after scope exit).
                     self.emit_error(
@@ -712,6 +896,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 continue;
             }
+            if let ResourceOrigin::Temporary(texpr) = node.origin {
+                if returns_local_escape_carrier {
+                    self.emit_error(
+                        ret_expr,
+                        diag_code::LOCAL_ADDRESS_ESCAPE,
+                        format!(
+                            "pointer or view to temporary value (origin e{}) escapes function scope",
+                            texpr.0
+                        ),
+                    );
+                }
+                continue;
+            }
             if !returns_view_carrier {
                 continue;
             }
@@ -720,7 +917,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 continue;
             };
             match node.origin {
-                ResourceOrigin::Local(_) => unreachable!("handled above"),
+                ResourceOrigin::Local(_) | ResourceOrigin::Temporary(_) => {
+                    unreachable!("handled above")
+                }
                 ResourceOrigin::Param(idx) => {
                     if let Some(cap) = self.param_captured.get_mut(idx as usize) {
                         *cap = true;
@@ -867,8 +1066,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             // ── Control flow & blocks ───────────────────────────────────────
             ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
                 state.push_scope();
+                let saved_temps = std::mem::take(&mut state.stmt_temps);
                 for stmt in statements.iter() {
                     self.eval_expr(state, stmt);
+                    state.kill_stmt_temps(stmt);
                     if state.diverged {
                         break;
                     }
@@ -878,7 +1079,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 } else {
                     DepSet::new()
                 };
-                state.exit_top_scope(expr);
+                state.kill_stmt_temps(expr);
+                state.stmt_temps = saved_temps;
+                self.exit_top_scope_with_dropck(state, expr);
                 res
             }
 
@@ -1027,7 +1230,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         self.eval_expr(&mut arm_state, arm.guard);
                     }
                     let arm_deps = self.eval_expr(&mut arm_state, arm.body);
-                    arm_state.exit_top_scope(arm.body);
+                    self.exit_top_scope_with_dropck(&mut arm_state, arm.body);
                     if !arm_state.diverged {
                         union_deps(&mut merged_deps, &arm_deps);
                         if let Some(ref mut acc) = merged_state {
@@ -1054,7 +1257,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     let mut iter_state = loop_state.clone();
                     iter_state.push_scope();
                     self.eval_expr(&mut iter_state, body);
-                    iter_state.exit_top_scope(body);
+                    self.exit_top_scope_with_dropck(&mut iter_state, body);
                     loop_state.join_from(&iter_state);
                 }
                 state.join_from(&loop_state);
@@ -1080,12 +1283,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 DepSet::new()
             }
 
-            ExprView::UnsafeScope(inner) => self.eval_expr(state, inner),
+            ExprView::UnsafeScope(inner) => {
+                self.unsafe_depth += 1;
+                let deps = self.eval_expr(state, inner);
+                self.unsafe_depth -= 1;
+                deps
+            }
 
             // ── Runtime Pointers (Two-Graph Core Operations) ────────────────
             ExprView::AddressOf(target) => {
                 // Distinguish taking address of a local slot (`Local(l)` / `Field(Local(l), f)`)
-                // vs taking address of a variant payload bound via `LayoutStable`.
+                // vs taking address of a variant payload bound via `LayoutStable` vs rvalue temp.
                 if let Some((local, field_opt)) = self.resolve_root_local(target) {
                     // Check if `local` itself carries a `LayoutStable` enum payload binding or
                     // an already-invalidated borrowed view (e.g. `old_slice.len()` auto-refing
@@ -1127,7 +1335,26 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     );
                     out
                 } else {
-                    self.eval_expr(state, target)
+                    let inner_deps = self.eval_expr(state, target);
+                    if is_rvalue_temp_target(self.body, target) {
+                        let tid = state.alloc_temp_node(expr);
+                        let mut out = DepSet::new();
+                        insert_dep(
+                            &mut out,
+                            ViewDep {
+                                node: tid,
+                                generation: 0,
+                                interior_generation: None,
+                                layout_epoch: 0,
+                                field: FootprintEntry::WHOLE_SLOT,
+                                strength: DepStrength::Alive,
+                                origin_expr: expr,
+                            },
+                        );
+                        out
+                    } else {
+                        inner_deps
+                    }
                 }
             }
 
@@ -1192,6 +1419,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     for &dep in &ptr_deps {
                         self.check_dep_valid(state, dep, expr);
                         self.record_access_for_dep(state, dep, FootprintKind::Read);
+                        if self.unsafe_depth == 0
+                            && let Some(node) = state.nodes.get(dep.node.0 as usize)
+                            && let ResourceOrigin::GlobalStatic(decl) = node.origin
+                            && !state.initialized_statics.contains(&decl)
+                            && let Some(st) = self.pt.fcu.decls.statics.get(decl.0)
+                            && st.init == TermId::ANY_TYPE
+                            && !self
+                                .provider
+                                .resolve_meta(self.pt.fcu, decl)
+                                .is_some_and(|m| m.flags.contains(DeclFlags::C_ABI))
+                        {
+                            self.emit_error(
+                                expr,
+                                diag_code::USE_BEFORE_INIT,
+                                "cannot read uninitialized `static` storage in safe code",
+                            );
+                        }
                     }
                 }
                 // Reading a scalar value detaches provenance; reading a pointer-typed field
@@ -1217,8 +1461,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     let node_info = state
                         .nodes
                         .get(dep.node.0 as usize)
-                        .map(|n| (n.is_enum, !matches!(n.origin, ResourceOrigin::Local(_))));
-                    if let Some((is_enum, target_is_external)) = node_info {
+                        .map(|n| (n.is_enum, n.origin));
+                    if let Some((is_enum, origin)) = node_info {
+                        let target_is_external = !matches!(
+                            origin,
+                            ResourceOrigin::Local(_) | ResourceOrigin::Temporary(_)
+                        );
+                        if let ResourceOrigin::GlobalStatic(decl) = origin {
+                            state.initialized_statics.insert(decl);
+                        }
+                        if let ResourceOrigin::Local(loc) = origin
+                            && let Some(slot) = state.local_deps.get_mut(loc.index())
+                        {
+                            union_deps(slot, &val_deps);
+                        }
                         if is_enum
                             && dep.strength != DepStrength::LayoutStable
                             && dep.field == FootprintEntry::WHOLE_SLOT
@@ -1403,7 +1659,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 };
 
-                let canon_name = self.pt.fcu.pool.sym_str(semantic_pool::SymId(variant));
+                let canon_name = if binding.is_some() {
+                    self.pt
+                        .fcu
+                        .pool
+                        .try_sym_str(semantic_pool::SymId(variant))
+                        .unwrap_or("")
+                } else {
+                    ""
+                };
                 let op_short = canon_name.rsplit('.').next().unwrap_or(canon_name);
 
                 let is_syscall = op_short.starts_with("syscall") && op_short.len() == 8;
@@ -3047,6 +3311,19 @@ pub fn verify_memory_effects(
     let param_count = (body.header.param_count as usize).min(body.locals.len());
     let mut state = TwoGraphState::new(pt.fcu, body);
 
+    let mut scheduled_drops = FxHashSet::default();
+    for site in &affine.cleanup_sites {
+        if matches!(
+            site.action,
+            CleanupAction::ScopeExitDrop
+                | CleanupAction::DropUnconditional
+                | CleanupAction::DropConditional
+                | CleanupAction::DropPartialField
+        ) {
+            scheduled_drops.insert((ExprId(site.expr_id), site.local));
+        }
+    }
+
     let mut verifier = MemoryVerifier {
         pt,
         unit,
@@ -3061,6 +3338,8 @@ pub fn verify_memory_effects(
         param_read: vec![false; param_count],
         param_written: vec![false; param_count],
         param_captured: vec![false; param_count],
+        scheduled_drops,
+        unsafe_depth: 0,
     };
 
     // 1. Register `separated(param_i, param_j)` preconditions before evaluating body.
@@ -3387,6 +3666,50 @@ fn type_can_hold_pointer_or_view(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool
             args.iter()
                 .any(|&a| type_can_hold_pointer_or_view(fcu, a, depth + 1))
         }
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `target` of `AddressOf(target)` evaluates an rvalue temporary (such as a
+/// function call or struct literal) rather than an existing addressable place.
+fn is_rvalue_temp_target(body: BodyIrRef<'_>, target: ExprId) -> bool {
+    if target.is_none() || target.index() >= body.node_count() {
+        return false;
+    }
+    match body.expr_view(target) {
+        ExprView::Local(_)
+        | ExprView::StaticAddress(_)
+        | ExprView::ConstAddress { .. }
+        | ExprView::ReadPtr(_)
+        | ExprView::PtrField { .. }
+        | ExprView::PtrAnonField { .. }
+        | ExprView::AddressOf(_) => false,
+        ExprView::AnonField { value, .. } | ExprView::NamedField { value, .. } => {
+            is_rvalue_temp_target(body, value)
+        }
+        _ => true,
+    }
+}
+
+/// Returns `true` iff `ty` is or contains a closure type (used for `E7306` local-address escape
+/// checks when returning a closure that captures a pointer to a local variable).
+fn type_may_contain_closure(fcu: &fcu::Fcu, ty: TermId, depth: usize) -> bool {
+    use semantic_pool::TermData;
+    if depth > 8 || ty == TermId::ANY_TYPE || ty == TermId::VOID {
+        return false;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Closure { .. } | TermData::ContextualClosure { .. } => true,
+        TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::ErrorResult { result: inner, .. }
+        | TermData::DeferredErrorResult { result: inner, .. }
+        | TermData::Computation { result: inner, .. } => {
+            type_may_contain_closure(fcu, inner, depth + 1)
+        }
+        TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| type_may_contain_closure(fcu, e, depth + 1)),
         _ => false,
     }
 }

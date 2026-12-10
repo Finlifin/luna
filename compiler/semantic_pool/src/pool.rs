@@ -431,6 +431,26 @@ impl SemanticPool {
         }
     }
 
+    /// Bounds-checked read of an interned string; returns `None` if `sym` is not a valid `SymId`.
+    #[inline]
+    pub fn try_sym_str(&self, sym: SymId) -> Option<&str> {
+        if sym == SymId::EMPTY {
+            return Some("");
+        }
+        let lane = sym.lane();
+        let idx = sym.local_idx();
+        if lane >= MMAP_LANE_BASE && lane < SENTINEL_LANE {
+            let img = self.mounted_images.get((lane - MMAP_LANE_BASE) as usize)?;
+            if idx < img.sym_count() {
+                Some(img.sym_str(idx))
+            } else {
+                None
+            }
+        } else {
+            self.locals.get(lane as usize)?.try_sym_str(idx)
+        }
+    }
+
     /// Deterministic 64-bit hash of an interned string (lane-independent).
     #[inline]
     pub fn sym_hash(&self, sym: SymId) -> u64 {

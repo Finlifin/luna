@@ -177,6 +177,21 @@ impl<T> ChunkedImmutableVec<T> {
                 .expect("published large item")
         }
     }
+
+    #[inline]
+    pub fn try_get(&self, idx: u32) -> Option<&T> {
+        if idx >= self.len.load(Ordering::Acquire) {
+            return None;
+        }
+        let chunk_idx = (idx as usize) >> LARGE_CHUNK_SHIFT;
+        let offset = (idx as usize) & (LARGE_CHUNK_LEN - 1);
+        let chunk_ptr = self.chunks.get(chunk_idx)?.load(Ordering::Acquire);
+        if chunk_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: Reader observed `idx < len` via Acquire; slot is immutable.
+        unsafe { (*(*chunk_ptr.add(offset)).get()).as_ref() }
+    }
 }
 
 impl<T> Default for ChunkedImmutableVec<T> {
@@ -632,6 +647,39 @@ impl PoolLocal {
             let ptr = (*chunk_ptr).bytes[slot].get() as *const u8;
             let slice = std::slice::from_raw_parts(ptr, meta.byte_len as usize);
             std::str::from_utf8_unchecked(slice)
+        }
+    }
+
+    #[inline]
+    pub fn try_sym_str(&self, local_idx: u32) -> Option<&str> {
+        let chunk_idx = (local_idx as usize) >> TERM_CHUNK_SHIFT;
+        let slot = (local_idx as usize) & TERM_CHUNK_MASK;
+        let chunk_ptr = self.sym_meta_chunks.get(chunk_idx)?.load(Ordering::Acquire);
+        if chunk_ptr.is_null() {
+            return None;
+        }
+        let meta = unsafe { *(*chunk_ptr).entries[slot].get() };
+        if meta.byte_len == 0 {
+            return Some("");
+        }
+        if (meta.byte_start & LARGE_SYM_BIT) != 0 {
+            let lidx = meta.byte_start & !LARGE_SYM_BIT;
+            return self.large_strings.try_get(lidx).map(|s| s.as_ref());
+        }
+        let offset = meta.byte_start as usize;
+        let bchunk_idx = offset >> STR_CHUNK_SHIFT;
+        let bslot = offset & STR_CHUNK_MASK;
+        let bchunk_ptr = self
+            .sym_byte_chunks
+            .get(bchunk_idx)?
+            .load(Ordering::Acquire);
+        if bchunk_ptr.is_null() || bslot.saturating_add(meta.byte_len as usize) > STR_CHUNK_LEN {
+            return None;
+        }
+        unsafe {
+            let ptr = (*bchunk_ptr).bytes[bslot].get() as *const u8;
+            let slice = std::slice::from_raw_parts(ptr, meta.byte_len as usize);
+            std::str::from_utf8(slice).ok()
         }
     }
 

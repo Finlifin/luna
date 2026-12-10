@@ -95,6 +95,8 @@ struct LocalTrack {
     last_borrow_expr: ExprId,
     /// Active borrow held BY this local (when this local is a pointer referencing another local).
     holds_borrow: Option<BorrowTarget>,
+    /// True if this local holds a one-shot (`FnOnce`-like) closure that consumes an affine capture.
+    is_oneshot_closure: bool,
 }
 
 impl Default for LocalTrack {
@@ -109,6 +111,7 @@ impl Default for LocalTrack {
             borrowed_fields: SmallVec::new(),
             last_borrow_expr: ExprId::NONE,
             holds_borrow: None,
+            is_oneshot_closure: false,
         }
     }
 }
@@ -242,6 +245,7 @@ struct AffineChecker<'a, 'fcu> {
     drop_glue_roots: Vec<TermId>,
     loop_stack: Vec<LoopFrame>,
     active_handler_continuations: Vec<LocalIdx>,
+    last_expr_is_oneshot_closure: bool,
     first_error: Option<DiagId>,
 }
 
@@ -411,7 +415,17 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
 
             // ── Let binding ─────────────────────────────────────────────────
             ExprView::Let { binding, value } => {
+                self.last_expr_is_oneshot_closure = false;
                 let borrow = self.check_expr(state, value);
+                let is_oneshot = std::mem::take(&mut self.last_expr_is_oneshot_closure)
+                    || matches!(
+                        self.body.expr_view(value),
+                        ExprView::Local(src)
+                            if state
+                                .locals
+                                .get(src.index())
+                                .is_some_and(|t| t.is_oneshot_closure)
+                    );
                 if state.diverged {
                     return None;
                 }
@@ -420,6 +434,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     track.state = InitState::Live;
                     track.init_expr = Some(expr);
                     track.holds_borrow = borrow;
+                    track.is_oneshot_closure = is_oneshot;
                 }
                 None
             }
@@ -1041,9 +1056,22 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             }
 
             ExprView::CallSimple { callee, arguments } => {
-                // Calling a closure/fn value borrows the callee rather than consuming/moving it.
+                // Calling a closure/fn value borrows the callee unless it is a one-shot closure
+                // that consumes an affine capture by move, in which case calling it consumes it!
                 if let Some((local, field)) = self.resolve_root_local(callee) {
                     self.check_local_readable(state, local, field, callee);
+                    if field.is_none()
+                        && state
+                            .locals
+                            .get(local.index())
+                            .is_some_and(|t| t.is_oneshot_closure)
+                    {
+                        if let Some(track) = state.locals.get_mut(local.index())
+                            && matches!(track.state, InitState::Live)
+                        {
+                            track.state = InitState::Moved { move_expr: expr };
+                        }
+                    }
                 } else if let Some(bt) = self.check_expr(state, callee) {
                     state.release_borrow_target(bt);
                 }
@@ -1276,7 +1304,19 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     }
                 }
                 self.check_expr(&mut closure_state, body);
+                let consumes_affine_capture = captures.iter().any(|cap| {
+                    let cidx = cap.binding.index();
+                    let is_copy = self.local_is_copy.get(cidx).copied().unwrap_or(false);
+                    !is_copy
+                        && closure_state
+                            .locals
+                            .get(cidx)
+                            .is_some_and(|t| !matches!(t.state, InitState::Live))
+                });
                 self.exit_top_scope(&mut closure_state, body);
+                if consumes_affine_capture {
+                    self.last_expr_is_oneshot_closure = true;
+                }
                 None
             }
 
@@ -1927,18 +1967,127 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 continue;
             }
             let ty = self.body.locals[idx].ty.core;
-            match state.locals[idx].state {
+            match &state.locals[idx].state {
                 InitState::Live => {
                     self.emit_cleanup_site(exit_expr, CleanupAction::ScopeExitDrop, local, ty);
                 }
                 InitState::MaybeMoved { .. } => {
                     self.emit_cleanup_site(exit_expr, CleanupAction::DropConditional, local, ty);
                 }
-                InitState::PartialMoved { .. } => {
+                InitState::PartialMoved { moved_fields, .. } => {
+                    let moved_copy = moved_fields.clone();
+                    self.check_partial_move_user_drop(local, ty, &moved_copy, exit_expr);
                     self.emit_cleanup_site(exit_expr, CleanupAction::DropPartialField, local, ty);
                 }
                 InitState::Moved { .. } | InitState::Uninitialized => {}
             }
+        }
+    }
+
+    /// Per `docs/resource-management/moves-and-initialization.md` ("部分移出与恢复") and
+    /// `drop-elaboration.md`: if a partially moved local has a user `impl Drop`, verify that
+    /// `Drop.drop(*self)` does not read any moved-out field.
+    fn check_partial_move_user_drop(
+        &mut self,
+        local: LocalIdx,
+        ty: TermId,
+        moved_fields: &[u32],
+        exit_expr: ExprId,
+    ) {
+        if moved_fields.is_empty() {
+            return;
+        }
+        let semantic_pool::TermData::Nominal { decl, .. } = self.pt.fcu.pool.view(ty) else {
+            return;
+        };
+        let Some(drop_trait) = self.pt.fcu.protocols.drop_trait else {
+            return;
+        };
+        let impl_decls = self
+            .pt
+            .fcu
+            .impl_index
+            .lookup_bucket(drop_trait, fcu::TypeHeadKey::nominal(decl));
+        let mut drop_method_decl = None;
+        for imp_decl in impl_decls {
+            if let Some(hdr) = self.pt.fcu.decls.impls.get(imp_decl.0) {
+                for &raw_m in self.pt.fcu.pool.extra_slice(hdr.methods) {
+                    let m_decl = fcu::DeclId(raw_m);
+                    if self
+                        .pt
+                        .fcu
+                        .decls
+                        .meta(m_decl)
+                        .is_some_and(|m| self.pt.fcu.pool.sym_str(m.name) == "drop")
+                    {
+                        drop_method_decl = Some(m_decl);
+                        break;
+                    }
+                }
+            }
+            if drop_method_decl.is_some() {
+                break;
+            }
+        }
+        let Some(drop_fn) = drop_method_decl else {
+            return;
+        };
+        // Inspect the user `Drop.drop(*self)` body to determine which fields of `self` (`Local(0)`)
+        // it accesses. If the body isn't available, conservatively reject dropping a partially moved
+        // value with a custom `Drop`.
+        let mut reads_whole_self = false;
+        let mut accessed_fields: SmallVec<[u32; 8]> = SmallVec::new();
+        if let Ok(Some(drop_body)) = self
+            .provider
+            .body_for(self.pt, fcu::VerifyKey::Decl(drop_fn))
+        {
+            let b = drop_body.as_ref();
+            for i in 0..b.node_count() {
+                let eid = ExprId(i as u32);
+                match b.expr_view(eid) {
+                    ExprView::PtrField { pointer, index, .. }
+                    | ExprView::PtrAnonField { pointer, index, .. } => {
+                        let base_is_self = matches!(b.expr_view(pointer), ExprView::Local(l) if l.0 == 0)
+                            || matches!(
+                                b.expr_view(pointer),
+                                ExprView::ReadPtr(inner) if matches!(b.expr_view(inner), ExprView::Local(l) if l.0 == 0)
+                            );
+                        if base_is_self && !accessed_fields.contains(&index) {
+                            accessed_fields.push(index);
+                        }
+                    }
+                    ExprView::AnonField { value, index, .. } => {
+                        let val_is_self = matches!(b.expr_view(value), ExprView::Local(l) if l.0 == 0)
+                            || matches!(
+                                b.expr_view(value),
+                                ExprView::ReadPtr(inner) if matches!(b.expr_view(inner), ExprView::Local(l) if l.0 == 0)
+                            );
+                        if val_is_self && !accessed_fields.contains(&index) {
+                            accessed_fields.push(index);
+                        }
+                    }
+                    ExprView::Call { arguments, .. } => {
+                        for arg in arguments.iter() {
+                            if matches!(b.expr_view(arg.value), ExprView::Local(l) if l.0 == 0) {
+                                reads_whole_self = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            reads_whole_self = true;
+        }
+        if reads_whole_self || moved_fields.iter().any(|f| accessed_fields.contains(f)) {
+            self.emit_error(
+                exit_expr,
+                diag_code::PARTIAL_MOVE_USE,
+                format!(
+                    "cannot drop partially moved local %{}: `Drop.drop` accesses moved-out field(s)",
+                    local.0
+                ),
+            );
         }
     }
 
@@ -1969,7 +2118,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             ty,
                         );
                     }
-                    InitState::PartialMoved { .. } => {
+                    InitState::PartialMoved {
+                        ref moved_fields, ..
+                    } => {
+                        let moved_copy = moved_fields.clone();
+                        self.check_partial_move_user_drop(local, ty, &moved_copy, return_expr);
                         self.emit_cleanup_site(
                             return_expr,
                             CleanupAction::DropPartialField,
@@ -2090,6 +2243,7 @@ pub fn verify_affine_and_cleanup(
         drop_glue_roots: Vec::new(),
         loop_stack: Vec::new(),
         active_handler_continuations: Vec::new(),
+        last_expr_is_oneshot_closure: false,
         first_error: None,
     };
 

@@ -608,7 +608,8 @@ impl FcuElabExecutor {
             );
             vm.eval_body(&ct_body, &[]).unwrap_or(TermId::VAL_UNIT)
         } else {
-            TermId::VAL_UNIT
+            // `TermId::ANY_TYPE` marks a `static` declared without an initializer (`static S: T;`).
+            TermId::ANY_TYPE
         };
 
         let volatile = pt

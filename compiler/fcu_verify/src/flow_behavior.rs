@@ -89,6 +89,7 @@ struct FlowBehaviorChecker<'a, 'fcu> {
     has_loop_decreases: bool,
     saw_unsafe_scope: bool,
     clears_no_trap: bool,
+    has_unproven_assume: Option<ExprId>,
     first_error: Option<DiagId>,
     text_active: bool,
     text_origins: Vec<Option<TextOrigin>>,
@@ -499,6 +500,11 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                         self.refine_env_with_condition(env, condition, true);
                         if eval == ScalarVal::Bool(true) {
                             self.flow_elisions.set(expr.0);
+                        } else if role == Some(PredicateRole::Assume) {
+                            if self.has_unproven_assume.is_none() {
+                                self.has_unproven_assume = Some(expr);
+                            }
+                            self.clears_no_trap = true;
                         }
                     }
                     (PredicateKind::Check | PredicateKind::Ensure, _) => match eval {
@@ -895,6 +901,7 @@ pub fn verify_flow_and_certify_summary(
         has_loop_decreases: false,
         saw_unsafe_scope: false,
         clears_no_trap: false,
+        has_unproven_assume: None,
         first_error: None,
         text_active,
         text_origins,
@@ -976,6 +983,24 @@ pub fn verify_flow_and_certify_summary(
         }
         if effect_row == TermId::EMPTY_ROW {
             effect_row = root_ef;
+        }
+    }
+
+    // 4b. Enforce P4 runtime purity against uneliminated algebraic effects and unproven `assumes`.
+    if declared_pure {
+        if effect_row != TermId::EMPTY_ROW {
+            checker.emit_error(
+                body.root,
+                diag_code::PURE_VIOLATION,
+                "`pure fn` cannot declare or request unhandled algebraic effects (P4)",
+            );
+        }
+        if let Some(assume_expr) = checker.has_unproven_assume {
+            checker.emit_error(
+                assume_expr,
+                diag_code::PURE_VIOLATION,
+                "`pure fn` cannot contain unproven `assumes` predicate (P4)",
+            );
         }
     }
 
