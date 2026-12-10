@@ -196,15 +196,15 @@ impl Object {
         key and position while recording the new value's domain.
     -}
     pub pure comptime fn concat(self, right: Object) -> Object {
-        bindings.object_concat(self, right)
+        bindings.compiler_object_concat(self, right)
     }
 
     pub pure comptime fn append(self, value: T, .key: ?Symbol = null) -> Object where T {
-        bindings.object_append<T>(self, value, .key = key)
+        bindings.compiler_object_append(T, self, key, value)
     }
 
     pub pure comptime fn replace(self, index: Integer, value: T) -> Object where T {
-        bindings.object_replace<T>(self, index, value)
+        bindings.compiler_object_replace(T, self, index, value)
     }
 
     {-
@@ -212,22 +212,22 @@ impl Object {
         replacement is prepared before writeback; saved Objects stay unchanged.
     -}
     pub comptime fn set(self, index: Integer, value: T) where T {
-        self = bindings.object_replace<T>(self, index, value);
+        self = bindings.compiler_object_replace(T, self, index, value);
     }
 
     pub comptime fn push(self, value: T, .key: ?Symbol = null) where T {
-        self = bindings.object_append<T>(self, value, .key = key);
+        self = bindings.compiler_object_append(T, self, key, value);
     }
 
     pub comptime fn extend_with(self, other: Object) {
-        self = bindings.object_concat(self, other);
+        self = bindings.compiler_object_concat(self, other);
     }
 
     pub comptime fn set_at(self, index: Integer, value: T) -> bool where T {
         if index < 0 or index >= self.length() {
             return false;
         }
-        self = bindings.object_replace<T>(self, index, value);
+        self = bindings.compiler_object_replace(T, self, index, value);
         true
     }
 
@@ -235,7 +235,7 @@ impl Object {
         if index < 0 or index >= self.length() {
             return false;
         }
-        self = bindings.object_remove(self, index);
+        self = bindings.compiler_object_remove(self, index);
         true
     }
 
@@ -245,7 +245,7 @@ impl Object {
     }
 
     pub pure comptime fn remove(self, index: Integer) -> Object {
-        bindings.object_remove(self, index)
+        bindings.compiler_object_remove(self, index)
     }
 
     {-

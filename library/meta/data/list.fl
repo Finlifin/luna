@@ -37,11 +37,11 @@ impl List<T> where T {
     }
 
     pub pure comptime fn length(self) -> Integer {
-        bindings.list_length(self)
+        bindings.compiler_list_length(T, self)
     }
 
     pub pure comptime fn is_empty(self) -> bool {
-        bindings.list_length(self) == 0
+        bindings.compiler_list_length(T, self) == 0
     }
 
     {-
