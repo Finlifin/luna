@@ -438,3 +438,33 @@ fn demo() {
     let bad_skip = src_macro.replace("let   s = 1;", "let   s = 2;");
     assert!(verify_formatted_output(&parsed_macro, &bad_skip, "macro.fl", &cfg).is_err());
 }
+
+#[test]
+fn formats_generic_type_bind_patterns_without_stack_overflow() {
+    let src = "\
+fn classify() -> u8 where A: Type {
+    inline if A is do {
+        'DefaultAllocator => 0,
+        'ArenaAllocator<> => 1,
+        'std.mem.ArenaAllocator<Backing: B> => 2,
+        'Box<U> => 3,
+        _ => 4,
+    }
+}
+";
+    let cfg = FormatConfig::default();
+    let res =
+        fmt::format_source(src, "generic_type_pat.fl", &cfg, false).expect("format succeeded");
+    assert!(
+        res.formatted.contains("'ArenaAllocator<>"),
+        "{}",
+        res.formatted
+    );
+    assert!(res.formatted.contains("'Box<U>"), "{}", res.formatted);
+    assert!(
+        res.formatted
+            .contains("'std.mem.ArenaAllocator<Backing: B>"),
+        "{}",
+        res.formatted
+    );
+}

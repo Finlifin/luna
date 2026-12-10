@@ -3235,6 +3235,7 @@ fn elaborate_match_expr(
                     && comptime_val_matches_hir_pat(exec, elab, file, ct_val, arm.pat)
                 {
                     let prev = elab.modal;
+                    let saved_clause_len = elab.clause_scope.len();
                     elab.modal.remove(UnitModalFlags::IN_INLINE_CONTROL);
                     elab.locals.push_scope();
                     let mut init_stmts = SmallVec::<[ExprId; 4]>::new();
@@ -3250,6 +3251,7 @@ fn elaborate_match_expr(
                     );
                     let res = elaborate_expr(exec, elab, file, arm.body, expected);
                     elab.locals.pop_scope();
+                    elab.clause_scope.truncate(saved_clause_len);
                     elab.modal = prev;
                     return res.map(|(body_e, body_ty)| {
                         if init_stmts.is_empty() {
@@ -13394,11 +13396,49 @@ fn comptime_val_matches_hir_pat(
             _ => false,
         },
         crate::hir_repr::OwnedPatternKind::NormalForm { head, args } => {
-            let pat_head = resolve_expr_to_decl(elab.pt, file, *head);
+            let mut pat_head = resolve_expr_to_decl(elab.pt, file, *head);
+            // Unwrap transparent type aliases on the pattern head (e.g. `'DefaultAllocator`).
+            if let Some(d) = pat_head {
+                if elab
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(d)
+                    .is_some_and(|m| m.kind == DeclKind::TypeAlias)
+                {
+                    if let Ok(ad) = elab.pt.ensure_alias_def(d, exec) {
+                        match elab.pool().view(ad.target_ty) {
+                            TermData::Nominal { decl: td, .. }
+                            | TermData::NormalForm { head: td, .. } => pat_head = Some(td),
+                            _ => {}
+                        }
+                    }
+                }
+            }
             let pat_head_name = pat_head
                 .and_then(|d| elab.pt.fcu.decls.meta(d))
                 .map(|m| elab.pool().sym_str(m.name).to_string());
+            let mut matched_nominal_decl: Option<DeclId> = None;
             let val_args: Option<SmallVec<[TermId; 8]>> = match elab.pool().view(val) {
+                TermData::Nominal {
+                    decl: vh,
+                    args: vargs,
+                } => {
+                    let same_head = pat_head == Some(vh)
+                        || pat_head_name.as_deref().is_some_and(|pn| {
+                            elab.pt
+                                .fcu
+                                .decls
+                                .meta(vh)
+                                .is_some_and(|m| elab.pool().sym_str(m.name) == pn)
+                        });
+                    if !same_head {
+                        None
+                    } else {
+                        matched_nominal_decl = Some(vh);
+                        Some(vargs.into_iter().collect())
+                    }
+                }
                 TermData::NormalForm {
                     head: vh,
                     args: vargs,
@@ -13437,12 +13477,80 @@ fn comptime_val_matches_hir_pat(
             let Some(vargs) = val_args else {
                 return false;
             };
-            if vargs.len() != args.len() {
-                return false;
+            // Match positional and named (`.Param = pat`) arguments against `vargs`, validating
+            // omitted defaulted trailing parameters (e.g. `'ArenaAllocator<>` matching
+            // `ArenaAllocator<.Backing = DefaultAllocator, .backing = DefaultAllocator.default>`).
+            let param_decls: SmallVec<[fcu_tyres::ParamDecl; 4]> = matched_nominal_decl
+                .and_then(|d| elab.pt.ensure_nominal_header(d, exec).ok().copied())
+                .map(|hdr| fcu_tyres::decode_param_decls(elab.pool(), hdr.type_params))
+                .or_else(|| {
+                    pat_head
+                        .and_then(|d| elab.pt.ensure_decl_sig(d, exec).ok().copied())
+                        .map(|sig| fcu_tyres::decode_param_decls(elab.pool(), sig.type_params))
+                })
+                .unwrap_or_default();
+            let has_named = args.iter().any(|(n, _)| n.is_some());
+            if !has_named && args.len() == vargs.len() {
+                return args
+                    .iter()
+                    .zip(vargs.iter())
+                    .all(|((_, ap), &va)| comptime_val_matches_hir_pat(exec, elab, file, va, *ap));
             }
-            args.iter()
-                .zip(vargs.iter())
-                .all(|((_, ap), &va)| comptime_val_matches_hir_pat(exec, elab, file, va, *ap))
+            if !param_decls.is_empty() && param_decls.len() == vargs.len() {
+                let mut bound_slots: SmallVec<[Option<OwnedPatId>; 8]> =
+                    smallvec::smallvec![None; vargs.len()];
+                let mut pos_cursor = 0usize;
+                for (name_opt, ap) in args {
+                    if let Some(name) = name_opt {
+                        let Some(slot) = param_decls.iter().position(|pd| {
+                            pd.name
+                                .get()
+                                .is_some_and(|s| elab.pool().sym_str(s) == name.as_str())
+                        }) else {
+                            return false;
+                        };
+                        bound_slots[slot] = Some(*ap);
+                    } else {
+                        while pos_cursor < bound_slots.len() && bound_slots[pos_cursor].is_some() {
+                            pos_cursor += 1;
+                        }
+                        if pos_cursor >= bound_slots.len() {
+                            return false;
+                        }
+                        bound_slots[pos_cursor] = Some(*ap);
+                        pos_cursor += 1;
+                    }
+                }
+                let mut resolved_so_far: SmallVec<[TermId; 8]> =
+                    SmallVec::with_capacity(vargs.len());
+                for (idx, (&va, pat_opt)) in vargs.iter().zip(bound_slots.iter()).enumerate() {
+                    if let Some(ap) = pat_opt {
+                        if !comptime_val_matches_hir_pat(exec, elab, file, va, *ap) {
+                            return false;
+                        }
+                        resolved_so_far.push(va);
+                    } else {
+                        let pd = param_decls[idx];
+                        if pd.default_val == TermId::ANY_TYPE {
+                            return false;
+                        }
+                        let expected_def = subst_term(
+                            elab.pool(),
+                            elab.tid(),
+                            pd.default_val,
+                            0,
+                            &resolved_so_far,
+                        );
+                        if va != expected_def {
+                            return false;
+                        }
+                        resolved_so_far.push(va);
+                    }
+                }
+                true
+            } else {
+                false
+            }
         }
         crate::hir_repr::OwnedPatternKind::Const(expr_id)
         | crate::hir_repr::OwnedPatternKind::Comptime(expr_id) => {
@@ -13521,6 +13629,9 @@ fn bind_comptime_pat_locals(
                 OptSymId::some(sym),
             );
             elab.locals.extra_mut(loc).comptime_const_val = Some(val);
+            if eff_ty == TermId::TYPE {
+                elab.clause_scope.push((sym, None, val, TermId::TYPE));
+            }
             if !is_comptime_only_term(elab.pt.fcu, eff_ty) {
                 let cv_e = match elab.pool().view(val) {
                     TermData::ValInt(bi) => {
@@ -13541,32 +13652,66 @@ fn bind_comptime_pat_locals(
         }
         crate::hir_repr::OwnedPatternKind::NormalForm { head, args } => {
             let pat_head = resolve_expr_to_decl(elab.pt, file, *head);
-            let param_doms: SmallVec<[TermId; 4]> = pat_head
-                .and_then(|d| elab.pt.ensure_decl_sig(d, exec).ok())
-                .map(|sd| {
-                    let (ps, _) = extract_callable_sig(elab.pool(), sd.sig);
-                    ps.into_iter().collect()
+            let (matched_decl, vargs): (Option<DeclId>, SmallVec<[TermId; 8]>) =
+                match elab.pool().view(val) {
+                    TermData::Nominal { decl, args: va } => (Some(decl), va.into_iter().collect()),
+                    TermData::NormalForm {
+                        head: vh, args: va, ..
+                    } => {
+                        let raw: SmallVec<[TermId; 8]> = va.into_iter().collect();
+                        let unpacked = if raw.len() == 1 && args.len() != 1 {
+                            match elab.pool().view(raw[0]) {
+                                TermData::ValTuple(elems) => elems.into_iter().collect(),
+                                TermData::ValNominal { fields, .. } => fields.into_iter().collect(),
+                                _ => raw,
+                            }
+                        } else {
+                            raw
+                        };
+                        (Some(vh), unpacked)
+                    }
+                    TermData::Tuple(elems) => (pat_head, elems.into_iter().collect()),
+                    _ => (pat_head, SmallVec::new()),
+                };
+            let param_decls: SmallVec<[fcu_tyres::ParamDecl; 4]> = matched_decl
+                .and_then(|d| elab.pt.ensure_nominal_header(d, exec).ok().copied())
+                .map(|hdr| fcu_tyres::decode_param_decls(elab.pool(), hdr.type_params))
+                .or_else(|| {
+                    pat_head
+                        .and_then(|d| elab.pt.ensure_decl_sig(d, exec).ok().copied())
+                        .map(|sig| fcu_tyres::decode_param_decls(elab.pool(), sig.type_params))
                 })
                 .unwrap_or_default();
-            let vargs: SmallVec<[TermId; 8]> = match elab.pool().view(val) {
-                TermData::NormalForm { args: va, .. } => {
-                    let raw: SmallVec<[TermId; 8]> = va.into_iter().collect();
-                    if raw.len() == 1 && args.len() != 1 {
-                        match elab.pool().view(raw[0]) {
-                            TermData::ValTuple(elems) => elems.into_iter().collect(),
-                            TermData::ValNominal { fields, .. } => fields.into_iter().collect(),
-                            _ => raw,
-                        }
-                    } else {
-                        raw
+            let param_doms: SmallVec<[TermId; 8]> = if !param_decls.is_empty() {
+                param_decls.iter().map(|pd| pd.domain).collect()
+            } else {
+                pat_head
+                    .and_then(|d| elab.pt.ensure_decl_sig(d, exec).ok())
+                    .map(|sd| {
+                        let (ps, _) = extract_callable_sig(elab.pool(), sd.sig);
+                        ps.into_iter().collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let mut pos_cursor = 0usize;
+            for (name_opt, ap) in args {
+                let slot_idx = if let Some(name) = name_opt {
+                    param_decls.iter().position(|pd| {
+                        pd.name
+                            .get()
+                            .is_some_and(|s| elab.pool().sym_str(s) == name.as_str())
+                    })
+                } else {
+                    let s = pos_cursor;
+                    pos_cursor += 1;
+                    Some(s)
+                };
+                if let Some(idx) = slot_idx {
+                    if let Some(&va) = vargs.get(idx) {
+                        let dom = param_doms.get(idx).copied().unwrap_or(TermId::ANY_TYPE);
+                        bind_comptime_pat_locals(exec, elab, file, va, dom, *ap, range, init_stmts);
                     }
                 }
-                TermData::Tuple(elems) => elems.into_iter().collect(),
-                _ => SmallVec::new(),
-            };
-            for (idx, ((_, ap), &va)) in args.iter().zip(vargs.iter()).enumerate() {
-                let dom = param_doms.get(idx).copied().unwrap_or(TermId::ANY_TYPE);
-                bind_comptime_pat_locals(exec, elab, file, va, dom, *ap, range, init_stmts);
             }
         }
         crate::hir_repr::OwnedPatternKind::OptionSome(inner) => {

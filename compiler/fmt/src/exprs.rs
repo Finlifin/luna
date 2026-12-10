@@ -726,7 +726,7 @@ impl<'a> Formatter<'a> {
                     false,
                 )
             }
-            NodeKind::QuotePattern | NodeKind::SplicePattern => {
+            NodeKind::QuotePattern | NodeKind::SplicePattern | NodeKind::TypeBindPattern => {
                 (self.format_pattern(node, slot), false)
             }
 

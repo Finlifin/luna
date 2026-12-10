@@ -1263,6 +1263,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             NodeKind::ForType => self.lower_for_type_expr(children[0], children[1], span),
             NodeKind::Arrow => self.lower_arrow_type_expr(children[0], children[1], span),
             NodeKind::ExprStatement => self.lower_expr(ctx, children[0]),
+            NodeKind::TypeBindPattern => self.lower_expr(ctx, children[0]),
             NodeKind::InlineStatement => {
                 let inner_node = children[0];
                 let unwrapped = match self.ast.get_node(inner_node) {

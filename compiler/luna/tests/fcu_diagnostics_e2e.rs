@@ -303,3 +303,59 @@ fn bad_ct_block() -> u32 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn generic_type_bind_patterns_in_inline_if_is_do_work_natively() {
+    let dir = fresh_temp_dir("generic_type_pat_e2e");
+    let src_path = dir.join("generic_type_pat.fl");
+    let bin_path = dir.join("generic_type_pat_bin");
+    let cache_dir = dir.join("cache");
+    let sysroot = repo_root().join("library");
+
+    let source = r#"use std.mem.{ArenaAllocator, DefaultAllocator, FixedBufferAllocator};
+
+struct Wrap where T: Type {
+    val: T,
+}
+
+fn classify_alloc() -> u32 where A: Type {
+    inline if A is do {
+        'DefaultAllocator => 10u32,
+        'ArenaAllocator<> => 20u32,
+        'FixedBufferAllocator => 30u32,
+        'Wrap<U> => Type.size_of(U).as(u32),
+        _ => 99u32,
+    }
+}
+
+pub fn main() -> i32 {
+    let a = classify_alloc<DefaultAllocator>();
+    let b = classify_alloc<ArenaAllocator<>>();
+    let c = classify_alloc<FixedBufferAllocator>();
+    let d = classify_alloc<Wrap<u64>>();
+    let e = classify_alloc<u32>();
+    if a == 10u32 and b == 20u32 and c == 30u32 and d == 8u32 and e == 99u32 {
+        0i32
+    } else {
+        1i32
+    }
+}
+"#;
+    fs::write(&src_path, source).unwrap();
+
+    let opts = luna::fcu_driver::FcuBuildOptions {
+        jobs: 2,
+        ..Default::default()
+    };
+    luna::fcu_driver::build_path_fcu(&src_path, &sysroot, &cache_dir, &bin_path, opts)
+        .expect("build generic_type_pat.fl succeeded");
+    let out = Command::new(&bin_path).output().unwrap();
+    assert!(
+        out.status.success(),
+        "expected exit 0, got {:?}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

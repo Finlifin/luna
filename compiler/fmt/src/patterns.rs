@@ -695,7 +695,7 @@ impl<'a> Formatter<'a> {
                 let args = self.parsed.ast.get_multi_child_slice(ch[1]).unwrap_or(&[]);
                 let callee_slot = slot.child_slot_from(self.parsed, slot.first, callee);
                 let open_lt = callee_slot.last + 1;
-                let callee_doc = self.format_expr(callee, callee_slot);
+                let callee_doc = self.format_pattern(callee, callee_slot);
                 let budget = Some(self.cfg().width_heuristics().fn_call_width);
                 let args_doc = self.format_delimited_seq(
                     args,
