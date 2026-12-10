@@ -9528,6 +9528,21 @@ fn elaborate_projection_inner(
         if let Some(member_decl) = assoc_decl {
             return elaborate_decl_ref(exec, elab, member_decl, expected, span);
         }
+        if !elab.undo.in_speculative_probe()
+            && target_ty != TermId::TYPE
+            && matches!(
+                elab.pool().view(target_ty),
+                TermData::Nominal { .. } | TermData::NormalForm { .. }
+            )
+        {
+            let ty_str = elab.format_term(target_ty);
+            let diag = elab.emit_error(
+                span,
+                Some(2266),
+                format!("no associated item `{field_name}` on type `{ty_str}`"),
+            );
+            return Err(ElabError::Failed(diag));
+        }
     }
 
     // Place projection through deref (`p.*.field`): project `PtrField(p, field)` and read only
@@ -9697,6 +9712,12 @@ fn elaborate_projection_inner(
                             | DeclKind::SyntheticEnum
                     )
                 }),
+            TermData::NormalForm { head, .. } => elab
+                .pt
+                .fcu
+                .decls
+                .meta(head)
+                .is_some_and(|m| matches!(m.kind, DeclKind::NormalFormHead | DeclKind::Const)),
             TermData::Primitive(p) => {
                 !matches!(p, Primitive::Type | Primitive::Object | Primitive::Never)
             }
@@ -11914,6 +11935,33 @@ fn elaborate_inline_for_body(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn collect_comptime_list_elements(
+    pool: &semantic_pool::SemanticPool,
+    val: TermId,
+    out: &mut SmallVec<[TermId; 8]>,
+    depth: u32,
+) -> bool {
+    if depth > 32 || val == TermId::ANY_TYPE {
+        return false;
+    }
+    match pool.view(val) {
+        TermData::ValTuple(items) | TermData::Tuple(items) => {
+            out.extend(items);
+            true
+        }
+        TermData::ValListConcat { parts, .. } => {
+            for p in parts {
+                if !collect_comptime_list_elements(pool, p, out, depth + 1) {
+                    out.push(p);
+                }
+            }
+            true
+        }
+        TermData::ValUnit => true,
+        _ => false,
+    }
+}
+
 fn elaborate_inline_for_block(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -12180,6 +12228,62 @@ fn elaborate_inline_for_impl(
                         stmts.push(elab.body.emit_block(&[bind_e], b_e, void_ty, range));
                     } else {
                         stmts.push(b_e);
+                    }
+                }
+                return Ok((
+                    elab.body.emit_block(&stmts, ExprId::NONE, void_ty, range),
+                    void_ty,
+                ));
+            }
+        }
+    }
+
+    // Case 2.5: `inline for pat in comptime_list_expr` (e.g. `meta.reflection.struct_field_types(T)`,
+    // `meta.reflection.struct_field_names(T)`, or any compile-time `meta.List<E>` / `Tuple`).
+    if !elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
+        if let Some((ct_val, ct_ty)) =
+            try_eval_const_local_init(exec, elab, file, iter_id, None, span)
+        {
+            let mut elems = SmallVec::<[TermId; 8]>::new();
+            if collect_comptime_list_elements(elab.pool(), ct_val, &mut elems, 0)
+                && elems.len() <= 1024
+            {
+                let list_elem_ty = match elab.pool().view(ct_ty.core) {
+                    TermData::NormalForm { args, .. } | TermData::Nominal { args, .. } => {
+                        args.first().copied().unwrap_or(TermId::ANY_TYPE)
+                    }
+                    _ => TermId::ANY_TYPE,
+                };
+                let mut stmts = SmallVec::<[ExprId; 8]>::new();
+                for elem_val in elems {
+                    let elem_ty = if list_elem_ty != TermId::ANY_TYPE {
+                        list_elem_ty
+                    } else if elab.pool().sort(elem_val) == Sort::Type {
+                        TermId::TYPE
+                    } else {
+                        TermId::ANY_TYPE
+                    };
+                    elab.locals.push_scope();
+                    let saved_clause_len = elab.clause_scope.len();
+                    let mut init_stmts = SmallVec::<[ExprId; 4]>::new();
+                    bind_comptime_pat_locals(
+                        exec,
+                        elab,
+                        file,
+                        elem_val,
+                        elem_ty,
+                        pat_id,
+                        range,
+                        &mut init_stmts,
+                    );
+                    let body_res = elaborate_inline_for_body(exec, elab, file, body);
+                    elab.locals.pop_scope();
+                    elab.clause_scope.truncate(saved_clause_len);
+                    let (b_e, _) = body_res?;
+                    if init_stmts.is_empty() {
+                        stmts.push(b_e);
+                    } else {
+                        stmts.push(elab.body.emit_block(&init_stmts, b_e, void_ty, range));
                     }
                 }
                 return Ok((

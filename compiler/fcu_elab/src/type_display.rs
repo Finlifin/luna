@@ -159,7 +159,8 @@ pub fn format_vm_error(fcu: &Fcu, err: &comptime_vm::VmError) -> String {
         VmError::InvalidLiteral(msg) => format!("invalid literal: {msg}"),
         VmError::BitVecError(msg) => format!("bitvec error: {msg}"),
         VmError::TypeMismatch { expected, detail } => {
-            format!("type mismatch (expected {expected}): {detail}")
+            let clean = sanitize_vm_detail(fcu, detail);
+            format!("type mismatch (expected {expected}): {clean}")
         }
         VmError::FieldOutOfBounds { index, len } => {
             format!("field index {index} out of bounds for length {len}")
@@ -203,6 +204,38 @@ pub fn format_vm_error(fcu: &Fcu, err: &comptime_vm::VmError) -> String {
         }
         VmError::InvalidOperation(msg) => msg.clone(),
     }
+}
+
+fn sanitize_vm_detail(fcu: &Fcu, detail: &str) -> String {
+    let mut out = String::with_capacity(detail.len());
+    let bytes = detail.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if detail[i..].starts_with("DeclId(") {
+            let start = i + "DeclId(".len();
+            if let Some(rel_end) = detail[start..].find(')') {
+                if let Ok(raw_id) = detail[start..start + rel_end].parse::<u32>() {
+                    out.push('`');
+                    out.push_str(&format_decl_name(fcu, DeclId(raw_id)));
+                    out.push('`');
+                    i = start + rel_end + 1;
+                    continue;
+                }
+            }
+        }
+        if detail[i..].starts_with("TermId(") {
+            let start = i + "TermId(".len();
+            if let Some(rel_end) = detail[start..].find(')') {
+                out.push_str("<term>");
+                i = start + rel_end + 1;
+                continue;
+            }
+        }
+        let ch = detail[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn short_decl_name(fcu: &Fcu, decl: DeclId) -> String {
