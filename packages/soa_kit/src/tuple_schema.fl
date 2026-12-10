@@ -67,7 +67,7 @@ where
 {
     var builder = meta.structs.StructBuilder.new(.name = .StructOfTuple);
     var i: Integer = 0;
-    while i < Ts.length() {
+    while i < Ts.len() {
         builder.add_field(tuple_slot_symbol(i), Ts[i]);
         i = i + 1;
     }
@@ -84,7 +84,7 @@ where
 {
     var builder = meta.structs.StructBuilder.new(.name = .StructOfTupleSlices);
     var i: Integer = 0;
-    while i < Ts.length() {
+    while i < Ts.len() {
         builder.add_field(tuple_slot_symbol(i), Slice<Ts[i]>);
         i = i + 1;
     }

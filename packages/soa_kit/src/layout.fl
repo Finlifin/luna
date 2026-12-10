@@ -108,7 +108,7 @@ pub fn drop_column_range(col_base: usize, start: usize, end: usize) where T {
 
 pub pure comptime fn find_field_index(names: meta.List<Symbol>, target: Symbol) -> Integer {
     var i: Integer = 0;
-    while i < names.length() {
+    while i < names.len() {
         if names[i] == target {
             return i;
         }

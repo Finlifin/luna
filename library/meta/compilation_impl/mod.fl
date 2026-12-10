@@ -61,11 +61,11 @@ impl TargetCfg {
     }
 
     pub pure comptime fn is_64_bit(self) -> bool {
-        self.raw_pointer_bits == bindings.to_usize(64)
+        self.raw_pointer_bits == 64usize
     }
 
     pub pure comptime fn is_32_bit(self) -> bool {
-        self.raw_pointer_bits == bindings.to_usize(32)
+        self.raw_pointer_bits == 32usize
     }
 }
 
@@ -116,7 +116,7 @@ pub mod IIR {
         pub pure comptime fn handle(
             id: usize,
             name: str,
-            .param_count: usize = bindings.to_usize(0),
+            .param_count: usize = 0usize,
             .is_frozen: bool = true,
         ) -> Func {
             Func {
@@ -204,7 +204,7 @@ pub pure comptime fn source_info(span: SourceSpan) -> SourceLocationInfo {
 pub pure comptime fn cfg() -> TargetCfg {
     let pointer_bytes = Type.size_of(usize);
     TargetCfg {
-        raw_pointer_bits: bindings.to_usize(bindings.from_usize(pointer_bytes) * 8),
+        raw_pointer_bits: (pointer_bytes.as(Integer) * 8).as(usize),
         raw_pointer_bytes: pointer_bytes,
     }
 }
@@ -230,12 +230,12 @@ pub comptime fn err(message: str) -> NoReturn {
 
 {- Emit a non-fatal compiler warning during comptime evaluation. -}
 pub comptime fn warn(message: str) -> void {
-    bindings.emit_diagnostic_raw(1, message, "", bindings.to_usize(0), bindings.to_usize(0));
+    bindings.emit_diagnostic_raw(1, message, "", 0usize, 0usize);
 }
 
 {- Emit a compiler note diagnostic during comptime evaluation. -}
 pub comptime fn note(message: str) -> void {
-    bindings.emit_diagnostic_raw(2, message, "", bindings.to_usize(0), bindings.to_usize(0));
+    bindings.emit_diagnostic_raw(2, message, "", 0usize, 0usize);
 }
 
 {- Emit a structured diagnostic through the compiler diagnostic sink. -}

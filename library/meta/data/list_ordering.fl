@@ -12,8 +12,8 @@ comptime impl ComptimeOrd for List<T> where T :- ComptimeOrd {
     comptime fn cmp(self, other: Self) -> Order {
         let left = self;
         let right = other;
-        let left_count = left.length();
-        let right_count = right.length();
+        let left_count = left.len();
+        let right_count = right.len();
         let count = if left_count < right_count {
             left_count
         } else {

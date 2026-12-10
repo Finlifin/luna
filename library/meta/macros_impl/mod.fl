@@ -104,7 +104,7 @@ impl PegGrammar {
 
     pub pure comptime fn find_rule(self, name: Symbol) -> ?PegRule {
         var i: Integer = 0;
-        let count = self.raw_rules.length();
+        let count = self.raw_rules.len();
         while i < count {
             if self.raw_rules[i].raw_name == name {
                 return self.raw_rules[i];

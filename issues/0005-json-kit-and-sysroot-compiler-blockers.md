@@ -243,3 +243,48 @@ pure comptime fn schema_kind() -> !SchemaErr SchemaKind {
 
 ### 预期行为
 `inline` 控制流是 **runtime 上下文的独有语义**，作为连接 comptime 与 runtime 两个宇宙的桥梁（在运行期函数中做编译期分支裁剪与循环展开）；在纯 `comptime` 上下文中普通 `if` / `when` / `for` 本身就在编译期求值，编译器应明确拒绝在 `comptime` 上下文中使用 `inline` 控制流。
+
+---
+
+## 15. `BitVec` 位模式匹配（`x'bitvec match { 0b... => ... }`）在 `fcu_iir` 降码为无条件命中且丢失段绑定
+
+### 现象
+在 `ce274a0c` 基线上对 `BitVec` 使用位向量模式匹配（`docs/control-flow/pattern-matching/bitvec.md`）：
+1. 固定位 + 匿名段模式如 `b'bitvec match { 0b01(_: BitVec<1>) 00101 => true, _ => false }` 编译通过，但生成的机器码直接无条件返回 `true`（未发射掩码与固定位比较，连 `0u8` 也命中第一分支）。
+2. 带命名绑定的位段模式如 `bits'bitvec match { 0b(_: BitVec<1>) 00000000000 (frac: BitVec<52>) => frac.as(u64), _ => 0 }` 在前端报 `[E2201] Error: unresolved identifier 'frac'`。
+3. 对比：固定位宽 `pattern enum`（`.base_type u64, .width 64, .discrete_tag true`）的构造与变体匹配可正常工作。
+
+### 最小复现
+```flurry
+pure fn is_exp_char(b: u8) -> bool {
+    b'bitvec match {
+        0b01(_: BitVec<1>) 00101 => true,
+        _ => false,
+    }
+}
+pub fn main() -> i32 {
+    if is_exp_char(0u8) { 10 } else { 0 } -- 实际返回 10
+}
+```
+
+### 预期行为
+`BitVec` 值上的 `0b`/`0o`/`0x` 分段模式匹配应正确绑定 `(name: BitVec<N>)` 并在 IIR/LLVM 降码中生成精确的位掩码与固定位比较。
+
+---
+
+## 16. 文件/目录模块不支持通过模块 configuration 声明为 `pub`，迫使内置库全部使用 `xxx_impl/` + `lib.fl` 巨型重导出
+
+- **涉及模块**：`resolve` (`compiler/resolve/src/scanner/vfs_scanner.rs`, `ast_scanner.rs`)
+- **文档依据**：`docs/code-organization/modules-and-sources.md`（“自动建立的模块默认包内可见。文件中的 configuration 附着到该文件模块；目录 mod.fl 中的 configuration 附着到目录模块”）、`docs/code-organization/visibility.md`（`configuration -> .id expr`）
+
+### 现象
+1. `vfs_scanner.rs:223-230` 的 `reserve_module` 对所有自动发现的文件模块（`foo.fl`）和目录模块（`foo/`）一律硬编码 `vis: Visibility::Package`。
+2. `ast_scanner.rs` 尚未消费文件/目录模块的 visibility configuration（如 `.visibility = .pub` 或等效配置）来提升模块本身对外可见性。
+3. 因此若目录直接叫 `std/cmp/` 或文件叫 `std/cmp.fl`：
+   - 外部包访问 `std.cmp.*` 会报 `[E4012] not accessible from this module`；
+   - 在 `lib.fl` 写 `pub mod cmp { ... }` 会与同名文件/目录模块冲突（`DuplicateDefinition`）；
+   - 在 `lib.fl` 写 `pub use cmp;` 同样重名且违反“再导出不能扩大原始声明可见性”。
+4. 结果整个 `library/std`、`library/meta`、`library/builtin` 被迫全部命名成 `xxx_impl/`，并在 `lib.fl` 中手写上千行 `pub mod xxx { pub use xxx_impl.{...}; }`。
+
+### 预期行为
+支持在文件模块顶部或目录 `mod.fl` 中通过模块 configuration（或等价语法）将模块自身标记为 `pub`，使得 `library/std/cmp.fl`、`library/std/thread/mod.fl` 等可以直接成为公开模块，彻底消除 `xxx_impl/` 与 `lib.fl` 的冗余全量重导出。

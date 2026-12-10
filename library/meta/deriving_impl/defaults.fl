@@ -4,16 +4,16 @@ use numeric.conversions.ComptimeDefault;
 use reflection_impl.structure.struct_field_names;
 use structs_impl as structs;
 
-^{__flurry_derivation_default: true}
+^attrs.derivation.default
 pub derive fn by_fields for ComptimeDefault
 where
     requires Type.predicates.is_struct(Self),
 {
     pure comptime fn default() -> Self {
-        const NAMES = struct_field_names(Self);
+        const names = struct_field_names(Self);
         var acc: Object = {}
-        for i in 0..NAMES.length() {
-            const sym: Symbol = NAMES[i];
+        for i in 0..names.len() {
+            const sym: Symbol = names[i];
             if Type.predicates.has_field(Self, sym) {
                 const fty = structs.FieldType(Self, sym);
                 let val = fty.as(ComptimeDefault).default();

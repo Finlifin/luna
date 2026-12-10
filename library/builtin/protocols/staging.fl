@@ -232,7 +232,7 @@ impl Splice for fn(A0, A1, A2, A3) -> R where A0, A1, A2, A3, R {
     }
 }
 
-^{__flurry_derivation_default: true}
+^attrs.derivation.default
 pub derive fn splice_auto for Splice {
     assoc RuntimeTarget: Type = Self;
 

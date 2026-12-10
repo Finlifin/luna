@@ -12,7 +12,7 @@ fn must_compile(pat: str, .dot_matches_newline: bool = false) -> Regex {
         r! => r,
         error _ => {
             assumes false;
-            builtin.control.runtime_abort()
+            std.process.abort()
         },
     }
 }
@@ -276,7 +276,7 @@ test regex_syntax_errors_and_custom_arena_allocator {
         r! => r,
         error _ => {
             assumes false;
-            builtin.control.runtime_abort()
+            std.process.abort()
         },
     }
     let matched = re_arena.ref.is_match("pkg-42") match {

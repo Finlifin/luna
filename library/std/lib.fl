@@ -145,14 +145,16 @@ pub use builtin.{
     u8,
     usize,
     void,
-};
+}
 use asm_impl.x86 as asm_x86;
-use collections_impl.{hash_map, hash_set, slice, vec, vec_deque}
+use cmp_impl.cmp as cmp_mod;
+use collections_impl.{hash_map, hash_set, slice as slice_mod, vec, vec_deque}
 use env_impl.env as env_mod;
 use fmt_impl.arguments;
 use fmt_impl.parse;
-use fs_impl.{file, metadata as fs_metadata};
-use hash_impl.{rapid as hash_rapid, sip};
+use fs_impl.{file, metadata as fs_metadata}
+use hash_impl.{rapid as hash_rapid, sip}
+use hint_impl.hint as hint_mod;
 use io_impl.{buffered, errors, reader, scan as io_scan, vectored as io_vectored, writer}
 use mem_impl.{allocator, arena, boxed, cursor, layout, page, pool, scratch, slab}
 use net_impl.{addr as net_addr, socket as net_socket}
@@ -161,32 +163,43 @@ use platform.{linux as linux_impl, linux_net as linux_net_impl, unix as unix_imp
 use process_impl.process as process_mod;
 use runtime_impl.{continuation as runtime_cont, stack_pool as runtime_pool, task as runtime_task}
 use simd_impl.{backend as simd_backend, bytes as simd_bytes, mask as simd_mask, swar as simd_swar, vec as simd_vec, x86 as simd_x86}
-use string_impl.{cow as string_cow, string as string_mod};
+use string_impl.{cow as string_cow, string as string_mod}
 use sync_impl.{atomics as sync_atomics, channel as sync_channel_impl, locks as sync_locks, marker as sync_marker, thread as sync_thread}
 use text_impl.encoding as text_encoding;
-use time_impl.{duration, errors as time_errors, instant as time_instant, system_time as time_system};
+use time_impl.{duration, errors as time_errors, instant as time_instant, system_time as time_system}
 
 pub mod asm {
     pub use asm_x86.X86;
 }
 
 pub mod simd {
-    pub use simd_backend.{
-        has_hardware_simd,
-        native_bytes,
-        native_lanes,
-        simd_lane_bytes,
-    };
-    pub use simd_mask.{
-        Mask,
-        MaskLaneIndex,
-        mask16,
-        mask2,
-        mask32,
-        mask4,
-        mask64,
-        mask8,
-    };
+    pub use simd_backend.{has_hardware_simd, native_bytes, native_lanes, simd_lane_bytes}
+    pub use simd_bytes.{
+        all_ascii_slice,
+        classify_json_64,
+        copy_bytes_short_64,
+        copy_json_clean_prefix,
+        copy_until_json_escape,
+        count_byte_slice,
+        count_json_structure,
+        eq_bytes_slice,
+        find_byte,
+        find_byte_ptr,
+        find_byte_slice,
+        find_json_escape,
+        find_json_escape_mask_16,
+        find_json_escape_mask_32,
+        find_json_escape_mask_64,
+        find_json_escape_ptr,
+        find_json_escape_slice,
+        prefix_xor,
+        scan_int_array_64,
+        skip_json_ws,
+        validate_utf8,
+        validate_utf8_slice,
+        write_escaped_copy_fast,
+    }
+    pub use simd_mask.{Mask, MaskLaneIndex, mask16, mask2, mask32, mask4, mask64, mask8}
     pub use simd_vec.{
         NativeMask,
         NativeSimd,
@@ -229,32 +242,7 @@ pub mod simd {
         u8x32,
         u8x64,
         u8x8,
-    };
-    pub use simd_bytes.{
-        all_ascii_slice,
-        classify_json_64,
-        copy_bytes_short_64,
-        copy_json_clean_prefix,
-        copy_until_json_escape,
-        count_byte_slice,
-        count_json_structure,
-        eq_bytes_slice,
-        find_byte,
-        find_byte_ptr,
-        find_byte_slice,
-        find_json_escape,
-        find_json_escape_mask_16,
-        find_json_escape_mask_32,
-        find_json_escape_mask_64,
-        find_json_escape_ptr,
-        find_json_escape_slice,
-        prefix_xor,
-        scan_int_array_64,
-        skip_json_ws,
-        validate_utf8,
-        validate_utf8_slice,
-        write_escaped_copy_fast,
-    };
+    }
 
     pub mod x86 {
         pub use ..simd_x86.{
@@ -355,20 +343,11 @@ pub mod simd {
             vporq,
             vpxor,
             vpxorq,
-        };
+        }
     }
 
     pub mod swar {
-        pub use ..simd_swar.{
-            has_byte,
-            has_byte_lt,
-            has_zero_byte,
-            json_escape_mask,
-            pack_chunk_len,
-            pack_prefix_mask,
-            pack_str_word,
-            splat_u8_u64,
-        };
+        pub use ..simd_swar.{has_byte, has_byte_lt, has_zero_byte, json_escape_mask, pack_chunk_len, pack_prefix_mask, pack_str_word, splat_u8_u64}
     }
 
     pub mod bytes {
@@ -397,7 +376,7 @@ pub mod simd {
             validate_utf8,
             validate_utf8_slice,
             write_escaped_copy_fast,
-        };
+        }
     }
 }
 
@@ -418,14 +397,14 @@ pub mod os {
             DT_REG,
             DT_SOCK,
             DT_UNKNOWN,
-            F_DUPFD_CLOEXEC,
-            F_GETFL,
-            F_SETFL,
             FUTEX_PRIVATE_FLAG,
             FUTEX_WAIT,
             FUTEX_WAIT_PRIVATE,
             FUTEX_WAKE,
             FUTEX_WAKE_PRIVATE,
+            F_DUPFD_CLOEXEC,
+            F_GETFL,
+            F_SETFL,
             IoVec,
             LinuxStat,
             MADV_DONTNEED,
@@ -454,10 +433,6 @@ pub mod os {
             SEEK_CUR,
             SEEK_END,
             SEEK_SET,
-            S_IFDIR,
-            S_IFLNK,
-            S_IFMT,
-            S_IFREG,
             SYS_CHDIR,
             SYS_CLOCK_GETTIME,
             SYS_CLOSE,
@@ -492,6 +467,10 @@ pub mod os {
             SYS_UNLINKAT,
             SYS_WRITE,
             SYS_WRITEV,
+            S_IFDIR,
+            S_IFLNK,
+            S_IFMT,
+            S_IFREG,
             Timespec,
             Timeval,
             alloc,
@@ -554,7 +533,7 @@ pub mod os {
             write_raw,
             write_str,
             writev,
-        };
+        }
         pub use linux_net_impl.{
             AF_INET,
             AF_INET6,
@@ -608,25 +587,11 @@ pub mod os {
             shutdown,
             socket,
             socketpair,
-        };
+        }
     }
 
     pub mod unix {
-        pub use unix_impl.{
-            close,
-            getpid,
-            read_byte,
-            read_raw,
-            readv,
-            stderr,
-            stdin,
-            stdout,
-            write,
-            write_byte,
-            write_raw,
-            write_str,
-            writev,
-        };
+        pub use unix_impl.{close, getpid, read_byte, read_raw, readv, stderr, stdin, stdout, write, write_byte, write_raw, write_str, writev}
     }
 }
 
@@ -634,25 +599,15 @@ pub mod io {
     pub use buffered.{BufReader, BufWriter}
     pub use builtin.fmt.ByteWriter;
     pub use errors.IoErr;
-    pub use io_scan.{find_byte_fast, find_newline_fast};
-    pub use io_vectored.{IoSlice, IoSliceMut, read_vectored_fd, write_all_vectored_fd, write_vectored_fd};
+    pub use io_scan.{find_byte_fast, find_newline_fast}
+    pub use io_vectored.{IoSlice, IoSliceMut, read_vectored_fd, write_all_vectored_fd, write_vectored_fd}
     pub use reader.{Cursor, Reader, Stdin, stdin}
     pub use unix_impl.read_byte;
     pub use writer.{Write, Writer, stderr, stdout, write_all, write_all_raw, write_all_str}
 }
 
 pub mod fs {
-    pub use file.{
-        File,
-        open_str,
-        read,
-        read_str,
-        read_to_string,
-        remove_file,
-        write_bytes,
-        write_slice,
-        write_str,
-    };
+    pub use file.{File, open_str, read, read_str, read_to_string, remove_file, write_bytes, write_slice, write_str}
     pub use fs_metadata.{
         DirEntry,
         FileType,
@@ -668,45 +623,220 @@ pub mod fs {
         rename,
         stat,
         symlink_metadata,
-    };
+    }
 }
 
 pub mod path {
-    pub use path_mod.{Path, PathBuf, join_paths, normalize_path};
+    pub use path_mod.{Path, PathBuf, join_paths, normalize_path}
 }
 
 pub mod env {
-    pub use env_mod.{EnvErr, args, current_dir, env_var, set_current_dir, temp_dir, vars};
+    pub use env_mod.{EnvErr, args, current_dir, env_var, set_current_dir, temp_dir, vars}
 }
 
 pub mod time {
-    pub use duration.{
-        Duration,
-        MICROS_PER_SEC,
-        MILLIS_PER_SEC,
-        NANOS_PER_MICRO,
-        NANOS_PER_MILLI,
-        NANOS_PER_SEC,
-        ZERO,
-    };
+    pub use duration.{Duration, MICROS_PER_SEC, MILLIS_PER_SEC, NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SEC, ZERO}
     pub use time_errors.TimeErr;
     pub use time_instant.Instant;
-    pub use time_system.{SystemTime, UNIX_EPOCH, sleep};
+    pub use time_system.{SystemTime, UNIX_EPOCH, sleep}
 }
 
 pub mod process {
-    pub use process_mod.{
+    pub use process_mod.{ExitCode, FAILURE, SUCCESS, abort, exit, id}
+    pub use sync_thread.{CallerLocation, PanicInfo, PanicStrategy, panic, set_hook, set_panic_hook, take_hook}
+}
+
+pub mod panic {
+    pub typealias Location = sync_thread.CallerLocation;
+
+    pub use process_mod.abort;
+    pub use sync_thread.{
         CallerLocation,
-        ExitCode,
-        FAILURE,
         PanicInfo,
         PanicStrategy,
-        SUCCESS,
-        abort,
-        id,
+        assert,
+        assert_eq,
+        assert_ne,
+        debug_assert,
+        debug_assert_eq,
+        debug_assert_ne,
         panic,
+        set_hook,
         set_panic_hook,
-    };
+        take_hook,
+        todo,
+        unimplemented,
+        unreachable,
+    }
+}
+
+pub mod cmp {
+    pub use builtin.{Eq, Ord, Order, TotalOrd}
+    pub use cmp_mod.{Reverse, clamp, max, max_by, min, min_by}
+}
+
+pub mod default {
+    pub use builtin.Default;
+    pub use cmp_mod.default;
+}
+
+pub mod clone {
+    pub use builtin.Clone;
+}
+
+pub mod marker {
+    pub use builtin.mem.{TypeMarker, make_type_marker}
+    pub use builtin.{Copy, Once}
+    pub use sync_marker.{Send, Sync}
+}
+
+pub mod ops {
+    pub use builtin.{
+        Add,
+        AddAssign,
+        Bound,
+        Concat,
+        Deref,
+        DerefMut,
+        Div,
+        DivAssign,
+        Drop,
+        Implies,
+        Index,
+        IndexMut,
+        Mul,
+        MulAssign,
+        Neg,
+        Not,
+        Range,
+        RangeBounds,
+        RangeEnd,
+        RangeFrom,
+        RangeFull,
+        RangeInclusive,
+        RangeTo,
+        RangeToInclusive,
+        Reference,
+        Rem,
+        RemAssign,
+        SpaceApply,
+        Sub,
+        SubAssign,
+    }
+}
+
+pub mod iter {
+    pub use builtin.iterator.{
+        ChainIterator,
+        ClonedIterator,
+        CopiedIterator,
+        CycleIterator,
+        DoubleEndedIterator,
+        EmptyIter,
+        EnumerateIterator,
+        ExactSizeIterator,
+        Extend,
+        FilterIterator,
+        FilterMapIterator,
+        FlatMapIterator,
+        FlattenIterator,
+        FromFnIter,
+        FromIterator,
+        FusedIterator,
+        InspectIterator,
+        IntersperseIterator,
+        IntersperseWithIterator,
+        IntoIterator,
+        Iterator,
+        MapIterator,
+        MapWhileIterator,
+        OnceIter,
+        OnceWithIter,
+        PeekableIterator,
+        Product,
+        RepeatIter,
+        RepeatNIter,
+        RepeatWithIter,
+        RevIterator,
+        ScanIterator,
+        SkipIterator,
+        SkipWhileIterator,
+        SliceIter,
+        StepByIterator,
+        StepIterator,
+        SuccessorsIter,
+        Sum,
+        TakeIterator,
+        TakeWhileIterator,
+        ZipIterator,
+        emit_item,
+        empty,
+        from_fn,
+        once,
+        once_with,
+        repeat,
+        repeat_n,
+        repeat_with,
+        slice_iter,
+        successors,
+        zip,
+    }
+}
+
+pub mod ptr {
+    pub use builtin.mem.{
+        NonNull,
+        compare_bytes,
+        copy,
+        copy_bytes,
+        copy_bytes_nonoverlapping,
+        copy_nonoverlapping,
+        drop_in_place,
+        null_ptr,
+        ptr_add,
+        ptr_addr,
+        ptr_align_offset,
+        ptr_byte_add,
+        ptr_byte_offset,
+        ptr_byte_offset_from,
+        ptr_byte_sub,
+        ptr_cast,
+        ptr_is_aligned,
+        ptr_is_null,
+        ptr_map_addr,
+        ptr_offset,
+        ptr_offset_from,
+        ptr_sub,
+        ptr_with_addr,
+        ptr_without_provenance,
+        ptr_wrapping_add,
+        ptr_wrapping_byte_offset,
+        ptr_wrapping_offset,
+        ptr_wrapping_sub,
+        read,
+        read_unaligned,
+        replace,
+        set_bytes,
+        swap,
+        volatile_read,
+        volatile_write,
+        write,
+        write_bytes,
+        write_unaligned,
+    }
+}
+
+pub mod slice {
+    pub use builtin.mem.{BinarySearch, ChunksExactIter, ChunksIter, RChunksExactIter, RChunksIter, SliceCopyLenErr, SliceIter, WindowsIter}
+    pub use slice_mod.{Slice, SliceBounds}
+}
+
+pub mod array {
+    pub use builtin.mem.{Array, ArrayIter, VariadicArrayBuffer}
+}
+
+pub mod hint {
+    pub use hint_mod.{black_box, spin_loop, unreachable_unchecked}
 }
 
 pub mod mem {
@@ -723,31 +853,17 @@ pub mod mem {
         SystemAllocator,
         deliver_alloc,
         is_default_allocator,
-    };
+    }
     pub use arena.{ArenaAllocator, ArenaMark, FixedBufferAllocator, FixedBufferMark}
     pub use boxed.Box;
-    pub use cursor.CursorAllocator;
-    pub use page.{
-        OS_PAGE_SIZE,
-        PageAllocator,
-        advise_dontneed,
-        advise_free,
-        advise_hugepage,
-        align_up_page,
-        map_aligned_region,
-        map_pages,
-        page_size,
-        unmap_pages,
-    };
-    pub use pool.PoolAllocator;
-    pub use scratch.{ScratchAllocator, ScratchMark};
-    pub use slab.{MimAllocator, SlabAllocator};
     pub use builtin_mem.{
         Align,
         ManuallyDrop,
         MaybeUninit,
         NonNull,
         TypeMarker,
+        align_of,
+        align_of_val,
         compare_bytes,
         copy,
         copy_bytes,
@@ -768,23 +884,44 @@ pub mod mem {
         read,
         replace,
         set_bytes,
+        size_of,
+        size_of_val,
         swap,
+        transmute,
         write,
         write_bytes,
         zeroed,
     }
+    pub use cmp_mod.mem_take as take;
+    pub use cursor.CursorAllocator;
     pub use layout.Layout;
+    pub use page.{
+        OS_PAGE_SIZE,
+        PageAllocator,
+        advise_dontneed,
+        advise_free,
+        advise_hugepage,
+        align_up_page,
+        map_aligned_region,
+        map_pages,
+        page_size,
+        unmap_pages,
+    }
+    pub use pool.PoolAllocator;
+    pub use scratch.{ScratchAllocator, ScratchMark}
+    pub use slab.{MimAllocator, SlabAllocator}
 }
 
 pub mod collections {
     pub use hash_map.{Entry, HashMap, HashMapIter, OccupiedEntry, VacantEntry}
     pub use hash_set.{HashSet, HashSetIter}
-    pub use slice.{Slice, SliceBounds};
+    pub use slice_mod.{Slice, SliceBounds}
     pub use vec.{Vec, VecIter}
     pub use vec_deque.{VecDeque, VecDequeIter, VecDequeSlice}
 }
 
 pub mod hash {
+    pub use builtin.hash.{BuildHasher, Hash, Hasher}
     pub use hash_rapid.{
         FastBuildHasher,
         FastHasher,
@@ -796,7 +933,7 @@ pub mod hash {
         rapid_hash_slice,
         rapid_hash_str,
         rapid_mix,
-    };
+    }
     pub use sip.{DefaultHasher, RandomState}
 }
 
@@ -853,55 +990,32 @@ pub mod text {
         parse_i128_radix,
         parse_u128_radix,
         validate_utf8,
-    };
-    pub use text_encoding.{
-        decode_hex4_digit,
-        decode_utf16_surrogate_pair,
-        encode_utf8_raw,
-        parse_hex4_bytes,
-        push_utf8_codepoint,
-    };
+    }
+    pub use text_encoding.{decode_hex4_digit, decode_utf16_surrogate_pair, encode_utf8_raw, parse_hex4_bytes, push_utf8_codepoint}
 }
 
 pub mod fmt {
-    pub use arguments.{
-        comptime_format,
-        eprint,
-        eprintln,
-        format,
-        format_debug,
-        format_into,
-        print,
-        print_value,
-        println,
-        println_value,
-        write_fmt,
+    pub use arguments.{comptime_format, eprint, eprintln, format, format_debug, format_into, print, print_value, println, println_value, write_fmt}
+    pub use builtin.fmt.{
+        ByteWriter,
+        Debug,
+        DebugList,
+        DebugMap,
+        DebugSet,
+        DebugStruct,
+        DebugTuple,
+        Display,
+        FormatAlign,
+        FormatOptions,
+        Formatter,
+        options,
+        write_ptr_debug,
     }
-    pub use builtin.fmt.{Debug, Display, FormatOptions, options}
     pub use meta.ComptimeDisplay;
     pub use parse.{ComptimeParse, FormatErr, FormatKind, FormatPiece, FormatPlan, Parse}
 }
 
 pub mod sync {
-    pub use sync_marker.{Send, Sync}
-    pub use sync_locks.{
-        Barrier,
-        BarrierWaitResult,
-        Condvar,
-        LazyLock,
-        Mutex,
-        MutexGuard,
-        OnceInitErr,
-        OnceLock,
-        PoisonErr,
-        RwLock,
-        RwLockReadGuard,
-        RwLockWriteGuard,
-        Semaphore,
-        SemaphorePermit,
-        TryLockErr,
-        WaitTimeoutResult,
-    }
     pub use sync_channel_impl.{
         BroadcastReceiver,
         BroadcastSender,
@@ -922,6 +1036,25 @@ pub mod sync {
         mpsc_sync_channel,
         oneshot_channel,
     }
+    pub use sync_locks.{
+        Barrier,
+        BarrierWaitResult,
+        Condvar,
+        LazyLock,
+        Mutex,
+        MutexGuard,
+        OnceInitErr,
+        OnceLock,
+        PoisonErr,
+        RwLock,
+        RwLockReadGuard,
+        RwLockWriteGuard,
+        Semaphore,
+        SemaphorePermit,
+        TryLockErr,
+        WaitTimeoutResult,
+    }
+    pub use sync_marker.{Send, Sync}
 
     pub use sync_atomics.{
         Atomic,
@@ -986,26 +1119,11 @@ pub mod sync {
     }
 
     pub mod mpmc {
-        pub use sync_channel_impl.{
-            MpmcReceiver as Receiver,
-            MpmcSender as Sender,
-            RecvErr,
-            SendErr,
-            TryRecvErr,
-            TrySendErr,
-            mpmc_channel as channel,
-        }
+        pub use sync_channel_impl.{MpmcReceiver as Receiver, MpmcSender as Sender, RecvErr, SendErr, TryRecvErr, TrySendErr, mpmc_channel as channel}
     }
 
     pub mod oneshot {
-        pub use sync_channel_impl.{
-            OneshotReceiver as Receiver,
-            OneshotSender as Sender,
-            RecvErr,
-            SendErr,
-            TryRecvErr,
-            oneshot_channel as channel,
-        }
+        pub use sync_channel_impl.{OneshotReceiver as Receiver, OneshotSender as Sender, RecvErr, SendErr, TryRecvErr, oneshot_channel as channel}
     }
 
     pub mod broadcast {
@@ -1020,22 +1138,77 @@ pub mod sync {
     }
 
     pub mod thread {
+        pub typealias Location = sync_thread.CallerLocation;
+
         pub use sync_thread.{
+            CallerLocation,
+            PanicInfo,
+            PanicStrategy,
             ScopedJoinHandle,
             Thread,
             ThreadBuilder,
             ThreadId,
             ThreadJoinHandle,
             ThreadScope,
+            assert,
+            assert_eq,
+            assert_ne,
             available_parallelism,
             current,
+            debug_assert,
+            debug_assert_eq,
+            debug_assert_ne,
+            panic,
             park,
             park_timeout,
             scope,
+            set_hook,
+            set_panic_hook,
             sleep,
             spawn,
+            take_hook,
+            todo,
+            unimplemented,
+            unreachable,
             yield_now,
         }
+    }
+}
+
+pub mod thread {
+    pub typealias Location = sync_thread.CallerLocation;
+
+    pub use sync_thread.{
+        CallerLocation,
+        PanicInfo,
+        PanicStrategy,
+        ScopedJoinHandle,
+        Thread,
+        ThreadBuilder,
+        ThreadId,
+        ThreadJoinHandle,
+        ThreadScope,
+        assert,
+        assert_eq,
+        assert_ne,
+        available_parallelism,
+        current,
+        debug_assert,
+        debug_assert_eq,
+        debug_assert_ne,
+        panic,
+        park,
+        park_timeout,
+        scope,
+        set_hook,
+        set_panic_hook,
+        sleep,
+        spawn,
+        take_hook,
+        todo,
+        unimplemented,
+        unreachable,
+        yield_now,
     }
 }
 
@@ -1075,46 +1248,15 @@ pub mod runtime {
 }
 
 pub mod net {
-    pub use net_addr.{
-        AddrParseErr,
-        IpAddr,
-        Ipv4Addr,
-        Ipv6Addr,
-        NetErr,
-        Shutdown,
-        SocketAddr,
-        SocketAddrV4,
-        SocketAddrV6,
-        ToSocketAddrs,
-    }
-    pub use net_socket.{
-        Incoming,
-        NetIoWait,
-        TcpListener,
-        TcpStream,
-        UdpSocket,
-        UnixListener,
-        UnixStream,
-    }
+    pub use net_addr.{AddrParseErr, IpAddr, Ipv4Addr, Ipv6Addr, NetErr, Shutdown, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs}
+    pub use net_socket.{Incoming, NetIoWait, TcpListener, TcpStream, UdpSocket, UnixListener, UnixStream}
 }
 
 pub mod prelude {
-    pub use arguments.{
-        comptime_format,
-        eprint,
-        eprintln,
-        format,
-        format_debug,
-        format_into,
-        print,
-        print_value,
-        println,
-        println_value,
-        write_fmt,
-    }
+    pub use arguments.{comptime_format, eprint, eprintln, format, format_debug, format_into, print, print_value, println, println_value, write_fmt}
     pub use boxed.Box;
-    pub use builtin.fmt.{Debug, Display}
-    pub use meta.ComptimeDisplay;
+    pub use builtin.fmt.{ByteWriter, Debug, Display, Formatter}
+    pub use builtin.iterator.{DoubleEndedIterator, ExactSizeIterator, Extend, FusedIterator, Product, Sum}
     pub use builtin.prelude.{
         Add,
         AddAssign,
@@ -1234,8 +1376,14 @@ pub mod prelude {
         u8,
         usize,
         void,
-    };
+    }
+    pub use builtin.prelude.{ErrorResultUnwrap, FromStr, OptionalUnwrap}
+    pub use meta.ComptimeDisplay;
+    pub use parse.FormatErr;
+    pub use process_mod.abort;
+    pub use slice_mod.{Slice, SliceBounds}
     pub use string_mod.String;
-    pub use slice.{Slice, SliceBounds};
+    pub use sync_marker.{Send, Sync}
+    pub use sync_thread.{assert, assert_eq, assert_ne, debug_assert, debug_assert_eq, debug_assert_ne, panic, todo, unimplemented, unreachable}
     pub use vec.Vec;
 }

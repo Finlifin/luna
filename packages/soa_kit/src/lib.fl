@@ -31,7 +31,7 @@ fn expect(cond: bool) {
 }
 
 fn fail() -> NoReturn {
-    builtin.control.runtime_abort()
+    std.process.abort()
 }
 
 struct Particle {

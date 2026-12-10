@@ -438,8 +438,8 @@ where
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         read_dir_alloc<A, allocator>(path)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }
     } else {
         read_dir_alloc<A, allocator>(path)

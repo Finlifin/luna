@@ -201,28 +201,107 @@ static POW10_F64: Array<f64, 23> =
         10000000000000000000000.0,
     ];
 
+-- ============================================================================
+-- BitVec & Pattern-Enum Primitives
+-- ============================================================================
+enum Ieee754F64 {
+    .base_type u64,
+    .width 64,
+    .discrete_tag true,
+
+    special: 0b(sign: BitVec<1>) 11111111111 (frac: BitVec<52>),
+    subnormal_or_zero: 0b(sign: BitVec<1>) 00000000000 (frac: BitVec<52>),
+}
+
+^inline_always
+pure fn is_fast_num_delim(b: u8) -> bool {
+    b == 44u8 or (b'bitvec or 32u8'bitvec) == 125u8'bitvec
+}
+
+^inline_always
+pure fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 and b <= 57u8
+}
+
+^inline_always
+pure fn is_exp_char(b: u8) -> bool {
+    (b'bitvec or 32u8'bitvec) == 101u8'bitvec
+}
+
+^inline_always
+pure fn is_sign_char(b: u8) -> bool {
+    b == 43u8 or b == 45u8
+}
+
+^inline_always
+pure fn is_float_trigger(b: u8) -> bool {
+    b == 46u8 or is_exp_char(b)
+}
+
+^inline_always
+unsafe fn ctz64(x: u64) -> u64 {
+    inline if simd.x86.has_bmi1() { X86.bmi1.tzcnt64'intrinsic(x).as(u64) } else { x.trailing_zeros().as(u64) }
+}
+
+^inline_always
+unsafe fn blsr64(x: u64) -> u64 {
+    inline if simd.x86.has_bmi1() { X86.bmi1.blsr64'intrinsic(x).as(u64) } else { (x'bitvec and x.wrapping_sub(1u64)'bitvec).as(u64) }
+}
+
+^inline_always
+pure fn swar_sub_zero8(w: u64) -> u64 {
+    w'bitvec.xor(0x3030303030303030u64'bitvec).as(u64)
+}
+
+^inline_always
+pure fn swar_non_digit_mask8(sub: u64) -> u64 {
+    ((sub.wrapping_add(0x7676767676767676u64)'bitvec or sub'bitvec) and 0x8080808080808080u64'bitvec).as(u64)
+}
+
+^inline_always
+pure fn swar_fold_8digits(aligned: u64) -> u64 {
+    let u0 = (aligned.wrapping_mul(2561u64).wrapping_shr(8u32)'bitvec and 0x00FF00FF00FF00FFu64'bitvec).as(u64);
+    let u1 = (u0.wrapping_mul(6553601u64).wrapping_shr(16u32)'bitvec and 0x0000FFFF0000FFFFu64'bitvec).as(u64);
+    u1.wrapping_mul(42949672960001u64).wrapping_shr(32u32)
+}
+
+^inline_always
+pure fn swar_fold_4digits(aligned: u32) -> u64 {
+    let u0 = (aligned.wrapping_mul(2561u32).wrapping_shr(8u32)'bitvec and 0x00FF00FFu32'bitvec).as(u32);
+    u0.wrapping_mul(6553601u32).wrapping_shr(16u32).as(u64)
+}
+
+^inline_always
+unsafe fn swar_remove_dot(sub: u64, dot_sh: u32) -> u64 {
+    inline if simd.x86.has_bmi2() {
+        let keep = (not 0xFFu64.wrapping_shl(dot_sh)'bitvec).as(u64);
+        X86.bmi2.pext64'intrinsic(sub, keep).as(u64).wrapping_shl(8u32)
+    } else {
+        let lo = (sub'bitvec and 1u64.wrapping_shl(dot_sh).wrapping_sub(1u64)'bitvec).as(u64).wrapping_shl(8u32);
+        let hi = (sub'bitvec and 0xFFFFFFFFFFFFFF00u64.wrapping_shl(dot_sh)'bitvec).as(u64);
+        (lo'bitvec or hi'bitvec).as(u64)
+    }
+}
+
 {- Zero-cost raw data pointer extraction from Flurry `str` (`{ ptr, i64 }`). -}
 ^inline_always
 pub fn str_raw_addr(text: str) -> usize {
-    unsafe { builtin.mem.ptr_addr<u8>(text.ptr()) }
+    unsafe { text.ptr().addr() }
 }
 
 ^inline_always
 unsafe fn pow5_hi(idx: usize) -> u64 {
-    let base = builtin.mem.ptr_addr(POW5_HI.ref);
-    builtin.mem.raw_read<u64>(base.wrapping_add(idx.wrapping_shl(3u32)))
+    POW5_HI.ref.as(*u64).padding_add(idx.wrapping_shl(3u32)).*
 }
 
 ^inline_always
 unsafe fn pow5_lo(idx: usize) -> u64 {
-    let base = builtin.mem.ptr_addr(POW5_LO.ref);
-    builtin.mem.raw_read<u64>(base.wrapping_add(idx.wrapping_shl(3u32)))
+    POW5_LO.ref.as(*u64).padding_add(idx.wrapping_shl(3u32)).*
 }
 
 ^inline_always
 unsafe fn pow10_f64_at(idx: usize) -> f64 {
-    let base = builtin.mem.ptr_addr<f64>(POW10_F64.as_ptr());
-    builtin.mem.raw_read<f64>(base.wrapping_add(idx.wrapping_shl(3u32)))
+    POW10_F64.as_ptr().padding_add(idx.wrapping_shl(3u32)).*
 }
 
 pure comptime fn digits_row10(base: Integer) -> Array<u16, 10> {
@@ -259,7 +338,7 @@ static DIGITS_100_U16: Array<Array<u16, 10>, 10> =
 -- (covers every 1..15 decimal digit mantissa in 2 instructions).
 ^inline_always
 pure fn u64_to_f64_52(mant: u64) -> f64 {
-    f64.from_bits(builtin.math.bit_or(0x4330000000000000u64, mant)) - 4503599627370496.0
+    f64.from_bits((0x433u16'bitvec[0..12] ++ mant'bitvec[0..52]).as(u64)) - 4503599627370496.0
 }
 
 pub pure fn u64_to_f64_53(mant: u64) -> f64 {
@@ -273,41 +352,40 @@ pub pure fn u64_to_f64_53(mant: u64) -> f64 {
 }
 
 -- ============================================================================
--- Jeaiii / 2-Digit LUT Direct Raw-Pointer Integer Formatting
+-- Jeaiii / 2-Digit LUT Direct Pointer Integer Formatting
 -- ============================================================================
 ^inline_always
 unsafe fn digits_100_u16_at(idx: u32) -> u16 {
-    let lut = builtin.mem.ptr_addr(DIGITS_100_U16.ref);
-    builtin.mem.raw_read<u16>(lut.wrapping_add(idx.as(usize).wrapping_shl(1u32)))
+    DIGITS_100_U16.ref.as(*u16).padding_add(idx.as(usize).wrapping_shl(1u32)).*
 }
 
 ^inline_always
-unsafe fn write_2digits_u32(dst: usize, val: u32) {
-    builtin.mem.raw_write_unaligned<u16>(dst, digits_100_u16_at(val));
+unsafe fn write_2digits_u32(dst: *u8, val: u32) {
+    dst.write_padding<u16>(0, digits_100_u16_at(val), .aligned = false);
 }
 
 ^inline_always
-unsafe fn write_4digits_fixed(dst: usize, val: u32) {
+unsafe fn write_4digits_fixed(dst: *u8, val: u32) {
     let hi = val / 100;
     let lo = val.wrapping_sub(hi.wrapping_mul(100u32));
     write_2digits_u32(dst, hi);
-    write_2digits_u32(dst.wrapping_add(2usize), lo);
+    write_2digits_u32(dst.padding_add(2usize), lo);
 }
 
 ^inline_always
-unsafe fn write_8digits_fixed(dst: usize, val: u32) {
+unsafe fn write_8digits_fixed(dst: *u8, val: u32) {
     let hi = val / 10000;
     let lo = val.wrapping_sub(hi.wrapping_mul(10000u32));
     write_4digits_fixed(dst, hi);
-    write_4digits_fixed(dst.wrapping_add(4usize), lo);
+    write_4digits_fixed(dst.padding_add(4usize), lo);
 }
 
 {- Formats `v: u32` into `dst` (caller ensures >= 10 bytes writable). Returns bytes written. -}
 ^inline_always
-unsafe fn write_u32_digits(dst: usize, v: u32) -> usize {
+unsafe fn write_u32_digits(dst: *u8, v: u32) -> usize {
     if v < 100u32 {
         if v < 10u32 {
-            builtin.mem.raw_write<u8>(dst, 48u8.wrapping_add(v'bitvec[0..8].as(u8)));
+            dst.* = 48u8.wrapping_add(v'bitvec[0..8].as(u8));
             return 1usize;
         }
         write_2digits_u32(dst, v);
@@ -317,24 +395,24 @@ unsafe fn write_u32_digits(dst: usize, v: u32) -> usize {
         let hi = v / 100;
         let lo = v.wrapping_sub(hi.wrapping_mul(100u32));
         if hi < 10u32 {
-            builtin.mem.raw_write<u8>(dst, 48u8.wrapping_add(hi'bitvec[0..8].as(u8)));
-            write_2digits_u32(dst.wrapping_add(1usize), lo);
+            dst.* = 48u8.wrapping_add(hi'bitvec[0..8].as(u8));
+            write_2digits_u32(dst.padding_add(1usize), lo);
             return 3usize;
         }
         write_2digits_u32(dst, hi);
-        write_2digits_u32(dst.wrapping_add(2usize), lo);
+        write_2digits_u32(dst.padding_add(2usize), lo);
         return 4usize;
     }
     if v < 1000000u32 {
         let hi = v / 10000;
         let lo = v.wrapping_sub(hi.wrapping_mul(10000u32));
         if hi < 10u32 {
-            builtin.mem.raw_write<u8>(dst, 48u8.wrapping_add(hi'bitvec[0..8].as(u8)));
-            write_4digits_fixed(dst.wrapping_add(1usize), lo);
+            dst.* = 48u8.wrapping_add(hi'bitvec[0..8].as(u8));
+            write_4digits_fixed(dst.padding_add(1usize), lo);
             return 5usize;
         }
         write_2digits_u32(dst, hi);
-        write_4digits_fixed(dst.wrapping_add(2usize), lo);
+        write_4digits_fixed(dst.padding_add(2usize), lo);
         return 6usize;
     }
     if v < 100000000u32 {
@@ -343,36 +421,36 @@ unsafe fn write_u32_digits(dst: usize, v: u32) -> usize {
         let h1 = hi / 100;
         let h2 = hi.wrapping_sub(h1.wrapping_mul(100u32));
         if h1 < 10u32 {
-            builtin.mem.raw_write<u8>(dst, 48u8.wrapping_add(h1'bitvec[0..8].as(u8)));
-            write_2digits_u32(dst.wrapping_add(1usize), h2);
-            write_4digits_fixed(dst.wrapping_add(3usize), lo);
+            dst.* = 48u8.wrapping_add(h1'bitvec[0..8].as(u8));
+            write_2digits_u32(dst.padding_add(1usize), h2);
+            write_4digits_fixed(dst.padding_add(3usize), lo);
             return 7usize;
         }
         write_2digits_u32(dst, h1);
-        write_2digits_u32(dst.wrapping_add(2usize), h2);
-        write_4digits_fixed(dst.wrapping_add(4usize), lo);
+        write_2digits_u32(dst.padding_add(2usize), h2);
+        write_4digits_fixed(dst.padding_add(4usize), lo);
         return 8usize;
     }
     let hi = v / 100000000;
     let lo = v.wrapping_sub(hi.wrapping_mul(100000000u32));
     if hi < 10u32 {
-        builtin.mem.raw_write<u8>(dst, 48u8.wrapping_add(hi'bitvec[0..8].as(u8)));
-        write_8digits_fixed(dst.wrapping_add(1usize), lo);
+        dst.* = 48u8.wrapping_add(hi'bitvec[0..8].as(u8));
+        write_8digits_fixed(dst.padding_add(1usize), lo);
         return 9usize;
     }
     write_2digits_u32(dst, hi);
-    write_8digits_fixed(dst.wrapping_add(2usize), lo);
+    write_8digits_fixed(dst.padding_add(2usize), lo);
     10usize
 }
 
 {- Formats `v: u64` into `dst` (caller ensures >= 20 bytes writable). Returns bytes written. -}
-unsafe fn write_u64_digits(dst: usize, v: u64) -> usize {
+unsafe fn write_u64_digits(dst: *u8, v: u64) -> usize {
     return write_u32_digits(dst, v'bitvec[0..32].as(u32)) while v < 100000000u64;
     if v < 10000000000000000u64 {
         let hi = (v / 100000000)'bitvec[0..32].as(u32);
         let lo = v.wrapping_sub(hi.as(u64).wrapping_mul(100000000u64))'bitvec[0..32].as(u32);
         let n = write_u32_digits(dst, hi);
-        write_8digits_fixed(dst.wrapping_add(n), lo);
+        write_8digits_fixed(dst.padding_add(n), lo);
         return n.wrapping_add(8usize);
     }
     let top = (v / 10000000000000000)'bitvec[0..32].as(u32);
@@ -380,138 +458,123 @@ unsafe fn write_u64_digits(dst: usize, v: u64) -> usize {
     let mid = (rem / 100000000)'bitvec[0..32].as(u32);
     let lo = rem.wrapping_sub(mid.as(u64).wrapping_mul(100000000u64))'bitvec[0..32].as(u32);
     let n = write_u32_digits(dst, top);
-    write_8digits_fixed(dst.wrapping_add(n), mid);
-    write_8digits_fixed(dst.wrapping_add(n.wrapping_add(8usize)), lo);
+    write_8digits_fixed(dst.padding_add(n), mid);
+    write_8digits_fixed(dst.padding_add(n.wrapping_add(8usize)), lo);
     n.wrapping_add(16usize)
 }
 
 {- Formats any integer or float scalar `v: T` into `dst`. Returns bytes written. -}
 ^inline_always
 pub unsafe fn write_num_raw(dst: usize, v: T) -> usize where T: Type {
-    inline when {
-        T == u8 => write_u32_digits(dst, v.as(u32)),
-        T == u16 => write_u32_digits(dst, v.as(u32)),
-        T == u32 => write_u32_digits(dst, v),
-        T == u64 => write_u64_digits(dst, v),
-        T == usize => write_u64_digits(dst, v.as(u64)),
-        T == i8 => write_i32_digits(dst, v.as(i32)),
-        T == i16 => write_i32_digits(dst, v.as(i32)),
-        T == i32 => write_i32_digits(dst, v),
-        T == i64 => write_i64_digits(dst, v),
-        T == isize => write_i64_digits(dst, v.as(i64)),
-        T == f32 => write_f64_raw(dst, v.as(f64)),
-        T == f64 => write_f64_raw(dst, v),
-        else => 0,
+    let p = builtin.mem.raw_ptr<u8>(dst);
+    inline if T is do {
+        'u8 or 'u16 => write_u32_digits(p, v.as(u32)),
+        'u32 => write_u32_digits(p, v),
+        'u64 => write_u64_digits(p, v),
+        'usize => write_u64_digits(p, v.as(u64)),
+        'i8 or 'i16 => write_i32_digits(p, v.as(i32)),
+        'i32 => write_i32_digits(p, v),
+        'i64 => write_i64_digits(p, v),
+        'isize => write_i64_digits(p, v.as(i64)),
+        'f32 => write_f64_raw(dst, v.as(f64)),
+        'f64 => write_f64_raw(dst, v),
+        _ => 0,
     }
 }
 
 ^inline_always
-unsafe fn write_i32_digits(dst: usize, x: i32) -> usize {
+unsafe fn write_i32_digits(dst: *u8, x: i32) -> usize {
     return write_u32_digits(dst, x'bitvec.as(u32)) while x >= 0i32;
-    builtin.mem.raw_write<u8>(dst, 45u8);
-    1usize.wrapping_add(write_u32_digits(dst.wrapping_add(1usize), 0u32.wrapping_sub(x'bitvec.as(u32))))
+    dst.* = 45u8;
+    1usize.wrapping_add(write_u32_digits(dst.padding_add(1usize), 0u32.wrapping_sub(x'bitvec.as(u32))))
 }
 
 ^inline_always
-unsafe fn write_i64_digits(dst: usize, x: i64) -> usize {
+unsafe fn write_i64_digits(dst: *u8, x: i64) -> usize {
     return write_u64_digits(dst, x'bitvec.as(u64)) while x >= 0i64;
-    builtin.mem.raw_write<u8>(dst, 45u8);
-    1usize.wrapping_add(write_u64_digits(dst.wrapping_add(1usize), 0u64.wrapping_sub(x'bitvec.as(u64))))
+    dst.* = 45u8;
+    1usize.wrapping_add(write_u64_digits(dst.padding_add(1usize), 0u64.wrapping_sub(x'bitvec.as(u64))))
 }
 
 -- ============================================================================
 -- Schubfach Shortest-Round-Trip IEEE-754 `f64` Formatting
 -- ============================================================================
 pure fn mul_hi_u64(a: u64, b: u64) -> u64 {
-    let prod = a.as(u128).wrapping_mul(b.as(u128));
-    prod.wrapping_shr(64u32)'bitvec[0..64].as(u64)
+    a.as(u128).wrapping_mul(b.as(u128))'bitvec[64..128].as(u64)
 }
 
 pure fn floor_log10_pow2(e: i32) -> i32 {
-    let prod: i64 = e.as(i64).wrapping_mul(1262611i64);
-    prod.wrapping_shr(22u32)'bitvec[0..32].as(i32)
+    e.as(i64).wrapping_mul(1262611i64).wrapping_shr(22u32)'bitvec[0..32].as(i32)
 }
 
 pure fn floor_log10_pow2_minus_log10_4_over_3(e: i32) -> i32 {
-    let prod: i64 = e.as(i64).wrapping_mul(1262611i64).wrapping_sub(524031i64);
-    prod.wrapping_shr(22u32)'bitvec[0..32].as(i32)
+    e.as(i64).wrapping_mul(1262611i64).wrapping_sub(524031i64).wrapping_shr(22u32)'bitvec[0..32].as(i32)
 }
 
 pure fn floor_log2_pow10(e: i32) -> i32 {
-    let prod: i64 = e.as(i64).wrapping_mul(217706i64);
-    prod.wrapping_shr(16u32)'bitvec[0..32].as(i32)
+    e.as(i64).wrapping_mul(217706i64).wrapping_shr(16u32)'bitvec[0..32].as(i32)
 }
 
 ^inline_always
-unsafe fn schubfach_to_dec(bits: u64) -> Tuple<u64, i32> {
-    let raw_exp: u64 = builtin.math.bit_and(bits.wrapping_shr(52u32), 0x7FFu64);
-    let raw_frac: u64 = builtin.math.bit_and(bits, 0x000FFFFFFFFFFFFFu64);
-
-    var c: u64 = raw_frac;
-    var q: i32 = -1074i32;
-    var is_regular: bool = true;
-    if raw_exp != 0u64 {
-        c = builtin.math.bit_or(0x0010000000000000u64, raw_frac);
-        q = raw_exp'bitvec[0..32].as(i32).wrapping_sub(1075i32);
-        is_regular = (raw_frac != 0u64) or (raw_exp == 1u64);
+unsafe fn schubfach_dec_core(comptime regular_only: bool, c: u64, q: i32, is_regular: bool, adj: u64) -> Tuple<u64, i32> {
+    let k: i32 = inline if regular_only {
+        floor_log10_pow2(q)
+    } else {
+        if is_regular { floor_log10_pow2(q) } else { floor_log10_pow2_minus_log10_4_over_3(q) }
     }
-
-    let is_even: bool = builtin.math.bit_and(c, 1u64) == 0u64;
-    let cb: u64 = c.wrapping_shl(2u32);
-
-    let k: i32 = if is_regular { floor_log10_pow2(q) } else { floor_log10_pow2_minus_log10_4_over_3(q) }
-
     let mk: i32 = 0i32.wrapping_sub(k);
     let h: u32 = q.wrapping_add(floor_log2_pow10(mk)).wrapping_add(2i32)'bitvec.as(u32);
 
     let idx: usize = mk.wrapping_sub(POW5_Q_MIN)'bitvec.as(u32).as(usize);
-    let g_ptr = builtin.mem.ptr_addr(SCHUBFACH_G.ref).wrapping_add(idx.wrapping_shl(4u32));
-    let g0: u64 = builtin.mem.raw_read<u64>(g_ptr);
-    let g1: u64 = builtin.mem.raw_read<u64>(g_ptr.wrapping_add(8usize));
+    let g_ptr = SCHUBFACH_G.ref.as(*u64).padding_add(idx.wrapping_shl(4u32));
+    let g0: u64 = g_ptr.*;
+    let g1: u64 = g_ptr.padding_add(8usize).*;
 
     -- Single 192-bit multiply P_b = g128 * (cb << h) (only 2x mulx), using
-    -- precomputed (g0, g1) and exact shift bounds sh_r = h + 1 in [3, 6]
-    -- (eliminates all slow variable-count shrd/shld instructions).
-    let cp_b = cb.wrapping_shl(h);
+    -- precomputed (g0, g1) and exact shift bounds sh_r = h + 1 in [3, 6].
+    let cp_b = c.wrapping_shl(h.wrapping_add(2u32));
     let lo_prod = g0.as(u128).wrapping_mul(cp_b.as(u128));
     let p_lo = lo_prod'bitvec[0..64].as(u64);
-    let x1 = lo_prod.wrapping_shr(64u32)'bitvec[0..64].as(u64);
+    let x1 = lo_prod'bitvec[64..128].as(u64);
     let hi_prod = g1.as(u128).wrapping_mul(cp_b.as(u128)).wrapping_add(x1.as(u128));
-    let p_hi = hi_prod.wrapping_shr(64u32)'bitvec[0..64].as(u64);
+    let p_hi = hi_prod'bitvec[64..128].as(u64);
     let p_mid = hi_prod'bitvec[0..64].as(u64);
-    let vb = if p_mid != 0u64 { builtin.math.bit_or(p_hi, 1u64) } else { p_hi }
+    let vb = if p_mid != 0u64 { (p_hi'bitvec or 1u64'bitvec).as(u64) } else { p_hi }
 
     let sh_r = h.wrapping_add(1u32);
     let inv_sh = 64u32.wrapping_sub(sh_r);
     let dr_lo = g0.wrapping_shl(sh_r);
-    let dr_mid = builtin.math.bit_or(g1.wrapping_shl(sh_r), g0.wrapping_shr(inv_sh));
+    let dr_mid = (g1.wrapping_shl(sh_r)'bitvec or g0.wrapping_shr(inv_sh)'bitvec).as(u64);
     let dr_hi = g1.wrapping_shr(inv_sh);
-    let dr_mid_hi: u128 = builtin.math.bit_or(dr_hi.as(u128).wrapping_shl(64u32), dr_mid.as(u128));
+    let dr_mid_hi: u128 = (dr_hi'bitvec ++ dr_mid'bitvec).as(u128);
 
     let carry_r: u128 = if p_lo.wrapping_add(dr_lo) < p_lo { 1u128 } else { 0u128 }
     let hi_prod_r = hi_prod.wrapping_add(dr_mid_hi).wrapping_add(carry_r);
-    let r_hi = hi_prod_r.wrapping_shr(64u32)'bitvec[0..64].as(u64);
+    let r_hi = hi_prod_r'bitvec[64..128].as(u64);
     let r_mid = hi_prod_r'bitvec[0..64].as(u64);
-    let vbr = if r_mid != 0u64 { builtin.math.bit_or(r_hi, 1u64) } else { r_hi }
+    let vbr = if r_mid != 0u64 { (r_hi'bitvec or 1u64'bitvec).as(u64) } else { r_hi }
 
-    var hi_prod_l: u128 = 0u128;
-    if is_regular {
+    let hi_prod_l: u128 = inline if regular_only {
         let borrow_l: u128 = if p_lo < dr_lo { 1u128 } else { 0u128 }
-        hi_prod_l = hi_prod.wrapping_sub(dr_mid_hi).wrapping_sub(borrow_l);
+        hi_prod.wrapping_sub(dr_mid_hi).wrapping_sub(borrow_l)
     } else {
-        let dl_lo = builtin.math.bit_or(dr_lo.wrapping_shr(1u32), dr_mid.wrapping_shl(63u32));
-        let dl_mid = builtin.math.bit_or(dr_mid.wrapping_shr(1u32), dr_hi.wrapping_shl(63u32));
-        let dl_hi = dr_hi.wrapping_shr(1u32);
-        let dl_mid_hi: u128 = builtin.math.bit_or(dl_hi.as(u128).wrapping_shl(64u32), dl_mid.as(u128));
-        let borrow_l: u128 = if p_lo < dl_lo { 1u128 } else { 0u128 }
-        hi_prod_l = hi_prod.wrapping_sub(dl_mid_hi).wrapping_sub(borrow_l);
+        if is_regular {
+            let borrow_l: u128 = if p_lo < dr_lo { 1u128 } else { 0u128 }
+            hi_prod.wrapping_sub(dr_mid_hi).wrapping_sub(borrow_l)
+        } else {
+            let dl_lo = (dr_lo.wrapping_shr(1u32)'bitvec or dr_mid.wrapping_shl(63u32)'bitvec).as(u64);
+            let dl_mid = (dr_mid.wrapping_shr(1u32)'bitvec or dr_hi.wrapping_shl(63u32)'bitvec).as(u64);
+            let dl_hi = dr_hi.wrapping_shr(1u32);
+            let dl_mid_hi: u128 = (dl_hi'bitvec ++ dl_mid'bitvec).as(u128);
+            let borrow_l: u128 = if p_lo < dl_lo { 1u128 } else { 0u128 }
+            hi_prod.wrapping_sub(dl_mid_hi).wrapping_sub(borrow_l)
+        }
     }
-    let l_hi = hi_prod_l.wrapping_shr(64u32)'bitvec[0..64].as(u64);
+    let l_hi = hi_prod_l'bitvec[64..128].as(u64);
     let l_mid = hi_prod_l'bitvec[0..64].as(u64);
-    let vbl = if l_mid != 0u64 { builtin.math.bit_or(l_hi, 1u64) } else { l_hi }
-    let adjust: u64 = if is_even { 0u64 } else { 1u64 }
-    let lower = vbl.wrapping_add(adjust);
-    let upper = vbr.wrapping_sub(adjust);
+    let vbl = if l_mid != 0u64 { (l_hi'bitvec or 1u64'bitvec).as(u64) } else { l_hi }
+    let lower = vbl.wrapping_add(adj);
+    let upper = vbr.wrapping_sub(adj);
 
     let s = vb.wrapping_shr(2u32);
     let s10 = mul_hi_u64(s, 0xCCCCCCCCCCCCCCCDu64).wrapping_shr(3u32);
@@ -519,30 +582,52 @@ unsafe fn schubfach_to_dec(bits: u64) -> Tuple<u64, i32> {
     let tp10 = sp10.wrapping_add(10u64);
     let upin_u: u64 = if lower <= sp10.wrapping_shl(2u32) { 1u64 } else { 0u64 }
     let wpin_u: u64 = if tp10.wrapping_shl(2u32) <= upper { 1u64 } else { 0u64 }
-    let s_ge100: u64 = if s >= 100u64 { 1u64 } else { 0u64 }
-    let use_short_u: u64 = builtin.math.bit_and(s_ge100, builtin.math.bit_xor(upin_u, wpin_u));
+    let use_short_u: u64 = inline if regular_only {
+        upin_u'bitvec.xor(wpin_u'bitvec).as(u64)
+    } else {
+        let s_ge100: u64 = if s >= 100u64 { 1u64 } else { 0u64 };
+        (s_ge100'bitvec and upin_u'bitvec.xor(wpin_u'bitvec)).as(u64)
+    }
     let short_sig = s10.wrapping_add(wpin_u);
 
     let t = s.wrapping_add(1u64);
     let uin_u: u64 = if lower <= s.wrapping_shl(2u32) { 1u64 } else { 0u64 }
     let win_u: u64 = if t.wrapping_shl(2u32) <= upper { 1u64 } else { 0u64 }
     let mid = s.wrapping_add(t).wrapping_shl(1u32);
-    let tie_u: u64 = if vb < mid.wrapping_add(builtin.math.bit_xor(builtin.math.bit_and(s, 1u64), 1u64)) { 1u64 } else { 0u64 }
-    let not_uin = builtin.math.bit_xor(uin_u, 1u64);
-    let not_tie = builtin.math.bit_xor(tie_u, 1u64);
-    let pick_t = builtin.math.bit_or(builtin.math.bit_and(win_u, not_uin), builtin.math.bit_and(builtin.math.bit_or(win_u, not_uin), not_tie));
+    let s_even_bit = s'bitvec[0..1].as(u64)'bitvec.xor(1u64'bitvec).as(u64);
+    let tie_u: u64 = if vb < mid.wrapping_add(s_even_bit) { 1u64 } else { 0u64 }
+    let not_uin = uin_u'bitvec.xor(1u64'bitvec);
+    let not_tie = tie_u'bitvec.xor(1u64'bitvec);
+    let pick_t = ((win_u'bitvec and not_uin) or ((win_u'bitvec or not_uin) and not_tie)).as(u64);
     let long_sig = s.wrapping_add(pick_t);
 
-    let short_mask = 0u64.wrapping_sub(use_short_u);
-    let chosen_sig = builtin.math.bit_xor(long_sig, builtin.math.bit_and(builtin.math.bit_xor(long_sig, short_sig), short_mask));
+    let short_mask = 0u64.wrapping_sub(use_short_u)'bitvec;
+    let chosen_sig = long_sig'bitvec.xor(long_sig'bitvec.xor(short_sig'bitvec) and short_mask).as(u64);
     let chosen_exp = k.wrapping_add(use_short_u'bitvec[0..32].as(i32));
     (chosen_sig, chosen_exp)
+}
+
+^inline_always
+unsafe fn schubfach_to_dec(bits: u64) -> Tuple<u64, i32> {
+    let raw_exp: u64 = bits'bitvec[52..63].as(u64);
+    let raw_frac: u64 = bits'bitvec[0..52].as(u64);
+
+    var c: u64 = raw_frac;
+    var q: i32 = -1074i32;
+    var is_regular: bool = true;
+    if raw_exp != 0u64 {
+        c = (0x0010000000000000u64'bitvec or raw_frac'bitvec).as(u64);
+        q = raw_exp'bitvec[0..32].as(i32).wrapping_sub(1075i32);
+        is_regular = (raw_frac != 0u64) or (raw_exp == 1u64);
+    }
+    let adj: u64 = c'bitvec[0..1].as(u64);
+    schubfach_dec_core(false, c, q, is_regular, adj)
 }
 
 {-
     Fast 2-digit LUT 8-digit integer-to-ASCII conversion (`0 <= v32 < 10^8`):
     Splits into 4 pairs of 2 digits and loads from L1-resident `DIGITS_100_U16`
-    (200 bytes) directly into a single `u64` register (low register pressure).
+    (200 bytes) directly into a single `u64` register via `BitVec` concat.
 -}
 ^inline_always
 unsafe fn format_8digits_u64(v32: u32) -> u64 {
@@ -552,59 +637,47 @@ unsafe fn format_8digits_u64(v32: u32) -> u64 {
     let p1 = hi4.wrapping_sub(p0.wrapping_mul(100u32));
     let p2 = lo4.wrapping_mul(5243u32).wrapping_shr(19u32);
     let p3 = lo4.wrapping_sub(p2.wrapping_mul(100u32));
-    builtin
-        .math
-        .bit_or(
-            builtin.math.bit_or(digits_100_u16_at(p0).as(u64), digits_100_u16_at(p1).as(u64).wrapping_shl(16u32)),
-            builtin.math.bit_or(digits_100_u16_at(p2).as(u64).wrapping_shl(32u32), digits_100_u16_at(p3).as(u64).wrapping_shl(48u32)),
-        )
+    (digits_100_u16_at(p3)'bitvec ++ digits_100_u16_at(p2)'bitvec ++ digits_100_u16_at(p1)'bitvec ++ digits_100_u16_at(p0)'bitvec).as(u64)
 }
 
 ^inline_always
-unsafe fn write_sci_exp(cur_in: usize, sci_exp: i32) -> usize {
+unsafe fn write_sci_exp(cur_in: *u8, sci_exp: i32) -> *u8 {
     var cur = cur_in;
-    builtin.mem.raw_write<u8>(cur, 101u8);
-    cur = cur.wrapping_add(1usize);
+    cur.* = 101u8;
+    cur = cur.padding_add(1usize);
     var mag: u32 = sci_exp'bitvec.as(u32);
     if sci_exp < 0i32 {
-        builtin.mem.raw_write<u8>(cur, 45u8);
-        cur = cur.wrapping_add(1usize);
+        cur.* = 45u8;
+        cur = cur.padding_add(1usize);
         mag = 0i32.wrapping_sub(sci_exp)'bitvec.as(u32);
     }
     if mag < 10u32 {
-        builtin.mem.raw_write<u8>(cur, 48u8.wrapping_add(mag'bitvec[0..8].as(u8)));
-        return cur.wrapping_add(1usize);
+        cur.* = 48u8.wrapping_add(mag'bitvec[0..8].as(u8));
+        return cur.padding_add(1usize);
     }
     if mag < 100u32 {
         write_2digits_u32(cur, mag);
-        return cur.wrapping_add(2usize);
+        return cur.padding_add(2usize);
     }
     let h = mag.wrapping_mul(41u32).wrapping_shr(12u32);
     let rem = mag.wrapping_sub(h.wrapping_mul(100u32));
-    builtin.mem.raw_write<u8>(cur, 48u8.wrapping_add(h'bitvec[0..8].as(u8)));
-    write_2digits_u32(cur.wrapping_add(1usize), rem);
-    cur.wrapping_add(3usize)
+    cur.* = 48u8.wrapping_add(h'bitvec[0..8].as(u8));
+    write_2digits_u32(cur.padding_add(1usize), rem);
+    cur.padding_add(3usize)
 }
 
 ^inline_always
-unsafe fn write_8digits_with_dot(dst: usize, w: u64, dp: usize) {
+unsafe fn write_8digits_with_dot(dst: *u8, w: u64, dp: usize) {
     let sh = dp.wrapping_shl(3u32).as(u64)'bitvec[0..32].as(u32);
-    let lo_mask = 1u64.wrapping_shl(sh).wrapping_sub(1u64);
-    let hi_mask = builtin.math.bit_xor(lo_mask, 0xFFFFFFFFFFFFFFFFu64);
-    let merged =
-        builtin
-            .math
-            .bit_or(
-                builtin.math.bit_and(w, lo_mask),
-                builtin.math.bit_or(46u64.wrapping_shl(sh), builtin.math.bit_and(w, hi_mask).wrapping_shl(8u32)),
-            );
-    builtin.mem.raw_write_unaligned<u64>(dst, merged);
-    builtin.mem.raw_write<u8>(dst.wrapping_add(8usize), w.wrapping_shr(56u32)'bitvec[0..8].as(u8));
+    let lo_mask = 1u64.wrapping_shl(sh).wrapping_sub(1u64)'bitvec;
+    let hi_mask = not lo_mask;
+    let merged = ((w'bitvec and lo_mask) or 46u64.wrapping_shl(sh)'bitvec or (w'bitvec and hi_mask).as(u64).wrapping_shl(8u32)'bitvec).as(u64);
+    dst.write_padding<u64>(0, merged, .aligned = false);
+    dst.padding_add(8usize).* = w'bitvec[56..64].as(u8);
 }
 
 ^cold
-unsafe fn write_f64_format_dec(dst: usize, p_in: usize, raw_sig: u64, raw_exp: i32) -> usize {
-    let p = p_in;
+unsafe fn write_f64_format_dec(dst: *u8, p: *u8, raw_sig: u64, raw_exp: i32) -> usize {
     var sig = raw_sig;
     var exp10 = raw_exp;
 
@@ -643,9 +716,7 @@ unsafe fn write_f64_format_dec(dst: usize, p_in: usize, raw_sig: u64, raw_exp: i
         }
     }
 
-    -- Unified branchless 16..17 digit fast path (`sig >= 10^15`): eliminates the
-    -- 60/30 branch mispredict between 16-digit and 17-digit IEEE-754 floats and
-    -- skips `tzcnt` completely (covers 95%+ of full-precision doubles!).
+    -- Unified branchless 16..17 digit fast path (`sig >= 10^15`)
     if sig >= 1000000000000000u64 {
         let hi64 = sig / 100000000;
         let lo32 = sig.wrapping_sub(hi64.wrapping_mul(100000000u64))'bitvec[0..32].as(u32);
@@ -658,55 +729,45 @@ unsafe fn write_f64_format_dec(dst: usize, p_in: usize, raw_sig: u64, raw_exp: i
         let is17 = is17_u64.as(usize);
         let ndigits = 16usize.wrapping_add(is17);
         let dec_pos = exp10.wrapping_add(16i32).wrapping_add(is17_u64'bitvec[0..32].as(i32));
+        let top_mask = 0u64.wrapping_sub(is17_u64)'bitvec;
+        let sh8 = is17_u64'bitvec[0..32].as(u32).wrapping_shl(3u32);
 
         if dec_pos > 0i32 and dec_pos <= 8i32 {
-            let top_mask = 0u64.wrapping_sub(is17_u64);
-            let sh8 = is17_u64'bitvec[0..32].as(u32).wrapping_shl(3u32);
-            let w0 = builtin.math.bit_or(builtin.math.bit_and(48u64.wrapping_add(top1), top_mask), mid_w.wrapping_shl(sh8));
-            let dp = dec_pos'bitvec.as(u32).as(usize);
-            write_8digits_with_dot(p, w0, dp);
-            builtin.mem.raw_write<u8>(p.wrapping_add(9usize), mid_w.wrapping_shr(56u32)'bitvec[0..8].as(u8));
-            builtin.mem.raw_write_unaligned<u64>(p.wrapping_add(9usize).wrapping_add(is17), lo_w);
-            return p.wrapping_add(ndigits).wrapping_add(1usize).wrapping_sub(dst);
+            let w0 = ((48u64.wrapping_add(top1)'bitvec and top_mask) or mid_w.wrapping_shl(sh8)'bitvec).as(u64);
+            write_8digits_with_dot(p, w0, dec_pos'bitvec.as(u32).as(usize));
+            p.padding_add(9usize).* = mid_w'bitvec[56..64].as(u8);
+            p.padding_add(9usize.wrapping_add(is17)).write_padding<u64>(0, lo_w, .aligned = false);
+            return p.padding_add(ndigits.wrapping_add(1usize)).byte_diff(dst);
         }
         if dec_pos > 8i32 and dec_pos <= 16i32 {
             let dp = dec_pos'bitvec.as(u32).as(usize);
-            let top_mask = 0u64.wrapping_sub(is17_u64);
-            let sh8 = is17_u64'bitvec[0..32].as(u32).wrapping_shl(3u32);
-            let w0 = builtin.math.bit_or(builtin.math.bit_and(48u64.wrapping_add(top1), top_mask), mid_w.wrapping_shl(sh8));
-            builtin.mem.raw_write_unaligned<u64>(p, w0);
+            let w0 = ((48u64.wrapping_add(top1)'bitvec and top_mask) or mid_w.wrapping_shl(sh8)'bitvec).as(u64);
+            p.write_padding<u64>(0, w0, .aligned = false);
             if dp < ndigits {
-                let w1 = builtin.math.bit_or(builtin.math.bit_and(mid_w.wrapping_shr(56u32), top_mask), lo_w.wrapping_shl(sh8));
-                let b16 = lo_w.wrapping_shr(56u32)'bitvec[0..8].as(u8);
-                write_8digits_with_dot(p.wrapping_add(8usize), w1, dp.wrapping_sub(8usize));
-                builtin.mem.raw_write<u8>(p.wrapping_add(17usize), b16);
-                return p.wrapping_add(ndigits).wrapping_add(1usize).wrapping_sub(dst);
+                let w1 = ((mid_w.wrapping_shr(56u32)'bitvec and top_mask) or lo_w.wrapping_shl(sh8)'bitvec).as(u64);
+                write_8digits_with_dot(p.padding_add(8usize), w1, dp.wrapping_sub(8usize));
+                p.padding_add(17usize).* = lo_w'bitvec[56..64].as(u8);
+                return p.padding_add(ndigits.wrapping_add(1usize)).byte_diff(dst);
             }
-
-            -- dp == 16 and ndigits == 16 (integer 16-digit float, is17 == 0)
-            builtin.mem.raw_write_unaligned<u64>(p.wrapping_add(8usize), lo_w);
-            builtin.mem.raw_write_unaligned<u16>(p.wrapping_add(16usize), 0x302Eu16);
-            return p.wrapping_add(18usize).wrapping_sub(dst);
+            p.padding_add(8usize).write_padding<u64>(0, lo_w, .aligned = false);
+            p.padding_add(16usize).write_padding<u16>(0, 0x302Eu16, .aligned = false);
+            return p.padding_add(18usize).byte_diff(dst);
         }
         if dec_pos <= 0i32 and dec_pos > -4i32 {
             let lead_zeros = 0i32.wrapping_sub(dec_pos)'bitvec.as(u32).as(usize);
-            builtin.mem.raw_write_unaligned<u64>(p, 0x3030303030302E30u64);
-            let q = p.wrapping_add(2usize).wrapping_add(lead_zeros);
-            builtin.mem.raw_write<u8>(q, 48u8.wrapping_add(top1'bitvec[0..8].as(u8)));
-            builtin.mem.raw_write_unaligned<u64>(q.wrapping_add(is17), mid_w);
-            builtin.mem.raw_write_unaligned<u64>(q.wrapping_add(8usize).wrapping_add(is17), lo_w);
-            return q.wrapping_add(ndigits).wrapping_sub(dst);
+            p.write_padding<u64>(0, 0x3030303030302E30u64, .aligned = false);
+            let q = p.padding_add(2usize.wrapping_add(lead_zeros));
+            q.* = 48u8.wrapping_add(top1'bitvec[0..8].as(u8));
+            q.padding_add(is17).write_padding<u64>(0, mid_w, .aligned = false);
+            q.padding_add(8usize.wrapping_add(is17)).write_padding<u64>(0, lo_w, .aligned = false);
+            return q.padding_add(ndigits).byte_diff(dst);
         }
 
-        -- Register-only scientific notation for 16..17 significant digits
-        let top_mask = 0u64.wrapping_sub(is17_u64);
-        let sh8 = is17_u64'bitvec[0..32].as(u32).wrapping_shl(3u32);
-        let w0 = builtin.math.bit_or(builtin.math.bit_and(48u64.wrapping_add(top1), top_mask), mid_w.wrapping_shl(sh8));
+        let w0 = ((48u64.wrapping_add(top1)'bitvec and top_mask) or mid_w.wrapping_shl(sh8)'bitvec).as(u64);
         write_8digits_with_dot(p, w0, 1usize);
-        builtin.mem.raw_write<u8>(p.wrapping_add(9usize), mid_w.wrapping_shr(56u32)'bitvec[0..8].as(u8));
-        builtin.mem.raw_write_unaligned<u64>(p.wrapping_add(9usize).wrapping_add(is17), lo_w);
-        let cur = write_sci_exp(p.wrapping_add(ndigits).wrapping_add(1usize), dec_pos.wrapping_sub(1i32));
-        return cur.wrapping_sub(dst);
+        p.padding_add(9usize).* = mid_w'bitvec[56..64].as(u8);
+        p.padding_add(9usize.wrapping_add(is17)).write_padding<u64>(0, lo_w, .aligned = false);
+        return write_sci_exp(p.padding_add(ndigits.wrapping_add(1usize)), dec_pos.wrapping_sub(1i32)).byte_diff(dst);
     }
 
     -- Register-only 9..15 digit formatting
@@ -715,7 +776,7 @@ unsafe fn write_f64_format_dec(dst: usize, p_in: usize, raw_sig: u64, raw_exp: i
         let lo32 = sig.wrapping_sub(hi64.wrapping_mul(100000000u64))'bitvec[0..32].as(u32);
         let lo_w = format_8digits_u64(lo32);
         let hi_raw = format_8digits_u64(hi64'bitvec[0..32].as(u32));
-        let lz_bytes = builtin.math.bit_xor(hi_raw, 0x3030303030303030u64).trailing_zeros().wrapping_shr(3u32);
+        let lz_bytes = swar_sub_zero8(hi_raw).trailing_zeros().wrapping_shr(3u32);
         let hi_w = hi_raw.wrapping_shr(lz_bytes.wrapping_shl(3u32));
         let hi_len = 8usize.wrapping_sub(lz_bytes.as(usize));
         let ndigits = hi_len.wrapping_add(8usize);
@@ -725,167 +786,102 @@ unsafe fn write_f64_format_dec(dst: usize, p_in: usize, raw_sig: u64, raw_exp: i
             let dp = dec_pos'bitvec.as(u32).as(usize);
             if dp < hi_len {
                 write_8digits_with_dot(p, hi_w, dp);
-                builtin.mem.raw_write_unaligned<u64>(p.wrapping_add(hi_len).wrapping_add(1usize), lo_w);
-                return p.wrapping_add(ndigits).wrapping_add(1usize).wrapping_sub(dst);
+                p.padding_add(hi_len.wrapping_add(1usize)).write_padding<u64>(0, lo_w, .aligned = false);
+                return p.padding_add(ndigits.wrapping_add(1usize)).byte_diff(dst);
             }
             if dp == hi_len {
-                builtin.mem.raw_write_unaligned<u64>(p, hi_w);
-                builtin.mem.raw_write<u8>(p.wrapping_add(hi_len), 46u8);
-                builtin.mem.raw_write_unaligned<u64>(p.wrapping_add(hi_len).wrapping_add(1usize), lo_w);
-                return p.wrapping_add(ndigits).wrapping_add(1usize).wrapping_sub(dst);
+                p.write_padding<u64>(0, hi_w, .aligned = false);
+                p.padding_add(hi_len).* = 46u8;
+                p.padding_add(hi_len.wrapping_add(1usize)).write_padding<u64>(0, lo_w, .aligned = false);
+                return p.padding_add(ndigits.wrapping_add(1usize)).byte_diff(dst);
             }
             if dp < ndigits {
-                builtin.mem.raw_write_unaligned<u64>(p, hi_w);
-                write_8digits_with_dot(p.wrapping_add(hi_len), lo_w, dp.wrapping_sub(hi_len));
-                return p.wrapping_add(ndigits).wrapping_add(1usize).wrapping_sub(dst);
+                p.write_padding<u64>(0, hi_w, .aligned = false);
+                write_8digits_with_dot(p.padding_add(hi_len), lo_w, dp.wrapping_sub(hi_len));
+                return p.padding_add(ndigits.wrapping_add(1usize)).byte_diff(dst);
             }
-            builtin.mem.raw_write_unaligned<u64>(p, hi_w);
-            builtin.mem.raw_write_unaligned<u64>(p.wrapping_add(hi_len), lo_w);
+            p.write_padding<u64>(0, hi_w, .aligned = false);
+            p.padding_add(hi_len).write_padding<u64>(0, lo_w, .aligned = false);
             if dp > ndigits {
-                builtin.mem.raw_write_unaligned<u64>(p.wrapping_add(ndigits), 0x3030303030303030u64);
+                p.padding_add(ndigits).write_padding<u64>(0, 0x3030303030303030u64, .aligned = false);
             }
-            builtin.mem.raw_write_unaligned<u16>(p.wrapping_add(dp), 0x302Eu16);
-            return p.wrapping_add(dp).wrapping_add(2usize).wrapping_sub(dst);
+            p.padding_add(dp).write_padding<u16>(0, 0x302Eu16, .aligned = false);
+            return p.padding_add(dp.wrapping_add(2usize)).byte_diff(dst);
         }
 
         if dec_pos <= 0i32 and dec_pos > -4i32 {
             let lead_zeros = 0i32.wrapping_sub(dec_pos)'bitvec.as(u32).as(usize);
-            builtin.mem.raw_write_unaligned<u64>(p, 0x3030303030302E30u64);
-            let q = p.wrapping_add(2usize).wrapping_add(lead_zeros);
-            builtin.mem.raw_write_unaligned<u64>(q, hi_w);
-            builtin.mem.raw_write_unaligned<u64>(q.wrapping_add(hi_len), lo_w);
-            return q.wrapping_add(ndigits).wrapping_sub(dst);
+            p.write_padding<u64>(0, 0x3030303030302E30u64, .aligned = false);
+            let q = p.padding_add(2usize.wrapping_add(lead_zeros));
+            q.write_padding<u64>(0, hi_w, .aligned = false);
+            q.padding_add(hi_len).write_padding<u64>(0, lo_w, .aligned = false);
+            return q.padding_add(ndigits).byte_diff(dst);
         }
 
         write_8digits_with_dot(p, hi_w, 1usize);
-        builtin.mem.raw_write_unaligned<u64>(p.wrapping_add(hi_len).wrapping_add(1usize), lo_w);
-        let cur = write_sci_exp(p.wrapping_add(ndigits).wrapping_add(1usize), dec_pos.wrapping_sub(1i32));
-        return cur.wrapping_sub(dst);
+        p.padding_add(hi_len.wrapping_add(1usize)).write_padding<u64>(0, lo_w, .aligned = false);
+        return write_sci_exp(p.padding_add(ndigits.wrapping_add(1usize)), dec_pos.wrapping_sub(1i32)).byte_diff(dst);
     }
 
     -- Register-only 1..8 digit formatting (decimal, small 0.000..., AND scientific!)
     let raw8 = format_8digits_u64(sig'bitvec[0..32].as(u32));
-    let diff = builtin.math.bit_xor(raw8, 0x3030303030303030u64);
-    let lz_bytes = diff.trailing_zeros().wrapping_shr(3u32);
+    let lz_bytes = swar_sub_zero8(raw8).trailing_zeros().wrapping_shr(3u32);
     let w = raw8.wrapping_shr(lz_bytes.wrapping_shl(3u32));
     let ndigits = 8usize.wrapping_sub(lz_bytes.as(usize));
-    let ndigits_i32 = ndigits.as(u64)'bitvec[0..32].as(i32);
-    let dec_pos = exp10.wrapping_add(ndigits_i32);
+    let dec_pos = exp10.wrapping_add(ndigits.as(u64)'bitvec[0..32].as(i32));
 
     if dec_pos > 0i32 and dec_pos <= 16i32 {
         let dp = dec_pos'bitvec.as(u32).as(usize);
         if dp < ndigits {
             write_8digits_with_dot(p, w, dp);
-            return p.wrapping_add(ndigits).wrapping_add(1usize).wrapping_sub(dst);
+            return p.padding_add(ndigits.wrapping_add(1usize)).byte_diff(dst);
         }
         let padded0 = if ndigits < 8usize {
             let nsh = ndigits.wrapping_shl(3u32).as(u64)'bitvec[0..32].as(u32);
-            builtin.math.bit_or(w, 0x3030303030303030u64.wrapping_shl(nsh))
+            (w'bitvec or 0x3030303030303030u64.wrapping_shl(nsh)'bitvec).as(u64)
         } else {
             w
         }
-        builtin.mem.raw_write_unaligned<u64>(p, padded0);
+        p.write_padding<u64>(0, padded0, .aligned = false);
         if dp > 8usize {
-            builtin.mem.raw_write_unaligned<u64>(p.wrapping_add(8usize), 0x3030303030303030u64);
+            p.padding_add(8usize).write_padding<u64>(0, 0x3030303030303030u64, .aligned = false);
         }
-        builtin.mem.raw_write_unaligned<u16>(p.wrapping_add(dp), 0x302Eu16);
-        return p.wrapping_add(dp).wrapping_add(2usize).wrapping_sub(dst);
+        p.padding_add(dp).write_padding<u16>(0, 0x302Eu16, .aligned = false);
+        return p.padding_add(dp.wrapping_add(2usize)).byte_diff(dst);
     }
 
     if dec_pos <= 0i32 and dec_pos > -4i32 {
         let lead_zeros = 0i32.wrapping_sub(dec_pos)'bitvec.as(u32).as(usize);
-        builtin.mem.raw_write_unaligned<u64>(p, 0x3030303030302E30u64);
-        builtin.mem.raw_write_unaligned<u64>(p.wrapping_add(2usize).wrapping_add(lead_zeros), w);
-        return p.wrapping_add(2usize).wrapping_add(lead_zeros).wrapping_add(ndigits).wrapping_sub(dst);
+        p.write_padding<u64>(0, 0x3030303030302E30u64, .aligned = false);
+        let q = p.padding_add(2usize.wrapping_add(lead_zeros));
+        q.write_padding<u64>(0, w, .aligned = false);
+        return q.padding_add(ndigits).byte_diff(dst);
     }
 
-    -- Register-only scientific notation for 1..8 significant digits (e.g. 1e20, -1e-18, -3.14159e-5)
-    var cur = p.wrapping_add(1usize);
+    -- Register-only scientific notation for 1..8 significant digits
+    var cur = p.padding_add(1usize);
     if ndigits == 1usize {
-        builtin.mem.raw_write<u8>(p, w'bitvec[0..8].as(u8));
+        p.* = w'bitvec[0..8].as(u8);
     } else {
         write_8digits_with_dot(p, w, 1usize);
-        cur = p.wrapping_add(ndigits).wrapping_add(1usize);
+        cur = p.padding_add(ndigits.wrapping_add(1usize));
     }
-    write_sci_exp(cur, dec_pos.wrapping_sub(1i32)).wrapping_sub(dst)
+    write_sci_exp(cur, dec_pos.wrapping_sub(1i32)).byte_diff(dst)
 }
 
-unsafe fn write_f64_schubfach(dst: usize, p_in: usize, abs_bits: u64) -> usize {
+unsafe fn write_f64_schubfach(dst: *u8, p: *u8, abs_bits: u64) -> usize {
     let (raw_sig, raw_exp) = schubfach_to_dec(abs_bits);
-    write_f64_format_dec(dst, p_in, raw_sig, raw_exp)
+    write_f64_format_dec(dst, p, raw_sig, raw_exp)
 }
 
 {-
     Inlined, branchless, zero-call hot Schubfach formatter for regular normal floats
-    in `[1e-4, 1e4)` whose shortest decimal has 16..17 non-trailing-zero digits
-    (95%+ of full-precision IEEE-754 floats, e.g. `canada_geo`). Eliminates out-of-line
-    call overhead and `vzeroupper` stalls in AVX-512 serialization loops (`dom_ser`).
+    in `[1e-4, 1e4)` whose shortest decimal has 16..17 non-trailing-zero digits.
 -}
 ^inline_always
-unsafe fn write_f64_schubfach_regular_inlined(dst: usize, p: usize, abs_bits: u64, raw_exp: u32, c: u64, adj: u64) -> usize {
+unsafe fn write_f64_schubfach_regular_inlined(dst: *u8, p: *u8, raw_exp: u32, c: u64, adj: u64) -> usize {
     let q: i32 = raw_exp'bitvec.as(i32).wrapping_sub(1075i32);
-    let k: i32 = floor_log10_pow2(q);
-    let mk: i32 = 0i32.wrapping_sub(k);
-    let h: u32 = q.wrapping_add(floor_log2_pow10(mk)).wrapping_add(2i32)'bitvec.as(u32);
-
-    let idx: usize = mk.wrapping_sub(POW5_Q_MIN)'bitvec.as(u32).as(usize);
-    let g_ptr = builtin.mem.ptr_addr(SCHUBFACH_G.ref).wrapping_add(idx.wrapping_shl(4u32));
-    let g0: u64 = builtin.mem.raw_read<u64>(g_ptr);
-    let g1: u64 = builtin.mem.raw_read<u64>(g_ptr.wrapping_add(8usize));
-
-    let cp_b = c.wrapping_shl(h.wrapping_add(2u32));
-    let lo_prod = g0.as(u128).wrapping_mul(cp_b.as(u128));
-    let p_lo = lo_prod'bitvec[0..64].as(u64);
-    let x1 = lo_prod.wrapping_shr(64u32)'bitvec[0..64].as(u64);
-    let hi_prod = g1.as(u128).wrapping_mul(cp_b.as(u128)).wrapping_add(x1.as(u128));
-    let p_hi = hi_prod.wrapping_shr(64u32)'bitvec[0..64].as(u64);
-    let p_mid = hi_prod'bitvec[0..64].as(u64);
-    let vb = if p_mid != 0u64 { builtin.math.bit_or(p_hi, 1u64) } else { p_hi }
-
-    let sh_r = h.wrapping_add(1u32);
-    let inv_sh = 64u32.wrapping_sub(sh_r);
-    let dr_lo = g0.wrapping_shl(sh_r);
-    let dr_mid = builtin.math.bit_or(g1.wrapping_shl(sh_r), g0.wrapping_shr(inv_sh));
-    let dr_hi = g1.wrapping_shr(inv_sh);
-    let dr_mid_hi: u128 = builtin.math.bit_or(dr_hi.as(u128).wrapping_shl(64u32), dr_mid.as(u128));
-
-    let carry_r: u128 = if p_lo.wrapping_add(dr_lo) < p_lo { 1u128 } else { 0u128 }
-    let hi_prod_r = hi_prod.wrapping_add(dr_mid_hi).wrapping_add(carry_r);
-    let r_hi = hi_prod_r.wrapping_shr(64u32)'bitvec[0..64].as(u64);
-    let r_mid = hi_prod_r'bitvec[0..64].as(u64);
-    let vbr = if r_mid != 0u64 { builtin.math.bit_or(r_hi, 1u64) } else { r_hi }
-
-    let borrow_l: u128 = if p_lo < dr_lo { 1u128 } else { 0u128 }
-    let hi_prod_l = hi_prod.wrapping_sub(dr_mid_hi).wrapping_sub(borrow_l);
-    let l_hi = hi_prod_l.wrapping_shr(64u32)'bitvec[0..64].as(u64);
-    let l_mid = hi_prod_l'bitvec[0..64].as(u64);
-    let vbl = if l_mid != 0u64 { builtin.math.bit_or(l_hi, 1u64) } else { l_hi }
-
-    let lower = vbl.wrapping_add(adj);
-    let upper = vbr.wrapping_sub(adj);
-
-    let s = vb.wrapping_shr(2u32);
-    let s10 = mul_hi_u64(s, 0xCCCCCCCCCCCCCCCDu64).wrapping_shr(3u32);
-    let sp10 = s10.wrapping_mul(10u64);
-    let tp10 = sp10.wrapping_add(10u64);
-    let upin_u: u64 = if lower <= sp10.wrapping_shl(2u32) { 1u64 } else { 0u64 }
-    let wpin_u: u64 = if tp10.wrapping_shl(2u32) <= upper { 1u64 } else { 0u64 }
-    let use_short_u: u64 = builtin.math.bit_xor(upin_u, wpin_u);
-    let short_sig = s10.wrapping_add(wpin_u);
-
-    let t = s.wrapping_add(1u64);
-    let uin_u: u64 = if lower <= s.wrapping_shl(2u32) { 1u64 } else { 0u64 }
-    let win_u: u64 = if t.wrapping_shl(2u32) <= upper { 1u64 } else { 0u64 }
-    let mid = s.wrapping_add(t).wrapping_shl(1u32);
-    let tie_u: u64 = if vb < mid.wrapping_add(builtin.math.bit_xor(builtin.math.bit_and(s, 1u64), 1u64)) { 1u64 } else { 0u64 }
-    let not_uin = builtin.math.bit_xor(uin_u, 1u64);
-    let not_tie = builtin.math.bit_xor(tie_u, 1u64);
-    let pick_t = builtin.math.bit_or(builtin.math.bit_and(win_u, not_uin), builtin.math.bit_and(builtin.math.bit_or(win_u, not_uin), not_tie));
-    let long_sig = s.wrapping_add(pick_t);
-
-    let short_mask = 0u64.wrapping_sub(use_short_u);
-    let sig = builtin.math.bit_xor(long_sig, builtin.math.bit_and(builtin.math.bit_xor(long_sig, short_sig), short_mask));
-    let exp10 = k.wrapping_add(use_short_u'bitvec[0..32].as(i32));
+    let (sig, exp10) = schubfach_dec_core(true, c, q, true, adj);
 
     let q1 = sig.wrapping_mul(0xCCCCCCCCCCCCCCCDu64).rotate_right(1u32);
     if q1 > 1844674407370955161u64 and sig >= 1000000000000000u64 {
@@ -902,71 +898,56 @@ unsafe fn write_f64_schubfach_regular_inlined(dst: usize, p: usize, abs_bits: u6
         let dec_pos = exp10.wrapping_add(16i32).wrapping_add(is17_u64'bitvec[0..32].as(i32));
 
         if dec_pos > 0i32 and dec_pos <= 8i32 {
-            let top_mask = 0u64.wrapping_sub(is17_u64);
+            let top_mask = 0u64.wrapping_sub(is17_u64)'bitvec;
             let sh8 = is17_u64'bitvec[0..32].as(u32).wrapping_shl(3u32);
-            let w0 = builtin.math.bit_or(builtin.math.bit_and(48u64.wrapping_add(top1), top_mask), mid_w.wrapping_shl(sh8));
-            let dp = dec_pos'bitvec.as(u32).as(usize);
-            write_8digits_with_dot(p, w0, dp);
-            builtin.mem.raw_write<u8>(p.wrapping_add(9usize), mid_w.wrapping_shr(56u32)'bitvec[0..8].as(u8));
-            builtin.mem.raw_write_unaligned<u64>(p.wrapping_add(9usize).wrapping_add(is17), lo_w);
-            return p.wrapping_add(ndigits).wrapping_add(1usize).wrapping_sub(dst);
+            let w0 = ((48u64.wrapping_add(top1)'bitvec and top_mask) or mid_w.wrapping_shl(sh8)'bitvec).as(u64);
+            write_8digits_with_dot(p, w0, dec_pos'bitvec.as(u32).as(usize));
+            p.padding_add(9usize).* = mid_w'bitvec[56..64].as(u8);
+            p.padding_add(9usize.wrapping_add(is17)).write_padding<u64>(0, lo_w, .aligned = false);
+            return p.padding_add(ndigits.wrapping_add(1usize)).byte_diff(dst);
         }
         if dec_pos <= 0i32 and dec_pos > -4i32 {
             let lead_zeros = 0i32.wrapping_sub(dec_pos)'bitvec.as(u32).as(usize);
-            builtin.mem.raw_write_unaligned<u64>(p, 0x3030303030302E30u64);
-            let q_out = p.wrapping_add(2usize).wrapping_add(lead_zeros);
-            builtin.mem.raw_write<u8>(q_out, 48u8.wrapping_add(top1'bitvec[0..8].as(u8)));
-            builtin.mem.raw_write_unaligned<u64>(q_out.wrapping_add(is17), mid_w);
-            builtin.mem.raw_write_unaligned<u64>(q_out.wrapping_add(8usize).wrapping_add(is17), lo_w);
-            return q_out.wrapping_add(ndigits).wrapping_sub(dst);
+            p.write_padding<u64>(0, 0x3030303030302E30u64, .aligned = false);
+            let q_out = p.padding_add(2usize.wrapping_add(lead_zeros));
+            q_out.* = 48u8.wrapping_add(top1'bitvec[0..8].as(u8));
+            q_out.padding_add(is17).write_padding<u64>(0, mid_w, .aligned = false);
+            q_out.padding_add(8usize.wrapping_add(is17)).write_padding<u64>(0, lo_w, .aligned = false);
+            return q_out.padding_add(ndigits).byte_diff(dst);
         }
     }
 
     write_f64_format_dec(dst, p, sig, exp10)
 }
 
-{-
-    Non-cold out-of-line wrapper around `write_f64_schubfach_regular_inlined` for
-    `write_f64_finite_raw` and `write_f64_raw_compact` (keeps general DOM and
-    derived multi-field struct loops tiny and spill-free).
--}
-unsafe fn write_f64_schubfach_regular_hot(dst: usize, p: usize, abs_bits: u64, raw_exp: u32, c: u64, adj: u64) -> usize {
-    write_f64_schubfach_regular_inlined(dst, p, abs_bits, raw_exp, c, adj)
+unsafe fn write_f64_schubfach_regular_hot(dst: *u8, p: *u8, raw_exp: u32, c: u64, adj: u64) -> usize {
+    write_f64_schubfach_regular_inlined(dst, p, raw_exp, c, adj)
 }
 
-{-
-    Formats a finite `f64` directly into `dst` (caller ensures >= 32 bytes writable).
-    Uses a pure-integer exact IEEE-754 verified 1..4 decimal fixed-point fast path
-    for `1e-4 <= |v| < 1e4` (zero FP division, zero NaN checks, branchless sign &
-    digit-pair formatting; mathematically proven shortest round-trip since
-    `(2*c +/- 1) * 625 < 2^64` and `1250 / 2^s < 2e-8 << 1`), falling through
-    directly into inlined branchless 16..17 digit Schubfach (zero `call` / `vzeroupper`)
-    and cold out-of-line full Schubfach for all remaining finite floats.
-    Returns bytes written.
--}
 ^cold
-unsafe fn write_f64_finite_slow(dst: usize, p: usize, abs_bits: u64) -> usize {
+unsafe fn write_f64_finite_slow(dst: *u8, p: *u8, abs_bits: u64) -> usize {
     if abs_bits == 0u64 {
-        builtin.mem.raw_write_unaligned<u16>(p, 0x2E30u16);
-        builtin.mem.raw_write<u8>(p.wrapping_add(2usize), 48u8);
-        return p.wrapping_add(3usize).wrapping_sub(dst);
+        p.write_padding<u16>(0, 0x2E30u16, .aligned = false);
+        p.padding_add(2usize).* = 48u8;
+        return p.padding_add(3usize).byte_diff(dst);
     }
     return 0usize while abs_bits >= 0x7FF0000000000000u64;
     write_f64_schubfach(dst, p, abs_bits)
 }
 
 ^inline_always
-unsafe fn write_f64_impl(comptime check_finite: bool, comptime try_fixed4: bool, comptime inline_schubfach: bool, dst: usize, v: f64) -> usize {
+unsafe fn write_f64_impl(comptime check_finite: bool, comptime try_fixed4: bool, comptime inline_schubfach: bool, dst_addr: usize, v: f64) -> usize {
+    let dst = builtin.mem.raw_ptr<u8>(dst_addr);
     let bits = v.to_bits();
-    let abs_bits = builtin.math.bit_and(bits, 0x7FFFFFFFFFFFFFFFu64);
-    builtin.mem.raw_write<u8>(dst, 45u8);
-    var p = dst.wrapping_add(bits.wrapping_shr(63u32).as(usize));
+    let abs_bits = bits'bitvec[0..63].as(u64);
+    dst.* = 45u8;
+    var p = dst.padding_add(bits'bitvec[63..64].as(usize));
 
     if abs_bits >= 0x3F1A36E2EB1C432Du64 and abs_bits < 0x40C3880000000000u64 {
-        let raw_exp = abs_bits'bitvec[52..64].as(u32);
-        let raw_frac = builtin.math.bit_and(abs_bits, 0x000FFFFFFFFFFFFFu64);
-        let c = builtin.math.bit_or(0x0010000000000000u64, raw_frac);
-        let adj = builtin.math.bit_and(c, 1u64);
+        let raw_exp = abs_bits'bitvec[52..63].as(u32);
+        let raw_frac = abs_bits'bitvec[0..52].as(u64);
+        let c = (0x0010000000000000u64'bitvec or raw_frac'bitvec).as(u64);
+        let adj = c'bitvec[0..1].as(u64);
         inline if try_fixed4 {
             let s = 1072u32.wrapping_sub(raw_exp);
             let c2_625 = c.wrapping_mul(1250u64);
@@ -980,28 +961,28 @@ unsafe fn write_f64_impl(comptime check_finite: bool, comptime try_fixed4: bool,
 
                 let ih = int_part.wrapping_mul(5243u32).wrapping_shr(19u32);
                 let il = int_part.wrapping_sub(ih.wrapping_mul(100u32));
-                let int4 = builtin.math.bit_or(digits_100_u16_at(ih).as(u32), digits_100_u16_at(il).as(u32).wrapping_shl(16u32));
-                let lead_bytes = builtin.math.bit_or(builtin.math.bit_xor(int4, 0x30303030u32), 0x01000000u32).trailing_zeros().wrapping_shr(3u32);
+                let int4 = (digits_100_u16_at(il)'bitvec ++ digits_100_u16_at(ih)'bitvec).as(u32);
+                let lead_bytes = (int4'bitvec.xor(0x30303030u32'bitvec) or 0x01000000u32'bitvec).as(u32).trailing_zeros().wrapping_shr(3u32);
                 let int_len = 4usize.wrapping_sub(lead_bytes.as(usize));
                 let int_shifted = int4.wrapping_shr(lead_bytes.wrapping_shl(3u32)).as(u64);
-                let int_dot = builtin.math.bit_or(int_shifted, 46u64.wrapping_shl(int_len.as(u64)'bitvec[0..32].as(u32).wrapping_shl(3u32)));
-                builtin.mem.raw_write_unaligned<u64>(p, int_dot);
-                p = p.wrapping_add(int_len).wrapping_add(1usize);
+                let int_dot = (int_shifted'bitvec or 46u64.wrapping_shl(int_len.as(u64)'bitvec[0..32].as(u32).wrapping_shl(3u32))'bitvec).as(u64);
+                p.write_padding<u64>(0, int_dot, .aligned = false);
+                p = p.padding_add(int_len.wrapping_add(1usize));
 
                 let fh = frac_part.wrapping_mul(5243u32).wrapping_shr(19u32);
                 let fl = frac_part.wrapping_sub(fh.wrapping_mul(100u32));
-                let frac4 = builtin.math.bit_or(digits_100_u16_at(fh).as(u32), digits_100_u16_at(fl).as(u32).wrapping_shl(16u32));
-                let trail_bytes = builtin.math.bit_or(builtin.math.bit_xor(frac4, 0x30303030u32), 1u32).leading_zeros().wrapping_shr(3u32);
+                let frac4 = (digits_100_u16_at(fl)'bitvec ++ digits_100_u16_at(fh)'bitvec).as(u32);
+                let trail_bytes = (frac4'bitvec.xor(0x30303030u32'bitvec) or 1u32'bitvec).as(u32).leading_zeros().wrapping_shr(3u32);
                 let frac_len = 4usize.wrapping_sub(trail_bytes.as(usize));
-                builtin.mem.raw_write_unaligned<u32>(p, frac4);
-                return p.wrapping_add(frac_len).wrapping_sub(dst);
+                p.write_padding<u32>(0, frac4, .aligned = false);
+                return p.padding_add(frac_len).byte_diff(dst);
             }
         }
         if raw_frac != 0u64 {
             return inline if inline_schubfach {
-                write_f64_schubfach_regular_inlined(dst, p, abs_bits, raw_exp, c, adj)
+                write_f64_schubfach_regular_inlined(dst, p, raw_exp, c, adj)
             } else {
-                write_f64_schubfach_regular_hot(dst, p, abs_bits, raw_exp, c, adj)
+                write_f64_schubfach_regular_hot(dst, p, raw_exp, c, adj)
             }
         }
         return write_f64_schubfach(dst, p, abs_bits);
@@ -1011,9 +992,9 @@ unsafe fn write_f64_impl(comptime check_finite: bool, comptime try_fixed4: bool,
         write_f64_finite_slow(dst, p, abs_bits)
     } else {
         if abs_bits == 0u64 {
-            builtin.mem.raw_write_unaligned<u16>(p, 0x2E30u16);
-            builtin.mem.raw_write<u8>(p.wrapping_add(2usize), 48u8);
-            return p.wrapping_add(3usize).wrapping_sub(dst);
+            p.write_padding<u16>(0, 0x2E30u16, .aligned = false);
+            p.padding_add(2usize).* = 48u8;
+            return p.padding_add(3usize).byte_diff(dst);
         }
         write_f64_schubfach(dst, p, abs_bits)
     }
@@ -1045,77 +1026,64 @@ pub unsafe fn write_f64_finite_raw(dst: usize, v: f64) -> usize {
 ^inline_always
 pure fn swar_try_parse_8digits(chunk: u64) -> ?u64 {
     let val = chunk.wrapping_sub(0x3030303030303030u64);
-    let det = builtin.math.bit_and(builtin.math.bit_or(chunk.wrapping_add(0x4646464646464646u64), val), 0x8080808080808080u64);
+    let det = ((chunk.wrapping_add(0x4646464646464646u64)'bitvec or val'bitvec) and 0x8080808080808080u64'bitvec).as(u64);
     return null while det != 0u64;
-    let v1 = builtin.math.bit_and(val.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
-    let v2 = builtin.math.bit_and(v1.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
-    v2.wrapping_mul(42949672960001u64).wrapping_shr(32u32)
+    swar_fold_8digits(val)
 }
 
 ^inline_always
 pure fn swar_try_parse_4digits(chunk: u32) -> ?u64 {
     let val = chunk.wrapping_sub(0x30303030u32);
-    let det = builtin.math.bit_and(builtin.math.bit_or(chunk.wrapping_add(0x46464646u32), val), 0x80808080u32);
+    let det = ((chunk.wrapping_add(0x46464646u32)'bitvec or val'bitvec) and 0x80808080u32'bitvec).as(u32);
     return null while det != 0u32;
-    let v1 = builtin.math.bit_and(val.wrapping_mul(2561u32).wrapping_shr(8u32), 0x00FF00FFu32);
-    v1.wrapping_mul(6553601u32).wrapping_shr(16u32).as(u64)
+    swar_fold_4digits(val)
 }
 
 pure fn is_json_token_start(b: u8) -> bool {
     b == 34u8 or b == 123u8 or b == 91u8 or b == 116u8 or b == 102u8 or b == 110u8
 }
 
+^inline_always
+unsafe fn read_u8_at(addr: usize) -> u8 {
+    builtin.mem.raw_ptr<u8>(addr).*
+}
+
+^inline_always
+unsafe fn read_u32_unaligned_at(addr: usize) -> u32 {
+    builtin.mem.raw_ptr<u8>(addr).read_padding<u32>(0, .aligned = false)
+}
+
+^inline_always
+unsafe fn read_u64_unaligned_at(addr: usize) -> u64 {
+    builtin.mem.raw_ptr<u8>(addr).read_padding<u64>(0, .aligned = false)
+}
+
 ^cold
 unsafe fn skip_rest_of_number_check_float(pos: usize, end: usize) -> !NumParseErr Tuple<usize, bool> {
     var p = pos;
     var is_float = false;
-    while p < end {
-        let b = builtin.mem.raw_read<u8>(p);
-        if b >= 48u8 and b <= 57u8 {
-            p = p.wrapping_add(1usize);
-        } else {
-            break;
-        }
+    while p < end and is_ascii_digit(read_u8_at(p)) {
+        p = p.wrapping_add(1usize);
     }
-    if p < end and builtin.mem.raw_read<u8>(p) == 46u8 {
+    if p < end and read_u8_at(p) == 46u8 {
         is_float = true;
         p = p.wrapping_add(1usize);
-        return error NumParseErr.SyntaxError while p >= end;
-        let d0 = builtin.mem.raw_read<u8>(p);
-        return error NumParseErr.SyntaxError while d0 < 48u8 or d0 > 57u8;
+        return error NumParseErr.SyntaxError while p >= end or not is_ascii_digit(read_u8_at(p));
         p = p.wrapping_add(1usize);
-        while p < end {
-            let b = builtin.mem.raw_read<u8>(p);
-            if b >= 48u8 and b <= 57u8 {
-                p = p.wrapping_add(1usize);
-            } else {
-                break;
-            }
+        while p < end and is_ascii_digit(read_u8_at(p)) {
+            p = p.wrapping_add(1usize);
         }
     }
-    if p < end {
-        let eb = builtin.mem.raw_read<u8>(p);
-        if eb == 101u8 or eb == 69u8 {
-            is_float = true;
+    if p < end and is_exp_char(read_u8_at(p)) {
+        is_float = true;
+        p = p.wrapping_add(1usize);
+        if p < end and is_sign_char(read_u8_at(p)) {
             p = p.wrapping_add(1usize);
-            if p < end {
-                let sb = builtin.mem.raw_read<u8>(p);
-                if sb == 43u8 or sb == 45u8 {
-                    p = p.wrapping_add(1usize);
-                }
-            }
-            return error NumParseErr.SyntaxError while p >= end;
-            let e0 = builtin.mem.raw_read<u8>(p);
-            return error NumParseErr.SyntaxError while e0 < 48u8 or e0 > 57u8;
+        }
+        return error NumParseErr.SyntaxError while p >= end or not is_ascii_digit(read_u8_at(p));
+        p = p.wrapping_add(1usize);
+        while p < end and is_ascii_digit(read_u8_at(p)) {
             p = p.wrapping_add(1usize);
-            while p < end {
-                let b = builtin.mem.raw_read<u8>(p);
-                if b >= 48u8 and b <= 57u8 {
-                    p = p.wrapping_add(1usize);
-                } else {
-                    break;
-                }
-            }
         }
     }
     (p, is_float)
@@ -1124,24 +1092,17 @@ unsafe fn skip_rest_of_number_check_float(pos: usize, end: usize) -> !NumParseEr
 {- Unified single-pass RFC 8259 64-bit integer parser (`signed = false` -> u64, `signed = true` -> i64 bits). -}
 unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !NumParseErr Tuple<u64, usize> {
     return error NumParseErr.UnexpectedEof while pos >= end;
-    let first = builtin.mem.raw_read<u8>(pos);
+    let first = read_u8_at(pos);
     var neg = false;
     var num_start = pos;
     if first == 45u8 {
         inline if not signed {
             let p1 = pos.wrapping_add(1usize);
-            if p1 >= end {
-                return error NumParseErr.SyntaxError;
-            }
-            let d0 = builtin.mem.raw_read<u8>(p1);
+            return error NumParseErr.SyntaxError while p1 >= end;
+            let d0 = read_u8_at(p1);
             if d0 == 48u8 {
                 let p2 = p1.wrapping_add(1usize);
-                if p2 < end {
-                    let nx = builtin.mem.raw_read<u8>(p2);
-                    if nx >= 48u8 and nx <= 57u8 {
-                        return error NumParseErr.SyntaxError;
-                    }
-                }
+                return error NumParseErr.SyntaxError while p2 < end and is_ascii_digit(read_u8_at(p2));
                 let (_, is_float) = skip_rest_of_number_check_float(p2, end)!;
                 return if is_float { error NumParseErr.TypeMismatch } else { error NumParseErr.NumericOverflow }
             } else if d0 >= 49u8 and d0 <= 57u8 {
@@ -1152,20 +1113,16 @@ unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !Nu
         } else {
             neg = true;
             num_start = pos.wrapping_add(1usize);
-            if num_start >= end {
-                return error NumParseErr.SyntaxError;
-            }
+            return error NumParseErr.SyntaxError while num_start >= end;
         }
     }
-    let lead = builtin.mem.raw_read<u8>(num_start);
+    let lead = read_u8_at(num_start);
     if lead == 48u8 {
         let p = num_start.wrapping_add(1usize);
         if p < end {
-            let nx = builtin.mem.raw_read<u8>(p);
-            if nx >= 48u8 and nx <= 57u8 {
-                return error NumParseErr.SyntaxError;
-            }
-            if nx == 46u8 or nx == 101u8 or nx == 69u8 {
+            let nx = read_u8_at(p);
+            return error NumParseErr.SyntaxError while is_ascii_digit(nx);
+            if is_float_trigger(nx) {
                 let _ = skip_rest_of_number_check_float(p, end)!;
                 return error NumParseErr.TypeMismatch;
             }
@@ -1181,12 +1138,12 @@ unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !Nu
     var p = num_start.wrapping_add(1usize);
     let rem_tot = end.wrapping_sub(num_start);
     if rem_tot >= 8usize {
-        swar_try_parse_8digits(builtin.mem.raw_read_unaligned<u64>(num_start)) match {
+        swar_try_parse_8digits(read_u64_unaligned_at(num_start)) match {
             v8? => {
                 acc = v8;
                 p = num_start.wrapping_add(8usize);
                 if end.wrapping_sub(p) >= 8usize {
-                    swar_try_parse_8digits(builtin.mem.raw_read_unaligned<u64>(p)) match {
+                    swar_try_parse_8digits(read_u64_unaligned_at(p)) match {
                         v8b? => {
                             acc = acc.wrapping_mul(100000000u64).wrapping_add(v8b);
                             p = p.wrapping_add(8usize);
@@ -1196,7 +1153,7 @@ unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !Nu
                 }
             },
             null => {
-                swar_try_parse_4digits(builtin.mem.raw_read_unaligned<u32>(num_start)) match {
+                swar_try_parse_4digits(read_u32_unaligned_at(num_start)) match {
                     v4? => {
                         acc = v4;
                         p = num_start.wrapping_add(4usize);
@@ -1206,7 +1163,7 @@ unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !Nu
             },
         }
     } else if rem_tot >= 4usize {
-        swar_try_parse_4digits(builtin.mem.raw_read_unaligned<u32>(num_start)) match {
+        swar_try_parse_4digits(read_u32_unaligned_at(num_start)) match {
             v4? => {
                 acc = v4;
                 p = num_start.wrapping_add(4usize);
@@ -1217,10 +1174,8 @@ unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !Nu
     const fast_digits: usize = inline if signed { 18usize } else { 19usize }
     let fast_end = if rem_tot > fast_digits { num_start.wrapping_add(fast_digits) } else { end }
     while p < fast_end {
-        let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-        if d > 9u8 {
-            break;
-        }
+        let d = read_u8_at(p).wrapping_sub(48u8);
+        break while d > 9u8;
         acc = acc.wrapping_mul(10u64).wrapping_add(d.as(u64));
         p = p.wrapping_add(1usize);
     }
@@ -1232,10 +1187,8 @@ unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !Nu
             5u8
         }
         while p < end {
-            let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-            if d > 9u8 {
-                break;
-            }
+            let d = read_u8_at(p).wrapping_sub(48u8);
+            break while d > 9u8;
             if acc > max_div10 or (acc == max_div10 and d > max_last) {
                 let (_, is_float) = skip_rest_of_number_check_float(p, end)!;
                 return if is_float { error NumParseErr.TypeMismatch } else { error NumParseErr.NumericOverflow }
@@ -1244,12 +1197,9 @@ unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !Nu
             p = p.wrapping_add(1usize);
         }
     }
-    if p < end {
-        let nx = builtin.mem.raw_read<u8>(p);
-        if nx == 46u8 or nx == 101u8 or nx == 69u8 {
-            let _ = skip_rest_of_number_check_float(p, end)!;
-            return error NumParseErr.TypeMismatch;
-        }
+    if p < end and is_float_trigger(read_u8_at(p)) {
+        let _ = skip_rest_of_number_check_float(p, end)!;
+        return error NumParseErr.TypeMismatch;
     }
     let out_bits = inline if signed {
         if neg { 0u64.wrapping_sub(acc) } else { acc }
@@ -1260,95 +1210,74 @@ unsafe fn parse_int64_core(comptime signed: bool, pos: usize, end: usize) -> !Nu
 }
 
 pub unsafe fn parse_int_raw(pos: usize, end: usize) -> !NumParseErr Tuple<T, usize> where T: Type {
-    var out = builtin.mem.MaybeUninit<T>.uninit();
-    let dst = builtin.mem.ptr_addr<T>(out.ref.as_mut_ptr());
-    let next_p: usize = inline when {
-        T == u64 => {
-            let (v, p) = parse_int64_core(false, pos, end)!;
-            builtin.mem.raw_write<u64>(dst, v);
-            p
-        },
-        T == i64 => {
+    inline if T is do {
+        'u64 => parse_int64_core(false, pos, end),
+        'i64 => {
             let (bits, p) = parse_int64_core(true, pos, end)!;
-            builtin.mem.raw_write<i64>(dst, bits'bitvec.as(i64));
-            p
+            (bits'bitvec.as(i64), p)
         },
-        T == u32 => {
+        'u32 => {
             let (v, p) = parse_int64_core(false, pos, end)!;
             return error NumParseErr.NumericOverflow while v > 4294967295u64;
-            builtin.mem.raw_write<u32>(dst, v'bitvec[0..32].as(u32));
-            p
+            (v'bitvec[0..32].as(u32), p)
         },
-        T == u16 => {
+        'u16 => {
             let (v, p) = parse_int64_core(false, pos, end)!;
             return error NumParseErr.NumericOverflow while v > 65535u64;
-            builtin.mem.raw_write<u16>(dst, v'bitvec[0..16].as(u16));
-            p
+            (v'bitvec[0..16].as(u16), p)
         },
-        T == u8 => {
+        'u8 => {
             let (v, p) = parse_int64_core(false, pos, end)!;
             return error NumParseErr.NumericOverflow while v > 255u64;
-            builtin.mem.raw_write<u8>(dst, v'bitvec[0..8].as(u8));
-            p
+            (v'bitvec[0..8].as(u8), p)
         },
-        T == i32 => {
+        'i32 => {
             let (bits, p) = parse_int64_core(true, pos, end)!;
             let v = bits'bitvec.as(i64);
             return error NumParseErr.NumericOverflow while v < -2147483648i64 or v > 2147483647i64;
-            builtin.mem.raw_write<i32>(dst, v'bitvec[0..32].as(i32));
-            p
+            (v'bitvec[0..32].as(i32), p)
         },
-        T == i16 => {
+        'i16 => {
             let (bits, p) = parse_int64_core(true, pos, end)!;
             let v = bits'bitvec.as(i64);
             return error NumParseErr.NumericOverflow while v < -32768i64 or v > 32767i64;
-            builtin.mem.raw_write<i16>(dst, v'bitvec[0..16].as(i16));
-            p
+            (v'bitvec[0..16].as(i16), p)
         },
-        T == i8 => {
+        'i8 => {
             let (bits, p) = parse_int64_core(true, pos, end)!;
             let v = bits'bitvec.as(i64);
             return error NumParseErr.NumericOverflow while v < -128i64 or v > 127i64;
-            builtin.mem.raw_write<i8>(dst, v'bitvec[0..8].as(i8));
-            p
+            (v'bitvec[0..8].as(i8), p)
         },
-        T == usize => {
+        'usize => {
             let (v, p) = parse_int64_core(false, pos, end)!;
             let u? = v.try_to_usize() else { return error NumParseErr.NumericOverflow; }
-            builtin.mem.raw_write<usize>(dst, u);
-            p
+            (u, p)
         },
-        T == isize => {
+        'isize => {
             let (bits, p) = parse_int64_core(true, pos, end)!;
             let s? = bits'bitvec.as(i64).try_to_isize() else { return error NumParseErr.NumericOverflow; }
-            builtin.mem.raw_write<isize>(dst, s);
-            p
+            (s, p)
         },
-        else => return error NumParseErr.TypeMismatch,
-    };
-    (out.assume_init(), next_p)
+        _ => error NumParseErr.TypeMismatch,
+    }
 }
 
 -- ============================================================================
--- Eisel-Lemire 128-bit + Fast Exact-Table `f64`/`f32` Raw-Pointer Parsing
+-- Eisel-Lemire 128-bit + Fast Exact-Table `f64`/`f32` Parsing
 -- ============================================================================
 const EISEL_LEMIRE_FAIL: u64 = 0x7FF8000000000000u64;
 
 {-
-    Branchless 1..8 digit SWAR parser using BMI1 `tzcnt` (returns `(val, nd)` with `0 <= nd <= 8`).
+    Branchless 1..8 digit SWAR parser (returns `(val, nd)` with `0 <= nd <= 8`).
     Caller guarantees `end - p >= 8`.
 -}
 ^inline_always
 unsafe fn swar_digits_upto8(w: u64) -> Tuple<u64, usize> {
-    let sub = builtin.math.bit_xor(w, 0x3030303030303030u64);
-    let non = builtin.math.bit_and(builtin.math.bit_or(sub.wrapping_add(0x7676767676767676u64), sub), 0x8080808080808080u64);
-    let tz: u64 = inline if simd.x86.has_bmi1() { X86.bmi1.tzcnt64'intrinsic(non).as(u64) } else { non.trailing_zeros().as(u64) }
-    let nd_bits = builtin.math.bit_and(tz, 120u64);
+    let sub = swar_sub_zero8(w);
+    let nd_bits = (ctz64(swar_non_digit_mask8(sub))'bitvec and 120u64'bitvec).as(u64);
     return (0u64, 0usize) while nd_bits == 0u64;
-    let a = sub.wrapping_shl(64u32.wrapping_sub(nd_bits'bitvec[0..32].as(u32)));
-    let u0 = builtin.math.bit_and(a.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
-    let u1 = builtin.math.bit_and(u0.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
-    let val = u1.wrapping_mul(42949672960001u64).wrapping_shr(32u32);
+    let val = swar_fold_8digits(sub.wrapping_shl(64u32.wrapping_sub(nd_bits'bitvec[0..32].as(u32))));
     (val, nd_bits.wrapping_shr(3u32).as(usize))
 }
 
@@ -1358,26 +1287,22 @@ unsafe fn swar_digits_upto8(w: u64) -> Tuple<u64, usize> {
 -}
 ^inline_always
 pure fn swar_digits_upto4(w: u32) -> Tuple<u64, usize> {
-    let sub = builtin.math.bit_xor(w, 0x30303030u32);
-    let non = builtin.math.bit_and(builtin.math.bit_or(sub.wrapping_add(0x76767676u32), sub), 0x80808080u32);
-    let tz: u32 = non.trailing_zeros();
-    let nd_bits = builtin.math.bit_and(tz, 56u32);
-    let a = if nd_bits == 0u32 { 0u32 } else { sub.wrapping_shl(32u32.wrapping_sub(nd_bits)) }
-    let u0 = builtin.math.bit_and(a.wrapping_mul(2561u32).wrapping_shr(8u32), 0x00FF00FFu32);
-    let val = u0.wrapping_mul(6553601u32).wrapping_shr(16u32).as(u64);
-    (val, nd_bits.wrapping_shr(3u32).as(usize))
+    let sub = w'bitvec.xor(0x30303030u32'bitvec).as(u32);
+    let non = ((sub.wrapping_add(0x76767676u32)'bitvec or sub'bitvec) and 0x80808080u32'bitvec).as(u32);
+    let nd_bits = (non.trailing_zeros()'bitvec and 56u32'bitvec).as(u32);
+    let a = if nd_bits == 0u32 { 0u32 } else { sub.wrapping_shl(32u32.wrapping_sub(nd_bits)) };
+    (swar_fold_4digits(a), nd_bits.wrapping_shr(3u32).as(usize))
 }
 
 {-
     Inlined Eisel-Lemire 128-bit IEEE-754 `f64` converter returning raw IEEE-754 bits
     directly (with sign bit applied), or `EISEL_LEMIRE_FAIL` (`0x7FF8...`) on rare
-    halfway/subnormal/overflow cases (~0.04%). Lazily loads `POW5_LO` only when
-    `(upper & 0x1FF) == 0x1FF` (~0.2% of floats).
+    halfway/subnormal/overflow cases (~0.04%).
 -}
 ^inline_always
 pub unsafe fn eisel_lemire_bits(w: u64, q: i32, neg: bool) -> u64 {
-    let sign: u64 = if neg { 0x8000000000000000u64 } else { 0u64 }
-    return sign while w == 0u64;
+    let sign_bit: BitVec<1> = if neg { 1 } else { 0 }
+    return (sign_bit ++ 0u64'bitvec[0..63]).as(u64) while w == 0u64;
     return EISEL_LEMIRE_FAIL while q < -342i32 or q > 308i32;
     let lz = w.leading_zeros();
     let w_norm = w.wrapping_shl(lz);
@@ -1385,10 +1310,10 @@ pub unsafe fn eisel_lemire_bits(w: u64, q: i32, neg: bool) -> u64 {
     let hi = pow5_hi(idx);
 
     let p_hi: u128 = w_norm.as(u128).wrapping_mul(hi.as(u128));
-    var upper: u64 = p_hi.wrapping_shr(64u32)'bitvec[0..64].as(u64);
+    var upper: u64 = p_hi'bitvec[64..128].as(u64);
     var lower: u64 = p_hi'bitvec[0..64].as(u64);
 
-    if builtin.math.bit_and(upper, 0x1FFu64) == 0x1FFu64 {
+    if upper'bitvec[0..9].as(u64) == 0x1FFu64 {
         let lo = pow5_lo(idx);
         let p_lo = mul_hi_u64(w_norm, lo);
         let sum = lower.wrapping_add(p_lo);
@@ -1396,25 +1321,24 @@ pub unsafe fn eisel_lemire_bits(w: u64, q: i32, neg: bool) -> u64 {
             upper = upper.wrapping_add(1u64);
         }
         lower = sum;
-        return EISEL_LEMIRE_FAIL while lower == 0xFFFFFFFFFFFFFFFFu64 and builtin.math.bit_and(upper, 0x1FFu64) == 0x1FFu64;
+        return EISEL_LEMIRE_FAIL while lower == 0xFFFFFFFFFFFFFFFFu64 and upper'bitvec[0..9].as(u64) == 0x1FFu64;
     }
 
-    let upperbit: u64 = upper.wrapping_shr(63u32);
+    let upperbit: u64 = upper'bitvec[63..64].as(u64);
     let e10: i32 = floor_log2_pow10(q);
     var exp2: i32 = e10.wrapping_add(63i32).wrapping_add(upperbit'bitvec[0..32].as(i32)).wrapping_sub(lz'bitvec.as(i32)).wrapping_add(1023i32);
     return EISEL_LEMIRE_FAIL while exp2 <= 0i32 or exp2 >= 2047i32;
 
     let shift: u32 = upperbit'bitvec[0..32].as(u32).wrapping_add(9u32);
     var m: u64 = upper.wrapping_shr(shift);
-    let sticky_mask: u64 = 1u64.wrapping_shl(shift).wrapping_sub(1u64);
-    let sticky_bits: u64 = builtin.math.bit_and(upper, sticky_mask);
-    if builtin.math.bit_and(m, 1u64) == 1u64 and sticky_bits <= 1u64 {
+    let sticky_bits: u64 = (upper'bitvec and 1u64.wrapping_shl(shift).wrapping_sub(1u64)'bitvec).as(u64);
+    if m'bitvec[0..1].as(u8) == 1u8 and sticky_bits <= 1u64 {
         return EISEL_LEMIRE_FAIL while q < 0i32 or q > 27i32 or sticky_bits != 0u64 or lower != 0u64;
-        if builtin.math.bit_and(m, 2u64) != 0u64 {
+        if m'bitvec[1..2].as(u8) != 0u8 {
             m = m.wrapping_add(1u64);
         }
     } else {
-        m = m.wrapping_add(builtin.math.bit_and(m, 1u64));
+        m = m.wrapping_add(m'bitvec[0..1].as(u64));
     }
     m = m.wrapping_shr(1u32);
     if m >= 0x0020000000000000u64 {
@@ -1422,7 +1346,7 @@ pub unsafe fn eisel_lemire_bits(w: u64, q: i32, neg: bool) -> u64 {
         exp2 = exp2.wrapping_add(1i32);
         return EISEL_LEMIRE_FAIL while exp2 >= 2047i32;
     }
-    builtin.math.bit_or(sign, builtin.math.bit_or(exp2'bitvec.as(u32).as(u64).wrapping_shl(52u32), builtin.math.bit_and(m, 0x000FFFFFFFFFFFFFu64)))
+    (sign_bit ++ exp2'bitvec[0..11] ++ m'bitvec[0..52]).as(u64)
 }
 
 ^cold
@@ -1430,13 +1354,12 @@ unsafe fn parse_f64_slow(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usiz
     return error NumParseErr.UnexpectedEof while pos >= end;
     var p = pos;
     var neg = false;
-    let first = builtin.mem.raw_read<u8>(p);
-    if first == 45u8 {
+    if read_u8_at(p) == 45u8 {
         neg = true;
         p = p.wrapping_add(1usize);
         return error NumParseErr.SyntaxError while p >= end;
     }
-    let d0 = builtin.mem.raw_read<u8>(p);
+    let d0 = read_u8_at(p);
     var mant: u64 = 0u64;
     var digits: u32 = 0u32;
     var dec_exp: i32 = 0i32;
@@ -1444,16 +1367,13 @@ unsafe fn parse_f64_slow(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usiz
 
     if d0 == 48u8 {
         p = p.wrapping_add(1usize);
-        if p < end {
-            let nx = builtin.mem.raw_read<u8>(p);
-            return error NumParseErr.SyntaxError while nx >= 48u8 and nx <= 57u8;
-        }
+        return error NumParseErr.SyntaxError while p < end and is_ascii_digit(read_u8_at(p));
     } else if d0 >= 49u8 and d0 <= 57u8 {
         mant = d0.wrapping_sub(48u8).as(u64);
         digits = 1u32;
         p = p.wrapping_add(1usize);
         while p < end {
-            let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
+            let d = read_u8_at(p).wrapping_sub(48u8);
             break while d > 9u8;
             if digits < 19u32 {
                 mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
@@ -1473,10 +1393,10 @@ unsafe fn parse_f64_slow(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usiz
         return error NumParseErr.SyntaxError;
     }
 
-    if p < end and builtin.mem.raw_read<u8>(p) == 46u8 {
+    if p < end and read_u8_at(p) == 46u8 {
         p = p.wrapping_add(1usize);
         return error NumParseErr.SyntaxError while p >= end;
-        let f0 = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
+        let f0 = read_u8_at(p).wrapping_sub(48u8);
         return error NumParseErr.SyntaxError while f0 > 9u8;
         if mant == 0u64 and f0 == 0u8 {
             dec_exp = dec_exp.wrapping_sub(1i32);
@@ -1489,7 +1409,7 @@ unsafe fn parse_f64_slow(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usiz
         }
         p = p.wrapping_add(1usize);
         while p < end {
-            let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
+            let d = read_u8_at(p).wrapping_sub(48u8);
             break while d > 9u8;
             if mant == 0u64 and d == 0u8 {
                 if dec_exp > -100000i32 {
@@ -1508,39 +1428,10 @@ unsafe fn parse_f64_slow(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usiz
         }
     }
 
-    if p < end {
-        let eb = builtin.mem.raw_read<u8>(p);
-        if eb == 101u8 or eb == 69u8 {
-            p = p.wrapping_add(1usize);
-            var exp_neg = false;
-            if p < end {
-                let sb = builtin.mem.raw_read<u8>(p);
-                if sb == 45u8 {
-                    exp_neg = true;
-                    p = p.wrapping_add(1usize);
-                } else if sb == 43u8 {
-                    p = p.wrapping_add(1usize);
-                }
-            }
-            return error NumParseErr.SyntaxError while p >= end;
-            let e0 = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-            return error NumParseErr.SyntaxError while e0 > 9u8;
-            var exp_val: i32 = e0.as(i32);
-            p = p.wrapping_add(1usize);
-            while p < end {
-                let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-                break while d > 9u8;
-                if exp_val < 100000i32 {
-                    exp_val = exp_val.wrapping_mul(10i32).wrapping_add(d.as(i32));
-                }
-                p = p.wrapping_add(1usize);
-            }
-            if exp_neg {
-                dec_exp = dec_exp.wrapping_sub(exp_val);
-            } else {
-                dec_exp = dec_exp.wrapping_add(exp_val);
-            }
-        }
+    if p < end and is_exp_char(read_u8_at(p)) {
+        let (ep, exp_delta) = parse_exp_part(p, end)!;
+        p = ep;
+        dec_exp = dec_exp.wrapping_add(exp_delta);
     }
 
     if mant == 0u64 {
@@ -1555,8 +1446,7 @@ unsafe fn parse_f64_slow(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usiz
         } else {
             f_mant / pow10_f64_at(0i32.wrapping_sub(dec_exp)'bitvec.as(u32).as(usize))
         }
-        let val = if neg { 0.0 - mag } else { mag }
-        return (val, p);
+        return (if neg { 0.0 - mag } else { mag }, p);
     }
 
     if not truncated {
@@ -1575,95 +1465,189 @@ unsafe fn parse_f64_slow(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usiz
     (parsed, p)
 }
 
+^inline_always
+unsafe fn parse_f64_tail_after_8(q_in: usize, mant_in: u64, frac_in: usize, comptime check_overflow: bool) -> Tuple<usize, u64, usize, bool> {
+    var q = q_in;
+    var mant = mant_in;
+    var frac_digits = frac_in;
+    let sub2 = swar_sub_zero8(read_u64_unaligned_at(q));
+    let non2 = swar_non_digit_mask8(sub2);
+    if non2 == 0u64 {
+        mant = mant.wrapping_mul(100000000u64).wrapping_add(swar_fold_8digits(sub2));
+        q = q.wrapping_add(8usize);
+        frac_digits = frac_digits.wrapping_add(8usize);
+
+        let (c3, nd3) = swar_digits_upto4(read_u32_unaligned_at(q));
+        mant = mant.wrapping_mul(pow10_u64_at(nd3)).wrapping_add(c3);
+        q = q.wrapping_add(nd3);
+        frac_digits = frac_digits.wrapping_add(nd3);
+        inline if check_overflow {
+            return (q, mant, frac_digits, false) while nd3 == 4usize and read_u8_at(q).wrapping_sub(48u8) <= 9u8;
+        }
+    } else {
+        let nd2_bits = (ctz64(non2)'bitvec and 56u64'bitvec).as(u64);
+        if nd2_bits != 0u64 {
+            let c2 = swar_fold_8digits(sub2.wrapping_shl(64u32.wrapping_sub(nd2_bits'bitvec[0..32].as(u32))));
+            let nd2 = nd2_bits.wrapping_shr(3u32).as(usize);
+            mant = mant.wrapping_mul(pow10_u64_at(nd2)).wrapping_add(c2);
+            q = q.wrapping_add(nd2);
+            frac_digits = frac_digits.wrapping_add(nd2);
+        }
+    }
+    (q, mant, frac_digits, true)
+}
+
+^inline_always
+unsafe fn parse_frac_swar(p_in: usize, end: usize, int_digits: usize, mant_in: u64) -> !NumParseErr Tuple<usize, u64, usize, bool> {
+    var p = p_in.wrapping_add(1usize);
+    var mant = mant_in;
+    var frac_digits: usize = 0usize;
+    var need_slow = false;
+    return error NumParseErr.SyntaxError while p >= end;
+    if end.wrapping_sub(p) >= 8usize {
+        let (f1, nd1) = swar_digits_upto8(read_u64_unaligned_at(p));
+        return error NumParseErr.SyntaxError while nd1 == 0usize;
+        if int_digits.wrapping_add(nd1) > 19usize {
+            need_slow = true;
+        } else {
+            mant = mant.wrapping_mul(pow10_u64_at(nd1)).wrapping_add(f1);
+            p = p.wrapping_add(nd1);
+            frac_digits = nd1;
+            if nd1 == 8usize {
+                if end.wrapping_sub(p) >= 8usize {
+                    let (f2, nd2) = swar_digits_upto8(read_u64_unaligned_at(p));
+                    if nd2 > 0usize {
+                        if int_digits.wrapping_add(8usize).wrapping_add(nd2) > 19usize {
+                            need_slow = true;
+                        } else {
+                            mant = mant.wrapping_mul(pow10_u64_at(nd2)).wrapping_add(f2);
+                            p = p.wrapping_add(nd2);
+                            frac_digits = frac_digits.wrapping_add(nd2);
+                            if nd2 == 8usize and p < end and is_ascii_digit(read_u8_at(p)) {
+                                if end.wrapping_sub(p) >= 8usize {
+                                    let (f3, nd3) = swar_digits_upto8(read_u64_unaligned_at(p));
+                                    let fits = (nd3 <= 4usize and mant <= 999999999999999u64) or (mant <= 99999999999u64);
+                                    if fits and nd3 < 8usize {
+                                        mant = mant.wrapping_mul(pow10_u64_at(nd3)).wrapping_add(f3);
+                                        p = p.wrapping_add(nd3);
+                                        frac_digits = frac_digits.wrapping_add(nd3);
+                                    } else {
+                                        need_slow = true;
+                                    }
+                                } else {
+                                    need_slow = true;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    while p < end {
+                        let d = read_u8_at(p).wrapping_sub(48u8);
+                        break while d > 9u8;
+                        if int_digits.wrapping_add(frac_digits) >= 19usize {
+                            need_slow = true;
+                            break;
+                        }
+                        mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
+                        frac_digits = frac_digits.wrapping_add(1usize);
+                        p = p.wrapping_add(1usize);
+                    }
+                }
+            }
+        }
+    } else {
+        let f0 = read_u8_at(p).wrapping_sub(48u8);
+        return error NumParseErr.SyntaxError while f0 > 9u8;
+        if int_digits >= 19usize {
+            need_slow = true;
+        } else {
+            mant = mant.wrapping_mul(10u64).wrapping_add(f0.as(u64));
+            frac_digits = 1usize;
+            p = p.wrapping_add(1usize);
+            while p < end {
+                let d = read_u8_at(p).wrapping_sub(48u8);
+                break while d > 9u8;
+                if int_digits.wrapping_add(frac_digits) >= 19usize {
+                    need_slow = true;
+                    break;
+                }
+                mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
+                frac_digits = frac_digits.wrapping_add(1usize);
+                p = p.wrapping_add(1usize);
+            }
+        }
+    }
+    (p, mant, frac_digits, need_slow)
+}
+
+^inline_always
+unsafe fn parse_exp_part(p_in: usize, end: usize) -> !NumParseErr Tuple<usize, i32> {
+    var p = p_in.wrapping_add(1usize);
+    var exp_neg = false;
+    if p < end {
+        let sb = read_u8_at(p);
+        if sb == 45u8 {
+            exp_neg = true;
+            p = p.wrapping_add(1usize);
+        } else if sb == 43u8 {
+            p = p.wrapping_add(1usize);
+        }
+    }
+    return error NumParseErr.SyntaxError while p >= end;
+    let e0 = read_u8_at(p).wrapping_sub(48u8);
+    return error NumParseErr.SyntaxError while e0 > 9u8;
+    var exp_val: i32 = e0.as(i32);
+    p = p.wrapping_add(1usize);
+    while p < end {
+        let d = read_u8_at(p).wrapping_sub(48u8);
+        break while d > 9u8;
+        if exp_val < 100000i32 {
+            exp_val = exp_val.wrapping_mul(10i32).wrapping_add(d.as(i32));
+        }
+        p = p.wrapping_add(1usize);
+    }
+    let delta = if exp_neg { 0i32.wrapping_sub(exp_val) } else { exp_val };
+    (p, delta)
+}
+
 {-
     Zero-sret BMI2 `pext64` + 8-digit SWAR + 4-digit SWAR decimal float fast path.
     Parses any 1..19 digit RFC 8259 decimal float with 1..6 integer digits (no exponent)
     in 1..2.5 branchless SWAR steps directly into IEEE-754 `u64` bits via inlined
-    Eisel-Lemire. Returns `next_pos != 0` on success, or `0usize` to defer to the
-    general path (integers, scientific notation, >6 int digits, >19 digits, EOF, errors).
+    Eisel-Lemire.
 -}
 ^inline_always
 unsafe fn try_parse_decimal_pext_bits(pos: usize, end: usize, out_bits: *u64) -> usize {
     return 0usize while end.wrapping_sub(pos) < 22usize;
-    let w0 = builtin.mem.raw_read_unaligned<u64>(pos);
-    let w1 = builtin.mem.raw_read_unaligned<u64>(pos.wrapping_add(1usize));
-    let neg = builtin.math.bit_and(w0, 0xFFu64) == 45u64;
+    let w0 = read_u64_unaligned_at(pos);
+    let w1 = read_u64_unaligned_at(pos.wrapping_add(1usize));
+    let neg = w0'bitvec[0..8].as(u8) == 45u8;
     let p = pos.wrapping_add(if neg { 1usize } else { 0usize });
     let w = if neg { w1 } else { w0 }
-    let sub = builtin.math.bit_xor(w, 0x3030303030303030u64);
-    let non_dig = builtin.math.bit_and(builtin.math.bit_or(sub.wrapping_add(0x7676767676767676u64), sub), 0x8080808080808080u64);
-    let tz1: u64 = inline if simd.x86.has_bmi1() { X86.bmi1.tzcnt64'intrinsic(non_dig).as(u64) } else { non_dig.trailing_zeros().as(u64) }
-    let dot_bits = builtin.math.bit_and(tz1, 56u64);
+    let sub = swar_sub_zero8(w);
+    let non_dig = swar_non_digit_mask8(sub);
+    let dot_bits = (ctz64(non_dig)'bitvec and 56u64'bitvec).as(u64);
     let dot_sh = dot_bits'bitvec[0..32].as(u32);
-    if
-        dot_bits == 0u64
-            or builtin.math.bit_and(w.wrapping_shr(dot_sh), 0xFFu64) != 46u64
-            or (builtin.math.bit_and(sub, 0xFFu64) == 0u64 and dot_bits > 8u64)
-    {
+    if dot_bits == 0u64 or w.wrapping_shr(dot_sh)'bitvec[0..8].as(u8) != 46u8 or (sub'bitvec[0..8].as(u8) == 0u8 and dot_bits > 8u64) {
         return 0usize;
     }
-    let tz2: u64 = inline if simd.x86.has_bmi1() {
-        X86.bmi1.tzcnt64'intrinsic(X86.bmi1.blsr64'intrinsic(non_dig).as(u64)).as(u64)
-    } else {
-        builtin.math.bit_and(non_dig, non_dig.wrapping_sub(1u64)).trailing_zeros().as(u64)
-    }
-    let end_bits = builtin.math.bit_and(tz2, 120u64);
+    let end_bits = (ctz64(blsr64(non_dig))'bitvec and 120u64'bitvec).as(u64);
     let f_bytes = end_bits.wrapping_sub(dot_bits).wrapping_sub(8u64);
     return 0usize while f_bytes == 0u64;
-    let merged: u64 = inline if simd.x86.has_bmi2() {
-        let keep = (not 0xFFu64.wrapping_shl(dot_sh)'bitvec).as(u64);
-        X86.bmi2.pext64'intrinsic(sub, keep).as(u64).wrapping_shl(72u32.wrapping_sub(end_bits'bitvec[0..32].as(u32)))
-    } else {
-        builtin
-            .math
-            .bit_or(
-                builtin.math.bit_and(sub, 1u64.wrapping_shl(dot_sh).wrapping_sub(1u64)).wrapping_shl(8u32),
-                builtin.math.bit_and(sub, 0xFFFFFFFFFFFFFF00u64.wrapping_shl(dot_sh)),
-            )
-            .wrapping_shl(64u32.wrapping_sub(end_bits'bitvec[0..32].as(u32)))
-    }
-    let v1 = builtin.math.bit_and(merged.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
-    let v2 = builtin.math.bit_and(v1.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
-    var mant = v2.wrapping_mul(42949672960001u64).wrapping_shr(32u32);
+    let merged = swar_remove_dot(sub, dot_sh).wrapping_shl(64u32.wrapping_sub(end_bits'bitvec[0..32].as(u32)));
+    var mant = swar_fold_8digits(merged);
     var frac_digits = f_bytes.wrapping_shr(3u32).as(usize);
     var q = p.wrapping_add(end_bits.wrapping_shr(3u32).as(usize));
 
     if end_bits == 64u64 {
-        let w2 = builtin.mem.raw_read_unaligned<u64>(q);
-        let sub2 = builtin.math.bit_xor(w2, 0x3030303030303030u64);
-        let non2 = builtin.math.bit_and(builtin.math.bit_or(sub2.wrapping_add(0x7676767676767676u64), sub2), 0x8080808080808080u64);
-        if non2 == 0u64 {
-            -- All 8 bytes are digits (95%+ of full-precision doubles): zero tzcnt, zero shlx, zero pow10 load!
-            let u0 = builtin.math.bit_and(sub2.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
-            let u1 = builtin.math.bit_and(u0.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
-            let c2 = u1.wrapping_mul(42949672960001u64).wrapping_shr(32u32);
-            mant = mant.wrapping_mul(100000000u64).wrapping_add(c2);
-            q = q.wrapping_add(8usize);
-            frac_digits = frac_digits.wrapping_add(8usize);
-
-            let (c3, nd3) = swar_digits_upto4(builtin.mem.raw_read_unaligned<u32>(q));
-            mant = mant.wrapping_mul(pow10_u64_at(nd3)).wrapping_add(c3);
-            q = q.wrapping_add(nd3);
-            frac_digits = frac_digits.wrapping_add(nd3);
-            return 0usize while nd3 == 4usize and builtin.mem.raw_read<u8>(q).wrapping_sub(48u8) <= 9u8;
-        } else {
-            let tz_2: u64 = inline if simd.x86.has_bmi1() { X86.bmi1.tzcnt64'intrinsic(non2).as(u64) } else { non2.trailing_zeros().as(u64) }
-            let nd2_bits = builtin.math.bit_and(tz_2, 56u64);
-            if nd2_bits != 0u64 {
-                let a2 = sub2.wrapping_shl(64u32.wrapping_sub(nd2_bits'bitvec[0..32].as(u32)));
-                let u0 = builtin.math.bit_and(a2.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
-                let u1 = builtin.math.bit_and(u0.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
-                let c2 = u1.wrapping_mul(42949672960001u64).wrapping_shr(32u32);
-                let nd2 = nd2_bits.wrapping_shr(3u32).as(usize);
-                mant = mant.wrapping_mul(pow10_u64_at(nd2)).wrapping_add(c2);
-                q = q.wrapping_add(nd2);
-                frac_digits = frac_digits.wrapping_add(nd2);
-            }
-        }
+        let (q2, m2, fd2, ok) = parse_f64_tail_after_8(q, mant, frac_digits, true);
+        return 0usize while not ok;
+        q = q2;
+        mant = m2;
+        frac_digits = fd2;
     }
 
-    let nx = builtin.mem.raw_read<u8>(q);
-    return 0usize while builtin.math.bit_or(nx, 32u8) == 101u8;
+    return 0usize while is_exp_char(read_u8_at(q));
     let dec_exp: i32 = 0i32.wrapping_sub(frac_digits.as(u64)'bitvec[0..32].as(i32));
     let bits = eisel_lemire_bits(mant, dec_exp, neg);
     return 0usize while bits == EISEL_LEMIRE_FAIL;
@@ -1675,12 +1659,12 @@ unsafe fn parse_f64_general(pos: usize, end: usize) -> !NumParseErr Tuple<f64, u
     return error NumParseErr.UnexpectedEof while pos >= end;
     var p = pos;
     var neg = false;
-    var b = builtin.mem.raw_read<u8>(p);
+    var b = read_u8_at(p);
     if b == 45u8 {
         neg = true;
         p = p.wrapping_add(1usize);
         return error NumParseErr.SyntaxError while p >= end;
-        b = builtin.mem.raw_read<u8>(p);
+        b = read_u8_at(p);
     }
     let d0 = b.wrapping_sub(48u8);
     if d0 > 9u8 {
@@ -1693,15 +1677,15 @@ unsafe fn parse_f64_general(pos: usize, end: usize) -> !NumParseErr Tuple<f64, u
     var need_slow = false;
     if d0 == 0u8 {
         p = p.wrapping_add(1usize);
-        return error NumParseErr.SyntaxError while p < end and builtin.mem.raw_read<u8>(p).wrapping_sub(48u8) <= 9u8;
+        return error NumParseErr.SyntaxError while p < end and is_ascii_digit(read_u8_at(p));
     } else if end.wrapping_sub(p) >= 8usize {
-        let (v1, nd1) = swar_digits_upto8(builtin.mem.raw_read_unaligned<u64>(p));
+        let (v1, nd1) = swar_digits_upto8(read_u64_unaligned_at(p));
         mant = v1;
         p = p.wrapping_add(nd1);
         int_digits = nd1;
         if nd1 == 8usize {
             if end.wrapping_sub(p) >= 8usize {
-                let (v2, nd2) = swar_digits_upto8(builtin.mem.raw_read_unaligned<u64>(p));
+                let (v2, nd2) = swar_digits_upto8(read_u64_unaligned_at(p));
                 if nd2 > 0usize {
                     mant = mant.wrapping_mul(pow10_u64_at(nd2)).wrapping_add(v2);
                     p = p.wrapping_add(nd2);
@@ -1709,10 +1693,8 @@ unsafe fn parse_f64_general(pos: usize, end: usize) -> !NumParseErr Tuple<f64, u
                 }
                 if nd2 == 8usize {
                     while p < end {
-                        let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-                        if d > 9u8 {
-                            break;
-                        }
+                        let d = read_u8_at(p).wrapping_sub(48u8);
+                        break while d > 9u8;
                         if int_digits >= 19usize {
                             need_slow = true;
                             break;
@@ -1724,10 +1706,8 @@ unsafe fn parse_f64_general(pos: usize, end: usize) -> !NumParseErr Tuple<f64, u
                 }
             } else {
                 while p < end {
-                    let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-                    if d > 9u8 {
-                        break;
-                    }
+                    let d = read_u8_at(p).wrapping_sub(48u8);
+                    break while d > 9u8;
                     mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
                     int_digits = int_digits.wrapping_add(1usize);
                     p = p.wrapping_add(1usize);
@@ -1739,10 +1719,8 @@ unsafe fn parse_f64_general(pos: usize, end: usize) -> !NumParseErr Tuple<f64, u
         int_digits = 1usize;
         p = p.wrapping_add(1usize);
         while p < end {
-            let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-            if d > 9u8 {
-                break;
-            }
+            let d = read_u8_at(p).wrapping_sub(48u8);
+            break while d > 9u8;
             mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
             int_digits = int_digits.wrapping_add(1usize);
             p = p.wrapping_add(1usize);
@@ -1750,136 +1728,20 @@ unsafe fn parse_f64_general(pos: usize, end: usize) -> !NumParseErr Tuple<f64, u
     }
 
     var frac_digits: usize = 0usize;
-    if not need_slow and p < end and builtin.mem.raw_read<u8>(p) == 46u8 {
-        p = p.wrapping_add(1usize);
-        return error NumParseErr.SyntaxError while p >= end;
-        if end.wrapping_sub(p) >= 8usize {
-            let (f1, nd1) = swar_digits_upto8(builtin.mem.raw_read_unaligned<u64>(p));
-            return error NumParseErr.SyntaxError while nd1 == 0usize;
-            if int_digits.wrapping_add(nd1) > 19usize {
-                need_slow = true;
-            } else {
-                mant = mant.wrapping_mul(pow10_u64_at(nd1)).wrapping_add(f1);
-                p = p.wrapping_add(nd1);
-                frac_digits = nd1;
-                if nd1 == 8usize {
-                    if end.wrapping_sub(p) >= 8usize {
-                        let (f2, nd2) = swar_digits_upto8(builtin.mem.raw_read_unaligned<u64>(p));
-                        if nd2 > 0usize {
-                            if int_digits.wrapping_add(8usize).wrapping_add(nd2) > 19usize {
-                                need_slow = true;
-                            } else {
-                                mant = mant.wrapping_mul(pow10_u64_at(nd2)).wrapping_add(f2);
-                                p = p.wrapping_add(nd2);
-                                frac_digits = frac_digits.wrapping_add(nd2);
-                                if nd2 == 8usize and p < end and builtin.mem.raw_read<u8>(p).wrapping_sub(48u8) <= 9u8 {
-                                    if end.wrapping_sub(p) >= 8usize {
-                                        let (f3, nd3) = swar_digits_upto8(builtin.mem.raw_read_unaligned<u64>(p));
-                                        let fits = (nd3 <= 4usize and mant <= 999999999999999u64) or (mant <= 99999999999u64);
-                                        if fits and nd3 < 8usize {
-                                            mant = mant.wrapping_mul(pow10_u64_at(nd3)).wrapping_add(f3);
-                                            p = p.wrapping_add(nd3);
-                                            frac_digits = frac_digits.wrapping_add(nd3);
-                                        } else {
-                                            need_slow = true;
-                                        }
-                                    } else {
-                                        need_slow = true;
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        while p < end {
-                            let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-                            if d > 9u8 {
-                                break;
-                            }
-                            if int_digits.wrapping_add(frac_digits) >= 19usize {
-                                need_slow = true;
-                                break;
-                            }
-                            mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
-                            frac_digits = frac_digits.wrapping_add(1usize);
-                            p = p.wrapping_add(1usize);
-                        }
-                    }
-                }
-            }
-        } else {
-            let f0 = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-            return error NumParseErr.SyntaxError while f0 > 9u8;
-            if int_digits >= 19usize {
-                need_slow = true;
-            } else {
-                mant = mant.wrapping_mul(10u64).wrapping_add(f0.as(u64));
-                frac_digits = 1usize;
-                p = p.wrapping_add(1usize);
-                while p < end {
-                    let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-                    if d > 9u8 {
-                        break;
-                    }
-                    if int_digits.wrapping_add(frac_digits) >= 19usize {
-                        need_slow = true;
-                        break;
-                    }
-                    mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
-                    frac_digits = frac_digits.wrapping_add(1usize);
-                    p = p.wrapping_add(1usize);
-                }
-            }
-        }
+    if not need_slow and p < end and read_u8_at(p) == 46u8 {
+        let (p2, m2, fd2, slow2) = parse_frac_swar(p, end, int_digits, mant)!;
+        p = p2;
+        mant = m2;
+        frac_digits = fd2;
+        need_slow = slow2;
     }
 
     if not need_slow {
         var dec_exp: i32 = 0i32.wrapping_sub(frac_digits.as(u64)'bitvec[0..32].as(i32));
-        if p < end and builtin.math.bit_or(builtin.mem.raw_read<u8>(p), 32u8) == 101u8 {
-            p = p.wrapping_add(1usize);
-            var exp_neg = false;
-            if p < end {
-                let sb = builtin.mem.raw_read<u8>(p);
-                if sb == 45u8 {
-                    exp_neg = true;
-                    p = p.wrapping_add(1usize);
-                } else if sb == 43u8 {
-                    p = p.wrapping_add(1usize);
-                }
-            }
-            return error NumParseErr.SyntaxError while p >= end;
-            let e0 = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-            return error NumParseErr.SyntaxError while e0 > 9u8;
-            var exp_val: i32 = e0.as(i32);
-            p = p.wrapping_add(1usize);
-            if p < end {
-                let e1 = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-                if e1 <= 9u8 {
-                    exp_val = exp_val.wrapping_mul(10i32).wrapping_add(e1.as(i32));
-                    p = p.wrapping_add(1usize);
-                    if p < end {
-                        let e2 = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-                        if e2 <= 9u8 {
-                            exp_val = exp_val.wrapping_mul(10i32).wrapping_add(e2.as(i32));
-                            p = p.wrapping_add(1usize);
-                            while p < end {
-                                let ex = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-                                if ex > 9u8 {
-                                    break;
-                                }
-                                if exp_val < 100000i32 {
-                                    exp_val = exp_val.wrapping_mul(10i32).wrapping_add(ex.as(i32));
-                                }
-                                p = p.wrapping_add(1usize);
-                            }
-                        }
-                    }
-                }
-            }
-            if exp_neg {
-                dec_exp = dec_exp.wrapping_sub(exp_val);
-            } else {
-                dec_exp = dec_exp.wrapping_add(exp_val);
-            }
+        if p < end and is_exp_char(read_u8_at(p)) {
+            let (ep, exp_delta) = parse_exp_part(p, end)!;
+            p = ep;
+            dec_exp = dec_exp.wrapping_add(exp_delta);
         }
         let bits = eisel_lemire_bits(mant, dec_exp, neg);
         return (f64.from_bits(bits), p) while bits != EISEL_LEMIRE_FAIL;
@@ -1887,12 +1749,6 @@ unsafe fn parse_f64_general(pos: usize, end: usize) -> !NumParseErr Tuple<f64, u
     parse_f64_slow(pos, end)
 }
 
-{-
-    Direct single-pass RFC 8259 `f64` parser:
-    - Hot `pext64` + 8-digit SWAR + 4-digit SWAR decimal fast path with minimal frame
-    - Out-of-line general SWAR + scientific + Eisel-Lemire path
-    - Cold fallback `parse_f64_slow` for >19 sig digits / halfway ties / subnormals
--}
 pub unsafe fn parse_f64_raw(pos: usize, end: usize) -> !NumParseErr Tuple<f64, usize> {
     var bits: u64 = 0u64;
     let np = try_parse_decimal_pext_bits(pos, end, bits.ref);
@@ -1904,12 +1760,12 @@ unsafe fn parse_json_number_dom_general(pos: usize, end: usize) -> !NumParseErr 
     return error NumParseErr.UnexpectedEof while pos >= end;
     var p = pos;
     var neg = false;
-    var b = builtin.mem.raw_read<u8>(p);
+    var b = read_u8_at(p);
     if b == 45u8 {
         neg = true;
         p = p.wrapping_add(1usize);
         return error NumParseErr.SyntaxError while p >= end;
-        b = builtin.mem.raw_read<u8>(p);
+        b = read_u8_at(p);
     }
     let d0 = b.wrapping_sub(48u8);
     return error NumParseErr.SyntaxError while d0 > 9u8;
@@ -1918,15 +1774,15 @@ unsafe fn parse_json_number_dom_general(pos: usize, end: usize) -> !NumParseErr 
     var int_digits: usize = 0usize;
     if d0 == 0u8 {
         p = p.wrapping_add(1usize);
-        return error NumParseErr.SyntaxError while p < end and builtin.mem.raw_read<u8>(p).wrapping_sub(48u8) <= 9u8;
+        return error NumParseErr.SyntaxError while p < end and is_ascii_digit(read_u8_at(p));
     } else if end.wrapping_sub(p) >= 8usize {
-        let (v1, nd1) = swar_digits_upto8(builtin.mem.raw_read_unaligned<u64>(p));
+        let (v1, nd1) = swar_digits_upto8(read_u64_unaligned_at(p));
         mant = v1;
         p = p.wrapping_add(nd1);
         int_digits = nd1;
         if nd1 == 8usize {
             if end.wrapping_sub(p) >= 8usize {
-                let (v2, nd2) = swar_digits_upto8(builtin.mem.raw_read_unaligned<u64>(p));
+                let (v2, nd2) = swar_digits_upto8(read_u64_unaligned_at(p));
                 if nd2 > 0usize {
                     mant = mant.wrapping_mul(pow10_u64_at(nd2)).wrapping_add(v2);
                     p = p.wrapping_add(nd2);
@@ -1936,15 +1792,13 @@ unsafe fn parse_json_number_dom_general(pos: usize, end: usize) -> !NumParseErr 
             let dig_end = pos.wrapping_add(if neg { 19usize } else { 18usize });
             let lim = if dig_end < end { dig_end } else { end }
             while p < lim {
-                let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-                if d > 9u8 {
-                    break;
-                }
+                let d = read_u8_at(p).wrapping_sub(48u8);
+                break while d > 9u8;
                 mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
                 int_digits = int_digits.wrapping_add(1usize);
                 p = p.wrapping_add(1usize);
             }
-            if p == lim and p < end and builtin.mem.raw_read<u8>(p).wrapping_sub(48u8) <= 9u8 {
+            if p == lim and p < end and is_ascii_digit(read_u8_at(p)) {
                 let (iv, ip) = parse_int_raw<i64>(pos, end) match {
                     ok! => ok,
                     error _ => {
@@ -1952,12 +1806,9 @@ unsafe fn parse_json_number_dom_general(pos: usize, end: usize) -> !NumParseErr 
                         return (true, fv.to_bits(), fp);
                     },
                 }
-                if ip < end {
-                    let after = builtin.mem.raw_read<u8>(ip);
-                    if after == 46u8 or builtin.math.bit_or(after, 32u8) == 101u8 {
-                        let (fv, fp) = parse_f64_slow(pos, end)!;
-                        return (true, fv.to_bits(), fp);
-                    }
+                if ip < end and is_float_trigger(read_u8_at(ip)) {
+                    let (fv, fp) = parse_f64_slow(pos, end)!;
+                    return (true, fv.to_bits(), fp);
                 }
                 return (false, iv'bitvec.as(u64), ip);
             }
@@ -1967,10 +1818,8 @@ unsafe fn parse_json_number_dom_general(pos: usize, end: usize) -> !NumParseErr 
         int_digits = 1usize;
         p = p.wrapping_add(1usize);
         while p < end {
-            let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-            if d > 9u8 {
-                break;
-            }
+            let d = read_u8_at(p).wrapping_sub(48u8);
+            break while d > 9u8;
             mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
             int_digits = int_digits.wrapping_add(1usize);
             p = p.wrapping_add(1usize);
@@ -1978,141 +1827,25 @@ unsafe fn parse_json_number_dom_general(pos: usize, end: usize) -> !NumParseErr 
     }
 
     if p < end {
-        var nx = builtin.mem.raw_read<u8>(p);
-        if nx == 46u8 or builtin.math.bit_or(nx, 32u8) == 101u8 {
+        var nx = read_u8_at(p);
+        if is_float_trigger(nx) {
             var frac_digits: usize = 0usize;
             var need_slow = false;
             if nx == 46u8 {
-                p = p.wrapping_add(1usize);
-                return error NumParseErr.SyntaxError while p >= end;
-                if end.wrapping_sub(p) >= 8usize {
-                    let (f1, nd1) = swar_digits_upto8(builtin.mem.raw_read_unaligned<u64>(p));
-                    return error NumParseErr.SyntaxError while nd1 == 0usize;
-                    if int_digits.wrapping_add(nd1) > 19usize {
-                        need_slow = true;
-                    } else {
-                        mant = mant.wrapping_mul(pow10_u64_at(nd1)).wrapping_add(f1);
-                        p = p.wrapping_add(nd1);
-                        frac_digits = nd1;
-                        if nd1 == 8usize {
-                            if end.wrapping_sub(p) >= 8usize {
-                                let (f2, nd2) = swar_digits_upto8(builtin.mem.raw_read_unaligned<u64>(p));
-                                if nd2 > 0usize {
-                                    if int_digits.wrapping_add(8usize).wrapping_add(nd2) > 19usize {
-                                        need_slow = true;
-                                    } else {
-                                        mant = mant.wrapping_mul(pow10_u64_at(nd2)).wrapping_add(f2);
-                                        p = p.wrapping_add(nd2);
-                                        frac_digits = frac_digits.wrapping_add(nd2);
-                                        if nd2 == 8usize and p < end and builtin.mem.raw_read<u8>(p).wrapping_sub(48u8) <= 9u8 {
-                                            if end.wrapping_sub(p) >= 8usize {
-                                                let (f3, nd3) = swar_digits_upto8(builtin.mem.raw_read_unaligned<u64>(p));
-                                                let fits = (nd3 <= 4usize and mant <= 999999999999999u64) or (mant <= 99999999999u64);
-                                                if fits and nd3 < 8usize {
-                                                    mant = mant.wrapping_mul(pow10_u64_at(nd3)).wrapping_add(f3);
-                                                    p = p.wrapping_add(nd3);
-                                                    frac_digits = frac_digits.wrapping_add(nd3);
-                                                } else {
-                                                    need_slow = true;
-                                                }
-                                            } else {
-                                                need_slow = true;
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                while p < end {
-                                    let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-                                    if d > 9u8 {
-                                        break;
-                                    }
-                                    if int_digits.wrapping_add(frac_digits) >= 19usize {
-                                        need_slow = true;
-                                        break;
-                                    }
-                                    mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
-                                    frac_digits = frac_digits.wrapping_add(1usize);
-                                    p = p.wrapping_add(1usize);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let f0 = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-                    return error NumParseErr.SyntaxError while f0 > 9u8;
-                    if int_digits >= 19usize {
-                        need_slow = true;
-                    } else {
-                        mant = mant.wrapping_mul(10u64).wrapping_add(f0.as(u64));
-                        frac_digits = 1usize;
-                        p = p.wrapping_add(1usize);
-                        while p < end {
-                            let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-                            if d > 9u8 {
-                                break;
-                            }
-                            if int_digits.wrapping_add(frac_digits) >= 19usize {
-                                need_slow = true;
-                                break;
-                            }
-                            mant = mant.wrapping_mul(10u64).wrapping_add(d.as(u64));
-                            frac_digits = frac_digits.wrapping_add(1usize);
-                            p = p.wrapping_add(1usize);
-                        }
-                    }
-                }
-                nx = if p < end { builtin.mem.raw_read<u8>(p) } else { 0u8 }
+                let (p2, m2, fd2, slow2) = parse_frac_swar(p, end, int_digits, mant)!;
+                p = p2;
+                mant = m2;
+                frac_digits = fd2;
+                need_slow = slow2;
+                nx = if p < end { read_u8_at(p) } else { 0u8 }
             }
 
             if not need_slow {
                 var dec_exp: i32 = 0i32.wrapping_sub(frac_digits.as(u64)'bitvec[0..32].as(i32));
-                if builtin.math.bit_or(nx, 32u8) == 101u8 {
-                    p = p.wrapping_add(1usize);
-                    var exp_neg = false;
-                    if p < end {
-                        let sb = builtin.mem.raw_read<u8>(p);
-                        if sb == 45u8 {
-                            exp_neg = true;
-                            p = p.wrapping_add(1usize);
-                        } else if sb == 43u8 {
-                            p = p.wrapping_add(1usize);
-                        }
-                    }
-                    return error NumParseErr.SyntaxError while p >= end;
-                    let e0 = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-                    return error NumParseErr.SyntaxError while e0 > 9u8;
-                    var exp_val: i32 = e0.as(i32);
-                    p = p.wrapping_add(1usize);
-                    if p < end {
-                        let e1 = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-                        if e1 <= 9u8 {
-                            exp_val = exp_val.wrapping_mul(10i32).wrapping_add(e1.as(i32));
-                            p = p.wrapping_add(1usize);
-                            if p < end {
-                                let e2 = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-                                if e2 <= 9u8 {
-                                    exp_val = exp_val.wrapping_mul(10i32).wrapping_add(e2.as(i32));
-                                    p = p.wrapping_add(1usize);
-                                    while p < end {
-                                        let ex = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-                                        if ex > 9u8 {
-                                            break;
-                                        }
-                                        if exp_val < 100000i32 {
-                                            exp_val = exp_val.wrapping_mul(10i32).wrapping_add(ex.as(i32));
-                                        }
-                                        p = p.wrapping_add(1usize);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if exp_neg {
-                        dec_exp = dec_exp.wrapping_sub(exp_val);
-                    } else {
-                        dec_exp = dec_exp.wrapping_add(exp_val);
-                    }
+                if is_exp_char(nx) {
+                    let (ep, exp_delta) = parse_exp_part(p, end)!;
+                    p = ep;
+                    dec_exp = dec_exp.wrapping_add(exp_delta);
                 }
                 let bits = eisel_lemire_bits(mant, dec_exp, neg);
                 return (true, bits, p) while bits != EISEL_LEMIRE_FAIL;
@@ -2127,12 +1860,6 @@ unsafe fn parse_json_number_dom_general(pos: usize, end: usize) -> !NumParseErr 
     (false, bits, p)
 }
 
-{-
-    Single-pass DOM number parser: hot `pext64` + SWAR decimal float fast path
-    (tiny stack frame, zero branch mispredicts, directly outputs `u64` IEEE-754 bits),
-    falling through to `parse_json_number_dom_general` for integers & scientific floats.
-    Returns `(is_float, bits_u64, next_pos)`.
--}
 pub unsafe fn parse_json_number_dom(pos: usize, end: usize) -> !NumParseErr Tuple<bool, u64, usize> {
     var bits: u64 = 0u64;
     let np = try_parse_decimal_pext_bits(pos, end, bits.ref);
@@ -2144,50 +1871,35 @@ static POW10_U64_SMALL: Array<u64, 9> = [1u64, 10u64, 100u64, 1000u64, 10000u64,
 
 ^inline_always
 pub unsafe fn pow10_u64_at(idx: usize) -> u64 {
-    let base = builtin.mem.ptr_addr<u64>(POW10_U64_SMALL.as_ptr());
-    builtin.mem.raw_read<u64>(base.wrapping_add(idx.wrapping_shl(3u32)))
+    POW10_U64_SMALL.as_ptr().padding_add(idx.wrapping_shl(3u32)).*
 }
 
 {-
-    Zero-sret 64-bit 8-digit SWAR fast paths for `u64` / `i64` / `f64`.
-    - `parse_u64_fast_inline`: 1..8 digits in 1 load, 9..16 digits in 2 loads.
-    - `parse_i64_fast_inline`: 1..8 signed digits in 1 load.
-    - `parse_f64_fast_inline`: 1-load 64-bit SWAR + BMI1 `blsr` dot removal
-      for any 1..7-digit decimal or integer float (100% exact IEEE-754 incl. `-0.0`).
-    Returns `next_pos != 0` on success (writing parsed value to `out`), or
-    `0usize` to defer to the full cold `parse_*_raw` validator/fallback.
+    Zero-sret 64-bit 8-digit SWAR fast paths for `u64` / `u32` / `i64` / `f64`.
 -}
 ^inline_always
 unsafe fn parse_uint_fast_inline_core(comptime is_u32: bool, pos: usize, end: usize, out: *u64) -> usize {
     const min_rem: usize = inline if is_u32 { 9usize } else { 19usize }
     return 0usize while end.wrapping_sub(pos) < min_rem;
-    let w = builtin.mem.raw_read_unaligned<u64>(pos);
-    let sub = builtin.math.bit_xor(w, 0x3030303030303030u64);
-    let non = builtin.math.bit_and(builtin.math.bit_or(sub.wrapping_add(0x7676767676767676u64), sub), 0x8080808080808080u64);
-    let tz: u64 = inline if simd.x86.has_bmi1() { X86.bmi1.tzcnt64'intrinsic(non).as(u64) } else { non.trailing_zeros().as(u64) }
-    let nd_bits = builtin.math.bit_and(tz, 120u64);
-    return 0usize while nd_bits == 0u64 or (is_u32 and nd_bits == 64u64) or (builtin.math.bit_and(sub, 0xFFu64) == 0u64 and nd_bits > 8u64);
+    let sub = swar_sub_zero8(read_u64_unaligned_at(pos));
+    let nd_bits = (ctz64(swar_non_digit_mask8(sub))'bitvec and 120u64'bitvec).as(u64);
+    return 0usize while nd_bits == 0u64 or (is_u32 and nd_bits == 64u64) or (sub'bitvec[0..8].as(u8) == 0u8 and nd_bits > 8u64);
     var p = pos.wrapping_add(nd_bits.wrapping_shr(3u32).as(usize));
     inline if is_u32 {
-        let nx = builtin.mem.raw_read<u8>(p);
-        return 0usize while nx != 44u8 and builtin.math.bit_or(nx, 32u8) != 125u8;
+        return 0usize while not is_fast_num_delim(read_u8_at(p));
     }
-    let a = sub.wrapping_shl(64u32.wrapping_sub(nd_bits'bitvec[0..32].as(u32)));
-    let u0 = builtin.math.bit_and(a.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
-    let u1 = builtin.math.bit_and(u0.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
-    var acc = u1.wrapping_mul(42949672960001u64).wrapping_shr(32u32);
+    var acc = swar_fold_8digits(sub.wrapping_shl(64u32.wrapping_sub(nd_bits'bitvec[0..32].as(u32))));
     inline if not is_u32 {
         if nd_bits == 64u64 {
             let lim = pos.wrapping_add(18usize);
             while p < lim {
-                let d = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
+                let d = read_u8_at(p).wrapping_sub(48u8);
                 break while d > 9u8;
                 acc = acc.wrapping_mul(10u64).wrapping_add(d.as(u64));
                 p = p.wrapping_add(1usize);
             }
         }
-        let nx = builtin.mem.raw_read<u8>(p);
-        return 0usize while nx != 44u8 and builtin.math.bit_or(nx, 32u8) != 125u8;
+        return 0usize while not is_fast_num_delim(read_u8_at(p));
     }
     out.* = acc;
     p
@@ -2210,79 +1922,28 @@ pub unsafe fn parse_u32_fast_inline(pos: usize, end: usize, out: *u32) -> usize 
 ^inline_always
 pub unsafe fn parse_i64_fast_inline(pos: usize, end: usize, out: *i64) -> usize {
     return 0usize while end.wrapping_sub(pos) < 10usize;
-    let w_a = builtin.mem.raw_read_unaligned<u64>(pos);
-    let w_b = builtin.mem.raw_read_unaligned<u64>(pos.wrapping_add(1usize));
-    let neg = builtin.math.bit_and(w_a, 0xFFu64) == 45u64;
+    let w_a = read_u64_unaligned_at(pos);
+    let w_b = read_u64_unaligned_at(pos.wrapping_add(1usize));
+    let neg = w_a'bitvec[0..8].as(u8) == 45u8;
     let dig_start = pos.wrapping_add(if neg { 1usize } else { 0usize });
-    let w0 = if neg { w_b } else { w_a }
-    let sub0 = builtin.math.bit_xor(w0, 0x3030303030303030u64);
-    let non0 = builtin.math.bit_and(builtin.math.bit_or(sub0.wrapping_add(0x7676767676767676u64), sub0), 0x8080808080808080u64);
-    let tz0: u64 = inline if simd.x86.has_bmi1() { X86.bmi1.tzcnt64'intrinsic(non0).as(u64) } else { non0.trailing_zeros().as(u64) }
-    let nd_bits = builtin.math.bit_and(tz0, 120u64);
-    return 0usize while nd_bits == 0u64 or (builtin.math.bit_and(sub0, 0xFFu64) == 0u64 and nd_bits > 8u64);
-    let a0 = sub0.wrapping_shl(64u32.wrapping_sub(nd_bits'bitvec[0..32].as(u32)));
-    let u0 = builtin.math.bit_and(a0.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
-    let u0b = builtin.math.bit_and(u0.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
-    let acc = u0b.wrapping_mul(42949672960001u64).wrapping_shr(32u32);
+    let sub0 = swar_sub_zero8(if neg { w_b } else { w_a });
+    let nd_bits = (ctz64(swar_non_digit_mask8(sub0))'bitvec and 120u64'bitvec).as(u64);
+    return 0usize while nd_bits == 0u64 or (sub0'bitvec[0..8].as(u8) == 0u8 and nd_bits > 8u64);
+    let acc = swar_fold_8digits(sub0.wrapping_shl(64u32.wrapping_sub(nd_bits'bitvec[0..32].as(u32))));
     let p = dig_start.wrapping_add(nd_bits.wrapping_shr(3u32).as(usize));
-    let nx = builtin.mem.raw_read<u8>(p);
-    return 0usize while nx != 44u8 and builtin.math.bit_or(nx, 32u8) != 125u8;
+    return 0usize while not is_fast_num_delim(read_u8_at(p));
     out.* = if neg { 0u64.wrapping_sub(acc)'bitvec.as(i64) } else { acc'bitvec.as(i64) }
     p
 }
 
 unsafe fn parse_f64_long_after_w(p: usize, end: usize, neg: bool, sub: u64, dot_bits: u64, out: *f64) -> usize {
-    var q = p.wrapping_add(8usize);
-    return 0usize while end.wrapping_sub(q) < 13usize;
-    let dot_sh = dot_bits'bitvec[0..32].as(u32);
-    let merged: u64 = inline if simd.x86.has_bmi2() {
-        let keep = (not 0xFFu64.wrapping_shl(dot_sh)'bitvec).as(u64);
-        X86.bmi2.pext64'intrinsic(sub, keep).as(u64).wrapping_shl(8u32)
-    } else {
-        builtin
-            .math
-            .bit_or(
-                builtin.math.bit_and(sub, 1u64.wrapping_shl(dot_sh).wrapping_sub(1u64)).wrapping_shl(8u32),
-                builtin.math.bit_and(sub, 0xFFFFFFFFFFFFFF00u64.wrapping_shl(dot_sh)),
-            )
-    }
-    let v1 = builtin.math.bit_and(merged.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
-    let v2 = builtin.math.bit_and(v1.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
-    var mant = v2.wrapping_mul(42949672960001u64).wrapping_shr(32u32);
-    var frac_digits = 56u64.wrapping_sub(dot_bits).wrapping_shr(3u32).as(usize);
+    let q0 = p.wrapping_add(8usize);
+    return 0usize while end.wrapping_sub(q0) < 13usize;
+    let mant0 = swar_fold_8digits(swar_remove_dot(sub, dot_bits'bitvec[0..32].as(u32)));
+    let frac0 = 56u64.wrapping_sub(dot_bits).wrapping_shr(3u32).as(usize);
+    let (q, mant, frac_digits, _) = parse_f64_tail_after_8(q0, mant0, frac0, false);
 
-    let w2 = builtin.mem.raw_read_unaligned<u64>(q);
-    let sub2 = builtin.math.bit_xor(w2, 0x3030303030303030u64);
-    let non2 = builtin.math.bit_and(builtin.math.bit_or(sub2.wrapping_add(0x7676767676767676u64), sub2), 0x8080808080808080u64);
-    if non2 == 0u64 {
-        let u0 = builtin.math.bit_and(sub2.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
-        let u1 = builtin.math.bit_and(u0.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
-        let c2 = u1.wrapping_mul(42949672960001u64).wrapping_shr(32u32);
-        mant = mant.wrapping_mul(100000000u64).wrapping_add(c2);
-        q = q.wrapping_add(8usize);
-        frac_digits = frac_digits.wrapping_add(8usize);
-
-        let (c3, nd3) = swar_digits_upto4(builtin.mem.raw_read_unaligned<u32>(q));
-        mant = mant.wrapping_mul(pow10_u64_at(nd3)).wrapping_add(c3);
-        q = q.wrapping_add(nd3);
-        frac_digits = frac_digits.wrapping_add(nd3);
-    } else {
-        let tz_2: u64 = inline if simd.x86.has_bmi1() { X86.bmi1.tzcnt64'intrinsic(non2).as(u64) } else { non2.trailing_zeros().as(u64) }
-        let nd2_bits = builtin.math.bit_and(tz_2, 56u64);
-        if nd2_bits != 0u64 {
-            let a2 = sub2.wrapping_shl(64u32.wrapping_sub(nd2_bits'bitvec[0..32].as(u32)));
-            let u0 = builtin.math.bit_and(a2.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
-            let u1 = builtin.math.bit_and(u0.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
-            let c2 = u1.wrapping_mul(42949672960001u64).wrapping_shr(32u32);
-            let nd2 = nd2_bits.wrapping_shr(3u32).as(usize);
-            mant = mant.wrapping_mul(pow10_u64_at(nd2)).wrapping_add(c2);
-            q = q.wrapping_add(nd2);
-            frac_digits = frac_digits.wrapping_add(nd2);
-        }
-    }
-
-    let nx = builtin.mem.raw_read<u8>(q);
-    return 0usize while nx != 44u8 and builtin.math.bit_or(nx, 32u8) != 125u8;
+    return 0usize while not is_fast_num_delim(read_u8_at(q));
     let dec_exp: i32 = 0i32.wrapping_sub(frac_digits.as(u64)'bitvec[0..32].as(i32));
     let bits = eisel_lemire_bits(mant, dec_exp, neg);
     return 0usize while bits == EISEL_LEMIRE_FAIL;
@@ -2293,53 +1954,28 @@ unsafe fn parse_f64_long_after_w(p: usize, end: usize, neg: bool, sub: u64, dot_
 ^inline_always
 pub unsafe fn parse_f64_fast_inline(pos: usize, end: usize, out: *f64) -> usize {
     return 0usize while end.wrapping_sub(pos) < 10usize;
-    let w0 = builtin.mem.raw_read_unaligned<u64>(pos);
-    let w1 = builtin.mem.raw_read_unaligned<u64>(pos.wrapping_add(1usize));
-    let neg = builtin.math.bit_and(w0, 0xFFu64) == 45u64;
+    let w0 = read_u64_unaligned_at(pos);
+    let w1 = read_u64_unaligned_at(pos.wrapping_add(1usize));
+    let neg = w0'bitvec[0..8].as(u8) == 45u8;
     let p = pos.wrapping_add(if neg { 1usize } else { 0usize });
     let w = if neg { w1 } else { w0 }
-    let sub = builtin.math.bit_xor(w, 0x3030303030303030u64);
-    let non_dig = builtin.math.bit_and(builtin.math.bit_or(sub.wrapping_add(0x7676767676767676u64), sub), 0x8080808080808080u64);
-    let tz1: u64 = inline if simd.x86.has_bmi1() { X86.bmi1.tzcnt64'intrinsic(non_dig).as(u64) } else { non_dig.trailing_zeros().as(u64) }
-    let dot_bits = builtin.math.bit_and(tz1, 56u64);
+    let sub = swar_sub_zero8(w);
+    let non_dig = swar_non_digit_mask8(sub);
+    let dot_bits = (ctz64(non_dig)'bitvec and 56u64'bitvec).as(u64);
     let dot_sh = dot_bits'bitvec[0..32].as(u32);
-    if
-        dot_bits == 0u64
-            or builtin.math.bit_and(w.wrapping_shr(dot_sh), 0xFFu64) != 46u64
-            or (builtin.math.bit_and(sub, 0xFFu64) == 0u64 and dot_bits > 8u64)
-    {
+    if dot_bits == 0u64 or w.wrapping_shr(dot_sh)'bitvec[0..8].as(u8) != 46u8 or (sub'bitvec[0..8].as(u8) == 0u8 and dot_bits > 8u64) {
         return 0usize;
     }
-    let tz2: u64 = inline if simd.x86.has_bmi1() {
-        X86.bmi1.tzcnt64'intrinsic(X86.bmi1.blsr64'intrinsic(non_dig).as(u64)).as(u64)
-    } else {
-        builtin.math.bit_and(non_dig, non_dig.wrapping_sub(1u64)).trailing_zeros().as(u64)
-    }
-    let end_bits = builtin.math.bit_and(tz2, 120u64);
+    let end_bits = (ctz64(blsr64(non_dig))'bitvec and 120u64'bitvec).as(u64);
     let f_bytes = end_bits.wrapping_sub(dot_bits).wrapping_sub(8u64);
     let end_p = p.wrapping_add(end_bits.wrapping_shr(3u32).as(usize));
-    let nx = builtin.mem.raw_read<u8>(end_p);
-    if f_bytes == 0u64 or (nx != 44u8 and builtin.math.bit_or(nx, 32u8) != 125u8) {
+    if f_bytes == 0u64 or not is_fast_num_delim(read_u8_at(end_p)) {
         return parse_f64_long_after_w(p, end, neg, sub, dot_bits, out) while end_bits == 64u64 and f_bytes > 0u64;
         return 0usize;
     }
-    let merged: u64 = inline if simd.x86.has_bmi2() {
-        let keep = (not 0xFFu64.wrapping_shl(dot_sh)'bitvec).as(u64);
-        X86.bmi2.pext64'intrinsic(sub, keep).as(u64).wrapping_shl(72u32.wrapping_sub(end_bits'bitvec[0..32].as(u32)))
-    } else {
-        builtin
-            .math
-            .bit_or(
-                builtin.math.bit_and(sub, 1u64.wrapping_shl(dot_sh).wrapping_sub(1u64)).wrapping_shl(8u32),
-                builtin.math.bit_and(sub, 0xFFFFFFFFFFFFFF00u64.wrapping_shl(dot_sh)),
-            )
-            .wrapping_shl(64u32.wrapping_sub(end_bits'bitvec[0..32].as(u32)))
-    }
-    let v1 = builtin.math.bit_and(merged.wrapping_mul(2561u64).wrapping_shr(8u32), 0x00FF00FF00FF00FFu64);
-    let v2 = builtin.math.bit_and(v1.wrapping_mul(6553601u64).wrapping_shr(16u32), 0x0000FFFF0000FFFFu64);
-    let mant = v2.wrapping_mul(42949672960001u64).wrapping_shr(32u32);
-    let tbl = builtin.mem.ptr_addr<f64>(POW10_F64.as_ptr());
-    let scale = builtin.mem.raw_read<f64>(tbl.wrapping_add(f_bytes.as(usize)));
+    let merged = swar_remove_dot(sub, dot_sh).wrapping_shl(64u32.wrapping_sub(end_bits'bitvec[0..32].as(u32)));
+    let mant = swar_fold_8digits(merged);
+    let scale = pow10_f64_at(f_bytes.wrapping_shr(3u32).as(usize));
     let mag = mant'bitvec[0..32].as(i32).as(f64) / scale;
     out.* = if neg { -mag } else { mag }
     end_p

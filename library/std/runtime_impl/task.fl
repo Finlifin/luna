@@ -4,7 +4,7 @@ use collections_impl.vec.Vec;
 use io_impl.errors.IoErr;
 use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock}
 use mem_impl.layout.Layout;
-use process_impl.process.panic;
+use sync_impl.thread.panic;
 use sync_impl.atomics.{AtomicBool, AtomicOrdering, AtomicU64, AtomicUsize, static_atomic_u64}
 use sync_impl.marker.{Send, Sync}
 use time_impl.duration.Duration;

@@ -208,16 +208,16 @@ test diff_custom_arena_allocator {
     let new_t = "alpha\nBETA\ngamma\ndelta\n";
     let ops = diff_lines<.A = ArenaAllocator, .allocator = arena.ref>(old_t, new_t) match {
         v! => v,
-        error _ => { assumes false; builtin.control.runtime_abort() },
+        error _ => { assumes false; std.process.abort() },
     }
     check(ops.ref.len() == 5);
     let patch_s = unified_diff<.A = ArenaAllocator, .allocator = arena.ref>(old_t, new_t) match {
         s! => s,
-        error _ => { assumes false; builtin.control.runtime_abort() },
+        error _ => { assumes false; std.process.abort() },
     }
     let applied = apply_patch<.A = ArenaAllocator, .allocator = arena.ref>(old_t, patch_s.ref.as_str()) match {
         s! => s,
-        error _ => { assumes false; builtin.control.runtime_abort() },
+        error _ => { assumes false; std.process.abort() },
     }
     check(applied.ref.as_str() == new_t);
     check(arena.ref.total_allocated() > 0);

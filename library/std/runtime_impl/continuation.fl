@@ -1,5 +1,5 @@
 use builtin.mem.{MaybeUninit, TypeMarker, make_type_marker}
-use process_impl.process.panic;
+use sync_impl.thread.panic;
 
 {-
     Typed delimited continuation wrapper `TypedContinuation<Y, B>`.

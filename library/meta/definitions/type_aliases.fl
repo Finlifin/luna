@@ -54,7 +54,7 @@ impl TypeAliasBuilder {
                 return error BuildErr.InvalidLayout;
             },
         }
-        if self.clauses.length() > 0 {
+        if self.clauses.len() > 0 {
             return error BuildErr.UnresolvedClause;
         }
     }

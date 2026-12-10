@@ -1,4 +1,4 @@
-use bindings.{implicit_src, to_isize, to_usize}
+use bindings.implicit_src;
 use builtin.{CallDescription, Clone, Context, Copy, ImplicitPassing, Integer, Splice, Type, bool, isize, str, usize}
 use numeric.equality.ComptimeEq;
 
@@ -17,9 +17,9 @@ impl SourceSpan {
     pub pure comptime fn synthetic() -> SourceSpan {
         SourceSpan {
             file: "<synthetic>",
-            start: to_usize(0),
-            end: to_usize(0),
-            expansion_id: to_isize(0),
+            start: 0usize,
+            end: 0usize,
+            expansion_id: 0isize,
         }
     }
 
@@ -31,14 +31,14 @@ impl SourceSpan {
     ) -> SourceSpan {
         SourceSpan {
             file: file,
-            start: to_usize(start),
-            end: to_usize(end),
-            expansion_id: to_isize(expansion_id),
+            start: start.as(usize),
+            end: end.as(usize),
+            expansion_id: expansion_id.as(isize),
         }
     }
 
     pub pure comptime fn is_synthetic(self) -> bool {
-        self.file == "<synthetic>" and self.start == to_usize(0) and self.end == to_usize(0)
+        self.file == "<synthetic>" and self.start == 0usize and self.end == 0usize
     }
 
     pub pure comptime fn merge(self, other: SourceSpan) -> SourceSpan {

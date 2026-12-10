@@ -11,8 +11,8 @@ comptime impl ComptimeEq for List<T> where T :- ComptimeEq {
     comptime fn eq(self, other: Self) -> bool {
         let left = self;
         let right = other;
-        let count = left.length();
-        if count != right.length() {
+        let count = left.len();
+        if count != right.len() {
             return false;
         }
         var index: Integer = 0;

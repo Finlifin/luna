@@ -180,8 +180,8 @@ where
     pub fn add_rule(*self, raw_line: str) -> !DecideAllocErr(alloc) !GlobErr bool {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             self.add_rule_raw(raw_line)! {
-                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+                AllocErr.OutOfMemory => std.process.abort(),
+                AllocErr.InvalidLayout => std.process.abort(),
             }
         } else {
             self.add_rule_raw(raw_line)
@@ -211,8 +211,8 @@ where
     pub fn parse(content: str) -> !DecideAllocErr(alloc) !GlobErr Self {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             Self.parse_raw(content)! {
-                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+                AllocErr.OutOfMemory => std.process.abort(),
+                AllocErr.InvalidLayout => std.process.abort(),
             }
         } else {
             Self.parse_raw(content)

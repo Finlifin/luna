@@ -116,7 +116,7 @@ impl FormatPlan {
         let debug_field = refines { Itself :- Debug } Any;
         var domains: meta.List<Type> = [];
         var index: Integer = 0;
-        let piece_count = self.pieces.length();
+        let piece_count = self.pieces.len();
         while index < piece_count {
             let piece = self.pieces.get(index) match {
                 value? => value,
@@ -142,7 +142,7 @@ impl FormatPlan {
         var domains: meta.List<Type> = [];
         var has_debug = false;
         var index: Integer = 0;
-        let piece_count = self.pieces.length();
+        let piece_count = self.pieces.len();
         while index < piece_count {
             let piece = self.pieces.get(index) match {
                 value? => value,
@@ -167,7 +167,7 @@ impl FormatPlan {
     pub pure comptime fn argument_kinds(self) -> meta.List<FormatKind> {
         var kinds: meta.List<FormatKind> = [];
         var index: Integer = 0;
-        let piece_count = self.pieces.length();
+        let piece_count = self.pieces.len();
         while index < piece_count {
             let piece = self.pieces.get(index) match {
                 value? => value,
@@ -194,7 +194,7 @@ impl FormatPlan {
     pub pure comptime fn argument_is_debug(self) -> meta.List<bool> {
         var flags: meta.List<bool> = [];
         var index: Integer = 0;
-        let piece_count = self.pieces.length();
+        let piece_count = self.pieces.len();
         while index < piece_count {
             let piece = self.pieces.get(index) match {
                 value? => value,
@@ -221,7 +221,7 @@ impl FormatPlan {
     pub pure comptime fn argument_specs(self, format: str) -> meta.List<str> {
         var specs: meta.List<str> = [];
         var index: Integer = 0;
-        let piece_count = self.pieces.length();
+        let piece_count = self.pieces.len();
         while index < piece_count {
             let piece = self.pieces.get(index) match {
                 value? => value,
@@ -251,7 +251,7 @@ impl FormatPlan {
         var segments: meta.List<str> = [];
         var current = "";
         var index: Integer = 0;
-        let piece_count = self.pieces.length();
+        let piece_count = self.pieces.len();
         while index < piece_count {
             let piece = self.pieces.get(index) match {
                 value? => value,

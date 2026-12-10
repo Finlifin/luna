@@ -13,7 +13,8 @@ use mem_impl.allocator.{AllocErr, Allocator, RawBlock, ReallocErr, SystemAllocat
 use mem_impl.arena.{ArenaAllocator, FixedBufferAllocator}
 use mem_impl.boxed.Box;
 use mem_impl.layout.Layout;
-use process_impl.process.{CallerLocation, ExitCode, PanicInfo, PanicStrategy}
+use process_impl.process.ExitCode;
+use sync_impl.thread.{CallerLocation, PanicInfo, PanicStrategy}
 use string_impl.string.{String, Utf8Err}
 use time_impl.duration.Duration;
 

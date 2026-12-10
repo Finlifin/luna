@@ -325,8 +325,8 @@ where
     ) -> !DecideAllocErr(alloc) !ParseErr Value {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             eval_node_raw<A, alloc>(self, self.root_id.*, env)! {
-                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+                AllocErr.OutOfMemory => std.process.abort(),
+                AllocErr.InvalidLayout => std.process.abort(),
             }
         } else {
             eval_node_raw<A, alloc>(self, self.root_id.*, env)

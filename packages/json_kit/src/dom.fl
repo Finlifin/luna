@@ -2278,8 +2278,8 @@ where
     ) -> !DecideAllocErr(alloc) !SerializeErr String<.A = A, .allocator = alloc> {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             self.to_json_string_alloc(pretty, indent)! {
-                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+                AllocErr.OutOfMemory => std.process.abort(),
+                AllocErr.InvalidLayout => std.process.abort(),
             }
         } else {
             self.to_json_string_alloc(pretty, indent)
@@ -7209,8 +7209,8 @@ where
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         parse_json_alloc<.A = A, .allocator = allocator>(input, max_depth)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }
     } else {
         parse_json_alloc<.A = A, .allocator = allocator>(input, max_depth)
@@ -7581,8 +7581,8 @@ where
     pub fn to_compact_json_string(*self) -> !DecideAllocErr(alloc) !SerializeErr String<.A = A, .allocator = alloc> {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             self.to_compact_json_string_alloc()! {
-                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+                AllocErr.OutOfMemory => std.process.abort(),
+                AllocErr.InvalidLayout => std.process.abort(),
             }
         } else {
             self.to_compact_json_string_alloc()
@@ -7941,8 +7941,8 @@ where
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         parse_json_borrowed_alloc<.A = A, .allocator = allocator>(input, max_depth)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }
     } else {
         parse_json_borrowed_alloc<.A = A, .allocator = allocator>(input, max_depth)

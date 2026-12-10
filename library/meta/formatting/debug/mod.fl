@@ -195,7 +195,7 @@ where
 {
     comptime fn fmt(self, .format: str = "") -> str {
         var out = "[";
-        let count = self.length();
+        let count = self.len();
         var i: Integer = 0;
         while i < count {
             if i > 0 {

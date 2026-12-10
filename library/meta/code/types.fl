@@ -108,7 +108,7 @@ impl CodeContext {
     pub pure comptime fn from_entries(entries: List<ContextEntry>) -> !CodeErr Self {
         var acc = Self.empty();
         var index = 0;
-        let count = entries.length();
+        let count = entries.len();
         while index < count {
             acc = acc.add(entries[index])!;
             index += 1;
@@ -117,15 +117,15 @@ impl CodeContext {
     }
 
     pub pure comptime fn len(self) -> Integer {
-        self.raw_entries.length()
+        self.raw_entries.len()
     }
 
     pub pure comptime fn length(self) -> Integer {
-        self.raw_entries.length()
+        self.raw_entries.len()
     }
 
     pub pure comptime fn is_empty(self) -> bool {
-        self.raw_entries.length() == 0
+        self.raw_entries.len() == 0
     }
 
     pub pure comptime fn entries(self) -> List<ContextEntry> {
@@ -134,7 +134,7 @@ impl CodeContext {
 
     pub pure comptime fn find(self, name: Symbol) -> ?ContextEntry {
         var index = 0;
-        let count = self.raw_entries.length();
+        let count = self.raw_entries.len();
         while index < count {
             let entry = self.raw_entries[index];
             if entry.name() == name {
@@ -165,7 +165,7 @@ impl CodeContext {
 
     pub pure comptime fn is_subcontext_of(self, sup: CodeContext) -> bool {
         var index = 0;
-        let count = self.raw_entries.length();
+        let count = self.raw_entries.len();
         while index < count {
             let entry = self.raw_entries[index];
             let matched = sup.find(entry.name()) match {
@@ -211,7 +211,7 @@ impl CodeContext {
         }
         var next: List<ContextEntry> = [];
         var index = 0;
-        let count = self.raw_entries.length();
+        let count = self.raw_entries.len();
         while index < count {
             let entry = self.raw_entries[index];
             if entry.name() != name {
@@ -225,7 +225,7 @@ impl CodeContext {
     pub pure comptime fn concat(self, other: CodeContext) -> !CodeErr Self {
         var acc = self;
         var index = 0;
-        let count = other.raw_entries.length();
+        let count = other.raw_entries.len();
         while index < count {
             acc = acc.add(other.raw_entries[index])!;
             index += 1;
@@ -237,7 +237,7 @@ impl CodeContext {
     pub pure comptime fn unify(self, other: CodeContext) -> !CodeErr Self {
         var acc = self;
         var index = 0;
-        let count = other.raw_entries.length();
+        let count = other.raw_entries.len();
         while index < count {
             let entry = other.raw_entries[index];
             acc.find(entry.name()) match {
@@ -299,7 +299,7 @@ impl SubstitutionMap {
     pub pure comptime fn from_pairs(pairs: List<Substitution>) -> !CodeErr Self {
         var acc = Self.empty();
         var i = 0;
-        let count = pairs.length();
+        let count = pairs.len();
         while i < count {
             let pair = pairs[i];
             acc = acc.bind(pair.port(), pair.target())!;
@@ -309,11 +309,11 @@ impl SubstitutionMap {
     }
 
     pub pure comptime fn length(self) -> Integer {
-        self.raw_entries.length()
+        self.raw_entries.len()
     }
 
     pub pure comptime fn is_empty(self) -> bool {
-        self.raw_entries.length() == 0
+        self.raw_entries.len() == 0
     }
 
     pub pure comptime fn entries(self) -> List<Substitution> {
@@ -322,7 +322,7 @@ impl SubstitutionMap {
 
     pub pure comptime fn has_source(self, source: Symbol) -> bool {
         var i = 0;
-        let count = self.raw_entries.length();
+        let count = self.raw_entries.len();
         while i < count {
             if self.raw_entries[i].port() == source {
                 return true;
@@ -343,7 +343,7 @@ impl SubstitutionMap {
 
     pub pure comptime fn resolve(self, source: Symbol) -> Symbol {
         var i = 0;
-        let count = self.raw_entries.length();
+        let count = self.raw_entries.len();
         while i < count {
             let entry = self.raw_entries[i];
             if entry.port() == source {
@@ -357,7 +357,7 @@ impl SubstitutionMap {
     pub pure comptime fn apply_context(self, ctx: CodeContext) -> !CodeErr CodeContext {
         var out = CodeContext.empty();
         var i = 0;
-        let count = ctx.entries().length();
+        let count = ctx.entries().len();
         while i < count {
             let entry = ctx.entries()[i];
             let renamed = self.resolve(entry.name());
@@ -497,7 +497,7 @@ pure comptime fn discharge_exports(
 ) -> !CodeErr CodeContext {
     var outer = CodeContext.empty();
     var i = 0;
-    let count = body_ctx.entries().length();
+    let count = body_ctx.entries().len();
     while i < count {
         let entry = body_ctx.entries()[i];
         exports.find(entry.name()) match {

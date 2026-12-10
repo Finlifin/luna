@@ -356,8 +356,8 @@ where
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         path_relative_raw<A, allocator>(target, base)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }
     } else {
         path_relative_raw<A, allocator>(target, base)

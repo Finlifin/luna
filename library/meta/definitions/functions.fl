@@ -107,7 +107,7 @@ impl FunctionBuilder {
             return error BuildErr.ReservedName;
         }
         var param_names: List<Symbol> = [];
-        let count = self.params.length();
+        let count = self.params.len();
         var i: Integer = 0;
         while i < count {
             let param_name = self.params[i].name;

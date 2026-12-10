@@ -23,7 +23,7 @@ fn must_glob(pat: str) -> Glob {
         g! => g,
         error _ => {
             assumes false;
-            builtin.control.runtime_abort()
+            std.process.abort()
         },
     }
 }
@@ -79,7 +79,7 @@ test glob_nested_brace_expansion {
         v! => v,
         error _ => {
             assumes false;
-            builtin.control.runtime_abort()
+            std.process.abort()
         },
     }
     check(expanded.ref.len() == 6);
@@ -117,7 +117,7 @@ test glob_gitignore_ruleset {
         r! => r,
         error _ => {
             assumes false;
-            builtin.control.runtime_abort()
+            std.process.abort()
         },
     }
     check(rs.ref.len() == 5);
@@ -214,7 +214,7 @@ test glob_custom_arena_allocator {
     var arena = ArenaAllocator.new();
     let g = Glob<.A = ArenaAllocator, .allocator = arena.ref>.compile("src/{a,b}/**/*.fl") match {
         ok! => ok,
-        error _ => { assumes false; builtin.control.runtime_abort() },
+        error _ => { assumes false; std.process.abort() },
     }
     let m = g.ref.is_match("src/b/nested/mod.fl") match {
         ok! => ok,

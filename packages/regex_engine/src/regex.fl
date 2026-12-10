@@ -260,8 +260,8 @@ where
                 pattern,
                 dot_matches_newline,
             )! {
-                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+                AllocErr.OutOfMemory => std.process.abort(),
+                AllocErr.InvalidLayout => std.process.abort(),
             })!;
             Regex<.A = A, .allocator = alloc> {
                 insts: prog.insts,

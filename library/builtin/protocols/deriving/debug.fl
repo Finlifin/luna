@@ -20,7 +20,7 @@ pure comptime fn enum_variant_header(
 ) -> str {
     var out = type_name;
     var i: Integer = 0;
-    while i < path.length() {
+    while i < path.len() {
         out = out ++ "." ++ path[i]'tag_name;
         i = i + 1;
     }
@@ -46,7 +46,7 @@ pure comptime fn enum_field_prefix(index: Integer, is_named: bool, name: ?Symbol
     }
 }
 
-^{__flurry_derivation_default: true}
+^attrs.derivation.default
 pub derive fn by_fields for Debug
 where
     requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self),
@@ -56,55 +56,55 @@ where
         W: Type,
         requires W :- ByteWriter,
     {
-        const FULL_TYPE_NAME: str = meta.reflection.type_name(Self);
-        const TYPE_NAME: str = meta.reflection.short_name_from_type_name(FULL_TYPE_NAME);
+        const full_type_name: str = meta.reflection.type_name(Self);
+        const short_type_name: str = meta.reflection.short_name_from_type_name(full_type_name);
         inline if Type.predicates.is_struct(Self) {
-            const NAMES = meta.reflection.struct_field_names(Self);
-            inline if NAMES.length() == 0 {
-                const EMPTY_STR: str = TYPE_NAME ++ " {}";
-                output.write_str(EMPTY_STR)
+            const names = meta.reflection.struct_field_names(Self);
+            inline if names.len() == 0 {
+                const empty_str: str = short_type_name ++ " {}";
+                output.write_str(empty_str)
             } else {
-                inline for i in 0..NAMES.length() {
-                    const sym: Symbol = NAMES[i];
+                inline for i in 0..names.len() {
+                    const sym: Symbol = names[i];
                     inline if Type.predicates.has_field(Self, sym) {
-                        const PREFIX: str = struct_field_prefix(TYPE_NAME, i, sym);
-                        output.write_str(PREFIX)!;
+                        const prefix: str = struct_field_prefix(short_type_name, i, sym);
+                        output.write_str(prefix)!;
                         meta.structs.field_ptr(self, sym).as(Debug).write_debug(output)!;
                     }
                 }
                 output.write_str(" }")
             }
         } else {
-            const V_PATHS = meta.reflection.enum_variant_paths(Self);
-            const V_SHAPES = meta.reflection.enum_variant_shapes(Self);
-            const VF_NAMES = meta.reflection.enum_variant_field_names(Self);
-            const VF_TYPES = meta.reflection.enum_variant_field_types(Self);
+            const v_paths = meta.reflection.enum_variant_paths(Self);
+            const v_shapes = meta.reflection.enum_variant_shapes(Self);
+            const vf_names = meta.reflection.enum_variant_field_names(Self);
+            const vf_types = meta.reflection.enum_variant_field_types(Self);
             let lv = meta.enums.enum_variant_index(self);
-            inline for v in 0..VF_TYPES.length() {
-                const V_U: usize = meta.enums.to_usize(v);
-                if lv == V_U {
-                    const FIELD_COUNT = VF_TYPES[v].length();
-                    const V_SHAPE: Symbol = V_SHAPES[v];
-                    const HEADER: str =
-                        enum_variant_header(TYPE_NAME, V_PATHS[v], FIELD_COUNT > 0, V_SHAPE);
-                    inline if FIELD_COUNT == 0 {
-                        return output.write_str(HEADER);
+            inline for v in 0..vf_types.len() {
+                const v_u: usize = v.as(usize);
+                if lv == v_u {
+                    const field_count = vf_types[v].len();
+                    const v_shape: Symbol = v_shapes[v];
+                    const header: str =
+                        enum_variant_header(short_type_name, v_paths[v], field_count > 0, v_shape);
+                    inline if field_count == 0 {
+                        return output.write_str(header);
                     } else {
-                        output.write_str(HEADER)!;
-                        const F_NAMES = VF_NAMES[v];
-                        const IS_NAMED: bool = V_SHAPE == .named;
-                        inline for f in 0..FIELD_COUNT {
-                            const F_U: usize = meta.enums.to_usize(f);
-                            const F_PREFIX: str = enum_field_prefix(f, IS_NAMED, F_NAMES.get(f));
-                            inline if F_PREFIX != "" {
-                                output.write_str(F_PREFIX)!;
+                        output.write_str(header)!;
+                        const f_names = vf_names[v];
+                        const is_named_struct: bool = v_shape == .named;
+                        inline for f in 0..field_count {
+                            const f_u: usize = f.as(usize);
+                            const f_prefix: str = enum_field_prefix(f, is_named_struct, f_names.get(f));
+                            inline if f_prefix != "" {
+                                output.write_str(f_prefix)!;
                             }
-                            meta.enums.enum_variant_field_ptr(Self, self, V_U, F_U) match {
+                            meta.enums.enum_variant_field_ptr(Self, self, v_u, f_u) match {
                                 fp? => fp.as(Debug).write_debug(output)!,
                                 null => {},
                             }
                         }
-                        inline if IS_NAMED {
+                        inline if is_named_struct {
                             return output.write_str(" }");
                         } else {
                             return output.write_str(")");
@@ -112,7 +112,7 @@ where
                     }
                 }
             }
-            output.write_str(TYPE_NAME)
+            output.write_str(short_type_name)
         }
     }
 }

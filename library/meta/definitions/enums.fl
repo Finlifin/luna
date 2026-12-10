@@ -155,7 +155,7 @@ impl EnumBuilder {
         fields: Object,
         .group: List<Symbol> = [],
     ) -> bool {
-        let end = self.variant_names.length();
+        let end = self.variant_names.len();
         self.insert_named_from_object(end, name, fields, .group = group)
     }
 
@@ -322,7 +322,7 @@ impl EnumBuilder {
         names: List<List<Symbol>>,
         types: List<List<Type>>,
     ) -> bool {
-        let end = self.variant_names.length();
+        let end = self.variant_names.len();
         self.replace_variants(end, end, paths, shapes, names, types)
     }
 
@@ -335,8 +335,8 @@ impl EnumBuilder {
         names: List<List<Symbol>>,
         types: List<List<Type>>,
     ) -> bool {
-        let count = paths.length();
-        if shapes.length() != count or names.length() != count or types.length() != count {
+        let count = paths.len();
+        if shapes.len() != count or names.len() != count or types.len() != count {
             return false;
         }
         self.edit_variants(start, end, paths, shapes, names, types)
@@ -402,7 +402,7 @@ impl EnumBuilder {
     }
 
     pub comptime fn add_groups(self, paths: List<List<Symbol>>) -> bool {
-        let end = self.groups.length();
+        let end = self.groups.len();
         self.replace_groups(end, end, paths)
     }
 
@@ -428,13 +428,13 @@ impl EnumBuilder {
         if is_reserved_name(self.name) {
             return error BuildErr.ReservedName;
         }
-        if self.clauses.length() > 0 {
+        if self.clauses.len() > 0 {
             return error BuildErr.UnresolvedClause;
         }
-        let count = self.variant_names.length();
-        if self.shapes.length() != count
-            or self.field_names.length() != count
-            or self.field_types.length() != count
+        let count = self.variant_names.len();
+        if self.shapes.len() != count
+            or self.field_names.len() != count
+            or self.field_types.len() != count
         {
             return error BuildErr.InvalidLayout;
         }
@@ -447,16 +447,16 @@ impl EnumBuilder {
             let names = self.field_names[i];
             let types = self.field_types[i];
             if shape == .named {
-                if names.length() != types.length() {
+                if names.len() != types.len() {
                     return error BuildErr.InvalidLayout;
                 }
                 validate_symbol_names(names)!;
             } else if shape == .unit {
-                if names.length() != 0 or types.length() != 0 {
+                if names.len() != 0 or types.len() != 0 {
                     return error BuildErr.InvalidLayout;
                 }
             } else if shape == .tuple {
-                if names.length() != 0 {
+                if names.len() != 0 {
                     return error BuildErr.InvalidLayout;
                 }
             } else {
@@ -482,8 +482,8 @@ impl EnumBuilder {
 
     pub comptime fn TryBuildSymbol(self, codes: List<Symbol>) -> !BuildErr Type {
         self.validate_common()!;
-        let count = self.variant_names.length();
-        if codes.length() != count {
+        let count = self.variant_names.len();
+        if codes.len() != count {
             return error BuildErr.InvalidSymbolCode;
         }
         if has_duplicate_symbols(codes) {
@@ -517,11 +517,11 @@ impl EnumBuilder {
         .base_type: ?Type = null,
     ) -> !BuildErr Type {
         self.validate_common()!;
-        let count = self.variant_names.length();
+        let count = self.variant_names.len();
         if width <= 0
-            or masks.length() != count
-            or values.length() != count
-            or offsets.length() != count
+            or masks.len() != count
+            or values.len() != count
+            or offsets.len() != count
         {
             return error BuildErr.BitWidthMismatch;
         }
@@ -530,7 +530,7 @@ impl EnumBuilder {
             if masks[i] < 0 or values[i] < 0 {
                 return error BuildErr.BitWidthMismatch;
             }
-            if offsets[i].length() != self.field_types[i].length() {
+            if offsets[i].len() != self.field_types[i].len() {
                 return error BuildErr.BitWidthMismatch;
             }
             i += 1;

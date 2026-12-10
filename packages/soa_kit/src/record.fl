@@ -37,21 +37,21 @@ pub trait SoaRecord {
     fn soa_swap_rows(base_addr: usize, cap: usize, a: usize, b: usize);
 }
 
-^{__flurry_derivation_default: true}
+^attrs.derivation.default
 pub derive fn by_fields for SoaRecord
 where
     requires Type.predicates.is_struct(Self),
 {
     fn soa_field_count() -> usize {
-        const COUNT: usize = meta.to_usize(meta.reflection.struct_field_names(Self).length());
-        COUNT
+        const count: usize = meta.reflection.struct_field_names(Self).len().as(usize);
+        count
     }
 
     fn soa_is_all_zst() -> bool {
-        const NAMES = meta.reflection.struct_field_names(Self);
+        const names = meta.reflection.struct_field_names(Self);
         var any_nonzero = false;
-        inline for i in 0..NAMES.length() {
-            const sym: Symbol = NAMES[i];
+        inline for i in 0..names.len() {
+            const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
                 if builtin.mem.size_of<F>() > 0usize {
@@ -63,11 +63,11 @@ where
     }
 
     fn soa_block_layout(cap: usize) -> ?Layout {
-        const NAMES = meta.reflection.struct_field_names(Self);
+        const names = meta.reflection.struct_field_names(Self);
         var off: usize = 0usize;
         var max_align: usize = 1usize;
-        inline for i in 0..NAMES.length() {
-            const sym: Symbol = NAMES[i];
+        inline for i in 0..names.len() {
+            const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
                 let a = builtin.mem.align_of<F>();
@@ -98,10 +98,10 @@ where
     }
 
     fn soa_col_offset_by_name(cap: usize, field_name: str) -> usize {
-        const NAMES = meta.reflection.struct_field_names(Self);
+        const names = meta.reflection.struct_field_names(Self);
         var off: usize = 0usize;
-        inline for i in 0..NAMES.length() {
-            const sym: Symbol = NAMES[i];
+        inline for i in 0..names.len() {
+            const sym: Symbol = names[i];
             const fname: str = sym'tag_name;
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
@@ -130,11 +130,11 @@ where
         if len == 0usize or old_addr == 0usize {
             return;
         }
-        const NAMES = meta.reflection.struct_field_names(Self);
+        const names = meta.reflection.struct_field_names(Self);
         var old_off: usize = 0usize;
         var new_off: usize = 0usize;
-        inline for i in 0..NAMES.length() {
-            const sym: Symbol = NAMES[i];
+        inline for i in 0..names.len() {
+            const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
                 if builtin.mem.size_of<F>() > 0usize {
@@ -165,10 +165,10 @@ where
         if start >= end {
             return;
         }
-        const NAMES = meta.reflection.struct_field_names(Self);
+        const names = meta.reflection.struct_field_names(Self);
         var off: usize = 0usize;
-        inline for i in 0..NAMES.length() {
-            const sym: Symbol = NAMES[i];
+        inline for i in 0..names.len() {
+            const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
                 let col_base = if builtin.mem.size_of<F>() == 0usize {
@@ -188,10 +188,10 @@ where
     fn soa_scatter_row(base_addr: usize, cap: usize, index: usize, value: Self) {
         var wrapped = MaybeUninit<Self>.new(value);
         let src_ptr = unsafe { wrapped.ref.as_ptr() };
-        const NAMES = meta.reflection.struct_field_names(Self);
+        const names = meta.reflection.struct_field_names(Self);
         var off: usize = 0usize;
-        inline for i in 0..NAMES.length() {
-            const sym: Symbol = NAMES[i];
+        inline for i in 0..names.len() {
+            const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
                 let col_base = if builtin.mem.size_of<F>() == 0usize {
@@ -215,10 +215,10 @@ where
     fn soa_gather_row(base_addr: usize, cap: usize, index: usize) -> Self {
         var out = unsafe { MaybeUninit<Self>.uninit() };
         let dst_ptr = unsafe { out.ref.as_mut_ptr() };
-        const NAMES = meta.reflection.struct_field_names(Self);
+        const names = meta.reflection.struct_field_names(Self);
         var off: usize = 0usize;
-        inline for i in 0..NAMES.length() {
-            const sym: Symbol = NAMES[i];
+        inline for i in 0..names.len() {
+            const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
                 let col_base = if builtin.mem.size_of<F>() == 0usize {
@@ -244,10 +244,10 @@ where
         if dst_idx == src_idx {
             return;
         }
-        const NAMES = meta.reflection.struct_field_names(Self);
+        const names = meta.reflection.struct_field_names(Self);
         var off: usize = 0usize;
-        inline for i in 0..NAMES.length() {
-            const sym: Symbol = NAMES[i];
+        inline for i in 0..names.len() {
+            const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
                 if builtin.mem.size_of<F>() > 0usize {
@@ -268,10 +268,10 @@ where
         if a == b {
             return;
         }
-        const NAMES = meta.reflection.struct_field_names(Self);
+        const names = meta.reflection.struct_field_names(Self);
         var off: usize = 0usize;
-        inline for i in 0..NAMES.length() {
-            const sym: Symbol = NAMES[i];
+        inline for i in 0..names.len() {
+            const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
                 if builtin.mem.size_of<F>() > 0usize {

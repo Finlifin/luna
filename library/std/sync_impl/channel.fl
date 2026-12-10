@@ -1,7 +1,7 @@
 use builtin.fmt.{ByteWriter, Debug}
 use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock}
 use mem_impl.layout.Layout;
-use process_impl.process.panic;
+use sync_impl.thread.panic;
 use runtime_impl.task.AsyncCore;
 use sync_impl.atomics.{AtomicBool, AtomicOrdering, AtomicU64, AtomicUsize}
 use sync_impl.locks.Mutex;

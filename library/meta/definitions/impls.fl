@@ -73,7 +73,7 @@ impl ImplBuilder {
 
     pub pure comptime fn validate(self) -> !BuildErr void {
         var method_names: List<Symbol> = [];
-        let count = self.methods.length();
+        let count = self.methods.len();
         var i: Integer = 0;
         while i < count {
             let method = self.methods[i];

@@ -68,7 +68,7 @@ impl TraitBuilder {
             return error BuildErr.ReservedName;
         }
         var assoc_names: List<Symbol> = [];
-        let acount = self.assoc_items.length();
+        let acount = self.assoc_items.len();
         var i: Integer = 0;
         while i < acount {
             let item_name = self.assoc_items[i].name;
@@ -82,7 +82,7 @@ impl TraitBuilder {
             return error BuildErr.DuplicateField;
         }
         var method_names: List<Symbol> = [];
-        let mcount = self.method_sigs.length();
+        let mcount = self.method_sigs.len();
         var j: Integer = 0;
         while j < mcount {
             let method = self.method_sigs[j];

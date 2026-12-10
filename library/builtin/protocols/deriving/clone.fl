@@ -3,17 +3,17 @@ use primitives.{Any, MemoryView, Symbol, Type, usize};
 use protocols.memory.{empty_view, union_view};
 use protocols.resources.Clone;
 
-^{__flurry_derivation_default: true}
+^attrs.derivation.default
 pub derive fn by_fields for Clone
 where
     requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self),
 {
     spec fn clone_view(*self) -> MemoryView {
         inline if Type.predicates.is_struct(Self) {
-            const NAMES = meta.reflection.struct_field_names(Self);
+            const names = meta.reflection.struct_field_names(Self);
             var acc: MemoryView = empty_view();
-            inline for i in 0..NAMES.length() {
-                const sym: Symbol = NAMES[i];
+            inline for i in 0..names.len() {
+                const sym: Symbol = names[i];
                 inline if Type.predicates.has_field(Self, sym) {
                     const fty = meta.structs.FieldType(Self, sym);
                     acc = union_view(
@@ -24,18 +24,18 @@ where
             }
             acc
         } else {
-            const VF_TYPES = meta.reflection.enum_variant_field_types(Self);
+            const vf_types = meta.reflection.enum_variant_field_types(Self);
             var acc: MemoryView = empty_view();
-            inline for v in 0..VF_TYPES.length() {
-                const V_U: usize = meta.enums.to_usize(v);
-                const FIELD_COUNT = VF_TYPES[v].length();
-                inline if FIELD_COUNT > 0 {
-                    inline for f in 0..FIELD_COUNT {
-                        const F_U: usize = meta.enums.to_usize(f);
-                        const fty = meta.enums.VariantFieldType(Self, V_U, F_U);
+            inline for v in 0..vf_types.len() {
+                const v_u: usize = v.as(usize);
+                const field_count = vf_types[v].len();
+                inline if field_count > 0 {
+                    inline for f in 0..field_count {
+                        const f_u: usize = f.as(usize);
+                        const fty = meta.enums.VariantFieldType(Self, v_u, f_u);
                         acc = union_view(
                             acc,
-                            meta.enums.enum_variant_field_ptr(Self, self, V_U, F_U) match {
+                            meta.enums.enum_variant_field_ptr(Self, self, v_u, f_u) match {
                                 fp? => fty.as(Clone).clone_view(fp),
                                 null => empty_view(),
                             },
@@ -49,11 +49,11 @@ where
 
     fn clone(*self) -> Self {
         inline if Type.predicates.is_struct(Self) {
-            const CODE: < src: *Self |- Any > = do {
-                const NAMES = meta.reflection.struct_field_names(Self);
+            const code: < src: *Self |- Any > = do {
+                const names = meta.reflection.struct_field_names(Self);
                 var acc: < src: *Self |- Any > = '( () );
-                inline for i in 0..NAMES.length() {
-                    const sym: Symbol = NAMES[i];
+                inline for i in 0..names.len() {
+                    const sym: Symbol = names[i];
                     inline if Type.predicates.has_field(Self, sym) {
                         const fty = meta.structs.FieldType(Self, sym);
                         let prev: < src: *Self |- Any > = acc;
@@ -69,20 +69,20 @@ where
                 '( meta.structs.construct_struct(Self, ~[src = src]<final_acc>) )
             };
             let src_ptr = self;
-            ~[src = src_ptr]<CODE>
+            ~[src = src_ptr]<code>
         } else {
-            const VF_TYPES = meta.reflection.enum_variant_field_types(Self);
+            const vf_types = meta.reflection.enum_variant_field_types(Self);
             let lv = meta.enums.enum_variant_index(self);
-            inline for v in 0..VF_TYPES.length() {
-                const V_U: usize = meta.enums.to_usize(v);
-                if lv == V_U {
-                    const BUILD_VARIANT: < src: *Self |- Any > = do {
+            inline for v in 0..vf_types.len() {
+                const v_u: usize = v.as(usize);
+                if lv == v_u {
+                    const build_variant: < src: *Self |- Any > = do {
                         var acc: < src: *Self |- Any > = '( () );
-                        const FIELD_COUNT = VF_TYPES[v].length();
-                        inline if FIELD_COUNT > 0 {
-                            inline for f in 0..FIELD_COUNT {
-                                const F_U: usize = meta.enums.to_usize(f);
-                                const fty = meta.enums.VariantFieldType(Self, V_U, F_U);
+                        const field_count = vf_types[v].len();
+                        inline if field_count > 0 {
+                            inline for f in 0..field_count {
+                                const f_u: usize = f.as(usize);
+                                const fty = meta.enums.VariantFieldType(Self, v_u, f_u);
                                 let prev: < src: *Self |- Any > = acc;
                                 acc = '(
                                     meta.structs.tuple_append(
@@ -91,8 +91,8 @@ where
                                             meta.enums.enum_variant_field_ptr(
                                                 Self,
                                                 src,
-                                                V_U,
-                                                F_U,
+                                                v_u,
+                                                f_u,
                                             ) match {
                                                 fp? => fty.as(Clone).clone(fp),
                                                 null => while true {},
@@ -103,10 +103,10 @@ where
                             }
                         }
                         let final_acc: < src: *Self |- Any > = acc;
-                        '( meta.enums.construct_enum(Self, V_U, ~[src = src]<final_acc>) )
+                        '( meta.enums.construct_enum(Self, v_u, ~[src = src]<final_acc>) )
                     };
                     let src_ptr = self;
-                    return ~[src = src_ptr]<BUILD_VARIANT>;
+                    return ~[src = src_ptr]<build_variant>;
                 }
             }
             while true {}

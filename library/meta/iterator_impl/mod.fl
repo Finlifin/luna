@@ -2401,7 +2401,7 @@ comptime impl PureComptimeIterator for ComptimeListIterator<T> where T {
     assoc Item: Type = T;
 
     comptime fn next(self) -> ?T {
-        let len = self.items.length();
+        let len = self.items.len();
         if self.index >= len {
             return null;
         }
@@ -2848,7 +2848,7 @@ comptime impl PureComptimeSum<.A = usize> for usize {
         requires I.as(PureComptimeIterator).Item == usize,
     {
         var it = iter;
-        var acc: usize = bindings.to_usize(0);
+        var acc: usize = 0usize;
         while true {
             it.as(PureComptimeIterator).next() match {
                 item? => { let v: usize = item; acc = acc + v; },
@@ -2866,7 +2866,7 @@ comptime impl PureComptimeProduct<.A = usize> for usize {
         requires I.as(PureComptimeIterator).Item == usize,
     {
         var it = iter;
-        var acc: usize = bindings.to_usize(1);
+        var acc: usize = 1usize;
         while true {
             it.as(PureComptimeIterator).next() match {
                 item? => { let v: usize = item; acc = acc * v; },
@@ -3064,7 +3064,7 @@ comptime impl PureComptimeSum<.A = isize> for isize {
         requires I.as(PureComptimeIterator).Item == isize,
     {
         var it = iter;
-        var acc: isize = bindings.to_isize(0);
+        var acc: isize = 0isize;
         while true {
             it.as(PureComptimeIterator).next() match {
                 item? => { let v: isize = item; acc = acc + v; },
@@ -3082,7 +3082,7 @@ comptime impl PureComptimeProduct<.A = isize> for isize {
         requires I.as(PureComptimeIterator).Item == isize,
     {
         var it = iter;
-        var acc: isize = bindings.to_isize(1);
+        var acc: isize = 1isize;
         while true {
             it.as(PureComptimeIterator).next() match {
                 item? => { let v: isize = item; acc = acc * v; },

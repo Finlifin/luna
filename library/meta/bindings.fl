@@ -36,40 +36,6 @@ use numeric.bindings.{
 
 pub use types.bindings.Object;
 
-const compiler_list_length: comptime fn(comptime T: Type, List<T>) -> Integer =
-    .list_length'builtin;
-pub const compiler_list_concat: comptime fn(comptime T: Type, List<T>, List<T>) -> List<T> =
-    .list_concat'builtin;
-const compiler_to_usize: comptime fn(Integer) -> usize = .comptime_integer_convert'builtin;
-const compiler_from_usize: comptime fn(usize) -> Integer = .comptime_integer_convert'builtin;
-const compiler_to_isize: comptime fn(Integer) -> isize = .comptime_integer_convert'builtin;
-const compiler_from_isize: comptime fn(isize) -> Integer = .comptime_integer_convert'builtin;
-const compiler_from_u8: comptime fn(u8) -> Integer = .comptime_integer_convert'builtin;
-const compiler_from_u16: comptime fn(u16) -> Integer = .comptime_integer_convert'builtin;
-const compiler_from_u32: comptime fn(u32) -> Integer = .comptime_integer_convert'builtin;
-const compiler_from_u64: comptime fn(u64) -> Integer = .comptime_integer_convert'builtin;
-const compiler_from_u128: comptime fn(u128) -> Integer = .comptime_integer_convert'builtin;
-const compiler_from_i8: comptime fn(i8) -> Integer = .comptime_integer_convert'builtin;
-const compiler_from_i16: comptime fn(i16) -> Integer = .comptime_integer_convert'builtin;
-const compiler_from_i32: comptime fn(i32) -> Integer = .comptime_integer_convert'builtin;
-const compiler_from_i64: comptime fn(i64) -> Integer = .comptime_integer_convert'builtin;
-const compiler_from_i128: comptime fn(i128) -> Integer = .comptime_integer_convert'builtin;
-pub const compiler_object_length: comptime fn(Object) -> Integer = .object_length'builtin;
-pub const compiler_object_key: comptime fn(Object, Integer) -> ?Symbol = .object_key'builtin;
-pub const CompilerObjectEntryType: comptime fn(Object, Integer) -> Type =
-    .object_entry_type'builtin;
-pub const compiler_object_value: comptime fn(comptime T: Type, Object, Integer) -> ?T =
-    .object_value'builtin;
-pub const compiler_object_get: comptime fn(comptime T: Type, Object, Symbol) -> ?T =
-    .object_get'builtin;
-const compiler_object_concat: comptime fn(Object, Object) -> Object = .object_concat'builtin;
-const compiler_object_append: comptime fn(comptime T: Type, Object, ?Symbol, T) -> Object =
-    .object_append'builtin;
-const compiler_object_replace: comptime fn(comptime T: Type, Object, Integer, T) -> Object =
-    .object_replace'builtin;
-const compiler_object_remove: comptime fn(Object, Integer) -> Object = .object_remove'builtin;
-pub const compiler_object_slice: comptime fn(Object, Integer, Integer) -> Object =
-    .object_slice'builtin;
 const compiler_struct_field_types: comptime fn(Type) -> List<Type> = .struct_field_types'builtin;
 const compiler_struct_field_names: comptime fn(Type) -> List<Symbol> = .struct_field_names'builtin;
 const compiler_struct_field_attributes: comptime fn(Type) -> List<Object> =
@@ -142,72 +108,8 @@ const CompilerBuildBitsEnumPaths: comptime fn(
 {-
     Named compiler-operation bindings for comptime data and definitions.
     Library algorithms use these ordinary functions; raw compiler symbols stay
-    at this boundary. Type parameters retain the List normal-form identity.
+    at this boundary.
 -}
-pub pure comptime fn list_length(values: List<T>) -> Integer where T {
-    compiler_list_length(T, values)
-}
-
-pub pure comptime fn list_concat(left: List<T>, right: List<T>) -> List<T> where T {
-    compiler_list_concat(T, left, right)
-}
-
-pub pure comptime fn to_usize(value: Integer) -> usize {
-    compiler_to_usize(value)
-}
-
-pub pure comptime fn from_usize(value: usize) -> Integer {
-    compiler_from_usize(value)
-}
-
-pub pure comptime fn to_isize(value: Integer) -> isize {
-    compiler_to_isize(value)
-}
-
-pub pure comptime fn from_isize(value: isize) -> Integer {
-    compiler_from_isize(value)
-}
-
-pub pure comptime fn from_u8(value: u8) -> Integer {
-    compiler_from_u8(value)
-}
-
-pub pure comptime fn from_u16(value: u16) -> Integer {
-    compiler_from_u16(value)
-}
-
-pub pure comptime fn from_u32(value: u32) -> Integer {
-    compiler_from_u32(value)
-}
-
-pub pure comptime fn from_u64(value: u64) -> Integer {
-    compiler_from_u64(value)
-}
-
-pub pure comptime fn from_u128(value: u128) -> Integer {
-    compiler_from_u128(value)
-}
-
-pub pure comptime fn from_i8(value: i8) -> Integer {
-    compiler_from_i8(value)
-}
-
-pub pure comptime fn from_i16(value: i16) -> Integer {
-    compiler_from_i16(value)
-}
-
-pub pure comptime fn from_i32(value: i32) -> Integer {
-    compiler_from_i32(value)
-}
-
-pub pure comptime fn from_i64(value: i64) -> Integer {
-    compiler_from_i64(value)
-}
-
-pub pure comptime fn from_i128(value: i128) -> Integer {
-    compiler_from_i128(value)
-}
-
 pub const div_trunc: comptime fn(Integer, Integer) -> Integer = compiler_comptime_integer_div_trunc;
 
 pub const rem_trunc: comptime fn(Integer, Integer) -> Integer = compiler_comptime_integer_rem_trunc;
@@ -218,50 +120,6 @@ pub pure comptime fn usize_representation(value: usize) -> u128 {
 
 pub pure comptime fn isize_representation(value: isize) -> u128 {
     compiler_isize_representation(value)
-}
-
-pub pure comptime fn object_length(value: Object) -> Integer {
-    compiler_object_length(value)
-}
-
-pub pure comptime fn object_key(value: Object, index: Integer) -> ?Symbol {
-    compiler_object_key(value, index)
-}
-
-pub pure comptime fn ObjectEntryType(value: Object, index: Integer) -> Type {
-    CompilerObjectEntryType(value, index)
-}
-
-pub pure comptime fn object_value(value: Object, index: Integer) -> ?T where T {
-    compiler_object_value(T, value, index)
-}
-
-pub pure comptime fn object_get(value: Object, key: Symbol) -> ?T where T {
-    compiler_object_get(T, value, key)
-}
-
-pub pure comptime fn object_concat(left: Object, right: Object) -> Object {
-    compiler_object_concat(left, right)
-}
-
-pub pure comptime fn object_append(
-    object: Object,
-    value: T,
-    .key: ?Symbol = null,
-) -> Object where T {
-    compiler_object_append(T, object, key, value)
-}
-
-pub pure comptime fn object_replace(object: Object, index: Integer, value: T) -> Object where T {
-    compiler_object_replace(T, object, index, value)
-}
-
-pub pure comptime fn object_remove(object: Object, index: Integer) -> Object {
-    compiler_object_remove(object, index)
-}
-
-pub pure comptime fn object_slice(object: Object, start: Integer, end: Integer) -> Object {
-    compiler_object_slice(object, start, end)
 }
 
 pub pure comptime fn struct_field_types(subject: Type) -> List<Type> {

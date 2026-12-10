@@ -1,6 +1,6 @@
 use builtin.fmt.{ByteWriter, Debug}
 use builtin.mem.{TypeMarker, make_type_marker}
-use process_impl.process.panic;
+use sync_impl.thread.panic;
 use sync_impl.marker.{Send, Sync}
 
 {-

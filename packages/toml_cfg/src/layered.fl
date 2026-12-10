@@ -49,8 +49,8 @@ where
     pub fn add_layer(*self, toml_src: str) -> !DecideAllocErr(alloc) !TomlErr void {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             self.apply_layer_alloc(toml_src)! {
-                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+                AllocErr.OutOfMemory => std.process.abort(),
+                AllocErr.InvalidLayout => std.process.abort(),
             }
         } else {
             self.apply_layer_alloc(toml_src)

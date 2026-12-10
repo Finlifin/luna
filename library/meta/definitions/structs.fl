@@ -53,7 +53,7 @@ impl StructBuilder {
             attributes: [],
             field_names: names,
             field_types: types,
-            field_vis: repeat_visibility(names.length(), Visibility.public),
+            field_vis: repeat_visibility(names.len(), Visibility.public),
             repr: TypeRepr.standard,
         }
     }
@@ -89,7 +89,7 @@ impl StructBuilder {
     }
 
     pub comptime fn add_fields_from_object(self, fields: Object) -> bool {
-        let end = self.field_names.length();
+        let end = self.field_names.len();
         self.replace_fields_from_object(end, end, fields)
     }
 
@@ -130,7 +130,7 @@ impl StructBuilder {
         validates field names and storage Types.
     -}
     pub comptime fn add_fields(self, names: List<Symbol>, types: List<Type>) -> bool {
-        let end = self.field_names.length();
+        let end = self.field_names.len();
         self.replace_fields(end, end, names, types)
     }
 
@@ -141,7 +141,7 @@ impl StructBuilder {
         names: List<Symbol>,
         types: List<Type>,
     ) -> bool {
-        if names.length() != types.length() {
+        if names.len() != types.len() {
             return false;
         }
         self.edit_fields(start, end, names, types)
@@ -179,7 +179,7 @@ impl StructBuilder {
             value? => value,
             null => return false,
         }
-        let vis_patch = repeat_visibility(names.length(), Visibility.public);
+        let vis_patch = repeat_visibility(names.len(), Visibility.public);
         let next_vis = self.field_vis.replace_range(start, end, vis_patch) match {
             value? => value,
             null => return false,
@@ -198,20 +198,20 @@ impl StructBuilder {
         if is_reserved_name(self.name) {
             return error BuildErr.ReservedName;
         }
-        if self.field_names.length() != self.field_types.length() {
+        if self.field_names.len() != self.field_types.len() {
             return error BuildErr.InvalidLayout;
         }
-        if self.clauses.length() > 0 {
+        if self.clauses.len() > 0 {
             return error BuildErr.UnresolvedClause;
         }
         self.repr match {
             .bit_packed(width) => {
-                if width == bindings.to_usize(0) {
+                if width == 0usize {
                     return error BuildErr.InvalidLayout;
                 }
             },
             .custom_aligned(align) => {
-                if align == bindings.to_usize(0) {
+                if align == 0usize {
                     return error BuildErr.InvalidLayout;
                 }
             },

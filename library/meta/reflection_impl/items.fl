@@ -501,14 +501,14 @@ pub pure comptime fn reflect_tuple(subject: Type) -> !ReflectErr TupleInfo {
         return error ReflectErr.NotTuple;
     }
     let len = tuple_len(subject) match {
-        n? => bindings.from_usize(n),
+        n? => n.as(Integer),
         null => {
             return error ReflectErr.OpaqueTypeNotInspectable;
         },
     };
     var elems: List<Type> = [];
     for index in 0..len {
-        let elem = tuple_elem(subject, bindings.to_usize(index)) match {
+        let elem = tuple_elem(subject, index.as(usize)) match {
             t? => t,
             null => {
                 return error ReflectErr.OpaqueTypeNotInspectable;

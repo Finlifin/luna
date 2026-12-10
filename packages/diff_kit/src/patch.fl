@@ -344,8 +344,8 @@ where
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         apply_patch_raw<A, allocator>(old_text, patch)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }
     } else {
         apply_patch_raw<A, allocator>(old_text, patch)

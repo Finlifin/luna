@@ -474,12 +474,12 @@ where
         if Type.size_of(T) != 0 and index < new_len {
             let stride = elem_stride<T>() match {
                 s? => s,
-                null => builtin.control.runtime_abort(),
+                null => std.process.abort(),
             };
             let tail_count = new_len - index;
             let bytes = builtin.mem.checked_mul_usize(tail_count, stride) match {
                 b? => b,
-                null => builtin.control.runtime_abort(),
+                null => std.process.abort(),
             };
             let dst = slot_address<T>(addr, index);
             let src = slot_address<T>(addr, index + 1);

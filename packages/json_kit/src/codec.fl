@@ -20,6 +20,7 @@ use simd;
 use std.mem.{AllocErr, Allocator, Box, DecideAllocErr, DefaultAllocator, Id}
 use std.prelude.*;
 use std.string.CowStr as JsonStr;
+use std.text.encode_utf8_raw;
 use writer.{
     JsonRawSink,
     sink_advance,
@@ -202,191 +203,106 @@ impl JsonEncode for bool {
     }
 }
 
-impl JsonEncode for i8 {
+derive fn numeric_json_encode for JsonEncode {
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
-        sink_write_num(out, self.*)!;
+        inline if Self is do {
+            'f32 => {
+                let v = self.*.as(f64);
+                return error SerializeErr.InvalidValue while not builtin.math.isfinite(v);
+                sink_write_num(out, v)!;
+            },
+            'f64 => {
+                return error SerializeErr.InvalidValue while not builtin.math.isfinite(self.*);
+                sink_write_num(out, self.*)!;
+            },
+            _ => sink_write_num(out, self.*)!,
+        }
     }
 
     ^inline_always
     unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
-        write_num_raw(p.addr(), self.*)
+        inline if Self is do {
+            'f32 => {
+                let n = write_f64_finite_raw(p.addr(), self.*.as(f64));
+                if n == 0 { builtin.mem.usize_max() } else { n }
+            },
+            'f64 => {
+                let n = write_f64_finite_raw(p.addr(), self.*);
+                if n == 0 { builtin.mem.usize_max() } else { n }
+            },
+            _ => write_num_raw(p.addr(), self.*),
+        }
     }
 }
 
-impl JsonEncode for i16 {
-    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
-        sink_write_num(out, self.*)!;
+derive fn numeric_json_decode for JsonDecode {
+    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
+        reader.read_num<Self>()
     }
 
-    ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
-        write_num_raw(p.addr(), self.*)
-    }
-}
-
-impl JsonEncode for i32 {
-    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
-        sink_write_num(out, self.*)!;
-    }
-
-    ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
-        write_num_raw(p.addr(), self.*)
-    }
-}
-
-impl JsonEncode for i64 {
-    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
-        sink_write_num(out, self.*)!;
-    }
-
-    ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
-        write_num_raw(p.addr(), self.*)
-    }
-}
-
-impl JsonEncode for isize {
-    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
-        sink_write_num(out, self.*)!;
-    }
-
-    ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
-        write_num_raw(p.addr(), self.*)
-    }
-}
-
-impl JsonEncode for u8 {
-    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
-        sink_write_num(out, self.*)!;
-    }
-
-    ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
-        write_num_raw(p.addr(), self.*)
+    fn try_decode_inline(p: usize, e: usize, out_addr: usize) -> usize {
+        inline if Self is do {
+            'i32 => {
+                var v: i64 = 0i64;
+                let next_p = unsafe { parse_i64_fast_inline(p, e, v.ref) }
+                if next_p != 0usize and v >= -2147483648i64 and v <= 2147483647i64 {
+                    unsafe {
+                        builtin.mem.raw_ptr<i32>(out_addr).* = v'bitvec[0..32].as(i32);
+                    }
+                    return next_p;
+                }
+                0usize
+            },
+            'i64 => unsafe { parse_i64_fast_inline(p, e, builtin.mem.raw_ptr<i64>(out_addr)) },
+            'isize => {
+                var v: i64 = 0i64;
+                let next_p = unsafe { parse_i64_fast_inline(p, e, v.ref) }
+                if next_p != 0usize {
+                    unsafe {
+                        builtin.mem.raw_ptr<isize>(out_addr).* = v.as(isize);
+                    }
+                    return next_p;
+                }
+                0usize
+            },
+            'u32 => unsafe { parse_u32_fast_inline(p, e, builtin.mem.raw_ptr<u32>(out_addr)) },
+            'u64 => unsafe { parse_u64_fast_inline(p, e, builtin.mem.raw_ptr<u64>(out_addr)) },
+            'usize => {
+                var v: u64 = 0u64;
+                let next_p = unsafe { parse_u64_fast_inline(p, e, v.ref) }
+                if next_p != 0usize {
+                    unsafe {
+                        builtin.mem.raw_ptr<usize>(out_addr).* = v.as(usize);
+                    }
+                    return next_p;
+                }
+                0usize
+            },
+            'f64 => unsafe { parse_f64_fast_inline(p, e, builtin.mem.raw_ptr<f64>(out_addr)) },
+            _ => 0usize,
+        }
     }
 }
 
-impl JsonEncode for u16 {
-    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
-        sink_write_num(out, self.*)!;
-    }
-
-    ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
-        write_num_raw(p.addr(), self.*)
-    }
-}
-
-impl JsonEncode for u32 {
-    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
-        sink_write_num(out, self.*)!;
-    }
-
-    ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
-        write_num_raw(p.addr(), self.*)
-    }
-}
-
-impl JsonEncode for u64 {
-    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
-        sink_write_num(out, self.*)!;
-    }
-
-    ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
-        write_num_raw(p.addr(), self.*)
-    }
-}
-
-impl JsonEncode for usize {
-    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
-        sink_write_num(out, self.*)!;
-    }
-
-    ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
-        write_num_raw(p.addr(), self.*)
-    }
-}
-
-impl JsonEncode for f32 {
-    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
-        let v = self.*.as(f64);
-        return error SerializeErr.InvalidValue while not builtin.math.isfinite(v);
-        sink_write_num(out, v)!;
-    }
-
-    ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
-        let n = write_f64_finite_raw(p.addr(), self.*.as(f64));
-        if n == 0 { builtin.mem.usize_max() } else { n }
-    }
-}
-
-impl JsonEncode for f64 {
-    fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
-        return error SerializeErr.InvalidValue while not builtin.math.isfinite(self.*);
-        sink_write_num(out, self.*)!;
-    }
-
-    ^inline_always
-    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
-        let n = write_f64_finite_raw(p.addr(), self.*);
-        if n == 0 { builtin.mem.usize_max() } else { n }
-    }
-}
-
-const HEX_LOWER_CODEC: str = "0123456789abcdef";
-
-fn hex_nibble_codec(n: u8) -> u8 {
-    HEX_LOWER_CODEC.byte(n'bitvec[0..4].as(u8).as(u64)) match {
-        b? => b,
-        null => 48u8,
-    }
-}
+derive JsonEncode.use(numeric_json_encode), JsonDecode.use(numeric_json_decode) for i8;
+derive JsonEncode.use(numeric_json_encode), JsonDecode.use(numeric_json_decode) for i16;
+derive JsonEncode.use(numeric_json_encode), JsonDecode.use(numeric_json_decode) for i32;
+derive JsonEncode.use(numeric_json_encode), JsonDecode.use(numeric_json_decode) for i64;
+derive JsonEncode.use(numeric_json_encode), JsonDecode.use(numeric_json_decode) for isize;
+derive JsonEncode.use(numeric_json_encode), JsonDecode.use(numeric_json_decode) for u8;
+derive JsonEncode.use(numeric_json_encode), JsonDecode.use(numeric_json_decode) for u16;
+derive JsonEncode.use(numeric_json_encode), JsonDecode.use(numeric_json_decode) for u32;
+derive JsonEncode.use(numeric_json_encode), JsonDecode.use(numeric_json_decode) for u64;
+derive JsonEncode.use(numeric_json_encode), JsonDecode.use(numeric_json_decode) for usize;
+derive JsonEncode.use(numeric_json_encode), JsonDecode.use(numeric_json_decode) for f32;
+derive JsonEncode.use(numeric_json_encode), JsonDecode.use(numeric_json_decode) for f64;
 
 impl JsonEncode for char {
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
-        let cp = self.*.as(u32);
-        sink_write_byte(out, 34u8)!;
-        if cp == 34u32 {
-            sink_write_word_u64(out, 0x225Cu64, 2usize)!;
-        } else if cp == 92u32 {
-            sink_write_word_u64(out, 0x5C5Cu64, 2usize)!;
-        } else if cp == 8u32 {
-            sink_write_word_u64(out, 0x625Cu64, 2usize)!;
-        } else if cp == 12u32 {
-            sink_write_word_u64(out, 0x665Cu64, 2usize)!;
-        } else if cp == 10u32 {
-            sink_write_word_u64(out, 0x6E5Cu64, 2usize)!;
-        } else if cp == 13u32 {
-            sink_write_word_u64(out, 0x725Cu64, 2usize)!;
-        } else if cp == 9u32 {
-            sink_write_word_u64(out, 0x745Cu64, 2usize)!;
-        } else if cp < 32u32 {
-            let b = cp'bitvec[0..8].as(u8);
-            sink_write_word_u64(out, 0x3030755Cu64, 4usize)!;
-            sink_write_byte(out, hex_nibble_codec(b'bitvec[4..8].as(u8)))!;
-            sink_write_byte(out, hex_nibble_codec(b'bitvec[0..4].as(u8)))!;
-        } else if cp <= 127u32 {
-            sink_write_byte(out, cp'bitvec[0..7].as(u8))!;
-        } else if cp <= 2047u32 {
-            sink_write_byte(out, 192u8.wrapping_add(cp'bitvec[6..11].as(u8)))!;
-            sink_write_byte(out, 128u8.wrapping_add(cp'bitvec[0..6].as(u8)))!;
-        } else if cp <= 65535u32 {
-            sink_write_byte(out, 224u8.wrapping_add(cp'bitvec[12..16].as(u8)))!;
-            sink_write_byte(out, 128u8.wrapping_add(cp'bitvec[6..12].as(u8)))!;
-            sink_write_byte(out, 128u8.wrapping_add(cp'bitvec[0..6].as(u8)))!;
-        } else {
-            sink_write_byte(out, 240u8.wrapping_add(cp'bitvec[18..21].as(u8)))!;
-            sink_write_byte(out, 128u8.wrapping_add(cp'bitvec[12..18].as(u8)))!;
-            sink_write_byte(out, 128u8.wrapping_add(cp'bitvec[6..12].as(u8)))!;
-            sink_write_byte(out, 128u8.wrapping_add(cp'bitvec[0..6].as(u8)))!;
-        }
-        sink_write_byte(out, 34u8)!;
+        var buf = Array<u8, 4>.from_repeat(0u8);
+        let p = unsafe { buf.as_ptr().as(*u8) }
+        let n = unsafe { encode_utf8_raw(p, self.*.as(u32)) }
+        unsafe { sink_write_escaped_bytes(out, p, n) }!;
     }
 }
 
@@ -625,150 +541,6 @@ impl JsonDecode for bool {
     }
 }
 
-impl JsonDecode for i8 {
-    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        reader.read_num<i8>()
-    }
-
-    fn try_decode_inline(_p: usize, _e: usize, _out_addr: usize) -> usize {
-        0usize
-    }
-}
-
-impl JsonDecode for i16 {
-    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        reader.read_num<i16>()
-    }
-
-    fn try_decode_inline(_p: usize, _e: usize, _out_addr: usize) -> usize {
-        0usize
-    }
-}
-
-impl JsonDecode for i32 {
-    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        reader.read_num<i32>()
-    }
-
-    fn try_decode_inline(p: usize, e: usize, out_addr: usize) -> usize {
-        var v: i64 = 0i64;
-        let next_p = unsafe { parse_i64_fast_inline(p, e, v.ref) }
-        if next_p != 0usize and v >= -2147483648i64 and v <= 2147483647i64 {
-            unsafe {
-                builtin.mem.raw_ptr<i32>(out_addr).* = v'bitvec[0..32].as(i32);
-            }
-            return next_p;
-        }
-        0usize
-    }
-}
-
-impl JsonDecode for i64 {
-    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        reader.read_num<i64>()
-    }
-
-    fn try_decode_inline(p: usize, e: usize, out_addr: usize) -> usize {
-        unsafe { parse_i64_fast_inline(p, e, builtin.mem.raw_ptr<i64>(out_addr)) }
-    }
-}
-
-impl JsonDecode for isize {
-    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        reader.read_num<isize>()
-    }
-
-    fn try_decode_inline(p: usize, e: usize, out_addr: usize) -> usize {
-        var v: i64 = 0i64;
-        let next_p = unsafe { parse_i64_fast_inline(p, e, v.ref) }
-        if next_p != 0usize {
-            unsafe {
-                builtin.mem.raw_ptr<isize>(out_addr).* = v.as(isize);
-            }
-            return next_p;
-        }
-        0usize
-    }
-}
-
-impl JsonDecode for u8 {
-    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        reader.read_num<u8>()
-    }
-
-    fn try_decode_inline(_p: usize, _e: usize, _out_addr: usize) -> usize {
-        0usize
-    }
-}
-
-impl JsonDecode for u16 {
-    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        reader.read_num<u16>()
-    }
-
-    fn try_decode_inline(_p: usize, _e: usize, _out_addr: usize) -> usize {
-        0usize
-    }
-}
-
-impl JsonDecode for u32 {
-    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        reader.read_num<u32>()
-    }
-
-    fn try_decode_inline(p: usize, e: usize, out_addr: usize) -> usize {
-        unsafe { parse_u32_fast_inline(p, e, builtin.mem.raw_ptr<u32>(out_addr)) }
-    }
-}
-
-impl JsonDecode for u64 {
-    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        reader.read_num<u64>()
-    }
-
-    fn try_decode_inline(p: usize, e: usize, out_addr: usize) -> usize {
-        unsafe { parse_u64_fast_inline(p, e, builtin.mem.raw_ptr<u64>(out_addr)) }
-    }
-}
-
-impl JsonDecode for usize {
-    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        reader.read_num<usize>()
-    }
-
-    fn try_decode_inline(p: usize, e: usize, out_addr: usize) -> usize {
-        var v: u64 = 0u64;
-        let next_p = unsafe { parse_u64_fast_inline(p, e, v.ref) }
-        if next_p != 0usize {
-            unsafe {
-                builtin.mem.raw_ptr<usize>(out_addr).* = v.as(usize);
-            }
-            return next_p;
-        }
-        0usize
-    }
-}
-
-impl JsonDecode for f64 {
-    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        reader.read_num<f64>()
-    }
-
-    fn try_decode_inline(p: usize, e: usize, out_addr: usize) -> usize {
-        unsafe { parse_f64_fast_inline(p, e, builtin.mem.raw_ptr<f64>(out_addr)) }
-    }
-}
-
-impl JsonDecode for f32 {
-    fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
-        reader.read_num<f32>()
-    }
-
-    fn try_decode_inline(_p: usize, _e: usize, _out_addr: usize) -> usize {
-        0usize
-    }
-}
-
 impl JsonDecode for char {
     fn decode_json_raw(reader: *JsonRawReader, _depth: usize, _max_depth: usize) -> !DeserializeErr Self {
         let s = reader.read_string_owned<DefaultAllocator, DefaultAllocator.default>()!;
@@ -788,7 +560,7 @@ impl JsonDecode for char {
 
 ^cold
 fn abort_oom_cold() -> NoReturn {
-    builtin.control.runtime_abort()
+    std.process.abort()
 }
 
 fn try_decode_string_inline_alloc(p: usize, e: usize, out_addr: usize) -> usize
@@ -991,7 +763,7 @@ where
                     vec! => vec,
                     error _ => {
                         inline if Id<alloc> == Id<DefaultAllocator.default> {
-                            builtin.control.runtime_abort()
+                            std.process.abort()
                         } else {
                             return error DeserializeErr.AllocFailed;
                         }
@@ -1015,7 +787,7 @@ where
                 vec! => vec,
                 error _ => {
                     inline if Id<alloc> == Id<DefaultAllocator.default> {
-                        builtin.control.runtime_abort()
+                        std.process.abort()
                     } else {
                         return error DeserializeErr.AllocFailed;
                     }
@@ -1045,7 +817,7 @@ where
         v! => v,
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
-                builtin.control.runtime_abort()
+                std.process.abort()
             } else {
                 return error DeserializeErr.AllocFailed;
             }
@@ -1083,7 +855,7 @@ where
                 _! => {},
                 error _ => {
                     inline if Id<alloc> == Id<DefaultAllocator.default> {
-                        builtin.control.runtime_abort()
+                        std.process.abort()
                     } else {
                         return error DeserializeErr.AllocFailed;
                     }
@@ -1586,7 +1358,7 @@ where
                     vec! => vec,
                     error _ => {
                         inline if Id<alloc> == Id<DefaultAllocator.default> {
-                            builtin.control.runtime_abort()
+                            std.process.abort()
                         } else {
                             return 0usize;
                         }
@@ -1642,7 +1414,7 @@ where
                 vec! => vec,
                 error _ => {
                     inline if Id<alloc> == Id<DefaultAllocator.default> {
-                        builtin.control.runtime_abort()
+                        std.process.abort()
                     } else {
                         return 0usize;
                     }
@@ -1664,7 +1436,7 @@ where
             vec! => vec,
             error _ => {
                 inline if Id<alloc> == Id<DefaultAllocator.default> {
-                    builtin.control.runtime_abort()
+                    std.process.abort()
                 } else {
                     return 0usize;
                 }
@@ -1706,7 +1478,7 @@ where
         v! => v,
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
-                builtin.control.runtime_abort()
+                std.process.abort()
             } else {
                 return error DeserializeErr.AllocFailed;
             }
@@ -1725,7 +1497,7 @@ where
         _! => {},
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
-                builtin.control.runtime_abort()
+                std.process.abort()
             } else {
                 return error DeserializeErr.AllocFailed;
             }
@@ -1744,7 +1516,7 @@ where
         _! => {},
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
-                builtin.control.runtime_abort()
+                std.process.abort()
             } else {
                 return error DeserializeErr.AllocFailed;
             }
@@ -1763,7 +1535,7 @@ where
         b! => b,
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
-                builtin.control.runtime_abort()
+                std.process.abort()
             } else {
                 return error DeserializeErr.AllocFailed;
             }
@@ -2078,8 +1850,8 @@ where
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         to_json_into_alloc<T, .A = A, .allocator = allocator>(value, buf)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }
     } else {
         to_json_into_alloc<T, .A = A, .allocator = allocator>(value, buf)
@@ -2119,8 +1891,8 @@ where
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         to_json_vec_alloc<T, .A = A, .allocator = allocator>(value, initial_capacity)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }
     } else {
         to_json_vec_alloc<T, .A = A, .allocator = allocator>(value, initial_capacity)
@@ -2140,8 +1912,8 @@ where
 {
     let buf = inline if Id<allocator> == Id<DefaultAllocator.default> {
         to_json_vec_alloc<T, .A = A, .allocator = allocator>(value, initial_capacity)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }!
     } else {
         to_json_vec_alloc<T, .A = A, .allocator = allocator>(value, initial_capacity)!

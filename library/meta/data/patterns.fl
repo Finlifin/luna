@@ -20,17 +20,17 @@ comptime impl ComptimeListPatternView for List<T> where T {
     assoc Rest: Type = Self;
 
     comptime fn list_pattern_view_get_len(self) -> usize {
-        to_usize(self.length())
+        self.len().as(usize)
     }
 
     comptime fn list_pattern_view_get_element(self, index: usize) -> T {
         -- A local index lets the VM copy only the selected element.
-        let position = from_usize(index);
+        let position = index.as(Integer);
         self[position]
     }
 
     comptime fn list_pattern_view_rest(self, start: usize) -> List<T> {
-        self.slice(from_usize(start), self.length()) match {
+        self.slice(start.as(Integer), self.len()) match {
             rest? => rest,
             null => [],
         }
@@ -44,8 +44,8 @@ comptime impl ConcatPatternView for List<T> where T :- ComptimeEq {
     assoc RestComptime: Type = Self;
 
     comptime fn concat_pattern_view_strip_prefix_comptime(self, part: List<T>) -> ?List<T> {
-        let plen = part.length();
-        let slen = self.length();
+        let plen = part.len();
+        let slen = self.len();
         if plen > slen {
             return null;
         }
@@ -60,8 +60,8 @@ comptime impl ConcatPatternView for List<T> where T :- ComptimeEq {
     }
 
     comptime fn concat_pattern_view_strip_suffix_comptime(self, part: List<T>) -> ?List<T> {
-        let plen = part.length();
-        let slen = self.length();
+        let plen = part.len();
+        let slen = self.len();
         if plen > slen {
             return null;
         }

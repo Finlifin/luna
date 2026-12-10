@@ -28,7 +28,7 @@ fn must_parse(src: str) -> ExprTree {
         t! => t,
         error _ => {
             assumes false;
-            builtin.control.runtime_abort()
+            std.process.abort()
         },
     }
 }
@@ -179,7 +179,7 @@ test pratt_custom_operator_table_postfix_and_associativity {
     var env = Env.new();
     let t1 = parse_expr_with_table("3 + 4!", table.ref) match {
         t! => t,
-        error _ => { assumes false; builtin.control.runtime_abort() },
+        error _ => { assumes false; std.process.abort() },
     }
     let v1 = t1.ref.eval(env.ref) match {
         v! => v,
@@ -190,7 +190,7 @@ test pratt_custom_operator_table_postfix_and_associativity {
 
     let t2 = parse_expr_with_table("2 ** 3!", table.ref) match {
         t! => t,
-        error _ => { assumes false; builtin.control.runtime_abort() },
+        error _ => { assumes false; std.process.abort() },
     }
     let v2 = t2.ref.eval(env.ref) match {
         v! => v,
@@ -204,7 +204,7 @@ test pratt_custom_operator_table_postfix_and_associativity {
     custom.ref.register_infix(OP_SUB, 5, Assoc.right);
     let t3 = parse_expr_with_table("10 - 3 - 2", custom.ref) match {
         t! => t,
-        error _ => { assumes false; builtin.control.runtime_abort() },
+        error _ => { assumes false; std.process.abort() },
     }
     let v3 = t3.ref.eval(env.ref) match {
         v! => v,
@@ -254,7 +254,7 @@ test pratt_custom_arena_allocator {
     var arena = ArenaAllocator.new();
     var tree = parse_expr<.A = ArenaAllocator, .allocator = arena.ref>("(x + 2) * 3 + 2 ** 4") match {
         t! => t,
-        error _ => { assumes false; builtin.control.runtime_abort() },
+        error _ => { assumes false; std.process.abort() },
     }
     let folded = tree.ref.fold_constants() match {
         n! => n,

@@ -82,8 +82,8 @@ where
     pub fn parse(input: str) -> !DecideAllocErr(alloc) !SemVerErr Self {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             Self.parse_impl(input)! {
-                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+                AllocErr.OutOfMemory => std.process.abort(),
+                AllocErr.InvalidLayout => std.process.abort(),
             }
         } else {
             Self.parse_impl(input)

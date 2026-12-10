@@ -161,7 +161,7 @@ where
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         result match {
             value! => value,
-            error _ => builtin.control.runtime_abort(),
+            error _ => std.process.abort(),
         }
     } else {
         result

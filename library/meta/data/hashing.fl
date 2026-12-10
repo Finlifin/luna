@@ -167,7 +167,7 @@ pub pure comptime trait ComptimeHash {
         requires H :- ComptimeHasher,
     {
         var acc = state;
-        let count = data.length();
+        let count = data.len();
         var index: Integer = 0;
         while index < count {
             acc = data[index].as(ComptimeHash).hash(acc);
@@ -224,7 +224,7 @@ comptime impl ComptimeHasher for DefaultComptimeHasher {
     }
 
     comptime fn write(self, bytes: List<u8>) -> void {
-        let count = bytes.length();
+        let count = bytes.len();
         var index: Integer = 0;
         while index < count {
             self.write_u8(bytes[index]);

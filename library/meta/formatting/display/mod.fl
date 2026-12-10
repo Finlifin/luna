@@ -182,9 +182,9 @@ comptime impl ComptimeDisplay for isize {
     comptime fn fmt(self, .format: str = "") -> str {
         let opts: FormatOptions = parse_int_options(format);
         let twos = comptime_isize_representation(self);
-        let value = bindings.from_isize(self);
+        let value = self.as(Integer);
         if value < 0 {
-            let inv = comptime_isize_representation(bindings.to_isize(-(value + 1)));
+            let inv = comptime_isize_representation((-(value + 1)).as(isize));
             assumes inv < 340282366920938463463374607431768211455;
             format_signed_comptime(true, inv + 1, twos, opts)
         } else {

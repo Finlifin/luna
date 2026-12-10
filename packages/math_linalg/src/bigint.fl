@@ -369,7 +369,7 @@ where
 }
 
 fn unwrap_bigint_alloc(res: !AllocErr BigInt) -> BigInt {
-    res! { _ => builtin.control.runtime_abort() }
+    res! { _ => std.process.abort() }
 }
 
 impl Semigroup for BigInt {
@@ -399,8 +399,8 @@ impl CommutativeRing for BigInt {}
 impl EuclideanDomain for BigInt {
     fn try_div_rem(*self, rhs: *Self) -> !NumericErr Tuple<Self, Self> {
         self.div_rem(rhs)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }
     }
 }

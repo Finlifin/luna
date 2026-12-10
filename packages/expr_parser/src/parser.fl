@@ -457,8 +457,8 @@ where
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         parse_recovering_with_table_raw<A, allocator, B, b>(source, table)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }
     } else {
         parse_recovering_with_table_raw<A, allocator, B, b>(source, table)
@@ -475,12 +475,12 @@ where
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         let table = PrattTable<.A = A, .allocator = allocator>.default_expr_table_raw()! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         };
         parse_recovering_with_table_raw<A, allocator, A, allocator>(source, table.ref)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }
     } else {
         let table = PrattTable<.A = A, .allocator = allocator>.default_expr_table_raw()!;
@@ -530,8 +530,8 @@ where
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         parse_expr_with_table_raw<A, allocator, B, b>(source, table)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }
     } else {
         parse_expr_with_table_raw<A, allocator, B, b>(source, table)
@@ -549,8 +549,8 @@ where
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         let table = deliver_alloc<allocator>(PrattTable<.A = A, .allocator = allocator>.default_expr_table_raw());
         parse_expr_with_table_raw<A, allocator, A, allocator>(source, table.ref)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }
     } else {
         let table = PrattTable<.A = A, .allocator = allocator>.default_expr_table_raw()!;
