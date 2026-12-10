@@ -2998,6 +2998,87 @@ pub fn main() -> i32 { 0i32 }
     });
 }
 
+#[test]
+fn pillar5_conditional_outcomes_path_sensitive() {
+    let positive_source = r#"
+pub fn cond_write(flag: bool, p: *i32) -> i32
+where
+    outcomes
+        case flag => modify(p),
+        case else => read(p),
+{
+    if flag {
+        p.* = 10i32;
+        p.*
+    } else {
+        p.*
+    }
+}
+
+pub fn guard_write(flag: bool, p: *i32) -> i32
+where
+    outcomes
+        case flag => modify(p),
+        case else => read(p),
+{
+    if not flag {
+        return p.*;
+    }
+    p.* = 20i32;
+    p.*
+}
+
+pub fn main() -> i32 {
+    var x = 5i32;
+    let a = cond_write(false, x.ref);
+    let b = cond_write(true, x.ref);
+    let c = guard_write(true, x.ref);
+    if a == 5i32 and b == 10i32 and c == 20i32 { 0i32 } else { 1i32 }
+}
+"#;
+    build_and_run_ok("pillar5_cond_outcomes_pos", positive_source);
+
+    with_reject_batch("pillar5_cond_outcomes_rej", || {
+        assert_rejects_semantic(
+            "p5_cond_wrong_branch",
+            r#"
+pub fn bad_cond(flag: bool, p: *i32) -> i32
+where
+    outcomes
+        case flag => modify(p),
+        case else => read(p),
+{
+    if flag {
+        p.*
+    } else {
+        p.* = 1i32;
+        p.*
+    }
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7301", "outcomes"],
+        );
+
+        assert_rejects_semantic(
+            "p5_cond_unguarded_write",
+            r#"
+pub fn bad_unguarded(flag: bool, p: *i32) -> i32
+where
+    outcomes
+        case flag => modify(p),
+        case else => read(p),
+{
+    p.* = 1i32;
+    p.*
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E7301", "outcomes"],
+        );
+    });
+}
+
 #[allow(dead_code)]
 fn _keep_assert_check_ok_used() {
     let _ = assert_check_ok as fn(&str, &str);

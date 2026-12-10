@@ -164,6 +164,9 @@ struct TwoGraphState {
     /// Fixed root region nodes (`MemoryRootKind`).
     root_region_nodes: [ResourceNodeId; 6],
     constant_node: ResourceNodeId,
+    /// Path-sensitive boolean facts established by dominating `if` conditions (and surviving
+    /// early-return guards), invalidated on reassignment of the tracked local.
+    path_facts: SmallVec<[(LocalIdx, bool); 4]>,
     diverged: bool,
 }
 
@@ -297,6 +300,7 @@ impl TwoGraphState {
             stmt_temps: Vec::new(),
             root_region_nodes,
             constant_node,
+            path_facts: SmallVec::new(),
             diverged: false,
         }
     }
@@ -462,6 +466,19 @@ impl TwoGraphState {
         }
         self.initialized_statics
             .retain(|d| other.initialized_statics.contains(d));
+        self.path_facts.retain(|f| other.path_facts.contains(f));
+    }
+
+    fn set_path_fact(&mut self, local: LocalIdx, value: bool) {
+        if let Some(slot) = self.path_facts.iter_mut().find(|(l, _)| *l == local) {
+            slot.1 = value;
+        } else {
+            self.path_facts.push((local, value));
+        }
+    }
+
+    fn clear_path_fact(&mut self, local: LocalIdx) {
+        self.path_facts.retain(|(l, _)| *l != local);
     }
 }
 
@@ -481,6 +498,9 @@ struct MemoryVerifier<'a, 'fcu> {
     param_captured: Vec<bool>,
     /// Set of `(exit_expr, local)` pairs where Sub-Verifier 1 scheduled a drop cleanup.
     scheduled_drops: FxHashSet<(ExprId, LocalIdx)>,
+    /// Footprints paired with the active boolean `path_facts` at the point they occurred,
+    /// used to verify conditional `outcomes case <cond> => ...` contracts path-sensitively.
+    guarded_footprints: Vec<(FootprintEntry, SmallVec<[(LocalIdx, bool); 4]>)>,
     /// Nesting depth of `unsafe { ... }` blocks.
     unsafe_depth: u32,
 }
@@ -657,6 +677,37 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    fn extract_bool_fact(&self, expr: ExprId) -> Option<(LocalIdx, bool)> {
+        if expr.is_none() || expr.index() >= self.body.node_count() {
+            return None;
+        }
+        match self.body.expr_view(expr) {
+            ExprView::Local(l) => Some((l, true)),
+            ExprView::Not(inner) => self.extract_bool_fact(inner).map(|(l, v)| (l, !v)),
+            ExprView::ScalarEq(lhs, rhs) => match (self.body.expr_view(lhs), self.body.expr_view(rhs)) {
+                (ExprView::Local(l), ExprView::LitBool(b))
+                | (ExprView::LitBool(b), ExprView::Local(l)) => Some((l, b)),
+                _ => None,
+            },
+            ExprView::Block { statements, result } if statements.is_empty() && result.is_some() => {
+                self.extract_bool_fact(result)
+            }
+            _ => None,
+        }
+    }
+
+    fn record_footprint_guarded(&mut self, entry: FootprintEntry, facts: &[(LocalIdx, bool)]) {
+        self.record_footprint(entry);
+        let key = SmallVec::from_slice(facts);
+        if !self
+            .guarded_footprints
+            .iter()
+            .any(|(e, f)| *e == entry && *f == key)
+        {
+            self.guarded_footprints.push((entry, key));
+        }
+    }
+
     fn record_footprint(&mut self, entry: FootprintEntry) {
         if !self.output.footprint.contains(&entry) {
             self.output.footprint.push(entry);
@@ -766,36 +817,48 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         };
         match node.origin {
             ResourceOrigin::Param(idx) => {
-                self.record_footprint(FootprintEntry {
-                    kind,
-                    root_kind: FootprintRootKind::Param,
-                    slot: idx,
-                    field_or_target,
-                });
+                self.record_footprint_guarded(
+                    FootprintEntry {
+                        kind,
+                        root_kind: FootprintRootKind::Param,
+                        slot: idx,
+                        field_or_target,
+                    },
+                    &state.path_facts,
+                );
             }
             ResourceOrigin::EnvParam(idx) => {
-                self.record_footprint(FootprintEntry {
-                    kind,
-                    root_kind: FootprintRootKind::EnvParam,
-                    slot: idx,
-                    field_or_target,
-                });
+                self.record_footprint_guarded(
+                    FootprintEntry {
+                        kind,
+                        root_kind: FootprintRootKind::EnvParam,
+                        slot: idx,
+                        field_or_target,
+                    },
+                    &state.path_facts,
+                );
             }
             ResourceOrigin::GlobalStatic(decl) => {
-                self.record_footprint(FootprintEntry {
-                    kind,
-                    root_kind: FootprintRootKind::GlobalStatic,
-                    slot: decl.0,
-                    field_or_target,
-                });
+                self.record_footprint_guarded(
+                    FootprintEntry {
+                        kind,
+                        root_kind: FootprintRootKind::GlobalStatic,
+                        slot: decl.0,
+                        field_or_target,
+                    },
+                    &state.path_facts,
+                );
             }
             ResourceOrigin::RootRegion(root) => {
-                self.record_footprint(FootprintEntry {
-                    kind,
-                    root_kind: FootprintRootKind::RootRegion,
-                    slot: root as u32,
-                    field_or_target,
-                });
+                self.record_footprint_guarded(
+                    FootprintEntry {
+                        kind,
+                        root_kind: FootprintRootKind::RootRegion,
+                        slot: root as u32,
+                        field_or_target,
+                    },
+                    &state.path_facts,
+                );
             }
             ResourceOrigin::Local(_)
             | ResourceOrigin::Temporary(_)
@@ -1124,6 +1187,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             ExprView::AssignLocal { root, value } => {
                 let val_deps = self.eval_expr(state, value);
                 if !state.diverged {
+                    state.clear_path_fact(root);
                     // Whole-enum overwrite invalidates all prior `LayoutStable` payload views!
                     if let Some(&nid) = state.local_nodes.get(root.index()) {
                         if state.nodes[nid.0 as usize].is_enum {
@@ -1158,6 +1222,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 let mut then_state = state.clone();
                 let mut else_state = state.clone();
+                if let Some((cond_local, cond_val)) = self.extract_bool_fact(condition) {
+                    then_state.set_path_fact(cond_local, cond_val);
+                    else_state.set_path_fact(cond_local, !cond_val);
+                }
                 let then_deps = self.eval_expr(&mut then_state, then_branch);
                 let else_deps = if else_branch.is_some() {
                     self.eval_expr(&mut else_state, else_branch)
@@ -1716,12 +1784,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 );
 
                 if self.provider.is_system_intrinsic(family, variant, binding) {
-                    self.record_footprint(FootprintEntry {
-                        kind: FootprintKind::System,
-                        root_kind: FootprintRootKind::RootRegion,
-                        slot: MemoryRootKind::External as u32,
-                        field_or_target: FootprintEntry::WHOLE_SLOT,
-                    });
+                    self.record_footprint_guarded(
+                        FootprintEntry {
+                            kind: FootprintKind::System,
+                            root_kind: FootprintRootKind::RootRegion,
+                            slot: MemoryRootKind::External as u32,
+                            field_or_target: FootprintEntry::WHOLE_SLOT,
+                        },
+                        &state.path_facts,
+                    );
                 }
                 if is_system_by_name {
                     mark_inputs_captured(&mut self.param_captured);
@@ -1730,12 +1801,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 if self.provider.is_alloc_intrinsic(family, variant, binding) {
                     let heap_id = state.alloc_heap_node(expr);
-                    self.record_footprint(FootprintEntry {
-                        kind: FootprintKind::Alloc,
-                        root_kind: FootprintRootKind::RootRegion,
-                        slot: MemoryRootKind::Heap as u32,
-                        field_or_target: FootprintEntry::WHOLE_SLOT,
-                    });
+                    self.record_footprint_guarded(
+                        FootprintEntry {
+                            kind: FootprintKind::Alloc,
+                            root_kind: FootprintRootKind::RootRegion,
+                            slot: MemoryRootKind::Heap as u32,
+                            field_or_target: FootprintEntry::WHOLE_SLOT,
+                        },
+                        &state.path_facts,
+                    );
                     let mut out = DepSet::new();
                     insert_dep(
                         &mut out,
@@ -1993,12 +2067,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         match kind {
             AtomicMemoryEffectKind::Empty => {}
             AtomicMemoryEffectKind::System => {
-                self.record_footprint(FootprintEntry {
-                    kind: FootprintKind::System,
-                    root_kind: FootprintRootKind::RootRegion,
-                    slot: MemoryRootKind::External as u32,
-                    field_or_target: FootprintEntry::WHOLE_SLOT,
-                });
+                self.record_footprint_guarded(
+                    FootprintEntry {
+                        kind: FootprintKind::System,
+                        root_kind: FootprintRootKind::RootRegion,
+                        slot: MemoryRootKind::External as u32,
+                        field_or_target: FootprintEntry::WHOLE_SLOT,
+                    },
+                    &state.path_facts,
+                );
             }
             AtomicMemoryEffectKind::Read => {
                 for &dep in view_deps {
@@ -2044,12 +2121,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         Some(ResourceOrigin::Param(d_idx)) => d_idx,
                                         _ => FootprintEntry::WHOLE_SLOT,
                                     };
-                                self.record_footprint(FootprintEntry {
-                                    kind: FootprintKind::Connect,
-                                    root_kind: FootprintRootKind::Param,
-                                    slot: s_idx,
-                                    field_or_target: dst_slot,
-                                });
+                                self.record_footprint_guarded(
+                                    FootprintEntry {
+                                        kind: FootprintKind::Connect,
+                                        root_kind: FootprintRootKind::Param,
+                                        slot: s_idx,
+                                        field_or_target: dst_slot,
+                                    },
+                                    &state.path_facts,
+                                );
                             }
                         }
                     }
@@ -2274,7 +2354,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 | FootprintRootKind::GlobalStatic
                 | FootprintRootKind::EnvParam
                 | FootprintRootKind::ReturnSlot => {
-                    self.record_footprint(*fp);
+                    self.record_footprint_guarded(*fp, &state.path_facts);
                 }
             }
         }
@@ -3117,27 +3197,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
         // 2. Explicit `outcomes` upper-bound check (enforced on ALL boundaries when present!).
         if let Some(outcomes) = self.body.contracts.outcomes {
-            let mut allowed = Vec::new();
-            match outcomes {
-                CompactOutcomesRef::Unconditional { effect, .. } => {
-                    self.collect_allowed_outcomes(state, effect, &mut allowed);
-                }
-                CompactOutcomesRef::Conditional { cases, .. } => {
-                    for c in cases {
-                        self.collect_allowed_outcomes(state, c.effect, &mut allowed);
-                    }
-                }
-            }
-            let actuals = self.output.footprint.clone();
-            for actual in actuals {
-                // `read(.constant)` is implicitly allowed without surface annotation (`memory-effects.md`).
-                if actual.kind == FootprintKind::Read
-                    && actual.root_kind == FootprintRootKind::RootRegion
-                    && actual.slot == MemoryRootKind::Constant as u32
-                {
-                    continue;
-                }
-                let subsumed = allowed.iter().any(|a| {
+            let footprint_subsumed = |actual: FootprintEntry, allowed: &[FootprintEntry]| -> bool {
+                allowed.iter().any(|a| {
                     a.kind == actual.kind
                         && ((a.root_kind == actual.root_kind
                             && a.slot == actual.slot
@@ -3145,27 +3206,132 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 || a.field_or_target == actual.field_or_target))
                             || (a.root_kind == FootprintRootKind::RootRegion
                                 && a.slot == MemoryRootKind::External as u32))
-                });
-                if !subsumed {
-                    let code = if self.boundary == ContractBoundary::TraitMethod {
-                        diag_code::TRAIT_CONTRACT_VIOLATION
+                })
+            };
+            let code = if self.boundary == ContractBoundary::TraitMethod {
+                diag_code::TRAIT_CONTRACT_VIOLATION
+            } else {
+                diag_code::OUTCOME_FOOTPRINT_EXCEEDED
+            };
+            let mut export_allowed = Vec::new();
+            match outcomes {
+                CompactOutcomesRef::Unconditional { effect, .. } => {
+                    self.collect_allowed_outcomes(state, effect, &mut export_allowed);
+                    let actuals = self.output.footprint.clone();
+                    for actual in actuals {
+                        // `read(.constant)` is implicitly allowed without surface annotation (`memory-effects.md`).
+                        if actual.kind == FootprintKind::Read
+                            && actual.root_kind == FootprintRootKind::RootRegion
+                            && actual.slot == MemoryRootKind::Constant as u32
+                        {
+                            continue;
+                        }
+                        if !footprint_subsumed(actual, &export_allowed) {
+                            self.emit_error(
+                                self.body.root,
+                                code,
+                                format!(
+                                    "function body performs {} which exceeds declared `outcomes` bound",
+                                    actual
+                                ),
+                            );
+                        }
+                    }
+                }
+                CompactOutcomesRef::Conditional { cases, .. } => {
+                    let mut case_entries: SmallVec<
+                        [(Option<(LocalIdx, bool)>, bool, Vec<FootprintEntry>); 4],
+                    > = SmallVec::new();
+                    let mut has_tracked_bool_cond = false;
+                    for c in cases {
+                        let is_else = c.condition.is_none();
+                        let cond_fact = if is_else {
+                            None
+                        } else {
+                            self.extract_bool_fact(c.condition)
+                        };
+                        if cond_fact.is_some() {
+                            has_tracked_bool_cond = true;
+                        }
+                        let mut case_allowed = Vec::new();
+                        self.collect_allowed_outcomes(state, c.effect, &mut case_allowed);
+                        export_allowed.extend(case_allowed.iter().copied());
+                        case_entries.push((cond_fact, is_else, case_allowed));
+                    }
+
+                    if has_tracked_bool_cond {
+                        let guarded = self.guarded_footprints.clone();
+                        let mut reported: SmallVec<[FootprintEntry; 4]> = SmallVec::new();
+                        for (actual, facts) in guarded {
+                            if actual.kind == FootprintKind::Read
+                                && actual.root_kind == FootprintRootKind::RootRegion
+                                && actual.slot == MemoryRootKind::Constant as u32
+                            {
+                                continue;
+                            }
+                            let mut applicable: SmallVec<[&[FootprintEntry]; 4]> = SmallVec::new();
+                            for (cond_fact, is_else, case_allowed) in &case_entries {
+                                if *is_else {
+                                    applicable.push(case_allowed.as_slice());
+                                    break;
+                                }
+                                if let Some((clocal, cval)) = cond_fact {
+                                    if let Some(&(_, actual_val)) =
+                                        facts.iter().find(|(l, _)| l == clocal)
+                                    {
+                                        if actual_val == *cval {
+                                            applicable.push(case_allowed.as_slice());
+                                            break;
+                                        } else {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                applicable.push(case_allowed.as_slice());
+                            }
+                            let subsumed = !applicable.is_empty()
+                                && applicable
+                                    .iter()
+                                    .all(|allowed| footprint_subsumed(actual, allowed));
+                            if !subsumed && !reported.contains(&actual) {
+                                reported.push(actual);
+                                self.emit_error(
+                                    self.body.root,
+                                    code,
+                                    format!(
+                                        "function body performs {} which exceeds declared `outcomes` bound",
+                                        actual
+                                    ),
+                                );
+                            }
+                        }
                     } else {
-                        diag_code::OUTCOME_FOOTPRINT_EXCEEDED
-                    };
-                    self.emit_error(
-                        self.body.root,
-                        code,
-                        format!(
-                            "function body performs {} which exceeds declared `outcomes` bound",
-                            actual
-                        ),
-                    );
+                        let actuals = self.output.footprint.clone();
+                        for actual in actuals {
+                            if actual.kind == FootprintKind::Read
+                                && actual.root_kind == FootprintRootKind::RootRegion
+                                && actual.slot == MemoryRootKind::Constant as u32
+                            {
+                                continue;
+                            }
+                            if !footprint_subsumed(actual, &export_allowed) {
+                                self.emit_error(
+                                    self.body.root,
+                                    code,
+                                    format!(
+                                        "function body performs {} which exceeds declared `outcomes` bound",
+                                        actual
+                                    ),
+                                );
+                            }
+                        }
+                    }
                 }
             }
             // For public/interface boundaries, publish declared `Kill` and `System` outcomes into
             // the exported summary footprint so downstream callers observe reallocation kills!
             if self.boundary != ContractBoundary::Private {
-                for a in allowed {
+                for a in export_allowed {
                     if matches!(a.kind, FootprintKind::Kill | FootprintKind::System) {
                         self.record_footprint(a);
                     }
@@ -3332,6 +3498,7 @@ pub fn verify_memory_effects(
         param_written: vec![false; param_count],
         param_captured: vec![false; param_count],
         scheduled_drops,
+        guarded_footprints: Vec::new(),
         unsafe_depth: 0,
     };
 
@@ -3350,7 +3517,7 @@ pub fn verify_memory_effects(
     verifier.output.may_abort_oom |= affine.drop_may_abort_oom;
     verifier.output.has_callee_text_provenance |= affine.drop_has_text_provenance;
     for &fp in &affine.drop_footprints {
-        verifier.record_footprint(fp);
+        verifier.record_footprint_guarded(fp, &[]);
     }
 
     // 2b. Propagate inherited trait/interface `system()` outcome guarantees from `DeclSig`
