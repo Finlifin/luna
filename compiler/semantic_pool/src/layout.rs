@@ -319,6 +319,67 @@ pub fn sum_tag_bits(branch_count: usize) -> Result<u32, LayoutError> {
     }
 }
 
+/// Discriminant representation for an `ErrorResult` row.
+///
+/// - **Closed error rows** (all error types statically known): compact local integer tag
+///   (`u8` for `<= 255` errors, `u16` for `<= 65_535`, `u32` otherwise) for zero-bloat enum ABI.
+/// - **Open / erased error rows** (`dyn` / `AnyError` / dynamic boundary): globally unique
+///   128-bit `TypeId` tag stored as **8-byte aligned `2×u64`** (`size = 16, align = 8`), never
+///   16-byte aligned `u128`, avoiding 24B -> 32B padding bloat with 8B-aligned payloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ErrorTagRepr {
+    /// Compact local integer tag (`8`, `16`, or `32` bits; `0` = Ok, `1..=N` = error index).
+    LocalCompact { bits: u32 },
+    /// 128-bit global `TypeId` tag with 8-byte alignment (`[2 x u64]`; `(0, 0)` = Ok).
+    OpenTypeId128Align8,
+}
+
+/// Physical layout of the 128-bit open/erased error `TypeId` tag: `2×u64` (`size = 16, align = 8`).
+pub const OPEN_ERROR_TYPE_ID_TAG_LAYOUT: TypeLayout = TypeLayout { size: 16, align: 8 };
+
+/// Returns `true` when an error-row member represents an open or type-erased boundary
+/// (e.g. `dyn Error` / `AnyError` / wildcard domain marker) requiring a 128-bit global `TypeId` tag.
+#[inline]
+pub fn is_open_or_erased_error_member(pool: &crate::SemanticPool, err: TermId) -> bool {
+    matches!(
+        pool.view(err),
+        TermData::TraitObject { .. } | TermData::DomainMarker(_)
+    )
+}
+
+/// Classify the tag representation for a non-empty `ErrorResult` error row.
+pub fn error_row_tag_repr(
+    pool: &crate::SemanticPool,
+    errors: &[TermId],
+) -> Result<ErrorTagRepr, LayoutError> {
+    if errors
+        .iter()
+        .any(|&e| is_open_or_erased_error_member(pool, e))
+    {
+        return Ok(ErrorTagRepr::OpenTypeId128Align8);
+    }
+    let branch_count = errors.len().checked_add(1).ok_or(LayoutError::Overflow)?;
+    let bits = sum_tag_bits(branch_count)?;
+    Ok(ErrorTagRepr::LocalCompact { bits })
+}
+
+/// Compute the layout and niche of an `ErrorResult` given its tag representation and branch layouts.
+pub fn error_result_layout_with_tag(
+    tag_repr: ErrorTagRepr,
+    branch_count: usize,
+    branches: &[TypeLayout],
+) -> Result<LayoutWithNiche, LayoutError> {
+    let (tag, niche) = match tag_repr {
+        ErrorTagRepr::LocalCompact { bits } => {
+            (integer_layout(bits)?, tag_niche(branch_count, bits))
+        }
+        ErrorTagRepr::OpenTypeId128Align8 => (OPEN_ERROR_TYPE_ID_TAG_LAYOUT, None),
+    };
+    let payload = union_layout(branches)?;
+    let layout = struct_layout(&[tag, payload])?;
+    Ok(LayoutWithNiche { layout, niche })
+}
+
 pub fn unit_enum_tag_bits(variant_count: usize) -> Result<u32, LayoutError> {
     if variant_count <= 1 {
         Ok(0)
@@ -830,8 +891,7 @@ fn layout_with_niche_at(
         }
         TermData::ErrorResult { errors, result } => {
             let branch_count = errors.len() + 1;
-            let tag_bits = sum_tag_bits(branch_count)?;
-            let tag = integer_layout(tag_bits)?;
+            let tag_repr = error_row_tag_repr(world.pool(), &errors)?;
             let mut branches = SmallVec::<[TypeLayout; 8]>::with_capacity(branch_count);
             if result != TermId::NEVER {
                 branches
@@ -840,12 +900,7 @@ fn layout_with_niche_at(
             for &err in &errors {
                 branches.push(layout_with_niche_at(world, err, depth + 1, visiting, fuel)?.layout);
             }
-            let payload = union_layout(&branches)?;
-            let layout = struct_layout(&[tag, payload])?;
-            Ok(LayoutWithNiche {
-                layout,
-                niche: tag_niche(branch_count, tag_bits),
-            })
+            error_result_layout_with_tag(tag_repr, branch_count, &branches)
         }
         TermData::Tuple(items) => {
             fields_layout_with_niche(world, &items, None, depth + 1, visiting, fuel)
@@ -1438,5 +1493,123 @@ fn needs_drop_at(
             res
         }
         _ => Err(LayoutError::Unresolved(ty)),
+    }
+}
+
+#[cfg(test)]
+mod error_row_layout_tests {
+    use super::*;
+    use crate::handles::{DeclId, ThreadId};
+    use crate::pool::SemanticPool;
+    use crate::term::TermKey;
+
+    #[test]
+    fn closed_error_row_uses_compact_local_tag() {
+        let pool = SemanticPool::new();
+        let tid = ThreadId(0);
+        let err_a = pool.intern_term(
+            tid,
+            &TermKey::Nominal {
+                decl: DeclId(100),
+                args: &[],
+            },
+        );
+        let err_b = pool.intern_term(
+            tid,
+            &TermKey::Nominal {
+                decl: DeclId(101),
+                args: &[],
+            },
+        );
+
+        assert_eq!(
+            error_row_tag_repr(&pool, &[err_a]).unwrap(),
+            ErrorTagRepr::LocalCompact { bits: 8 }
+        );
+        assert_eq!(
+            error_row_tag_repr(&pool, &[err_a, err_b]).unwrap(),
+            ErrorTagRepr::LocalCompact { bits: 8 }
+        );
+
+        // 256 errors + 1 Ok = 257 branches -> 16-bit local tag.
+        let many: Vec<TermId> = (0..256)
+            .map(|i| {
+                pool.intern_term(
+                    tid,
+                    &TermKey::Nominal {
+                        decl: DeclId(1000 + i),
+                        args: &[],
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(
+            error_row_tag_repr(&pool, &many).unwrap(),
+            ErrorTagRepr::LocalCompact { bits: 16 }
+        );
+
+        // Closed `!ErrA u8` (1B payload): `{ i8, [1 x i8] }` = 2B, align 1.
+        let l_u8 = error_result_layout_with_tag(
+            ErrorTagRepr::LocalCompact { bits: 8 },
+            2,
+            &[
+                TypeLayout { size: 1, align: 1 },
+                TypeLayout { size: 1, align: 1 },
+            ],
+        )
+        .unwrap();
+        assert_eq!(l_u8.layout, TypeLayout { size: 2, align: 1 });
+
+        // Closed `!ErrA u32` (4B payload): `{ i8, [1 x i32] }` = 8B, align 4.
+        let l_u32 = error_result_layout_with_tag(
+            ErrorTagRepr::LocalCompact { bits: 8 },
+            2,
+            &[
+                TypeLayout { size: 4, align: 4 },
+                TypeLayout { size: 1, align: 1 },
+            ],
+        )
+        .unwrap();
+        assert_eq!(l_u32.layout, TypeLayout { size: 8, align: 4 });
+
+        // Closed `!ErrA u64` (8B payload): `{ i8, [1 x i64] }` = 16B, align 8.
+        let l_u64 = error_result_layout_with_tag(
+            ErrorTagRepr::LocalCompact { bits: 8 },
+            2,
+            &[
+                TypeLayout { size: 8, align: 8 },
+                TypeLayout { size: 1, align: 1 },
+            ],
+        )
+        .unwrap();
+        assert_eq!(l_u64.layout, TypeLayout { size: 16, align: 8 });
+    }
+
+    #[test]
+    fn open_erased_error_row_uses_align8_128bit_type_id_tag_without_32b_padding() {
+        let pool = SemanticPool::new();
+        let tid = ThreadId(0);
+        let dyn_err = pool.intern_term(
+            tid,
+            &TermKey::TraitObject {
+                interface: DeclId(200),
+                args: &[],
+            },
+        );
+        assert_eq!(
+            error_row_tag_repr(&pool, &[dyn_err]).unwrap(),
+            ErrorTagRepr::OpenTypeId128Align8
+        );
+
+        // 2×u64 tag (16B, align 8) + u64 payload (8B, align 8) => 24B, align 8
+        // (avoids 24B -> 32B padding bloat caused by 16B-aligned u128!).
+        let l_open_u64 = error_result_layout_with_tag(
+            ErrorTagRepr::OpenTypeId128Align8,
+            2,
+            &[TypeLayout { size: 8, align: 8 }],
+        )
+        .unwrap();
+        assert_eq!(l_open_u64.layout, TypeLayout { size: 24, align: 8 });
+        assert!(l_open_u64.niche.is_none());
     }
 }

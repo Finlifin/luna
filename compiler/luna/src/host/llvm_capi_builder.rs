@@ -526,7 +526,11 @@ mod imp {
         create_builder_in_context: unsafe extern "C" fn(LLVMContextRef) -> LLVMBuilderRef,
         dispose_builder: unsafe extern "C" fn(LLVMBuilderRef),
         position_builder_at_end: unsafe extern "C" fn(LLVMBuilderRef, LLVMBasicBlockRef),
+        position_builder_before: unsafe extern "C" fn(LLVMBuilderRef, LLVMValueRef),
         get_insert_block: unsafe extern "C" fn(LLVMBuilderRef) -> LLVMBasicBlockRef,
+        get_basic_block_parent: unsafe extern "C" fn(LLVMBasicBlockRef) -> LLVMValueRef,
+        get_entry_basic_block: unsafe extern "C" fn(LLVMValueRef) -> LLVMBasicBlockRef,
+        get_first_instruction: unsafe extern "C" fn(LLVMBasicBlockRef) -> LLVMValueRef,
         get_basic_block_terminator: unsafe extern "C" fn(LLVMBasicBlockRef) -> LLVMValueRef,
 
         // Types
@@ -1147,7 +1151,11 @@ mod imp {
             create_builder_in_context: sym!(c"LLVMCreateBuilderInContext"),
             dispose_builder: sym!(c"LLVMDisposeBuilder"),
             position_builder_at_end: sym!(c"LLVMPositionBuilderAtEnd"),
+            position_builder_before: sym!(c"LLVMPositionBuilderBefore"),
             get_insert_block: sym!(c"LLVMGetInsertBlock"),
+            get_basic_block_parent: sym!(c"LLVMGetBasicBlockParent"),
+            get_entry_basic_block: sym!(c"LLVMGetEntryBasicBlock"),
+            get_first_instruction: sym!(c"LLVMGetFirstInstruction"),
             get_basic_block_terminator: sym!(c"LLVMGetBasicBlockTerminator"),
 
             void_type_in_context: sym!(c"LLVMVoidTypeInContext"),
@@ -1706,18 +1714,56 @@ mod imp {
     }
 
     struct ActiveModule {
-        // Drop order is load-bearing: `builder` -> `module` -> `target_machine` -> `context`!
+        // Drop order is load-bearing: `entry_builder`/`builder` -> `module` -> `target_machine` -> `context`!
         _module_name: String,
         builder: LLVMBuilderRef,
+        entry_builder: LLVMBuilderRef,
         module: LLVMModuleRef,
         target_machine: LLVMTargetMachineRef,
         context: LLVMContextRef,
         engine: &'static LlvmBuilderEngine,
     }
 
+    impl ActiveModule {
+        /// Always hoist fixed-size `alloca` instructions to the start of the active
+        /// function's entry basic block using `entry_builder` so loops never execute
+        /// dynamic stack allocations (`sub %rsp`) and LLVM `mem2reg`/`SROA` can promote
+        /// all temporary slots to SSA registers.
+        #[inline]
+        unsafe fn build_entry_alloca(
+            &self,
+            elem_ty: LLVMTypeRef,
+            c_name: *const c_char,
+        ) -> LLVMValueRef {
+            let sym = &self.engine.sym;
+            let cur_bb = unsafe { (sym.get_insert_block)(self.builder) };
+            if !cur_bb.is_null() {
+                let func = unsafe { (sym.get_basic_block_parent)(cur_bb) };
+                if !func.is_null() {
+                    let entry_bb = unsafe { (sym.get_entry_basic_block)(func) };
+                    if !entry_bb.is_null() {
+                        let first_inst = unsafe { (sym.get_first_instruction)(entry_bb) };
+                        if !first_inst.is_null() {
+                            unsafe {
+                                (sym.position_builder_before)(self.entry_builder, first_inst)
+                            };
+                        } else {
+                            unsafe { (sym.position_builder_at_end)(self.entry_builder, entry_bb) };
+                        }
+                        return unsafe { (sym.build_alloca)(self.entry_builder, elem_ty, c_name) };
+                    }
+                }
+            }
+            unsafe { (sym.build_alloca)(self.builder, elem_ty, c_name) }
+        }
+    }
+
     impl Drop for ActiveModule {
         fn drop(&mut self) {
             unsafe {
+                if !self.entry_builder.is_null() {
+                    (self.engine.sym.dispose_builder)(self.entry_builder);
+                }
                 if !self.builder.is_null() {
                     (self.engine.sym.dispose_builder)(self.builder);
                 }
@@ -2259,6 +2305,16 @@ mod imp {
                 self.record_error("LLVMCreateBuilderInContext returned null");
                 return;
             }
+            let entry_builder = unsafe { (sym.create_builder_in_context)(context) };
+            if entry_builder.is_null() {
+                unsafe {
+                    (sym.dispose_builder)(builder);
+                    (sym.dispose_module)(module);
+                    (sym.context_dispose)(context);
+                }
+                self.record_error("LLVMCreateBuilderInContext (entry_builder) returned null");
+                return;
+            }
 
             let codegen_opt = match self.options.opt_level {
                 FcuOptLevel::O0 => LLVM_CODEGEN_LEVEL_NONE,
@@ -2276,6 +2332,7 @@ mod imp {
                 Ok(tm) => tm,
                 Err(e) => {
                     unsafe {
+                        (sym.dispose_builder)(entry_builder);
                         (sym.dispose_builder)(builder);
                         (sym.dispose_module)(module);
                         (sym.context_dispose)(context);
@@ -2300,6 +2357,7 @@ mod imp {
             self.active = Some(ActiveModule {
                 _module_name: name.to_string(),
                 builder,
+                entry_builder,
                 module,
                 target_machine,
                 context,
@@ -3231,8 +3289,7 @@ mod imp {
             };
             let elem_ty = self.get_value_type(ty);
             let c_name = Self::to_cstring(name);
-            let slot =
-                unsafe { (self.engine.sym.build_alloca)(active.builder, elem_ty, c_name.as_ptr()) };
+            let slot = unsafe { active.build_entry_alloca(elem_ty, c_name.as_ptr()) };
             self.alloca_elem_types.insert(slot, elem_ty);
             self.push_val(slot)
         }
@@ -4250,7 +4307,29 @@ mod imp {
             let ctx = active.context;
             let module = active.module;
             let builder = active.builder;
+            let entry_builder = active.entry_builder;
             let sym = &self.engine.sym;
+            let entry_alloca = |elem_ty: LLVMTypeRef, cname: *const c_char| -> LLVMValueRef {
+                unsafe {
+                    let cur_bb = (sym.get_insert_block)(builder);
+                    if !cur_bb.is_null() {
+                        let func = (sym.get_basic_block_parent)(cur_bb);
+                        if !func.is_null() {
+                            let entry_bb = (sym.get_entry_basic_block)(func);
+                            if !entry_bb.is_null() {
+                                let first_inst = (sym.get_first_instruction)(entry_bb);
+                                if !first_inst.is_null() {
+                                    (sym.position_builder_before)(entry_builder, first_inst);
+                                } else {
+                                    (sym.position_builder_at_end)(entry_builder, entry_bb);
+                                }
+                                return (sym.build_alloca)(entry_builder, elem_ty, cname);
+                            }
+                        }
+                    }
+                    (sym.build_alloca)(builder, elem_ty, cname)
+                }
+            };
             let ptr_bits = self.options.target.pointer_bits.max(32);
             let i1_ty = unsafe { (sym.int_type_in_context)(ctx, 1) };
             let i8_ty = unsafe { (sym.int_type_in_context)(ctx, 8) };
@@ -5428,8 +5507,7 @@ mod imp {
                     } else {
                         vals[0]
                     };
-                    let sign_slot =
-                        unsafe { (sym.build_alloca)(builder, i32_ty, c"lg_signp".as_ptr()) };
+                    let sign_slot = entry_alloca(i32_ty, c"lg_signp".as_ptr());
                     let mut ptys = [work_ty, ptr_ty];
                     let fty = unsafe { (sym.function_type)(work_ty, ptys.as_mut_ptr(), 2, 0) };
                     let c_fn = Self::to_cstring(fn_name);
@@ -5468,8 +5546,7 @@ mod imp {
                     } else {
                         vals[1]
                     };
-                    let quo_slot =
-                        unsafe { (sym.build_alloca)(builder, i32_ty, c"rq_quop".as_ptr()) };
+                    let quo_slot = entry_alloca(i32_ty, c"rq_quop".as_ptr());
                     let mut ptys = [work_ty, work_ty, ptr_ty];
                     let fty = unsafe { (sym.function_type)(work_ty, ptys.as_mut_ptr(), 3, 0) };
                     let c_fn = Self::to_cstring(fn_name);
@@ -5635,7 +5712,7 @@ mod imp {
                 "pclmulqdq" => {
                     let v2i64 = unsafe { (sym.vector_type)(i64_ty, 2) };
                     let to_v2 = |v: LLVMValueRef| -> LLVMValueRef {
-                        let slot = unsafe { (sym.build_alloca)(builder, v2i64, c"pc_a".as_ptr()) };
+                        let slot = entry_alloca(v2i64, c"pc_a".as_ptr());
                         unsafe { (sym.set_alignment)(slot, 16) };
                         unsafe { (sym.build_store)(builder, v, slot) };
                         let ld =
@@ -5647,7 +5724,7 @@ mod imp {
                     let vb = to_v2(vals[1]);
                     let mut ca = [va, vb, vals[2]];
                     let prod = call_llvm_intr("llvm.x86.pclmulqdq", &mut [], &mut ca, false);
-                    let slot = unsafe { (sym.build_alloca)(builder, v2i64, c"pc_r".as_ptr()) };
+                    let slot = entry_alloca(v2i64, c"pc_r".as_ptr());
                     unsafe { (sym.set_alignment)(slot, 16) };
                     let st = unsafe { (sym.build_store)(builder, prod, slot) };
                     unsafe { (sym.set_alignment)(st, 16) };
@@ -5671,7 +5748,7 @@ mod imp {
                     };
                     let vld = unsafe { (sym.build_load2)(builder, vty, p, c"vl_v".as_ptr()) };
                     unsafe { (sym.set_alignment)(vld, if aligned { bytes } else { 1 }) };
-                    let slot = unsafe { (sym.build_alloca)(builder, vty, c"vl_s".as_ptr()) };
+                    let slot = entry_alloca(vty, c"vl_s".as_ptr());
                     unsafe { (sym.set_alignment)(slot, bytes) };
                     let st = unsafe { (sym.build_store)(builder, vld, slot) };
                     unsafe { (sym.set_alignment)(st, bytes) };
@@ -5690,7 +5767,7 @@ mod imp {
                         16u32
                     };
                     let vty = unsafe { (sym.vector_type)(i8_ty, bytes) };
-                    let slot = unsafe { (sym.build_alloca)(builder, vty, c"vs_s".as_ptr()) };
+                    let slot = entry_alloca(vty, c"vs_s".as_ptr());
                     unsafe { (sym.set_alignment)(slot, bytes) };
                     let st0 = unsafe { (sym.build_store)(builder, vals[1], slot) };
                     unsafe { (sym.set_alignment)(st0, bytes) };
@@ -5730,7 +5807,7 @@ mod imp {
                     let sv = unsafe {
                         (sym.build_shuffle_vector)(builder, v0, undef, mask, c"splat".as_ptr())
                     };
-                    let slot = unsafe { (sym.build_alloca)(builder, vty, c"sp_s".as_ptr()) };
+                    let slot = entry_alloca(vty, c"sp_s".as_ptr());
                     unsafe { (sym.set_alignment)(slot, bytes) };
                     let st = unsafe { (sym.build_store)(builder, sv, slot) };
                     unsafe { (sym.set_alignment)(st, bytes) };
@@ -5742,7 +5819,7 @@ mod imp {
                 | "vpcmpgtb_mask" => {
                     let vty = unsafe { (sym.vector_type)(i8_ty, 64) };
                     let to_vec64 = |v: LLVMValueRef| -> LLVMValueRef {
-                        let slot = unsafe { (sym.build_alloca)(builder, vty, c"tv64".as_ptr()) };
+                        let slot = entry_alloca(vty, c"tv64".as_ptr());
                         unsafe { (sym.set_alignment)(slot, 64) };
                         let st = unsafe { (sym.build_store)(builder, v, slot) };
                         unsafe { (sym.set_alignment)(st, 64) };
@@ -5802,7 +5879,7 @@ mod imp {
                     let lanes = bytes / elem_bytes;
                     let vty = unsafe { (sym.vector_type)(elem_ty, lanes) };
                     let to_vec = |v: LLVMValueRef| -> LLVMValueRef {
-                        let slot = unsafe { (sym.build_alloca)(builder, vty, c"tv".as_ptr()) };
+                        let slot = entry_alloca(vty, c"tv".as_ptr());
                         unsafe { (sym.set_alignment)(slot, bytes) };
                         let st = unsafe { (sym.build_store)(builder, v, slot) };
                         unsafe { (sym.set_alignment)(st, bytes) };
@@ -5811,7 +5888,7 @@ mod imp {
                         ld
                     };
                     let from_vec = |v: LLVMValueRef| -> LLVMValueRef {
-                        let slot = unsafe { (sym.build_alloca)(builder, vty, c"fv".as_ptr()) };
+                        let slot = entry_alloca(vty, c"fv".as_ptr());
                         unsafe { (sym.set_alignment)(slot, bytes) };
                         let st = unsafe { (sym.build_store)(builder, v, slot) };
                         unsafe { (sym.set_alignment)(st, bytes) };

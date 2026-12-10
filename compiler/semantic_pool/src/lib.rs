@@ -33,12 +33,13 @@ pub use inference::{
     BumpArena, InferTerm, InferTermId, InferenceArena, InferenceCheckpoint, InferenceError, MetaId,
 };
 pub use layout::{
-    BitPackedError, BitPackedFieldLayout, BitPackedStructLayout, FieldLookup, LayoutError,
-    LayoutWithNiche, Niche, NicheScalar, NominalLayoutIds, TypeLayout, TypeLayoutQuery,
-    TypeLayoutResult, TypeRepr, align_up, bit_packed_struct_layout, compute_bit_width,
-    compute_field_offset, compute_has_niche, compute_is_zst, compute_layout,
-    compute_layout_and_niche, compute_needs_drop, compute_stride, integer_layout, struct_layout,
-    sum_tag_bits, union_layout, unit_enum_tag_bits,
+    BitPackedError, BitPackedFieldLayout, BitPackedStructLayout, ErrorTagRepr, FieldLookup,
+    LayoutError, LayoutWithNiche, Niche, NicheScalar, NominalLayoutIds,
+    OPEN_ERROR_TYPE_ID_TAG_LAYOUT, TypeLayout, TypeLayoutQuery, TypeLayoutResult, TypeRepr,
+    align_up, bit_packed_struct_layout, compute_bit_width, compute_field_offset, compute_has_niche,
+    compute_is_zst, compute_layout, compute_layout_and_niche, compute_needs_drop, compute_stride,
+    error_result_layout_with_tag, error_row_tag_repr, integer_layout,
+    is_open_or_erased_error_member, struct_layout, sum_tag_bits, union_layout, unit_enum_tag_bits,
 };
 pub use local::{
     EXTRA_CHUNK_LEN, GlobalRuntimeDescriptor, GlobalRuntimeRegistry, PoolLocal, STR_CHUNK_LEN,

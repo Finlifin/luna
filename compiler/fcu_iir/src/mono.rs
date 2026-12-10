@@ -1141,6 +1141,20 @@ pub fn hash_term_canonical_u64(fcu: &Fcu, term: TermId) -> u64 {
     u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
 }
 
+/// Deterministic non-zero 128-bit canonical type identity encoded as two `u64` words `(lo, hi)`.
+/// Used as the 8-byte-aligned `[2 x i64]` tag for open/erased error rows (`(0, 0)` is reserved for `Ok`).
+pub fn hash_term_canonical_u64x2(fcu: &Fcu, term: TermId) -> (u64, u64) {
+    let mut h = Sha256::new();
+    hash_term_canonical(fcu, term, &mut h);
+    let d = h.finalize();
+    let mut lo = u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
+    let hi = u64::from_le_bytes([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]]);
+    if lo == 0 && hi == 0 {
+        lo = 1;
+    }
+    (lo, hi)
+}
+
 /// Feed a `DeclId`-invariant structural encoding of `env` into `hasher`.
 pub fn hash_runtime_env_canonical(fcu: &Fcu, env: RuntimeEnvId, hasher: &mut Sha256) {
     if env.is_empty() {
