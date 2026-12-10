@@ -210,7 +210,7 @@ impl Ord for Rational {
 fn unwrap_rational(res: !NumericErr Rational) -> Rational {
     res match {
         v! => v,
-        error _ => builtin.control.runtime_abort(),
+        error _ => std.process.abort(),
     }
 }
 

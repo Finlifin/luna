@@ -1793,7 +1793,7 @@ where
         retire_value<K>(needle);
         let addr = found match {
             v? => v,
-            null => builtin.control.runtime_panic("no entry found for key"),
+            null => std.panic.panic("no entry found for key"),
         };
         unsafe { builtin.mem.raw_ptr<V>(addr) }
     }
@@ -1817,7 +1817,7 @@ where
         retire_value<K>(needle);
         let addr = found match {
             v? => v,
-            null => builtin.control.runtime_panic("no entry found for key"),
+            null => std.panic.panic("no entry found for key"),
         };
         unsafe { builtin.mem.raw_ptr<V>(addr) }
     }

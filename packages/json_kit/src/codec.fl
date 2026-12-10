@@ -560,7 +560,7 @@ impl JsonDecode for char {
 
 ^cold
 fn abort_oom_cold() -> NoReturn {
-    builtin.control.runtime_abort()
+    std.process.abort()
 }
 
 fn try_decode_string_inline_alloc(p: usize, e: usize, out_addr: usize) -> usize
@@ -763,7 +763,7 @@ where
                     vec! => vec,
                     error _ => {
                         inline if Id<alloc> == Id<DefaultAllocator.default> {
-                            builtin.control.runtime_abort()
+                            std.process.abort()
                         } else {
                             return error DeserializeErr.AllocFailed;
                         }
@@ -787,7 +787,7 @@ where
                 vec! => vec,
                 error _ => {
                     inline if Id<alloc> == Id<DefaultAllocator.default> {
-                        builtin.control.runtime_abort()
+                        std.process.abort()
                     } else {
                         return error DeserializeErr.AllocFailed;
                     }
@@ -817,7 +817,7 @@ where
         v! => v,
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
-                builtin.control.runtime_abort()
+                std.process.abort()
             } else {
                 return error DeserializeErr.AllocFailed;
             }
@@ -855,7 +855,7 @@ where
                 _! => {},
                 error _ => {
                     inline if Id<alloc> == Id<DefaultAllocator.default> {
-                        builtin.control.runtime_abort()
+                        std.process.abort()
                     } else {
                         return error DeserializeErr.AllocFailed;
                     }
@@ -1358,7 +1358,7 @@ where
                     vec! => vec,
                     error _ => {
                         inline if Id<alloc> == Id<DefaultAllocator.default> {
-                            builtin.control.runtime_abort()
+                            std.process.abort()
                         } else {
                             return 0usize;
                         }
@@ -1414,7 +1414,7 @@ where
                 vec! => vec,
                 error _ => {
                     inline if Id<alloc> == Id<DefaultAllocator.default> {
-                        builtin.control.runtime_abort()
+                        std.process.abort()
                     } else {
                         return 0usize;
                     }
@@ -1436,7 +1436,7 @@ where
             vec! => vec,
             error _ => {
                 inline if Id<alloc> == Id<DefaultAllocator.default> {
-                    builtin.control.runtime_abort()
+                    std.process.abort()
                 } else {
                     return 0usize;
                 }
@@ -1478,7 +1478,7 @@ where
         v! => v,
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
-                builtin.control.runtime_abort()
+                std.process.abort()
             } else {
                 return error DeserializeErr.AllocFailed;
             }
@@ -1497,7 +1497,7 @@ where
         _! => {},
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
-                builtin.control.runtime_abort()
+                std.process.abort()
             } else {
                 return error DeserializeErr.AllocFailed;
             }
@@ -1516,7 +1516,7 @@ where
         _! => {},
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
-                builtin.control.runtime_abort()
+                std.process.abort()
             } else {
                 return error DeserializeErr.AllocFailed;
             }
@@ -1535,7 +1535,7 @@ where
         b! => b,
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
-                builtin.control.runtime_abort()
+                std.process.abort()
             } else {
                 return error DeserializeErr.AllocFailed;
             }
@@ -1850,8 +1850,8 @@ where
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         to_json_into_alloc<T, .A = A, .allocator = allocator>(value, buf)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }
     } else {
         to_json_into_alloc<T, .A = A, .allocator = allocator>(value, buf)
@@ -1891,8 +1891,8 @@ where
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         to_json_vec_alloc<T, .A = A, .allocator = allocator>(value, initial_capacity)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }
     } else {
         to_json_vec_alloc<T, .A = A, .allocator = allocator>(value, initial_capacity)
@@ -1912,8 +1912,8 @@ where
 {
     let buf = inline if Id<allocator> == Id<DefaultAllocator.default> {
         to_json_vec_alloc<T, .A = A, .allocator = allocator>(value, initial_capacity)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }!
     } else {
         to_json_vec_alloc<T, .A = A, .allocator = allocator>(value, initial_capacity)!

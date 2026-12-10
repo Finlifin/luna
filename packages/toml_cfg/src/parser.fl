@@ -605,8 +605,8 @@ where
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         parse_toml_alloc<.A = A, .allocator = allocator>(input)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }
     } else {
         parse_toml_alloc<.A = A, .allocator = allocator>(input)

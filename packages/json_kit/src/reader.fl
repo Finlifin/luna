@@ -402,7 +402,7 @@ where
                         _! => {},
                         error _ => {
                             inline if Id<alloc> == Id<DefaultAllocator.default> {
-                                builtin.control.runtime_abort()
+                                std.process.abort()
                             } else {
                                 return error DeserializeErr.AllocFailed;
                             }
@@ -453,7 +453,7 @@ where
                 _! => {},
                 error _ => {
                     inline if Id<alloc> == Id<DefaultAllocator.default> {
-                        builtin.control.runtime_abort()
+                        std.process.abort()
                     } else {
                         return error DeserializeErr.AllocFailed;
                     }
@@ -589,7 +589,7 @@ where
         v! => v,
         error _ => {
             inline if Id<alloc> == Id<DefaultAllocator.default> {
-                builtin.control.runtime_abort()
+                std.process.abort()
             } else {
                 return error DeserializeErr.AllocFailed;
             }
@@ -619,7 +619,7 @@ where
                 _! => {},
                 error _ => {
                     inline if Id<alloc> == Id<DefaultAllocator.default> {
-                        builtin.control.runtime_abort()
+                        std.process.abort()
                     } else {
                         return error DeserializeErr.AllocFailed;
                     }
@@ -955,7 +955,7 @@ impl JsonRawReader {
                 v! => v,
                 error _ => {
                     inline if Id<alloc> == Id<DefaultAllocator.default> {
-                        builtin.control.runtime_abort()
+                        std.process.abort()
                     } else {
                         return error DeserializeErr.AllocFailed;
                     }

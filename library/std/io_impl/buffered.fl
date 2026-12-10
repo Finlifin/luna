@@ -269,7 +269,7 @@ where
             } else {
                 builtin.mem.checked_add_usize(self.buf.as_addr(), pos) match {
                     addr? => addr,
-                    null => builtin.control.runtime_abort(),
+                    null => std.process.abort(),
                 }
             }
             builtin.mem.copy_bytes_nonoverlapping(dst, src, to_copy);
@@ -298,7 +298,7 @@ where
         } else {
             builtin.mem.checked_add_usize(self.buf.as_addr(), pos_after) match {
                 addr? => addr,
-                null => builtin.control.runtime_abort(),
+                null => std.process.abort(),
             }
         }
         builtin.mem.copy_bytes_nonoverlapping(dst, src, to_copy);
@@ -410,11 +410,11 @@ where
         let len = self.buf.len();
         let next_len = builtin.mem.checked_add_usize(len, 1) match {
             v? => v,
-            null => builtin.control.runtime_abort(),
+            null => std.process.abort(),
         }
         let dst = builtin.mem.checked_add_usize(self.buf.as_addr(), len) match {
             addr? => addr,
-            null => builtin.control.runtime_abort(),
+            null => std.process.abort(),
         }
         unsafe {
             builtin.mem.raw_write<u8>(dst, byte);
@@ -584,7 +584,7 @@ where
         }
         let len = builtin.compiler.try_u64_to_usize(len_u64) match {
             v? => v,
-            null => builtin.control.runtime_abort(),
+            null => std.process.abort(),
         };
         let src = unsafe { str_data_addr(text) };
         unsafe {

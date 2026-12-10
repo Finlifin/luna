@@ -33,7 +33,7 @@ fn expect_req(s: str) -> VersionReq {
             assumes false;
             VersionReq.parse("*") match {
                 fallback! => fallback,
-                error _ => builtin.control.runtime_abort(),
+                error _ => std.process.abort(),
             }
         },
     }
@@ -371,7 +371,7 @@ test semver_owned_upgrades_and_custom_arena_allocator {
         ok! => ok,
         error _ => {
             assumes false;
-            builtin.control.runtime_abort()
+            std.process.abort()
         },
     }
     check(req_arena.ref.matches_version(v_arena.ref));

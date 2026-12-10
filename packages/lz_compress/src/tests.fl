@@ -20,7 +20,7 @@ fn expect(cond: bool) {
 }
 
 fn fail() -> NoReturn {
-    builtin.control.runtime_abort()
+    std.process.abort()
 }
 
 fn slices_equal(a: Slice<u8>, b: Slice<u8>) -> bool {

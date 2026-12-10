@@ -407,8 +407,8 @@ where
     pub fn compile(pattern: str) -> !DecideAllocErr(alloc) !GlobErr Self {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             Self.compile_raw(pattern)! {
-                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+                AllocErr.OutOfMemory => std.process.abort(),
+                AllocErr.InvalidLayout => std.process.abort(),
             }
         } else {
             Self.compile_raw(pattern)

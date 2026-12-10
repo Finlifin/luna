@@ -956,7 +956,7 @@ pub fn exit_group(code: i32) {
     inline if build.target.is_arch(.x86_64) {
         let _ = unsafe { X86.syscall1'intrinsic(SYS_EXIT_GROUP, i32_arg(code)).as(i64) };
     } else {
-        builtin.control.runtime_abort();
+        std.process.abort();
     }
 }
 

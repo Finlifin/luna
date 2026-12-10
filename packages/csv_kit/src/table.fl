@@ -302,8 +302,8 @@ where
             has_header,
             trim_whitespace,
         )! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }
     } else {
         parse_csv_alloc<.A = A, .allocator = allocator>(

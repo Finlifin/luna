@@ -85,7 +85,7 @@ where
 {
     let res: !AllocErr Vec<u8, .A = A, .allocator = allocator> =
         packbits_compress_alloc<.A = A, .allocator = allocator>(input)! {
-            _ => builtin.control.runtime_abort(),
+            _ => std.process.abort(),
         };
     deliver_alloc<allocator>(res)
 }
@@ -144,8 +144,8 @@ where
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         return packbits_decompress_alloc<.A = A, .allocator = allocator>(input, max_output_len)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         };
     } else {
         return packbits_decompress_alloc<.A = A, .allocator = allocator>(input, max_output_len);

@@ -1,4 +1,5 @@
 use builtin.fmt.{ByteWriter, Debug, Display}
+use std.os.linux;
 use std.os.unix;
 
 {- Return the OS process identifier of the current process. -}
@@ -18,9 +19,9 @@ pub struct ExitCode {
     raw_code: u8,
 }
 
-pub const SUCCESS: ExitCode = ExitCode { raw_code: 0 };
+pub const SUCCESS: ExitCode = ExitCode { raw_code: 0 }
 
-pub const FAILURE: ExitCode = ExitCode { raw_code: 1 };
+pub const FAILURE: ExitCode = ExitCode { raw_code: 1 }
 
 impl ExitCode {
     pub pure fn from_u8(code: u8) -> ExitCode {
@@ -50,9 +51,7 @@ impl Splice for ExitCode {
     assoc RuntimeTarget: Type = ExitCode;
 
     fn splice(comptime data: ExitCode) -> ExitCode {
-        ExitCode {
-            raw_code: data.raw_code,
-        }
+        ExitCode { raw_code: data.raw_code }
     }
 }
 
@@ -82,11 +81,7 @@ pub spec fn opt_caller_location_view(loc: ?CallerLocation) -> MemoryView {
 
 impl CallerLocation {
     pub pure fn new(file: str, line: u32, column: u32) -> &file Self {
-        CallerLocation {
-            raw_file: file,
-            raw_line: line,
-            raw_column: column,
-        }
+        CallerLocation { raw_file: file, raw_line: line, raw_column: column }
     }
 
     pub pure fn file(self) -> &self str {
@@ -134,16 +129,8 @@ impl AsCell for PanicInfo {
 }
 
 impl PanicInfo {
-    pub pure fn new(
-        message: str,
-        location: ?CallerLocation,
-        is_unwind: bool,
-    ) -> &(message, opt_caller_location_view(location)) Self {
-        PanicInfo {
-            raw_message: message,
-            raw_location: location,
-            raw_is_unwind: is_unwind,
-        }
+    pub pure fn new(message: str, location: ?CallerLocation, is_unwind: bool) -> &(message, opt_caller_location_view(location)) Self {
+        PanicInfo { raw_message: message, raw_location: location, raw_is_unwind: is_unwind }
     }
 
     pub pure fn message(self) -> &self str {
@@ -191,43 +178,127 @@ pub fn set_panic_hook(hook: fn(*PanicInfo)) -> void {
     }
 }
 
+pub fn set_hook(hook: fn(*PanicInfo)) -> void {
+    set_panic_hook(hook);
+}
+
+pub fn take_hook() -> ?fn(*PanicInfo) {
+    let current = unsafe { builtin.mem.raw_read<?fn(*PanicInfo)>(builtin.mem.ptr_addr(panic_hook_slot.ref)) }
+    let cleared: ?fn(*PanicInfo) = null;
+    unsafe {
+        builtin.mem.raw_write<?fn(*PanicInfo)>(builtin.mem.ptr_addr(panic_hook_slot.ref), cleared);
+    }
+    current
+}
+
 pub fn abort() -> NoReturn {
     builtin.control.runtime_abort()
 }
 
-pub fn panic(
-    message: str,
-    implicit __file__: str,
-    implicit __line__: u32,
-    .location: ?CallerLocation = null,
-) -> NoReturn {
+pub fn exit(code: i32) -> NoReturn {
+    linux.exit_group(code);
+    builtin.control.runtime_abort()
+}
+
+pub fn panic(message: str, implicit __file__: str, implicit __line__: u32, .location: ?CallerLocation = null) -> NoReturn {
     -- OQ-08-02: Unwind strategy via `{ T, ptr = 1 }` control word via
     -- `builtin.control.runtime_panic`; call-site location is captured
     -- automatically via `ImplicitPassing` (`__file__`, `__line__`).
     let resolved_location: ?CallerLocation = location match {
         loc? => loc,
         null => CallerLocation.new(__file__, __line__, 0),
-    };
-    let info = PanicInfo {
-        raw_message: message,
-        raw_location: resolved_location,
-        raw_is_unwind: true,
     }
-    let current = unsafe {
-        builtin.mem.raw_read<?fn(*PanicInfo)>(builtin.mem.ptr_addr(panic_hook_slot.ref))
-    };
-    let copy_for_restore = unsafe {
-        builtin.mem.raw_read<?fn(*PanicInfo)>(builtin.mem.ptr_addr(panic_hook_slot.ref))
-    };
+    let info = PanicInfo { raw_message: message, raw_location: resolved_location, raw_is_unwind: true }
+    let current = unsafe { builtin.mem.raw_read<?fn(*PanicInfo)>(builtin.mem.ptr_addr(panic_hook_slot.ref)) }
+    let copy_for_restore = unsafe { builtin.mem.raw_read<?fn(*PanicInfo)>(builtin.mem.ptr_addr(panic_hook_slot.ref)) }
     unsafe {
-        builtin.mem.raw_write<?fn(*PanicInfo)>(
-            builtin.mem.ptr_addr(panic_hook_slot.ref),
-            copy_for_restore,
-        );
+        builtin.mem.raw_write<?fn(*PanicInfo)>(builtin.mem.ptr_addr(panic_hook_slot.ref), copy_for_restore);
     }
     current match {
         hook? => hook(info.ref),
         null => {},
     }
     builtin.control.runtime_panic(message)
+}
+
+pub fn todo(.message: str = "not yet implemented", implicit __file__: str, implicit __line__: u32) -> NoReturn {
+    panic(message, .location = CallerLocation.new(__file__, __line__, 0))
+}
+
+pub fn unimplemented(.message: str = "not implemented", implicit __file__: str, implicit __line__: u32) -> NoReturn {
+    panic(message, .location = CallerLocation.new(__file__, __line__, 0))
+}
+
+pub fn unreachable(.message: str = "entered unreachable code", implicit __file__: str, implicit __line__: u32) -> NoReturn {
+    panic(message, .location = CallerLocation.new(__file__, __line__, 0))
+}
+
+pub fn assert(cond: bool, .message: str = "assertion failed", implicit __file__: str, implicit __line__: u32) -> void {
+    if not cond {
+        panic(message, .location = CallerLocation.new(__file__, __line__, 0));
+    }
+}
+
+pub fn assert_eq(left: T, right: T, .message: str = "assertion `left == right` failed", implicit __file__: str, implicit __line__: u32) -> void
+where
+    T: Type,
+    requires T :- Eq,
+{
+    if not left.ref.as(Eq).eq(right.ref) {
+        panic(message, .location = CallerLocation.new(__file__, __line__, 0));
+    }
+}
+
+pub fn assert_ne(left: T, right: T, .message: str = "assertion `left != right` failed", implicit __file__: str, implicit __line__: u32) -> void
+where
+    T: Type,
+    requires T :- Eq,
+{
+    if left.ref.as(Eq).eq(right.ref) {
+        panic(message, .location = CallerLocation.new(__file__, __line__, 0));
+    }
+}
+
+pub fn debug_assert(cond: bool, .message: str = "debug assertion failed", implicit __file__: str, implicit __line__: u32) -> void {
+    inline if not (build.mode matches .release) {
+        if not cond {
+            panic(message, .location = CallerLocation.new(__file__, __line__, 0));
+        }
+    }
+}
+
+pub fn debug_assert_eq(
+    left: T,
+    right: T,
+    .message: str = "debug assertion `left == right` failed",
+    implicit __file__: str,
+    implicit __line__: u32,
+) -> void
+where
+    T: Type,
+    requires T :- Eq,
+{
+    inline if not (build.mode matches .release) {
+        if not left.ref.as(Eq).eq(right.ref) {
+            panic(message, .location = CallerLocation.new(__file__, __line__, 0));
+        }
+    }
+}
+
+pub fn debug_assert_ne(
+    left: T,
+    right: T,
+    .message: str = "debug assertion `left != right` failed",
+    implicit __file__: str,
+    implicit __line__: u32,
+) -> void
+where
+    T: Type,
+    requires T :- Eq,
+{
+    inline if not (build.mode matches .release) {
+        if left.ref.as(Eq).eq(right.ref) {
+            panic(message, .location = CallerLocation.new(__file__, __line__, 0));
+        }
+    }
 }

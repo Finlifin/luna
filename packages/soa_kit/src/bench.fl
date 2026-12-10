@@ -62,7 +62,7 @@ impl LocalityBenchResult {
 }
 
 pub fn benchmark_aos_vs_soa(count: usize, iters: usize) -> LocalityBenchResult {
-    var aos = Vec<HotColdRow>.with_capacity(count)! { _ => builtin.control.runtime_abort() };
+    var aos = Vec<HotColdRow>.with_capacity(count)! { _ => std.process.abort() };
     var soa = SoaVec<HotColdRow>.with_capacity(count);
 
     var i: usize = 0usize;
@@ -80,7 +80,7 @@ pub fn benchmark_aos_vs_soa(count: usize, iters: usize) -> LocalityBenchResult {
             cold6: 6u64,
             cold7: 7u64,
         };
-        aos.ref.push(row)! { _ => builtin.control.runtime_abort() };
+        aos.ref.push(row)! { _ => std.process.abort() };
         soa.ref.push(row);
         cur_x = cur_x + 0.25;
         if cur_x >= 256.0 {

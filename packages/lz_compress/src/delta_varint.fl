@@ -177,8 +177,8 @@ where
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         delta_varint_decode_alloc<.A = A, .allocator = allocator>(input, max_elements)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         }
     } else {
         delta_varint_decode_alloc<.A = A, .allocator = allocator>(input, max_elements)
@@ -243,8 +243,8 @@ impl Compress<.delta_varint> for DeltaVarintCodec {
         _flush: FlushMode,
     ) -> !CompressErr Tuple<usize, usize, CompressStatus> {
         let enc = (delta_varint_encode_le_bytes_alloc(input)! {
-            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
         })!;
         let elen = copy_slice_checked(enc.ref.as_slice(), output)!;
         (input.len(), elen, CompressStatus.finished)
@@ -261,8 +261,8 @@ impl Compress<.delta_varint> for DeltaVarintCodec {
     {
         inline if Id<allocator> == Id<DefaultAllocator.default> {
             return delta_varint_encode_le_bytes_alloc<.A = A, .allocator = allocator>(input)! {
-                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+                AllocErr.OutOfMemory => std.process.abort(),
+                AllocErr.InvalidLayout => std.process.abort(),
             };
         } else {
             return delta_varint_encode_le_bytes_alloc<.A = A, .allocator = allocator>(input);
@@ -338,8 +338,8 @@ impl Decompress<.delta_varint> for DeltaVarintCodec {
     {
         inline if Id<allocator> == Id<DefaultAllocator.default> {
             return delta_varint_decode_le_bytes_alloc<.A = A, .allocator = allocator>(input, self.max_elements.*)! {
-                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
-                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+                AllocErr.OutOfMemory => std.process.abort(),
+                AllocErr.InvalidLayout => std.process.abort(),
             };
         } else {
             return delta_varint_decode_le_bytes_alloc<.A = A, .allocator = allocator>(input, self.max_elements.*);

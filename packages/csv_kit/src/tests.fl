@@ -15,7 +15,7 @@ fn expect(cond: bool) {
 }
 
 fn fail() -> NoReturn {
-    builtin.control.runtime_abort()
+    std.process.abort()
 }
 
 fn str_to_vec(s: str) -> Vec<u8> {
