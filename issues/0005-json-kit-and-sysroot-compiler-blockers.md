@@ -269,3 +269,22 @@ pub fn main() -> i32 {
 
 ### 预期行为
 `BitVec` 值上的 `0b`/`0o`/`0x` 分段模式匹配应正确绑定 `(name: BitVec<N>)` 并在 IIR/LLVM 降码中生成精确的位掩码与固定位比较。
+
+---
+
+## 16. 文件/目录模块不支持通过模块 configuration 声明为 `pub`，迫使内置库全部使用 `xxx_impl/` + `lib.fl` 巨型重导出
+
+- **涉及模块**：`resolve` (`compiler/resolve/src/scanner/vfs_scanner.rs`, `ast_scanner.rs`)
+- **文档依据**：`docs/code-organization/modules-and-sources.md`（“自动建立的模块默认包内可见。文件中的 configuration 附着到该文件模块；目录 mod.fl 中的 configuration 附着到目录模块”）、`docs/code-organization/visibility.md`（`configuration -> .id expr`）
+
+### 现象
+1. `vfs_scanner.rs:223-230` 的 `reserve_module` 对所有自动发现的文件模块（`foo.fl`）和目录模块（`foo/`）一律硬编码 `vis: Visibility::Package`。
+2. `ast_scanner.rs` 尚未消费文件/目录模块的 visibility configuration（如 `.visibility = .pub` 或等效配置）来提升模块本身对外可见性。
+3. 因此若目录直接叫 `std/cmp/` 或文件叫 `std/cmp.fl`：
+   - 外部包访问 `std.cmp.*` 会报 `[E4012] not accessible from this module`；
+   - 在 `lib.fl` 写 `pub mod cmp { ... }` 会与同名文件/目录模块冲突（`DuplicateDefinition`）；
+   - 在 `lib.fl` 写 `pub use cmp;` 同样重名且违反“再导出不能扩大原始声明可见性”。
+4. 结果整个 `library/std`、`library/meta`、`library/builtin` 被迫全部命名成 `xxx_impl/`，并在 `lib.fl` 中手写上千行 `pub mod xxx { pub use xxx_impl.{...}; }`。
+
+### 预期行为
+支持在文件模块顶部或目录 `mod.fl` 中通过模块 configuration（或等价语法）将模块自身标记为 `pub`，使得 `library/std/cmp.fl`、`library/std/thread/mod.fl` 等可以直接成为公开模块，彻底消除 `xxx_impl/` 与 `lib.fl` 的冗余全量重导出。
