@@ -15,7 +15,7 @@ use symbol::DefId;
 /// Magic header for serialized per-file `OwnedFileHir` payloads inside `FileHirBacking::InMemory`.
 pub const OWNED_FILE_HIR_MAGIC: [u8; 4] = *b"FHIR";
 
-pub const OWNED_FILE_HIR_VERSION: u32 = 2;
+pub const OWNED_FILE_HIR_VERSION: u32 = 3;
 
 /// Dense expression index inside one [`OwnedFileHir`].
 #[repr(transparent)]
@@ -761,7 +761,9 @@ pub enum OwnedExprKind {
     ErrorPropagate(OwnedExprId),
     ErrorHandle {
         value: OwnedExprId,
+        before: Option<Box<OwnedPatternArm>>,
         arms: Vec<OwnedPatternArm>,
+        after: Option<Box<OwnedPatternArm>>,
     },
     EffectRequest(OwnedExprId),
     EffectHandle(OwnedExprId, Vec<OwnedPatternArm>),
@@ -1613,9 +1615,30 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
             hir::ExprKind::OptionPropagate(e) => OwnedExprKind::OptionPropagate(self.lower_expr(e)),
             hir::ExprKind::ErrorNew(e) => OwnedExprKind::ErrorNew(self.lower_expr(e)),
             hir::ExprKind::ErrorPropagate(e) => OwnedExprKind::ErrorPropagate(self.lower_expr(e)),
-            hir::ExprKind::ErrorHandle { value, arms, .. } => OwnedExprKind::ErrorHandle {
+            hir::ExprKind::ErrorHandle {
+                value,
+                before,
+                arms,
+                after,
+            } => OwnedExprKind::ErrorHandle {
                 value: self.lower_expr(value),
+                before: before.map(|a| {
+                    Box::new(OwnedPatternArm {
+                        pat: self.lower_pat(&a.pat),
+                        guard: a.guard.map(|e| self.lower_expr(e)),
+                        body: self.lower_expr(a.body),
+                        span: span_to_source_span(a.span),
+                    })
+                }),
                 arms: self.lower_pat_arms(arms),
+                after: after.map(|a| {
+                    Box::new(OwnedPatternArm {
+                        pat: self.lower_pat(&a.pat),
+                        guard: a.guard.map(|e| self.lower_expr(e)),
+                        body: self.lower_expr(a.body),
+                        span: span_to_source_span(a.span),
+                    })
+                }),
             },
             hir::ExprKind::EffectRequest(e) => OwnedExprKind::EffectRequest(self.lower_expr(e)),
             hir::ExprKind::EffectHandle(comp, arms) => {
@@ -2461,12 +2484,31 @@ fn hash_expr(h: &mut Sha256, file: &OwnedFileHir, id: OwnedExprId) -> u32 {
                 w += hash_body(h, file, *body);
             }
         }
-        OwnedExprKind::ErrorHandle { value, arms } => {
+        OwnedExprKind::ErrorHandle {
+            value,
+            before,
+            arms,
+            after,
+        } => {
             h.update(&[26]);
             w += hash_expr(h, file, *value);
+            if let Some(b) = before {
+                h.update(&[1]);
+                w += hash_pat(h, file, b.pat);
+                w += hash_expr(h, file, b.body);
+            } else {
+                h.update(&[0]);
+            }
             for a in arms {
                 w += hash_pat(h, file, a.pat);
                 w += hash_expr(h, file, a.body);
+            }
+            if let Some(af) = after {
+                h.update(&[1]);
+                w += hash_pat(h, file, af.pat);
+                w += hash_expr(h, file, af.body);
+            } else {
+                h.update(&[0]);
             }
         }
         OwnedExprKind::InlineIf {
@@ -4260,10 +4302,20 @@ fn enc_expr(e: &mut Enc, ex: &OwnedExpr) {
             e.u8(45);
             e.u32(x.0);
         }
-        OwnedExprKind::ErrorHandle { value, arms } => {
+        OwnedExprKind::ErrorHandle {
+            value,
+            before,
+            arms,
+            after,
+        } => {
             e.u8(46);
             e.u32(value.0);
+            enc_pat_arms(
+                e,
+                before.as_deref().map(std::slice::from_ref).unwrap_or(&[]),
+            );
             enc_pat_arms(e, arms);
+            enc_pat_arms(e, after.as_deref().map(std::slice::from_ref).unwrap_or(&[]));
         }
         OwnedExprKind::EffectRequest(x) => {
             e.u8(47);
@@ -4664,10 +4716,18 @@ fn dec_expr(d: &mut Dec<'_>) -> Result<OwnedExpr, String> {
         43 => OwnedExprKind::OptionPropagate(OwnedExprId(d.u32()?)),
         44 => OwnedExprKind::ErrorNew(OwnedExprId(d.u32()?)),
         45 => OwnedExprKind::ErrorPropagate(OwnedExprId(d.u32()?)),
-        46 => OwnedExprKind::ErrorHandle {
-            value: OwnedExprId(d.u32()?),
-            arms: dec_pat_arms(d)?,
-        },
+        46 => {
+            let value = OwnedExprId(d.u32()?);
+            let before = dec_pat_arms(d)?.into_iter().next().map(Box::new);
+            let arms = dec_pat_arms(d)?;
+            let after = dec_pat_arms(d)?.into_iter().next().map(Box::new);
+            OwnedExprKind::ErrorHandle {
+                value,
+                before,
+                arms,
+                after,
+            }
+        }
         47 => OwnedExprKind::EffectRequest(OwnedExprId(d.u32()?)),
         48 => OwnedExprKind::EffectHandle(OwnedExprId(d.u32()?), dec_pat_arms(d)?),
         49 => OwnedExprKind::Resume(d.opt_expr()?),

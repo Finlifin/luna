@@ -4114,6 +4114,21 @@ impl<'a> UnitLowerer<'a> {
             TermData::ValBool(b) => Ok(self.unit.push_inst(IirOp::LitBool, b as u64, ty, span)),
             TermData::ValChar(c) => Ok(self.unit.push_inst(IirOp::LitChar, c as u64, ty, span)),
             TermData::ValInt(bi) => {
+                let is_wide = bi.limbs.len() > 2
+                    || matches!(
+                        self.fcu.pool.view(ty.core),
+                        TermData::Primitive(
+                            semantic_pool::Primitive::I128 | semantic_pool::Primitive::U128,
+                        )
+                    );
+                if is_wide {
+                    return Ok(self.unit.push_inst(
+                        IirOp::LitConstTerm,
+                        concrete.0 as u64,
+                        ty,
+                        span,
+                    ));
+                }
                 let lo = bi.limbs.first().copied().unwrap_or(0) as u64;
                 let hi = bi.limbs.get(1).copied().unwrap_or(0) as u64;
                 let mag = lo | (hi << 32);

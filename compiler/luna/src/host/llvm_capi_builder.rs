@@ -499,6 +499,8 @@ mod imp {
 
     const LLVM_REAL_ONE: c_int = 6;
 
+    const LLVM_REAL_UNE: c_int = 13;
+
     // ── Resolved LLVM-C Symbol Table ─────────────────────────────────────────
 
     struct BuilderSymbols {
@@ -3414,7 +3416,8 @@ mod imp {
             let res = if is_float {
                 let fp_pred = match pred {
                     LlvmCmpPred::Eq | LlvmCmpPred::Oeq => LLVM_REAL_OEQ,
-                    LlvmCmpPred::Ne | LlvmCmpPred::One => LLVM_REAL_ONE,
+                    LlvmCmpPred::One => LLVM_REAL_ONE,
+                    LlvmCmpPred::Ne | LlvmCmpPred::Une => LLVM_REAL_UNE,
                     LlvmCmpPred::Slt | LlvmCmpPred::Ult | LlvmCmpPred::Olt => LLVM_REAL_OLT,
                     LlvmCmpPred::Sle | LlvmCmpPred::Ule | LlvmCmpPred::Ole => LLVM_REAL_OLE,
                     LlvmCmpPred::Sgt | LlvmCmpPred::Ugt | LlvmCmpPred::Ogt => LLVM_REAL_OGT,
@@ -3424,7 +3427,7 @@ mod imp {
             } else {
                 let int_pred = match pred {
                     LlvmCmpPred::Eq | LlvmCmpPred::Oeq => LLVM_INT_EQ,
-                    LlvmCmpPred::Ne | LlvmCmpPred::One => LLVM_INT_NE,
+                    LlvmCmpPred::Ne | LlvmCmpPred::One | LlvmCmpPred::Une => LLVM_INT_NE,
                     LlvmCmpPred::Slt | LlvmCmpPred::Olt => LLVM_INT_SLT,
                     LlvmCmpPred::Sle | LlvmCmpPred::Ole => LLVM_INT_SLE,
                     LlvmCmpPred::Sgt | LlvmCmpPred::Ogt => LLVM_INT_SGT,

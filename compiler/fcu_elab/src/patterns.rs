@@ -299,18 +299,46 @@ pub fn elaborate_pattern(
                     pa_pat: PaPattern::Char(*c),
                 }),
                 OwnedExprKind::Lit(OwnedLit::Integer(s)) => {
-                    let parsed = parse_int_pattern_literal(s).unwrap_or(0);
-                    let pat_ir = if let Ok(v32) = i32::try_from(parsed) {
+                    let mag = parse_uint_pattern_literal(s).unwrap_or(0);
+                    let pat_ir = if let Ok(v32) = i32::try_from(mag) {
                         elab.body.pat_lit_inline(PatInlineLit::I32(v32), span)
-                    } else if let Ok(u32v) = u32::try_from(parsed) {
+                    } else if let Ok(u32v) = u32::try_from(mag) {
                         elab.body.pat_lit_inline(PatInlineLit::U32(u32v), span)
                     } else {
-                        let sym = elab.intern_sym(&parsed.to_string());
-                        elab.body.pat_lit_pending(false, parsed < 0, sym, span)
+                        let sym = elab.intern_sym(&mag.to_string());
+                        elab.body.pat_lit_pending(false, false, sym, span)
+                    };
+                    let pa_pat = if let Ok(s128) = i128::try_from(mag) {
+                        PaPattern::signed(s128)
+                    } else {
+                        PaPattern::EnumVariant {
+                            tag: VariantTag::named(format!("u128:{mag}")),
+                            payload: VariantPayloadPattern::Unit,
+                        }
                     };
                     Ok(ElabPattern {
                         pat_id: pat_ir,
-                        pa_pat: PaPattern::signed(parsed),
+                        pa_pat,
+                    })
+                }
+                OwnedExprKind::Lit(OwnedLit::Float(s)) => {
+                    let v = parse_float_pattern_literal(s).unwrap_or(0.0);
+                    let term = match elab.pool().view(scrutinee_ty.core) {
+                        TermData::Primitive(Primitive::F32) => elab.pool().intern_term(
+                            elab.tid(),
+                            &semantic_pool::TermKey::ValFloat32((v as f32).to_bits()),
+                        ),
+                        _ => elab.pool().intern_term(
+                            elab.tid(),
+                            &semantic_pool::TermKey::ValFloat64(v.to_bits()),
+                        ),
+                    };
+                    Ok(ElabPattern {
+                        pat_id: elab.body.pat_lit_term(term, span),
+                        pa_pat: PaPattern::EnumVariant {
+                            tag: VariantTag::named(format!("float:{v}")),
+                            payload: VariantPayloadPattern::Unit,
+                        },
                     })
                 }
                 OwnedExprKind::Lit(OwnedLit::String(s)) => {
@@ -332,16 +360,47 @@ pub fn elaborate_pattern(
                         _ => *inner_e,
                     };
                     if let OwnedExprKind::Lit(OwnedLit::Integer(s)) = &file.expr(neg_inner).kind {
-                        let parsed = parse_int_pattern_literal(s).unwrap_or(0).saturating_neg();
-                        let pat_ir = if let Ok(v32) = i32::try_from(parsed) {
-                            elab.body.pat_lit_inline(PatInlineLit::I32(v32), span)
+                        let mag = parse_uint_pattern_literal(s).unwrap_or(0);
+                        let pat_ir = if mag == 0 {
+                            elab.body.pat_lit_inline(PatInlineLit::I32(0), span)
+                        } else if mag <= (i32::MAX as u128) + 1 {
+                            elab.body
+                                .pat_lit_inline(PatInlineLit::I32(mag.wrapping_neg() as i32), span)
                         } else {
-                            let sym = elab.intern_sym(&parsed.unsigned_abs().to_string());
+                            let sym = elab.intern_sym(&mag.to_string());
                             elab.body.pat_lit_pending(false, true, sym, span)
+                        };
+                        let pa_pat = if mag <= (i128::MAX as u128) + 1 {
+                            PaPattern::signed(mag.wrapping_neg() as i128)
+                        } else {
+                            PaPattern::EnumVariant {
+                                tag: VariantTag::named(format!("neg_u128:{mag}")),
+                                payload: VariantPayloadPattern::Unit,
+                            }
                         };
                         return Ok(ElabPattern {
                             pat_id: pat_ir,
-                            pa_pat: PaPattern::signed(parsed),
+                            pa_pat,
+                        });
+                    }
+                    if let OwnedExprKind::Lit(OwnedLit::Float(s)) = &file.expr(neg_inner).kind {
+                        let v = -parse_float_pattern_literal(s).unwrap_or(0.0);
+                        let term = match elab.pool().view(scrutinee_ty.core) {
+                            TermData::Primitive(Primitive::F32) => elab.pool().intern_term(
+                                elab.tid(),
+                                &semantic_pool::TermKey::ValFloat32((v as f32).to_bits()),
+                            ),
+                            _ => elab.pool().intern_term(
+                                elab.tid(),
+                                &semantic_pool::TermKey::ValFloat64(v.to_bits()),
+                            ),
+                        };
+                        return Ok(ElabPattern {
+                            pat_id: elab.body.pat_lit_term(term, span),
+                            pa_pat: PaPattern::EnumVariant {
+                                tag: VariantTag::named(format!("float:{v}")),
+                                payload: VariantPayloadPattern::Unit,
+                            },
                         });
                     }
                     Ok(ElabPattern {
@@ -1192,7 +1251,7 @@ fn extract_pat_head_name(file: &OwnedFileHir, pat_id: OwnedPatId) -> String {
     }
 }
 
-pub(crate) fn parse_int_pattern_literal(raw: &str) -> Option<i128> {
+pub(crate) fn parse_uint_pattern_literal(raw: &str) -> Option<u128> {
     let mut digits = raw;
     for suf in [
         "usize", "isize", "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
@@ -1209,18 +1268,35 @@ pub(crate) fn parse_int_pattern_literal(raw: &str) -> Option<i128> {
         .strip_prefix("0x")
         .or_else(|| clean.strip_prefix("0X"))
     {
-        i128::from_str_radix(hex, 16).ok()
+        u128::from_str_radix(hex, 16).ok()
     } else if let Some(bin) = clean
         .strip_prefix("0b")
         .or_else(|| clean.strip_prefix("0B"))
     {
-        i128::from_str_radix(bin, 2).ok()
+        u128::from_str_radix(bin, 2).ok()
     } else if let Some(oct) = clean
         .strip_prefix("0o")
         .or_else(|| clean.strip_prefix("0O"))
     {
-        i128::from_str_radix(oct, 8).ok()
+        u128::from_str_radix(oct, 8).ok()
     } else {
-        clean.parse::<i128>().ok()
+        clean.parse::<u128>().ok()
     }
+}
+
+pub(crate) fn parse_float_pattern_literal(raw: &str) -> Option<f64> {
+    let mut digits = raw;
+    for suf in ["bf16", "f16", "f32", "f64"] {
+        if let Some(prefix) = raw.strip_suffix(suf) {
+            if !prefix.is_empty() {
+                digits = prefix;
+                break;
+            }
+        }
+    }
+    digits.replace('_', "").parse::<f64>().ok()
+}
+
+pub(crate) fn parse_int_pattern_literal(raw: &str) -> Option<i128> {
+    parse_uint_pattern_literal(raw).and_then(|v| i128::try_from(v).ok())
 }

@@ -169,6 +169,7 @@ pub enum LlvmCmpPred {
     Uge,
     Oeq,
     One,
+    Une,
     Olt,
     Ole,
     Ogt,
@@ -1340,17 +1341,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 };
                 if !cl.captures.is_empty() {
                     let env_ptr = self.sink.fn_param(cl_fn, 0);
-                    for (ci, (cap_loc, cap_ty_term)) in cl.captures.iter().enumerate() {
-                        let cap_llvm_ty = self.lower_type(*cap_ty_term);
+                    for (ci, (cap_loc, _cap_ty_term)) in cl.captures.iter().enumerate() {
                         let gep = self.sink.build_struct_gep(
                             cl.closure_struct_ty,
                             env_ptr,
                             (ci + 1) as u32,
                             "cl_cap_ptr",
                         );
-                        let cap_val = self.sink.build_load(cap_llvm_ty, gep, "cl_cap_val");
-                        if let Some(&slot) = cl_slots.get(cap_loc.index()) {
-                            self.sink.build_store(cap_val, slot);
+                        if let Some(slot) = cl_slots.get_mut(cap_loc.index()) {
+                            *slot = gep;
                         }
                     }
                 }
@@ -2781,7 +2780,6 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 env_args,
                 ..
             } => {
-                let callee_val = self.emit_inst(ctx, callee)?;
                 let callee_ty = ctx.unit.tys[callee.index()].core;
                 if matches!(
                     self.fcu.pool.view(callee_ty),
@@ -2817,12 +2815,30 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     Vec::with_capacity(usize::from(has_captures) + args.len() + env_args.len());
                 let fn_ptr = if is_closure && has_captures {
                     let cl_ty = self.lower_type(callee_ty);
-                    let cl_slot = self.sink.build_alloca(cl_ty, "cl_env");
-                    self.sink.build_store(callee_val, cl_slot);
-                    call_vals.push(cl_slot);
-                    self.sink.build_extract_value(callee_val, 0, "cl_fn")
+                    let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                    match ctx.unit.inst_view(callee) {
+                        Some(IirInstView::Local(loc)) => {
+                            let cl_slot = ctx.local_slots[loc.index()];
+                            call_vals.push(cl_slot);
+                            let fn_gep = self.sink.build_struct_gep(cl_ty, cl_slot, 0, "cl_fn_p");
+                            self.sink.build_load(ptr_ty, fn_gep, "cl_fn")
+                        }
+                        Some(IirInstView::ReadPtr(ptr_e)) => {
+                            let cl_slot = self.emit_inst(ctx, ptr_e)?;
+                            call_vals.push(cl_slot);
+                            let fn_gep = self.sink.build_struct_gep(cl_ty, cl_slot, 0, "cl_fn_p");
+                            self.sink.build_load(ptr_ty, fn_gep, "cl_fn")
+                        }
+                        _ => {
+                            let callee_val = self.emit_inst(ctx, callee)?;
+                            let cl_slot = self.sink.build_alloca(cl_ty, "cl_env");
+                            self.sink.build_store(callee_val, cl_slot);
+                            call_vals.push(cl_slot);
+                            self.sink.build_extract_value(callee_val, 0, "cl_fn")
+                        }
+                    }
                 } else {
-                    callee_val
+                    self.emit_inst(ctx, callee)?
                 };
                 for a in args {
                     call_vals.push(self.emit_inst(ctx, a)?);
@@ -3195,12 +3211,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let l = self.emit_inst(ctx, left)?;
                 let r = self.emit_inst(ctx, right)?;
                 let lt = ctx.unit.tys[left.index()].core;
-                if matches!(self.fcu.pool.view(lt), TermData::Primitive(Primitive::Str))
-                    && matches!(op, IntegerOp::Equal | IntegerOp::NotEqual)
+                if matches!(
+                    self.fcu.pool.view(lt),
+                    TermData::Primitive(Primitive::Str) | TermData::Optional(_)
+                ) && matches!(op, IntegerOp::Equal | IntegerOp::NotEqual)
                 {
-                    let eq = self.sink.build_str_eq(l, r, "streq");
+                    let eq = self.emit_term_eq(ctx, l, r, lt)?;
                     return Ok(if op == IntegerOp::NotEqual {
-                        self.sink.build_not(eq, "strne")
+                        self.sink.build_not(eq, "ne")
                     } else {
                         eq
                     });
@@ -3222,7 +3240,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 .build_float_binop(FloatOp::Remainder, l, r, "fbin")
                         }
                         IntegerOp::Equal => self.sink.build_icmp(LlvmCmpPred::Oeq, l, r, "fcmp"),
-                        IntegerOp::NotEqual => self.sink.build_icmp(LlvmCmpPred::One, l, r, "fcmp"),
+                        IntegerOp::NotEqual => self.sink.build_icmp(LlvmCmpPred::Une, l, r, "fcmp"),
                         IntegerOp::Less => self.sink.build_icmp(LlvmCmpPred::Olt, l, r, "fcmp"),
                         IntegerOp::LessEqual => {
                             self.sink.build_icmp(LlvmCmpPred::Ole, l, r, "fcmp")
@@ -3251,12 +3269,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let l = self.emit_inst(ctx, left)?;
                 let r = self.emit_inst(ctx, right)?;
                 let lt = ctx.unit.tys[left.index()].core;
-                if matches!(self.fcu.pool.view(lt), TermData::Primitive(Primitive::Str))
-                    && matches!(op, ScalarCmpOp::Eq | ScalarCmpOp::Ne)
+                if matches!(
+                    self.fcu.pool.view(lt),
+                    TermData::Primitive(Primitive::Str) | TermData::Optional(_)
+                ) && matches!(op, ScalarCmpOp::Eq | ScalarCmpOp::Ne)
                 {
-                    let eq = self.sink.build_str_eq(l, r, "streq");
+                    let eq = self.emit_term_eq(ctx, l, r, lt)?;
                     return Ok(if op == ScalarCmpOp::Ne {
-                        self.sink.build_not(eq, "strne")
+                        self.sink.build_not(eq, "ne")
                     } else {
                         eq
                     });
@@ -3264,7 +3284,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let pred = if is_float_term(self.fcu, lt) {
                     match op {
                         ScalarCmpOp::Eq => LlvmCmpPred::Oeq,
-                        ScalarCmpOp::Ne => LlvmCmpPred::One,
+                        ScalarCmpOp::Ne => LlvmCmpPred::Une,
                         ScalarCmpOp::Lt => LlvmCmpPred::Olt,
                         ScalarCmpOp::Le => LlvmCmpPred::Ole,
                         ScalarCmpOp::Gt => LlvmCmpPred::Ogt,
@@ -4323,6 +4343,59 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
+    fn emit_term_eq(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        l: LlvmValId,
+        r: LlvmValId,
+        ty_term: TermId,
+    ) -> Result<LlvmValId, EmitError> {
+        let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
+        if self.is_void_term(ty_term) {
+            return Ok(self.sink.const_int(i1_ty, 1, false));
+        }
+        match self.fcu.pool.view(ty_term) {
+            TermData::Primitive(Primitive::Str) => Ok(self.sink.build_str_eq(l, r, "streq")),
+            TermData::Optional(inner_t) => {
+                let l_tag = self.sink.build_extract_value(l, 0, "opt_lt");
+                let r_tag = self.sink.build_extract_value(r, 0, "opt_rt");
+                let tags_eq = self
+                    .sink
+                    .build_icmp(LlvmCmpPred::Eq, l_tag, r_tag, "opt_teq");
+                if self.is_void_term(inner_t) {
+                    return Ok(tags_eq);
+                }
+                let both_some = self.sink.build_and(tags_eq, l_tag, "opt_both");
+                let entry_bb = ctx.current_bb;
+                let pay_lbl = self.fresh_label("opt_eq_pay");
+                let merge_lbl = self.fresh_label("opt_eq_merge");
+                let pay_bb = self.sink.append_block(ctx.func, &pay_lbl);
+                let merge_bb = self.sink.append_block(ctx.func, &merge_lbl);
+                self.sink.build_cond_br(both_some, pay_bb, merge_bb);
+
+                self.sink.position_at_end(pay_bb);
+                ctx.current_bb = pay_bb;
+                let l_pay = self.sink.build_extract_value(l, 1, "opt_lp");
+                let r_pay = self.sink.build_extract_value(r, 1, "opt_rp");
+                let pay_eq = self.emit_term_eq(ctx, l_pay, r_pay, inner_t)?;
+                let pay_end_bb = ctx.current_bb;
+                self.sink.build_br(merge_bb);
+
+                self.sink.position_at_end(merge_bb);
+                ctx.current_bb = merge_bb;
+                Ok(self.sink.build_phi(
+                    i1_ty,
+                    &[(tags_eq, entry_bb), (pay_eq, pay_end_bb)],
+                    "opt_eq",
+                ))
+            }
+            _ if is_float_term(self.fcu, ty_term) => {
+                Ok(self.sink.build_icmp(LlvmCmpPred::Oeq, l, r, "feq"))
+            }
+            _ => Ok(self.sink.build_icmp(LlvmCmpPred::Eq, l, r, "eq")),
+        }
+    }
+
     fn emit_const_term_val(
         &mut self,
         term: TermId,
@@ -4336,7 +4409,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let l0 = bi.limbs.first().copied().unwrap_or(0) as u64;
                 let l1 = bi.limbs.get(1).copied().unwrap_or(0) as u64;
                 let lo64 = l0 | (l1 << 32);
-                if bi.limbs.len() <= 2 {
+                let fits_i64_signed =
+                    bi.limbs.len() <= 2 && (!bi.negative || lo64 <= 0x8000_0000_0000_0000);
+                if fits_i64_signed {
                     let val = if bi.negative {
                         lo64.wrapping_neg()
                     } else {
@@ -4625,12 +4700,21 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                 }
                 let scrut_ty = self.lower_type(scrut_ty_term);
-                let lit_val = self.emit_const_term_val(term, scrut_ty)?;
+                let lit_val = match (self.fcu.pool.view(scrut_ty_term), self.fcu.pool.view(term)) {
+                    (TermData::Primitive(Primitive::F32), TermData::ValFloat64(bits)) => {
+                        let f32_bits = (f64::from_bits(bits) as f32).to_bits() as u64;
+                        self.sink.const_float(scrut_ty, f32_bits)
+                    }
+                    _ => self.emit_const_term_val(term, scrut_ty)?,
+                };
                 let eq = if matches!(
                     self.fcu.pool.view(scrut_ty_term),
                     TermData::Primitive(Primitive::Str)
                 ) {
                     self.sink.build_str_eq(scrut_val, lit_val, "pat_streq")
+                } else if is_float_term(self.fcu, scrut_ty_term) {
+                    self.sink
+                        .build_icmp(LlvmCmpPred::Oeq, scrut_val, lit_val, "pat_feq")
                 } else {
                     self.sink
                         .build_icmp(LlvmCmpPred::Eq, scrut_val, lit_val, "pat_teq")
@@ -4647,12 +4731,22 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 spelling, negative, ..
             } => {
                 let s = self.fcu.pool.sym_str(spelling);
-                let val_u64 = s
-                    .parse::<i128>()
-                    .map(|v| if negative { (-v) as u64 } else { v as u64 })
-                    .unwrap_or(0);
+                let mag: u128 = s
+                    .parse::<u128>()
+                    .unwrap_or_else(|_| s.parse::<i128>().map_or(0, |v| v.unsigned_abs()));
+                let val_u128 = if negative { mag.wrapping_neg() } else { mag };
                 let scrut_ty = self.lower_type(scrut_ty_term);
-                let lit_val = self.sink.const_int(scrut_ty, val_u64, negative);
+                let lit_val = if matches!(
+                    self.fcu.pool.view(scrut_ty_term),
+                    TermData::Primitive(Primitive::I128 | Primitive::U128)
+                ) {
+                    let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+                    let hi_v = self.sink.const_int(i64_ty, (val_u128 >> 64) as u64, false);
+                    let lo_v = self.sink.const_int(i64_ty, val_u128 as u64, false);
+                    self.sink.build_bit_concat(hi_v, lo_v, "pat_i128")
+                } else {
+                    self.sink.const_int(scrut_ty, val_u128 as u64, negative)
+                };
                 let eq = self
                     .sink
                     .build_icmp(LlvmCmpPred::Eq, scrut_val, lit_val, "pat_peq");
