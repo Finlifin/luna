@@ -372,12 +372,55 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
 
     fn ensure_comptime_body(&mut self, decl: DeclId) -> VmResult<Arc<BodyIr>> {
         self.tap_dep(Dependee::SrcBodyHash(decl));
+        // Enforce phase boundary deterministically before loading any `BodyIr` so the
+        // comptime VM can never execute an ordinary runtime function or race with
+        // `FnVerify` dropping runtime bodies on parallel worker threads.
+        if let Some(meta) = self.pt.fcu.decls.meta(decl).copied() {
+            let is_fn_like = matches!(meta.kind, fcu::DeclKind::Function | fcu::DeclKind::Method);
+            if is_fn_like && !meta.flags.contains(fcu::DeclFlags::IS_COMPTIME) {
+                let mut is_ct_sig = false;
+                if let Ok(sig) = self.pt.ensure_decl_sig(decl, self.exec).copied() {
+                    if sig.attrs.contains(DeclAttrBits::PURE_COMPTIME) {
+                        is_ct_sig = true;
+                    } else {
+                        let mut cur = sig.sig;
+                        for _ in 0..4 {
+                            match self.pt.fcu.pool.view(cur) {
+                                TermData::ComptimeFunction(_)
+                                | TermData::NormalFormFunction { .. } => {
+                                    is_ct_sig = true;
+                                    break;
+                                }
+                                TermData::PureFunction(inner) | TermData::UnsafeFunction(inner) => {
+                                    cur = inner;
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+                if !is_ct_sig {
+                    return Err(VmError::PhaseMismatch {
+                        op: "call",
+                        detail: "cannot call runtime function from comptime context",
+                    });
+                }
+            }
+        }
         let handle = self.pt.ensure_comptime_body(decl, self.exec)?;
-        self.pt
+        let body = self
+            .pt
             .fcu
             .body_store
             .get(handle)
-            .ok_or(VmError::UnresolvedDecl(decl))
+            .ok_or(VmError::UnresolvedDecl(decl))?;
+        if body.header.phase() == Some(body_ir::FunctionPhase::Runtime) {
+            return Err(VmError::PhaseMismatch {
+                op: "call",
+                detail: "cannot call runtime function from comptime context",
+            });
+        }
+        Ok(body)
     }
 
     fn ensure_const_val(&mut self, decl: DeclId) -> VmResult<ConstValData> {

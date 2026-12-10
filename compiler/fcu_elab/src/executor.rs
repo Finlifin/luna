@@ -453,7 +453,7 @@ impl FcuElabExecutor {
 
         // Elaborate initializer into a self-contained comptime `BodyIr` inside stack-local `UnitElab`.
         let inf_bump = semantic_pool::BumpArena::new();
-        let (ct_body, mut staged_synth) = {
+        let (ct_body, init_ty, mut staged_synth) = {
             let mut elab = UnitElab::new(
                 pt,
                 &inf_bump,
@@ -467,13 +467,9 @@ impl FcuElabExecutor {
                 ContractBoundary::Private,
                 UnitElab::to_range(item.span),
             );
-            let (root_e, _) = elaborate_expr(
-                self,
-                &mut elab,
-                &file,
-                *init,
-                Some(TypeRef::from_closed(declared_ty)),
-            )?;
+            let exp_ty =
+                (declared_ty != TermId::ANY_TYPE).then(|| TypeRef::from_closed(declared_ty));
+            let (root_e, init_ty) = elaborate_expr(self, &mut elab, &file, *init, exp_ty)?;
             let _ = elab.drive_comptime_continuations(self);
             elab.validate_and_emit_freeze_boundary()?;
             elab.flush_warnings();
@@ -481,7 +477,7 @@ impl FcuElabExecutor {
                 &mut elab.staged_synth,
                 StagedSynthDefs::new(unit, file.pkg, file.file_id, file.module),
             );
-            (Arc::new(elab.body.finish(root_e)), staged)
+            (Arc::new(elab.body.finish(root_e)), init_ty, staged)
         };
 
         // Evaluate DIRECTLY on `comptime_vm::ComptimeVm` + `FcuComptimeHost` (ZERO `nir::Package`!).
@@ -523,8 +519,26 @@ impl FcuElabExecutor {
                 &commit.staged_to_committed,
             )
         };
+        let resolved_ty = if declared_ty != TermId::ANY_TYPE {
+            declared_ty
+        } else if init_ty.core != TermId::ANY_TYPE {
+            init_ty.core
+        } else {
+            match pt.fcu.pool.view(frozen_val) {
+                TermData::ValBool(_) => TermId::BOOL,
+                TermData::ValChar(_) => TermId::CHAR,
+                TermData::ValString(_) => TermId::STR,
+                TermData::ValSymbol(_) => TermId::SYMBOL,
+                TermData::ValUnit => TermId::VOID,
+                TermData::ValFloat32(_) => TermId::F32,
+                TermData::ValFloat64(_) => TermId::F64,
+                TermData::ValInt(_) => TermId::INTEGER,
+                TermData::ValDecimal(_) => TermId::FLOAT,
+                _ => declared_ty,
+            }
+        };
         let cv = ConstValData {
-            ty: declared_ty,
+            ty: resolved_ty,
             val: frozen_val,
         };
         pt.fcu.decls.consts.publish(decl.0, cv);
@@ -770,6 +784,9 @@ impl FcuElabExecutor {
             UnitElab::to_range(item.span),
         );
 
+        if fn_sig.modifiers.is_spec {
+            elab.modal.insert(crate::undo::UnitModalFlags::IN_SPEC);
+        }
         if fn_sig.modifiers.is_pure {
             elab.body.header.flags |= BodyFlags::PURE;
         }
@@ -1048,6 +1065,51 @@ impl FcuElabExecutor {
             );
         }
         elab.expected_return_ty = Some(TypeRef::from_closed(inst_ret_ty));
+
+        // Reject comptime-only types (`Type`, `Integer`, `meta.*`, comptime-only structs/newtypes)
+        // in ordinary runtime function value parameters or return types (skipping `spec fn`).
+        if phase == FunctionPhase::Runtime
+            && !fn_sig.modifiers.is_spec
+            && !elab
+                .modal
+                .contains(crate::undo::UnitModalFlags::ALLOW_OPEN_DEFER)
+        {
+            for (idx, fp) in fn_sig.params.iter().enumerate() {
+                if fp.ty.is_comptime() {
+                    continue;
+                }
+                let pty = param_tys.get(idx).copied().unwrap_or(TermId::ANY_TYPE);
+                let pty = if rigid_terms.is_empty() {
+                    pty
+                } else {
+                    semantic_pool::subst_term(elab.pool(), elab.tid(), pty, 1, &rigid_terms)
+                };
+                if pty != TermId::ANY_TYPE
+                    && crate::exprs::is_comptime_only_term_ensured(self, elab.pt, pty)
+                {
+                    let ty_disp = crate::type_display::format_term(elab.pt.fcu, pty);
+                    let diag = elab.emit_error(
+                        fp.span,
+                        Some(2268),
+                        format!(
+                            "runtime function parameter cannot have comptime-only type `{ty_disp}`"
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+            }
+            if inst_ret_ty != TermId::ANY_TYPE
+                && crate::exprs::is_comptime_only_term_ensured(self, elab.pt, inst_ret_ty)
+            {
+                let ty_disp = crate::type_display::format_term(elab.pt.fcu, inst_ret_ty);
+                let diag = elab.emit_error(
+                    item.span,
+                    Some(2268),
+                    format!("runtime function cannot return comptime-only type `{ty_disp}`"),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
 
         // Seed `elab.ptc` with signature-level `requires T == U` / `T != U` type equalities
         // (e.g. `flatten` with `requires T == !E Inner`, `copied` with `requires T == *Inner`)!
@@ -1643,6 +1705,9 @@ impl FcuElabExecutor {
             UnitElab::to_range(item.span),
         );
 
+        if fn_sig.modifiers.is_spec {
+            elab.modal.insert(crate::undo::UnitModalFlags::IN_SPEC);
+        }
         if fn_sig.modifiers.is_pure {
             elab.body.header.flags |= BodyFlags::PURE;
         }

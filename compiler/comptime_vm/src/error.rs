@@ -85,7 +85,7 @@ impl Default for VmBudgetConfig {
         Self {
             max_steps: Self::DEFAULT_MAX_STEPS,
             max_arena_bytes: default_max_arena_bytes_from_env(),
-            max_call_depth: 256,
+            max_call_depth: 512,
             max_slots: 65_536,
             max_synth_defs: 4_096,
             max_limbs: 4_096,
@@ -132,7 +132,7 @@ impl VmBudget {
             steps_spent: 0,
             max_arena_bytes: DEFAULT_MAX_ARENA_BYTES,
             call_depth: 0,
-            max_call_depth: 256,
+            max_call_depth: 512,
             max_slots: 65_536,
             max_synth_defs: 4_096,
             max_limbs: 4_096,

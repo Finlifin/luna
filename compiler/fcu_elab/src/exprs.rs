@@ -619,6 +619,17 @@ fn elaborate_expr_guarded(
                     .extra(local)
                     .and_then(|ex| ex.comptime_const_val)
                 {
+                    if !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+                        && !elab.undo.in_speculative_probe()
+                        && matches!(elab.pool().view(ct_val), TermData::ValStoreHandle { .. })
+                    {
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2268),
+                            "comptime closure bound by `const` cannot escape to runtime",
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
                     let ty = elab.current_local_ty(local);
                     let e = if ty.core == TermId::TYPE {
                         elab.body
@@ -658,6 +669,17 @@ fn elaborate_expr_guarded(
                         .extra(local)
                         .and_then(|ex| ex.comptime_const_val)
                     {
+                        if !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+                            && !elab.undo.in_speculative_probe()
+                            && matches!(elab.pool().view(ct_val), TermData::ValStoreHandle { .. })
+                        {
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2268),
+                                "comptime closure bound by `const` cannot escape to runtime",
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
                         let ty = elab.current_local_ty(local);
                         let e = if ty.core == TermId::TYPE {
                             elab.body
@@ -740,6 +762,17 @@ fn elaborate_expr_guarded(
                         .extra(local)
                         .and_then(|ex| ex.comptime_const_val)
                     {
+                        if !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+                            && !elab.undo.in_speculative_probe()
+                            && matches!(elab.pool().view(ct_val), TermData::ValStoreHandle { .. })
+                        {
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2268),
+                                "comptime closure bound by `const` cannot escape to runtime",
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
                         let ty = elab.current_local_ty(local);
                         let e = if ty.core == TermId::TYPE {
                             elab.body
@@ -785,6 +818,17 @@ fn elaborate_expr_guarded(
                     .extra(local)
                     .and_then(|ex| ex.comptime_const_val)
                 {
+                    if !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+                        && !elab.undo.in_speculative_probe()
+                        && matches!(elab.pool().view(ct_val), TermData::ValStoreHandle { .. })
+                    {
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2268),
+                            "comptime closure bound by `const` cannot escape to runtime",
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
                     let ty = elab.current_local_ty(local);
                     let e = if ty.core == TermId::TYPE {
                         elab.body
@@ -865,9 +909,12 @@ fn elaborate_expr_guarded(
                         elab.body.header.phase(),
                         Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
                     )) {
-                decl.init.and_then(|init_id| {
-                    try_eval_const_local_init(exec, elab, file, init_id, ann_ty, span)
-                })
+                match decl.init {
+                    Some(init_id) => {
+                        eval_const_local_init_impl(exec, elab, file, init_id, ann_ty, span, true)?
+                    }
+                    None => None,
+                }
             } else {
                 None
             };
@@ -923,20 +970,32 @@ fn elaborate_expr_guarded(
                     .filter(|t| t.core != TermId::ANY_TYPE)
                     .unwrap_or(init_ty)
             };
-            // Reject runtime `let`/`var` bindings holding comptime-only `Type`
-            // (e.g. `let T = if b { i32 } else { bool };`).
+            // Reject runtime `let`/`var` bindings holding comptime-only types
+            // (`Type`, `Integer`, `meta.*`, comptime-only structs/newtypes, etc.).
             if !decl.comptime
                 && !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
                 && !elab.modal.contains(UnitModalFlags::IN_SPEC)
+                && !matches!(
+                    elab.body.header.phase(),
+                    Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+                )
                 && !elab.undo.in_speculative_probe()
                 && !matches!(file.pat(decl.pat).kind, OwnedPatternKind::Wild)
-                && bind_ty.core == TermId::TYPE
+                && !matches!(
+                    elab.pool().view(bind_ty.core),
+                    TermData::CodeExpr { .. } | TermData::CodePattern { .. }
+                )
+                && is_comptime_only_term_ensured(exec, elab.pt, bind_ty.core)
             {
-                let diag = elab.emit_error(
-                    span,
-                    Some(2268),
-                    "runtime variable cannot have comptime-only type `Type`; use `const` and `inline if`",
-                );
+                let msg = if bind_ty.core == TermId::TYPE {
+                    "runtime variable cannot have comptime-only type `Type`; use `const` and `inline if`".to_string()
+                } else {
+                    let ty_disp = crate::type_display::format_term(elab.pt.fcu, bind_ty.core);
+                    format!(
+                        "runtime variable cannot have comptime-only type `{ty_disp}`; use `const`"
+                    )
+                };
+                let diag = elab.emit_error(span, Some(2268), msg);
                 return Err(ElabError::Failed(diag));
             }
             // If `let q: &a *i32 = b;` declares local reachability target(s) (`&a`), emit
@@ -3333,16 +3392,217 @@ fn elaborate_block(
 }
 
 pub(crate) fn is_comptime_only_term(fcu: &fcu::Fcu, term: TermId) -> bool {
+    let mut visited = SmallVec::<[DeclId; 8]>::new();
+    is_comptime_only_term_rec(fcu, term, 0, &mut visited)
+}
+
+pub(crate) fn is_comptime_only_term_ensured(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    term: TermId,
+) -> bool {
+    let mut visited = SmallVec::<[DeclId; 8]>::new();
+    is_comptime_only_term_ensured_rec(exec, pt, term, 0, &mut visited)
+}
+
+fn is_comptime_only_term_rec(
+    fcu: &fcu::Fcu,
+    term: TermId,
+    depth: u32,
+    visited: &mut SmallVec<[DeclId; 8]>,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
     match fcu.pool.view(term) {
         TermData::Primitive(p) => p.is_comptime_only(),
-        TermData::DomainMarker(_) | TermData::CodeExpr { .. } | TermData::CodePattern { .. } => {
-            true
+        TermData::DomainMarker(_)
+        | TermData::CodeExpr { .. }
+        | TermData::CodePattern { .. }
+        | TermData::ComptimeFunction(_)
+        | TermData::NormalFormFunction { .. } => true,
+        TermData::Optional(inner) | TermData::Pointer(inner) | TermData::Lift(inner) => {
+            is_comptime_only_term_rec(fcu, inner, depth + 1, visited)
         }
-        TermData::Nominal { decl, .. } | TermData::NormalForm { head: decl, .. } => {
-            // `meta.*` types (e.g. `meta.List<str>`, `meta.TypeInfo`) are comptime-only.
-            fcu.cold_meta
-                .decl_path(decl)
+        TermData::Tuple(elems) => elems
+            .into_iter()
+            .any(|e| is_comptime_only_term_rec(fcu, e, depth + 1, visited)),
+        TermData::Record(fields) => fields
+            .into_iter()
+            .any(|(_, fty)| is_comptime_only_term_rec(fcu, fty, depth + 1, visited)),
+        TermData::ErrorResult { errors, result } => {
+            is_comptime_only_term_rec(fcu, result, depth + 1, visited)
+                || errors
+                    .into_iter()
+                    .any(|e| is_comptime_only_term_rec(fcu, e, depth + 1, visited))
+        }
+        TermData::Computation { result, .. } => {
+            is_comptime_only_term_rec(fcu, result, depth + 1, visited)
+        }
+        TermData::Nominal { decl, args } => {
+            if fcu.cold_meta.decl_path(decl).is_some_and(|p| {
+                p.starts_with("meta.")
+                    && !p.ends_with(".SourceSpan")
+                    && !p.ends_with(".CallerLocation")
+            }) {
+                return true;
+            }
+            if visited.contains(&decl) {
+                return false;
+            }
+            if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                if hdr.is_comptime_only {
+                    return true;
+                }
+                visited.push(decl);
+                let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                let fields = comptime_vm::decode_nominal_fields(&fcu.pool, hdr.fields);
+                for f in fields {
+                    let fty = match fcu.pool.view(f.ty) {
+                        TermData::Bound { index, .. } => {
+                            arg_vec.get(index as usize).copied().unwrap_or(f.ty)
+                        }
+                        _ => f.ty,
+                    };
+                    if is_comptime_only_term_rec(fcu, fty, depth + 1, visited) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        TermData::NormalForm { head, args, .. } => {
+            if fcu
+                .cold_meta
+                .decl_path(head)
                 .is_some_and(|p| p.starts_with("meta."))
+            {
+                return true;
+            }
+            let head_name = fcu
+                .decls
+                .meta(head)
+                .map(|m| fcu.pool.sym_str(m.name))
+                .unwrap_or("");
+            match head_name {
+                "Array" => args
+                    .into_iter()
+                    .next()
+                    .is_some_and(|elem| is_comptime_only_term_rec(fcu, elem, depth + 1, visited)),
+                "Tuple" => args
+                    .into_iter()
+                    .any(|a| is_comptime_only_term_rec(fcu, a, depth + 1, visited)),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn is_comptime_only_term_ensured_rec(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    term: TermId,
+    depth: u32,
+    visited: &mut SmallVec<[DeclId; 8]>,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match pt.fcu.pool.view(term) {
+        TermData::Primitive(p) => p.is_comptime_only(),
+        TermData::DomainMarker(_)
+        | TermData::CodeExpr { .. }
+        | TermData::CodePattern { .. }
+        | TermData::ComptimeFunction(_)
+        | TermData::NormalFormFunction { .. } => true,
+        TermData::Optional(inner) | TermData::Pointer(inner) | TermData::Lift(inner) => {
+            is_comptime_only_term_ensured_rec(exec, pt, inner, depth + 1, visited)
+        }
+        TermData::Tuple(elems) => {
+            let es: SmallVec<[TermId; 8]> = elems.into_iter().collect();
+            es.into_iter()
+                .any(|e| is_comptime_only_term_ensured_rec(exec, pt, e, depth + 1, visited))
+        }
+        TermData::Record(fields) => {
+            let fs: SmallVec<[TermId; 8]> = fields.into_iter().map(|(_, t)| t).collect();
+            fs.into_iter()
+                .any(|fty| is_comptime_only_term_ensured_rec(exec, pt, fty, depth + 1, visited))
+        }
+        TermData::ErrorResult { errors, result } => {
+            let errs: SmallVec<[TermId; 4]> = errors.into_iter().collect();
+            is_comptime_only_term_ensured_rec(exec, pt, result, depth + 1, visited)
+                || errs
+                    .into_iter()
+                    .any(|e| is_comptime_only_term_ensured_rec(exec, pt, e, depth + 1, visited))
+        }
+        TermData::Computation { result, .. } => {
+            is_comptime_only_term_ensured_rec(exec, pt, result, depth + 1, visited)
+        }
+        TermData::Nominal { decl, args } => {
+            if pt.fcu.cold_meta.decl_path(decl).is_some_and(|p| {
+                p.starts_with("meta.")
+                    && !p.ends_with(".SourceSpan")
+                    && !p.ends_with(".CallerLocation")
+            }) {
+                return true;
+            }
+            if visited.contains(&decl) {
+                return false;
+            }
+            let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+            let hdr_opt = pt
+                .fcu
+                .decls
+                .nominals
+                .get(decl.0)
+                .copied()
+                .or_else(|| pt.ensure_nominal_header(decl, exec).ok().copied());
+            if let Some(hdr) = hdr_opt {
+                if hdr.is_comptime_only {
+                    return true;
+                }
+                visited.push(decl);
+                let fields = comptime_vm::decode_nominal_fields(&pt.fcu.pool, hdr.fields);
+                for f in fields {
+                    let fty = match pt.fcu.pool.view(f.ty) {
+                        TermData::Bound { index, .. } => {
+                            arg_vec.get(index as usize).copied().unwrap_or(f.ty)
+                        }
+                        _ => f.ty,
+                    };
+                    if is_comptime_only_term_ensured_rec(exec, pt, fty, depth + 1, visited) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        TermData::NormalForm { head, args, .. } => {
+            if pt
+                .fcu
+                .cold_meta
+                .decl_path(head)
+                .is_some_and(|p| p.starts_with("meta."))
+            {
+                return true;
+            }
+            let head_name = pt
+                .fcu
+                .decls
+                .meta(head)
+                .map(|m| pt.fcu.pool.sym_str(m.name))
+                .unwrap_or("");
+            let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+            match head_name {
+                "Array" => arg_vec.first().copied().is_some_and(|elem| {
+                    is_comptime_only_term_ensured_rec(exec, pt, elem, depth + 1, visited)
+                }),
+                "Tuple" => arg_vec
+                    .into_iter()
+                    .any(|a| is_comptime_only_term_ensured_rec(exec, pt, a, depth + 1, visited)),
+                _ => false,
+            }
         }
         _ => false,
     }
@@ -3356,12 +3616,36 @@ fn try_eval_const_local_init(
     ann_ty: Option<TypeRef>,
     span: SourceSpan,
 ) -> Option<(TermId, TypeRef)> {
+    eval_const_local_init_impl(exec, elab, file, init_id, ann_ty, span, false)
+        .ok()
+        .flatten()
+}
+
+fn eval_const_local_init_impl(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    init_id: OwnedExprId,
+    ann_ty: Option<TypeRef>,
+    span: SourceSpan,
+    strict: bool,
+) -> ElabResult<Option<(TermId, TypeRef)>> {
+    // Staged CMTT code handles (`const code: < |- Any > = do { ... inline for ... };`) are
+    // elaborated directly in the enclosing staged context rather than the comptime VM probe.
+    if ann_ty.is_some_and(|t| {
+        matches!(
+            elab.pool().view(t.core),
+            TermData::CodeExpr { .. } | TermData::CodePattern { .. }
+        )
+    }) {
+        return Ok(None);
+    }
     // Fast path: `const T = value'type;`
     if let OwnedExprKind::TypeOf(inner) = &file.expr(init_id).kind {
         if let Some(loc) = lookup_local_from_expr(elab, file, *inner) {
             let t = elab.current_local_ty(loc).core;
             if t != TermId::ANY_TYPE {
-                return Some((t, TypeRef::from_closed(TermId::TYPE)));
+                return Ok(Some((t, TypeRef::from_closed(TermId::TYPE))));
             }
         }
     }
@@ -3408,6 +3692,11 @@ fn try_eval_const_local_init(
     let prev_modal = elab.modal;
     let prev_probe = elab.in_const_eval_probe;
     let prev_rt_probe = elab.in_runtime_const_probe;
+    let saved_undo_mode = if !strict {
+        Some(elab.undo.enter_mode(crate::undo::AttemptMode::Probe))
+    } else {
+        None
+    };
     let mut probe_handles = rustc_hash::FxHashMap::default();
     elab.in_runtime_const_probe = !prev_modal.contains(UnitModalFlags::IN_COMPTIME);
     elab.modal |= UnitModalFlags::IN_COMPTIME;
@@ -3419,17 +3708,31 @@ fn try_eval_const_local_init(
     std::mem::swap(&mut elab.expr_code_handles, &mut probe_handles);
     std::mem::swap(&mut elab.locals, &mut ct_locals);
     std::mem::swap(&mut elab.body, &mut ct_builder);
+    if let Some((pm, pd)) = saved_undo_mode {
+        elab.undo.restore_mode(pm, pd);
+    }
     elab.in_const_eval_probe = prev_probe;
     elab.in_runtime_const_probe = prev_rt_probe;
     elab.modal = prev_modal;
 
-    let (root, ty) = expr_res.ok()?;
+    let (root, ty) = match expr_res {
+        Ok(v) => v,
+        Err(err) => {
+            if strict
+                && !prev_modal.contains(UnitModalFlags::IN_COMPTIME)
+                && !elab.undo.in_speculative_probe()
+            {
+                return Err(err);
+            }
+            return Ok(None);
+        }
+    };
     if matches!(
         elab.pool().view(ty.core),
         TermData::CodeExpr { .. } | TermData::CodePattern { .. }
     ) || resolve_expr_code_handle_in(&ct_builder, &ct_locals, &probe_handles, root).is_some()
     {
-        return None;
+        return Ok(None);
     }
     let ct_body = Arc::new(ct_builder.finish(root));
 
@@ -3444,12 +3747,48 @@ fn try_eval_const_local_init(
     );
     let val = match vm.eval_body(&ct_body, &[]) {
         Ok(v) => v,
-        Err(_) => return None,
+        Err(
+            comptime_vm::VmError::AbstractParameterNotClosed(_)
+            | comptime_vm::VmError::Suspended(_),
+        ) => return Ok(None),
+        Err(vm_err) => {
+            let has_symbolic_params = !elab.clause_scope.is_empty()
+                || elab.modal.contains(UnitModalFlags::ALLOW_OPEN_DEFER)
+                || elab
+                    .locals
+                    .slots
+                    .iter()
+                    .any(|s| s.flags.contains(LocalSlotFlags::COMPTIME));
+            let is_hard_eval_err = matches!(
+                vm_err,
+                comptime_vm::VmError::DivisionByZero
+                    | comptime_vm::VmError::IntegerOverflow
+                    | comptime_vm::VmError::BudgetExhausted
+                    | comptime_vm::VmError::ArenaBudgetExhausted { .. }
+                    | comptime_vm::VmError::CallDepthExceeded { .. }
+                    | comptime_vm::VmError::CompileError(_)
+                    | comptime_vm::VmError::PhaseMismatch { .. }
+            );
+            if strict
+                && !prev_modal.contains(UnitModalFlags::IN_COMPTIME)
+                && !elab.undo.in_speculative_probe()
+                && (is_hard_eval_err || !has_symbolic_params)
+            {
+                let err_msg = crate::type_display::format_vm_error(elab.pt.fcu, &vm_err);
+                let diag = elab.emit_error(
+                    span,
+                    Some(2503),
+                    format!("const evaluation failed: {err_msg}"),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            return Ok(None);
+        }
     };
     if val == TermId::ANY_TYPE {
-        return None;
+        return Ok(None);
     }
-    Some((val, ty))
+    Ok(Some((val, ty)))
 }
 
 fn extract_simple_const_term(elab: &UnitElab<'_, '_, '_>, expr: ExprId) -> Option<TermId> {
@@ -10813,6 +11152,46 @@ fn finish_decl_call_full(
             elab.body.header.phase(),
             Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
         );
+    // Enforce comptime/runtime phase boundary: comptime contexts cannot call ordinary
+    // runtime functions or methods (even `pure fn`), only `comptime fn`, `normal_form`,
+    // constructors, type/const bindings, and comptime trait members.
+    if in_comptime_ctx && !elab.undo.in_speculative_probe() {
+        if let Some(m) = meta {
+            let is_fn_like = matches!(m.kind, DeclKind::Function | DeclKind::Method);
+            if is_fn_like && !m.flags.contains(DeclFlags::IS_COMPTIME) {
+                let mut is_ct_sig = false;
+                if let Ok(sig) = elab.pt.ensure_decl_sig(decl, exec).copied() {
+                    if sig.attrs.contains(fcu::DeclAttrBits::PURE_COMPTIME) {
+                        is_ct_sig = true;
+                    } else {
+                        let mut cur = sig.sig;
+                        for _ in 0..4 {
+                            match elab.pool().view(cur) {
+                                TermData::ComptimeFunction(_)
+                                | TermData::NormalFormFunction { .. } => {
+                                    is_ct_sig = true;
+                                    break;
+                                }
+                                TermData::PureFunction(inner) | TermData::UnsafeFunction(inner) => {
+                                    cur = inner;
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+                if !is_ct_sig {
+                    let fn_name = elab.pool().sym_str(m.name).to_string();
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2503),
+                        format!("cannot call runtime function `{fn_name}` from comptime context"),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+            }
+        }
+    }
     if !in_comptime_ctx && meta.is_some_and(|m| m.kind == DeclKind::Const) {
         if let Ok(cv) = elab.pt.ensure_const_val(decl, exec) {
             if let TermData::ValFunction { args: fn_args, .. } = elab.pool().view(cv.val) {
@@ -12241,7 +12620,51 @@ fn elaborate_decl_ref(
     match kind {
         DeclKind::Const => {
             let cv = elab.pt.ensure_const_val(decl, exec)?;
-            let ty = TypeRef::from_closed(cv.ty);
+            let mut ty = TypeRef::from_closed(cv.ty);
+            if !elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
+                if cv.ty == TermId::INTEGER {
+                    if let Some(exp) = expected {
+                        if matches!(
+                            elab.pool().view(exp.core),
+                            TermData::Primitive(
+                                Primitive::I8
+                                    | Primitive::I16
+                                    | Primitive::I32
+                                    | Primitive::I64
+                                    | Primitive::I128
+                                    | Primitive::Isize
+                                    | Primitive::U8
+                                    | Primitive::U16
+                                    | Primitive::U32
+                                    | Primitive::U64
+                                    | Primitive::U128
+                                    | Primitive::Usize
+                            )
+                        ) {
+                            ty = exp;
+                        } else {
+                            ty = TypeRef::from_closed(TermId::I32);
+                        }
+                    } else {
+                        ty = TypeRef::from_closed(TermId::I32);
+                    }
+                } else if cv.ty == TermId::FLOAT {
+                    if let Some(exp) = expected {
+                        if matches!(
+                            elab.pool().view(exp.core),
+                            TermData::Primitive(
+                                Primitive::F16 | Primitive::Bf16 | Primitive::F32 | Primitive::F64
+                            )
+                        ) {
+                            ty = exp;
+                        } else {
+                            ty = TypeRef::from_closed(TermId::F64);
+                        }
+                    } else {
+                        ty = TypeRef::from_closed(TermId::F64);
+                    }
+                }
+            }
             let e = elab
                 .body
                 .emit_comptime_value(TypeRef::from_closed(cv.val), ty, range);

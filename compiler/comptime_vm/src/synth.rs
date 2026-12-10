@@ -239,6 +239,10 @@ impl StagedSynthDefs {
     ) -> VmResult<DeclId> {
         self.check_limit(max_synth_defs)?;
         validate_unique_field_names(pool, &fields)?;
+        let is_comptime_only = is_comptime_only
+            || fields
+                .iter()
+                .any(|f| synth_term_is_comptime_only(pool, f.ty, 0));
 
         let canonical_hash = hash_nominal_spec(
             pool,
@@ -286,6 +290,8 @@ impl StagedSynthDefs {
         max_synth_defs: usize,
     ) -> VmResult<DeclId> {
         self.check_limit(max_synth_defs)?;
+        let is_comptime_only =
+            is_comptime_only || synth_term_is_comptime_only(pool, representation, 0);
 
         let fields = vec![SynthFieldSpec {
             name: SymId::EMPTY,
@@ -337,6 +343,12 @@ impl StagedSynthDefs {
         max_synth_defs: usize,
     ) -> VmResult<DeclId> {
         self.check_limit(max_synth_defs)?;
+        let is_comptime_only = is_comptime_only
+            || variants.iter().any(|v| {
+                v.fields
+                    .iter()
+                    .any(|f| synth_term_is_comptime_only(pool, f.ty, 0))
+            });
         let mut seen_variants = FxHashSet::default();
         for v in &variants {
             if !seen_variants.insert(v.name) {
@@ -565,6 +577,38 @@ pub fn decode_nominal_fields(pool: &SemanticPool, slice: ExtraSlice) -> Vec<Synt
             ty: TermId(w[1]),
         })
         .collect()
+}
+
+fn synth_term_is_comptime_only(pool: &SemanticPool, ty: TermId, depth: u32) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match pool.view(ty) {
+        semantic_pool::TermData::Primitive(p) => p.is_comptime_only(),
+        semantic_pool::TermData::DomainMarker(_)
+        | semantic_pool::TermData::ComptimeFunction(_)
+        | semantic_pool::TermData::NormalFormFunction { .. }
+        | semantic_pool::TermData::CodeExpr { .. }
+        | semantic_pool::TermData::CodePattern { .. } => true,
+        semantic_pool::TermData::Optional(inner)
+        | semantic_pool::TermData::Pointer(inner)
+        | semantic_pool::TermData::Lift(inner) => {
+            synth_term_is_comptime_only(pool, inner, depth + 1)
+        }
+        semantic_pool::TermData::Tuple(elems) => elems
+            .into_iter()
+            .any(|e| synth_term_is_comptime_only(pool, e, depth + 1)),
+        semantic_pool::TermData::Record(fields) => fields
+            .into_iter()
+            .any(|(_, fty)| synth_term_is_comptime_only(pool, fty, depth + 1)),
+        semantic_pool::TermData::ErrorResult { errors, result } => {
+            synth_term_is_comptime_only(pool, result, depth + 1)
+                || errors
+                    .into_iter()
+                    .any(|e| synth_term_is_comptime_only(pool, e, depth + 1))
+        }
+        _ => false,
+    }
 }
 
 /// Encode nominal enum variants into `SemanticPool.extra`:
