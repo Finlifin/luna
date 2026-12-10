@@ -428,6 +428,8 @@ mod imp {
 
     const LLVM_CODE_MODEL_DEFAULT: c_int = 0;
 
+    const LLVM_ASSEMBLY_FILE: c_int = 0;
+
     const LLVM_OBJECT_FILE: c_int = 1;
 
     const LLVM_VERIFIER_RETURN_STATUS: c_int = 2;
@@ -499,7 +501,9 @@ mod imp {
 
     const LLVM_REAL_ONE: c_int = 6;
 
-    const LLVM_REAL_UNE: c_int = 13;
+    const LLVM_REAL_UNO: c_int = 8;
+
+    const LLVM_REAL_UNE: c_int = 14;
 
     // ── Resolved LLVM-C Symbol Table ─────────────────────────────────────────
 
@@ -1857,6 +1861,53 @@ mod imp {
                 return Err("LLVMPrintModuleToString returned null".into());
             }
             Ok(self.engine.take_message(raw))
+        }
+
+        /// Emit target assembly text for the active LLVM module (used by `luna dump --emit asm`).
+        pub fn emit_assembly_text(&mut self) -> Result<String, String> {
+            if let Some(ref err) = self.error {
+                return Err(err.clone());
+            }
+            let _lock = self
+                .engine
+                .single_thread_lock
+                .as_ref()
+                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+            let active = self
+                .active
+                .as_ref()
+                .ok_or_else(|| "LLVM module has not been initialized".to_string())?;
+            let sym = &self.engine.sym;
+            let mut err_msg: *mut c_char = null_mut();
+            let mut out_buf: LLVMMemoryBufferRef = null_mut();
+            let failed = unsafe {
+                (sym.target_machine_emit_to_memory_buffer)(
+                    active.target_machine,
+                    active.module,
+                    LLVM_ASSEMBLY_FILE,
+                    &mut err_msg,
+                    &mut out_buf,
+                )
+            };
+            if failed != 0 || out_buf.is_null() {
+                if !out_buf.is_null() {
+                    unsafe { (sym.dispose_memory_buffer)(out_buf) };
+                }
+                let msg = self.engine.take_message(err_msg);
+                return Err(format!("LLVM assembly emission failed: {msg}"));
+            }
+            if !err_msg.is_null() {
+                unsafe { (sym.dispose_message)(err_msg) };
+            }
+            let start = unsafe { (sym.get_buffer_start)(out_buf) };
+            let len = unsafe { (sym.get_buffer_size)(out_buf) };
+            let bytes = if len == 0 || start.is_null() {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(start.cast::<u8>(), len) }.to_vec()
+            };
+            unsafe { (sym.dispose_memory_buffer)(out_buf) };
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
         }
 
         fn record_error(&mut self, msg: impl Into<String>) {
@@ -5089,8 +5140,7 @@ mod imp {
                 }
                 "isnan" => {
                     let r = unsafe {
-                        // LLVMRealUNO = 14
-                        (sym.build_fcmp)(builder, 14, vals[0], vals[0], c_name.as_ptr())
+                        (sym.build_fcmp)(builder, LLVM_REAL_UNO, vals[0], vals[0], c_name.as_ptr())
                     };
                     return self.push_val(r);
                 }
@@ -5113,6 +5163,290 @@ mod imp {
                     let inf = unsafe { (sym.const_real)(ft, f64::INFINITY) };
                     let r = unsafe {
                         (sym.build_fcmp)(builder, LLVM_REAL_OEQ, abs_v, inf, c_name.as_ptr())
+                    };
+                    return self.push_val(r);
+                }
+                "signbit" => {
+                    let ft = unsafe { (sym.type_of)(vals[0]) };
+                    let fk = unsafe { (sym.get_type_kind)(ft) };
+                    let i16_ty = unsafe { (sym.int_type_in_context)(ctx, 16) };
+                    let ity = match fk {
+                        LLVM_HALF_TYPE_KIND | LLVM_BFLOAT_TYPE_KIND => i16_ty,
+                        LLVM_FLOAT_TYPE_KIND => i32_ty,
+                        _ => i64_ty,
+                    };
+                    let bits =
+                        unsafe { (sym.build_bit_cast)(builder, vals[0], ity, c"sb_bits".as_ptr()) };
+                    let zero = unsafe { (sym.const_int)(ity, 0, 0) };
+                    let r = unsafe {
+                        (sym.build_icmp)(builder, LLVM_INT_SLT, bits, zero, c_name.as_ptr())
+                    };
+                    return self.push_val(r);
+                }
+                "isnormal" | "issubnormal" => {
+                    let ft = unsafe { (sym.type_of)(vals[0]) };
+                    let fk = unsafe { (sym.get_type_kind)(ft) };
+                    let i16_ty = unsafe { (sym.int_type_in_context)(ctx, 16) };
+                    let (ity, exp_mask, mant_mask): (LLVMTypeRef, u64, u64) = match fk {
+                        LLVM_HALF_TYPE_KIND => (i16_ty, 0x7C00, 0x03FF),
+                        LLVM_BFLOAT_TYPE_KIND => (i16_ty, 0x7F80, 0x007F),
+                        LLVM_FLOAT_TYPE_KIND => (i32_ty, 0x7F80_0000, 0x007F_FFFF),
+                        _ => (i64_ty, 0x7FF0_0000_0000_0000, 0x000F_FFFF_FFFF_FFFF),
+                    };
+                    let bits =
+                        unsafe { (sym.build_bit_cast)(builder, vals[0], ity, c"fp_bits".as_ptr()) };
+                    let zero = unsafe { (sym.const_int)(ity, 0, 0) };
+                    let em = unsafe { (sym.const_int)(ity, exp_mask as c_ulonglong, 0) };
+                    let exp = unsafe { (sym.build_and)(builder, bits, em, c"fp_exp".as_ptr()) };
+                    let r = if op_short == "isnormal" {
+                        let nz = unsafe {
+                            (sym.build_icmp)(builder, LLVM_INT_NE, exp, zero, c"fp_enz".as_ptr())
+                        };
+                        let nf = unsafe {
+                            (sym.build_icmp)(builder, LLVM_INT_NE, exp, em, c"fp_enf".as_ptr())
+                        };
+                        unsafe { (sym.build_and)(builder, nz, nf, c_name.as_ptr()) }
+                    } else {
+                        let mm = unsafe { (sym.const_int)(ity, mant_mask as c_ulonglong, 0) };
+                        let mant =
+                            unsafe { (sym.build_and)(builder, bits, mm, c"fp_mant".as_ptr()) };
+                        let ez = unsafe {
+                            (sym.build_icmp)(builder, LLVM_INT_EQ, exp, zero, c"fp_ez".as_ptr())
+                        };
+                        let mnz = unsafe {
+                            (sym.build_icmp)(builder, LLVM_INT_NE, mant, zero, c"fp_mnz".as_ptr())
+                        };
+                        unsafe { (sym.build_and)(builder, ez, mnz, c_name.as_ptr()) }
+                    };
+                    return self.push_val(r);
+                }
+                "powi" => {
+                    let ft = unsafe { (sym.type_of)(vals[0]) };
+                    let fk = unsafe { (sym.get_type_kind)(ft) };
+                    let f32_ty = unsafe { (sym.float_type_in_context)(ctx) };
+                    let promote = matches!(fk, LLVM_HALF_TYPE_KIND | LLVM_BFLOAT_TYPE_KIND);
+                    let work_ty = if promote { f32_ty } else { ft };
+                    let base = if promote {
+                        unsafe { (sym.build_fp_ext)(builder, vals[0], f32_ty, c"pw_ext".as_ptr()) }
+                    } else {
+                        vals[0]
+                    };
+                    let mut ov = [work_ty, i32_ty];
+                    let mut ca = [base, vals[1]];
+                    let raw = call_llvm_intr("llvm.powi", &mut ov, &mut ca, false);
+                    let r = if promote {
+                        unsafe { (sym.build_fp_trunc)(builder, raw, ft, c_name.as_ptr()) }
+                    } else {
+                        raw
+                    };
+                    return self.push_val(r);
+                }
+                "ldexp" => {
+                    let ft = unsafe { (sym.type_of)(vals[0]) };
+                    let fk = unsafe { (sym.get_type_kind)(ft) };
+                    let f32_ty = unsafe { (sym.float_type_in_context)(ctx) };
+                    let f64_ty = unsafe { (sym.double_type_in_context)(ctx) };
+                    let is_f64 = fk == LLVM_DOUBLE_TYPE_KIND;
+                    let promote = matches!(fk, LLVM_HALF_TYPE_KIND | LLVM_BFLOAT_TYPE_KIND);
+                    let work_ty = if is_f64 { f64_ty } else { f32_ty };
+                    let fn_name = if is_f64 { "ldexp" } else { "ldexpf" };
+                    let x = if promote {
+                        unsafe { (sym.build_fp_ext)(builder, vals[0], f32_ty, c"ld_ext".as_ptr()) }
+                    } else {
+                        vals[0]
+                    };
+                    let mut ptys = [work_ty, i32_ty];
+                    let fty = unsafe { (sym.function_type)(work_ty, ptys.as_mut_ptr(), 2, 0) };
+                    let c_fn = Self::to_cstring(fn_name);
+                    let fval = {
+                        let existing = unsafe { (sym.get_named_function)(module, c_fn.as_ptr()) };
+                        if !existing.is_null() {
+                            existing
+                        } else {
+                            unsafe { (sym.add_function)(module, c_fn.as_ptr(), fty) }
+                        }
+                    };
+                    let mut ca = [x, vals[1]];
+                    let raw = unsafe {
+                        (sym.build_call2)(builder, fty, fval, ca.as_mut_ptr(), 2, c_name.as_ptr())
+                    };
+                    let r = if promote {
+                        unsafe { (sym.build_fp_trunc)(builder, raw, ft, c_name.as_ptr()) }
+                    } else {
+                        raw
+                    };
+                    return self.push_val(r);
+                }
+                "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "asinh" | "acosh"
+                | "atanh" | "cbrt" | "expm1" | "log1p" | "erf" | "erfc" | "tgamma" | "lgamma" => {
+                    let ft = unsafe { (sym.type_of)(vals[0]) };
+                    let fk = unsafe { (sym.get_type_kind)(ft) };
+                    let f32_ty = unsafe { (sym.float_type_in_context)(ctx) };
+                    let f64_ty = unsafe { (sym.double_type_in_context)(ctx) };
+                    let is_f64 = fk == LLVM_DOUBLE_TYPE_KIND;
+                    let promote = matches!(fk, LLVM_HALF_TYPE_KIND | LLVM_BFLOAT_TYPE_KIND);
+                    let work_ty = if is_f64 { f64_ty } else { f32_ty };
+                    let fn_name = if is_f64 {
+                        op_short.to_string()
+                    } else {
+                        format!("{op_short}f")
+                    };
+                    let x = if promote {
+                        unsafe { (sym.build_fp_ext)(builder, vals[0], f32_ty, c"lm_ext".as_ptr()) }
+                    } else {
+                        vals[0]
+                    };
+                    let mut ptys = [work_ty];
+                    let fty = unsafe { (sym.function_type)(work_ty, ptys.as_mut_ptr(), 1, 0) };
+                    let c_fn = Self::to_cstring(&fn_name);
+                    let fval = {
+                        let existing = unsafe { (sym.get_named_function)(module, c_fn.as_ptr()) };
+                        if !existing.is_null() {
+                            existing
+                        } else {
+                            unsafe { (sym.add_function)(module, c_fn.as_ptr(), fty) }
+                        }
+                    };
+                    let mut ca = [x];
+                    let raw = unsafe {
+                        (sym.build_call2)(builder, fty, fval, ca.as_mut_ptr(), 1, c_name.as_ptr())
+                    };
+                    let r = if promote {
+                        unsafe { (sym.build_fp_trunc)(builder, raw, ft, c_name.as_ptr()) }
+                    } else {
+                        raw
+                    };
+                    return self.push_val(r);
+                }
+                "atan2" | "hypot" | "fdim" | "nextafter" => {
+                    let ft = unsafe { (sym.type_of)(vals[0]) };
+                    let fk = unsafe { (sym.get_type_kind)(ft) };
+                    let f32_ty = unsafe { (sym.float_type_in_context)(ctx) };
+                    let f64_ty = unsafe { (sym.double_type_in_context)(ctx) };
+                    let is_f64 = fk == LLVM_DOUBLE_TYPE_KIND;
+                    let promote = matches!(fk, LLVM_HALF_TYPE_KIND | LLVM_BFLOAT_TYPE_KIND);
+                    let work_ty = if is_f64 { f64_ty } else { f32_ty };
+                    let fn_name = if is_f64 {
+                        op_short.to_string()
+                    } else {
+                        format!("{op_short}f")
+                    };
+                    let x = if promote {
+                        unsafe { (sym.build_fp_ext)(builder, vals[0], f32_ty, c"lm2_x".as_ptr()) }
+                    } else {
+                        vals[0]
+                    };
+                    let y = if promote {
+                        unsafe { (sym.build_fp_ext)(builder, vals[1], f32_ty, c"lm2_y".as_ptr()) }
+                    } else {
+                        vals[1]
+                    };
+                    let mut ptys = [work_ty, work_ty];
+                    let fty = unsafe { (sym.function_type)(work_ty, ptys.as_mut_ptr(), 2, 0) };
+                    let c_fn = Self::to_cstring(&fn_name);
+                    let fval = {
+                        let existing = unsafe { (sym.get_named_function)(module, c_fn.as_ptr()) };
+                        if !existing.is_null() {
+                            existing
+                        } else {
+                            unsafe { (sym.add_function)(module, c_fn.as_ptr(), fty) }
+                        }
+                    };
+                    let mut ca = [x, y];
+                    let raw = unsafe {
+                        (sym.build_call2)(builder, fty, fval, ca.as_mut_ptr(), 2, c_name.as_ptr())
+                    };
+                    let r = if promote {
+                        unsafe { (sym.build_fp_trunc)(builder, raw, ft, c_name.as_ptr()) }
+                    } else {
+                        raw
+                    };
+                    return self.push_val(r);
+                }
+                "lgamma_sign" => {
+                    let ft = unsafe { (sym.type_of)(vals[0]) };
+                    let fk = unsafe { (sym.get_type_kind)(ft) };
+                    let f32_ty = unsafe { (sym.float_type_in_context)(ctx) };
+                    let f64_ty = unsafe { (sym.double_type_in_context)(ctx) };
+                    let is_f64 = fk == LLVM_DOUBLE_TYPE_KIND;
+                    let promote = matches!(fk, LLVM_HALF_TYPE_KIND | LLVM_BFLOAT_TYPE_KIND);
+                    let work_ty = if is_f64 { f64_ty } else { f32_ty };
+                    let fn_name = if is_f64 { "lgamma_r" } else { "lgammaf_r" };
+                    let x = if promote {
+                        unsafe { (sym.build_fp_ext)(builder, vals[0], f32_ty, c"lg_ext".as_ptr()) }
+                    } else {
+                        vals[0]
+                    };
+                    let sign_slot =
+                        unsafe { (sym.build_alloca)(builder, i32_ty, c"lg_signp".as_ptr()) };
+                    let mut ptys = [work_ty, ptr_ty];
+                    let fty = unsafe { (sym.function_type)(work_ty, ptys.as_mut_ptr(), 2, 0) };
+                    let c_fn = Self::to_cstring(fn_name);
+                    let fval = {
+                        let existing = unsafe { (sym.get_named_function)(module, c_fn.as_ptr()) };
+                        if !existing.is_null() {
+                            existing
+                        } else {
+                            unsafe { (sym.add_function)(module, c_fn.as_ptr(), fty) }
+                        }
+                    };
+                    let mut ca = [x, sign_slot];
+                    unsafe {
+                        (sym.build_call2)(builder, fty, fval, ca.as_mut_ptr(), 2, c"lg_r".as_ptr());
+                    }
+                    let sign =
+                        unsafe { (sym.build_load2)(builder, i32_ty, sign_slot, c_name.as_ptr()) };
+                    return self.push_val(sign);
+                }
+                "remquo_rem" | "remquo_quo" => {
+                    let ft = unsafe { (sym.type_of)(vals[0]) };
+                    let fk = unsafe { (sym.get_type_kind)(ft) };
+                    let f32_ty = unsafe { (sym.float_type_in_context)(ctx) };
+                    let f64_ty = unsafe { (sym.double_type_in_context)(ctx) };
+                    let is_f64 = fk == LLVM_DOUBLE_TYPE_KIND;
+                    let promote = matches!(fk, LLVM_HALF_TYPE_KIND | LLVM_BFLOAT_TYPE_KIND);
+                    let work_ty = if is_f64 { f64_ty } else { f32_ty };
+                    let fn_name = if is_f64 { "remquo" } else { "remquof" };
+                    let x = if promote {
+                        unsafe { (sym.build_fp_ext)(builder, vals[0], f32_ty, c"rq_x".as_ptr()) }
+                    } else {
+                        vals[0]
+                    };
+                    let y = if promote {
+                        unsafe { (sym.build_fp_ext)(builder, vals[1], f32_ty, c"rq_y".as_ptr()) }
+                    } else {
+                        vals[1]
+                    };
+                    let quo_slot =
+                        unsafe { (sym.build_alloca)(builder, i32_ty, c"rq_quop".as_ptr()) };
+                    let mut ptys = [work_ty, work_ty, ptr_ty];
+                    let fty = unsafe { (sym.function_type)(work_ty, ptys.as_mut_ptr(), 3, 0) };
+                    let c_fn = Self::to_cstring(fn_name);
+                    let fval = {
+                        let existing = unsafe { (sym.get_named_function)(module, c_fn.as_ptr()) };
+                        if !existing.is_null() {
+                            existing
+                        } else {
+                            unsafe { (sym.add_function)(module, c_fn.as_ptr(), fty) }
+                        }
+                    };
+                    let mut ca = [x, y, quo_slot];
+                    let rem_raw = unsafe {
+                        (sym.build_call2)(
+                            builder,
+                            fty,
+                            fval,
+                            ca.as_mut_ptr(),
+                            3,
+                            c"rq_rem".as_ptr(),
+                        )
+                    };
+                    let r = if op_short == "remquo_quo" {
+                        unsafe { (sym.build_load2)(builder, i32_ty, quo_slot, c_name.as_ptr()) }
+                    } else if promote {
+                        unsafe { (sym.build_fp_trunc)(builder, rem_raw, ft, c_name.as_ptr()) }
+                    } else {
+                        rem_raw
                     };
                     return self.push_val(r);
                 }
@@ -5828,6 +6162,10 @@ mod imp {
         }
 
         pub fn print_module_ir_for_inspection(&self) -> Result<String, String> {
+            Err("direct dlopen LLVM-C IRBuilder is only supported on Unix hosts".into())
+        }
+
+        pub fn emit_assembly_text(&mut self) -> Result<String, String> {
             Err("direct dlopen LLVM-C IRBuilder is only supported on Unix hosts".into())
         }
     }

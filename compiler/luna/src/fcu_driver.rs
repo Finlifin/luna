@@ -1274,6 +1274,119 @@ pub fn build_path_fcu(
     })
 }
 
+fn lower_units_for_inspection(sess: &PreparedFcuSession) -> Result<LoweredMonoBatch, String> {
+    if let Some(main_decl) = find_primary_main_decl(&sess.fcu, sess.primary_fcu_id) {
+        let main_key = MonoKey::monomorphic(main_decl);
+        let mut lowered = lower_reachable_mono_units(&sess.fcu, &sess.exec, &[main_key], false)?;
+        if let Some(main_unit_idx) = lowered
+            .units
+            .iter()
+            .position(|u| u.key.decl == main_decl && u.key.type_args.is_empty())
+        {
+            let main_needs_wrapper = lowered.units[main_unit_idx].symbol != "main"
+                || lowered.units[main_unit_idx].link_attrs.abi != CallConv::C
+                || lowered.units[main_unit_idx].return_ty.core != TermId::I32;
+            if main_needs_wrapper {
+                let main_ret = lowered.units[main_unit_idx].return_ty;
+                let main_owner_pkg = lowered.units[main_unit_idx].owner_pkg;
+                let main_owner_mod = lowered.units[main_unit_idx].owner_module;
+                let wrapper = synthesize_c_main_wrapper(
+                    &sess.fcu,
+                    main_key,
+                    main_ret,
+                    main_owner_pkg,
+                    main_owner_mod,
+                    lowered.next_synth_decl_id(),
+                );
+                lowered.units.push(wrapper);
+            }
+        }
+        return Ok(lowered);
+    }
+
+    let mut pt = sess.fcu.per_thread(ThreadId(0));
+    let mut roots: Vec<MonoKey> = Vec::new();
+    for raw in 0..sess.fcu.decls.decl_count() {
+        let decl = DeclId(raw);
+        let Some(meta) = sess.fcu.decls.meta(decl) else {
+            continue;
+        };
+        if meta.pkg != sess.primary_fcu_id {
+            continue;
+        }
+        if !matches!(
+            meta.kind,
+            DeclKind::Function | DeclKind::Method | DeclKind::Test
+        ) {
+            continue;
+        }
+        if meta.flags.contains(fcu::DeclFlags::IS_COMPTIME) {
+            continue;
+        }
+        if let Ok(sig) = pt.ensure_decl_sig(decl, &sess.exec)
+            && sig.type_params.is_empty()
+        {
+            roots.push(MonoKey::monomorphic(decl));
+        }
+    }
+    lower_reachable_mono_units(&sess.fcu, &sess.exec, &roots, false)
+}
+
+/// Emit LLVM IR text, assembly text, native object bytes, or LLVM bitcode bytes for `entry`
+/// using the pure-FCU pipeline.
+pub fn emit_artifact_path_fcu(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    options: FcuBuildOptions,
+    kind: crate::host::fcu_codegen::SingleModuleArtifact,
+) -> Result<Vec<u8>, String> {
+    let sess = prepare_fcu_session(
+        entry,
+        sysroot,
+        cache_dir,
+        options.jobs,
+        true,
+        options.include_dev_dependencies,
+    )?;
+    if sess.error_count > 0 {
+        emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
+        return Err(sess.diagnostics.join(""));
+    }
+    let lowered = lower_units_for_inspection(&sess)?;
+    let mut cg_cfg = FcuCodegenConfig {
+        opt_level: options.opt_level,
+        lto_mode: LtoMode::None,
+        jobs: options.jobs,
+        verify_modules: options.verify_modules,
+        ..FcuCodegenConfig::fast_debug(options.jobs)
+    };
+    if let Some(cpu) = &options.target_cpu {
+        cg_cfg.toolchain.target_cpu = Some(cpu.clone());
+    }
+    crate::host::fcu_codegen::emit_single_module_artifact(&sess.fcu, &lowered.units, &cg_cfg, kind)
+}
+
+/// Dump lowered FCU `IirUnit`s for `entry` as formatted text (`luna dump --emit iir`).
+pub fn dump_iir_path_fcu(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    jobs: usize,
+) -> Result<String, String> {
+    let sess = prepare_fcu_session(entry, sysroot, cache_dir, jobs, true, false)?;
+    if sess.error_count > 0 {
+        emit_fcu_diagnostics_to_stderr(&sess.diagnostics);
+        return Err(sess.diagnostics.join(""));
+    }
+    let lowered = lower_units_for_inspection(&sess)?;
+    let mut out = String::new();
+    for unit in &lowered.units {
+        out.push_str(&format!("{}\n", fcu_iir::IirUnitDisplay(&sess.fcu, unit)));
+    }
+    Ok(out)
+}
+
 /// Compile and natively execute all `test` declarations in the primary package of `entry`
 /// using the pure-FCU pipeline with shared-library `.so` + `.flobj` CGU caching across edits!
 pub fn test_path_fcu(

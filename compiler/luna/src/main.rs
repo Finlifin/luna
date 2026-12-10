@@ -2,9 +2,10 @@
 
 use luna::cli::{self, Command, Emit, HostOutput};
 use luna::fcu_driver::{
-    FcuBuildOptions, build_path_fcu, check_path_fcu, dump_ast_or_hir, fcu_default_lto_mode,
-    fcu_opt_level, format_test_report, test_path_fcu,
+    FcuBuildOptions, build_path_fcu, check_path_fcu, dump_ast_or_hir, emit_artifact_path_fcu,
+    fcu_default_lto_mode, fcu_opt_level, format_test_report, test_path_fcu,
 };
+use luna::host::fcu_codegen::SingleModuleArtifact;
 use luna::pkg::sysroot::{SysrootContext, resolve_sysroot};
 
 mod output;
@@ -120,7 +121,7 @@ fn main() -> ExitCode {
             Emit::Hir => dump_ast_or_hir(&options.input, false)
                 .and_then(|dump| write_text_output(&options, &dump)),
             other => Err(format!(
-                "`--emit {other:?}` was retired with the legacy NIR pipeline; use `--emit ast`, `--emit hir`, or `luna check`"
+                "`--emit {other:?}` was retired with the legacy NIR pipeline; use `--emit ast`, `--emit hir`, `--emit llvm`, or `--emit asm`"
             )),
         },
         Command::PackageStream { .. } => Err(
@@ -187,14 +188,30 @@ fn run_fcu_build(
     output_kind: HostOutput,
     optimization: Option<luna::host::OptimizationLevel>,
 ) -> Result<(), String> {
-    if output_kind != HostOutput::Executable {
-        return Err(format!(
-            "pure-FCU build emits native executables directly (unsupported output kind {output_kind:?})"
-        ));
-    }
     let sysroot = resolve_bare_sysroot(options)?;
     let cache_dir = options.incremental.effective_cache_dir();
     let jobs = options.incremental.effective_jobs();
+    let opt_level = fcu_opt_level(optimization);
+
+    if matches!(output_kind, HostOutput::Llvm | HostOutput::Assembly) {
+        let fcu_opts = FcuBuildOptions {
+            opt_level,
+            lto_mode: fcu_iir::LtoMode::None,
+            jobs,
+            verify_modules: true,
+            target_cpu: options.build_targets.target_cpu.clone(),
+            ..FcuBuildOptions::default()
+        };
+        let kind = if output_kind == HostOutput::Assembly {
+            SingleModuleArtifact::Assembly
+        } else {
+            SingleModuleArtifact::LlvmIr
+        };
+        let bytes = emit_artifact_path_fcu(&options.input, &sysroot, &cache_dir, fcu_opts, kind)?;
+        let text = String::from_utf8_lossy(&bytes);
+        return write_text_output(options, &text);
+    }
+
     let out_path = match &options.output {
         Some(path) => path.clone(),
         None => {
@@ -221,7 +238,34 @@ fn run_fcu_build(
             out_path.display()
         ));
     }
-    let opt_level = fcu_opt_level(optimization);
+
+    if matches!(output_kind, HostOutput::Object | HostOutput::Bitcode) {
+        let fcu_opts = FcuBuildOptions {
+            opt_level,
+            lto_mode: fcu_iir::LtoMode::None,
+            jobs,
+            verify_modules: true,
+            target_cpu: options.build_targets.target_cpu.clone(),
+            ..FcuBuildOptions::default()
+        };
+        let kind = if output_kind == HostOutput::Bitcode {
+            SingleModuleArtifact::Bitcode
+        } else {
+            SingleModuleArtifact::Object
+        };
+        let bytes = emit_artifact_path_fcu(&options.input, &sysroot, &cache_dir, fcu_opts, kind)?;
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("cannot create output directory '{}': {e}", parent.display())
+            })?;
+        }
+        std::fs::write(&out_path, &bytes)
+            .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))?;
+        return Ok(());
+    }
+
     let fcu_opts = FcuBuildOptions {
         opt_level,
         lto_mode: fcu_default_lto_mode(opt_level),

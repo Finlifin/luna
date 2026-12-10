@@ -445,6 +445,78 @@ pub fn compile_cgus_parallel(
     })
 }
 
+/// Single-module artifact output kinds supported by `luna dump --emit llvm|asm` and
+/// `luna build --emit object|bitcode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleModuleArtifact {
+    LlvmIr,
+    Assembly,
+    Object,
+    Bitcode,
+}
+
+/// Emit a single merged LLVM module containing all `all_units` to LLVM IR text, assembly text,
+/// native object bytes, or LLVM bitcode bytes.
+pub fn emit_single_module_artifact(
+    fcu: &Fcu,
+    all_units: &[IirUnit],
+    config: &FcuCodegenConfig,
+    kind: SingleModuleArtifact,
+) -> Result<Vec<u8>, String> {
+    let engine = LlvmBuilderEngine::load_for_toolchain(&config.toolchain)?;
+    let (target, cpu, attrs) = resolve_target_and_cpu(engine, &config.toolchain)?;
+    let artifact_kind = match kind {
+        SingleModuleArtifact::Bitcode => CguArtifactKind::Flbc,
+        SingleModuleArtifact::LlvmIr
+        | SingleModuleArtifact::Assembly
+        | SingleModuleArtifact::Object => CguArtifactKind::Flobj,
+    };
+    let mut unit_indices: Vec<usize> = (0..all_units.len()).collect();
+    unit_indices.sort_by(|&a, &b| all_units[a].symbol.cmp(&all_units[b].symbol));
+    let defined_symbols: Vec<(String, [u8; 32])> = unit_indices
+        .iter()
+        .map(|&i| (all_units[i].symbol.clone(), all_units[i].content_hash))
+        .collect();
+    let cgu = fcu_iir::CguDescriptor {
+        id: CguId(0),
+        name: "module".to_string(),
+        kind: fcu_iir::CguKind::LibraryModule {
+            pkg: all_units.first().map_or(fcu::PackageId(0), |u| u.owner_pkg),
+            module: all_units
+                .first()
+                .map_or(fcu::ModuleId(0), |u| u.owner_module),
+            shard: 0,
+        },
+        artifact_kind,
+        unit_indices,
+        defined_symbols,
+        external_decls: Vec::new(),
+        globals_hash: [0u8; 32],
+        cache_key: fcu_iir::CguCacheKey([0u8; 32]),
+    };
+    let lto_mode = match kind {
+        SingleModuleArtifact::Bitcode => LtoMode::ThinLto,
+        _ => LtoMode::None,
+    };
+    let mut builder_opts = LlvmBuilderOptions::new(target.clone(), config.opt_level, lto_mode)
+        .with_cpu_and_attrs(cpu, attrs);
+    builder_opts.verify_module = config.verify_modules;
+
+    let mut sink = LlvmCapiBuilderSink::for_cgu(engine, builder_opts, fcu, &cgu, all_units);
+    let mut emitter = IirToLlvmEmitter::new(fcu, &mut sink);
+    let emitted = emitter
+        .emit_cgu(&cgu, all_units, &target.triple)
+        .map_err(|e| format!("direct LLVM-C emission failed: {e}"))?;
+
+    match kind {
+        SingleModuleArtifact::Object | SingleModuleArtifact::Bitcode => Ok(emitted),
+        SingleModuleArtifact::LlvmIr => sink
+            .print_module_ir_for_inspection()
+            .map(|s| s.into_bytes()),
+        SingleModuleArtifact::Assembly => sink.emit_assembly_text().map(|s| s.into_bytes()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compile_single_cgu(
     engine: &'static LlvmBuilderEngine,

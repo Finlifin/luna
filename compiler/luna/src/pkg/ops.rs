@@ -1780,12 +1780,43 @@ impl WorkspaceRequest {
                         emit_text_output(self.options.output.as_deref(), &dump)
                     }
                     other => Err(format!(
-                        "`luna dump --emit {other:?}` was retired with the legacy NIR pipeline; use `--emit ast` or `--emit hir`"
+                        "`luna dump --emit {other:?}` was retired with the legacy NIR pipeline; use `--emit ast`, `--emit hir`, `--emit llvm`, or `--emit asm`"
                     )),
                 }
             }
-            WorkspaceAction::DumpHost { .. }
-            | WorkspaceAction::Instantiate { .. }
+            WorkspaceAction::DumpHost {
+                assembly,
+                optimization,
+                ..
+            } => {
+                let (entry, sysroot, cache_dir, jobs) =
+                    self.resolve_fcu_inputs(pkg, umbrella, effective_target, include_dev)?;
+                let opt_level = fcu_opt_level(*optimization);
+                let fcu_opts = FcuBuildOptions {
+                    opt_level,
+                    lto_mode: fcu_iir::LtoMode::None,
+                    jobs,
+                    verify_modules: true,
+                    target_cpu: self.options.build_targets.target_cpu.clone(),
+                    include_dev_dependencies: include_dev,
+                    ..FcuBuildOptions::default()
+                };
+                let kind = if *assembly {
+                    crate::host::fcu_codegen::SingleModuleArtifact::Assembly
+                } else {
+                    crate::host::fcu_codegen::SingleModuleArtifact::LlvmIr
+                };
+                let bytes = crate::fcu_driver::emit_artifact_path_fcu(
+                    &entry,
+                    &sysroot,
+                    &cache_dir,
+                    fcu_opts,
+                    kind,
+                )?;
+                let text = String::from_utf8_lossy(&bytes);
+                emit_text_output(self.options.output.as_deref(), &text)
+            }
+            WorkspaceAction::Instantiate { .. }
             | WorkspaceAction::Invoke { .. }
             | WorkspaceAction::Interpret { .. }
             | WorkspaceAction::AnalyzeTextRegions { .. }

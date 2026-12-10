@@ -1264,6 +1264,7 @@ impl<'a> BcCompiler<'a> {
             } => {
                 let op_id = binding.map_or(variant, |b| b.operation_id);
                 let is_host_obs = family != DeclId(0x4249_4C54)
+                    && family != DeclId(0x494E_5452)
                     && family != DeclId(0xFFFF_FFFE)
                     && crate::vm::comptime_intrinsic::is_host_observe(op_id);
                 if is_host_obs {
@@ -1277,6 +1278,7 @@ impl<'a> BcCompiler<'a> {
                     // so evaluate non-place inputs or pass input ExprIds alongside evaluated slots.
                     let in_exprs: Vec<ExprId> = inputs.iter().collect();
                     let is_slot_mut_op = family != DeclId(0x4249_4C54)
+                        && family != DeclId(0x494E_5452)
                         && family != DeclId(0xFFFF_FFFE)
                         && matches!(
                             op_id,

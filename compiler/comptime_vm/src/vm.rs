@@ -212,6 +212,8 @@ pub struct ComptimeVm<'a, H: ComptimeHost + ?Sized> {
     pub(crate) target_sensitive: bool,
     /// Collected `Dependee`s for nested memoized calls.
     recorded_deps_stack: Vec<Vec<Dependee>>,
+    /// Active generic type arguments pushed by `call_vm_value` for polymorphic `pure fn` calls.
+    call_type_args: Vec<SmallVec<[TermId; 4]>>,
 }
 
 impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
@@ -242,6 +244,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             allow_memoize: true,
             target_sensitive: false,
             recorded_deps_stack: Vec::new(),
+            call_type_args: Vec::new(),
         }
     }
 
@@ -1642,6 +1645,21 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         arg_vals.push(v);
                     }
                     let res = self.eval_named_builtin_intrinsic_val(&bname, &arg_vals, ty)?;
+                    return Ok(EvalFlow::Value(res));
+                }
+                if family == DeclId(0x494E_5452) {
+                    let iname = self.pool().sym_str(SymId(variant)).to_string();
+                    let mut arg_vals: SmallVec<[ComptimeVal; 4]> =
+                        SmallVec::with_capacity(inputs.len());
+                    for a in inputs.iter() {
+                        let v = match self.eval_expr_tier0(body, a)? {
+                            EvalFlow::Value(v) => self.materialize_val(v)?,
+                            flow => return Ok(flow),
+                        };
+                        arg_vals.push(v);
+                    }
+                    let arg0_ty = inputs.get(0).map(|e| body.ty(e).core).unwrap_or(ty);
+                    let res = self.eval_target_intrinsic_val(&iname, &arg_vals, arg0_ty, ty)?;
                     return Ok(EvalFlow::Value(res));
                 }
                 let op_id = if family == DeclId(0xFFFF_FFFE) {
@@ -3201,17 +3219,27 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     .host
                     .ensure_comptime_body(decl)
                     .is_ok_and(|b| args.len() >= b.header.param_count as usize);
-                if bound_args.is_empty() || is_const_builtin || body_expects_only_ordinary {
-                    self.call_decl_val(decl, args)
-                } else {
-                    let mut combined: SmallVec<[VmVal; 8]> =
-                        SmallVec::with_capacity(bound_args.len() + args.len());
-                    for t in bound_args {
-                        combined.push(VmVal::term(t));
-                    }
-                    combined.extend_from_slice(args);
-                    self.call_decl_val(decl, &combined)
+                let b_args: SmallVec<[TermId; 4]> = bound_args.into_iter().collect();
+                let pushed_ty_args = !b_args.is_empty();
+                if pushed_ty_args {
+                    self.call_type_args.push(b_args.clone());
                 }
+                let call_res =
+                    if b_args.is_empty() || is_const_builtin || body_expects_only_ordinary {
+                        self.call_decl_val(decl, args)
+                    } else {
+                        let mut combined: SmallVec<[VmVal; 8]> =
+                            SmallVec::with_capacity(b_args.len() + args.len());
+                        for t in b_args {
+                            combined.push(VmVal::term(t));
+                        }
+                        combined.extend_from_slice(args);
+                        self.call_decl_val(decl, &combined)
+                    };
+                if pushed_ty_args {
+                    self.call_type_args.pop();
+                }
+                call_res
             }
             TermData::ValMethod {
                 interface,
@@ -3606,6 +3634,595 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             _ => Err(VmError::InvalidOperation(format!(
                 "unknown comptime intrinsic op_id {op_id}"
+            ))),
+        }
+    }
+
+    /// Evaluate a `target.Scalar.*` (or other `TARGET_INTRINSIC_FAMILY_ID`) intrinsic at comptime.
+    pub(crate) fn eval_target_intrinsic_val(
+        &mut self,
+        canonical_name: &str,
+        args: &[ComptimeVal],
+        arg0_ty: TermId,
+        result_ty: TermId,
+    ) -> VmResult<ComptimeVal> {
+        use semantic_pool::Primitive;
+        let op = canonical_name.rsplit('.').next().unwrap_or(canonical_name);
+
+        // Determine the concrete primitive scalar type from arg0_ty, result_ty, or active generic
+        // type arguments (e.g. `math.wrapping_add<u8>(a, b)` where `arg0_ty` is `Rigid(T)`).
+        let prim = {
+            let mut found = match self.pool().view(arg0_ty) {
+                TermData::Primitive(p) => Some(p),
+                _ => None,
+            };
+            if found.is_none() {
+                found = match self.pool().view(result_ty) {
+                    TermData::Primitive(p) => Some(p),
+                    _ => None,
+                };
+            }
+            if found.is_none() {
+                for frame_tys in self.call_type_args.iter().rev() {
+                    for &t in frame_tys {
+                        if let TermData::Primitive(p) = self.pool().view(t) {
+                            found = Some(p);
+                            break;
+                        }
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                }
+            }
+            found
+        };
+
+        let ptr_bits = (self.host.target_data().pointer_bytes() as u32) * 8;
+        let (bits, is_signed) = match prim {
+            Some(Primitive::U8) => (8u32, false),
+            Some(Primitive::I8) => (8u32, true),
+            Some(Primitive::U16) => (16u32, false),
+            Some(Primitive::I16) => (16u32, true),
+            Some(Primitive::U32) => (32u32, false),
+            Some(Primitive::I32) => (32u32, true),
+            Some(Primitive::U64) => (64u32, false),
+            Some(Primitive::I64) => (64u32, true),
+            Some(Primitive::U128) => (128u32, false),
+            Some(Primitive::I128) => (128u32, true),
+            Some(Primitive::Usize) => (ptr_bits, false),
+            Some(Primitive::Isize) => (ptr_bits, true),
+            _ => (64u32, false),
+        };
+        let mask: u128 = if bits >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << bits) - 1
+        };
+        let wrap_to_prim = |vm: &mut Self, raw: u128| -> VmResult<ComptimeVal> {
+            let masked = raw & mask;
+            if is_signed {
+                let sign_bit = 1u128 << (bits - 1);
+                let signed_val = if (masked & sign_bit) != 0 {
+                    (masked | (!mask)) as i128
+                } else {
+                    masked as i128
+                };
+                vm.arena.from_i128(signed_val)
+            } else {
+                vm.arena.from_u128(masked)
+            }
+        };
+        let read_i128 = |vm: &mut Self, idx: usize| -> VmResult<i128> {
+            let v = *args.get(idx).ok_or_else(|| {
+                VmError::InvalidOperation(format!("intrinsic `{canonical_name}` missing arg {idx}"))
+            })?;
+            let term = vm.freeze_to_term(v, FreezeMode::MaterializeClosed)?;
+            match vm.pool().view(term) {
+                TermData::ValInt(bi) => {
+                    let l0 = bi.limbs.first().copied().unwrap_or(0) as u128;
+                    let l1 = bi.limbs.get(1).copied().unwrap_or(0) as u128;
+                    let l2 = bi.limbs.get(2).copied().unwrap_or(0) as u128;
+                    let l3 = bi.limbs.get(3).copied().unwrap_or(0) as u128;
+                    let mag = l0 | (l1 << 32) | (l2 << 64) | (l3 << 96);
+                    Ok(if bi.negative {
+                        mag.wrapping_neg() as i128
+                    } else {
+                        mag as i128
+                    })
+                }
+                _ => Err(VmError::InvalidOperation(format!(
+                    "intrinsic `{canonical_name}` expects integer argument {idx}"
+                ))),
+            }
+        };
+        let read_u128 = |vm: &mut Self, idx: usize| -> VmResult<u128> {
+            Ok((read_i128(vm, idx)? as u128) & mask)
+        };
+        let read_f64 = |vm: &mut Self, idx: usize| -> VmResult<f64> {
+            let v = *args.get(idx).ok_or_else(|| {
+                VmError::InvalidOperation(format!("intrinsic `{canonical_name}` missing arg {idx}"))
+            })?;
+            let term = vm.freeze_to_term(v, FreezeMode::MaterializeClosed)?;
+            match vm.pool().view(term) {
+                TermData::ValFloat64(b) => Ok(f64::from_bits(b)),
+                TermData::ValFloat32(b) => Ok(f32::from_bits(b) as f64),
+                TermData::ValInt(bi) => {
+                    let l0 = bi.limbs.first().copied().unwrap_or(0) as u64;
+                    let l1 = bi.limbs.get(1).copied().unwrap_or(0) as u64;
+                    let mag = (l0 | (l1 << 32)) as f64;
+                    Ok(if bi.negative { -mag } else { mag })
+                }
+                _ => Err(VmError::InvalidOperation(format!(
+                    "intrinsic `{canonical_name}` expects float argument {idx}"
+                ))),
+            }
+        };
+        let make_float = |vm: &mut Self, val: f64| -> VmResult<ComptimeVal> {
+            let tid = vm.host.tid();
+            match prim {
+                Some(Primitive::F32) => {
+                    let t = vm
+                        .pool()
+                        .intern_term(tid, &TermKey::ValFloat32((val as f32).to_bits()));
+                    Ok(ComptimeVal::term(t))
+                }
+                _ => vm.arena.from_f64(val),
+            }
+        };
+
+        match op {
+            "wrapping_add" => {
+                let a = read_u128(self, 0)?;
+                let b = read_u128(self, 1)?;
+                wrap_to_prim(self, a.wrapping_add(b))
+            }
+            "wrapping_sub" => {
+                let a = read_u128(self, 0)?;
+                let b = read_u128(self, 1)?;
+                wrap_to_prim(self, a.wrapping_sub(b))
+            }
+            "wrapping_mul" => {
+                let a = read_u128(self, 0)?;
+                let b = read_u128(self, 1)?;
+                wrap_to_prim(self, a.wrapping_mul(b))
+            }
+            "bit_and" => {
+                let a = read_u128(self, 0)?;
+                let b = read_u128(self, 1)?;
+                wrap_to_prim(self, a & b)
+            }
+            "bit_or" => {
+                let a = read_u128(self, 0)?;
+                let b = read_u128(self, 1)?;
+                wrap_to_prim(self, a | b)
+            }
+            "bit_xor" => {
+                let a = read_u128(self, 0)?;
+                let b = read_u128(self, 1)?;
+                wrap_to_prim(self, a ^ b)
+            }
+            "wrapping_shl" | "shl" => {
+                let a = read_u128(self, 0)?;
+                let sh = (read_i128(self, 1)? as u32) & (bits - 1);
+                wrap_to_prim(self, a.wrapping_shl(sh))
+            }
+            "wrapping_shr" | "shr" => {
+                let sh = (read_i128(self, 1)? as u32) & (bits - 1);
+                if is_signed {
+                    let a = read_i128(self, 0)?;
+                    let shift_hi = 128 - bits;
+                    let sext = (a << shift_hi) >> shift_hi;
+                    self.arena.from_i128(sext >> sh)
+                } else {
+                    let a = read_u128(self, 0)?;
+                    wrap_to_prim(self, a.wrapping_shr(sh))
+                }
+            }
+            "ctpop" => {
+                let a = read_u128(self, 0)?;
+                self.arena.from_u128(a.count_ones() as u128)
+            }
+            "ctlz" => {
+                let a = read_u128(self, 0)?;
+                let lz = if a == 0 {
+                    bits
+                } else {
+                    a.leading_zeros().saturating_sub(128 - bits)
+                };
+                self.arena.from_u128(lz as u128)
+            }
+            "cttz" => {
+                let a = read_u128(self, 0)?;
+                let tz = if a == 0 { bits } else { a.trailing_zeros() };
+                self.arena.from_u128(tz as u128)
+            }
+            "bitreverse" => {
+                let a = read_u128(self, 0)?;
+                let rev = a.reverse_bits() >> (128 - bits);
+                wrap_to_prim(self, rev)
+            }
+            "bswap" => {
+                let a = read_u128(self, 0)?;
+                let swapped = match bits {
+                    16 => (a as u16).swap_bytes() as u128,
+                    32 => (a as u32).swap_bytes() as u128,
+                    64 => (a as u64).swap_bytes() as u128,
+                    128 => a.swap_bytes(),
+                    _ => a,
+                };
+                wrap_to_prim(self, swapped)
+            }
+            "fshl" => {
+                let a = read_u128(self, 0)?;
+                let b = read_u128(self, 1)?;
+                let sh = (read_i128(self, 2)? as u32) % bits;
+                let res = if sh == 0 {
+                    a
+                } else {
+                    ((a << sh) | (b >> (bits - sh))) & mask
+                };
+                wrap_to_prim(self, res)
+            }
+            "fshr" => {
+                let a = read_u128(self, 0)?;
+                let b = read_u128(self, 1)?;
+                let sh = (read_i128(self, 2)? as u32) % bits;
+                let res = if sh == 0 {
+                    b
+                } else {
+                    ((a << (bits - sh)) | (b >> sh)) & mask
+                };
+                wrap_to_prim(self, res)
+            }
+            "add_sat" | "sub_sat" => {
+                if is_signed {
+                    let min_s = if bits >= 128 {
+                        i128::MIN
+                    } else {
+                        -(1i128 << (bits - 1))
+                    };
+                    let max_s = if bits >= 128 {
+                        i128::MAX
+                    } else {
+                        (1i128 << (bits - 1)) - 1
+                    };
+                    let a = read_i128(self, 0)?;
+                    let b = read_i128(self, 1)?;
+                    let r = if op == "add_sat" {
+                        a.saturating_add(b)
+                    } else {
+                        a.saturating_sub(b)
+                    };
+                    self.arena.from_i128(r.clamp(min_s, max_s))
+                } else {
+                    let a = read_u128(self, 0)?;
+                    let b = read_u128(self, 1)?;
+                    let r = if op == "add_sat" {
+                        a.saturating_add(b).min(mask)
+                    } else {
+                        a.saturating_sub(b)
+                    };
+                    self.arena.from_u128(r)
+                }
+            }
+            "min" | "max" => {
+                if is_signed {
+                    let a = read_i128(self, 0)?;
+                    let b = read_i128(self, 1)?;
+                    self.arena
+                        .from_i128(if op == "min" { a.min(b) } else { a.max(b) })
+                } else {
+                    let a = read_u128(self, 0)?;
+                    let b = read_u128(self, 1)?;
+                    self.arena
+                        .from_u128(if op == "min" { a.min(b) } else { a.max(b) })
+                }
+            }
+            "abs" => {
+                let a = read_i128(self, 0)?;
+                wrap_to_prim(self, a.wrapping_abs() as u128)
+            }
+            "add_overflow" | "sub_overflow" | "mul_overflow" => {
+                let overflow = if is_signed {
+                    let min_s = if bits >= 128 {
+                        i128::MIN
+                    } else {
+                        -(1i128 << (bits - 1))
+                    };
+                    let max_s = if bits >= 128 {
+                        i128::MAX
+                    } else {
+                        (1i128 << (bits - 1)) - 1
+                    };
+                    let a = read_i128(self, 0)?;
+                    let b = read_i128(self, 1)?;
+                    let (v, ov128) = match op {
+                        "add_overflow" => a.overflowing_add(b),
+                        "sub_overflow" => a.overflowing_sub(b),
+                        _ => a.overflowing_mul(b),
+                    };
+                    ov128 || v < min_s || v > max_s
+                } else {
+                    let a = read_u128(self, 0)?;
+                    let b = read_u128(self, 1)?;
+                    let (v, ov128) = match op {
+                        "add_overflow" => a.overflowing_add(b),
+                        "sub_overflow" => a.overflowing_sub(b),
+                        _ => a.overflowing_mul(b),
+                    };
+                    ov128 || v > mask
+                };
+                Ok(ComptimeVal::bool(overflow))
+            }
+            "mul_high" => {
+                let a = read_u128(self, 0)?;
+                let b = read_u128(self, 1)?;
+                if bits <= 64 {
+                    if is_signed {
+                        let shift_hi = 128 - bits;
+                        let sa = ((a as i128) << shift_hi) >> shift_hi;
+                        let sb = ((b as i128) << shift_hi) >> shift_hi;
+                        self.arena.from_i128((sa * sb) >> bits)
+                    } else {
+                        self.arena.from_u128((a * b) >> bits)
+                    }
+                } else {
+                    // 128x128 -> high 128 bits
+                    let a_lo = a & 0xFFFF_FFFF_FFFF_FFFF;
+                    let a_hi = a >> 64;
+                    let b_lo = b & 0xFFFF_FFFF_FFFF_FFFF;
+                    let b_hi = b >> 64;
+                    let p0 = a_lo * b_lo;
+                    let p1 = a_lo * b_hi;
+                    let p2 = a_hi * b_lo;
+                    let p3 = a_hi * b_hi;
+                    let mid =
+                        (p0 >> 64) + (p1 & 0xFFFF_FFFF_FFFF_FFFF) + (p2 & 0xFFFF_FFFF_FFFF_FFFF);
+                    let mut hi = p3 + (p1 >> 64) + (p2 >> 64) + (mid >> 64);
+                    if is_signed {
+                        if (a as i128) < 0 {
+                            hi = hi.wrapping_sub(b);
+                        }
+                        if (b as i128) < 0 {
+                            hi = hi.wrapping_sub(a);
+                        }
+                        self.arena.from_i128(hi as i128)
+                    } else {
+                        self.arena.from_u128(hi)
+                    }
+                }
+            }
+            "sqrt" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.sqrt())
+            }
+            "fabs" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.abs())
+            }
+            "floor" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.floor())
+            }
+            "ceil" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.ceil())
+            }
+            "trunc" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.trunc())
+            }
+            "round" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.round())
+            }
+            "roundeven" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.round_ties_even())
+            }
+            "sin" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.sin())
+            }
+            "cos" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.cos())
+            }
+            "tan" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.tan())
+            }
+            "asin" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.asin())
+            }
+            "acos" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.acos())
+            }
+            "atan" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.atan())
+            }
+            "atan2" => {
+                let y = read_f64(self, 0)?;
+                let x = read_f64(self, 1)?;
+                make_float(self, y.atan2(x))
+            }
+            "sinh" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.sinh())
+            }
+            "cosh" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.cosh())
+            }
+            "tanh" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.tanh())
+            }
+            "asinh" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.asinh())
+            }
+            "acosh" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.acosh())
+            }
+            "atanh" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.atanh())
+            }
+            "exp" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.exp())
+            }
+            "exp2" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.exp2())
+            }
+            "expm1" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.exp_m1())
+            }
+            "log" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.ln())
+            }
+            "log2" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.log2())
+            }
+            "log10" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.log10())
+            }
+            "log1p" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.ln_1p())
+            }
+            "cbrt" => {
+                let x = read_f64(self, 0)?;
+                make_float(self, x.cbrt())
+            }
+            "pow" => {
+                let a = read_f64(self, 0)?;
+                let b = read_f64(self, 1)?;
+                make_float(self, a.powf(b))
+            }
+            "powi" => {
+                let a = read_f64(self, 0)?;
+                let e = read_i128(self, 1)? as i32;
+                make_float(self, a.powi(e))
+            }
+            "ldexp" => {
+                let a = read_f64(self, 0)?;
+                let e = read_i128(self, 1)? as i32;
+                make_float(self, a * (2.0f64).powi(e))
+            }
+            "hypot" => {
+                let a = read_f64(self, 0)?;
+                let b = read_f64(self, 1)?;
+                make_float(self, a.hypot(b))
+            }
+            "fma" => {
+                let a = read_f64(self, 0)?;
+                let b = read_f64(self, 1)?;
+                let c = read_f64(self, 2)?;
+                make_float(self, a.mul_add(b, c))
+            }
+            "copysign" => {
+                let a = read_f64(self, 0)?;
+                let b = read_f64(self, 1)?;
+                make_float(self, a.copysign(b))
+            }
+            "fdim" => {
+                let a = read_f64(self, 0)?;
+                let b = read_f64(self, 1)?;
+                make_float(
+                    self,
+                    if a.is_nan() || b.is_nan() {
+                        f64::NAN
+                    } else if a > b {
+                        a - b
+                    } else {
+                        0.0
+                    },
+                )
+            }
+            "minimum" => {
+                let a = read_f64(self, 0)?;
+                let b = read_f64(self, 1)?;
+                let r = if a.is_nan() || b.is_nan() {
+                    f64::NAN
+                } else if a == 0.0 && b == 0.0 {
+                    if a.is_sign_negative() || b.is_sign_negative() {
+                        -0.0
+                    } else {
+                        0.0
+                    }
+                } else if a < b {
+                    a
+                } else {
+                    b
+                };
+                make_float(self, r)
+            }
+            "maximum" => {
+                let a = read_f64(self, 0)?;
+                let b = read_f64(self, 1)?;
+                let r = if a.is_nan() || b.is_nan() {
+                    f64::NAN
+                } else if a == 0.0 && b == 0.0 {
+                    if a.is_sign_positive() || b.is_sign_positive() {
+                        0.0
+                    } else {
+                        -0.0
+                    }
+                } else if a > b {
+                    a
+                } else {
+                    b
+                };
+                make_float(self, r)
+            }
+            "minimumnum" => {
+                let a = read_f64(self, 0)?;
+                let b = read_f64(self, 1)?;
+                make_float(self, a.min(b))
+            }
+            "maximumnum" => {
+                let a = read_f64(self, 0)?;
+                let b = read_f64(self, 1)?;
+                make_float(self, a.max(b))
+            }
+            "isnan" => {
+                let x = read_f64(self, 0)?;
+                Ok(ComptimeVal::bool(x.is_nan()))
+            }
+            "isinf" => {
+                let x = read_f64(self, 0)?;
+                Ok(ComptimeVal::bool(x.is_infinite()))
+            }
+            "isfinite" => {
+                let x = read_f64(self, 0)?;
+                Ok(ComptimeVal::bool(x.is_finite()))
+            }
+            "isnormal" => {
+                let x = read_f64(self, 0)?;
+                Ok(ComptimeVal::bool(x.is_normal()))
+            }
+            "issubnormal" => {
+                let x = read_f64(self, 0)?;
+                Ok(ComptimeVal::bool(x.is_subnormal()))
+            }
+            "signbit" => {
+                let x = read_f64(self, 0)?;
+                Ok(ComptimeVal::bool(x.is_sign_negative()))
+            }
+            _ => Err(VmError::InvalidOperation(format!(
+                "unsupported comptime target intrinsic `{canonical_name}`"
             ))),
         }
     }

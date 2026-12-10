@@ -1453,6 +1453,16 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                             arg_vals.push(self.materialize_val(local_slots[slots_base + i])?);
                         }
                         regs[dst] = self.eval_named_builtin_intrinsic_val(&bname, &arg_vals, ty)?;
+                    } else if family == DeclId(0x494E_5452) {
+                        let iname = self.pool().sym_str(SymId(variant)).to_string();
+                        let mut arg_vals: SmallVec<[ComptimeVal; 4]> =
+                            SmallVec::with_capacity(argc);
+                        for i in 0..argc {
+                            arg_vals.push(self.materialize_val(local_slots[slots_base + i])?);
+                        }
+                        let arg0_ty = inputs.get(0).map(|e| body.ty(e).core).unwrap_or(ty);
+                        regs[dst] =
+                            self.eval_target_intrinsic_val(&iname, &arg_vals, arg0_ty, ty)?;
                     } else if family == DeclId(0xFFFF_FFFE) {
                         let bsym = SymId(variant & 0x0FFF_FFFF);
                         let bname = self.pool().sym_str(bsym).to_string();
