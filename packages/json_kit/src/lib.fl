@@ -414,11 +414,11 @@ derive Serialize<.json>.use(serialize_json(.wrap_key = "config")) for StrictConf
 derive Deserialize<.json>.use(deserialize_json(.deny_unknown_fields = true, .max_depth = 16usize)) for StrictConfig;
 
 enum Command {
-    ^serialization.attrs.rename("ping")
-    Ping,
-    SetId(u64),
-    Move(i64, i64),
-    Rename { target: String, force: bool },
+    ^serialization.attrs.rename("ping_cmd")
+    ping,
+    set_id(u64),
+    move_to(i64, i64),
+    rename { target: String, force: bool },
 }
 
 derive Serialize<.json>.use(without_allocation) for Command;
@@ -426,8 +426,8 @@ derive Deserialize<.json>.use(from_json) for Command;
 
 ^serialization.attrs.tag_field("kind")
 enum InternalEvent {
-    Ready,
-    Login { user: String, level: u32 },
+    ready,
+    login { user: String, level: u32 },
 }
 
 derive Serialize<.json>.use(without_allocation) for InternalEvent;
@@ -436,10 +436,10 @@ derive Deserialize<.json>.use(from_json) for InternalEvent;
 ^serialization.attrs.tag_field("t")
 ^serialization.attrs.content_field("c")
 enum AdjacentMsg {
-    Empty,
-    Count(i64),
-    Pair(i64, bool),
-    Meta { key: String },
+    empty,
+    count(i64),
+    pair(i64, bool),
+    meta { key: String },
 }
 
 derive Serialize<.json>.use(without_allocation) for AdjacentMsg;
@@ -447,10 +447,10 @@ derive Deserialize<.json>.use(from_json) for AdjacentMsg;
 
 ^serialization.attrs.untagged
 enum UntaggedVal {
-    Empty,
-    Num(i64),
-    Pair(i64, bool),
-    Obj { name: String },
+    empty,
+    num(i64),
+    pair(i64, bool),
+    obj { name: String },
 }
 
 derive Serialize<.json>.use(without_allocation) for UntaggedVal;
@@ -584,46 +584,46 @@ test json_derive_parameterized_strategies_and_nested_structs {
 
 test json_derive_enums_external_internal_and_adjacent {
     -- Externally tagged enum with variant rename, unit, 1-tuple, N-tuple, named
-    let c_ping = Command.Ping;
+    let c_ping = Command.ping;
     let s_ping = to_json_string(c_ping.ref)! {
         _ => fail(),
     }
-    expect(s_ping.ref.equals_str("\"ping\""));
+    expect(s_ping.ref.equals_str("\"ping_cmd\""));
     let d_ping = from_json_str<Command>(s_ping.ref.as_str())! {
         _ => fail(),
     }
-    expect(d_ping matches Command.Ping);
+    expect(d_ping matches Command.ping);
 
-    let c_id = Command.SetId(55u64);
+    let c_id = Command.set_id(55u64);
     let s_id = to_json_string(c_id.ref)! {
         _ => fail(),
     }
-    expect(s_id.ref.equals_str("{\"SetId\":55}"));
+    expect(s_id.ref.equals_str("{\"set_id\":55}"));
     let d_id = from_json_str<Command>(s_id.ref.as_str())! {
         _ => fail(),
     }
     d_id match {
-        .SetId(v) => expect(v == 55u64),
+        .set_id(v) => expect(v == 55u64),
         _ => fail(),
     }
 
-    let c_mv = Command.Move(-3i64, 9i64);
+    let c_mv = Command.move_to(-3i64, 9i64);
     let s_mv = to_json_string(c_mv.ref)! {
         _ => fail(),
     }
-    expect(s_mv.ref.equals_str("{\"Move\":[-3,9]}"));
+    expect(s_mv.ref.equals_str("{\"move_to\":[-3,9]}"));
     let d_mv = from_json_str<Command>(s_mv.ref.as_str())! {
         _ => fail(),
     }
     d_mv match {
-        .Move(x, y) => {
+        .move_to(x, y) => {
             expect(x == -3i64);
             expect(y == 9i64);
         },
         _ => fail(),
     }
 
-    let c_ren = Command.Rename {
+    let c_ren = Command.rename {
         target: String.from_str("main")! {
             _ => fail(),
         },
@@ -632,12 +632,12 @@ test json_derive_enums_external_internal_and_adjacent {
     let s_ren = to_json_string(c_ren.ref)! {
         _ => fail(),
     }
-    expect(s_ren.ref.equals_str("{\"Rename\":{\"target\":\"main\",\"force\":true}}"));
+    expect(s_ren.ref.equals_str("{\"rename\":{\"target\":\"main\",\"force\":true}}"));
     let d_ren = from_json_str<Command>(s_ren.ref.as_str())! {
         _ => fail(),
     }
     d_ren match {
-        .Rename { target, force } => {
+        .rename { target, force } => {
             expect(target.ref.equals_str("main"));
             expect(force);
         },
@@ -645,19 +645,19 @@ test json_derive_enums_external_internal_and_adjacent {
     }
 
     -- Internally tagged enum (`tag_field("kind")`)
-    let ev1 = InternalEvent.Ready;
+    let ev1 = InternalEvent.ready;
     let ev1_s = to_json_string(ev1.ref)! {
         _ => fail(),
     }
-    expect(ev1_s.ref.equals_str("{\"kind\":\"Ready\"}"));
+    expect(ev1_s.ref.equals_str("{\"kind\":\"ready\"}"));
     expect(
         from_json_str<InternalEvent>(ev1_s.ref.as_str())! {
             _ => fail(),
         }
-            matches InternalEvent.Ready,
+            matches InternalEvent.ready,
     );
 
-    let ev2 = InternalEvent.Login {
+    let ev2 = InternalEvent.login {
         user: String.from_str("root")! {
             _ => fail(),
         },
@@ -666,14 +666,14 @@ test json_derive_enums_external_internal_and_adjacent {
     let ev2_s = to_json_string(ev2.ref)! {
         _ => fail(),
     }
-    expect(ev2_s.ref.equals_str("{\"kind\":\"Login\",\"user\":\"root\",\"level\":7}"));
+    expect(ev2_s.ref.equals_str("{\"kind\":\"login\",\"user\":\"root\",\"level\":7}"));
 
     -- Out-of-order: `kind` appears AFTER payload fields!
-    let ev2_d = from_json_str<InternalEvent>("{\"level\":7,\"user\":\"root\",\"kind\":\"Login\"}")! {
+    let ev2_d = from_json_str<InternalEvent>("{\"level\":7,\"user\":\"root\",\"kind\":\"login\"}")! {
         _ => fail(),
     }
     ev2_d match {
-        .Login { user, level } => {
+        .login { user, level } => {
             expect(user.ref.equals_str("root"));
             expect(level == 7u32);
         },
@@ -681,25 +681,25 @@ test json_derive_enums_external_internal_and_adjacent {
     }
 
     -- Adjacently tagged enum (`tag_field("t")`, `content_field("c")`)
-    let adj1 = AdjacentMsg.Pair(12i64, false);
+    let adj1 = AdjacentMsg.pair(12i64, false);
     let adj1_s = to_json_string(adj1.ref)! {
         _ => fail(),
     }
-    expect(adj1_s.ref.equals_str("{\"t\":\"Pair\",\"c\":[12,false]}"));
+    expect(adj1_s.ref.equals_str("{\"t\":\"pair\",\"c\":[12,false]}"));
 
     -- Content before tag!
-    let adj1_d = from_json_str<AdjacentMsg>("{\"c\":[12,false],\"t\":\"Pair\"}")! {
+    let adj1_d = from_json_str<AdjacentMsg>("{\"c\":[12,false],\"t\":\"pair\"}")! {
         _ => fail(),
     }
     adj1_d match {
-        .Pair(a, b) => {
+        .pair(a, b) => {
             expect(a == 12i64);
             expect(not b);
         },
         _ => fail(),
     }
 
-    let adj2 = AdjacentMsg.Meta {
+    let adj2 = AdjacentMsg.meta {
         key: String.from_str("v1")! {
             _ => fail(),
         },
@@ -707,12 +707,12 @@ test json_derive_enums_external_internal_and_adjacent {
     let adj2_s = to_json_string(adj2.ref)! {
         _ => fail(),
     }
-    expect(adj2_s.ref.equals_str("{\"t\":\"Meta\",\"c\":{\"key\":\"v1\"}}"));
+    expect(adj2_s.ref.equals_str("{\"t\":\"meta\",\"c\":{\"key\":\"v1\"}}"));
     let adj2_d = from_json_str<AdjacentMsg>(adj2_s.ref.as_str())! {
         _ => fail(),
     }
     adj2_d match {
-        .Meta { key } => expect(key.ref.equals_str("v1")),
+        .meta { key } => expect(key.ref.equals_str("v1")),
         _ => fail(),
     }
 }
@@ -758,25 +758,25 @@ test json_derive_schema_and_top_level_collections {
 
 test json_derive_untagged_generic_and_comptime_block {
     -- Untagged enum serialization (`^serialization.attrs.untagged`)
-    let u0 = UntaggedVal.Empty;
+    let u0 = UntaggedVal.empty;
     let u0_s = to_json_string(u0.ref)! {
         _ => fail(),
     }
     expect(u0_s.ref.equals_str("null"));
 
-    let u1 = UntaggedVal.Num(42i64);
+    let u1 = UntaggedVal.num(42i64);
     let u1_s = to_json_string(u1.ref)! {
         _ => fail(),
     }
     expect(u1_s.ref.equals_str("42"));
 
-    let u2 = UntaggedVal.Pair(-1i64, true);
+    let u2 = UntaggedVal.pair(-1i64, true);
     let u2_s = to_json_string(u2.ref)! {
         _ => fail(),
     }
     expect(u2_s.ref.equals_str("[-1,true]"));
 
-    let u3 = UntaggedVal.Obj {
+    let u3 = UntaggedVal.obj {
         name: String.from_str("ok")! {
             _ => fail(),
         },

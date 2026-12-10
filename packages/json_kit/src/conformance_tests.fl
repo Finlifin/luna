@@ -1528,10 +1528,10 @@ derive Deserialize<.json>.use(from_json) for OrgEnvelope<.A = A, .allocator = al
 -- Untagged enum with BOTH Serialize and Deserialize!
 ^serialization.attrs.untagged
 enum PolyUntagged {
-    NilVal,
-    IntVal(i64),
-    PairVal(i64, bool),
-    NamedVal { tag_s: String },
+    nil_val,
+    int_val(i64),
+    pair_val(i64, bool),
+    named_val { tag_s: String },
 }
 
 derive Serialize<.json>.use(without_allocation) for PolyUntagged;
@@ -1658,7 +1658,7 @@ test complex_5_level_nested_schema_enums_and_allocators {
         _ => fail(),
     }
     expect(u0_s.ref.equals_str("null"));
-    expect(u0 matches PolyUntagged.NilVal);
+    expect(u0 matches PolyUntagged.nil_val);
 
     let u1 = from_json_str<PolyUntagged>("-77")! {
         _ => fail(),
@@ -1668,7 +1668,7 @@ test complex_5_level_nested_schema_enums_and_allocators {
     }
     expect(u1_s.ref.equals_str("-77"));
     u1 match {
-        .IntVal(v) => expect(v == -77i64),
+        .int_val(v) => expect(v == -77i64),
         _ => fail(),
     }
 
@@ -1680,7 +1680,7 @@ test complex_5_level_nested_schema_enums_and_allocators {
     }
     expect(u2_s.ref.equals_str("[5,true]"));
     u2 match {
-        .PairVal(n, b) => {
+        .pair_val(n, b) => {
             expect(n == 5i64 and b);
         },
         _ => fail(),
@@ -1694,7 +1694,7 @@ test complex_5_level_nested_schema_enums_and_allocators {
     }
     expect(u3_s.ref.equals_str("{\"tag_s\":\"hi\"}"));
     u3 match {
-        .NamedVal { tag_s } => expect(tag_s.ref.equals_str("hi")),
+        .named_val { tag_s } => expect(tag_s.ref.equals_str("hi")),
         _ => fail(),
     }
     expect(from_json_str<PolyUntagged>("\"no_match\"").contains_err(DeserializeErr.TypeMismatch));
