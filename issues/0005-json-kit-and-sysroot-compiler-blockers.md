@@ -1,20 +1,21 @@
 # Issue 0005: `json_kit` 重构与 sysroot 完善暴露的编译器缺陷汇总
 
-- **日期**：2026-12-09（2026-12-10 在纯 FCU `872f0b3b` 基线上复核）
-- **基线提交**：`6a48cb33` → `872f0b3b`（`dev`）
+- **日期**：2026-12-09（2026-12-10 在纯 FCU `872f0b3b` 基线复核并修复）
+- **基线提交**：`6a48cb33` → `872f0b3b` → `f9b1bb38`（`dev`）
 - **背景**：在重构 `packages/json_kit` 与完善 `builtin`/`std` 接口时，暴露出一组与语言正式设计不符的编译器缺陷。
 
-### 纯 FCU（`872f0b3b`）复核状态摘要
+### 纯 FCU（`f9b1bb38`）修复状态摘要
 
 | # | 简述 | 状态 | 备注 |
 |---:|---|---|---|
-| 1 | `inline if T is do` 类型收窄 | **基本修复** | 基础类型/结构体分发与窄化已通过并在 `json_kit` 落地；但带泛型参数的类型模式（如 `'ArenaAllocator<>`）报 `[E5001] type bind pattern` 且触发 `luna fmt` 栈溢出 |
-| 2 | `unsafe { p.as(*OtherType) }` | **已修复** | 已在 `json_kit` 全面替换普通 `cast_ptr`；同步修复 `fcu_verify` `UnaryConv`/`DynCast` 丢 provenance 导致 ThinLTO 误标 `memory(none)` |
-| 3 | 运行时函数 `comptime T: Type` 参数 | **部分修复** | 具体实参直接调用已通过；在泛型函数内转发 `A` 并做 `A == ArenaAllocator<>` 仍触发 LLVM `%ibin = icmp eq i64 ..., {} zeroinitializer` |
-| 4 | `let x? = opt else { fail() };` | **部分修复** | 简单场景与 `lib.fl` 已通过；`conformance_tests.fl` 含视图借用时 `fcu_verify` 仍将 `NoReturn` 分支并入后续状态报 `[E7302]` |
-| 12 | `&view !Err T` 视图污染错误分支 | **未修复** | 仍报 `[E7304]` |
-| 13 | 写入 `*T` 字段（`self.cur.* = ...`） | **状态变化** | 旧 native-prep 报错已消失，但 LLVM-C 生成阶段报 `Called function must be a pointer! %icall = call addrspace(64) ptr 0(...)` |
-| 14 | `comptime` 上下文应拒绝 `inline` 控制流 | **未修复** | `pure comptime fn` 内仍允许 `inline if` |
+| 1 | `inline if T is do` 类型收窄 | **已修复** | `ccdd7e7b` 补齐 `NodeKind::TypeBindPattern` lowering、泛型类型模式匹配（含 `'ArenaAllocator<>`、`'Box<U>`、具名模式与默认子句参数）并修复 `luna fmt` 栈溢出；已在 `json_kit` `alloc_kind_of` 落地 |
+| 2 | `unsafe { p.as(*OtherType) }` | **已修复** | 已在 `json_kit` 全面替换普通 `cast_ptr`；同步修复 `fcu_verify` `UnaryConv`/`DynCast` 丢 provenance 导致 ThinLTO 误标 `memory(none)`（`5a0a233b`） |
+| 3 | 运行时函数 `comptime T: Type` 参数 | **已修复** | `bf52f2ac` 在 IIR 降码折叠 `Type == Type` / `Type != Type`、将转发的 `comptime T: Type` 接入 `Type.size_of` 等内建、并按默认子句参数求值表达式位名义类型应用（如 `ArenaAllocator<>`） |
+| 4 | `let x? = opt else { fail() };` | **已修复** | `bfecb523` 在 `fcu_verify` 依据 `TermId::NEVER` 标记发散状态，不再把 `NoReturn` 分支并入视图借用状态；已移除 `conformance_tests.fl` 全部 38 处冗余 `return` |
+| 5 | 拒绝非规范 `inline expr match` | **已修复** | `8df23d62` 在 `ast_lowering` 拒绝 `inline expr match { ... }` 并提示使用 `inline if expr is do { ... }` |
+| 12 | `&view !Err T` 视图污染错误分支 | **已修复** | `bfecb523` 在 `fcu_verify` 将错误联合结果按成功/错误分支拆分视图依赖，错误传播不再被成功分支 `&view` 污染，同时保留成功分支逃逸检查 |
+| 13 | 写入 `*T` 字段（`self.cur.* = ...`） | **已修复** | `bfecb523` 修复 `is_closed_concrete_term` 与 `CallIndirect` 诊断守卫；`f9b1bb38` 在 `-O0`/`-O3` 下端到端覆盖 `self.cur.* = p`、`write_ptr`/`read_ptr`（对齐与非对齐）、泛型/嵌套游标、`*?*u8` 出参、可选指针字段、`Vec.as_ptr` 与 `RawBlock.ptr` |
+| 14 | `comptime` 上下文应拒绝 `inline` 控制流 | **已修复** | `8df23d62` 在 `comptime` 上下文以 `[E2231]` 拒绝 `inline if`/`inline when`/`inline for`，同时支持普通 `if`/`when`/`for` 的编译期类型分支折叠与元组展开，并清理 `library/` 与 `json_kit` 既有误用 |
 
 ---
 

@@ -559,14 +559,14 @@ where
 }
 
 fn alloc_kind_of() -> u8 where A: Type {
-    inline when {
-        A == DefaultAllocator => 0,
-        A == ArenaAllocator<> => 1,
-        A == FixedBufferAllocator => 2,
-        A == MimAllocator => 3,
-        A == PageAllocator => 4,
-        A == ScratchAllocator => 5,
-        else => 255,
+    inline if A is do {
+        'DefaultAllocator => 0,
+        'ArenaAllocator<> => 1,
+        'FixedBufferAllocator => 2,
+        'MimAllocator => 3,
+        'PageAllocator => 4,
+        'ScratchAllocator => 5,
+        _ => 255,
     }
 }
 
