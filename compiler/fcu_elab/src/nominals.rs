@@ -62,8 +62,20 @@ pub fn elaborate_nominal_header(
             )?;
             let mut fields = Vec::with_capacity(s.fields.len());
             let mut has_comptime_only_field = false;
+            let file_id = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
             for f in &s.fields {
                 let name = pt.fcu.pool.intern_sym(pt.tid, &f.name);
+                if fields.iter().any(|prev: &SynthFieldSpec| prev.name == name) {
+                    let diag = pt.fcu.diags.emit(
+                        AnalUnit::nominal_header(decl),
+                        file_id,
+                        f.span,
+                        Severity::Error,
+                        Some(2103),
+                        format!("duplicate field `{}` in struct `{}`", f.name, item.name),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
                 let ty = eval_type_expr(exec, pt, &file, f.ty, &scope)?;
                 if is_comptime_only_term(&pt.fcu.pool, ty) {
                     has_comptime_only_field = true;
@@ -117,8 +129,23 @@ pub fn elaborate_nominal_header(
                 &mut scope,
             )?;
             let mut variants = Vec::with_capacity(e.variants.len());
+            let file_id = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
             for v in &e.variants {
                 let vname = pt.fcu.pool.intern_sym(pt.tid, &v.name);
+                if variants
+                    .iter()
+                    .any(|prev: &SynthVariantSpec| prev.name == vname)
+                {
+                    let diag = pt.fcu.diags.emit(
+                        AnalUnit::nominal_header(decl),
+                        file_id,
+                        v.span,
+                        Severity::Error,
+                        Some(2104),
+                        format!("duplicate variant `{}` in enum `{}`", v.name, item.name),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
                 let (shape, fields) = match &v.kind {
                     OwnedVariantKind::Unit
                     | OwnedVariantKind::Const(_)
@@ -139,6 +166,20 @@ pub fn elaborate_nominal_header(
                         let mut fs = Vec::with_capacity(sfields.len());
                         for f in sfields {
                             let fname = pt.fcu.pool.intern_sym(pt.tid, &f.name);
+                            if fs.iter().any(|prev: &SynthFieldSpec| prev.name == fname) {
+                                let diag = pt.fcu.diags.emit(
+                                    AnalUnit::nominal_header(decl),
+                                    file_id,
+                                    f.span,
+                                    Severity::Error,
+                                    Some(2103),
+                                    format!(
+                                        "duplicate field `{}` in variant `{}.{}`",
+                                        f.name, item.name, v.name
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            }
                             let fty = eval_type_expr(exec, pt, &file, f.ty, &scope)?;
                             fs.push(SynthFieldSpec {
                                 name: fname,

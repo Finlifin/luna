@@ -1274,12 +1274,18 @@ fn match_plan_automata_and_cmtt_quote_splice() {
         },
     );
 
-    // CMTT quote expression: comptime fn make_code() -> i32 { quote { 7 + 5 } }
+    // CMTT quote expression: comptime fn make_code() -> < |- i32> { quote { 7 + 5 } }
     let i32_t2 = mk_expr(
         &arena,
         OwnerId::INVALID,
         10,
         ExprKind::Builtin(symbol::Symbol::intern("i32")),
+    );
+    let code_i32_t2 = mk_expr(
+        &arena,
+        OwnerId::INVALID,
+        11,
+        ExprKind::ContextualExprType(Vec::new(), i32_t2),
     );
     let (_, _) = mk_fn_item(
         &arena,
@@ -1294,7 +1300,7 @@ fn match_plan_automata_and_cmtt_quote_splice() {
         },
         Vec::new(),
         Vec::new(),
-        Some(i32_t2),
+        Some(code_i32_t2),
         |ow| {
             let l7 = mk_expr(
                 &arena,

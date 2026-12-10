@@ -3327,9 +3327,8 @@ pub fn elaborate_impl_header(
             }
         }
     }
-    // Enforce `spec fn` trait method modifier parity: a trait method declared `spec fn`
-    // MUST be implemented as `spec fn` (cannot be weakened to a non-spec runtime `fn`).
-    if trait_decl != DeclId(u32::MAX) && !methods.is_empty() {
+    // Enforce `spec fn` trait method modifier parity AND completeness of explicit `impl Trait for Type`.
+    if trait_decl != DeclId(u32::MAX) && matches!(item.kind, OwnedItemKind::Impl(_)) {
         if let Ok(th) = pt.ensure_trait_header(trait_decl, exec) {
             let trait_members = fcu_tyres::decode_decl_slice(&pt.fcu.pool, th.members);
             for &m_decl in &methods {
@@ -3360,6 +3359,64 @@ pub fn elaborate_impl_header(
                             ),
                         ));
                     }
+                }
+            }
+            let trait_is_comptime_only = pt
+                .fcu
+                .decls
+                .meta(trait_decl)
+                .is_some_and(|m| m.flags.contains(DeclFlags::IS_COMPTIME));
+            let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+            let trait_name = pt
+                .fcu
+                .decls
+                .meta(trait_decl)
+                .map(|m| pt.fcu.pool.sym_str(m.name).to_string())
+                .unwrap_or_else(|| format!("trait#{}", trait_decl.0));
+            for &tm in &trait_members {
+                let Some(tm_meta) = pt.fcu.decls.meta(tm).copied() else {
+                    continue;
+                };
+                let Some((tm_file, tm_item)) = exec.load_decl_hir(pt.fcu, tm) else {
+                    continue;
+                };
+                let member_is_comptime_phase = tm_file
+                    .item_attrs
+                    .get(&tm_meta.hir_item)
+                    .is_some_and(|attrs| {
+                        attrs.iter().any(|a| {
+                            a.expression.contains("comptime_phase")
+                                || a.config_key.as_deref() == Some("comptime_phase")
+                        })
+                    });
+                if !trait_is_comptime_only && member_is_comptime_phase != is_comptime_phase {
+                    continue;
+                }
+                let is_required = match &tm_item.kind {
+                    OwnedItemKind::FnDeclaration(_) => true,
+                    OwnedItemKind::Associated(a) => a.default.is_none(),
+                    _ => false,
+                };
+                if !is_required {
+                    continue;
+                }
+                let implemented = methods.iter().chain(assoc_recipes.iter()).any(|&m| {
+                    pt.fcu
+                        .decls
+                        .meta(m)
+                        .is_some_and(|mm| mm.name == tm_meta.name)
+                });
+                if !implemented {
+                    let mname = pt.fcu.pool.sym_str(tm_meta.name).to_string();
+                    return Err(sig_error(
+                        pt.fcu,
+                        AnalUnit::impl_header(decl),
+                        impl_file,
+                        item.span,
+                        format!(
+                            "missing required member `{mname}` in implementation of trait `{trait_name}`"
+                        ),
+                    ));
                 }
             }
         }
