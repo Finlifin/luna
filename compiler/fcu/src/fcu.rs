@@ -100,6 +100,9 @@ pub struct Fcu {
     pub refinements: RefinementPool,
     pub pattern_enums:
         parking_lot::RwLock<rustc_hash::FxHashMap<semantic_pool::DeclId, PatternEnumLayout>>,
+    pub param_refinements: parking_lot::RwLock<
+        rustc_hash::FxHashMap<(semantic_pool::DeclId, usize), (semantic_pool::FileId, u32)>,
+    >,
 
     // ── Parallel single-flight execution & incremental dependency engine ─────
     pub units: UnitTable,
@@ -147,6 +150,7 @@ impl Fcu {
             runtime_origins: GlobalRuntimeOrigins::new(),
             refinements: RefinementPool::new(),
             pattern_enums: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
+            param_refinements: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             units: UnitTable::new(),
             wait_graph: Mutex::new(WaitGraph::new()),
             deps: DepGraph::new(config.track_deps),

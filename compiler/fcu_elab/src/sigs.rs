@@ -200,6 +200,49 @@ pub fn elaborate_decl_sig(
                         parent_tparams.extend(tp);
                         parent_caps.extend(caps);
                     }
+                    OwnedItemKind::Struct(st) => {
+                        let (tp, caps) = elaborate_clauses(
+                            exec,
+                            pt,
+                            &file,
+                            parent,
+                            &st.clause_params,
+                            &st.clause_constraints,
+                            &mut scope,
+                        )?;
+                        parent_tparams = tp;
+                        parent_caps = caps;
+                    }
+                    OwnedItemKind::Enum(en) => {
+                        let (tp, caps) = elaborate_clauses(
+                            exec,
+                            pt,
+                            &file,
+                            parent,
+                            &en.clause_params,
+                            &en.clause_constraints,
+                            &mut scope,
+                        )?;
+                        parent_tparams = tp;
+                        parent_caps = caps;
+                    }
+                    OwnedItemKind::Newtype {
+                        clause_params,
+                        clause_constraints,
+                        ..
+                    } => {
+                        let (tp, caps) = elaborate_clauses(
+                            exec,
+                            pt,
+                            &file,
+                            parent,
+                            clause_params,
+                            clause_constraints,
+                            &mut scope,
+                        )?;
+                        parent_tparams = tp;
+                        parent_caps = caps;
+                    }
                     _ => {}
                 }
             }
@@ -229,11 +272,22 @@ pub fn elaborate_decl_sig(
                         }
                     }
                     DeclKind::Struct | DeclKind::Enum | DeclKind::Newtype => {
+                        let mut self_args: SmallVec<[TermId; 4]> = SmallVec::new();
+                        for (i, pd) in parent_tparams.iter().enumerate() {
+                            self_args.push(pt.fcu.pool.intern_term(
+                                pt.tid,
+                                &TermKey::Bound {
+                                    depth: 0,
+                                    index: i as u32,
+                                    sort: pd.sort,
+                                },
+                            ));
+                        }
                         let self_term = pt.fcu.pool.intern_term(
                             pt.tid,
                             &TermKey::Nominal {
                                 decl: parent,
-                                args: &[],
+                                args: &self_args,
                             },
                         );
                         scope.self_ty = Some(self_term);
@@ -703,6 +757,19 @@ fn elaborate_fn_sig_data(
 
     for (idx, p) in fn_sig.params.iter().enumerate() {
         let (pty, sort) = elaborate_ty_param(exec, pt, file, &p.ty, &fn_scope)?;
+        if let Some(ty_expr) = match &p.ty.kind {
+            OwnedTyParamKind::Positional(e)
+            | OwnedTyParamKind::PositionalDependencyCatched(_, e)
+            | OwnedTyParamKind::Optional(_, e, _) => Some(*e),
+            _ => None,
+        } && let OwnedExprKind::RefinedType { requirement, .. } = &file.expr(ty_expr).kind
+            && !matches!(pt.fcu.pool.view(pty), TermData::RefinedTrait { .. })
+        {
+            pt.fcu
+                .param_refinements
+                .write()
+                .insert((decl, idx), (item_file, requirement.0));
+        }
         if fn_sig.modifiers.is_comptime {
             if matches!(p.ty.kind, OwnedTyParamKind::Itself { is_ref: true }) {
                 return Err(sig_error(

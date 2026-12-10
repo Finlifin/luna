@@ -6595,8 +6595,11 @@ fn validate_error_handle_arms(
                                     (elab.pool().view(se), elab.pool().view(t)),
                                     (
                                         TermData::Nominal { decl: d1, .. },
-                                        TermData::Nominal { decl: d2, .. }
-                                    ) if d1 == d2
+                                        TermData::Nominal {
+                                            decl: d2,
+                                            args: t_args
+                                        }
+                                    ) if d1 == d2 && t_args.is_empty()
                                 )
                         })
                     {
@@ -6672,7 +6675,13 @@ fn validate_error_handle_arms(
                         || lbl == target_err
                         || matches!(
                             (pool.view(lbl), target_decl),
-                            (TermData::Nominal { decl: ld, .. }, Some(td)) if ld == td
+                            (
+                                TermData::Nominal {
+                                    decl: ld,
+                                    args: l_args
+                                },
+                                Some(td)
+                            ) if ld == td && l_args.is_empty()
                         )
                 };
                 if label_matches {
@@ -7167,6 +7176,92 @@ fn elaborate_handler_application_expr(
     Ok((blk_e, out_ty))
 }
 
+fn eval_hir_pat_error_head_type(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    pat_id: crate::hir_repr::OwnedPatId,
+) -> Option<TermId> {
+    let scope = current_type_scope(elab);
+    match &file.pat(pat_id).kind {
+        OwnedPatternKind::NormalForm { head, args } => {
+            let head_decl = resolve_expr_to_decl(elab.pt, file, *head)?;
+            let mut arg_terms: SmallVec<[TermId; 4]> = SmallVec::with_capacity(args.len());
+            for (_, ap) in args {
+                let t = match &file.pat(*ap).kind {
+                    OwnedPatternKind::Const(e) | OwnedPatternKind::Comptime(e) => {
+                        eval_type_expr(exec, elab.pt, file, *e, &scope).ok()?
+                    }
+                    OwnedPatternKind::Binding { name, .. } => {
+                        let prim_opt = match name.as_str() {
+                            "bool" => Some(Primitive::Bool),
+                            "char" => Some(Primitive::Char),
+                            "u8" => Some(Primitive::U8),
+                            "u16" => Some(Primitive::U16),
+                            "u32" => Some(Primitive::U32),
+                            "u64" => Some(Primitive::U64),
+                            "u128" => Some(Primitive::U128),
+                            "usize" => Some(Primitive::Usize),
+                            "i8" => Some(Primitive::I8),
+                            "i16" => Some(Primitive::I16),
+                            "i32" => Some(Primitive::I32),
+                            "i64" => Some(Primitive::I64),
+                            "i128" => Some(Primitive::I128),
+                            "isize" => Some(Primitive::Isize),
+                            "f32" => Some(Primitive::F32),
+                            "f64" => Some(Primitive::F64),
+                            "str" => Some(Primitive::Str),
+                            "void" => Some(Primitive::Void),
+                            _ => None,
+                        };
+                        if let Some(p) = prim_opt {
+                            elab.pool().intern_term(elab.tid(), &TermKey::Primitive(p))
+                        } else if let Some(&(_, _, term, _)) = elab
+                            .clause_scope
+                            .iter()
+                            .rev()
+                            .find(|&&(s, _, _, _)| elab.pool().sym_str(s) == name)
+                        {
+                            term
+                        } else {
+                            let sym = elab.intern_sym(name);
+                            let (m_id, p_id) = elab
+                                .pt
+                                .fcu
+                                .decls
+                                .meta(elab.body.header.decl)
+                                .map(|m| (m.module, m.pkg))
+                                .unwrap_or((fcu::ModuleId(0), fcu::PackageId(0)));
+                            let d = lookup_module_or_prelude_export(elab.pt, m_id, p_id, sym)?;
+                            elab.pool()
+                                .intern_term(elab.tid(), &TermKey::Nominal { decl: d, args: &[] })
+                        }
+                    }
+                    _ => eval_hir_pat_error_head_type(exec, elab, file, *ap)?,
+                };
+                arg_terms.push(t);
+            }
+            Some(elab.pool().intern_term(
+                elab.tid(),
+                &TermKey::Nominal {
+                    decl: head_decl,
+                    args: &arg_terms,
+                },
+            ))
+        }
+        OwnedPatternKind::Const(e) | OwnedPatternKind::Comptime(e)
+            if matches!(
+                &file.expr(*e).kind,
+                OwnedExprKind::NFApplication(..) | OwnedExprKind::Application(..)
+            ) =>
+        {
+            let t = eval_type_expr(exec, elab.pt, file, *e, &scope).ok()?;
+            (t != TermId::ANY_TYPE).then_some(t)
+        }
+        _ => None,
+    }
+}
+
 fn resolve_error_arm_type(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -7196,6 +7291,14 @@ fn resolve_error_arm_type(
             resolve_error_arm_type(exec, elab, file, *head, scrut_errors)
         }
         OwnedPatternKind::Projection(base, vname) => {
+            // Check exact parameterized nominal error head first (e.g. `TaggedErr<u8>.Failed(_)`
+            // must select `TaggedErr<u8>`, NOT conflate with `TaggedErr<u64>`!).
+            if let Some(exact_ty) = eval_hir_pat_error_head_type(exec, elab, file, *base) {
+                if scrut_errors.contains(&exact_ty) {
+                    return Some(exact_ty);
+                }
+                return Some(exact_ty);
+            }
             // Check base type name first (e.g. `AllocErr.OutOfMemory` -> `AllocErr`).
             let base_name = match &file.pat(*base).kind {
                 OwnedPatternKind::Binding { name, .. } => Some(name.as_str()),
@@ -9346,6 +9449,8 @@ fn elaborate_call_expr(
                             )?;
                         }
                         let e = elab.body.emit_record(nom_decl, &ir_fields, res_ty, range);
+                        let (e, res_ty) =
+                            coerce_to_expected_wrapper(elab, e, res_ty, expected, range);
                         if let Some(exp) = expected {
                             unify_expected(elab, res_ty, exp, span)?;
                         }
@@ -11599,6 +11704,36 @@ fn finish_decl_call_full(
             let Some(&pt) = param_tys.get(arg_idx) else {
                 continue;
             };
+            if !elab.undo.in_speculative_probe()
+                && let Some((ref_file_id, req_raw)) = elab
+                    .pt
+                    .fcu
+                    .param_refinements
+                    .read()
+                    .get(&(decl, arg_idx))
+                    .copied()
+            {
+                let (_, raw_arg_ty) = pre_args[arg_idx];
+                if let Some(ref_file) = exec.load_file_hir(elab.pt.fcu, ref_file_id) {
+                    if let Some(false) = eval_type_refinement_pred(
+                        exec,
+                        elab,
+                        &ref_file,
+                        OwnedExprId(req_raw),
+                        raw_arg_ty.core,
+                    ) {
+                        let actual_s = elab.format_type_ref(raw_arg_ty);
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2202),
+                            format!(
+                                "argument type `{actual_s}` does not satisfy parameter refinement predicate"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                }
+            }
             if pt == TermId::ANY_TYPE {
                 continue;
             }
@@ -12221,6 +12356,165 @@ fn finish_decl_call_full(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+fn eval_type_refinement_pred(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    expr_id: OwnedExprId,
+    itself_ty: TermId,
+) -> Option<bool> {
+    if itself_ty == TermId::ANY_TYPE
+        || crate::sigs::term_contains_any_marker(elab.pool(), itself_ty, 0)
+        || matches!(
+            elab.pool().view(itself_ty),
+            TermData::Rigid { .. } | TermData::Bound { .. } | TermData::DomainMarker(_)
+        )
+    {
+        return None;
+    }
+    match &file.expr(expr_id).kind {
+        OwnedExprKind::Block(blk) if blk.stmts.is_empty() => {
+            eval_type_refinement_pred(exec, elab, file, blk.expr?, itself_ty)
+        }
+        OwnedExprKind::Lit(OwnedLit::Bool(b)) => Some(*b),
+        OwnedExprKind::Unary(OwnedUnOp::Not, inner) => {
+            eval_type_refinement_pred(exec, elab, file, *inner, itself_ty).map(|b| !b)
+        }
+        OwnedExprKind::Binary(OwnedBinOp::And, lhs, rhs) => {
+            let l = eval_type_refinement_pred(exec, elab, file, *lhs, itself_ty)?;
+            if !l {
+                return Some(false);
+            }
+            eval_type_refinement_pred(exec, elab, file, *rhs, itself_ty)
+        }
+        OwnedExprKind::Binary(OwnedBinOp::Or, lhs, rhs) => {
+            let l = eval_type_refinement_pred(exec, elab, file, *lhs, itself_ty)?;
+            if l {
+                return Some(true);
+            }
+            eval_type_refinement_pred(exec, elab, file, *rhs, itself_ty)
+        }
+        OwnedExprKind::Binary(op @ (OwnedBinOp::Eq | OwnedBinOp::Ne), lhs, rhs) => {
+            let mut scope = crate::sigs::TypeEvalScope::new();
+            scope.self_ty = Some(itself_ty);
+            scope.params.push((
+                "Itself".to_string(),
+                None,
+                itself_ty,
+                TermId::TYPE,
+                semantic_pool::Sort::Type,
+            ));
+            let lt = eval_type_expr(exec, elab.pt, file, *lhs, &scope).ok()?;
+            let rt = eval_type_expr(exec, elab.pt, file, *rhs, &scope).ok()?;
+            if lt == TermId::ANY_TYPE || rt == TermId::ANY_TYPE {
+                return None;
+            }
+            let eq = lt == rt;
+            Some(if matches!(op, OwnedBinOp::Eq) {
+                eq
+            } else {
+                !eq
+            })
+        }
+        OwnedExprKind::Application(callee, args) => {
+            if let OwnedExprKind::Projection(pred_recv, pred_name) = &file.expr(*callee).kind
+                && let OwnedExprKind::Projection(type_base, ns) = &file.expr(*pred_recv).kind
+                && ns == "predicates"
+                && matches!(
+                    &file.expr(*type_base).kind,
+                    OwnedExprKind::UnresolvedIdent(n) | OwnedExprKind::ResolvedDef { name: n, .. }
+                        if n == "Type"
+                )
+            {
+                let mut scope = crate::sigs::TypeEvalScope::new();
+                scope.self_ty = Some(itself_ty);
+                scope.params.push((
+                    "Itself".to_string(),
+                    None,
+                    itself_ty,
+                    TermId::TYPE,
+                    semantic_pool::Sort::Type,
+                ));
+                let first_arg = args.first().map(|a| match a {
+                    OwnedArg::Positional(e)
+                    | OwnedArg::Named(_, e)
+                    | OwnedArg::Implicit(e)
+                    | OwnedArg::Expand(e)
+                    | OwnedArg::PostLambda(e) => *e,
+                })?;
+                let target_t = match &file.expr(first_arg).kind {
+                    OwnedExprKind::UnresolvedIdent(n)
+                    | OwnedExprKind::ResolvedDef { name: n, .. }
+                        if n == "Itself" =>
+                    {
+                        itself_ty
+                    }
+                    OwnedExprKind::TySelf => itself_ty,
+                    _ => eval_type_expr(exec, elab.pt, file, first_arg, &scope).ok()?,
+                };
+                return match pred_name.as_str() {
+                    "is_struct" => Some(matches!(
+                        elab.pool().view(target_t),
+                        TermData::Nominal { decl, .. }
+                            if elab.pt.fcu.decls.meta(decl).is_some_and(|m| matches!(
+                                m.kind,
+                                DeclKind::Struct | DeclKind::SyntheticStruct
+                            ))
+                    )),
+                    "is_enum" => Some(matches!(
+                        elab.pool().view(target_t),
+                        TermData::Nominal { decl, .. }
+                            if elab.pt.fcu.decls.meta(decl).is_some_and(|m| matches!(
+                                m.kind,
+                                DeclKind::Enum | DeclKind::SyntheticEnum
+                            ))
+                    )),
+                    "is_optional" => {
+                        Some(matches!(elab.pool().view(target_t), TermData::Optional(_)))
+                    }
+                    "is_error" => Some(matches!(
+                        elab.pool().view(target_t),
+                        TermData::ErrorResult { .. } | TermData::DeferredErrorResult { .. }
+                    )),
+                    "is_pointer" => {
+                        Some(matches!(elab.pool().view(target_t), TermData::Pointer(_)))
+                    }
+                    "is_tuple" => Some(matches!(
+                        elab.pool().view(target_t),
+                        TermData::Tuple(_)
+                            | TermData::NormalForm { .. }
+                                if matches!(elab.pool().view(target_t), TermData::Tuple(_))
+                                    || match elab.pool().view(target_t) {
+                                        TermData::NormalForm { head, .. } => elab
+                                            .pt
+                                            .fcu
+                                            .cold_meta
+                                            .decl_path(head)
+                                            .is_some_and(|p| p == "builtin.Tuple"),
+                                        _ => false,
+                                    }
+                    )),
+                    "eq" => {
+                        let second_arg = args.get(1).map(|a| match a {
+                            OwnedArg::Positional(e)
+                            | OwnedArg::Named(_, e)
+                            | OwnedArg::Implicit(e)
+                            | OwnedArg::Expand(e)
+                            | OwnedArg::PostLambda(e) => *e,
+                        })?;
+                        let other_t =
+                            eval_type_expr(exec, elab.pt, file, second_arg, &scope).ok()?;
+                        Some(target_t == other_t)
+                    }
+                    _ => None,
+                };
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 fn check_tuple_against_refined_expected(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -12651,6 +12945,7 @@ fn collect_type_expr_runtime_args(
             let tparams_opt = resolve_expr_to_decl(elab.pt, file, *callee)
                 .and_then(|d| elab.pt.ensure_decl_sig(d, exec).ok())
                 .map(|s| decode_param_decls(elab.pool(), s.type_params));
+            let mut pos_idx = 0usize;
             for a in args {
                 if let OwnedArg::Named(n, ve) = a {
                     let sym = elab.intern_sym(n);
@@ -12660,6 +12955,17 @@ fn collect_type_expr_runtime_args(
                                 && (pd.name == OptSymId::some(sym) || n == "allocator")
                         })
                     }) {
+                        out.push(*ve);
+                        continue;
+                    }
+                } else if let OwnedArg::Positional(ve) = a {
+                    let idx = pos_idx;
+                    pos_idx += 1;
+                    if tparams_opt
+                        .as_ref()
+                        .and_then(|tps| tps.get(idx))
+                        .is_some_and(|pd| pd.sort == Sort::Runtime)
+                    {
                         out.push(*ve);
                         continue;
                     }
@@ -12679,6 +12985,7 @@ fn collect_type_expr_runtime_args(
                 .and_then(|d| elab.pt.ensure_decl_sig(d, exec).ok())
                 .map(|s| decode_param_decls(elab.pool(), s.type_params));
             for seg in segments {
+                let mut pos_idx = 0usize;
                 for a in &seg.args {
                     if let OwnedArg::Named(n, ve) = a {
                         let sym = elab.intern_sym(n);
@@ -12688,6 +12995,17 @@ fn collect_type_expr_runtime_args(
                                     && (pd.name == OptSymId::some(sym) || n == "allocator")
                             })
                         }) {
+                            out.push(*ve);
+                            continue;
+                        }
+                    } else if let OwnedArg::Positional(ve) = a {
+                        let idx = pos_idx;
+                        pos_idx += 1;
+                        if tparams_opt
+                            .as_ref()
+                            .and_then(|tps| tps.get(idx))
+                            .is_some_and(|pd| pd.sort == Sort::Runtime)
+                        {
                             out.push(*ve);
                             continue;
                         }
@@ -18473,7 +18791,7 @@ fn find_loop_target(elab: &UnitElab<'_, '_, '_>, lbl: &str, tgt: Option<u32>) ->
         .map_or(LocalIdx(0), |f| f.loop_local)
 }
 
-fn current_type_scope(elab: &UnitElab<'_, '_, '_>) -> TypeEvalScope {
+pub(crate) fn current_type_scope(elab: &UnitElab<'_, '_, '_>) -> TypeEvalScope {
     let mut scope = TypeEvalScope::new();
     for &(sym, def_id, term, dom) in &elab.clause_scope {
         let name = elab.pool().sym_str(sym).to_string();

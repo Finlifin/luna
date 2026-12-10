@@ -838,7 +838,10 @@ impl FcuElabExecutor {
             .map(|pi| match &pi.kind {
                 OwnedItemKind::Impl(imp) => imp.clause_params.as_slice(),
                 OwnedItemKind::Trait(tr) => tr.clause_params.as_slice(),
-                OwnedItemKind::Deriver { clause_params, .. } => clause_params.as_slice(),
+                OwnedItemKind::Deriver { clause_params, .. }
+                | OwnedItemKind::Newtype { clause_params, .. } => clause_params.as_slice(),
+                OwnedItemKind::Struct(st) => st.clause_params.as_slice(),
+                OwnedItemKind::Enum(en) => en.clause_params.as_slice(),
                 _ => &[],
             })
             .unwrap_or(&[]);
@@ -1985,7 +1988,10 @@ impl FcuElabExecutor {
             .map(|pi| match &pi.kind {
                 OwnedItemKind::Impl(imp) => imp.clause_params.as_slice(),
                 OwnedItemKind::Trait(tr) => tr.clause_params.as_slice(),
-                OwnedItemKind::Deriver { clause_params, .. } => clause_params.as_slice(),
+                OwnedItemKind::Deriver { clause_params, .. }
+                | OwnedItemKind::Newtype { clause_params, .. } => clause_params.as_slice(),
+                OwnedItemKind::Struct(st) => st.clause_params.as_slice(),
+                OwnedItemKind::Enum(en) => en.clause_params.as_slice(),
                 _ => &[],
             })
             .unwrap_or(&[]);
@@ -2211,6 +2217,9 @@ impl FcuElabExecutor {
                 matches!(fp.ty.kind, crate::hir_repr::OwnedTyParamKind::Variadic(..))
             });
             let raw_pty = param_tys.get(idx).copied().unwrap_or(TermId::ANY_TYPE);
+            let raw_needs_type_arg = is_variadic_param
+                || term_contains_any_type(elab.pool(), raw_pty, 0)
+                || matches!(elab.pool().view(raw_pty), TermData::ComptimeCall { .. });
             let mut pty = if concrete_clauses.is_empty() {
                 raw_pty
             } else {
@@ -2226,7 +2235,7 @@ impl FcuElabExecutor {
             }
             pty = crate::sigs::normalize_deferred_error_result(self, elab.pt, pty);
             if !is_ct_param
-                && (is_variadic_param
+                && (raw_needs_type_arg
                     || term_contains_any_type(elab.pool(), pty, 0)
                     || matches!(elab.pool().view(pty), TermData::ComptimeCall { .. }))
             {
@@ -2461,6 +2470,23 @@ impl FcuElabExecutor {
             fcu::RuntimeEnvId::EMPTY
         };
         elab.expected_return_ty = Some(TypeRef::new(inst_ret_ty, ret_env));
+
+        if !fn_sig.clause_constraints.is_empty() {
+            let prev_spec_modal = elab.modal;
+            elab.modal.insert(crate::undo::UnitModalFlags::IN_SPEC);
+            let mut pre_exprs = Vec::new();
+            for c in &fn_sig.clause_constraints {
+                if let OwnedClauseConstraintKind::Requires(e) = &c.kind
+                    && let Ok((ir, _)) = elaborate_expr(self, &mut elab, &file, *e, None)
+                {
+                    pre_exprs.push(ir);
+                }
+            }
+            elab.modal = prev_spec_modal;
+            if !pre_exprs.is_empty() {
+                elab.body.set_preconditions(&pre_exprs);
+            }
+        }
 
         let root_expr = elaborate_body_in_unit(self, &mut elab, &file, body_id)?;
         if let Some(first_diag) = elab.had_body_error {

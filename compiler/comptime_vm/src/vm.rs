@@ -1280,6 +1280,35 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         self.eval_body_tier0_val_with_captures(body, args, &[])
     }
 
+    pub(crate) fn check_body_preconditions(&mut self, body: &Arc<BodyIr>) -> VmResult<()> {
+        if !matches!(
+            body.header.phase(),
+            Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+        ) || body.contracts.preconditions.is_empty()
+        {
+            return Ok(());
+        }
+        let pre_ids: SmallVec<[ExprId; 4]> = body
+            .contracts
+            .preconditions
+            .slice(&body.extra)
+            .iter()
+            .map(|&raw| ExprId(raw))
+            .collect();
+        for pre_e in pre_ids {
+            if let Ok(EvalFlow::Value(v)) = self.eval_expr_tier0(body, pre_e) {
+                if let Ok(term) = self.freeze_to_term(v, FreezeMode::MaterializeClosed) {
+                    if term == TermId::VAL_FALSE {
+                        return Err(VmError::CompileError(
+                            "comptime `requires` precondition violated".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn eval_body_tier0_val_with_captures(
         &mut self,
         body: &Arc<BodyIr>,
@@ -1289,6 +1318,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         self.push_frame(body, args)?;
         for &(loc, term) in captures {
             self.init_local(body, loc, VmVal::term(term))?;
+        }
+        if let Err(e) = self.check_body_preconditions(body) {
+            self.pop_frame();
+            return Err(e);
         }
         let res = if body.root.is_none() {
             Ok(VmVal::UNIT)
@@ -6312,6 +6345,184 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     bindings.truncate(mark);
                 }
                 Ok(false)
+            }
+            body_ir::PatView::Binding { local, inner }
+            | body_ir::PatView::Observe { local, inner } => {
+                let mark = bindings.len();
+                bindings.push((local, scrutinee));
+                if !inner.is_none()
+                    && !matches!(patterns.view(inner), body_ir::PatView::Wild)
+                    && !self.match_pat_in_body(body, inner, scrutinee, bindings)?
+                {
+                    bindings.truncate(mark);
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+            body_ir::PatView::OptionalPresent(inner) => match self.host.pool().view(scrutinee) {
+                TermData::ValOptional { value: Some(p), .. } => {
+                    self.match_pat_in_body(body, inner, p, bindings)
+                }
+                _ => Ok(false),
+            },
+            body_ir::PatView::Tuple(field_pats) => {
+                let f_pats: SmallVec<[body_ir::PatId; 8]> = field_pats.iter().collect();
+                let items: Option<SmallVec<[TermId; 8]>> = match self.host.pool().view(scrutinee) {
+                    TermData::ValTuple(it) if it.len() == f_pats.len() => {
+                        Some(it.into_iter().collect())
+                    }
+                    _ => None,
+                };
+                let Some(items) = items else {
+                    return Ok(false);
+                };
+                let mark = bindings.len();
+                for (fp, fv) in f_pats.into_iter().zip(items.into_iter()) {
+                    if !self.match_pat_in_body(body, fp, fv, bindings)? {
+                        bindings.truncate(mark);
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            body_ir::PatView::TypeTuple(field_pats) => {
+                let f_pats: SmallVec<[body_ir::PatId; 8]> = field_pats.iter().collect();
+                let items: Option<SmallVec<[TermId; 8]>> = match self.host.pool().view(scrutinee) {
+                    TermData::Tuple(it) if it.len() == f_pats.len() => {
+                        Some(it.into_iter().collect())
+                    }
+                    _ => None,
+                };
+                let Some(items) = items else {
+                    return Ok(false);
+                };
+                let mark = bindings.len();
+                for (fp, fv) in f_pats.into_iter().zip(items.into_iter()) {
+                    if !self.match_pat_in_body(body, fp, fv, bindings)? {
+                        bindings.truncate(mark);
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            body_ir::PatView::NominalType {
+                declaration,
+                fields: arg_pats,
+            } => {
+                let a_pats: SmallVec<[body_ir::PatId; 8]> = arg_pats.iter().collect();
+                let args: Option<SmallVec<[TermId; 8]>> = match self.host.pool().view(scrutinee) {
+                    TermData::Nominal { decl, args }
+                        if decl == declaration && args.len() == a_pats.len() =>
+                    {
+                        Some(args.into_iter().collect())
+                    }
+                    _ => None,
+                };
+                let Some(args) = args else {
+                    return Ok(false);
+                };
+                let mark = bindings.len();
+                for (ap, av) in a_pats.into_iter().zip(args.into_iter()) {
+                    if !self.match_pat_in_body(body, ap, av, bindings)? {
+                        bindings.truncate(mark);
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            body_ir::PatView::NormalForm {
+                head,
+                arguments: arg_pats,
+            } => {
+                let a_pats: SmallVec<[body_ir::PatId; 8]> = arg_pats.iter().collect();
+                let nf_role = self.host.normal_form_role(head);
+                let head_is_tuple = nf_role == Some(semantic_pool::NormalFormRole::Tuple)
+                    || self
+                        .host
+                        .decl_path(head)
+                        .is_some_and(|p| p == "builtin.Tuple");
+                let args: Option<SmallVec<[TermId; 8]>> = match self.host.pool().view(scrutinee) {
+                    TermData::NormalForm {
+                        head: s_head, args, ..
+                    } if s_head == head && args.len() == a_pats.len() => {
+                        Some(args.into_iter().collect())
+                    }
+                    TermData::Tuple(items) if head_is_tuple && items.len() == a_pats.len() => {
+                        Some(items.into_iter().collect())
+                    }
+                    _ => None,
+                };
+                let Some(args) = args else {
+                    return Ok(false);
+                };
+                let mark = bindings.len();
+                for (ap, av) in a_pats.into_iter().zip(args.into_iter()) {
+                    if !self.match_pat_in_body(body, ap, av, bindings)? {
+                        bindings.truncate(mark);
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            body_ir::PatView::Record {
+                declaration,
+                fields: field_pats,
+            } => {
+                let f_pats: SmallVec<[body_ir::PatId; 8]> = field_pats.iter().collect();
+                let fields: Option<SmallVec<[TermId; 8]>> = match self.host.pool().view(scrutinee) {
+                    TermData::ValNominal {
+                        ty,
+                        variant: None,
+                        fields,
+                    } if fields.len() == f_pats.len()
+                        && matches!(self.host.pool().view(ty), TermData::Nominal { decl, .. } if decl == declaration) =>
+                    {
+                        Some(fields.into_iter().collect())
+                    }
+                    _ => None,
+                };
+                let Some(fields) = fields else {
+                    return Ok(false);
+                };
+                let mark = bindings.len();
+                for (fp, fv) in f_pats.into_iter().zip(fields.into_iter()) {
+                    if !self.match_pat_in_body(body, fp, fv, bindings)? {
+                        bindings.truncate(mark);
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            body_ir::PatView::Variant {
+                declaration,
+                index,
+                fields: field_pats,
+            } => {
+                let f_pats: SmallVec<[body_ir::PatId; 8]> = field_pats.iter().collect();
+                let fields: Option<SmallVec<[TermId; 8]>> = match self.host.pool().view(scrutinee) {
+                    TermData::ValNominal {
+                        ty,
+                        variant: Some(v),
+                        fields,
+                    } if v == index
+                        && fields.len() == f_pats.len()
+                        && matches!(self.host.pool().view(ty), TermData::Nominal { decl, .. } if decl == declaration) =>
+                    {
+                        Some(fields.into_iter().collect())
+                    }
+                    _ => None,
+                };
+                let Some(fields) = fields else {
+                    return Ok(false);
+                };
+                let mark = bindings.len();
+                for (fp, fv) in f_pats.into_iter().zip(fields.into_iter()) {
+                    if !self.match_pat_in_body(body, fp, fv, bindings)? {
+                        bindings.truncate(mark);
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             }
             _ => {
                 let tid = self.host.tid();

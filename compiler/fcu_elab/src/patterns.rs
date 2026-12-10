@@ -297,6 +297,21 @@ pub fn elaborate_pattern(
             })
         }
         OwnedPatternKind::Const(expr_id) | OwnedPatternKind::Comptime(expr_id) => {
+            if scrutinee_ty.core == TermId::TYPE {
+                let scope = crate::exprs::current_type_scope(elab);
+                if let Ok(ty_term) =
+                    crate::sigs::eval_type_expr(exec, elab.pt, file, *expr_id, &scope)
+                    && ty_term != TermId::ANY_TYPE
+                {
+                    return Ok(ElabPattern {
+                        pat_id: elab.body.pat_lit_term(ty_term, span),
+                        pa_pat: PaPattern::EnumVariant {
+                            tag: VariantTag::named(format!("type:{}", ty_term.0)),
+                            payload: VariantPayloadPattern::Unit,
+                        },
+                    });
+                }
+            }
             let effective_expr = match &file.expr(*expr_id).kind {
                 OwnedExprKind::LiteralConversion { literal, .. } => *literal,
                 _ => *expr_id,
@@ -1660,6 +1675,99 @@ pub fn elaborate_pattern(
                 pat_id: elab.body.pat_wild(span),
                 pa_pat: PaPattern::EnumVariant {
                     tag: VariantTag::named(format!("pat_splice:{}", pat_id.0)),
+                    payload: VariantPayloadPattern::Unit,
+                },
+            })
+        }
+        OwnedPatternKind::NormalForm { head, args } => {
+            let head_decl_opt =
+                crate::sigs::resolve_expr_to_decl(elab.pt, file, *head).or_else(|| {
+                    let scope = crate::exprs::current_type_scope(elab);
+                    crate::sigs::eval_type_expr(exec, elab.pt, file, *head, &scope)
+                        .ok()
+                        .and_then(|t| match elab.pool().view(t) {
+                            TermData::Nominal { decl, .. } => Some(decl),
+                            TermData::NormalForm { head, .. } => Some(head),
+                            _ => None,
+                        })
+                });
+            let Some(head_decl) = head_decl_opt else {
+                let diag = elab.emit_error(
+                    pat.span,
+                    Some(2201),
+                    "unresolved normal-form or nominal type pattern head",
+                );
+                return Err(ElabError::Failed(diag));
+            };
+            // Extract expected argument domains from `head_decl`'s type_params or function signature.
+            let mut arg_domains: SmallVec<[(Option<String>, TermId); 4]> = SmallVec::new();
+            if let Ok(sig) = elab.pt.ensure_decl_sig(head_decl, exec).copied() {
+                let tparams = fcu_tyres::decode_param_decls(elab.pool(), sig.type_params);
+                if !tparams.is_empty() {
+                    for pd in tparams {
+                        let name = pd.name.get().map(|s| elab.pool().sym_str(s).to_string());
+                        arg_domains.push((name, pd.domain));
+                    }
+                } else {
+                    let mut cur = sig.sig;
+                    for _ in 0..6 {
+                        match elab.pool().view(cur) {
+                            TermData::ComptimeFunction(inner)
+                            | TermData::PureFunction(inner)
+                            | TermData::UnsafeFunction(inner)
+                            | TermData::NormalFormFunction { inner, .. } => cur = inner,
+                            TermData::Function { params, .. } => {
+                                for p in params {
+                                    arg_domains.push((None, p.ty));
+                                }
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            let mut sub_pats = SmallVec::<[PatId; 4]>::with_capacity(args.len());
+            for (ai, (opt_name, arg_pat_id)) in args.iter().enumerate() {
+                let dom = if let Some(nm) = opt_name {
+                    arg_domains
+                        .iter()
+                        .find(|(dn, _)| dn.as_deref() == Some(nm.as_str()))
+                        .map(|&(_, d)| d)
+                } else {
+                    arg_domains.get(ai).map(|&(_, d)| d)
+                }
+                .filter(|&d| d != TermId::ANY_TYPE)
+                .unwrap_or(TermId::TYPE);
+                let el = elaborate_pattern(
+                    exec,
+                    elab,
+                    file,
+                    *arg_pat_id,
+                    TypeRef::from_closed(dom),
+                    mutable,
+                )?;
+                sub_pats.push(el.pat_id);
+            }
+            let is_nominal = elab.pt.fcu.decls.meta(head_decl).is_some_and(|m| {
+                matches!(
+                    m.kind,
+                    DeclKind::Struct
+                        | DeclKind::SyntheticStruct
+                        | DeclKind::Enum
+                        | DeclKind::SyntheticEnum
+                        | DeclKind::Newtype
+                )
+            });
+            let pat_ir = if is_nominal {
+                elab.body.pat_nominal_type(head_decl, &sub_pats, span)
+            } else {
+                elab.body.pat_normal_form(head_decl, &sub_pats, span)
+            };
+            Ok(ElabPattern {
+                pat_id: pat_ir,
+                pa_pat: PaPattern::EnumVariant {
+                    tag: VariantTag::named(format!("nf:{}:{}", head_decl.0, pat_id.0)),
                     payload: VariantPayloadPattern::Unit,
                 },
             })

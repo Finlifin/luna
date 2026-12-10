@@ -78,6 +78,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         for &(loc, term) in captures {
             self.init_local(&body, loc, VmVal::term(term))?;
         }
+        if let Err(e) = self.check_body_preconditions(&body) {
+            self.pop_frame();
+            return Err(e);
+        }
         let res = self.exec_bytecode_loop(bc, &body);
         self.pop_frame();
         res
