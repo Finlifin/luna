@@ -243,3 +243,29 @@ pure comptime fn schema_kind() -> !SchemaErr SchemaKind {
 
 ### 预期行为
 `inline` 控制流是 **runtime 上下文的独有语义**，作为连接 comptime 与 runtime 两个宇宙的桥梁（在运行期函数中做编译期分支裁剪与循环展开）；在纯 `comptime` 上下文中普通 `if` / `when` / `for` 本身就在编译期求值，编译器应明确拒绝在 `comptime` 上下文中使用 `inline` 控制流。
+
+---
+
+## 15. `BitVec` 位模式匹配（`x'bitvec match { 0b... => ... }`）在 `fcu_iir` 降码为无条件命中且丢失段绑定
+
+### 现象
+在 `ce274a0c` 基线上对 `BitVec` 使用位向量模式匹配（`docs/control-flow/pattern-matching/bitvec.md`）：
+1. 固定位 + 匿名段模式如 `b'bitvec match { 0b01(_: BitVec<1>) 00101 => true, _ => false }` 编译通过，但生成的机器码直接无条件返回 `true`（未发射掩码与固定位比较，连 `0u8` 也命中第一分支）。
+2. 带命名绑定的位段模式如 `bits'bitvec match { 0b(_: BitVec<1>) 00000000000 (frac: BitVec<52>) => frac.as(u64), _ => 0 }` 在前端报 `[E2201] Error: unresolved identifier 'frac'`。
+3. 对比：固定位宽 `pattern enum`（`.base_type u64, .width 64, .discrete_tag true`）的构造与变体匹配可正常工作。
+
+### 最小复现
+```flurry
+pure fn is_exp_char(b: u8) -> bool {
+    b'bitvec match {
+        0b01(_: BitVec<1>) 00101 => true,
+        _ => false,
+    }
+}
+pub fn main() -> i32 {
+    if is_exp_char(0u8) { 10 } else { 0 } -- 实际返回 10
+}
+```
+
+### 预期行为
+`BitVec` 值上的 `0b`/`0o`/`0x` 分段模式匹配应正确绑定 `(name: BitVec<N>)` 并在 IIR/LLVM 降码中生成精确的位掩码与固定位比较。
