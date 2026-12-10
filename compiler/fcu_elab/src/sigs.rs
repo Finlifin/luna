@@ -1303,6 +1303,16 @@ pub fn eval_type_expr(
             let signature = eval_type_expr(exec, pt, file, *sig_e, scope)?;
             Ok(pool.intern_term(tid, &TermKey::ContextualClosure { context, signature }))
         }
+        OwnedExprKind::TyClosureEnvironment(bindings) => {
+            if bindings.is_empty() {
+                return Ok(TermId::VAL_EMPTY_CLOSURE_CTX);
+            }
+            let mut tys = SmallVec::<[TermId; 4]>::with_capacity(bindings.len());
+            for (_, ty_e) in bindings {
+                tys.push(eval_type_expr(exec, pt, file, *ty_e, scope)?);
+            }
+            Ok(pool.intern_term(tid, &TermKey::ClosureContextValue(&tys)))
+        }
         OwnedExprKind::TyOptional(inner) => {
             let t = eval_type_expr(exec, pt, file, *inner, scope)?;
             Ok(pool.intern_term(tid, &TermKey::Optional(t)))

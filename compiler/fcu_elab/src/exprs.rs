@@ -11575,15 +11575,17 @@ fn elaborate_closure_expr(
                 }
             }
             TermData::ContextualClosure { context, .. } => {
-                let ctx_fields: Option<SmallVec<[(fcu::SymId, TermId); 4]>> =
-                    match elab.pool().view(context) {
-                        TermData::ValRecord(fields) | TermData::Record(fields) => {
-                            Some(fields.into_iter().collect())
-                        }
-                        _ => None,
-                    };
-                if let Some(expected_fields) = ctx_fields {
-                    if expected_fields.is_empty() && !env_tys.is_empty() {
+                let ctx_tys: Option<SmallVec<[TermId; 4]>> = match elab.pool().view(context) {
+                    TermData::ClosureContextValue(tys) | TermData::Tuple(tys) => {
+                        Some(tys.into_iter().collect())
+                    }
+                    TermData::ValRecord(fields) | TermData::Record(fields) => {
+                        Some(fields.into_iter().map(|(_, ty)| ty).collect())
+                    }
+                    _ => None,
+                };
+                if let Some(expected_tys) = ctx_tys {
+                    if expected_tys.is_empty() && !env_tys.is_empty() {
                         let diag = elab.emit_error(
                             span,
                             Some(2260),
@@ -11591,21 +11593,21 @@ fn elaborate_closure_expr(
                         );
                         return Err(ElabError::Failed(diag));
                     }
-                    if !expected_fields.is_empty() {
-                        if env_tys.len() != expected_fields.len() {
+                    if !expected_tys.is_empty() {
+                        if env_tys.len() != expected_tys.len() {
                             let diag = elab.emit_error(
                                 span,
                                 Some(2260),
                                 format!(
                                     "closure capture count mismatch: expected {} capture(s), found {}",
-                                    expected_fields.len(),
+                                    expected_tys.len(),
                                     env_tys.len()
                                 ),
                             );
                             return Err(ElabError::Failed(diag));
                         }
-                        for (idx, (&cap_ty, &(_, exp_cap_ty))) in
-                            env_tys.iter().zip(expected_fields.iter()).enumerate()
+                        for (idx, (&cap_ty, &exp_cap_ty)) in
+                            env_tys.iter().zip(expected_tys.iter()).enumerate()
                         {
                             if cap_ty != TermId::ANY_TYPE
                                 && exp_cap_ty != TermId::ANY_TYPE
@@ -15432,23 +15434,135 @@ pub(crate) fn unify_expected(
             return Err(ElabError::Failed(diag));
         }
         // Environment-parameterized closure type `%c fn(...)` accepts any closure or plain function
-        // whose call signature matches `exp_sig`.
+        // whose call signature matches `exp_sig`, while concrete closure contexts (`%{a: i32} fn(...)`)
+        // must also match capture count and capture types.
         (
             TermData::Closure {
-                signature: fnd_sig, ..
+                environment: fnd_env,
+                signature: fnd_sig,
             },
             TermData::ContextualClosure {
-                signature: exp_sig, ..
-            },
-        )
-        | (
-            TermData::ContextualClosure {
-                signature: fnd_sig, ..
-            },
-            TermData::ContextualClosure {
-                signature: exp_sig, ..
+                context: exp_ctx,
+                signature: exp_sig,
             },
         ) => {
+            let exp_env_opt: Option<SmallVec<[TermId; 4]>> = match elab.pool().view(exp_ctx) {
+                TermData::ClosureContextValue(tys) | TermData::Tuple(tys) => {
+                    Some(tys.into_iter().collect())
+                }
+                TermData::ValRecord(fields) | TermData::Record(fields) => {
+                    Some(fields.into_iter().map(|(_, ty)| ty).collect())
+                }
+                _ => None,
+            };
+            if let Some(exp_env) = exp_env_opt {
+                if fnd_env.len() != exp_env.len() {
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2260),
+                        format!(
+                            "closure capture count mismatch: expected {} capture(s), found {}",
+                            exp_env.len(),
+                            fnd_env.len()
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                for (idx, (&cap_ty, &exp_cap_ty)) in fnd_env.iter().zip(exp_env.iter()).enumerate()
+                {
+                    if cap_ty != TermId::ANY_TYPE
+                        && exp_cap_ty != TermId::ANY_TYPE
+                        && !matches!(
+                            elab.pool().view(exp_cap_ty),
+                            TermData::Bound { .. } | TermData::Rigid { .. }
+                        )
+                        && cap_ty != exp_cap_ty
+                    {
+                        let exp_s = elab.format_term(exp_cap_ty);
+                        let got_s = elab.format_term(cap_ty);
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2202),
+                            format!(
+                                "closure capture #{idx} type mismatch: expected `{exp_s}`, found `{got_s}`"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                }
+            }
+            return unify_expected(
+                elab,
+                TypeRef::new(fnd_sig, found.env),
+                TypeRef::new(exp_sig, expected.env),
+                span,
+            );
+        }
+        (
+            TermData::ContextualClosure {
+                context: fnd_ctx,
+                signature: fnd_sig,
+            },
+            TermData::ContextualClosure {
+                context: exp_ctx,
+                signature: exp_sig,
+            },
+        ) => {
+            if let (Some(fnd_env), Some(exp_env)) = (
+                match elab.pool().view(fnd_ctx) {
+                    TermData::ClosureContextValue(tys) | TermData::Tuple(tys) => {
+                        Some(tys.into_iter().collect::<SmallVec<[TermId; 4]>>())
+                    }
+                    TermData::ValRecord(fields) | TermData::Record(fields) => {
+                        Some(fields.into_iter().map(|(_, ty)| ty).collect())
+                    }
+                    _ => None,
+                },
+                match elab.pool().view(exp_ctx) {
+                    TermData::ClosureContextValue(tys) | TermData::Tuple(tys) => {
+                        Some(tys.into_iter().collect::<SmallVec<[TermId; 4]>>())
+                    }
+                    TermData::ValRecord(fields) | TermData::Record(fields) => {
+                        Some(fields.into_iter().map(|(_, ty)| ty).collect())
+                    }
+                    _ => None,
+                },
+            ) {
+                if fnd_env.len() != exp_env.len() {
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2260),
+                        format!(
+                            "closure capture count mismatch: expected {} capture(s), found {}",
+                            exp_env.len(),
+                            fnd_env.len()
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                for (idx, (&cap_ty, &exp_cap_ty)) in fnd_env.iter().zip(exp_env.iter()).enumerate()
+                {
+                    if cap_ty != TermId::ANY_TYPE
+                        && exp_cap_ty != TermId::ANY_TYPE
+                        && !matches!(
+                            elab.pool().view(exp_cap_ty),
+                            TermData::Bound { .. } | TermData::Rigid { .. }
+                        )
+                        && cap_ty != exp_cap_ty
+                    {
+                        let exp_s = elab.format_term(exp_cap_ty);
+                        let got_s = elab.format_term(cap_ty);
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2202),
+                            format!(
+                                "closure capture #{idx} type mismatch: expected `{exp_s}`, found `{got_s}`"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                }
+            }
             return unify_expected(
                 elab,
                 TypeRef::new(fnd_sig, found.env),

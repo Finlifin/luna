@@ -795,6 +795,7 @@ pub enum OwnedExprKind {
     // Type constructors
     TyPtr(OwnedExprId),
     TyClosure(OwnedExprId, OwnedExprId),
+    TyClosureEnvironment(Vec<(String, OwnedExprId)>),
     TyOptional(OwnedExprId),
     TyTraitObject(OwnedExprId),
     LiftType(OwnedExprId),
@@ -1753,6 +1754,12 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
             hir::ExprKind::TyClosure(env, sig) => {
                 OwnedExprKind::TyClosure(self.lower_expr(env), self.lower_expr(sig))
             }
+            hir::ExprKind::TyClosureEnvironment(bindings) => OwnedExprKind::TyClosureEnvironment(
+                bindings
+                    .iter()
+                    .map(|b| (b.name.name.as_str().to_string(), self.lower_expr(b.ty)))
+                    .collect(),
+            ),
             hir::ExprKind::ErrorQualifiedType(e, t) => {
                 OwnedExprKind::ErrorQualifiedType(self.lower_expr(e), self.lower_expr(t))
             }
@@ -4447,6 +4454,14 @@ fn enc_expr(e: &mut Enc, ex: &OwnedExpr) {
             e.u32(a.0);
             e.u32(b.0);
         }
+        OwnedExprKind::TyClosureEnvironment(bindings) => {
+            e.u8(97);
+            e.u32(bindings.len() as u32);
+            for (name, ty) in bindings {
+                e.str(name);
+                e.u32(ty.0);
+            }
+        }
         OwnedExprKind::TakeTagName(x) => {
             e.u8(83);
             e.u32(x.0);
@@ -4838,6 +4853,16 @@ fn dec_expr(d: &mut Dec<'_>) -> Result<OwnedExpr, String> {
         94 => OwnedExprKind::HandlerApplication(OwnedExprId(d.u32()?), OwnedExprId(d.u32()?)),
         95 => OwnedExprKind::Await(OwnedExprId(d.u32()?)),
         96 => OwnedExprKind::TakeAttribute(OwnedExprId(d.u32()?)),
+        97 => {
+            let n = d.u32()? as usize;
+            let mut bindings = Vec::with_capacity(n);
+            for _ in 0..n {
+                let name = d.str()?;
+                let ty = OwnedExprId(d.u32()?);
+                bindings.push((name, ty));
+            }
+            OwnedExprKind::TyClosureEnvironment(bindings)
+        }
         _ => return Err(format!("invalid expr tag {tag}")),
     };
     Ok(OwnedExpr {
