@@ -386,17 +386,6 @@ impl<'a> Resolver<'a> {
         &mut self.ribs
     }
 
-    /// Look up a name by walking up the scope tree (no rib stack).
-    /// Returns `None` if not found.
-    fn resolve_name_to_binding(&self, name: Symbol, scope_id: ScopeId) -> Option<Binding> {
-        for scope in self.scope_tree().ancestors(scope_id) {
-            if let Some(b) = self.lookup_in_scope(name, scope.id) {
-                return Some(b);
-            }
-        }
-        None
-    }
-
     /// Look up a name in a single scope (direct declarations + resolved
     /// imports).
     fn lookup_in_scope(&self, name: Symbol, scope_id: ScopeId) -> Option<Binding> {
@@ -408,12 +397,6 @@ impl<'a> Resolver<'a> {
         }
 
         scope.items.unique_glob(name).cloned()
-    }
-
-    /// Look up a name in direct declarations only (no imports, no ancestor walk).
-    fn lookup_direct(&self, name: Symbol, scope_id: ScopeId) -> Option<Binding> {
-        let scope = self.scope_tree().get(scope_id)?;
-        scope.items.get_direct(name).cloned()
     }
 
     /// Find the scope that a DefId owns (module, ADT, etc.).

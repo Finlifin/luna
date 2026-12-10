@@ -991,12 +991,6 @@ impl<'a> ModuleBuilder<'a> {
         scope.items.unique_glob(name).cloned()
     }
 
-    /// Look up a name in direct declarations only (no import traversal).
-    fn lookup_direct_in_scope(&self, name: Symbol, scope_id: ScopeId) -> Option<Binding> {
-        let scope = self.scope_tree.get(scope_id)?;
-        scope.items.get_direct(name).cloned()
-    }
-
     /// Verify that a name exists in a scope.
     fn verify_name_in_scope(
         &mut self,

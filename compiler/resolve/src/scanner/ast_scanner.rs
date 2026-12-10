@@ -1115,21 +1115,6 @@ impl<'a> AstScanner<'a> {
         Ok(unsafe { Symbol::from_raw_parts(children[0], children[1]) })
     }
 
-    fn source_text(&self, node: NodeIndex) -> ResolveResult<String> {
-        self.source_text_raw(node)
-    }
-
-    fn source_text_raw(&self, node: NodeIndex) -> ResolveResult<String> {
-        self.ast
-            .source_content(node, self.source_map)
-            .ok_or_else(|| {
-                ResolveError::InternalError(format!(
-                    "Failed to get source content for node {}",
-                    node
-                ))
-            })
-    }
-
     fn define_in_scope(
         &mut self,
         name: Symbol,

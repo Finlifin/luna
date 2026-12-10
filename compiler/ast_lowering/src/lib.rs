@@ -206,7 +206,6 @@ pub struct LoweringContext<'hir, 'ast, 'resolver> {
     /// The scope that owns the top-level names of the file being lowered.
     pub(crate) file_scope: ScopeId,
 
-    pub(crate) surrouding_ctx: Vec<SurroundingContext>,
     pub(crate) refinement_depth: usize,
     pub(crate) recursion_depth: u32,
     pub(crate) pending_function_template: bool,
@@ -254,7 +253,6 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             cached_call_locals: std::collections::BTreeMap::new(),
             call_locals_dirty: true,
             pattern_code_outputs: HashMap::new(),
-            surrouding_ctx: Vec::new(),
             refinement_depth: 0,
             recursion_depth: 0,
             pending_function_template: false,
@@ -457,14 +455,6 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         Ident::new(sym, span)
     }
 
-    pub(crate) fn push_surrounding_ctx(&mut self, ctx: SurroundingContext) {
-        self.surrouding_ctx.push(ctx);
-    }
-
-    pub(crate) fn pop_surrounding_ctx(&mut self) {
-        self.surrouding_ctx.pop();
-    }
-
     #[inline]
     pub(crate) fn lookup_hir_id(&self, ast_node: AstNodeRef) -> Option<HirId> {
         if ast_node.file == self.file_id {
@@ -520,16 +510,6 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         err.emit(self.diag_ctx, self.ast.file_byte_pos);
     }
 
-    pub(crate) fn emit_invalid_item(&self, msg: &str, span: Span) {
-        let err = LoweringError::invalid_item(msg, span);
-        err.emit(self.diag_ctx, self.ast.file_byte_pos);
-    }
-
-    pub(crate) fn emit_invalid_enum_variant(&self, msg: &str, span: Span) {
-        let err = LoweringError::invalid_enum_variant(msg, span);
-        err.emit(self.diag_ctx, self.ast.file_byte_pos);
-    }
-
     pub(crate) fn emit_invalid_struct_field(&self, msg: &str, span: Span) {
         let err = LoweringError::invalid_struct_field(msg, span);
         err.emit(self.diag_ctx, self.ast.file_byte_pos);
@@ -545,10 +525,4 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         let err = LoweringError::duplicate_binding(what, name, first_span, span);
         err.emit(self.diag_ctx, self.ast.file_byte_pos);
     }
-}
-
-pub(crate) enum SurroundingContext {
-    // pure comptime fn(...) => AttributeSetTrue("__flurry_keyword_pure", AttributeSetTrue("__flurry_keyword_comptime", Definition.fn)),
-    AttributeSetTrue(Symbol),
-    Attribute(HirId),
 }

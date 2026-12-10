@@ -542,7 +542,7 @@ impl<'a> Formatter<'a> {
         // Precompute exact token bounds & byte ranges for each element monotonically.
         let mut elem_infos = Vec::with_capacity(items.len());
         let mut floor_tok = container_first_tok.max(1);
-        for (idx, &node) in items.iter().enumerate() {
+        for &node in items.iter() {
             let (raw_f, raw_l) = self.parsed.exact_token_bounds(node, floor_tok);
             // Expand right across balanced `)` if expression statement had outer parens, stopping
             // before `;` or `,`.

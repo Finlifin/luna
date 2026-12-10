@@ -13,7 +13,7 @@ pub use ast_impl.{
     Token,
     TokenBuffer,
 }
-pub use attributes.{ast, macro3, macro4, peg}
+pub use attrs.macros.{ast, macro3, macro4, peg};
 
 {- Errors produced by construction macros, PEG grammars, and built-in macro guards. -}
 pub enum MacroErr {

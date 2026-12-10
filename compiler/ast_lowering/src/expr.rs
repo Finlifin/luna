@@ -3,10 +3,7 @@
 use ast::{NodeIndex, NodeKind};
 use hir::{
     body::Body,
-    common::{
-        Arg, BinOp, Ident, Lit, LitKind, Path, PathAnchor, PathSegment, Symbol, TyParam,
-        TyParamKind, UnOp,
-    },
+    common::{Arg, BinOp, Ident, Lit, LitKind, Symbol, TyParam, TyParamKind, UnOp},
     decl::LetDecl,
     expr::{Block, ClosureParam, CondictionArm, Expr, ExprKind},
     pattern::{Pattern, PatternArm, PatternKind},
@@ -112,14 +109,11 @@ pub(crate) enum ExprContext {
     Trait,
     CastType, // this syntax is no just used for type casts, so needed to distinguish from general Type context
     ClauseParamType,
-    FunctionParamType,
     ConstDefValue,
     Attribute,
     Configuration,
     ComptimeFunctionBody,
     ComptimeArgument,
-    InlineBranchCondition,
-    InlineForLoopIterator,
     ComptimeProposition,
     EnumVariantConstant,
     PatternConstant,
@@ -131,7 +125,6 @@ pub(crate) enum ExprContext {
     RuntimeProposition,
     QuoteArgument,
     Location,
-    AtomicBlockRequiredResource,
 
     // others
     ReachabilityAnnotation,
@@ -1393,7 +1386,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
     }
 
     pub(crate) fn lower_id_expr(&mut self, ctx: ExprContext, node: NodeIndex) -> Expr<'hir> {
-        let Some((NodeKind::Id, span, children)) = self.ast.get_node(node) else {
+        let Some((NodeKind::Id, span, _children)) = self.ast.get_node(node) else {
             unreachable!(
                 "not an id node or invalid id node: no such node index {:?}",
                 node
@@ -1449,7 +1442,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     kind: ExprKind::ResolvedClauseParam(identifier.name, def_id),
                     span,
                 },
-                BindingKind::Definition(def_id, scope_id) => {
+                BindingKind::Definition(def_id, _scope_id) => {
                     Expr {
                         hir_id: next_hir_id,
                         kind: ExprKind::ResolvedDef {
@@ -1486,10 +1479,10 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
     pub(crate) fn lower_builtin_view_expr(
         &mut self,
-        ctx: ExprContext,
+        _ctx: ExprContext,
         node: NodeIndex,
     ) -> Expr<'hir> {
-        let Some((NodeKind::TakeView, span, children)) = self.ast.get_node(node) else {
+        let Some((NodeKind::TakeView, _span, children)) = self.ast.get_node(node) else {
             unreachable!(
                 "not a take view node or invalid take view node: no such node index {:?}",
                 node
@@ -1612,7 +1605,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         let mut trailing_expr: Option<&'hir Expr<'hir>> = None;
 
         for (i, &stmt_node) in stmt_nodes.iter().enumerate() {
-            let Some((kind, span, children)) = self.ast.get_node(stmt_node) else {
+            let Some((kind, span, _children)) = self.ast.get_node(stmt_node) else {
                 continue;
             };
 

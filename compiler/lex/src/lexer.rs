@@ -21,7 +21,6 @@ fn is_identifier_continue(c: char) -> bool {
 pub struct Lexer<'a> {
     src: &'a str,
     cursor: Index,
-    base_pos: BytePos,
     remaining: &'a str,
     previous_token: Option<TokenKind>,
     can_end_expression: bool,
@@ -29,7 +28,7 @@ pub struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    pub fn new(src: &'a str, base_pos: BytePos) -> Self {
+    pub fn new(src: &'a str, _base_pos: BytePos) -> Self {
         let (cursor, remaining) = if let Some(rest) = src.strip_prefix('\u{FEFF}') {
             ('\u{FEFF}'.len_utf8(), rest)
         } else {
@@ -38,7 +37,6 @@ impl<'a> Lexer<'a> {
         Self {
             src,
             cursor,
-            base_pos,
             remaining,
             previous_token: None,
             can_end_expression: false,

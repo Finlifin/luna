@@ -437,17 +437,6 @@ impl TwoGraphState {
         }
     }
 
-    fn exit_top_scope(&mut self, exit_expr: ExprId) {
-        let Some(frame) = self.scopes.pop() else {
-            return;
-        };
-        for &local in frame.iter().rev() {
-            if let Some(&nid) = self.local_nodes.get(local.index()) {
-                self.kill_node(nid, exit_expr);
-            }
-        }
-    }
-
     fn join_from(&mut self, other: &Self) {
         // Grow nodes if `other` allocated additional nodes (e.g. branch-local heap/static).
         if other.nodes.len() > self.nodes.len() {

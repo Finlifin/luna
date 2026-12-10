@@ -31,11 +31,11 @@ path_as_bind -> path as id
 
 ### 通配汇集与优先级
 
-普通通配汇集导入位置可以访问的成员，包含合法的包内成员；公开通配仅汇集来源容器的 pub 成员入口，并核验原始来源也允许公开。
+普通通配（`use A.*;`）仅允许用于模块内部局部导入，汇集导入位置可以访问的成员，包含合法的包内成员。**禁止公开通配再导出（禁止 `pub use A.*;`，报 `E4015`）**：公开再导出（包括 `prelude`）必须显式列出重导出符号清单（如 `pub use A.{Foo, Bar};`），确保单趟扫描即可闭合模块导出集合（见[增量编译架构](../compilation/incremental-architecture.md)）。
 
 容器成员包括它的直接声明与合法导入入口，不包括只经词法父级查找到的名称。因此，某个模块内部能调用 println，不足以说明模块自身公开了 println。
 
-在同一层，直接声明与显式导入优先于通配项。选名先于公开过滤：一个非公开确定项遮蔽了公开通配项后，pub 通配不能为了找到可导出项而恢复被遮蔽者。
+在同一层，直接声明与显式导入优先于通配项。内部通配歧义延迟到实际使用点报告。
 
 ### 身份与歧义
 
@@ -106,7 +106,7 @@ test {
 
 输出 `1`。删除显式 use 后，两个通配声明仍可存在，但 value() 的使用歧义。交换两个通配 use 不改变结果。
 
-### 公开通配过滤内部辅助项
+### 显式公开再导出过滤内部辅助项
 
 ~~~flurry
 mod implementation {
@@ -114,12 +114,12 @@ mod implementation {
     fn scratch_size() -> u32 { 8 }
 }
 
-pub use implementation.*;
+pub use implementation.version;
 ~~~
 
-所在包公开 version，不公开 scratch_size。新增一个默认可见的辅助函数不会使整条公开通配失败。显式写 pub use implementation.scratch_size 则被拒绝。
+所在包公开 version，不公开 scratch_size。公开再导出必须显式列明符号，禁止写 `pub use implementation.*;`（`E4015`）；显式写 `pub use implementation.scratch_size` 则因可见性不足被拒绝。
 
-### 先遮蔽，再决定出口
+### 本地声明优先于内部通配
 
 ~~~flurry
 mod source {
@@ -127,12 +127,12 @@ mod source {
 }
 
 mod facade {
-    pub use .source.*;
+    use .source.*;
     struct Packet {}
 }
 ~~~
 
-facade 中选中的是本地 Packet，它仅包内可见。其他位置对 facade 做公开通配时，不会重新捞出 source.Packet 充当该名字的公开版本。
+在同一作用域中，直接声明 `Packet` 优先于局部通配 `use .source.*;`，因此 `facade` 中选中的是本地包内可见的 `Packet`。
 
 ### 菱形路径只有一个声明
 

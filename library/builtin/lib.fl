@@ -17,14 +17,14 @@ use numeric.{
     math_intrinsics,
     prim_methods,
 };
-use mem_impl.{align, array, layout, manually_drop, marker, maybe_uninit, non_null, slice, slice_ops};
+use mem_impl.{align, array, layout, manually_drop, marker, maybe_uninit, non_null, slice};
 use protocols.capabilities.{effects as capability_effects, errors as capability_errors}
 use protocols.formatting.{debug, display, float, formatter, options as formatting_options, radix, writer}
 use protocols.{conversion, deriving as deriving_impl, hash as hash_protocol, implicit_passing, iterator as iterator_impl, memory as memory_protocol, native_resources, ops, patterns, resources, traits}
 use range;
 use runtime_impl.{atomics as runtime_atomics, continuation as runtime_continuation, control as runtime_control};
 use text_impl.{bytes as text_bytes, iter as text_iter, parse as text_parse, utf8 as text_utf8}
-use types.{equality, hashing, option, ordering, result, tuple}
+use types.{equality, error_result_ops, hashing, optional_ops, ordering, tuple}
 
 pub use capability_effects.{HandleCapturingEffect, HandleEffect};
 pub use capability_errors.HandleError;
@@ -109,7 +109,7 @@ pub use ops.{
     TryVariadicCollector,
     VariadicCollector,
 };
-pub use option.{OptionalOps, OptionalUnwrap};
+pub use optional_ops.{OptionalOps, OptionalUnwrap};
 pub use range.{
     Bound,
     Range,
@@ -220,7 +220,7 @@ pub mod deriving {
         pub use ..deriving_impl.ord.by_fields;
     }
 }
-pub use result.{ErrorResultOps, ErrorResultUnwrap};
+pub use error_result_ops.{ErrorResultOps, ErrorResultUnwrap};
 pub use slice.Slice;
 pub use array.{Array, ArrayIter, VariadicArrayBuffer};
 pub use text_bytes.TextBytes;
@@ -891,7 +891,7 @@ pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
         TryVariadicCollector,
         VariadicCollector,
     };
-    pub use option.{OptionalOps, OptionalUnwrap};
+    pub use optional_ops.{OptionalOps, OptionalUnwrap};
     pub use range.{
         Bound,
         Range,
@@ -974,7 +974,7 @@ pub use implicit_passing.{CallDescription, Context, ImplicitPassing};
         void,
     };
     pub use protocols.staging.{Splice, splice_auto};
-    pub use result.{ErrorResultOps, ErrorResultUnwrap};
+    pub use error_result_ops.{ErrorResultOps, ErrorResultUnwrap};
     pub use slice.Slice;
     pub use array.Array;
     pub use text_bytes.TextBytes;
