@@ -922,14 +922,20 @@ fn lower_term_with_subst(
             }
         }
         TermData::Closure { environment, .. } => {
-            let mut fields = Vec::with_capacity(1 + environment.len());
-            fields.push(PhysicalLlvmType::FnPtr);
-            for cap in environment {
-                fields.push(lower_term_with_subst(fcu, cap, cur_env, depth + 1));
-            }
-            PhysicalLlvmType::Struct {
-                fields,
-                packed: false,
+            // Empty-environment elimination: non-capturing closures share the thin `FnPtr` ABI
+            // of plain `fn(...)` values (`docs/type/qualified-types/closure-type.md`).
+            if environment.is_empty() {
+                PhysicalLlvmType::FnPtr
+            } else {
+                let mut fields = Vec::with_capacity(1 + environment.len());
+                fields.push(PhysicalLlvmType::FnPtr);
+                for cap in environment {
+                    fields.push(lower_term_with_subst(fcu, cap, cur_env, depth + 1));
+                }
+                PhysicalLlvmType::Struct {
+                    fields,
+                    packed: false,
+                }
             }
         }
         TermData::ContextualClosure { context, .. } => {
@@ -941,9 +947,13 @@ fn lower_term_with_subst(
                     fields.push(lower_term_with_subst(fcu, cap, cur_env, depth + 1));
                 }
             }
-            PhysicalLlvmType::Struct {
-                fields,
-                packed: false,
+            if fields.len() == 1 {
+                PhysicalLlvmType::FnPtr
+            } else {
+                PhysicalLlvmType::Struct {
+                    fields,
+                    packed: false,
+                }
             }
         }
         TermData::Function { .. } | TermData::PureFunction(_) | TermData::UnsafeFunction(_) => {
@@ -2805,13 +2815,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 };
                 let mut call_vals =
                     Vec::with_capacity(usize::from(has_captures) + args.len() + env_args.len());
-                let fn_ptr = if is_closure {
-                    if has_captures {
-                        let cl_ty = self.lower_type(callee_ty);
-                        let cl_slot = self.sink.build_alloca(cl_ty, "cl_env");
-                        self.sink.build_store(callee_val, cl_slot);
-                        call_vals.push(cl_slot);
-                    }
+                let fn_ptr = if is_closure && has_captures {
+                    let cl_ty = self.lower_type(callee_ty);
+                    let cl_slot = self.sink.build_alloca(cl_ty, "cl_env");
+                    self.sink.build_store(callee_val, cl_slot);
+                    call_vals.push(cl_slot);
                     self.sink.build_extract_value(callee_val, 0, "cl_fn")
                 } else {
                     callee_val
@@ -3133,6 +3141,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     self.sink
                         .declare_external_fn(&cl_sym, CallConv::C, &cl_param_tys, cl_ret_ty);
                 let fn_ptr = self.sink.fn_ptr_val(cl_fn);
+
+                if captures.is_empty() {
+                    ctx.pending_closures.push(PendingClosure {
+                        symbol: cl_sym,
+                        param_tys: cl_param_tys,
+                        ret_ty: cl_ret_ty,
+                        ret_term,
+                        closure_struct_ty: inst_ty,
+                        body,
+                        params: params.to_vec(),
+                        captures: Vec::new(),
+                    });
+                    return Ok(fn_ptr);
+                }
 
                 let mut agg = self.sink.const_undef(inst_ty);
                 agg = self.sink.build_insert_value(agg, fn_ptr, 0, "cl_fn_ins");

@@ -95,7 +95,19 @@ fn unwrap_computation(pool: &semantic_pool::SemanticPool, tr: TypeRef) -> TypeRe
     }
 }
 
-/// Implicit Flurry success / presence coercion (`T -> ?T` and `T -> !E T`) at return sites,
+fn optional_nesting_depth(pool: &semantic_pool::SemanticPool, mut term: TermId) -> u32 {
+    let mut d = 0u32;
+    while let TermData::Optional(inner) = pool.view(term) {
+        d += 1;
+        term = inner;
+        if d > 32 {
+            break;
+        }
+    }
+    d
+}
+
+/// Implicit Flurry success / presence coercion (`T -> ?T`, `?T -> ??T`, and `T -> !E T`) at return sites,
 /// body tails, and branch joins.
 fn coerce_to_expected_wrapper(
     elab: &mut UnitElab<'_, '_, '_>,
@@ -113,10 +125,14 @@ fn coerce_to_expected_wrapper(
     }
     match elab.pool().view(exp.core) {
         TermData::Optional(inner) => {
-            if !matches!(elab.pool().view(ty.core), TermData::Optional(_)) {
+            let exp_depth = optional_nesting_depth(elab.pool(), exp.core);
+            let ty_depth = optional_nesting_depth(elab.pool(), ty.core);
+            if ty_depth < exp_depth {
                 let inner_e = if inner != ty.core
-                    && matches!(elab.pool().view(inner), TermData::ErrorResult { .. })
-                {
+                    && matches!(
+                        elab.pool().view(inner),
+                        TermData::Optional(_) | TermData::ErrorResult { .. }
+                    ) {
                     coerce_to_expected_wrapper(
                         elab,
                         expr,
@@ -9013,6 +9029,26 @@ fn elaborate_closure_expr(
         },
     );
     let clos_ty = TypeRef::from_closed(clos_core);
+    // Per Flurry's closure-type contract (`docs/type/qualified-types/closure-type.md`),
+    // plain `fn(...) -> ...` targets accept non-capturing lambdas (empty-environment
+    // elimination), but MUST reject capturing closures unless the target carries `%c`.
+    if !env_tys.is_empty() {
+        if let Some(exp_raw) = expected {
+            let exp_core = unwrap_computation(elab.pool(), exp_raw).core;
+            let is_plain_fn_target = matches!(
+                elab.pool().view(exp_core),
+                TermData::Function { .. } | TermData::PureFunction(_) | TermData::UnsafeFunction(_)
+            );
+            if is_plain_fn_target {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2260),
+                    "capturing closure cannot be passed to plain `fn(...)` type; use an environment-parameterized closure type `%c fn(...)` with `c: Type.vars.Closure`",
+                );
+                return Err(ElabError::Failed(diag));
+            }
+        }
+    }
     let e = elab
         .body
         .emit_closure(&param_locals, &cap_specs, body_e, clos_ty, range);
@@ -11880,6 +11916,35 @@ fn unify_expected(
             {
                 return Ok(());
             }
+        }
+        // Empty-environment elimination: non-capturing closure `Closure { environment: [], sig }`
+        // is compatible with plain `fn(...)` target when their signatures match; capturing
+        // closures are rejected against plain `fn(...)` targets.
+        (
+            TermData::Closure {
+                environment,
+                signature,
+            },
+            TermData::Function { .. } | TermData::PureFunction(_) | TermData::UnsafeFunction(_),
+        ) if environment.is_empty() => {
+            let exp_sig = match elab.pool().view(expected.core) {
+                TermData::PureFunction(inner) | TermData::UnsafeFunction(inner) => inner,
+                _ => expected.core,
+            };
+            if signature == exp_sig {
+                return Ok(());
+            }
+        }
+        (
+            TermData::Closure { environment, .. },
+            TermData::Function { .. } | TermData::PureFunction(_) | TermData::UnsafeFunction(_),
+        ) if !environment.is_empty() => {
+            let diag = elab.emit_error(
+                span,
+                Some(2260),
+                "capturing closure cannot be passed to plain `fn(...)` type; use an environment-parameterized closure type `%c fn(...)` with `c: Type.vars.Closure`",
+            );
+            return Err(ElabError::Failed(diag));
         }
         _ => {}
     }

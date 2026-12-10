@@ -1638,6 +1638,60 @@ fn lower_reachable_mono_units(
     let mut synth_counter: u32 = 0;
     let mut synthesized_drops: HashSet<(u64, RuntimeEnvShapeId)> = HashSet::new();
     let mut drop_glue_count = 0usize;
+    let mut per_decl_mono_counts: HashMap<DeclId, usize> = HashMap::new();
+    const MAX_MONO_TYPE_DEPTH: u32 = 48;
+    const MAX_MONO_PER_DECL: usize = 512;
+
+    fn term_nesting_depth(pool: &semantic_pool::SemanticPool, term: TermId, limit: u32) -> u32 {
+        if limit == 0 {
+            return 1;
+        }
+        use semantic_pool::TermData;
+        match pool.view(term) {
+            TermData::Pointer(inner)
+            | TermData::Optional(inner)
+            | TermData::Lift(inner)
+            | TermData::PureFunction(inner)
+            | TermData::UnsafeFunction(inner)
+            | TermData::ComptimeFunction(inner)
+            | TermData::NormalFormFunction { inner, .. } => {
+                1 + term_nesting_depth(pool, inner, limit - 1)
+            }
+            TermData::Nominal { args, .. }
+            | TermData::NormalForm { args, .. }
+            | TermData::TraitObject { args, .. } => {
+                let mut best = 0;
+                for a in args {
+                    best = best.max(term_nesting_depth(pool, a, limit - 1));
+                    if best >= limit {
+                        break;
+                    }
+                }
+                1 + best
+            }
+            TermData::Tuple(elems) => {
+                let mut best = 0;
+                for a in elems {
+                    best = best.max(term_nesting_depth(pool, a, limit - 1));
+                    if best >= limit {
+                        break;
+                    }
+                }
+                1 + best
+            }
+            TermData::ErrorResult { errors, result } => {
+                let mut best = term_nesting_depth(pool, result, limit - 1);
+                for e in errors {
+                    best = best.max(term_nesting_depth(pool, e, limit - 1));
+                    if best >= limit {
+                        break;
+                    }
+                }
+                1 + best
+            }
+            _ => 1,
+        }
+    }
 
     loop {
         let mut progressed = false;
@@ -1647,6 +1701,35 @@ fn lower_reachable_mono_units(
             let orig_meta = fcu.decls.meta(key.decl).copied();
             let orig_type_args: Vec<TermId> =
                 fcu.pool.term_slice(key.type_args).into_iter().collect();
+
+            // Guard against unbounded polymorphic recursion (`fn boom<T>(x: T) { boom<*T>(x.ref) }`).
+            let max_arg_depth = orig_type_args
+                .iter()
+                .map(|&t| term_nesting_depth(&fcu.pool, t, MAX_MONO_TYPE_DEPTH + 1))
+                .max()
+                .unwrap_or(0);
+            if max_arg_depth > MAX_MONO_TYPE_DEPTH {
+                let fn_name = fcu
+                    .cold_meta
+                    .decl_path(key.decl)
+                    .or_else(|| orig_meta.map(|m| fcu.pool.sym_str(m.name).to_string()))
+                    .unwrap_or_else(|| format!("decl#{}", key.decl.0));
+                return Err(format!(
+                    "monomorphization recursion limit exceeded for `{fn_name}`: type argument nesting depth exceeded {MAX_MONO_TYPE_DEPTH} (possible infinite polymorphic recursion)"
+                ));
+            }
+            let decl_count = per_decl_mono_counts.entry(key.decl).or_insert(0);
+            *decl_count += 1;
+            if *decl_count > MAX_MONO_PER_DECL {
+                let fn_name = fcu
+                    .cold_meta
+                    .decl_path(key.decl)
+                    .or_else(|| orig_meta.map(|m| fcu.pool.sym_str(m.name).to_string()))
+                    .unwrap_or_else(|| format!("decl#{}", key.decl.0));
+                return Err(format!(
+                    "monomorphization limit exceeded for `{fn_name}`: generated more than {MAX_MONO_PER_DECL} distinct instantiations (possible infinite polymorphic recursion)"
+                ));
+            }
 
             // Resolve trait method calls (`Trait.method`) to their concrete `impl` method target!
             let (target_decl, concrete_type_args, is_trait_redirect) =
