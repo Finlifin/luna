@@ -1718,7 +1718,7 @@ pub derive fn from_json for Deserialize<.json> {
                 }
 
                 inline if field_count <= 64 {
-                    const ALL_FIELDS_MASK: u64 = comptime_low_bits_u64(field_count);
+                    const all_fields_mask: u64 = comptime_low_bits_u64(field_count);
                     let slow_ptr = unsafe { builtin.mem.raw_ptr<Self>(dst) }
                     var seen_mask: u64 = 0u64;
                     var maybe_key: ?RawKeySpan = if elem_init_count == 0usize {
@@ -1829,7 +1829,7 @@ pub derive fn from_json for Deserialize<.json> {
                             },
                         }
                     }
-                    if seen_mask != ALL_FIELDS_MASK {
+                    if seen_mask != all_fields_mask {
                         inline for i in 0..field_count {
                             const sym: Symbol = field_names[i];
                             const field_attr: meta.Object = member_attr_obj(field_attrs, i);
@@ -1837,11 +1837,11 @@ pub derive fn from_json for Deserialize<.json> {
                             inline if attr_is_skipped(field_attr) {
                                 inline if Type.predicates.has_field(Self, sym) {
                                     let fptr = meta.structs.field_ptr(slow_ptr, sym);
-                                    const SKIP_SLOW: Any = comptime {
+                                    const skip_slow: Any = comptime {
                                         if attr_is_skipped(field_attr) { '(field_write_default(fptr)) } else { '(()) }
                                     }
                                     if builtin.math.bit_and(seen_mask, bit_i) == 0u64 {
-                                        ~<SKIP_SLOW>;
+                                        ~<skip_slow>;
                                         seen_mask = builtin.math.bit_or(seen_mask, bit_i);
                                     }
                                 }
@@ -1940,12 +1940,12 @@ pub derive fn from_json for Deserialize<.json> {
                             inline if Type.predicates.has_field(Self, sym) {
                                 const idx_sz: usize = i.as(usize);
                                 let fptr = meta.structs.field_ptr(slow_ptr, sym);
-                                const SKIP_SLOW: Any = comptime {
+                                const skip_slow: Any = comptime {
                                     if attr_is_skipped(field_attr) { '(field_write_default(fptr)) } else { '(()) }
                                 }
                                 let slot_p = unsafe { builtin.mem.raw_ptr<bool>(present_addr).padding_add(idx_sz) }
                                 if not slot_p.* {
-                                    ~<SKIP_SLOW>;
+                                    ~<skip_slow>;
                                     slot_p.* = true;
                                 }
                             }

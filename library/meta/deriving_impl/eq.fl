@@ -11,9 +11,9 @@ where
 {
     comptime fn eq(self, other: Self) -> bool {
         if Type.predicates.is_struct(Self) {
-            const NAMES = struct_field_names(Self);
-            for i in 0..NAMES.length() {
-                const sym: Symbol = NAMES[i];
+            const names = struct_field_names(Self);
+            for i in 0..names.length() {
+                const sym: Symbol = names[i];
                 if Type.predicates.has_field(Self, sym) {
                     let lhs = structs.field_value(self, sym);
                     let rhs = structs.field_value(other, sym);
@@ -24,7 +24,7 @@ where
             }
             true
         } else {
-            const VF_TYPES = enum_variant_field_types(Self);
+            const vf_types = enum_variant_field_types(Self);
             let lv = enums.comptime_enum_variant_index(self);
             let rv = enums.comptime_enum_variant_index(other);
             if lv != rv {
@@ -32,14 +32,14 @@ where
             }
             let lvals = enums.comptime_enum_variant_field_values(self);
             let rvals = enums.comptime_enum_variant_field_values(other);
-            for v in 0..VF_TYPES.length() {
+            for v in 0..vf_types.length() {
                 if lv == v {
-                    const V_USIZE: usize = v.as(usize);
-                    const FIELD_COUNT = VF_TYPES[v].length();
-                    if FIELD_COUNT > 0 {
-                        for f in 0..FIELD_COUNT {
-                            const F_USIZE: usize = f.as(usize);
-                            const fty = enums.VariantFieldType(Self, V_USIZE, F_USIZE);
+                    const v_usize: usize = v.as(usize);
+                    const field_count = vf_types[v].length();
+                    if field_count > 0 {
+                        for f in 0..field_count {
+                            const f_usize: usize = f.as(usize);
+                            const fty = enums.VariantFieldType(Self, v_usize, f_usize);
                             let eq_ok = lvals.value<fty>(f) match {
                                 l? =>
                                     rvals.value<fty>(f) match {

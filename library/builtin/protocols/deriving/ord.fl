@@ -10,9 +10,9 @@ where
 {
     fn cmp(*self, other: *Self) -> Order {
         inline if Type.predicates.is_struct(Self) {
-            const NAMES = meta.reflection.struct_field_names(Self);
-            inline for i in 0..NAMES.length() {
-                const sym: Symbol = NAMES[i];
+            const names = meta.reflection.struct_field_names(Self);
+            inline for i in 0..names.length() {
+                const sym: Symbol = names[i];
                 inline if Type.predicates.has_field(Self, sym) {
                     let lhs = meta.structs.field_ptr(self, sym);
                     let rhs = meta.structs.field_ptr(other, sym);
@@ -26,7 +26,7 @@ where
             }
             .equal
         } else {
-            const VF_TYPES = meta.reflection.enum_variant_field_types(Self);
+            const vf_types = meta.reflection.enum_variant_field_types(Self);
             let lv = meta.enums.enum_variant_index(self);
             let rv = meta.enums.enum_variant_index(other);
             if lv < rv {
@@ -35,15 +35,15 @@ where
             if lv > rv {
                 return .greater;
             }
-            inline for v in 0..VF_TYPES.length() {
-                const V_U: usize = v.as(usize);
-                if lv == V_U {
-                    const FIELD_COUNT = VF_TYPES[v].length();
-                    inline if FIELD_COUNT > 0 {
-                        inline for f in 0..FIELD_COUNT {
-                            const F_U: usize = f.as(usize);
-                            let lopt = meta.enums.enum_variant_field_ptr(Self, self, V_U, F_U);
-                            let ropt = meta.enums.enum_variant_field_ptr(Self, other, V_U, F_U);
+            inline for v in 0..vf_types.length() {
+                const v_u: usize = v.as(usize);
+                if lv == v_u {
+                    const field_count = vf_types[v].length();
+                    inline if field_count > 0 {
+                        inline for f in 0..field_count {
+                            const f_u: usize = f.as(usize);
+                            let lopt = meta.enums.enum_variant_field_ptr(Self, self, v_u, f_u);
+                            let ropt = meta.enums.enum_variant_field_ptr(Self, other, v_u, f_u);
                             lopt match {
                                 lp? =>
                                     ropt match {

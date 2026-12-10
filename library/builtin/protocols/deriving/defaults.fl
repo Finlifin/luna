@@ -8,11 +8,11 @@ where
     requires Type.predicates.is_struct(Self),
 {
     fn default() -> Self {
-        const CODE: < |- Any > = do {
-            const NAMES = meta.reflection.struct_field_names(Self);
+        const code: < |- Any > = do {
+            const names = meta.reflection.struct_field_names(Self);
             var acc: < |- Any > = '( () );
-            inline for i in 0..NAMES.length() {
-                const sym: Symbol = NAMES[i];
+            inline for i in 0..names.length() {
+                const sym: Symbol = names[i];
                 inline if Type.predicates.has_field(Self, sym) {
                     const fty = meta.structs.FieldType(Self, sym);
                     let prev: < |- Any > = acc;
@@ -27,6 +27,6 @@ where
             let final_acc: < |- Any > = acc;
             '( meta.structs.construct_struct(Self, ~<final_acc>) )
         };
-        ~<CODE>
+        ~<code>
     }
 }

@@ -19,17 +19,17 @@ where
     requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self),
 {
     comptime fn fmt(self, .format: str = "") -> str {
-        const FULL_TYPE_NAME: str = type_name(Self);
-        const TYPE_NAME: str = short_name_from_type_name(FULL_TYPE_NAME);
+        const full_type_name: str = type_name(Self);
+        const short_type_name: str = short_name_from_type_name(full_type_name);
         if Type.predicates.is_struct(Self) {
-            const NAMES = struct_field_names(Self);
-            if NAMES.length() == 0 {
-                TYPE_NAME.as(ComptimeTextBytes).concat(" {}")
+            const names = struct_field_names(Self);
+            if names.length() == 0 {
+                short_type_name.as(ComptimeTextBytes).concat(" {}")
             } else {
-                var out = TYPE_NAME.as(ComptimeTextBytes).concat(" { ");
+                var out = short_type_name.as(ComptimeTextBytes).concat(" { ");
                 var wrote = false;
-                for i in 0..NAMES.length() {
-                    const sym: Symbol = NAMES[i];
+                for i in 0..names.length() {
+                    const sym: Symbol = names[i];
                     if Type.predicates.has_field(Self, sym) {
                         if wrote {
                             out = out.as(ComptimeTextBytes).concat(", ");
@@ -47,41 +47,41 @@ where
                 out.as(ComptimeTextBytes).concat(" }")
             }
         } else {
-            const V_PATHS = enum_variant_paths(Self);
-            const V_SHAPES = enum_variant_shapes(Self);
-            const VF_NAMES = enum_variant_field_names(Self);
-            const VF_TYPES = enum_variant_field_types(Self);
+            const v_paths = enum_variant_paths(Self);
+            const v_shapes = enum_variant_shapes(Self);
+            const vf_names = enum_variant_field_names(Self);
+            const vf_types = enum_variant_field_types(Self);
             let v_idx = enums.comptime_enum_variant_index(self);
             let fvals = enums.comptime_enum_variant_field_values(self);
-            for v in 0..VF_TYPES.length() {
+            for v in 0..vf_types.length() {
                 if v_idx == v {
-                    const V_USIZE: usize = v.as(usize);
-                    var out = TYPE_NAME;
-                    const V_PATH = V_PATHS[v];
-                    for seg_i in 0..V_PATH.length() {
-                        const SEG: Symbol = V_PATH[seg_i];
+                    const v_usize: usize = v.as(usize);
+                    var out = short_type_name;
+                    const v_path = v_paths[v];
+                    for seg_i in 0..v_path.length() {
+                        const seg: Symbol = v_path[seg_i];
                         out = out
                             .as(ComptimeTextBytes)
                             .concat(".")
                             .as(ComptimeTextBytes)
-                            .concat(SEG'tag_name);
+                            .concat(seg'tag_name);
                     }
-                    const FIELD_COUNT = VF_TYPES[v].length();
-                    if FIELD_COUNT > 0 {
-                        const V_SHAPE: Symbol = V_SHAPES[v];
-                        if V_SHAPE == .named {
-                            const F_NAMES = VF_NAMES[v];
+                    const field_count = vf_types[v].length();
+                    if field_count > 0 {
+                        const v_shape: Symbol = v_shapes[v];
+                        if v_shape == .named {
+                            const f_names = vf_names[v];
                             out = out.as(ComptimeTextBytes).concat(" { ");
-                            for f in 0..FIELD_COUNT {
-                                const F_USIZE: usize = f.as(usize);
-                                const F_NAME: Symbol = F_NAMES[f];
-                                const fty = enums.VariantFieldType(Self, V_USIZE, F_USIZE);
+                            for f in 0..field_count {
+                                const f_usize: usize = f.as(usize);
+                                const f_name: Symbol = f_names[f];
+                                const fty = enums.VariantFieldType(Self, v_usize, f_usize);
                                 if f > 0 {
                                     out = out.as(ComptimeTextBytes).concat(", ");
                                 }
                                 out = out
                                     .as(ComptimeTextBytes)
-                                    .concat(F_NAME'tag_name)
+                                    .concat(f_name'tag_name)
                                     .as(ComptimeTextBytes)
                                     .concat(": ");
                                 fvals.value<fty>(f) match {
@@ -96,9 +96,9 @@ where
                             out = out.as(ComptimeTextBytes).concat(" }");
                         } else {
                             out = out.as(ComptimeTextBytes).concat("(");
-                            for f in 0..FIELD_COUNT {
-                                const F_USIZE: usize = f.as(usize);
-                                const fty = enums.VariantFieldType(Self, V_USIZE, F_USIZE);
+                            for f in 0..field_count {
+                                const f_usize: usize = f.as(usize);
+                                const fty = enums.VariantFieldType(Self, v_usize, f_usize);
                                 if f > 0 {
                                     out = out.as(ComptimeTextBytes).concat(", ");
                                 }
@@ -117,7 +117,7 @@ where
                     return out;
                 }
             }
-            TYPE_NAME
+            short_type_name
         }
     }
 }
