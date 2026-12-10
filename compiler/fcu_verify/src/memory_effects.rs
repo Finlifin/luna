@@ -767,7 +767,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if expr.is_none() || expr.index() >= self.body.node_count() || state.diverged {
             return DepSet::new();
         }
-        match self.body.expr_view(expr) {
+        let out = match self.body.expr_view(expr) {
             // ── Literals & Constants ────────────────────────────────────────
             ExprView::LitStr(_) => {
                 let mut deps = DepSet::new();
@@ -1389,9 +1389,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             | "munmap"
                             | "mprotect"
                     );
-                let is_alloc_by_name = matches!(op_short, "alloc" | "malloc" | "calloc" | "realloc");
-                let is_free_by_name =
-                    matches!(op_short, "free" | "dealloc" | "realloc" | "munmap");
+                let is_alloc_by_name =
+                    matches!(op_short, "alloc" | "malloc" | "calloc" | "realloc");
+                let is_free_by_name = matches!(op_short, "free" | "dealloc" | "realloc" | "munmap");
                 let is_sync_by_name = canon_name.contains("Atomic.")
                     || op_short.starts_with("atomic_")
                     || matches!(
@@ -1424,11 +1424,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 );
                 let is_ptr_escape = matches!(
                     op_short,
-                    "ptr_addr"
-                        | "raw_ptr"
-                        | "ptr_cast"
-                        | "borrow_str"
-                        | "enum_variant_field_ptr"
+                    "ptr_addr" | "raw_ptr" | "ptr_cast" | "borrow_str" | "enum_variant_field_ptr"
                 );
 
                 if self.provider.is_system_intrinsic(family, variant, binding) {
@@ -1688,7 +1684,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
 
             _ => DepSet::new(),
+        };
+        // Any diverging (`NoReturn` / `TermId::NEVER`) expression terminates the current path
+        // so `let ... else { fail() }` never merges the diverging branch back into subsequent
+        // live view-borrow state (Issue 0005 #4).
+        if self.body.ty(expr).core == TermId::NEVER {
+            state.diverged = true;
         }
+        out
     }
 
     fn apply_atomic_mem_effect(
@@ -2336,9 +2339,25 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     );
                 }
             }
-            PatView::OptionalPresent(inner)
-            | PatView::ErrorResult { inner, .. }
-            | PatView::Remap { pattern: inner, .. } => {
+            PatView::ErrorResult { label, inner } => {
+                if label.is_some() {
+                    // Error branch of `&view !Err T`: return-value memory-view dependencies
+                    // qualify the success (`Ok`) value, never the error (`Err`) branch
+                    // (Issue 0005 #12).
+                    self.bind_pattern_deps(state, inner, &[], None, false, inside_variant, site);
+                } else {
+                    self.bind_pattern_deps(
+                        state,
+                        inner,
+                        scrutinee_deps,
+                        scrutinee_node,
+                        scrutinee_is_ptr,
+                        inside_variant,
+                        site,
+                    );
+                }
+            }
+            PatView::OptionalPresent(inner) | PatView::Remap { pattern: inner, .. } => {
                 self.bind_pattern_deps(
                     state,
                     inner,

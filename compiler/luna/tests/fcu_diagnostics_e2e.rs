@@ -428,3 +428,132 @@ pub fn main() -> i32 {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn noreturn_let_else_with_view_borrows_and_error_qualified_view_return_verify_cleanly() {
+    let dir = fresh_temp_dir("verify_noreturn_and_err_view");
+    let cache_dir = dir.join("cache");
+    let sysroot = repo_root().join("library");
+
+    // 1. Positive: `let ... else { fail() }` after view borrow (Issue 0005 #4) AND
+    //    `&view !Err T` error propagation via `!` and explicit `match` (Issue 0005 #12).
+    let ok_src = dir.join("ok_verify.fl");
+    fs::write(
+        &ok_src,
+        r#"use std.prelude.*;
+
+enum MyErr {
+    Boom,
+}
+
+fn fail() -> NoReturn {
+    builtin.control.runtime_abort()
+}
+
+struct Buf {
+    val: u8,
+}
+
+impl Buf {
+    pub fn view_opt(*self) -> &self ?*u8 {
+        self.val
+    }
+
+    pub fn ensure_spare(*self, ok: bool) -> &self !MyErr ?*u8 {
+        if not ok {
+            return error MyErr.Boom;
+        }
+        self.val
+    }
+}
+
+fn check_noreturn_let_else(b: *Buf) -> u8 {
+    let p? = b.view_opt() else { fail() }
+    p.*
+}
+
+pub fn propagate_with_bang(b: *Buf) -> !MyErr void {
+    let p? = b.ensure_spare(true)! else { return; }
+    let _ = p.*;
+}
+
+pub fn propagate_with_match(b: *Buf) -> !MyErr void {
+    b.ensure_spare(false) match {
+        opt! => {
+            opt match {
+                p? => {
+                    let _ = p.*;
+                },
+                null => {},
+            }
+        },
+        error err => return error err,
+    }
+}
+
+pub fn main() -> i32 {
+    var b = Buf { val: 7u8 };
+    let v = check_noreturn_let_else(b.ref);
+    propagate_with_bang(b.ref) match {
+        _! => {},
+        error _ => return 2i32,
+    }
+    propagate_with_match(b.ref) match {
+        _! => return 3i32,
+        error _ => {},
+    }
+    if v == 7u8 { 0i32 } else { 1i32 }
+}
+"#,
+    )
+    .unwrap();
+    let bin_path = dir.join("ok_verify_bin");
+    let opts = luna::fcu_driver::FcuBuildOptions {
+        jobs: 2,
+        ..Default::default()
+    };
+    luna::fcu_driver::build_path_fcu(&ok_src, &sysroot, &cache_dir, &bin_path, opts)
+        .expect("ok_verify.fl built cleanly");
+    let out = Command::new(&bin_path).output().unwrap();
+    assert!(
+        out.status.success(),
+        "expected exit 0, got {:?}",
+        out.status
+    );
+
+    // 2. Negative: returning the SUCCESS (`Ok`) payload of `&self !MyErr ?*u8` without declaring
+    //    `&b` in the caller's return type MUST STILL be rejected with `[E7304]`.
+    let bad_src = dir.join("bad_ok_escape.fl");
+    fs::write(
+        &bad_src,
+        r#"enum MyErr {
+    Boom,
+}
+
+struct Buf {
+    val: u8,
+}
+
+impl Buf {
+    pub fn ensure_spare(*self) -> &self !MyErr ?*u8 {
+        self.val
+    }
+}
+
+pub fn leaks_ok_view(b: *Buf) -> !MyErr ?*u8 {
+    let p = b.ensure_spare()!;
+    p
+}
+"#,
+    )
+    .unwrap();
+    let bad_rep = check_path_fcu(&bad_src, &sysroot, &cache_dir, 2).unwrap();
+    assert!(
+        bad_rep.error_count > 0,
+        "expected E7304 when Ok payload view escapes undeclared"
+    );
+    let bad_txt = bad_rep.diagnostics.join("\n");
+    assert!(bad_txt.contains("[E7304]"), "{bad_txt}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

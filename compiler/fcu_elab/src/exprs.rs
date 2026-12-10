@@ -10018,31 +10018,40 @@ fn try_eval_comptime_bool(
                         && is_closed_concrete_term(elab.pool(), rt)
                     {
                         Some(!is_eq)
-                    } else if let (
-                        TermData::Nominal { decl: d1, args: a1 },
-                        TermData::Nominal { decl: d2, args: a2 },
-                    ) = (elab.pool().view(lt), elab.pool().view(rt))
+                    } else if !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+                        && matches!(
+                            (elab.pool().view(lt), elab.pool().view(rt)),
+                            (TermData::Nominal { .. }, TermData::Nominal { .. })
+                        )
                     {
-                        if d1 == d2 && a1.len() == a2.len() {
-                            let provably_ne = a1.iter().zip(a2.iter()).any(|(&x, &y)| {
-                                matches!(
-                                    (elab.pool().view(x), elab.pool().view(y)),
-                                    (
-                                        TermData::Hole {
-                                            sort: Sort::Runtime,
-                                            ..
-                                        },
-                                        TermData::RuntimeGlobal(_)
-                                    ) | (
-                                        TermData::RuntimeGlobal(_),
-                                        TermData::Hole {
-                                            sort: Sort::Runtime,
-                                            ..
-                                        }
+                        if let (
+                            TermData::Nominal { decl: d1, args: a1 },
+                            TermData::Nominal { decl: d2, args: a2 },
+                        ) = (elab.pool().view(lt), elab.pool().view(rt))
+                        {
+                            if d1 == d2 && a1.len() == a2.len() {
+                                let provably_ne = a1.iter().zip(a2.iter()).any(|(&x, &y)| {
+                                    matches!(
+                                        (elab.pool().view(x), elab.pool().view(y)),
+                                        (
+                                            TermData::Hole {
+                                                sort: Sort::Runtime,
+                                                ..
+                                            },
+                                            TermData::RuntimeGlobal(_)
+                                        ) | (
+                                            TermData::RuntimeGlobal(_),
+                                            TermData::Hole {
+                                                sort: Sort::Runtime,
+                                                ..
+                                            }
+                                        )
                                     )
-                                )
-                            });
-                            if provably_ne { Some(!is_eq) } else { None }
+                                });
+                                if provably_ne { Some(!is_eq) } else { None }
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -12890,10 +12899,35 @@ fn is_float_type(pool: &semantic_pool::SemanticPool, ty: TermId) -> bool {
 }
 
 fn is_closed_concrete_term(pool: &semantic_pool::SemanticPool, t: TermId) -> bool {
-    matches!(
-        pool.view(t),
-        TermData::Primitive(_) | TermData::Nominal { .. } | TermData::NormalForm { .. }
-    )
+    is_closed_concrete_term_rec(pool, t, 0)
+}
+
+fn is_closed_concrete_term_rec(pool: &semantic_pool::SemanticPool, t: TermId, depth: u32) -> bool {
+    if depth > 16 || t == TermId::ANY_TYPE {
+        return false;
+    }
+    match pool.view(t) {
+        TermData::Primitive(_)
+        | TermData::ValBool(_)
+        | TermData::ValChar(_)
+        | TermData::ValInt(_)
+        | TermData::ValFloat32(_)
+        | TermData::ValFloat64(_)
+        | TermData::ValString(_)
+        | TermData::ValSymbol(_)
+        | TermData::ValUnit
+        | TermData::RuntimeGlobal(_) => true,
+        TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
+            .into_iter()
+            .all(|a| is_closed_concrete_term_rec(pool, a, depth + 1)),
+        TermData::Pointer(inner) | TermData::Optional(inner) | TermData::Lift(inner) => {
+            is_closed_concrete_term_rec(pool, inner, depth + 1)
+        }
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => elems
+            .into_iter()
+            .all(|e| is_closed_concrete_term_rec(pool, e, depth + 1)),
+        _ => false,
+    }
 }
 
 fn find_member_in_trait_hierarchy(

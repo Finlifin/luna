@@ -2773,6 +2773,23 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             } => {
                 let callee_val = self.emit_inst(ctx, callee)?;
                 let callee_ty = ctx.unit.tys[callee.index()].core;
+                if matches!(
+                    self.fcu.pool.view(callee_ty),
+                    TermData::Primitive(_) | TermData::DomainMarker(_)
+                ) {
+                    let owner_name = self
+                        .fcu
+                        .cold_meta
+                        .decl_path(ctx.unit.key.decl)
+                        .unwrap_or_else(|| format!("decl#{}", ctx.unit.key.decl.0));
+                    return Err(EmitError::MalformedUnit(format!(
+                        "indirect call in `{owner_name}` at {:?} has non-callable callee (op={:?}, ty={:?}, ret_ty={:?})",
+                        ctx.unit.spans[callee.index()],
+                        ctx.unit.ops[callee.index()],
+                        self.fcu.pool.view(callee_ty),
+                        self.fcu.pool.view(inst_ty_term),
+                    )));
+                }
                 let (is_closure, has_captures) = match self.fcu.pool.view(callee_ty) {
                     TermData::Closure { environment, .. } => (true, !environment.is_empty()),
                     TermData::ContextualClosure { context, .. } => {
