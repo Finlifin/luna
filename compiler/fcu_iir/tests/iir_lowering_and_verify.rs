@@ -803,6 +803,7 @@ fn cleanup_drop_injection_and_transitive_worklist_discovery() {
     let cleanup_words = encode_cleanup_sites(&[SummaryCleanupSite {
         body_expr_id: root.0,
         action: CleanupActionKind::InvokeDrop,
+        field_index: None,
         local: loc_file,
         payload: handle_ty.0,
     }]);
@@ -1095,12 +1096,14 @@ fn fcu_verify_wire_codec_cleanup_plan_and_param_contracts_roundtrip() {
             SummaryCleanupSite {
                 body_expr_id: root.0,
                 action: CleanupActionKind::ScopeExitDrop,
+                field_index: None,
                 local: loc_buf,
                 payload: ty_a.0,
             },
             SummaryCleanupSite {
                 body_expr_id: root.0,
                 action: CleanupActionKind::ConditionalDrop,
+                field_index: None,
                 local: loc_buf,
                 payload: ty_a.0,
             },

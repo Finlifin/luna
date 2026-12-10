@@ -2406,69 +2406,592 @@ fn synthesize_drop_glue_unit(
         }
     }
 
-    // 2. If `root.ty` is a struct, recursively drop any fields that need drop!
-    if let TermData::Nominal { decl, args } = fcu.pool.view(root.ty) {
-        if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
-            if hdr.kind == DeclKind::Struct {
-                let arg_vec: Vec<TermId> = args.into_iter().collect();
-                let words = fcu.pool.extra_slice(hdr.fields);
-                for (fi, chunk) in words.chunks_exact(2).enumerate() {
-                    let raw_ft = TermId(chunk[1]);
-                    let ft = if arg_vec.is_empty() {
-                        raw_ft
-                    } else {
-                        semantic_pool::subst_term(&fcu.pool, pt.tid, raw_ft, 0, &arg_vec)
-                    };
-                    if term_needs_drop_shallow(fcu, ft) {
-                        let child_root = DropGlueRoot::new(ft, root.env_shape);
-                        unit.drop_glues.push(child_root);
-                        extra_drops.push(child_root);
+    let push_drop_ptr = |unit: &mut IirUnit,
+                         extra_drops: &mut Vec<DropGlueRoot>,
+                         fptr: fcu_iir::IirId,
+                         ft: TermId|
+     -> fcu_iir::IirId {
+        let child_env = if max_runtime_hole_in_term(&fcu.pool, ft, 0).is_some() {
+            root.env_shape
+        } else {
+            RuntimeEnvShapeId::EMPTY
+        };
+        let child_root = DropGlueRoot::new(ft, child_env);
+        let glue_idx = if let Some(pos) = unit.drop_glues.iter().position(|r| *r == child_root) {
+            pos as u32
+        } else {
+            let idx = unit.drop_glues.len() as u32;
+            unit.drop_glues.push(child_root);
+            idx
+        };
+        extra_drops.push(child_root);
+        let extra_idx = unit.extra.len() as u32;
+        unit.extra.extend_from_slice(&[fptr.0, ft.0, glue_idx]);
+        unit.push_inst(
+            IirOp::DropCallPtr,
+            body_ir::pack_sub(fcu_iir::CleanupActionKind::InvokeDrop as u8, extra_idx),
+            void_tr,
+            SourceRange::DUMMY,
+        )
+    };
 
-                        let field_ptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(ft));
-                        let field_ptr_env = if max_runtime_hole_in_term(&fcu.pool, ft, 0).is_some()
-                        {
-                            ptr_env
-                        } else {
-                            fcu::RuntimeEnvId::EMPTY
-                        };
-                        let field_ptr_tr = TypeRef::new(field_ptr_ty, field_ptr_env);
-                        let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
-                        let pf_extra = unit.extra.len() as u32;
-                        unit.extra.push(decl.0);
-                        unit.extra.push(fi as u32);
-                        let fptr = unit.push_inst(
-                            IirOp::PtrField,
-                            body_ir::pack2(base_ptr.0, pf_extra),
-                            field_ptr_tr,
-                            SourceRange::DUMMY,
-                        );
-                        // Bind field pointer into a local slot and invoke drop glue via `CallDirect`
-                        //? Note: `DropCall` passes `&local_slot`, so instead call the child drop glue
-                        // directly via `CallDirect` or pass a synthetic callee? Even cleaner: emit a
-                        // direct callee key for the child drop glue? No, `DropCall` takes `local` whose
-                        // alloca address is `*T` — whereas here `fptr` IS ALREADY `*FieldT`!
-                        // Emit `ReadPtr`? No, we must NOT copy an affine value!
-                        // So let's push a synthetic `DropCall`? Wait: `DropCall` loads `&local_slots[local]`.
-                        // Instead, let's add a `CallDirect`? Wait: `CguSymbolResolver` resolves `callees[i]`!
-                        // If we use a helper `DropCallPtr`? Even simpler: `let _ = fptr;` -> wait, we CAN
-                        // call `Drop.drop` directly for struct fields OR emit `IirOp::CallDirect` using
-                        // a `DropGlueRoot` lookup! For now, if the field itself has a direct `Drop` impl,
-                        // call its `Drop.drop(fptr)` directly right here, AND recurse into nested structs!
-                        emit_recursive_field_drop_calls(
-                            pt,
-                            exec,
-                            &mut unit,
-                            fptr,
-                            ft,
-                            root.env_shape,
-                            &mut stmts,
-                            &mut extra_callees,
-                            0,
-                        );
+    // 2. Recursively drop fields/elements/payloads in REVERSE declaration/index order
+    //    (`docs/resource-management/drop-elaboration.md`, "聚合责任").
+    match fcu.pool.view(root.ty) {
+        TermData::Nominal { decl, args } => {
+            if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                let arg_vec: Vec<TermId> = args.into_iter().collect();
+                match hdr.kind {
+                    DeclKind::Struct | DeclKind::SyntheticStruct => {
+                        let words = fcu.pool.extra_slice(hdr.fields);
+                        for (fi, chunk) in words.chunks_exact(2).enumerate().rev() {
+                            let raw_ft = TermId(chunk[1]);
+                            let ft = if arg_vec.is_empty() {
+                                raw_ft
+                            } else {
+                                semantic_pool::subst_term(&fcu.pool, pt.tid, raw_ft, 0, &arg_vec)
+                            };
+                            if term_needs_drop_shallow(fcu, ft) {
+                                let field_ptr_ty =
+                                    fcu.pool.intern_term(pt.tid, &TermKey::Pointer(ft));
+                                let field_ptr_env =
+                                    if max_runtime_hole_in_term(&fcu.pool, ft, 0).is_some() {
+                                        ptr_env
+                                    } else {
+                                        fcu::RuntimeEnvId::EMPTY
+                                    };
+                                let field_ptr_tr = TypeRef::new(field_ptr_ty, field_ptr_env);
+                                let base_ptr =
+                                    unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                                let pf_extra = unit.extra.len() as u32;
+                                unit.extra.push(decl.0);
+                                unit.extra.push(fi as u32);
+                                let fptr = unit.push_inst(
+                                    IirOp::PtrField,
+                                    body_ir::pack2(base_ptr.0, pf_extra),
+                                    field_ptr_tr,
+                                    SourceRange::DUMMY,
+                                );
+                                let drop_inst =
+                                    push_drop_ptr(&mut unit, &mut extra_drops, fptr, ft);
+                                stmts.push(drop_inst);
+                            }
+                        }
                     }
+                    DeclKind::Newtype => {
+                        let words = fcu.pool.extra_slice(hdr.fields);
+                        if let Some(chunk) = words.chunks_exact(2).next() {
+                            let raw_ft = TermId(chunk[1]);
+                            let ft = if arg_vec.is_empty() {
+                                raw_ft
+                            } else {
+                                semantic_pool::subst_term(&fcu.pool, pt.tid, raw_ft, 0, &arg_vec)
+                            };
+                            if ft != root.ty && term_needs_drop_shallow(fcu, ft) {
+                                let base_ptr =
+                                    unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                                let drop_inst =
+                                    push_drop_ptr(&mut unit, &mut extra_drops, base_ptr, ft);
+                                stmts.push(drop_inst);
+                            }
+                        }
+                    }
+                    DeclKind::Enum | DeclKind::SyntheticEnum => {
+                        let words = fcu.pool.extra_slice(hdr.variants);
+                        if !words.is_empty() {
+                            let variant_count = words[0] as usize;
+                            let mut variants_fields: Vec<(u32, Vec<TermId>)> =
+                                Vec::with_capacity(variant_count);
+                            let mut cursor = 1usize;
+                            for vi in 0..variant_count {
+                                if cursor + 3 > words.len() {
+                                    break;
+                                }
+                                let fcount = words[cursor + 2] as usize;
+                                cursor += 3;
+                                let mut fts = Vec::with_capacity(fcount);
+                                for _ in 0..fcount {
+                                    if cursor + 2 > words.len() {
+                                        break;
+                                    }
+                                    let raw_ft = TermId(words[cursor + 1]);
+                                    cursor += 2;
+                                    let ft = if arg_vec.is_empty() {
+                                        raw_ft
+                                    } else {
+                                        semantic_pool::subst_term(
+                                            &fcu.pool, pt.tid, raw_ft, 0, &arg_vec,
+                                        )
+                                    };
+                                    fts.push(ft);
+                                }
+                                variants_fields.push((vi as u32, fts));
+                            }
+                            let any_variant_drops = variants_fields.iter().any(|(_, fts)| {
+                                fts.iter().any(|&ft| term_needs_drop_shallow(fcu, ft))
+                            });
+                            if any_variant_drops {
+                                let tag_term = if variant_count <= 256 {
+                                    TermId::U8
+                                } else {
+                                    TermId::U32
+                                };
+                                let tag_ptr_ty =
+                                    fcu.pool.intern_term(pt.tid, &TermKey::Pointer(tag_term));
+                                let base_ptr =
+                                    unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                                let tag_ptr = unit.push_inst(
+                                    IirOp::PtrAnonField,
+                                    body_ir::pack2(base_ptr.0, 0),
+                                    TypeRef::from_closed(tag_ptr_ty),
+                                    SourceRange::DUMMY,
+                                );
+                                let tag_val = unit.push_inst(
+                                    IirOp::ReadPtr,
+                                    tag_ptr.0 as u64,
+                                    TypeRef::from_closed(tag_term),
+                                    SourceRange::DUMMY,
+                                );
+                                let mut chain =
+                                    unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
+                                for (vi, fts) in variants_fields.into_iter().rev() {
+                                    if !fts.iter().any(|&ft| term_needs_drop_shallow(fcu, ft)) {
+                                        continue;
+                                    }
+                                    let tup_term =
+                                        fcu.pool.intern_term(pt.tid, &TermKey::Tuple(&fts));
+                                    let tup_ptr_ty =
+                                        fcu.pool.intern_term(pt.tid, &TermKey::Pointer(tup_term));
+                                    let bptr =
+                                        unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                                    let pay_ptr = unit.push_inst(
+                                        IirOp::PtrAnonField,
+                                        body_ir::pack2(bptr.0, 1),
+                                        TypeRef::from_closed(tup_ptr_ty),
+                                        SourceRange::DUMMY,
+                                    );
+                                    let mut v_stmts = Vec::new();
+                                    for (fi, ft) in fts.into_iter().enumerate().rev() {
+                                        if term_needs_drop_shallow(fcu, ft) {
+                                            let fptr_ty =
+                                                fcu.pool.intern_term(pt.tid, &TermKey::Pointer(ft));
+                                            let fptr = unit.push_inst(
+                                                IirOp::PtrAnonField,
+                                                body_ir::pack2(pay_ptr.0, fi as u32),
+                                                TypeRef::from_closed(fptr_ty),
+                                                SourceRange::DUMMY,
+                                            );
+                                            v_stmts.push(push_drop_ptr(
+                                                &mut unit,
+                                                &mut extra_drops,
+                                                fptr,
+                                                ft,
+                                            ));
+                                        }
+                                    }
+                                    let v_unit =
+                                        unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
+                                    let v_extra = unit.extra.len() as u32;
+                                    unit.extra.push(v_stmts.len() as u32);
+                                    for s in v_stmts {
+                                        unit.extra.push(s.0);
+                                    }
+                                    let then_br = unit.push_inst(
+                                        IirOp::Block,
+                                        body_ir::pack2(v_unit.0, v_extra),
+                                        void_tr,
+                                        SourceRange::DUMMY,
+                                    );
+                                    let lit_vi = unit.push_inst(
+                                        IirOp::LitU64,
+                                        vi as u64,
+                                        TypeRef::from_closed(tag_term),
+                                        SourceRange::DUMMY,
+                                    );
+                                    let cmp_extra = unit.extra.len() as u32;
+                                    unit.extra.extend_from_slice(&[tag_val.0, lit_vi.0]);
+                                    let cond = unit.push_inst(
+                                        IirOp::ScalarCmp,
+                                        body_ir::pack_sub(
+                                            fcu_iir::ScalarCmpOp::Eq as u8,
+                                            cmp_extra,
+                                        ),
+                                        TypeRef::from_closed(TermId::BOOL),
+                                        SourceRange::DUMMY,
+                                    );
+                                    let if_extra = unit.extra.len() as u32;
+                                    unit.extra.extend_from_slice(&[then_br.0, chain.0]);
+                                    chain = unit.push_inst(
+                                        IirOp::If,
+                                        body_ir::pack2(cond.0, if_extra),
+                                        void_tr,
+                                        SourceRange::DUMMY,
+                                    );
+                                }
+                                stmts.push(chain);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
+        TermData::Tuple(elems) => {
+            let elem_vec: Vec<TermId> = elems.into_iter().collect();
+            for (i, et) in elem_vec.into_iter().enumerate().rev() {
+                if term_needs_drop_shallow(fcu, et) {
+                    let eptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(et));
+                    let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                    let eptr = unit.push_inst(
+                        IirOp::PtrAnonField,
+                        body_ir::pack2(base_ptr.0, i as u32),
+                        TypeRef::from_closed(eptr_ty),
+                        SourceRange::DUMMY,
+                    );
+                    stmts.push(push_drop_ptr(&mut unit, &mut extra_drops, eptr, et));
+                }
+            }
+        }
+        TermData::Closure { environment, .. } => {
+            let cap_vec: Vec<TermId> = environment.into_iter().collect();
+            for (ci, ct) in cap_vec.into_iter().enumerate().rev() {
+                if term_needs_drop_shallow(fcu, ct) {
+                    let cptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(ct));
+                    let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                    // Slot 0 of closure struct is `fn_ptr`; captures start at slot 1.
+                    let cptr = unit.push_inst(
+                        IirOp::PtrAnonField,
+                        body_ir::pack2(base_ptr.0, (ci + 1) as u32),
+                        TypeRef::from_closed(cptr_ty),
+                        SourceRange::DUMMY,
+                    );
+                    stmts.push(push_drop_ptr(&mut unit, &mut extra_drops, cptr, ct));
+                }
+            }
+        }
+        TermData::ContextualClosure { context, .. } => {
+            let cap_vec: Vec<TermId> = match fcu.pool.view(context) {
+                TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => {
+                    elems.into_iter().collect()
+                }
+                _ => Vec::new(),
+            };
+            for (ci, ct) in cap_vec.into_iter().enumerate().rev() {
+                if term_needs_drop_shallow(fcu, ct) {
+                    let cptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(ct));
+                    let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                    let cptr = unit.push_inst(
+                        IirOp::PtrAnonField,
+                        body_ir::pack2(base_ptr.0, (ci + 1) as u32),
+                        TypeRef::from_closed(cptr_ty),
+                        SourceRange::DUMMY,
+                    );
+                    stmts.push(push_drop_ptr(&mut unit, &mut extra_drops, cptr, ct));
+                }
+            }
+        }
+        TermData::Optional(inner) => {
+            if term_needs_drop_shallow(fcu, inner) {
+                let tag_ptr_ty = fcu
+                    .pool
+                    .intern_term(pt.tid, &TermKey::Pointer(TermId::BOOL));
+                let inner_ptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(inner));
+                let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                let tag_ptr = unit.push_inst(
+                    IirOp::PtrAnonField,
+                    body_ir::pack2(base_ptr.0, 0),
+                    TypeRef::from_closed(tag_ptr_ty),
+                    SourceRange::DUMMY,
+                );
+                let tag_val = unit.push_inst(
+                    IirOp::ReadPtr,
+                    tag_ptr.0 as u64,
+                    TypeRef::from_closed(TermId::BOOL),
+                    SourceRange::DUMMY,
+                );
+                let bptr2 = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                let pay_ptr = unit.push_inst(
+                    IirOp::PtrAnonField,
+                    body_ir::pack2(bptr2.0, 1),
+                    TypeRef::from_closed(inner_ptr_ty),
+                    SourceRange::DUMMY,
+                );
+                let drop_inner = push_drop_ptr(&mut unit, &mut extra_drops, pay_ptr, inner);
+                let nop = unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
+                let if_extra = unit.extra.len() as u32;
+                unit.extra.extend_from_slice(&[drop_inner.0, nop.0]);
+                let if_inst = unit.push_inst(
+                    IirOp::If,
+                    body_ir::pack2(tag_val.0, if_extra),
+                    void_tr,
+                    SourceRange::DUMMY,
+                );
+                stmts.push(if_inst);
+            }
+        }
+        TermData::ErrorResult { errors, result } => {
+            let err_vec: Vec<TermId> = errors.into_iter().collect();
+            let res_drops = term_needs_drop_shallow(fcu, result);
+            let any_err_drops = err_vec.iter().any(|&e| term_needs_drop_shallow(fcu, e));
+            if res_drops || any_err_drops {
+                if let Ok(semantic_pool::ErrorTagRepr::LocalCompact { bits }) =
+                    semantic_pool::error_row_tag_repr(&fcu.pool, &err_vec)
+                {
+                    let tag_term = match bits {
+                        8 => TermId::U8,
+                        16 => TermId::U16,
+                        _ => TermId::U32,
+                    };
+                    let tag_ptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(tag_term));
+                    let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                    let tag_ptr = unit.push_inst(
+                        IirOp::PtrAnonField,
+                        body_ir::pack2(base_ptr.0, 0),
+                        TypeRef::from_closed(tag_ptr_ty),
+                        SourceRange::DUMMY,
+                    );
+                    let tag_val = unit.push_inst(
+                        IirOp::ReadPtr,
+                        tag_ptr.0 as u64,
+                        TypeRef::from_closed(tag_term),
+                        SourceRange::DUMMY,
+                    );
+                    let mut chain = unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
+                    for (ei, et) in err_vec.into_iter().enumerate().rev() {
+                        if !term_needs_drop_shallow(fcu, et) {
+                            continue;
+                        }
+                        let eptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(et));
+                        let bp = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                        let pay_ptr = unit.push_inst(
+                            IirOp::PtrAnonField,
+                            body_ir::pack2(bp.0, 1),
+                            TypeRef::from_closed(eptr_ty),
+                            SourceRange::DUMMY,
+                        );
+                        let then_br = push_drop_ptr(&mut unit, &mut extra_drops, pay_ptr, et);
+                        let lit_tag = unit.push_inst(
+                            IirOp::LitU64,
+                            (ei + 1) as u64,
+                            TypeRef::from_closed(tag_term),
+                            SourceRange::DUMMY,
+                        );
+                        let cmp_extra = unit.extra.len() as u32;
+                        unit.extra.extend_from_slice(&[tag_val.0, lit_tag.0]);
+                        let cond = unit.push_inst(
+                            IirOp::ScalarCmp,
+                            body_ir::pack_sub(fcu_iir::ScalarCmpOp::Eq as u8, cmp_extra),
+                            TypeRef::from_closed(TermId::BOOL),
+                            SourceRange::DUMMY,
+                        );
+                        let if_extra = unit.extra.len() as u32;
+                        unit.extra.extend_from_slice(&[then_br.0, chain.0]);
+                        chain = unit.push_inst(
+                            IirOp::If,
+                            body_ir::pack2(cond.0, if_extra),
+                            void_tr,
+                            SourceRange::DUMMY,
+                        );
+                    }
+                    if res_drops {
+                        let rptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(result));
+                        let bp = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                        let pay_ptr = unit.push_inst(
+                            IirOp::PtrAnonField,
+                            body_ir::pack2(bp.0, 1),
+                            TypeRef::from_closed(rptr_ty),
+                            SourceRange::DUMMY,
+                        );
+                        let then_br = push_drop_ptr(&mut unit, &mut extra_drops, pay_ptr, result);
+                        let lit_zero = unit.push_inst(
+                            IirOp::LitU64,
+                            0,
+                            TypeRef::from_closed(tag_term),
+                            SourceRange::DUMMY,
+                        );
+                        let cmp_extra = unit.extra.len() as u32;
+                        unit.extra.extend_from_slice(&[tag_val.0, lit_zero.0]);
+                        let cond = unit.push_inst(
+                            IirOp::ScalarCmp,
+                            body_ir::pack_sub(fcu_iir::ScalarCmpOp::Eq as u8, cmp_extra),
+                            TypeRef::from_closed(TermId::BOOL),
+                            SourceRange::DUMMY,
+                        );
+                        let if_extra = unit.extra.len() as u32;
+                        unit.extra.extend_from_slice(&[then_br.0, chain.0]);
+                        chain = unit.push_inst(
+                            IirOp::If,
+                            body_ir::pack2(cond.0, if_extra),
+                            void_tr,
+                            SourceRange::DUMMY,
+                        );
+                    }
+                    stmts.push(chain);
+                }
+            }
+        }
+        TermData::NormalForm { head, args, .. } => {
+            let head_name = fcu
+                .decls
+                .meta(head)
+                .map(|m| fcu.pool.sym_str(m.name))
+                .unwrap_or("");
+            let arg_vec: Vec<TermId> = args.into_iter().collect();
+            match head_name {
+                "Tuple" => {
+                    let mut elems: Vec<TermId> = Vec::new();
+                    for a in arg_vec {
+                        match fcu.pool.view(a) {
+                            TermData::ValTuple(es) | TermData::Tuple(es) => elems.extend(es),
+                            _ => elems.push(a),
+                        }
+                    }
+                    for (i, et) in elems.into_iter().enumerate().rev() {
+                        if term_needs_drop_shallow(fcu, et) {
+                            let eptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(et));
+                            let base_ptr =
+                                unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                            let eptr = unit.push_inst(
+                                IirOp::PtrAnonField,
+                                body_ir::pack2(base_ptr.0, i as u32),
+                                TypeRef::from_closed(eptr_ty),
+                                SourceRange::DUMMY,
+                            );
+                            stmts.push(push_drop_ptr(&mut unit, &mut extra_drops, eptr, et));
+                        }
+                    }
+                }
+                "Array" => {
+                    let elem_ty = arg_vec.first().copied().unwrap_or(TermId::VOID);
+                    let len = arg_vec
+                        .get(1)
+                        .and_then(|&t| match fcu.pool.view(t) {
+                            TermData::ValInt(bi) => bi.to_u64(),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    if len > 0 && term_needs_drop_shallow(fcu, elem_ty) {
+                        // Reverse index loop: `var idx: usize = len; loop { if idx == 0 { break; } idx = idx - 1; drop(&arr[idx]); }`
+                        let usize_tr = TypeRef::from_closed(TermId::USIZE);
+                        let idx_local = LocalIdx(unit.locals.len() as u32);
+                        unit.locals.push(IirLocalMeta {
+                            ty: usize_tr,
+                            name: fcu::OptSymId::NONE,
+                            flags: body_ir::LocalFlags::MUTABLE,
+                            scope_depth: 0,
+                        });
+                        let loop_label = LocalIdx(unit.locals.len() as u32);
+                        unit.locals.push(IirLocalMeta {
+                            ty: void_tr,
+                            name: fcu::OptSymId::NONE,
+                            flags: body_ir::LocalFlags::empty(),
+                            scope_depth: 0,
+                        });
+                        let lit_len =
+                            unit.push_inst(IirOp::LitU64, len, usize_tr, SourceRange::DUMMY);
+                        let init_idx = unit.push_inst(
+                            IirOp::Let,
+                            body_ir::pack2(idx_local.0, lit_len.0),
+                            void_tr,
+                            SourceRange::DUMMY,
+                        );
+                        stmts.push(init_idx);
+
+                        let cur_idx = unit.push_inst(
+                            IirOp::Local,
+                            idx_local.0 as u64,
+                            usize_tr,
+                            SourceRange::DUMMY,
+                        );
+                        let lit_zero =
+                            unit.push_inst(IirOp::LitU64, 0, usize_tr, SourceRange::DUMMY);
+                        let cmp_extra = unit.extra.len() as u32;
+                        unit.extra.extend_from_slice(&[cur_idx.0, lit_zero.0]);
+                        let is_zero = unit.push_inst(
+                            IirOp::ScalarCmp,
+                            body_ir::pack_sub(fcu_iir::ScalarCmpOp::Eq as u8, cmp_extra),
+                            TypeRef::from_closed(TermId::BOOL),
+                            SourceRange::DUMMY,
+                        );
+                        let brk = unit.push_inst(
+                            IirOp::Break,
+                            loop_label.0 as u64,
+                            TypeRef::from_closed(TermId::NEVER),
+                            SourceRange::DUMMY,
+                        );
+                        let nop = unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
+                        let if_extra = unit.extra.len() as u32;
+                        unit.extra.extend_from_slice(&[brk.0, nop.0]);
+                        let check_done = unit.push_inst(
+                            IirOp::If,
+                            body_ir::pack2(is_zero.0, if_extra),
+                            void_tr,
+                            SourceRange::DUMMY,
+                        );
+
+                        let cur_idx2 = unit.push_inst(
+                            IirOp::Local,
+                            idx_local.0 as u64,
+                            usize_tr,
+                            SourceRange::DUMMY,
+                        );
+                        let lit_one =
+                            unit.push_inst(IirOp::LitU64, 1, usize_tr, SourceRange::DUMMY);
+                        let sub_extra = unit.extra.len() as u32;
+                        unit.extra.extend_from_slice(&[cur_idx2.0, lit_one.0]);
+                        let dec_val = unit.push_inst(
+                            IirOp::IntBinary,
+                            body_ir::pack_sub(body_ir::IntegerOp::Subtract as u8, sub_extra),
+                            usize_tr,
+                            SourceRange::DUMMY,
+                        );
+                        let store_idx = unit.push_inst(
+                            IirOp::AssignLocal,
+                            body_ir::pack2(idx_local.0, dec_val.0),
+                            void_tr,
+                            SourceRange::DUMMY,
+                        );
+                        let cur_idx3 = unit.push_inst(
+                            IirOp::Local,
+                            idx_local.0 as u64,
+                            usize_tr,
+                            SourceRange::DUMMY,
+                        );
+                        let base_ptr = unit.push_inst(IirOp::Local, 0, ptr_tr, SourceRange::DUMMY);
+                        let elem_ptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(elem_ty));
+                        let elem_ptr = unit.push_inst(
+                            IirOp::PtrElem,
+                            body_ir::pack2(base_ptr.0, cur_idx3.0),
+                            TypeRef::from_closed(elem_ptr_ty),
+                            SourceRange::DUMMY,
+                        );
+                        let drop_elem =
+                            push_drop_ptr(&mut unit, &mut extra_drops, elem_ptr, elem_ty);
+
+                        let loop_unit = unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
+                        let lb_extra = unit.extra.len() as u32;
+                        unit.extra.push(3);
+                        unit.extra
+                            .extend_from_slice(&[check_done.0, store_idx.0, drop_elem.0]);
+                        let loop_body = unit.push_inst(
+                            IirOp::Block,
+                            body_ir::pack2(loop_unit.0, lb_extra),
+                            void_tr,
+                            SourceRange::DUMMY,
+                        );
+                        let loop_inst = unit.push_inst(
+                            IirOp::Loop,
+                            body_ir::pack2(loop_label.0, loop_body.0),
+                            void_tr,
+                            SourceRange::DUMMY,
+                        );
+                        stmts.push(loop_inst);
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
     }
 
     let unit_val = unit.push_inst(IirOp::Unit, 0, void_tr, SourceRange::DUMMY);
@@ -2488,138 +3011,16 @@ fn synthesize_drop_glue_unit(
     (unit, extra_callees, extra_drops)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_recursive_field_drop_calls(
-    pt: &mut PerThread<'_>,
-    exec: &FcuElabExecutor,
-    unit: &mut IirUnit,
-    field_ptr: fcu_iir::IirId,
-    field_ty: TermId,
-    env_shape: RuntimeEnvShapeId,
-    stmts: &mut Vec<fcu_iir::IirId>,
-    extra_callees: &mut Vec<MonoKey>,
-    depth: usize,
-) {
-    if depth > 16 {
-        return;
-    }
-    let fcu = pt.fcu;
-    let void_tr = TypeRef::from_closed(TermId::VOID);
-    if let Some(drop_tr) = fcu.protocols.drop_trait {
-        if let Some((impl_decl, impl_subst)) =
-            select_impl_for_mono(pt, exec, drop_tr, field_ty, &[])
-        {
-            let mut drop_method_decl = None;
-            for raw in 0..fcu.decls.decl_count() {
-                let d = DeclId(raw);
-                if let Some(m) = fcu.decls.meta(d) {
-                    if m.parent.get() == Some(impl_decl) && fcu.pool.sym_str(m.name) == "drop" {
-                        drop_method_decl = Some(d);
-                        break;
-                    }
-                }
-            }
-            if let Some(dm) = drop_method_decl {
-                let mut impl_args: Vec<TermId> = impl_subst;
-                if impl_args.is_empty() {
-                    if let TermData::Nominal { args, .. } = fcu.pool.view(field_ty) {
-                        impl_args.extend(args.into_iter());
-                    }
-                }
-                let args_slice = if impl_args.is_empty() {
-                    fcu::ExtraSlice::EMPTY
-                } else {
-                    fcu.pool.alloc_term_slice(pt.tid, &impl_args)
-                };
-                let callee_key = MonoKey::new(dm, args_slice, env_shape);
-                let callee_idx = unit.callees.len() as u32;
-                unit.callees.push(callee_key);
-                extra_callees.push(callee_key);
-
-                let mut env_arg_insts: Vec<fcu_iir::IirId> = Vec::new();
-                if env_shape != RuntimeEnvShapeId::EMPTY
-                    && env_shape != RuntimeEnvShapeId::DEFAULT_ALLOCATOR
-                    && max_runtime_hole_in_term(&fcu.pool, field_ty, 0).is_some()
-                {
-                    for ep in unit.env_params.clone() {
-                        env_arg_insts.push(unit.push_inst(
-                            IirOp::Local,
-                            ep.local.0 as u64,
-                            ep.ty,
-                            SourceRange::DUMMY,
-                        ));
-                    }
-                }
-                let extra_idx = unit.extra.len() as u32;
-                unit.extra.push(1);
-                unit.extra.push(env_arg_insts.len() as u32);
-                unit.extra.push(u32::MAX);
-                unit.extra.push(field_ptr.0);
-                for ea in env_arg_insts {
-                    unit.extra.push(ea.0);
-                }
-                let call_id = unit.push_inst(
-                    IirOp::CallDirect,
-                    body_ir::pack2(callee_idx, extra_idx),
-                    void_tr,
-                    SourceRange::DUMMY,
-                );
-                stmts.push(call_id);
-            }
-        }
-    }
-    if let TermData::Nominal { decl, args } = fcu.pool.view(field_ty) {
-        if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
-            if hdr.kind == DeclKind::Struct {
-                let arg_vec: Vec<TermId> = args.into_iter().collect();
-                let words = fcu.pool.extra_slice(hdr.fields);
-                for (fi, chunk) in words.chunks_exact(2).enumerate() {
-                    let raw_ft = TermId(chunk[1]);
-                    let sub_ft = if arg_vec.is_empty() {
-                        raw_ft
-                    } else {
-                        semantic_pool::subst_term(&fcu.pool, pt.tid, raw_ft, 0, &arg_vec)
-                    };
-                    if term_needs_drop_shallow(fcu, sub_ft) {
-                        let sub_ptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(sub_ft));
-                        let sub_ptr_env =
-                            if max_runtime_hole_in_term(&fcu.pool, sub_ft, 0).is_some() {
-                                unit.params
-                                    .first()
-                                    .map_or(fcu::RuntimeEnvId::EMPTY, |p| p.ty.env)
-                            } else {
-                                fcu::RuntimeEnvId::EMPTY
-                            };
-                        let pf_extra = unit.extra.len() as u32;
-                        unit.extra.push(decl.0);
-                        unit.extra.push(fi as u32);
-                        let sub_ptr = unit.push_inst(
-                            IirOp::PtrField,
-                            body_ir::pack2(field_ptr.0, pf_extra),
-                            TypeRef::new(sub_ptr_ty, sub_ptr_env),
-                            SourceRange::DUMMY,
-                        );
-                        emit_recursive_field_drop_calls(
-                            pt,
-                            exec,
-                            unit,
-                            sub_ptr,
-                            sub_ft,
-                            env_shape,
-                            stmts,
-                            extra_callees,
-                            depth + 1,
-                        );
-                    }
-                }
-            }
-        }
-    }
+fn term_needs_drop_shallow(fcu: &Fcu, ty: TermId) -> bool {
+    term_needs_drop_rec(fcu, ty, 0)
 }
 
-fn term_needs_drop_shallow(fcu: &Fcu, ty: TermId) -> bool {
+fn term_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
     match fcu.pool.view(ty) {
-        TermData::Nominal { decl, .. } => {
+        TermData::Nominal { decl, args } => {
             if let Some(drop_tr) = fcu.protocols.drop_trait {
                 if !fcu
                     .impl_index
@@ -2630,17 +3031,103 @@ fn term_needs_drop_shallow(fcu: &Fcu, ty: TermId) -> bool {
                 }
             }
             if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
-                if hdr.kind == DeclKind::Struct {
-                    let words = fcu.pool.extra_slice(hdr.fields);
-                    for chunk in words.chunks_exact(2) {
-                        let ft = TermId(chunk[1]);
-                        if ft != ty && term_needs_drop_shallow(fcu, ft) {
-                            return true;
+                let arg_vec: Vec<TermId> = args.into_iter().collect();
+                let resolve = |ft: TermId| -> TermId {
+                    match fcu.pool.view(ft) {
+                        TermData::Bound { index, .. } => {
+                            arg_vec.get(index as usize).copied().unwrap_or(ft)
+                        }
+                        _ => ft,
+                    }
+                };
+                match hdr.kind {
+                    DeclKind::Struct | DeclKind::SyntheticStruct | DeclKind::Newtype => {
+                        let words = fcu.pool.extra_slice(hdr.fields);
+                        for chunk in words.chunks_exact(2) {
+                            let ft = resolve(TermId(chunk[1]));
+                            if ft != ty && term_needs_drop_rec(fcu, ft, depth + 1) {
+                                return true;
+                            }
                         }
                     }
+                    DeclKind::Enum | DeclKind::SyntheticEnum => {
+                        let words = fcu.pool.extra_slice(hdr.variants);
+                        if !words.is_empty() {
+                            let vcount = words[0] as usize;
+                            let mut cursor = 1usize;
+                            for _ in 0..vcount {
+                                if cursor + 3 > words.len() {
+                                    break;
+                                }
+                                let fcount = words[cursor + 2] as usize;
+                                cursor += 3;
+                                for _ in 0..fcount {
+                                    if cursor + 2 > words.len() {
+                                        break;
+                                    }
+                                    let ft = resolve(TermId(words[cursor + 1]));
+                                    cursor += 2;
+                                    if ft != ty && term_needs_drop_rec(fcu, ft, depth + 1) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             false
+        }
+        TermData::Tuple(elems) => elems
+            .into_iter()
+            .any(|e| term_needs_drop_rec(fcu, e, depth + 1)),
+        TermData::Optional(inner) => term_needs_drop_rec(fcu, inner, depth + 1),
+        TermData::ErrorResult { errors, result } => {
+            term_needs_drop_rec(fcu, result, depth + 1)
+                || errors
+                    .into_iter()
+                    .any(|e| term_needs_drop_rec(fcu, e, depth + 1))
+        }
+        TermData::Closure { environment, .. } => environment
+            .into_iter()
+            .any(|e| term_needs_drop_rec(fcu, e, depth + 1)),
+        TermData::ContextualClosure { context, .. } => match fcu.pool.view(context) {
+            TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => elems
+                .into_iter()
+                .any(|e| term_needs_drop_rec(fcu, e, depth + 1)),
+            _ => false,
+        },
+        TermData::NormalForm { head, args, .. } => {
+            let head_name = fcu
+                .decls
+                .meta(head)
+                .map(|m| fcu.pool.sym_str(m.name))
+                .unwrap_or("");
+            let arg_vec: Vec<TermId> = args.into_iter().collect();
+            match head_name {
+                "ManuallyDropStorage" | "MaybeUninitStorage" => false,
+                "Array" => {
+                    let len = arg_vec
+                        .get(1)
+                        .and_then(|&t| match fcu.pool.view(t) {
+                            TermData::ValInt(bi) => bi.to_u64(),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    len > 0
+                        && arg_vec
+                            .first()
+                            .is_some_and(|&elem| term_needs_drop_rec(fcu, elem, depth + 1))
+                }
+                "Tuple" => arg_vec.into_iter().any(|a| match fcu.pool.view(a) {
+                    TermData::ValTuple(es) | TermData::Tuple(es) => es
+                        .into_iter()
+                        .any(|e| term_needs_drop_rec(fcu, e, depth + 1)),
+                    _ => term_needs_drop_rec(fcu, a, depth + 1),
+                }),
+                _ => false,
+            }
         }
         _ => false,
     }

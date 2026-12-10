@@ -837,6 +837,42 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
         TermData::Closure { environment, .. } => environment
             .iter()
             .any(|&e| default_needs_drop_rec(fcu, e, depth + 1)),
+        TermData::ContextualClosure { context, .. } => match fcu.pool.view(context) {
+            TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => elems
+                .iter()
+                .any(|&e| default_needs_drop_rec(fcu, e, depth + 1)),
+            _ => false,
+        },
+        TermData::NormalForm { head, args, .. } => {
+            let head_name = fcu
+                .decls
+                .meta(head)
+                .map(|m| fcu.pool.sym_str(m.name))
+                .unwrap_or("");
+            match head_name {
+                "ManuallyDropStorage" | "MaybeUninitStorage" => false,
+                "Array" => {
+                    let len = args
+                        .get(1)
+                        .and_then(|&t| match fcu.pool.view(t) {
+                            TermData::ValInt(bi) => bi.to_u64(),
+                            _ => None,
+                        })
+                        .unwrap_or(1);
+                    len > 0
+                        && args
+                            .first()
+                            .is_some_and(|&elem| default_needs_drop_rec(fcu, elem, depth + 1))
+                }
+                "Tuple" => args.iter().any(|&a| match fcu.pool.view(a) {
+                    TermData::ValTuple(elems) | TermData::Tuple(elems) => elems
+                        .iter()
+                        .any(|&e| default_needs_drop_rec(fcu, e, depth + 1)),
+                    _ => default_needs_drop_rec(fcu, a, depth + 1),
+                }),
+                _ => false,
+            }
+        }
         _ => true,
     }
 }

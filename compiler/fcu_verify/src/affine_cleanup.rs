@@ -333,9 +333,21 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         local: LocalIdx,
         ty: TermId,
     ) {
+        self.emit_cleanup_site_field(expr_id, action, None, local, ty);
+    }
+
+    fn emit_cleanup_site_field(
+        &mut self,
+        expr_id: ExprId,
+        action: CleanupAction,
+        field_index: Option<u32>,
+        local: LocalIdx,
+        ty: TermId,
+    ) {
         self.cleanup_sites.push(CleanupSite {
             expr_id: expr_id.0,
             action,
+            field_index,
             local,
             drop_ty: ty,
         });
@@ -347,6 +359,72 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 | CleanupAction::ScopeExitDrop
         ) {
             self.record_drop_root(ty);
+        }
+    }
+
+    /// Emit per-field `DropPartialField` cleanup sites for every remaining initialized field of a
+    /// partially moved struct/tuple in reverse declaration order (`docs/resource-management/moves-and-initialization.md`).
+    fn emit_partial_field_drops(
+        &mut self,
+        exit_expr: ExprId,
+        local: LocalIdx,
+        ty: TermId,
+        moved_fields: &[u32],
+    ) {
+        let mut field_tys: SmallVec<[(u32, TermId); 8]> = SmallVec::new();
+        match self.pt.fcu.pool.view(ty) {
+            semantic_pool::TermData::Nominal { decl, args } => {
+                if let Some(hdr) = self.pt.fcu.decls.nominals.get(decl.0)
+                    && matches!(
+                        hdr.kind,
+                        fcu::DeclKind::Struct | fcu::DeclKind::SyntheticStruct
+                    )
+                {
+                    let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                    let words = self.pt.fcu.pool.extra_slice(hdr.fields);
+                    for (fi, chunk) in words.chunks_exact(2).enumerate() {
+                        let raw_ft = TermId(chunk[1]);
+                        let ft = if arg_vec.is_empty() {
+                            raw_ft
+                        } else {
+                            semantic_pool::subst_term(
+                                &self.pt.fcu.pool,
+                                self.pt.tid,
+                                raw_ft,
+                                0,
+                                &arg_vec,
+                            )
+                        };
+                        field_tys.push((fi as u32, ft));
+                    }
+                }
+            }
+            semantic_pool::TermData::Tuple(elems) => {
+                for (fi, e) in elems.into_iter().enumerate() {
+                    field_tys.push((fi as u32, e));
+                }
+            }
+            _ => {}
+        }
+        if field_tys.is_empty() {
+            self.emit_cleanup_site(exit_expr, CleanupAction::DropPartialField, local, ty);
+            return;
+        }
+        for (fi, ft) in field_tys.into_iter().rev() {
+            if moved_fields.contains(&fi) {
+                continue;
+            }
+            if !is_copy_with_proven_rigids(self.pt, ft, self.provider, &self.proven_copy_rigids, 0)
+                && self.provider.needs_drop_type(self.pt, ft)
+            {
+                self.emit_cleanup_site_field(
+                    exit_expr,
+                    CleanupAction::DropPartialField,
+                    Some(fi),
+                    local,
+                    ft,
+                );
+            }
         }
     }
 
@@ -589,13 +667,10 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                     root_ty,
                                 );
                             }
-                            InitState::PartialMoved { .. } => {
-                                self.emit_cleanup_site(
-                                    expr,
-                                    CleanupAction::DropPartialField,
-                                    root,
-                                    root_ty,
-                                );
+                            InitState::PartialMoved { moved_fields, .. } => {
+                                let moved_copy = moved_fields.clone();
+                                self.check_partial_move_user_drop(root, root_ty, &moved_copy, expr);
+                                self.emit_partial_field_drops(expr, root, root_ty, &moved_copy);
                             }
                             InitState::Uninitialized | InitState::Moved { .. } => {}
                         }
@@ -621,6 +696,37 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
                 let root = place.root;
                 let first_field = place.fields().next().map(|f| f.index);
+                let field_was_live = state.locals.get(root.index()).is_some_and(|track| {
+                    match (first_field, &track.state) {
+                        (Some(_), InitState::Live) => true,
+                        (Some(fidx), InitState::PartialMoved { moved_fields, .. }) => {
+                            !moved_fields.contains(&fidx)
+                        }
+                        _ => false,
+                    }
+                });
+                if field_was_live && place.field_count() == 1 {
+                    let field_ty = self.body.ty(value).core;
+                    if let Some(fidx) = first_field
+                        && field_ty != TermId::ANY_TYPE
+                        && !is_copy_with_proven_rigids(
+                            self.pt,
+                            field_ty,
+                            self.provider,
+                            &self.proven_copy_rigids,
+                            0,
+                        )
+                        && self.provider.needs_drop_type(self.pt, field_ty)
+                    {
+                        self.emit_cleanup_site_field(
+                            expr,
+                            CleanupAction::DropPartialField,
+                            Some(fidx),
+                            root,
+                            field_ty,
+                        );
+                    }
+                }
                 if let Some(track) = state.locals.get_mut(root.index()) {
                     let conflict = match first_field {
                         Some(fidx) => track.is_field_borrowed(fidx),
@@ -1977,7 +2083,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 InitState::PartialMoved { moved_fields, .. } => {
                     let moved_copy = moved_fields.clone();
                     self.check_partial_move_user_drop(local, ty, &moved_copy, exit_expr);
-                    self.emit_cleanup_site(exit_expr, CleanupAction::DropPartialField, local, ty);
+                    self.emit_partial_field_drops(exit_expr, local, ty, &moved_copy);
                 }
                 InitState::Moved { .. } | InitState::Uninitialized => {}
             }
@@ -2123,12 +2229,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     } => {
                         let moved_copy = moved_fields.clone();
                         self.check_partial_move_user_drop(local, ty, &moved_copy, return_expr);
-                        self.emit_cleanup_site(
-                            return_expr,
-                            CleanupAction::DropPartialField,
-                            local,
-                            ty,
-                        );
+                        self.emit_partial_field_drops(return_expr, local, ty, &moved_copy);
                     }
                     InitState::Moved { .. } | InitState::Uninitialized => {}
                 }

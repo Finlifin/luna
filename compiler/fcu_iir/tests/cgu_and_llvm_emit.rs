@@ -547,6 +547,7 @@ fn direct_llvm_emitter_attaches_certified_summary_attrs_and_emits_instructions()
     let cleanup_words = encode_cleanup_sites(&[SummaryCleanupSite {
         body_expr_id: root.0,
         action: CleanupActionKind::InvokeDrop,
+        field_index: None,
         local: p_src,
         payload: TermId::TY_PTR_U8.0,
     }]);

@@ -688,6 +688,27 @@ fn fmt_inst(f: &mut fmt::Formatter<'_>, fcu: &Fcu, u: &IirUnit, id: IirId) -> fm
             local.0,
             TermDisplay(pool, drop_ty)
         ),
+        IirInstView::DropCallPtr {
+            ptr,
+            action,
+            drop_ty,
+            drop_glue_idx,
+        } => {
+            write!(f, "(drop-call-ptr {} ", action.sexpr_name())?;
+            fmt_inst(f, fcu, u, ptr)?;
+            write!(
+                f,
+                " {} (glue #{drop_glue_idx}))",
+                TermDisplay(pool, drop_ty)
+            )
+        }
+        IirInstView::PtrElem { pointer, index } => {
+            f.write_str("(ptr-elem ")?;
+            fmt_inst(f, fcu, u, pointer)?;
+            f.write_str(" ")?;
+            fmt_inst(f, fcu, u, index)?;
+            f.write_str(")")
+        }
         IirInstView::DropTraitObject { local, interface } => {
             write!(f, "(drop-trait-object %{} {})", local.0, interface.0)
         }

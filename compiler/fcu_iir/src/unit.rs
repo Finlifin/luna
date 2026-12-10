@@ -187,6 +187,8 @@ pub enum IirOp {
     DropTraitObject = 0x4C,
     RuntimeCheck = 0x4D,
     AbortOom = 0x4E,
+    DropCallPtr = 0x4F,
+    PtrElem = 0x50,
 }
 
 impl IirOp {
@@ -277,6 +279,8 @@ impl IirOp {
             0x4C => Some(Self::DropTraitObject),
             0x4D => Some(Self::RuntimeCheck),
             0x4E => Some(Self::AbortOom),
+            0x4F => Some(Self::DropCallPtr),
+            0x50 => Some(Self::PtrElem),
             _ => None,
         }
     }
@@ -363,6 +367,8 @@ impl IirOp {
             Self::DropTraitObject => "drop-trait-object",
             Self::RuntimeCheck => "runtime-check",
             Self::AbortOom => "abort-oom",
+            Self::DropCallPtr => "drop-call-ptr",
+            Self::PtrElem => "ptr-elem",
         }
     }
 
@@ -789,6 +795,8 @@ pub struct SummaryCleanupSite {
     /// `BodyIr` expression index (`ExprId.0`) where cleanup executes upon scope/expression exit.
     pub body_expr_id: u32,
     pub action: CleanupActionKind,
+    /// Optional struct field index for `DropPartialField` (decoded from upper 24 bits of word 1).
+    pub field_index: Option<u32>,
     pub local: LocalIdx,
     /// Concrete/generic `TermId` to drop (or trait/enum `DeclId.0` for `DropTraitObject`/`SwitchVariant`).
     pub payload: u32,
@@ -813,7 +821,11 @@ pub fn encode_cleanup_plan(sites: &[SummaryCleanupSite], drop_glue_roots: &[Term
     out.push(drop_glue_roots.len() as u32);
     for s in sites {
         out.push(s.body_expr_id);
-        out.push(s.action as u32);
+        let f = match s.field_index {
+            Some(idx) => (idx + 1) << 8,
+            None => 0,
+        };
+        out.push((s.action as u32) | f);
         out.push(s.local.0);
         out.push(s.payload);
     }
@@ -843,9 +855,12 @@ pub fn decode_cleanup_plan(words: &[u32]) -> SummaryCleanupPlan {
             break;
         }
         if let Some(action) = CleanupActionKind::from_u8((words[cursor + 1] & 0xFF) as u8) {
+            let raw_f = words[cursor + 1] >> 8;
+            let field_index = if raw_f > 0 { Some(raw_f - 1) } else { None };
             sites.push(SummaryCleanupSite {
                 body_expr_id: words[cursor],
                 action,
+                field_index,
                 local: LocalIdx(words[cursor + 2]),
                 payload: words[cursor + 3],
             });
@@ -1369,6 +1384,16 @@ pub enum IirInstView {
         drop_ty: TermId,
         drop_glue_idx: u32,
     },
+    DropCallPtr {
+        ptr: IirId,
+        action: CleanupActionKind,
+        drop_ty: TermId,
+        drop_glue_idx: u32,
+    },
+    PtrElem {
+        pointer: IirId,
+        index: IirId,
+    },
     DropTraitObject {
         local: LocalIdx,
         interface: DeclId,
@@ -1489,6 +1514,33 @@ impl IirUnit {
         {
             for op in effects {
                 if effect_decl_is_capturing(fcu, op.decl) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if `self` may execute or propagate a `Direct`/`Async` effect
+    /// whose handler might abort via an early `return` out of the enclosing scope.
+    /// Pure functions and `DirectPassing`-only units return `false`.
+    pub fn may_direct_effect_abort(&self, fcu: &Fcu) -> bool {
+        if self.effect_row != TermId::EMPTY_ROW {
+            if let semantic_pool::TermData::Computation { effects, .. } =
+                fcu.pool.view(self.effect_row)
+            {
+                if !effects.is_empty() {
+                    return true;
+                }
+            }
+        }
+        for i in 0..self.ops.len() {
+            if IirOp::from_raw(self.ops[i]) == Some(IirOp::EffectRequest) {
+                if let Some(IirInstView::EffectRequest {
+                    abi: EffectAbi::Direct | EffectAbi::Async,
+                    ..
+                }) = self.inst_view(IirId(i as u32))
+                {
                     return true;
                 }
             }
@@ -2230,6 +2282,24 @@ impl IirUnit {
                 condition: IirId(data as u32),
             },
             IirOp::AbortOom => IirInstView::AbortOom,
+            IirOp::DropCallPtr => {
+                let (action_raw, idx) = unpack_sub(data);
+                let action = CleanupActionKind::from_u8(action_raw)?;
+                let b = idx as usize;
+                IirInstView::DropCallPtr {
+                    ptr: IirId(*extra.get(b)?),
+                    action,
+                    drop_ty: TermId(*extra.get(b + 1)?),
+                    drop_glue_idx: *extra.get(b + 2)?,
+                }
+            }
+            IirOp::PtrElem => {
+                let (p, i) = unpack2(data);
+                IirInstView::PtrElem {
+                    pointer: IirId(p),
+                    index: IirId(i),
+                }
+            }
         };
         Some(view)
     }
@@ -2875,6 +2945,21 @@ fn hash_inst_view_structural(fcu: &Fcu, view: &IirInstView, h: &mut Sha256) {
             h.update_u8(*action as u8);
             crate::mono::hash_term_canonical(fcu, *drop_ty, h);
             h.update_u32(*drop_glue_idx);
+        }
+        IirInstView::DropCallPtr {
+            ptr,
+            action,
+            drop_ty,
+            drop_glue_idx,
+        } => {
+            h.update_u32(ptr.0);
+            h.update_u8(*action as u8);
+            crate::mono::hash_term_canonical(fcu, *drop_ty, h);
+            h.update_u32(*drop_glue_idx);
+        }
+        IirInstView::PtrElem { pointer, index } => {
+            h.update_u32(pointer.0);
+            h.update_u32(index.0);
         }
         IirInstView::DropTraitObject { local, interface } => {
             h.update_u32(local.0);

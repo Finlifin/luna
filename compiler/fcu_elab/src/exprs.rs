@@ -1885,6 +1885,65 @@ fn elaborate_expr_guarded(
                 });
             let arr_ty = if exp_is_list_or_array {
                 expected.unwrap()
+            } else if !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+                && elem_ty.is_some_and(|t| t.core != TermId::TYPE)
+            {
+                let et = elem_ty.map_or(TermId::ANY_TYPE, |t| t.core);
+                let arr_sym = elab.intern_sym("Array");
+                let arr_decl = crate::sigs::lookup_module_or_prelude_export(
+                    elab.pt,
+                    elab.module,
+                    elab.pkg,
+                    arr_sym,
+                )
+                .or_else(|| {
+                    (0..elab.pt.fcu.decls.decl_count())
+                        .map(DeclId)
+                        .find(|&cand| {
+                            elab.pt.fcu.decls.meta(cand).is_some_and(|m| {
+                                m.name == arr_sym
+                                    && matches!(
+                                        m.kind,
+                                        DeclKind::NormalFormHead
+                                            | DeclKind::Struct
+                                            | DeclKind::Const
+                                    )
+                                    && elab
+                                        .pt
+                                        .fcu
+                                        .protocols
+                                        .builtin_implementation_packages
+                                        .contains(&m.pkg)
+                            })
+                        })
+                });
+                if let Some(ad) = arr_decl {
+                    let len_term = if let Ok(i32v) = i32::try_from(items.len()) {
+                        elab.pool()
+                            .intern_term(elab.tid(), &TermKey::ValIntI32(i32v))
+                    } else {
+                        let bi = semantic_pool::BigIntData::from_u128(items.len() as u128);
+                        elab.pool().intern_term(
+                            elab.tid(),
+                            &TermKey::ValIntBig {
+                                negative: bi.negative,
+                                limbs: &bi.limbs,
+                            },
+                        )
+                    };
+                    TypeRef::from_closed(elab.pool().intern_term(
+                        elab.tid(),
+                        &TermKey::NormalForm {
+                            head: ad,
+                            sort: Sort::Type,
+                            args: &[et, len_term],
+                        },
+                    ))
+                } else {
+                    TypeRef::from_closed(
+                        elab.pool().intern_term(elab.tid(), &TermKey::Tuple(&[et])),
+                    )
+                }
             } else {
                 let et = elem_ty.map_or(TermId::ANY_TYPE, |t| t.core);
                 let list_sym = elab.intern_sym("List");

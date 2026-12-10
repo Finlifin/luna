@@ -600,16 +600,27 @@ impl CleanupAction {
 pub struct CleanupSite {
     pub expr_id: u32,
     pub action: CleanupAction,
+    /// Optional struct field index for `CleanupAction::DropPartialField` (encoded in upper 24 bits of word 1).
+    pub field_index: Option<u32>,
     pub local: LocalIdx,
     pub drop_ty: TermId,
 }
 
 impl CleanupSite {
     #[inline]
+    pub const fn action_word(self) -> u32 {
+        let f = match self.field_index {
+            Some(idx) => (idx + 1) << 8,
+            None => 0,
+        };
+        (self.action as u32) | f
+    }
+
+    #[inline]
     pub const fn encode(self) -> [u32; 4] {
         [
             self.expr_id,
-            self.action as u32,
+            self.action_word(),
             self.local.0,
             self.drop_ty.0,
         ]
@@ -620,9 +631,12 @@ impl CleanupSite {
         let Some(action) = CleanupAction::from_u8((words[1] & 0xFF) as u8) else {
             return None;
         };
+        let raw_f = words[1] >> 8;
+        let field_index = if raw_f > 0 { Some(raw_f - 1) } else { None };
         Some(Self {
             expr_id: words[0],
             action,
+            field_index,
             local: LocalIdx(words[2]),
             drop_ty: TermId(words[3]),
         })

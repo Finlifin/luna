@@ -1290,6 +1290,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let fn_is_void = self.is_void_term(unit.return_ty.core);
         let may_abort_unwind = self.sink.supports_direct_effect_dispatch()
             && (unit.effect_row_may_capture(self.fcu) || unit.behavior.has_non_direct_effect());
+        let may_direct_abort_unwind =
+            self.sink.supports_direct_effect_dispatch() && unit.may_direct_effect_abort(self.fcu);
 
         let mut fn_ctx = FnEmitCtx {
             func,
@@ -1302,6 +1304,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             fn_is_void,
             in_capturing_body: false,
             may_abort_unwind,
+            may_direct_abort_unwind,
+            early_return_target: None,
             active_cleanup_scopes: Vec::new(),
             capturing_resume: None,
             direct_resume: None,
@@ -1396,6 +1400,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     fn_is_void: cl_is_void,
                     in_capturing_body: false,
                     may_abort_unwind,
+                    may_direct_abort_unwind,
+                    early_return_target: None,
                     active_cleanup_scopes: Vec::new(),
                     capturing_resume: None,
                     direct_resume: None,
@@ -1468,6 +1474,32 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     .map(|(i, &t)| (self.sink.fn_param(hdl_fn, (i + 1) as u32), t))
                     .collect();
 
+                let early_return_target = hdl.early_return_env_slots.map(
+                    |(flag_idx, val_idx_opt, enclosing_ret_term)| {
+                        let flag_gep = self.sink.build_struct_gep(
+                            hdl.env_frame_ty,
+                            env_ptr,
+                            flag_idx,
+                            "eff_er_flag_gep",
+                        );
+                        let flag_slot = self.sink.build_load(ptr_ty, flag_gep, "eff_er_flag_slot");
+                        let val_slot = val_idx_opt.map(|vi| {
+                            let vgep = self.sink.build_struct_gep(
+                                hdl.env_frame_ty,
+                                env_ptr,
+                                vi,
+                                "eff_er_val_gep",
+                            );
+                            self.sink.build_load(ptr_ty, vgep, "eff_er_val_slot")
+                        });
+                        DirectEarlyReturnTarget {
+                            flag_slot,
+                            val_slot,
+                            enclosing_ret_term,
+                        }
+                    },
+                );
+
                 let is_void_ret = self.is_void_term(hdl.ret_term);
                 let mut hdl_ctx = FnEmitCtx {
                     func: hdl_fn,
@@ -1480,6 +1512,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     fn_is_void: is_void_ret,
                     in_capturing_body: false,
                     may_abort_unwind,
+                    may_direct_abort_unwind,
+                    early_return_target,
                     active_cleanup_scopes: Vec::new(),
                     capturing_resume: None,
                     direct_resume: Some(DirectResumeCtx {
@@ -1637,6 +1671,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     fn_is_void: false,
                     in_capturing_body: true,
                     may_abort_unwind: true,
+                    may_direct_abort_unwind,
+                    early_return_target: None,
                     active_cleanup_scopes: Vec::new(),
                     capturing_resume: None,
                     direct_resume: None,
@@ -1795,6 +1831,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     fn_is_void: false,
                     in_capturing_body: false,
                     may_abort_unwind,
+                    may_direct_abort_unwind,
+                    early_return_target: None,
                     active_cleanup_scopes: Vec::new(),
                     capturing_resume: None,
                     direct_resume: None,
@@ -2835,6 +2873,57 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(self.sink.const_undef(inst_ty))
             }
             IirInstView::Return(val) => {
+                if let Some(target) = ctx.early_return_target {
+                    let ret_val_opt = if val.is_some() {
+                        Some(self.emit_inst(ctx, val)?)
+                    } else {
+                        None
+                    };
+                    if !ctx.terminated {
+                        if let Some(val_slot) = target.val_slot {
+                            if let Some(v) = ret_val_opt {
+                                let val_term = ctx.unit.tys[val.index()].core;
+                                let coerced =
+                                    self.emit_error_coerce(v, val_term, target.enclosing_ret_term);
+                                self.sink.build_store(coerced, val_slot);
+                            } else {
+                                let ret_ty = self.lower_type(target.enclosing_ret_term);
+                                let zero = self.sink.const_null(ret_ty);
+                                self.sink.build_store(zero, val_slot);
+                            }
+                        }
+                        let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+                        let one_i8 = self.sink.const_int(i8_ty, 1, false);
+                        self.sink.build_store(one_i8, target.flag_slot);
+                        let direct_abort_glob = self
+                            .sink
+                            .define_tls_zeroed_global("__flurry_direct_abort_flag", i8_ty);
+                        self.sink.build_store(one_i8, direct_abort_glob);
+                        // Run any handler-arm-local cleanup scopes before unwinding to caller.
+                        let saved_scopes = std::mem::take(&mut ctx.active_cleanup_scopes);
+                        let prev_ab = ctx.may_abort_unwind;
+                        let prev_dab = ctx.may_direct_abort_unwind;
+                        ctx.may_abort_unwind = false;
+                        ctx.may_direct_abort_unwind = false;
+                        for scope_drops in saved_scopes.iter().rev() {
+                            for &drop_inst in scope_drops {
+                                let _ = self.emit_inst(ctx, drop_inst)?;
+                            }
+                        }
+                        ctx.active_cleanup_scopes = saved_scopes;
+                        ctx.may_abort_unwind = prev_ab;
+                        ctx.may_direct_abort_unwind = prev_dab;
+
+                        if ctx.fn_is_void {
+                            self.sink.build_ret_void();
+                        } else {
+                            let zero = self.sink.const_null(ctx.fn_ret_ty);
+                            self.sink.build_ret(zero);
+                        }
+                    }
+                    ctx.terminated = true;
+                    return Ok(self.sink.const_undef(inst_ty));
+                }
                 if !self.is_void_term(ctx.unit.return_ty.core) {
                     if val.is_some() {
                         let v = self.emit_inst(ctx, val)?;
@@ -2979,7 +3068,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if inst_ty_term == TermId::NEVER {
                     self.sink.build_unreachable();
                     ctx.terminated = true;
-                } else if ctx.may_abort_unwind {
+                } else if ctx.may_abort_unwind || ctx.may_direct_abort_unwind {
                     self.emit_check_abort_after_call(ctx)?;
                 }
                 Ok(call_res)
@@ -3067,7 +3156,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if inst_ty_term == TermId::NEVER {
                     self.sink.build_unreachable();
                     ctx.terminated = true;
-                } else if ctx.may_abort_unwind {
+                } else if ctx.may_abort_unwind || ctx.may_direct_abort_unwind {
                     self.emit_check_abort_after_call(ctx)?;
                 }
                 Ok(call_res)
@@ -3215,7 +3304,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let res = self
                     .sink
                     .build_indirect_call(fn_ptr, &call_args, inst_ty, "dyn_call");
-                if ctx.may_abort_unwind && !ctx.terminated {
+                if (ctx.may_abort_unwind || ctx.may_direct_abort_unwind) && !ctx.terminated {
                     self.emit_check_abort_after_call(ctx)?;
                 }
                 Ok(res)
@@ -4018,7 +4107,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             call_ret_ty,
                             "eff_call",
                         );
-                        if ctx.may_abort_unwind && !ctx.terminated {
+                        if (ctx.may_abort_unwind || ctx.may_direct_abort_unwind) && !ctx.terminated
+                        {
                             self.emit_check_abort_after_call(ctx)?;
                         }
                         Ok(res)
@@ -4044,14 +4134,53 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     || handlers
                         .iter()
                         .any(|h| !matches!(h.abi, EffectAbi::DirectPassing));
+                let direct_has_early_return = !has_capturing
+                    && handlers.iter().any(|h| {
+                        matches!(h.abi, EffectAbi::Direct | EffectAbi::Async)
+                            && h.arms
+                                .iter()
+                                .any(|arm| inst_contains_nonlocal_return(ctx.unit, arm.body))
+                    });
 
                 let outer_slot_count = ctx.local_slots.len();
-                let (env_frame_ty, env_frame) = if has_lifted {
-                    let frame_fields = if outer_slot_count == 0 {
-                        vec![ptr_ty]
+                let enclosing_ret_term = ctx
+                    .early_return_target
+                    .map_or(ctx.unit.return_ty.core, |t| t.enclosing_ret_term);
+                let enclosing_is_void = self.is_void_term(enclosing_ret_term);
+                let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+                let (early_ret_flag_slot, early_ret_val_slot, early_return_env_slots) =
+                    if direct_has_early_return {
+                        let fslot = self.sink.build_alloca(i8_ty, "eff_er_flag");
+                        let zero_i8 = self.sink.const_int(i8_ty, 0, false);
+                        self.sink.build_store(zero_i8, fslot);
+                        let flag_idx = outer_slot_count as u32;
+                        let (vslot, val_idx) = if enclosing_is_void {
+                            (None, None)
+                        } else {
+                            let vty = self.lower_type(enclosing_ret_term);
+                            let vs = self.sink.build_alloca(vty, "eff_er_val");
+                            (Some(vs), Some(flag_idx + 1))
+                        };
+                        (
+                            Some(fslot),
+                            vslot,
+                            Some((flag_idx, val_idx, enclosing_ret_term)),
+                        )
                     } else {
-                        vec![ptr_ty; outer_slot_count]
+                        (None, None, None)
                     };
+
+                let (env_frame_ty, env_frame) = if has_lifted {
+                    let mut frame_fields = vec![ptr_ty; outer_slot_count];
+                    if early_ret_flag_slot.is_some() {
+                        frame_fields.push(ptr_ty);
+                    }
+                    if early_ret_val_slot.is_some() {
+                        frame_fields.push(ptr_ty);
+                    }
+                    if frame_fields.is_empty() {
+                        frame_fields.push(ptr_ty);
+                    }
                     let eft = self.sink.define_type(LlvmTypeDesc::Struct {
                         fields: frame_fields,
                         packed: false,
@@ -4062,6 +4191,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             .sink
                             .build_struct_gep(eft, ef, si as u32, "eff_env_set");
                         self.sink.build_store(slot, gep);
+                    }
+                    if let (Some(fslot), Some((fidx, vidx_opt, _))) =
+                        (early_ret_flag_slot, early_return_env_slots)
+                    {
+                        let fgep = self.sink.build_struct_gep(eft, ef, fidx, "eff_env_er_flag");
+                        self.sink.build_store(fslot, fgep);
+                        if let (Some(vslot), Some(vidx)) = (early_ret_val_slot, vidx_opt) {
+                            let vgep = self.sink.build_struct_gep(eft, ef, vidx, "eff_env_er_val");
+                            self.sink.build_store(vslot, vgep);
+                        }
                     }
                     (eft, ef)
                 } else {
@@ -4206,6 +4345,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 ret_term,
                                 env_frame_ty,
                                 outer_slot_count,
+                                early_return_env_slots,
                                 arms: hd.arms.clone(),
                             });
                         }
@@ -4222,6 +4362,74 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 self.sink.build_store(pf, fg);
                             }
                             self.sink.build_store(prev_env, env_glob);
+                        }
+                        if let Some(fslot) = early_ret_flag_slot {
+                            let flag = self.sink.build_load(i8_ty, fslot, "eff_er_flag_chk");
+                            let zero_i8 = self.sink.const_int(i8_ty, 0, false);
+                            let is_er =
+                                self.sink
+                                    .build_icmp(LlvmCmpPred::Ne, flag, zero_i8, "eff_is_er");
+                            let er_lbl = self.fresh_label("eff_early_ret");
+                            let cont_lbl = self.fresh_label("eff_cont");
+                            let er_bb = self.sink.append_block(ctx.func, &er_lbl);
+                            let cont_bb = self.sink.append_block(ctx.func, &cont_lbl);
+                            self.sink.build_cond_br(is_er, er_bb, cont_bb);
+
+                            self.sink.position_at_end(er_bb);
+                            ctx.current_bb = er_bb;
+                            let direct_abort_glob = self
+                                .sink
+                                .define_tls_zeroed_global("__flurry_direct_abort_flag", i8_ty);
+                            self.sink.build_store(zero_i8, direct_abort_glob);
+                            let saved_scopes = std::mem::take(&mut ctx.active_cleanup_scopes);
+                            let prev_ab = ctx.may_abort_unwind;
+                            let prev_dab = ctx.may_direct_abort_unwind;
+                            ctx.may_abort_unwind = false;
+                            ctx.may_direct_abort_unwind = false;
+                            for scope_drops in saved_scopes.iter().rev() {
+                                for &drop_inst in scope_drops {
+                                    let _ = self.emit_inst(ctx, drop_inst)?;
+                                }
+                            }
+                            ctx.active_cleanup_scopes = saved_scopes;
+                            ctx.may_abort_unwind = prev_ab;
+                            ctx.may_direct_abort_unwind = prev_dab;
+
+                            if let Some(outer_er) = ctx.early_return_target {
+                                if let (Some(dst_v), Some(src_v)) =
+                                    (outer_er.val_slot, early_ret_val_slot)
+                                {
+                                    let vty = self.lower_type(enclosing_ret_term);
+                                    let loaded = self.sink.build_load(vty, src_v, "eff_er_fwd");
+                                    self.sink.build_store(loaded, dst_v);
+                                }
+                                let one_i8 = self.sink.const_int(i8_ty, 1, false);
+                                self.sink.build_store(one_i8, outer_er.flag_slot);
+                                self.sink.build_store(one_i8, direct_abort_glob);
+                                if ctx.fn_is_void {
+                                    self.sink.build_ret_void();
+                                } else {
+                                    let z = self.sink.const_null(ctx.fn_ret_ty);
+                                    self.sink.build_ret(z);
+                                }
+                            } else if enclosing_is_void {
+                                self.sink.build_ret_void();
+                            } else if let Some(vslot) = early_ret_val_slot {
+                                let vty = self.lower_type(enclosing_ret_term);
+                                let rv = self.sink.build_load(vty, vslot, "eff_er_load");
+                                self.sink.build_ret(rv);
+                            } else {
+                                let z = self.sink.const_null(ctx.fn_ret_ty);
+                                self.sink.build_ret(z);
+                            }
+
+                            self.sink.position_at_end(cont_bb);
+                            ctx.current_bb = cont_bb;
+                            ctx.terminated = false;
+                        }
+                        if (ctx.may_abort_unwind || ctx.may_direct_abort_unwind) && !ctx.terminated
+                        {
+                            self.emit_check_abort_after_call(ctx)?;
                         }
                     }
                     return Ok(res);
@@ -4517,6 +4725,72 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                 }
                 Ok(self.sink.build_call(fid, &call_args, void_ty, "drop_call"))
+            }
+            IirInstView::DropCallPtr {
+                ptr, drop_glue_idx, ..
+            } => {
+                let slot = self.emit_inst(ctx, ptr)?;
+                let root_opt = ctx.unit.drop_glues.get(drop_glue_idx as usize).copied();
+                let sym = root_opt
+                    .map(|root| crate::mono::mangle_drop_glue_symbol(self.fcu, &root))
+                    .unwrap_or_else(|| format!("_FL_drop_glue_{drop_glue_idx}"));
+                let phys_env_count = root_opt
+                    .map(|root| {
+                        crate::mono::resolve_runtime_env_shape(root.env_shape)
+                            .slots
+                            .iter()
+                            .filter(|s| {
+                                matches!(
+                                    s.kind,
+                                    crate::mono::EnvSlotDeliveryKind::RuntimePointer
+                                        | crate::mono::EnvSlotDeliveryKind::RuntimeValue
+                                )
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
+                let fid = if let Some(&f) = self.fn_cache.get(&sym) {
+                    f
+                } else {
+                    let param_tys = vec![ptr_ty; 1 + phys_env_count];
+                    let f = self.sink.declare_external_fn(
+                        &sym,
+                        CallConv::FlurryFast,
+                        &param_tys,
+                        void_ty,
+                    );
+                    self.fn_cache.insert(sym, f);
+                    f
+                };
+                let mut call_args: Vec<LlvmValId> = Vec::with_capacity(1 + phys_env_count);
+                call_args.push(slot);
+                for ei in 0..phys_env_count {
+                    let env_val = ctx
+                        .unit
+                        .env_params
+                        .get(ei)
+                        .and_then(|ep| {
+                            let ep_slot = *ctx.local_slots.get(ep.local.index())?;
+                            Some(self.sink.build_load(ptr_ty, ep_slot, "drop_env_fwd"))
+                        })
+                        .unwrap_or_else(|| self.sink.const_null(ptr_ty));
+                    call_args.push(env_val);
+                }
+                Ok(self
+                    .sink
+                    .build_call(fid, &call_args, void_ty, "drop_call_ptr"))
+            }
+            IirInstView::PtrElem { pointer, index } => {
+                let ptr = self.emit_inst(ctx, pointer)?;
+                let idx = self.emit_inst(ctx, index)?;
+                let elem_term = match self.fcu.pool.view(inst_ty_term) {
+                    TermData::Pointer(inner) => inner,
+                    _ => inst_ty_term,
+                };
+                let elem_ty = self.lower_type(elem_term);
+                Ok(self.sink.build_gep(elem_ty, ptr, &[idx], "ptr_elem"))
             }
             IirInstView::DropTraitObject { local, interface } => {
                 let sym = format!("_FL_dyn_drop_{}", interface.0);
@@ -5352,7 +5626,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     fn emit_abort_unwind(&mut self, ctx: &mut FnEmitCtx<'_>) -> Result<(), EmitError> {
         let saved_scopes = std::mem::take(&mut ctx.active_cleanup_scopes);
         let prev_may_abort = ctx.may_abort_unwind;
+        let prev_may_direct_abort = ctx.may_direct_abort_unwind;
         ctx.may_abort_unwind = false;
+        ctx.may_direct_abort_unwind = false;
         for scope_drops in saved_scopes.iter().rev() {
             for &drop_inst in scope_drops {
                 let _ = self.emit_inst(ctx, drop_inst)?;
@@ -5360,6 +5636,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
         ctx.active_cleanup_scopes = saved_scopes;
         ctx.may_abort_unwind = prev_may_abort;
+        ctx.may_direct_abort_unwind = prev_may_direct_abort;
 
         if ctx.in_capturing_body {
             let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
@@ -5379,8 +5656,41 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
     fn emit_check_abort_after_call(&mut self, ctx: &mut FnEmitCtx<'_>) -> Result<(), EmitError> {
         let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
-        let is_ab_fn = self.declare_runtime_fn("flurry_cont_is_aborting", &[], i1_ty);
-        let ab = self.sink.build_call(is_ab_fn, &[], i1_ty, "post_call_ab");
+        let ab = match (ctx.may_abort_unwind, ctx.may_direct_abort_unwind) {
+            (true, false) => {
+                let is_ab_fn = self.declare_runtime_fn("flurry_cont_is_aborting", &[], i1_ty);
+                self.sink.build_call(is_ab_fn, &[], i1_ty, "post_call_ab")
+            }
+            (false, true) => {
+                let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+                let direct_abort_glob = self
+                    .sink
+                    .define_tls_zeroed_global("__flurry_direct_abort_flag", i8_ty);
+                let flag = self
+                    .sink
+                    .build_load(i8_ty, direct_abort_glob, "post_call_dab");
+                let zero_i8 = self.sink.const_int(i8_ty, 0, false);
+                self.sink
+                    .build_icmp(LlvmCmpPred::Ne, flag, zero_i8, "post_call_is_dab")
+            }
+            (true, true) => {
+                let is_ab_fn = self.declare_runtime_fn("flurry_cont_is_aborting", &[], i1_ty);
+                let cap_ab = self.sink.build_call(is_ab_fn, &[], i1_ty, "post_call_ab");
+                let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+                let direct_abort_glob = self
+                    .sink
+                    .define_tls_zeroed_global("__flurry_direct_abort_flag", i8_ty);
+                let flag = self
+                    .sink
+                    .build_load(i8_ty, direct_abort_glob, "post_call_dab");
+                let zero_i8 = self.sink.const_int(i8_ty, 0, false);
+                let dir_ab =
+                    self.sink
+                        .build_icmp(LlvmCmpPred::Ne, flag, zero_i8, "post_call_is_dab");
+                self.sink.build_or(cap_ab, dir_ab, "post_call_any_ab")
+            }
+            (false, false) => return Ok(()),
+        };
         let abort_lbl = self.fresh_label("call_abort_unwind");
         let cont_lbl = self.fresh_label("call_cont");
         let abort_bb = self.sink.append_block(ctx.func, &abort_lbl);
@@ -5520,6 +5830,7 @@ fn collect_bound_locals_in_inst(unit: &IirUnit, root: IirId, out: &mut FxHashSet
             | IirInstView::AnonField { value: body, .. }
             | IirInstView::PtrField { pointer: body, .. }
             | IirInstView::PtrAnonField { pointer: body, .. }
+            | IirInstView::DropCallPtr { ptr: body, .. }
             | IirInstView::AddressOf(body)
             | IirInstView::ReadPtr(body)
             | IirInstView::OptionalPresent(body)
@@ -5542,6 +5853,10 @@ fn collect_bound_locals_in_inst(unit: &IirUnit, root: IirId, out: &mut FxHashSet
                 stack.push(value)
             }
             IirInstView::WritePtr { pointer, value }
+            | IirInstView::PtrElem {
+                pointer,
+                index: value,
+            }
             | IirInstView::BitWritePtr { pointer, value, .. }
             | IirInstView::IntBinary {
                 left: pointer,
@@ -5632,6 +5947,177 @@ fn collect_bound_locals_in_inst(unit: &IirUnit, root: IirId, out: &mut FxHashSet
     }
 }
 
+/// Returns `true` if `root` contains a `Return` instruction that targets the enclosing
+/// function (skipping nested `Closure` bodies, whose `return` targets the closure itself).
+fn inst_contains_nonlocal_return(unit: &IirUnit, root: IirId) -> bool {
+    let mut stack = vec![root];
+    let mut visited = FxHashSet::default();
+    while let Some(id) = stack.pop() {
+        if id.is_none() || !visited.insert(id) {
+            continue;
+        }
+        let Some(view) = unit.inst_view(id) else {
+            continue;
+        };
+        match view {
+            IirInstView::Return(_) => return true,
+            IirInstView::Closure { captures, .. } => {
+                for c in captures {
+                    stack.push(c.initializer);
+                }
+            }
+            IirInstView::Let { value, .. } => stack.push(value),
+            IirInstView::LetPattern {
+                value,
+                guard,
+                otherwise,
+                ..
+            } => {
+                stack.push(value);
+                stack.push(guard);
+                stack.push(otherwise);
+            }
+            IirInstView::Block { stmts, result } => {
+                stack.extend(stmts);
+                stack.push(result);
+            }
+            IirInstView::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                stack.push(cond);
+                stack.push(then_br);
+                stack.push(else_br);
+            }
+            IirInstView::Match { value, arms, .. } | IirInstView::ErrorElim { value, arms, .. } => {
+                stack.push(value);
+                for arm in arms {
+                    stack.push(arm.guard);
+                    stack.push(arm.body);
+                }
+            }
+            IirInstView::Loop { body, .. }
+            | IirInstView::Discard(body)
+            | IirInstView::UnsafeScope(body)
+            | IirInstView::IntNeg(body)
+            | IirInstView::FloatNeg(body)
+            | IirInstView::Not(body)
+            | IirInstView::UnaryConv { operand: body, .. }
+            | IirInstView::Field { value: body, .. }
+            | IirInstView::AnonField { value: body, .. }
+            | IirInstView::PtrField { pointer: body, .. }
+            | IirInstView::PtrAnonField { pointer: body, .. }
+            | IirInstView::DropCallPtr { ptr: body, .. }
+            | IirInstView::AddressOf(body)
+            | IirInstView::ReadPtr(body)
+            | IirInstView::OptionalPresent(body)
+            | IirInstView::ErrorWrap { value: body, .. }
+            | IirInstView::EffectComputation { body, .. }
+            | IirInstView::EffectRun {
+                computation: body, ..
+            }
+            | IirInstView::EffectResume(body)
+            | IirInstView::ConstAddr { value: body, .. }
+            | IirInstView::BitSlice { value: body, .. }
+            | IirInstView::BitAssign { value: body, .. }
+            | IirInstView::BitUpdate { value: body, .. }
+            | IirInstView::RuntimeCheck {
+                condition: body, ..
+            } => stack.push(body),
+            IirInstView::AssignLocal { value, .. } | IirInstView::AssignPlace { value, .. } => {
+                stack.push(value)
+            }
+            IirInstView::WritePtr { pointer, value }
+            | IirInstView::PtrElem {
+                pointer,
+                index: value,
+            }
+            | IirInstView::BitWritePtr { pointer, value, .. }
+            | IirInstView::IntBinary {
+                left: pointer,
+                right: value,
+                ..
+            }
+            | IirInstView::FloatBinary {
+                left: pointer,
+                right: value,
+                ..
+            }
+            | IirInstView::ScalarCmp {
+                left: pointer,
+                right: value,
+                ..
+            }
+            | IirInstView::BitEq(pointer, value)
+            | IirInstView::And(pointer, value)
+            | IirInstView::Or(pointer, value)
+            | IirInstView::BitIndex(pointer, value)
+            | IirInstView::BitConcat(pointer, value) => {
+                stack.push(pointer);
+                stack.push(value);
+            }
+            IirInstView::BitWindow { value, start, end } => {
+                stack.push(value);
+                stack.push(start);
+                stack.push(end);
+            }
+            IirInstView::CallDirect { args, env_args, .. } => {
+                stack.extend(args);
+                stack.extend(env_args);
+            }
+            IirInstView::CallIndirect {
+                callee,
+                args,
+                env_args,
+                ..
+            } => {
+                stack.push(callee);
+                stack.extend(args);
+                stack.extend(env_args);
+            }
+            IirInstView::DynCast {
+                value, env_args, ..
+            } => {
+                stack.push(value);
+                stack.extend(env_args);
+            }
+            IirInstView::DynCall { receiver, args, .. } => {
+                stack.push(receiver);
+                stack.extend(args);
+            }
+            IirInstView::Intrinsic { inputs, .. }
+            | IirInstView::Tuple(inputs)
+            | IirInstView::Array(inputs)
+            | IirInstView::AnonRecord(inputs)
+            | IirInstView::Record { fields: inputs, .. }
+            | IirInstView::Variant { fields: inputs, .. }
+            | IirInstView::EffectRequest { args: inputs, .. } => {
+                stack.extend(inputs);
+            }
+            IirInstView::EffectHandle {
+                computation,
+                handlers,
+                ..
+            } => {
+                stack.push(computation);
+                for hd in handlers {
+                    for arm in hd.arms {
+                        stack.push(arm.guard);
+                        stack.push(arm.body);
+                    }
+                }
+            }
+            IirInstView::CleanupScope { body, drops } => {
+                stack.push(body);
+                stack.extend(drops);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 struct PendingClosure {
     symbol: String,
     param_tys: Vec<LlvmTypeId>,
@@ -5651,6 +6137,7 @@ struct PendingEffectHandler {
     ret_term: TermId,
     env_frame_ty: LlvmTypeId,
     outer_slot_count: usize,
+    early_return_env_slots: Option<(u32, Option<u32>, TermId)>,
     arms: Vec<crate::unit::IirMatchArm>,
 }
 
@@ -5692,6 +6179,13 @@ struct DirectResumeCtx {
     is_void: bool,
 }
 
+#[derive(Clone, Copy)]
+struct DirectEarlyReturnTarget {
+    flag_slot: LlvmValId,
+    val_slot: Option<LlvmValId>,
+    enclosing_ret_term: TermId,
+}
+
 struct FnEmitCtx<'a> {
     func: LlvmFnId,
     unit: &'a IirUnit,
@@ -5703,6 +6197,8 @@ struct FnEmitCtx<'a> {
     fn_is_void: bool,
     in_capturing_body: bool,
     may_abort_unwind: bool,
+    may_direct_abort_unwind: bool,
+    early_return_target: Option<DirectEarlyReturnTarget>,
     active_cleanup_scopes: Vec<Vec<IirId>>,
     capturing_resume: Option<CapturingResumeCtx>,
     direct_resume: Option<DirectResumeCtx>,

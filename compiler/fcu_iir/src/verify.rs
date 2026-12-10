@@ -1428,6 +1428,27 @@ impl<'a> VerifyCtx<'a> {
                     });
                 }
             }
+            IirInstView::DropCallPtr {
+                ptr,
+                drop_ty,
+                drop_glue_idx,
+                ..
+            } => {
+                self.check_inst_ref(id, *ptr);
+                self.check_term(&format!("inst[{}].drop_ty", id.0), *drop_ty, 0);
+                if (*drop_glue_idx as usize) >= u.drop_glues.len() {
+                    self.errors.push(IirVerifyError::InvalidTableIndex {
+                        inst: id,
+                        table: "drop_glues",
+                        index: *drop_glue_idx,
+                        len: u.drop_glues.len(),
+                    });
+                }
+            }
+            IirInstView::PtrElem { pointer, index } => {
+                self.check_inst_ref(id, *pointer);
+                self.check_inst_ref(id, *index);
+            }
             IirInstView::DropTraitObject { local, .. } => self.check_local(id, *local),
             IirInstView::Unit
             | IirInstView::LitBool(_)

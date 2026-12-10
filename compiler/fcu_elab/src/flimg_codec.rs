@@ -2550,7 +2550,7 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
                 meta_blob.put_u32(cplan.sites.len() as u32);
                 for site in &cplan.sites {
                     meta_blob.put_u32(site.expr_id);
-                    meta_blob.put_u32(site.action as u32);
+                    meta_blob.put_u32(site.action_word());
                     meta_blob.put_u32(site.local.0);
                     meta_blob.put_u32(encoder.encode_term(site.drop_ty, 0));
                 }
@@ -3284,6 +3284,8 @@ pub fn mount_upstream_flimg(
                         .iter()
                         .filter_map(|&(eid, act, loc, dty_idx)| {
                             let action = fcu_verify::CleanupAction::from_u8((act & 0xFF) as u8)?;
+                            let raw_f = act >> 8;
+                            let field_index = if raw_f > 0 { Some(raw_f - 1) } else { None };
                             let drop_ty = term_table
                                 .get(dty_idx as usize)
                                 .copied()
@@ -3291,6 +3293,7 @@ pub fn mount_upstream_flimg(
                             Some(fcu_verify::CleanupSite {
                                 expr_id: eid,
                                 action,
+                                field_index,
                                 local: body_ir::LocalIdx(loc),
                                 drop_ty,
                             })
