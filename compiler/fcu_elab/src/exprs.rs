@@ -8027,25 +8027,71 @@ fn elaborate_call_expr(
                             .enumerate()
                             .find(|(_, v)| v.name == method_sym)
                         {
-                            let mut payload_exprs = SmallVec::<[ExprId; 4]>::new();
-                            for (ai, a) in args.iter().enumerate() {
-                                let ae = match a {
-                                    OwnedArg::Positional(e)
-                                    | OwnedArg::Named(_, e)
-                                    | OwnedArg::Implicit(e)
-                                    | OwnedArg::Expand(e)
-                                    | OwnedArg::PostLambda(e) => *e,
-                                };
-                                let f_exp = variant.fields.get(ai).map(|f| {
-                                    let inst_ty = if enum_args_vec.is_empty() {
-                                        f.ty
-                                    } else {
-                                        subst_term(elab.pool(), elab.tid(), f.ty, 0, &enum_args_vec)
+                            let has_named = args.iter().any(|a| matches!(a, OwnedArg::Named(..)));
+                            let mut payload_exprs = SmallVec::<[ExprId; 4]>::with_capacity(
+                                variant.fields.len().max(args.len()),
+                            );
+                            if has_named && !variant.fields.is_empty() {
+                                for f in &variant.fields {
+                                    let fname = elab.pool().sym_str(f.name).to_string();
+                                    let f_exp = {
+                                        let inst_ty = if enum_args_vec.is_empty() {
+                                            f.ty
+                                        } else {
+                                            subst_term(
+                                                elab.pool(),
+                                                elab.tid(),
+                                                f.ty,
+                                                0,
+                                                &enum_args_vec,
+                                            )
+                                        };
+                                        TypeRef::from_closed(inst_ty)
                                     };
-                                    TypeRef::from_closed(inst_ty)
-                                });
-                                let (ir_a, _) = elaborate_expr(exec, elab, file, ae, f_exp)?;
-                                payload_exprs.push(ir_a);
+                                    if let Some(ae) = args.iter().find_map(|a| match a {
+                                        OwnedArg::Named(n, e) if *n == fname => Some(*e),
+                                        _ => None,
+                                    }) {
+                                        let (ir_a, fty) =
+                                            elaborate_expr(exec, elab, file, ae, Some(f_exp))?;
+                                        let (ir_a, _) = coerce_to_expected_wrapper(
+                                            elab,
+                                            ir_a,
+                                            fty,
+                                            Some(f_exp),
+                                            range,
+                                        );
+                                        payload_exprs.push(ir_a);
+                                    }
+                                }
+                            } else {
+                                for (ai, a) in args.iter().enumerate() {
+                                    let ae = match a {
+                                        OwnedArg::Positional(e)
+                                        | OwnedArg::Named(_, e)
+                                        | OwnedArg::Implicit(e)
+                                        | OwnedArg::Expand(e)
+                                        | OwnedArg::PostLambda(e) => *e,
+                                    };
+                                    let f_exp = variant.fields.get(ai).map(|f| {
+                                        let inst_ty = if enum_args_vec.is_empty() {
+                                            f.ty
+                                        } else {
+                                            subst_term(
+                                                elab.pool(),
+                                                elab.tid(),
+                                                f.ty,
+                                                0,
+                                                &enum_args_vec,
+                                            )
+                                        };
+                                        TypeRef::from_closed(inst_ty)
+                                    });
+                                    let (ir_a, fty) = elaborate_expr(exec, elab, file, ae, f_exp)?;
+                                    let (ir_a, _) =
+                                        coerce_to_expected_wrapper(elab, ir_a, fty, f_exp, range);
+                                    payload_exprs.push(ir_a);
+                                }
                             }
                             let res_ty = TypeRef::from_closed(target_ty);
                             let e = elab.body.emit_variant(
@@ -9361,35 +9407,79 @@ fn elaborate_call_expr(
                                 if let Some((vidx, v)) =
                                     variants.iter().enumerate().find(|(_, v)| v.name == vsym)
                                 {
-                                    let mut payload_exprs =
-                                        SmallVec::<[ExprId; 4]>::with_capacity(args.len());
-                                    for (ai, a) in args.iter().enumerate() {
-                                        let ae = match a {
-                                            OwnedArg::Positional(e)
-                                            | OwnedArg::Named(_, e)
-                                            | OwnedArg::Implicit(e)
-                                            | OwnedArg::Expand(e)
-                                            | OwnedArg::PostLambda(e) => *e,
-                                        };
-                                        let f_exp = v.fields.get(ai).map(|f| {
-                                            let fc = if enum_args_vec.is_empty() {
-                                                f.ty
-                                            } else {
-                                                subst_term(
-                                                    elab.pool(),
-                                                    elab.tid(),
-                                                    f.ty,
-                                                    0,
-                                                    &enum_args_vec,
-                                                )
+                                    let has_named =
+                                        args.iter().any(|a| matches!(a, OwnedArg::Named(..)));
+                                    let mut payload_exprs = SmallVec::<[ExprId; 4]>::with_capacity(
+                                        v.fields.len().max(args.len()),
+                                    );
+                                    if has_named && !v.fields.is_empty() {
+                                        for f in &v.fields {
+                                            let fname = elab.pool().sym_str(f.name).to_string();
+                                            let f_exp = {
+                                                let fc = if enum_args_vec.is_empty() {
+                                                    f.ty
+                                                } else {
+                                                    subst_term(
+                                                        elab.pool(),
+                                                        elab.tid(),
+                                                        f.ty,
+                                                        0,
+                                                        &enum_args_vec,
+                                                    )
+                                                };
+                                                TypeRef::new(fc, exp_tr.env)
                                             };
-                                            TypeRef::new(fc, exp_tr.env)
-                                        });
-                                        let (fe, fty) =
-                                            elaborate_expr(exec, elab, file, ae, f_exp)?;
-                                        let (fe, _) =
-                                            coerce_to_expected_wrapper(elab, fe, fty, f_exp, range);
-                                        payload_exprs.push(fe);
+                                            if let Some(ae) = args.iter().find_map(|a| match a {
+                                                OwnedArg::Named(n, e) if *n == fname => Some(*e),
+                                                _ => None,
+                                            }) {
+                                                let (fe, fty) = elaborate_expr(
+                                                    exec,
+                                                    elab,
+                                                    file,
+                                                    ae,
+                                                    Some(f_exp),
+                                                )?;
+                                                let (fe, _) = coerce_to_expected_wrapper(
+                                                    elab,
+                                                    fe,
+                                                    fty,
+                                                    Some(f_exp),
+                                                    range,
+                                                );
+                                                payload_exprs.push(fe);
+                                            }
+                                        }
+                                    } else {
+                                        for (ai, a) in args.iter().enumerate() {
+                                            let ae = match a {
+                                                OwnedArg::Positional(e)
+                                                | OwnedArg::Named(_, e)
+                                                | OwnedArg::Implicit(e)
+                                                | OwnedArg::Expand(e)
+                                                | OwnedArg::PostLambda(e) => *e,
+                                            };
+                                            let f_exp = v.fields.get(ai).map(|f| {
+                                                let fc = if enum_args_vec.is_empty() {
+                                                    f.ty
+                                                } else {
+                                                    subst_term(
+                                                        elab.pool(),
+                                                        elab.tid(),
+                                                        f.ty,
+                                                        0,
+                                                        &enum_args_vec,
+                                                    )
+                                                };
+                                                TypeRef::new(fc, exp_tr.env)
+                                            });
+                                            let (fe, fty) =
+                                                elaborate_expr(exec, elab, file, ae, f_exp)?;
+                                            let (fe, _) = coerce_to_expected_wrapper(
+                                                elab, fe, fty, f_exp, range,
+                                            );
+                                            payload_exprs.push(fe);
+                                        }
                                     }
                                     let e = elab.body.emit_variant(
                                         enum_decl,

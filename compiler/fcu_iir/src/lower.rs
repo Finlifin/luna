@@ -203,6 +203,7 @@ impl<'a> UnitLowerer<'a> {
             spans: Vec::with_capacity(body.ops.len()),
             locals: Vec::with_capacity(body.locals.len()),
             patterns: PatternStore::new(),
+            pat_exprs: Vec::new(),
             match_plans: Vec::with_capacity(body.match_plans.len()),
             root: IirId::NONE,
             callees: Vec::new(),
@@ -2249,71 +2250,71 @@ impl<'a> UnitLowerer<'a> {
         })
     }
 
-    fn collect_pat_guards(&self, pat: body_ir::PatId, out: &mut SmallVec<[ExprId; 2]>) {
-        if pat.is_none() {
-            return;
+    fn lower_pat_exprs(&mut self, pat: body_ir::PatId) -> Result<(), DiagId> {
+        if pat.is_none() || pat.index() >= self.unit.patterns.len() {
+            return Ok(());
+        }
+        if self.unit.pat_exprs.iter().any(|&(p, _)| p == pat) {
+            return Ok(());
         }
         match self.unit.patterns.view(pat) {
             PatView::Guard { pattern, condition } => {
-                self.collect_pat_guards(pattern, out);
+                self.lower_pat_exprs(pattern)?;
                 if condition.is_some() {
-                    out.push(condition);
+                    let ci = self.lower_expr(condition)?;
+                    self.unit.pat_exprs.push((pat, ci));
                 }
+            }
+            PatView::Then { first, value, next } => {
+                self.lower_pat_exprs(first)?;
+                if value.is_some() {
+                    let vi = self.lower_expr(value)?;
+                    self.unit.pat_exprs.push((pat, vi));
+                }
+                self.lower_pat_exprs(next)?;
             }
             PatView::Binding { inner, .. }
             | PatView::Observe { inner, .. }
             | PatView::OptionalPresent(inner)
             | PatView::ErrorResult { inner, .. }
             | PatView::Remap { pattern: inner, .. } => {
-                self.collect_pat_guards(inner, out);
+                self.lower_pat_exprs(inner)?;
             }
             PatView::Tuple(fs)
             | PatView::TypeTuple(fs)
             | PatView::Variant { fields: fs, .. }
             | PatView::Record { fields: fs, .. }
             | PatView::NominalType { fields: fs, .. }
-            | PatView::NormalForm { arguments: fs, .. } => {
-                for p in fs.iter() {
-                    self.collect_pat_guards(p, out);
+            | PatView::NormalForm { arguments: fs, .. }
+            | PatView::Or(fs) => {
+                let items: SmallVec<[body_ir::PatId; 8]> = fs.iter().collect();
+                for p in items {
+                    self.lower_pat_exprs(p)?;
                 }
             }
             PatView::AnonRecord(fs) => {
-                for (_, p) in fs.iter() {
-                    self.collect_pat_guards(p, out);
+                let items: SmallVec<[body_ir::PatId; 8]> = fs.iter().map(|(_, p)| p).collect();
+                for p in items {
+                    self.lower_pat_exprs(p)?;
                 }
-            }
-            PatView::Then { first, next, .. } => {
-                self.collect_pat_guards(first, out);
-                self.collect_pat_guards(next, out);
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn lower_combined_guard(
         &mut self,
         pat: body_ir::PatId,
         arm_guard: ExprId,
-        span: SourceRange,
+        _span: SourceRange,
     ) -> Result<IirId, DiagId> {
-        let mut pat_guards: SmallVec<[ExprId; 2]> = SmallVec::new();
-        self.collect_pat_guards(pat, &mut pat_guards);
-        let mut combined = if arm_guard.is_some() {
-            self.lower_expr(arm_guard)?
+        self.lower_pat_exprs(pat)?;
+        if arm_guard.is_some() {
+            self.lower_expr(arm_guard)
         } else {
-            IirId::NONE
-        };
-        let bool_ty = TypeRef::from_closed(TermId::BOOL);
-        for pg in pat_guards {
-            let lowered = self.lower_expr(pg)?;
-            combined = if combined.is_none() {
-                lowered
-            } else {
-                self.unit
-                    .push_inst(IirOp::And, pack2(lowered.0, combined.0), bool_ty, span)
-            };
+            Ok(IirId::NONE)
         }
-        Ok(combined)
     }
 
     fn lower_expr_inner(&mut self, expr_id: ExprId) -> Result<IirId, DiagId> {
@@ -2644,6 +2645,7 @@ impl<'a> UnitLowerer<'a> {
                     let mut lowered_arms: Vec<(body_ir::PatId, IirId, IirId)> =
                         Vec::with_capacity(hd.arm_count());
                     for arm in hd.arms() {
+                        self.lower_pat_exprs(arm.pattern)?;
                         let g = self.lower_expr(arm.guard)?;
                         let b = self.lower_expr(arm.body)?;
                         lowered_arms.push((arm.pattern, g, b));

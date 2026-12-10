@@ -6109,6 +6109,17 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 bindings.truncate(mark);
                 Ok(false)
             }
+            body_ir::PatView::Or(alts) => {
+                let alt_list: SmallVec<[body_ir::PatId; 4]> = alts.iter().collect();
+                for alt in alt_list {
+                    let mark = bindings.len();
+                    if self.match_pat_in_body(body, alt, scrutinee, bindings)? {
+                        return Ok(true);
+                    }
+                    bindings.truncate(mark);
+                }
+                Ok(false)
+            }
             _ => {
                 let tid = self.host.tid();
                 match_pattern(

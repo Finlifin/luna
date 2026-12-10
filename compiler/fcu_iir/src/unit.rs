@@ -1448,6 +1448,7 @@ pub struct IirUnit {
     pub spans: Vec<SourceRange>,
     pub locals: Vec<IirLocalMeta>,
     pub patterns: PatternStore,
+    pub pat_exprs: Vec<(body_ir::PatId, IirId)>,
     pub match_plans: Vec<CompactMatchPlan>,
     pub root: IirId,
 

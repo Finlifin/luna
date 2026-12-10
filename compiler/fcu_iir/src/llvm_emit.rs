@@ -5113,6 +5113,27 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             TermData::ValFloat32(bits) => Ok(self.sink.const_float(expected_ty, bits as u64)),
             TermData::ValFloat64(bits) => Ok(self.sink.const_float(expected_ty, bits)),
+            TermData::ValBitVec(bv) => {
+                let l0 = bv.words.first().copied().unwrap_or(0) as u64;
+                let l1 = bv.words.get(1).copied().unwrap_or(0) as u64;
+                let lo64 = l0 | (l1 << 32);
+                if bv.width <= 64 {
+                    Ok(self.sink.const_int(expected_ty, lo64, false))
+                } else {
+                    let l2 = bv.words.get(2).copied().unwrap_or(0) as u64;
+                    let l3 = bv.words.get(3).copied().unwrap_or(0) as u64;
+                    let hi64 = l2 | (l3 << 32);
+                    let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+                    let hi_v = self.sink.const_int(i64_ty, hi64, false);
+                    let lo_v = self.sink.const_int(i64_ty, lo64, false);
+                    let combined = self.sink.build_bit_concat(hi_v, lo_v, "bv128_c");
+                    if bv.width < 128 {
+                        Ok(self.sink.build_bit_extract(combined, 0, bv.width, "bv_tr"))
+                    } else {
+                        Ok(combined)
+                    }
+                }
+            }
             TermData::ValString(sym) => {
                 let bytes = self.fcu.pool.sym_str(sym).as_bytes();
                 let gname = self.fresh_label("cstr");
@@ -5867,12 +5888,58 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 ctx.terminated = false;
                 Ok(())
             }
-            PatView::Guard { pattern, .. } | PatView::Remap { pattern, .. } => {
+            PatView::Remap { pattern, .. } => {
                 self.emit_pattern_match(ctx, pattern, scrut_val, scrut_ty_term, fail_bb, used_fail)
+            }
+            PatView::Guard { pattern, .. } => {
+                self.emit_pattern_match(
+                    ctx,
+                    pattern,
+                    scrut_val,
+                    scrut_ty_term,
+                    fail_bb,
+                    used_fail,
+                )?;
+                if !ctx.terminated
+                    && let Some(&(_, cond_iir)) =
+                        ctx.unit.pat_exprs.iter().find(|&&(p, _)| p == pat)
+                {
+                    let gv = self.emit_inst(ctx, cond_iir)?;
+                    if !ctx.terminated {
+                        let ok_lbl = self.fresh_label("pat_gok");
+                        let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
+                        *used_fail = true;
+                        self.sink.build_cond_br(gv, ok_bb, fail_bb);
+                        self.sink.position_at_end(ok_bb);
+                        ctx.current_bb = ok_bb;
+                    }
+                }
+                Ok(())
             }
             PatView::Then { first, next, .. } => {
                 self.emit_pattern_match(ctx, first, scrut_val, scrut_ty_term, fail_bb, used_fail)?;
-                self.emit_pattern_match(ctx, next, scrut_val, scrut_ty_term, fail_bb, used_fail)
+                if !ctx.terminated {
+                    if let Some(&(_, val_iir)) = ctx.unit.pat_exprs.iter().find(|&&(p, _)| p == pat)
+                    {
+                        let next_val = self.emit_inst(ctx, val_iir)?;
+                        if !ctx.terminated {
+                            let next_ty = ctx.unit.tys[val_iir.index()].core;
+                            self.emit_pattern_match(
+                                ctx, next, next_val, next_ty, fail_bb, used_fail,
+                            )?;
+                        }
+                    } else {
+                        self.emit_pattern_match(
+                            ctx,
+                            next,
+                            scrut_val,
+                            scrut_ty_term,
+                            fail_bb,
+                            used_fail,
+                        )?;
+                    }
+                }
+                Ok(())
             }
         }
     }
