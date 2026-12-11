@@ -46,4 +46,21 @@ pub use builtin.text.{
     parse_u128_radix,
     validate_utf8,
 }
+pub mod utf8;
 pub use encoding.{decode_hex4_digit, decode_utf16_surrogate_pair, encode_utf8_raw, parse_hex4_bytes, push_utf8_codepoint}
+pub use utf8.{
+    AsciiHexByte,
+    Utf16Unit,
+    Utf8Byte,
+    Utf8CodePoints,
+    Utf8Seq2,
+    Utf8Seq3,
+    Utf8Seq4,
+    decode_hex_digit,
+    decode_utf8_step,
+    utf16_unit,
+    utf8_byte,
+    utf8_len,
+    validate_utf8_raw,
+    validate_utf8_slice,
+}

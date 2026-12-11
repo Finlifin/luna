@@ -1,0 +1,18 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "json_kit_neo",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Pattern-enum & BitVec-algebra RFC 8259 JSON parser, zero-copy reader, DOM, and typed codec driving BitVec and pattern-matching superoptimization.",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+        fast_num: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../fast_num",
+        },
+    },
+}

@@ -1,0 +1,159 @@
+pub mod codec;
+pub mod dom;
+pub mod grammar;
+pub mod reader;
+pub mod writer;
+
+pub use codec.{JsonDecode, JsonEncode, from_json_slice, from_json_str, to_json_string};
+pub use dom.{JsonDoc, JsonField, JsonNode, parse_json, parse_json_slice};
+pub use grammar.{
+    JsonByte,
+    JsonDelimByte,
+    JsonErr,
+    JsonEscapeByte,
+    JsonKeyword4,
+    JsonStringByte,
+    is_json_delim,
+    is_json_digit,
+    is_json_ws,
+    json_byte,
+    json_delim_byte,
+    json_escape_byte,
+    json_keyword4,
+    json_string_byte,
+};
+pub use reader.{JsonReader, JsonStr};
+pub use writer.{write_byte, write_bytes, write_json_num, write_json_str};
+
+use std.mem.ArenaAllocator;
+use std.prelude.*;
+use std.text.utf8.{
+    Utf8Byte,
+    Utf8CodePoints,
+    decode_utf8_step,
+    encode_utf8_raw,
+    utf8_byte,
+    utf8_len,
+    validate_utf8_slice,
+};
+
+-- ============================================================================
+-- Pattern-Enum `std.text.utf8` + `json_kit_neo` Conformance & Roundtrip Tests
+-- ============================================================================
+
+fn expect(cond: bool) {
+    return while cond;
+    std.thread.panic("json_kit_neo assertion failed");
+}
+
+fn fail() -> NoReturn {
+    std.thread.panic("json_kit_neo unexpected failure")
+}
+
+test utf8_pattern_enum_roundtrip_and_validation {
+    -- Test 1-byte, 2-byte, 3-byte, 4-byte scalar encoding + decoding via Utf8Byte pattern enum
+    let samples: Array<u32, 6> = [0x24u32, 0x00E9u32, 0x20ACu32, 0x4E2Du32, 0x1F600u32, 0x10FFFFu32];
+    let expected_lens: Array<usize, 6> = [1usize, 2usize, 3usize, 3usize, 4usize, 4usize];
+    var i: usize = 0usize;
+    while i < 6usize {
+        let cp = samples[i].*;
+        expect(utf8_len(cp) == expected_lens[i].*);
+        var buf: Array<u8, 4> = [0u8, 0u8, 0u8, 0u8];
+        let n = unsafe { encode_utf8_raw(buf.ref.as_ptr(), cp) };
+        expect(n == expected_lens[i].*);
+        let (dec_cp, dec_n)? = unsafe { decode_utf8_step(buf.ref.as_ptr(), n) } else { fail() };
+        expect(dec_cp == cp);
+        expect(dec_n == n);
+        i = i.wrapping_add(1usize);
+    }
+
+    -- Reject surrogates and out-of-range code points
+    expect(utf8_len(0xD800u32) == 0usize);
+    expect(utf8_len(0xDFFFu32) == 0usize);
+    expect(utf8_len(0x110000u32) == 0usize);
+
+    -- Reject overlong 2-byte sequence (0xC0 0x80)
+    let overlong: Array<u8, 2> = [0xC0u8, 0x80u8];
+    let bad = unsafe { decode_utf8_step(overlong.ref.as_ptr(), 2usize) };
+    expect(bad match { null => true, _ => false });
+
+    -- Code point iterator over mixed ASCII + CJK + emoji UTF-8 string
+    var iter = Utf8CodePoints.new("Aé中😀");
+    let c0? = iter.ref.next() else { fail() };
+    let c1? = iter.ref.next() else { fail() };
+    let c2? = iter.ref.next() else { fail() };
+    let c3? = iter.ref.next() else { fail() };
+    expect(c0 == 0x41u32);
+    expect(c1 == 0x00E9u32);
+    expect(c2 == 0x4E2Du32);
+    expect(c3 == 0x1F600u32);
+    expect(iter.ref.next() match { null => true, _ => false });
+}
+
+test neo_primitives_and_strict_numbers {
+    expect(from_json_str(bool, "true")! { _ => fail() } == true);
+    expect(from_json_str(bool, " \t\n\rfalse ")! { _ => fail() } == false);
+    expect(from_json_str(i64, "-9223372036854775808")! { _ => fail() } == -9223372036854775808i64);
+    expect(from_json_str(u64, "18446744073709551615")! { _ => fail() } == 18446744073709551615u64);
+    let f = from_json_str(f64, "3.141592653589793")! { _ => fail() };
+    expect(f > 3.14159 and f < 3.14160);
+
+    -- RFC 8259 strict rejections
+    expect(from_json_str(i64, "01").contains_err(JsonErr.InvalidNumber));
+    expect(from_json_str(i64, "+1").contains_err(JsonErr.TypeMismatch));
+    expect(from_json_str(f64, "1.").contains_err(JsonErr.InvalidNumber));
+    expect(from_json_str(f64, "1e").contains_err(JsonErr.InvalidNumber));
+    expect(from_json_str(i64, "1.5").contains_err(JsonErr.TypeMismatch));
+    expect(from_json_str(i64, "123 trailing").contains_err(JsonErr.TrailingData));
+    expect(from_json_str(bool, "tru").contains_err(JsonErr.UnexpectedEof));
+}
+
+test neo_zero_copy_strings_escapes_and_surrogates {
+    -- Zero-copy borrowed JsonStr when no escapes
+    var arena = ArenaAllocator.new();
+    let s = from_json_str(JsonStr<.A = ArenaAllocator, .allocator = arena.ref>, "\"hello world\"")! {
+        _ => fail(),
+    };
+    expect(s.ref.is_borrowed());
+    expect(s.ref.equals_str("hello world"));
+    expect(arena.ref.total_allocated() == 0usize);
+
+    -- Escaped string with surrogate pair `\uD83D\uDE00` (😀) allocates into arena
+    let esc = from_json_str(JsonStr<.A = ArenaAllocator, .allocator = arena.ref>, "\"line1\\n\\t\\uD83D\\uDE00\"")! {
+        _ => fail(),
+    };
+    expect(esc.ref.is_owned());
+    expect(esc.ref.equals_str("line1\n\t😀"));
+    expect(arena.ref.total_allocated() > 0usize);
+
+    -- Reject lone surrogates, invalid escapes, and unescaped control chars
+    expect(from_json_str(String, "\"\\uD800\"").contains_err(JsonErr.InvalidUnicode));
+    expect(from_json_str(String, "\"\\uDC00\"").contains_err(JsonErr.InvalidUnicode));
+    expect(from_json_str(String, "\"\\q\"").contains_err(JsonErr.InvalidEscape));
+    let bad_ctrl: Array<u8, 3> = [0x22u8, 0x07u8, 0x22u8];
+    let bad_sl = unsafe { Slice<u8>.from_raw_parts(bad_ctrl.ref.as_ptr().addr(), 3usize) };
+    expect(from_json_slice(String, bad_sl).contains_err(JsonErr.ControlCharInString));
+
+    -- Reject invalid UTF-8 in raw byte slice
+    let bad_utf8: Array<u8, 4> = [0x22u8, 0xFFu8, 0xFEu8, 0x22u8];
+    let bad_utf8_sl = unsafe { Slice<u8>.from_raw_parts(bad_utf8.ref.as_ptr().addr(), 4usize) };
+    expect(from_json_slice(String, bad_utf8_sl).contains_err(JsonErr.InvalidUtf8));
+}
+
+test neo_dom_roundtrip_collections_and_depth_limit {
+    let payload = "{\"users\":[{\"id\":1,\"name\":\"Alice\",\"ok\":true,\"note\":null},{\"id\":2,\"name\":\"Bob\\n2\",\"ok\":false,\"score\":98.5}]}";
+    let dom = parse_json(payload)! { _ => fail() };
+    let re = dom.ref.to_json_string()! { _ => fail() };
+    expect(re.ref.as_str() == payload);
+
+    -- Typed Vec<i64> roundtrip
+    let nums = from_json_str(Vec<i64>, "[10, -20, 0, 42, 999999]")! { _ => fail() };
+    expect(nums.ref.len() == 5usize);
+    let nums_json = to_json_string(nums.ref)! { _ => fail() };
+    expect(nums_json.ref.as_str() == "[10,-20,0,42,999999]");
+
+    -- Depth limit enforcement
+    expect(from_json_str(Vec<Vec<Vec<i64>>>, "[[[1]]]", .max_depth = 2usize).contains_err(JsonErr.DepthLimitExceeded));
+    let deep = from_json_str(Vec<Vec<Vec<i64>>>, "[[[1]]]", .max_depth = 3usize)! { _ => fail() };
+    expect(deep.ref.len() == 1usize);
+}

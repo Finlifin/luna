@@ -29,6 +29,7 @@ pub const UMBRELLA = {
         "id_gen",
         "codec_base",
         "json_kit",
+        "json_kit_neo",
         "toml_cfg",
         "csv_kit",
         "lz_compress",

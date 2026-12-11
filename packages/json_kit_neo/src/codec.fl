@@ -1,0 +1,315 @@
+use grammar.{JsonByte, JsonErr, json_byte};
+use reader.{JsonReader, JsonStr};
+use std.mem.{Allocator, DefaultAllocator};
+use std.prelude.*;
+use writer.{write_byte, write_bytes, write_json_num, write_json_str};
+
+{-
+    Typed streaming `JsonDecode` / `JsonEncode` protocol for `json_kit_neo`.
+    Uses regular `comptime T: Type` parameters (`from_json_str(T, input)`),
+    runtime-dependent allocator propagation, and zero-copy `JsonStr` support.
+-}
+
+pub trait JsonDecode {
+    fn decode_json(reader: *JsonReader, depth: usize, max_depth: usize) -> !JsonErr Self;
+}
+
+pub trait JsonEncode {
+    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A;
+}
+
+impl JsonDecode for bool {
+    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr bool {
+        reader.read_bool()
+    }
+}
+
+impl JsonEncode for bool {
+    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        write_bytes(out, if self.* { "true" } else { "false" })
+    }
+}
+
+impl JsonDecode for i64 {
+    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr i64 {
+        reader.read_int(i64)
+    }
+}
+
+impl JsonEncode for i64 {
+    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        write_json_num(Self, out, self)
+    }
+}
+
+impl JsonDecode for i32 {
+    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr i32 {
+        reader.read_int(i32)
+    }
+}
+
+impl JsonEncode for i32 {
+    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        write_json_num(Self, out, self)
+    }
+}
+
+impl JsonDecode for u64 {
+    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr u64 {
+        reader.read_int(u64)
+    }
+}
+
+impl JsonEncode for u64 {
+    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        write_json_num(Self, out, self)
+    }
+}
+
+impl JsonDecode for u32 {
+    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr u32 {
+        reader.read_int(u32)
+    }
+}
+
+impl JsonEncode for u32 {
+    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        write_json_num(Self, out, self)
+    }
+}
+
+impl JsonDecode for f64 {
+    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr f64 {
+        reader.read_f64()
+    }
+}
+
+impl JsonEncode for f64 {
+    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        write_json_num(Self, out, self)
+    }
+}
+
+impl JsonEncode for str {
+    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        write_json_str(out, self.*)
+    }
+}
+
+impl JsonDecode for String<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr Self {
+        reader.read_string<.A = A, .allocator = alloc>()
+    }
+}
+
+impl JsonEncode for String<.A = SA, .allocator = sa>
+where
+    SA: Type,
+    requires SA :- Allocator,
+    quote sa: lift *SA,
+{
+    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        write_json_str(out, self.as_str())
+    }
+}
+
+impl JsonDecode for JsonStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn decode_json(reader: *JsonReader, _d: usize, _m: usize) -> !JsonErr Self {
+        reader.read_json_str<.A = A, .allocator = alloc>()
+    }
+}
+
+impl JsonEncode for JsonStr<.A = SA, .allocator = sa>
+where
+    SA: Type,
+    requires SA :- Allocator,
+    quote sa: lift *SA,
+{
+    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        write_json_str(out, self.as_str())
+    }
+}
+
+impl JsonDecode for ?T where T :- JsonDecode {
+    fn decode_json(reader: *JsonReader, depth: usize, max_depth: usize) -> !JsonErr ?T {
+        let b = reader.peek_ws_byte()!;
+        json_byte(b) match {
+            .kw_n => {
+                reader.read_null()!;
+                null
+            },
+            _ => T.decode_json(reader, depth, max_depth)!,
+        }
+    }
+}
+
+impl JsonEncode for ?T where T :- JsonEncode {
+    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        self match {
+            v? => v.encode_json(out),
+            null => write_bytes(out, "null"),
+        }
+    }
+}
+
+impl JsonDecode for Vec<T, .A = A, .allocator = alloc>
+where
+    T: Type,
+    requires T :- JsonDecode,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn decode_json(reader: *JsonReader, depth: usize, max_depth: usize) -> !JsonErr Self {
+        return error JsonErr.DepthLimitExceeded while depth >= max_depth;
+        reader.expect_byte(0x5Bu8)!;
+        var out = Vec<T, .A = A, .allocator = alloc>.new();
+        return out while reader.try_consume_byte(0x5Du8);
+        let next_depth = depth.wrapping_add(1usize);
+        while true {
+            let elem = T.decode_json(reader, next_depth, max_depth)!;
+            out.ref.push(elem) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+            break while not reader.try_consume_byte(0x2Cu8);
+        }
+        reader.expect_byte(0x5Du8)!;
+        out
+    }
+}
+
+impl JsonEncode for Vec<T, .A = VA, .allocator = va>
+where
+    T: Type,
+    requires T :- JsonEncode,
+    VA: Type,
+    requires VA :- Allocator,
+    quote va: lift *VA,
+{
+    fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        write_byte(out, 0x5Bu8)!;
+        var i: usize = 0usize;
+        let len = self.len();
+        while i < len {
+            if i > 0usize {
+                write_byte(out, 0x2Cu8)!;
+            }
+            let elem? = self.get_ref(i) else { break; };
+            elem.encode_json(out)!;
+            i = i.wrapping_add(1usize);
+        }
+        write_byte(out, 0x5Du8)
+    }
+}
+
+-- ============================================================================
+-- Top-Level Convenience Entrypoints (Regular `comptime T: Type` Param!)
+-- ============================================================================
+
+pub fn from_json_str(
+    comptime T: Type,
+    input: str,
+    .max_depth: usize = 64usize,
+) -> !JsonErr T
+where
+    requires T :- JsonDecode,
+{
+    var reader = JsonReader.from_str(input);
+    let val = T.decode_json(reader.ref, 0usize, max_depth)!;
+    reader.ref.expect_eof()!;
+    val
+}
+
+pub fn from_json_slice(
+    comptime T: Type,
+    input: Slice<u8>,
+    .max_depth: usize = 64usize,
+) -> !JsonErr T
+where
+    requires T :- JsonDecode,
+{
+    var reader = JsonReader.from_slice(input)!;
+    let val = T.decode_json(reader.ref, 0usize, max_depth)!;
+    reader.ref.expect_eof()!;
+    val
+}
+
+pub fn to_json_string(value: *T) -> !JsonErr String
+where
+    T: Type,
+    requires T :- JsonEncode,
+{
+    var buf = Vec<u8>.with_capacity(64usize) match {
+        v! => v,
+        error _ => return error JsonErr.OutOfMemory,
+    };
+    value.encode_json(buf.ref)!;
+    unsafe { String.from_utf8_unchecked(buf) }
+}

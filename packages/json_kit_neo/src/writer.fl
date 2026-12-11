@@ -1,0 +1,150 @@
+use attrs.compilation.inline_always;
+use fast_num.write_num_raw;
+use grammar.{JsonErr, JsonStringByte, json_string_byte};
+use std.mem.{Allocator, DefaultAllocator};
+use std.prelude.*;
+
+{-
+    Pattern-enum-driven RFC 8259 JSON writer (`JsonWriter`).
+    String escaping dispatches directly on `JsonStringByte` pattern enum and
+    uses `BitVec<4>` nibble slicing for `\u00XX` control-character escapes.
+-}
+
+pure fn hex_nibble_lower(n: BitVec<4>) -> u8 {
+    let v = n.as(u8);
+    if v < 10u8 { 48u8.wrapping_add(v) } else { 87u8.wrapping_add(v) }
+}
+
+pub fn write_bytes(
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+    s: str,
+) -> !JsonErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let sl = unsafe { Slice<u8>.from_raw_parts(s.ptr().addr(), s.len()) };
+    out.extend_from_slice(sl) match {
+        _! => {},
+        error _ => return error JsonErr.OutOfMemory,
+    }
+}
+
+pub fn write_byte(
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+    b: u8,
+) -> !JsonErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    out.push(b) match {
+        _! => {},
+        error _ => return error JsonErr.OutOfMemory,
+    }
+}
+
+pub fn write_json_str(
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+    s: str,
+) -> !JsonErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let len = s.len();
+    out.reserve(len.wrapping_add(2usize)) match {
+        _! => {},
+        error _ => return error JsonErr.OutOfMemory,
+    }
+    write_byte(out, 0x22u8)!;
+
+    let base = s.ptr();
+    var chunk_start: usize = 0usize;
+    var i: usize = 0usize;
+    while i < len {
+        let b = unsafe { base.read_padding(i, u8) };
+        json_string_byte(b) match {
+            .dquote => {
+                if i > chunk_start {
+                    let sl = unsafe { Slice<u8>.from_raw_parts(base.padding_add(chunk_start).addr(), i.wrapping_sub(chunk_start)) };
+                    out.extend_from_slice(sl) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+                }
+                write_bytes(out, "\\\"")!;
+                chunk_start = i.wrapping_add(1usize);
+            },
+            .backslash => {
+                if i > chunk_start {
+                    let sl = unsafe { Slice<u8>.from_raw_parts(base.padding_add(chunk_start).addr(), i.wrapping_sub(chunk_start)) };
+                    out.extend_from_slice(sl) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+                }
+                write_bytes(out, "\\\\")!;
+                chunk_start = i.wrapping_add(1usize);
+            },
+            .ctrl_0x { lo } => {
+                if i > chunk_start {
+                    let sl = unsafe { Slice<u8>.from_raw_parts(base.padding_add(chunk_start).addr(), i.wrapping_sub(chunk_start)) };
+                    out.extend_from_slice(sl) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+                }
+                lo match {
+                    0x8 => write_bytes(out, "\\b")!,
+                    0x9 => write_bytes(out, "\\t")!,
+                    0xA => write_bytes(out, "\\n")!,
+                    0xC => write_bytes(out, "\\f")!,
+                    0xD => write_bytes(out, "\\r")!,
+                    _ => {
+                        write_bytes(out, "\\u000")!;
+                        write_byte(out, hex_nibble_lower(lo))!;
+                    },
+                }
+                chunk_start = i.wrapping_add(1usize);
+            },
+            .ctrl_1x { lo } => {
+                if i > chunk_start {
+                    let sl = unsafe { Slice<u8>.from_raw_parts(base.padding_add(chunk_start).addr(), i.wrapping_sub(chunk_start)) };
+                    out.extend_from_slice(sl) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+                }
+                write_bytes(out, "\\u001")!;
+                write_byte(out, hex_nibble_lower(lo))!;
+                chunk_start = i.wrapping_add(1usize);
+            },
+            _ => {},
+        }
+        i = i.wrapping_add(1usize);
+    }
+
+    if len > chunk_start {
+        let sl = unsafe { Slice<u8>.from_raw_parts(base.padding_add(chunk_start).addr(), len.wrapping_sub(chunk_start)) };
+        out.extend_from_slice(sl) match { _! => {}, error _ => return error JsonErr.OutOfMemory }
+    }
+    write_byte(out, 0x22u8)
+}
+
+pub fn write_json_num(
+    comptime T: Type,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+    v: *T,
+) -> !JsonErr void
+where
+    requires T :- Copy,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var tmp: Array<u8, 32> = [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ];
+    let n = unsafe { write_num_raw(tmp.ref.as_ptr().addr(), v.*) };
+    return error JsonErr.InvalidFloat while n == 0usize;
+    let sl = unsafe { Slice<u8>.from_raw_parts(tmp.ref.as_ptr().addr(), n) };
+    out.extend_from_slice(sl) match {
+        _! => {},
+        error _ => return error JsonErr.OutOfMemory,
+    }
+}

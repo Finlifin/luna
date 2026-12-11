@@ -1,0 +1,206 @@
+use attrs.compilation.inline_always;
+use std.prelude.*;
+
+{-
+    RFC 8259 JSON lexical grammar expressed purely as discrete-tag `pattern enum`s.
+
+    Zero hand-written 256-byte LUTs and zero manual bitmask tables: every lexical
+    predicate (whitespace, control characters, structural delimiters, escape bytes,
+    4-byte keywords, digits) is a declarative `pattern enum` over `u8` or `u32`,
+    giving the compiler's pattern-matching and BitVec superoptimizers complete
+    semantic visibility.
+-}
+
+pub enum JsonErr {
+    SyntaxError,
+    UnexpectedEof,
+    TrailingData,
+    InvalidEscape,
+    InvalidUnicode,
+    InvalidUtf8,
+    ControlCharInString,
+    InvalidNumber,
+    NumericOverflow,
+    TypeMismatch,
+    MissingField,
+    DuplicateField,
+    DepthLimitExceeded,
+    OutOfMemory,
+    InvalidFloat,
+}
+
+derive Clone, Copy, Eq, Debug for JsonErr;
+
+{-
+    Top-level RFC 8259 lexical byte classification.
+    Grouped variants (`ws`, `digit_nz`, `exp`) lower directly to range/bitmask checks.
+-}
+pub enum JsonByte {
+    .base_type u8,
+    .width 8,
+    .discrete_tag true,
+
+    ws.{
+        tab = 0x09,
+        lf = 0x0A,
+        cr = 0x0D,
+        space = 0x20,
+    },
+    lbrace = 0x7B,
+    rbrace = 0x7D,
+    lbracket = 0x5B,
+    rbracket = 0x5D,
+    colon = 0x3A,
+    comma = 0x2C,
+    dquote = 0x22,
+    backslash = 0x5C,
+    minus = 0x2D,
+    plus = 0x2B,
+    dot = 0x2E,
+    zero = 0x30,
+    digit_nz.{
+        d1 = 0x31,
+        d2 = 0x32,
+        d3 = 0x33,
+        d4 = 0x34,
+        d5 = 0x35,
+        d6 = 0x36,
+        d7 = 0x37,
+        d8 = 0x38,
+        d9 = 0x39,
+    },
+    exp.{
+        upper_e = 0x45,
+        lower_e = 0x65,
+    },
+    kw_t = 0x74,
+    kw_f = 0x66,
+    kw_n = 0x6E,
+    ctrl_00_07: 0b00000 (c: BitVec<3>),
+    ctrl_other.{
+        bs = 0x08,
+        vt = 0x0B,
+        ff = 0x0C,
+        c0e = 0x0E,
+        c0f = 0x0F,
+    },
+    ctrl_10_1f: 0b0001 (c: BitVec<4>),
+    utf8_high: 0b1 (bits: BitVec<7>),
+}
+
+{-
+    Specialized hot-path byte classification inside JSON string literals & string escaping.
+    Only distinguishes the exact RFC 8259 special cases:
+    - `"` (0x22)
+    - `\` (0x5C)
+    - unescaped control characters 0x00..=0x1F (`0b0000xxxx` | `0b0001xxxx`)
+    - non-ASCII UTF-8 bytes 0x80..=0xFF (`0b1xxxxxxx`)
+-}
+pub enum JsonStringByte {
+    .base_type u8,
+    .width 8,
+    .discrete_tag true,
+
+    dquote = 0x22,
+    backslash = 0x5C,
+    ctrl_0x: 0b0000 (lo: BitVec<4>),
+    ctrl_1x: 0b0001 (lo: BitVec<4>),
+    utf8_high: 0b1 (bits: BitVec<7>),
+}
+
+{- RFC 8259 escape specifier byte following `\`. -}
+pub enum JsonEscapeByte {
+    .base_type u8,
+    .width 8,
+    .discrete_tag true,
+
+    dquote = 0x22,
+    backslash = 0x5C,
+    slash = 0x2F,
+    esc_b = 0x62,
+    esc_f = 0x66,
+    esc_n = 0x6E,
+    esc_r = 0x72,
+    esc_t = 0x74,
+    esc_u = 0x75,
+    non_ascii: 0b1 (bits: BitVec<7>),
+}
+
+{- RFC 8259 4-byte little-endian keyword words (`"true"`, `"null"`, `"alse"`). -}
+pub enum JsonKeyword4 {
+    .base_type u32,
+    .width 32,
+    .discrete_tag true,
+
+    kw_true = 0x65757274,
+    kw_null = 0x6C6C756E,
+    kw_alse = 0x65736C61,
+    high_bit: 0b1 (rest: BitVec<31>),
+}
+
+{- Scalar value terminators in JSON arrays, objects, and top-level values. -}
+pub enum JsonDelimByte {
+    .base_type u8,
+    .width 8,
+    .discrete_tag true,
+
+    ws.{
+        tab = 0x09,
+        lf = 0x0A,
+        cr = 0x0D,
+        space = 0x20,
+    },
+    comma = 0x2C,
+    rbracket = 0x5D,
+    rbrace = 0x7D,
+    utf8_high: 0b1 (bits: BitVec<7>),
+}
+
+^inline_always
+pub fn json_byte(b: u8) -> JsonByte {
+    unsafe { builtin.mem.transmute(b, JsonByte) }
+}
+
+^inline_always
+pub fn json_string_byte(b: u8) -> JsonStringByte {
+    unsafe { builtin.mem.transmute(b, JsonStringByte) }
+}
+
+^inline_always
+pub fn json_escape_byte(b: u8) -> JsonEscapeByte {
+    unsafe { builtin.mem.transmute(b, JsonEscapeByte) }
+}
+
+^inline_always
+pub fn json_keyword4(w: u32) -> JsonKeyword4 {
+    unsafe { builtin.mem.transmute(w, JsonKeyword4) }
+}
+
+^inline_always
+pub fn json_delim_byte(b: u8) -> JsonDelimByte {
+    unsafe { builtin.mem.transmute(b, JsonDelimByte) }
+}
+
+^inline_always
+pub fn is_json_ws(b: u8) -> bool {
+    json_byte(b) match {
+        .ws => true,
+        _ => false,
+    }
+}
+
+^inline_always
+pub fn is_json_delim(b: u8) -> bool {
+    json_delim_byte(b) match {
+        .ws or .comma or .rbracket or .rbrace => true,
+        _ => false,
+    }
+}
+
+^inline_always
+pub fn is_json_digit(b: u8) -> bool {
+    json_byte(b) match {
+        .zero or .digit_nz => true,
+        _ => false,
+    }
+}

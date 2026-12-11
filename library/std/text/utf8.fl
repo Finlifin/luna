@@ -1,0 +1,392 @@
+use attrs.compilation.inline_always;
+use builtin.text.Utf8Err;
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use string.string.String;
+
+{-
+    Pattern-enum & BitVec-algebra UTF-8 / UTF-16 / ASCII-hex codec (`std.text.utf8`).
+
+    Models UTF-8 bytes, multi-byte UTF-8 sequences, UTF-16 code units, and ASCII
+    hex digits directly as discrete-tag pattern enums so the compiler's BitVec
+    and pattern-matching superoptimizers can synthesize optimal masks, ranges,
+    shifts, and SIMD lowering from declarative specifications.
+
+    Note: Once `.dst true` cross-element pattern enums (`enum Utf8CodePoint { .dst true, ... }`)
+    land in the compiler (see `issues/0008`), `Utf8Byte` + `Utf8Seq{2,3,4}` will unify
+    into a single DST `Utf8CodePoint` representation.
+-}
+
+-- ============================================================================
+-- Pattern Enum Representations
+-- ============================================================================
+
+{- Exhaustive 8-bit UTF-8 byte classification (covers all 256 byte values). -}
+pub enum Utf8Byte {
+    .base_type u8,
+    .width 8,
+    .discrete_tag true,
+
+    ascii: 0b0 (bits: BitVec<7>),
+    cont: 0b10 (bits: BitVec<6>),
+    lead2: 0b110 (bits: BitVec<5>),
+    lead3: 0b1110 (bits: BitVec<4>),
+    lead4: 0b11110 (bits: BitVec<3>),
+    invalid: 0b11111 (bits: BitVec<3>),
+}
+
+{- 2-byte UTF-8 sequence in logical (big-endian byte) bit order: 110yyyyy 10zzzzzz. -}
+pub enum Utf8Seq2 {
+    .base_type u16,
+    .width 16,
+    .discrete_tag true,
+
+    seq: 0b110 (ys: BitVec<5>) 10 (zs: BitVec<6>),
+}
+
+{- 3-byte UTF-8 sequence in logical bit order: 1110xxxx 10yyyyyy 10zzzzzz. -}
+pub enum Utf8Seq3 {
+    .base_type BitVec<24>,
+    .width 24,
+    .discrete_tag true,
+
+    seq: 0b1110 (xs: BitVec<4>) 10 (ys: BitVec<6>) 10 (zs: BitVec<6>),
+}
+
+{- 4-byte UTF-8 sequence in logical bit order: 11110www 10xxxxxx 10yyyyyy 10zzzzzz. -}
+pub enum Utf8Seq4 {
+    .base_type u32,
+    .width 32,
+    .discrete_tag true,
+
+    seq: 0b11110 (ws: BitVec<3>) 10 (xs: BitVec<6>) 10 (ys: BitVec<6>) 10 (zs: BitVec<6>),
+}
+
+{- Exhaustive 16-bit UTF-16 code unit classification (surrogates vs BMP scalars). -}
+pub enum Utf16Unit {
+    .base_type u16,
+    .width 16,
+    .discrete_tag true,
+
+    high_surrogate: 0b110110 (payload: BitVec<10>),
+    low_surrogate: 0b110111 (payload: BitVec<10>),
+    bmp_0: 0b0 (bits: BitVec<15>),
+    bmp_10: 0b10 (bits: BitVec<14>),
+    bmp_1100: 0b1100 (bits: BitVec<12>),
+    bmp_11010: 0b11010 (bits: BitVec<11>),
+    bmp_111: 0b111 (bits: BitVec<13>),
+}
+
+{-
+    ASCII hexadecimal digit classification via bit-patterns:
+    - `'0'..'7'` = `0b00110 (d: BitVec<3>)`
+    - `'8'` = `0x38`, `'9'` = `0x39`
+    - `'A'..'F'` / `'a'..'f'` share bit 5 as case bit (`0b01 (_: BitVec<1>) 00001..00110`)
+-}
+pub enum AsciiHexByte {
+    .base_type u8,
+    .width 8,
+    .discrete_tag true,
+
+    dec_0_7: 0b00110 (d: BitVec<3>),
+    dec_8 = 0x38,
+    dec_9 = 0x39,
+    hex_a: 0b01 (_: BitVec<1>) 00001,
+    hex_b: 0b01 (_: BitVec<1>) 00010,
+    hex_c: 0b01 (_: BitVec<1>) 00011,
+    hex_d: 0b01 (_: BitVec<1>) 00100,
+    hex_e: 0b01 (_: BitVec<1>) 00101,
+    hex_f: 0b01 (_: BitVec<1>) 00110,
+}
+
+-- ============================================================================
+-- Helper Conversions
+-- ============================================================================
+
+^inline_always
+pub fn utf8_byte(b: u8) -> Utf8Byte {
+    -- Sound: `Utf8Byte` is an exhaustive 8-bit discrete-tag pattern enum covering 0x00..=0xFF.
+    unsafe { builtin.mem.transmute(b, Utf8Byte) }
+}
+
+^inline_always
+pub fn utf16_unit(u: u16) -> Utf16Unit {
+    -- Sound: `Utf16Unit` is an exhaustive 16-bit discrete-tag pattern enum covering 0x0000..=0xFFFF.
+    unsafe { builtin.mem.transmute(u, Utf16Unit) }
+}
+
+-- ============================================================================
+-- UTF-8 Encoding (Pure Pattern Enum Construction + BitVec Slicing)
+-- ============================================================================
+
+{-
+    Returns the number of UTF-8 bytes required for `cp` (`1..=4`), or `0` if
+    `cp` is a surrogate (`0xD800..=0xDFFF`) or out of Unicode range (`> 0x10FFFF`).
+-}
+^inline_always
+pub fn utf8_len(cp: u32) -> usize {
+    return 0usize while cp > 0x10FFFFu32;
+    when {
+        cp <= 0x7Fu32 => 1usize,
+        cp <= 0x7FFu32 => 2usize,
+        cp <= 0xFFFFu32 => {
+            utf16_unit(cp'bitvec[0..16].as(u16)) match {
+                .high_surrogate { payload: _ } or .low_surrogate { payload: _ } => 0usize,
+                _ => 3usize,
+            }
+        },
+        else => 4usize,
+    }
+}
+
+{-
+    Encodes a Unicode scalar value `cp` into `dst` (caller guarantees >= 4 writable bytes).
+    Returns the number of UTF-8 bytes written (`1..=4`), or `0` if `cp` is invalid.
+-}
+^inline_always
+pub unsafe fn encode_utf8_raw(dst: *u8, cp: u32) -> usize {
+    return 0usize while cp > 0x10FFFFu32;
+    when {
+        cp <= 0x7Fu32 => {
+            let b0 = Utf8Byte.ascii { bits: cp'bitvec[0..7] };
+            let r0: u8 = (b0'bitvec).as(u8);
+            dst.* = r0;
+            1usize
+        },
+        cp <= 0x7FFu32 => {
+            let b0 = Utf8Byte.lead2 { bits: cp'bitvec[6..11] };
+            let b1 = Utf8Byte.cont { bits: cp'bitvec[0..6] };
+            let r0: u8 = (b0'bitvec).as(u8);
+            let r1: u8 = (b1'bitvec).as(u8);
+            dst.write_padding(0usize, r0);
+            dst.write_padding(1usize, r1);
+            2usize
+        },
+        cp <= 0xFFFFu32 => {
+            utf16_unit(cp'bitvec[0..16].as(u16)) match {
+                .high_surrogate { payload: _ } or .low_surrogate { payload: _ } => return 0usize,
+                _ => {},
+            }
+            let b0 = Utf8Byte.lead3 { bits: cp'bitvec[12..16] };
+            let b1 = Utf8Byte.cont { bits: cp'bitvec[6..12] };
+            let b2 = Utf8Byte.cont { bits: cp'bitvec[0..6] };
+            let r0: u8 = (b0'bitvec).as(u8);
+            let r1: u8 = (b1'bitvec).as(u8);
+            let r2: u8 = (b2'bitvec).as(u8);
+            dst.write_padding(0usize, r0);
+            dst.write_padding(1usize, r1);
+            dst.write_padding(2usize, r2);
+            3usize
+        },
+        else => {
+            let b0 = Utf8Byte.lead4 { bits: cp'bitvec[18..21] };
+            let b1 = Utf8Byte.cont { bits: cp'bitvec[12..18] };
+            let b2 = Utf8Byte.cont { bits: cp'bitvec[6..12] };
+            let b3 = Utf8Byte.cont { bits: cp'bitvec[0..6] };
+            let r0: u8 = (b0'bitvec).as(u8);
+            let r1: u8 = (b1'bitvec).as(u8);
+            let r2: u8 = (b2'bitvec).as(u8);
+            let r3: u8 = (b3'bitvec).as(u8);
+            dst.write_padding(0usize, r0);
+            dst.write_padding(1usize, r1);
+            dst.write_padding(2usize, r2);
+            dst.write_padding(3usize, r3);
+            4usize
+        },
+    }
+}
+
+-- ============================================================================
+-- UTF-8 Decoding & Validation (Pattern Enum Matching + BitVec Concatenation)
+-- ============================================================================
+
+{-
+    Decodes a single validated UTF-8 code point at `ptr` with `rem` available bytes.
+    Returns `(code_point, byte_len)` or `null` if truncated, overlong, surrogate, or > U+10FFFF.
+-}
+^inline_always
+pub unsafe fn decode_utf8_step(ptr: *u8, rem: usize) -> ?Tuple<u32, usize> {
+    return null while rem == 0usize;
+    utf8_byte(ptr.*) match {
+        .ascii { bits } => (bits.as(u32), 1usize),
+        .lead2 { bits: ys } => {
+            return null while rem < 2usize;
+            utf8_byte(ptr.read_padding(1usize, u8)) match {
+                .cont { bits: zs } => {
+                    let cp = (ys ++ zs).as(u32);
+                    return null while cp < 0x80u32;
+                    (cp, 2usize)
+                },
+                _ => null,
+            }
+        },
+        .lead3 { bits: xs } => {
+            return null while rem < 3usize;
+            let b1 = utf8_byte(ptr.read_padding(1usize, u8));
+            let b2 = utf8_byte(ptr.read_padding(2usize, u8));
+            (b1, b2) match {
+                (.cont { bits: ys }, .cont { bits: zs }) => {
+                    let cp = (xs ++ ys ++ zs).as(u32);
+                    return null while cp < 0x800u32;
+                    utf16_unit(cp'bitvec[0..16].as(u16)) match {
+                        .high_surrogate { payload: _ } or .low_surrogate { payload: _ } => null,
+                        _ => (cp, 3usize),
+                    }
+                },
+                _ => null,
+            }
+        },
+        .lead4 { bits: ws } => {
+            return null while rem < 4usize;
+            let b1 = utf8_byte(ptr.read_padding(1usize, u8));
+            let b2 = utf8_byte(ptr.read_padding(2usize, u8));
+            let b3 = utf8_byte(ptr.read_padding(3usize, u8));
+            (b1, b2, b3) match {
+                (.cont { bits: xs }, .cont { bits: ys }, .cont { bits: zs }) => {
+                    let cp = (ws ++ xs ++ ys ++ zs).as(u32);
+                    return null while cp < 0x10000u32 or cp > 0x10FFFFu32;
+                    (cp, 4usize)
+                },
+                _ => null,
+            }
+        },
+        _ => null,
+    }
+}
+
+{-
+    Validates a raw byte buffer `(base, len)` as RFC 3629 UTF-8.
+    Fast-skips 8-byte pure-ASCII chunks via BitVec<64> high-bit mask, and validates
+    multi-byte sequences through `Utf8Byte` pattern matching + `BitVec` concatenation.
+-}
+pub unsafe fn validate_utf8_raw(base: *u8, len: usize) -> !Utf8Err void {
+    var i: usize = 0usize;
+    let ascii_mask: BitVec<64> = 0x8080808080808080u64'bitvec;
+    while i < len {
+        -- Fast path: 8-byte ASCII chunk check via BitVec<64>
+        while i.wrapping_add(8usize) <= len {
+            let word = base.read_padding(i, u64, .aligned = false);
+            break while (word'bitvec and ascii_mask) != 0u64'bitvec;
+            i = i.wrapping_add(8usize);
+        }
+        break while i >= len;
+        let rem = len.wrapping_sub(i);
+        let p = base.padding_add(i);
+        utf8_byte(p.*) match {
+            .ascii { bits: _ } => {
+                i = i.wrapping_add(1usize);
+            },
+            _ => {
+                let (_, step)? = decode_utf8_step(p, rem) else {
+                    return error Utf8Err.InvalidByte { valid_up_to: i, error_len: 1u8 };
+                };
+                i = i.wrapping_add(step);
+            },
+        }
+    }
+}
+
+pub fn validate_utf8_slice(bytes: Slice<u8>) -> !Utf8Err void {
+    unsafe { validate_utf8_raw(bytes.as_ptr(), bytes.len()) }
+}
+
+-- ============================================================================
+-- UTF-16 Surrogate Pair & ASCII Hex Helpers (Pattern Enum Driven)
+-- ============================================================================
+
+{- Combines a UTF-16 high surrogate and low surrogate into a Unicode scalar value using BitVec `++`. -}
+^inline_always
+pub fn decode_utf16_surrogate_pair(hi: u32, lo: u32) -> ?u32 {
+    return null while hi > 0xFFFFu32 or lo > 0xFFFFu32;
+    let u_hi = utf16_unit(hi'bitvec[0..16].as(u16));
+    let u_lo = utf16_unit(lo'bitvec[0..16].as(u16));
+    (u_hi, u_lo) match {
+        (.high_surrogate { payload: h }, .low_surrogate { payload: l }) => {
+            0x10000u32.wrapping_add((h ++ l).as(u32))
+        },
+        _ => null,
+    }
+}
+
+{- Decodes a single ASCII hex digit (`0-9`, `a-f`, `A-F`) via `AsciiHexByte` pattern matching. -}
+^inline_always
+pub fn decode_hex_digit(b: u8) -> ?u32 {
+    let hb: AsciiHexByte = unsafe { builtin.mem.transmute(b, AsciiHexByte) };
+    hb match {
+        .dec_0_7 { d } => d.as(u32),
+        .dec_8 => 8u32,
+        .dec_9 => 9u32,
+        .hex_a => 10u32,
+        .hex_b => 11u32,
+        .hex_c => 12u32,
+        .hex_d => 13u32,
+        .hex_e => 14u32,
+        .hex_f => 15u32,
+        _ => null,
+    }
+}
+
+{- Parses 4 ASCII hex bytes into a 16-bit code unit (`0..=0xFFFF`) via BitVec concatenation. -}
+^inline_always
+pub fn parse_hex4_bytes(b0: u8, b1: u8, b2: u8, b3: u8) -> ?u32 {
+    let d0? = decode_hex_digit(b0) else { return null; };
+    let d1? = decode_hex_digit(b1) else { return null; };
+    let d2? = decode_hex_digit(b2) else { return null; };
+    let d3? = decode_hex_digit(b3) else { return null; };
+    (d0'bitvec[0..4] ++ d1'bitvec[0..4] ++ d2'bitvec[0..4] ++ d3'bitvec[0..4]).as(u32)
+}
+
+-- ============================================================================
+-- Code Point Iterator over `str`
+-- ============================================================================
+
+pub struct Utf8CodePoints {
+    buf: str,
+    next_idx: usize,
+}
+
+impl Utf8CodePoints {
+    pub pure fn new(s: str) -> &s Self {
+        Utf8CodePoints { buf: s, next_idx: 0usize }
+    }
+
+    pub fn next(*self) -> ?u32 {
+        let len = self.buf.*.len();
+        let pos = self.next_idx.*;
+        return null while pos >= len;
+        let (cp, step)? = unsafe {
+            let ptr = self.buf.*.ptr().padding_add(pos);
+            decode_utf8_step(ptr, len.wrapping_sub(pos))
+        } else {
+            return null;
+        };
+        self.next_idx.* = pos.wrapping_add(step);
+        cp
+    }
+}
+
+fn push_utf8_codepoint_alloc(
+    out: *String<.A = A, .allocator = alloc>,
+    cp: u32,
+) -> !AllocErr bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let ch? = char.from_u32(cp) else { return false; };
+    out.push_char(ch)!;
+    true
+}
+
+{- Appends a Unicode scalar value `cp` to `out` as UTF-8. Returns `false` if `cp` is invalid. -}
+pub fn push_utf8_codepoint(
+    out: *String<.A = A, .allocator = alloc>,
+    cp: u32,
+) -> !DecideAllocErr(alloc) bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    deliver_alloc<alloc>(push_utf8_codepoint_alloc(out, cp))
+}
