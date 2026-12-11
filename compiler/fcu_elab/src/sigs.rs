@@ -683,15 +683,8 @@ fn elaborate_fn_sig_data(
     parent_tparams: &[ParamDecl],
     parent_caps: &[ClauseItem],
 ) -> ElabResult<(DeclSigData, Option<ContractData>)> {
-    let (fn_tparams, fn_caps) = elaborate_clauses(
-        exec,
-        pt,
-        file,
-        decl,
-        &fn_sig.clause_params,
-        &[],
-        scope,
-    )?;
+    let (fn_tparams, fn_caps) =
+        elaborate_clauses(exec, pt, file, decl, &fn_sig.clause_params, &[], scope)?;
     let mut type_params: SmallVec<[ParamDecl; 4]> =
         SmallVec::with_capacity(parent_tparams.len() + fn_tparams.len());
     type_params.extend_from_slice(parent_tparams);
@@ -886,13 +879,10 @@ fn elaborate_fn_sig_data(
         let mut ct_ord_idx: u32 = 0;
         for (idx, p) in fn_sig.params.iter().enumerate() {
             if p.ty.is_comptime() {
-                let ps = param_specs
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(ParamSpec {
-                        ty: TermId::ANY_TYPE,
-                        sort: Sort::ComptimeValue,
-                    });
+                let ps = param_specs.get(idx).copied().unwrap_or(ParamSpec {
+                    ty: TermId::ANY_TYPE,
+                    sort: Sort::ComptimeValue,
+                });
                 let bound_idx = type_params.len() as u32 + ct_ord_idx;
                 ct_ord_idx += 1;
                 let ct_bound = pt.fcu.pool.intern_term(
@@ -910,7 +900,14 @@ fn elaborate_fn_sig_data(
         }
         for c in &fn_sig.clause_constraints {
             if let OwnedClauseConstraintKind::Requires(expr_id) = c.kind {
-                extract_type_clauses(exec, pt, file, expr_id, &constraint_scope, &mut capabilities)?;
+                extract_type_clauses(
+                    exec,
+                    pt,
+                    file,
+                    expr_id,
+                    &constraint_scope,
+                    &mut capabilities,
+                )?;
             }
         }
     }
@@ -1035,23 +1032,65 @@ fn elaborate_fn_sig_data(
     if let Some(ret_e) = fn_sig.return_ty {
         collect_sig_return_reachability(file, ret_e, &param_names, &mut guarantee_words);
     }
-    // If this method belongs to a `trait` `impl` and has no explicit `outcomes` of its own,
-    // check whether the trait method's `outcomes` calls an impl-overridden `spec fn` returning `system()`.
-    if outcome_words.is_empty() {
-        if let Some(meta) = pt.fcu.decls.meta(decl) {
-            if let Some(parent_impl) = meta.parent.get() {
-                if let Some(&p_idx) = file.decl_to_item.get(&parent_impl) {
-                    if let OwnedItemKind::Impl(imp) = &file.items[p_idx as usize].kind {
-                        if let Some(tr_expr) = imp.trait_ref {
-                            if let Some(tr_decl) = resolve_expr_to_decl(pt, file, tr_expr) {
-                                if impl_method_inherits_trait_system_outcome(
-                                    exec, pt, file, imp, tr_decl, meta.name,
-                                ) {
-                                    has_explicit_system = true;
-                                }
+    // If this method belongs to a `trait` `impl`:
+    // - inherit `system()` outcome if the impl has no explicit `outcomes` of its own;
+    // - inherit return reachability guarantees (`&param...` / `&param.*`) from the trait method
+    //   if the impl method did not explicitly declare its own reachability.
+    if let Some(meta) = pt.fcu.decls.meta(decl)
+        && let Some(parent_impl) = meta.parent.get()
+        && let Some(&p_idx) = file.decl_to_item.get(&parent_impl)
+        && let OwnedItemKind::Impl(imp) = &file.items[p_idx as usize].kind
+        && let Some(tr_expr) = imp.trait_ref
+        && let Some(tr_decl) = resolve_expr_to_decl(pt, file, tr_expr)
+    {
+        if outcome_words.is_empty()
+            && impl_method_inherits_trait_system_outcome(exec, pt, file, imp, tr_decl, meta.name)
+        {
+            has_explicit_system = true;
+        }
+        let has_own_reach = {
+            let mut wi = 0usize;
+            let mut found = false;
+            while wi < guarantee_words.len() {
+                match guarantee_words[wi] {
+                    1 => wi += 3,
+                    2 | 5 => wi += 1,
+                    3 | 6 => wi += 2,
+                    4 | 7 => {
+                        found = true;
+                        break;
+                    }
+                    _ => wi += 1,
+                }
+            }
+            found
+        };
+        if !has_own_reach && let Ok(tr_hdr) = pt.ensure_trait_header(tr_decl, exec).copied() {
+            for m_decl in fcu_tyres::decode_decl_slice(&pt.fcu.pool, tr_hdr.members) {
+                if pt
+                    .fcu
+                    .decls
+                    .meta(m_decl)
+                    .is_some_and(|m| m.name == meta.name)
+                    && let Ok(tr_sig) = pt.ensure_decl_sig(m_decl, exec).copied()
+                    && !tr_sig.result_guarantees.is_empty()
+                {
+                    let words = pt.fcu.pool.extra_slice(tr_sig.result_guarantees);
+                    let mut wi = 0usize;
+                    while wi < words.len() {
+                        match words[wi] {
+                            1 => wi += 3,
+                            2 | 5 => wi += 1,
+                            3 | 6 => wi += 2,
+                            4 | 7 if wi + 1 < words.len() => {
+                                guarantee_words.push(words[wi]);
+                                guarantee_words.push(words[wi + 1]);
+                                wi += 2;
                             }
+                            _ => wi += 1,
                         }
                     }
+                    break;
                 }
             }
         }
@@ -2428,34 +2467,34 @@ pub(crate) fn eval_assoc_type_closure_app(
     let mut scope = TypeEvalScope::new();
     scope.self_ty = self_ty;
     if let Ok(imp) = pt.ensure_impl_header(parent_decl, exec) {
-            if scope.self_ty.is_none() {
-                scope.self_ty = Some(imp.subject);
-            }
-            let subj_args = self_ty
-                .map(|s| extract_subject_clause_args(&pt.fcu.pool, s))
-                .unwrap_or_default();
-            let tparams = fcu_tyres::decode_param_decls(&pt.fcu.pool, imp.type_params);
-            if let Some((_, pitem)) = exec.load_decl_hir(pt.fcu, parent_decl) {
-                if let OwnedItemKind::Impl(imp_def) = &pitem.kind {
-                    for (idx, cp) in imp_def.clause_params.iter().enumerate() {
-                        let pd = tparams.get(idx).copied().unwrap_or(ParamDecl::ty());
-                        let val = subj_args.get(idx).copied().unwrap_or_else(|| {
-                            pt.fcu.pool.intern_term(
-                                pt.tid,
-                                &TermKey::Bound {
-                                    depth: 0,
-                                    index: idx as u32,
-                                    sort: pd.sort,
-                                },
-                            )
-                        });
-                        scope
-                            .params
-                            .push((cp.name.clone(), cp.def_id, val, pd.domain, pd.sort));
-                    }
+        if scope.self_ty.is_none() {
+            scope.self_ty = Some(imp.subject);
+        }
+        let subj_args = self_ty
+            .map(|s| extract_subject_clause_args(&pt.fcu.pool, s))
+            .unwrap_or_default();
+        let tparams = fcu_tyres::decode_param_decls(&pt.fcu.pool, imp.type_params);
+        if let Some((_, pitem)) = exec.load_decl_hir(pt.fcu, parent_decl) {
+            if let OwnedItemKind::Impl(imp_def) = &pitem.kind {
+                for (idx, cp) in imp_def.clause_params.iter().enumerate() {
+                    let pd = tparams.get(idx).copied().unwrap_or(ParamDecl::ty());
+                    let val = subj_args.get(idx).copied().unwrap_or_else(|| {
+                        pt.fcu.pool.intern_term(
+                            pt.tid,
+                            &TermKey::Bound {
+                                depth: 0,
+                                index: idx as u32,
+                                sort: pd.sort,
+                            },
+                        )
+                    });
+                    scope
+                        .params
+                        .push((cp.name.clone(), cp.def_id, val, pd.domain, pd.sort));
                 }
             }
         }
+    }
     for (idx, cp) in params.iter().enumerate() {
         let Some(&arg_term) = args.get(idx) else {
             continue;
@@ -2470,9 +2509,7 @@ pub(crate) fn eval_assoc_type_closure_app(
         } else {
             TermId::ANY_TYPE
         };
-        scope
-            .params
-            .push((p_name, None, arg_term, domain, sort));
+        scope.params.push((p_name, None, arg_term, domain, sort));
     }
     let raw_body_expr = file.body(*body).value;
     let body_expr = match &file.expr(raw_body_expr).kind {
@@ -2530,9 +2567,7 @@ pub fn resolve_decl_as_type_with_named_in_scope(
 
     if meta.kind == DeclKind::AssocType {
         if !args.is_empty() {
-            if let Some(reduced) =
-                eval_assoc_type_closure_app(exec, pt, decl, args, self_ty)?
-            {
+            if let Some(reduced) = eval_assoc_type_closure_app(exec, pt, decl, args, self_ty)? {
                 return Ok(reduced);
             }
             return Ok(pool.intern_term(tid, &TermKey::Nominal { decl, args }));
@@ -2631,7 +2666,9 @@ pub fn resolve_decl_as_type_with_named_in_scope(
                         }
                         let mut unmatched: SmallVec<[TermId; 4]> = SmallVec::new();
                         for &(sym, v) in named_args {
-                            if let Some(idx) = tparams.iter().position(|pd| pd.name.get() == Some(sym)) {
+                            if let Some(idx) =
+                                tparams.iter().position(|pd| pd.name.get() == Some(sym))
+                            {
                                 slots[idx] = Some(v);
                             } else {
                                 unmatched.push(v);
@@ -2805,10 +2842,7 @@ pub fn resolve_decl_as_type_with_named_in_scope(
                 }
                 if let TermData::Function { params, .. } = pool.view(inner) {
                     if args.is_empty() && !params.is_empty() {
-                        return Ok(pool.intern_term(
-                            tid,
-                            &TermKey::ValFunction { decl, args: &[] },
-                        ));
+                        return Ok(pool.intern_term(tid, &TermKey::ValFunction { decl, args: &[] }));
                     }
                     let active_file = pt
                         .fcu

@@ -117,7 +117,7 @@ pub trait VariadicCollector {
     }
 
     fn variadic_init() -> Tmp<S> where S;
-    fn variadic_collect(tmp: *Tmp<S>, args: S) -> &Self.as(VariadicCollector).collect_view<S>(tmp) Self where S;
+    fn variadic_collect(tmp: *Tmp<S>, args: S) -> &Self.as(VariadicCollector).collect_view<S>(tmp) &args Self where S;
 
     ^attrs.comptime_phase
     comptime fn comptime_variadic_collect(args: S) -> Self where S;
@@ -138,7 +138,7 @@ pub trait TryVariadicCollector {
     assoc Err: Type;
 
     fn try_variadic_init() -> Tmp<S> where S;
-    fn try_variadic_collect(tmp: *Tmp<S>, args: S) -> !Err Self where S;
+    fn try_variadic_collect(tmp: *Tmp<S>, args: S) -> &args !Err Self where S;
 
     ^attrs.comptime_phase
     comptime fn comptime_try_variadic_collect(args: S) -> !Err Self where S;

@@ -1457,7 +1457,7 @@ impl VariadicCollector for Slice<T> where T {
         VariadicArrayBuffer<T, tuple_len_or_zero(S)>.uninit()
     }
 
-    fn variadic_collect(tmp: *Tmp<S>, args: S) -> Slice<T> where S {
+    fn variadic_collect(tmp: *Tmp<S>, args: S) -> &args Slice<T> where S {
         inline if Type.predicates.is_tuple(S) {
             inline for (idx, elem) in args'tuple_indexed {
                 inline if elem'type == T {

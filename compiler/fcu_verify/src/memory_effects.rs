@@ -119,6 +119,146 @@ pub(crate) const INTERIOR_SUBVIEW_FIELD: u32 = FootprintEntry::WHOLE_SLOT - 1;
 /// slot of `local` itself.
 pub(crate) const DEREF_VALUE_PROVENANCE_FIELD: u32 = ReachabilityEdge::WHOLE_SLOT - 1;
 
+/// Sentinel `ReachabilityEdge::field_index` for parametric element provenance:
+/// a generic callee taking `*Container<T>` / `*T` and returning a type containing `T`
+/// propagates `local_deps[container]` (or `adep` for a param) ONLY when the instantiated
+/// return type can hold a pointer or view (`type_can_hold_pointer_or_view(call_ret_ty)`).
+pub(crate) const PARAMETRIC_ELEM_PROVENANCE_FIELD: u32 = ReachabilityEdge::WHOLE_SLOT - 2;
+
+/// Sentinel `ReachabilityEdge::field_index` for parametric value provenance:
+/// a generic callee taking a value containing `T` (e.g. `?T`, `T`) and returning a type
+/// containing `T` propagates `arg_deps[slot]` ONLY when the instantiated return type can
+/// hold a pointer or view (`type_can_hold_pointer_or_view(call_ret_ty)`).
+pub(crate) const PARAMETRIC_VALUE_PROVENANCE_FIELD: u32 = ReachabilityEdge::WHOLE_SLOT - 3;
+
+/// Collect all polymorphic type parameters (`Bound` / `Rigid`) appearing in value positions of `ty`
+/// (excluding targets of `TermData::Pointer(_)`, since returning `*T` / `?*T` borrows storage
+/// rather than copying out a `T` value).
+fn collect_value_type_params(
+    fcu: &fcu::Fcu,
+    ty: TermId,
+    depth: u32,
+    out: &mut SmallVec<[TermId; 4]>,
+) {
+    use semantic_pool::TermData;
+    if depth > 6 {
+        return;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Bound { .. } | TermData::Rigid { .. } => {
+            if !out.contains(&ty) {
+                out.push(ty);
+            }
+        }
+        TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::ErrorResult { result: inner, .. }
+        | TermData::Computation { result: inner, .. } => {
+            collect_value_type_params(fcu, inner, depth + 1, out);
+        }
+        TermData::Tuple(elems) => {
+            for e in elems {
+                collect_value_type_params(fcu, e, depth + 1, out);
+            }
+        }
+        TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => {
+            for a in args {
+                collect_value_type_params(fcu, a, depth + 1, out);
+            }
+        }
+        // Do NOT descend into `TermData::Pointer(_)` in return position: returning `*T` / `?*T`
+        // creates a storage borrow that must be explicitly declared via `&self.buffer()`.
+        _ => {}
+    }
+}
+
+fn term_contains_any_tparam(fcu: &fcu::Fcu, ty: TermId, tparams: &[TermId], depth: u32) -> bool {
+    use semantic_pool::TermData;
+    if depth > 6 {
+        return false;
+    }
+    if tparams.contains(&ty) {
+        return true;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Pointer(inner)
+        | TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::ErrorResult { result: inner, .. }
+        | TermData::Computation { result: inner, .. } => {
+            term_contains_any_tparam(fcu, inner, tparams, depth + 1)
+        }
+        TermData::Tuple(elems) => elems
+            .into_iter()
+            .any(|e| term_contains_any_tparam(fcu, e, tparams, depth + 1)),
+        TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => args
+            .into_iter()
+            .any(|a| term_contains_any_tparam(fcu, a, tparams, depth + 1)),
+        _ => false,
+    }
+}
+
+/// Synthesize parametric element/value provenance edges for generic signatures whose return type
+/// contains an opaque type parameter `T` (`Bound`/`Rigid`) shared with one or more input parameters,
+/// whenever the signature has no explicit `ReachSourceKind::Param` reachability declaration.
+pub(crate) fn append_parametric_reachability(
+    fcu: &fcu::Fcu,
+    sig_term: TermId,
+    reachability: &mut Vec<ReachabilityEdge>,
+) {
+    use semantic_pool::TermData;
+    if reachability
+        .iter()
+        .any(|e| e.source_kind == ReachSourceKind::Param)
+    {
+        return;
+    }
+    let mut cur = sig_term;
+    let (params, result) = loop {
+        match fcu.pool.view(cur) {
+            TermData::Function { params, result } => break (params, result),
+            TermData::PureFunction(inner)
+            | TermData::UnsafeFunction(inner)
+            | TermData::ComptimeFunction(inner)
+            | TermData::AbiFunction { inner, .. }
+            | TermData::NormalFormFunction { inner, .. } => cur = inner,
+            _ => return,
+        }
+    };
+    let mut ret_tparams: SmallVec<[TermId; 4]> = SmallVec::new();
+    collect_value_type_params(fcu, result, 0, &mut ret_tparams);
+    if ret_tparams.is_empty() {
+        return;
+    }
+    for (slot_idx, param) in params.into_iter().enumerate() {
+        let field_index = match fcu.pool.view(param.ty) {
+            TermData::Pointer(inner) => {
+                if term_contains_any_tparam(fcu, inner, &ret_tparams, 0) {
+                    PARAMETRIC_ELEM_PROVENANCE_FIELD
+                } else {
+                    continue;
+                }
+            }
+            _ => {
+                if term_contains_any_tparam(fcu, param.ty, &ret_tparams, 0) {
+                    PARAMETRIC_VALUE_PROVENANCE_FIELD
+                } else {
+                    continue;
+                }
+            }
+        };
+        let edge = ReachabilityEdge {
+            source_kind: ReachSourceKind::Param,
+            param_slot: slot_idx as u32,
+            field_index,
+            strength: DepStrength::Alive,
+        };
+        if !reachability.contains(&edge) {
+            reachability.push(edge);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ResourceNode {
     origin: ResourceOrigin,
@@ -839,8 +979,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 {
                     expr = result;
                 }
-                ExprView::OptionalPresent(inner)
-                | ExprView::ErrorConvert { value: inner, .. }
+                ExprView::OptionalPresent(inner) | ExprView::ErrorConvert { value: inner, .. }
                     if inner.is_some() =>
                 {
                     expr = inner;
@@ -1070,11 +1209,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         match self.body.expr_view(expr) {
             ExprView::Local(l) => Some((l, true)),
             ExprView::Not(inner) => self.extract_bool_fact(inner).map(|(l, v)| (l, !v)),
-            ExprView::ScalarEq(lhs, rhs) => match (self.body.expr_view(lhs), self.body.expr_view(rhs)) {
-                (ExprView::Local(l), ExprView::LitBool(b))
-                | (ExprView::LitBool(b), ExprView::Local(l)) => Some((l, b)),
-                _ => None,
-            },
+            ExprView::ScalarEq(lhs, rhs) => {
+                match (self.body.expr_view(lhs), self.body.expr_view(rhs)) {
+                    (ExprView::Local(l), ExprView::LitBool(b))
+                    | (ExprView::LitBool(b), ExprView::Local(l)) => Some((l, b)),
+                    _ => None,
+                }
+            }
             ExprView::Block { statements, result } if statements.is_empty() && result.is_some() => {
                 self.extract_bool_fact(result)
             }
@@ -1351,11 +1492,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     if let Some(ksp) = self.valid_expr_span(kill_expr)
                         && ksp != use_span
                     {
-                        self.push_note_span(
-                            &mut notes,
-                            ksp,
-                            format!("{target_desc} killed here"),
-                        );
+                        self.push_note_span(&mut notes, ksp, format!("{target_desc} killed here"));
                     }
                 }
             }
@@ -1477,13 +1614,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     ),
                 );
             }
-            self.emit_error_with_notes(
-                use_expr,
-                None,
-                diag_code::LAYOUT_INVALIDATED,
-                msg,
-                notes,
-            );
+            self.emit_error_with_notes(use_expr, None, diag_code::LAYOUT_INVALIDATED, msg, notes);
         }
     }
 
@@ -2517,8 +2648,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 };
 
-                let is_type_layout_query =
-                    family == DeclId(0) && (101..=108).contains(&variant);
+                let is_type_layout_query = family == DeclId(0) && (101..=108).contains(&variant);
                 let canon_name = if binding.is_some() || family == DeclId(0x4249_4C54) {
                     self.pt
                         .fcu
@@ -3516,13 +3646,22 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
 
         // Relocate callee return `ReachabilityEdge`s onto caller argument `ViewDep`s!
+        let call_ret_ty = self.body.ty(call_expr).core;
         let mut ret_deps = DepSet::new();
         for edge in &contract.reachability {
             match edge.source_kind {
                 ReachSourceKind::Param => {
+                    let is_parametric = edge.field_index == PARAMETRIC_ELEM_PROVENANCE_FIELD
+                        || edge.field_index == PARAMETRIC_VALUE_PROVENANCE_FIELD;
+                    if is_parametric && !type_can_hold_pointer_or_view(self.pt.fcu, call_ret_ty, 0)
+                    {
+                        continue;
+                    }
+                    let is_deref_elem = edge.field_index == DEREF_VALUE_PROVENANCE_FIELD
+                        || edge.field_index == PARAMETRIC_ELEM_PROVENANCE_FIELD;
                     if let Some(actuals) = arg_deps.get(edge.param_slot as usize) {
                         for &adep in actuals {
-                            if edge.field_index == DEREF_VALUE_PROVENANCE_FIELD {
+                            if is_deref_elem {
                                 if let Some(node) = state.nodes.get(adep.node.0 as usize) {
                                     if let ResourceOrigin::Local(loc) = node.origin {
                                         if let Some(carried) = state.local_deps.get(loc.index()) {
@@ -3550,6 +3689,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             }
                             if edge.field_index != ReachabilityEdge::WHOLE_SLOT
                                 && edge.field_index != DEREF_VALUE_PROVENANCE_FIELD
+                                && edge.field_index != PARAMETRIC_ELEM_PROVENANCE_FIELD
+                                && edge.field_index != PARAMETRIC_VALUE_PROVENANCE_FIELD
                             {
                                 propagated.field = edge.field_index;
                             }
@@ -3648,11 +3789,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 && ld.field != rd.field;
                             if !distinct_fields {
                                 let key = ld.node.0.wrapping_mul(31) ^ rd.node.0;
-                                if !self.try_mark_reported(
-                                    diag_code::SEPARATED_UNPROVEN,
-                                    expr,
-                                    key,
-                                ) {
+                                if !self.try_mark_reported(diag_code::SEPARATED_UNPROVEN, expr, key)
+                                {
                                     continue;
                                 }
                                 let p_name = self.param_name(a);
@@ -3711,11 +3849,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 }
                             } else {
                                 let key = (pair.param_a as u32) << 16 | (pair.param_b as u32);
-                                if !self.try_mark_reported(
-                                    diag_code::SEPARATED_UNPROVEN,
-                                    expr,
-                                    key,
-                                ) {
+                                if !self.try_mark_reported(diag_code::SEPARATED_UNPROVEN, expr, key)
+                                {
                                     continue;
                                 }
                                 let pa_name = self.param_name(pair.param_a as u32);
@@ -4479,9 +4614,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     Some(ref name) => format!(
                         "`outcomes` branch `case:{name}` declared here does not allow `{fp_text}`"
                     ),
-                    None => format!(
-                        "`outcomes` branch declared here does not allow `{fp_text}`"
-                    ),
+                    None => format!("`outcomes` branch declared here does not allow `{fp_text}`"),
                 };
                 self.push_note_span(&mut notes, csp, lbl);
             }
@@ -4494,10 +4627,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
         if let Some(callee) = site.callee {
             let cname = self.decl_short_name(callee);
-            self.push_help(
-                &mut notes,
-                format!("callee `{cname}` requires `{fp_text}`"),
-            );
+            self.push_help(&mut notes, format!("callee `{cname}` requires `{fp_text}`"));
         }
         if site.drop_local.is_some() {
             self.push_help(
@@ -4552,11 +4682,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             {
                 let mut notes = Vec::new();
                 let (primary_expr, span_override, msg) = if let Some(sfp) = system_fp {
-                    let site = self
-                        .footprint_sites
-                        .get(&sfp)
-                        .copied()
-                        .unwrap_or_default();
+                    let site = self.footprint_sites.get(&sfp).copied().unwrap_or_default();
                     let expr = if site.expr.is_some() {
                         site.expr
                     } else {
@@ -4587,11 +4713,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     };
                     (expr, sp, msg)
                 } else if let Some(efp) = external_fp {
-                    let site = self
-                        .footprint_sites
-                        .get(&efp)
-                        .copied()
-                        .unwrap_or_default();
+                    let site = self.footprint_sites.get(&efp).copied().unwrap_or_default();
                     let expr = if site.expr.is_some() {
                         site.expr
                     } else {
@@ -4747,7 +4869,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             > = SmallVec::new();
                             for (cond_fact, is_else, case_allowed, lbl, crange) in &case_entries {
                                 if *is_else {
-                                    applicable.push((case_allowed.as_slice(), lbl.clone(), *crange));
+                                    applicable.push((
+                                        case_allowed.as_slice(),
+                                        lbl.clone(),
+                                        *crange,
+                                    ));
                                     break;
                                 }
                                 if let Some((clocal, cval)) = cond_fact {
@@ -4768,13 +4894,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 }
                                 applicable.push((case_allowed.as_slice(), lbl.clone(), *crange));
                             }
-                            let failing_branch = applicable.iter().find_map(|(allowed, lbl, cr)| {
-                                if !footprint_subsumed(actual, allowed) {
-                                    Some((lbl.clone(), *cr))
-                                } else {
-                                    None
-                                }
-                            });
+                            let failing_branch =
+                                applicable.iter().find_map(|(allowed, lbl, cr)| {
+                                    if !footprint_subsumed(actual, allowed) {
+                                        Some((lbl.clone(), *cr))
+                                    } else {
+                                        None
+                                    }
+                                });
                             let subsumed = !applicable.is_empty() && failing_branch.is_none();
                             if !subsumed && !reported.contains(&actual) {
                                 reported.push(actual);
@@ -4844,6 +4971,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 };
                 if !self.output.reachability.contains(&edge) {
                     self.output.reachability.push(edge);
+                }
+            }
+            if declared_param_targets.is_empty() && !declared_any_external {
+                if let Some(sig) = self.pt.fcu.decls.sigs.get(self.body.header.decl.0) {
+                    let mut param_edges = Vec::new();
+                    append_parametric_reachability(self.pt.fcu, sig.sig, &mut param_edges);
+                    for pe in param_edges {
+                        if pe.source_kind == ReachSourceKind::Param {
+                            declared_param_targets.insert(pe.param_slot);
+                            if !self.output.reachability.contains(&pe) {
+                                self.output.reachability.push(pe);
+                            }
+                        }
+                    }
                 }
             }
             if !declared_any_external {
@@ -4924,9 +5065,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 self.push_note_span(
                                     &mut notes,
                                     rsp,
-                                    format!(
-                                        "view depending on parameter `{pname}` returned here"
-                                    ),
+                                    format!("view depending on parameter `{pname}` returned here"),
                                 );
                             }
                         }
@@ -4942,9 +5081,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         self.push_note_span(
                             &mut notes,
                             esp,
-                            format!(
-                                "return type only declares `{existing_str}` reachability here"
-                            ),
+                            format!("return type only declares `{existing_str}` reachability here"),
                         );
                     }
 
@@ -5193,12 +5330,12 @@ pub fn verify_memory_effects(
     // 4b. Publish declared interface guarantees (`separated`, `kill(param)`, `kill(param.buffer())`,
     //     `&param...` return reachability) into the exported summary so both in-memory callers and
     //     `.flimg`-mounted downstream packages observe the exact interface contract.
-    if verifier.boundary != ContractBoundary::Private {
-        if let Some(words) = &sig_guarantees {
-            let mut wi = 0usize;
-            while wi < words.len() {
-                match words[wi] {
-                    1 if wi + 2 < words.len() => {
+    if let Some(words) = &sig_guarantees {
+        let mut wi = 0usize;
+        while wi < words.len() {
+            match words[wi] {
+                1 if wi + 2 < words.len() => {
+                    if verifier.boundary != ContractBoundary::Private {
                         if let Some(pair) =
                             SeparatedPair::canonical(words[wi + 1] as u16, words[wi + 2] as u16)
                         {
@@ -5206,55 +5343,62 @@ pub fn verify_memory_effects(
                                 verifier.output.separated_pairs.push(pair);
                             }
                         }
-                        wi += 3;
                     }
-                    2 | 5 => wi += 1,
-                    3 if wi + 1 < words.len() => {
+                    wi += 3;
+                }
+                2 | 5 => wi += 1,
+                3 if wi + 1 < words.len() => {
+                    if verifier.boundary != ContractBoundary::Private {
                         verifier.record_footprint(FootprintEntry {
                             kind: FootprintKind::Kill,
                             root_kind: FootprintRootKind::Param,
                             slot: words[wi + 1],
                             field_or_target: FootprintEntry::WHOLE_SLOT,
                         });
-                        wi += 2;
                     }
-                    4 if wi + 1 < words.len() => {
-                        let edge = ReachabilityEdge {
-                            source_kind: ReachSourceKind::Param,
-                            param_slot: words[wi + 1],
-                            field_index: ReachabilityEdge::WHOLE_SLOT,
-                            strength: DepStrength::Alive,
-                        };
-                        if !verifier.output.reachability.contains(&edge) {
-                            verifier.output.reachability.push(edge);
-                        }
-                        wi += 2;
+                    wi += 2;
+                }
+                4 if wi + 1 < words.len() => {
+                    let edge = ReachabilityEdge {
+                        source_kind: ReachSourceKind::Param,
+                        param_slot: words[wi + 1],
+                        field_index: ReachabilityEdge::WHOLE_SLOT,
+                        strength: DepStrength::Alive,
+                    };
+                    if !verifier.output.reachability.contains(&edge) {
+                        verifier.output.reachability.push(edge);
                     }
-                    6 if wi + 1 < words.len() => {
+                    wi += 2;
+                }
+                6 if wi + 1 < words.len() => {
+                    if verifier.boundary != ContractBoundary::Private {
                         verifier.record_footprint(FootprintEntry {
                             kind: FootprintKind::Kill,
                             root_kind: FootprintRootKind::Param,
                             slot: words[wi + 1],
                             field_or_target: INTERIOR_SUBVIEW_FIELD,
                         });
-                        wi += 2;
                     }
-                    7 if wi + 1 < words.len() => {
-                        let edge = ReachabilityEdge {
-                            source_kind: ReachSourceKind::Param,
-                            param_slot: words[wi + 1],
-                            field_index: DEREF_VALUE_PROVENANCE_FIELD,
-                            strength: DepStrength::Alive,
-                        };
-                        if !verifier.output.reachability.contains(&edge) {
-                            verifier.output.reachability.push(edge);
-                        }
-                        wi += 2;
-                    }
-                    _ => wi += 1,
+                    wi += 2;
                 }
+                7 if wi + 1 < words.len() => {
+                    let edge = ReachabilityEdge {
+                        source_kind: ReachSourceKind::Param,
+                        param_slot: words[wi + 1],
+                        field_index: DEREF_VALUE_PROVENANCE_FIELD,
+                        strength: DepStrength::Alive,
+                    };
+                    if !verifier.output.reachability.contains(&edge) {
+                        verifier.output.reachability.push(edge);
+                    }
+                    wi += 2;
+                }
+                _ => wi += 1,
             }
         }
+    }
+    if let Some(sig) = verifier.pt.fcu.decls.sigs.get(body.header.decl.0) {
+        append_parametric_reachability(verifier.pt.fcu, sig.sig, &mut verifier.output.reachability);
     }
 
     // 5. Certify `param_contracts` (`noalias`, `readonly`, `writeonly`, `nocapture`).
@@ -5413,7 +5557,10 @@ fn type_can_hold_pointer_or_view(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool
         TermData::Pointer(_)
         | TermData::Primitive(Primitive::Str | Primitive::MemoryView | Primitive::Object)
         | TermData::TraitObject { .. } => true,
-        TermData::Optional(inner) | TermData::Lift(inner) => {
+        TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::ErrorResult { result: inner, .. }
+        | TermData::Computation { result: inner, .. } => {
             type_can_hold_pointer_or_view(fcu, inner, depth + 1)
         }
         TermData::Tuple(elems) => elems

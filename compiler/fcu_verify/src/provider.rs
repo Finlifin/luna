@@ -279,6 +279,10 @@ impl CalleeContractView {
             }
         }
 
+        if let Some(s) = sig {
+            crate::memory_effects::append_parametric_reachability(fcu, s.sig, &mut reachability);
+        }
+
         let (purity_tier, memory_effect) = if is_pure {
             // `pure fn` promises P4: no `system()`, no global mutation.
             let mem = if has_ptr_param {
@@ -1078,8 +1082,7 @@ pub fn inspect_fn_signature(
             TermData::ComptimeFunction(inner) => {
                 sig = inner;
             }
-            TermData::NormalFormFunction { inner, .. }
-            | TermData::AbiFunction { inner, .. } => {
+            TermData::NormalFormFunction { inner, .. } | TermData::AbiFunction { inner, .. } => {
                 sig = inner;
             }
             _ => break,

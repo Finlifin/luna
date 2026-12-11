@@ -595,7 +595,7 @@ impl GenericCursor<T> where T: Type {
         self.cur.* = self.cur.*.padding_add(n);
     }
 
-    pub unsafe fn read_cur(*self) -> *T {
+    pub unsafe fn read_cur(*self) -> &self *T {
         self.cur.read_ptr()
     }
 }
@@ -653,7 +653,7 @@ impl Cursor {
         self.cur.*.byte_diff(self.base.*)
     }
 
-    pub unsafe fn read_cur_via_read_ptr(*self) -> *u8 {
+    pub unsafe fn read_cur_via_read_ptr(*self) -> &self *u8 {
         self.cur.read_ptr()
     }
 
@@ -742,7 +742,7 @@ impl OptCursor {
         self.cur.* = null;
     }
 
-    pub unsafe fn read_cur(*self) -> ?*u8 {
+    pub unsafe fn read_cur(*self) -> &self ?*u8 {
         self.cur.read_ptr()
     }
 }
@@ -1511,6 +1511,161 @@ pub fn bad_unproven(left_ptr: *i32, right_ptr: *i32) -> i32 {
     assert!(n >= 1, "expected AsCell error, got {n}:\n{out}");
     assert!(out.contains("AsCell"), "{out}");
     assert!(out.contains("'cell"), "{out}");
+
+    // 10. Parametric element provenance & VariadicCollector reachability:
+    //     - `Vec<str>.get(0).unwrap_or("")` tracks `s` (E7302 on `s.push_str`), NOT `v.buffer()` (ok on `v.push`).
+    //     - `longest(...strs: Slice<str>)` & `newtype Strs = Vec<str>` propagate `s1`/`s2` via `&args`
+    //       (ok when unmutated, E7302 when `s2.push_str`, E7304 when `&strs` is omitted).
+    let (n, out) = run_case(
+        "parametric_vec_str_valid_after_vec_push",
+        r#"use std.prelude.*;
+pub fn main() -> void {
+    var s = String.from_str("hello world")! { _ => std.process.abort() };
+    var v = Vec<str>.new();
+    v.push(s.as_str())! { _ => std.process.abort() };
+    let r = v.get(0usize).unwrap_or("");
+    v.push("other")! { _ => std.process.abort() };
+    let _ = r.len();
+}
+"#,
+    );
+    assert_eq!(
+        n, 0,
+        "mutating Vec<str> must not invalidate copied str view:\n{out}"
+    );
+
+    let (n, out) = run_case(
+        "parametric_vec_str_e7302_after_string_push",
+        r#"use std.prelude.*;
+pub fn main() -> void {
+    var s = String.from_str("hello world")! { _ => std.process.abort() };
+    var v = Vec<str>.new();
+    v.push(s.as_str())! { _ => std.process.abort() };
+    let r = v.get(0usize).unwrap_or("");
+    s.push_str("!!!")! { _ => std.process.abort() };
+    let _ = r.len();
+}
+"#,
+    );
+    assert_eq!(
+        n, 1,
+        "expected 1 E7302 error for Vec<str>.get after s.push_str, got {n}:\n{out}"
+    );
+    assert!(out.contains("[E7302]"), "{out}");
+
+    let (n, out) = run_case(
+        "variadic_longest_slice_valid",
+        r#"use std.prelude.*;
+pub fn longest(...strs: Slice<str>) -> &strs str {
+    var best = "";
+    var i: usize = 0usize;
+    while i < strs.len() {
+        let cur = strs.get(i).unwrap_or("");
+        if cur.len() > best.len() { best = cur; }
+        i = i + 1usize;
+    }
+    best
+}
+pub fn main() -> void {
+    var s1 = String.from_str("hi")! { _ => std.process.abort() };
+    var s2 = String.from_str("hello world")! { _ => std.process.abort() };
+    let r = longest(s1.as_str(), s2.as_str());
+    let _ = r.len();
+}
+"#,
+    );
+    assert_eq!(n, 0, "valid variadic longest(Slice<str>) must pass:\n{out}");
+
+    let (n, out) = run_case(
+        "variadic_longest_slice_e7302",
+        r#"use std.prelude.*;
+pub fn longest(...strs: Slice<str>) -> &strs str {
+    var best = "";
+    var i: usize = 0usize;
+    while i < strs.len() {
+        let cur = strs.get(i).unwrap_or("");
+        if cur.len() > best.len() { best = cur; }
+        i = i + 1usize;
+    }
+    best
+}
+pub fn main() -> void {
+    var s1 = String.from_str("hi")! { _ => std.process.abort() };
+    var s2 = String.from_str("hello world")! { _ => std.process.abort() };
+    let r = longest(s1.as_str(), s2.as_str());
+    s2.push_str("!!!")! { _ => std.process.abort() };
+    let _ = r.len();
+}
+"#,
+    );
+    assert_eq!(
+        n, 1,
+        "expected E7302 for variadic longest(Slice<str>) after s2.push_str:\n{out}"
+    );
+    assert!(out.contains("[E7302]"), "{out}");
+
+    let (n, out) = run_case(
+        "variadic_longest_slice_e7304_missing_reach",
+        r#"use std.prelude.*;
+pub fn longest(...strs: Slice<str>) -> str {
+    var best = "";
+    var i: usize = 0usize;
+    while i < strs.len() {
+        let cur = strs.get(i).unwrap_or("");
+        if cur.len() > best.len() { best = cur; }
+        i = i + 1usize;
+    }
+    best
+}
+"#,
+    );
+    assert_eq!(n, 1, "expected E7304 when longest omits &strs:\n{out}");
+    assert!(out.contains("[E7304]"), "{out}");
+
+    let (n, out) = run_case(
+        "variadic_longest_newtype_strs_e7302",
+        r#"use std.prelude.*;
+newtype Strs = Vec<str>;
+impl VariadicCollector for Strs {
+    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { void };
+    fn variadic_init() -> Tmp<S> where S { () }
+    fn variadic_collect(_tmp: *Tmp<S>, args: S) -> Self where S {
+        var v = Vec<str>.new();
+        inline if Type.predicates.is_tuple(S) {
+            inline for (_idx, elem) in args'tuple_indexed {
+                inline if elem'type == str {
+                    v.push(elem)! { _ => std.process.abort() };
+                }
+            };
+        }
+        v.as(Strs)
+    }
+}
+pub fn longest(...strs: Strs) -> &strs str {
+    let v = strs.as(Vec<str>);
+    var best = "";
+    var i: usize = 0usize;
+    while i < v.len() {
+        let cur = v.get(i).unwrap_or("");
+        if cur.len() > best.len() { best = cur; }
+        i = i + 1usize;
+    }
+    best
+}
+pub fn main() -> void {
+    var s1 = String.from_str("hi")! { _ => std.process.abort() };
+    var s2 = String.from_str("hello world")! { _ => std.process.abort() };
+    let r = longest(s1.as_str(), s2.as_str());
+    s2.push_str("!!!")! { _ => std.process.abort() };
+    let _ = r.len();
+}
+"#,
+    );
+    assert_eq!(
+        n, 1,
+        "expected E7302 for newtype Strs variadic longest after s2.push_str:\n{out}"
+    );
+    assert!(out.contains("[E7302]"), "{out}");
 
     let _ = fs::remove_dir_all(&dir);
 }
