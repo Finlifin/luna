@@ -3255,6 +3255,175 @@ pub fn main() -> i32 {
     });
 }
 
+#[test]
+fn issue_0008_pattern_enum_and_ptr_enum_match_e2e() {
+    let positive_source = r#"
+use std.prelude.*;
+use std.text.utf8.{Utf8Byte, utf8_byte, utf8_len, decode_hex_digit, parse_hex4_bytes};
+
+-- #3: constant-only `.discrete_tag true` enum (no `0b...` variants)
+enum DelimByte {
+    .base_type u8,
+    .width 8,
+    .discrete_tag true,
+
+    tab = 0x09,
+    lf = 0x0A,
+    space = 0x20,
+    colon = 0x3A,
+}
+
+-- #4: grouped variants containing bit-pattern variants (exhaustive 16-bit)
+enum GroupedUtf16 {
+    .base_type u16,
+    .width 16,
+    .discrete_tag true,
+
+    surrogate.{
+        high: 0b110110 (payload: BitVec<10>),
+        low: 0b110111 (payload: BitVec<10>),
+    },
+    bmp_0: 0b0 (bits: BitVec<15>),
+    bmp_10: 0b10 (bits: BitVec<14>),
+    bmp_1100: 0b1100 (bits: BitVec<12>),
+    bmp_11010: 0b11010 (bits: BitVec<11>),
+    bmp_111: 0b111 (bits: BitVec<13>),
+}
+
+pure fn classify_delim(b: u8) -> i32 {
+    let d? = DelimByte.try_from(b) else { return 0i32; };
+    d match {
+        .tab => 1i32,
+        .lf => 2i32,
+        .space => 3i32,
+        .colon => 4i32,
+    }
+}
+
+pure fn classify_u16_leaf(u: u16) -> u32 {
+    let unit: GroupedUtf16 = u.as(GroupedUtf16);
+    unit match {
+        .surrogate.high { payload: h } => 10000u32 + h.as(u32),
+        .surrogate.low { payload: l } => 20000u32 + l.as(u32),
+        _ => 0u32,
+    }
+}
+
+pure fn is_surrogate_group(u: u16) -> bool {
+    let unit = u.as(GroupedUtf16);
+    unit match {
+        .surrogate => true,
+        _ => false,
+    }
+}
+
+pure fn test_exhaustive_bv_as(b: u8) -> u32 {
+    let bv = b'bitvec[0..8];
+    let ub = bv.as(Utf8Byte);
+    ub match {
+        .ascii { bits } => bits.as(u32),
+        _ => 999u32,
+    }
+}
+
+-- #6: Direct `match` on `*Enum` with non-Copy payload (String) and wildcard drop safety
+enum Node {
+    null_val,
+    bool_val(bool),
+    text_val(String),
+    pair_val(i32, String),
+}
+
+impl Node {
+    fn tag_score(*self) -> i32 {
+        self match {
+            .null_val => 10i32,
+            .bool_val(true) => 21i32,
+            .bool_val(false) => 20i32,
+            .text_val(s) => 30i32 + s.len().as(i32),
+            .pair_val(n, _) => 40i32 + n.*,
+        }
+    }
+}
+
+fn match_ptr_pattern_enum(p: *Utf8Byte) -> u32 {
+    p match {
+        .ascii { bits } => bits.as(u32),
+        .lead2 { bits } => 100u32 + bits.as(u32),
+        _ => 0u32,
+    }
+}
+
+pub fn main() -> i32 {
+    -- #1 + #5: std.text.utf8 pure conversions across package boundary
+    if utf8_len(0x41u32) != 1usize { return 1i32; }
+    if utf8_len(0xD800u32) != 0usize { return 2i32; }
+    if test_exhaustive_bv_as(0x41u8) != 65u32 { return 3i32; }
+    let h4? = parse_hex4_bytes(0x31u8, 0x41u8, 0x62u8, 0x46u8) else { return 4i32; };
+    if h4 != 0x1ABFu32 { return 5i32; }
+    if decode_hex_digit(0x7Au8) != null { return 6i32; }
+
+    -- #3: constant-only `.discrete_tag true` enum
+    if classify_delim(0x09u8) != 1i32 { return 10i32; }
+    if classify_delim(0x0Au8) != 2i32 { return 11i32; }
+    if classify_delim(0x20u8) != 3i32 { return 12i32; }
+    if classify_delim(0x3Au8) != 4i32 { return 13i32; }
+    if classify_delim(0x00u8) != 0i32 { return 14i32; }
+    if classify_delim(0x01u8) != 0i32 { return 15i32; }
+
+    -- #4: grouped bit-pattern variants (whole group + leaf destructuring + construction)
+    if not is_surrogate_group(0xD83Du16) { return 20i32; }
+    if not is_surrogate_group(0xDE00u16) { return 21i32; }
+    if is_surrogate_group(0x0041u16) { return 22i32; }
+    if classify_u16_leaf(0xD83Du16) != 10061u32 { return 23i32; }
+    if classify_u16_leaf(0xDE00u16) != 20512u32 { return 24i32; }
+    if classify_u16_leaf(0x0041u16) != 0u32 { return 25i32; }
+    let constructed = GroupedUtf16.surrogate.high(.payload = 0x3Du16'bitvec[0..10]);
+    if constructed.as(u16) != 0xD83Du16 { return 26i32; }
+
+    -- #6: Direct `*Enum` match on non-Copy enum (borrowed payloads, no double-free)
+    var n0 = Node.null_val;
+    var n1 = Node.bool_val(true);
+    var n2 = Node.bool_val(false);
+    var s3 = String.from_str("hello")! { _ => return 38i32 };
+    var s4 = String.from_str("world")! { _ => return 39i32 };
+    var n3 = Node.text_val(s3);
+    var n4 = Node.pair_val(7i32, s4);
+    if n0.ref.tag_score() != 10i32 { return 30i32; }
+    if n1.ref.tag_score() != 21i32 { return 31i32; }
+    if n2.ref.tag_score() != 20i32 { return 32i32; }
+    if n3.ref.tag_score() != 35i32 { return 33i32; }
+    if n4.ref.tag_score() != 47i32 { return 34i32; }
+    -- Call again to verify n3/n4 payloads were borrowed, not moved or dropped!
+    if n3.ref.tag_score() != 35i32 { return 35i32; }
+    if n4.ref.tag_score() != 47i32 { return 36i32; }
+
+    -- #6: Direct `*PatternEnum` match
+    var ub = utf8_byte(0x42u8);
+    if match_ptr_pattern_enum(ub.ref) != 66u32 { return 37i32; }
+
+    0i32
+}
+"#;
+    build_and_run_ok("issue_0008_pattern_enum_pos", positive_source);
+
+    with_reject_batch("issue_0008_pattern_enum_rej", || {
+        assert_rejects_semantic(
+            "non_exhaustive_pattern_enum_as_rejected",
+            r#"
+use std.text.utf8.AsciiHexByte;
+
+pub fn main() -> i32 {
+    let x = 0x30u8.as(AsciiHexByte);
+    let _ = x;
+    0i32
+}
+"#,
+            &["E2269", "try_from"],
+        );
+    });
+}
+
 #[allow(dead_code)]
 fn _keep_assert_check_ok_used() {
     let _ = assert_check_ok as fn(&str, &str);

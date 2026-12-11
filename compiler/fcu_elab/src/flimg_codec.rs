@@ -43,8 +43,8 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v21: always embed demand-paged FHF1 HIR files for warm check/build comptime calls).
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4965; // "FCU_FLIe"
+/// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v22: persist `Fcu.pattern_enums` layouts in FSM3).
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4966; // "FCU_FLIf"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM3`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
@@ -79,6 +79,8 @@ const PRES_OPEN_DEF: u16 = 1 << 8;
 const PRES_SUMMARY_EXTRAS: u16 = 1 << 9;
 
 const PRES_CONTRACT: u16 = 1 << 10;
+
+const PRES_PATTERN_ENUM: u16 = 1 << 11;
 
 // ── TermSection Compact Codec Tags ──────────────────────────────────────────
 
@@ -1985,6 +1987,24 @@ struct RawContractRec {
     boundary: u8,
 }
 
+struct RawPatternEnumFieldRec {
+    name_str: u32,
+    bit_start: u32,
+    bit_width: u32,
+    ty: u32,
+}
+
+struct RawPatternEnumVariantRec {
+    fixed_mask: u128,
+    fixed_value: u128,
+    fields: Vec<RawPatternEnumFieldRec>,
+}
+
+struct RawPatternEnumRec {
+    bit_width: u32,
+    variants: Vec<RawPatternEnumVariantRec>,
+}
+
 struct RawDeclMetaRec {
     parent_disk: u32,
     module_rel: u32,
@@ -1999,6 +2019,7 @@ struct RawDeclMetaRec {
     open_def: Option<RawOpenDefRec>,
     summary_extras: Option<RawSummaryExtrasRec>,
     contract: Option<RawContractRec>,
+    pattern_enum: Option<RawPatternEnumRec>,
 }
 
 fn decode_semantic_meta_blob(bytes: &[u8]) -> Result<Vec<RawDeclMetaRec>, FlimgError> {
@@ -2183,6 +2204,38 @@ fn decode_semantic_meta_blob(bytes: &[u8]) -> Result<Vec<RawDeclMetaRec>, FlimgE
         } else {
             None
         };
+        let pattern_enum = if (mask & PRES_PATTERN_ENUM) != 0 {
+            let bit_width = r.get_u32()?;
+            let vcount = r.get_u32()? as usize;
+            let mut variants = Vec::with_capacity(vcount);
+            for _ in 0..vcount {
+                let m_lo = r.get_u64()? as u128;
+                let m_hi = r.get_u64()? as u128;
+                let v_lo = r.get_u64()? as u128;
+                let v_hi = r.get_u64()? as u128;
+                let fcount = r.get_u32()? as usize;
+                let mut fields = Vec::with_capacity(fcount);
+                for _ in 0..fcount {
+                    fields.push(RawPatternEnumFieldRec {
+                        name_str: r.get_u32()?,
+                        bit_start: r.get_u32()?,
+                        bit_width: r.get_u32()?,
+                        ty: r.get_u32()?,
+                    });
+                }
+                variants.push(RawPatternEnumVariantRec {
+                    fixed_mask: m_lo | (m_hi << 64),
+                    fixed_value: v_lo | (v_hi << 64),
+                    fields,
+                });
+            }
+            Some(RawPatternEnumRec {
+                bit_width,
+                variants,
+            })
+        } else {
+            None
+        };
         out.push(RawDeclMetaRec {
             parent_disk,
             module_rel,
@@ -2197,6 +2250,7 @@ fn decode_semantic_meta_blob(bytes: &[u8]) -> Result<Vec<RawDeclMetaRec>, FlimgE
             open_def,
             summary_extras,
             contract,
+            pattern_enum,
         });
     }
     Ok(out)
@@ -2437,6 +2491,7 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
                 .and_then(|sid| fcu.summaries.get(*sid))
                 .copied();
             let contract_opt = fcu.decls.contracts.get(decl.0).copied();
+            let pattern_enum_opt = fcu.pattern_enums.read().get(&decl).cloned();
 
             let mut mask = 0u16;
             if sig_opt.is_some() {
@@ -2471,6 +2526,9 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
             }
             if contract_opt.is_some() {
                 mask |= PRES_CONTRACT;
+            }
+            if pattern_enum_opt.is_some() {
+                mask |= PRES_PATTERN_ENUM;
             }
             meta_blob.put_u16(mask);
 
@@ -2615,6 +2673,23 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
                 meta_blob.put_raw_u32_slice(&fcu.pool, c.outcomes);
                 meta_blob.put_u8(c.safety_level as u8);
                 meta_blob.put_u8(c.boundary as u8);
+            }
+            if let Some(pe) = pattern_enum_opt {
+                meta_blob.put_u32(pe.bit_width);
+                meta_blob.put_u32(pe.variants.len() as u32);
+                for v in &pe.variants {
+                    meta_blob.put_u64(v.fixed_mask as u64);
+                    meta_blob.put_u64((v.fixed_mask >> 64) as u64);
+                    meta_blob.put_u64(v.fixed_value as u64);
+                    meta_blob.put_u64((v.fixed_value >> 64) as u64);
+                    meta_blob.put_u32(v.fields.len() as u32);
+                    for f in &v.fields {
+                        meta_blob.put_u32(encoder.encode_sym(f.name));
+                        meta_blob.put_u32(f.bit_start);
+                        meta_blob.put_u32(f.bit_width);
+                        meta_blob.put_u32(encoder.encode_term(f.ty, 0));
+                    }
+                }
             }
         }
 
@@ -3091,6 +3166,38 @@ pub fn mount_upstream_flimg(
                         field_offsets,
                         bit_packed_valid: l.bit_packed_valid,
                         is_formed_nullary: l.is_formed_nullary,
+                    },
+                );
+            }
+            if let Some(pe) = &rec.pattern_enum {
+                let mut variants = Vec::with_capacity(pe.variants.len());
+                for v in &pe.variants {
+                    let mut fields = Vec::with_capacity(v.fields.len());
+                    for f in &v.fields {
+                        let s = flimg.string_at(f.name_str).unwrap_or("");
+                        let name = fcu.pool.intern_sym(ThreadId::MAIN, s);
+                        let ty = term_table
+                            .get(f.ty as usize)
+                            .copied()
+                            .unwrap_or(TermId::ANY_TYPE);
+                        fields.push(fcu::PatternEnumFieldSpec {
+                            name,
+                            bit_start: f.bit_start,
+                            bit_width: f.bit_width,
+                            ty,
+                        });
+                    }
+                    variants.push(fcu::PatternEnumVariantSpec {
+                        fixed_mask: v.fixed_mask,
+                        fixed_value: v.fixed_value,
+                        fields,
+                    });
+                }
+                fcu.pattern_enums.write().insert(
+                    decl_id,
+                    fcu::PatternEnumLayout {
+                        bit_width: pe.bit_width,
+                        variants,
                     },
                 );
             }

@@ -1849,6 +1849,9 @@ impl<'a> UnitLowerer<'a> {
                 index,
                 fields,
             } => {
+                if matches!(self.fcu.pool.view(scrut_ty), TermData::Pointer(_)) {
+                    return;
+                }
                 let args: SmallVec<[TermId; 4]> = match self.fcu.pool.view(scrut_ty) {
                     TermData::Nominal { args, .. } => args.into_iter().collect(),
                     _ => SmallVec::new(),

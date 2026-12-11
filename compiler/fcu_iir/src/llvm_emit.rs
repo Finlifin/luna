@@ -5655,6 +5655,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 index,
                 fields,
             } => {
+                if matches!(self.fcu.pool.view(scrut_ty), TermData::Pointer(_)) {
+                    return;
+                }
                 let args: Vec<TermId> = match self.fcu.pool.view(scrut_ty) {
                     TermData::Nominal { args, .. } => args.into_iter().collect(),
                     _ => Vec::new(),
@@ -5744,12 +5747,46 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         fail_bb: LlvmBlockId,
         used_fail: &mut bool,
     ) -> Result<(), EmitError> {
+        self.emit_pattern_match_inner(
+            ctx,
+            pat,
+            scrut_val,
+            scrut_ty_term,
+            false,
+            fail_bb,
+            used_fail,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_pattern_match_inner(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        pat: PatId,
+        scrut_val: LlvmValId,
+        scrut_ty_term: TermId,
+        by_ptr: bool,
+        fail_bb: LlvmBlockId,
+        used_fail: &mut bool,
+    ) -> Result<(), EmitError> {
         if pat.is_none() || pat.index() >= ctx.unit.patterns.len() {
             return Ok(());
         }
+        let unwrap_ptr = |ty: TermId, ptr_flag: bool| -> (TermId, bool) {
+            if ptr_flag {
+                (ty, true)
+            } else if let TermData::Pointer(inner) = self.fcu.pool.view(ty) {
+                (inner, true)
+            } else {
+                (ty, false)
+            }
+        };
         match ctx.unit.patterns.view(pat) {
             PatView::Wild => {
-                if let Some(&(flag_slot, val_slot, _)) = ctx.active_wild_drops.get(&pat) {
+                if !by_ptr
+                    && !matches!(self.fcu.pool.view(scrut_ty_term), TermData::Pointer(_))
+                    && let Some(&(flag_slot, val_slot, _)) = ctx.active_wild_drops.get(&pat)
+                {
                     let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
                     let one_i8 = self.sink.const_int(i8_ty, 1, false);
                     self.sink.build_store(scrut_val, val_slot);
@@ -5764,11 +5801,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         .build_store(scrut_val, ctx.local_slots[local.index()]);
                 }
                 if inner.is_some() {
-                    self.emit_pattern_match(
+                    self.emit_pattern_match_inner(
                         ctx,
                         inner,
                         scrut_val,
                         scrut_ty_term,
+                        by_ptr,
                         fail_bb,
                         used_fail,
                     )?;
@@ -5776,7 +5814,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(())
             }
             PatView::LitInline(lit) => {
-                let scrut_ty = self.lower_type(scrut_ty_term);
+                let (eff_ty_term, is_ptr) = unwrap_ptr(scrut_ty_term, by_ptr);
+                let scrut_ty = self.lower_type(eff_ty_term);
+                let cmp_val = if is_ptr {
+                    self.sink.build_load(scrut_ty, scrut_val, "pat_pld")
+                } else {
+                    scrut_val
+                };
                 let lit_val = match lit {
                     PatInlineLit::Bool(b) => self.sink.const_int(scrut_ty, b as u64, false),
                     PatInlineLit::Char(c) => self.sink.const_int(scrut_ty, c as u64, false),
@@ -5787,12 +5831,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                     PatInlineLit::Float32(bits) => self.sink.const_float(scrut_ty, bits as u64),
                 };
-                let pred = if is_float_term(self.fcu, scrut_ty_term) {
+                let pred = if is_float_term(self.fcu, eff_ty_term) {
                     LlvmCmpPred::Oeq
                 } else {
                     LlvmCmpPred::Eq
                 };
-                let eq = self.sink.build_icmp(pred, scrut_val, lit_val, "pat_eq");
+                let eq = self.sink.build_icmp(pred, cmp_val, lit_val, "pat_eq");
                 let ok_lbl = self.fresh_label("pat_ok");
                 let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
                 *used_fail = true;
@@ -5802,10 +5846,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(())
             }
             PatView::LitTerm(term) => {
+                let (eff_ty_term, is_ptr) = unwrap_ptr(scrut_ty_term, by_ptr);
                 // Shorthand enum variant patterns (`.OutOfMemory`) arrive as `ValSymbol(sym)`
-                // matched against an Enum nominal scrutinee: resolve the variant discriminant tag!
+                // matched against an Enum (or `*Enum`) nominal scrutinee: resolve the variant tag!
                 if let (TermData::ValSymbol(vsym), TermData::Nominal { decl, args }) =
-                    (self.fcu.pool.view(term), self.fcu.pool.view(scrut_ty_term))
+                    (self.fcu.pool.view(term), self.fcu.pool.view(eff_ty_term))
                 {
                     if let Some(hdr) = self.fcu.decls.nominals.get(decl.0) {
                         if matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum) {
@@ -5828,24 +5873,72 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 }
                             }
                             if let Some(vidx) = found_idx {
+                                if let Some(pe) = self.fcu.pattern_enums.read().get(&decl).cloned()
+                                    && let Some(vspec) = pe.variants.get(vidx as usize)
+                                {
+                                    let scrut_ty = self.lower_type(eff_ty_term);
+                                    let raw_val = if is_ptr {
+                                        self.sink.build_load(scrut_ty, scrut_val, "pe_ld")
+                                    } else {
+                                        scrut_val
+                                    };
+                                    let mask_c = self.const_int_u128(
+                                        scrut_ty,
+                                        pe.bit_width,
+                                        vspec.fixed_mask,
+                                    );
+                                    let val_c = self.const_int_u128(
+                                        scrut_ty,
+                                        pe.bit_width,
+                                        vspec.fixed_value,
+                                    );
+                                    let masked = self.sink.build_and(raw_val, mask_c, "pe_mask");
+                                    let eq = self.sink.build_icmp(
+                                        LlvmCmpPred::Eq,
+                                        masked,
+                                        val_c,
+                                        "pe_eq",
+                                    );
+                                    let ok_lbl = self.fresh_label("pe_ok");
+                                    let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
+                                    *used_fail = true;
+                                    self.sink.build_cond_br(eq, ok_bb, fail_bb);
+                                    self.sink.position_at_end(ok_bb);
+                                    ctx.current_bb = ok_bb;
+                                    return Ok(());
+                                }
                                 let arg_vec: Vec<TermId> = args.into_iter().collect();
                                 let has_pay = enum_has_payload(self.fcu, decl, &arg_vec);
+                                let inner_llvm_ty = self.lower_type(eff_ty_term);
                                 let (tag_val, tag_ty) = if has_pay {
-                                    let t = self.sink.build_extract_value(scrut_val, 0, "ev_tag");
-                                    let tty = match lower_term_to_physical_type(
-                                        self.fcu,
-                                        scrut_ty_term,
-                                    ) {
-                                        PhysicalLlvmType::Struct { fields: sf, .. }
-                                            if !sf.is_empty() =>
-                                        {
-                                            self.intern_physical_type(&sf[0])
-                                        }
-                                        _ => self.sink.define_type(LlvmTypeDesc::Int(8)),
+                                    let tty =
+                                        match lower_term_to_physical_type(self.fcu, eff_ty_term) {
+                                            PhysicalLlvmType::Struct { fields: sf, .. }
+                                                if !sf.is_empty() =>
+                                            {
+                                                self.intern_physical_type(&sf[0])
+                                            }
+                                            _ => self.sink.define_type(LlvmTypeDesc::Int(8)),
+                                        };
+                                    let t = if is_ptr {
+                                        let tptr = self.sink.build_struct_gep(
+                                            inner_llvm_ty,
+                                            scrut_val,
+                                            0,
+                                            "ev_tptr",
+                                        );
+                                        self.sink.build_load(tty, tptr, "ev_tag")
+                                    } else {
+                                        self.sink.build_extract_value(scrut_val, 0, "ev_tag")
                                     };
                                     (t, tty)
                                 } else {
-                                    (scrut_val, self.lower_type(scrut_ty_term))
+                                    let t = if is_ptr {
+                                        self.sink.build_load(inner_llvm_ty, scrut_val, "ev_tag")
+                                    } else {
+                                        scrut_val
+                                    };
+                                    (t, inner_llvm_ty)
                                 };
                                 let exp = self.sink.const_int(tag_ty, vidx, false);
                                 let eq =
@@ -5862,8 +5955,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         }
                     }
                 }
-                let scrut_ty = self.lower_type(scrut_ty_term);
-                let lit_val = match (self.fcu.pool.view(scrut_ty_term), self.fcu.pool.view(term)) {
+                let scrut_ty = self.lower_type(eff_ty_term);
+                let cmp_val = if is_ptr {
+                    self.sink.build_load(scrut_ty, scrut_val, "pat_pld")
+                } else {
+                    scrut_val
+                };
+                let lit_val = match (self.fcu.pool.view(eff_ty_term), self.fcu.pool.view(term)) {
                     (TermData::Primitive(Primitive::F32), TermData::ValFloat64(bits)) => {
                         let f32_bits = (f64::from_bits(bits) as f32).to_bits() as u64;
                         self.sink.const_float(scrut_ty, f32_bits)
@@ -5871,16 +5969,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     _ => self.emit_const_term_val(term, scrut_ty)?,
                 };
                 let eq = if matches!(
-                    self.fcu.pool.view(scrut_ty_term),
+                    self.fcu.pool.view(eff_ty_term),
                     TermData::Primitive(Primitive::Str)
                 ) {
-                    self.sink.build_str_eq(scrut_val, lit_val, "pat_streq")
-                } else if is_float_term(self.fcu, scrut_ty_term) {
+                    self.sink.build_str_eq(cmp_val, lit_val, "pat_streq")
+                } else if is_float_term(self.fcu, eff_ty_term) {
                     self.sink
-                        .build_icmp(LlvmCmpPred::Oeq, scrut_val, lit_val, "pat_feq")
+                        .build_icmp(LlvmCmpPred::Oeq, cmp_val, lit_val, "pat_feq")
                 } else {
                     self.sink
-                        .build_icmp(LlvmCmpPred::Eq, scrut_val, lit_val, "pat_teq")
+                        .build_icmp(LlvmCmpPred::Eq, cmp_val, lit_val, "pat_teq")
                 };
                 let ok_lbl = self.fresh_label("pat_ok");
                 let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
@@ -5893,14 +5991,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             PatView::LitPending {
                 spelling, negative, ..
             } => {
+                let (eff_ty_term, is_ptr) = unwrap_ptr(scrut_ty_term, by_ptr);
                 let s = self.fcu.pool.sym_str(spelling);
                 let mag: u128 = s
                     .parse::<u128>()
                     .unwrap_or_else(|_| s.parse::<i128>().map_or(0, |v| v.unsigned_abs()));
                 let val_u128 = if negative { mag.wrapping_neg() } else { mag };
-                let scrut_ty = self.lower_type(scrut_ty_term);
+                let scrut_ty = self.lower_type(eff_ty_term);
+                let cmp_val = if is_ptr {
+                    self.sink.build_load(scrut_ty, scrut_val, "pat_pld")
+                } else {
+                    scrut_val
+                };
                 let lit_val = if matches!(
-                    self.fcu.pool.view(scrut_ty_term),
+                    self.fcu.pool.view(eff_ty_term),
                     TermData::Primitive(Primitive::I128 | Primitive::U128)
                 ) {
                     let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
@@ -5912,7 +6016,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 };
                 let eq = self
                     .sink
-                    .build_icmp(LlvmCmpPred::Eq, scrut_val, lit_val, "pat_peq");
+                    .build_icmp(LlvmCmpPred::Eq, cmp_val, lit_val, "pat_peq");
                 let ok_lbl = self.fresh_label("pat_ok");
                 let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
                 *used_fail = true;
@@ -6069,13 +6173,19 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
             }
             PatView::VariantUnit { declaration, index } => {
+                let (eff_ty_term, is_ptr) = unwrap_ptr(scrut_ty_term, by_ptr);
                 if let Some(pe) = self.fcu.pattern_enums.read().get(&declaration).cloned()
                     && let Some(vspec) = pe.variants.get(index as usize)
                 {
-                    let scrut_ty = self.lower_type(scrut_ty_term);
+                    let scrut_ty = self.lower_type(eff_ty_term);
+                    let raw_val = if is_ptr {
+                        self.sink.build_load(scrut_ty, scrut_val, "pe_ld")
+                    } else {
+                        scrut_val
+                    };
                     let mask_c = self.const_int_u128(scrut_ty, pe.bit_width, vspec.fixed_mask);
                     let val_c = self.const_int_u128(scrut_ty, pe.bit_width, vspec.fixed_value);
-                    let masked = self.sink.build_and(scrut_val, mask_c, "pe_mask");
+                    let masked = self.sink.build_and(raw_val, mask_c, "pe_mask");
                     let eq = self
                         .sink
                         .build_icmp(LlvmCmpPred::Eq, masked, val_c, "pe_eq");
@@ -6087,21 +6197,34 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     ctx.current_bb = ok_bb;
                     return Ok(());
                 }
-                let args: Vec<TermId> = match self.fcu.pool.view(scrut_ty_term) {
+                let args: Vec<TermId> = match self.fcu.pool.view(eff_ty_term) {
                     TermData::Nominal { args, .. } => args.into_iter().collect(),
                     _ => Vec::new(),
                 };
+                let inner_llvm_ty = self.lower_type(eff_ty_term);
                 let (tag_val, tag_ty) = if enum_has_payload(self.fcu, declaration, &args) {
-                    let t = self.sink.build_extract_value(scrut_val, 0, "ev_tag");
-                    let tty = match lower_term_to_physical_type(self.fcu, scrut_ty_term) {
+                    let tty = match lower_term_to_physical_type(self.fcu, eff_ty_term) {
                         PhysicalLlvmType::Struct { fields: sf, .. } if !sf.is_empty() => {
                             self.intern_physical_type(&sf[0])
                         }
                         _ => self.sink.define_type(LlvmTypeDesc::Int(8)),
                     };
+                    let t = if is_ptr {
+                        let tptr =
+                            self.sink
+                                .build_struct_gep(inner_llvm_ty, scrut_val, 0, "ev_tptr");
+                        self.sink.build_load(tty, tptr, "ev_tag")
+                    } else {
+                        self.sink.build_extract_value(scrut_val, 0, "ev_tag")
+                    };
                     (t, tty)
                 } else {
-                    (scrut_val, self.lower_type(scrut_ty_term))
+                    let t = if is_ptr {
+                        self.sink.build_load(inner_llvm_ty, scrut_val, "ev_tag")
+                    } else {
+                        scrut_val
+                    };
+                    (t, inner_llvm_ty)
                 };
                 let exp = self.sink.const_int(tag_ty, index as u64, false);
                 let eq = self.sink.build_icmp(LlvmCmpPred::Eq, tag_val, exp, "ev_eq");
@@ -6118,13 +6241,19 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 index,
                 fields,
             } => {
+                let (eff_ty_term, is_ptr) = unwrap_ptr(scrut_ty_term, by_ptr);
                 if let Some(pe) = self.fcu.pattern_enums.read().get(&declaration).cloned()
                     && let Some(vspec) = pe.variants.get(index as usize)
                 {
-                    let scrut_ty = self.lower_type(scrut_ty_term);
+                    let scrut_ty = self.lower_type(eff_ty_term);
+                    let raw_val = if is_ptr {
+                        self.sink.build_load(scrut_ty, scrut_val, "pe_ld")
+                    } else {
+                        scrut_val
+                    };
                     let mask_c = self.const_int_u128(scrut_ty, pe.bit_width, vspec.fixed_mask);
                     let val_c = self.const_int_u128(scrut_ty, pe.bit_width, vspec.fixed_value);
-                    let masked = self.sink.build_and(scrut_val, mask_c, "pe_mask");
+                    let masked = self.sink.build_and(raw_val, mask_c, "pe_mask");
                     let eq = self
                         .sink
                         .build_icmp(LlvmCmpPred::Eq, masked, val_c, "pe_eq");
@@ -6138,7 +6267,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     for (fi, sp) in sub_pats.into_iter().enumerate() {
                         if let Some(fspec) = vspec.fields.get(fi) {
                             let raw = self.sink.build_bit_extract(
-                                scrut_val,
+                                raw_val,
                                 fspec.bit_start,
                                 fspec.bit_width.max(1),
                                 "pe_f",
@@ -6160,22 +6289,35 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                     return Ok(());
                 }
-                let args: Vec<TermId> = match self.fcu.pool.view(scrut_ty_term) {
+                let args: Vec<TermId> = match self.fcu.pool.view(eff_ty_term) {
                     TermData::Nominal { args, .. } => args.into_iter().collect(),
                     _ => Vec::new(),
                 };
                 let has_pay = enum_has_payload(self.fcu, declaration, &args);
+                let inner_llvm_ty = self.lower_type(eff_ty_term);
                 let (tag_val, tag_ty) = if has_pay {
-                    let t = self.sink.build_extract_value(scrut_val, 0, "ev_tag");
-                    let tty = match lower_term_to_physical_type(self.fcu, scrut_ty_term) {
+                    let tty = match lower_term_to_physical_type(self.fcu, eff_ty_term) {
                         PhysicalLlvmType::Struct { fields: sf, .. } if !sf.is_empty() => {
                             self.intern_physical_type(&sf[0])
                         }
                         _ => self.sink.define_type(LlvmTypeDesc::Int(8)),
                     };
+                    let t = if is_ptr {
+                        let tptr =
+                            self.sink
+                                .build_struct_gep(inner_llvm_ty, scrut_val, 0, "ev_tptr");
+                        self.sink.build_load(tty, tptr, "ev_tag")
+                    } else {
+                        self.sink.build_extract_value(scrut_val, 0, "ev_tag")
+                    };
                     (t, tty)
                 } else {
-                    (scrut_val, self.lower_type(scrut_ty_term))
+                    let t = if is_ptr {
+                        self.sink.build_load(inner_llvm_ty, scrut_val, "ev_tag")
+                    } else {
+                        scrut_val
+                    };
+                    (t, inner_llvm_ty)
                 };
                 let exp = self.sink.const_int(tag_ty, index as u64, false);
                 let eq = self.sink.build_icmp(LlvmCmpPred::Eq, tag_val, exp, "ev_eq");
@@ -6190,27 +6332,43 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let field_terms = enum_variant_field_terms(self.fcu, declaration, index, &args);
                     let field_llvm_tys: Vec<LlvmTypeId> =
                         field_terms.iter().map(|&ft| self.lower_type(ft)).collect();
-                    let scrut_ty = self.lower_type(scrut_ty_term);
-                    let slot = self.sink.build_alloca(scrut_ty, "ev_unp");
-                    self.sink.build_store(scrut_val, slot);
-                    let pptr = self.sink.build_struct_gep(scrut_ty, slot, 1, "ev_pptr");
                     let tup_ty = self.sink.define_type(LlvmTypeDesc::Struct {
                         fields: field_llvm_tys,
                         packed: false,
                     });
-                    let tup_val = self.sink.build_load(tup_ty, pptr, "ev_pay");
-                    let mut deferred_wilds = Vec::new();
-                    for (fi, sp) in sub_pats.into_iter().enumerate() {
-                        let fv = self.sink.build_extract_value(tup_val, fi as u32, "ev_f");
-                        let ft = field_terms.get(fi).copied().unwrap_or(TermId::ANY_TYPE);
-                        if matches!(ctx.unit.patterns.view(sp), PatView::Wild) {
-                            deferred_wilds.push((sp, fv, ft));
-                        } else {
+                    if is_ptr {
+                        let pptr =
+                            self.sink
+                                .build_struct_gep(inner_llvm_ty, scrut_val, 1, "ev_pptr");
+                        for (fi, sp) in sub_pats.into_iter().enumerate() {
+                            let fptr =
+                                self.sink
+                                    .build_struct_gep(tup_ty, pptr, fi as u32, "ev_fptr");
+                            let ft = field_terms.get(fi).copied().unwrap_or(TermId::ANY_TYPE);
+                            self.emit_pattern_match_inner(
+                                ctx, sp, fptr, ft, true, fail_bb, used_fail,
+                            )?;
+                        }
+                    } else {
+                        let slot = self.sink.build_alloca(inner_llvm_ty, "ev_unp");
+                        self.sink.build_store(scrut_val, slot);
+                        let pptr = self
+                            .sink
+                            .build_struct_gep(inner_llvm_ty, slot, 1, "ev_pptr");
+                        let tup_val = self.sink.build_load(tup_ty, pptr, "ev_pay");
+                        let mut deferred_wilds = Vec::new();
+                        for (fi, sp) in sub_pats.into_iter().enumerate() {
+                            let fv = self.sink.build_extract_value(tup_val, fi as u32, "ev_f");
+                            let ft = field_terms.get(fi).copied().unwrap_or(TermId::ANY_TYPE);
+                            if matches!(ctx.unit.patterns.view(sp), PatView::Wild) {
+                                deferred_wilds.push((sp, fv, ft));
+                            } else {
+                                self.emit_pattern_match(ctx, sp, fv, ft, fail_bb, used_fail)?;
+                            }
+                        }
+                        for (sp, fv, ft) in deferred_wilds {
                             self.emit_pattern_match(ctx, sp, fv, ft, fail_bb, used_fail)?;
                         }
-                    }
-                    for (sp, fv, ft) in deferred_wilds {
-                        self.emit_pattern_match(ctx, sp, fv, ft, fail_bb, used_fail)?;
                     }
                 }
                 Ok(())
@@ -6222,8 +6380,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             | PatView::NormalForm {
                 arguments: fields, ..
             } => {
+                let (eff_ty_term, is_ptr) = unwrap_ptr(scrut_ty_term, by_ptr);
                 let sub_pats: Vec<PatId> = fields.iter().collect();
-                let is_newtype = match self.fcu.pool.view(scrut_ty_term) {
+                let is_newtype = match self.fcu.pool.view(eff_ty_term) {
                     TermData::Nominal { decl, .. } => self
                         .fcu
                         .decls
@@ -6235,14 +6394,31 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if is_newtype {
                     if let Some(&sp) = sub_pats.first() {
                         let ft = self
-                            .project_field_term(scrut_ty_term, 0)
-                            .unwrap_or(scrut_ty_term);
-                        self.emit_pattern_match(ctx, sp, scrut_val, ft, fail_bb, used_fail)?;
+                            .project_field_term(eff_ty_term, 0)
+                            .unwrap_or(eff_ty_term);
+                        self.emit_pattern_match_inner(
+                            ctx, sp, scrut_val, ft, is_ptr, fail_bb, used_fail,
+                        )?;
+                    }
+                    return Ok(());
+                }
+                if is_ptr {
+                    let agg_ty = self.lower_type(eff_ty_term);
+                    for (fi, sp) in sub_pats.into_iter().enumerate() {
+                        let ft = self
+                            .project_field_term(eff_ty_term, fi as u32)
+                            .unwrap_or(TermId::ANY_TYPE);
+                        let fptr =
+                            self.sink
+                                .build_struct_gep(agg_ty, scrut_val, fi as u32, "pat_fptr");
+                        self.emit_pattern_match_inner(
+                            ctx, sp, fptr, ft, true, fail_bb, used_fail,
+                        )?;
                     }
                     return Ok(());
                 }
                 let bp_specs =
-                    if let TermData::Nominal { decl, args } = self.fcu.pool.view(scrut_ty_term) {
+                    if let TermData::Nominal { decl, args } = self.fcu.pool.view(eff_ty_term) {
                         let arg_vec: Vec<TermId> = args.into_iter().collect();
                         bit_packed_struct_fields(self.fcu, decl, &arg_vec, 0).map(|(_, s)| s)
                     } else {
@@ -6251,7 +6427,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let mut deferred_wilds = Vec::new();
                 for (fi, sp) in sub_pats.into_iter().enumerate() {
                     let ft = self
-                        .project_field_term(scrut_ty_term, fi as u32)
+                        .project_field_term(eff_ty_term, fi as u32)
                         .unwrap_or(TermId::ANY_TYPE);
                     let fv = if let Some(ref specs) = bp_specs
                         && let Some(&(bit_off, bit_w, bft)) = specs.get(fi)
@@ -6291,13 +6467,29 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(())
             }
             PatView::AnonRecord(fields) => {
+                let (eff_ty_term, is_ptr) = unwrap_ptr(scrut_ty_term, by_ptr);
                 let sub_pats: Vec<PatId> = fields.iter().map(|(_, p)| p).collect();
+                if is_ptr {
+                    let agg_ty = self.lower_type(eff_ty_term);
+                    for (fi, sp) in sub_pats.into_iter().enumerate() {
+                        let fptr =
+                            self.sink
+                                .build_struct_gep(agg_ty, scrut_val, fi as u32, "pat_afptr");
+                        let ft = self
+                            .project_field_term(eff_ty_term, fi as u32)
+                            .unwrap_or(TermId::ANY_TYPE);
+                        self.emit_pattern_match_inner(
+                            ctx, sp, fptr, ft, true, fail_bb, used_fail,
+                        )?;
+                    }
+                    return Ok(());
+                }
                 for (fi, sp) in sub_pats.into_iter().enumerate() {
                     let fv = self
                         .sink
                         .build_extract_value(scrut_val, fi as u32, "pat_afld");
                     let ft = self
-                        .project_field_term(scrut_ty_term, fi as u32)
+                        .project_field_term(eff_ty_term, fi as u32)
                         .unwrap_or(TermId::ANY_TYPE);
                     self.emit_pattern_match(ctx, sp, fv, ft, fail_bb, used_fail)?;
                 }
@@ -6318,11 +6510,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         fail_bb
                     };
                     let mut alt_failed = false;
-                    self.emit_pattern_match(
+                    self.emit_pattern_match_inner(
                         ctx,
                         *alt,
                         scrut_val,
                         scrut_ty_term,
+                        by_ptr,
                         next_bb,
                         &mut alt_failed,
                     )?;
@@ -6342,15 +6535,22 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 ctx.terminated = false;
                 Ok(())
             }
-            PatView::Remap { pattern, .. } => {
-                self.emit_pattern_match(ctx, pattern, scrut_val, scrut_ty_term, fail_bb, used_fail)
-            }
+            PatView::Remap { pattern, .. } => self.emit_pattern_match_inner(
+                ctx,
+                pattern,
+                scrut_val,
+                scrut_ty_term,
+                by_ptr,
+                fail_bb,
+                used_fail,
+            ),
             PatView::Guard { pattern, .. } => {
-                self.emit_pattern_match(
+                self.emit_pattern_match_inner(
                     ctx,
                     pattern,
                     scrut_val,
                     scrut_ty_term,
+                    by_ptr,
                     fail_bb,
                     used_fail,
                 )?;

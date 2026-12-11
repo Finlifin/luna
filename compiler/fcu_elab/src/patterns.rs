@@ -632,12 +632,19 @@ pub fn elaborate_pattern(
             })
         }
         OwnedPatternKind::Projection(_base, vname) => {
-            let (enum_decl, vidx_opt) = resolve_enum_variant(exec, elab, scrutinee_ty.core, vname);
+            let full_vname = extract_pat_head_name(file, pat_id);
+            let lookup_name = if full_vname.is_empty() {
+                vname.as_str()
+            } else {
+                full_vname.as_str()
+            };
+            let (enum_decl, vidx_opt) =
+                resolve_enum_variant(exec, elab, scrutinee_ty.core, lookup_name);
             let pat_ir = if let Some(d) = enum_decl {
                 if let Some(vidx) = vidx_opt {
                     elab.body.pat_variant(d, vidx, &[], span)
                 } else if let Some(grp) =
-                    try_elaborate_enum_group_pattern(exec, elab, d, vname, span)
+                    try_elaborate_enum_group_pattern(exec, elab, d, lookup_name, span)
                 {
                     return Ok(grp);
                 } else {
@@ -652,7 +659,7 @@ pub fn elaborate_pattern(
                         let diag = elab.emit_error(
                             pat.span,
                             Some(2201),
-                            format!("enum `{ename}` has no variant `{vname}`"),
+                            format!("enum `{ename}` has no variant `{lookup_name}`"),
                         );
                         return Err(ElabError::Failed(diag));
                     }
@@ -662,7 +669,7 @@ pub fn elaborate_pattern(
                     });
                 }
             } else {
-                let sym = elab.intern_sym(vname);
+                let sym = elab.intern_sym(lookup_name);
                 let term = elab
                     .pool()
                     .intern_term(elab.tid(), &semantic_pool::TermKey::ValSymbol(sym));
@@ -671,7 +678,7 @@ pub fn elaborate_pattern(
             Ok(ElabPattern {
                 pat_id: pat_ir,
                 pa_pat: PaPattern::EnumVariant {
-                    tag: VariantTag::named(vname.clone()),
+                    tag: VariantTag::named(lookup_name.to_string()),
                     payload: VariantPayloadPattern::Unit,
                 },
             })
@@ -1878,6 +1885,20 @@ fn term_to_type_desc(
         }
         TermData::Primitive(Primitive::Usize) => TypeDesc::Int(IntType::OpenUnsigned),
         TermData::Primitive(Primitive::BitVec(w)) => TypeDesc::BitVec(w),
+        TermData::Pointer(inner) => {
+            if matches!(
+                elab.pool().view(inner),
+                TermData::Nominal { decl, .. }
+                    if elab.pt.fcu.decls.meta(decl).is_some_and(|m| matches!(
+                        m.kind,
+                        DeclKind::Enum | DeclKind::SyntheticEnum
+                    ))
+            ) {
+                term_to_type_desc(exec, elab, inner)
+            } else {
+                TypeDesc::Any
+            }
+        }
         TermData::Optional(inner) => {
             TypeDesc::Optional(Box::new(term_to_type_desc(exec, elab, inner)))
         }
@@ -1994,7 +2015,8 @@ fn try_elaborate_enum_group_pattern(
         .ok()
         .copied()?;
     let variants = decode_nominal_variants(elab.pool(), hdr.variants);
-    let prefix = format!("{group_name}.");
+    let eff_name = strip_enum_prefix(elab.pt.fcu, enum_decl, group_name);
+    let prefix = format!("{eff_name}.");
     let mut pat_alts = SmallVec::<[PatId; 8]>::new();
     let mut pa_alts = Vec::new();
     for (idx, v) in variants.iter().enumerate() {
@@ -2167,15 +2189,44 @@ fn try_elaborate_case_view_pattern(
     }))
 }
 
+fn unwrap_enum_scrutinee(
+    pool: &semantic_pool::SemanticPool,
+    scrutinee: TermId,
+) -> Option<(DeclId, SmallVec<[TermId; 4]>, bool)> {
+    match pool.view(scrutinee) {
+        TermData::Nominal { decl, args } => Some((decl, args.into_iter().collect(), false)),
+        TermData::Pointer(inner) => match pool.view(inner) {
+            TermData::Nominal { decl, args } => Some((decl, args.into_iter().collect(), true)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn strip_enum_prefix<'a>(
+    fcu: &fcu::Fcu,
+    decl: DeclId,
+    vname: &'a str,
+) -> &'a str {
+    if let Some(meta) = fcu.decls.meta(decl) {
+        let ename = fcu.pool.sym_str(meta.name);
+        if let Some(rest) = vname.strip_prefix(ename)
+            && let Some(rest) = rest.strip_prefix('.')
+        {
+            return rest;
+        }
+    }
+    vname
+}
+
 fn resolve_enum_variant(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
     scrutinee: TermId,
     vname: &str,
 ) -> (Option<DeclId>, Option<u32>) {
-    let decl = match elab.pool().view(scrutinee) {
-        TermData::Nominal { decl, .. } => decl,
-        _ => return (None, None),
+    let Some((decl, _args, _is_ptr)) = unwrap_enum_scrutinee(elab.pool(), scrutinee) else {
+        return (None, None);
     };
     let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec).copied() else {
         return (None, None);
@@ -2183,9 +2234,11 @@ fn resolve_enum_variant(
     if !matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum) {
         return (None, None);
     }
+    let eff_name = strip_enum_prefix(elab.pt.fcu, decl, vname);
     let variants = decode_nominal_variants(elab.pool(), hdr.variants);
     for (idx, v) in variants.iter().enumerate() {
-        if elab.pool().sym_str(v.name) == vname {
+        let s = elab.pool().sym_str(v.name);
+        if s == vname || s == eff_name {
             return (Some(decl), Some(idx as u32));
         }
     }
@@ -2203,9 +2256,8 @@ fn resolve_enum_variant_with_fields(
     Option<VariantShape>,
     SmallVec<[TermId; 4]>,
 ) {
-    let (decl, args) = match elab.pool().view(scrutinee) {
-        TermData::Nominal { decl, args } => (decl, args),
-        _ => return (None, None, None, SmallVec::new()),
+    let Some((decl, args, is_ptr)) = unwrap_enum_scrutinee(elab.pool(), scrutinee) else {
+        return (None, None, None, SmallVec::new());
     };
     let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec).copied() else {
         return (None, None, None, SmallVec::new());
@@ -2213,16 +2265,24 @@ fn resolve_enum_variant_with_fields(
     if !matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum) {
         return (None, None, None, SmallVec::new());
     }
+    let eff_name = strip_enum_prefix(elab.pt.fcu, decl, vname);
+    let is_pattern_enum = elab.pt.fcu.pattern_enums.read().contains_key(&decl);
     let variants = decode_nominal_variants(elab.pool(), hdr.variants);
     for (idx, v) in variants.iter().enumerate() {
-        if elab.pool().sym_str(v.name) == vname {
+        let s = elab.pool().sym_str(v.name);
+        if s == vname || s == eff_name {
             let mut tys = SmallVec::with_capacity(v.fields.len());
             for f in &v.fields {
-                let ft = if args.is_empty() {
+                let mut ft = if args.is_empty() {
                     f.ty
                 } else {
                     semantic_pool::subst_term(elab.pool(), elab.tid(), f.ty, 0, &args)
                 };
+                if is_ptr && !is_pattern_enum {
+                    ft = elab
+                        .pool()
+                        .intern_term(elab.tid(), &semantic_pool::TermKey::Pointer(ft));
+                }
                 tys.push(ft);
             }
             return (Some(decl), Some(idx as u32), Some(v.shape), tys);
@@ -2237,9 +2297,8 @@ fn resolve_enum_variant_named_fields(
     scrutinee: TermId,
     vname: &str,
 ) -> (Option<DeclId>, Option<u32>, Vec<(String, TermId)>) {
-    let (decl, args) = match elab.pool().view(scrutinee) {
-        TermData::Nominal { decl, args } => (decl, args),
-        _ => return (None, None, Vec::new()),
+    let Some((decl, args, is_ptr)) = unwrap_enum_scrutinee(elab.pool(), scrutinee) else {
+        return (None, None, Vec::new());
     };
     let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec).copied() else {
         return (None, None, Vec::new());
@@ -2247,17 +2306,25 @@ fn resolve_enum_variant_named_fields(
     if !matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum) {
         return (None, None, Vec::new());
     }
+    let eff_name = strip_enum_prefix(elab.pt.fcu, decl, vname);
+    let is_pattern_enum = elab.pt.fcu.pattern_enums.read().contains_key(&decl);
     let variants = decode_nominal_variants(elab.pool(), hdr.variants);
     for (idx, v) in variants.iter().enumerate() {
-        if elab.pool().sym_str(v.name) == vname {
+        let s = elab.pool().sym_str(v.name);
+        if s == vname || s == eff_name {
             let mut ordered = Vec::with_capacity(v.fields.len());
             for f in &v.fields {
                 let fname = elab.pool().sym_str(f.name).to_string();
-                let ft = if args.is_empty() {
+                let mut ft = if args.is_empty() {
                     f.ty
                 } else {
                     semantic_pool::subst_term(elab.pool(), elab.tid(), f.ty, 0, &args)
                 };
+                if is_ptr && !is_pattern_enum {
+                    ft = elab
+                        .pool()
+                        .intern_term(elab.tid(), &semantic_pool::TermKey::Pointer(ft));
+                }
                 ordered.push((fname, ft));
             }
             return (Some(decl), Some(idx as u32), ordered);
@@ -2272,12 +2339,22 @@ fn resolve_struct_or_variant_fields(
     scrutinee: TermId,
     vname: &str,
 ) -> (bool, Option<DeclId>, Option<u32>, Vec<(String, TermId)>) {
-    let (decl, args) = match elab.pool().view(scrutinee) {
+    let (eff_scrutinee, is_ptr) = match elab.pool().view(scrutinee) {
+        TermData::Pointer(inner) => (inner, true),
+        _ => (scrutinee, false),
+    };
+    let (decl, args) = match elab.pool().view(eff_scrutinee) {
         TermData::Nominal { decl, args } => (decl, args),
         TermData::Record(rec_fields) => {
             let mut ordered = Vec::with_capacity(rec_fields.len());
             for (fname_sym, fty) in rec_fields {
-                ordered.push((elab.pool().sym_str(fname_sym).to_string(), fty));
+                let ft = if is_ptr {
+                    elab.pool()
+                        .intern_term(elab.tid(), &semantic_pool::TermKey::Pointer(fty))
+                } else {
+                    fty
+                };
+                ordered.push((elab.pool().sym_str(fname_sym).to_string(), ft));
             }
             return (false, None, None, ordered);
         }
@@ -2294,11 +2371,16 @@ fn resolve_struct_or_variant_fields(
     let mut ordered = Vec::with_capacity(fields.len());
     for f in &fields {
         let fname = elab.pool().sym_str(f.name).to_string();
-        let ft = if args.is_empty() {
+        let mut ft = if args.is_empty() {
             f.ty
         } else {
             semantic_pool::subst_term(elab.pool(), elab.tid(), f.ty, 0, &args)
         };
+        if is_ptr {
+            ft = elab
+                .pool()
+                .intern_term(elab.tid(), &semantic_pool::TermKey::Pointer(ft));
+        }
         ordered.push((fname, ft));
     }
     (false, Some(decl), None, ordered)
@@ -2309,15 +2391,31 @@ fn extract_pat_head_name(file: &OwnedFileHir, pat_id: OwnedPatId) -> String {
         return String::new();
     }
     match &file.pat(pat_id).kind {
-        OwnedPatternKind::Projection(_, name) => name.clone(),
-        OwnedPatternKind::Binding { name, .. } => name.clone(),
-        OwnedPatternKind::Const(e) => match &file.expr(*e).kind {
-            OwnedExprKind::Lit(OwnedLit::Symbol(s)) | OwnedExprKind::UnresolvedIdent(s) => {
-                s.clone()
+        OwnedPatternKind::Projection(base, name) => {
+            let prefix = extract_pat_head_name(file, *base);
+            if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}.{name}")
             }
-            OwnedExprKind::Projection(_, n) => n.clone(),
-            _ => String::new(),
-        },
+        }
+        OwnedPatternKind::Binding { name, .. } => name.clone(),
+        OwnedPatternKind::Const(e) => extract_expr_head_name(file, *e),
+        _ => String::new(),
+    }
+}
+
+fn extract_expr_head_name(file: &OwnedFileHir, expr_id: crate::hir_repr::OwnedExprId) -> String {
+    match &file.expr(expr_id).kind {
+        OwnedExprKind::Lit(OwnedLit::Symbol(s)) | OwnedExprKind::UnresolvedIdent(s) => s.clone(),
+        OwnedExprKind::Projection(base, n) => {
+            let prefix = extract_expr_head_name(file, *base);
+            if prefix.is_empty() {
+                n.clone()
+            } else {
+                format!("{prefix}.{n}")
+            }
+        }
         _ => String::new(),
     }
 }

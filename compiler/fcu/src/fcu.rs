@@ -236,6 +236,44 @@ pub struct PatternEnumLayout {
     pub variants: Vec<PatternEnumVariantSpec>,
 }
 
+impl PatternEnumLayout {
+    /// Returns `true` iff the pairwise-disjoint variant bit patterns exhaustively
+    /// partition every possible `bit_width`-bit value (`0..2^bit_width`).
+    pub fn is_exhaustive(&self) -> bool {
+        if self.bit_width == 0 || self.bit_width > 128 || self.variants.is_empty() {
+            return false;
+        }
+        let width_mask = if self.bit_width >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << self.bit_width) - 1
+        };
+        let mut total_lo: u128 = 0;
+        let mut total_hi: u128 = 0;
+        for v in &self.variants {
+            let fixed_bits = (v.fixed_mask & width_mask).count_ones();
+            if fixed_bits > self.bit_width {
+                return false;
+            }
+            let free_bits = self.bit_width - fixed_bits;
+            if free_bits >= 128 {
+                total_hi = total_hi.saturating_add(1);
+            } else {
+                let (next, overflow) = total_lo.overflowing_add(1u128 << free_bits);
+                total_lo = next;
+                if overflow {
+                    total_hi = total_hi.saturating_add(1);
+                }
+            }
+        }
+        if self.bit_width == 128 {
+            total_hi == 1 && total_lo == 0
+        } else {
+            total_hi == 0 && total_lo == (1u128 << self.bit_width)
+        }
+    }
+}
+
 /// The Flurry Compilation Unit (`Fcu`) — Layer 1 shared compilation database.
 ///
 /// Strictly `Send + Sync` with zero `unsafe impl Sync` hacks and zero global cloning

@@ -2968,6 +2968,9 @@ fn elaborate_expr_guarded(
                 );
                 return Err(ElabError::Failed(diag));
             }
+            if let TermData::Nominal { decl, .. } = elab.pool().view(target_ty.core) {
+                let _ = elab.pt.ensure_nominal_header(decl, exec);
+            }
             if !matches!(
                 elab.pool().view(target_ty.core),
                 TermData::TraitObject { .. }
@@ -2975,13 +2978,16 @@ fn elaborate_expr_guarded(
             {
                 let src_str = elab.format_type_ref(v_ty);
                 let dst_str = elab.format_type_ref(target_ty);
-                let diag = elab.emit_error(
-                    span,
-                    Some(2269),
+                let msg = if is_non_exhaustive_pattern_enum(elab.pt.fcu, target_ty.core) {
+                    format!(
+                        "invalid conversion: cannot cast `{src_str}` to non-exhaustive pattern enum `{dst_str}` with `.as(...)`; use `{dst_str}.try_from(...)`"
+                    )
+                } else {
                     format!(
                         "invalid conversion: cannot cast `{src_str}` to `{dst_str}` with `.as(...)`"
-                    ),
-                );
+                    )
+                };
+                let diag = elab.emit_error(span, Some(2269), msg);
                 return Err(ElabError::Failed(diag));
             }
             let e = elab.body.emit_unary_conv(
@@ -8499,7 +8505,128 @@ fn elaborate_call_expr(
 
             let target_inf = elab.inf.frozen(TypeRef::from_closed(target_ty));
             let inherent = resolve_inherent_members(elab.pt, &elab.inf, target_inf, method_sym);
-            let mut target_method = select_inherent_member(exec, elab, &inherent, target_ty)
+            let inherent_method = select_inherent_member(exec, elab, &inherent, target_ty);
+            // Builtin safe & pure checked constructor `PatternEnum.try_from(raw) -> ?PatternEnum`
+            // for discrete-tag / bit-pattern enums (higher priority than blanket `TryFrom` trait,
+            // lower priority than an explicit inherent `impl E { fn try_from(...) }`).
+            if inherent_method.is_none()
+                && method_name == "try_from"
+                && args.len() == 1
+                && let TermData::Nominal {
+                    decl: enum_decl, ..
+                } = elab.pool().view(target_ty)
+            {
+                let _ = elab.pt.ensure_nominal_header(enum_decl, exec);
+                if let Some(pe) = elab.pt.fcu.pattern_enums.read().get(&enum_decl).cloned() {
+                    let arg_hir = match args[0] {
+                        OwnedArg::Positional(e)
+                        | OwnedArg::Named(_, e)
+                        | OwnedArg::Implicit(e)
+                        | OwnedArg::Expand(e)
+                        | OwnedArg::PostLambda(e) => e,
+                    };
+                    let arg_expected = match pe.bit_width {
+                        8 => Some(TypeRef::from_closed(TermId::U8)),
+                        16 => Some(TypeRef::from_closed(TermId::U16)),
+                        32 => Some(TypeRef::from_closed(TermId::U32)),
+                        64 => Some(TypeRef::from_closed(TermId::U64)),
+                        128 => Some(TypeRef::from_closed(TermId::U128)),
+                        w if w > 0 => Some(TypeRef::from_closed(
+                            elab.pool()
+                                .intern_term(elab.tid(), &TermKey::Primitive(Primitive::BitVec(w))),
+                        )),
+                        _ => None,
+                    };
+                    let (raw_e, raw_ty) = elaborate_expr(exec, elab, file, arg_hir, arg_expected)?;
+                    let raw_ok = raw_ty.core == TermId::ANY_TYPE
+                        || is_integer_type(elab.pool(), raw_ty.core)
+                        || matches!(
+                            elab.pool().view(raw_ty.core),
+                            TermData::Primitive(Primitive::BitVec(_))
+                                | TermData::Bound { .. }
+                                | TermData::Rigid { .. }
+                        );
+                    if !raw_ok && !elab.undo.in_speculative_probe() {
+                        let src_str = elab.format_type_ref(raw_ty);
+                        let dst_str = elab.format_term(target_ty);
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2269),
+                            format!(
+                                "invalid argument to `{dst_str}.try_from(...)`: expected integer or bitvec, found `{src_str}`"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                    let enum_tr = TypeRef::from_closed(target_ty);
+                    let conv_e = elab.body.emit_unary_conv(
+                        body_ir::UnaryConvOp::PrimitiveConvert,
+                        raw_e,
+                        enum_tr,
+                        range,
+                    );
+                    let opt_core = elab
+                        .pool()
+                        .intern_term(elab.tid(), &TermKey::Optional(target_ty));
+                    let opt_tr = TypeRef::from_closed(opt_core);
+                    if pe.is_exhaustive() {
+                        let present_e = elab.body.emit_optional_present(conv_e, opt_tr, range);
+                        if let Some(exp) = expected {
+                            unify_expected(elab, opt_tr, exp, span)?;
+                        }
+                        return Ok((present_e, opt_tr));
+                    }
+                    let tmp_loc = elab.alloc_local(
+                        enum_tr,
+                        LocalSlotFlags::SYNTHETIC,
+                        u32::MAX,
+                        OptSymId::NONE,
+                    );
+                    let tmp_let = elab.body.emit_let(
+                        tmp_loc,
+                        conv_e,
+                        TypeRef::from_closed(TermId::VOID),
+                        range,
+                    );
+                    let scrut_e = elab.body.emit_local(tmp_loc, enum_tr, range);
+                    let mut ir_arms = SmallVec::<[MatchArmRef; 8]>::with_capacity(
+                        pe.variants.len().saturating_add(1),
+                    );
+                    for (vi, vspec) in pe.variants.iter().enumerate() {
+                        let wilds: SmallVec<[body_ir::PatId; 4]> = (0..vspec.fields.len())
+                            .map(|_| elab.body.pat_wild(range))
+                            .collect();
+                        let vpat = elab.body.pat_variant(enum_decl, vi as u32, &wilds, range);
+                        let ok_val = elab.body.emit_local(tmp_loc, enum_tr, range);
+                        let present_e = elab.body.emit_optional_present(ok_val, opt_tr, range);
+                        ir_arms.push(MatchArmRef {
+                            pattern: vpat,
+                            guard: ExprId::NONE,
+                            body: present_e,
+                        });
+                    }
+                    let wild_pat = elab.body.pat_wild(range);
+                    let absent_e = elab.body.emit_optional_absent(opt_tr, range);
+                    ir_arms.push(MatchArmRef {
+                        pattern: wild_pat,
+                        guard: ExprId::NONE,
+                        body: absent_e,
+                    });
+                    let match_e = elab.body.emit_match(
+                        scrut_e,
+                        body_ir::MatchPlanIdx::NONE,
+                        &ir_arms,
+                        opt_tr,
+                        range,
+                    );
+                    let blk_e = elab.body.emit_block(&[tmp_let], match_e, opt_tr, range);
+                    if let Some(exp) = expected {
+                        unify_expected(elab, opt_tr, exp, span)?;
+                    }
+                    return Ok((blk_e, opt_tr));
+                }
+            }
+            let mut target_method = inherent_method
                 .or_else(|| find_trait_method_for_receiver(exec, elab, target_inf, method_sym));
             // Lexical capability lookup for generic type parameters (`T.decode_json_raw(...)`
             // where `requires T :- JsonDecode`): resolve associated methods on bounded traits!
@@ -9144,16 +9271,22 @@ fn elaborate_call_expr(
                         );
                         return Err(ElabError::Failed(diag));
                     }
+                    if let TermData::Nominal { decl, .. } = elab.pool().view(target_ty.core) {
+                        let _ = elab.pt.ensure_nominal_header(decl, exec);
+                    }
                     if !is_valid_as_cast(elab.pt.fcu, recv_ty.core, target_ty.core) {
                         let src_str = elab.format_type_ref(recv_ty);
                         let dst_str = elab.format_type_ref(target_ty);
-                        let diag = elab.emit_error(
-                            span,
-                            Some(2269),
+                        let msg = if is_non_exhaustive_pattern_enum(elab.pt.fcu, target_ty.core) {
+                            format!(
+                                "invalid conversion: cannot cast `{src_str}` to non-exhaustive pattern enum `{dst_str}` with `.as(...)`; use `{dst_str}.try_from(...)`"
+                            )
+                        } else {
                             format!(
                                 "invalid conversion: cannot cast `{src_str}` to `{dst_str}` with `.as(...)`"
-                            ),
-                        );
+                            )
+                        };
+                        let diag = elab.emit_error(span, Some(2269), msg);
                         return Err(ElabError::Failed(diag));
                     }
                     // Typed intrinsic call `target.Memory.raw_read'intrinsic(addr).as(T)`:
@@ -9776,10 +9909,30 @@ fn elaborate_call_expr(
         );
     }
 
-    // 3. Indirect / closure / function-value call (plus contextual enum variant shorthand `.found(x)`).
-    if let OwnedExprKind::Lit(OwnedLit::Symbol(vname)) = &file.expr(actual_callee).kind {
+    // 3. Indirect / closure / function-value call (plus contextual enum variant shorthand `.found(x)`
+    // or grouped `.surrogate.high(...)`).
+    let shorthand_vname: Option<String> = match &file.expr(actual_callee).kind {
+        OwnedExprKind::Lit(OwnedLit::Symbol(vname)) => Some(vname.clone()),
+        OwnedExprKind::Projection(..) => {
+            let mut segs: SmallVec<[&str; 4]> = SmallVec::new();
+            let mut cur = actual_callee;
+            while let OwnedExprKind::Projection(inner, seg) = &file.expr(cur).kind {
+                segs.push(seg.as_str());
+                cur = *inner;
+            }
+            if let OwnedExprKind::Lit(OwnedLit::Symbol(root_sym)) = &file.expr(cur).kind {
+                segs.push(root_sym.as_str());
+                segs.reverse();
+                Some(segs.join("."))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if let Some(vname) = shorthand_vname {
         if let Some(mut exp_tr) = expected {
-            let vsym = elab.intern_sym(vname);
+            let vsym = elab.intern_sym(&vname);
             for _ in 0..4 {
                 match elab.pool().view(exp_tr.core) {
                     TermData::Optional(inner)
@@ -13495,6 +13648,36 @@ fn elaborate_projection_inner(
                 );
                 return Err(ElabError::Failed(diag));
             }
+        } else if let OwnedExprKind::Lit(OwnedLit::Symbol(root_sym)) = &file.expr(chain_root).kind
+            && let Some(mut exp_tr) = expected
+        {
+            chain_segs.push(root_sym.as_str());
+            chain_segs.reverse();
+            let dotted = chain_segs.join(".");
+            let dotted_sym = elab.intern_sym(&dotted);
+            for _ in 0..4 {
+                match elab.pool().view(exp_tr.core) {
+                    TermData::Optional(inner)
+                    | TermData::ErrorResult { result: inner, .. }
+                    | TermData::DeferredErrorResult { result: inner, .. }
+                    | TermData::Computation { result: inner, .. } => {
+                        exp_tr = TypeRef::new(inner, exp_tr.env);
+                    }
+                    TermData::Nominal { decl, .. } => {
+                        if let Ok(hdr) = elab.pt.ensure_nominal_header(decl, exec).copied()
+                            && matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum)
+                        {
+                            let variants = decode_nominal_variants(elab.pool(), hdr.variants);
+                            if let Some(idx) = variants.iter().position(|v| v.name == dotted_sym) {
+                                let e = elab.body.emit_variant(decl, idx as u32, &[], exp_tr, range);
+                                return Ok((e, exp_tr));
+                            }
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
         }
     }
     if let Some(target_ty) = try_eval_type_receiver(exec, elab, file, base_id)? {
@@ -15107,7 +15290,31 @@ fn is_valid_as_cast(fcu: &fcu::Fcu, src: TermId, dst: TermId) -> bool {
     if (is_ptr(src) && (is_ptr(dst) || is_int(dst))) || (is_int(src) && is_ptr(dst)) {
         return true;
     }
-    if (is_enum(src) && is_int(dst)) || (is_int(src) && is_enum(dst)) {
+    let fixed_width_of = |t: TermId| -> Option<u32> {
+        match pool.view(t) {
+            TermData::Primitive(Primitive::I8 | Primitive::U8) => Some(8),
+            TermData::Primitive(Primitive::I16 | Primitive::U16) => Some(16),
+            TermData::Primitive(Primitive::I32 | Primitive::U32) => Some(32),
+            TermData::Primitive(Primitive::I64 | Primitive::U64) => Some(64),
+            TermData::Primitive(Primitive::I128 | Primitive::U128) => Some(128),
+            TermData::Primitive(Primitive::BitVec(w)) => Some(w as u32),
+            _ => None,
+        }
+    };
+    if let TermData::Nominal { decl, .. } = pool.view(dst)
+        && let Some(pe) = fcu.pattern_enums.read().get(&decl)
+    {
+        return (is_int(src) || is_bv(src))
+            && pe.is_exhaustive()
+            && fixed_width_of(src).is_none_or(|w| w == pe.bit_width);
+    }
+    if let TermData::Nominal { decl, .. } = pool.view(src)
+        && fcu.pattern_enums.read().contains_key(&decl)
+    {
+        return is_int(dst) || is_bv(dst);
+    }
+    if (is_enum(src) && (is_int(dst) || is_bv(dst))) || ((is_int(src) || is_bv(src)) && is_enum(dst))
+    {
         return true;
     }
     if is_newtype(src) || is_newtype(dst) {
@@ -15115,6 +15322,15 @@ fn is_valid_as_cast(fcu: &fcu::Fcu, src: TermId, dst: TermId) -> bool {
     }
     if let (TermData::Optional(s), TermData::Optional(d)) = (pool.view(src), pool.view(dst)) {
         return is_valid_as_cast(fcu, s, d);
+    }
+    false
+}
+
+fn is_non_exhaustive_pattern_enum(fcu: &fcu::Fcu, ty: TermId) -> bool {
+    if let TermData::Nominal { decl, .. } = fcu.pool.view(ty)
+        && let Some(pe) = fcu.pattern_enums.read().get(&decl)
+    {
+        return !pe.is_exhaustive();
     }
     false
 }

@@ -103,15 +103,13 @@ pub enum AsciiHexByte {
 -- ============================================================================
 
 ^inline_always
-pub fn utf8_byte(b: u8) -> Utf8Byte {
-    -- Sound: `Utf8Byte` is an exhaustive 8-bit discrete-tag pattern enum covering 0x00..=0xFF.
-    unsafe { builtin.mem.transmute(b, Utf8Byte) }
+pub pure fn utf8_byte(b: u8) -> Utf8Byte {
+    b.as(Utf8Byte)
 }
 
 ^inline_always
-pub fn utf16_unit(u: u16) -> Utf16Unit {
-    -- Sound: `Utf16Unit` is an exhaustive 16-bit discrete-tag pattern enum covering 0x0000..=0xFFFF.
-    unsafe { builtin.mem.transmute(u, Utf16Unit) }
+pub pure fn utf16_unit(u: u16) -> Utf16Unit {
+    u.as(Utf16Unit)
 }
 
 -- ============================================================================
@@ -123,7 +121,7 @@ pub fn utf16_unit(u: u16) -> Utf16Unit {
     `cp` is a surrogate (`0xD800..=0xDFFF`) or out of Unicode range (`> 0x10FFFF`).
 -}
 ^inline_always
-pub fn utf8_len(cp: u32) -> usize {
+pub pure fn utf8_len(cp: u32) -> usize {
     return 0usize while cp > 0x10FFFFu32;
     when {
         cp <= 0x7Fu32 => 1usize,
@@ -295,7 +293,7 @@ pub fn validate_utf8_slice(bytes: Slice<u8>) -> !Utf8Err void {
 
 {- Combines a UTF-16 high surrogate and low surrogate into a Unicode scalar value using BitVec `++`. -}
 ^inline_always
-pub fn decode_utf16_surrogate_pair(hi: u32, lo: u32) -> ?u32 {
+pub pure fn decode_utf16_surrogate_pair(hi: u32, lo: u32) -> ?u32 {
     return null while hi > 0xFFFFu32 or lo > 0xFFFFu32;
     let u_hi = utf16_unit(hi'bitvec[0..16].as(u16));
     let u_lo = utf16_unit(lo'bitvec[0..16].as(u16));
@@ -309,8 +307,8 @@ pub fn decode_utf16_surrogate_pair(hi: u32, lo: u32) -> ?u32 {
 
 {- Decodes a single ASCII hex digit (`0-9`, `a-f`, `A-F`) via `AsciiHexByte` pattern matching. -}
 ^inline_always
-pub fn decode_hex_digit(b: u8) -> ?u32 {
-    let hb: AsciiHexByte = unsafe { builtin.mem.transmute(b, AsciiHexByte) };
+pub pure fn decode_hex_digit(b: u8) -> ?u32 {
+    let hb? = AsciiHexByte.try_from(b) else { return null; };
     hb match {
         .dec_0_7 { d } => d.as(u32),
         .dec_8 => 8u32,
@@ -321,13 +319,12 @@ pub fn decode_hex_digit(b: u8) -> ?u32 {
         .hex_d => 13u32,
         .hex_e => 14u32,
         .hex_f => 15u32,
-        _ => null,
     }
 }
 
 {- Parses 4 ASCII hex bytes into a 16-bit code unit (`0..=0xFFFF`) via BitVec concatenation. -}
 ^inline_always
-pub fn parse_hex4_bytes(b0: u8, b1: u8, b2: u8, b3: u8) -> ?u32 {
+pub pure fn parse_hex4_bytes(b0: u8, b1: u8, b2: u8, b3: u8) -> ?u32 {
     let d0? = decode_hex_digit(b0) else { return null; };
     let d1? = decode_hex_digit(b1) else { return null; };
     let d2? = decode_hex_digit(b2) else { return null; };

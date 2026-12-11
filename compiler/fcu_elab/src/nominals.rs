@@ -191,6 +191,7 @@ pub fn elaborate_nominal_header(
             // Parse enum configurations (`.base_type`, `.width`, `.discrete_tag`).
             let mut base_ty_opt: Option<TermId> = None;
             let mut explicit_width: Option<u32> = None;
+            let mut has_discrete_tag = false;
             for (cname, cexpr, _cspan) in &e.configurations {
                 match cname.as_str() {
                     "base_type" => {
@@ -211,6 +212,16 @@ pub fn elaborate_nominal_header(
                             && let Some(w) = crate::patterns::parse_uint_pattern_literal(s)
                         {
                             explicit_width = Some(w as u32);
+                        }
+                    }
+                    "discrete_tag" => {
+                        if matches!(
+                            &file.expr(*cexpr).kind,
+                            crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Bool(
+                                true
+                            ))
+                        ) {
+                            has_discrete_tag = true;
                         }
                     }
                     _ => {}
@@ -580,7 +591,8 @@ pub fn elaborate_nominal_header(
                     }
                 }
             }
-            if has_pattern_variants
+            if (has_pattern_variants || has_discrete_tag || !pattern_variant_specs.is_empty())
+                && !pattern_variant_specs.is_empty()
                 && pattern_variant_specs.len() == variants.len()
                 && let Some(bw) = enum_bit_width
             {
