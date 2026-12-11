@@ -3153,6 +3153,28 @@ fn elaborate_expr_guarded(
                 .emit_type_value(TypeRef::from_closed(t), ty_ty, range);
             Ok((e, ty_ty))
         }
+        OwnedExprKind::DstDeref(inner) => {
+            if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2210),
+                    "pointer operations cannot execute at comptime",
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            let (ptr_e, ptr_ty) = elaborate_expr(exec, elab, file, *inner, None)?;
+            if !matches!(elab.pool().view(ptr_ty.core), TermData::Pointer(_)) {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2224),
+                    "`'dst_deref` requires a pointer operand",
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            // Keep pointer representation `*T` so unsized DST match inspects memory in-place
+            // without attempting a fixed-width value load of an unsized type.
+            Ok((ptr_e, ptr_ty))
+        }
         OwnedExprKind::MultiDeref(inner) => {
             if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
                 let diag = elab.emit_error(

@@ -43,8 +43,8 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v22: persist `Fcu.pattern_enums` layouts in FSM3).
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4966; // "FCU_FLIf"
+/// Current ABI/schema hash for `.flimg` package images emitted by `fcu_elab` (v23: `.dst true` variable-width pattern enums).
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4967; // "FCU_FLIg"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM3`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
@@ -1995,6 +1995,7 @@ struct RawPatternEnumFieldRec {
 }
 
 struct RawPatternEnumVariantRec {
+    bit_width: u32,
     fixed_mask: u128,
     fixed_value: u128,
     fields: Vec<RawPatternEnumFieldRec>,
@@ -2002,6 +2003,7 @@ struct RawPatternEnumVariantRec {
 
 struct RawPatternEnumRec {
     bit_width: u32,
+    is_dst: bool,
     variants: Vec<RawPatternEnumVariantRec>,
 }
 
@@ -2206,9 +2208,11 @@ fn decode_semantic_meta_blob(bytes: &[u8]) -> Result<Vec<RawDeclMetaRec>, FlimgE
         };
         let pattern_enum = if (mask & PRES_PATTERN_ENUM) != 0 {
             let bit_width = r.get_u32()?;
+            let is_dst = r.get_u8()? != 0;
             let vcount = r.get_u32()? as usize;
             let mut variants = Vec::with_capacity(vcount);
             for _ in 0..vcount {
+                let v_bit_width = r.get_u32()?;
                 let m_lo = r.get_u64()? as u128;
                 let m_hi = r.get_u64()? as u128;
                 let v_lo = r.get_u64()? as u128;
@@ -2224,6 +2228,7 @@ fn decode_semantic_meta_blob(bytes: &[u8]) -> Result<Vec<RawDeclMetaRec>, FlimgE
                     });
                 }
                 variants.push(RawPatternEnumVariantRec {
+                    bit_width: v_bit_width,
                     fixed_mask: m_lo | (m_hi << 64),
                     fixed_value: v_lo | (v_hi << 64),
                     fields,
@@ -2231,6 +2236,7 @@ fn decode_semantic_meta_blob(bytes: &[u8]) -> Result<Vec<RawDeclMetaRec>, FlimgE
             }
             Some(RawPatternEnumRec {
                 bit_width,
+                is_dst,
                 variants,
             })
         } else {
@@ -2676,8 +2682,10 @@ pub fn export_package_to_flimg_with_options<S: std::hash::BuildHasher>(
             }
             if let Some(pe) = pattern_enum_opt {
                 meta_blob.put_u32(pe.bit_width);
+                meta_blob.put_u8(u8::from(pe.is_dst));
                 meta_blob.put_u32(pe.variants.len() as u32);
                 for v in &pe.variants {
+                    meta_blob.put_u32(v.bit_width);
                     meta_blob.put_u64(v.fixed_mask as u64);
                     meta_blob.put_u64((v.fixed_mask >> 64) as u64);
                     meta_blob.put_u64(v.fixed_value as u64);
@@ -3188,6 +3196,7 @@ pub fn mount_upstream_flimg(
                         });
                     }
                     variants.push(fcu::PatternEnumVariantSpec {
+                        bit_width: v.bit_width,
                         fixed_mask: v.fixed_mask,
                         fixed_value: v.fixed_value,
                         fields,
@@ -3197,6 +3206,7 @@ pub fn mount_upstream_flimg(
                     decl_id,
                     fcu::PatternEnumLayout {
                         bit_width: pe.bit_width,
+                        is_dst: pe.is_dst,
                         variants,
                     },
                 );

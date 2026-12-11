@@ -170,7 +170,8 @@ fn expr_contains_placeholder(expr: &Expr<'_>) -> bool {
         | ExprKind::TakeTupleEnumerate(inner)
         | ExprKind::TakeTupleIndexed(inner)
         | ExprKind::TypeOf(inner)
-        | ExprKind::MultiDeref(inner) => expr_contains_placeholder(inner),
+        | ExprKind::MultiDeref(inner)
+        | ExprKind::DstDeref(inner) => expr_contains_placeholder(inner),
         ExprKind::TyClosure(a, b)
         | ExprKind::TyFnArrow(a, b)
         | ExprKind::ErrorQualifiedType(a, b)
@@ -1979,6 +1980,10 @@ impl<'a> HashCtx<'a> {
             }
             ExprKind::MultiDeref(e) => {
                 self.tag(b"e:multi-deref");
+                self.hash_expr(e);
+            }
+            ExprKind::DstDeref(e) => {
+                self.tag(b"e:dst-deref");
                 self.hash_expr(e);
             }
             ExprKind::Invalid => self.tag(b"e:invalid"),

@@ -224,15 +224,21 @@ pub struct PatternEnumFieldSpec {
 /// Bit-mask/value encoding and field bit ranges for one variant of a pattern-encoded enum.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PatternEnumVariantSpec {
+    /// Total bit width of this variant (`== PatternEnumLayout.bit_width` for fixed-width enums,
+    /// or a positive multiple of `PatternEnumLayout.bit_width` for `.dst true` variable-width enums).
+    pub bit_width: u32,
     pub fixed_mask: u128,
     pub fixed_value: u128,
     pub fields: Vec<PatternEnumFieldSpec>,
 }
 
-/// Bit-level encoding layout for a fixed-width pattern-encoded enum (`.base_type` / `.width`).
+/// Bit-level encoding layout for a pattern-encoded enum (`.base_type` / `.width` / `.dst`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PatternEnumLayout {
+    /// Fixed total bit width (when `is_dst == false`) or base element bit width (when `is_dst == true`).
     pub bit_width: u32,
+    /// `true` for `.dst true` variable-width cross-element pattern enums (e.g. `Utf8CodePoint`).
+    pub is_dst: bool,
     pub variants: Vec<PatternEnumVariantSpec>,
 }
 
@@ -240,7 +246,7 @@ impl PatternEnumLayout {
     /// Returns `true` iff the pairwise-disjoint variant bit patterns exhaustively
     /// partition every possible `bit_width`-bit value (`0..2^bit_width`).
     pub fn is_exhaustive(&self) -> bool {
-        if self.bit_width == 0 || self.bit_width > 128 || self.variants.is_empty() {
+        if self.is_dst || self.bit_width == 0 || self.bit_width > 128 || self.variants.is_empty() {
             return false;
         }
         let width_mask = if self.bit_width >= 128 {

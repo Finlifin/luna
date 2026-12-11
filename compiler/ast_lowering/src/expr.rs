@@ -541,6 +541,15 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                             span,
                         }
                     }
+                    "dst_deref" => {
+                        let inner_expr = self.lower_expr(ctx, children[0]);
+                        let inner_ref = self.arena.alloc_expr(inner_expr);
+                        Expr {
+                            hir_id: self.next_hir_id(),
+                            kind: ExprKind::DstDeref(inner_ref),
+                            span,
+                        }
+                    }
                     _ => {
                         self.emit_unsupported_node(&format!("take view '{view_kind}'"), span);
                         self.make_invalid_expr(span)

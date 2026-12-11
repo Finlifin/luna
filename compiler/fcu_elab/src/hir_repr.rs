@@ -845,6 +845,7 @@ pub enum OwnedExprKind {
     Defer(OwnedExprId),
     PostLambdaBody(OwnedBodyId),
     MultiDeref(OwnedExprId),
+    DstDeref(OwnedExprId),
     HandlerApplication(OwnedExprId, OwnedExprId),
     Await(OwnedExprId),
     RefinedType {
@@ -1867,6 +1868,7 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 OwnedExprKind::PostLambdaBody(self.lower_body(*bid))
             }
             hir::ExprKind::MultiDeref(e) => OwnedExprKind::MultiDeref(self.lower_expr(e)),
+            hir::ExprKind::DstDeref(e) => OwnedExprKind::DstDeref(self.lower_expr(e)),
             hir::ExprKind::HandlerApplication(e, h) => {
                 OwnedExprKind::HandlerApplication(self.lower_expr(e), self.lower_expr(h))
             }
@@ -4622,6 +4624,10 @@ fn enc_expr(e: &mut Enc, ex: &OwnedExpr) {
             e.u8(93);
             e.u32(x.0);
         }
+        OwnedExprKind::DstDeref(x) => {
+            e.u8(99);
+            e.u32(x.0);
+        }
         OwnedExprKind::HandlerApplication(a, b) => {
             e.u8(94);
             e.u32(a.0);
@@ -4926,6 +4932,7 @@ fn dec_expr(d: &mut Dec<'_>) -> Result<OwnedExpr, String> {
             requirement: OwnedExprId(d.u32()?),
             base: OwnedExprId(d.u32()?),
         },
+        99 => OwnedExprKind::DstDeref(OwnedExprId(d.u32()?)),
         _ => return Err(format!("invalid expr tag {tag}")),
     };
     Ok(OwnedExpr {

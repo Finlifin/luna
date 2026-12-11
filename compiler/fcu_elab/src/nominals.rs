@@ -188,10 +188,11 @@ pub fn elaborate_nominal_header(
             let mut variants = Vec::with_capacity(e.variants.len());
             let file_id = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
 
-            // Parse enum configurations (`.base_type`, `.width`, `.discrete_tag`).
+            // Parse enum configurations (`.base_type`, `.width`, `.discrete_tag`, `.dst`).
             let mut base_ty_opt: Option<TermId> = None;
             let mut explicit_width: Option<u32> = None;
             let mut has_discrete_tag = false;
+            let mut has_dst = false;
             for (cname, cexpr, _cspan) in &e.configurations {
                 match cname.as_str() {
                     "base_type" => {
@@ -222,6 +223,16 @@ pub fn elaborate_nominal_header(
                             ))
                         ) {
                             has_discrete_tag = true;
+                        }
+                    }
+                    "dst" => {
+                        if matches!(
+                            &file.expr(*cexpr).kind,
+                            crate::hir_repr::OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Bool(
+                                true
+                            ))
+                        ) {
+                            has_dst = true;
                         }
                     }
                     _ => {}
@@ -264,7 +275,7 @@ pub fn elaborate_nominal_header(
                 explicit_width.or_else(|| base_int_info.map(|(w, _, _)| w));
 
             let mut seen_symbols: Vec<(String, String)> = Vec::new();
-            let mut pattern_checks: Vec<(u128, u128, String, fcu::SourceSpan)> = Vec::new();
+            let mut pattern_checks: Vec<(u32, u128, u128, String, fcu::SourceSpan)> = Vec::new();
             let mut pattern_variant_specs: Vec<fcu::PatternEnumVariantSpec> = Vec::new();
             let mut has_pattern_variants = false;
 
@@ -367,12 +378,14 @@ pub fn elaborate_nominal_header(
                                     };
                                     let masked = (val as u128) & full_mask;
                                     pattern_checks.push((
+                                        bw,
                                         full_mask,
                                         masked,
                                         v.name.clone(),
                                         v.span,
                                     ));
                                     pattern_variant_specs.push(fcu::PatternEnumVariantSpec {
+                                        bit_width: bw,
                                         fixed_mask: full_mask,
                                         fixed_value: masked,
                                         fields: Vec::new(),
@@ -471,21 +484,36 @@ pub fn elaborate_nominal_header(
                                     crate::hir_repr::OwnedBitSegment::Computed(_) => {}
                                 }
                             }
-                            if let Some(exp_w) = enum_bit_width
-                                && total_bits != exp_w
-                            {
-                                let diag = pt.fcu.diags.emit(
-                                    AnalUnit::nominal_header(decl),
-                                    file_id,
-                                    v.span,
-                                    Severity::Error,
-                                    Some(2105),
-                                    format!(
-                                        "pattern enum variant `{}` has width {} bits, expected {} bits",
-                                        v.name, total_bits, exp_w
-                                    ),
-                                );
-                                return Err(ElabError::Failed(diag));
+                            if let Some(exp_w) = enum_bit_width {
+                                if has_dst {
+                                    if total_bits == 0 || exp_w == 0 || total_bits % exp_w != 0 {
+                                        let diag = pt.fcu.diags.emit(
+                                            AnalUnit::nominal_header(decl),
+                                            file_id,
+                                            v.span,
+                                            Severity::Error,
+                                            Some(2105),
+                                            format!(
+                                                "DST pattern enum variant `{}` has width {} bits, which must be a non-zero multiple of base width {} bits",
+                                                v.name, total_bits, exp_w
+                                            ),
+                                        );
+                                        return Err(ElabError::Failed(diag));
+                                    }
+                                } else if total_bits != exp_w {
+                                    let diag = pt.fcu.diags.emit(
+                                        AnalUnit::nominal_header(decl),
+                                        file_id,
+                                        v.span,
+                                        Severity::Error,
+                                        Some(2105),
+                                        format!(
+                                            "pattern enum variant `{}` has width {} bits, expected {} bits",
+                                            v.name, total_bits, exp_w
+                                        ),
+                                    );
+                                    return Err(ElabError::Failed(diag));
+                                }
                             }
                             // Second pass: assign MSB-to-LSB bit offsets.
                             let mut cur_bit = total_bits;
@@ -514,8 +542,15 @@ pub fn elaborate_nominal_header(
                                     }
                                 }
                             }
-                            pattern_checks.push((fixed_mask, fixed_value, v.name.clone(), v.span));
+                            pattern_checks.push((
+                                total_bits,
+                                fixed_mask,
+                                fixed_value,
+                                v.name.clone(),
+                                v.span,
+                            ));
                             pattern_variant_specs.push(fcu::PatternEnumVariantSpec {
+                                bit_width: total_bits,
                                 fixed_mask,
                                 fixed_value,
                                 fields: pe_fields,
@@ -573,12 +608,22 @@ pub fn elaborate_nominal_header(
                 });
             }
             // Pairwise overlap check across explicit & bitvec pattern encodings:
-            // two patterns `(m1, v1)` and `(m2, v2)` overlap iff `((v1 ^ v2) & (m1 & m2)) == 0`.
+            // For fixed-width enums, two patterns `(m1, v1)` and `(m2, v2)` overlap iff
+            // `((v1 ^ v2) & (m1 & m2)) == 0`. For `.dst true` variable-width enums, align both
+            // patterns on their shared MSB prefix (`min(w1, w2)`) to verify prefix-freedom.
             for i in 0..pattern_checks.len() {
                 for j in (i + 1)..pattern_checks.len() {
-                    let (m1, v1, ref n1, _) = pattern_checks[i];
-                    let (m2, v2, ref n2, s2) = pattern_checks[j];
-                    if ((v1 ^ v2) & (m1 & m2)) == 0 {
+                    let (w1, m1, v1, ref n1, _) = pattern_checks[i];
+                    let (w2, m2, v2, ref n2, s2) = pattern_checks[j];
+                    let (em1, ev1, em2, ev2) = if has_dst && w1 != w2 {
+                        let cw = w1.min(w2);
+                        let sh1 = w1 - cw;
+                        let sh2 = w2 - cw;
+                        (m1 >> sh1, v1 >> sh1, m2 >> sh2, v2 >> sh2)
+                    } else {
+                        (m1, v1, m2, v2)
+                    };
+                    if ((ev1 ^ ev2) & (em1 & em2)) == 0 {
                         let diag = pt.fcu.diags.emit(
                             AnalUnit::nominal_header(decl),
                             file_id,
@@ -600,6 +645,7 @@ pub fn elaborate_nominal_header(
                     decl,
                     fcu::PatternEnumLayout {
                         bit_width: bw,
+                        is_dst: has_dst,
                         variants: pattern_variant_specs,
                     },
                 );
@@ -608,7 +654,7 @@ pub fn elaborate_nominal_header(
             NominalHeaderData {
                 kind: DeclKind::Enum,
                 packed_mode: packed_mode as u8,
-                is_sized: true,
+                is_sized: !has_dst,
                 is_comptime_only: e.is_intrinsic,
                 align_override,
                 type_params: encode_param_decls(&pt.fcu.pool, pt.tid, &tparams),

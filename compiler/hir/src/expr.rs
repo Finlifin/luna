@@ -272,6 +272,7 @@ pub enum ExprKind<'hir> {
     TakeTupleIndexed(&'hir Expr<'hir>),
     TypeOf(&'hir Expr<'hir>),
     MultiDeref(&'hir Expr<'hir>),
+    DstDeref(&'hir Expr<'hir>),
 
     Invalid,
 }

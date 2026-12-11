@@ -2134,6 +2134,7 @@ impl<'a> IndexBuilder<'a> {
             | ExprKind::TakeTupleIndexed(inner)
             | ExprKind::TypeOf(inner)
             | ExprKind::MultiDeref(inner)
+            | ExprKind::DstDeref(inner)
             | ExprKind::TacticArgument(inner) => {
                 self.walk_expr(ctx, inner, false);
             }
@@ -2786,6 +2787,7 @@ impl<'a> IndexBuilder<'a> {
             ExprKind::Ref(inner)
             | ExprKind::Deref(inner)
             | ExprKind::MultiDeref(inner)
+            | ExprKind::DstDeref(inner)
             | ExprKind::OptionPropagate(inner)
             | ExprKind::ErrorPropagate(inner)
             | ExprKind::EffectRequest(inner)

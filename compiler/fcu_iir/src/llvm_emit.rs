@@ -5736,6 +5736,93 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
+    /// Emit pattern-enum tag check (fixed-width or `.dst true` variable-width cross-element)
+    /// and return the matched integer bit-word (`vspec.bit_width` bits) for field extraction.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_pattern_enum_match_word(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        pe: &fcu::PatternEnumLayout,
+        vspec: &fcu::PatternEnumVariantSpec,
+        scrut_val: LlvmValId,
+        eff_ty_term: TermId,
+        is_ptr: bool,
+        fail_bb: LlvmBlockId,
+        used_fail: &mut bool,
+    ) -> LlvmValId {
+        if pe.is_dst && is_ptr {
+            let elem_bits = pe.bit_width.max(1);
+            let v_bits = vspec.bit_width.max(elem_bits);
+            let n_elems = (v_bits / elem_bits).max(1);
+            let elem_llvm_ty = self.sink.define_type(LlvmTypeDesc::Int(elem_bits));
+            let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+            let elem_all_ones = if elem_bits >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << elem_bits) - 1
+            };
+            let mut acc_val: Option<LlvmValId> = None;
+            for ei in 0..n_elems {
+                let elem_ptr = if ei == 0 {
+                    scrut_val
+                } else {
+                    let idx_v = self.sink.const_int(i64_ty, ei as u64, false);
+                    self.sink.build_gep(elem_llvm_ty, scrut_val, &[idx_v], "dst_ep")
+                };
+                let elem_v = self.sink.build_load(elem_llvm_ty, elem_ptr, "dst_ld");
+                let shift = v_bits.saturating_sub((ei + 1) * elem_bits);
+                let emask = if shift < 128 {
+                    (vspec.fixed_mask >> shift) & elem_all_ones
+                } else {
+                    0
+                };
+                let eval = if shift < 128 {
+                    (vspec.fixed_value >> shift) & elem_all_ones
+                } else {
+                    0
+                };
+                if emask != 0 {
+                    let mask_c = self.const_int_u128(elem_llvm_ty, elem_bits, emask);
+                    let val_c = self.const_int_u128(elem_llvm_ty, elem_bits, eval);
+                    let masked = self.sink.build_and(elem_v, mask_c, "dst_mask");
+                    let eq = self
+                        .sink
+                        .build_icmp(LlvmCmpPred::Eq, masked, val_c, "dst_eq");
+                    let ok_lbl = self.fresh_label("dst_ok");
+                    let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
+                    *used_fail = true;
+                    self.sink.build_cond_br(eq, ok_bb, fail_bb);
+                    self.sink.position_at_end(ok_bb);
+                    ctx.current_bb = ok_bb;
+                }
+                acc_val = Some(match acc_val {
+                    None => elem_v,
+                    Some(prev) => self.sink.build_bit_concat(prev, elem_v, "dst_cat"),
+                });
+            }
+            return acc_val.expect("DST pattern enum variant has at least one element");
+        }
+        let scrut_ty = self.lower_type(eff_ty_term);
+        let raw_val = if is_ptr {
+            self.sink.build_load(scrut_ty, scrut_val, "pe_ld")
+        } else {
+            scrut_val
+        };
+        let mask_c = self.const_int_u128(scrut_ty, pe.bit_width, vspec.fixed_mask);
+        let val_c = self.const_int_u128(scrut_ty, pe.bit_width, vspec.fixed_value);
+        let masked = self.sink.build_and(raw_val, mask_c, "pe_mask");
+        let eq = self
+            .sink
+            .build_icmp(LlvmCmpPred::Eq, masked, val_c, "pe_eq");
+        let ok_lbl = self.fresh_label("pe_ok");
+        let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
+        *used_fail = true;
+        self.sink.build_cond_br(eq, ok_bb, fail_bb);
+        self.sink.position_at_end(ok_bb);
+        ctx.current_bb = ok_bb;
+        raw_val
+    }
+
     /// Recursively emit pattern discrimination & local bindings. Jumps to `fail_bb` (setting
     /// `*used_fail = true`) on any mismatch; on match, falls through in `ctx.current_bb`!
     fn emit_pattern_match(
@@ -5876,35 +5963,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 if let Some(pe) = self.fcu.pattern_enums.read().get(&decl).cloned()
                                     && let Some(vspec) = pe.variants.get(vidx as usize)
                                 {
-                                    let scrut_ty = self.lower_type(eff_ty_term);
-                                    let raw_val = if is_ptr {
-                                        self.sink.build_load(scrut_ty, scrut_val, "pe_ld")
-                                    } else {
-                                        scrut_val
-                                    };
-                                    let mask_c = self.const_int_u128(
-                                        scrut_ty,
-                                        pe.bit_width,
-                                        vspec.fixed_mask,
+                                    let _ = self.emit_pattern_enum_match_word(
+                                        ctx,
+                                        &pe,
+                                        vspec,
+                                        scrut_val,
+                                        eff_ty_term,
+                                        is_ptr,
+                                        fail_bb,
+                                        used_fail,
                                     );
-                                    let val_c = self.const_int_u128(
-                                        scrut_ty,
-                                        pe.bit_width,
-                                        vspec.fixed_value,
-                                    );
-                                    let masked = self.sink.build_and(raw_val, mask_c, "pe_mask");
-                                    let eq = self.sink.build_icmp(
-                                        LlvmCmpPred::Eq,
-                                        masked,
-                                        val_c,
-                                        "pe_eq",
-                                    );
-                                    let ok_lbl = self.fresh_label("pe_ok");
-                                    let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
-                                    *used_fail = true;
-                                    self.sink.build_cond_br(eq, ok_bb, fail_bb);
-                                    self.sink.position_at_end(ok_bb);
-                                    ctx.current_bb = ok_bb;
                                     return Ok(());
                                 }
                                 let arg_vec: Vec<TermId> = args.into_iter().collect();
@@ -6177,24 +6245,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if let Some(pe) = self.fcu.pattern_enums.read().get(&declaration).cloned()
                     && let Some(vspec) = pe.variants.get(index as usize)
                 {
-                    let scrut_ty = self.lower_type(eff_ty_term);
-                    let raw_val = if is_ptr {
-                        self.sink.build_load(scrut_ty, scrut_val, "pe_ld")
-                    } else {
-                        scrut_val
-                    };
-                    let mask_c = self.const_int_u128(scrut_ty, pe.bit_width, vspec.fixed_mask);
-                    let val_c = self.const_int_u128(scrut_ty, pe.bit_width, vspec.fixed_value);
-                    let masked = self.sink.build_and(raw_val, mask_c, "pe_mask");
-                    let eq = self
-                        .sink
-                        .build_icmp(LlvmCmpPred::Eq, masked, val_c, "pe_eq");
-                    let ok_lbl = self.fresh_label("pe_ok");
-                    let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
-                    *used_fail = true;
-                    self.sink.build_cond_br(eq, ok_bb, fail_bb);
-                    self.sink.position_at_end(ok_bb);
-                    ctx.current_bb = ok_bb;
+                    let _ = self.emit_pattern_enum_match_word(
+                        ctx,
+                        &pe,
+                        vspec,
+                        scrut_val,
+                        eff_ty_term,
+                        is_ptr,
+                        fail_bb,
+                        used_fail,
+                    );
                     return Ok(());
                 }
                 let args: Vec<TermId> = match self.fcu.pool.view(eff_ty_term) {
@@ -6245,24 +6305,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if let Some(pe) = self.fcu.pattern_enums.read().get(&declaration).cloned()
                     && let Some(vspec) = pe.variants.get(index as usize)
                 {
-                    let scrut_ty = self.lower_type(eff_ty_term);
-                    let raw_val = if is_ptr {
-                        self.sink.build_load(scrut_ty, scrut_val, "pe_ld")
-                    } else {
-                        scrut_val
-                    };
-                    let mask_c = self.const_int_u128(scrut_ty, pe.bit_width, vspec.fixed_mask);
-                    let val_c = self.const_int_u128(scrut_ty, pe.bit_width, vspec.fixed_value);
-                    let masked = self.sink.build_and(raw_val, mask_c, "pe_mask");
-                    let eq = self
-                        .sink
-                        .build_icmp(LlvmCmpPred::Eq, masked, val_c, "pe_eq");
-                    let ok_lbl = self.fresh_label("pe_ok");
-                    let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
-                    *used_fail = true;
-                    self.sink.build_cond_br(eq, ok_bb, fail_bb);
-                    self.sink.position_at_end(ok_bb);
-                    ctx.current_bb = ok_bb;
+                    let raw_val = self.emit_pattern_enum_match_word(
+                        ctx,
+                        &pe,
+                        vspec,
+                        scrut_val,
+                        eff_ty_term,
+                        is_ptr,
+                        fail_bb,
+                        used_fail,
+                    );
                     let sub_pats: Vec<PatId> = fields.iter().collect();
                     for (fi, sp) in sub_pats.into_iter().enumerate() {
                         if let Some(fspec) = vspec.fields.get(fi) {

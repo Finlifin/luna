@@ -1077,6 +1077,7 @@ impl Display for ExprKind<'_> {
             Self::TakeBitVec(value) => form!(f, "take-bit-vec", "value" => value),
             Self::TypeOf(value) => form!(f, "type-of", "value" => value),
             Self::MultiDeref(value) => form!(f, "multi-deref", "value" => value),
+            Self::DstDeref(value) => form!(f, "dst-deref", "value" => value),
             Self::Invalid => form!(f, "invalid"),
         }
     }

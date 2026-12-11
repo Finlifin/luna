@@ -3534,6 +3534,116 @@ pub fn main() -> i32 {
     });
 }
 
+#[test]
+fn issue_0008_dst_pattern_enum_e2e() {
+    let positive_source = r#"
+use std.prelude.*;
+
+enum Utf8CodePoint {
+    .base_type u8,
+    .discrete_tag true,
+    .dst true,
+
+    one: 0b0 (ascii: BitVec<7>),
+    two: 0b110 (ys: BitVec<5>) 10 (zs: BitVec<6>),
+    three: 0b1110 (xs: BitVec<4>) 10 (ys: BitVec<6>) 10 (zs: BitVec<6>),
+    four: 0b11110 (ws: BitVec<3>) 10 (xs: BitVec<6>) 10 (ys: BitVec<6>) 10 (zs: BitVec<6>),
+}
+
+impl Utf8CodePoint {
+    fn decode_struct_pat(*self) -> Tuple<u32, usize> {
+        self'dst_deref match {
+            .one { ascii } => (ascii.as(u32), 1usize),
+            .two { ys, zs } => ((ys ++ zs).as(u32), 2usize),
+            .three { xs, ys, zs } => ((xs ++ ys ++ zs).as(u32), 3usize),
+            .four { ws, xs, ys, zs } => ((ws ++ xs ++ ys ++ zs).as(u32), 4usize),
+            _ => (0xFFFF_FFFFu32, 0usize),
+        }
+    }
+
+    fn decode_tuple_pat(*self) -> Tuple<u32, usize> {
+        self match {
+            .one(ascii) => (ascii.as(u32), 1usize),
+            .two(ys, zs) => ((ys ++ zs).as(u32), 2usize),
+            .three(xs, ys, zs) => ((xs ++ ys ++ zs).as(u32), 3usize),
+            .four(ws, xs, ys, zs) => ((ws ++ xs ++ ys ++ zs).as(u32), 4usize),
+            _ => (0xFFFF_FFFFu32, 0usize),
+        }
+    }
+}
+
+pub fn main() -> i32 {
+    -- "Aé中😀" = 1 + 2 + 3 + 4 = 10 UTF-8 bytes
+    let s = "Aé中😀";
+    let base = s.ptr();
+
+    let p0 = unsafe { base.as(*Utf8CodePoint) };
+    let (cp0, len0) = p0.decode_struct_pat();
+    if cp0 != 0x41u32 or len0 != 1usize { return 1i32; }
+
+    let p1 = unsafe { base.padding_add(1usize).as(*Utf8CodePoint) };
+    let (cp1, len1) = p1.decode_struct_pat();
+    if cp1 != 0xE9u32 or len1 != 2usize { return 2i32; }
+
+    let p2 = unsafe { base.padding_add(3usize).as(*Utf8CodePoint) };
+    let (cp2, len2) = p2.decode_struct_pat();
+    if cp2 != 0x4E2Du32 or len2 != 3usize { return 3i32; }
+
+    let p3 = unsafe { base.padding_add(6usize).as(*Utf8CodePoint) };
+    let (cp3, len3) = p3.decode_struct_pat();
+    if cp3 != 0x1F600u32 or len3 != 4usize { return 4i32; }
+
+    -- Also verify tuple-style destructuring & direct `*DstEnum` match
+    let (tcp2, tlen2) = p2.decode_tuple_pat();
+    if tcp2 != 0x4E2Du32 or tlen2 != 3usize { return 5i32; }
+    let (tcp3, tlen3) = p3.decode_tuple_pat();
+    if tcp3 != 0x1F600u32 or tlen3 != 4usize { return 6i32; }
+
+    -- Invalid UTF-8 lead byte (single byte buffer; verifies prefix-safe loading!)
+    var bad: u8 = 0xFFu8;
+    let pbad = unsafe { bad.ref.as(*Utf8CodePoint) };
+    let (bcp, blen) = pbad.decode_struct_pat();
+    if bcp != 0xFFFF_FFFFu32 or blen != 0usize { return 7i32; }
+
+    0i32
+}
+"#;
+    build_and_run_ok("issue_0008_dst_pattern_enum_pos", positive_source);
+
+    with_reject_batch("issue_0008_dst_pattern_enum_rej", || {
+        assert_rejects_semantic(
+            "dst_pattern_enum_non_multiple_width",
+            r#"
+enum BadWidthDst {
+    .base_type u8,
+    .discrete_tag true,
+    .dst true,
+
+    ok: 0b0 (a: BitVec<7>),
+    bad: 0b10 (x: BitVec<8>),
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E2105", "multiple of base width"],
+        );
+        assert_rejects_semantic(
+            "dst_pattern_enum_overlapping_prefix",
+            r#"
+enum BadPrefixDst {
+    .base_type u8,
+    .discrete_tag true,
+    .dst true,
+
+    short: 0b11 (a: BitVec<6>),
+    long: 0b110 (ys: BitVec<5>) 10 (zs: BitVec<6>),
+}
+pub fn main() -> i32 { 0i32 }
+"#,
+            &["E2105", "overlaps"],
+        );
+    });
+}
+
 #[allow(dead_code)]
 fn _keep_assert_check_ok_used() {
     let _ = assert_check_ok as fn(&str, &str);
