@@ -192,15 +192,23 @@ derive Copy, Clone, Eq, Debug for FixedTimeZone;
 
 impl TimeZone for FixedTimeZone {
     fn zone_name(*self) -> str {
-        FixedTimeZone.zone_name(self)
+        self.tag.* match {
+            .utc => "UTC",
+            .asia_shanghai => "Asia/Shanghai",
+            .asia_tokyo => "Asia/Tokyo",
+            .america_new_york => "America/New_York",
+            .europe_london => "Europe/London",
+            .europe_berlin => "Europe/Berlin",
+            .fixed_offset => "FixedOffset",
+        }
     }
 
-    fn offset_at_utc(*self, utc_epoch_nanos: i128) -> !DateTimeErr UtcOffset {
-        FixedTimeZone.offset_at_utc(self, utc_epoch_nanos)
+    fn offset_at_utc(*self, _utc_epoch_nanos: i128) -> !DateTimeErr UtcOffset {
+        self.offset.*
     }
 
     fn resolve_local(*self, date: CivilDate, time: CivilTime) -> !DateTimeErr i128 {
-        FixedTimeZone.resolve_local(self, date, time)
+        civil_to_epoch_nanos(date, time, self.offset.*)
     }
 }
 
@@ -326,6 +334,34 @@ where
     Z :- TimeZone,
 {
     let utc_nanos = current_utc_nanos()!;
+    let offset = tz.offset_at_utc(utc_nanos)!;
+    CivilDateTime.from_utc_nanos(utc_nanos, .offset = offset)
+}
+
+{-
+    Reads `std.time.Clock.system_now()` algebraic effect and converts it to
+    UTC nanoseconds since 1970-01-01T00:00:00Z.
+-}
+pub fn current_utc_nanos_clock() -> #std.time.Clock !DateTimeErr i128 {
+    let now: SystemTime = std.time.Clock.system_now()#;
+    let dur = now.duration_since(SystemTime.UNIX_EPOCH)! {
+        _ => return error DateTimeErr.Overflow,
+    };
+    let nanos_u128 = dur.as_nanos();
+    if nanos_u128 > 170141183460469231731687303715884105727u128 {
+        return error DateTimeErr.Overflow;
+    }
+    nanos_u128'bitvec.as(i128)
+}
+
+{-
+    Queries `std.time.Clock` and materializes a `CivilDateTime` using `tz`.
+-}
+pub fn current_civil_datetime_clock(tz: *Z) -> #std.time.Clock !DateTimeErr CivilDateTime
+where
+    Z :- TimeZone,
+{
+    let utc_nanos = current_utc_nanos_clock()!;
     let offset = tz.offset_at_utc(utc_nanos)!;
     CivilDateTime.from_utc_nanos(utc_nanos, .offset = offset)
 }

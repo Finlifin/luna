@@ -202,11 +202,11 @@ where
                 continue;
             }
             var out = Vec<f64, .A = A, .allocator = alloc>.new();
-            let out_p = out.ref;
-            let cerr = self.bucket_configs.with_ref(i, |cfg| {
-                clone_bounds_into(cfg, out_p) match { _! => ok_alloc(), error e => some_alloc(e) }
-            }) match { opt? => opt, null => ok_alloc() };
-            cerr match { e? => return error e, null => return out }
+            self.bucket_configs.get_ref(i) match {
+                cfg? => clone_bounds_into(cfg, out.ref)!,
+                null => {},
+            };
+            return out;
         }
         default_histogram_bounds<.A = A, .allocator = alloc>()
     }
@@ -217,17 +217,20 @@ where
         delta: u64,
         lbls: Vec<OwnedField<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
     ) -> !AllocErr void {
-        let lbls_p = lbls.ref;
         let n = self.counters.len();
         var i: usize = 0usize;
         while i < n {
-            let updated = self.counters.with_ref(i, |c| {
-                if not c.name.equals_str(name) or not labels_equal(c.labels, lbls_p) {
-                    return false;
-                }
-                c.value.* = c.value.*.wrapping_add(delta);
-                true
-            }) match { b? => b, null => false };
+            let updated = self.counters.get_ref(i) match {
+                c? => {
+                    if c.name.equals_str(name) and labels_equal(c.labels, lbls.ref) {
+                        c.value.* = c.value.*.wrapping_add(delta);
+                        true
+                    } else {
+                        false
+                    }
+                },
+                null => false,
+            };
             if updated {
                 return;
             }
@@ -247,17 +250,20 @@ where
         value: f64,
         lbls: Vec<OwnedField<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
     ) -> !AllocErr void {
-        let lbls_p = lbls.ref;
         let n = self.gauges.len();
         var i: usize = 0usize;
         while i < n {
-            let updated = self.gauges.with_ref(i, |g| {
-                if not g.name.equals_str(name) or not labels_equal(g.labels, lbls_p) {
-                    return false;
-                }
-                g.value.* = value;
-                true
-            }) match { b? => b, null => false };
+            let updated = self.gauges.get_ref(i) match {
+                g? => {
+                    if g.name.equals_str(name) and labels_equal(g.labels, lbls.ref) {
+                        g.value.* = value;
+                        true
+                    } else {
+                        false
+                    }
+                },
+                null => false,
+            };
             if updated {
                 return;
             }
@@ -277,17 +283,20 @@ where
         value: f64,
         lbls: Vec<OwnedField<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
     ) -> !AllocErr void {
-        let lbls_p = lbls.ref;
         let n = self.histograms.len();
         var i: usize = 0usize;
         while i < n {
-            let updated = self.histograms.with_ref(i, |h| {
-                if not h.name.equals_str(name) or not labels_equal(h.labels, lbls_p) {
-                    return false;
-                }
-                h.observe(value);
-                true
-            }) match { b? => b, null => false };
+            let updated = self.histograms.get_ref(i) match {
+                h? => {
+                    if h.name.equals_str(name) and labels_equal(h.labels, lbls.ref) {
+                        h.observe(value);
+                        true
+                    } else {
+                        false
+                    }
+                },
+                null => false,
+            };
             if updated {
                 return;
             }

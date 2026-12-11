@@ -62,6 +62,7 @@ pub use logger.{
 };
 pub use tracer.{
     SpanRecord,
+    SpanToken,
     SpanTracer,
 };
 pub use metrics.{

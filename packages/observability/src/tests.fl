@@ -26,7 +26,7 @@ use wire.{
     WireTrace,
     close_telemetry_span,
 };
-use tracer.SpanTracer;
+use tracer.{SpanToken, SpanTracer};
 use metrics.MetricsRegistry;
 use hub.ObservabilityHub;
 
@@ -451,4 +451,36 @@ test simd_json_escape_and_fast_number_edge_cases {
     write_f64_clean(42.0f64, fbuf.ref)! { _ => assumes false };
     let flts = std.string.String.from_utf8(fbuf)! { _ => { assumes false; return; } };
     assert_true(flts.ref.equals_str("-12.34,42"));
+}
+
+test linear_span_token_with_clock_effect {
+    var tracer = SpanTracer.new();
+    let t0 = std.time.Instant.now();
+    let t1 = t0.checked_add(std.time.Duration.from_millis(25u64)) match {
+        v? => v,
+        null => t0,
+    };
+    var calls: u32 = 0u32;
+    let calls_p = calls.ref;
+    let tok = SpanToken.start(tracer.ref, "db.query", "storage")# {
+        std.time.Clock.now() => {
+            calls_p.* = calls_p.* + 1u32;
+            t0
+        },
+        std.time.Clock.system_now() => std.time.SystemTime.UNIX_EPOCH,
+        std.time.Clock.sleep(_) => (),
+    }! { _ => { assumes false; return; } };
+    let sid = tok.ref.id();
+    assert_true(not tracer.ref.span_is_closed(sid));
+    let elapsed = tok.finish(tracer.ref)# {
+        std.time.Clock.now() => {
+            calls_p.* = calls_p.* + 1u32;
+            t1
+        },
+        std.time.Clock.system_now() => std.time.SystemTime.UNIX_EPOCH,
+        std.time.Clock.sleep(_) => (),
+    }! { _ => { assumes false; std.time.Duration.from_secs(0u64) } };
+    assert_true(tracer.ref.span_is_closed(sid));
+    assert_true(elapsed.as_millis() == 25u128);
+    assert_true(calls == 2u32);
 }

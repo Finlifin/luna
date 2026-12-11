@@ -230,6 +230,7 @@ test hmac_sha256_rfc4231_vectors {
     var rejected = false;
     hmac_sha256_verify(k4.ref.as_slice(), d4.ref.as_slice(), bad_tag.as_slice()) ! {
         CryptoHashErr.TagMismatch => { rejected = true; },
+        _ => {},
     };
     assumes rejected;
 }

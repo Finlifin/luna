@@ -187,14 +187,16 @@ where
     quote alloc: lift *A,
 {
     var out = String<.A = A, .allocator = alloc>.new();
-    let out_p = out.ref;
-    let err = cmd_spec.nodes.with_ref(node_idx, |node| {
-        node.args.with_ref(arg_idx, |a| out_p.push_string(a.id) match { _! => ok_alloc(), error e => e }) match {
-            opt? => opt,
-            null => ok_alloc(),
-        }
-    }) match { opt? => opt, null => ok_alloc() };
-    err match { e? => return error e, null => out }
+    cmd_spec.nodes.get_ref(node_idx) match {
+        node? => {
+            node.args.get_ref(arg_idx) match {
+                a? => out.ref.push_string(a.id)!,
+                null => {},
+            };
+        },
+        null => {},
+    };
+    out
 }
 
 pub fn clone_node_name(
@@ -207,11 +209,11 @@ where
     quote alloc: lift *A,
 {
     var out = String<.A = A, .allocator = alloc>.new();
-    let out_p = out.ref;
-    let err = cmd_spec.nodes.with_ref(node_idx, |node| {
-        out_p.push_string(node.name) match { _! => ok_alloc(), error e => e }
-    }) match { opt? => opt, null => ok_alloc() };
-    err match { e? => return error e, null => out }
+    cmd_spec.nodes.get_ref(node_idx) match {
+        node? => out.ref.push_string(node.name)!,
+        null => {},
+    };
+    out
 }
 
 fn clone_arg_default(
@@ -225,14 +227,16 @@ where
     quote alloc: lift *A,
 {
     var out = String<.A = A, .allocator = alloc>.new();
-    let out_p = out.ref;
-    let err = cmd_spec.nodes.with_ref(node_idx, |node| {
-        node.args.with_ref(arg_idx, |a| out_p.push_string(a.default_value) match { _! => ok_alloc(), error e => e }) match {
-            opt? => opt,
-            null => ok_alloc(),
-        }
-    }) match { opt? => opt, null => ok_alloc() };
-    err match { e? => return error e, null => out }
+    cmd_spec.nodes.get_ref(node_idx) match {
+        node? => {
+            node.args.get_ref(arg_idx) match {
+                a? => out.ref.push_string(a.default_value)!,
+                null => {},
+            };
+        },
+        null => {},
+    };
+    out
 }
 
 pub fn record_arg_occurrence_bytes(

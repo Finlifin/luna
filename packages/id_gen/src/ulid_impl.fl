@@ -80,6 +80,22 @@ impl Ulid {
         Ulid.from_parts(timestamp_ms, rand_hi, rand_lo)
     }
 
+    {-
+        Generate a ULID using both `std.time.Clock` and `prng.Random` algebraic
+        effects for deterministic, mockable ID generation.
+    -}
+    pub fn random_from_clock() -> #std.time.Clock #Random !IdErr Self {
+        let now = std.time.Clock.system_now()#;
+        let dur = now.duration_since(std.time.SystemTime.UNIX_EPOCH)! {
+            _ => return error IdErr.TimestampOverflow,
+        };
+        let ms_u128 = dur.as_millis();
+        return error IdErr.TimestampOverflow while ms_u128 > ULID_MAX_TIMESTAMP_MS.as(u128);
+        let rand_hi = Random()#'bitvec[32..48].as(u16);
+        let rand_lo = Random()#;
+        Ulid.from_parts(ms_u128'bitvec[0..64].as(u64), rand_hi, rand_lo)
+    }
+
     pub fn from_bytes(bytes: Array<u8, 16>) -> Self {
         var acc: u128 = 0;
         var i: usize = 0;

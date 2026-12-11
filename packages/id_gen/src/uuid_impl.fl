@@ -156,6 +156,23 @@ impl Uuid {
         Uuid.from_v7_parts(timestamp_ms, rand_a, rand_b)
     }
 
+    {-
+        RFC 9562 §5.7 time-ordered UUIDv7 generated via dual algebraic effects:
+        `std.time.Clock` (for the 48-bit Unix millisecond timestamp) and
+        `prng.Random` (for the 74 random bits).
+    -}
+    pub fn random_v7_from_clock() -> #std.time.Clock #Random !IdErr Self {
+        let now = std.time.Clock.system_now()#;
+        let dur = now.duration_since(std.time.SystemTime.UNIX_EPOCH)! {
+            _ => return error IdErr.TimestampOverflow,
+        };
+        let ms_u128 = dur.as_millis();
+        return error IdErr.TimestampOverflow while ms_u128 > UUID_MAX_TIMESTAMP_MS.as(u128);
+        let rand_a = Random()#'bitvec[32..44].as(u16);
+        let rand_b = Random()#;
+        Uuid.from_v7_parts(ms_u128'bitvec[0..64].as(u64), rand_a, rand_b)
+    }
+
     pub fn version(*self) -> u8 {
         self.raw.*.wrapping_shr(76u32)'bitvec[0..4].as(u8)
     }

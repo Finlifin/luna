@@ -76,7 +76,7 @@ test small_vec_compact_layout_and_inline_ops {
     -- Clone + Eq on inline SmallVec
     let cloned = sv.as(Clone).clone();
     expect(not cloned.ref.is_spilled());
-    expect(sv.ref.eq(cloned.ref));
+    expect(sv.ref.as(Eq).eq(cloned.ref));
 }
 
 test small_vec_spill_grow_and_shrink_back_inline {
@@ -110,7 +110,7 @@ test small_vec_spill_grow_and_shrink_back_inline {
     -- Clone + Eq on spilled SmallVec
     let cloned = sv.as(Clone).clone();
     expect(cloned.ref.is_spilled());
-    expect(sv.ref.eq(cloned.ref));
+    expect(sv.ref.as(Eq).eq(cloned.ref));
 
     -- Truncate back to <= N and shrink_to_fit re-inlines!
     sv.ref.truncate(3usize);
@@ -170,7 +170,7 @@ test small_vec_non_copy_strings_and_drop_safety {
     words2.ref.push(String.from_str("alpha")! { _ => fail() });
     words2.ref.push(String.from_str("beta")! { _ => fail() });
     words2.ref.push(String.from_str("gamma")! { _ => fail() });
-    expect(words.ref.eq(words2.ref));
+    expect(words.ref.as(Eq).eq(words2.ref));
 
     let first_ok = words.ref.with_ref(0usize, |s| s.equals_str("alpha")) match {
         v? => v,

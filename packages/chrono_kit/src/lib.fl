@@ -39,7 +39,9 @@ pub use timezone.{
     FixedTimeZone,
     civil_to_epoch_nanos,
     current_civil_datetime,
+    current_civil_datetime_clock,
     current_utc_nanos,
+    current_utc_nanos_clock,
     utc_nanos_to_civil_parts,
 };
 pub use rfc3339.{

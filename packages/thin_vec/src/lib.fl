@@ -120,7 +120,7 @@ test thin_vec_non_copy_strings_and_drop_safety {
     words2.ref.push(String.from_str("thin")! { _ => fail() });
     words2.ref.push(String.from_str("vec")! { _ => fail() });
     words2.ref.push(String.from_str("sota")! { _ => fail() });
-    expect(words.ref.eq(words2.ref));
+    expect(words.ref.as(Eq).eq(words2.ref));
 
     let ok0 = words2.ref.with_ref(0usize, |s| s.equals_str("thin")) match {
         v? => v,
@@ -134,7 +134,7 @@ test thin_vec_non_copy_strings_and_drop_safety {
     };
     expect(mid.ref.equals_str("vec"));
     expect(words.ref.len() == 2usize);
-    expect(not words.ref.eq(words2.ref));
+    expect(not words.ref.as(Eq).eq(words2.ref));
 
     -- Clone + Eq on scalar ThinVec
     var nums = ThinVec<i64>.new();
@@ -142,7 +142,7 @@ test thin_vec_non_copy_strings_and_drop_safety {
     nums.ref.push(20i64);
     nums.ref.push(30i64);
     let nums_cloned = nums.as(Clone).clone();
-    expect(nums.ref.eq(nums_cloned.ref));
+    expect(nums.ref.as(Eq).eq(nums_cloned.ref));
     expect(nums_cloned.ref.get(2usize) matches 30i64?);
 }
 

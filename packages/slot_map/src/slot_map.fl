@@ -273,9 +273,10 @@ where
         let n = self.entries.len();
         var i: usize = 0;
         while i < n {
-            let _ = self.entries.with_ref(i, |ep| {
-                f(ep.key(), ep.value_ptr());
-            });
+            self.entries.get_ref(i) match {
+                ep? => f(ep.key(), ep.value_ptr()),
+                null => {},
+            };
             i = i + 1;
         }
     }

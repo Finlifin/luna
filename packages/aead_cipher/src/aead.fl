@@ -10,6 +10,73 @@ pub const AEAD_TAG_LEN: usize = 16;
 pub const CHACHA20_POLY1305_NONCE_LEN: usize = 12;
 pub const XCHACHA20_POLY1305_NONCE_LEN: usize = 24;
 
+{-
+    Single-use 96-bit AEAD nonce obligation (`impl Linear`).
+    Because `NonceTicket` implements `Linear`, it can neither be duplicated nor
+    silently dropped: every ticket issued by `NonceCounter` must be consumed
+    exactly once by `ChaCha20Poly1305.seal_once` / `seal_in_place_once` or
+    explicitly retired via `discard(self)`.
+-}
+pub struct NonceTicket {
+    bytes: Array<u8, 12>,
+}
+
+impl Linear for NonceTicket {}
+
+impl NonceTicket {
+    pub fn peek_bytes(*self) -> Array<u8, 12> {
+        self.bytes.*
+    }
+
+    pub fn into_bytes(self) -> Array<u8, 12> {
+        let NonceTicket { bytes } = self;
+        bytes
+    }
+
+    pub fn discard(self) {
+        let NonceTicket { bytes: _ } = self;
+    }
+}
+
+{-
+    Monotonic 96-bit nonce generator (32-bit prefix || 64-bit LE counter)
+    issuing strictly unique linear `NonceTicket` tokens.
+-}
+pub struct NonceCounter {
+    prefix: u32,
+    counter: u64,
+    exhausted: bool,
+}
+
+impl NonceCounter {
+    pub pure fn new(prefix: u32) -> Self {
+        NonceCounter {
+            prefix: prefix,
+            counter: 0u64,
+            exhausted: false,
+        }
+    }
+
+    pub fn next_ticket(*self) -> !AeadErr NonceTicket {
+        if self.exhausted.* {
+            return error AeadErr.NonceExhausted;
+        }
+        let seq = self.counter.*;
+        if seq == 18446744073709551615u64 {
+            self.exhausted.* = true;
+        } else {
+            self.counter.* = seq + 1u64;
+        }
+        var nonce = Array<u8, 12>.from_repeat(0u8);
+        unsafe {
+            let dst = builtin.mem.ptr_addr<u8>(nonce.as_mut_ptr());
+            builtin.mem.raw_write_unaligned<u32>(dst, self.prefix.*.to_le());
+            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(4usize), seq.to_le());
+        }
+        NonceTicket { bytes: nonce }
+    }
+}
+
 fn usize_to_u64(n: usize) -> u64 {
     u64.as(TryFrom<usize>).try_from(n) ! { _ => 0u64 }
 }
@@ -141,6 +208,32 @@ impl ChaCha20Poly1305 {
         requires A :- Allocator,
         quote .allocator: lift *A = DefaultAllocator.default,
     {
+        deliver_alloc<allocator>(self.seal_inner<.A = A, .allocator = allocator>(nonce, aad, plaintext))
+    }
+
+    pub fn seal_in_place_once(
+        *self,
+        ticket: NonceTicket,
+        aad: Slice<u8>,
+        buffer: Slice<u8>,
+    ) -> Tuple<Array<u8, 12>, Array<u8, 16>> {
+        let nonce = ticket.into_bytes();
+        let tag = self.seal_in_place(nonce, aad, buffer);
+        (nonce, tag)
+    }
+
+    pub fn seal_once(
+        *self,
+        ticket: NonceTicket,
+        aad: Slice<u8>,
+        plaintext: Slice<u8>,
+    ) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let nonce = ticket.into_bytes();
         deliver_alloc<allocator>(self.seal_inner<.A = A, .allocator = allocator>(nonce, aad, plaintext))
     }
 

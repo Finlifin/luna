@@ -232,6 +232,10 @@ where
         deliver_alloc<alloc>(self.reserve_raw(additional))
     }
 
+    pub fn try_reserve(*self, additional: usize) -> !AllocErr void {
+        self.reserve_raw(additional)
+    }
+
     pub fn reserve_exact_raw(*self, additional: usize) -> !AllocErr void {
         let len = self.len();
         let required = builtin.mem.checked_add_usize(len, additional) match {
@@ -317,6 +321,10 @@ where
 
     pub fn push(*self, value: T) -> !DecideAllocErr(alloc) void {
         deliver_alloc<alloc>(self.push_raw(value))
+    }
+
+    pub fn try_push(*self, value: T) -> !AllocErr void {
+        self.push_raw(value)
     }
 
     pub fn pop(*self) -> ?T {

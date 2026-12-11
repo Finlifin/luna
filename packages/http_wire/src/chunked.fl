@@ -7,7 +7,7 @@ use builtin.fmt.ByteWriter;
 use builtin.mem as raw_mem;
 use scan_simd.{find_cr_or_lf, hex_val_lut, upper_hex_nibble}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use wire.{Codec, WireErr}
 
@@ -344,4 +344,73 @@ where
         return error WireErr.IncompleteFrame;
     }
     dec.decoded
+}
+
+{-
+    Linear RFC 9112 §7.1 chunked response/body writer (`impl Linear`).
+    Because `ChunkedWriter` is linear, it cannot be silently dropped without
+    either emitting the mandatory `0\r\n\r\n` terminating chunk via `finish(self)`
+    or explicitly aborting via `abort(self)`.
+-}
+pub struct ChunkedWriter
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    buf: Vec<u8, .A = A, .allocator = allocator>,
+    chunks_written: usize,
+}
+
+impl Linear for ChunkedWriter<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{}
+
+impl ChunkedWriter<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        ChunkedWriter<.A = A, .allocator = alloc> {
+            buf: Vec<u8, .A = A, .allocator = alloc>.new(),
+            chunks_written: 0usize,
+        }
+    }
+
+    pub fn chunks_written(*self) -> usize {
+        self.chunks_written.*
+    }
+
+    pub fn try_write_chunk(*self, payload: Slice<u8>) -> !AllocErr void {
+        if payload.len() == 0usize {
+            return;
+        }
+        encode_chunk(payload, self.buf)!;
+        self.chunks_written.* = self.chunks_written.*.wrapping_add(1usize);
+    }
+
+    pub fn write_chunk(*self, payload: Slice<u8>) -> !DecideAllocErr(alloc) void {
+        deliver_alloc<alloc>(self.try_write_chunk(payload))
+    }
+
+    pub fn try_finish(self) -> !AllocErr Vec<u8, .A = A, .allocator = alloc> {
+        let ChunkedWriter { buf, chunks_written: _ } = self;
+        var out = buf;
+        encode_final_chunk(out.ref)!;
+        out
+    }
+
+    pub fn finish(self) -> !DecideAllocErr(alloc) Vec<u8, .A = A, .allocator = alloc> {
+        deliver_alloc<alloc>(self.try_finish())
+    }
+
+    pub fn abort(self) {
+        let ChunkedWriter { buf, chunks_written: _ } = self;
+        let _ = buf;
+    }
 }

@@ -300,8 +300,10 @@ where
             }
             if self.node_key_len(child_id) == max_keys {
                 self.split_child_raw(node.ref, child_idx)!;
-                let cmp = node.entries.with_ref(child_idx, |ep| K.cmp(ep.key, key.ref))
-                    .unwrap_or(Order.equal);
+                let cmp = node.entries.get_ref(child_idx) match {
+                    ep? => K.cmp(ep.key, key.ref),
+                    null => Order.equal,
+                };
                 cmp match {
                     .equal => {
                         let replaced = node.entries.replace(child_idx, Entry<K, V>.new(key, value));

@@ -41,6 +41,7 @@ pub use chunked.{
     ChunkedCodec,
     ChunkedFrame,
     ChunkedStreamDecoder,
+    ChunkedWriter,
     decode_chunked_all,
     encode_chunk,
     encode_chunked_stream,

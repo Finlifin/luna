@@ -117,6 +117,14 @@ test toml_rejects_duplicate_and_malformed {
     expect(parse_toml("n = 01\n") matches error TomlErr.InvalidNumber);
 }
 
+fn req_i64_eff(path: Slice<u8>) -> #toml_require_i64 !ConfigErr i64 {
+    toml_require_i64(path)#
+}
+
+fn req_node_eff(path: Slice<u8>) -> #toml_require_node !ConfigErr TomlNodeId {
+    toml_require_node(path)#
+}
+
 test toml_layered_config_merge_and_effect_handlers {
     let default_layer = "[server]\nhost = \"localhost\"\nport = 3000\nprotocol = \"http\"\n[db]\npool = 4\nname = \"app_dev\"\n";
     let file_layer = "[server]\nhost = \"api.internal\"\nport = 8443\nprotocol = \"https\"\n[db]\npool = 16\n";
@@ -160,17 +168,17 @@ test toml_layered_config_merge_and_effect_handlers {
 
     let missing_key = str_to_vec("server.nonexistent");
     let host_key = str_to_vec("server.host");
-    let miss_res: !ConfigErr i64 = (toml_require_i64(missing_key.ref.as_slice())#) # {
+    let miss_res: !ConfigErr i64 = req_i64_eff(missing_key.ref.as_slice())# {
         toml_require_i64(path) => view.require_i64_bytes(path),
     };
     expect(miss_res matches error ConfigErr.KeyNotFound);
 
-    let bad_type_res: !ConfigErr i64 = (toml_require_i64(host_key.ref.as_slice())#) # {
+    let bad_type_res: !ConfigErr i64 = req_i64_eff(host_key.ref.as_slice())# {
         toml_require_i64(path) => view.require_i64_bytes(path),
     };
     expect(bad_type_res matches error ConfigErr.TypeMismatch);
 
-    let host_node = (toml_require_node(host_key.ref.as_slice())#) # {
+    let host_node = req_node_eff(host_key.ref.as_slice())# {
         toml_require_node(path) => view.require_node_bytes(path),
     }! { _ => fail() };
     let resolved_host = layered.ref.node_as_str(host_node) match { s? => s, null => fail() };

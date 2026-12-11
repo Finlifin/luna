@@ -328,3 +328,55 @@ where
         }
     }
 }
+
+{-
+    Linear telemetry span obligation (`impl Linear`) integrating `std.time.Clock`.
+    Every `SpanToken` obtained via `SpanToken.start(...)` MUST be explicitly
+    closed via `finish(self, tracer)` (which closes the span and measures
+    elapsed `Duration` via `Clock.now()`) — preventing leaked spans at compile time.
+-}
+pub struct SpanToken {
+    id: SpanId,
+    started_at: std.time.Instant,
+}
+
+impl Linear for SpanToken {}
+
+impl SpanToken {
+    pub fn start(
+        tracer: *SpanTracer<.A = A, .allocator = alloc>,
+        name: str,
+        target: str,
+    ) -> #std.time.Clock !AllocErr Self
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        let id = tracer.enter_span(name, target, Slice<LogField>.empty())!;
+        let started_at = std.time.Clock.now()#;
+        SpanToken {
+            id: id,
+            started_at: started_at,
+        }
+    }
+
+    pub fn id(*self) -> SpanId {
+        self.id.*
+    }
+
+    pub fn finish(
+        self,
+        tracer: *SpanTracer<.A = A, .allocator = alloc>,
+    ) -> #std.time.Clock !TelemetryErr std.time.Duration
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        let SpanToken { id, started_at } = self;
+        let ended_at = std.time.Clock.now()#;
+        tracer.exit_span(id)!;
+        ended_at.duration_since(started_at)
+    }
+}

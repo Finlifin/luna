@@ -105,6 +105,18 @@ test lru_basic_recency_peek_remove_and_clear {
     check(cache.peek_lru() matches null);
 }
 
+fn run_lru_evict_ops(cache: *LruCache<i64, i64>) -> #on_evict<i64, i64> void {
+    let _ = cache.put_with_evict(10i64, 100i64);
+    let _ = cache.put_with_evict(20i64, 200i64);
+    -- Touch 10 so 20 becomes LRU
+    let k10 = 10i64;
+    let _ = cache.get(k10.ref);
+    -- Put 30 -> evicts (20, 200, lru_capacity)
+    let _ = cache.put_with_evict(30i64, 300i64);
+    -- Put 40 -> evicts (10, 100, lru_capacity)
+    let _ = cache.put_with_evict(40i64, 400i64);
+}
+
 test lru_algebraic_effect_on_evict_telemetry {
     var cache = LruCache<i64, i64>.new(2) ! {
         _ => {
@@ -126,17 +138,7 @@ test lru_algebraic_effect_on_evict_telemetry {
     let v1_ptr = v1.ref;
     let ok_ptr = reason_ok.ref;
 
-    let _ = (do {
-        let _ = cache.put_with_evict(10i64, 100i64);
-        let _ = cache.put_with_evict(20i64, 200i64);
-        -- Touch 10 so 20 becomes LRU
-        let k10 = 10i64;
-        let _ = cache.get(k10.ref);
-        -- Put 30 -> evicts (20, 200, lru_capacity)
-        let _ = cache.put_with_evict(30i64, 300i64);
-        -- Put 40 -> evicts (10, 100, lru_capacity)
-        let _ = cache.put_with_evict(40i64, 400i64);
-    })# {
+    let _ = run_lru_evict_ops(cache.ref)# {
         on_evict<i64, i64>(k, v, reason) => {
             if cnt_ptr.* == 0 {
                 k0_ptr.* = k;

@@ -1,7 +1,7 @@
 use std.prelude.*;
 use std.mem.ArenaAllocator;
 use crypto_hash.{ct_eq, from_hex, to_hex};
-use aead.{ChaCha20Poly1305, XChaCha20Poly1305};
+use aead.{ChaCha20Poly1305, NonceCounter, NonceTicket, XChaCha20Poly1305};
 use chacha20.{ChaCha20, chacha20_apply_keystream, chacha20_block, hchacha20};
 use errors.AeadErr;
 use poly1305.{Poly1305, poly1305_mac};
@@ -218,6 +218,7 @@ test rfc8439_aead_seal_open_and_tamper_rejection {
     var ip_rej = false;
     cipher.ref.open_in_place(nonce, aad.ref.as_slice(), inplace_buf.ref.as_slice(), tag_ip) ! {
         AeadErr.AuthenticationFailed => { ip_rej = true; },
+        _ => {},
     };
     assumes ip_rej;
     var all_zero = true;
@@ -339,4 +340,38 @@ test secret_key_zeroize_and_hkdf_subkey_derivation {
     let zeros = Array<u8, 32>.from_repeat(0);
     let scrubbed = ct_eq(master.ref.as_bytes(), zeros.as_slice());
     assumes scrubbed;
+}
+
+test chacha20_poly1305_linear_nonce_ticket_once {
+    let key = SecretKey.from_bytes(Array<u8, 32>.from_repeat(0x42));
+    let cipher = ChaCha20Poly1305.new(key);
+    var counter = NonceCounter.new(0x01020304u32);
+
+    let t1 = counter.ref.next_ticket() ! {
+        _ => {
+            assumes false;
+            return;
+        },
+    };
+    let n1 = t1.ref.peek_bytes();
+    let msg = str_to_vec("linear nonce-safe payload");
+    let ct = cipher.ref.seal_once(t1, Slice<u8>.empty(), msg.ref.as_slice());
+    let pt = cipher.ref.open(n1, Slice<u8>.empty(), ct.ref.as_slice()) ! {
+        _ => {
+            assumes false;
+            Vec<u8>.new()
+        },
+    };
+    assumes ct_eq(pt.ref.as_slice(), msg.ref.as_slice());
+
+    -- Second ticket produces a distinct nonce and can be explicitly discarded
+    let t2 = counter.ref.next_ticket() ! {
+        _ => {
+            assumes false;
+            return;
+        },
+    };
+    let n2 = t2.ref.peek_bytes();
+    assumes not ct_eq(n1.as_slice(), n2.as_slice());
+    t2.discard();
 }

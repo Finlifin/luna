@@ -547,7 +547,10 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     inline if Id<allocator> == Id<DefaultAllocator.default> {
-        let table = deliver_alloc<allocator>(PrattTable<.A = A, .allocator = allocator>.default_expr_table_raw());
+        let table = PrattTable<.A = A, .allocator = allocator>.default_expr_table_raw()! {
+            AllocErr.OutOfMemory => std.process.abort(),
+            AllocErr.InvalidLayout => std.process.abort(),
+        };
         parse_expr_with_table_raw<A, allocator, A, allocator>(source, table.ref)! {
             AllocErr.OutOfMemory => std.process.abort(),
             AllocErr.InvalidLayout => std.process.abort(),

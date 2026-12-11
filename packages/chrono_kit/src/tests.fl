@@ -469,3 +469,30 @@ test comptime_calendar_dual_evaluation {
     assumes not COMPTIME_LEAP_1900;
     assumes COMPTIME_EPOCH_DAYS_2024_02_29 == 19782i64;
 }
+
+test std_clock_effect_civil_datetime {
+    let fixed_time = SystemTime.UNIX_EPOCH.checked_add(Duration.from_secs(1700000000u64)) match {
+        t? => t,
+        null => { assumes false; SystemTime.UNIX_EPOCH },
+    };
+    let tz_tokyo = FixedTimeZone.from_hours_minutes("Asia/Tokyo", 9i32)! {
+        _ => { assumes false; FixedTimeZone.utc() },
+    };
+    let utc0 = UtcOffset { total_seconds: 0i32 };
+    let fallback_dt = CivilDateTime {
+        date: CivilDate { year: 1970i32, month: 1u8, day: 1u8 },
+        time: CivilTime { hour: 0u8, minute: 0u8, second: 0u8, nanosecond: 0u32 },
+        offset: utc0,
+    };
+    let dt = timezone.current_civil_datetime_clock(tz_tokyo.ref)# {
+        std.time.Clock.now() => std.time.Instant.now(),
+        std.time.Clock.system_now() => fixed_time,
+        std.time.Clock.sleep(_) => (),
+    }! {
+        _ => { assumes false; fallback_dt },
+    };
+    assert_true(dt.date() == CivilDate { year: 2023i32, month: 11u8, day: 15u8 });
+    assert_true(dt.time().hour() == 7u8);
+    assert_true(dt.time().minute() == 13u8);
+    assert_true(dt.time().second() == 20u8);
+}

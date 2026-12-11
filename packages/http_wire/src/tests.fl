@@ -27,6 +27,7 @@ use chunked.{
     ChunkErr,
     ChunkedCodec,
     ChunkedStreamDecoder,
+    ChunkedWriter,
     decode_chunked_all,
     encode_chunked_stream,
 };
@@ -379,4 +380,23 @@ test http1_simd_wide_headers_and_long_percent_codec {
     let enc = percent_encode(long_plain)! { _ => { assumes false; return; } };
     let dec = percent_decode(enc.ref.as_str())! { _ => { assumes false; return; } };
     assert_true(dec.ref.equals_str(long_plain));
+}
+
+test linear_chunked_writer_mandatory_finish {
+    var w = ChunkedWriter.new();
+    let p1 = str_to_bytes("Hello, ");
+    let p2 = str_to_bytes("Linear Flurry!");
+    w.ref.write_chunk(p1.ref.as_slice());
+    w.ref.write_chunk(p2.ref.as_slice());
+    assert_true(w.ref.chunks_written() == 2usize);
+    let wire = w.finish();
+    let decoded = decode_chunked_all(wire.ref.as_slice())! {
+        _ => { assumes false; return; },
+    };
+    let s = String.from_utf8(decoded)! { _ => { assumes false; return; } };
+    assert_true(s.ref.equals_str("Hello, Linear Flurry!"));
+
+    -- Explicit abort also satisfies the Linear obligation cleanly
+    let w2 = ChunkedWriter.new();
+    w2.abort();
 }

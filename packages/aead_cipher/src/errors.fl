@@ -5,6 +5,7 @@ pub enum AeadErr {
     CiphertextTooShort,
     InvalidKeyLength,
     KeyDerivationFailed,
+    NonceExhausted,
 }
 
 derive Clone, Copy, Eq, Debug for AeadErr;

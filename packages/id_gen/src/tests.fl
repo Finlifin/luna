@@ -260,3 +260,35 @@ test effectful_uuid_v4_and_monotonic_ulid {
     };
     check(u1 < u2 and u2 < u3);
 }
+
+test dual_effect_clock_and_random_ids {
+    var rng = Xoshiro256PlusPlus.from_seed(777888999);
+    let rng_ptr = rng.ref;
+    let fixed_sys = std.time.SystemTime.UNIX_EPOCH.checked_add(
+        std.time.Duration.from_millis(1750000000123u64),
+    ) match {
+        t? => t,
+        null => { check(false); std.time.SystemTime.UNIX_EPOCH },
+    };
+
+    let v7 = Uuid.random_v7_from_clock()# {
+        std.time.Clock.now() => std.time.Instant.now(),
+        std.time.Clock.system_now() => fixed_sys,
+        std.time.Clock.sleep(_) => (),
+        Random() => rng_ptr.next_u64(),
+    }! {
+        _ => { check(false); Uuid.from_u128(0) },
+    };
+    check(v7.ref.version() == 7);
+    check(v7.ref.timestamp_ms() matches 1750000000123u64?);
+
+    let ul = Ulid.random_from_clock()# {
+        std.time.Clock.now() => std.time.Instant.now(),
+        std.time.Clock.system_now() => fixed_sys,
+        std.time.Clock.sleep(_) => (),
+        Random() => rng_ptr.next_u64(),
+    }! {
+        _ => { check(false); Ulid.from_u128(0) },
+    };
+    check(ul.ref.timestamp_ms() == 1750000000123u64);
+}

@@ -367,7 +367,10 @@ where
 
     pub fn find_str(*self, text: str) -> &text !DecideAllocErr(alloc) ?str {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
-            let sp_opt = deliver_alloc<alloc>(self.find_at_raw(text, 0));
+            let sp_opt = self.find_at_raw(text, 0)! {
+                AllocErr.OutOfMemory => std.process.abort(),
+                AllocErr.InvalidLayout => std.process.abort(),
+            };
             sp_opt match {
                 sp? => text.slice(sp.start().as(u64), sp.end().as(u64)),
                 null => null,

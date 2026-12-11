@@ -380,9 +380,8 @@ where
     pub fn get_str(*self, id: str) -> !AllocErr ?String<.A = A, .allocator = alloc> {
         let lvl = self.find_level_with(id) match { i? => i, null => return null };
         var out = String<.A = A, .allocator = alloc>.new();
-        let out_p = out.ref;
-        let found = self.levels.with_ref(lvl, |m| m.append_str_into(id, out_p)) match {
-            res? => res!,
+        let found = self.levels.get_ref(lvl) match {
+            m? => m.append_str_into(id, out.ref)!,
             null => false,
         };
         if found { out } else { null }
@@ -433,12 +432,11 @@ where
         id: str,
     ) -> !AllocErr Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc> {
         var out = Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
-        let out_p = out.ref;
         let lvl = self.find_level_with(id) match { i? => i, null => return out };
-        self.levels.with_ref(lvl, |m| m.clone_many_into(id, out_p)) match {
-            res? => res!,
+        self.levels.get_ref(lvl) match {
+            m? => m.clone_many_into(id, out.ref)!,
             null => {},
-        }
+        };
         out
     }
 
