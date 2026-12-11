@@ -775,13 +775,14 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         );
                     }
                     if !is_copy && track.is_borrowed() {
-                        self.emit_error(
+                        let b_expr = track.last_borrow_expr;
+                        let name = self.local_label(root);
+                        self.emit_move_error(
                             expr,
+                            b_expr,
                             diag_code::MOVE_WHILE_BORROWED,
-                            format!(
-                                "cannot overwrite local %{} while it is actively borrowed",
-                                root.0
-                            ),
+                            format!("cannot overwrite local {name} while it is actively borrowed"),
+                            "borrow occurs here",
                         );
                     }
                     if needs_drop {
@@ -880,13 +881,14 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         None => track.is_borrowed(),
                     };
                     if conflict {
-                        self.emit_error(
+                        let b_expr = track.last_borrow_expr;
+                        let name = self.local_label(root);
+                        self.emit_move_error(
                             expr,
+                            b_expr,
                             diag_code::MOVE_WHILE_BORROWED,
-                            format!(
-                                "cannot mutate place rooted at %{} while actively borrowed",
-                                root.0
-                            ),
+                            format!("cannot mutate place rooted at {name} while actively borrowed"),
+                            "borrow occurs here",
                         );
                     }
                     if let (Some(fidx), InitState::PartialMoved { moved_fields, .. }) =
@@ -1901,13 +1903,13 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         // Affine `Once` move!
         if state.locals[idx].is_borrowed() {
             let b_expr = state.locals[idx].last_borrow_expr;
-            self.emit_error(
+            let name = self.local_label(local);
+            self.emit_move_error(
                 expr,
+                b_expr,
                 diag_code::MOVE_WHILE_BORROWED,
-                format!(
-                    "cannot move affine local %{} while actively borrowed (borrow at e{})",
-                    local.0, b_expr.0
-                ),
+                format!("cannot move affine local {name} while actively borrowed"),
+                "borrow occurs here",
             );
         }
 
@@ -1979,13 +1981,14 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         }
 
         if state.locals[idx].is_borrowed() {
-            self.emit_error(
+            let b_expr = state.locals[idx].last_borrow_expr;
+            let name = self.local_label(local);
+            self.emit_move_error(
                 expr,
+                b_expr,
                 diag_code::MOVE_WHILE_BORROWED,
-                format!(
-                    "cannot move field {} out of local %{} while borrowed",
-                    field_index, local.0
-                ),
+                format!("cannot move field {field_index} out of local {name} while borrowed"),
+                "borrow occurs here",
             );
         }
 

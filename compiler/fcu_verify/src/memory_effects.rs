@@ -320,6 +320,52 @@ fn union_deps(dst: &mut DepSet, src: &[ViewDep]) {
     }
 }
 
+/// Snapshot `(gen_valid, interior_valid, layout_valid)` for each `ViewDep` in `deps`
+/// relative to its branch-local `TwoGraphState` before a CFG join (`if` / `match`).
+fn snapshot_dep_validity(
+    branch_state: &TwoGraphState,
+    deps: &DepSet,
+) -> SmallVec<[(bool, bool, bool); 4]> {
+    deps.iter()
+        .map(|d| {
+            let Some(node) = branch_state.nodes.get(d.node.0 as usize) else {
+                return (false, false, false);
+            };
+            let gen_ok = node.alive == AliveState::Alive && d.generation == node.generation;
+            let int_ok = d
+                .interior_generation
+                .is_none_or(|ig| ig == node.interior_generation);
+            let lay_ok =
+                d.strength != DepStrength::LayoutStable || d.layout_epoch == node.layout_epoch;
+            (gen_ok, int_ok, lay_ok)
+        })
+        .collect()
+}
+
+/// Re-anchor `ViewDep`s that were valid at the end of a branch to the post-join `merged_state`
+/// generations/epochs so a kill in one branch does not falsely invalidate a valid view returned
+/// from a sibling branch (while preserving any view that was already invalid inside its own branch).
+fn reanchor_valid_deps(
+    merged_state: &TwoGraphState,
+    mut deps: DepSet,
+    valid_flags: &[(bool, bool, bool)],
+) -> DepSet {
+    for (d, &(gen_ok, int_ok, lay_ok)) in deps.iter_mut().zip(valid_flags.iter()) {
+        if let Some(node) = merged_state.nodes.get(d.node.0 as usize) {
+            if gen_ok && node.alive == AliveState::Alive {
+                d.generation = node.generation;
+            }
+            if int_ok && d.interior_generation.is_some() {
+                d.interior_generation = Some(node.interior_generation);
+            }
+            if lay_ok && d.strength == DepStrength::LayoutStable {
+                d.layout_epoch = node.layout_epoch;
+            }
+        }
+    }
+    deps
+}
+
 #[derive(Clone, Debug)]
 struct TwoGraphState {
     nodes: Vec<ResourceNode>,
@@ -1981,10 +2027,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let val_deps = self.eval_expr(state, value);
                 if !state.diverged {
                     state.clear_path_fact(root);
-                    // Whole-enum overwrite invalidates all prior `LayoutStable` payload views!
+                    // Whole-enum overwrite invalidates all prior `LayoutStable` payload views AND
+                    // drops the old variant payload (killing nested owned heap buffers like `E.S(String)`).
+                    // Overwriting any non-Copy / Drop-owning local similarly drops its old heap buffer.
                     if let Some(&nid) = state.local_nodes.get(root.index()) {
-                        if state.nodes[nid.0 as usize].is_enum {
+                        let is_enum = state.nodes[nid.0 as usize].is_enum;
+                        if is_enum {
                             state.invalidate_layout(nid, expr);
+                            state.bump_interior_generation(nid, expr);
+                        } else {
+                            let loc_ty = self
+                                .body
+                                .locals
+                                .get(root.index())
+                                .map_or(TermId::VOID, |m| m.ty.core);
+                            if type_may_own_drop_resource(self.pt.fcu, loc_ty, 0) {
+                                state.bump_interior_generation(nid, expr);
+                            }
                         }
                     }
                     if let Some(slot) = state.local_deps.get_mut(root.index()) {
@@ -1997,6 +2056,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             ExprView::AssignPlace { place, value } => {
                 let val_deps = self.eval_expr(state, value);
                 if !state.diverged {
+                    let val_ty = if value.is_some() && value.index() < self.body.node_count() {
+                        self.body.ty(value).core
+                    } else {
+                        TermId::VOID
+                    };
+                    if let Some(&nid) = state.local_nodes.get(place.root.index()) {
+                        if state.nodes[nid.0 as usize].is_enum {
+                            state.invalidate_layout(nid, expr);
+                            state.bump_interior_generation(nid, expr);
+                        } else if type_may_own_drop_resource(self.pt.fcu, val_ty, 0) {
+                            state.bump_interior_generation(nid, expr);
+                        }
+                    }
                     if let Some(slot) = state.local_deps.get_mut(place.root.index()) {
                         union_deps(slot, &val_deps);
                     }
@@ -2039,10 +2111,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         then_deps
                     }
                     (false, false) => {
+                        let then_valid_flags = snapshot_dep_validity(&then_state, &then_deps);
+                        let else_valid_flags = snapshot_dep_validity(&else_state, &else_deps);
                         *state = then_state;
                         state.join_from(&else_state);
-                        let mut out = then_deps;
-                        union_deps(&mut out, &else_deps);
+                        let mut out = reanchor_valid_deps(state, then_deps, &then_valid_flags);
+                        let else_reanchored =
+                            reanchor_valid_deps(state, else_deps, &else_valid_flags);
+                        union_deps(&mut out, &else_reanchored);
                         out
                     }
                 }
@@ -2062,7 +2138,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let arms: Vec<_> = ExprView::match_arms(arms_raw).collect();
                 let base = state.clone();
                 let mut merged_state: Option<TwoGraphState> = None;
-                let mut merged_deps = DepSet::new();
+                let mut arm_results: SmallVec<[(DepSet, SmallVec<[(bool, bool, bool); 4]>); 4]> =
+                    SmallVec::new();
 
                 for arm in arms {
                     let mut arm_state = base.clone();
@@ -2082,7 +2159,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     let arm_deps = self.eval_expr(&mut arm_state, arm.body);
                     self.exit_top_scope_with_dropck(&mut arm_state, arm.body);
                     if !arm_state.diverged {
-                        union_deps(&mut merged_deps, &arm_deps);
+                        let valid_flags = snapshot_dep_validity(&arm_state, &arm_deps);
+                        arm_results.push((arm_deps, valid_flags));
                         if let Some(ref mut acc) = merged_state {
                             acc.join_from(&arm_state);
                         } else {
@@ -2091,8 +2169,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 }
 
+                let mut merged_deps = DepSet::new();
                 if let Some(s) = merged_state {
                     *state = s;
+                    for (arm_deps, valid_flags) in arm_results {
+                        let reanchored = reanchor_valid_deps(state, arm_deps, &valid_flags);
+                        union_deps(&mut merged_deps, &reanchored);
+                    }
                 } else {
                     state.diverged = true;
                 }
@@ -2349,6 +2432,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             && dep.field == FootprintEntry::WHOLE_SLOT
                         {
                             state.invalidate_layout(dep.node, expr);
+                            state.bump_interior_generation(dep.node, expr);
                         }
                         if target_is_external {
                             let dst_desc = self.describe_resource(origin);
@@ -3480,7 +3564,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             // Indirect / closure function-value call: inspect static function type!
             // A value typed `pure fn(...) -> ...` is statically guaranteed pure (no `system()`,
             // no global writes — at most `ArgMemRead` / `P4` over its pointer/view arguments).
-            self.eval_expr(state, callee_expr);
+            let callee_deps = self.eval_expr(state, callee_expr);
+            // Validate all argument views passed into the indirect/closure call.
+            for deps in arg_deps {
+                for &dep in deps {
+                    self.check_dep_valid(state, dep, call_expr);
+                }
+            }
             let callee_ty =
                 if callee_expr.is_some() && callee_expr.index() < self.body.tys.cores.len() {
                     self.body.tys.cores[callee_expr.index()]
@@ -3506,6 +3596,102 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 self.output.purity_tier = PurityTier::P0;
                 if self.impure_call_site.is_none() {
                     self.impure_call_site = Some((call_expr, None));
+                }
+                // Conservative memory-effect upper bound for unannotated impure indirect calls
+                // (`docs/resource-management/memory-effects.md`):
+                // 1. Any mutable pointer argument may be mutated/reallocated (and may alias other
+                //    unseparated pointer parameters).
+                // 2. Any resource captured by a local closure (`callee_deps`) may be mutated/reallocated.
+                // 3. Any `GlobalStatic` may be mutated/reallocated.
+                // 4. An opaque impure closure (`%c fn(...)`) may hold captured pointers aliasing
+                //    any external `Param` passed into this function.
+                let mut nodes_to_inval: SmallVec<[ResourceNodeId; 8]> = SmallVec::new();
+                for (ai, deps) in arg_deps.iter().enumerate() {
+                    let arg_ty = arg_exprs
+                        .get(ai)
+                        .and_then(|&ae| {
+                            (ae.is_some() && ae.index() < self.body.node_count())
+                                .then(|| self.body.ty(ae).core)
+                        })
+                        .unwrap_or(TermId::ANY_TYPE);
+                    if !type_may_mutate_via_arg(self.pt.fcu, arg_ty, 0) {
+                        continue;
+                    }
+                    for &adep in deps {
+                        if !nodes_to_inval.contains(&adep.node) {
+                            nodes_to_inval.push(adep.node);
+                        }
+                        if let Some(ResourceOrigin::Param(p_slot)) =
+                            state.nodes.get(adep.node.0 as usize).map(|n| n.origin)
+                        {
+                            let p_ty = self
+                                .body
+                                .locals
+                                .get(p_slot as usize)
+                                .map_or(TermId::ANY_TYPE, |m| m.ty.core);
+                            for (ni, other_node) in state.nodes.iter().enumerate() {
+                                let ResourceOrigin::Param(q_slot) = other_node.origin else {
+                                    continue;
+                                };
+                                if q_slot == p_slot {
+                                    continue;
+                                }
+                                let is_sep = SeparatedPair::canonical(p_slot as u16, q_slot as u16)
+                                    .is_some_and(|pair| {
+                                        self.assumed_separated.contains(&pair)
+                                            || self.output.separated_pairs.contains(&pair)
+                                    });
+                                if is_sep {
+                                    continue;
+                                }
+                                let q_ty = self
+                                    .body
+                                    .locals
+                                    .get(q_slot as usize)
+                                    .map_or(TermId::ANY_TYPE, |m| m.ty.core);
+                                if pointer_params_may_alias(self.pt.fcu, p_ty, q_ty) {
+                                    let q_nid = ResourceNodeId(ni as u32);
+                                    if !nodes_to_inval.contains(&q_nid) {
+                                        nodes_to_inval.push(q_nid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for &cdep in &callee_deps {
+                    if !nodes_to_inval.contains(&cdep.node) {
+                        nodes_to_inval.push(cdep.node);
+                    }
+                }
+                let may_have_env = callable_may_have_closure_env(self.pt.fcu, callee_ty);
+                for (ni, node) in state.nodes.iter().enumerate() {
+                    let should_inval = match node.origin {
+                        ResourceOrigin::GlobalStatic(_) => true,
+                        ResourceOrigin::Param(p_slot) if may_have_env => {
+                            // Only pointer parameters can be aliased by an opaque closure's
+                            // captured environment; by-value parameters are owned locally.
+                            let p_ty = self
+                                .body
+                                .locals
+                                .get(p_slot as usize)
+                                .map_or(TermId::ANY_TYPE, |m| m.ty.core);
+                            type_is_pointer(self.pt.fcu, p_ty)
+                        }
+                        _ => false,
+                    };
+                    if should_inval {
+                        let nid = ResourceNodeId(ni as u32);
+                        if !nodes_to_inval.contains(&nid) {
+                            nodes_to_inval.push(nid);
+                        }
+                    }
+                }
+                for nid in nodes_to_inval {
+                    state.bump_interior_generation(nid, call_expr);
+                    if state.nodes.get(nid.0 as usize).is_some_and(|n| n.is_enum) {
+                        state.invalidate_layout(nid, call_expr);
+                    }
                 }
             }
             self.output.callsite_behaviors.push(CallsiteBehaviorEntry {
@@ -3895,7 +4081,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 }
                             }
                             let mut propagated = adep;
-                            if let Some(node) = state.nodes.get(adep.node.0 as usize) {
+                            let arg_is_ptr =
+                                arg_exprs.get(edge.param_slot as usize).is_some_and(|&ae| {
+                                    ae.is_some()
+                                        && ae.index() < self.body.node_count()
+                                        && type_is_pointer(self.pt.fcu, self.body.ty(ae).core)
+                                });
+                            if (arg_is_ptr || edge.field_index == INTERIOR_SUBVIEW_FIELD)
+                                && let Some(node) = state.nodes.get(adep.node.0 as usize)
+                            {
                                 propagated.interior_generation = Some(node.interior_generation);
                             }
                             if edge.field_index != ReachabilityEdge::WHOLE_SLOT
@@ -4205,8 +4399,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 state.declare_local(local, site);
                 let mut deps: DepSet = scrutinee_deps.iter().copied().collect();
                 // Observing an enum variant payload in-place ALWAYS depends on the enclosing
-                // enum node's `LayoutStable` epoch (even for a value enum scrutinee)!
+                // enum node's `LayoutStable` epoch (even through `e.ref match` or a pointer local)!
                 if inside_variant {
+                    for dep in &mut deps {
+                        if let Some(node) = state.nodes.get(dep.node.0 as usize)
+                            && node.is_enum
+                        {
+                            dep.strength = DepStrength::LayoutStable;
+                            dep.layout_epoch = node.layout_epoch;
+                        }
+                    }
                     if let Some(nid) = scrutinee_node {
                         if let Some(node) = state.nodes.get(nid.0 as usize) {
                             if node.is_enum {
@@ -4245,10 +4447,18 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 state.declare_local(local, site);
                 let mut deps: DepSet = scrutinee_deps.iter().copied().collect();
                 // Any pattern binding inside an enum variant carries a `LayoutStable` dependency
-                // on the enclosing enum node so taking its address (`n.ref`) and overwriting the
-                // enclosing enum triggers `E7303 LayoutInvalidated`!
+                // on the enclosing enum node (including `e.ref match { E.S(s) => ... }`) so
+                // overwriting the enclosing enum triggers `E7303 LayoutInvalidated`!
                 let _ = scrutinee_is_ptr;
                 if inside_variant {
+                    for dep in &mut deps {
+                        if let Some(node) = state.nodes.get(dep.node.0 as usize)
+                            && node.is_enum
+                        {
+                            dep.strength = DepStrength::LayoutStable;
+                            dep.layout_epoch = node.layout_epoch;
+                        }
+                    }
                     if let Some(nid) = scrutinee_node {
                         if let Some(node) = state.nodes.get(nid.0 as usize) {
                             if node.is_enum {
@@ -5757,15 +5967,12 @@ fn type_may_carry_view_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> bool {
     }
 }
 
-/// Returns `true` iff two pointer parameter types `p_ty` and `q_ty` may alias each other
-/// in safe Flurry code (same pointee type, or either is a generic/opaque/byte/void pointer).
-fn pointer_params_may_alias(fcu: &fcu::Fcu, p_ty: TermId, q_ty: TermId) -> bool {
+/// Returns `true` iff two pointee types `a` and `b` may directly alias each other
+/// (identical type, either is opaque/raw `Any`/`void`/`u8`/type-param, or same nominal
+/// with compatible/opaque generic arguments).
+fn types_directly_may_alias(fcu: &fcu::Fcu, a: TermId, b: TermId) -> bool {
     use semantic_pool::{Primitive, TermData};
-    let (p_inner, q_inner) = match (fcu.pool.view(p_ty), fcu.pool.view(q_ty)) {
-        (TermData::Pointer(a), TermData::Pointer(b)) => (a, b),
-        _ => return false,
-    };
-    if p_inner == q_inner {
+    if a == b {
         return true;
     }
     let is_opaque_or_raw = |t: TermId| {
@@ -5778,12 +5985,10 @@ fn pointer_params_may_alias(fcu: &fcu::Fcu, p_ty: TermId, q_ty: TermId) -> bool 
                     | TermData::Primitive(Primitive::U8 | Primitive::Void)
             )
     };
-    if is_opaque_or_raw(p_inner) || is_opaque_or_raw(q_inner) {
+    if is_opaque_or_raw(a) || is_opaque_or_raw(b) {
         return true;
     }
-    // Same nominal container with different generic args (e.g. `Vec<T>` vs `Vec<U>`) cannot alias
-    // unless one has unresolved type params; same nominal decl with identical args already matched above.
-    match (fcu.pool.view(p_inner), fcu.pool.view(q_inner)) {
+    match (fcu.pool.view(a), fcu.pool.view(b)) {
         (
             TermData::Nominal {
                 decl: d1, args: a1, ..
@@ -5792,8 +5997,240 @@ fn pointer_params_may_alias(fcu: &fcu::Fcu, p_ty: TermId, q_ty: TermId) -> bool 
                 decl: d2, args: a2, ..
             },
         ) if d1 == d2 => {
-            a1.into_iter().any(is_opaque_or_raw) || a2.into_iter().any(is_opaque_or_raw)
+            a1.len() == a2.len()
+                && a1
+                    .iter()
+                    .zip(a2.iter())
+                    .all(|(&x, &y)| types_directly_may_alias(fcu, x, y))
         }
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `container` structurally contains a by-value subobject (struct field,
+/// enum variant payload, tuple element, `Optional`/`ErrorResult` payload, or `Array` element)
+/// that may alias `target`. Does NOT traverse through `Pointer` indirections.
+fn type_contains_aliasing_subobject(
+    fcu: &fcu::Fcu,
+    container: TermId,
+    target: TermId,
+    depth: usize,
+) -> bool {
+    use semantic_pool::TermData;
+    if types_directly_may_alias(fcu, container, target) {
+        return true;
+    }
+    if depth >= 8 {
+        return false;
+    }
+    match fcu.pool.view(container) {
+        TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::ErrorResult { result: inner, .. }
+        | TermData::DeferredErrorResult { result: inner, .. } => {
+            type_contains_aliasing_subobject(fcu, inner, target, depth + 1)
+        }
+        TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| type_contains_aliasing_subobject(fcu, e, target, depth + 1)),
+        TermData::NormalForm { args, .. } => {
+            if args.len() == 1
+                && let TermData::ValTuple(elems) = fcu.pool.view(args[0])
+            {
+                return elems
+                    .iter()
+                    .any(|&e| type_contains_aliasing_subobject(fcu, e, target, depth + 1));
+            }
+            args.iter()
+                .any(|&a| type_contains_aliasing_subobject(fcu, a, target, depth + 1))
+        }
+        TermData::Nominal { decl, args } => {
+            let subst_field = |fty: TermId| -> TermId {
+                match fcu.pool.view(fty) {
+                    TermData::Bound { index, .. } => {
+                        args.get(index as usize).copied().unwrap_or(fty)
+                    }
+                    _ => fty,
+                }
+            };
+            let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
+                return false;
+            };
+            if !hdr.fields.is_empty() {
+                let words = fcu.pool.extra_slice(hdr.fields);
+                for pair in words.chunks_exact(2) {
+                    let fty = subst_field(TermId(pair[1]));
+                    if type_contains_aliasing_subobject(fcu, fty, target, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+            if !hdr.variants.is_empty() {
+                let words = fcu.pool.extra_slice(hdr.variants);
+                let mut i = 1usize;
+                while i + 2 < words.len() {
+                    let fcount = words[i + 2] as usize;
+                    i += 3;
+                    for _ in 0..fcount {
+                        if i + 1 < words.len() {
+                            let fty = subst_field(TermId(words[i + 1]));
+                            if type_contains_aliasing_subobject(fcu, fty, target, depth + 1) {
+                                return true;
+                            }
+                        }
+                        i += 2;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` iff two pointer parameter types `p_ty` and `q_ty` may alias each other
+/// in safe Flurry code (same pointee type, opaque/raw byte pointer, or structural subfield
+/// containment such as `*Wrap` and `*Vec<i32>` where `struct Wrap { v: Vec<i32> }`).
+fn pointer_params_may_alias(fcu: &fcu::Fcu, p_ty: TermId, q_ty: TermId) -> bool {
+    use semantic_pool::TermData;
+    let (p_inner, q_inner) = match (fcu.pool.view(p_ty), fcu.pool.view(q_ty)) {
+        (TermData::Pointer(a), TermData::Pointer(b)) => (a, b),
+        _ => return false,
+    };
+    type_contains_aliasing_subobject(fcu, p_inner, q_inner, 0)
+        || type_contains_aliasing_subobject(fcu, q_inner, p_inner, 0)
+}
+
+/// Returns `true` iff an argument of type `ty` passed to an unannotated impure indirect call
+/// may grant mutable write/kill access to its backing resource (pointer, trait object,
+/// opaque type parameter, or aggregate containing a pointer — excludes read-only `str`/scalars).
+fn type_may_mutate_via_arg(fcu: &fcu::Fcu, ty: TermId, depth: usize) -> bool {
+    use semantic_pool::TermData;
+    if depth > 6 {
+        return true;
+    }
+    if ty == TermId::ANY_TYPE {
+        return true;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Pointer(_)
+        | TermData::TraitObject { .. }
+        | TermData::Bound { .. }
+        | TermData::Rigid { .. } => true,
+        TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::ErrorResult { result: inner, .. }
+        | TermData::DeferredErrorResult { result: inner, .. } => {
+            type_may_mutate_via_arg(fcu, inner, depth + 1)
+        }
+        TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| type_may_mutate_via_arg(fcu, e, depth + 1)),
+        TermData::Nominal { decl, args } => {
+            if args
+                .iter()
+                .any(|&a| type_may_mutate_via_arg(fcu, a, depth + 1))
+            {
+                return true;
+            }
+            if let Some(hdr) = fcu.decls.nominals.get(decl.0)
+                && !hdr.fields.is_empty()
+            {
+                let words = fcu.pool.extra_slice(hdr.fields);
+                for pair in words.chunks_exact(2) {
+                    let fty = TermId(pair[1]);
+                    if !matches!(fcu.pool.view(fty), TermData::Bound { .. })
+                        && type_may_mutate_via_arg(fcu, fty, depth + 1)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` iff a callable type `ty` may carry an opaque captured closure environment
+/// (as opposed to a stateless `fn(...)` function pointer).
+fn callable_may_have_closure_env(fcu: &fcu::Fcu, ty: TermId) -> bool {
+    use semantic_pool::TermData;
+    if ty == TermId::ANY_TYPE {
+        return true;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Closure { .. }
+        | TermData::ContextualClosure { .. }
+        | TermData::TraitObject { .. }
+        | TermData::Bound { .. }
+        | TermData::Rigid { .. } => true,
+        TermData::Lift(inner) => callable_may_have_closure_env(fcu, inner),
+        _ => false,
+    }
+}
+
+/// Returns `true` iff overwriting a local/place of type `ty` may drop an owned resource
+/// (such as `String`, `Vec<T>`, `Box<T>`, or an aggregate containing one).
+fn type_may_own_drop_resource(fcu: &fcu::Fcu, ty: TermId, depth: usize) -> bool {
+    use semantic_pool::TermData;
+    if depth > 6 || ty == TermId::ANY_TYPE || ty == TermId::VOID {
+        return false;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::ErrorResult { result: inner, .. }
+        | TermData::DeferredErrorResult { result: inner, .. } => {
+            type_may_own_drop_resource(fcu, inner, depth + 1)
+        }
+        TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| type_may_own_drop_resource(fcu, e, depth + 1)),
+        TermData::Nominal { decl, args } => {
+            if let Some(drop_trait) = fcu.protocols.drop_trait
+                && !fcu
+                    .impl_index
+                    .lookup_bucket(drop_trait, fcu::TypeHeadKey::nominal(decl))
+                    .is_empty()
+            {
+                return true;
+            }
+            if args
+                .iter()
+                .any(|&a| type_may_own_drop_resource(fcu, a, depth + 1))
+            {
+                return true;
+            }
+            if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                if !hdr.fields.is_empty() {
+                    let words = fcu.pool.extra_slice(hdr.fields);
+                    for pair in words.chunks_exact(2) {
+                        if type_may_own_drop_resource(fcu, TermId(pair[1]), depth + 1) {
+                            return true;
+                        }
+                    }
+                }
+                if !hdr.variants.is_empty() {
+                    let words = fcu.pool.extra_slice(hdr.variants);
+                    let mut i = 1usize;
+                    while i + 2 < words.len() {
+                        let fcount = words[i + 2] as usize;
+                        i += 3;
+                        for _ in 0..fcount {
+                            if i + 1 < words.len()
+                                && type_may_own_drop_resource(fcu, TermId(words[i + 1]), depth + 1)
+                            {
+                                return true;
+                            }
+                            i += 2;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        TermData::Bound { .. } | TermData::Rigid { .. } => true,
         _ => false,
     }
 }

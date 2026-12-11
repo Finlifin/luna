@@ -1803,5 +1803,219 @@ pub fn bad_moves(cond: bool) {
     );
     assert!(!out.contains("%1") && !out.contains("(e"), "{out}");
 
+    // 15. Structural subfield aliasing (`*Wrap` vs `*Vec<i32>` where `struct Wrap { v: Vec<i32> }`)
+    let (n, out) = run_case(
+        "subfield_alias_kill_e7302",
+        r#"use std.prelude.*;
+struct Wrap { v: Vec<i32> }
+pub fn field_alias_kill(w: *Wrap, v: *Vec<i32>) -> usize {
+    let sl = w.v.as_slice();
+    v.push(99i32)! { _ => std.process.abort() };
+    sl.len()
+}
+"#,
+    );
+    assert_eq!(
+        n, 1,
+        "expected E7302 for unseparated subfield alias_kill:\n{out}"
+    );
+    assert!(out.contains("[E7302]"), "{out}");
+
+    let (n, out) = run_case(
+        "subfield_alias_kill_separated_e7307",
+        r#"use std.prelude.*;
+struct Wrap { v: Vec<i32> }
+pub fn field_alias_kill(w: *Wrap, v: *Vec<i32>) -> usize
+where
+    requires:disjoint separated(w, v)
+{
+    let sl = w.v.as_slice();
+    v.push(99i32)! { _ => std.process.abort() };
+    sl.len()
+}
+pub fn main() {
+    var w = Wrap { v: Vec<i32>.new() };
+    w.v.push(1i32)! { _ => std.process.abort() };
+    let _ = field_alias_kill(w.ref, w.v.ref);
+}
+"#,
+    );
+    assert_eq!(
+        n, 1,
+        "expected E7307 when passing (w.ref, w.v.ref) to separated subfield fn:\n{out}"
+    );
+    assert!(out.contains("[E7307]"), "{out}");
+
+    let (n, out) = run_case(
+        "subfield_alias_kill_separated_disjoint_ok",
+        r#"use std.prelude.*;
+struct Wrap { v: Vec<i32> }
+pub fn field_alias_kill(w: *Wrap, v: *Vec<i32>) -> usize
+where
+    requires:disjoint separated(w, v)
+{
+    let sl = w.v.as_slice();
+    v.push(99i32)! { _ => std.process.abort() };
+    sl.len()
+}
+pub fn main() {
+    var w1 = Wrap { v: Vec<i32>.new() };
+    var w2 = Wrap { v: Vec<i32>.new() };
+    w1.v.push(1i32)! { _ => std.process.abort() };
+    let _ = field_alias_kill(w1.ref, w2.v.ref);
+}
+"#,
+    );
+    assert_eq!(n, 0, "disjoint separated subfield call must pass:\n{out}");
+
+    // 16. Closure pointer reentrancy (impure closure rejects with E7302; pure closure passes)
+    let (n, out) = run_case(
+        "closure_reentrancy_e7302",
+        r#"use std.prelude.*;
+fn call_with_view(s: *String, cb: %c fn() -> void) -> usize
+where
+    c: Type.vars.Closure,
+{
+    let v = s.as_str();
+    cb();
+    v.len()
+}
+pub fn main() {
+    var s = String.from_str("hello")! { _ => std.process.abort() };
+    let sp = s.ref;
+    let _ = call_with_view(s.ref, || {
+        sp.push_str(" closure boom!")! { _ => std.process.abort() };
+    });
+}
+"#,
+    );
+    assert_eq!(
+        n, 1,
+        "expected E7302 for impure closure callback reentrancy:\n{out}"
+    );
+    assert!(out.contains("[E7302]"), "{out}");
+
+    let (n, out) = run_case(
+        "closure_pure_ok",
+        r#"use std.prelude.*;
+fn call_with_pure(s: *String, cb: %c pure fn() -> usize) -> usize
+where
+    c: Type.vars.Closure,
+{
+    let v = s.as_str();
+    let n = cb();
+    v.len() + n
+}
+pub fn main() {
+    var s = String.from_str("hello")! { _ => std.process.abort() };
+    let _ = call_with_pure(s.ref, || 42usize);
+}
+"#,
+    );
+    assert_eq!(
+        n, 0,
+        "pure closure callback must not produce false positive:\n{out}"
+    );
+
+    // 17. Indirect function pointer call (impure fn ptr rejects with E7302; pure fn ptr passes)
+    let (n, out) = run_case(
+        "indirect_fn_ptr_kill_e7302",
+        r#"use std.prelude.*;
+fn do_push(v: *Vec<i32>) {
+    v.push(99i32)! { _ => std.process.abort() };
+}
+pub fn main() {
+    var v = Vec<i32>.new();
+    v.push(1i32)! { _ => std.process.abort() };
+    let sl = v.as_slice();
+    let f: fn(*Vec<i32>) -> void = do_push;
+    f(v.ref);
+    let _ = sl.len();
+}
+"#,
+    );
+    assert_eq!(
+        n, 1,
+        "expected E7302 for impure indirect fn pointer call:\n{out}"
+    );
+    assert!(out.contains("[E7302]"), "{out}");
+
+    let (n, out) = run_case(
+        "indirect_pure_fn_ptr_ok",
+        r#"use std.prelude.*;
+pure fn noop(v: *Vec<i32>) -> usize { 0usize }
+pub fn main() {
+    var v = Vec<i32>.new();
+    v.push(1i32)! { _ => std.process.abort() };
+    let sl = v.as_slice();
+    let f: pure fn(*Vec<i32>) -> usize = noop;
+    let _ = f(v.ref) + sl.len();
+}
+"#,
+    );
+    assert_eq!(n, 0, "pure indirect fn pointer call must pass:\n{out}");
+
+    // 18. Enum overwrite drops nested String buffer (E7302 / E7303) & String overwrite drops buffer
+    let (n, out) = run_case(
+        "enum_overwrite_nested_string_e7302",
+        r#"use std.prelude.*;
+enum E {
+    S(String),
+    N(i32),
+}
+pub fn main() {
+    var e = E.S(String.from_str("hello")! { _ => std.process.abort() });
+    let v = e.ref match {
+        E.S(s) => s.as_str(),
+        E.N(_) => "",
+    };
+    e = E.N(0i32);
+    let _ = v.len();
+}
+"#,
+    );
+    assert_eq!(
+        n, 1,
+        "expected E7302/E7303 for enum overwrite dropping E.S(String):\n{out}"
+    );
+    assert!(out.contains("[E7302]") || out.contains("[E7303]"), "{out}");
+
+    let (n, out) = run_case(
+        "string_overwrite_drops_buffer_e7302",
+        r#"use std.prelude.*;
+pub fn main() {
+    var s = String.from_str("hello")! { _ => std.process.abort() };
+    let v = s.as_str();
+    s = String.from_str("world")! { _ => std.process.abort() };
+    let _ = v.len();
+}
+"#,
+    );
+    assert_eq!(
+        n, 1,
+        "expected E7302 for String overwrite dropping old buffer:\n{out}"
+    );
+    assert!(out.contains("[E7302]"), "{out}");
+
+    // 19. E7403 closure capture while borrowed uses source variable name and secondary span
+    let (n, out) = run_case(
+        "e7403_human_name",
+        r#"use std.prelude.*;
+pub fn main() {
+    var my_s = String.from_str("hello")! { _ => std.process.abort() };
+    let p = my_s.ref;
+    let cb = || { let _ = my_s; };
+    let _ = p.len();
+    cb();
+}
+"#,
+    );
+    assert!(
+        n >= 1,
+        "expected E7403 for closure moving borrowed local:\n{out}"
+    );
+    assert!(out.contains("[E7403]") && out.contains("`my_s`"), "{out}");
+    assert!(!out.contains("%") && !out.contains("(borrow at e"), "{out}");
+
     let _ = fs::remove_dir_all(&dir);
 }

@@ -274,12 +274,11 @@ impl Array<T, N> where T, N: usize {
     }
 
     pub fn fill_with(*self, f: %c fn() -> T) where c: Type.vars.Closure {
-        let base = unsafe { self.as_mut_ptr() };
         var i: usize = 0;
         while i < N {
-            let slot = unsafe { raw.ptr_add(base, i) };
             let next = f();
             unsafe {
+                let slot = raw.ptr_add(self.as_mut_ptr(), i);
                 raw.drop_in_place(slot);
                 raw.write(slot, next);
             }
