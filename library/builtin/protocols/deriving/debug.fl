@@ -51,7 +51,7 @@ pub derive fn by_fields for Debug
 where
     requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self),
 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void
+    fn write_debug(*self, output: *W) -> !W.Err void
     where
         W: Type,
         requires W :- ByteWriter,

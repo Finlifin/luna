@@ -114,7 +114,7 @@ pub fn encode_hex_into(
     input: Slice<u8>,
     out: *W,
     .uppercase: bool = false,
-) -> ![CodecErr, W.as(ByteWriter).Err] void
+) -> ![CodecErr, W.Err] void
 where
     W :- ByteWriter,
 {
@@ -141,7 +141,7 @@ where
 pub fn decode_hex_into(
     input: str,
     out: *W,
-) -> ![CodecErr, W.as(ByteWriter).Err] void
+) -> ![CodecErr, W.Err] void
 where
     W :- ByteWriter,
 {
@@ -260,7 +260,7 @@ impl WireEncode<.hex_lower> for HexCodec {
         *self,
         input: Slice<u8>,
         out: *W,
-    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         encode_hex_into(input, out, .uppercase = false)
     }
 
@@ -268,7 +268,7 @@ impl WireEncode<.hex_lower> for HexCodec {
         *self,
         input: str,
         out: *W,
-    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         decode_hex_into(input, out)
     }
 }
@@ -278,7 +278,7 @@ impl WireEncode<.hex_upper> for HexCodec {
         *self,
         input: Slice<u8>,
         out: *W,
-    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         encode_hex_into(input, out, .uppercase = true)
     }
 
@@ -286,7 +286,7 @@ impl WireEncode<.hex_upper> for HexCodec {
         *self,
         input: str,
         out: *W,
-    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         decode_hex_into(input, out)
     }
 }

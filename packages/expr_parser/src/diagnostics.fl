@@ -27,7 +27,7 @@ impl Clone for ParseErr {
 }
 
 impl Debug for ParseErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         let label = self.* match {
             .UnexpectedEof => "ParseErr.UnexpectedEof",
             .UnexpectedToken => "ParseErr.UnexpectedToken",

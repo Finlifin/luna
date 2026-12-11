@@ -130,7 +130,7 @@ where
     T: Type,
     requires T :- Debug,
 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("Reverse(")!;
         self.value.as(Debug).write_debug(output)!;
         output.write_byte(41)

@@ -168,7 +168,7 @@ impl Splice for SystemTime {
 derive Clone, Copy, Eq, Ord, Hash for SystemTime;
 
 impl Debug for SystemTime {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("SystemTime { secs: ")!;
         self.raw_secs.as(Display).fmt(output)!;
         output.write_str(", nanos: ")!;

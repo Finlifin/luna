@@ -260,7 +260,7 @@ where
 fn write_headers_block(
     headers: *HeaderList<.A = A, .allocator = alloc>,
     out: *W,
-) -> !W.as(ByteWriter).Err void
+) -> !W.Err void
 where
     A: Type,
     requires A :- Allocator,
@@ -283,7 +283,7 @@ where
     out.write_str("\r\n")
 }
 
-fn write_u16_3digits(val: u16, out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+fn write_u16_3digits(val: u16, out: *W) -> !W.Err void where W :- ByteWriter {
     var tmp = Array<u8, 3>.from_repeat(48u8);
     tmp[0].* = ((val / 100) % 10)'bitvec[0..8].as(u8).wrapping_add(48u8);
     tmp[1].* = ((val / 10) % 10)'bitvec[0..8].as(u8).wrapping_add(48u8);
@@ -298,7 +298,7 @@ pub fn write_request_head(
     headers: *HeaderList<.A = A, .allocator = alloc>,
     out: *W,
     .version: HttpVersion = HttpVersion.http11,
-) -> ![WireErr, W.as(ByteWriter).Err] void
+) -> ![WireErr, W.Err] void
 where
     A: Type,
     requires A :- Allocator,
@@ -324,7 +324,7 @@ pub fn write_response_head(
     out: *W,
     .version: HttpVersion = HttpVersion.http11,
     .reason: ?str = null,
-) -> ![WireErr, W.as(ByteWriter).Err] void
+) -> ![WireErr, W.Err] void
 where
     A: Type,
     requires A :- Allocator,

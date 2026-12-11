@@ -836,7 +836,7 @@ impl ByteWriter for JsonRawSink {
 -- and `Vec<u8>` (any allocator) share the direct buffer fast path.
 -- ============================================================================
 ^inline_always
-pub fn sink_reserve_spare(out: *W, additional: usize) -> !W.as(ByteWriter).Err bool where W :- ByteWriter {
+pub fn sink_reserve_spare(out: *W, additional: usize) -> !W.Err bool where W :- ByteWriter {
     unsafe { out.reserve_spare(additional) }
 }
 
@@ -872,7 +872,7 @@ pub unsafe fn advance_opt_ptr(p: ?*u8, n: usize) -> &p ?*u8 {
 }
 
 ^inline_always
-pub unsafe fn sink_write_key_word_p(out: *W, p: ?*u8, word: u64, count: usize) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+pub unsafe fn sink_write_key_word_p(out: *W, p: ?*u8, word: u64, count: usize) -> !W.Err void where W :- ByteWriter {
     inline if W == JsonRawSink {
         let bp? = p else { return; }
         builtin.mem.write_padding(bp, 0, word, .aligned = false);
@@ -883,7 +883,7 @@ pub unsafe fn sink_write_key_word_p(out: *W, p: ?*u8, word: u64, count: usize) -
 }
 
 ^inline_always
-pub unsafe fn sink_write_key_words2_p(out: *W, p: ?*u8, w0: u64, w1: u64, total_len: usize) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+pub unsafe fn sink_write_key_words2_p(out: *W, p: ?*u8, w0: u64, w1: u64, total_len: usize) -> !W.Err void where W :- ByteWriter {
     inline if W == JsonRawSink {
         let bp? = p else { return; }
         builtin.mem.write_padding(bp, 0, w0, .aligned = false);
@@ -897,7 +897,7 @@ pub unsafe fn sink_write_key_words2_p(out: *W, p: ?*u8, w0: u64, w1: u64, total_
 }
 
 ^inline_always
-pub unsafe fn sink_finish_byte_p(out: *W, p: ?*u8, byte: u8) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+pub unsafe fn sink_finish_byte_p(out: *W, p: ?*u8, byte: u8) -> !W.Err void where W :- ByteWriter {
     inline if W == JsonRawSink {
         let bp? = p else { return; }
         bp.* = byte;
@@ -908,12 +908,12 @@ pub unsafe fn sink_finish_byte_p(out: *W, p: ?*u8, byte: u8) -> !W.as(ByteWriter
 }
 
 ^inline_always
-pub fn sink_write_byte(out: *W, byte: u8) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+pub fn sink_write_byte(out: *W, byte: u8) -> !W.Err void where W :- ByteWriter {
     out.write_byte(byte)!;
 }
 
 ^inline_always
-pub fn sink_write_word_u64(out: *W, word: u64, count: usize) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+pub fn sink_write_word_u64(out: *W, word: u64, count: usize) -> !W.Err void where W :- ByteWriter {
     unsafe {
         let has_spare = out.reserve_spare(8)!;
         if has_spare {
@@ -932,7 +932,7 @@ pub fn sink_write_word_u64(out: *W, word: u64, count: usize) -> !W.as(ByteWriter
 }
 
 ^inline_always
-pub fn sink_write_words2(out: *W, w0: u64, w1: u64, total_len: usize) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+pub fn sink_write_words2(out: *W, w0: u64, w1: u64, total_len: usize) -> !W.Err void where W :- ByteWriter {
     unsafe {
         let has_spare = out.reserve_spare(16)!;
         if has_spare {
@@ -955,7 +955,7 @@ pub fn sink_write_words2(out: *W, w0: u64, w1: u64, total_len: usize) -> !W.as(B
     }
 }
 
-pub unsafe fn sink_write_escaped_bytes(out: *W, src: *u8, len: usize) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+pub unsafe fn sink_write_escaped_bytes(out: *W, src: *u8, len: usize) -> !W.Err void where W :- ByteWriter {
     inline if W == JsonRawSink {
         return out.write_byte(0) while not out.try_write_escaped_fast(src, len);
     } else {
@@ -981,7 +981,7 @@ pub unsafe fn sink_write_escaped_bytes(out: *W, src: *u8, len: usize) -> !W.as(B
 }
 
 ^inline_always
-pub fn sink_write_num(out: *W, v: T) -> !W.as(ByteWriter).Err void where W :- ByteWriter, T: Type {
+pub fn sink_write_num(out: *W, v: T) -> !W.Err void where W :- ByteWriter, T: Type {
     const spare: usize = inline if T is do {
         'u8 or 'u16 or 'u32 or 'i8 or 'i16 or 'i32 => 16,
         'u64 or 'usize or 'i64 or 'isize => 24,

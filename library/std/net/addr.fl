@@ -326,7 +326,7 @@ impl Ipv4Addr {
 derive Clone, Copy, Eq, Ord, Hash for Ipv4Addr;
 
 impl Display for Ipv4Addr {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter,
     {
@@ -342,7 +342,7 @@ impl Display for Ipv4Addr {
 }
 
 impl Debug for Ipv4Addr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }
@@ -558,7 +558,7 @@ pure fn parse_ipv6_range(s: str, start: u64, end: u64) -> !AddrParseErr Ipv6Addr
     combine_ipv6_halves(head, head_len, tail, tail_len)
 }
 
-fn write_hex_u16(val: u16, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+fn write_hex_u16(val: u16, output: *W) -> !W.Err void where W :- ByteWriter {
     if val == 0 {
         return output.write_byte(48);
     }
@@ -665,7 +665,7 @@ impl Ipv6Addr {
 derive Clone, Copy, Eq, Ord, Hash for Ipv6Addr;
 
 impl Display for Ipv6Addr {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter,
     {
@@ -721,7 +721,7 @@ impl Display for Ipv6Addr {
 }
 
 impl Debug for Ipv6Addr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }
@@ -811,7 +811,7 @@ impl IpAddr {
 derive Clone, Copy, Eq, Ord, Hash for IpAddr;
 
 impl Display for IpAddr {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter,
     {
@@ -824,7 +824,7 @@ impl Display for IpAddr {
 }
 
 impl Debug for IpAddr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }
@@ -884,7 +884,7 @@ impl SocketAddrV4 {
 derive Clone, Copy, Eq, Ord, Hash for SocketAddrV4;
 
 impl Display for SocketAddrV4 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter,
     {
@@ -896,7 +896,7 @@ impl Display for SocketAddrV4 {
 }
 
 impl Debug for SocketAddrV4 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }
@@ -1001,7 +1001,7 @@ impl Ord for SocketAddrV6 {
 }
 
 impl Display for SocketAddrV6 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter,
     {
@@ -1014,7 +1014,7 @@ impl Display for SocketAddrV6 {
 }
 
 impl Debug for SocketAddrV6 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }
@@ -1073,7 +1073,7 @@ impl SocketAddr {
 derive Clone, Copy, Eq, Ord, Hash for SocketAddr;
 
 impl Display for SocketAddr {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter,
     {
@@ -1086,7 +1086,7 @@ impl Display for SocketAddr {
 }
 
 impl Debug for SocketAddr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }

@@ -71,7 +71,7 @@ impl Eq for FormatErr {
 }
 
 impl Debug for FormatErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.* match {
             FormatErr.UnclosedField(pos) => {
                 output.write_str("FormatErr.UnclosedField(")!;
@@ -99,7 +99,7 @@ impl Debug for FormatErr {
 }
 
 impl Display for FormatErr {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -139,7 +139,7 @@ impl Eq for FormatAlign {
 }
 
 impl Debug for FormatAlign {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.* match {
             FormatAlign.none => output.write_str("FormatAlign.none"),
             FormatAlign.left => output.write_str("FormatAlign.left"),
@@ -793,7 +793,7 @@ where
     pub fn entries(*self, entries: I) -> &self *Self
     where
         I :- StepIterator,
-        requires I.as(Iterator).Item :- Debug,
+        requires I.Item :- Debug,
     {
         var it = entries;
         while true {
@@ -901,7 +901,7 @@ where
     pub fn entries(*self, entries: I) -> &self *Self
     where
         I :- StepIterator,
-        requires I.as(Iterator).Item :- Debug,
+        requires I.Item :- Debug,
     {
         var it = entries;
         while true {
@@ -1019,7 +1019,7 @@ where
         I :- StepIterator,
         K :- Debug,
         V :- Debug,
-        requires I.as(Iterator).Item == Tuple<K, V>,
+        requires I.Item == Tuple<K, V>,
     {
         var it = entries;
         while true {

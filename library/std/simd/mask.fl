@@ -132,7 +132,7 @@ impl Implies for Mask<N> where N: usize {
 }
 
 impl Debug for Mask<N> where N: usize {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("Mask(0b")!;
         var i: usize = N;
         while i > 0usize {

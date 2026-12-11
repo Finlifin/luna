@@ -111,7 +111,7 @@ impl Eq for BinarySearch {
 }
 
 impl Debug for BinarySearch {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.* match {
             .found(idx) => {
                 output.write_str("BinarySearch.found(")!;
@@ -148,7 +148,7 @@ impl Eq for SliceCopyLenErr {
 }
 
 impl Debug for SliceCopyLenErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("SliceCopyLenErr.LengthMismatch")
     }
 }
@@ -1320,7 +1320,7 @@ impl Eq for Slice<T> where T :- Copy + Eq {
 }
 
 impl Debug for Slice<T> where T :- Copy + Debug {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_byte(91)!;
         let len = self.raw_len.*;
         let base = self.raw_addr.*;

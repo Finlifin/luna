@@ -807,7 +807,7 @@ where
         state
     }
 
-    pub fn write_to(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    pub fn write_to(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         let len = self.len();
         if len == 0 {
             return;
@@ -819,7 +819,7 @@ where
         *self,
         opts: FormatOptions,
         output: *W,
-    ) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    ) -> !W.Err void where W :- ByteWriter {
         if not opts.has_len and not opts.has_precision {
             return self.write_to(output);
         }
@@ -862,7 +862,7 @@ where
     requires A :- Allocator,
     quote a: lift *A,
 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -940,7 +940,7 @@ fn debug_hex_digit(nibble: u8) -> u8 {
 fn write_debug_escaped_byte(
     byte: u8,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     if byte == 0 {
         output.write_str("\\0")
     } else if byte == 9 {
@@ -968,7 +968,7 @@ where
     requires A :- Allocator,
     quote a: lift *A,
 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_byte(34)!;
         let len = self.len();
         var i: usize = 0;

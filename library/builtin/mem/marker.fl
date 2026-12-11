@@ -55,7 +55,7 @@ impl Hash for TypeMarker<T> where T {
 }
 
 impl Debug for TypeMarker<T> where T {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("TypeMarker")
     }
 }

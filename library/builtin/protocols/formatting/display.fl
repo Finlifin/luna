@@ -21,13 +21,13 @@ use protocols.formatting.writer.ByteWriter;
     options without consuming affine `Once` values.
 -}
 pub trait Display {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter;
 }
 
 impl Display for bool {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -38,7 +38,7 @@ impl Display for bool {
 }
 
 impl Display for u8 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -48,7 +48,7 @@ impl Display for u8 {
 }
 
 impl Display for u16 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -58,7 +58,7 @@ impl Display for u16 {
 }
 
 impl Display for u32 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -68,7 +68,7 @@ impl Display for u32 {
 }
 
 impl Display for u64 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -78,7 +78,7 @@ impl Display for u64 {
 }
 
 impl Display for u128 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -88,7 +88,7 @@ impl Display for u128 {
 }
 
 impl Display for usize {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -98,7 +98,7 @@ impl Display for usize {
 }
 
 impl Display for i8 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -116,7 +116,7 @@ impl Display for i8 {
 }
 
 impl Display for i16 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -134,7 +134,7 @@ impl Display for i16 {
 }
 
 impl Display for i32 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -152,7 +152,7 @@ impl Display for i32 {
 }
 
 impl Display for i64 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -170,7 +170,7 @@ impl Display for i64 {
 }
 
 impl Display for i128 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -188,7 +188,7 @@ impl Display for i128 {
 }
 
 impl Display for isize {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -206,7 +206,7 @@ impl Display for isize {
 }
 
 impl Display for char {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -226,7 +226,7 @@ impl Display for char {
 }
 
 impl Display for str {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -236,7 +236,7 @@ impl Display for str {
 }
 
 impl Display for Symbol {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -246,7 +246,7 @@ impl Display for Symbol {
 }
 
 impl Display for f16 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -256,7 +256,7 @@ impl Display for f16 {
 }
 
 impl Display for bf16 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -266,7 +266,7 @@ impl Display for bf16 {
 }
 
 impl Display for f32 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -276,7 +276,7 @@ impl Display for f32 {
 }
 
 impl Display for f64 {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {

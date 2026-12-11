@@ -528,7 +528,7 @@ impl Hash for Array<T, N> where T :- Hash, N: usize {
 }
 
 impl Debug for Array<T, N> where T :- Debug, N: usize {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_byte(91)!;
         let base = unsafe { self.as_ptr() };
         var i: usize = 0;

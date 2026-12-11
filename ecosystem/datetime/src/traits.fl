@@ -36,7 +36,7 @@ pub trait DateTimeFormat where fmt: Symbol {
         utc_epoch_nanos: i128,
         offset: UtcOffset,
         out: *W,
-    ) -> ![DateTimeErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
+    ) -> ![DateTimeErr, W.Err] void where W :- ByteWriter;
 
     fn parse_timestamp(*self, input: str) -> !DateTimeErr Tuple<i128, UtcOffset>;
 }

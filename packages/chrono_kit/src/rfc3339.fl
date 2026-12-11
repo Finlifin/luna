@@ -83,7 +83,7 @@ impl Rfc3339Codec {
         utc_epoch_nanos: i128,
         offset: UtcOffset,
         out: *W,
-    ) -> ![DateTimeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![DateTimeErr, W.Err] void where W :- ByteWriter {
         format_rfc3339_parts(
             utc_epoch_nanos,
             offset,
@@ -140,7 +140,7 @@ impl Iso8601Codec {
         utc_epoch_nanos: i128,
         offset: UtcOffset,
         out: *W,
-    ) -> ![DateTimeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![DateTimeErr, W.Err] void where W :- ByteWriter {
         format_rfc3339_parts(
             utc_epoch_nanos,
             offset,
@@ -328,7 +328,7 @@ pub fn format_rfc3339_parts(
     fractional_digits: ?u8,
     use_z_for_utc: bool,
     out: *W,
-) -> ![DateTimeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+) -> ![DateTimeErr, W.Err] void where W :- ByteWriter {
     var stack_buf = Array<u8, 40usize>.from_repeat(0u8);
     let written = format_rfc3339_to_buf(
         utc_epoch_nanos,
@@ -349,7 +349,7 @@ impl DateTimeFormat<.rfc3339> for Rfc3339Codec {
         utc_epoch_nanos: i128,
         offset: UtcOffset,
         out: *W,
-    ) -> ![DateTimeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![DateTimeErr, W.Err] void where W :- ByteWriter {
         Rfc3339Codec.format_timestamp(self, utc_epoch_nanos, offset, out)
     }
 
@@ -365,7 +365,7 @@ impl DateTimeFormat<.iso8601> for Iso8601Codec {
         utc_epoch_nanos: i128,
         offset: UtcOffset,
         out: *W,
-    ) -> ![DateTimeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![DateTimeErr, W.Err] void where W :- ByteWriter {
         Iso8601Codec.format_timestamp(self, utc_epoch_nanos, offset, out)
     }
 

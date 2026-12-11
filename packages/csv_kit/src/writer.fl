@@ -38,7 +38,7 @@ impl CsvWriter {
         }
     }
 
-    pub fn write_field(*self, text: str, out: *W) -> !W.as(ByteWriter).Err void
+    pub fn write_field(*self, text: str, out: *W) -> !W.Err void
     where
         W :- ByteWriter,
     {
@@ -73,7 +73,7 @@ impl CsvWriter {
         out.write_byte(q)
     }
 
-    pub fn end_record(*self, out: *W) -> !W.as(ByteWriter).Err void
+    pub fn end_record(*self, out: *W) -> !W.Err void
     where
         W :- ByteWriter,
     {

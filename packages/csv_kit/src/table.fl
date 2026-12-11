@@ -170,7 +170,7 @@ where
         spans: *Vec<CsvSpan, .A = A, .allocator = alloc>,
         start: usize,
         count: usize,
-    ) -> !W.as(ByteWriter).Err void
+    ) -> !W.Err void
     where
         W :- ByteWriter,
     {
@@ -194,7 +194,7 @@ where
         .delimiter: u8 = 44u8,
         .quote_char: u8 = 34u8,
         .crlf: bool = false,
-    ) -> !W.as(ByteWriter).Err void
+    ) -> !W.Err void
     where
         W :- ByteWriter,
     {
@@ -325,7 +325,7 @@ where
     fn serialize_into(
         *self,
         writer: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
         self.write_csv_into(writer, .delimiter = 44u8, .quote_char = 34u8, .crlf = false)
     }
 }

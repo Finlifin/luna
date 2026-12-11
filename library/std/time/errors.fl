@@ -19,7 +19,7 @@ impl Display for TimeErr {
         *self,
         output: *W,
         comptime .format: str = "",
-    ) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    ) -> !W.Err void where W :- ByteWriter {
         let _ = format;
         self.* match {
             .Overflow => output.write_str("time arithmetic overflow"),

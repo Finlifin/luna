@@ -22,7 +22,7 @@ use metrics.{CounterSeries, GaugeSeries, HistogramSeries, MetricsRegistry};
 fn write_prom_label_value(
     field: *OwnedField<.A = A, .allocator = alloc>,
     out: *W,
-) -> !W.as(ByteWriter).Err void
+) -> !W.Err void
 where
     A: Type,
     requires A :- Allocator,

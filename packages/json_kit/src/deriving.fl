@@ -263,7 +263,7 @@ pub pure comptime fn struct_can_swar_fast(field_names: meta.List<Symbol>, field_
 -- ============================================================================
 -- Comptime-baked key & string framing writers
 -- ============================================================================
-pub fn write_json_field_key(writer: *W, key: str, need_comma: bool) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+pub fn write_json_field_key(writer: *W, key: str, need_comma: bool) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
     if need_comma {
         sink_write_byte(writer, 44u8)!;
     }
@@ -271,21 +271,21 @@ pub fn write_json_field_key(writer: *W, key: str, need_comma: bool) -> ![Seriali
     sink_write_byte(writer, 58u8)!;
 }
 
-pub fn write_tagged_obj_prefix(writer: *W, tag_key: str, variant_wire: str) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+pub fn write_tagged_obj_prefix(writer: *W, tag_key: str, variant_wire: str) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
     sink_write_byte(writer, 123u8)!;
     write_escaped_json_str(tag_key, writer)!;
     sink_write_byte(writer, 58u8)!;
     write_escaped_json_str(variant_wire, writer)
 }
 
-pub fn ok_serialize(comptime W: Type) -> ![SerializeErr, W.as(ByteWriter).Err] void where requires W :- ByteWriter {}
+pub fn ok_serialize(comptime W: Type) -> ![SerializeErr, W.Err] void where requires W :- ByteWriter {}
 
 pub fn encode_variant_tuple_step(
-    prev: ![SerializeErr, W.as(ByteWriter).Err] void,
+    prev: ![SerializeErr, W.Err] void,
     fp: ?*FieldType,
     writer: *W,
     need_comma: bool,
-) -> ![SerializeErr, W.as(ByteWriter).Err] void
+) -> ![SerializeErr, W.Err] void
 where
     FieldType: Type,
     requires FieldType :- JsonEncode,
@@ -302,12 +302,12 @@ where
 }
 
 pub fn encode_variant_named_step(
-    prev: ![SerializeErr, W.as(ByteWriter).Err] void,
+    prev: ![SerializeErr, W.Err] void,
     fp: ?*FieldType,
     writer: *W,
     field_key: str,
     need_comma: bool,
-) -> ![SerializeErr, W.as(ByteWriter).Err] void
+) -> ![SerializeErr, W.Err] void
 where
     FieldType: Type,
     requires FieldType :- JsonEncode,
@@ -667,9 +667,9 @@ where
     T: Type,
     requires T :- UnpackSlots,
 {
-    assoc TupleOut: Type = meta.structs.TupleAppend(T.as(UnpackSlots).TupleOut, H);
+    assoc TupleOut: Type = meta.structs.TupleAppend(T.TupleOut, H);
 
-    fn unpack_slots(*self) -> !DeserializeErr meta.structs.TupleAppend(T.as(UnpackSlots).TupleOut, H) {
+    fn unpack_slots(*self) -> !DeserializeErr meta.structs.TupleAppend(T.TupleOut, H) {
         let prev = self.tail.unpack_slots()!;
         let head_val = take_decode_slot(self.head)!;
         meta.structs.tuple_append(prev, head_val)
@@ -683,16 +683,16 @@ where
     T: Type,
     requires T :- UnpackSlots,
 {
-    assoc TupleOut: Type = meta.structs.TupleAppend(T.as(UnpackSlots).TupleOut, H);
+    assoc TupleOut: Type = meta.structs.TupleAppend(T.TupleOut, H);
 
-    fn unpack_slots(*self) -> !DeserializeErr meta.structs.TupleAppend(T.as(UnpackSlots).TupleOut, H) {
+    fn unpack_slots(*self) -> !DeserializeErr meta.structs.TupleAppend(T.TupleOut, H) {
         let prev = self.tail.unpack_slots()!;
         let head_val = H.default();
         meta.structs.tuple_append(prev, head_val)
     }
 }
 
-pub fn unpack_all_slots(slots: *S) -> !DeserializeErr S.as(UnpackSlots).TupleOut
+pub fn unpack_all_slots(slots: *S) -> !DeserializeErr S.TupleOut
 where
     S: Type,
     requires S :- UnpackSlots,
@@ -1195,7 +1195,7 @@ pub fn tag_matches_swar(
     Usage: `derive Serialize<.json>.use(json_kit.without_allocation) for MyType;`
 -}
 pub derive fn without_allocation for Serialize<.json> {
-    fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
         inline when {
             Type.predicates.is_struct(Self) => {
                 const field_names = meta.reflection.struct_field_names(Self);
@@ -1559,7 +1559,7 @@ pub derive fn without_allocation for Serialize<.json> {
     parameter overhead.
 -}
 pub derive fn serialize_json(.wrap_key: ?str = null) for Serialize<.json> {
-    fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
         inline if not Type.predicates.is_struct(Self) {
             meta.compilation.err("json_kit.serialize_json only supports structs")
         } else {

@@ -54,7 +54,7 @@ pure comptime fn bool_at(values: meta.List<bool>, index: Integer) -> bool {
     }
 }
 
-fn write_debug_with_format(value: *T, output: *W, comptime field_fmt: str) -> !W.as(ByteWriter).Err void
+fn write_debug_with_format(value: *T, output: *W, comptime field_fmt: str) -> !W.Err void
 where
     T :- Debug,
     W :- ByteWriter,
@@ -79,7 +79,7 @@ where
     }
 }
 
-fn write_fmt_tuple(output: *W, comptime format: str, values: defer Parse(format)) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+fn write_fmt_tuple(output: *W, comptime format: str, values: defer Parse(format)) -> !W.Err void where W :- ByteWriter {
     const segments: meta.List<str> = FormatPlan.literal_segments_for(format);
     const specs: meta.List<str> = FormatPlan.argument_specs_for(format);
     const debug_flags: meta.List<bool> = FormatPlan.argument_is_debug_for(format);
@@ -103,7 +103,7 @@ fn write_fmt_tuple(output: *W, comptime format: str, values: defer Parse(format)
     output.write_str(tail)
 }
 
-pub fn write_fmt(output: *W, comptime format: str, ...varargs: defer Parse(format)) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+pub fn write_fmt(output: *W, comptime format: str, ...varargs: defer Parse(format)) -> !W.Err void where W :- ByteWriter {
     write_fmt_tuple(output, format, varargs)
 }
 

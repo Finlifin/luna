@@ -44,13 +44,13 @@ impl Eq for ParseBoolErr {
 }
 
 impl Debug for ParseBoolErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("ParseBoolErr.InvalidFormat")
     }
 }
 
 impl Display for ParseBoolErr {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -84,7 +84,7 @@ impl Eq for ParseCharErr {
 }
 
 impl Debug for ParseCharErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.* match {
             ParseCharErr.EmptyString => output.write_str("ParseCharErr.EmptyString"),
             ParseCharErr.TooManyChars => output.write_str("ParseCharErr.TooManyChars"),
@@ -93,7 +93,7 @@ impl Debug for ParseCharErr {
 }
 
 impl Display for ParseCharErr {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -139,7 +139,7 @@ impl Eq for ParseIntErr {
 }
 
 impl Debug for ParseIntErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.* match {
             ParseIntErr.Empty => output.write_str("ParseIntErr.Empty"),
             ParseIntErr.InvalidDigit => output.write_str("ParseIntErr.InvalidDigit"),
@@ -151,7 +151,7 @@ impl Debug for ParseIntErr {
 }
 
 impl Display for ParseIntErr {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {
@@ -191,7 +191,7 @@ impl Eq for ParseFloatErr {
 }
 
 impl Debug for ParseFloatErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.* match {
             ParseFloatErr.Empty => output.write_str("ParseFloatErr.Empty"),
             ParseFloatErr.Invalid => output.write_str("ParseFloatErr.Invalid"),
@@ -200,7 +200,7 @@ impl Debug for ParseFloatErr {
 }
 
 impl Display for ParseFloatErr {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {

@@ -22,7 +22,7 @@ pub enum TomlErr {
 derive Clone, Copy, Eq for TomlErr;
 
 impl Debug for TomlErr {
-    fn write_debug(*self, out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, out: *W) -> !W.Err void where W :- ByteWriter {
         self.* match {
             .UnexpectedEof => out.write_str("TomlErr.UnexpectedEof"),
             .SyntaxError => out.write_str("TomlErr.SyntaxError"),

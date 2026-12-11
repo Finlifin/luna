@@ -704,7 +704,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_byte(91)!;
         let len = self.raw_len.*;
         let head = self.raw_head.*;

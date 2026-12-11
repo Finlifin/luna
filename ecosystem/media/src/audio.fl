@@ -22,7 +22,7 @@ pub trait AudioCodec where fmt: Symbol {
         desc: AudioDescriptor,
         pcm_in: Slice<u8>,
         out: *W,
-    ) -> ![MediaErr, W.as(ByteWriter).Err] usize where W :- ByteWriter;
+    ) -> ![MediaErr, W.Err] usize where W :- ByteWriter;
 
     fn decode_frames_vec(
         *self,

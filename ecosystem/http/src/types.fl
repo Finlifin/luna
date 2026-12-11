@@ -75,7 +75,7 @@ impl Eq for Method {
 }
 
 impl Debug for Method {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("Method.")!;
         output.write_str(self.*.as_str())
     }
@@ -196,7 +196,7 @@ impl Hash for StatusCode {
 }
 
 impl Debug for StatusCode {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("StatusCode(")!;
         let raw = self.*.as(u16);
         raw.ref.fmt(output)!;
