@@ -21,10 +21,10 @@ use string.string.String;
 -- ============================================================================
 
 {- Exhaustive 8-bit UTF-8 byte classification (covers all 256 byte values). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
 pub enum Utf8Byte {
-    .base_type u8,
-    .width 8,
-    .discrete_tag true,
 
     ascii: 0b0 (bits: BitVec<7>),
     cont: 0b10 (bits: BitVec<6>),
@@ -35,37 +35,37 @@ pub enum Utf8Byte {
 }
 
 {- 2-byte UTF-8 sequence in logical (big-endian byte) bit order: 110yyyyy 10zzzzzz. -}
+^attrs.layout.base_type(u16)
+^attrs.layout.width(16)
+^attrs.layout.discrete_tag
 pub enum Utf8Seq2 {
-    .base_type u16,
-    .width 16,
-    .discrete_tag true,
 
     seq: 0b110 (ys: BitVec<5>) 10 (zs: BitVec<6>),
 }
 
 {- 3-byte UTF-8 sequence in logical bit order: 1110xxxx 10yyyyyy 10zzzzzz. -}
+^attrs.layout.base_type(BitVec<24>)
+^attrs.layout.width(24)
+^attrs.layout.discrete_tag
 pub enum Utf8Seq3 {
-    .base_type BitVec<24>,
-    .width 24,
-    .discrete_tag true,
 
     seq: 0b1110 (xs: BitVec<4>) 10 (ys: BitVec<6>) 10 (zs: BitVec<6>),
 }
 
 {- 4-byte UTF-8 sequence in logical bit order: 11110www 10xxxxxx 10yyyyyy 10zzzzzz. -}
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
 pub enum Utf8Seq4 {
-    .base_type u32,
-    .width 32,
-    .discrete_tag true,
 
     seq: 0b11110 (ws: BitVec<3>) 10 (xs: BitVec<6>) 10 (ys: BitVec<6>) 10 (zs: BitVec<6>),
 }
 
 {- Exhaustive 16-bit UTF-16 code unit classification (surrogates vs BMP scalars). -}
+^attrs.layout.base_type(u16)
+^attrs.layout.width(16)
+^attrs.layout.discrete_tag
 pub enum Utf16Unit {
-    .base_type u16,
-    .width 16,
-    .discrete_tag true,
 
     high_surrogate: 0b110110 (payload: BitVec<10>),
     low_surrogate: 0b110111 (payload: BitVec<10>),
@@ -82,10 +82,10 @@ pub enum Utf16Unit {
     - `'8'` = `0x38`, `'9'` = `0x39`
     - `'A'..'F'` / `'a'..'f'` share bit 5 as case bit (`0b01 (_: BitVec<1>) 00001..00110`)
 -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
 pub enum AsciiHexByte {
-    .base_type u8,
-    .width 8,
-    .discrete_tag true,
 
     dec_0_7: 0b00110 (d: BitVec<3>),
     dec_8 = 0x38,

@@ -17,7 +17,14 @@
 
 | 规范内部键名 | `attrs` 公开包装入口 | 值域 | 消费方与现状 |
 | --- | --- | --- | --- |
-| `__flurry_stable_since` | `attrs.stable_since(version: str)`（`attrs.prelude`） | `str` | ABI `type_id` 规范版本锚点（[type_id.md](../type/type_id.md)；构造器已按规范命名，消费者待接通） |
+| `__flurry_stable` | `attrs.version.stable()` / `attrs.stable()`（`attrs.prelude`） | `bool` | 声明稳定标记 |
+| `__flurry_stable_since` | `attrs.version.stable(.since = v)`、`attrs.version.stable_since(v)`（`attrs.prelude`） | `str` | ABI `type_id` 规范版本锚点（[type_id.md](../type/type_id.md)） |
+| `__flurry_experimental` | `attrs.version.experimental` / `attrs.experimental`（`attrs.prelude`） | `bool` | 标记实验性 API / 协议表面 |
+| `__flurry_deprecated` / `__flurry_deprecated_reason` / `__flurry_deprecated_since` | `attrs.version.deprecated(.reason = ..., .since = ...)`（`attrs.prelude`） | `bool` / `?str` | 标记弃用 API 及其替代说明与起始版本 |
+| `__flurry_enum_base_type` | `attrs.layout.base_type(T)` | `Type` | pattern / discrete-tag enum 的底层表示基类型（`configuration` 仅保留给用户键） |
+| `__flurry_enum_width` | `attrs.layout.width(bits: usize)` | `usize` | 定宽 pattern enum 的显式总位宽 |
+| `__flurry_enum_discrete_tag` | `attrs.layout.discrete_tag` | `bool` | 声明 enum 判别由位模式/常量模式承担，不额外附加 tag |
+| `__flurry_enum_dst` | `attrs.layout.dst` | `bool` | 声明跨元素动态大小 pattern enum（DST） |
 | `__flurry_comptime_phase` | `attrs.comptime_phase`（`attrs.prelude`） | `bool` | trait 成员阶段检查（当前源码仍使用旧键 `comptime_phase`，待统一迁移） |
 | `__flurry_packed_mode` | `attrs.packed.byte`、`attrs.packed.bit`（保留 `attrs.layout` 过渡） | `Symbol`（`.byte` \| `.bit`） | 结构体紧凑布局：`byte` 为 `align = 1` 任意 runtime 字段（禁对齐字段指针）；`bit` 为 POD 位打包直降 `BitVec<W>`（`W > 256` 警告；`attrs` 构造器已落地，消费者待接通至 `PackedLayoutMode`） |
 | `__flurry_align` | `attrs.layout.align(bytes: usize)` | `usize`（2 的幂，且 `<= 2^29`） | 为结构体、枚举、`newtype` 或结构体字段指定最小对齐字节数（不得与紧凑布局混用，不得使用配置点语法） |

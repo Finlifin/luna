@@ -204,10 +204,10 @@ static POW10_F64: Array<f64, 23> =
 -- ============================================================================
 -- BitVec & Pattern-Enum Primitives
 -- ============================================================================
+^attrs.layout.base_type(u64)
+^attrs.layout.width(64)
+^attrs.layout.discrete_tag
 enum Ieee754F64 {
-    .base_type u64,
-    .width 64,
-    .discrete_tag true,
 
     special: 0b(sign: BitVec<1>) 11111111111 (frac: BitVec<52>),
     subnormal_or_zero: 0b(sign: BitVec<1>) 00000000000 (frac: BitVec<52>),

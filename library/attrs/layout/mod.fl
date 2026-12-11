@@ -1,4 +1,4 @@
-use bindings.{Object, usize};
+use bindings.{Object, Type, usize};
 
 {- Byte-packed struct layout (`size = sum(field.size)`, `align = 1`). -}
 pub const byte = { __flurry_packed_mode: .byte }
@@ -8,3 +8,15 @@ pub const bit = { __flurry_packed_mode: .bit }
 
 {- Minimum alignment on a nominal type or struct field (`usize` power of two `<= 2^29`). -}
 pub pure comptime fn align(bytes: usize) -> Object = { __flurry_align: bytes }
+
+{- Underlying representation base type for a pattern / discrete-tag enum (e.g. `u8`, `u32`, `Symbol`). -}
+pub pure comptime fn base_type(ty: Type) -> Object = { __flurry_enum_base_type: ty }
+
+{- Explicit total bit width for a fixed-width pattern enum. -}
+pub pure comptime fn width(bits: usize) -> Object = { __flurry_enum_width: bits }
+
+{- Marks an enum as discrete-tag (discriminant lives in declared bit/const patterns with no separate tag). -}
+pub const discrete_tag = { __flurry_enum_discrete_tag: true }
+
+{- Marks a pattern enum as dynamically sized across multiple base elements (DST). -}
+pub const dst = { __flurry_enum_dst: true }
