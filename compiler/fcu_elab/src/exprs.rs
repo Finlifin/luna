@@ -11588,6 +11588,12 @@ fn finish_decl_call_full(
     // defaulted optional ordinary parameters (`.format: str = ""`, `.max_depth: usize = 64`).
     let is_c_variadic_callee = meta.is_some_and(|m| m.flags.contains(DeclFlags::C_VARIADIC));
     let mut handled_positional_interleave = false;
+    struct FallibleVariadicBinding {
+        collect_expr: ExprId,
+        err_tys: SmallVec<[TermId; 4]>,
+        ok_local: LocalIdx,
+    }
+    let mut fallible_var_collectors: SmallVec<[FallibleVariadicBinding; 2]> = SmallVec::new();
     if is_c_variadic_callee {
         let fixed_count = param_tys.len();
         if !elab.undo.in_speculative_probe() && recv_count + pos_pairs.len() < fixed_count {
@@ -11826,6 +11832,28 @@ fn finish_decl_call_full(
                                         span,
                                     );
                                 }
+                            } else if !use_comptime_collector
+                                && !matches!(
+                                    elab.pool().view(target_ty),
+                                    TermData::Record(_)
+                                        | TermData::Bound { .. }
+                                        | TermData::Rigid { .. }
+                                )
+                            {
+                                if let Some(collected) = invoke_runtime_variadic_collector(
+                                    exec,
+                                    elab,
+                                    file,
+                                    target_ty,
+                                    rec_e,
+                                    rec_ty,
+                                    "extended_variadic_init",
+                                    "extended_variadic_collect",
+                                    span,
+                                    range,
+                                )? {
+                                    return Ok(collected);
+                                }
                             }
                         }
                         if let Some(&param_ty) = param_tys.get(v_idx) {
@@ -11863,10 +11891,10 @@ fn finish_decl_call_full(
                         }
                         Ok((rec_e, rec_ty))
                     };
-                    let build_pos_arg = |exec: &FcuElabExecutor,
-                                         elab: &mut UnitElab<'_, '_, '_>,
-                                         v_idx: usize,
-                                         pos_tail: &[(ExprId, TypeRef)]|
+                    let mut build_pos_arg = |exec: &FcuElabExecutor,
+                                             elab: &mut UnitElab<'_, '_, '_>,
+                                             v_idx: usize,
+                                             pos_tail: &[(ExprId, TypeRef)]|
                      -> ElabResult<(ExprId, TypeRef)> {
                         let target_ty_opt = resolve_var_param_ty(elab, v_idx);
                         if let Some(target_ty) = target_ty_opt {
@@ -11913,15 +11941,14 @@ fn finish_decl_call_full(
                                         if exec.comptime_services.normal_form_role(head)
                                             == Some(semantic_pool::NormalFormRole::Tuple)
                                 );
-                            if use_comptime_collector
-                                && !is_raw_tuple
+                            let is_non_structural = !is_raw_tuple
                                 && !matches!(
                                     elab.pool().view(target_ty),
                                     TermData::Record(_)
                                         | TermData::Bound { .. }
                                         | TermData::Rigid { .. }
-                                )
-                            {
+                                );
+                            if is_non_structural && use_comptime_collector {
                                 let coll_sym = elab.intern_sym("comptime_variadic_collect");
                                 let target_inf =
                                     elab.inf.frozen(TypeRef::from_closed(target_ty));
@@ -11964,6 +11991,129 @@ fn finish_decl_call_full(
                                         None,
                                         span,
                                     );
+                                }
+                                let try_coll_sym =
+                                    elab.intern_sym("comptime_try_variadic_collect");
+                                if let Some(coll_m) = find_trait_method_for_receiver(
+                                    exec,
+                                    elab,
+                                    target_inf,
+                                    try_coll_sym,
+                                ) {
+                                    let mut coll_clauses: SmallVec<[TermId; 4]> = SmallVec::new();
+                                    if let Some(mp) = elab
+                                        .pt
+                                        .fcu
+                                        .decls
+                                        .meta(coll_m)
+                                        .and_then(|m| m.parent.get())
+                                        && let Ok(impl_hdr) =
+                                            elab.pt.ensure_impl_header(mp, exec).copied()
+                                    {
+                                        let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
+                                        if crate::sigs::match_impl_subject_pattern_sigs(
+                                            elab.pool(),
+                                            impl_hdr.subject,
+                                            target_ty,
+                                            &mut matched,
+                                        ) {
+                                            coll_clauses.extend_from_slice(&matched);
+                                        }
+                                    }
+                                    coll_clauses.push(tup_ty.core);
+                                    let (res_e, res_ty) = finish_decl_call_full(
+                                        exec,
+                                        elab,
+                                        file,
+                                        coll_m,
+                                        vec![(tup_e, tup_ty)],
+                                        &coll_clauses,
+                                        &[],
+                                        &[],
+                                        &[],
+                                        &[],
+                                        None,
+                                        None,
+                                        span,
+                                    )?;
+                                    if let TermData::ErrorResult { errors, result } =
+                                        elab.pool().view(res_ty.core)
+                                    {
+                                        let err_tys: SmallVec<[TermId; 4]> =
+                                            errors.into_iter().collect();
+                                        if !err_tys.is_empty() {
+                                            let ok_ty = TypeRef::new(result, res_ty.env);
+                                            let ok_local = elab.alloc_local(
+                                                ok_ty,
+                                                LocalSlotFlags::IMMUTABLE
+                                                    | LocalSlotFlags::SYNTHETIC,
+                                                crate::locals::NO_HIR_LOCAL,
+                                                OptSymId::NONE,
+                                            );
+                                            fallible_var_collectors.push(FallibleVariadicBinding {
+                                                collect_expr: res_e,
+                                                err_tys,
+                                                ok_local,
+                                            });
+                                            let loc_e =
+                                                elab.body.emit_local(ok_local, ok_ty, range);
+                                            return Ok((loc_e, ok_ty));
+                                        }
+                                    }
+                                    return Ok((res_e, res_ty));
+                                }
+                            } else if is_non_structural && !use_comptime_collector {
+                                if let Some(collected) = invoke_runtime_variadic_collector(
+                                    exec,
+                                    elab,
+                                    file,
+                                    target_ty,
+                                    tup_e,
+                                    tup_ty,
+                                    "variadic_init",
+                                    "variadic_collect",
+                                    span,
+                                    range,
+                                )? {
+                                    return Ok(collected);
+                                }
+                                if let Some((res_e, res_ty)) = invoke_runtime_variadic_collector(
+                                    exec,
+                                    elab,
+                                    file,
+                                    target_ty,
+                                    tup_e,
+                                    tup_ty,
+                                    "try_variadic_init",
+                                    "try_variadic_collect",
+                                    span,
+                                    range,
+                                )? {
+                                    if let TermData::ErrorResult { errors, result } =
+                                        elab.pool().view(res_ty.core)
+                                    {
+                                        let err_tys: SmallVec<[TermId; 4]> =
+                                            errors.into_iter().collect();
+                                        if !err_tys.is_empty() {
+                                            let ok_ty = TypeRef::new(result, res_ty.env);
+                                            let ok_local = elab.alloc_local(
+                                                ok_ty,
+                                                LocalSlotFlags::IMMUTABLE
+                                                    | LocalSlotFlags::SYNTHETIC,
+                                                crate::locals::NO_HIR_LOCAL,
+                                                OptSymId::NONE,
+                                            );
+                                            fallible_var_collectors.push(FallibleVariadicBinding {
+                                                collect_expr: res_e,
+                                                err_tys,
+                                                ok_local,
+                                            });
+                                            let loc_e =
+                                                elab.body.emit_local(ok_local, ok_ty, range);
+                                            return Ok((loc_e, ok_ty));
+                                        }
+                                    }
+                                    return Ok((res_e, res_ty));
                                 }
                             }
                         }
@@ -12103,32 +12253,55 @@ fn finish_decl_call_full(
                         }
                         pre_args.push((ne, nt));
                     } else if fp.ty.is_implicit() {
-                        // Implicit passing: resolve from caller's lexical scope if bound,
-                        // otherwise synthesize call-site location intrinsics (`__file__`, `__line__`, `__column__`).
+                        // Implicit passing:
+                        // - `implicit quote` resolves its contextual binding from lexical scope;
+                        // - ordinary `implicit` parameters dispatch through the `ImplicitPassing`
+                        //   protocol (`builtin.protocols.implicit_passing.ImplicitPassing`),
+                        //   evaluating `pass(caller, callee, calling)` at comptime and splicing
+                        //   the resulting `< |- ArgType >` CMTT fragment.
                         let imp_sym = elab.intern_sym(&fp.name);
-                        if let Some(loc) = elab.locals.lookup_name(imp_sym) {
-                            let lty = elab.current_local_ty(loc);
-                            let e = elab.body.emit_local(loc, lty, range);
-                            pre_args.push((e, lty));
-                        } else if fp.name == "__file__" {
-                            let file_str = elab
-                                .pt
-                                .fcu
-                                .cold_meta
-                                .decl_path(elab.owner_decl)
-                                .unwrap_or_else(|| format!("file#{}", elab.file.0));
-                            let fsym = elab.intern_sym(&file_str);
-                            let str_ty = TypeRef::from_closed(TermId::STR);
-                            let e = elab.body.emit_lit_str(fsym, str_ty, range);
-                            pre_args.push((e, str_ty));
-                        } else if fp.name == "__line__" || fp.name == "__column__" {
-                            let u32_ty = p_exp.unwrap_or(TypeRef::from_closed(TermId::U32));
-                            let val = span.start as u64;
-                            let e = elab.body.emit_lit_u64(val, u32_ty, range);
-                            pre_args.push((e, u32_ty));
-                        } else if let Some(exp_ty) = p_exp {
-                            let e = elab.body.emit_unit(exp_ty, range);
-                            pre_args.push((e, exp_ty));
+                        if fp.ty.is_quote() {
+                            if let Some(loc) = elab.locals.lookup_name(imp_sym) {
+                                let lty = elab.current_local_ty(loc);
+                                let e = elab.body.emit_local(loc, lty, range);
+                                pre_args.push((e, lty));
+                            } else if !elab.undo.in_speculative_probe() {
+                                let fn_name = meta
+                                    .map(|m| elab.pool().sym_str(m.name).to_string())
+                                    .unwrap_or_else(|| format!("decl#{}", decl.0));
+                                let diag = elab.emit_error(
+                                    span,
+                                    Some(2267),
+                                    format!(
+                                        "missing implicit quote binding `{}` in call to `{fn_name}`",
+                                        fp.name
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            }
+                        } else if let Some((imp_e, imp_ty)) = resolve_and_eval_implicit_passing(
+                            exec, elab, decl, &fp.name, p_exp, span, range,
+                        )? {
+                            if p_idx < dep_param_vals.len() {
+                                if let Some(dt) = extract_dep_param_term(elab, imp_e) {
+                                    dep_param_vals[p_idx] = dt;
+                                    has_dep_param_val = true;
+                                }
+                            }
+                            pre_args.push((imp_e, imp_ty));
+                        } else if !elab.undo.in_speculative_probe() {
+                            let fn_name = meta
+                                .map(|m| elab.pool().sym_str(m.name).to_string())
+                                .unwrap_or_else(|| format!("decl#{}", decl.0));
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2267),
+                                format!(
+                                    "missing implicit argument `{}` in call to `{fn_name}`: no matching `ImplicitPassing<.{}>` implementation found",
+                                    fp.name, fp.name
+                                ),
+                            );
+                            return Err(ElabError::Failed(diag));
                         }
                     } else if let crate::hir_repr::OwnedTyParamKind::Optional(_, _, def_e) =
                         &fp.ty.kind
@@ -13205,7 +13378,7 @@ fn finish_decl_call_full(
                 Some(body_ir::FunctionPhase::Comptime)
             ));
 
-    let call_e = if env_arg_exprs.is_empty() && !is_comptime_method_call {
+    let mut call_e = if env_arg_exprs.is_empty() && !is_comptime_method_call {
         let simple_args: SmallVec<[ExprId; 8]> = pre_args.iter().map(|&(e, _)| e).collect();
         elab.body
             .emit_call_simple(callee_fn, &simple_args, final_ret, range)
@@ -13227,6 +13400,95 @@ fn finish_decl_call_full(
         elab.body
             .emit_call(callee_fn, &call_args, &env_arg_exprs, &[], final_ret, range)
     };
+
+    // If any variadic argument was collected through a fallible `TryVariadicCollector`,
+    // short-circuit on collector error without invoking the callee and merge the collector's
+    // error row into the call's return type (`!Err Ret` / `![Err, CalleeErrs...] Ret`).
+    if !fallible_var_collectors.is_empty() {
+        let mut merged_errs: SmallVec<[TermId; 8]> = SmallVec::new();
+        for fvc in &fallible_var_collectors {
+            for &et in &fvc.err_tys {
+                if !merged_errs.contains(&et) {
+                    merged_errs.push(et);
+                }
+            }
+        }
+        let (callee_errs, inner_ret_core): (SmallVec<[TermId; 4]>, TermId) =
+            match elab.pool().view(final_ret.core) {
+                TermData::ErrorResult { errors, result } => {
+                    (errors.into_iter().collect(), result)
+                }
+                _ => (SmallVec::new(), final_ret.core),
+            };
+        for &ce in &callee_errs {
+            if !merged_errs.contains(&ce) {
+                merged_errs.push(ce);
+            }
+        }
+        let merged_core = elab.pool().intern_term(
+            elab.tid(),
+            &TermKey::ErrorResult {
+                errors: &merged_errs,
+                result: inner_ret_core,
+            },
+        );
+        let merged_ret = TypeRef::new(merged_core, final_ret.env);
+        let mut wrapped_body = if callee_errs.is_empty() {
+            elab.body
+                .emit_error_convert(ErrorConversion::Success, call_e, merged_ret, range)
+        } else if merged_core != final_ret.core {
+            elab.body
+                .emit_error_convert(ErrorConversion::Embed, call_e, merged_ret, range)
+        } else {
+            call_e
+        };
+        for fvc in fallible_var_collectors.into_iter().rev() {
+            let mut arms: SmallVec<[MatchArmRef; 4]> = SmallVec::new();
+            let wild = elab.body.pat_wild(range);
+            let ok_bind = elab.body.pat_binding(fvc.ok_local, wild, range);
+            let ok_pat = elab.body.pat_error_result(OptTermId::NONE, ok_bind, range);
+            arms.push(MatchArmRef {
+                pattern: ok_pat,
+                guard: ExprId::NONE,
+                body: wrapped_body,
+            });
+            for err_t in fvc.err_tys {
+                let err_tr = TypeRef::from_closed(err_t);
+                let err_loc = elab.alloc_local(
+                    err_tr,
+                    LocalSlotFlags::IMMUTABLE | LocalSlotFlags::SYNTHETIC,
+                    crate::locals::NO_HIR_LOCAL,
+                    OptSymId::NONE,
+                );
+                let ew = elab.body.pat_wild(range);
+                let eb = elab.body.pat_binding(err_loc, ew, range);
+                let ep = elab
+                    .body
+                    .pat_error_result(OptTermId::some(err_t), eb, range);
+                let err_local_e = elab.body.emit_local(err_loc, err_tr, range);
+                let fail_e = elab.body.emit_error_convert(
+                    ErrorConversion::Failure,
+                    err_local_e,
+                    merged_ret,
+                    range,
+                );
+                arms.push(MatchArmRef {
+                    pattern: ep,
+                    guard: ExprId::NONE,
+                    body: fail_e,
+                });
+            }
+            wrapped_body = elab.body.emit_match(
+                fvc.collect_expr,
+                body_ir::MatchPlanIdx::NONE,
+                &arms,
+                merged_ret,
+                range,
+            );
+        }
+        call_e = wrapped_body;
+        final_ret = merged_ret;
+    }
 
     // Reject returning or passing an unhandled error-qualified result (`!AllocErr u64`, etc.)
     // directly into a concrete non-error expected type (`u64`) without handling it!
@@ -13260,6 +13522,388 @@ fn finish_decl_call_full(
     }
 
     Ok((call_e, final_ret))
+}
+
+/// Dispatch a runtime variadic collector protocol (`VariadicCollector`, `TryVariadicCollector`,
+/// or `ExtendedVariadicCollector`) for `target_ty`: invokes `<init_name>()` into a temporary
+/// stack local, then calls `<collect_name>(&tmp, packed_args)`.
+#[allow(clippy::too_many_arguments)]
+fn invoke_runtime_variadic_collector(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    target_ty: TermId,
+    packed_e: ExprId,
+    packed_ty: TypeRef,
+    init_name: &str,
+    collect_name: &str,
+    span: SourceSpan,
+    range: SourceRange,
+) -> ElabResult<Option<(ExprId, TypeRef)>> {
+    let coll_sym = elab.intern_sym(collect_name);
+    let target_inf = elab.inf.frozen(TypeRef::from_closed(target_ty));
+    let Some(coll_m) = find_trait_method_for_receiver(exec, elab, target_inf, coll_sym) else {
+        return Ok(None);
+    };
+    let Some(impl_decl) = elab
+        .pt
+        .fcu
+        .decls
+        .meta(coll_m)
+        .and_then(|m| m.parent.get())
+    else {
+        return Ok(None);
+    };
+    let Ok(impl_hdr) = elab.pt.ensure_impl_header(impl_decl, exec).copied() else {
+        return Ok(None);
+    };
+    let mut coll_clauses: SmallVec<[TermId; 4]> = SmallVec::new();
+    let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
+    if crate::sigs::match_impl_subject_pattern_sigs(
+        elab.pool(),
+        impl_hdr.subject,
+        target_ty,
+        &mut matched,
+    ) {
+        coll_clauses.extend_from_slice(&matched);
+    }
+    coll_clauses.push(packed_ty.core);
+
+    let init_sym = elab.intern_sym(init_name);
+    let init_m = decode_decl_slice(elab.pool(), impl_hdr.methods)
+        .into_iter()
+        .find(|&m| {
+            elab.pt
+                .fcu
+                .decls
+                .meta(m)
+                .is_some_and(|meta| meta.name == init_sym)
+        });
+    let (init_e, init_ty) = if let Some(im) = init_m {
+        finish_decl_call_full(
+            exec,
+            elab,
+            file,
+            im,
+            vec![],
+            &coll_clauses,
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            span,
+        )?
+    } else {
+        let void_ty = TypeRef::from_closed(TermId::VOID);
+        (elab.body.emit_unit(void_ty, range), void_ty)
+    };
+    let eff_init_ty = if init_ty.core == TermId::ANY_TYPE {
+        TypeRef::from_closed(TermId::VOID)
+    } else {
+        init_ty
+    };
+    let tmp_loc = elab.alloc_local(
+        eff_init_ty,
+        LocalSlotFlags::SYNTHETIC,
+        crate::locals::NO_HIR_LOCAL,
+        OptSymId::NONE,
+    );
+    let let_tmp = elab
+        .body
+        .emit_let(tmp_loc, init_e, TypeRef::from_closed(TermId::VOID), range);
+    let ptr_core = elab
+        .pool()
+        .intern_term(elab.tid(), &TermKey::Pointer(eff_init_ty.core));
+    let ptr_ty = TypeRef::new(ptr_core, eff_init_ty.env);
+    let tmp_local_e = elab.body.emit_local(tmp_loc, eff_init_ty, range);
+    let tmp_ref_e = elab.body.emit_address_of(tmp_local_e, ptr_ty, range);
+    let (coll_e, coll_ty) = finish_decl_call_full(
+        exec,
+        elab,
+        file,
+        coll_m,
+        vec![(tmp_ref_e, ptr_ty), (packed_e, packed_ty)],
+        &coll_clauses,
+        &[],
+        &[],
+        &[],
+        &[],
+        None,
+        None,
+        span,
+    )?;
+    let blk = elab.body.emit_block(&[let_tmp], coll_e, coll_ty, range);
+    Ok(Some((blk, coll_ty)))
+}
+
+/// Resolve and evaluate `builtin.protocols.implicit_passing.ImplicitPassing<.<param_name>>`
+/// for an omitted `implicit` parameter, splicing the returned `< |- ArgType >` CMTT fragment
+/// hygienically into `elab.body`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_and_eval_implicit_passing(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    callee_decl: DeclId,
+    param_name: &str,
+    expected_ty: Option<TypeRef>,
+    span: SourceSpan,
+    range: SourceRange,
+) -> ElabResult<Option<(ExprId, TypeRef)>> {
+    let Some(imp_trait) = elab.pt.fcu.protocols.implicit_passing_trait else {
+        return Ok(None);
+    };
+    let target_ty = expected_ty.map(|t| t.core).unwrap_or(TermId::ANY_TYPE);
+    let param_sym = elab.intern_sym(param_name);
+    let param_val_term = elab
+        .pool()
+        .intern_term(elab.tid(), &TermKey::ValSymbol(param_sym));
+    let mut candidates: SmallVec<[DeclId; 8]> = SmallVec::new();
+    if target_ty != TermId::ANY_TYPE {
+        let target_inf = elab.inf.frozen(TypeRef::from_closed(target_ty));
+        let head = fcu_tyres::type_head_key_of_infer(&elab.inf, elab.pool(), target_inf);
+        for c in elab.pt.fcu.impl_index.lookup_bucket(imp_trait, head) {
+            if !candidates.contains(&c) {
+                candidates.push(c);
+            }
+        }
+    }
+    for c in elab.pt.fcu.impl_index.lookup_blankets(imp_trait) {
+        if !candidates.contains(&c) {
+            candidates.push(c);
+        }
+    }
+    let pass_sym = elab.intern_sym("pass");
+    let mut matched_pass: Option<DeclId> = None;
+    for impl_decl in candidates {
+        let Ok(impl_hdr) = elab.pt.ensure_impl_header(impl_decl, exec).copied() else {
+            continue;
+        };
+        if target_ty != TermId::ANY_TYPE && impl_hdr.subject != target_ty {
+            let mut matched_args: SmallVec<[TermId; 8]> = SmallVec::new();
+            if !crate::sigs::match_impl_subject_pattern_sigs(
+                elab.pool(),
+                impl_hdr.subject,
+                target_ty,
+                &mut matched_args,
+            ) {
+                continue;
+            }
+        }
+        let clauses = fcu_tyres::decode_clauses(elab.pool(), impl_hdr.clauses);
+        let trait_arg = clauses.iter().find_map(|c| match *c {
+            fcu_tyres::ClauseItem::TraitArg(a) => Some(a),
+            _ => None,
+        });
+        let name_matches = match trait_arg {
+            Some(a) if a == param_val_term => true,
+            Some(a)
+                if matches!(
+                    elab.pool().view(a),
+                    TermData::Bound { .. } | TermData::Rigid { .. }
+                ) =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if !name_matches {
+            continue;
+        }
+        if let Some(pm) = decode_decl_slice(elab.pool(), impl_hdr.methods)
+            .into_iter()
+            .find(|&m| {
+                elab.pt
+                    .fcu
+                    .decls
+                    .meta(m)
+                    .is_some_and(|meta| meta.name == pass_sym)
+            })
+        {
+            matched_pass = Some(pm);
+            break;
+        }
+    }
+    let Some(pass_decl) = matched_pass else {
+        return Ok(None);
+    };
+
+    let pass_body_handle = elab.pt.ensure_fn_body(pass_decl, exec)?;
+    let Some(pass_body) = elab.pt.fcu.body_store.get(pass_body_handle) else {
+        return Ok(None);
+    };
+
+    let tid = elab.tid();
+    let ctx_ty = elab
+        .pt
+        .fcu
+        .protocols
+        .call_context_type
+        .map(|d| {
+            elab.pool()
+                .intern_term(tid, &TermKey::Nominal { decl: d, args: &[] })
+        })
+        .unwrap_or(TermId::ANY_TYPE);
+    let desc_ty = elab
+        .pt
+        .fcu
+        .protocols
+        .call_description_type
+        .map(|d| {
+            elab.pool()
+                .intern_term(tid, &TermKey::Nominal { decl: d, args: &[] })
+        })
+        .unwrap_or(TermId::ANY_TYPE);
+
+    let build_ctx = |elab: &UnitElab<'_, '_, '_>, target_decl: DeclId| -> TermId {
+        let meta = elab.pt.fcu.decls.meta(target_decl);
+        let pkg_sym = meta
+            .and_then(|m| elab.pt.fcu.packages.package_name(m.pkg))
+            .unwrap_or_else(|| elab.intern_sym(""));
+        let mod_str = meta
+            .map(|m| elab.pt.fcu.modules.module_path(m.module, elab.pool()))
+            .unwrap_or_default();
+        let mod_sym = elab.intern_sym(&mod_str);
+        let name_sym = meta
+            .map(|m| m.name)
+            .unwrap_or_else(|| elab.intern_sym(""));
+        let pkg_val = elab.pool().intern_term(tid, &TermKey::ValString(pkg_sym));
+        let mod_val = elab.pool().intern_term(tid, &TermKey::ValString(mod_sym));
+        let name_val = elab.pool().intern_term(tid, &TermKey::ValString(name_sym));
+        elab.pool().intern_term(
+            tid,
+            &TermKey::ValNominal {
+                ty: ctx_ty,
+                variant: None,
+                fields: &[pkg_val, mod_val, name_val],
+            },
+        )
+    };
+
+    let caller_ctx = build_ctx(elab, elab.owner_decl);
+    let callee_ctx = build_ctx(elab, callee_decl);
+    let calling_desc = elab.pool().intern_term(
+        tid,
+        &TermKey::ValNominal {
+            ty: desc_ty,
+            variant: None,
+            fields: &[],
+        },
+    );
+
+    let (file_str, line_no) = elab
+        .pt
+        .fcu
+        .cold_meta
+        .lookup_file_and_line(span.start)
+        .unwrap_or_else(|| {
+            let p = elab
+                .pt
+                .fcu
+                .hir
+                .file(elab.file)
+                .map(|f| elab.pool().sym_str(f.path).to_string())
+                .unwrap_or_else(|| format!("file#{}", elab.file.0));
+            (p, 1)
+        });
+    let file_name_sym = elab.intern_sym(&file_str);
+    let caller_meta = elab.pt.fcu.decls.meta(elab.owner_decl);
+    let site = comptime_vm::ImplicitCallSite {
+        caller: elab.owner_decl,
+        module: caller_meta.map_or(fcu::ModuleId(0), |m| m.module),
+        package: caller_meta.map_or(fcu::PackageId(0), |m| m.pkg),
+        file: elab.file,
+        file_name: file_name_sym,
+        line: line_no,
+        span: range,
+    };
+
+    let mut vm_diags = Vec::new();
+    let eval_out: Result<
+        Result<body_ir::BodyFragment, TermId>,
+        comptime_vm::VmError,
+    > = {
+        let mut host = FcuComptimeHost::with_services(elab.pt, exec, &exec.comptime_services);
+        let mut vm = ComptimeVm::new(
+            &mut host,
+            elab.unit,
+            VmBudget::default(),
+            &mut elab.staged_synth,
+            &mut vm_diags,
+        )
+        .with_implicit_call_site(site);
+        match vm.eval_body_val(
+            &pass_body,
+            &[
+                VmVal::term(caller_ctx),
+                VmVal::term(callee_ctx),
+                VmVal::term(calling_desc),
+            ],
+        ) {
+            Ok(val) => {
+                if let Some(handle) = val.as_code() {
+                    vm.code_store
+                        .get_expr(handle)
+                        .map(|arc| Ok((**arc).clone()))
+                } else {
+                    vm.freeze_to_term(val, comptime_vm::FreezeMode::MaterializeClosed)
+                        .map(Err)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    };
+
+    match eval_out {
+        Ok(Ok(frag)) => {
+            match comptime_vm::splice_body_fragment(&mut elab.body, &frag, &[], range) {
+                Ok(spliced) => {
+                    while elab.locals.slots.len() < elab.body.local_count() {
+                        elab.locals.push_slot(crate::locals::LocalSlot::new(
+                            TypeRef::from_closed(TermId::ANY_TYPE),
+                            LocalSlotFlags::SYNTHETIC,
+                            crate::locals::NO_HIR_LOCAL,
+                            OptSymId::NONE,
+                        ));
+                    }
+                    let res_ty = if frag.result_ty.core != TermId::ANY_TYPE {
+                        frag.result_ty
+                    } else {
+                        expected_ty.unwrap_or(frag.result_ty)
+                    };
+                    Ok(Some((spliced, res_ty)))
+                }
+                Err(vm_err) => {
+                    if !elab.undo.in_speculative_probe() {
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2402),
+                            format!("failed to splice `ImplicitPassing<.{param_name}>` fragment: {vm_err}"),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                    Err(ElabError::TransitiveFail)
+                }
+            }
+        }
+        Ok(Err(term)) => {
+            let ty = expected_ty.unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
+            let e = elab.body.emit_lit_term(term, ty, range);
+            Ok(Some((e, ty)))
+        }
+        Err(vm_err) => {
+            if !elab.undo.in_speculative_probe() {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2505),
+                    format!("`ImplicitPassing<.{param_name}>.pass` evaluation failed: {vm_err}"),
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            Err(ElabError::TransitiveFail)
+        }
+    }
 }
 
 #[inline(never)]

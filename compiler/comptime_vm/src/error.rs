@@ -44,6 +44,7 @@ pub struct ImplicitCallSite {
     pub module: ModuleId,
     pub package: PackageId,
     pub file: FileId,
+    pub file_name: SymId,
     pub line: u32,
     pub span: SourceRange,
 }

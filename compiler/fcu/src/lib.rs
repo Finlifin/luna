@@ -69,7 +69,7 @@ pub use tables::{
     ExpansionRecord, FileHir, FileHirBacking, FileHirItem, FrozenImplIndex, FrozenInherentIndex,
     FrozenSwissTable, GeneratedHirChunk, GlobalRuntimeOrigin, GlobalRuntimeOrigins, HirStore,
     ImplBucketKey, InherentBucketKey, ModuleEntry, ModuleTree, OpenInstanceTable, PackageEntry,
-    PackageFlags, PackageTable, Protocols, RefinementPool,
+    PackageFlags, PackageTable, Protocols, RefinementPool, SourceFileLineIndex,
 };
 pub use unit::{AnalUnit, AnalUnitKind, ElabError, ElabResult, VerifyKey};
 pub use wait_graph::{WaitDecision, WaitEdge, WaitGraph, rotate_cycle_to_min};

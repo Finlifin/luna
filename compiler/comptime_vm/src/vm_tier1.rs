@@ -2202,6 +2202,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 regs[dst] = ComptimeVal::UNIT;
             }
             bc_op::QUOTE_CODE => {
+                self.sync_bc_slots_to_frame(bc, local_slots);
                 let d = bc.desc_index(word);
                 let expr = ExprId(bc.wide_descs[d + 1]);
                 regs[dst] = match self.eval_tier0_spec_cmtt(body, expr)? {

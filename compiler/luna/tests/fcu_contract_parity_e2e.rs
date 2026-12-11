@@ -3969,6 +3969,215 @@ pub fn main() -> i32 {
     build_and_run_ok("issue_0010_option_case_niche_pos", positive_source);
 }
 
+#[test]
+fn issue_0010_implicit_passing_and_try_variadic_e2e() {
+    let positive_source = r#"
+use std.prelude.*;
+
+-- 1. Built-in `ImplicitPassing` call-site metadata (`__caller__`, `__module__`, `__package__`, `__file__`, `__line__`)
+fn capture_caller(implicit __caller__: str) -> str {
+    __caller__
+}
+
+fn capture_meta(
+    implicit __caller__: str,
+    implicit __module__: str,
+    implicit __package__: str,
+    implicit __file__: str,
+    implicit __line__: u32,
+) -> Tuple<str, str, str, str, u32> {
+    (__caller__, __module__, __package__, __file__, __line__)
+}
+
+fn helper_caller() -> str {
+    capture_caller()
+}
+
+-- 2. Custom user `impl ImplicitPassing<.magic_code> for MagicCode`
+struct MagicCode {
+    val: u32,
+}
+
+impl ImplicitPassing<.magic_code> for MagicCode {
+    assoc ArgType: Type = MagicCode;
+
+    pure comptime fn pass(
+        caller: Context,
+        callee: Context,
+        calling: CallDescription,
+    ) -> < |- MagicCode > {
+        let v = MagicCode { val: 1337u32 };
+        '( v )
+    }
+}
+
+fn read_magic(base: u32, implicit magic_code: MagicCode) -> u32 {
+    base + magic_code.val
+}
+
+-- 3. `std.collections.Vec` `TryVariadicCollector`
+fn sum_vec(...xs: Vec<i32>) -> i32 {
+    var acc: i32 = 0i32;
+    var i: usize = 0usize;
+    while i < xs.len() {
+        acc = acc + xs.get(i).unwrap_or(0i32);
+        i = i + 1usize;
+    }
+    acc
+}
+
+-- 4. Custom fallible `TryVariadicCollector` that fails when > 3 args are passed
+enum BagErr {
+    TooMany,
+}
+
+struct BoundedBag {
+    sum: i32,
+    count: i32,
+}
+
+impl TryVariadicCollector for BoundedBag {
+    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { void };
+    assoc Err: Type = BagErr;
+
+    fn try_variadic_init() -> Tmp<S> where S {
+        ()
+    }
+
+    fn try_variadic_collect(_tmp: *Tmp<S>, args: S) -> !BagErr Self where S {
+        inline if Type.predicates.is_tuple(S) {
+            var acc: i32 = 0i32;
+            var n: i32 = 0i32;
+            inline for (_idx, elem) in args'tuple_indexed {
+                inline if elem'type == i32 {
+                    acc = acc + elem;
+                    n = n + 1i32;
+                } else {
+                    assumes false;
+                }
+            }
+            if n > 3i32 {
+                return error BagErr.TooMany;
+            }
+            BoundedBag { sum: acc, count: n }
+        } else {
+            BoundedBag { sum: 0i32, count: 0i32 }
+        }
+    }
+}
+
+fn consume_bag(hits: *i32, ...bag: BoundedBag) -> i32 {
+    hits.* = hits.* + 1i32;
+    bag.sum * 10i32 + bag.count
+}
+
+-- 5. Custom runtime infallible `VariadicCollector`
+struct SumPack {
+    total: i32,
+}
+
+impl VariadicCollector for SumPack {
+    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { i32 };
+
+    fn variadic_init() -> Tmp<S> where S {
+        5i32
+    }
+
+    fn variadic_collect(tmp: *Tmp<S>, args: S) -> Self where S {
+        var acc: i32 = tmp.*;
+        inline if Type.predicates.is_tuple(S) {
+            inline for (_idx, elem) in args'tuple_indexed {
+                inline if elem'type == i32 {
+                    acc = acc + elem;
+                } else {
+                    assumes false;
+                }
+            }
+        }
+        SumPack { total: acc }
+    }
+}
+
+fn add_pack(...p: SumPack) -> i32 {
+    p.total
+}
+
+pub fn main() -> i32 {
+    -- Built-in `ImplicitPassing` checks
+    if capture_caller() != "main" { return 1i32; }
+    if helper_caller() != "helper_caller" { return 2i32; }
+    if capture_caller(.__caller__ = "explicit_override") != "explicit_override" { return 3i32; }
+
+    let (c1, m1, p1, f1, l1) = capture_meta();
+    let (c2, _m2, _p2, f2, l2) = capture_meta();
+    if c1 != "main" or c2 != "main" { return 4i32; }
+    if m1.len() == 0usize { return 5i32; }
+    if p1.len() == 0usize { return 6i32; }
+    if f1.len() == 0usize or f1 != f2 { return 7i32; }
+    if l1 == 0u32 or l2 != l1 + 1u32 { return 8i32; }
+
+    -- Custom user `ImplicitPassing<.magic_code>`
+    if read_magic(10u32) != 1347u32 { return 9i32; }
+    if read_magic(10u32, .magic_code = MagicCode { val: 5u32 }) != 15u32 { return 10i32; }
+
+    -- `std.collections.Vec` `TryVariadicCollector`
+    let s1 = sum_vec(10i32, 20i32, 30i32) match {
+        v! => v,
+        error _ => return 11i32,
+    };
+    if s1 != 60i32 { return 12i32; }
+
+    let s0 = sum_vec() match {
+        v! => v,
+        error _ => return 13i32,
+    };
+    if s0 != 0i32 { return 14i32; }
+
+    -- Custom fallible `TryVariadicCollector` (success + error short-circuit without callee execution)
+    var hits: i32 = 0i32;
+    let b_ok = consume_bag(hits.ref, 2i32, 3i32, 4i32) match {
+        v! => v,
+        error _ => return 15i32,
+    };
+    if b_ok != 93i32 or hits != 1i32 { return 16i32; }
+
+    let b_err = consume_bag(hits.ref, 1i32, 2i32, 3i32, 4i32) match {
+        _! => return 17i32,
+        error BagErr.TooMany => 1i32,
+    };
+    if b_err != 1i32 or hits != 1i32 { return 18i32; }
+
+    -- Custom runtime `VariadicCollector` with non-void `Tmp` (`i32` initialized to 5)
+    if add_pack(10i32, 20i32) != 35i32 { return 19i32; }
+    if add_pack() != 5i32 { return 20i32; }
+
+    0i32
+}
+"#;
+    build_and_run_ok("issue_0010_implicit_and_try_variadic_pos", positive_source);
+
+    let missing_implicit_source = r#"
+fn needs_custom(implicit missing_tag: i32) -> i32 {
+    missing_tag
+}
+
+pub fn main() -> i32 {
+    needs_custom()
+}
+"#;
+    let neg_case = TempCase::new("issue_0010_missing_implicit_passing_neg");
+    let neg_entry = neg_case.write("main.fl", missing_implicit_source);
+    let err_msg = collect_check_err(
+        "issue_0010_missing_implicit_passing_neg",
+        &neg_entry,
+        missing_implicit_source,
+    );
+    assert!(
+        err_msg.contains("ImplicitPassing"),
+        "expected ImplicitPassing diagnostic, got:\n{err_msg}"
+    );
+}
+
 #[allow(dead_code)]
 fn _keep_assert_check_ok_used() {
     let _ = assert_check_ok as fn(&str, &str);

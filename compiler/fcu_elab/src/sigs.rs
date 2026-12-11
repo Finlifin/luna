@@ -1977,7 +1977,7 @@ pub fn eval_type_expr(
                     decl,
                     &pos_args,
                     &named_args,
-                    None,
+                    scope.self_ty,
                 );
             }
             let head_term = eval_type_expr(exec, pt, file, effective_head, scope)?;
@@ -2393,6 +2393,103 @@ pub(crate) fn validate_term_matches_domain(
 /// - `Struct`/`Enum`/`Newtype` -> `TermKey::Nominal { decl, args }`.
 /// - `Const` -> ensures `ConstVal` and returns its frozen `TermId`!
 /// - `Function` (comptime type-returning fn) -> evaluates directly via `comptime_vm::ComptimeVm`!
+/// Beta-reduce a higher-order associated type closure application such as
+/// `assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { i32 };` applied to `Tmp<Arg>`.
+pub(crate) fn eval_assoc_type_closure_app(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    assoc_decl: DeclId,
+    args: &[TermId],
+    self_ty: Option<TermId>,
+) -> ElabResult<Option<TermId>> {
+    let Some((file, item)) = exec.load_decl_hir(pt.fcu, assoc_decl) else {
+        return Ok(None);
+    };
+    let Some(parent_decl) = item.parent_decl else {
+        return Ok(None);
+    };
+    if !pt
+        .fcu
+        .decls
+        .meta(parent_decl)
+        .is_some_and(|m| m.kind == DeclKind::Impl)
+    {
+        return Ok(None);
+    }
+    let OwnedItemKind::Associated(a) = &item.kind else {
+        return Ok(None);
+    };
+    let Some(def_e) = a.default else {
+        return Ok(None);
+    };
+    let OwnedExprKind::Closure { params, body, .. } = &file.expr(def_e).kind else {
+        return Ok(None);
+    };
+    let mut scope = TypeEvalScope::new();
+    scope.self_ty = self_ty;
+    if let Ok(imp) = pt.ensure_impl_header(parent_decl, exec) {
+            if scope.self_ty.is_none() {
+                scope.self_ty = Some(imp.subject);
+            }
+            let subj_args = self_ty
+                .map(|s| extract_subject_clause_args(&pt.fcu.pool, s))
+                .unwrap_or_default();
+            let tparams = fcu_tyres::decode_param_decls(&pt.fcu.pool, imp.type_params);
+            if let Some((_, pitem)) = exec.load_decl_hir(pt.fcu, parent_decl) {
+                if let OwnedItemKind::Impl(imp_def) = &pitem.kind {
+                    for (idx, cp) in imp_def.clause_params.iter().enumerate() {
+                        let pd = tparams.get(idx).copied().unwrap_or(ParamDecl::ty());
+                        let val = subj_args.get(idx).copied().unwrap_or_else(|| {
+                            pt.fcu.pool.intern_term(
+                                pt.tid,
+                                &TermKey::Bound {
+                                    depth: 0,
+                                    index: idx as u32,
+                                    sort: pd.sort,
+                                },
+                            )
+                        });
+                        scope
+                            .params
+                            .push((cp.name.clone(), cp.def_id, val, pd.domain, pd.sort));
+                    }
+                }
+            }
+        }
+    for (idx, cp) in params.iter().enumerate() {
+        let Some(&arg_term) = args.get(idx) else {
+            continue;
+        };
+        let p_name = match &file.pat(cp.pat).kind {
+            crate::hir_repr::OwnedPatternKind::Binding { name, .. } => name.clone(),
+            _ => String::new(),
+        };
+        let sort = pt.fcu.pool.sort(arg_term);
+        let domain = if sort == Sort::Type {
+            TermId::TYPE
+        } else {
+            TermId::ANY_TYPE
+        };
+        scope
+            .params
+            .push((p_name, None, arg_term, domain, sort));
+    }
+    let raw_body_expr = file.body(*body).value;
+    let body_expr = match &file.expr(raw_body_expr).kind {
+        OwnedExprKind::Block(blk) if blk.stmts.is_empty() => match blk.expr {
+            Some(tail) => tail,
+            None => return Ok(Some(TermId::VOID)),
+        },
+        _ => raw_body_expr,
+    };
+    let res = eval_type_expr(exec, pt, &file, body_expr, &scope)?;
+    if res != TermId::ANY_TYPE && !term_contains_symbolic(&pt.fcu.pool, res, 0) {
+        Ok(Some(res))
+    } else {
+        Ok(None)
+    }
+}
+
 pub fn resolve_decl_as_type(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -2432,6 +2529,14 @@ pub fn resolve_decl_as_type_with_named_in_scope(
     };
 
     if meta.kind == DeclKind::AssocType {
+        if !args.is_empty() {
+            if let Some(reduced) =
+                eval_assoc_type_closure_app(exec, pt, decl, args, self_ty)?
+            {
+                return Ok(reduced);
+            }
+            return Ok(pool.intern_term(tid, &TermKey::Nominal { decl, args }));
+        }
         if let Some(subj) = self_ty {
             if let Some(parent_trait) = meta.parent.get() {
                 if let Ok(th) = pt.ensure_trait_header(parent_trait, exec) {

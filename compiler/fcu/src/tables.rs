@@ -278,6 +278,13 @@ impl PackageTable {
             .find(|p| p.name == name)
             .map(|p| (p.id, p.root_module))
     }
+
+    pub fn package_name(&self, pkg: PackageId) -> Option<SymId> {
+        self.entries
+            .read()
+            .get(pkg.0 as usize)
+            .map(|p| p.name)
+    }
 }
 
 impl Default for PackageTable {
@@ -382,6 +389,29 @@ impl ModuleTree {
             .iter()
             .find(|m| m.parent == Some(parent) && m.name == name)
             .map(|m| m.id)
+    }
+
+    pub fn module_path(&self, module: ModuleId, pool: &SemanticPool) -> String {
+        let mods = self.modules.read();
+        let mut segments: Vec<String> = Vec::new();
+        let mut cur = Some(module);
+        let mut guard = 0usize;
+        while let Some(mid) = cur {
+            if guard > 64 {
+                break;
+            }
+            guard += 1;
+            let Some(entry) = mods.get(mid.0 as usize) else {
+                break;
+            };
+            let seg = pool.sym_str(entry.name);
+            if !seg.is_empty() {
+                segments.push(seg.to_string());
+            }
+            cur = entry.parent;
+        }
+        segments.reverse();
+        segments.join(".")
     }
 }
 
@@ -1258,10 +1288,19 @@ pub struct ExpansionRecord {
     pub macro_decl: DeclId,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceFileLineIndex {
+    pub file_path: String,
+    pub start_pos: u32,
+    pub end_pos: u32,
+    pub line_starts: Vec<u32>,
+}
+
 pub struct ColdMetaStore {
     decl_paths: RwLock<FxHashMap<DeclId, String>>,
     reflection_spans: RwLock<FxHashMap<DeclId, (FileId, SourceSpan)>>,
     expansions: RwLock<Vec<ExpansionRecord>>,
+    source_line_indices: RwLock<Vec<SourceFileLineIndex>>,
 }
 
 impl ColdMetaStore {
@@ -1270,6 +1309,7 @@ impl ColdMetaStore {
             decl_paths: RwLock::new(FxHashMap::default()),
             reflection_spans: RwLock::new(FxHashMap::default()),
             expansions: RwLock::new(Vec::new()),
+            source_line_indices: RwLock::new(Vec::new()),
         }
     }
 
@@ -1298,6 +1338,24 @@ impl ColdMetaStore {
 
     pub fn expansion(&self, idx: u32) -> Option<ExpansionRecord> {
         self.expansions.read().get(idx as usize).cloned()
+    }
+
+    pub fn register_source_file_lines(&self, idx: SourceFileLineIndex) {
+        self.source_line_indices.write().push(idx);
+    }
+
+    pub fn lookup_file_and_line(&self, byte_pos: u32) -> Option<(String, u32)> {
+        let indices = self.source_line_indices.read();
+        for idx in indices.iter() {
+            if byte_pos >= idx.start_pos && byte_pos <= idx.end_pos {
+                let line = match idx.line_starts.binary_search(&byte_pos) {
+                    Ok(i) => (i + 1) as u32,
+                    Err(i) => i.max(1) as u32,
+                };
+                return Some((idx.file_path.clone(), line));
+            }
+        }
+        None
     }
 }
 

@@ -1188,6 +1188,35 @@ fn prepare_fcu_session_once(
             pkg_idx_to_fcu_id[pkg_idx] = Some(ingest_report.packages[before_pkg_len + offset]);
         }
     }
+    // Register per-file byte-offset -> (file_path, 1-based line) tables in `fcu.cold_meta`
+    // for `ImplicitPassing` (`__file__` / `__line__`) and call-site diagnostics.
+    for sf in source_map.files().iter() {
+        let Some(src) = sf.src.as_ref() else {
+            continue;
+        };
+        let file_path = match &sf.name {
+            rustc_span::FileName::Real(rustc_span::RealFileName::LocalPath(p)) => {
+                p.to_string_lossy().replace('\\', "/")
+            }
+            rustc_span::FileName::Custom(s) if s == "dummy" => continue,
+            other => format!("{other:?}"),
+        };
+        let start = sf.start_pos.0;
+        let end = start.saturating_add(src.len() as u32);
+        let mut line_starts = vec![start];
+        for (i, &b) in src.as_bytes().iter().enumerate() {
+            if b == b'\n' {
+                line_starts.push(start.saturating_add((i + 1) as u32));
+            }
+        }
+        fcu.cold_meta
+            .register_source_file_lines(fcu::SourceFileLineIndex {
+                file_path,
+                start_pos: start,
+                end_pos: end,
+                line_starts,
+            });
+    }
     // Drop per-file `hir::Package` arenas immediately — `Fcu::hir` now holds compact `OwnedFileHir`!
     drop(lowered_packages);
     let ingest_and_mount_ms = elapsed_ms(t_ingest);

@@ -3187,13 +3187,14 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             | ExprView::MemEffectJoin(..)
             | ExprView::MemSeparated(..) => Ok(EvalFlow::Value(VmVal::UNIT)),
             ExprView::QuoteExpr { fragment, .. } => {
-                let frag = body
+                let mut frag = body
                     .quote_fragments
                     .get(fragment.index())
                     .cloned()
                     .ok_or_else(|| {
                         VmError::CmttError(format!("invalid quote fragment index {}", fragment.0))
                     })?;
+                self.materialize_captured_comptime_locals(&mut frag)?;
                 validate_runtime_interface(self.host, self.staged_synth, &frag)?;
                 let handle = self.code_store.insert_expr(Arc::new(frag));
                 Ok(EvalFlow::Value(VmVal::code(handle)))
@@ -3212,6 +3213,150 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             _ => Err(VmError::UnsupportedOp(body.op(expr))),
         }
+    }
+
+    /// Bake live captured comptime locals from the active VM frame into a quoted `BodyFragment`
+    /// so cross-stage `Splice` values (`let name = implicit_caller(caller); '( name )`,
+    /// `'( computed_struct )`, etc.) remain closed and self-contained when spliced at the call site.
+    fn materialize_captured_comptime_locals(
+        &mut self,
+        frag: &mut body_ir::BodyFragment,
+    ) -> VmResult<()> {
+        let Some(frame) = self.frames.last() else {
+            return Ok(());
+        };
+        let frame_locals = frame.locals.clone();
+        let mut defined: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
+        for p in frag.ports.iter() {
+            defined.insert(p.fragment_local.0);
+        }
+        for c in frag.context.iter() {
+            defined.insert(c.local.0);
+        }
+        for raw_pat in 0..frag.ir.patterns.len() {
+            let pid = body_ir::PatId(raw_pat as u32);
+            match frag.ir.pat_view(pid) {
+                body_ir::PatView::Binding { local, .. }
+                | body_ir::PatView::Observe { local, .. } => {
+                    defined.insert(local.0);
+                }
+                _ => {}
+            }
+        }
+        let mut used: SmallVec<[LocalIdx; 8]> = SmallVec::new();
+        for raw in 0..frag.ir.ops.len() {
+            let eid = ExprId(raw as u32);
+            match frag.ir.expr_view(eid) {
+                ExprView::Let { binding, .. } => {
+                    defined.insert(binding.0);
+                }
+                ExprView::Closure { parameters, .. } => {
+                    for p in parameters.iter() {
+                        defined.insert(p.0);
+                    }
+                }
+                ExprView::Local(loc) => {
+                    if !used.contains(&loc) {
+                        used.push(loc);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut captured: SmallVec<[(LocalIdx, TermId, TypeRef); 8]> = SmallVec::new();
+        for loc in used {
+            if defined.contains(&loc.0) {
+                continue;
+            }
+            let Some(&binding) = frame_locals.get(loc.index()) else {
+                continue;
+            };
+            let raw_val = match binding {
+                LocalBinding::Val(v) => v,
+                LocalBinding::Cell(c) => self.slots.read_cell_val(c, loc)?,
+            };
+            if raw_val.is_uninit() {
+                continue;
+            }
+            let val = self.materialize_val(raw_val)?;
+            if val.is_uninit() || val.as_code().is_some() {
+                continue;
+            }
+            let Ok(term) = self.freeze_to_term(val, FreezeMode::MaterializeClosed) else {
+                continue;
+            };
+            let cap_ty = frag
+                .ir
+                .locals
+                .get(loc.index())
+                .map(|m| m.ty)
+                .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
+            captured.push((loc, term, cap_ty));
+        }
+        if captured.is_empty() {
+            return Ok(());
+        }
+        let span = frag.ir.header.body_span;
+        let mut builder = body_ir::BodyIrBuilder::new(
+            frag.ir.header.owner,
+            frag.ir.header.decl,
+            FunctionPhase::Runtime,
+            frag.ir
+                .header
+                .safety()
+                .unwrap_or(body_ir::SafetyLevel::Safe),
+            frag.ir
+                .header
+                .boundary()
+                .unwrap_or(body_ir::ContractBoundary::Private),
+            span,
+        );
+        let tid = self.host.tid();
+        if let ExprView::Local(root_loc) = frag.ir.expr_view(frag.ir.root)
+            && let Some(&(_, term, _)) = captured.iter().find(|&&(l, _, _)| l == root_loc)
+        {
+            let e = emit_term_into_builder(&mut builder, self.pool(), term, frag.result_ty, span);
+            frag.ir = builder.finish(e);
+            return Ok(());
+        }
+        let mut preamble: SmallVec<[ExprId; 8]> = SmallVec::new();
+        let mut extra_ports: Vec<body_ir::FragmentPortEntry> = frag.ports.to_vec();
+        let mut port_args: SmallVec<[(SymId, LocalIdx); 8]> = SmallVec::new();
+        for (i, &(cap_loc, term, cap_ty)) in captured.iter().enumerate() {
+            let sym = self
+                .pool()
+                .intern_sym(tid, &format!("__cmtt_cap_{}_{}", cap_loc.0, i));
+            let fresh_loc = builder.push_local(body_ir::LocalMeta::new(
+                cap_ty,
+                fcu::OptSymId::some(sym),
+                body_ir::LocalFlags::empty(),
+                0,
+            ));
+            let val_e = emit_term_into_builder(&mut builder, self.pool(), term, cap_ty, span);
+            let let_e = builder.emit_let(
+                fresh_loc,
+                val_e,
+                TypeRef::from_closed(TermId::VOID),
+                span,
+            );
+            preamble.push(let_e);
+            extra_ports.push(body_ir::FragmentPortEntry {
+                name: sym,
+                fragment_local: cap_loc,
+                default_caller_local: LocalIdx::NONE,
+            });
+            port_args.push((sym, fresh_loc));
+        }
+        let tmp_frag = body_ir::BodyFragment {
+            result_ty: frag.result_ty,
+            context: frag.context.clone(),
+            ports: extra_ports.into_boxed_slice(),
+            ir: frag.ir.clone(),
+        };
+        let spliced_root = builder.splice_fragment(&tmp_frag, &port_args, span);
+        let final_root = builder.emit_block(&preamble, spliced_root, frag.result_ty, span);
+        frag.ir = builder.finish(final_root);
+        Ok(())
     }
 
     // ========================================================================
@@ -5038,6 +5183,33 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         value: None,
                     },
                 ))
+            }
+            "implicit_caller" | "implicit_module" | "implicit_package" => {
+                let field_idx = match bname {
+                    "implicit_package" => 0usize,
+                    "implicit_module" => 1usize,
+                    _ => 2usize,
+                };
+                if let Some(&ctx_term) = args.first() {
+                    if let TermData::ValNominal { fields, .. } = self.pool().view(ctx_term) {
+                        if let Some(val) = fields.into_iter().nth(field_idx) {
+                            return Ok(val);
+                        }
+                    }
+                }
+                let fallback = self.pool().intern_sym(tid, "");
+                Ok(self.pool().intern_term(tid, &TermKey::ValString(fallback)))
+            }
+            "implicit_file" => {
+                let sym = self
+                    .implicit_call_site
+                    .map(|s| s.file_name)
+                    .unwrap_or_else(|| self.pool().intern_sym(tid, ""));
+                Ok(self.pool().intern_term(tid, &TermKey::ValString(sym)))
+            }
+            "implicit_line" => {
+                let line = self.implicit_call_site.map(|s| s.line as u64).unwrap_or(0);
+                Ok(crate::ops_kernel::intern_u64_term(self.pool(), tid, line))
             }
             "str_from_char" => {
                 if let Some(&ch_term) = args.first() {
@@ -7460,6 +7632,124 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let hdr = self.host.ensure_nominal_header(decl).ok()?;
         let variants = crate::synth::decode_nominal_variants(self.host.pool(), hdr.variants);
         variants.get(index as usize).map(|v| v.name)
+    }
+}
+
+/// Emit a frozen closed comptime [`TermId`] as a runtime [`BodyIr`] expression inside `builder`.
+fn emit_term_into_builder(
+    builder: &mut body_ir::BodyIrBuilder,
+    pool: &SemanticPool,
+    term: TermId,
+    ty: TypeRef,
+    span: body_ir::SourceRange,
+) -> ExprId {
+    match pool.view(term) {
+        TermData::ValUnit => builder.emit_unit(ty, span),
+        TermData::ValBool(b) => builder.emit_lit_bool(b, ty, span),
+        TermData::ValChar(c) => builder.emit_lit_char(c, ty, span),
+        TermData::ValString(s) => builder.emit_lit_str(s, ty, span),
+        TermData::ValSymbol(s) => builder.emit_lit_sym(s, ty, span),
+        TermData::ValFloat32(bits) => builder.emit_lit_f32(bits, ty, span),
+        TermData::ValFloat64(bits) => match pool.view(ty.core) {
+            TermData::Primitive(Primitive::F32) => {
+                builder.emit_lit_f32((f64::from_bits(bits) as f32).to_bits(), ty, span)
+            }
+            _ => builder.emit_lit_f64(bits, ty, span),
+        },
+        TermData::ValInt(bi) => {
+            let l0 = bi.limbs.first().copied().unwrap_or(0) as u64;
+            let l1 = bi.limbs.get(1).copied().unwrap_or(0) as u64;
+            let mag = l0 | (l1 << 32);
+            if bi.negative {
+                builder.emit_lit_i64(mag.wrapping_neg() as i64, ty, span)
+            } else {
+                let is_signed = matches!(
+                    pool.view(ty.core),
+                    TermData::Primitive(
+                        Primitive::I8
+                            | Primitive::I16
+                            | Primitive::I32
+                            | Primitive::I64
+                            | Primitive::I128
+                            | Primitive::Isize
+                    )
+                );
+                if is_signed {
+                    builder.emit_lit_i64(mag as i64, ty, span)
+                } else {
+                    builder.emit_lit_u64(mag, ty, span)
+                }
+            }
+        }
+        TermData::ValOptional { ty: opt_ty, value } => {
+            let eff_ty = if ty.core != TermId::ANY_TYPE {
+                ty
+            } else {
+                TypeRef::from_closed(opt_ty)
+            };
+            let inner_ty = match pool.view(eff_ty.core) {
+                TermData::Optional(inner) => TypeRef::new(inner, eff_ty.env),
+                _ => TypeRef::from_closed(TermId::ANY_TYPE),
+            };
+            match value {
+                Some(inner) => {
+                    let inner_e = emit_term_into_builder(builder, pool, inner, inner_ty, span);
+                    builder.emit_optional_present(inner_e, eff_ty, span)
+                }
+                None => builder.emit_optional_absent(eff_ty, span),
+            }
+        }
+        TermData::ValTuple(items) => {
+            let elem_tys: SmallVec<[TermId; 8]> = match pool.view(ty.core) {
+                TermData::Tuple(ts) => ts.into_iter().collect(),
+                _ => SmallVec::new(),
+            };
+            let exprs: SmallVec<[ExprId; 8]> = items
+                .into_iter()
+                .enumerate()
+                .map(|(i, it)| {
+                    let et = elem_tys
+                        .get(i)
+                        .copied()
+                        .map(|c| TypeRef::new(c, ty.env))
+                        .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
+                    emit_term_into_builder(builder, pool, it, et, span)
+                })
+                .collect();
+            builder.emit_tuple(&exprs, ty, span)
+        }
+        TermData::ValNominal {
+            ty: nty,
+            variant,
+            fields,
+        } => {
+            let eff_ty = if ty.core != TermId::ANY_TYPE {
+                ty
+            } else {
+                TypeRef::from_closed(nty)
+            };
+            if let TermData::Nominal { decl, .. } = pool.view(eff_ty.core) {
+                let exprs: SmallVec<[ExprId; 8]> = fields
+                    .into_iter()
+                    .map(|ft| {
+                        emit_term_into_builder(
+                            builder,
+                            pool,
+                            ft,
+                            TypeRef::from_closed(TermId::ANY_TYPE),
+                            span,
+                        )
+                    })
+                    .collect();
+                match variant {
+                    Some(v) => builder.emit_variant(decl, v, &exprs, eff_ty, span),
+                    None => builder.emit_record(decl, &exprs, eff_ty, span),
+                }
+            } else {
+                builder.emit_lit_term(term, eff_ty, span)
+            }
+        }
+        _ => builder.emit_lit_term(term, ty, span),
     }
 }
 
