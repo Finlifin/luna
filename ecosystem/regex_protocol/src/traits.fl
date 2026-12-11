@@ -46,7 +46,7 @@ pub trait RegexReplace :- RegexMatchOps {
         input: str,
         replacement: str,
         out: *W,
-    ) -> ![RegexErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
+    ) -> ![RegexErr, W.Err] void where W :- ByteWriter;
 
     fn replace_all(
         *self,

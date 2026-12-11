@@ -48,7 +48,7 @@ impl Eq for ThreadId {
 }
 
 impl Debug for ThreadId {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("ThreadId(")!;
         let raw = self.*.as(u64);
         raw.ref.as(Debug).write_debug(output)!;
@@ -525,7 +525,7 @@ impl CallerLocation {
 derive Clone, Copy, Eq for CallerLocation;
 
 impl Debug for CallerLocation {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str(self.raw_file.*)!;
         output.write_byte(58)!;
         self.raw_line.as(Display).fmt(output)!;
@@ -574,7 +574,7 @@ impl PanicInfo {
 derive Clone, Copy for PanicInfo;
 
 impl Debug for PanicInfo {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("PanicInfo { message: ")!;
         self.raw_message.as(Debug).write_debug(output)!;
         output.write_str(", location: ")!;

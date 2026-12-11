@@ -40,7 +40,7 @@ impl Eq for EncodeUtf8Err {
 }
 
 impl Debug for EncodeUtf8Err {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("EncodeUtf8Err.BufferTooSmall")
     }
 }
@@ -66,7 +66,7 @@ impl Eq for EncodeUtf16Err {
 }
 
 impl Debug for EncodeUtf16Err {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("EncodeUtf16Err.BufferTooSmall")
     }
 }

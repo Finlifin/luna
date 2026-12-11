@@ -257,7 +257,7 @@ impl Splice for Duration {
 derive Clone, Copy, Eq, Ord, Hash for Duration;
 
 impl Debug for Duration {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("Duration { secs: ")!;
         self.raw_secs.as(Display).fmt(output)!;
         output.write_str(", nanos: ")!;

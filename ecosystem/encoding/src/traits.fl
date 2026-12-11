@@ -20,13 +20,13 @@ pub trait TextCodec where charset: Symbol {
         *self,
         input: Slice<u8>,
         out: *W,
-    ) -> ![CodecErr, W.as(ByteWriter).Err] usize where W :- ByteWriter;
+    ) -> ![CodecErr, W.Err] usize where W :- ByteWriter;
 
     fn encode_from_utf8(
         *self,
         input: str,
         out: *W,
-    ) -> ![CodecErr, W.as(ByteWriter).Err] usize where W :- ByteWriter;
+    ) -> ![CodecErr, W.Err] usize where W :- ByteWriter;
 
     fn decoded_len_upper_bound(*self, input_len: usize) -> usize;
 
@@ -85,13 +85,13 @@ pub trait WireEncode where scheme: Symbol {
         *self,
         input: Slice<u8>,
         out: *W,
-    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
+    ) -> ![CodecErr, W.Err] void where W :- ByteWriter;
 
     fn decode_wire(
         *self,
         input: str,
         out: *W,
-    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
+    ) -> ![CodecErr, W.Err] void where W :- ByteWriter;
 
     fn encode_wire_to_string(
         *self,

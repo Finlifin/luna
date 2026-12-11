@@ -312,7 +312,7 @@ where
         }
     }
 
-    pub fn format_tree(*self, out: *W) -> ![AllocErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    pub fn format_tree(*self, out: *W) -> ![AllocErr, W.Err] void where W :- ByteWriter {
         let cap = self.spans.len().wrapping_mul(80usize).wrapping_add(64usize);
         var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(cap)!;
         self.format_tree_buf(buf.ref)!;

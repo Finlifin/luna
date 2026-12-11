@@ -22,7 +22,7 @@ impl Eq for InfallibleErr {
 }
 
 impl Debug for InfallibleErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.as(ByteWriter).write_str("InfallibleErr")
     }
 }
@@ -54,7 +54,7 @@ impl Eq for ConversionErr {
 }
 
 impl Debug for ConversionErr {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.* match {
             .Overflow => output.as(ByteWriter).write_str("ConversionErr.Overflow"),
             .Underflow => output.as(ByteWriter).write_str("ConversionErr.Underflow"),

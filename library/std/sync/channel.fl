@@ -45,7 +45,7 @@ impl Debug for SendErr<T>
 where
     T: Type,
 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("SendErr(..)")
     }
 }
@@ -77,7 +77,7 @@ impl Debug for TrySendErr<T>
 where
     T: Type,
 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         let _ = self;
         output.write_str("TrySendErr { .. }")
     }

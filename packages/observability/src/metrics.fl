@@ -436,7 +436,7 @@ where
             .wrapping_add(128usize)
     }
 
-    pub fn export_prometheus(*self, out: *W) -> ![AllocErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    pub fn export_prometheus(*self, out: *W) -> ![AllocErr, W.Err] void where W :- ByteWriter {
         var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(self.estimated_prom_bytes())!;
         export_prometheus_buf(self, buf.ref)!;
         flush_vec_to_writer(buf.ref, out)

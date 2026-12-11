@@ -53,7 +53,7 @@ impl Hash for TaskId {
 }
 
 impl Debug for TaskId {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("TaskId(")!;
         let raw = self.*.as(u64);
         raw.ref.fmt(output)!;
@@ -99,7 +99,7 @@ impl Hash for RawIoHandle {
 }
 
 impl Debug for RawIoHandle {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("RawIoHandle(")!;
         let raw = self.*.as(usize);
         raw.ref.fmt(output)!;

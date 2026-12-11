@@ -27,7 +27,7 @@ pub trait ImageEncode where fmt: Symbol {
         desc: ImageDescriptor,
         pixels: Slice<u8>,
         out: *W,
-    ) -> ![MediaErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
+    ) -> ![MediaErr, W.Err] void where W :- ByteWriter;
 }
 
 pub trait ImageDecode where fmt: Symbol {

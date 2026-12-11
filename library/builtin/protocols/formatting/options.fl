@@ -1242,7 +1242,7 @@ pub pure comptime fn parse_debug_options(format: str) -> FormatOptions {
 
 {- ── Runtime UTF-8 and padding helpers ───────────────────────────────────── -}
 
-pub fn write_char_utf8(ch: char, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+pub fn write_char_utf8(ch: char, output: *W) -> !W.Err void where W :- ByteWriter {
     let code = ch'bitvec.as(u32);
     if code <= 127 {
         output.write_byte(code'bitvec[0..8].as(u8))
@@ -1274,7 +1274,7 @@ pub fn write_char_repeat(
     ch: char,
     count: u32,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     var rem = count;
     if ch == ' ' {
         while rem >= 8 {
@@ -1326,7 +1326,7 @@ pub fn write_padded_str(
     opts: FormatOptions,
     is_numeric: bool,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     if not opts.has_len {
         return output.write_str(text);
     }
@@ -1345,7 +1345,7 @@ pub fn write_padded_str_truncated(
     text: str,
     opts: FormatOptions,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     if not opts.has_len and not opts.has_precision {
         return output.write_str(text);
     }

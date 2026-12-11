@@ -1334,7 +1334,7 @@ impl Hash for Simd<T, N> where T :- Hash, N: usize {
 }
 
 impl Debug for Simd<T, N> where T :- Debug, N: usize {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("Simd[")!;
         var i: usize = 0usize;
         while i < N {

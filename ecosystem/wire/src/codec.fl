@@ -22,5 +22,5 @@ pub trait Codec where proto: Symbol {
         *self,
         item: *Item,
         dst: *W,
-    ) -> ![FrameErr, WireErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
+    ) -> ![FrameErr, WireErr, W.Err] void where W :- ByteWriter;
 }

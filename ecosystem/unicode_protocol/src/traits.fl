@@ -39,7 +39,7 @@ pub trait Normalizer where form: Symbol {
         *self,
         input: str,
         out: *W,
-    ) -> ![UnicodeErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
+    ) -> ![UnicodeErr, W.Err] void where W :- ByteWriter;
 
     fn normalize_string(
         *self,
@@ -63,7 +63,7 @@ pub trait Collator where tailoring: Symbol {
         *self,
         input: str,
         out: *W,
-    ) -> ![UnicodeErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
+    ) -> ![UnicodeErr, W.Err] void where W :- ByteWriter;
 
     fn sort_key(
         *self,
@@ -87,7 +87,7 @@ pub trait CaseMapper where locale: Symbol {
         input: str,
         kind: CaseMappingKind,
         out: *W,
-    ) -> ![UnicodeErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
+    ) -> ![UnicodeErr, W.Err] void where W :- ByteWriter;
 
     fn map_case_string(
         *self,

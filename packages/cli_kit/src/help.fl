@@ -14,7 +14,7 @@ use schema.{CommandNode, CommandSpec, OwnedArgSpec};
 
 const SPACES_64: str = "                                                                ";
 
-fn write_spaces(count: usize, out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+fn write_spaces(count: usize, out: *W) -> !W.Err void where W :- ByteWriter {
     let base = str_raw_addr(SPACES_64);
     var rem = count;
     while rem > 0usize {
@@ -49,7 +49,7 @@ where
 fn write_option_signature(
     arg: *OwnedArgSpec<.A = A, .allocator = alloc>,
     out: *W,
-) -> !W.as(ByteWriter).Err void
+) -> !W.Err void
 where
     A: Type,
     requires A :- Allocator,
@@ -425,7 +425,7 @@ pub fn render_help(
     cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
     out: *W,
     .node_idx: usize = 0usize,
-) -> ![AllocErr, W.as(ByteWriter).Err] void
+) -> ![AllocErr, W.Err] void
 where
     A: Type,
     requires A :- Allocator,

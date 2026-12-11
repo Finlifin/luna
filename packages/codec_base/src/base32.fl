@@ -245,7 +245,7 @@ pub fn encode_base32_into(
     input: Slice<u8>,
     out: *W,
     .config: Base32Config = Base32Config.new(),
-) -> ![CodecErr, W.as(ByteWriter).Err] void
+) -> ![CodecErr, W.Err] void
 where
     W :- ByteWriter,
 {
@@ -277,7 +277,7 @@ pub fn decode_base32_into(
     input: str,
     out: *W,
     .config: Base32Config = Base32Config.new(),
-) -> ![CodecErr, W.as(ByteWriter).Err] void
+) -> ![CodecErr, W.Err] void
 where
     W :- ByteWriter,
 {
@@ -486,7 +486,7 @@ impl WireEncode<.base32_std> for Base32StdCodec {
         *self,
         input: Slice<u8>,
         out: *W,
-    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         encode_base32_into(input, out, .config = self.config.*)
     }
 
@@ -494,7 +494,7 @@ impl WireEncode<.base32_std> for Base32StdCodec {
         *self,
         input: str,
         out: *W,
-    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         decode_base32_into(input, out, .config = self.config.*)
     }
 }
@@ -522,7 +522,7 @@ impl WireEncode<.base32_crockford> for Base32CrockfordCodec {
         *self,
         input: Slice<u8>,
         out: *W,
-    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         encode_base32_into(input, out, .config = self.config.*)
     }
 
@@ -530,7 +530,7 @@ impl WireEncode<.base32_crockford> for Base32CrockfordCodec {
         *self,
         input: str,
         out: *W,
-    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         decode_base32_into(input, out, .config = self.config.*)
     }
 }

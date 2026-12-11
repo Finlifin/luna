@@ -79,7 +79,7 @@ where
         f(self.inner)
     }
 
-    pub fn refill(*self) -> !R.as(Reader).Err usize {
+    pub fn refill(*self) -> !R.Err usize {
         let pos = self.pos.*;
         let filled = self.buf.len();
         if pos < filled {
@@ -125,7 +125,7 @@ where
     }
 
     {- Refill if empty and return a zero-copy borrowed slice of available bytes. -}
-    pub fn fill_buf(*self) -> &self.buffer() !R.as(Reader).Err Slice<u8> {
+    pub fn fill_buf(*self) -> &self.buffer() !R.Err Slice<u8> {
         let avail = self.refill()!;
         if avail == 0 {
             return Slice<u8>.empty();
@@ -133,7 +133,7 @@ where
         self.peek_slice()
     }
 
-    pub fn peek_byte(*self) -> !R.as(Reader).Err ?u8 {
+    pub fn peek_byte(*self) -> !R.Err ?u8 {
         let pos = self.pos.*;
         let filled = self.buf.len();
         if pos < filled {
@@ -148,7 +148,7 @@ where
         unsafe { builtin.mem.raw_read(u8, self.buf.as_addr()) }
     }
 
-    pub fn read_byte(*self) -> !R.as(Reader).Err ?u8 {
+    pub fn read_byte(*self) -> !R.Err ?u8 {
         -- Hot path: single comparison + raw byte load (avoids refill call on 99.98% of bytes)
         let pos = self.pos.*;
         let filled = self.buf.len();
@@ -172,7 +172,7 @@ where
         *self,
         delim: u8,
         out: *Vec<u8, .A = B, .allocator = b>,
-    ) -> ![R.as(Reader).Err, AllocErr] usize
+    ) -> ![R.Err, AllocErr] usize
     where
         B: Type,
         requires B :- Allocator,
@@ -224,7 +224,7 @@ where
     pub fn read_line(
         *self,
         out: *String<.A = B, .allocator = b>,
-    ) -> ![R.as(Reader).Err, AllocErr, Utf8Err] usize
+    ) -> ![R.Err, AllocErr, Utf8Err] usize
     where
         B: Type,
         requires B :- Allocator,
@@ -249,9 +249,9 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    assoc Err: Type = R.as(Reader).Err;
+    assoc Err: Type = R.Err;
 
-    unsafe fn read_raw(*self, dst: usize, len: usize) -> !R.as(Reader).Err usize {
+    unsafe fn read_raw(*self, dst: usize, len: usize) -> !R.Err usize {
         if len == 0 {
             return 0;
         }
@@ -302,7 +302,7 @@ where
         to_copy
     }
 
-    fn read_byte(*self) -> !R.as(Reader).Err ?u8 {
+    fn read_byte(*self) -> !R.Err ?u8 {
         let pos = self.pos.*;
         let filled = self.buf.len();
         if pos < filled {
@@ -381,7 +381,7 @@ where
         f(self.inner)
     }
 
-    pub fn flush_buf(*self) -> !W.as(Write).Err void {
+    pub fn flush_buf(*self) -> !W.Err void {
         let len = self.buf.len();
         if len == 0 {
             return;
@@ -393,12 +393,12 @@ where
         self.buf.clear();
     }
 
-    pub fn flush(*self) -> !W.as(Write).Err void {
+    pub fn flush(*self) -> !W.Err void {
         self.flush_buf()!;
         self.inner.as(Write).flush()
     }
 
-    fn buffer_byte(*self, byte: u8) -> !W.as(Write).Err void {
+    fn buffer_byte(*self, byte: u8) -> !W.Err void {
         let cap = self.cap.*;
         if self.buf.len() >= cap {
             self.flush_buf()!;
@@ -418,14 +418,14 @@ where
         }
     }
 
-    pub fn write_byte(*self, byte: u8) -> !W.as(Write).Err void {
+    pub fn write_byte(*self, byte: u8) -> !W.Err void {
         self.buffer_byte(byte)
     }
 
     pub fn write_bytes(
         *self,
         bytes: *Vec<u8, .A = B, .allocator = b>,
-    ) -> !W.as(Write).Err void
+    ) -> !W.Err void
     where
         B: Type,
         requires B :- Allocator,
@@ -440,7 +440,7 @@ where
         }
     }
 
-    pub fn write_slice(*self, data: Slice<u8>) -> !W.as(Write).Err void {
+    pub fn write_slice(*self, data: Slice<u8>) -> !W.Err void {
         let len = data.len();
         if len == 0 {
             return;
@@ -453,7 +453,7 @@ where
     pub fn write_string(
         *self,
         text: *String<.A = B, .allocator = b>,
-    ) -> !W.as(Write).Err void
+    ) -> !W.Err void
     where
         B: Type,
         requires B :- Allocator,
@@ -490,9 +490,9 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    assoc Err: Type = W.as(Write).Err;
+    assoc Err: Type = W.Err;
 
-    unsafe fn write_raw(*self, src: usize, len: usize) -> !W.as(Write).Err usize {
+    unsafe fn write_raw(*self, src: usize, len: usize) -> !W.Err usize {
         if len == 0 {
             return 0;
         }
@@ -521,7 +521,7 @@ where
         len
     }
 
-    unsafe fn write_all_raw(*self, src: usize, len: usize) -> !W.as(Write).Err void {
+    unsafe fn write_all_raw(*self, src: usize, len: usize) -> !W.Err void {
         if len == 0 {
             return;
         }
@@ -549,7 +549,7 @@ where
         self.buf.set_len(new_len);
     }
 
-    fn flush(*self) -> !W.as(Write).Err void {
+    fn flush(*self) -> !W.Err void {
         self.flush_buf()!;
         self.inner.as(Write).flush()
     }
@@ -563,17 +563,17 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    assoc Err: Type = W.as(Write).Err;
+    assoc Err: Type = W.Err;
 
-    fn write_byte(*self, byte: u8) -> !W.as(Write).Err void {
+    fn write_byte(*self, byte: u8) -> !W.Err void {
         self.buffer_byte(byte)
     }
 
-    unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !W.as(Write).Err void {
+    unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !W.Err void {
         self.as(Write).write_all_raw(src, len)
     }
 
-    fn write_str(*self, text: str) -> !W.as(Write).Err void {
+    fn write_str(*self, text: str) -> !W.Err void {
         let len_u64 = builtin.compiler.str_byte_length(text);
         if len_u64 == 0 {
             return;

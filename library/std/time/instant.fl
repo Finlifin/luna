@@ -158,7 +158,7 @@ impl Instant {
 derive Clone, Copy, Eq, Ord, Hash for Instant;
 
 impl Debug for Instant {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("Instant { secs: ")!;
         self.raw_secs.as(Display).fmt(output)!;
         output.write_str(", nanos: ")!;

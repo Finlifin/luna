@@ -64,7 +64,7 @@ impl Eq for Bound<T> where T :- Eq, requires T :- Copy {
 }
 
 impl Debug for Bound<T> where T :- Debug, requires T :- Copy {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.* match {
             .included(v) => {
                 output.write_str("Bound.included(")!;
@@ -99,7 +99,7 @@ impl Eq for RangeFull {
 }
 
 impl Debug for RangeFull {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("..")
     }
 }
@@ -133,7 +133,7 @@ impl Eq for RangeFrom<Idx> where Idx :- Eq {
 }
 
 impl Debug for RangeFrom<Idx> where Idx :- Debug {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.start.as(Debug).write_debug(output)!;
         output.write_str("..")
     }
@@ -168,7 +168,7 @@ impl Eq for RangeTo<Idx> where Idx :- Eq {
 }
 
 impl Debug for RangeTo<Idx> where Idx :- Debug {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("..")!;
         self.end.as(Debug).write_debug(output)
     }
@@ -203,7 +203,7 @@ impl Eq for RangeToInclusive<Idx> where Idx :- Eq {
 }
 
 impl Debug for RangeToInclusive<Idx> where Idx :- Debug {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("..=")!;
         self.end.as(Debug).write_debug(output)
     }
@@ -259,7 +259,7 @@ impl Eq for Range<Idx> where Idx :- Eq {
 }
 
 impl Debug for Range<Idx> where Idx :- Debug {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.start.as(Debug).write_debug(output)!;
         output.write_str("..")!;
         self.end.as(Debug).write_debug(output)
@@ -348,7 +348,7 @@ impl Eq for RangeInclusive<Idx> where Idx :- Eq {
 }
 
 impl Debug for RangeInclusive<Idx> where Idx :- Debug {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.start.as(Debug).write_debug(output)!;
         output.write_str("..=")!;
         self.end.as(Debug).write_debug(output)

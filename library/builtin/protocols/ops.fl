@@ -156,7 +156,7 @@ pub trait Deref {
 }
 
 pub trait DerefMut :- Deref {
-    fn deref_mut(*self) -> &Self.as(Deref).deref_view(self) *Self.as(Deref).Target;
+    fn deref_mut(*self) -> &Self.as(Deref).deref_view(self) *Self.Target;
 }
 
 pub trait Reference {

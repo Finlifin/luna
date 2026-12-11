@@ -111,7 +111,7 @@ where
     T :- Eq + Hash,
     S: Type,
     requires S :- BuildHasher,
-    requires S.as(BuildHasher).HasherTy :- Hasher,
+    requires S.HasherTy :- Hasher,
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
@@ -139,7 +139,7 @@ where
     T :- Eq + Hash + Clone,
     S: Type,
     requires S :- BuildHasher,
-    requires S.as(BuildHasher).HasherTy :- Hasher,
+    requires S.HasherTy :- Hasher,
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
@@ -148,7 +148,7 @@ where
     where
         OS: Type,
         requires OS :- BuildHasher,
-        requires OS.as(BuildHasher).HasherTy :- Hasher,
+        requires OS.HasherTy :- Hasher,
         B: Type,
         requires B :- Allocator,
         quote other_alloc: lift *B,
@@ -176,7 +176,7 @@ where
     where
         OS: Type,
         requires OS :- BuildHasher,
-        requires OS.as(BuildHasher).HasherTy :- Hasher,
+        requires OS.HasherTy :- Hasher,
         B: Type,
         requires B :- Allocator,
         quote other_alloc: lift *B,
@@ -275,7 +275,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.raw_map.write_debug_keys(output)
     }
 }

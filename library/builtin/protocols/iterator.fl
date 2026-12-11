@@ -41,7 +41,7 @@ pub trait Extend where T {
     fn extend_from(*self, iter: I)
     where
         I :- Iterator,
-        requires I.as(Iterator).Item == T;
+        requires I.Item == T;
 
     fn extend_one(*self, item: T) {
         self.extend_from(once(item));
@@ -63,14 +63,14 @@ pub trait Sum where .A: IterationType = Self {
     inline fn sum(iter: I) -> Self
     where
         I :- Iterator,
-        requires I.as(Iterator).Item == A;
+        requires I.Item == A;
 }
 
 pub trait Product where .A: IterationType = Self {
     inline fn product(iter: I) -> Self
     where
         I :- Iterator,
-        requires I.as(Iterator).Item == A;
+        requires I.Item == A;
 }
 
 pub trait Iterator {
@@ -195,7 +195,7 @@ pub trait Iterator {
     inline fn chain(self, next: J) -> ChainIterator<Self, J>
     where
         J :- Iterator,
-        requires J.as(Iterator).Item == Item,
+        requires J.Item == Item,
     {
         ChainIterator<Self, J> {
             first: self,
@@ -712,7 +712,7 @@ pub trait Iterator {
     inline fn eq_by(
         self,
         other: J,
-        eq_fn: %c fn(*Item, *J.as(Iterator).Item) -> bool,
+        eq_fn: %c fn(*Item, *J.Item) -> bool,
     ) -> bool
     where
         J :- StepIterator,
@@ -747,7 +747,7 @@ pub trait Iterator {
     inline fn cmp_by(
         self,
         other: J,
-        cmp_fn: %c fn(*Item, *J.as(Iterator).Item) -> Order,
+        cmp_fn: %c fn(*Item, *J.Item) -> Order,
     ) -> Order
     where
         J :- StepIterator,
@@ -784,7 +784,7 @@ pub trait Iterator {
         J :- StepIterator,
         requires Self :- StepIterator,
         requires Item :- Eq,
-        requires J.as(Iterator).Item == Item,
+        requires J.Item == Item,
     {
         var left = self;
         var right = other;
@@ -817,7 +817,7 @@ pub trait Iterator {
         J :- StepIterator,
         requires Self :- StepIterator,
         requires Item :- Eq,
-        requires J.as(Iterator).Item == Item,
+        requires J.Item == Item,
     {
         not Self.as(Iterator).eq(self, other)
     }
@@ -827,7 +827,7 @@ pub trait Iterator {
         J :- StepIterator,
         requires Self :- StepIterator,
         requires Item :- Ord,
-        requires J.as(Iterator).Item == Item,
+        requires J.Item == Item,
     {
         var left = self;
         var right = other;
@@ -861,7 +861,7 @@ pub trait Iterator {
         J :- StepIterator,
         requires Self :- StepIterator,
         requires Item :- Ord,
-        requires J.as(Iterator).Item == Item,
+        requires J.Item == Item,
     {
         Self.as(Iterator).cmp(self, other) matches .less
     }
@@ -871,7 +871,7 @@ pub trait Iterator {
         J :- StepIterator,
         requires Self :- StepIterator,
         requires Item :- Ord,
-        requires J.as(Iterator).Item == Item,
+        requires J.Item == Item,
     {
         not (Self.as(Iterator).cmp(self, other) matches .greater)
     }
@@ -881,7 +881,7 @@ pub trait Iterator {
         J :- StepIterator,
         requires Self :- StepIterator,
         requires Item :- Ord,
-        requires J.as(Iterator).Item == Item,
+        requires J.Item == Item,
     {
         Self.as(Iterator).cmp(self, other) matches .greater
     }
@@ -891,7 +891,7 @@ pub trait Iterator {
         J :- StepIterator,
         requires Self :- StepIterator,
         requires Item :- Ord,
-        requires J.as(Iterator).Item == Item,
+        requires J.Item == Item,
     {
         not (Self.as(Iterator).cmp(self, other) matches .less)
     }
@@ -904,7 +904,7 @@ pub trait StepIterator :- Iterator {
         empty_view()
     }
 
-    fn next(*self) -> &Self.as(StepIterator).item_view(self) ?Self.as(Iterator).Item;
+    fn next(*self) -> &Self.as(StepIterator).item_view(self) ?Self.Item;
 
     fn size_hint(*self) -> Tuple<IterationIndex, ?IterationIndex> {
         (0, null)
@@ -912,9 +912,9 @@ pub trait StepIterator :- Iterator {
 }
 
 pub trait DoubleEndedIterator :- StepIterator {
-    fn next_back(*self) -> &Self.as(StepIterator).item_view(self) ?Self.as(Iterator).Item;
+    fn next_back(*self) -> &Self.as(StepIterator).item_view(self) ?Self.Item;
 
-    inline fn rev_iterate(self) -> #emit_item<Self.as(Iterator).Item> IterationUnit {
+    inline fn rev_iterate(self) -> #emit_item<Self.Item> IterationUnit {
         var iter = self;
         while true {
             iter.next_back() match {
@@ -948,7 +948,7 @@ pub trait FromIterator where T {
     fn from_iter(iter: I) -> Self
     where
         I :- Iterator,
-        requires I.as(Iterator).Item == T;
+        requires I.Item == T;
 }
 
 -- ── Primitive IntoIterator implementations (?T, !E T, Slice<T>) ────────────
@@ -1545,7 +1545,7 @@ pub struct ChainIterator
 where
     I :- Iterator,
     J :- Iterator,
-    requires I.as(Iterator).Item == J.as(Iterator).Item,
+    requires I.Item == J.Item,
 {
     first: I,
     second: J,
@@ -1556,9 +1556,9 @@ impl Iterator for ChainIterator<I, J>
 where
     I :- Iterator,
     J :- Iterator,
-    requires I.as(Iterator).Item == J.as(Iterator).Item,
+    requires I.Item == J.Item,
 {
-    assoc Item: IterationType = I.as(Iterator).Item;
+    assoc Item: IterationType = I.Item;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
         if not self.first_done {
@@ -1572,7 +1572,7 @@ impl StepIterator for ChainIterator<I, J>
 where
     I :- Iterator + StepIterator,
     J :- Iterator + StepIterator,
-    requires I.as(Iterator).Item == J.as(Iterator).Item,
+    requires I.Item == J.Item,
 {
     spec fn item_view(*self) -> MemoryView {
         union_view(
@@ -1581,7 +1581,7 @@ where
         )
     }
 
-    fn next(*self) -> ?I.as(Iterator).Item {
+    fn next(*self) -> ?I.Item {
         if not self.first_done.* {
             I.as(StepIterator).next(self.first) match {
                 val? => return val,
@@ -1592,7 +1592,7 @@ where
         }
         J.as(StepIterator).next(self.second) match {
             val? => {
-                let item: I.as(Iterator).Item = val;
+                let item: I.Item = val;
                 item
             },
             null => null,
@@ -1602,11 +1602,11 @@ where
 
 pub struct TakeWhileIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
-    pred: %c fn(*I.as(Iterator).Item) -> bool,
+    pred: %c fn(*I.Item) -> bool,
 }
 
 impl Iterator for TakeWhileIterator<I, c> where I :- Iterator, c: IterationType.vars.Closure {
-    assoc Item: IterationType = I.as(Iterator).Item;
+    assoc Item: IterationType = I.Item;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
         let pred = self.pred;
@@ -1628,7 +1628,7 @@ where
     c: IterationType.vars.Closure,
 {
     iter: I,
-    f: %c fn(I.as(Iterator).Item) -> J,
+    f: %c fn(I.Item) -> J,
 }
 
 impl Iterator for FlatMapIterator<I, J, c>
@@ -1637,7 +1637,7 @@ where
     J :- Iterator,
     c: IterationType.vars.Closure,
 {
-    assoc Item: IterationType = J.as(Iterator).Item;
+    assoc Item: IterationType = J.Item;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
         let f = self.f;
@@ -1650,7 +1650,7 @@ where
 pub struct FlattenIterator
 where
     I :- Iterator,
-    requires I.as(Iterator).Item :- Iterator,
+    requires I.Item :- Iterator,
 {
     iter: I,
 }
@@ -1658,9 +1658,9 @@ where
 impl Iterator for FlattenIterator<I>
 where
     I :- Iterator,
-    requires I.as(Iterator).Item :- Iterator,
+    requires I.Item :- Iterator,
 {
-    assoc Item: IterationType = I.as(Iterator).Item.as(Iterator).Item;
+    assoc Item: IterationType = I.Item.as(Iterator).Item;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
         self.iter.as(Iterator).iterate()# {
@@ -1671,7 +1671,7 @@ where
 
 pub struct MapIterator where I :- Iterator, U, c: IterationType.vars.Closure {
     iter: I,
-    f: %c fn(I.as(Iterator).Item) -> U,
+    f: %c fn(I.Item) -> U,
 }
 
 impl Iterator for MapIterator<I, U, c> where I :- Iterator, U, c: IterationType.vars.Closure {
@@ -1694,9 +1694,9 @@ where
     fn next(*self) -> ?U {
         self.iter.as(StepIterator).next() match {
             val? => {
-                let f = unsafe { raw.read<%c fn(I.as(Iterator).Item) -> U>(self.f) };
+                let f = unsafe { raw.read<%c fn(I.Item) -> U>(self.f) };
                 let out = f(val);
-                unsafe { raw.write<%c fn(I.as(Iterator).Item) -> U>(self.f, f) };
+                unsafe { raw.write<%c fn(I.Item) -> U>(self.f, f) };
                 out
             },
             null => null,
@@ -1717,9 +1717,9 @@ where
     fn next_back(*self) -> ?U {
         self.iter.as(DoubleEndedIterator).next_back() match {
             val? => {
-                let f = unsafe { raw.read<%c fn(I.as(Iterator).Item) -> U>(self.f) };
+                let f = unsafe { raw.read<%c fn(I.Item) -> U>(self.f) };
                 let out = f(val);
-                unsafe { raw.write<%c fn(I.as(Iterator).Item) -> U>(self.f, f) };
+                unsafe { raw.write<%c fn(I.Item) -> U>(self.f, f) };
                 out
             },
             null => null,
@@ -1747,11 +1747,11 @@ where
 
 pub struct FilterIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
-    pred: %c fn(*I.as(Iterator).Item) -> bool,
+    pred: %c fn(*I.Item) -> bool,
 }
 
 impl Iterator for FilterIterator<I, c> where I :- Iterator, c: IterationType.vars.Closure {
-    assoc Item: IterationType = I.as(Iterator).Item;
+    assoc Item: IterationType = I.Item;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
         let pred = self.pred;
@@ -1773,13 +1773,13 @@ where
         I.as(StepIterator).item_view(self.iter)
     }
 
-    fn next(*self) -> ?I.as(Iterator).Item {
+    fn next(*self) -> ?I.Item {
         while true {
             self.iter.as(StepIterator).next() match {
                 val? => {
-                    let pred = unsafe { raw.read<%c fn(*I.as(Iterator).Item) -> bool>(self.pred) };
+                    let pred = unsafe { raw.read<%c fn(*I.Item) -> bool>(self.pred) };
                     let keep = pred(val.ref);
-                    unsafe { raw.write<%c fn(*I.as(Iterator).Item) -> bool>(self.pred, pred) };
+                    unsafe { raw.write<%c fn(*I.Item) -> bool>(self.pred, pred) };
                     if keep {
                         return val;
                     }
@@ -1796,13 +1796,13 @@ where
     I :- DoubleEndedIterator,
     c: IterationType.vars.Closure,
 {
-    fn next_back(*self) -> ?I.as(Iterator).Item {
+    fn next_back(*self) -> ?I.Item {
         while true {
             self.iter.as(DoubleEndedIterator).next_back() match {
                 val? => {
-                    let pred = unsafe { raw.read<%c fn(*I.as(Iterator).Item) -> bool>(self.pred) };
+                    let pred = unsafe { raw.read<%c fn(*I.Item) -> bool>(self.pred) };
                     let keep = pred(val.ref);
-                    unsafe { raw.write<%c fn(*I.as(Iterator).Item) -> bool>(self.pred, pred) };
+                    unsafe { raw.write<%c fn(*I.Item) -> bool>(self.pred, pred) };
                     if keep {
                         return val;
                     }
@@ -1822,7 +1822,7 @@ where
 
 pub struct FilterMapIterator where I :- Iterator, U, c: IterationType.vars.Closure {
     iter: I,
-    f: %c fn(I.as(Iterator).Item) -> ?U,
+    f: %c fn(I.Item) -> ?U,
 }
 
 impl Iterator for FilterMapIterator<I, U, c> where I :- Iterator, U, c: IterationType.vars.Closure {
@@ -1850,9 +1850,9 @@ where
         while true {
             self.iter.as(StepIterator).next() match {
                 val? => {
-                    let f = unsafe { raw.read<%c fn(I.as(Iterator).Item) -> ?U>(self.f) };
+                    let f = unsafe { raw.read<%c fn(I.Item) -> ?U>(self.f) };
                     let mapped = f(val);
-                    unsafe { raw.write<%c fn(I.as(Iterator).Item) -> ?U>(self.f, f) };
+                    unsafe { raw.write<%c fn(I.Item) -> ?U>(self.f, f) };
                     mapped match {
                         out? => return out,
                         null => {},
@@ -1867,11 +1867,11 @@ where
 
 pub struct InspectIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
-    f: %c fn(*I.as(Iterator).Item),
+    f: %c fn(*I.Item),
 }
 
 impl Iterator for InspectIterator<I, c> where I :- Iterator, c: IterationType.vars.Closure {
-    assoc Item: IterationType = I.as(Iterator).Item;
+    assoc Item: IterationType = I.Item;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
         let f = self.f;
@@ -1886,11 +1886,11 @@ impl Iterator for InspectIterator<I, c> where I :- Iterator, c: IterationType.va
 
 pub struct SkipWhileIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
-    pred: %c fn(*I.as(Iterator).Item) -> bool,
+    pred: %c fn(*I.Item) -> bool,
 }
 
 impl Iterator for SkipWhileIterator<I, c> where I :- Iterator, c: IterationType.vars.Closure {
-    assoc Item: IterationType = I.as(Iterator).Item;
+    assoc Item: IterationType = I.Item;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
         let pred = self.pred;
@@ -1914,7 +1914,7 @@ pub struct TakeIterator where I :- Iterator {
 }
 
 impl Iterator for TakeIterator<I> where I :- Iterator {
-    assoc Item: IterationType = I.as(Iterator).Item;
+    assoc Item: IterationType = I.Item;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
         var remaining = self.count;
@@ -1939,7 +1939,7 @@ impl StepIterator for TakeIterator<I> where I :- StepIterator {
         I.as(StepIterator).item_view(self.iter)
     }
 
-    fn next(*self) -> ?I.as(Iterator).Item {
+    fn next(*self) -> ?I.Item {
         let rem = self.count.*;
         if rem == 0 {
             return null;
@@ -1957,7 +1957,7 @@ pub struct SkipIterator where I :- Iterator {
 }
 
 impl Iterator for SkipIterator<I> where I :- Iterator {
-    assoc Item: IterationType = I.as(Iterator).Item;
+    assoc Item: IterationType = I.Item;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
         var remaining = self.count;
@@ -1978,7 +1978,7 @@ impl StepIterator for SkipIterator<I> where I :- StepIterator {
         I.as(StepIterator).item_view(self.iter)
     }
 
-    fn next(*self) -> ?I.as(Iterator).Item {
+    fn next(*self) -> ?I.Item {
         while self.count.* > 0 {
             self.count.* = self.count.* - 1;
             self.iter.as(StepIterator).next() match {
@@ -1999,7 +1999,7 @@ pub struct IntersperseIterator
 where
     I :- Iterator,
     T :- Clone,
-    requires I.as(Iterator).Item == T,
+    requires I.Item == T,
 {
     iter: I,
     separator: T,
@@ -2009,7 +2009,7 @@ impl Iterator for IntersperseIterator<I, T>
 where
     I :- Iterator,
     T :- Clone,
-    requires I.as(Iterator).Item == T,
+    requires I.Item == T,
 {
     assoc Item: IterationType = T;
 
@@ -2040,11 +2040,11 @@ where
 
 pub struct IntersperseWithIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
-    make: %c fn() -> I.as(Iterator).Item,
+    make: %c fn() -> I.Item,
 }
 
 impl Iterator for IntersperseWithIterator<I, c> where I :- Iterator, c: IterationType.vars.Closure {
-    assoc Item: IterationType = I.as(Iterator).Item;
+    assoc Item: IterationType = I.Item;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
         let make = self.make;
@@ -2064,7 +2064,7 @@ impl Iterator for IntersperseWithIterator<I, c> where I :- Iterator, c: Iteratio
 
 pub struct MapWhileIterator where I :- Iterator, U, c: IterationType.vars.Closure {
     iter: I,
-    f: %c fn(I.as(Iterator).Item) -> ?U,
+    f: %c fn(I.Item) -> ?U,
 }
 
 impl Iterator for MapWhileIterator<I, U, c> where I :- Iterator, U, c: IterationType.vars.Closure {
@@ -2087,7 +2087,7 @@ impl Iterator for MapWhileIterator<I, U, c> where I :- Iterator, U, c: Iteration
 pub struct ScanIterator where I :- Iterator, A, U, c: IterationType.vars.Closure {
     iter: I,
     state: A,
-    f: %c fn(*A, I.as(Iterator).Item) -> ?U,
+    f: %c fn(*A, I.Item) -> ?U,
 }
 
 impl Iterator
@@ -2116,7 +2116,7 @@ pub struct EnumerateIterator where I :- Iterator {
 }
 
 impl Iterator for EnumerateIterator<I> where I :- Iterator {
-    assoc Item: IterationType = Tuple<IterationIndex, I.as(Iterator).Item>;
+    assoc Item: IterationType = Tuple<IterationIndex, I.Item>;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
         var index = self.index;
@@ -2142,7 +2142,7 @@ impl StepIterator for EnumerateIterator<I> where I :- StepIterator {
         I.as(StepIterator).item_view(self.iter)
     }
 
-    fn next(*self) -> ?Tuple<IterationIndex, I.as(Iterator).Item> {
+    fn next(*self) -> ?Tuple<IterationIndex, I.Item> {
         self.iter.as(StepIterator).next() match {
             val? => {
                 let cur = self.index.*;
@@ -2177,7 +2177,7 @@ pub struct StepByIterator where I :- Iterator {
 }
 
 impl Iterator for StepByIterator<I> where I :- Iterator {
-    assoc Item: IterationType = I.as(Iterator).Item;
+    assoc Item: IterationType = I.Item;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
         if self.step == 0 {
@@ -2216,7 +2216,7 @@ where
     I :- Iterator,
     requires I :- Clone,
 {
-    assoc Item: IterationType = I.as(Iterator).Item;
+    assoc Item: IterationType = I.Item;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
         let orig = self.iter;
@@ -2240,7 +2240,7 @@ pub struct CopiedIterator
 where
     I :- Iterator,
     Inner,
-    requires I.as(Iterator).Item == *Inner,
+    requires I.Item == *Inner,
     requires Inner :- Copy,
 {
     iter: I,
@@ -2250,7 +2250,7 @@ impl Clone for CopiedIterator<I, Inner>
 where
     I :- Iterator + Clone,
     Inner,
-    requires I.as(Iterator).Item == *Inner,
+    requires I.Item == *Inner,
     requires Inner :- Copy,
 {
     spec fn clone_view(*self) -> MemoryView {
@@ -2268,7 +2268,7 @@ impl Iterator for CopiedIterator<I, Inner>
 where
     I :- Iterator,
     Inner,
-    requires I.as(Iterator).Item == *Inner,
+    requires I.Item == *Inner,
     requires Inner :- Copy,
 {
     assoc Item: IterationType = Inner;
@@ -2287,7 +2287,7 @@ impl StepIterator for CopiedIterator<I, Inner>
 where
     I :- StepIterator,
     Inner,
-    requires I.as(Iterator).Item == *Inner,
+    requires I.Item == *Inner,
     requires Inner :- Copy,
 {
     fn next(*self) -> ?Inner {
@@ -2309,7 +2309,7 @@ impl DoubleEndedIterator for CopiedIterator<I, Inner>
 where
     I :- DoubleEndedIterator,
     Inner,
-    requires I.as(Iterator).Item == *Inner,
+    requires I.Item == *Inner,
     requires Inner :- Copy,
 {
     fn next_back(*self) -> ?Inner {
@@ -2327,7 +2327,7 @@ impl ExactSizeIterator for CopiedIterator<I, Inner>
 where
     I :- ExactSizeIterator,
     Inner,
-    requires I.as(Iterator).Item == *Inner,
+    requires I.Item == *Inner,
     requires Inner :- Copy,
 {
     fn exact_len(*self) -> IterationIndex {
@@ -2339,7 +2339,7 @@ impl FusedIterator for CopiedIterator<I, Inner>
 where
     I :- FusedIterator,
     Inner,
-    requires I.as(Iterator).Item == *Inner,
+    requires I.Item == *Inner,
     requires Inner :- Copy,
 {}
 
@@ -2347,7 +2347,7 @@ pub struct ClonedIterator
 where
     I :- Iterator,
     Inner,
-    requires I.as(Iterator).Item == *Inner,
+    requires I.Item == *Inner,
     requires Inner :- Clone,
 {
     iter: I,
@@ -2357,7 +2357,7 @@ impl Clone for ClonedIterator<I, Inner>
 where
     I :- Iterator + Clone,
     Inner,
-    requires I.as(Iterator).Item == *Inner,
+    requires I.Item == *Inner,
     requires Inner :- Clone,
 {
     spec fn clone_view(*self) -> MemoryView {
@@ -2375,7 +2375,7 @@ impl Iterator for ClonedIterator<I, Inner>
 where
     I :- Iterator,
     Inner,
-    requires I.as(Iterator).Item == *Inner,
+    requires I.Item == *Inner,
     requires Inner :- Clone,
 {
     assoc Item: IterationType = Inner;
@@ -2394,7 +2394,7 @@ impl StepIterator for ClonedIterator<I, Inner>
 where
     I :- StepIterator,
     Inner,
-    requires I.as(Iterator).Item == *Inner,
+    requires I.Item == *Inner,
     requires Inner :- Clone,
 {
     spec fn item_view(*self) -> MemoryView {
@@ -2420,7 +2420,7 @@ impl DoubleEndedIterator for ClonedIterator<I, Inner>
 where
     I :- DoubleEndedIterator,
     Inner,
-    requires I.as(Iterator).Item == *Inner,
+    requires I.Item == *Inner,
     requires Inner :- Clone,
 {
     fn next_back(*self) -> ?Inner {
@@ -2438,7 +2438,7 @@ impl ExactSizeIterator for ClonedIterator<I, Inner>
 where
     I :- ExactSizeIterator,
     Inner,
-    requires I.as(Iterator).Item == *Inner,
+    requires I.Item == *Inner,
     requires Inner :- Clone,
 {
     fn exact_len(*self) -> IterationIndex {
@@ -2450,7 +2450,7 @@ impl FusedIterator for ClonedIterator<I, Inner>
 where
     I :- FusedIterator,
     Inner,
-    requires I.as(Iterator).Item == *Inner,
+    requires I.Item == *Inner,
     requires Inner :- Clone,
 {}
 
@@ -2460,7 +2460,7 @@ pub struct FuseIterator where I :- Iterator {
 }
 
 impl Iterator for FuseIterator<I> where I :- Iterator {
-    assoc Item: IterationType = I.as(Iterator).Item;
+    assoc Item: IterationType = I.Item;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
         if self.done {
@@ -2475,7 +2475,7 @@ impl StepIterator for FuseIterator<I> where I :- StepIterator {
         I.as(StepIterator).item_view(self.iter)
     }
 
-    fn next(*self) -> ?I.as(Iterator).Item {
+    fn next(*self) -> ?I.Item {
         if self.done.* {
             return null;
         }
@@ -2505,7 +2505,7 @@ where
     A :- StepIterator,
     B :- StepIterator,
 {
-    assoc Item: IterationType = Tuple<A.as(Iterator).Item, B.as(Iterator).Item>;
+    assoc Item: IterationType = Tuple<A.Item, B.Item>;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
         var first = self.first;
@@ -2536,7 +2536,7 @@ where
         )
     }
 
-    fn next(*self) -> ?Tuple<A.as(Iterator).Item, B.as(Iterator).Item> {
+    fn next(*self) -> ?Tuple<A.Item, B.Item> {
         self.first.as(StepIterator).next() match {
             a? =>
                 self.second.as(StepIterator).next() match {
@@ -2581,7 +2581,7 @@ pub struct PeekableIterator
 where
     I :- StepIterator,
     T,
-    requires I.as(Iterator).Item == T,
+    requires I.Item == T,
 {
     iter: I,
     peeked: ?(?T),
@@ -2591,7 +2591,7 @@ impl PeekableIterator<I, T>
 where
     I :- StepIterator,
     T,
-    requires I.as(Iterator).Item == T,
+    requires I.Item == T,
 {
     pub fn peek_with(*self, f: %c fn(*T) -> R) -> ?R
     where
@@ -2656,7 +2656,7 @@ impl Iterator for PeekableIterator<I, T>
 where
     I :- StepIterator,
     T,
-    requires I.as(Iterator).Item == T,
+    requires I.Item == T,
 {
     assoc Item: IterationType = T;
 
@@ -2677,7 +2677,7 @@ impl StepIterator for PeekableIterator<I, T>
 where
     I :- StepIterator,
     T,
-    requires I.as(Iterator).Item == T,
+    requires I.Item == T,
 {
     spec fn item_view(*self) -> MemoryView {
         I.as(StepIterator).item_view(self.iter)
@@ -2696,7 +2696,7 @@ impl FusedIterator for PeekableIterator<I, T>
 where
     I :- FusedIterator,
     T,
-    requires I.as(Iterator).Item == T,
+    requires I.Item == T,
 {}
 
 pub struct RevIterator where I :- DoubleEndedIterator {
@@ -2704,7 +2704,7 @@ pub struct RevIterator where I :- DoubleEndedIterator {
 }
 
 impl Iterator for RevIterator<I> where I :- DoubleEndedIterator {
-    assoc Item: IterationType = I.as(Iterator).Item;
+    assoc Item: IterationType = I.Item;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit {
         self.iter.as(DoubleEndedIterator).rev_iterate();
@@ -2716,7 +2716,7 @@ impl StepIterator for RevIterator<I> where I :- DoubleEndedIterator {
         I.as(StepIterator).item_view(self.iter)
     }
 
-    fn next(*self) -> ?I.as(Iterator).Item {
+    fn next(*self) -> ?I.Item {
         self.iter.as(DoubleEndedIterator).next_back()
     }
 
@@ -2726,7 +2726,7 @@ impl StepIterator for RevIterator<I> where I :- DoubleEndedIterator {
 }
 
 impl DoubleEndedIterator for RevIterator<I> where I :- DoubleEndedIterator {
-    fn next_back(*self) -> ?I.as(Iterator).Item {
+    fn next_back(*self) -> ?I.Item {
         self.iter.as(StepIterator).next()
     }
 }
@@ -2742,7 +2742,7 @@ impl FusedIterator for RevIterator<I> where I :- DoubleEndedIterator, requires I
 -- ── Sum & Product numeric implementations ──────────────────────────────────
 
 impl Sum for u8 {
-    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u8 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.Item == u8 {
         var acc: u8 = 0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc + x; },
@@ -2752,7 +2752,7 @@ impl Sum for u8 {
 }
 
 impl Product for u8 {
-    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u8 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.Item == u8 {
         var acc: u8 = 1;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc * x; },
@@ -2762,7 +2762,7 @@ impl Product for u8 {
 }
 
 impl Sum for u16 {
-    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u16 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.Item == u16 {
         var acc: u16 = 0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc + x; },
@@ -2772,7 +2772,7 @@ impl Sum for u16 {
 }
 
 impl Product for u16 {
-    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u16 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.Item == u16 {
         var acc: u16 = 1;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc * x; },
@@ -2782,7 +2782,7 @@ impl Product for u16 {
 }
 
 impl Sum for u32 {
-    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u32 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.Item == u32 {
         var acc: u32 = 0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc + x; },
@@ -2792,7 +2792,7 @@ impl Sum for u32 {
 }
 
 impl Product for u32 {
-    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u32 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.Item == u32 {
         var acc: u32 = 1;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc * x; },
@@ -2802,7 +2802,7 @@ impl Product for u32 {
 }
 
 impl Sum for u64 {
-    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u64 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.Item == u64 {
         var acc: u64 = 0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc + x; },
@@ -2812,7 +2812,7 @@ impl Sum for u64 {
 }
 
 impl Product for u64 {
-    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u64 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.Item == u64 {
         var acc: u64 = 1;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc * x; },
@@ -2822,7 +2822,7 @@ impl Product for u64 {
 }
 
 impl Sum for u128 {
-    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u128 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.Item == u128 {
         var acc: u128 = 0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc + x; },
@@ -2832,7 +2832,7 @@ impl Sum for u128 {
 }
 
 impl Product for u128 {
-    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == u128 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.Item == u128 {
         var acc: u128 = 1;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc * x; },
@@ -2845,7 +2845,7 @@ impl Sum for IterationIndex {
     inline fn sum(iter: I) -> Self
     where
         I :- Iterator,
-        requires I.as(Iterator).Item == IterationIndex,
+        requires I.Item == IterationIndex,
     {
         var acc: IterationIndex = 0;
         iter.as(Iterator).iterate()# {
@@ -2859,7 +2859,7 @@ impl Product for IterationIndex {
     inline fn product(iter: I) -> Self
     where
         I :- Iterator,
-        requires I.as(Iterator).Item == IterationIndex,
+        requires I.Item == IterationIndex,
     {
         var acc: IterationIndex = 1;
         iter.as(Iterator).iterate()# {
@@ -2870,7 +2870,7 @@ impl Product for IterationIndex {
 }
 
 impl Sum for i8 {
-    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i8 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.Item == i8 {
         var acc: i8 = 0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc + x; },
@@ -2880,7 +2880,7 @@ impl Sum for i8 {
 }
 
 impl Product for i8 {
-    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i8 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.Item == i8 {
         var acc: i8 = 1;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc * x; },
@@ -2890,7 +2890,7 @@ impl Product for i8 {
 }
 
 impl Sum for i16 {
-    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i16 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.Item == i16 {
         var acc: i16 = 0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc + x; },
@@ -2900,7 +2900,7 @@ impl Sum for i16 {
 }
 
 impl Product for i16 {
-    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i16 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.Item == i16 {
         var acc: i16 = 1;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc * x; },
@@ -2910,7 +2910,7 @@ impl Product for i16 {
 }
 
 impl Sum for i32 {
-    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i32 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.Item == i32 {
         var acc: i32 = 0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc + x; },
@@ -2920,7 +2920,7 @@ impl Sum for i32 {
 }
 
 impl Product for i32 {
-    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i32 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.Item == i32 {
         var acc: i32 = 1;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc * x; },
@@ -2930,7 +2930,7 @@ impl Product for i32 {
 }
 
 impl Sum for i64 {
-    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i64 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.Item == i64 {
         var acc: i64 = 0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc + x; },
@@ -2940,7 +2940,7 @@ impl Sum for i64 {
 }
 
 impl Product for i64 {
-    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i64 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.Item == i64 {
         var acc: i64 = 1;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc * x; },
@@ -2950,7 +2950,7 @@ impl Product for i64 {
 }
 
 impl Sum for i128 {
-    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i128 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.Item == i128 {
         var acc: i128 = 0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc + x; },
@@ -2960,7 +2960,7 @@ impl Sum for i128 {
 }
 
 impl Product for i128 {
-    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == i128 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.Item == i128 {
         var acc: i128 = 1;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc * x; },
@@ -2970,7 +2970,7 @@ impl Product for i128 {
 }
 
 impl Sum for isize {
-    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == isize {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.Item == isize {
         var acc: isize = 0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc + x; },
@@ -2980,7 +2980,7 @@ impl Sum for isize {
 }
 
 impl Product for isize {
-    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == isize {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.Item == isize {
         var acc: isize = 1;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc * x; },
@@ -2990,7 +2990,7 @@ impl Product for isize {
 }
 
 impl Sum for f16 {
-    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == f16 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.Item == f16 {
         var acc: f16 = 0.0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc + x; },
@@ -3000,7 +3000,7 @@ impl Sum for f16 {
 }
 
 impl Product for f16 {
-    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == f16 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.Item == f16 {
         var acc: f16 = 1.0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc * x; },
@@ -3010,7 +3010,7 @@ impl Product for f16 {
 }
 
 impl Sum for bf16 {
-    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == bf16 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.Item == bf16 {
         var acc: bf16 = 0.0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc + x; },
@@ -3020,7 +3020,7 @@ impl Sum for bf16 {
 }
 
 impl Product for bf16 {
-    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == bf16 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.Item == bf16 {
         var acc: bf16 = 1.0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc * x; },
@@ -3030,7 +3030,7 @@ impl Product for bf16 {
 }
 
 impl Sum for f32 {
-    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == f32 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.Item == f32 {
         var acc: f32 = 0.0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc + x; },
@@ -3040,7 +3040,7 @@ impl Sum for f32 {
 }
 
 impl Product for f32 {
-    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == f32 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.Item == f32 {
         var acc: f32 = 1.0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc * x; },
@@ -3050,7 +3050,7 @@ impl Product for f32 {
 }
 
 impl Sum for f64 {
-    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == f64 {
+    inline fn sum(iter: I) -> Self where I :- Iterator, requires I.Item == f64 {
         var acc: f64 = 0.0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc + x; },
@@ -3060,7 +3060,7 @@ impl Sum for f64 {
 }
 
 impl Product for f64 {
-    inline fn product(iter: I) -> Self where I :- Iterator, requires I.as(Iterator).Item == f64 {
+    inline fn product(iter: I) -> Self where I :- Iterator, requires I.Item == f64 {
         var acc: f64 = 1.0;
         iter.as(Iterator).iterate()# {
             emit_item(x) => { acc = acc * x; },

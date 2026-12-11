@@ -15,7 +15,7 @@ pub enum CsvErr {
 derive Clone, Copy, Eq for CsvErr;
 
 impl Debug for CsvErr {
-    fn write_debug(*self, out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, out: *W) -> !W.Err void where W :- ByteWriter {
         self.* match {
             .UnclosedQuote(line) => {
                 out.write_str("CsvErr.UnclosedQuote(")!;

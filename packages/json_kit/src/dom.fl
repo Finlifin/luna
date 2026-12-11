@@ -256,11 +256,11 @@ impl CompactEntry {
     }
 }
 
-pub fn write_escaped_json_str(text: str, out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+pub fn write_escaped_json_str(text: str, out: *W) -> !W.Err void where W :- ByteWriter {
     unsafe { sink_write_escaped_bytes(out, text.ptr(), text.len()) }
 }
 
-fn write_spaces(out: *W, count: usize) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+fn write_spaces(out: *W, count: usize) -> !W.Err void where W :- ByteWriter {
     var i: usize = 0usize;
     while i < count {
         out.write_byte(32u8)!;
@@ -2098,7 +2098,7 @@ where
         pretty: bool,
         indent: usize,
         depth: usize,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
         return error SerializeErr.DepthLimitExceeded while depth > 256usize;
         let cn? = self.nodes.get(id.index()) else { return error SerializeErr.InvalidValue; }
         if cn.tag == TAG_NULL {
@@ -2196,7 +2196,7 @@ where
         out: *W,
         .pretty: bool = false,
         .indent: usize = 2usize,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
         if not pretty and self.trusted_padded.* and sink_is_raw(W) {
             let est =
                 self
@@ -2290,7 +2290,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
         self.emit_into(writer, .pretty = false, .indent = 2usize)
     }
 }
@@ -7501,7 +7501,7 @@ where
         current
     }
 
-    fn write_node_compact(*self, id: JsonNodeId, out: *W) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    fn write_node_compact(*self, id: JsonNodeId, out: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
         let cn? = self.nodes.get(id.index()) else { return error SerializeErr.InvalidValue; }
         if cn.tag == TAG_NULL {
             sink_write_word_u64(out, 0x6C6C756Eu64, 4usize)!;

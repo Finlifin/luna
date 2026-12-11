@@ -336,7 +336,7 @@ pub fn encode_base64_into(
     input: Slice<u8>,
     out: *W,
     .config: Base64Config = Base64Config.new(),
-) -> ![CodecErr, W.as(ByteWriter).Err] void
+) -> ![CodecErr, W.Err] void
 where
     W :- ByteWriter,
 {
@@ -368,7 +368,7 @@ pub fn decode_base64_into(
     input: str,
     out: *W,
     .config: Base64Config = Base64Config.new(),
-) -> ![CodecErr, W.as(ByteWriter).Err] void
+) -> ![CodecErr, W.Err] void
 where
     W :- ByteWriter,
 {
@@ -517,7 +517,7 @@ impl WireEncode<.base64_std> for Base64StdCodec {
         *self,
         input: Slice<u8>,
         out: *W,
-    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         encode_base64_into(input, out, .config = self.config.*)
     }
 
@@ -525,7 +525,7 @@ impl WireEncode<.base64_std> for Base64StdCodec {
         *self,
         input: str,
         out: *W,
-    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         decode_base64_into(input, out, .config = self.config.*)
     }
 }
@@ -549,7 +549,7 @@ impl WireEncode<.base64_url> for Base64UrlCodec {
         *self,
         input: Slice<u8>,
         out: *W,
-    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         encode_base64_into(input, out, .config = self.config.*)
     }
 
@@ -557,7 +557,7 @@ impl WireEncode<.base64_url> for Base64UrlCodec {
         *self,
         input: str,
         out: *W,
-    ) -> ![CodecErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![CodecErr, W.Err] void where W :- ByteWriter {
         decode_base64_into(input, out, .config = self.config.*)
     }
 }

@@ -392,7 +392,7 @@ impl WaitTimeoutResult {
 derive Clone, Copy, Eq for WaitTimeoutResult;
 
 impl Debug for WaitTimeoutResult {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("WaitTimeoutResult { timed_out: ")!;
         self.timed_out_flag.as(builtin.fmt.Display).fmt(output)!;
         output.write_str(" }")
@@ -509,7 +509,7 @@ impl Debug for OnceInitErr<T>
 where
     T: Type,
 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("OnceInitErr { .. }")
     }
 }
@@ -850,7 +850,7 @@ impl BarrierWaitResult {
 derive Clone, Copy, Eq for BarrierWaitResult;
 
 impl Debug for BarrierWaitResult {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("BarrierWaitResult { is_leader: ")!;
         self.is_leader_flag.as(builtin.fmt.Display).fmt(output)!;
         output.write_str(" }")

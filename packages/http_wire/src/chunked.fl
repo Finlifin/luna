@@ -124,7 +124,7 @@ impl ChunkedCodec {
     }
 }
 
-pub fn write_hex_usize(val: usize, out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+pub fn write_hex_usize(val: usize, out: *W) -> !W.Err void where W :- ByteWriter {
     if val == 0usize {
         return out.write_byte(48u8);
     }
@@ -141,7 +141,7 @@ pub fn write_hex_usize(val: usize, out: *W) -> !W.as(ByteWriter).Err void where 
     unsafe { out.write_raw_bytes(base.wrapping_add(pos), 16usize.wrapping_sub(pos)) }
 }
 
-pub fn encode_chunk(data: Slice<u8>, out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+pub fn encode_chunk(data: Slice<u8>, out: *W) -> !W.Err void where W :- ByteWriter {
     let len = data.len();
     write_hex_usize(len, out)!;
     out.write_str("\r\n")!;
@@ -151,7 +151,7 @@ pub fn encode_chunk(data: Slice<u8>, out: *W) -> !W.as(ByteWriter).Err void wher
     out.write_str("\r\n")
 }
 
-pub fn encode_final_chunk(out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+pub fn encode_final_chunk(out: *W) -> !W.Err void where W :- ByteWriter {
     out.write_str("0\r\n\r\n")
 }
 
@@ -159,7 +159,7 @@ pub fn encode_chunked_stream(
     payload: Slice<u8>,
     out: *W,
     .chunk_size: usize = 4096usize,
-) -> ![ChunkErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+) -> ![ChunkErr, W.Err] void where W :- ByteWriter {
     if chunk_size == 0usize {
         return error ChunkErr.InvalidChunkSize;
     }
@@ -175,7 +175,7 @@ pub fn encode_chunked_stream(
     encode_final_chunk(out)!;
 }
 
-fn write_crlf(out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+fn write_crlf(out: *W) -> !W.Err void where W :- ByteWriter {
     out.write_str("\r\n")
 }
 
@@ -231,7 +231,7 @@ impl Codec<.http1_chunked> for ChunkedCodec {
         *self,
         item: *ChunkedFrame,
         dst: *W,
-    ) -> ![ChunkErr, WireErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![ChunkErr, WireErr, W.Err] void where W :- ByteWriter {
         let _ = self;
         if item.is_final.* {
             encode_final_chunk(dst)!;

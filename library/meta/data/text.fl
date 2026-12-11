@@ -99,7 +99,7 @@ pub pure comptime trait ComptimeTextBytes {
     comptime fn split(self, sep: str) -> List<str>;
     comptime fn split_whitespace(self) -> List<str>;
     comptime fn split_ascii_whitespace(self) -> List<str>;
-    comptime fn parse(self) -> !T.as(ComptimeFromStr).Err T
+    comptime fn parse(self) -> !T.Err T
     where
         T,
         requires T :- ComptimeFromStr;
@@ -982,7 +982,7 @@ comptime impl ComptimeTextBytes for str {
         out
     }
 
-    comptime fn parse(self) -> !T.as(ComptimeFromStr).Err T
+    comptime fn parse(self) -> !T.Err T
     where
         T,
         requires T :- ComptimeFromStr,

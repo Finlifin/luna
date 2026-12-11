@@ -91,7 +91,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_byte(91u8)!;
         var first = true;
         self.try_for_each_ref(|elem| {

@@ -238,7 +238,7 @@ where
 pub fn write_owned_field_json(
     field: *OwnedField<.A = A, .allocator = alloc>,
     out: *W,
-) -> !W.as(ByteWriter).Err void
+) -> !W.Err void
 where
     A: Type,
     requires A :- Allocator,
@@ -259,7 +259,7 @@ where
 pub fn write_owned_field_logfmt(
     field: *OwnedField<.A = A, .allocator = alloc>,
     out: *W,
-) -> !W.as(ByteWriter).Err void
+) -> !W.Err void
 where
     A: Type,
     requires A :- Allocator,

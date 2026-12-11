@@ -24,7 +24,7 @@ fn hex_byte(nibble: u8, uppercase: bool) -> u8 {
 fn write_unsigned_decimal_digits(
     value: u128,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     if value >= 10 {
         write_unsigned_decimal_digits(value / 10, output)!;
     }
@@ -37,7 +37,7 @@ fn write_unsigned_hex_digits(
     value: u128,
     uppercase: bool,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     if value >= 16 {
         write_unsigned_hex_digits(value / 16, uppercase, output)!;
     }
@@ -48,7 +48,7 @@ fn write_unsigned_hex_digits(
 fn write_unsigned_octal_digits(
     value: u128,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     if value >= 8 {
         write_unsigned_octal_digits(value / 8, output)!;
     }
@@ -60,7 +60,7 @@ fn write_unsigned_octal_digits(
 fn write_unsigned_binary_digits(
     value: u128,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     if value >= 2 {
         write_unsigned_binary_digits(value / 2, output)!;
     }
@@ -99,7 +99,7 @@ pure fn radix_base_u128(radix: u8) -> u128 {
 fn write_radix_prefix(
     radix: u8,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     if radix == 1 {
         output.write_str("0x")
     } else if radix == 2 {
@@ -117,7 +117,7 @@ fn write_digits_in_radix(
     digits: u128,
     radix: u8,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     if radix == 1 {
         write_unsigned_hex_digits(digits, false, output)
     } else if radix == 2 {
@@ -135,7 +135,7 @@ pub fn write_unsigned_formatted(
     value: u128,
     opts: FormatOptions,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     write_signed_formatted(false, value, value, opts, output)
 }
 
@@ -145,7 +145,7 @@ pub fn write_signed_formatted(
     twos_comp: u128,
     opts: FormatOptions,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     let digits = if opts.radix == 0 { abs_magnitude } else { twos_comp };
     let sign_char: u8 = if opts.radix == 0 {
         if is_neg {

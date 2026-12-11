@@ -111,7 +111,7 @@ derive Copy for CompareExchangeErr<T> where T :- Copy;
 derive Eq for CompareExchangeErr<T> where T :- Eq;
 
 impl Debug for CompareExchangeErr<T> where T :- Debug {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("CompareExchangeErr(")!;
         T.as(Debug).write_debug(self.raw_current, output)!;
         output.write_byte(41)
@@ -354,7 +354,7 @@ where
     T: Type,
     requires T :- AtomicScalar + Debug,
 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         let val = self.load(AtomicOrdering.seq_cst);
         val.ref.as(Debug).write_debug(output)
     }

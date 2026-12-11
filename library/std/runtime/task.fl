@@ -55,7 +55,7 @@ impl Eq for TaskId {
 }
 
 impl Debug for TaskId {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("TaskId(")!;
         let raw = self.*.as(u64);
         raw.ref.as(Debug).write_debug(output)!;

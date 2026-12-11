@@ -64,7 +64,7 @@ impl Utf8Err {
 }
 
 impl Debug for Utf8Err {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.* match {
             Utf8Err.IncompleteSequence { valid_up_to } => {
                 output.write_str("Utf8Err.IncompleteSequence { valid_up_to: ")!;
@@ -83,7 +83,7 @@ impl Debug for Utf8Err {
 }
 
 impl Display for Utf8Err {
-    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.as(ByteWriter).Err void
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void
     where
         W :- ByteWriter
     {

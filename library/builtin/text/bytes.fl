@@ -91,7 +91,7 @@ pub trait TextBytes :- AsCell {
     pure fn rmatches(self, pat: str) -> &(self, pat) RMatchesIter;
     pure fn match_indices(self, pat: str) -> &(self, pat) MatchIndicesIter;
     pure fn rmatch_indices(self, pat: str) -> &(self, pat) RMatchIndicesIter;
-    fn parse(self) -> !T.as(FromStr).Err T
+    fn parse(self) -> !T.Err T
     where
         T,
         requires T :- FromStr;
@@ -614,7 +614,7 @@ impl TextBytes for str {
         RMatchIndicesIter.new(self, pat)
     }
 
-    fn parse(self) -> !T.as(FromStr).Err T
+    fn parse(self) -> !T.Err T
     where
         T,
         requires T :- FromStr,

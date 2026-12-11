@@ -11,7 +11,7 @@ use types.tuple.Tuple;
     formatting an owned affine value never consumes or destroys it.
 -}
 pub trait Debug {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter;
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter;
 }
 
 fn hex_digit(nibble: u8) -> u8 {
@@ -28,7 +28,7 @@ fn write_escaped_byte(
     byte: u8,
     quote_byte: u8,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     if byte == 0 {
         output.write_str("\\0")
     } else if byte == 9 {
@@ -56,91 +56,91 @@ fn write_escaped_byte(
 }
 
 impl Debug for bool {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }
 
 impl Debug for void {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("()")
     }
 }
 
 impl Debug for u8 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }
 
 impl Debug for u16 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }
 
 impl Debug for u32 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }
 
 impl Debug for u64 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }
 
 impl Debug for u128 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }
 
 impl Debug for usize {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }
 
 impl Debug for i8 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }
 
 impl Debug for i16 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }
 
 impl Debug for i32 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }
 
 impl Debug for i64 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }
 
 impl Debug for i128 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }
 
 impl Debug for isize {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as(Display).fmt(output)
     }
 }
 
 impl Debug for char {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_byte(39)!;
         let code = self.*'bitvec.as(u32);
         if code <= 127 {
@@ -153,7 +153,7 @@ impl Debug for char {
 }
 
 impl Debug for str {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_byte(34)!;
         let text = self.*;
         let length = str_byte_length(text);
@@ -171,37 +171,37 @@ impl Debug for str {
 }
 
 impl Debug for Symbol {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_byte(46)!;
         self.as(Display).fmt(output)
     }
 }
 
 impl Debug for f16 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         float.write_f16(self.*, true, output)
     }
 }
 
 impl Debug for bf16 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         float.write_bf16(self.*, true, output)
     }
 }
 
 impl Debug for f32 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         float.write_f32(self.*, true, output)
     }
 }
 
 impl Debug for f64 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         float.write_f64(self.*, true, output)
     }
 }
 
-fn write_hex_u128(value: u128, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+fn write_hex_u128(value: u128, output: *W) -> !W.Err void where W :- ByteWriter {
     if value >= 16 {
         write_hex_u128(value / 16, output)!;
     }
@@ -210,7 +210,7 @@ fn write_hex_u128(value: u128, output: *W) -> !W.as(ByteWriter).Err void where W
 }
 
 impl Debug for ?T where T :- Debug {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         let value = unsafe { raw.read(self) };
         value match {
             inner? => {
@@ -233,7 +233,7 @@ where
     T :- Debug,
     requires not Type.predicates.is_error(T),
 {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         let value = unsafe { raw.read(self) };
         value match {
             inner! => {
@@ -261,7 +261,7 @@ where
     `impl Debug for *T` hijacks `value.ref.as(Debug).write_debug(out)` across
     the library (resolving `*T` before auto-deref to `T`).
 -}
-pub fn write_ptr_debug(ptr: *T, output: *W) -> !W.as(ByteWriter).Err void
+pub fn write_ptr_debug(ptr: *T, output: *W) -> !W.Err void
 where
     T,
     W :- ByteWriter,
@@ -272,7 +272,7 @@ where
 }
 
 impl Debug for Tuple<> {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("()")
     }
 }

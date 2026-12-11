@@ -235,7 +235,7 @@ where
         }
     }
 
-    pub fn format_jsonl(*self, out: *W) -> ![AllocErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    pub fn format_jsonl(*self, out: *W) -> ![AllocErr, W.Err] void where W :- ByteWriter {
         let cap = self.records.len().wrapping_mul(96usize).wrapping_add(64usize);
         var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(cap)!;
         self.format_jsonl_buf(buf.ref)!;
@@ -263,7 +263,7 @@ where
         }
     }
 
-    pub fn format_logfmt(*self, out: *W) -> ![AllocErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    pub fn format_logfmt(*self, out: *W) -> ![AllocErr, W.Err] void where W :- ByteWriter {
         let cap = self.records.len().wrapping_mul(64usize).wrapping_add(64usize);
         var buf = Vec<u8, .A = A, .allocator = alloc>.with_capacity(cap)!;
         self.format_logfmt_buf(buf.ref)!;

@@ -519,7 +519,7 @@ fn write_digits_slice(
     start: u8,
     end: u8,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     if count == 0 or count > 17 or start >= end or end > count {
         return;
     }
@@ -553,7 +553,7 @@ fn write_digits_slice(
     }
 }
 
-fn write_zero_bytes(count: i32, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+fn write_zero_bytes(count: i32, output: *W) -> !W.Err void where W :- ByteWriter {
     if count <= 0 or count > 100 {
         return;
     }
@@ -564,7 +564,7 @@ fn write_zero_bytes(count: i32, output: *W) -> !W.as(ByteWriter).Err void where 
     }
 }
 
-fn write_exp_uint(value: u32, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+fn write_exp_uint(value: u32, output: *W) -> !W.Err void where W :- ByteWriter {
     if value >= 10 {
         write_exp_uint(value / 10, output)!;
     }
@@ -578,7 +578,7 @@ fn write_decimal_digits(
     dec: DecimalDigits,
     require_decimal: bool,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     if sign {
         output.write_byte(45)!;
     }
@@ -834,7 +834,7 @@ fn write_unpacked_float(
     u: UnpackedFloat,
     require_decimal: bool,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     if u.is_special {
         if u.mant != 0 {
             return output.write_str("NaN");
@@ -862,7 +862,7 @@ pub fn write_f64(
     value: f64,
     require_decimal: bool,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     write_unpacked_float(unpack_f64(value), require_decimal, output)
 }
 
@@ -870,7 +870,7 @@ pub fn write_f32(
     value: f32,
     require_decimal: bool,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     write_unpacked_float(unpack_f32(value), require_decimal, output)
 }
 
@@ -878,7 +878,7 @@ pub fn write_f16(
     value: f16,
     require_decimal: bool,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     write_unpacked_float(unpack_f16(value), require_decimal, output)
 }
 
@@ -886,13 +886,13 @@ pub fn write_bf16(
     value: bf16,
     require_decimal: bool,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     write_unpacked_float(unpack_bf16(value), require_decimal, output)
 }
 
 {- ── Zero-allocation fixed-precision & option-aware float formatting ──────── -}
 
-fn write_zero_bytes_u32(count: u32, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+fn write_zero_bytes_u32(count: u32, output: *W) -> !W.Err void where W :- ByteWriter {
     var rem = count;
     while rem >= 8 {
         output.write_str("00000000")!;
@@ -964,7 +964,7 @@ fn count_u128_digits(value: u128) -> u32 {
     count
 }
 
-fn write_u128_decimal(value: u128, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+fn write_u128_decimal(value: u128, output: *W) -> !W.Err void where W :- ByteWriter {
     let digits_count = count_u128_digits(value);
     if digits_count == 0 or digits_count > 39 {
         return;
@@ -992,7 +992,7 @@ fn write_u128_fixed(
     q: u128,
     p: u32,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     if sign {
         output.write_byte(45)!;
     }
@@ -1066,7 +1066,7 @@ fn round_decimal_to_keep(dec: DecimalDigits, keep: i32) -> DecimalDigits {
 fn write_fixed_zero(
     precision: u32,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     output.write_byte(48)!;
     if precision == 0 {
         return;
@@ -1298,7 +1298,7 @@ fn write_fixed_plan(
     plan: FixedDecimalPlan,
     precision: u32,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     if sign {
         output.write_byte(45)!;
     }
@@ -1422,7 +1422,7 @@ fn write_unpacked_float_fixed(
     u: UnpackedFloat,
     precision: u32,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     if u.is_special {
         if u.mant != 0 {
             return output.write_str("NaN");
@@ -1451,7 +1451,7 @@ fn write_float_abs_body(
     u_abs: UnpackedFloat,
     opts: FormatOptions,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     if opts.has_precision {
         write_unpacked_float_fixed(u_abs, opts.precision, output)
     } else {
@@ -1463,7 +1463,7 @@ fn write_unpacked_float_formatted(
     u: UnpackedFloat,
     opts: FormatOptions,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     if opts.sign == 0 and not opts.has_len and not opts.has_precision {
         return write_unpacked_float(u, false, output);
     }
@@ -1527,7 +1527,7 @@ pub fn write_f64_formatted(
     value: f64,
     opts: FormatOptions,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     write_unpacked_float_formatted(unpack_f64(value), opts, output)
 }
 
@@ -1535,7 +1535,7 @@ pub fn write_f32_formatted(
     value: f32,
     opts: FormatOptions,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     write_unpacked_float_formatted(unpack_f32(value), opts, output)
 }
 
@@ -1543,7 +1543,7 @@ pub fn write_f16_formatted(
     value: f16,
     opts: FormatOptions,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     write_unpacked_float_formatted(unpack_f16(value), opts, output)
 }
 
@@ -1551,6 +1551,6 @@ pub fn write_bf16_formatted(
     value: bf16,
     opts: FormatOptions,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     write_unpacked_float_formatted(unpack_bf16(value), opts, output)
 }

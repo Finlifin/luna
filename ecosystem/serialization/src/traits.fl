@@ -18,7 +18,7 @@ pub trait Serialize where format: Symbol {
     fn serialize_into(
         *self,
         writer: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter;
+    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter;
 
     fn serialize(
         *self,
@@ -49,14 +49,14 @@ pub trait StreamingSerialize where format: Symbol {
     fn step_stream(
         state: *EncoderState,
         writer: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] StreamStep where W :- ByteWriter;
+    ) -> ![SerializeErr, W.Err] StreamStep where W :- ByteWriter;
 
     fn finish_stream(state: EncoderState) -> !SerializeErr void;
 
     fn write_all_stream(
         *self,
         writer: *W,
-    ) -> ![SerializeErr, W.as(ByteWriter).Err] void where W :- ByteWriter {
+    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
         var state = self.as(StreamingSerialize<format>).begin_stream()!;
         while true {
             let step =

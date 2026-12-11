@@ -511,7 +511,7 @@ fn write_bitvec_debug(
     bits: u128,
     width: usize,
     output: *W,
-) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+) -> !W.Err void where W :- ByteWriter {
     output.write_str("0b")!;
     var i: usize = width;
     while i > 0usize {
@@ -547,7 +547,7 @@ impl Hash for BitVec<1> {
     }
 }
 impl Debug for BitVec<1> {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         write_bitvec_debug(self.*.as(u128), 1usize, output)
     }
 }
@@ -593,7 +593,7 @@ impl Hash for BitVec<2> {
     }
 }
 impl Debug for BitVec<2> {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         write_bitvec_debug(self.*.as(u128), 2usize, output)
     }
 }
@@ -657,7 +657,7 @@ impl Hash for BitVec<4> {
     }
 }
 impl Debug for BitVec<4> {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         write_bitvec_debug(self.*.as(u128), 4usize, output)
     }
 }
@@ -734,7 +734,7 @@ impl Hash for BitVec<8> {
     }
 }
 impl Debug for BitVec<8> {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         write_bitvec_debug(self.*.as(u128), 8usize, output)
     }
 }
@@ -807,7 +807,7 @@ impl Hash for BitVec<16> {
     }
 }
 impl Debug for BitVec<16> {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         write_bitvec_debug(self.*.as(u128), 16usize, output)
     }
 }
@@ -880,7 +880,7 @@ impl Hash for BitVec<32> {
     }
 }
 impl Debug for BitVec<32> {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         write_bitvec_debug(self.*.as(u128), 32usize, output)
     }
 }
@@ -953,7 +953,7 @@ impl Hash for BitVec<64> {
     }
 }
 impl Debug for BitVec<64> {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         write_bitvec_debug(self.*.as(u128), 64usize, output)
     }
 }
@@ -1026,7 +1026,7 @@ impl Hash for BitVec<128> {
     }
 }
 impl Debug for BitVec<128> {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         write_bitvec_debug(self.*.as(u128), 128usize, output)
     }
 }

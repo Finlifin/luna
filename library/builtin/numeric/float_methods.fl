@@ -52,7 +52,7 @@ impl Eq for FpCategory {
 }
 
 impl Debug for FpCategory {
-    fn write_debug(*self, output: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.* match {
             .nan => output.write_str("FpCategory.nan"),
             .infinite => output.write_str("FpCategory.infinite"),
