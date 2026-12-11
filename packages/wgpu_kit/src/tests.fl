@@ -1,0 +1,109 @@
+use builtin.mem.size_of;
+use encoder.{CommandEncoder, Framebuffer};
+use graph.{PassKind, RenderGraph};
+use std.prelude.*;
+use types.{
+    BufferId,
+    GpuErr,
+    LinearColor,
+    ScissorRect,
+    TextureFormat,
+    TextureId,
+    linear_to_srgb,
+    srgb_to_linear,
+};
+use vk_kit.{
+    VK_FORMAT_R8G8B8A8_SRGB,
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+};
+
+fn check(cond: bool) {
+    if not cond {
+        builtin.control.runtime_abort();
+    }
+}
+
+test wgpu_srgb_and_oklab_perceptual_color_roundtrip {
+    let lin = srgb_to_linear(0.5f32);
+    check(lin > 0.21f32 and lin < 0.22f32);
+    let back = linear_to_srgb(lin);
+    let diff = if back > 0.5f32 { back - 0.5f32 } else { 0.5f32 - back };
+    check(diff < 0.001f32);
+
+    let blue = LinearColor.from_hex(0x3B82F6u32, 1.0f32);
+    let purple = LinearColor.from_hex(0xA855F7u32, 1.0f32);
+    let mid = blue.lerp_oklab(purple, 0.5f32);
+    let (mr, mg, mb, ma) = mid.to_srgb_u8();
+    check(ma == 255u8);
+    check(mb > 180u8);
+    check(mr > 80u8);
+    check(mg < 160u8);
+}
+
+test wgpu_handles_and_vk_format_bridge {
+    check(size_of(?BufferId) == 8usize);
+    check(size_of(?TextureId) == 8usize);
+    let b = BufferId.from_parts(42u32, 7u32);
+    check(b.index() == 42u32);
+    check(b.generation() == 7u32);
+    check(TextureFormat.rgba8_unorm_srgb.to_vk_format() == VK_FORMAT_R8G8B8A8_SRGB);
+    check(TextureFormat.rgba16_float.bytes_per_pixel() == 8usize);
+}
+
+test wgpu_render_graph_topological_sort_sync2_barriers_and_cycle_rejection {
+    var rg = RenderGraph.new();
+    let p_cull = rg.add_pass("tile_binning", .compute);
+    let p_raster = rg.add_pass("fine_raster", .compute);
+    let p_composite = rg.add_pass("swapchain_composite", .graphics);
+    rg.add_dependency(p_cull, p_raster);
+    rg.add_dependency(p_raster, p_composite);
+
+    let sched = rg.compile()! {
+        _ => {
+            check(false);
+            return;
+        },
+    };
+    check(sched.pass_count() == 3usize);
+    check(sched.pass_at(0usize) == p_cull);
+    check(sched.pass_at(1usize) == p_raster);
+    check(sched.pass_at(2usize) == p_composite);
+    check(sched.barrier_count() == 2usize);
+    check(sched.barrier_at(0usize).src_stage_mask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    check(sched.barrier_at(1usize).src_stage_mask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+
+    -- Adversarial cyclic graph must be rejected with GpuErr.CyclicRenderGraph
+    var bad = RenderGraph.new();
+    let a = bad.add_pass("a", .compute);
+    let b = bad.add_pass("b", .graphics);
+    bad.add_dependency(a, b);
+    bad.add_dependency(b, a);
+    let is_cyclic = bad.compile() match {
+        _! => false,
+        error GpuErr.CyclicRenderGraph => true,
+        error _ => false,
+    };
+    check(is_cyclic);
+}
+
+test wgpu_command_encoder_and_scissor_clipped_framebuffer {
+    var fb = Framebuffer.new(16u32, 16u32);
+    var enc = CommandEncoder.new();
+    enc.clear(LinearColor.from_srgb_u8(16u8, 24u8, 32u8, 255u8));
+    enc.set_scissor(ScissorRect {
+        x: 4i32,
+        y: 4i32,
+        width: 8u32,
+        height: 8u32,
+    });
+    enc.fill_rect(0i32, 0i32, 16u32, 16u32, LinearColor.from_srgb_u8(255u8, 0u8, 0u8, 255u8));
+    enc.execute_on(fb.ref);
+
+    -- Outside scissor remains clear color
+    let (r0, g0, b0, a0) = fb.pixel_rgba(1u32, 1u32);
+    check(r0 == 16u8 and g0 == 24u8 and b0 == 32u8 and a0 == 255u8);
+    -- Inside scissor is filled red
+    let (r1, g1, b1, a1) = fb.pixel_rgba(6u32, 6u32);
+    check(r1 == 255u8 and g1 == 0u8 and b1 == 0u8 and a1 == 255u8);
+}

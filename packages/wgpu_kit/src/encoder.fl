@@ -1,0 +1,202 @@
+{-
+    CommandEncoder & Reference sRGB Framebuffer.
+    Provides deterministic, pixel-exact linear-light compositing, scissor
+    clipping, and sRGB encoding so GPU pipelines and Silver GUI can be verified
+    headlessly with zero hardware dependency.
+-}
+use std.collections.Vec;
+use std.prelude.*;
+use types.{BlendMode, Extent2D, LinearColor, ScissorRect, clamp01, linear_to_srgb, srgb_to_linear};
+
+pub enum DrawCmd {
+    clear(LinearColor),
+    set_scissor(ScissorRect),
+    fill_rect(i32, i32, u32, u32, LinearColor),
+    dispatch_compute(u32, u32, u32),
+}
+
+derive Clone, Copy, Debug for DrawCmd;
+
+pub struct CommandEncoder {
+    commands: Vec<DrawCmd>,
+}
+
+impl CommandEncoder {
+    pub fn new() -> Self {
+        CommandEncoder {
+            commands: Vec<DrawCmd>.new(),
+        }
+    }
+
+    pub fn clear(*self, color: LinearColor) {
+        self.commands.push(DrawCmd.clear(color));
+    }
+
+    pub fn set_scissor(*self, rect: ScissorRect) {
+        self.commands.push(DrawCmd.set_scissor(rect));
+    }
+
+    pub fn fill_rect(*self, x: i32, y: i32, w: u32, h: u32, color: LinearColor) {
+        self.commands.push(DrawCmd.fill_rect(x, y, w, h, color));
+    }
+
+    pub fn dispatch_compute(*self, gx: u32, gy: u32, gz: u32) {
+        self.commands.push(DrawCmd.dispatch_compute(gx, gy, gz));
+    }
+
+    pub fn command_count(*self) -> usize {
+        self.commands.len()
+    }
+
+    pub fn execute_on(*self, fb: *Framebuffer) {
+        var i: usize = 0;
+        while i < self.commands.len() {
+            let cmd = self.commands[i].*;
+            cmd match {
+                DrawCmd.clear(c) => fb.clear(c),
+                DrawCmd.set_scissor(sc) => fb.set_scissor(sc),
+                DrawCmd.fill_rect(x, y, w, h, c) => {
+                    var py: i32 = y;
+                    let end_y = y + h.as(i32);
+                    let end_x = x + w.as(i32);
+                    while py < end_y {
+                        var px: i32 = x;
+                        while px < end_x {
+                            fb.blend_pixel(px, py, c);
+                            px += 1i32;
+                        }
+                        py += 1i32;
+                    }
+                },
+                DrawCmd.dispatch_compute(_, _, _) => {},
+            }
+            i += 1;
+        }
+    }
+}
+
+{-
+    Owned RGBA8 sRGB framebuffer with linear-light Porter-Duff `source-over`
+    alpha blending and scissor clipping.
+-}
+pub struct Framebuffer {
+    width: u32,
+    height: u32,
+    scissor: ScissorRect,
+    pixels: Vec<u8>,
+}
+
+impl Framebuffer {
+    pub fn new(width: u32, height: u32) -> Self {
+        let total = width.as(usize) * height.as(usize) * 4usize;
+        var pixels = Vec<u8>.with_capacity(total);
+        var i: usize = 0;
+        while i < total {
+            pixels.push(0u8);
+            i += 1;
+        }
+        Framebuffer {
+            width: width,
+            height: height,
+            scissor: ScissorRect {
+                x: 0i32,
+                y: 0i32,
+                width: width,
+                height: height,
+            },
+            pixels: pixels,
+        }
+    }
+
+    pub fn width(*self) -> u32 {
+        self.width.*
+    }
+
+    pub fn height(*self) -> u32 {
+        self.height.*
+    }
+
+    pub fn set_scissor(*self, rect: ScissorRect) {
+        self.scissor.* = rect;
+    }
+
+    pub fn reset_scissor(*self) {
+        self.scissor.* = ScissorRect {
+            x: 0i32,
+            y: 0i32,
+            width: self.width.*,
+            height: self.height.*,
+        };
+    }
+
+    pub fn clear(*self, color: LinearColor) {
+        let (r, g, b, a) = color.to_srgb_u8();
+        let total = self.width.*.as(usize) * self.height.*.as(usize);
+        var i: usize = 0;
+        while i < total {
+            let base = i * 4usize;
+            self.pixels[base].* = r;
+            self.pixels[base + 1usize].* = g;
+            self.pixels[base + 2usize].* = b;
+            self.pixels[base + 3usize].* = a;
+            i += 1;
+        }
+    }
+
+    {- Blend a linear-light RGBA color onto pixel `(x, y)` respecting scissor clip. -}
+    pub fn blend_pixel(*self, x: i32, y: i32, src: LinearColor) {
+        if x < 0i32 or y < 0i32 {
+            return;
+        }
+        let ux = x.as(u32);
+        let uy = y.as(u32);
+        if ux >= self.width.* or uy >= self.height.* {
+            return;
+        }
+        let sc = self.scissor.*;
+        if x < sc.x or y < sc.y {
+            return;
+        }
+        if x >= sc.x + sc.width.as(i32) or y >= sc.y + sc.height.as(i32) {
+            return;
+        }
+        let sa = clamp01(src.a);
+        if sa <= 0.0f32 {
+            return;
+        }
+        let base = (uy.as(usize) * self.width.*.as(usize) + ux.as(usize)) * 4usize;
+        if sa >= 0.9999f32 {
+            let (r, g, b, _) = src.to_srgb_u8();
+            self.pixels[base].* = r;
+            self.pixels[base + 1usize].* = g;
+            self.pixels[base + 2usize].* = b;
+            self.pixels[base + 3usize].* = 255u8;
+            return;
+        }
+        let dr = srgb_to_linear(self.pixels[base].*.as(f32) / 255.0f32);
+        let dg = srgb_to_linear(self.pixels[base + 1usize].*.as(f32) / 255.0f32);
+        let db = srgb_to_linear(self.pixels[base + 2usize].*.as(f32) / 255.0f32);
+        let da = self.pixels[base + 3usize].*.as(f32) / 255.0f32;
+        let inv = 1.0f32 - sa;
+        let out_a = sa + da * inv;
+        let out_r = src.r * sa + dr * inv;
+        let out_g = src.g * sa + dg * inv;
+        let out_b = src.b * sa + db * inv;
+        let (out_ru, out_gu, out_bu, out_au) =
+            LinearColor.new(out_r, out_g, out_b, out_a).to_srgb_u8();
+        self.pixels[base].* = out_ru;
+        self.pixels[base + 1usize].* = out_gu;
+        self.pixels[base + 2usize].* = out_bu;
+        self.pixels[base + 3usize].* = out_au;
+    }
+
+    pub fn pixel_rgba(*self, x: u32, y: u32) -> Tuple<u8, u8, u8, u8> {
+        let base = (y.as(usize) * self.width.*.as(usize) + x.as(usize)) * 4usize;
+        (
+            self.pixels[base].*,
+            self.pixels[base + 1usize].*,
+            self.pixels[base + 2usize].*,
+            self.pixels[base + 3usize].*,
+        )
+    }
+}

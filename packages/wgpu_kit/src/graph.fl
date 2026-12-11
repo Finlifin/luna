@@ -1,0 +1,207 @@
+{-
+    Modern Frame-Graph / RenderGraph DAG scheduler with Kahn topological sort,
+    cycle rejection (`GpuErr.CyclicRenderGraph`), and automatic Vulkan 1.3
+    Synchronization2 (`VkMemoryBarrier2`) dependency barrier synthesis.
+-}
+use std.collections.Vec;
+use std.prelude.*;
+use types.GpuErr;
+use vk_kit.{
+    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+    VK_ACCESS_2_SHADER_READ_BIT,
+    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+    VK_ACCESS_2_TRANSFER_READ_BIT,
+    VK_ACCESS_2_TRANSFER_WRITE_BIT,
+    VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+    VkFlags64,
+    VkMemoryBarrier2,
+};
+
+pub enum PassKind {
+    compute,
+    graphics,
+    transfer,
+}
+
+derive Clone, Copy, Eq, Debug for PassKind;
+
+impl PassKind {
+    pub pure fn write_stage(self) -> VkFlags64 {
+        self match {
+            .compute => VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .graphics => VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .transfer => VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+        }
+    }
+
+    pub pure fn write_access(self) -> VkFlags64 {
+        self match {
+            .compute => VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            .graphics => VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .transfer => VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        }
+    }
+
+    pub pure fn read_stage(self) -> VkFlags64 {
+        self match {
+            .compute => VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .graphics => VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .transfer => VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+        }
+    }
+
+    pub pure fn read_access(self) -> VkFlags64 {
+        self match {
+            .compute => VK_ACCESS_2_SHADER_READ_BIT,
+            .graphics => VK_ACCESS_2_SHADER_READ_BIT,
+            .transfer => VK_ACCESS_2_TRANSFER_READ_BIT,
+        }
+    }
+}
+
+pub struct PassNode {
+    id: u32,
+    kind: PassKind,
+    name: str,
+}
+
+derive Clone, Copy, Debug for PassNode;
+
+pub struct PassEdge {
+    from_pass: u32,
+    to_pass: u32,
+}
+
+derive Clone, Copy, Eq, Debug for PassEdge;
+
+pub struct CompiledSchedule {
+    order: Vec<u32>,
+    barriers: Vec<VkMemoryBarrier2>,
+}
+
+impl CompiledSchedule {
+    pub fn pass_count(*self) -> usize {
+        self.order.len()
+    }
+
+    pub fn pass_at(*self, idx: usize) -> u32 {
+        self.order[idx].*
+    }
+
+    pub fn barrier_count(*self) -> usize {
+        self.barriers.len()
+    }
+
+    pub fn barrier_at(*self, idx: usize) -> VkMemoryBarrier2 {
+        self.barriers[idx].*
+    }
+}
+
+pub struct RenderGraph {
+    passes: Vec<PassNode>,
+    edges: Vec<PassEdge>,
+}
+
+impl RenderGraph {
+    pub fn new() -> Self {
+        RenderGraph {
+            passes: Vec<PassNode>.new(),
+            edges: Vec<PassEdge>.new(),
+        }
+    }
+
+    pub fn add_pass(*self, name: str, kind: PassKind) -> u32 {
+        let id = self.passes.len().as(u32);
+        self.passes.push(PassNode {
+            id: id,
+            kind: kind,
+            name: name,
+        });
+        id
+    }
+
+    pub fn add_dependency(*self, producer: u32, consumer: u32) {
+        self.edges.push(PassEdge {
+            from_pass: producer,
+            to_pass: consumer,
+        });
+    }
+
+    {-
+        Topologically sort the pass DAG via Kahn's algorithm and synthesize
+        exact Vulkan 1.3 `VkMemoryBarrier2` transitions along every edge.
+        Rejects cyclic graphs with `GpuErr.CyclicRenderGraph`.
+    -}
+    pub fn compile(*self) -> !GpuErr CompiledSchedule {
+        let n = self.passes.len();
+        var in_deg = Vec<u32>.new();
+        var i: usize = 0;
+        while i < n {
+            in_deg.push(0u32);
+            i += 1;
+        }
+        var e: usize = 0;
+        while e < self.edges.len() {
+            let to = self.edges[e].to_pass.*.as(usize);
+            if to < n {
+                in_deg[to].* += 1u32;
+            }
+            e += 1;
+        }
+        var ready = Vec<u32>.new();
+        var k: usize = 0;
+        while k < n {
+            if in_deg[k].* == 0u32 {
+                ready.push(k.as(u32));
+            }
+            k += 1;
+        }
+        var order = Vec<u32>.new();
+        var head: usize = 0;
+        while head < ready.len() {
+            let cur = ready[head].*;
+            head += 1;
+            order.push(cur);
+            var ei: usize = 0;
+            while ei < self.edges.len() {
+                if self.edges[ei].from_pass.* == cur {
+                    let dst = self.edges[ei].to_pass.*.as(usize);
+                    if dst < n and in_deg[dst].* > 0u32 {
+                        in_deg[dst].* -= 1u32;
+                        if in_deg[dst].* == 0u32 {
+                            ready.push(dst.as(u32));
+                        }
+                    }
+                }
+                ei += 1;
+            }
+        }
+        if order.len() != n {
+            return error GpuErr.CyclicRenderGraph;
+        }
+        var barriers = Vec<VkMemoryBarrier2>.new();
+        var bi: usize = 0;
+        while bi < self.edges.len() {
+            let src_id = self.edges[bi].from_pass.*.as(usize);
+            let dst_id = self.edges[bi].to_pass.*.as(usize);
+            if src_id < n and dst_id < n {
+                let src_k = self.passes[src_id].kind.*;
+                let dst_k = self.passes[dst_id].kind.*;
+                barriers.push(VkMemoryBarrier2.new(
+                    src_k.write_stage(),
+                    src_k.write_access(),
+                    dst_k.read_stage(),
+                    dst_k.read_access(),
+                ));
+            }
+            bi += 1;
+        }
+        CompiledSchedule {
+            order: order,
+            barriers: barriers,
+        }
+    }
+}

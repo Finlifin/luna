@@ -202,6 +202,8 @@ pub struct VkMemoryBarrier2 {
     dst_access_mask: VkFlags64,
 }
 
+derive Clone, Copy for VkMemoryBarrier2;
+
 impl VkMemoryBarrier2 {
     pub pure fn new(
         src_stage: VkFlags64,

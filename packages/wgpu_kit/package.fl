@@ -1,0 +1,24 @@
+{-
+    Package manifest for `lang.flurry.packages.wgpu_kit`.
+    Modern WebGPU-specification portable GPU abstraction, Oklab/sRGB perceptual
+    color math, RenderGraph DAG pass scheduler with Vulkan 1.3 Synchronization2
+    barrier synthesis, CommandEncoder, and deterministic reference Framebuffer.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "wgpu_kit",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Modern WebGPU-spec portable GPU abstraction, RenderGraph with Sync2 barrier synthesis, and reference sRGB framebuffer",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+        vk_kit: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../vk_kit",
+        },
+    },
+}
