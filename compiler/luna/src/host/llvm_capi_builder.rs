@@ -4177,6 +4177,17 @@ mod imp {
             ret_ty: LlvmTypeId,
             name: &str,
         ) -> LlvmValId {
+            self.build_indirect_call_with_cc(fn_ptr, CallConv::C, args, ret_ty, name)
+        }
+
+        fn build_indirect_call_with_cc(
+            &mut self,
+            fn_ptr: LlvmValId,
+            abi: CallConv,
+            args: &[LlvmValId],
+            ret_ty: LlvmTypeId,
+            name: &str,
+        ) -> LlvmValId {
             let Some(active) = &self.active else {
                 return self.push_val(null_mut());
             };
@@ -4220,6 +4231,8 @@ mod imp {
                     c_name.as_ptr(),
                 )
             };
+            let cc = self.call_conv_code(abi);
+            unsafe { (sym.set_instruction_call_conv)(call_inst, cc) };
             if ret_is_void {
                 self.const_null(ret_ty)
             } else {

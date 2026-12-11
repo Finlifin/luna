@@ -380,6 +380,17 @@ pub trait LlvmBuilderSink {
         name: &str,
     ) -> LlvmValId;
 
+    fn build_indirect_call_with_cc(
+        &mut self,
+        fn_ptr: LlvmValId,
+        _abi: CallConv,
+        args: &[LlvmValId],
+        ret_ty: LlvmTypeId,
+        name: &str,
+    ) -> LlvmValId {
+        self.build_indirect_call(fn_ptr, args, ret_ty, name)
+    }
+
     fn build_intrinsic(
         &mut self,
         family: DeclId,
@@ -1474,7 +1485,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             while let Some(cl) = pending.pop() {
                 let cl_fn = self
                     .sink
-                    .define_fn(&cl.symbol, CallConv::C, &cl.param_tys, cl.ret_ty);
+                    .define_fn(&cl.symbol, CallConv::FlurryFast, &cl.param_tys, cl.ret_ty);
                 let cl_entry = self.sink.append_block(cl_fn, "entry");
                 self.sink.position_at_end(cl_entry);
 
@@ -3455,9 +3466,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 } else {
                     inst_ty
                 };
-                let call_res =
-                    self.sink
-                        .build_indirect_call(fn_ptr, &call_vals, call_ret_ty, "icall");
+                let call_res = self.sink.build_indirect_call_with_cc(
+                    fn_ptr,
+                    CallConv::FlurryFast,
+                    &call_vals,
+                    call_ret_ty,
+                    "icall",
+                );
                 if inst_ty_term == TermId::NEVER {
                     self.sink.build_unreachable();
                     ctx.terminated = true;
@@ -3860,9 +3875,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     self.lower_type(ret_term)
                 };
                 let cl_sym = format!("{}_cl_{}", ctx.unit.symbol, id.0);
-                let cl_fn =
-                    self.sink
-                        .declare_external_fn(&cl_sym, CallConv::C, &cl_param_tys, cl_ret_ty);
+                let cl_fn = self.sink.declare_external_fn(
+                    &cl_sym,
+                    CallConv::FlurryFast,
+                    &cl_param_tys,
+                    cl_ret_ty,
+                );
                 let fn_ptr = self.sink.fn_ptr_val(cl_fn);
 
                 if captures.is_empty() {
