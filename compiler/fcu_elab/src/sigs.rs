@@ -1690,11 +1690,19 @@ pub fn eval_type_expr(
                     return Ok(pool.intern_term(tid, &TermKey::Primitive(prim)));
                 }
             }
-            let mut args = SmallVec::<[TermId; 8]>::new();
+            let mut pos_args = SmallVec::<[TermId; 8]>::new();
+            let mut named_args = SmallVec::<[(semantic_pool::SymId, TermId); 4]>::new();
             for seg in segments {
                 for a in &seg.args {
-                    if let OwnedArg::Positional(ae) | OwnedArg::Named(_, ae) = a {
-                        args.push(eval_type_expr(exec, pt, file, *ae, scope)?);
+                    match a {
+                        OwnedArg::Positional(ae) => {
+                            pos_args.push(eval_type_expr(exec, pt, file, *ae, scope)?);
+                        }
+                        OwnedArg::Named(name, ae) => {
+                            let sym = pool.intern_sym(tid, name);
+                            named_args.push((sym, eval_type_expr(exec, pt, file, *ae, scope)?));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1702,12 +1710,20 @@ pub fn eval_type_expr(
                 .and_then(|(p, i)| file.resolve_def(p, i))
                 .or_else(|| resolve_path_in_fcu(pt, file, segments));
             if let Some(d) = decl {
-                return resolve_decl_as_type_in_scope(exec, pt, d, &args, scope.self_ty);
+                return resolve_decl_as_type_with_named_in_scope(
+                    exec,
+                    pt,
+                    d,
+                    &pos_args,
+                    &named_args,
+                    scope.self_ty,
+                );
             }
             Ok(TermId::ANY_TYPE)
         }
         OwnedExprKind::Application(head, args) | OwnedExprKind::NFApplication(head, args) => {
-            let mut eval_args = SmallVec::<[TermId; 8]>::with_capacity(args.len());
+            let mut pos_args = SmallVec::<[TermId; 8]>::with_capacity(args.len());
+            let mut named_args = SmallVec::<[(semantic_pool::SymId, TermId); 4]>::new();
             // When calling a parameterized comptime fn like `SoaTuple<f32, f32, u64>()` or
             // `StructOfTuple<f32, f32, u64>()`, the AST is `Application(NFApplication(head, nf_args), call_args)`.
             // Evaluate the `<...>` clause args FIRST so they are not dropped!
@@ -1715,12 +1731,15 @@ pub fn eval_type_expr(
                 if let OwnedExprKind::NFApplication(inner_head, nf_args) = &file.expr(*head).kind {
                     for a in nf_args {
                         match a {
+                            OwnedArg::Named(name, e) => {
+                                let sym = pool.intern_sym(tid, name);
+                                named_args.push((sym, eval_type_expr(exec, pt, file, *e, scope)?));
+                            }
                             OwnedArg::Positional(e)
-                            | OwnedArg::Named(_, e)
                             | OwnedArg::Implicit(e)
                             | OwnedArg::Expand(e)
                             | OwnedArg::PostLambda(e) => {
-                                eval_args.push(eval_type_expr(exec, pt, file, *e, scope)?);
+                                pos_args.push(eval_type_expr(exec, pt, file, *e, scope)?);
                             }
                         }
                     }
@@ -1730,12 +1749,15 @@ pub fn eval_type_expr(
                 };
             for a in args {
                 match a {
+                    OwnedArg::Named(name, e) => {
+                        let sym = pool.intern_sym(tid, name);
+                        named_args.push((sym, eval_type_expr(exec, pt, file, *e, scope)?));
+                    }
                     OwnedArg::Positional(e)
-                    | OwnedArg::Named(_, e)
                     | OwnedArg::Implicit(e)
                     | OwnedArg::Expand(e)
                     | OwnedArg::PostLambda(e) => {
-                        eval_args.push(eval_type_expr(exec, pt, file, *e, scope)?);
+                        pos_args.push(eval_type_expr(exec, pt, file, *e, scope)?);
                     }
                 }
             }
@@ -1750,7 +1772,7 @@ pub fn eval_type_expr(
                 _ => false,
             };
             if is_bitvec_head {
-                if let Some(&width_term) = eval_args.first() {
+                if let Some(&width_term) = pos_args.first() {
                     if let TermData::ValInt(big) = pool.view(width_term) {
                         if let Some(w) = big.to_i32() {
                             if w > 0 {
@@ -1764,7 +1786,14 @@ pub fn eval_type_expr(
                 }
             }
             if let Some(decl) = resolve_expr_to_decl(pt, file, effective_head) {
-                return resolve_decl_as_type(exec, pt, decl, &eval_args);
+                return resolve_decl_as_type_with_named_in_scope(
+                    exec,
+                    pt,
+                    decl,
+                    &pos_args,
+                    &named_args,
+                    None,
+                );
             }
             let head_term = eval_type_expr(exec, pt, file, effective_head, scope)?;
             Ok(head_term)
@@ -2195,6 +2224,22 @@ pub fn resolve_decl_as_type_in_scope(
     args: &[TermId],
     self_ty: Option<TermId>,
 ) -> ElabResult<TermId> {
+    resolve_decl_as_type_with_named_in_scope(exec, pt, decl, args, &[], self_ty)
+}
+
+pub fn resolve_decl_as_type_with_named_in_scope(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    decl: DeclId,
+    pos_args: &[TermId],
+    named_args: &[(semantic_pool::SymId, TermId)],
+    self_ty: Option<TermId>,
+) -> ElabResult<TermId> {
+    let mut flat_args: SmallVec<[TermId; 8]> = SmallVec::from_slice(pos_args);
+    for &(_, v) in named_args {
+        flat_args.push(v);
+    }
+    let args: &[TermId] = &flat_args;
     let pool = &pt.fcu.pool;
     let tid = pt.tid;
     let Some(meta) = pt.fcu.decls.meta(decl).copied() else {
@@ -2286,6 +2331,46 @@ pub fn resolve_decl_as_type_in_scope(
             if !sig_in_progress {
                 if let Ok(sig_data) = pt.ensure_decl_sig(decl, exec) {
                     let tparams = fcu_tyres::decode_param_decls(pool, sig_data.type_params);
+                    if !named_args.is_empty() && !tparams.is_empty() {
+                        let mut slots: SmallVec<[Option<TermId>; 8]> =
+                            smallvec::smallvec![None; tparams.len()];
+                        for (pi, &v) in pos_args.iter().enumerate() {
+                            if pi < slots.len() {
+                                slots[pi] = Some(v);
+                            }
+                        }
+                        let mut unmatched: SmallVec<[TermId; 4]> = SmallVec::new();
+                        for &(sym, v) in named_args {
+                            if let Some(idx) = tparams.iter().position(|pd| pd.name.get() == Some(sym)) {
+                                slots[idx] = Some(v);
+                            } else {
+                                unmatched.push(v);
+                            }
+                        }
+                        let mut aligned: SmallVec<[TermId; 8]> =
+                            SmallVec::with_capacity(tparams.len());
+                        for (i, pd) in tparams.iter().enumerate() {
+                            if let Some(v) = slots[i] {
+                                aligned.push(v);
+                            } else if pd.default_val != TermId::ANY_TYPE {
+                                let def_term = semantic_pool::subst_term(
+                                    pool,
+                                    tid,
+                                    pd.default_val,
+                                    0,
+                                    &aligned,
+                                );
+                                aligned.push(def_term);
+                            } else if let Some(u) = unmatched.first().copied() {
+                                unmatched.remove(0);
+                                aligned.push(u);
+                            } else {
+                                break;
+                            }
+                        }
+                        aligned.extend_from_slice(&unmatched);
+                        full_args = aligned;
+                    }
                     let active_file = pt
                         .fcu
                         .decls

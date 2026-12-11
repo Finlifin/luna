@@ -707,6 +707,7 @@ fn default_is_copy_rec(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
             ..
         } => true,
         TermData::Optional(inner) => default_is_copy_rec(fcu, inner, depth + 1),
+        TermData::Computation { result, .. } => default_is_copy_rec(fcu, result, depth + 1),
         TermData::Tuple(elems) => elems
             .iter()
             .all(|&e| default_is_copy_rec(fcu, e, depth + 1)),

@@ -116,6 +116,10 @@ pub mod bc_op {
 
     pub const TUPLE_APPEND: u8 = 0x27;
 
+    pub const BIT_AND: u8 = 0x28;
+
+    pub const BIT_OR: u8 = 0x29;
+
     // ── Format A (0x40..=0x7F): [dst:5 | base:5 | imm12:12] + mode(2b) ──────
     pub const LOAD: u8 = 0x40;
 
@@ -1528,30 +1532,46 @@ impl<'a> BcCompiler<'a> {
                 self.emit_r(bc_op::NOT, dst, src, 0, 0, expr);
             }
             ExprView::And(l, r) => {
-                let lr = self.compile_expr(l, dst)?;
-                if lr != dst {
-                    self.emit_r(bc_op::MOV, dst, lr, 0, 0, l);
+                if matches!(
+                    self.pool.view(ty),
+                    semantic_pool::TermData::Primitive(semantic_pool::Primitive::BitVec(_))
+                ) {
+                    let (lr, rr) = self.compile_pair(l, r, dst, expr)?;
+                    self.emit_r(bc_op::BIT_AND, dst, lr, rr, 0, expr);
+                } else {
+                    let lr = self.compile_expr(l, dst)?;
+                    if lr != dst {
+                        self.emit_r(bc_op::MOV, dst, lr, 0, 0, l);
+                    }
+                    let j_short = self.emit_jump_placeholder(bc_op::JMP_IF_NOT, dst, expr);
+                    let rr = self.compile_expr(r, dst)?;
+                    if rr != dst {
+                        self.emit_r(bc_op::MOV, dst, rr, 0, 0, r);
+                    }
+                    let end_pc = self.code.len();
+                    self.patch_jump(j_short, end_pc)?;
                 }
-                let j_short = self.emit_jump_placeholder(bc_op::JMP_IF_NOT, dst, expr);
-                let rr = self.compile_expr(r, dst)?;
-                if rr != dst {
-                    self.emit_r(bc_op::MOV, dst, rr, 0, 0, r);
-                }
-                let end_pc = self.code.len();
-                self.patch_jump(j_short, end_pc)?;
             }
             ExprView::Or(l, r) => {
-                let lr = self.compile_expr(l, dst)?;
-                if lr != dst {
-                    self.emit_r(bc_op::MOV, dst, lr, 0, 0, l);
+                if matches!(
+                    self.pool.view(ty),
+                    semantic_pool::TermData::Primitive(semantic_pool::Primitive::BitVec(_))
+                ) {
+                    let (lr, rr) = self.compile_pair(l, r, dst, expr)?;
+                    self.emit_r(bc_op::BIT_OR, dst, lr, rr, 0, expr);
+                } else {
+                    let lr = self.compile_expr(l, dst)?;
+                    if lr != dst {
+                        self.emit_r(bc_op::MOV, dst, lr, 0, 0, l);
+                    }
+                    let j_short = self.emit_jump_placeholder(bc_op::JMP_IF, dst, expr);
+                    let rr = self.compile_expr(r, dst)?;
+                    if rr != dst {
+                        self.emit_r(bc_op::MOV, dst, rr, 0, 0, r);
+                    }
+                    let end_pc = self.code.len();
+                    self.patch_jump(j_short, end_pc)?;
                 }
-                let j_short = self.emit_jump_placeholder(bc_op::JMP_IF, dst, expr);
-                let rr = self.compile_expr(r, dst)?;
-                if rr != dst {
-                    self.emit_r(bc_op::MOV, dst, rr, 0, 0, r);
-                }
-                let end_pc = self.code.len();
-                self.patch_jump(j_short, end_pc)?;
             }
             ExprView::UnaryConv { op, operand } => {
                 let src = self.compile_expr(operand, dst)?;

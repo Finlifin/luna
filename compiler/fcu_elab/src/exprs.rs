@@ -118,10 +118,14 @@ pub fn elaborate_body_in_unit(
 /// error-handling and value coercion operate strictly on the result/error ABI without contaminating
 /// `ErrorWrap` with an outer `Computation` wrapper.
 fn unwrap_computation(pool: &semantic_pool::SemanticPool, tr: TypeRef) -> TypeRef {
-    match pool.view(tr.core) {
-        TermData::Computation { result, .. } => TypeRef::new(result, tr.env),
-        _ => tr,
+    let mut cur = tr.core;
+    for _ in 0..8 {
+        match pool.view(cur) {
+            TermData::Computation { result, .. } => cur = result,
+            _ => break,
+        }
     }
+    TypeRef::new(cur, tr.env)
 }
 
 fn optional_nesting_depth(pool: &semantic_pool::SemanticPool, mut term: TermId) -> u32 {
@@ -2325,6 +2329,7 @@ fn elaborate_expr_guarded(
         }
         OwnedExprKind::ErrorPropagate(inner) => {
             let (v_e, v_ty) = elaborate_expr(exec, elab, file, *inner, None)?;
+            let v_ty = unwrap_computation(elab.pool(), v_ty);
             match elab.pool().view(v_ty.core) {
                 TermData::ErrorResult { errors, result } => {
                     let ok_ty = TypeRef::new(result, v_ty.env);
@@ -5436,17 +5441,26 @@ fn check_effect_decls_allowed(
         elab.handled_effect_ops.iter().copied().collect();
     let mut has_symbolic_row = false;
     if let Some(exp_ret) = elab.expected_return_ty {
-        if let TermData::Computation { effects, .. } = elab.pool().view(exp_ret.core) {
-            for op in effects {
-                allowed_decls.push(op.decl);
+        let mut cur = exp_ret.core;
+        for _ in 0..8 {
+            if cur == TermId::ANY_TYPE
+                || matches!(
+                    elab.pool().view(cur),
+                    TermData::Bound { .. } | TermData::Rigid { .. }
+                )
+            {
+                has_symbolic_row = true;
+                break;
             }
-        } else if exp_ret.core == TermId::ANY_TYPE
-            || matches!(
-                elab.pool().view(exp_ret.core),
-                TermData::Bound { .. } | TermData::Rigid { .. }
-            )
-        {
-            has_symbolic_row = true;
+            match elab.pool().view(cur) {
+                TermData::Computation { effects, result } => {
+                    for op in effects {
+                        allowed_decls.push(op.decl);
+                    }
+                    cur = result;
+                }
+                _ => break,
+            }
         }
     }
     if has_symbolic_row {
@@ -5922,6 +5936,12 @@ fn elaborate_error_handle_expr(
     // `ErrorConversion::Success`). Never assign `expected` (which may be an outer `ErrorResult`)
     // directly to `ok_loc` — doing so would misread the unwrapped payload bits as `{ tag, payload }`!
     let mut scrut_errors: SmallVec<[TermId; 4]> = SmallVec::new();
+    let scrut_unwrapped = unwrap_computation(elab.pool(), scrut_ty);
+    let scrut_is_comp = scrut_unwrapped.core != scrut_ty.core;
+    let scrut_ty = match elab.pool().view(scrut_unwrapped.core) {
+        TermData::ErrorResult { .. } | TermData::DeferredErrorResult { .. } => scrut_unwrapped,
+        _ => scrut_ty,
+    };
     let (default_err_pat_ty, ok_ty) = match elab.pool().view(scrut_ty.core) {
         TermData::DeferredErrorResult { result, .. } => {
             let res_tr = TypeRef::new(result, scrut_ty.env);
@@ -5969,7 +5989,7 @@ fn elaborate_error_handle_expr(
             };
             (pat_ty, out_ty)
         }
-        TermData::Computation { .. } => {
+        TermData::Computation { .. } if scrut_is_comp => {
             let diag = elab.emit_error(
                 span,
                 Some(2242),
@@ -6320,6 +6340,48 @@ fn elaborate_error_handle_expr(
         body: ok_body,
     });
 
+    // Per `docs/algebraic-effect-and-delimited-continuation/error-handling.md`, handler arms
+    // may produce new `error E` values (independent output error row). Detect arms that may
+    // construct an error so they are elaborated against an error-compatible expected type
+    // rather than rejected against the unwrapped non-error `ok_ty`.
+    fn expr_may_produce_error(file: &OwnedFileHir, expr_id: OwnedExprId, depth: u8) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        match &file.expr(expr_id).kind {
+            OwnedExprKind::ErrorNew(_) => true,
+            OwnedExprKind::Block(b) | OwnedExprKind::UnsafeBlock(b) => {
+                b.expr.is_some_and(|t| expr_may_produce_error(file, t, depth + 1))
+            }
+            OwnedExprKind::If(_, tb, eb) => {
+                tb.expr
+                    .is_some_and(|t| expr_may_produce_error(file, t, depth + 1))
+                    || eb.is_some_and(|e| expr_may_produce_error(file, e, depth + 1))
+            }
+            OwnedExprKind::Match(_, arms) => arms
+                .iter()
+                .any(|a| expr_may_produce_error(file, a.body, depth + 1)),
+            _ => false,
+        }
+    }
+
+    let expected_err_tr: Option<TypeRef> = expected.and_then(|exp| {
+        let u = unwrap_computation(elab.pool(), exp);
+        if matches!(
+            elab.pool().view(u.core),
+            TermData::ErrorResult { .. } | TermData::DeferredErrorResult { .. }
+        ) {
+            Some(u)
+        } else {
+            None
+        }
+    });
+
+    let mut raw_user_arms: SmallVec<[(body_ir::PatId, ExprId, ExprId, TypeRef); 8]> =
+        SmallVec::with_capacity(arms.len());
+    let mut produced_err_types: SmallVec<[TermId; 4]> = SmallVec::new();
+    let mut any_arm_produced_error = false;
+
     for (idx, arm) in arms.iter().enumerate() {
         // Resolve the concrete error type targeted by this arm when the scrutinee has a multi-error row
         // (e.g. `AllocErr.OutOfMemory` inside `![SerializeErr, AllocErr] void` -> `AllocErr`).
@@ -6341,10 +6403,28 @@ fn elaborate_error_handle_expr(
             }
             None => ExprId::NONE,
         };
-        let (raw_body_e, raw_body_ty) = elaborate_expr(exec, elab, file, arm.body, Some(ok_ty))?;
+        let arm_expected = if expr_may_produce_error(file, arm.body, 0) {
+            expected_err_tr
+        } else {
+            Some(ok_ty)
+        };
+        let (raw_body_e, raw_body_ty) = elaborate_expr(exec, elab, file, arm.body, arm_expected)?;
         elab.locals.pop_scope();
-        let (body_e, _body_ty) =
-            coerce_to_expected_wrapper(elab, raw_body_e, raw_body_ty, Some(ok_ty), range);
+        let raw_unwrapped = unwrap_computation(elab.pool(), raw_body_ty);
+        match elab.pool().view(raw_unwrapped.core) {
+            TermData::ErrorResult { errors, .. } => {
+                any_arm_produced_error = true;
+                for et in errors {
+                    if !produced_err_types.contains(&et) {
+                        produced_err_types.push(et);
+                    }
+                }
+            }
+            TermData::DeferredErrorResult { .. } => {
+                any_arm_produced_error = true;
+            }
+            _ => {}
+        }
 
         // Wrap error-arm pattern in `PatView::ErrorResult { label: Some(arm_err_ty), inner }` if not already!
         let wrapped_pat = match &file.pat(arm.pat).kind {
@@ -6353,14 +6433,45 @@ fn elaborate_error_handle_expr(
                 .body
                 .pat_error_result(OptTermId::some(arm_err_ty.core), el_pat.pat_id, range),
         };
+        raw_user_arms.push((wrapped_pat, guard_e, raw_body_e, raw_body_ty));
+        if let Ok(pa_arm) = PaMatchArm::new(idx, el_pat.pa_pat, arm.guard.is_some()) {
+            pa_arms.push(pa_arm);
+        }
+    }
+
+    let result_ty = if any_arm_produced_error {
+        if let Some(exp_err) = expected_err_tr {
+            exp_err
+        } else if !produced_err_types.is_empty() {
+            let merged_core = elab.pool().intern_term(
+                elab.tid(),
+                &TermKey::ErrorResult {
+                    errors: &produced_err_types,
+                    result: ok_ty.core,
+                },
+            );
+            TypeRef::new(merged_core, ok_ty.env)
+        } else {
+            ok_ty
+        }
+    } else {
+        ok_ty
+    };
+
+    if result_ty != ok_ty {
+        let (wrapped_ok_body, _) =
+            coerce_to_expected_wrapper(elab, ir_arms[0].body, ok_ty, Some(result_ty), range);
+        ir_arms[0].body = wrapped_ok_body;
+    }
+
+    for (wrapped_pat, guard_e, raw_body_e, raw_body_ty) in raw_user_arms {
+        let (body_e, _body_ty) =
+            coerce_to_expected_wrapper(elab, raw_body_e, raw_body_ty, Some(result_ty), range);
         ir_arms.push(MatchArmRef {
             pattern: wrapped_pat,
             guard: guard_e,
             body: body_e,
         });
-        if let Ok(pa_arm) = PaMatchArm::new(idx, el_pat.pa_pat, arm.guard.is_some()) {
-            pa_arms.push(pa_arm);
-        }
     }
 
     validate_error_handle_arms(exec, elab, file, &scrut_errors, &ir_arms[1..], arms, span)?;
@@ -6386,8 +6497,8 @@ fn elaborate_error_handle_expr(
     );
     let e = elab
         .body
-        .emit_match(scrut_e, body_ir::MatchPlanIdx::NONE, &ir_arms, ok_ty, range);
-    Ok((e, ok_ty))
+        .emit_match(scrut_e, body_ir::MatchPlanIdx::NONE, &ir_arms, result_ty, range);
+    Ok((e, result_ty))
 }
 
 fn validate_error_handle_arms(
@@ -13585,12 +13696,15 @@ fn elaborate_closure_expr(
         }),
     };
 
-    let (body_e, body_ty) = if !body_id.is_none() {
-        elaborate_expr(exec, elab, file, file.body(body_id).value, ret_exp)?
+    let saved_expected_return = std::mem::replace(&mut elab.expected_return_ty, ret_exp);
+    let body_res = if !body_id.is_none() {
+        elaborate_expr(exec, elab, file, file.body(body_id).value, ret_exp)
     } else {
         let t = ret_exp.unwrap_or(TypeRef::from_closed(TermId::VOID));
-        (elab.body.emit_unit(t, range), t)
+        Ok((elab.body.emit_unit(t, range), t))
     };
+    elab.expected_return_ty = saved_expected_return;
+    let (body_e, body_ty) = body_res?;
 
     elab.locals.pop_scope();
     let frame = elab.captures.pop().unwrap_or(CaptureFrame {
@@ -18281,6 +18395,24 @@ pub(crate) fn unify_expected(
     match try_unify(elab, expected_unwrapped, found_unwrapped) {
         Ok(()) => Ok(()),
         Err(_err) => {
+            // Recursive structural unification inside `Optional` (e.g. `?(K, V)` vs `?Tuple<K, V>`).
+            if let (TermData::Optional(exp_in), TermData::Optional(fnd_in)) = (
+                elab.pool().view(expected_unwrapped.core),
+                elab.pool().view(found_unwrapped.core),
+            ) {
+                let cp = elab.begin_attempt(AttemptMode::Probe);
+                let ok = unify_expected(
+                    elab,
+                    TypeRef::new(fnd_in, found_unwrapped.env),
+                    TypeRef::new(exp_in, expected_unwrapped.env),
+                    span,
+                )
+                .is_ok();
+                elab.rollback_attempt(cp, ok);
+                if ok {
+                    return Ok(());
+                }
+            }
             // Flurry error-row subtyping (`!E1 R1 <: !E2 R2` whenever `E1 ⊆ E2` and `R1 <: R2`,
             // e.g. `![SerializeErr] void` widens into `![AllocErr, SerializeErr] void`).
             if let (
@@ -18296,12 +18428,20 @@ pub(crate) fn unify_expected(
                 elab.pool().view(expected_unwrapped.core),
                 elab.pool().view(found_unwrapped.core),
             ) {
-                if fnd_errs.iter().all(|fe| exp_errs.contains(fe)) {
+                let exp_has_deferred = matches!(
+                    elab.pool().view(exp_res),
+                    TermData::DeferredErrorResult { .. }
+                );
+                if exp_has_deferred || fnd_errs.iter().all(|fe| exp_errs.contains(fe)) {
+                    let eff_exp_res = match elab.pool().view(exp_res) {
+                        TermData::DeferredErrorResult { result, .. } => result,
+                        _ => exp_res,
+                    };
                     let cp = elab.begin_attempt(AttemptMode::Probe);
                     let ok = unify_expected(
                         elab,
                         TypeRef::new(fnd_res, found_unwrapped.env),
-                        TypeRef::new(exp_res, expected_unwrapped.env),
+                        TypeRef::new(eff_exp_res, expected_unwrapped.env),
                         span,
                     )
                     .is_ok();

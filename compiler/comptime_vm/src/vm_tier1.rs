@@ -991,6 +991,42 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 regs[dst] =
                     eval_bit_concat_val(&mut self.arena, self.host.pool(), &mut self.budget, l, r)?;
             }
+            bc_op::BIT_AND => {
+                let l = self.materialize_val(regs[src1])?;
+                let r = self.materialize_val(regs[src2])?;
+                let lbv = try_read_bitvec_val(&self.arena, self.pool(), l).ok_or_else(|| {
+                    VmError::TypeMismatch {
+                        expected: "BitVec",
+                        detail: format!("got {l}"),
+                    }
+                })?;
+                let rbv = try_read_bitvec_val(&self.arena, self.pool(), r).ok_or_else(|| {
+                    VmError::TypeMismatch {
+                        expected: "BitVec",
+                        detail: format!("got {r}"),
+                    }
+                })?;
+                let out = self.budget.with_runtime_budget(|b| lbv.and(&rbv, b))?;
+                regs[dst] = self.arena.alloc_bitvec(&out)?;
+            }
+            bc_op::BIT_OR => {
+                let l = self.materialize_val(regs[src1])?;
+                let r = self.materialize_val(regs[src2])?;
+                let lbv = try_read_bitvec_val(&self.arena, self.pool(), l).ok_or_else(|| {
+                    VmError::TypeMismatch {
+                        expected: "BitVec",
+                        detail: format!("got {l}"),
+                    }
+                })?;
+                let rbv = try_read_bitvec_val(&self.arena, self.pool(), r).ok_or_else(|| {
+                    VmError::TypeMismatch {
+                        expected: "BitVec",
+                        detail: format!("got {r}"),
+                    }
+                })?;
+                let out = self.budget.with_runtime_budget(|b| lbv.or(&rbv, b))?;
+                regs[dst] = self.arena.alloc_bitvec(&out)?;
+            }
             bc_op::LIST_INDEX => {
                 let l = self.materialize_val(regs[src1])?;
                 let i = self.materialize_val(regs[src2])?;
