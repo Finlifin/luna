@@ -1,5 +1,6 @@
 use builtin.fmt.ByteWriter;
 use builtin.text.str_data_addr;
+use collections_impl.slice.Slice;
 use collections_impl.vec.Vec;
 use io_impl.errors.IoErr;
 use mem_impl.allocator.{AllocErr, Allocator}
@@ -143,6 +144,20 @@ pub trait Write {
     unsafe fn write_raw(*self, src: usize, len: usize) -> !Err usize;
 
     unsafe fn write_all_raw(*self, src: usize, len: usize) -> !Err void;
+
+    fn write_slice(*self, buf: Slice<u8>) -> !Err usize {
+        if buf.is_empty() {
+            return 0usize;
+        }
+        unsafe { self.write_raw(buf.as_addr(), buf.len()) }
+    }
+
+    fn write_all_slice(*self, buf: Slice<u8>) -> !Err void {
+        if buf.is_empty() {
+            return;
+        }
+        unsafe { self.write_all_raw(buf.as_addr(), buf.len()) }
+    }
 
     fn flush(*self) -> !Err void {
         ()

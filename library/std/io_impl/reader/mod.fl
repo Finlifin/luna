@@ -1,3 +1,4 @@
+use collections_impl.slice.Slice;
 use collections_impl.vec.Vec;
 use io_impl.errors.IoErr;
 use io_impl.writer.read_byte_handle;
@@ -13,6 +14,13 @@ pub trait Reader {
     assoc Err: Type;
 
     unsafe fn read_raw(*self, dst: usize, len: usize) -> !Err usize;
+
+    fn read_slice(*self, buf: Slice<u8>) -> !Err usize {
+        if buf.is_empty() {
+            return 0usize;
+        }
+        unsafe { self.read_raw(buf.as_addr(), buf.len()) }
+    }
 
     fn read_byte(*self) -> !Err ?u8;
 

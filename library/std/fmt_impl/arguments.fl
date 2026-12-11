@@ -3,7 +3,7 @@ use builtin.fmt.{ByteWriter, Debug, Display}
 use collections_impl.vec.Vec;
 use fmt_impl.parse.{ComptimeParse, FormatPlan, Parse}
 use io_impl.errors.IoErr;
-use io_impl.writer.{stderr, stdout, write_all}
+use io_impl.writer.{stderr, stdout}
 use mem_impl.allocator.{AllocErr, Allocator, DefaultAllocator}
 use string_impl.string.String;
 
@@ -35,8 +35,9 @@ impl ByteWriter for ProbeWriter {
     }
 }
 
-pub fn print(comptime text: str) -> !IoErr void {
-    write_all<text>(1)
+pub fn print(comptime format: str, ...varargs: defer Parse(format)) -> !IoErr void {
+    var output = stdout();
+    write_fmt_tuple(output.ref, format, varargs)
 }
 
 pure comptime fn str_at(values: meta.List<str>, index: Integer) -> str {
@@ -144,10 +145,7 @@ where
     requires A :- Allocator,
     quote a: lift *A,
 {
-    var bytes = Vec<u8, .A = A, .allocator = a>.new();
-    write_fmt_tuple(bytes.ref, format, varargs)!;
-    var formatted = String<.A = A, .allocator = a>.from_utf8_lossy(bytes)!;
-    target.push_string(formatted.ref)
+    write_fmt_tuple(target, format, varargs)
 }
 
 pub fn println(comptime format: str, ...varargs: defer Parse(format)) -> !IoErr void {
@@ -156,8 +154,9 @@ pub fn println(comptime format: str, ...varargs: defer Parse(format)) -> !IoErr 
     output.write_byte(10)
 }
 
-pub fn eprint(comptime text: str) -> !IoErr void {
-    write_all<text>(2)
+pub fn eprint(comptime format: str, ...varargs: defer Parse(format)) -> !IoErr void {
+    var output = stderr();
+    write_fmt_tuple(output.ref, format, varargs)
 }
 
 pub fn eprintln_tuple(comptime format: str, varargs: Parse(format)) -> !IoErr void {

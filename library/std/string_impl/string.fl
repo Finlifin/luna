@@ -1072,3 +1072,31 @@ where
         }
     }
 }
+
+impl ByteWriter for String<.A = A, .allocator = a>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote a: lift *A,
+{
+    assoc Err: Type = AllocErr;
+
+    fn write_byte(*self, byte: u8) -> !AllocErr void {
+        self.bytes.try_push(byte)
+    }
+
+    unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !AllocErr void {
+        if len == 0usize {
+            return;
+        }
+        self.bytes.reserve(len)!;
+        let old_len = self.bytes.len();
+        let dst = self.bytes.as_addr() +% old_len;
+        builtin.mem.copy_bytes_nonoverlapping(dst, src, len);
+        self.bytes.set_len(old_len + len);
+    }
+
+    fn write_str(*self, text: str) -> !AllocErr void {
+        self.push_str(text)
+    }
+}

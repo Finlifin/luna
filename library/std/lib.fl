@@ -149,14 +149,15 @@ pub use builtin.{
 }
 use asm_impl.x86 as asm_x86;
 use cmp_impl.cmp as cmp_mod;
-use collections_impl.{hash_map, hash_set, slice as slice_mod, vec, vec_deque}
+use collections_impl.{binary_heap, hash_map, hash_set, slice as slice_mod, vec, vec_deque}
 use env_impl.env as env_mod;
+use ffi_impl.c_str as ffi_c_str;
 use fmt_impl.arguments;
 use fmt_impl.parse;
 use fs_impl.{file, metadata as fs_metadata}
 use hash_impl.{rapid as hash_rapid, sip}
 use hint_impl.hint as hint_mod;
-use io_impl.{buffered, errors, reader, scan as io_scan, vectored as io_vectored, writer}
+use io_impl.{buffered, errors, reader, scan as io_scan, seek as io_seek, vectored as io_vectored, writer}
 use mem_impl.{allocator, arc as arc_mod, arena, boxed, cursor, layout, page, pool, rc as rc_mod, scratch, slab}
 use net_impl.{addr as net_addr, socket as net_socket}
 use path_impl.path as path_mod;
@@ -603,6 +604,7 @@ pub mod io {
     pub use io_scan.{find_byte_fast, find_newline_fast}
     pub use io_vectored.{IoSlice, IoSliceMut, read_vectored_fd, write_all_vectored_fd, write_vectored_fd}
     pub use reader.{Cursor, Reader, Stdin, stdin}
+    pub use io_seek.{Seek, SeekFrom}
     pub use unix_impl.read_byte;
     pub use writer.{Write, Writer, stderr, stdout, write_all, write_all_raw, write_all_str}
 }
@@ -917,6 +919,7 @@ pub mod mem {
 }
 
 pub mod collections {
+    pub use binary_heap.BinaryHeap;
     pub use hash_map.{Entry, HashMap, HashMapIter, OccupiedEntry, VacantEntry}
     pub use hash_set.{HashSet, HashSetIter}
     pub use slice_mod.{Slice, SliceBounds}
@@ -1250,6 +1253,10 @@ pub mod runtime {
         timeout,
         yield_now,
     }
+}
+
+pub mod ffi {
+    pub use ffi_c_str.{CStr, CString, FromBytesWithNulErr, NulErr, with_cstr}
 }
 
 pub mod rc {

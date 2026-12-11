@@ -166,6 +166,10 @@ where
         }
     }
 
+    pub fn try_with_capacity(capacity: usize) -> !AllocErr Self {
+        Vec<T, .A = A, .allocator = alloc>.with_capacity_raw(capacity)
+    }
+
     pub fn with_capacity(capacity: usize) -> !DecideAllocErr(alloc) Self {
         deliver_alloc<alloc>(Vec<T, .A = A, .allocator = alloc>.with_capacity_raw(capacity))
     }
@@ -202,6 +206,13 @@ where
         unsafe { Slice<T>.from_raw_parts(addr, len) }
     }
 
+    pub fn get_ref(*self, index: usize) -> &self.buffer() ?*T {
+        if index >= self.raw_len.* {
+            return null;
+        }
+        unsafe { builtin.mem.raw_ptr<T>(slot_address<T>(self.as_addr(), index)) }
+    }
+
     pub unsafe fn set_len(*self, new_len: usize) {
         self.raw_len.* = new_len;
     }
@@ -227,6 +238,10 @@ where
             return;
         }
         self.reserve_slow(len, cap, additional)
+    }
+
+    pub fn try_reserve(*self, additional: usize) -> !AllocErr void {
+        self.reserve(additional)
     }
 
     pub fn reserve(*self, additional: usize) -> !AllocErr void
@@ -382,6 +397,10 @@ where
             }
             self.raw_len.* = builtin.math.wrapping_add<usize>(len, 1);
         }
+    }
+
+    pub fn try_push(*self, value: T) -> !AllocErr void {
+        self.push_raw(value)
     }
 
     pub fn push(*self, value: T) -> !DecideAllocErr(alloc) void
