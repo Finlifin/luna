@@ -464,23 +464,68 @@ impl<'a> UnitLowerer<'a> {
         }
 
         // 6a. Register `builtin.OptionCase` niche helper callees (`option_case_null` and
-        // `option_case_is_some`) for every `?T` where `T :- OptionCase` referenced in this unit.
+        // `option_case_is_some`) for every `?T` where `T :- OptionCase` referenced anywhere
+        // (including nested inside `Tuple<...>`, structs, enums, or error results) in this unit.
         {
             let mut seen_opt_inners: SmallVec<[TermId; 8]> = SmallVec::new();
-            let mut collect_opt = |ty: TermId| {
-                if let TermData::Optional(inner) = self.fcu.pool.view(ty)
-                    && !seen_opt_inners.contains(&inner)
-                {
-                    seen_opt_inners.push(inner);
+            fn collect_opt_rec(fcu: &Fcu, ty: TermId, out: &mut SmallVec<[TermId; 8]>, depth: u32) {
+                if depth > 8 {
+                    return;
                 }
-            };
+                match fcu.pool.view(ty) {
+                    TermData::Optional(inner) => {
+                        if !out.contains(&inner) {
+                            out.push(inner);
+                        }
+                        collect_opt_rec(fcu, inner, out, depth + 1);
+                    }
+                    TermData::Pointer(inner)
+                    | TermData::Lift(inner)
+                    | TermData::ErrorResult { result: inner, .. }
+                    | TermData::DeferredErrorResult { result: inner, .. }
+                    | TermData::Computation { result: inner, .. } => {
+                        collect_opt_rec(fcu, inner, out, depth + 1);
+                    }
+                    TermData::Tuple(elems) | TermData::ValTuple(elems) => {
+                        for e in elems {
+                            collect_opt_rec(fcu, e, out, depth + 1);
+                        }
+                    }
+                    TermData::ValListConcat { parts, .. } => {
+                        for p in parts {
+                            collect_opt_rec(fcu, p, out, depth + 1);
+                        }
+                    }
+                    TermData::ValNominal { fields, .. } => {
+                        for f in fields {
+                            collect_opt_rec(fcu, f, out, depth + 1);
+                        }
+                    }
+                    TermData::Record(fields) => {
+                        for (_, ft) in fields {
+                            collect_opt_rec(fcu, ft, out, depth + 1);
+                        }
+                    }
+                    TermData::NormalForm { args, .. } => {
+                        for a in args {
+                            collect_opt_rec(fcu, a, out, depth + 1);
+                        }
+                    }
+                    TermData::Nominal { args, .. } => {
+                        for a in args {
+                            collect_opt_rec(fcu, a, out, depth + 1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             for &tr in &self.unit.tys {
-                collect_opt(tr.core);
+                collect_opt_rec(self.fcu, tr.core, &mut seen_opt_inners, 0);
             }
             for loc in &self.unit.locals {
-                collect_opt(loc.ty.core);
+                collect_opt_rec(self.fcu, loc.ty.core, &mut seen_opt_inners, 0);
             }
-            collect_opt(self.unit.return_ty.core);
+            collect_opt_rec(self.fcu, self.unit.return_ty.core, &mut seen_opt_inners, 0);
             for inner in seen_opt_inners {
                 if let Some(oc) = self.fcu.resolve_option_case_impl(inner) {
                     let args_slice = if oc.type_args.is_empty() {
@@ -2876,7 +2921,6 @@ impl<'a> UnitLowerer<'a> {
                 if matches!(self.body.pat_view(pattern), PatView::Wild)
                     && guard.is_none()
                     && otherwise.is_none()
-                    && !matches!(self.body.expr_view(value), ExprView::Local(_))
                 {
                     let v_ty = self.unit.tys[v.index()];
                     if !self.is_comptime_erased_type(v_ty.core)

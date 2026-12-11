@@ -4270,6 +4270,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         | TermData::Tuple(_)
                         | TermData::Record(_)
                         | TermData::Nominal { .. }
+                        | TermData::NormalForm { .. }
                 ) && matches!(op, IntegerOp::Equal | IntegerOp::NotEqual)
                 {
                     let eq = self.emit_term_eq(ctx, l, r, lt)?;
@@ -4351,6 +4352,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         | TermData::Tuple(_)
                         | TermData::Record(_)
                         | TermData::Nominal { .. }
+                        | TermData::NormalForm { .. }
                 ) && matches!(op, ScalarCmpOp::Eq | ScalarCmpOp::Ne)
                 {
                     let eq = self.emit_term_eq(ctx, l, r, lt)?;
@@ -5978,6 +5980,54 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     acc = self.sink.build_and(acc, feq, "teq_and");
                 }
                 Ok(acc)
+            }
+            TermData::NormalForm { head, args, .. } => {
+                let is_tuple = self
+                    .fcu
+                    .decls
+                    .meta(head)
+                    .is_some_and(|m| self.fcu.pool.sym_str(m.name) == "Tuple");
+                if is_tuple {
+                    let mut elems: Vec<SubstTerm> = Vec::new();
+                    if args.len() == 1 {
+                        let a0 = args[0];
+                        match self.fcu.pool.view(a0) {
+                            TermData::ValListConcat { .. }
+                            | TermData::ValTuple(_)
+                            | TermData::Tuple(_)
+                            | TermData::ValNominal { .. } => {
+                                collect_list_or_tuple_elems(self.fcu, a0, &[], &mut elems, 0);
+                            }
+                            _ => elems.push(SubstTerm {
+                                term: a0,
+                                env: Vec::new(),
+                            }),
+                        }
+                    } else {
+                        for a in args {
+                            match self.fcu.pool.view(a) {
+                                TermData::ValListConcat { .. } => {
+                                    collect_list_or_tuple_elems(self.fcu, a, &[], &mut elems, 0);
+                                }
+                                _ => elems.push(SubstTerm {
+                                    term: a,
+                                    env: Vec::new(),
+                                }),
+                            }
+                        }
+                    }
+                    let mut acc = self.sink.const_int(i1_ty, 1, false);
+                    for (i, st) in elems.into_iter().enumerate() {
+                        let lv = self.sink.build_extract_value(l, i as u32, "teq_l");
+                        let rv = self.sink.build_extract_value(r, i as u32, "teq_r");
+                        let feq = self.emit_term_eq(ctx, lv, rv, st.term)?;
+                        acc = self.sink.build_and(acc, feq, "teq_and");
+                    }
+                    Ok(acc)
+                } else {
+                    let phys = lower_term_with_subst(self.fcu, ty_term, &[], 0);
+                    Ok(self.emit_phys_eq(l, r, &phys))
+                }
             }
             TermData::Record(fields) => {
                 let ftys: Vec<TermId> = fields.into_iter().map(|(_, t)| t).collect();

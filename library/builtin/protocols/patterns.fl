@@ -202,7 +202,7 @@ impl ConcatPatternView for str {
         self.*
     }
 
-    fn concat_pattern_view_strip_prefix(*self, part: str) -> ?str {
+    fn concat_pattern_view_strip_prefix(*self, part: str) -> &self.* ?str {
         let s = self.*;
         if not s.starts_with(part) {
             return null;
@@ -210,7 +210,7 @@ impl ConcatPatternView for str {
         str_slice(s, str_byte_length(part), str_byte_length(s))
     }
 
-    fn concat_pattern_view_strip_suffix(*self, part: str) -> ?str {
+    fn concat_pattern_view_strip_suffix(*self, part: str) -> &self.* ?str {
         let s = self.*;
         if not s.ends_with(part) {
             return null;

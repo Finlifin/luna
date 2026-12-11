@@ -1240,7 +1240,7 @@ impl ConcatPatternView for Slice<T> where T :- Copy + Eq {
         self.*
     }
 
-    fn concat_pattern_view_strip_prefix(*self, part: Slice<T>) -> ?Slice<T> {
+    fn concat_pattern_view_strip_prefix(*self, part: Slice<T>) -> &self.* ?Slice<T> {
         let slen = self.len();
         let plen = part.len();
         if plen > slen {
@@ -1264,7 +1264,7 @@ impl ConcatPatternView for Slice<T> where T :- Copy + Eq {
         self.subslice_from(plen)
     }
 
-    fn concat_pattern_view_strip_suffix(*self, part: Slice<T>) -> ?Slice<T> {
+    fn concat_pattern_view_strip_suffix(*self, part: Slice<T>) -> &self.* ?Slice<T> {
         let slen = self.len();
         let plen = part.len();
         if plen > slen {

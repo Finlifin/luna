@@ -2269,9 +2269,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 | (_, InitState::PartialMoved { first_move, .. }) => InitState::MaybeMoved {
                     move_expr: first_move,
                 },
-                (InitState::Uninitialized, InitState::Moved { move_expr })
-                | (InitState::Moved { move_expr }, InitState::Uninitialized)
-                | (InitState::Uninitialized, InitState::MaybeMoved { move_expr })
+                (InitState::Uninitialized, InitState::Moved { .. })
+                | (InitState::Moved { .. }, InitState::Uninitialized) => InitState::Uninitialized,
+                (InitState::Uninitialized, InitState::MaybeMoved { move_expr })
                 | (InitState::MaybeMoved { move_expr }, InitState::Uninitialized) => {
                     InitState::MaybeMoved { move_expr }
                 }
@@ -3050,9 +3050,7 @@ fn pattern_consumes_scrutinee(body: BodyIrRef<'_>, pat: PatId) -> bool {
         | PatView::ErrorResult { inner, .. }
         | PatView::Guard { pattern: inner, .. }
         | PatView::Remap { pattern: inner, .. } => pattern_consumes_scrutinee(body, inner),
-        PatView::Then { first, next, .. } => {
-            pattern_consumes_scrutinee(body, first) || pattern_consumes_scrutinee(body, next)
-        }
+        PatView::Then { first, .. } => pattern_consumes_scrutinee(body, first),
         _ => false,
     }
 }

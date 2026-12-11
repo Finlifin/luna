@@ -12037,6 +12037,7 @@ pub(crate) fn finish_decl_call_full(
                                     elab,
                                     file,
                                     target_ty,
+                                    &[],
                                     rec_e,
                                     rec_ty,
                                     "extended_variadic_init",
@@ -12246,11 +12247,35 @@ pub(crate) fn finish_decl_call_full(
                                     return Ok((res_e, res_ty));
                                 }
                             } else if is_non_structural && !use_comptime_collector {
+                                let mut var_carried_env: SmallVec<[OwnedExprId; 4]> =
+                                    SmallVec::new();
+                                if let Some(param_ty_e) = match &csig.params[v_idx].ty.kind {
+                                    crate::hir_repr::OwnedTyParamKind::Variadic(_, e)
+                                    | crate::hir_repr::OwnedTyParamKind::Optional(_, e, _) => {
+                                        Some(*e)
+                                    }
+                                    _ => None,
+                                } {
+                                    collect_type_expr_runtime_args(
+                                        exec,
+                                        elab,
+                                        &callee_file,
+                                        param_ty_e,
+                                        &mut var_carried_env,
+                                        0,
+                                    );
+                                }
+                                let env_file: &OwnedFileHir = if var_carried_env.is_empty() {
+                                    file
+                                } else {
+                                    &callee_file
+                                };
                                 if let Some(collected) = invoke_runtime_variadic_collector(
                                     exec,
                                     elab,
-                                    file,
+                                    env_file,
                                     target_ty,
+                                    &var_carried_env,
                                     tup_e,
                                     tup_ty,
                                     "variadic_init",
@@ -12263,8 +12288,9 @@ pub(crate) fn finish_decl_call_full(
                                 if let Some((res_e, res_ty)) = invoke_runtime_variadic_collector(
                                     exec,
                                     elab,
-                                    file,
+                                    env_file,
                                     target_ty,
+                                    &var_carried_env,
                                     tup_e,
                                     tup_ty,
                                     "try_variadic_init",
@@ -13711,6 +13737,7 @@ fn invoke_runtime_variadic_collector(
     elab: &mut UnitElab<'_, '_, '_>,
     file: &OwnedFileHir,
     target_ty: TermId,
+    carried_env_hir: &[OwnedExprId],
     packed_e: ExprId,
     packed_ty: TypeRef,
     init_name: &str,
@@ -13800,7 +13827,7 @@ fn invoke_runtime_variadic_collector(
         &coll_clauses,
         &[],
         &[],
-        &[],
+        carried_env_hir,
         &[],
         None,
         None,
@@ -18267,10 +18294,10 @@ fn elaborate_inline_for_impl(
                         .emit_field(tup_ref, OptDeclId::NONE, idx as u32, elem_ty, range);
 
                 elab.locals.push_scope();
-                let bind_e = if let OwnedPatternKind::Tuple(sub_pats) = &file.pat(pat_id).kind {
+                let mut bind_stmts: SmallVec<[ExprId; 2]> = SmallVec::new();
+                if let OwnedPatternKind::Tuple(sub_pats) = &file.pat(pat_id).kind {
                     if sub_pats.len() == 2 {
                         let p0 = file.pat(sub_pats[0]);
-                        let mut idx_init: Option<ExprId> = None;
                         if let OwnedPatternKind::Binding { name, .. } = &p0.kind {
                             let sym = elab.intern_sym(name);
                             let idx_loc = elab.alloc_local(
@@ -18288,23 +18315,18 @@ fn elaborate_inline_for_impl(
                                 TypeRef::from_closed(TermId::INTEGER),
                                 range,
                             );
-                            idx_init = Some(elab.body.emit_let(idx_loc, ct_val_e, void_ty, range));
+                            bind_stmts.push(elab.body.emit_let(idx_loc, ct_val_e, void_ty, range));
                         }
                         let el_pat =
                             elaborate_pattern(exec, elab, file, sub_pats[1], elem_ty, false)?;
-                        let elem_bind = elab.body.emit_let_pattern(
+                        bind_stmts.push(elab.body.emit_let_pattern(
                             el_pat.pat_id,
                             elem_e,
                             ExprId::NONE,
                             ExprId::NONE,
                             void_ty,
                             range,
-                        );
-                        if let Some(ii) = idx_init {
-                            elab.body.emit_block(&[ii], elem_bind, void_ty, range)
-                        } else {
-                            elem_bind
-                        }
+                        ));
                     } else {
                         let idx_e = elab.body.emit_lit_u64(
                             idx as u64,
@@ -18318,29 +18340,29 @@ fn elaborate_inline_for_impl(
                         let pair_ty = TypeRef::new(pair_core, tup_ty.env);
                         let pair_e = elab.body.emit_tuple(&[idx_e, elem_e], pair_ty, range);
                         let el_pat = elaborate_pattern(exec, elab, file, pat_id, pair_ty, false)?;
-                        elab.body.emit_let_pattern(
+                        bind_stmts.push(elab.body.emit_let_pattern(
                             el_pat.pat_id,
                             pair_e,
                             ExprId::NONE,
                             ExprId::NONE,
                             void_ty,
                             range,
-                        )
+                        ));
                     }
                 } else {
                     let el_pat = elaborate_pattern(exec, elab, file, pat_id, elem_ty, false)?;
-                    elab.body.emit_let_pattern(
+                    bind_stmts.push(elab.body.emit_let_pattern(
                         el_pat.pat_id,
                         elem_e,
                         ExprId::NONE,
                         ExprId::NONE,
                         void_ty,
                         range,
-                    )
-                };
+                    ));
+                }
                 let (b_e, _) = elaborate_inline_for_body(exec, elab, file, body)?;
                 elab.locals.pop_scope();
-                stmts.push(elab.body.emit_block(&[bind_e], b_e, void_ty, range));
+                stmts.push(elab.body.emit_block(&bind_stmts, b_e, void_ty, range));
             }
             return Ok((
                 elab.body.emit_block(&stmts, ExprId::NONE, void_ty, range),
@@ -21148,9 +21170,17 @@ fn adapt_method_receiver(
     let Some(&expected_self) = param_tys.first() else {
         return (recv_e, recv_ty);
     };
-    let expected_is_ptr = matches!(elab.pool().view(expected_self), TermData::Pointer(_));
-    let actual_is_ptr = matches!(elab.pool().view(recv_ty.core), TermData::Pointer(_));
-    if expected_is_ptr && !actual_is_ptr {
+    let count_ptr_depth = |mut t: TermId| -> usize {
+        let mut d = 0usize;
+        while let TermData::Pointer(inner) = elab.pool().view(t) {
+            d += 1;
+            t = inner;
+        }
+        d
+    };
+    let expected_depth = count_ptr_depth(expected_self);
+    let mut actual_depth = count_ptr_depth(recv_ty.core);
+    if expected_depth > actual_depth {
         // Auto-ref receiver (`x.mut_method()` -> `(&x).mut_method()`,
         // and `self.field.mut_method()` unwraps `ReadPtr(PtrField)` directly!).
         let ptr_core = elab
@@ -21162,14 +21192,21 @@ fn adapt_method_receiver(
         }
         let addr_e = elab.body.emit_address_of(recv_e, ptr_ty, range);
         (addr_e, ptr_ty)
-    } else if !expected_is_ptr && actual_is_ptr {
-        // Auto-deref receiver (`ptr.value_method()` -> `(*ptr).value_method()`).
-        let TermData::Pointer(inner) = elab.pool().view(recv_ty.core) else {
-            return (recv_e, recv_ty);
-        };
-        let inner_ty = TypeRef::new(inner, recv_ty.env);
-        let deref_e = elab.body.emit_read_ptr(recv_e, inner_ty, range);
-        (deref_e, inner_ty)
+    } else if actual_depth > expected_depth {
+        // Auto-deref receiver (`ptr.value_method()` -> `(*ptr).value_method()`,
+        // `pp.value_method()` on `**T` -> `(**pp).value_method()`, `pp.mut_method()` -> `(*pp).mut_method()`).
+        let mut cur_e = recv_e;
+        let mut cur_ty = recv_ty;
+        while actual_depth > expected_depth {
+            let TermData::Pointer(inner) = elab.pool().view(cur_ty.core) else {
+                break;
+            };
+            let inner_ty = TypeRef::new(inner, cur_ty.env);
+            cur_e = elab.body.emit_read_ptr(cur_e, inner_ty, range);
+            cur_ty = inner_ty;
+            actual_depth -= 1;
+        }
+        (cur_e, cur_ty)
     } else {
         (recv_e, recv_ty)
     }
