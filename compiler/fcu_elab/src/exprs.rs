@@ -20186,6 +20186,16 @@ pub(crate) fn unify_expected(
                     }
                 }
 
+                if exp_core == TermId::MEMORY_VIEW {
+                    notes.push(fcu::DiagNote {
+                        file: elab.file,
+                        span: fcu::SourceSpan::DUMMY,
+                        message: format!(
+                            "help: `{fnd_str}` does not implement `AsCell`; write `<place>'cell` to take its storage slot as a `MemoryView`, or pass a pointer / `spec fn` view"
+                        ),
+                    });
+                }
+
                 let diag = elab.emit_error_with_notes(
                     span,
                     Some(2202),

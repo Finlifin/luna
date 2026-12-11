@@ -37,6 +37,10 @@ pub struct AffineCleanupOutput {
     pub drop_may_abort_oom: bool,
     pub drop_has_text_provenance: bool,
     pub drop_footprints: Vec<FootprintEntry>,
+    /// Diagnostic provenance for implicit `DropGlue` footprints: `(entry, dropped_ty, local_drop_site)`.
+    pub drop_footprint_sources: Vec<(FootprintEntry, TermId, Option<(LocalIdx, ExprId)>)>,
+    /// First implicit `DropGlue` whose purity tier falls below P4 (for precise `E7501` spans).
+    pub impure_drop_site: Option<(TermId, Option<(LocalIdx, ExprId)>)>,
     pub first_error: Option<DiagId>,
 }
 
@@ -55,6 +59,8 @@ impl Default for AffineCleanupOutput {
             drop_may_abort_oom: false,
             drop_has_text_provenance: false,
             drop_footprints: Vec::new(),
+            drop_footprint_sources: Vec::new(),
+            impure_drop_site: None,
             first_error: None,
         }
     }
@@ -2806,12 +2812,46 @@ pub fn verify_affine_and_cleanup(
 
     let roots_snapshot = out.drop_glue_roots.clone();
     for ty in roots_snapshot {
+        let drop_site = out
+            .cleanup_sites
+            .iter()
+            .find_map(|site| {
+                if matches!(
+                    site.action,
+                    CleanupAction::ScopeExitDrop
+                        | CleanupAction::DropUnconditional
+                        | CleanupAction::DropConditional
+                        | CleanupAction::DropPartialField
+                ) && body
+                    .locals
+                    .get(site.local.index())
+                    .is_some_and(|meta| meta.ty.core == ty)
+                {
+                    Some((site.local, ExprId(site.expr_id)))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                body.locals.iter().enumerate().find_map(|(idx, meta)| {
+                    if meta.ty.core == ty {
+                        Some((LocalIdx::new(idx as u32), body.root))
+                    } else {
+                        None
+                    }
+                })
+            });
         match checker.oracle.resolve_drop_glue(checker.pt, ty) {
             Ok(drop_summary) => {
                 out.drop_memory_effect =
                     join_memory_effect(out.drop_memory_effect, drop_summary.memory_effect);
                 out.drop_purity_tier =
                     join_purity_tier(out.drop_purity_tier, drop_summary.purity_tier);
+                if (drop_summary.purity_tier as u8) < (PurityTier::P4 as u8)
+                    && out.impure_drop_site.is_none()
+                {
+                    out.impure_drop_site = Some((ty, drop_site));
+                }
                 if !drop_summary.flags.contains(VerifyFlags::NO_FREE) {
                     out.drop_clears_no_free = true;
                 }
@@ -2833,7 +2873,16 @@ pub fn verify_affine_and_cleanup(
                 {
                     out.drop_has_text_provenance = true;
                 }
-                out.drop_footprints.extend(drop_summary.footprint);
+                for fp in drop_summary.footprint {
+                    // `Param(0)` of `Drop.drop(*self)` accesses the dropped local's own private
+                    // storage slot, NOT parameter 0 of the enclosing caller! Only non-param
+                    // footprints (`system()`, `alloc(.heap)`, global static accesses, etc.) escape.
+                    if fp.root_kind == crate::codec::FootprintRootKind::Param {
+                        continue;
+                    }
+                    out.drop_footprint_sources.push((fp, ty, drop_site));
+                    out.drop_footprints.push(fp);
+                }
             }
             Err(diag) => {
                 if !checker.oracle.suppress_diagnostics() {

@@ -97,7 +97,13 @@ struct FlowBehaviorChecker<'a, 'fcu> {
 }
 
 impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
-    fn emit_error(&mut self, expr: ExprId, code: u32, msg: impl Into<String>) -> DiagId {
+    fn emit_error_with_notes(
+        &mut self,
+        expr: ExprId,
+        code: u32,
+        msg: impl Into<String>,
+        notes: Vec<fcu::DiagNote>,
+    ) -> DiagId {
         let span = if expr.is_some() && expr.index() < self.body.spans.len() {
             let r = self.body.span(expr);
             SourceSpan::new(r.start, r.end)
@@ -110,15 +116,47 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         let id = if self.oracle.suppress_diagnostics() {
             DiagId(u32::MAX - 1)
         } else {
-            self.pt
-                .fcu
-                .diags
-                .emit(self.unit, self.file, span, Severity::Error, Some(code), msg)
+            self.pt.fcu.diags.emit_with_notes(
+                self.unit,
+                self.file,
+                span,
+                Severity::Error,
+                Some(code),
+                msg,
+                notes,
+            )
         };
         if self.first_error.is_none() {
             self.first_error = Some(id);
         }
         id
+    }
+
+    fn emit_error(&mut self, expr: ExprId, code: u32, msg: impl Into<String>) -> DiagId {
+        self.emit_error_with_notes(expr, code, msg, Vec::new())
+    }
+
+    fn tail_return_expr(&self, mut expr: ExprId) -> ExprId {
+        for _ in 0..12 {
+            if expr.is_none() || expr.index() >= self.body.node_count() {
+                break;
+            }
+            match self.body.expr_view(expr) {
+                ExprView::Block { result, .. } | ExprView::CallPrep { result, .. }
+                    if result.is_some() =>
+                {
+                    expr = result;
+                }
+                ExprView::OptionalPresent(inner)
+                | ExprView::ErrorConvert { value: inner, .. }
+                    if inner.is_some() =>
+                {
+                    expr = inner;
+                }
+                _ => break,
+            }
+        }
+        expr
     }
 
     fn eval_scalar(&self, env: &FactEnv, expr: ExprId) -> ScalarVal {
@@ -808,13 +846,28 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         }
         match origin {
             Some(TextOrigin::LocalBuffer(local)) => {
-                self.emit_error(
-                    ret_expr,
+                let diag_expr = self.tail_return_expr(ret_expr);
+                let local_desc = self
+                    .body
+                    .locals
+                    .get(local.index())
+                    .and_then(|m| m.name.get())
+                    .map(|sym| self.pt.fcu.pool.sym_str(sym))
+                    .filter(|s| !s.is_empty() && !s.starts_with("__"))
+                    .map(|name| format!("local buffer `{name}`"))
+                    .unwrap_or_else(|| "a local buffer".to_string());
+                let notes = vec![fcu::DiagNote {
+                    file: self.file,
+                    span: SourceSpan::DUMMY,
+                    message: "help: return an owned `String` instead of a borrowed `str` view into local storage".to_string(),
+                }];
+                self.emit_error_with_notes(
+                    diag_expr,
                     diag_code::TEXT_REGION_ESCAPE,
                     format!(
-                        "`str` text slice derived from local buffer %{} cannot outlive its owning scope",
-                        local.0
+                        "`str` text slice derived from {local_desc} cannot outlive its owning scope"
                     ),
+                    notes,
                 );
             }
             Some(TextOrigin::Param(p)) => {

@@ -1239,3 +1239,278 @@ fn corrupt_flimg_and_flres_auto_recover_cleanly() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn assert_no_verifier_internal_leaks(rendered: &str) {
+    assert_no_internal_debug_leaks(rendered);
+    for forbidden in [
+        "(write (param",
+        "(read (param",
+        "(system (root-region",
+        "(origin e",
+        "killed at e",
+        "gen 1 !=",
+        "local %",
+        "local storage %",
+        "local buffer %",
+        "param 0",
+        "param 1",
+        "param 2",
+        "&param0",
+        "&param1",
+        "&param2",
+        "separated(p0, p1)",
+        "Note: note:",
+        "Note 1: note:",
+        "Note 2: note:",
+    ] {
+        assert!(
+            !rendered.contains(forbidden),
+            "verifier diagnostic leaked internal token `{forbidden}`:\n{rendered}"
+        );
+    }
+}
+
+#[test]
+fn memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions() {
+    let dir = fresh_temp_dir("mem_reach_diags");
+    let cache_dir = dir.join("cache");
+    let sysroot = repo_root().join("library");
+
+    let run_case = |name: &str, source: &str| {
+        let p = dir.join(format!("{name}.fl"));
+        fs::write(&p, source).unwrap();
+        let rep = check_path_fcu(&p, &sysroot, &cache_dir, 2).unwrap();
+        let combined = rep.diagnostics.join("\n");
+        assert_no_verifier_internal_leaks(&combined);
+        (rep.error_count, combined)
+    };
+
+    // 1. E7301: write exceeding read-only outcomes + field-level outcomes (`write(self.right)` rejects `self.left`)
+    let (n, out) = run_case(
+        "e7301_field_and_cond",
+        r#"struct Counters {
+    left: i32,
+    right: i32,
+}
+
+impl Counters {
+    pub fn ok_right(*self)
+    where outcomes write(self.right)
+    {
+        self.right.* = 0i32;
+    }
+
+    pub fn bad_left(*self)
+    where outcomes write(self.right)
+    {
+        self.left.* = 0i32;
+    }
+}
+
+pub fn cond_bad(allow_write: bool, p: *i32) -> i32
+where outcomes
+    case:can_write allow_write => modify(p),
+    case:ro_branch else => read(p),
+{
+    if allow_write {
+        p.* = 1i32;
+        p.*
+    } else {
+        p.* = 2i32;
+        p.*
+    }
+}
+"#,
+    );
+    assert_eq!(n, 2, "expected 2 E7301 errors, got {n}:\n{out}");
+    assert!(out.contains("[E7301]"), "{out}");
+    assert!(out.contains("write(self.left)"), "{out}");
+    assert!(out.contains("case:ro_branch"), "{out}");
+    assert!(out.contains("write(p)"), "{out}");
+
+    // 2. E7301: implicit Drop performing `system()` inside `outcomes empty_effect()`
+    let (n, out) = run_case(
+        "e7301_implicit_drop",
+        r#"struct Trace { id: u32 }
+pub fn emit_trace(id: u32) where outcomes system() { let _ = id; }
+impl Drop for Trace {
+    fn drop(*self) where outcomes read(self) and system() {
+        emit_trace(self.id.*);
+    }
+}
+pub fn quiet_body() where outcomes empty_effect() {
+    let value = Trace { id: 7u32 };
+    let _ = value;
+}
+"#,
+    );
+    assert_eq!(n, 1, "expected 1 E7301 drop error, got {n}:\n{out}");
+    assert!(out.contains("[E7301]"), "{out}");
+    assert!(out.contains("local `value`"), "{out}");
+    assert!(out.contains("`Trace`"), "{out}");
+    assert!(out.contains("`system()`"), "{out}");
+
+    // 3. E7302: reallocation + loop scope-exit (single deduplicated error with multi-span provenance!)
+    let (n, out) = run_case(
+        "e7302_realloc_and_loop",
+        r#"use std.collections.Vec;
+use std.mem.AllocErr;
+
+fn bad_realloc() -> !AllocErr usize {
+    var nums = Vec<i32>.new();
+    nums.ref.push(1i32)!;
+    let old_slice = nums.ref.as_slice();
+    nums.ref.push(2i32)!;
+    old_slice.len()
+}
+
+fn bad_loop() -> i32 {
+    var init: i32 = 0i32;
+    var p: *i32 = init.ref;
+    var i: i32 = 0i32;
+    while i < 1i32 {
+        var inner_val: i32 = 42i32;
+        p = inner_val.ref;
+        i += 1i32;
+    }
+    p.*
+}
+"#,
+    );
+    assert_eq!(
+        n, 2,
+        "expected exactly 2 deduplicated E7302 errors, got {n}:\n{out}"
+    );
+    assert!(out.contains("[E7302]"), "{out}");
+    assert!(out.contains("local `nums`"), "{out}");
+    assert!(out.contains("local `inner_val`"), "{out}");
+    assert!(out.contains("re-acquire the view from `nums`"), "{out}");
+    assert!(
+        out.contains("went out of scope and was killed here"),
+        "{out}"
+    );
+
+    // 4. E7303: enum overwrite invalidating variant payload view
+    let (n, out) = run_case(
+        "e7303_enum_layout",
+        r#"enum Value { num(i32), flag(bool) }
+fn bad_enum() -> i32 {
+    var v = Value.num(42i32);
+    let p: *i32 = v match {
+        .num(n) => n.ref,
+        .flag(_) => return 0i32,
+    };
+    v = Value.flag(true);
+    p.*
+}
+"#,
+    );
+    assert_eq!(n, 1, "expected 1 E7303 error, got {n}:\n{out}");
+    assert!(out.contains("[E7303]"), "{out}");
+    assert!(out.contains("local `v`"), "{out}");
+    assert!(out.contains("overwritten here"), "{out}");
+
+    // 5. E7304: missing & partial return reachability with exact `-> &a &b ...` suggestion
+    let (n, out) = run_case(
+        "e7304_reachability",
+        r#"pub fn longer_missing(a: str, b: str) -> str {
+    if a.len() > b.len() { a } else { b }
+}
+
+pub fn choose_partial(flag: bool, a: *i32, b: *i32) -> &a *i32 {
+    if flag { a } else { b }
+}
+"#,
+    );
+    assert_eq!(n, 2, "expected 2 grouped E7304 errors, got {n}:\n{out}");
+    assert!(out.contains("[E7304]"), "{out}");
+    assert!(out.contains("-> &a &b str"), "{out}");
+    assert!(out.contains("-> &a &b *i32"), "{out}");
+    assert!(
+        out.contains("only declares `&a` reachability here"),
+        "{out}"
+    );
+
+    // 6. E7305: local reachability mismatch
+    let (n, out) = run_case(
+        "e7305_local_reach",
+        r#"pub fn bad_local_reach(a: *i32, b: *i32) -> i32 {
+    let q: &a *i32 = b;
+    q.*
+}
+"#,
+    );
+    assert_eq!(n, 1, "expected 1 E7305 error, got {n}:\n{out}");
+    assert!(out.contains("[E7305]"), "{out}");
+    assert!(out.contains("parameter `b`"), "{out}");
+    assert!(out.contains("`&a`"), "{out}");
+    assert!(out.contains("`&a &b`"), "{out}");
+
+    // 7. E7306: local & temporary escape via return, optional return, and external write
+    let (n, out) = run_case(
+        "e7306_escapes",
+        r#"fn escape_opt() -> ?*i32 {
+    var item: i32 = 1i32;
+    item.ref
+}
+
+fn escape_write(out: **i32) {
+    var local: i32 = 7i32;
+    out.* = local.ref;
+}
+
+fn escape_temp_write(out: **i32) {
+    out.* = (1i32 + 2i32).ref;
+}
+"#,
+    );
+    assert_eq!(n, 3, "expected 3 E7306 errors, got {n}:\n{out}");
+    assert!(out.contains("[E7306]"), "{out}");
+    assert!(out.contains("local `item`"), "{out}");
+    assert!(out.contains("local `local`"), "{out}");
+    assert!(out.contains("parameter `out`"), "{out}");
+    assert!(out.contains("temporary value"), "{out}");
+
+    // 8. E7307: separated falsified & unproven with real parameter names
+    let (n, out) = run_case(
+        "e7307_separated",
+        r#"pub fn disjoint_add(a: *i32, b: *i32) -> i32
+where
+    requires:disjoint separated(a, b),
+    outcomes read(a, b) and write(a)
+{
+    a.* = a.* + b.*;
+    a.*
+}
+
+fn bad_alias() -> i32 {
+    var x = 10i32;
+    disjoint_add(x.ref, x.ref)
+}
+
+pub fn bad_unproven(left_ptr: *i32, right_ptr: *i32) -> i32 {
+    disjoint_add(left_ptr, right_ptr)
+}
+"#,
+    );
+    assert_eq!(n, 2, "expected 2 E7307 errors, got {n}:\n{out}");
+    assert!(out.contains("[E7307]"), "{out}");
+    assert!(out.contains("call to `disjoint_add`"), "{out}");
+    assert!(out.contains("local `x`"), "{out}");
+    assert!(
+        out.contains("requires separated(left_ptr, right_ptr)"),
+        "{out}"
+    );
+
+    // 9. E2202: non-AsCell scalar in outcomes gets helpful `'cell` hint
+    let (n, out) = run_case(
+        "e2202_as_cell_hint",
+        r#"pub fn bad_scalar_view(x: i32) where outcomes read(x) {}
+"#,
+    );
+    assert!(n >= 1, "expected AsCell error, got {n}:\n{out}");
+    assert!(out.contains("AsCell"), "{out}");
+    assert!(out.contains("'cell"), "{out}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
