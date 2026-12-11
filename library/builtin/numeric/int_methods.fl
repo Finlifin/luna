@@ -32,19 +32,19 @@ pure fn is_target_little_endian() -> bool {
 }
 
 pure fn usize_bits_val() -> u32 {
-    let zeros = math_intrinsics.leading_zeros<usize>(0);
+    let zeros = math_intrinsics.leading_zeros(0usize);
     usize_representation(zeros)'bitvec[0..32].as(u32)
 }
 
 pure fn isize_min_val() -> isize {
     let one: usize = 1;
-    let msb = math_intrinsics.bit_reverse<usize>(one);
+    let msb = math_intrinsics.bit_reverse(one);
     msb'bitvec.as(isize)
 }
 
 pure fn isize_max_val() -> isize {
     let one: usize = 1;
-    let msb = math_intrinsics.bit_reverse<usize>(one);
+    let msb = math_intrinsics.bit_reverse(one);
     (msb - one)'bitvec.as(isize)
 }
 
@@ -104,9 +104,9 @@ pure fn u128_isqrt(n: u128) -> u128 {
     if n < 2 {
         return n;
     }
-    let lz = math_intrinsics.leading_zeros<u128>(n)'bitvec[0..32].as(u32);
+    let lz = math_intrinsics.leading_zeros(n)'bitvec[0..32].as(u32);
     let shift: u32 = ((128 - lz) + 1) / 2;
-    var x: u128 = math_ext.wrapping_shl<u128>(1, shift);
+    var x: u128 = math_ext.wrapping_shl(1, shift);
     while true {
         if x > 0 {
             let next = (x + (n / x)) / 2;
@@ -140,7 +140,7 @@ impl u8 {
     pub const BITS: u32 = 8;
 
     pub pure fn count_ones(self) -> u32 {
-        let r = math_intrinsics.count_ones<u8>(self);
+        let r = math_intrinsics.count_ones(self);
         r.as(u32)
     }
 
@@ -150,12 +150,12 @@ impl u8 {
     }
 
     pub pure fn leading_zeros(self) -> u32 {
-        let r = math_intrinsics.leading_zeros<u8>(self);
+        let r = math_intrinsics.leading_zeros(self);
         r.as(u32)
     }
 
     pub pure fn trailing_zeros(self) -> u32 {
-        let r = math_intrinsics.trailing_zeros<u8>(self);
+        let r = math_intrinsics.trailing_zeros(self);
         r.as(u32)
     }
 
@@ -169,12 +169,12 @@ impl u8 {
 
     pub pure fn rotate_left(self, n: u32) -> Self {
         let shift: u8 = (n % 8)'bitvec[0..8].as(u8);
-        math_intrinsics.rotate_left<u8>(self, shift)
+        math_intrinsics.rotate_left(self, shift)
     }
 
     pub pure fn rotate_right(self, n: u32) -> Self {
         let shift: u8 = (n % 8)'bitvec[0..8].as(u8);
-        math_intrinsics.rotate_right<u8>(self, shift)
+        math_intrinsics.rotate_right(self, shift)
     }
 
     pub pure fn swap_bytes(self) -> Self {
@@ -182,7 +182,7 @@ impl u8 {
     }
 
     pub pure fn reverse_bits(self) -> Self {
-        math_intrinsics.bit_reverse<u8>(self)
+        math_intrinsics.bit_reverse(self)
     }
 
     pub pure fn to_be(self) -> Self {
@@ -226,15 +226,15 @@ impl u8 {
     }
 
     pub pure fn overflowing_add(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_add<u8>(self, rhs)
+        math_ext.overflowing_add(self, rhs)
     }
 
     pub pure fn overflowing_sub(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_sub<u8>(self, rhs)
+        math_ext.overflowing_sub(self, rhs)
     }
 
     pub pure fn overflowing_mul(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_mul<u8>(self, rhs)
+        math_ext.overflowing_mul(self, rhs)
     }
 
     pub fn overflowing_div(self, rhs: Self) -> Tuple<Self, bool> {
@@ -453,15 +453,15 @@ impl u8 {
     }
 
     pub pure fn wrapping_add(self, rhs: Self) -> Self {
-        math_ext.wrapping_add<u8>(self, rhs)
+        math_ext.wrapping_add(self, rhs)
     }
 
     pub pure fn wrapping_sub(self, rhs: Self) -> Self {
-        math_ext.wrapping_sub<u8>(self, rhs)
+        math_ext.wrapping_sub(self, rhs)
     }
 
     pub pure fn wrapping_mul(self, rhs: Self) -> Self {
-        math_ext.wrapping_mul<u8>(self, rhs)
+        math_ext.wrapping_mul(self, rhs)
     }
 
     pub fn wrapping_div(self, rhs: Self) -> Self {
@@ -494,11 +494,11 @@ impl u8 {
     }
 
     pub pure fn wrapping_shl(self, rhs: u32) -> Self {
-        math_ext.wrapping_shl<u8>(self, rhs)
+        math_ext.wrapping_shl(self, rhs)
     }
 
     pub pure fn wrapping_shr(self, rhs: u32) -> Self {
-        math_ext.wrapping_shr<u8>(self, rhs)
+        math_ext.wrapping_shr(self, rhs)
     }
 
     pub pure fn wrapping_pow(self, exp: u32) -> Self {
@@ -515,11 +515,11 @@ impl u8 {
     }
 
     pub pure fn saturating_add(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_add<u8>(self, rhs)
+        math_intrinsics.saturating_add(self, rhs)
     }
 
     pub pure fn saturating_sub(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_sub<u8>(self, rhs)
+        math_intrinsics.saturating_sub(self, rhs)
     }
 
     pub pure fn saturating_mul(self, rhs: Self) -> Self {
@@ -565,15 +565,15 @@ impl u8 {
     }
 
     pub pure fn carrying_add(self, rhs: Self, carry: bool) -> Tuple<Self, bool> {
-        math_ext.uint_carrying_add<u8>(self, rhs, carry)
+        math_ext.uint_carrying_add(self, rhs, carry)
     }
 
     pub pure fn borrowing_sub(self, rhs: Self, borrow: bool) -> Tuple<Self, bool> {
-        math_ext.uint_borrowing_sub<u8>(self, rhs, borrow)
+        math_ext.uint_borrowing_sub(self, rhs, borrow)
     }
 
     pub pure fn widening_mul(self, rhs: Self) -> Tuple<Self, Self> {
-        math_ext.uint_widening_mul<u8>(self, rhs)
+        math_ext.uint_widening_mul(self, rhs)
     }
 
     pub pure fn carrying_mul(self, rhs: Self, carry: Self) -> Tuple<Self, Self> {
@@ -584,7 +584,7 @@ impl u8 {
     }
 
     pub pure fn is_power_of_two(self) -> bool {
-        self != 0 and math_intrinsics.bit_and<u8>(self, self - 1) == 0
+        self != 0 and math_intrinsics.bit_and(self, self - 1) == 0
     }
 
     pub fn next_power_of_two(self) -> Self {
@@ -627,9 +627,9 @@ impl u8 {
     }
 
     pub pure fn midpoint(self, rhs: Self) -> Self {
-        let xor_v = math_intrinsics.bit_xor<u8>(self, rhs);
-        let and_v = math_intrinsics.bit_and<u8>(self, rhs);
-        math_ext.wrapping_shr<u8>(xor_v, 1).wrapping_add(and_v)
+        let xor_v = math_intrinsics.bit_xor(self, rhs);
+        let and_v = math_intrinsics.bit_and(self, rhs);
+        math_ext.wrapping_shr(xor_v, 1).wrapping_add(and_v)
     }
 
     pub fn pow(self, exp: u32) -> Self {
@@ -678,15 +678,15 @@ impl u8 {
     }
 
     pub pure fn min(self, other: Self) -> Self {
-        math_intrinsics.min<u8>(self, other)
+        math_intrinsics.min(self, other)
     }
 
     pub pure fn max(self, other: Self) -> Self {
-        math_intrinsics.max<u8>(self, other)
+        math_intrinsics.max(self, other)
     }
 
     pub pure fn clamp(self, lo: Self, hi: Self) -> Self {
-        math_intrinsics.max<u8>(lo, math_intrinsics.min<u8>(self, hi))
+        math_intrinsics.max(lo, math_intrinsics.min(self, hi))
     }
 }
 
@@ -696,7 +696,7 @@ impl u16 {
     pub const BITS: u32 = 16;
 
     pub pure fn count_ones(self) -> u32 {
-        let r = math_intrinsics.count_ones<u16>(self);
+        let r = math_intrinsics.count_ones(self);
         r.as(u32)
     }
 
@@ -706,12 +706,12 @@ impl u16 {
     }
 
     pub pure fn leading_zeros(self) -> u32 {
-        let r = math_intrinsics.leading_zeros<u16>(self);
+        let r = math_intrinsics.leading_zeros(self);
         r.as(u32)
     }
 
     pub pure fn trailing_zeros(self) -> u32 {
-        let r = math_intrinsics.trailing_zeros<u16>(self);
+        let r = math_intrinsics.trailing_zeros(self);
         r.as(u32)
     }
 
@@ -725,20 +725,20 @@ impl u16 {
 
     pub pure fn rotate_left(self, n: u32) -> Self {
         let shift: u16 = (n % 16)'bitvec[0..16].as(u16);
-        math_intrinsics.rotate_left<u16>(self, shift)
+        math_intrinsics.rotate_left(self, shift)
     }
 
     pub pure fn rotate_right(self, n: u32) -> Self {
         let shift: u16 = (n % 16)'bitvec[0..16].as(u16);
-        math_intrinsics.rotate_right<u16>(self, shift)
+        math_intrinsics.rotate_right(self, shift)
     }
 
     pub pure fn swap_bytes(self) -> Self {
-        math_intrinsics.byte_swap<u16>(self)
+        math_intrinsics.byte_swap(self)
     }
 
     pub pure fn reverse_bits(self) -> Self {
-        math_intrinsics.bit_reverse<u16>(self)
+        math_intrinsics.bit_reverse(self)
     }
 
     pub pure fn to_be(self) -> Self {
@@ -777,15 +777,15 @@ impl u16 {
 
     pub fn from_le_bytes(bytes: Array<u8, 2>) -> Self {
         var acc: u16 = 0;
-        acc = math_intrinsics.bit_or<u16>(acc, bytes[0].*.as(u16));
-        acc = math_intrinsics.bit_or<u16>(acc, math_ext.wrapping_shl<u16>(bytes[1].*.as(u16), 8));
+        acc = math_intrinsics.bit_or(acc, bytes[0].*.as(u16));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[1].*.as(u16), 8));
         acc
     }
 
     pub fn from_be_bytes(bytes: Array<u8, 2>) -> Self {
         var acc: u16 = 0;
-        acc = math_intrinsics.bit_or<u16>(acc, math_ext.wrapping_shl<u16>(bytes[0].*.as(u16), 8));
-        acc = math_intrinsics.bit_or<u16>(acc, bytes[1].*.as(u16));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[0].*.as(u16), 8));
+        acc = math_intrinsics.bit_or(acc, bytes[1].*.as(u16));
         acc
     }
 
@@ -798,15 +798,15 @@ impl u16 {
     }
 
     pub pure fn overflowing_add(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_add<u16>(self, rhs)
+        math_ext.overflowing_add(self, rhs)
     }
 
     pub pure fn overflowing_sub(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_sub<u16>(self, rhs)
+        math_ext.overflowing_sub(self, rhs)
     }
 
     pub pure fn overflowing_mul(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_mul<u16>(self, rhs)
+        math_ext.overflowing_mul(self, rhs)
     }
 
     pub fn overflowing_div(self, rhs: Self) -> Tuple<Self, bool> {
@@ -1025,15 +1025,15 @@ impl u16 {
     }
 
     pub pure fn wrapping_add(self, rhs: Self) -> Self {
-        math_ext.wrapping_add<u16>(self, rhs)
+        math_ext.wrapping_add(self, rhs)
     }
 
     pub pure fn wrapping_sub(self, rhs: Self) -> Self {
-        math_ext.wrapping_sub<u16>(self, rhs)
+        math_ext.wrapping_sub(self, rhs)
     }
 
     pub pure fn wrapping_mul(self, rhs: Self) -> Self {
-        math_ext.wrapping_mul<u16>(self, rhs)
+        math_ext.wrapping_mul(self, rhs)
     }
 
     pub fn wrapping_div(self, rhs: Self) -> Self {
@@ -1066,11 +1066,11 @@ impl u16 {
     }
 
     pub pure fn wrapping_shl(self, rhs: u32) -> Self {
-        math_ext.wrapping_shl<u16>(self, rhs)
+        math_ext.wrapping_shl(self, rhs)
     }
 
     pub pure fn wrapping_shr(self, rhs: u32) -> Self {
-        math_ext.wrapping_shr<u16>(self, rhs)
+        math_ext.wrapping_shr(self, rhs)
     }
 
     pub pure fn wrapping_pow(self, exp: u32) -> Self {
@@ -1087,11 +1087,11 @@ impl u16 {
     }
 
     pub pure fn saturating_add(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_add<u16>(self, rhs)
+        math_intrinsics.saturating_add(self, rhs)
     }
 
     pub pure fn saturating_sub(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_sub<u16>(self, rhs)
+        math_intrinsics.saturating_sub(self, rhs)
     }
 
     pub pure fn saturating_mul(self, rhs: Self) -> Self {
@@ -1137,15 +1137,15 @@ impl u16 {
     }
 
     pub pure fn carrying_add(self, rhs: Self, carry: bool) -> Tuple<Self, bool> {
-        math_ext.uint_carrying_add<u16>(self, rhs, carry)
+        math_ext.uint_carrying_add(self, rhs, carry)
     }
 
     pub pure fn borrowing_sub(self, rhs: Self, borrow: bool) -> Tuple<Self, bool> {
-        math_ext.uint_borrowing_sub<u16>(self, rhs, borrow)
+        math_ext.uint_borrowing_sub(self, rhs, borrow)
     }
 
     pub pure fn widening_mul(self, rhs: Self) -> Tuple<Self, Self> {
-        math_ext.uint_widening_mul<u16>(self, rhs)
+        math_ext.uint_widening_mul(self, rhs)
     }
 
     pub pure fn carrying_mul(self, rhs: Self, carry: Self) -> Tuple<Self, Self> {
@@ -1156,7 +1156,7 @@ impl u16 {
     }
 
     pub pure fn is_power_of_two(self) -> bool {
-        self != 0 and math_intrinsics.bit_and<u16>(self, self - 1) == 0
+        self != 0 and math_intrinsics.bit_and(self, self - 1) == 0
     }
 
     pub fn next_power_of_two(self) -> Self {
@@ -1199,9 +1199,9 @@ impl u16 {
     }
 
     pub pure fn midpoint(self, rhs: Self) -> Self {
-        let xor_v = math_intrinsics.bit_xor<u16>(self, rhs);
-        let and_v = math_intrinsics.bit_and<u16>(self, rhs);
-        math_ext.wrapping_shr<u16>(xor_v, 1).wrapping_add(and_v)
+        let xor_v = math_intrinsics.bit_xor(self, rhs);
+        let and_v = math_intrinsics.bit_and(self, rhs);
+        math_ext.wrapping_shr(xor_v, 1).wrapping_add(and_v)
     }
 
     pub fn pow(self, exp: u32) -> Self {
@@ -1250,15 +1250,15 @@ impl u16 {
     }
 
     pub pure fn min(self, other: Self) -> Self {
-        math_intrinsics.min<u16>(self, other)
+        math_intrinsics.min(self, other)
     }
 
     pub pure fn max(self, other: Self) -> Self {
-        math_intrinsics.max<u16>(self, other)
+        math_intrinsics.max(self, other)
     }
 
     pub pure fn clamp(self, lo: Self, hi: Self) -> Self {
-        math_intrinsics.max<u16>(lo, math_intrinsics.min<u16>(self, hi))
+        math_intrinsics.max(lo, math_intrinsics.min(self, hi))
     }
 }
 
@@ -1268,7 +1268,7 @@ impl u32 {
     pub const BITS: u32 = 32;
 
     pub pure fn count_ones(self) -> u32 {
-        let r = math_intrinsics.count_ones<u32>(self);
+        let r = math_intrinsics.count_ones(self);
         r
     }
 
@@ -1278,12 +1278,12 @@ impl u32 {
     }
 
     pub pure fn leading_zeros(self) -> u32 {
-        let r = math_intrinsics.leading_zeros<u32>(self);
+        let r = math_intrinsics.leading_zeros(self);
         r
     }
 
     pub pure fn trailing_zeros(self) -> u32 {
-        let r = math_intrinsics.trailing_zeros<u32>(self);
+        let r = math_intrinsics.trailing_zeros(self);
         r
     }
 
@@ -1297,20 +1297,20 @@ impl u32 {
 
     pub pure fn rotate_left(self, n: u32) -> Self {
         let shift: u32 = n % 32;
-        math_intrinsics.rotate_left<u32>(self, shift)
+        math_intrinsics.rotate_left(self, shift)
     }
 
     pub pure fn rotate_right(self, n: u32) -> Self {
         let shift: u32 = n % 32;
-        math_intrinsics.rotate_right<u32>(self, shift)
+        math_intrinsics.rotate_right(self, shift)
     }
 
     pub pure fn swap_bytes(self) -> Self {
-        math_intrinsics.byte_swap<u32>(self)
+        math_intrinsics.byte_swap(self)
     }
 
     pub pure fn reverse_bits(self) -> Self {
-        math_intrinsics.bit_reverse<u32>(self)
+        math_intrinsics.bit_reverse(self)
     }
 
     pub pure fn to_be(self) -> Self {
@@ -1349,19 +1349,19 @@ impl u32 {
 
     pub fn from_le_bytes(bytes: Array<u8, 4>) -> Self {
         var acc: u32 = 0;
-        acc = math_intrinsics.bit_or<u32>(acc, bytes[0].*.as(u32));
-        acc = math_intrinsics.bit_or<u32>(acc, math_ext.wrapping_shl<u32>(bytes[1].*.as(u32), 8));
-        acc = math_intrinsics.bit_or<u32>(acc, math_ext.wrapping_shl<u32>(bytes[2].*.as(u32), 16));
-        acc = math_intrinsics.bit_or<u32>(acc, math_ext.wrapping_shl<u32>(bytes[3].*.as(u32), 24));
+        acc = math_intrinsics.bit_or(acc, bytes[0].*.as(u32));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[1].*.as(u32), 8));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[2].*.as(u32), 16));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[3].*.as(u32), 24));
         acc
     }
 
     pub fn from_be_bytes(bytes: Array<u8, 4>) -> Self {
         var acc: u32 = 0;
-        acc = math_intrinsics.bit_or<u32>(acc, math_ext.wrapping_shl<u32>(bytes[0].*.as(u32), 24));
-        acc = math_intrinsics.bit_or<u32>(acc, math_ext.wrapping_shl<u32>(bytes[1].*.as(u32), 16));
-        acc = math_intrinsics.bit_or<u32>(acc, math_ext.wrapping_shl<u32>(bytes[2].*.as(u32), 8));
-        acc = math_intrinsics.bit_or<u32>(acc, bytes[3].*.as(u32));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[0].*.as(u32), 24));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[1].*.as(u32), 16));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[2].*.as(u32), 8));
+        acc = math_intrinsics.bit_or(acc, bytes[3].*.as(u32));
         acc
     }
 
@@ -1374,15 +1374,15 @@ impl u32 {
     }
 
     pub pure fn overflowing_add(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_add<u32>(self, rhs)
+        math_ext.overflowing_add(self, rhs)
     }
 
     pub pure fn overflowing_sub(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_sub<u32>(self, rhs)
+        math_ext.overflowing_sub(self, rhs)
     }
 
     pub pure fn overflowing_mul(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_mul<u32>(self, rhs)
+        math_ext.overflowing_mul(self, rhs)
     }
 
     pub fn overflowing_div(self, rhs: Self) -> Tuple<Self, bool> {
@@ -1601,15 +1601,15 @@ impl u32 {
     }
 
     pub pure fn wrapping_add(self, rhs: Self) -> Self {
-        math_ext.wrapping_add<u32>(self, rhs)
+        math_ext.wrapping_add(self, rhs)
     }
 
     pub pure fn wrapping_sub(self, rhs: Self) -> Self {
-        math_ext.wrapping_sub<u32>(self, rhs)
+        math_ext.wrapping_sub(self, rhs)
     }
 
     pub pure fn wrapping_mul(self, rhs: Self) -> Self {
-        math_ext.wrapping_mul<u32>(self, rhs)
+        math_ext.wrapping_mul(self, rhs)
     }
 
     pub fn wrapping_div(self, rhs: Self) -> Self {
@@ -1642,11 +1642,11 @@ impl u32 {
     }
 
     pub pure fn wrapping_shl(self, rhs: u32) -> Self {
-        math_ext.wrapping_shl<u32>(self, rhs)
+        math_ext.wrapping_shl(self, rhs)
     }
 
     pub pure fn wrapping_shr(self, rhs: u32) -> Self {
-        math_ext.wrapping_shr<u32>(self, rhs)
+        math_ext.wrapping_shr(self, rhs)
     }
 
     pub pure fn wrapping_pow(self, exp: u32) -> Self {
@@ -1663,11 +1663,11 @@ impl u32 {
     }
 
     pub pure fn saturating_add(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_add<u32>(self, rhs)
+        math_intrinsics.saturating_add(self, rhs)
     }
 
     pub pure fn saturating_sub(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_sub<u32>(self, rhs)
+        math_intrinsics.saturating_sub(self, rhs)
     }
 
     pub pure fn saturating_mul(self, rhs: Self) -> Self {
@@ -1713,15 +1713,15 @@ impl u32 {
     }
 
     pub pure fn carrying_add(self, rhs: Self, carry: bool) -> Tuple<Self, bool> {
-        math_ext.uint_carrying_add<u32>(self, rhs, carry)
+        math_ext.uint_carrying_add(self, rhs, carry)
     }
 
     pub pure fn borrowing_sub(self, rhs: Self, borrow: bool) -> Tuple<Self, bool> {
-        math_ext.uint_borrowing_sub<u32>(self, rhs, borrow)
+        math_ext.uint_borrowing_sub(self, rhs, borrow)
     }
 
     pub pure fn widening_mul(self, rhs: Self) -> Tuple<Self, Self> {
-        math_ext.uint_widening_mul<u32>(self, rhs)
+        math_ext.uint_widening_mul(self, rhs)
     }
 
     pub pure fn carrying_mul(self, rhs: Self, carry: Self) -> Tuple<Self, Self> {
@@ -1732,7 +1732,7 @@ impl u32 {
     }
 
     pub pure fn is_power_of_two(self) -> bool {
-        self != 0 and math_intrinsics.bit_and<u32>(self, self - 1) == 0
+        self != 0 and math_intrinsics.bit_and(self, self - 1) == 0
     }
 
     pub fn next_power_of_two(self) -> Self {
@@ -1775,9 +1775,9 @@ impl u32 {
     }
 
     pub pure fn midpoint(self, rhs: Self) -> Self {
-        let xor_v = math_intrinsics.bit_xor<u32>(self, rhs);
-        let and_v = math_intrinsics.bit_and<u32>(self, rhs);
-        math_ext.wrapping_shr<u32>(xor_v, 1).wrapping_add(and_v)
+        let xor_v = math_intrinsics.bit_xor(self, rhs);
+        let and_v = math_intrinsics.bit_and(self, rhs);
+        math_ext.wrapping_shr(xor_v, 1).wrapping_add(and_v)
     }
 
     pub fn pow(self, exp: u32) -> Self {
@@ -1826,15 +1826,15 @@ impl u32 {
     }
 
     pub pure fn min(self, other: Self) -> Self {
-        math_intrinsics.min<u32>(self, other)
+        math_intrinsics.min(self, other)
     }
 
     pub pure fn max(self, other: Self) -> Self {
-        math_intrinsics.max<u32>(self, other)
+        math_intrinsics.max(self, other)
     }
 
     pub pure fn clamp(self, lo: Self, hi: Self) -> Self {
-        math_intrinsics.max<u32>(lo, math_intrinsics.min<u32>(self, hi))
+        math_intrinsics.max(lo, math_intrinsics.min(self, hi))
     }
 }
 
@@ -1844,7 +1844,7 @@ impl u64 {
     pub const BITS: u32 = 64;
 
     pub pure fn count_ones(self) -> u32 {
-        let r = math_intrinsics.count_ones<u64>(self);
+        let r = math_intrinsics.count_ones(self);
         r'bitvec[0..32].as(u32)
     }
 
@@ -1854,12 +1854,12 @@ impl u64 {
     }
 
     pub pure fn leading_zeros(self) -> u32 {
-        let r = math_intrinsics.leading_zeros<u64>(self);
+        let r = math_intrinsics.leading_zeros(self);
         r'bitvec[0..32].as(u32)
     }
 
     pub pure fn trailing_zeros(self) -> u32 {
-        let r = math_intrinsics.trailing_zeros<u64>(self);
+        let r = math_intrinsics.trailing_zeros(self);
         r'bitvec[0..32].as(u32)
     }
 
@@ -1873,20 +1873,20 @@ impl u64 {
 
     pub pure fn rotate_left(self, n: u32) -> Self {
         let shift: u64 = (n % 64).as(u64);
-        math_intrinsics.rotate_left<u64>(self, shift)
+        math_intrinsics.rotate_left(self, shift)
     }
 
     pub pure fn rotate_right(self, n: u32) -> Self {
         let shift: u64 = (n % 64).as(u64);
-        math_intrinsics.rotate_right<u64>(self, shift)
+        math_intrinsics.rotate_right(self, shift)
     }
 
     pub pure fn swap_bytes(self) -> Self {
-        math_intrinsics.byte_swap<u64>(self)
+        math_intrinsics.byte_swap(self)
     }
 
     pub pure fn reverse_bits(self) -> Self {
-        math_intrinsics.bit_reverse<u64>(self)
+        math_intrinsics.bit_reverse(self)
     }
 
     pub pure fn to_be(self) -> Self {
@@ -1925,27 +1925,27 @@ impl u64 {
 
     pub fn from_le_bytes(bytes: Array<u8, 8>) -> Self {
         var acc: u64 = 0;
-        acc = math_intrinsics.bit_or<u64>(acc, bytes[0].*.as(u64));
-        acc = math_intrinsics.bit_or<u64>(acc, math_ext.wrapping_shl<u64>(bytes[1].*.as(u64), 8));
-        acc = math_intrinsics.bit_or<u64>(acc, math_ext.wrapping_shl<u64>(bytes[2].*.as(u64), 16));
-        acc = math_intrinsics.bit_or<u64>(acc, math_ext.wrapping_shl<u64>(bytes[3].*.as(u64), 24));
-        acc = math_intrinsics.bit_or<u64>(acc, math_ext.wrapping_shl<u64>(bytes[4].*.as(u64), 32));
-        acc = math_intrinsics.bit_or<u64>(acc, math_ext.wrapping_shl<u64>(bytes[5].*.as(u64), 40));
-        acc = math_intrinsics.bit_or<u64>(acc, math_ext.wrapping_shl<u64>(bytes[6].*.as(u64), 48));
-        acc = math_intrinsics.bit_or<u64>(acc, math_ext.wrapping_shl<u64>(bytes[7].*.as(u64), 56));
+        acc = math_intrinsics.bit_or(acc, bytes[0].*.as(u64));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[1].*.as(u64), 8));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[2].*.as(u64), 16));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[3].*.as(u64), 24));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[4].*.as(u64), 32));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[5].*.as(u64), 40));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[6].*.as(u64), 48));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[7].*.as(u64), 56));
         acc
     }
 
     pub fn from_be_bytes(bytes: Array<u8, 8>) -> Self {
         var acc: u64 = 0;
-        acc = math_intrinsics.bit_or<u64>(acc, math_ext.wrapping_shl<u64>(bytes[0].*.as(u64), 56));
-        acc = math_intrinsics.bit_or<u64>(acc, math_ext.wrapping_shl<u64>(bytes[1].*.as(u64), 48));
-        acc = math_intrinsics.bit_or<u64>(acc, math_ext.wrapping_shl<u64>(bytes[2].*.as(u64), 40));
-        acc = math_intrinsics.bit_or<u64>(acc, math_ext.wrapping_shl<u64>(bytes[3].*.as(u64), 32));
-        acc = math_intrinsics.bit_or<u64>(acc, math_ext.wrapping_shl<u64>(bytes[4].*.as(u64), 24));
-        acc = math_intrinsics.bit_or<u64>(acc, math_ext.wrapping_shl<u64>(bytes[5].*.as(u64), 16));
-        acc = math_intrinsics.bit_or<u64>(acc, math_ext.wrapping_shl<u64>(bytes[6].*.as(u64), 8));
-        acc = math_intrinsics.bit_or<u64>(acc, bytes[7].*.as(u64));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[0].*.as(u64), 56));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[1].*.as(u64), 48));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[2].*.as(u64), 40));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[3].*.as(u64), 32));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[4].*.as(u64), 24));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[5].*.as(u64), 16));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[6].*.as(u64), 8));
+        acc = math_intrinsics.bit_or(acc, bytes[7].*.as(u64));
         acc
     }
 
@@ -1958,15 +1958,15 @@ impl u64 {
     }
 
     pub pure fn overflowing_add(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_add<u64>(self, rhs)
+        math_ext.overflowing_add(self, rhs)
     }
 
     pub pure fn overflowing_sub(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_sub<u64>(self, rhs)
+        math_ext.overflowing_sub(self, rhs)
     }
 
     pub pure fn overflowing_mul(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_mul<u64>(self, rhs)
+        math_ext.overflowing_mul(self, rhs)
     }
 
     pub fn overflowing_div(self, rhs: Self) -> Tuple<Self, bool> {
@@ -2185,15 +2185,15 @@ impl u64 {
     }
 
     pub pure fn wrapping_add(self, rhs: Self) -> Self {
-        math_ext.wrapping_add<u64>(self, rhs)
+        math_ext.wrapping_add(self, rhs)
     }
 
     pub pure fn wrapping_sub(self, rhs: Self) -> Self {
-        math_ext.wrapping_sub<u64>(self, rhs)
+        math_ext.wrapping_sub(self, rhs)
     }
 
     pub pure fn wrapping_mul(self, rhs: Self) -> Self {
-        math_ext.wrapping_mul<u64>(self, rhs)
+        math_ext.wrapping_mul(self, rhs)
     }
 
     pub fn wrapping_div(self, rhs: Self) -> Self {
@@ -2226,11 +2226,11 @@ impl u64 {
     }
 
     pub pure fn wrapping_shl(self, rhs: u32) -> Self {
-        math_ext.wrapping_shl<u64>(self, rhs)
+        math_ext.wrapping_shl(self, rhs)
     }
 
     pub pure fn wrapping_shr(self, rhs: u32) -> Self {
-        math_ext.wrapping_shr<u64>(self, rhs)
+        math_ext.wrapping_shr(self, rhs)
     }
 
     pub pure fn wrapping_pow(self, exp: u32) -> Self {
@@ -2247,11 +2247,11 @@ impl u64 {
     }
 
     pub pure fn saturating_add(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_add<u64>(self, rhs)
+        math_intrinsics.saturating_add(self, rhs)
     }
 
     pub pure fn saturating_sub(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_sub<u64>(self, rhs)
+        math_intrinsics.saturating_sub(self, rhs)
     }
 
     pub pure fn saturating_mul(self, rhs: Self) -> Self {
@@ -2297,15 +2297,15 @@ impl u64 {
     }
 
     pub pure fn carrying_add(self, rhs: Self, carry: bool) -> Tuple<Self, bool> {
-        math_ext.uint_carrying_add<u64>(self, rhs, carry)
+        math_ext.uint_carrying_add(self, rhs, carry)
     }
 
     pub pure fn borrowing_sub(self, rhs: Self, borrow: bool) -> Tuple<Self, bool> {
-        math_ext.uint_borrowing_sub<u64>(self, rhs, borrow)
+        math_ext.uint_borrowing_sub(self, rhs, borrow)
     }
 
     pub pure fn widening_mul(self, rhs: Self) -> Tuple<Self, Self> {
-        math_ext.uint_widening_mul<u64>(self, rhs)
+        math_ext.uint_widening_mul(self, rhs)
     }
 
     pub pure fn carrying_mul(self, rhs: Self, carry: Self) -> Tuple<Self, Self> {
@@ -2316,7 +2316,7 @@ impl u64 {
     }
 
     pub pure fn is_power_of_two(self) -> bool {
-        self != 0 and math_intrinsics.bit_and<u64>(self, self - 1) == 0
+        self != 0 and math_intrinsics.bit_and(self, self - 1) == 0
     }
 
     pub fn next_power_of_two(self) -> Self {
@@ -2359,9 +2359,9 @@ impl u64 {
     }
 
     pub pure fn midpoint(self, rhs: Self) -> Self {
-        let xor_v = math_intrinsics.bit_xor<u64>(self, rhs);
-        let and_v = math_intrinsics.bit_and<u64>(self, rhs);
-        math_ext.wrapping_shr<u64>(xor_v, 1).wrapping_add(and_v)
+        let xor_v = math_intrinsics.bit_xor(self, rhs);
+        let and_v = math_intrinsics.bit_and(self, rhs);
+        math_ext.wrapping_shr(xor_v, 1).wrapping_add(and_v)
     }
 
     pub fn pow(self, exp: u32) -> Self {
@@ -2410,15 +2410,15 @@ impl u64 {
     }
 
     pub pure fn min(self, other: Self) -> Self {
-        math_intrinsics.min<u64>(self, other)
+        math_intrinsics.min(self, other)
     }
 
     pub pure fn max(self, other: Self) -> Self {
-        math_intrinsics.max<u64>(self, other)
+        math_intrinsics.max(self, other)
     }
 
     pub pure fn clamp(self, lo: Self, hi: Self) -> Self {
-        math_intrinsics.max<u64>(lo, math_intrinsics.min<u64>(self, hi))
+        math_intrinsics.max(lo, math_intrinsics.min(self, hi))
     }
 }
 
@@ -2428,7 +2428,7 @@ impl u128 {
     pub const BITS: u32 = 128;
 
     pub pure fn count_ones(self) -> u32 {
-        let r = math_intrinsics.count_ones<u128>(self);
+        let r = math_intrinsics.count_ones(self);
         r'bitvec[0..32].as(u32)
     }
 
@@ -2438,12 +2438,12 @@ impl u128 {
     }
 
     pub pure fn leading_zeros(self) -> u32 {
-        let r = math_intrinsics.leading_zeros<u128>(self);
+        let r = math_intrinsics.leading_zeros(self);
         r'bitvec[0..32].as(u32)
     }
 
     pub pure fn trailing_zeros(self) -> u32 {
-        let r = math_intrinsics.trailing_zeros<u128>(self);
+        let r = math_intrinsics.trailing_zeros(self);
         r'bitvec[0..32].as(u32)
     }
 
@@ -2457,20 +2457,20 @@ impl u128 {
 
     pub pure fn rotate_left(self, n: u32) -> Self {
         let shift: u128 = (n % 128).as(u128);
-        math_intrinsics.rotate_left<u128>(self, shift)
+        math_intrinsics.rotate_left(self, shift)
     }
 
     pub pure fn rotate_right(self, n: u32) -> Self {
         let shift: u128 = (n % 128).as(u128);
-        math_intrinsics.rotate_right<u128>(self, shift)
+        math_intrinsics.rotate_right(self, shift)
     }
 
     pub pure fn swap_bytes(self) -> Self {
-        math_intrinsics.byte_swap<u128>(self)
+        math_intrinsics.byte_swap(self)
     }
 
     pub pure fn reverse_bits(self) -> Self {
-        math_intrinsics.bit_reverse<u128>(self)
+        math_intrinsics.bit_reverse(self)
     }
 
     pub pure fn to_be(self) -> Self {
@@ -2509,43 +2509,43 @@ impl u128 {
 
     pub fn from_le_bytes(bytes: Array<u8, 16>) -> Self {
         var acc: u128 = 0;
-        acc = math_intrinsics.bit_or<u128>(acc, bytes[0].*.as(u128));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[1].*.as(u128), 8));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[2].*.as(u128), 16));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[3].*.as(u128), 24));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[4].*.as(u128), 32));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[5].*.as(u128), 40));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[6].*.as(u128), 48));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[7].*.as(u128), 56));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[8].*.as(u128), 64));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[9].*.as(u128), 72));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[10].*.as(u128), 80));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[11].*.as(u128), 88));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[12].*.as(u128), 96));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[13].*.as(u128), 104));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[14].*.as(u128), 112));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[15].*.as(u128), 120));
+        acc = math_intrinsics.bit_or(acc, bytes[0].*.as(u128));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[1].*.as(u128), 8));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[2].*.as(u128), 16));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[3].*.as(u128), 24));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[4].*.as(u128), 32));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[5].*.as(u128), 40));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[6].*.as(u128), 48));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[7].*.as(u128), 56));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[8].*.as(u128), 64));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[9].*.as(u128), 72));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[10].*.as(u128), 80));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[11].*.as(u128), 88));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[12].*.as(u128), 96));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[13].*.as(u128), 104));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[14].*.as(u128), 112));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[15].*.as(u128), 120));
         acc
     }
 
     pub fn from_be_bytes(bytes: Array<u8, 16>) -> Self {
         var acc: u128 = 0;
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[0].*.as(u128), 120));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[1].*.as(u128), 112));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[2].*.as(u128), 104));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[3].*.as(u128), 96));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[4].*.as(u128), 88));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[5].*.as(u128), 80));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[6].*.as(u128), 72));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[7].*.as(u128), 64));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[8].*.as(u128), 56));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[9].*.as(u128), 48));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[10].*.as(u128), 40));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[11].*.as(u128), 32));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[12].*.as(u128), 24));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[13].*.as(u128), 16));
-        acc = math_intrinsics.bit_or<u128>(acc, math_ext.wrapping_shl<u128>(bytes[14].*.as(u128), 8));
-        acc = math_intrinsics.bit_or<u128>(acc, bytes[15].*.as(u128));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[0].*.as(u128), 120));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[1].*.as(u128), 112));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[2].*.as(u128), 104));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[3].*.as(u128), 96));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[4].*.as(u128), 88));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[5].*.as(u128), 80));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[6].*.as(u128), 72));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[7].*.as(u128), 64));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[8].*.as(u128), 56));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[9].*.as(u128), 48));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[10].*.as(u128), 40));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[11].*.as(u128), 32));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[12].*.as(u128), 24));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[13].*.as(u128), 16));
+        acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(bytes[14].*.as(u128), 8));
+        acc = math_intrinsics.bit_or(acc, bytes[15].*.as(u128));
         acc
     }
 
@@ -2558,15 +2558,15 @@ impl u128 {
     }
 
     pub pure fn overflowing_add(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_add<u128>(self, rhs)
+        math_ext.overflowing_add(self, rhs)
     }
 
     pub pure fn overflowing_sub(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_sub<u128>(self, rhs)
+        math_ext.overflowing_sub(self, rhs)
     }
 
     pub pure fn overflowing_mul(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_mul<u128>(self, rhs)
+        math_ext.overflowing_mul(self, rhs)
     }
 
     pub fn overflowing_div(self, rhs: Self) -> Tuple<Self, bool> {
@@ -2785,15 +2785,15 @@ impl u128 {
     }
 
     pub pure fn wrapping_add(self, rhs: Self) -> Self {
-        math_ext.wrapping_add<u128>(self, rhs)
+        math_ext.wrapping_add(self, rhs)
     }
 
     pub pure fn wrapping_sub(self, rhs: Self) -> Self {
-        math_ext.wrapping_sub<u128>(self, rhs)
+        math_ext.wrapping_sub(self, rhs)
     }
 
     pub pure fn wrapping_mul(self, rhs: Self) -> Self {
-        math_ext.wrapping_mul<u128>(self, rhs)
+        math_ext.wrapping_mul(self, rhs)
     }
 
     pub fn wrapping_div(self, rhs: Self) -> Self {
@@ -2826,11 +2826,11 @@ impl u128 {
     }
 
     pub pure fn wrapping_shl(self, rhs: u32) -> Self {
-        math_ext.wrapping_shl<u128>(self, rhs)
+        math_ext.wrapping_shl(self, rhs)
     }
 
     pub pure fn wrapping_shr(self, rhs: u32) -> Self {
-        math_ext.wrapping_shr<u128>(self, rhs)
+        math_ext.wrapping_shr(self, rhs)
     }
 
     pub pure fn wrapping_pow(self, exp: u32) -> Self {
@@ -2847,11 +2847,11 @@ impl u128 {
     }
 
     pub pure fn saturating_add(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_add<u128>(self, rhs)
+        math_intrinsics.saturating_add(self, rhs)
     }
 
     pub pure fn saturating_sub(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_sub<u128>(self, rhs)
+        math_intrinsics.saturating_sub(self, rhs)
     }
 
     pub pure fn saturating_mul(self, rhs: Self) -> Self {
@@ -2897,15 +2897,15 @@ impl u128 {
     }
 
     pub pure fn carrying_add(self, rhs: Self, carry: bool) -> Tuple<Self, bool> {
-        math_ext.uint_carrying_add<u128>(self, rhs, carry)
+        math_ext.uint_carrying_add(self, rhs, carry)
     }
 
     pub pure fn borrowing_sub(self, rhs: Self, borrow: bool) -> Tuple<Self, bool> {
-        math_ext.uint_borrowing_sub<u128>(self, rhs, borrow)
+        math_ext.uint_borrowing_sub(self, rhs, borrow)
     }
 
     pub pure fn widening_mul(self, rhs: Self) -> Tuple<Self, Self> {
-        math_ext.uint_widening_mul<u128>(self, rhs)
+        math_ext.uint_widening_mul(self, rhs)
     }
 
     pub pure fn carrying_mul(self, rhs: Self, carry: Self) -> Tuple<Self, Self> {
@@ -2916,7 +2916,7 @@ impl u128 {
     }
 
     pub pure fn is_power_of_two(self) -> bool {
-        self != 0 and math_intrinsics.bit_and<u128>(self, self - 1) == 0
+        self != 0 and math_intrinsics.bit_and(self, self - 1) == 0
     }
 
     pub fn next_power_of_two(self) -> Self {
@@ -2959,9 +2959,9 @@ impl u128 {
     }
 
     pub pure fn midpoint(self, rhs: Self) -> Self {
-        let xor_v = math_intrinsics.bit_xor<u128>(self, rhs);
-        let and_v = math_intrinsics.bit_and<u128>(self, rhs);
-        math_ext.wrapping_shr<u128>(xor_v, 1).wrapping_add(and_v)
+        let xor_v = math_intrinsics.bit_xor(self, rhs);
+        let and_v = math_intrinsics.bit_and(self, rhs);
+        math_ext.wrapping_shr(xor_v, 1).wrapping_add(and_v)
     }
 
     pub fn pow(self, exp: u32) -> Self {
@@ -3010,15 +3010,15 @@ impl u128 {
     }
 
     pub pure fn min(self, other: Self) -> Self {
-        math_intrinsics.min<u128>(self, other)
+        math_intrinsics.min(self, other)
     }
 
     pub pure fn max(self, other: Self) -> Self {
-        math_intrinsics.max<u128>(self, other)
+        math_intrinsics.max(self, other)
     }
 
     pub pure fn clamp(self, lo: Self, hi: Self) -> Self {
-        math_intrinsics.max<u128>(lo, math_intrinsics.min<u128>(self, hi))
+        math_intrinsics.max(lo, math_intrinsics.min(self, hi))
     }
 }
 
@@ -3028,7 +3028,7 @@ impl usize {
     pub const BITS: u32 = comptime_usize_bits();
 
     pub pure fn count_ones(self) -> u32 {
-        let r = math_intrinsics.count_ones<usize>(self);
+        let r = math_intrinsics.count_ones(self);
         usize_representation(r)'bitvec[0..32].as(u32)
     }
 
@@ -3038,12 +3038,12 @@ impl usize {
     }
 
     pub pure fn leading_zeros(self) -> u32 {
-        let r = math_intrinsics.leading_zeros<usize>(self);
+        let r = math_intrinsics.leading_zeros(self);
         usize_representation(r)'bitvec[0..32].as(u32)
     }
 
     pub pure fn trailing_zeros(self) -> u32 {
-        let r = math_intrinsics.trailing_zeros<usize>(self);
+        let r = math_intrinsics.trailing_zeros(self);
         usize_representation(r)'bitvec[0..32].as(u32)
     }
 
@@ -3057,20 +3057,20 @@ impl usize {
 
     pub pure fn rotate_left(self, n: u32) -> Self {
         let shift: usize = (do { let bw = usize_bits_val(); if bw > 0 { n % bw } else { 0 } }).as(usize);
-        math_intrinsics.rotate_left<usize>(self, shift)
+        math_intrinsics.rotate_left(self, shift)
     }
 
     pub pure fn rotate_right(self, n: u32) -> Self {
         let shift: usize = (do { let bw = usize_bits_val(); if bw > 0 { n % bw } else { 0 } }).as(usize);
-        math_intrinsics.rotate_right<usize>(self, shift)
+        math_intrinsics.rotate_right(self, shift)
     }
 
     pub pure fn swap_bytes(self) -> Self {
-        math_intrinsics.byte_swap<usize>(self)
+        math_intrinsics.byte_swap(self)
     }
 
     pub pure fn reverse_bits(self) -> Self {
-        math_intrinsics.bit_reverse<usize>(self)
+        math_intrinsics.bit_reverse(self)
     }
 
     pub pure fn to_be(self) -> Self {
@@ -3093,7 +3093,7 @@ impl usize {
         let val = self;
         Array<u8, Type.size_of(usize)>.from_fn(|i: usize| -> u8 {
             let shift = (usize_representation(i) * 8)'bitvec[0..32].as(u32);
-            let shifted = math_ext.wrapping_shr<usize>(val, shift);
+            let shifted = math_ext.wrapping_shr(val, shift);
             usize_representation(shifted)'bitvec[0..8].as(u8)
         })
     }
@@ -3104,7 +3104,7 @@ impl usize {
         Array<u8, Type.size_of(usize)>.from_fn(|i: usize| -> u8 {
             let idx = (total - 1) - i;
             let shift = (usize_representation(idx) * 8)'bitvec[0..32].as(u32);
-            let shifted = math_ext.wrapping_shr<usize>(val, shift);
+            let shifted = math_ext.wrapping_shr(val, shift);
             usize_representation(shifted)'bitvec[0..8].as(u8)
         })
     }
@@ -3124,7 +3124,7 @@ impl usize {
         while i < total {
             let b: usize = bytes[i].*.as(usize);
             let shift = (usize_representation(i) * 8)'bitvec[0..32].as(u32);
-            acc = math_intrinsics.bit_or<usize>(acc, math_ext.wrapping_shl<usize>(b, shift));
+            acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(b, shift));
             i = i + 1;
         }
         acc
@@ -3138,7 +3138,7 @@ impl usize {
             let b: usize = bytes[i].*.as(usize);
             let idx = (total - 1) - i;
             let shift = (usize_representation(idx) * 8)'bitvec[0..32].as(u32);
-            acc = math_intrinsics.bit_or<usize>(acc, math_ext.wrapping_shl<usize>(b, shift));
+            acc = math_intrinsics.bit_or(acc, math_ext.wrapping_shl(b, shift));
             i = i + 1;
         }
         acc
@@ -3153,15 +3153,15 @@ impl usize {
     }
 
     pub pure fn overflowing_add(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_add<usize>(self, rhs)
+        math_ext.overflowing_add(self, rhs)
     }
 
     pub pure fn overflowing_sub(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_sub<usize>(self, rhs)
+        math_ext.overflowing_sub(self, rhs)
     }
 
     pub pure fn overflowing_mul(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_mul<usize>(self, rhs)
+        math_ext.overflowing_mul(self, rhs)
     }
 
     pub fn overflowing_div(self, rhs: Self) -> Tuple<Self, bool> {
@@ -3380,15 +3380,15 @@ impl usize {
     }
 
     pub pure fn wrapping_add(self, rhs: Self) -> Self {
-        math_ext.wrapping_add<usize>(self, rhs)
+        math_ext.wrapping_add(self, rhs)
     }
 
     pub pure fn wrapping_sub(self, rhs: Self) -> Self {
-        math_ext.wrapping_sub<usize>(self, rhs)
+        math_ext.wrapping_sub(self, rhs)
     }
 
     pub pure fn wrapping_mul(self, rhs: Self) -> Self {
-        math_ext.wrapping_mul<usize>(self, rhs)
+        math_ext.wrapping_mul(self, rhs)
     }
 
     pub fn wrapping_div(self, rhs: Self) -> Self {
@@ -3421,11 +3421,11 @@ impl usize {
     }
 
     pub pure fn wrapping_shl(self, rhs: u32) -> Self {
-        math_ext.wrapping_shl<usize>(self, rhs)
+        math_ext.wrapping_shl(self, rhs)
     }
 
     pub pure fn wrapping_shr(self, rhs: u32) -> Self {
-        math_ext.wrapping_shr<usize>(self, rhs)
+        math_ext.wrapping_shr(self, rhs)
     }
 
     pub pure fn wrapping_pow(self, exp: u32) -> Self {
@@ -3442,11 +3442,11 @@ impl usize {
     }
 
     pub pure fn saturating_add(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_add<usize>(self, rhs)
+        math_intrinsics.saturating_add(self, rhs)
     }
 
     pub pure fn saturating_sub(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_sub<usize>(self, rhs)
+        math_intrinsics.saturating_sub(self, rhs)
     }
 
     pub pure fn saturating_mul(self, rhs: Self) -> Self {
@@ -3492,15 +3492,15 @@ impl usize {
     }
 
     pub pure fn carrying_add(self, rhs: Self, carry: bool) -> Tuple<Self, bool> {
-        math_ext.uint_carrying_add<usize>(self, rhs, carry)
+        math_ext.uint_carrying_add(self, rhs, carry)
     }
 
     pub pure fn borrowing_sub(self, rhs: Self, borrow: bool) -> Tuple<Self, bool> {
-        math_ext.uint_borrowing_sub<usize>(self, rhs, borrow)
+        math_ext.uint_borrowing_sub(self, rhs, borrow)
     }
 
     pub pure fn widening_mul(self, rhs: Self) -> Tuple<Self, Self> {
-        math_ext.uint_widening_mul<usize>(self, rhs)
+        math_ext.uint_widening_mul(self, rhs)
     }
 
     pub pure fn carrying_mul(self, rhs: Self, carry: Self) -> Tuple<Self, Self> {
@@ -3511,7 +3511,7 @@ impl usize {
     }
 
     pub pure fn is_power_of_two(self) -> bool {
-        self != 0 and math_intrinsics.bit_and<usize>(self, self - 1) == 0
+        self != 0 and math_intrinsics.bit_and(self, self - 1) == 0
     }
 
     pub fn next_power_of_two(self) -> Self {
@@ -3554,9 +3554,9 @@ impl usize {
     }
 
     pub pure fn midpoint(self, rhs: Self) -> Self {
-        let xor_v = math_intrinsics.bit_xor<usize>(self, rhs);
-        let and_v = math_intrinsics.bit_and<usize>(self, rhs);
-        math_ext.wrapping_shr<usize>(xor_v, 1).wrapping_add(and_v)
+        let xor_v = math_intrinsics.bit_xor(self, rhs);
+        let and_v = math_intrinsics.bit_and(self, rhs);
+        math_ext.wrapping_shr(xor_v, 1).wrapping_add(and_v)
     }
 
     pub fn pow(self, exp: u32) -> Self {
@@ -3605,15 +3605,15 @@ impl usize {
     }
 
     pub pure fn min(self, other: Self) -> Self {
-        math_intrinsics.min<usize>(self, other)
+        math_intrinsics.min(self, other)
     }
 
     pub pure fn max(self, other: Self) -> Self {
-        math_intrinsics.max<usize>(self, other)
+        math_intrinsics.max(self, other)
     }
 
     pub pure fn clamp(self, lo: Self, hi: Self) -> Self {
-        math_intrinsics.max<usize>(lo, math_intrinsics.min<usize>(self, hi))
+        math_intrinsics.max(lo, math_intrinsics.min(self, hi))
     }
 }
 
@@ -3703,15 +3703,15 @@ impl i8 {
     }
 
     pub pure fn overflowing_add(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_add<i8>(self, rhs)
+        math_ext.overflowing_add(self, rhs)
     }
 
     pub pure fn overflowing_sub(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_sub<i8>(self, rhs)
+        math_ext.overflowing_sub(self, rhs)
     }
 
     pub pure fn overflowing_mul(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_mul<i8>(self, rhs)
+        math_ext.overflowing_mul(self, rhs)
     }
 
     pub fn overflowing_div(self, rhs: Self) -> Tuple<Self, bool> {
@@ -4057,15 +4057,15 @@ impl i8 {
     }
 
     pub pure fn wrapping_add(self, rhs: Self) -> Self {
-        math_ext.wrapping_add<i8>(self, rhs)
+        math_ext.wrapping_add(self, rhs)
     }
 
     pub pure fn wrapping_sub(self, rhs: Self) -> Self {
-        math_ext.wrapping_sub<i8>(self, rhs)
+        math_ext.wrapping_sub(self, rhs)
     }
 
     pub pure fn wrapping_mul(self, rhs: Self) -> Self {
-        math_ext.wrapping_mul<i8>(self, rhs)
+        math_ext.wrapping_mul(self, rhs)
     }
 
     pub fn wrapping_div(self, rhs: Self) -> Self {
@@ -4094,11 +4094,11 @@ impl i8 {
     }
 
     pub pure fn wrapping_shl(self, rhs: u32) -> Self {
-        math_ext.wrapping_shl<i8>(self, rhs)
+        math_ext.wrapping_shl(self, rhs)
     }
 
     pub pure fn wrapping_shr(self, rhs: u32) -> Self {
-        math_ext.wrapping_shr<i8>(self, rhs)
+        math_ext.wrapping_shr(self, rhs)
     }
 
     pub pure fn wrapping_pow(self, exp: u32) -> Self {
@@ -4107,7 +4107,7 @@ impl i8 {
     }
 
     pub pure fn wrapping_abs(self) -> Self {
-        math_intrinsics.wrapping_abs<i8>(self)
+        math_intrinsics.wrapping_abs(self)
     }
 
     pub pure fn wrapping_add_unsigned(self, rhs: u8) -> Self {
@@ -4119,11 +4119,11 @@ impl i8 {
     }
 
     pub pure fn saturating_add(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_add<i8>(self, rhs)
+        math_intrinsics.saturating_add(self, rhs)
     }
 
     pub pure fn saturating_sub(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_sub<i8>(self, rhs)
+        math_intrinsics.saturating_sub(self, rhs)
     }
 
     pub pure fn saturating_mul(self, rhs: Self) -> Self {
@@ -4217,7 +4217,7 @@ impl i8 {
     }
 
     pub pure fn widening_mul(self, rhs: Self) -> Tuple<u8, Self> {
-        let (lo, hi) = math_ext.sint_widening_mul<i8>(self, rhs);
+        let (lo, hi) = math_ext.sint_widening_mul(self, rhs);
         (lo.cast_unsigned(), hi)
     }
 
@@ -4343,12 +4343,12 @@ impl i8 {
     }
 
     pub pure fn midpoint(self, rhs: Self) -> Self {
-        let xor_u = math_intrinsics.bit_xor<u8>(self.cast_unsigned(), rhs.cast_unsigned());
-        let and_u = math_intrinsics.bit_and<u8>(self.cast_unsigned(), rhs.cast_unsigned());
-        let half = math_ext.wrapping_shr<i8>(xor_u.cast_signed(), 1);
+        let xor_u = math_intrinsics.bit_xor(self.cast_unsigned(), rhs.cast_unsigned());
+        let and_u = math_intrinsics.bit_and(self.cast_unsigned(), rhs.cast_unsigned());
+        let half = math_ext.wrapping_shr(xor_u.cast_signed(), 1);
         let t = half.wrapping_add(and_u.cast_signed());
         let one: u8 = 1;
-        let odd = math_intrinsics.bit_and<u8>(xor_u, one) != 0;
+        let odd = math_intrinsics.bit_and(xor_u, one) != 0;
         if t < 0 and odd {
             t.wrapping_add(1)
         } else {
@@ -4396,15 +4396,15 @@ impl i8 {
     }
 
     pub pure fn min(self, other: Self) -> Self {
-        math_intrinsics.min<i8>(self, other)
+        math_intrinsics.min(self, other)
     }
 
     pub pure fn max(self, other: Self) -> Self {
-        math_intrinsics.max<i8>(self, other)
+        math_intrinsics.max(self, other)
     }
 
     pub pure fn clamp(self, lo: Self, hi: Self) -> Self {
-        math_intrinsics.max<i8>(lo, math_intrinsics.min<i8>(self, hi))
+        math_intrinsics.max(lo, math_intrinsics.min(self, hi))
     }
 }
 
@@ -4494,15 +4494,15 @@ impl i16 {
     }
 
     pub pure fn overflowing_add(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_add<i16>(self, rhs)
+        math_ext.overflowing_add(self, rhs)
     }
 
     pub pure fn overflowing_sub(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_sub<i16>(self, rhs)
+        math_ext.overflowing_sub(self, rhs)
     }
 
     pub pure fn overflowing_mul(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_mul<i16>(self, rhs)
+        math_ext.overflowing_mul(self, rhs)
     }
 
     pub fn overflowing_div(self, rhs: Self) -> Tuple<Self, bool> {
@@ -4848,15 +4848,15 @@ impl i16 {
     }
 
     pub pure fn wrapping_add(self, rhs: Self) -> Self {
-        math_ext.wrapping_add<i16>(self, rhs)
+        math_ext.wrapping_add(self, rhs)
     }
 
     pub pure fn wrapping_sub(self, rhs: Self) -> Self {
-        math_ext.wrapping_sub<i16>(self, rhs)
+        math_ext.wrapping_sub(self, rhs)
     }
 
     pub pure fn wrapping_mul(self, rhs: Self) -> Self {
-        math_ext.wrapping_mul<i16>(self, rhs)
+        math_ext.wrapping_mul(self, rhs)
     }
 
     pub fn wrapping_div(self, rhs: Self) -> Self {
@@ -4885,11 +4885,11 @@ impl i16 {
     }
 
     pub pure fn wrapping_shl(self, rhs: u32) -> Self {
-        math_ext.wrapping_shl<i16>(self, rhs)
+        math_ext.wrapping_shl(self, rhs)
     }
 
     pub pure fn wrapping_shr(self, rhs: u32) -> Self {
-        math_ext.wrapping_shr<i16>(self, rhs)
+        math_ext.wrapping_shr(self, rhs)
     }
 
     pub pure fn wrapping_pow(self, exp: u32) -> Self {
@@ -4898,7 +4898,7 @@ impl i16 {
     }
 
     pub pure fn wrapping_abs(self) -> Self {
-        math_intrinsics.wrapping_abs<i16>(self)
+        math_intrinsics.wrapping_abs(self)
     }
 
     pub pure fn wrapping_add_unsigned(self, rhs: u16) -> Self {
@@ -4910,11 +4910,11 @@ impl i16 {
     }
 
     pub pure fn saturating_add(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_add<i16>(self, rhs)
+        math_intrinsics.saturating_add(self, rhs)
     }
 
     pub pure fn saturating_sub(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_sub<i16>(self, rhs)
+        math_intrinsics.saturating_sub(self, rhs)
     }
 
     pub pure fn saturating_mul(self, rhs: Self) -> Self {
@@ -5008,7 +5008,7 @@ impl i16 {
     }
 
     pub pure fn widening_mul(self, rhs: Self) -> Tuple<u16, Self> {
-        let (lo, hi) = math_ext.sint_widening_mul<i16>(self, rhs);
+        let (lo, hi) = math_ext.sint_widening_mul(self, rhs);
         (lo.cast_unsigned(), hi)
     }
 
@@ -5134,12 +5134,12 @@ impl i16 {
     }
 
     pub pure fn midpoint(self, rhs: Self) -> Self {
-        let xor_u = math_intrinsics.bit_xor<u16>(self.cast_unsigned(), rhs.cast_unsigned());
-        let and_u = math_intrinsics.bit_and<u16>(self.cast_unsigned(), rhs.cast_unsigned());
-        let half = math_ext.wrapping_shr<i16>(xor_u.cast_signed(), 1);
+        let xor_u = math_intrinsics.bit_xor(self.cast_unsigned(), rhs.cast_unsigned());
+        let and_u = math_intrinsics.bit_and(self.cast_unsigned(), rhs.cast_unsigned());
+        let half = math_ext.wrapping_shr(xor_u.cast_signed(), 1);
         let t = half.wrapping_add(and_u.cast_signed());
         let one: u16 = 1;
-        let odd = math_intrinsics.bit_and<u16>(xor_u, one) != 0;
+        let odd = math_intrinsics.bit_and(xor_u, one) != 0;
         if t < 0 and odd {
             t.wrapping_add(1)
         } else {
@@ -5187,15 +5187,15 @@ impl i16 {
     }
 
     pub pure fn min(self, other: Self) -> Self {
-        math_intrinsics.min<i16>(self, other)
+        math_intrinsics.min(self, other)
     }
 
     pub pure fn max(self, other: Self) -> Self {
-        math_intrinsics.max<i16>(self, other)
+        math_intrinsics.max(self, other)
     }
 
     pub pure fn clamp(self, lo: Self, hi: Self) -> Self {
-        math_intrinsics.max<i16>(lo, math_intrinsics.min<i16>(self, hi))
+        math_intrinsics.max(lo, math_intrinsics.min(self, hi))
     }
 }
 
@@ -5285,15 +5285,15 @@ impl i32 {
     }
 
     pub pure fn overflowing_add(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_add<i32>(self, rhs)
+        math_ext.overflowing_add(self, rhs)
     }
 
     pub pure fn overflowing_sub(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_sub<i32>(self, rhs)
+        math_ext.overflowing_sub(self, rhs)
     }
 
     pub pure fn overflowing_mul(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_mul<i32>(self, rhs)
+        math_ext.overflowing_mul(self, rhs)
     }
 
     pub fn overflowing_div(self, rhs: Self) -> Tuple<Self, bool> {
@@ -5639,15 +5639,15 @@ impl i32 {
     }
 
     pub pure fn wrapping_add(self, rhs: Self) -> Self {
-        math_ext.wrapping_add<i32>(self, rhs)
+        math_ext.wrapping_add(self, rhs)
     }
 
     pub pure fn wrapping_sub(self, rhs: Self) -> Self {
-        math_ext.wrapping_sub<i32>(self, rhs)
+        math_ext.wrapping_sub(self, rhs)
     }
 
     pub pure fn wrapping_mul(self, rhs: Self) -> Self {
-        math_ext.wrapping_mul<i32>(self, rhs)
+        math_ext.wrapping_mul(self, rhs)
     }
 
     pub fn wrapping_div(self, rhs: Self) -> Self {
@@ -5676,11 +5676,11 @@ impl i32 {
     }
 
     pub pure fn wrapping_shl(self, rhs: u32) -> Self {
-        math_ext.wrapping_shl<i32>(self, rhs)
+        math_ext.wrapping_shl(self, rhs)
     }
 
     pub pure fn wrapping_shr(self, rhs: u32) -> Self {
-        math_ext.wrapping_shr<i32>(self, rhs)
+        math_ext.wrapping_shr(self, rhs)
     }
 
     pub pure fn wrapping_pow(self, exp: u32) -> Self {
@@ -5689,7 +5689,7 @@ impl i32 {
     }
 
     pub pure fn wrapping_abs(self) -> Self {
-        math_intrinsics.wrapping_abs<i32>(self)
+        math_intrinsics.wrapping_abs(self)
     }
 
     pub pure fn wrapping_add_unsigned(self, rhs: u32) -> Self {
@@ -5701,11 +5701,11 @@ impl i32 {
     }
 
     pub pure fn saturating_add(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_add<i32>(self, rhs)
+        math_intrinsics.saturating_add(self, rhs)
     }
 
     pub pure fn saturating_sub(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_sub<i32>(self, rhs)
+        math_intrinsics.saturating_sub(self, rhs)
     }
 
     pub pure fn saturating_mul(self, rhs: Self) -> Self {
@@ -5799,7 +5799,7 @@ impl i32 {
     }
 
     pub pure fn widening_mul(self, rhs: Self) -> Tuple<u32, Self> {
-        let (lo, hi) = math_ext.sint_widening_mul<i32>(self, rhs);
+        let (lo, hi) = math_ext.sint_widening_mul(self, rhs);
         (lo.cast_unsigned(), hi)
     }
 
@@ -5925,12 +5925,12 @@ impl i32 {
     }
 
     pub pure fn midpoint(self, rhs: Self) -> Self {
-        let xor_u = math_intrinsics.bit_xor<u32>(self.cast_unsigned(), rhs.cast_unsigned());
-        let and_u = math_intrinsics.bit_and<u32>(self.cast_unsigned(), rhs.cast_unsigned());
-        let half = math_ext.wrapping_shr<i32>(xor_u.cast_signed(), 1);
+        let xor_u = math_intrinsics.bit_xor(self.cast_unsigned(), rhs.cast_unsigned());
+        let and_u = math_intrinsics.bit_and(self.cast_unsigned(), rhs.cast_unsigned());
+        let half = math_ext.wrapping_shr(xor_u.cast_signed(), 1);
         let t = half.wrapping_add(and_u.cast_signed());
         let one: u32 = 1;
-        let odd = math_intrinsics.bit_and<u32>(xor_u, one) != 0;
+        let odd = math_intrinsics.bit_and(xor_u, one) != 0;
         if t < 0 and odd {
             t.wrapping_add(1)
         } else {
@@ -5978,15 +5978,15 @@ impl i32 {
     }
 
     pub pure fn min(self, other: Self) -> Self {
-        math_intrinsics.min<i32>(self, other)
+        math_intrinsics.min(self, other)
     }
 
     pub pure fn max(self, other: Self) -> Self {
-        math_intrinsics.max<i32>(self, other)
+        math_intrinsics.max(self, other)
     }
 
     pub pure fn clamp(self, lo: Self, hi: Self) -> Self {
-        math_intrinsics.max<i32>(lo, math_intrinsics.min<i32>(self, hi))
+        math_intrinsics.max(lo, math_intrinsics.min(self, hi))
     }
 }
 
@@ -6076,15 +6076,15 @@ impl i64 {
     }
 
     pub pure fn overflowing_add(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_add<i64>(self, rhs)
+        math_ext.overflowing_add(self, rhs)
     }
 
     pub pure fn overflowing_sub(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_sub<i64>(self, rhs)
+        math_ext.overflowing_sub(self, rhs)
     }
 
     pub pure fn overflowing_mul(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_mul<i64>(self, rhs)
+        math_ext.overflowing_mul(self, rhs)
     }
 
     pub fn overflowing_div(self, rhs: Self) -> Tuple<Self, bool> {
@@ -6430,15 +6430,15 @@ impl i64 {
     }
 
     pub pure fn wrapping_add(self, rhs: Self) -> Self {
-        math_ext.wrapping_add<i64>(self, rhs)
+        math_ext.wrapping_add(self, rhs)
     }
 
     pub pure fn wrapping_sub(self, rhs: Self) -> Self {
-        math_ext.wrapping_sub<i64>(self, rhs)
+        math_ext.wrapping_sub(self, rhs)
     }
 
     pub pure fn wrapping_mul(self, rhs: Self) -> Self {
-        math_ext.wrapping_mul<i64>(self, rhs)
+        math_ext.wrapping_mul(self, rhs)
     }
 
     pub fn wrapping_div(self, rhs: Self) -> Self {
@@ -6467,11 +6467,11 @@ impl i64 {
     }
 
     pub pure fn wrapping_shl(self, rhs: u32) -> Self {
-        math_ext.wrapping_shl<i64>(self, rhs)
+        math_ext.wrapping_shl(self, rhs)
     }
 
     pub pure fn wrapping_shr(self, rhs: u32) -> Self {
-        math_ext.wrapping_shr<i64>(self, rhs)
+        math_ext.wrapping_shr(self, rhs)
     }
 
     pub pure fn wrapping_pow(self, exp: u32) -> Self {
@@ -6480,7 +6480,7 @@ impl i64 {
     }
 
     pub pure fn wrapping_abs(self) -> Self {
-        math_intrinsics.wrapping_abs<i64>(self)
+        math_intrinsics.wrapping_abs(self)
     }
 
     pub pure fn wrapping_add_unsigned(self, rhs: u64) -> Self {
@@ -6492,11 +6492,11 @@ impl i64 {
     }
 
     pub pure fn saturating_add(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_add<i64>(self, rhs)
+        math_intrinsics.saturating_add(self, rhs)
     }
 
     pub pure fn saturating_sub(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_sub<i64>(self, rhs)
+        math_intrinsics.saturating_sub(self, rhs)
     }
 
     pub pure fn saturating_mul(self, rhs: Self) -> Self {
@@ -6590,7 +6590,7 @@ impl i64 {
     }
 
     pub pure fn widening_mul(self, rhs: Self) -> Tuple<u64, Self> {
-        let (lo, hi) = math_ext.sint_widening_mul<i64>(self, rhs);
+        let (lo, hi) = math_ext.sint_widening_mul(self, rhs);
         (lo.cast_unsigned(), hi)
     }
 
@@ -6716,12 +6716,12 @@ impl i64 {
     }
 
     pub pure fn midpoint(self, rhs: Self) -> Self {
-        let xor_u = math_intrinsics.bit_xor<u64>(self.cast_unsigned(), rhs.cast_unsigned());
-        let and_u = math_intrinsics.bit_and<u64>(self.cast_unsigned(), rhs.cast_unsigned());
-        let half = math_ext.wrapping_shr<i64>(xor_u.cast_signed(), 1);
+        let xor_u = math_intrinsics.bit_xor(self.cast_unsigned(), rhs.cast_unsigned());
+        let and_u = math_intrinsics.bit_and(self.cast_unsigned(), rhs.cast_unsigned());
+        let half = math_ext.wrapping_shr(xor_u.cast_signed(), 1);
         let t = half.wrapping_add(and_u.cast_signed());
         let one: u64 = 1;
-        let odd = math_intrinsics.bit_and<u64>(xor_u, one) != 0;
+        let odd = math_intrinsics.bit_and(xor_u, one) != 0;
         if t < 0 and odd {
             t.wrapping_add(1)
         } else {
@@ -6769,15 +6769,15 @@ impl i64 {
     }
 
     pub pure fn min(self, other: Self) -> Self {
-        math_intrinsics.min<i64>(self, other)
+        math_intrinsics.min(self, other)
     }
 
     pub pure fn max(self, other: Self) -> Self {
-        math_intrinsics.max<i64>(self, other)
+        math_intrinsics.max(self, other)
     }
 
     pub pure fn clamp(self, lo: Self, hi: Self) -> Self {
-        math_intrinsics.max<i64>(lo, math_intrinsics.min<i64>(self, hi))
+        math_intrinsics.max(lo, math_intrinsics.min(self, hi))
     }
 }
 
@@ -6867,15 +6867,15 @@ impl i128 {
     }
 
     pub pure fn overflowing_add(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_add<i128>(self, rhs)
+        math_ext.overflowing_add(self, rhs)
     }
 
     pub pure fn overflowing_sub(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_sub<i128>(self, rhs)
+        math_ext.overflowing_sub(self, rhs)
     }
 
     pub pure fn overflowing_mul(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_mul<i128>(self, rhs)
+        math_ext.overflowing_mul(self, rhs)
     }
 
     pub fn overflowing_div(self, rhs: Self) -> Tuple<Self, bool> {
@@ -7221,15 +7221,15 @@ impl i128 {
     }
 
     pub pure fn wrapping_add(self, rhs: Self) -> Self {
-        math_ext.wrapping_add<i128>(self, rhs)
+        math_ext.wrapping_add(self, rhs)
     }
 
     pub pure fn wrapping_sub(self, rhs: Self) -> Self {
-        math_ext.wrapping_sub<i128>(self, rhs)
+        math_ext.wrapping_sub(self, rhs)
     }
 
     pub pure fn wrapping_mul(self, rhs: Self) -> Self {
-        math_ext.wrapping_mul<i128>(self, rhs)
+        math_ext.wrapping_mul(self, rhs)
     }
 
     pub fn wrapping_div(self, rhs: Self) -> Self {
@@ -7258,11 +7258,11 @@ impl i128 {
     }
 
     pub pure fn wrapping_shl(self, rhs: u32) -> Self {
-        math_ext.wrapping_shl<i128>(self, rhs)
+        math_ext.wrapping_shl(self, rhs)
     }
 
     pub pure fn wrapping_shr(self, rhs: u32) -> Self {
-        math_ext.wrapping_shr<i128>(self, rhs)
+        math_ext.wrapping_shr(self, rhs)
     }
 
     pub pure fn wrapping_pow(self, exp: u32) -> Self {
@@ -7271,7 +7271,7 @@ impl i128 {
     }
 
     pub pure fn wrapping_abs(self) -> Self {
-        math_intrinsics.wrapping_abs<i128>(self)
+        math_intrinsics.wrapping_abs(self)
     }
 
     pub pure fn wrapping_add_unsigned(self, rhs: u128) -> Self {
@@ -7283,11 +7283,11 @@ impl i128 {
     }
 
     pub pure fn saturating_add(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_add<i128>(self, rhs)
+        math_intrinsics.saturating_add(self, rhs)
     }
 
     pub pure fn saturating_sub(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_sub<i128>(self, rhs)
+        math_intrinsics.saturating_sub(self, rhs)
     }
 
     pub pure fn saturating_mul(self, rhs: Self) -> Self {
@@ -7381,7 +7381,7 @@ impl i128 {
     }
 
     pub pure fn widening_mul(self, rhs: Self) -> Tuple<u128, Self> {
-        let (lo, hi) = math_ext.sint_widening_mul<i128>(self, rhs);
+        let (lo, hi) = math_ext.sint_widening_mul(self, rhs);
         (lo.cast_unsigned(), hi)
     }
 
@@ -7507,12 +7507,12 @@ impl i128 {
     }
 
     pub pure fn midpoint(self, rhs: Self) -> Self {
-        let xor_u = math_intrinsics.bit_xor<u128>(self.cast_unsigned(), rhs.cast_unsigned());
-        let and_u = math_intrinsics.bit_and<u128>(self.cast_unsigned(), rhs.cast_unsigned());
-        let half = math_ext.wrapping_shr<i128>(xor_u.cast_signed(), 1);
+        let xor_u = math_intrinsics.bit_xor(self.cast_unsigned(), rhs.cast_unsigned());
+        let and_u = math_intrinsics.bit_and(self.cast_unsigned(), rhs.cast_unsigned());
+        let half = math_ext.wrapping_shr(xor_u.cast_signed(), 1);
         let t = half.wrapping_add(and_u.cast_signed());
         let one: u128 = 1;
-        let odd = math_intrinsics.bit_and<u128>(xor_u, one) != 0;
+        let odd = math_intrinsics.bit_and(xor_u, one) != 0;
         if t < 0 and odd {
             t.wrapping_add(1)
         } else {
@@ -7560,15 +7560,15 @@ impl i128 {
     }
 
     pub pure fn min(self, other: Self) -> Self {
-        math_intrinsics.min<i128>(self, other)
+        math_intrinsics.min(self, other)
     }
 
     pub pure fn max(self, other: Self) -> Self {
-        math_intrinsics.max<i128>(self, other)
+        math_intrinsics.max(self, other)
     }
 
     pub pure fn clamp(self, lo: Self, hi: Self) -> Self {
-        math_intrinsics.max<i128>(lo, math_intrinsics.min<i128>(self, hi))
+        math_intrinsics.max(lo, math_intrinsics.min(self, hi))
     }
 }
 
@@ -7658,15 +7658,15 @@ impl isize {
     }
 
     pub pure fn overflowing_add(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_add<isize>(self, rhs)
+        math_ext.overflowing_add(self, rhs)
     }
 
     pub pure fn overflowing_sub(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_sub<isize>(self, rhs)
+        math_ext.overflowing_sub(self, rhs)
     }
 
     pub pure fn overflowing_mul(self, rhs: Self) -> Tuple<Self, bool> {
-        math_ext.overflowing_mul<isize>(self, rhs)
+        math_ext.overflowing_mul(self, rhs)
     }
 
     pub fn overflowing_div(self, rhs: Self) -> Tuple<Self, bool> {
@@ -8012,15 +8012,15 @@ impl isize {
     }
 
     pub pure fn wrapping_add(self, rhs: Self) -> Self {
-        math_ext.wrapping_add<isize>(self, rhs)
+        math_ext.wrapping_add(self, rhs)
     }
 
     pub pure fn wrapping_sub(self, rhs: Self) -> Self {
-        math_ext.wrapping_sub<isize>(self, rhs)
+        math_ext.wrapping_sub(self, rhs)
     }
 
     pub pure fn wrapping_mul(self, rhs: Self) -> Self {
-        math_ext.wrapping_mul<isize>(self, rhs)
+        math_ext.wrapping_mul(self, rhs)
     }
 
     pub fn wrapping_div(self, rhs: Self) -> Self {
@@ -8049,11 +8049,11 @@ impl isize {
     }
 
     pub pure fn wrapping_shl(self, rhs: u32) -> Self {
-        math_ext.wrapping_shl<isize>(self, rhs)
+        math_ext.wrapping_shl(self, rhs)
     }
 
     pub pure fn wrapping_shr(self, rhs: u32) -> Self {
-        math_ext.wrapping_shr<isize>(self, rhs)
+        math_ext.wrapping_shr(self, rhs)
     }
 
     pub pure fn wrapping_pow(self, exp: u32) -> Self {
@@ -8062,7 +8062,7 @@ impl isize {
     }
 
     pub pure fn wrapping_abs(self) -> Self {
-        math_intrinsics.wrapping_abs<isize>(self)
+        math_intrinsics.wrapping_abs(self)
     }
 
     pub pure fn wrapping_add_unsigned(self, rhs: usize) -> Self {
@@ -8074,11 +8074,11 @@ impl isize {
     }
 
     pub pure fn saturating_add(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_add<isize>(self, rhs)
+        math_intrinsics.saturating_add(self, rhs)
     }
 
     pub pure fn saturating_sub(self, rhs: Self) -> Self {
-        math_intrinsics.saturating_sub<isize>(self, rhs)
+        math_intrinsics.saturating_sub(self, rhs)
     }
 
     pub pure fn saturating_mul(self, rhs: Self) -> Self {
@@ -8172,7 +8172,7 @@ impl isize {
     }
 
     pub pure fn widening_mul(self, rhs: Self) -> Tuple<usize, Self> {
-        let (lo, hi) = math_ext.sint_widening_mul<isize>(self, rhs);
+        let (lo, hi) = math_ext.sint_widening_mul(self, rhs);
         (lo.cast_unsigned(), hi)
     }
 
@@ -8298,12 +8298,12 @@ impl isize {
     }
 
     pub pure fn midpoint(self, rhs: Self) -> Self {
-        let xor_u = math_intrinsics.bit_xor<usize>(self.cast_unsigned(), rhs.cast_unsigned());
-        let and_u = math_intrinsics.bit_and<usize>(self.cast_unsigned(), rhs.cast_unsigned());
-        let half = math_ext.wrapping_shr<isize>(xor_u.cast_signed(), 1);
+        let xor_u = math_intrinsics.bit_xor(self.cast_unsigned(), rhs.cast_unsigned());
+        let and_u = math_intrinsics.bit_and(self.cast_unsigned(), rhs.cast_unsigned());
+        let half = math_ext.wrapping_shr(xor_u.cast_signed(), 1);
         let t = half.wrapping_add(and_u.cast_signed());
         let one: usize = 1;
-        let odd = math_intrinsics.bit_and<usize>(xor_u, one) != 0;
+        let odd = math_intrinsics.bit_and(xor_u, one) != 0;
         if t < 0 and odd {
             t.wrapping_add(1)
         } else {
@@ -8351,14 +8351,14 @@ impl isize {
     }
 
     pub pure fn min(self, other: Self) -> Self {
-        math_intrinsics.min<isize>(self, other)
+        math_intrinsics.min(self, other)
     }
 
     pub pure fn max(self, other: Self) -> Self {
-        math_intrinsics.max<isize>(self, other)
+        math_intrinsics.max(self, other)
     }
 
     pub pure fn clamp(self, lo: Self, hi: Self) -> Self {
-        math_intrinsics.max<isize>(lo, math_intrinsics.min<isize>(self, hi))
+        math_intrinsics.max(lo, math_intrinsics.min(self, hi))
     }
 }

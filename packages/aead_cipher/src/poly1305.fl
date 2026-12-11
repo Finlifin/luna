@@ -20,16 +20,16 @@ pure fn not64(a: u64) -> u64 {
 }
 
 unsafe fn load_u64_le_raw(addr: usize) -> u64 {
-    u64.from_le(builtin.mem.raw_read_unaligned<u64>(addr))
+    u64.from_le(builtin.mem.raw_read_unaligned(u64, addr))
 }
 
 unsafe fn load_u32_le_as_u64_raw(addr: usize) -> u64 {
-    u32.from_le(builtin.mem.raw_read_unaligned<u32>(addr)).as(u64)
+    u32.from_le(builtin.mem.raw_read_unaligned(u32, addr)).as(u64)
 }
 
 unsafe fn store_u32_le_raw(addr: usize, val: u64) {
     let w = val'bitvec[0..32].as(u32);
-    builtin.mem.raw_write_unaligned<u32>(addr, w.to_le());
+    builtin.mem.raw_write_unaligned(addr, w.to_le());
 }
 
 {-
@@ -69,7 +69,7 @@ impl Poly1305 {
         var p2: u64 = 0u64;
         var p3: u64 = 0u64;
         unsafe {
-            let k_addr = builtin.mem.ptr_addr<u8>(key.as_ptr());
+            let k_addr = builtin.mem.ptr_addr(key.as_ptr());
             t_lo = load_u64_le_raw(k_addr);
             t_hi = load_u64_le_raw(k_addr.wrapping_add(8usize));
             p0 = load_u32_le_as_u64_raw(k_addr.wrapping_add(16usize));
@@ -206,7 +206,7 @@ impl Poly1305 {
         if bl > 0usize {
             let need = 16usize - bl;
             unsafe {
-                let buf_addr = builtin.mem.ptr_addr<u8>(self.buf.as_mut_ptr());
+                let buf_addr = builtin.mem.ptr_addr(self.buf.as_mut_ptr());
                 if len < need {
                     builtin.mem.copy_bytes_nonoverlapping(buf_addr.wrapping_add(bl), base, len);
                     self.buf_len.* = bl + len;
@@ -231,7 +231,7 @@ impl Poly1305 {
         let rem = end.wrapping_sub(cur);
         if rem > 0usize {
             unsafe {
-                let buf_addr = builtin.mem.ptr_addr<u8>(self.buf.as_mut_ptr());
+                let buf_addr = builtin.mem.ptr_addr(self.buf.as_mut_ptr());
                 builtin.mem.copy_bytes_nonoverlapping(buf_addr, cur, rem);
             }
             self.buf_len.* = rem;
@@ -255,8 +255,8 @@ impl Poly1305 {
         if st.buf_len > 0usize and st.buf_len < 16usize {
             let bl = st.buf_len;
             unsafe {
-                let buf_addr = builtin.mem.ptr_addr<u8>(st.buf.as_mut_ptr());
-                builtin.mem.raw_write<u8>(buf_addr.wrapping_add(bl), 1u8);
+                let buf_addr = builtin.mem.ptr_addr(st.buf.as_mut_ptr());
+                builtin.mem.raw_write(buf_addr.wrapping_add(bl), 1u8);
                 let zero_len = 15usize - bl;
                 if zero_len > 0usize {
                     builtin.mem.set_bytes(buf_addr.wrapping_add(bl.wrapping_add(1usize)), 0u8, zero_len);
@@ -334,7 +334,7 @@ impl Poly1305 {
 
         var tag = Array<u8, 16>.from_repeat(0u8);
         unsafe {
-            let dst = builtin.mem.ptr_addr<u8>(tag.as_mut_ptr());
+            let dst = builtin.mem.ptr_addr(tag.as_mut_ptr());
             store_u32_le_raw(dst, w0);
             store_u32_le_raw(dst.wrapping_add(4usize), w1);
             store_u32_le_raw(dst.wrapping_add(8usize), w2);
@@ -347,19 +347,19 @@ impl Poly1305 {
 impl Drop for Poly1305 {
     fn drop(*self) {
         unsafe {
-            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.r0), 0u64);
-            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.r1), 0u64);
-            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.r2), 0u64);
-            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.r3), 0u64);
-            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.r4), 0u64);
-            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.s1), 0u64);
-            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.s2), 0u64);
-            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.s3), 0u64);
-            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.s4), 0u64);
-            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.pad0), 0u64);
-            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.pad1), 0u64);
-            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.pad2), 0u64);
-            builtin.mem.raw_volatile_write<u64>(builtin.mem.ptr_addr<u64>(self.pad3), 0u64);
+            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.r0), 0u64);
+            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.r1), 0u64);
+            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.r2), 0u64);
+            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.r3), 0u64);
+            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.r4), 0u64);
+            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.s1), 0u64);
+            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.s2), 0u64);
+            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.s3), 0u64);
+            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.s4), 0u64);
+            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.pad0), 0u64);
+            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.pad1), 0u64);
+            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.pad2), 0u64);
+            builtin.mem.raw_volatile_write(builtin.mem.ptr_addr(self.pad3), 0u64);
         }
         zeroize_array(self.buf);
     }

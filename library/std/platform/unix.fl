@@ -12,7 +12,7 @@ pub const stderr: i32 = 2;
 
 pub fn write(fd: i32, offset: u64) -> !IoErr u64 where text: str {
     while true {
-        let result = linux.write<text>(fd, offset);
+        let result = linux.write(fd, offset);
         if result != linux.interrupted {
             return check(result)!'bitvec.as(u64);
         }

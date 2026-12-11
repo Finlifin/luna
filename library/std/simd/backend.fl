@@ -48,10 +48,10 @@ pub pure comptime fn native_bytes() -> usize {
 
 {-
     Preferred native SIMD lane count for element type `T` on the current target
-    (e.g. on AVX2: `native_lanes<u8>() == 32`, `native_lanes<i32>() == 8`,
-    `native_lanes<f64>() == 4`). Always at least 1.
+    (e.g. on AVX2: `native_lanes(u8) == 32`, `native_lanes(i32) == 8`,
+    `native_lanes(f64) == 4`). Always at least 1.
 -}
-pub pure comptime fn native_lanes() -> usize where T: Type {
+pub pure comptime fn native_lanes(comptime T: Type) -> usize {
     let elem = Type.size_of(T);
     if elem == 0usize {
         1usize

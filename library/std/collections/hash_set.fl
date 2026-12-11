@@ -243,7 +243,7 @@ where
                 found? => found,
                 null => break,
             }
-            emit_item<T>(elem)#;
+            emit_item(elem)#;
         }
     }
 }

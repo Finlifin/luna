@@ -136,24 +136,24 @@ where
 
     var i: usize = 0usize;
     while i < la {
-        let ai = unsafe { raw_mem.raw_read<u32>(pa.wrapping_add(i.wrapping_shl(2u32))) }.as(u64);
+        let ai = unsafe { raw_mem.raw_read(u32, pa.wrapping_add(i.wrapping_shl(2u32))) }.as(u64);
         var carry: u64 = 0u64;
         var j: usize = 0usize;
         while j < lb {
-            let bj = unsafe { raw_mem.raw_read<u32>(pb.wrapping_add(j.wrapping_shl(2u32))) }.as(u64);
+            let bj = unsafe { raw_mem.raw_read(u32, pb.wrapping_add(j.wrapping_shl(2u32))) }.as(u64);
             let out_off = i.wrapping_add(j).wrapping_shl(2u32);
-            let cur = unsafe { raw_mem.raw_read<u32>(po.wrapping_add(out_off)) }.as(u64);
+            let cur = unsafe { raw_mem.raw_read(u32, po.wrapping_add(out_off)) }.as(u64);
             let acc = cur.wrapping_add(ai.wrapping_mul(bj)).wrapping_add(carry);
-            unsafe { raw_mem.raw_write<u32>(po.wrapping_add(out_off), acc'bitvec[0..32].as(u32)); }
+            unsafe { raw_mem.raw_write(po.wrapping_add(out_off), acc'bitvec[0..32].as(u32)); }
             carry = acc.wrapping_shr(32u32);
             j = j.wrapping_add(1usize);
         }
         var k = i.wrapping_add(lb);
         while carry != 0u64 and k < total {
             let out_off = k.wrapping_shl(2u32);
-            let cur = unsafe { raw_mem.raw_read<u32>(po.wrapping_add(out_off)) }.as(u64);
+            let cur = unsafe { raw_mem.raw_read(u32, po.wrapping_add(out_off)) }.as(u64);
             let acc = cur.wrapping_add(carry);
-            unsafe { raw_mem.raw_write<u32>(po.wrapping_add(out_off), acc'bitvec[0..32].as(u32)); }
+            unsafe { raw_mem.raw_write(po.wrapping_add(out_off), acc'bitvec[0..32].as(u32)); }
             carry = acc.wrapping_shr(32u32);
             k = k.wrapping_add(1usize);
         }
@@ -182,9 +182,9 @@ where
         var i: usize = 0usize;
         while i < n {
             let off = i.wrapping_shl(2u32);
-            let v = unsafe { raw_mem.raw_read<u32>(base.wrapping_add(off)) }.as(u64);
+            let v = unsafe { raw_mem.raw_read(u32, base.wrapping_add(off)) }.as(u64);
             let acc = v.wrapping_mul(m64).wrapping_add(carry);
-            unsafe { raw_mem.raw_write<u32>(base.wrapping_add(off), acc'bitvec[0..32].as(u32)); }
+            unsafe { raw_mem.raw_write(base.wrapping_add(off), acc'bitvec[0..32].as(u32)); }
             carry = acc.wrapping_shr(32u32);
             i = i.wrapping_add(1usize);
         }

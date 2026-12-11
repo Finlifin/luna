@@ -35,15 +35,15 @@ impl Clone for ?T where T :- Clone {
     }
 
     fn clone(*self) -> Self {
-        let current = unsafe { raw.read<?T>(self) };
+        let current = unsafe { raw.read(self) };
         current match {
             value? => {
                 let cloned = T.as(Clone).clone(value.ref);
-                unsafe { raw.write<?T>(self, value) };
+                unsafe { raw.write(self, value) };
                 cloned
             },
             null => {
-                unsafe { raw.write<?T>(self, null) };
+                unsafe { raw.write(self, null) };
                 null
             },
         }
@@ -66,16 +66,16 @@ where
     }
 
     fn clone(*self) -> Self {
-        let current = unsafe { raw.read<!E T>(self) };
+        let current = unsafe { raw.read(self) };
         current match {
             value! => {
                 let cloned = T.as(Clone).clone(value.ref);
-                unsafe { raw.write<!E T>(self, value) };
+                unsafe { raw.write(self, value) };
                 cloned
             },
             error failure => {
                 let cloned = E.as(Clone).clone(failure.ref);
-                unsafe { raw.write<!E T>(self, error failure) };
+                unsafe { raw.write(self, error failure) };
                 error cloned
             },
         }

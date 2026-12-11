@@ -36,7 +36,7 @@ impl File {
 
     pub fn into_raw_handle(self) -> i64 {
         let h = self.handle;
-        builtin.mem.forget<File>(self);
+        builtin.mem.forget(self);
         h
     }
 
@@ -50,7 +50,7 @@ impl File {
 
     pub fn into_raw_fd(self) -> i32 {
         let fd = self.handle.as(i32);
-        builtin.mem.forget<File>(self);
+        builtin.mem.forget(self);
         fd
     }
 
@@ -60,12 +60,12 @@ impl File {
             File { handle: result }
         } else {
             let _ = mode;
-            let acc = builtin.math.bit_and<i32>(flags, 3);
+            let acc = builtin.math.bit_and(flags, 3);
             let read_flag = acc == 0 or acc == 2;
             let write_flag = acc == 1 or acc == 2;
-            let create_flag = builtin.math.bit_and<i32>(flags, linux.create) != 0;
-            let truncate_flag = builtin.math.bit_and<i32>(flags, linux.truncate) != 0;
-            let append_flag = builtin.math.bit_and<i32>(flags, linux.append) != 0;
+            let create_flag = builtin.math.bit_and(flags, linux.create) != 0;
+            let truncate_flag = builtin.math.bit_and(flags, linux.truncate) != 0;
+            let append_flag = builtin.math.bit_and(flags, linux.append) != 0;
             let h = sys.open_file(path, read_flag, write_flag, create_flag, truncate_flag, append_flag)!;
             File { handle: h }
         }

@@ -48,7 +48,7 @@ fn read_varint_u64_raw(in_addr: usize, len: usize, pos: *usize) -> !CompressErr 
     var result: u64 = 0u64;
     var shift: u32 = 0u32;
     while p < len {
-        let b = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(p)) };
+        let b = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(p)) };
         p = p.wrapping_add(1usize);
         let payload = builtin.math.bit_and(b, 127u8);
         let more = builtin.math.bit_and(b, 128u8) != 0u8;
@@ -77,12 +77,12 @@ where
     return out while count == 0usize;
 
     let base = slice_addr_i64(values);
-    var prev = unsafe { builtin.mem.raw_read<i64>(base) };
+    var prev = unsafe { builtin.mem.raw_read(i64, base) };
     push_varint_u64(zigzag_encode(prev), out.ref)!;
 
     var i: usize = 1usize;
     while i < count {
-        let cur = unsafe { builtin.mem.raw_read<i64>(base.wrapping_add(i.wrapping_shl(3u32))) };
+        let cur = unsafe { builtin.mem.raw_read(i64, base.wrapping_add(i.wrapping_shl(3u32))) };
         push_varint_u64(zigzag_encode(cur.wrapping_sub(prev)), out.ref)!;
         prev = cur;
         i = i.wrapping_add(1usize);
@@ -206,16 +206,14 @@ fn delta_varint_decode_into_le_slice(
     let out_addr = slice_addr_u8(output);
     var prev = zigzag_decode(read_varint_u64_raw(in_addr, in_len, pos.ref)!);
     unsafe {
-        builtin.mem.raw_write_unaligned<u64>(out_addr, prev'bitvec.as(u64));
+        builtin.mem.raw_write_unaligned(out_addr, prev'bitvec.as(u64));
     }
     var i: usize = 1usize;
     while i < count {
         prev = prev.wrapping_add(zigzag_decode(read_varint_u64_raw(in_addr, in_len, pos.ref)!));
         unsafe {
-            builtin.mem.raw_write_unaligned<u64>(
-                out_addr.wrapping_add(i.wrapping_shl(3u32)),
-                prev'bitvec.as(u64),
-            );
+            builtin.mem.raw_write_unaligned(out_addr.wrapping_add(i.wrapping_shl(3u32)),
+                prev'bitvec.as(u64),);
         }
         i = i.wrapping_add(1usize);
     }
@@ -297,16 +295,14 @@ where
     let out_addr = out.ref.spare_capacity_addr();
     var prev = zigzag_decode(read_varint_u64_raw(in_addr, in_len, pos.ref)!);
     unsafe {
-        builtin.mem.raw_write_unaligned<u64>(out_addr, prev'bitvec.as(u64));
+        builtin.mem.raw_write_unaligned(out_addr, prev'bitvec.as(u64));
     }
     var i: usize = 1usize;
     while i < count {
         prev = prev.wrapping_add(zigzag_decode(read_varint_u64_raw(in_addr, in_len, pos.ref)!));
         unsafe {
-            builtin.mem.raw_write_unaligned<u64>(
-                out_addr.wrapping_add(i.wrapping_shl(3u32)),
-                prev'bitvec.as(u64),
-            );
+            builtin.mem.raw_write_unaligned(out_addr.wrapping_add(i.wrapping_shl(3u32)),
+                prev'bitvec.as(u64),);
         }
         i = i.wrapping_add(1usize);
     }

@@ -24,7 +24,7 @@ fn layout_parts_usize(layout: Layout) -> ?Tuple<usize, usize> {
         value? => value,
         null => return null,
     }
-    if align == 0 or builtin.math.bit_and<usize>(align, align - 1) != 0 {
+    if align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
         return null;
     }
     (size, align)
@@ -37,8 +37,8 @@ pure fn fast_align_up(addr: usize, align: usize) -> ?usize {
         v? => v,
         null => return null,
     };
-    let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
-    builtin.math.bit_and<usize>(rounded, inv_mask)
+    let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
+    builtin.math.bit_and(rounded, inv_mask)
 }
 
 ^attrs.compilation.inline_always
@@ -46,7 +46,7 @@ pure fn is_aligned_usize(addr: usize, align: usize) -> bool {
     if align == 0 {
         return false;
     }
-    builtin.math.bit_and<usize>(addr, align - 1) == 0
+    builtin.math.bit_and(addr, align - 1) == 0
 }
 
 ^attrs.compilation.inline_always
@@ -141,7 +141,7 @@ impl FixedBufferAllocator {
         if base == 0 or cap == 0 {
             return error AllocErr.OutOfMemory;
         }
-        let current = builtin.math.wrapping_add<usize>(base, self.offset.*);
+        let current = builtin.math.wrapping_add(base, self.offset.*);
         let aligned = fast_align_up(current, align) match {
             addr? => addr,
             null => return error AllocErr.OutOfMemory,
@@ -158,7 +158,7 @@ impl FixedBufferAllocator {
             return error AllocErr.OutOfMemory;
         }
         self.offset.* = next_end - base;
-        self.live_count.* = builtin.math.wrapping_add<usize>(self.live_count.*, 1);
+        self.live_count.* = builtin.math.wrapping_add(self.live_count.*, 1);
         RawBlock.from_raw_parts(aligned, layout)
     }
 
@@ -391,7 +391,7 @@ where
         let cur = self.raw_cursor.*;
         let start = self.raw_data_start.*;
         let cur_used = if cur >= start { cur - start } else { 0 };
-        builtin.math.wrapping_add<usize>(self.raw_prev_allocated.*, cur_used)
+        builtin.math.wrapping_add(self.raw_prev_allocated.*, cur_used)
     }
 
     ^attrs.compilation.inline_always
@@ -407,7 +407,7 @@ where
             if cur > start {
                 self.raw_prev_allocated.* = builtin
                     .math
-                    .wrapping_add<usize>(self.raw_prev_allocated.*, cur - start);
+                    .wrapping_add(self.raw_prev_allocated.*, cur - start);
             }
             self.raw_cursor.* = saved_cur;
             self.raw_end.* = self.raw_saved_end.*;
@@ -423,15 +423,13 @@ where
         if size < MIN_RECYCLE_HOLE_BYTES {
             return;
         }
-        let inv7 = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), 7);
-        let hole_end = builtin.math.bit_and<usize>(
-            builtin.math.wrapping_add<usize>(addr, size),
-            inv7,
-        );
+        let inv7 = builtin.math.bit_xor(builtin.mem.usize_max(), 7);
+        let hole_end = builtin.math.bit_and(builtin.math.wrapping_add(addr, size),
+            inv7,);
         if hole_end <= addr {
             return;
         }
-        let hole_bytes = builtin.math.wrapping_sub<usize>(hole_end, addr);
+        let hole_bytes = builtin.math.wrapping_sub(hole_end, addr);
         let cur = self.raw_cursor.*;
         let end = self.raw_end.*;
         let start = self.raw_data_start.*;
@@ -440,7 +438,7 @@ where
             if cur > start {
                 self.raw_prev_allocated.* = builtin
                     .math
-                    .wrapping_add<usize>(self.raw_prev_allocated.*, cur - start);
+                    .wrapping_add(self.raw_prev_allocated.*, cur - start);
             }
             self.raw_saved_cursor.* = cur;
             self.raw_saved_end.* = end;
@@ -448,12 +446,12 @@ where
             self.raw_data_start.* = addr;
             self.raw_cursor.* = addr;
             self.raw_end.* = hole_end;
-        } else if hole_bytes > builtin.math.wrapping_sub<usize>(end, cur) {
+        } else if hole_bytes > builtin.math.wrapping_sub(end, cur) {
             -- Replace smaller nearly-spent hole with this larger L2-hot abandoned block
             if cur > start {
                 self.raw_prev_allocated.* = builtin
                     .math
-                    .wrapping_add<usize>(self.raw_prev_allocated.*, cur - start);
+                    .wrapping_add(self.raw_prev_allocated.*, cur - start);
             }
             self.raw_data_start.* = addr;
             self.raw_cursor.* = addr;
@@ -478,7 +476,7 @@ where
         self.raw_saved_data_start.* = 0;
         var cur = self.raw_head_addr.*;
         while cur != 0 and cur != saved.chunk_addr {
-            let hdr = unsafe { builtin.mem.raw_read<ArenaChunkHeader>(cur) };
+            let hdr = unsafe { builtin.mem.raw_read(ArenaChunkHeader, cur) };
             cur = hdr.prev_addr;
             let layout = Layout.new(hdr.block_size, hdr.block_align) match {
                 found? => found,
@@ -497,7 +495,7 @@ where
             self.raw_prev_allocated.* = saved.prev_allocated;
             self.raw_chunk_count.* = saved.chunk_count;
             if cur != 0 {
-                let hdr_ptr = unsafe { builtin.mem.raw_ptr<ArenaChunkHeader>(cur) };
+                let hdr_ptr = unsafe { builtin.mem.raw_ptr(ArenaChunkHeader, cur) };
                 self.raw_end.* = hdr_ptr.end.*;
                 hdr_ptr.cursor.* = saved.cursor;
             } else {
@@ -534,7 +532,7 @@ where
             return;
         }
         -- Fast path: single chunk already retained (the steady-state hot path)
-        let head_ptr = unsafe { builtin.mem.raw_ptr<ArenaChunkHeader>(head) };
+        let head_ptr = unsafe { builtin.mem.raw_ptr(ArenaChunkHeader, head) };
         let prev = head_ptr.prev_addr.*;
         if prev == 0 {
             let start = head_ptr.data_start.*;
@@ -551,7 +549,7 @@ where
         var best_size = head_ptr.block_size.*;
         var scan = prev;
         while scan != 0 {
-            let scan_ptr = unsafe { builtin.mem.raw_ptr<ArenaChunkHeader>(scan) };
+            let scan_ptr = unsafe { builtin.mem.raw_ptr(ArenaChunkHeader, scan) };
             let sz = scan_ptr.block_size.*;
             if sz > best_size {
                 best = scan;
@@ -561,7 +559,7 @@ where
         }
         var cur = head;
         while cur != 0 {
-            let hdr = unsafe { builtin.mem.raw_read<ArenaChunkHeader>(cur) };
+            let hdr = unsafe { builtin.mem.raw_read(ArenaChunkHeader, cur) };
             let next_cur = hdr.prev_addr;
             if cur != best {
                 let layout = Layout.new(hdr.block_size, hdr.block_align) match {
@@ -579,7 +577,7 @@ where
             }
             cur = next_cur;
         }
-        let best_ptr = unsafe { builtin.mem.raw_ptr<ArenaChunkHeader>(best) };
+        let best_ptr = unsafe { builtin.mem.raw_ptr(ArenaChunkHeader, best) };
         best_ptr.prev_addr.* = 0;
         let start = best_ptr.data_start.*;
         best_ptr.cursor.* = start;
@@ -604,7 +602,7 @@ where
         self.raw_saved_end.* = 0;
         self.raw_saved_data_start.* = 0;
         while cur != 0 {
-            let hdr = unsafe { builtin.mem.raw_read<ArenaChunkHeader>(cur) }
+            let hdr = unsafe { builtin.mem.raw_read(ArenaChunkHeader, cur) }
             cur = hdr.prev_addr;
             let layout = Layout.new(hdr.block_size, hdr.block_align) match {
                 found? => found,
@@ -624,7 +622,7 @@ where
             value? => value,
             null => return error AllocErr.OutOfMemory,
         }
-        let hdr_layout = Layout.of<ArenaChunkHeader>() match {
+        let hdr_layout = Layout.of(ArenaChunkHeader) match {
             found? => found,
             null => return error AllocErr.InvalidLayout,
         }
@@ -709,14 +707,14 @@ where
         }
         let old_head = self.raw_head_addr.*;
         if old_head != 0 {
-            let old_hdr = unsafe { builtin.mem.raw_ptr<ArenaChunkHeader>(old_head) };
+            let old_hdr = unsafe { builtin.mem.raw_ptr(ArenaChunkHeader, old_head) };
             let old_cur = self.raw_cursor.*;
             let old_start = self.raw_data_start.*;
             old_hdr.cursor.* = old_cur;
             if old_cur > old_start {
                 self.raw_prev_allocated.* = builtin
                     .math
-                    .wrapping_add<usize>(self.raw_prev_allocated.*, old_cur - old_start);
+                    .wrapping_add(self.raw_prev_allocated.*, old_cur - old_start);
             }
         }
         let hdr = ArenaChunkHeader {
@@ -729,7 +727,7 @@ where
             end: data_end,
         }
         unsafe {
-            builtin.mem.raw_write<ArenaChunkHeader>(block.address(), hdr);
+            builtin.mem.raw_write(block.address(), hdr);
         }
         self.raw_head_addr.* = block.address();
         self.raw_data_start.* = data_start;
@@ -759,17 +757,15 @@ where
             self.leave_recycled_hole();
             let cur = self.raw_cursor.*;
             let end = self.raw_end.*;
-            let mask = builtin.math.wrapping_sub<usize>(align, 1);
-            let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
-            let aligned = builtin.math.bit_and<usize>(
-                builtin.math.wrapping_add<usize>(cur, mask),
-                inv_mask,
-            );
+            let mask = builtin.math.wrapping_sub(align, 1);
+            let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
+            let aligned = builtin.math.bit_and(builtin.math.wrapping_add(cur, mask),
+                inv_mask,);
             if aligned >= cur
                 and aligned <= end
-                and size <= builtin.math.wrapping_sub<usize>(end, aligned)
+                and size <= builtin.math.wrapping_sub(end, aligned)
             {
-                self.raw_cursor.* = builtin.math.wrapping_add<usize>(aligned, size);
+                self.raw_cursor.* = builtin.math.wrapping_add(aligned, size);
                 return aligned;
             }
         }
@@ -784,15 +780,13 @@ where
         let fresh_cursor = self.raw_cursor.*;
         let fresh_end = self.raw_end.*;
         let mask = align - 1;
-        let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
-        let aligned = builtin.math.bit_and<usize>(
-            builtin.math.wrapping_add<usize>(fresh_cursor, mask),
-            inv_mask,
-        );
+        let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
+        let aligned = builtin.math.bit_and(builtin.math.wrapping_add(fresh_cursor, mask),
+            inv_mask,);
         if aligned < fresh_cursor or aligned > fresh_end or size > fresh_end - aligned {
             return 0;
         }
-        self.raw_cursor.* = builtin.math.wrapping_add<usize>(aligned, size);
+        self.raw_cursor.* = builtin.math.wrapping_add(aligned, size);
         aligned
     }
 
@@ -800,25 +794,23 @@ where
     fn bump_alloc_addr(*self, size: usize, align: usize) -> usize {
         let cursor = self.raw_cursor.*;
         let end = self.raw_end.*;
-        let mask = builtin.math.wrapping_sub<usize>(align, 1);
-        let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
-        let aligned = builtin.math.bit_and<usize>(
-            builtin.math.wrapping_add<usize>(cursor, mask),
-            inv_mask,
-        );
+        let mask = builtin.math.wrapping_sub(align, 1);
+        let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
+        let aligned = builtin.math.bit_and(builtin.math.wrapping_add(cursor, mask),
+            inv_mask,);
         -- For align <= 8 (all standard scalars, strings, structs, Vecs),
         -- data_end is guaranteed 8-byte aligned and cursor <= end (including 0 <= 0),
         -- so cursor <= aligned <= end holds without overflow: single remaining check!
         if align <= 8 {
-            if size <= builtin.math.wrapping_sub<usize>(end, aligned) {
-                self.raw_cursor.* = builtin.math.wrapping_add<usize>(aligned, size);
+            if size <= builtin.math.wrapping_sub(end, aligned) {
+                self.raw_cursor.* = builtin.math.wrapping_add(aligned, size);
                 return aligned;
             }
         } else if aligned >= cursor
             and aligned <= end
-            and size <= builtin.math.wrapping_sub<usize>(end, aligned)
+            and size <= builtin.math.wrapping_sub(end, aligned)
         {
-            self.raw_cursor.* = builtin.math.wrapping_add<usize>(aligned, size);
+            self.raw_cursor.* = builtin.math.wrapping_add(aligned, size);
             return aligned;
         }
         self.alloc_cold_raw(size, align)
@@ -835,7 +827,7 @@ where
             return;
         }
         let cursor = self.raw_cursor.*;
-        if builtin.math.wrapping_add<usize>(addr, size) == cursor {
+        if builtin.math.wrapping_add(addr, size) == cursor {
             let start = self.raw_data_start.*;
             if start != 0 and addr >= start and addr < cursor {
                 self.raw_cursor.* = addr;
@@ -868,22 +860,20 @@ where
         }
         let cursor = self.raw_cursor.*;
         let end = self.raw_end.*;
-        let mask = builtin.math.wrapping_sub<usize>(align, 1);
-        let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
-        let aligned = builtin.math.bit_and<usize>(
-            builtin.math.wrapping_add<usize>(cursor, mask),
-            inv_mask,
-        );
+        let mask = builtin.math.wrapping_sub(align, 1);
+        let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
+        let aligned = builtin.math.bit_and(builtin.math.wrapping_add(cursor, mask),
+            inv_mask,);
         if align <= 8 {
-            if size <= builtin.math.wrapping_sub<usize>(end, aligned) {
-                self.raw_cursor.* = builtin.math.wrapping_add<usize>(aligned, size);
+            if size <= builtin.math.wrapping_sub(end, aligned) {
+                self.raw_cursor.* = builtin.math.wrapping_add(aligned, size);
                 return RawBlock.from_raw_parts(aligned, layout);
             }
         } else if aligned >= cursor
             and aligned <= end
-            and size <= builtin.math.wrapping_sub<usize>(end, aligned)
+            and size <= builtin.math.wrapping_sub(end, aligned)
         {
-            self.raw_cursor.* = builtin.math.wrapping_add<usize>(aligned, size);
+            self.raw_cursor.* = builtin.math.wrapping_add(aligned, size);
             return RawBlock.from_raw_parts(aligned, layout);
         }
         let addr = self.alloc_cold_raw(size, align);
@@ -955,16 +945,16 @@ where
         let addr = block.address();
         let cursor = self.raw_cursor.*;
         -- Fast path 1: In-place tail grow/shrink with zero header reads & zero memcpy
-        if builtin.math.wrapping_add<usize>(addr, old_size) == cursor {
+        if builtin.math.wrapping_add(addr, old_size) == cursor {
             let start = self.raw_data_start.*;
             let end_addr = self.raw_end.*;
             if start != 0
                 and addr >= start
                 and addr < cursor
                 and is_aligned_usize(addr, new_align)
-                and new_size <= builtin.math.wrapping_sub<usize>(end_addr, addr)
+                and new_size <= builtin.math.wrapping_sub(end_addr, addr)
             {
-                self.raw_cursor.* = builtin.math.wrapping_add<usize>(addr, new_size);
+                self.raw_cursor.* = builtin.math.wrapping_add(addr, new_size);
                 return RawBlock.from_raw_parts(addr, new_layout);
             }
         }

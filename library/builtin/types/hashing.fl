@@ -9,16 +9,16 @@ use types.tuple.Tuple;
 -}
 impl Hash for ?T where T :- Hash {
     fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
-        let cur = unsafe { raw.read<?T>(self) };
+        let cur = unsafe { raw.read(self) };
         cur match {
             value? => {
                 state.as(Hasher).write_u8(1);
                 T.as(Hash).hash(value.ref, state);
-                unsafe { raw.write<?T>(self, value) };
+                unsafe { raw.write(self, value) };
             },
             null => {
                 state.as(Hasher).write_u8(0);
-                unsafe { raw.write<?T>(self, null) };
+                unsafe { raw.write(self, null) };
             },
         }
     }
@@ -31,17 +31,17 @@ where
     requires not Type.predicates.is_error(T),
 {
     fn hash(*self, state: *H) where H: Type, requires H :- Hasher {
-        let cur = unsafe { raw.read<!E T>(self) };
+        let cur = unsafe { raw.read(self) };
         cur match {
             value! => {
                 state.as(Hasher).write_u8(0);
                 T.as(Hash).hash(value.ref, state);
-                unsafe { raw.write<!E T>(self, value) };
+                unsafe { raw.write(self, value) };
             },
             error failure => {
                 state.as(Hasher).write_u8(1);
                 E.as(Hash).hash(failure.ref, state);
-                unsafe { raw.write<!E T>(self, error failure) };
+                unsafe { raw.write(self, error failure) };
             },
         }
     }

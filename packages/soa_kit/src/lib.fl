@@ -56,9 +56,9 @@ impl Drop for DropCounter {
     fn drop(*self) {
         let addr = self.counter_addr.*;
         if addr != 0usize {
-            let cur = unsafe { builtin.mem.raw_read<usize>(addr) };
+            let cur = unsafe { builtin.mem.raw_read(usize, addr) };
             unsafe {
-                builtin.mem.raw_write<usize>(addr, cur + 1usize);
+                builtin.mem.raw_write(addr, cur + 1usize);
             }
         }
     }
@@ -103,8 +103,8 @@ test soa_vec_struct_layout_and_columns {
     -- Verify contiguous column stride (element 1 is exactly sizeof(f32)=4 bytes after element 0!)
     let p0 = soa.ref.col_ptr(.x, 0usize) match { p? => p, null => fail() };
     let p1 = soa.ref.col_ptr(.x, 1usize) match { p? => p, null => fail() };
-    let a0 = unsafe { builtin.mem.ptr_addr<f32>(p0) };
-    let a1 = unsafe { builtin.mem.ptr_addr<f32>(p1) };
+    let a0 = unsafe { builtin.mem.ptr_addr(p0) };
+    let a1 = unsafe { builtin.mem.ptr_addr(p1) };
     expect(a1 - a0 == 4usize);
 
     -- In-place single-column mutation without touching sibling columns
@@ -132,7 +132,7 @@ test soa_vec_struct_layout_and_columns {
 
 test soa_vec_non_copy_strings_zst_and_drop_safety {
     var dropped: usize = 0usize;
-    let counter_addr = unsafe { builtin.mem.ptr_addr<usize>(dropped.ref) };
+    let counter_addr = unsafe { builtin.mem.ptr_addr(dropped.ref) };
 
     do {
         var entities = SoaVec<Entity>.new();
@@ -194,7 +194,7 @@ test soa_vec_arena_allocator_and_fixed_buffer_oom {
     -- FixedBufferAllocator OOM: 16 bytes is too small for initial capacity 8 * Particle (160B)
     var backing: Array<u8, 16> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
     let raw_layout = Layout.new(16u64, 8u64) match { l? => l, null => fail() };
-    let block = RawBlock.from_raw_parts(unsafe { builtin.mem.ptr_addr<Array<u8, 16>>(backing.ref) }, raw_layout);
+    let block = RawBlock.from_raw_parts(unsafe { builtin.mem.ptr_addr(backing.ref) }, raw_layout);
     var fixed = FixedBufferAllocator.from_raw_block(block);
     var fsoa = SoaVec<Particle, .A = FixedBufferAllocator, .allocator = fixed.ref>.new();
     let res = fsoa.ref.push(Particle { x: 0.0f32, y: 0.0f32, z: 0.0f32, id: 1u64 });
@@ -241,11 +241,11 @@ test soa_tuple_vec_columns_and_struct_of_tuple {
     -- Verify true contiguous column stride (4 bytes for f32, 8 bytes for u64!)
     let f0 = tv.ref.col_ptr<0>(0usize) match { p? => p, null => fail() };
     let f1 = tv.ref.col_ptr<0>(1usize) match { p? => p, null => fail() };
-    expect(unsafe { builtin.mem.ptr_addr<f32>(f1) } - unsafe { builtin.mem.ptr_addr<f32>(f0) } == 4usize);
+    expect(unsafe { builtin.mem.ptr_addr(f1) } - unsafe { builtin.mem.ptr_addr(f0) } == 4usize);
 
     let u0 = tv.ref.col_ptr<2>(0usize) match { p? => p, null => fail() };
     let u1 = tv.ref.col_ptr<2>(1usize) match { p? => p, null => fail() };
-    expect(unsafe { builtin.mem.ptr_addr<u64>(u1) } - unsafe { builtin.mem.ptr_addr<u64>(u0) } == 8usize);
+    expect(unsafe { builtin.mem.ptr_addr(u1) } - unsafe { builtin.mem.ptr_addr(u0) } == 8usize);
 
     -- Single-column in-place update & gather
     expect(tv.ref.col_set<0>(1usize, 99.0f32));
@@ -262,7 +262,7 @@ test soa_tuple_vec_columns_and_struct_of_tuple {
 
 test soa_tuple_vec_non_copy_drop_and_arena {
     var dropped: usize = 0usize;
-    let counter_addr = unsafe { builtin.mem.ptr_addr<usize>(dropped.ref) };
+    let counter_addr = unsafe { builtin.mem.ptr_addr(dropped.ref) };
 
     do {
         typealias NonCopySoa = SoaTuple<u64, String, DropCounter>();
@@ -338,12 +338,12 @@ test soa_tuple_vec_arities_and_fixed_buffer_oom {
 
     -- Verify column 1 (u64) is strictly 8-byte aligned even after u8 column 0!
     let c1_addr = t5.ref.col_addr<1>();
-    expect(builtin.math.bit_and<usize>(c1_addr, 7usize) == 0usize);
+    expect(builtin.math.bit_and(c1_addr, 7usize) == 0usize);
 
     -- FixedBufferAllocator OOM on SoaTupleVec
     var backing: Array<u8, 16> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
     let raw_layout = Layout.new(16u64, 8u64) match { l? => l, null => fail() };
-    let block = RawBlock.from_raw_parts(unsafe { builtin.mem.ptr_addr<Array<u8, 16>>(backing.ref) }, raw_layout);
+    let block = RawBlock.from_raw_parts(unsafe { builtin.mem.ptr_addr(backing.ref) }, raw_layout);
     var fixed = FixedBufferAllocator.from_raw_block(block);
     var ftv = SoaTupleVec<Tuple<u64, u64>, 2, .A = FixedBufferAllocator, .allocator = fixed.ref>.new();
     let res = ftv.ref.push((1u64, 2u64));

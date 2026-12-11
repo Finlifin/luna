@@ -33,9 +33,9 @@ pub pure fn lzss_compress_bound(input_len: usize) -> ?usize {
 }
 
 unsafe fn lzss_hash3(base: usize, pos: usize) -> usize {
-    let b0 = builtin.mem.raw_read<u8>(base.wrapping_add(pos)).as(u32);
-    let b1 = builtin.mem.raw_read<u8>(base.wrapping_add(pos.wrapping_add(1usize))).as(u32);
-    let b2 = builtin.mem.raw_read<u8>(base.wrapping_add(pos.wrapping_add(2usize))).as(u32);
+    let b0 = builtin.mem.raw_read(u8, base.wrapping_add(pos)).as(u32);
+    let b1 = builtin.mem.raw_read(u8, base.wrapping_add(pos.wrapping_add(1usize))).as(u32);
+    let b2 = builtin.mem.raw_read(u8, base.wrapping_add(pos.wrapping_add(2usize))).as(u32);
     let key = b0.wrapping_add(b1.wrapping_shl(8u32)).wrapping_add(b2.wrapping_shl(16u32));
     key.wrapping_mul(2654435761u32).wrapping_shr(20u32).as(usize)
 }
@@ -53,10 +53,8 @@ where
     unsafe {
         var i: usize = 0usize;
         while i < LZSS_HASH_SLOTS {
-            builtin.mem.raw_write_unaligned<u64>(
-                base.wrapping_add(i.wrapping_shl(2u32)),
-                LZSS_NO_ENTRY_PAIR,
-            );
+            builtin.mem.raw_write_unaligned(base.wrapping_add(i.wrapping_shl(2u32)),
+                LZSS_NO_ENTRY_PAIR,);
             i = i.wrapping_add(2usize);
         }
         table.set_len(LZSS_HASH_SLOTS);
@@ -95,9 +93,9 @@ where
             if rem >= LZSS_MIN_MATCH {
                 let h = unsafe { lzss_hash3(in_addr, pos) };
                 let slot_addr = tbl_addr.wrapping_add(h.wrapping_shl(2u32));
-                let cand_u32 = unsafe { builtin.mem.raw_read<u32>(slot_addr) };
+                let cand_u32 = unsafe { builtin.mem.raw_read(u32, slot_addr) };
                 unsafe {
-                    builtin.mem.raw_write<u32>(slot_addr, pos.as(u64)'bitvec[0..32].as(u32));
+                    builtin.mem.raw_write(slot_addr, pos.as(u64)'bitvec[0..32].as(u32));
                 }
 
                 if cand_u32 != LZSS_NO_ENTRY {
@@ -129,16 +127,14 @@ where
                     let p = pos.wrapping_add(step);
                     unsafe {
                         let sh = lzss_hash3(in_addr, p);
-                        builtin.mem.raw_write<u32>(
-                            tbl_addr.wrapping_add(sh.wrapping_shl(2u32)),
-                            p.as(u64)'bitvec[0..32].as(u32),
-                        );
+                        builtin.mem.raw_write(tbl_addr.wrapping_add(sh.wrapping_shl(2u32)),
+                            p.as(u64)'bitvec[0..32].as(u32),);
                     }
                     step = step.wrapping_add(1usize);
                 }
                 pos = pos.wrapping_add(best_len);
             } else {
-                let lit = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(pos)) };
+                let lit = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(pos)) };
                 out.ref.push(lit)!;
                 pos = pos.wrapping_add(1usize);
             }
@@ -183,7 +179,7 @@ where
     var ip: usize = 0usize;
 
     while ip < in_len {
-        let flags = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(ip)) };
+        let flags = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(ip)) };
         ip = ip.wrapping_add(1usize);
 
         var bit: u32 = 0u32;
@@ -191,7 +187,7 @@ where
             let is_match = builtin.math.bit_and(flags.wrapping_shr(bit), 1u8) != 0u8;
             if not is_match {
                 return error CompressErr.BufferTooSmall while out.ref.len() >= max_output_len;
-                let lit = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(ip)) };
+                let lit = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(ip)) };
                 ip = ip.wrapping_add(1usize);
                 out.ref.push(lit)!;
                 bit = bit.wrapping_add(1u32);

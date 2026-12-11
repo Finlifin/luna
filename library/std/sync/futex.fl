@@ -20,7 +20,7 @@ pub fn cpu_spin_hint() {
 
 pub fn futex_wait(atom: *AtomicU32, expected: u32) {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        let addr = unsafe { builtin.mem.ptr_addr<u32>(atom.get_mut()) };
+        let addr = unsafe { builtin.mem.ptr_addr(atom.get_mut()) };
         let _ = unsafe {
             linux.futex(addr, linux.FUTEX_WAIT_PRIVATE, expected, 0, 0, 0)
         };
@@ -34,11 +34,11 @@ pub fn futex_wait(atom: *AtomicU32, expected: u32) {
 {- Returns `true` if the wait timed out (`-ETIMEDOUT`), `false` otherwise. -}
 pub fn futex_wait_timeout(atom: *AtomicU32, expected: u32, dur: Duration) -> bool {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        let addr = unsafe { builtin.mem.ptr_addr<u32>(atom.get_mut()) };
+        let addr = unsafe { builtin.mem.ptr_addr(atom.get_mut()) };
         let secs = dur.as_secs()'bitvec.as(i64);
         let nanos = dur.subsec_nanos().as(i64);
         var ts = linux.Timespec.new(secs, nanos);
-        let ts_addr = unsafe { builtin.mem.ptr_addr<linux.Timespec>(ts.ref) };
+        let ts_addr = unsafe { builtin.mem.ptr_addr(ts.ref) };
         let rc = unsafe {
             linux.futex(addr, linux.FUTEX_WAIT_PRIVATE, expected, ts_addr, 0, 0)
         };
@@ -53,7 +53,7 @@ pub fn futex_wait_timeout(atom: *AtomicU32, expected: u32, dur: Duration) -> boo
 
 pub fn futex_wake_one(atom: *AtomicU32) {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        let addr = unsafe { builtin.mem.ptr_addr<u32>(atom.get_mut()) };
+        let addr = unsafe { builtin.mem.ptr_addr(atom.get_mut()) };
         let _ = unsafe {
             linux.futex(addr, linux.FUTEX_WAKE_PRIVATE, 1u32, 0, 0, 0)
         };
@@ -64,7 +64,7 @@ pub fn futex_wake_one(atom: *AtomicU32) {
 
 pub fn futex_wake_all(atom: *AtomicU32) {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        let addr = unsafe { builtin.mem.ptr_addr<u32>(atom.get_mut()) };
+        let addr = unsafe { builtin.mem.ptr_addr(atom.get_mut()) };
         let _ = unsafe {
             linux.futex(addr, linux.FUTEX_WAKE_PRIVATE, FUTEX_WAKE_MAX, 0, 0, 0)
         };

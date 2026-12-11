@@ -274,17 +274,17 @@ impl OptionalOps<T> for ?T where T {
     }
 
     fn take(*self) -> ?T {
-        unsafe { raw.replace<?T>(self, null) }
+        unsafe { raw.replace(self, null) }
     }
 
     fn take_if(*self, pred: %c fn(*T) -> bool) -> ?T where c: Type.vars.Closure {
-        let current = unsafe { raw.replace<?T>(self, null) };
+        let current = unsafe { raw.replace(self, null) };
         current match {
             value? =>
                 if pred(value.ref) {
                     value
                 } else {
-                    unsafe { raw.write<?T>(self, value) };
+                    unsafe { raw.write(self, value) };
                     null
                 },
             null => null,
@@ -292,7 +292,7 @@ impl OptionalOps<T> for ?T where T {
     }
 
     fn replace(*self, value: T) -> ?T {
-        unsafe { raw.replace<?T>(self, value) }
+        unsafe { raw.replace(self, value) }
     }
 
     fn ok_or(self, err: E) -> !E T where E =

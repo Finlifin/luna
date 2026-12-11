@@ -75,8 +75,8 @@ impl ScratchAllocator {
             v? => v,
             null => return error AllocErr.OutOfMemory,
         };
-        let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
-        let aligned = builtin.math.bit_and<usize>(rounded, inv_mask);
+        let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
+        let aligned = builtin.math.bit_and(rounded, inv_mask);
         let next = builtin.mem.checked_add_usize(aligned, size) match {
             v? => v,
             null => return error AllocErr.OutOfMemory,
@@ -97,7 +97,7 @@ impl ScratchAllocator {
             v? => v,
             null => return error AllocErr.InvalidLayout,
         };
-        if align == 0 or builtin.math.bit_and<usize>(align, align - 1) != 0 {
+        if align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
             return error AllocErr.InvalidLayout;
         }
         if size == 0 {
@@ -146,7 +146,7 @@ impl Allocator for ScratchAllocator {
             v? => v,
             null => return error AllocErr.InvalidLayout,
         };
-        if new_align == 0 or builtin.math.bit_and<usize>(new_align, new_align - 1) != 0 {
+        if new_align == 0 or builtin.math.bit_and(new_align, new_align - 1) != 0 {
             return error AllocErr.InvalidLayout;
         }
         let old_size = block.layout().byte_size_usize() match {
@@ -172,7 +172,7 @@ impl Allocator for ScratchAllocator {
         let addr = block.address();
         let cur = self.cursor.*;
         -- Fast in-place tail growth / shrink
-        if builtin.math.bit_and<usize>(addr, new_align - 1) == 0 {
+        if builtin.math.bit_and(addr, new_align - 1) == 0 {
             if addr >= self.base.* and addr <= cur and cur - addr == old_size {
                 if new_size <= self.end.* - addr {
                     self.cursor.* = addr + new_size;

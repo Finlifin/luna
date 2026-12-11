@@ -26,8 +26,8 @@ where
     raw_cap: usize,
 }
 
-fn slot_address(base: usize, index: usize) -> usize where T {
-    let stride = elem_stride<T>() match {
+fn slot_address(comptime T: Type, base: usize, index: usize) -> usize {
+    let stride = elem_stride(T) match {
         value? => value,
         null => return Type.align_of(T),
     }
@@ -44,12 +44,12 @@ fn slot_address(base: usize, index: usize) -> usize where T {
     }
 }
 
-fn buffer_layout(cap: usize) -> ?Layout where T {
+fn buffer_layout(comptime T: Type, cap: usize) -> ?Layout {
     let count_u64 = builtin.compiler.try_usize_to_u64(cap) match {
         value? => value,
         null => return null,
     }
-    let layout = Layout.array<T>(count_u64) match {
+    let layout = Layout.array(T, count_u64) match {
         value? => value,
         null => return null,
     }
@@ -69,7 +69,7 @@ where
     if Type.size_of(T) == 0 or cap == 0 or addr == 0 {
         return;
     }
-    let layout = buffer_layout<T>(cap) match {
+    let layout = buffer_layout(T, cap) match {
         value? => value,
         null => return,
     }
@@ -150,7 +150,7 @@ where
             } else {
                 0
             }
-            let elem = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, slot)) }
+            let elem = unsafe { builtin.mem.raw_read(T, slot_address(T, addr, slot)) }
             retire_value(elem);
             i = i + 1;
         }
@@ -179,7 +179,7 @@ where
             return VecDeque<T, .A = A, .allocator = alloc>.new();
         }
         if Type.size_of(T) == 0 {
-            let _ = Layout.of<T>() match {
+            let _ = Layout.of(T) match {
                 found? => found,
                 null => return error AllocErr.InvalidLayout,
             }
@@ -189,7 +189,7 @@ where
             found? => found,
             null => return error AllocErr.InvalidLayout,
         }
-        let layout = buffer_layout<T>(target_cap) match {
+        let layout = buffer_layout(T, target_cap) match {
             found? => found,
             null => return error AllocErr.InvalidLayout,
         }
@@ -224,7 +224,7 @@ where
             null => return error AllocErr.InvalidLayout,
         }
         if Type.size_of(T) == 0 {
-            let _ = Layout.of<T>() match {
+            let _ = Layout.of(T) match {
                 found? => found,
                 null => return error AllocErr.InvalidLayout,
             }
@@ -239,7 +239,7 @@ where
             found? => found,
             null => return error AllocErr.InvalidLayout,
         }
-        let new_layout = buffer_layout<T>(target_cap) match {
+        let new_layout = buffer_layout(T, target_cap) match {
             found? => found,
             null => return error AllocErr.InvalidLayout,
         }
@@ -248,7 +248,7 @@ where
             if cap == 0 or head >= cap or len > cap {
                 return error AllocErr.InvalidLayout;
             }
-            let stride = elem_stride<T>() match {
+            let stride = elem_stride(T) match {
                 s? => s,
                 null => return error AllocErr.InvalidLayout,
             }
@@ -264,7 +264,7 @@ where
                 unsafe {
                     builtin
                         .mem
-                        .copy_bytes_nonoverlapping(new_addr, slot_address<T>(old_addr, head), bytes);
+                        .copy_bytes_nonoverlapping(new_addr, slot_address(T, old_addr, head), bytes);
                 }
                 self.raw_addr.* = new_addr;
                 self.raw_head.* = 0;
@@ -287,10 +287,10 @@ where
             unsafe {
                 builtin
                     .mem
-                    .copy_bytes_nonoverlapping(new_addr, slot_address<T>(old_addr, head), bytes1);
+                    .copy_bytes_nonoverlapping(new_addr, slot_address(T, old_addr, head), bytes1);
                 builtin.mem.copy_bytes_nonoverlapping(
-                    slot_address<T>(new_addr, rem),
-                    slot_address<T>(old_addr, 0),
+                    slot_address(T, new_addr, rem),
+                    slot_address(T, old_addr, 0),
                     bytes2,
                 );
             }
@@ -324,7 +324,7 @@ where
         unsafe {
             builtin
                 .mem
-                .raw_write<T>(slot_address<T>(self.raw_addr.*, idx), value);
+                .raw_write(slot_address(T, self.raw_addr.*, idx), value);
         }
         self.raw_len.* = next_len;
     }
@@ -345,7 +345,7 @@ where
         unsafe {
             builtin
                 .mem
-                .raw_write<T>(slot_address<T>(self.raw_addr.*, new_head), value);
+                .raw_write(slot_address(T, self.raw_addr.*, new_head), value);
         }
         self.raw_head.* = new_head;
         self.raw_len.* = next_len;
@@ -359,7 +359,7 @@ where
         let cap = self.raw_cap.*;
         let head = self.raw_head.*;
         let slot = if cap > 0 and head < cap { head } else { 0 }
-        let value = unsafe { builtin.mem.raw_read<T>(slot_address<T>(self.raw_addr.*, slot)) }
+        let value = unsafe { builtin.mem.raw_read(T, slot_address(T, self.raw_addr.*, slot)) }
         self.raw_head.* = ring_inc(slot, cap);
         self.raw_len.* = len - 1;
         value
@@ -378,7 +378,7 @@ where
         } else {
             0
         }
-        let value = unsafe { builtin.mem.raw_read<T>(slot_address<T>(self.raw_addr.*, slot)) }
+        let value = unsafe { builtin.mem.raw_read(T, slot_address(T, self.raw_addr.*, slot)) }
         self.raw_len.* = new_len;
         value
     }
@@ -397,7 +397,7 @@ where
             } else {
                 0
             }
-            let elem = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, slot)) }
+            let elem = unsafe { builtin.mem.raw_read(T, slot_address(T, addr, slot)) }
             retire_value(elem);
             i = i + 1;
         }
@@ -418,13 +418,13 @@ where
                 return false;
             }
             let base = self.raw_addr.*;
-            let addr_a = slot_address<T>(base, ring_index(head, a, cap));
-            let addr_b = slot_address<T>(base, ring_index(head, b, cap));
-            let va = unsafe { builtin.mem.raw_read<T>(addr_a) }
-            let vb = unsafe { builtin.mem.raw_read<T>(addr_b) }
+            let addr_a = slot_address(T, base, ring_index(head, a, cap));
+            let addr_b = slot_address(T, base, ring_index(head, b, cap));
+            let va = unsafe { builtin.mem.raw_read(T, addr_a) }
+            let vb = unsafe { builtin.mem.raw_read(T, addr_b) }
             unsafe {
-                builtin.mem.raw_write<T>(addr_a, vb);
-                builtin.mem.raw_write<T>(addr_b, va);
+                builtin.mem.raw_write(addr_a, vb);
+                builtin.mem.raw_write(addr_b, va);
             }
         }
         true
@@ -442,10 +442,10 @@ where
         } else {
             0
         }
-        let addr = slot_address<T>(self.raw_addr.*, slot);
-        let old = unsafe { builtin.mem.raw_read<T>(addr) }
+        let addr = slot_address(T, self.raw_addr.*, slot);
+        let old = unsafe { builtin.mem.raw_read(T, addr) }
         unsafe {
-            builtin.mem.raw_write<T>(addr, value);
+            builtin.mem.raw_write(addr, value);
         }
         old
     }
@@ -462,10 +462,10 @@ where
         } else {
             0
         }
-        let addr = slot_address<T>(self.raw_addr.*, slot);
-        let old = unsafe { builtin.mem.raw_read<T>(addr) }
+        let addr = slot_address(T, self.raw_addr.*, slot);
+        let old = unsafe { builtin.mem.raw_read(T, addr) }
         unsafe {
-            builtin.mem.raw_write<T>(addr, value);
+            builtin.mem.raw_write(addr, value);
         }
         retire_value(old);
         true
@@ -493,7 +493,7 @@ where
         unsafe {
             builtin
                 .mem
-                .raw_read<T>(slot_address<T>(self.raw_addr.*, slot))
+                .raw_read(T, slot_address(T, self.raw_addr.*, slot))
         }
     }
 
@@ -530,11 +530,11 @@ where
             } else {
                 0
             }
-            let addr = slot_address<T>(base, slot);
-            var elem = unsafe { builtin.mem.raw_read<T>(addr) }
+            let addr = slot_address(T, base, slot);
+            var elem = unsafe { builtin.mem.raw_read(T, addr) }
             let copied = elem.as(Clone).clone();
             unsafe {
-                builtin.mem.raw_write<T>(addr, elem);
+                builtin.mem.raw_write(addr, elem);
             }
             out.ref.push_back(copied)!;
             i = i + 1;
@@ -579,7 +579,7 @@ where
             } else {
                 0
             }
-            let elem = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, slot)) }
+            let elem = unsafe { builtin.mem.raw_read(T, slot_address(T, addr, slot)) }
             retire_value(elem);
             i = i + 1;
         }
@@ -609,8 +609,8 @@ where
             let slot = if cap > 0 and head < cap { head } else { 0 }
             iter.raw_head = ring_inc(slot, cap);
             iter.raw_len = len - 1;
-            let elem = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, slot)) }
-            emit_item<T>(elem)#;
+            let elem = unsafe { builtin.mem.raw_read(T, slot_address(T, addr, slot)) }
+            emit_item(elem)#;
         }
     }
 }
@@ -679,14 +679,14 @@ where
             } else {
                 0
             }
-            let slot_a = slot_address<T>(left_addr, l_slot);
-            let slot_b = slot_address<T>(right_addr, r_slot);
-            var left = unsafe { builtin.mem.raw_read<T>(slot_a) }
-            var right = unsafe { builtin.mem.raw_read<T>(slot_b) }
+            let slot_a = slot_address(T, left_addr, l_slot);
+            let slot_b = slot_address(T, right_addr, r_slot);
+            var left = unsafe { builtin.mem.raw_read(T, slot_a) }
+            var right = unsafe { builtin.mem.raw_read(T, slot_b) }
             let same = left.ref.as(Eq).eq(right.ref);
             unsafe {
-                builtin.mem.raw_write<T>(slot_a, left);
-                builtin.mem.raw_write<T>(slot_b, right);
+                builtin.mem.raw_write(slot_a, left);
+                builtin.mem.raw_write(slot_b, right);
             }
             if not same {
                 return false;
@@ -720,11 +720,11 @@ where
             } else {
                 0
             }
-            let addr = slot_address<T>(base, slot);
-            var elem = unsafe { builtin.mem.raw_read<T>(addr) }
+            let addr = slot_address(T, base, slot);
+            var elem = unsafe { builtin.mem.raw_read(T, addr) }
             let elem_res = elem.ref.as(Debug).write_debug(output);
             unsafe {
-                builtin.mem.raw_write<T>(addr, elem);
+                builtin.mem.raw_write(addr, elem);
             }
             elem_res!;
             i = i + 1;
@@ -833,12 +833,12 @@ impl ListPatternView for VecDequeSlice<T> where T :- Copy {
     fn list_pattern_view_get_element(*self, comptime index: usize) -> T {
         let n1 = self.first_part.len();
         if index < n1 {
-            unsafe { builtin.mem.raw_read<T>(slot_address<T>(self.first_part.as_addr(), index)) }
+            unsafe { builtin.mem.raw_read(T, slot_address(T, self.first_part.as_addr(), index)) }
         } else {
             unsafe {
                 builtin
                     .mem
-                    .raw_read<T>(slot_address<T>(self.second_part.as_addr(), index - n1))
+                    .raw_read(T, slot_address(T, self.second_part.as_addr(), index - n1))
             }
         }
     }
@@ -884,14 +884,14 @@ where
         let rem = cap - head;
         if len <= rem {
             VecDequeSlice<T> {
-                first_part: unsafe { Slice<T>.from_raw_parts(slot_address<T>(base, head), len) },
+                first_part: unsafe { Slice<T>.from_raw_parts(slot_address(T, base, head), len) },
                 second_part: Slice<T>.empty(),
             }
         } else {
             let second_len = len - rem;
             VecDequeSlice<T> {
-                first_part: unsafe { Slice<T>.from_raw_parts(slot_address<T>(base, head), rem) },
-                second_part: unsafe { Slice<T>.from_raw_parts(slot_address<T>(base, 0), second_len) },
+                first_part: unsafe { Slice<T>.from_raw_parts(slot_address(T, base, head), rem) },
+                second_part: unsafe { Slice<T>.from_raw_parts(slot_address(T, base, 0), second_len) },
             }
         }
     }
@@ -926,7 +926,7 @@ where
         unsafe {
             builtin
                 .mem
-                .raw_read<T>(slot_address<T>(self.raw_addr.*, slot))
+                .raw_read(T, slot_address(T, self.raw_addr.*, slot))
         }
     }
 
@@ -965,7 +965,7 @@ where
         let cap = self.raw_cap.*;
         assumes idx < len and cap > 0;
         let slot = ring_index(self.raw_head.*, idx, cap);
-        unsafe { builtin.mem.raw_ptr<T>(slot_address<T>(self.raw_addr.*, slot)) }
+        unsafe { builtin.mem.raw_ptr(T, slot_address(T, self.raw_addr.*, slot)) }
     }
 }
 
@@ -981,6 +981,6 @@ where
         let cap = self.raw_cap.*;
         assumes idx < len and cap > 0;
         let slot = ring_index(self.raw_head.*, idx, cap);
-        unsafe { builtin.mem.raw_ptr<T>(slot_address<T>(self.raw_addr.*, slot)) }
+        unsafe { builtin.mem.raw_ptr(T, slot_address(T, self.raw_addr.*, slot)) }
     }
 }

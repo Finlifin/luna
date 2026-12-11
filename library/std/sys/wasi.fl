@@ -99,14 +99,14 @@ unsafe fn fill_cstr_buf(s: str, buf_addr: usize, buf_cap: usize) -> !IoErr usize
     let src = str_data_addr(s);
     var i: usize = 0usize;
     while i < n {
-        let b = builtin.mem.raw_read<u8>(src +% i);
+        let b = builtin.mem.raw_read(u8, src +% i);
         if b == 0u8 {
             return error IoErr.Os(22);
         }
-        builtin.mem.raw_write<u8>(buf_addr +% i, b);
+        builtin.mem.raw_write(buf_addr +% i, b);
         i = i + 1usize;
     }
-    builtin.mem.raw_write<u8>(buf_addr +% n, 0u8);
+    builtin.mem.raw_write(buf_addr +% n, 0u8);
     n
 }
 
@@ -187,7 +187,7 @@ pub fn set_file_len(handle: i64, size: u64) -> !IoErr void {
 
 pub fn unlink_file(path: str) -> !IoErr void {
     var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
     let _ = unsafe { fill_cstr_buf(path, buf_addr, 4096usize) }!;
     if unsafe { c.unlink(buf_addr) } < 0 {
         return error IoErr.Os(2);
@@ -196,7 +196,7 @@ pub fn unlink_file(path: str) -> !IoErr void {
 
 pub fn create_dir(path: str) -> !IoErr void {
     var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
     let _ = unsafe { fill_cstr_buf(path, buf_addr, 4096usize) }!;
     if unsafe { c.mkdir(buf_addr, 493u32) } < 0 {
         return error IoErr.Os(17);
@@ -205,7 +205,7 @@ pub fn create_dir(path: str) -> !IoErr void {
 
 pub fn remove_dir(path: str) -> !IoErr void {
     var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
     let _ = unsafe { fill_cstr_buf(path, buf_addr, 4096usize) }!;
     if unsafe { c.rmdir(buf_addr) } < 0 {
         return error IoErr.Os(2);
@@ -215,8 +215,8 @@ pub fn remove_dir(path: str) -> !IoErr void {
 pub fn rename_path(from: str, to: str) -> !IoErr void {
     var from_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
     var to_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let from_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(from_buf.ref.as_mut_ptr()) };
-    let to_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(to_buf.ref.as_mut_ptr()) };
+    let from_addr = unsafe { builtin.mem.ptr_addr(from_buf.ref.as_mut_ptr()) };
+    let to_addr = unsafe { builtin.mem.ptr_addr(to_buf.ref.as_mut_ptr()) };
     let _ = unsafe { fill_cstr_buf(from, from_addr, 4096usize) }!;
     let _ = unsafe { fill_cstr_buf(to, to_addr, 4096usize) }!;
     if unsafe { c.rename(from_addr, to_addr) } < 0 {
@@ -307,7 +307,7 @@ pub unsafe fn getcwd(buf_addr: usize, cap: usize) -> !IoErr usize {
     }
     var len: usize = 0usize;
     while len < cap {
-        if builtin.mem.raw_read<u8>(buf_addr +% len) == 0u8 {
+        if builtin.mem.raw_read(u8, buf_addr +% len) == 0u8 {
             return len;
         }
         len = len + 1usize;
@@ -317,7 +317,7 @@ pub unsafe fn getcwd(buf_addr: usize, cap: usize) -> !IoErr usize {
 
 pub fn chdir(path: str) -> !IoErr void {
     var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
     let _ = unsafe { fill_cstr_buf(path, buf_addr, 4096usize) }!;
     if unsafe { c.chdir(buf_addr) } < 0 {
         return error IoErr.Os(2);
@@ -326,7 +326,7 @@ pub fn chdir(path: str) -> !IoErr void {
 
 pub unsafe fn getenv_into(name: str, buf_addr: usize, cap: usize) -> ?usize {
     var name_buf = builtin.mem.MaybeUninit<Array<u8, 512>>.uninit();
-    let name_addr = builtin.mem.ptr_addr<Array<u8, 512>>(name_buf.ref.as_mut_ptr());
+    let name_addr = builtin.mem.ptr_addr(name_buf.ref.as_mut_ptr());
     fill_cstr_buf(name, name_addr, 512usize) match {
         _! => {},
         error _ => return null,
@@ -337,11 +337,11 @@ pub unsafe fn getenv_into(name: str, buf_addr: usize, cap: usize) -> ?usize {
     }
     var len: usize = 0usize;
     while len < cap {
-        let b = builtin.mem.raw_read<u8>(val_addr +% len);
+        let b = builtin.mem.raw_read(u8, val_addr +% len);
         if b == 0u8 {
             return len;
         }
-        builtin.mem.raw_write<u8>(buf_addr +% len, b);
+        builtin.mem.raw_write(buf_addr +% len, b);
         len = len + 1usize;
     }
     null

@@ -234,7 +234,7 @@ impl Blake3Output {
         );
         var out = Array<u8, 64>.from_repeat(0u8);
         unsafe {
-            let dst = builtin.mem.ptr_addr<u8>(out.as_mut_ptr());
+            let dst = builtin.mem.ptr_addr(out.as_mut_ptr());
             var i: usize = 0usize;
             while i < 16usize {
                 store_u32_le_raw(dst.wrapping_add(i.wrapping_shl(2u32)), words[i].*);
@@ -262,7 +262,7 @@ impl Blake3Output {
             let rem = total - written;
             let take = if avail < rem { avail } else { rem };
             unsafe {
-                let src = builtin.mem.ptr_addr<u8>(self.out_block_buf.as_ptr()).wrapping_add(pos);
+                let src = builtin.mem.ptr_addr(self.out_block_buf.as_ptr()).wrapping_add(pos);
                 builtin.mem.copy_bytes_nonoverlapping(dst_base.wrapping_add(written), src, take);
             }
             self.out_block_pos.* = pos + take;
@@ -349,7 +349,7 @@ impl ChunkState {
 
         while cur < end {
             if self.block_len.* == 64usize {
-                let words = unsafe { load_block_words_raw(builtin.mem.ptr_addr<u8>(self.block.as_ptr())) };
+                let words = unsafe { load_block_words_raw(builtin.mem.ptr_addr(self.block.as_ptr())) };
                 self.compress_loaded(words);
                 self.block_len.* = 0usize;
             }
@@ -366,7 +366,7 @@ impl ChunkState {
             let rem = end.wrapping_sub(cur);
             let take = if want < rem { want } else { rem };
             unsafe {
-                let dst = builtin.mem.ptr_addr<u8>(self.block.as_mut_ptr()).wrapping_add(bl);
+                let dst = builtin.mem.ptr_addr(self.block.as_mut_ptr()).wrapping_add(bl);
                 builtin.mem.copy_bytes_nonoverlapping(dst, cur, take);
             }
             self.block_len.* = bl + take;
@@ -378,13 +378,13 @@ impl ChunkState {
         let bl = self.block_len.*;
         var padded = Array<u8, 64>.from_repeat(0u8);
         unsafe {
-            let dst = builtin.mem.ptr_addr<u8>(padded.as_mut_ptr());
-            let src = builtin.mem.ptr_addr<u8>(self.block.as_ptr());
+            let dst = builtin.mem.ptr_addr(padded.as_mut_ptr());
+            let src = builtin.mem.ptr_addr(self.block.as_ptr());
             if bl > 0usize {
                 builtin.mem.copy_bytes_nonoverlapping(dst, src, bl);
             }
         }
-        let words = unsafe { load_block_words_raw(builtin.mem.ptr_addr<u8>(padded.as_ptr())) };
+        let words = unsafe { load_block_words_raw(builtin.mem.ptr_addr(padded.as_ptr())) };
         let bl_u32 = u32.as(TryFrom<usize>).try_from(bl) ! { _ => 0u32 };
         let fl = or32(or32(self.flags.*, self.start_flag()), FLAG_CHUNK_END);
         Blake3Output.new(self.cv.*, words, self.chunk_counter.*, bl_u32, fl)
@@ -432,7 +432,7 @@ impl Blake3 {
     pub fn new_keyed(key: Array<u8, 32>) -> Self {
         var kw = Array<u32, 8>.from_repeat(0u32);
         unsafe {
-            let addr = builtin.mem.ptr_addr<u8>(key.as_ptr());
+            let addr = builtin.mem.ptr_addr(key.as_ptr());
             var ki: usize = 0usize;
             while ki < 8usize {
                 kw[ki].* = load_u32_le_raw(addr.wrapping_add(ki.wrapping_shl(2u32)));

@@ -211,55 +211,55 @@ static RFC3986_UNRESERVED_LUT: Array<u8, 256> = [
 ];
 
 pub fn hex_lower_pair_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr<u8>(HEX_LOWER_PAIR_LUT.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(HEX_LOWER_PAIR_LUT.as_ptr()) }
 }
 
 pub fn hex_upper_pair_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr<u8>(HEX_UPPER_PAIR_LUT.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(HEX_UPPER_PAIR_LUT.as_ptr()) }
 }
 
 pub fn hex_dec_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr<u8>(HEX_DEC_LUT.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(HEX_DEC_LUT.as_ptr()) }
 }
 
 pub fn b64_std_enc_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr<u8>(B64_STD_ENC_LUT.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(B64_STD_ENC_LUT.as_ptr()) }
 }
 
 pub fn b64_url_enc_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr<u8>(B64_URL_ENC_LUT.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(B64_URL_ENC_LUT.as_ptr()) }
 }
 
 pub fn b64_std_dec_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr<u8>(B64_STD_DEC_LUT.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(B64_STD_DEC_LUT.as_ptr()) }
 }
 
 pub fn b64_url_dec_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr<u8>(B64_URL_DEC_LUT.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(B64_URL_DEC_LUT.as_ptr()) }
 }
 
 pub fn b32_rfc_enc_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr<u8>(B32_RFC_ENC_LUT.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(B32_RFC_ENC_LUT.as_ptr()) }
 }
 
 pub fn b32_crockford_enc_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr<u8>(B32_CROCKFORD_ENC_LUT.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(B32_CROCKFORD_ENC_LUT.as_ptr()) }
 }
 
 pub fn b32_rfc_dec_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr<u8>(B32_RFC_DEC_LUT.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(B32_RFC_DEC_LUT.as_ptr()) }
 }
 
 pub fn b32_crockford_dec_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr<u8>(B32_CROCKFORD_DEC_LUT.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(B32_CROCKFORD_DEC_LUT.as_ptr()) }
 }
 
 pub fn rfc3986_unreserved_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr<u8>(RFC3986_UNRESERVED_LUT.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(RFC3986_UNRESERVED_LUT.as_ptr()) }
 }
 
 pub fn str_raw_addr(text: str) -> usize {
     return 0usize while text.len() == 0usize;
     var local_s = text;
-    unsafe { builtin.mem.raw_read<usize>(builtin.mem.ptr_addr(local_s.ref)) }
+    unsafe { builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local_s.ref)) }
 }

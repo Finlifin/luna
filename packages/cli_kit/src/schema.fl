@@ -474,7 +474,7 @@ pub fn parse_i64_strict(raw: str) -> !CliErr i64 {
     let base = str_raw_addr(raw);
     var i: usize = 0usize;
     var neg = false;
-    let first = unsafe { builtin.mem.raw_read<u8>(base) };
+    let first = unsafe { builtin.mem.raw_read(u8, base) };
     if first == 45u8 {
         neg = true;
         i = 1usize;
@@ -487,7 +487,7 @@ pub fn parse_i64_strict(raw: str) -> !CliErr i64 {
     let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 };
     var acc: u64 = 0u64;
     while i < len {
-        let d = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(i)) }.wrapping_sub(48u8);
+        let d = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(i)) }.wrapping_sub(48u8);
         if d > 9u8 {
             return error CliErr.InvalidValue;
         }
@@ -516,7 +516,7 @@ pub fn parse_u64_strict(raw: str) -> !CliErr u64 {
     var acc: u64 = 0u64;
     var i: usize = 0usize;
     while i < len {
-        let d = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(i)) }.wrapping_sub(48u8);
+        let d = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(i)) }.wrapping_sub(48u8);
         if d > 9u8 {
             return error CliErr.InvalidValue;
         }

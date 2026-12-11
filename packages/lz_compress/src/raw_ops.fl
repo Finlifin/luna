@@ -12,36 +12,36 @@ use std.prelude.*;
 const SPLAT_U8_MUL: u64 = 72340172838076673u64; -- 0x0101_0101_0101_0101
 
 pub fn slice_addr_u8(s: Slice<u8>) -> usize {
-    unsafe { builtin.mem.ptr_addr<u8>(s.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(s.as_ptr()) }
 }
 
 pub fn slice_addr_i64(s: Slice<i64>) -> usize {
-    unsafe { builtin.mem.ptr_addr<i64>(s.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(s.as_ptr()) }
 }
 
 pub unsafe fn raw_read_u32_le(base: usize, pos: usize) -> u32 {
-    builtin.mem.raw_read_unaligned<u32>(base.wrapping_add(pos))
+    builtin.mem.raw_read_unaligned(u32, base.wrapping_add(pos))
 }
 
 pub unsafe fn raw_read_u16_le(base: usize, pos: usize) -> u16 {
-    builtin.mem.raw_read_unaligned<u16>(base.wrapping_add(pos))
+    builtin.mem.raw_read_unaligned(u16, base.wrapping_add(pos))
 }
 
 pub unsafe fn raw_read_u64_le(base: usize, pos: usize) -> u64 {
-    builtin.mem.raw_read_unaligned<u64>(base.wrapping_add(pos))
+    builtin.mem.raw_read_unaligned(u64, base.wrapping_add(pos))
 }
 
 -- Fast 8-byte unaligned `u64` copy for non-overlapping regions.
 pub unsafe fn raw_copy_fast(dst: usize, src: usize, count: usize) {
     var i: usize = 0usize;
     while i.wrapping_add(8usize) <= count {
-        let w = builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(i));
-        builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(i), w);
+        let w = builtin.mem.raw_read_unaligned(u64, src.wrapping_add(i));
+        builtin.mem.raw_write_unaligned(dst.wrapping_add(i), w);
         i = i.wrapping_add(8usize);
     }
     while i < count {
-        let b = builtin.mem.raw_read<u8>(src.wrapping_add(i));
-        builtin.mem.raw_write<u8>(dst.wrapping_add(i), b);
+        let b = builtin.mem.raw_read(u8, src.wrapping_add(i));
+        builtin.mem.raw_write(dst.wrapping_add(i), b);
         i = i.wrapping_add(1usize);
     }
 }
@@ -51,11 +51,11 @@ pub unsafe fn raw_fill_byte_fast(dst: usize, val: u8, count: usize) {
     let word = val.as(u64).wrapping_mul(SPLAT_U8_MUL);
     var i: usize = 0usize;
     while i.wrapping_add(8usize) <= count {
-        builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(i), word);
+        builtin.mem.raw_write_unaligned(dst.wrapping_add(i), word);
         i = i.wrapping_add(8usize);
     }
     while i < count {
-        builtin.mem.raw_write<u8>(dst.wrapping_add(i), val);
+        builtin.mem.raw_write(dst.wrapping_add(i), val);
         i = i.wrapping_add(1usize);
     }
 }
@@ -77,51 +77,51 @@ pub unsafe fn raw_copy_match_wild(
     if offset >= 8usize {
         var i: usize = 0usize;
         while i.wrapping_add(8usize) <= match_len {
-            let w = builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(i));
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(i), w);
+            let w = builtin.mem.raw_read_unaligned(u64, src.wrapping_add(i));
+            builtin.mem.raw_write_unaligned(dst.wrapping_add(i), w);
             i = i.wrapping_add(8usize);
         }
         while i < match_len {
-            let b = builtin.mem.raw_read<u8>(src.wrapping_add(i));
-            builtin.mem.raw_write<u8>(dst.wrapping_add(i), b);
+            let b = builtin.mem.raw_read(u8, src.wrapping_add(i));
+            builtin.mem.raw_write(dst.wrapping_add(i), b);
             i = i.wrapping_add(1usize);
         }
         return;
     }
 
     if offset == 1usize {
-        raw_fill_byte_fast(dst, builtin.mem.raw_read<u8>(src), match_len);
+        raw_fill_byte_fast(dst, builtin.mem.raw_read(u8, src), match_len);
         return;
     }
 
     if offset == 2usize and match_len >= 8usize {
-        let p16 = builtin.mem.raw_read_unaligned<u16>(src).as(u64);
+        let p16 = builtin.mem.raw_read_unaligned(u16, src).as(u64);
         let p32 = builtin.math.bit_or(p16, p16.wrapping_shl(16u32));
         let word = builtin.math.bit_or(p32, p32.wrapping_shl(32u32));
         var i: usize = 0usize;
         while i.wrapping_add(8usize) <= match_len {
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(i), word);
+            builtin.mem.raw_write_unaligned(dst.wrapping_add(i), word);
             i = i.wrapping_add(8usize);
         }
         while i < match_len {
-            let b = builtin.mem.raw_read<u8>(src.wrapping_add(i));
-            builtin.mem.raw_write<u8>(dst.wrapping_add(i), b);
+            let b = builtin.mem.raw_read(u8, src.wrapping_add(i));
+            builtin.mem.raw_write(dst.wrapping_add(i), b);
             i = i.wrapping_add(1usize);
         }
         return;
     }
 
     if offset == 4usize and match_len >= 8usize {
-        let p32 = builtin.mem.raw_read_unaligned<u32>(src).as(u64);
+        let p32 = builtin.mem.raw_read_unaligned(u32, src).as(u64);
         let word = builtin.math.bit_or(p32, p32.wrapping_shl(32u32));
         var i: usize = 0usize;
         while i.wrapping_add(8usize) <= match_len {
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(i), word);
+            builtin.mem.raw_write_unaligned(dst.wrapping_add(i), word);
             i = i.wrapping_add(8usize);
         }
         while i < match_len {
-            let b = builtin.mem.raw_read<u8>(src.wrapping_add(i));
-            builtin.mem.raw_write<u8>(dst.wrapping_add(i), b);
+            let b = builtin.mem.raw_read(u8, src.wrapping_add(i));
+            builtin.mem.raw_write(dst.wrapping_add(i), b);
             i = i.wrapping_add(1usize);
         }
         return;
@@ -129,8 +129,8 @@ pub unsafe fn raw_copy_match_wild(
 
     var i: usize = 0usize;
     while i < match_len {
-        let b = builtin.mem.raw_read<u8>(src.wrapping_add(i));
-        builtin.mem.raw_write<u8>(dst.wrapping_add(i), b);
+        let b = builtin.mem.raw_read(u8, src.wrapping_add(i));
+        builtin.mem.raw_write(dst.wrapping_add(i), b);
         i = i.wrapping_add(1usize);
     }
 }
@@ -145,8 +145,8 @@ pub unsafe fn raw_match_len_swar(
 ) -> usize {
     var mlen = start_len;
     while pos.wrapping_add(mlen).wrapping_add(8usize) <= limit {
-        let a = builtin.mem.raw_read_unaligned<u64>(base.wrapping_add(cand.wrapping_add(mlen)));
-        let b = builtin.mem.raw_read_unaligned<u64>(base.wrapping_add(pos.wrapping_add(mlen)));
+        let a = builtin.mem.raw_read_unaligned(u64, base.wrapping_add(cand.wrapping_add(mlen)));
+        let b = builtin.mem.raw_read_unaligned(u64, base.wrapping_add(pos.wrapping_add(mlen)));
         let diff = builtin.math.bit_xor(a, b);
         if diff != 0u64 {
             return mlen.wrapping_add(diff.trailing_zeros().as(usize).wrapping_shr(3u32));
@@ -154,8 +154,8 @@ pub unsafe fn raw_match_len_swar(
         mlen = mlen.wrapping_add(8usize);
     }
     while pos.wrapping_add(mlen) < limit {
-        let a = builtin.mem.raw_read<u8>(base.wrapping_add(cand.wrapping_add(mlen)));
-        let b = builtin.mem.raw_read<u8>(base.wrapping_add(pos.wrapping_add(mlen)));
+        let a = builtin.mem.raw_read(u8, base.wrapping_add(cand.wrapping_add(mlen)));
+        let b = builtin.mem.raw_read(u8, base.wrapping_add(pos.wrapping_add(mlen)));
         return mlen while a != b;
         mlen = mlen.wrapping_add(1usize);
     }

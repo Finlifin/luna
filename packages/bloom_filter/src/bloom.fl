@@ -177,10 +177,10 @@ where
             let idx = mod_bit_index(h, m_u64);
             let word_addr = base.wrapping_add(idx.wrapping_shr(6).wrapping_shl(3));
             let mask = 1u64.wrapping_shl(math.bit_and(idx, 63usize)'bitvec[0..32].as(u32));
-            let old = unsafe { raw_mem.raw_read<u64>(word_addr) };
+            let old = unsafe { raw_mem.raw_read(u64, word_addr) };
             let next = math.bit_or(old, mask);
             if old != next {
-                unsafe { raw_mem.raw_write<u64>(word_addr, next); }
+                unsafe { raw_mem.raw_write(word_addr, next); }
                 all_set = false;
             }
             h = h.wrapping_add(step);
@@ -205,7 +205,7 @@ where
             let idx = mod_bit_index(h, m_u64);
             let word_addr = base.wrapping_add(idx.wrapping_shr(6).wrapping_shl(3));
             let mask = 1u64.wrapping_shl(math.bit_and(idx, 63usize)'bitvec[0..32].as(u32));
-            let w = unsafe { raw_mem.raw_read<u64>(word_addr) };
+            let w = unsafe { raw_mem.raw_read(u64, word_addr) };
             return false while math.bit_and(w, mask) == 0u64;
             h = h.wrapping_add(step);
             step = step.wrapping_add(2u64);

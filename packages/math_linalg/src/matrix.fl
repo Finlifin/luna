@@ -22,10 +22,10 @@ unsafe fn swap_rows_raw(row_a: usize, row_b: usize, n: usize) {
     var col: usize = 0usize;
     while col < n {
         let off = col.wrapping_shl(3u32);
-        let a_val = raw_mem.raw_read<f64>(row_a.wrapping_add(off));
-        let b_val = raw_mem.raw_read<f64>(row_b.wrapping_add(off));
-        raw_mem.raw_write<f64>(row_a.wrapping_add(off), b_val);
-        raw_mem.raw_write<f64>(row_b.wrapping_add(off), a_val);
+        let a_val = raw_mem.raw_read(f64, row_a.wrapping_add(off));
+        let b_val = raw_mem.raw_read(f64, row_b.wrapping_add(off));
+        raw_mem.raw_write(row_a.wrapping_add(off), b_val);
+        raw_mem.raw_write(row_b.wrapping_add(off), a_val);
         col = col.wrapping_add(1usize);
     }
 }
@@ -135,8 +135,8 @@ where
             let row_off = i.wrapping_mul(c);
             var j: usize = 0usize;
             while j < c {
-                let v = unsafe { raw_mem.raw_read<f64>(psrc.wrapping_add(row_off.wrapping_add(j).wrapping_shl(3u32))) };
-                unsafe { raw_mem.raw_write<f64>(pdst.wrapping_add(j.wrapping_mul(r).wrapping_add(i).wrapping_shl(3u32)), v); }
+                let v = unsafe { raw_mem.raw_read(f64, psrc.wrapping_add(row_off.wrapping_add(j).wrapping_shl(3u32))) };
+                unsafe { raw_mem.raw_write(pdst.wrapping_add(j.wrapping_mul(r).wrapping_add(i).wrapping_shl(3u32)), v); }
                 j = j.wrapping_add(1usize);
             }
             i = i.wrapping_add(1usize);
@@ -206,7 +206,7 @@ where
             let a_row_base = i.wrapping_mul(k_dim);
             var k: usize = 0usize;
             while k < k_dim {
-                let aik = unsafe { raw_mem.raw_read<f64>(pa.wrapping_add(a_row_base.wrapping_add(k).wrapping_shl(3u32))) };
+                let aik = unsafe { raw_mem.raw_read(f64, pa.wrapping_add(a_row_base.wrapping_add(k).wrapping_shl(3u32))) };
                 let b_row = pb.wrapping_add(k.wrapping_mul(row_bytes_b));
                 unsafe { axpy_f64_raw(c_row, b_row, aik, n); }
                 k = k.wrapping_add(1usize);
@@ -271,10 +271,10 @@ where
         var k: usize = 0usize;
         while k < n {
             var pivot_row = k;
-            var max_abs = math.abs(unsafe { raw_mem.raw_read<f64>(plu.wrapping_add(k.wrapping_mul(n).wrapping_add(k).wrapping_shl(3u32))) });
+            var max_abs = math.abs(unsafe { raw_mem.raw_read(f64, plu.wrapping_add(k.wrapping_mul(n).wrapping_add(k).wrapping_shl(3u32))) });
             var r = k.wrapping_add(1usize);
             while r < n {
-                let cand = math.abs(unsafe { raw_mem.raw_read<f64>(plu.wrapping_add(r.wrapping_mul(n).wrapping_add(k).wrapping_shl(3u32))) });
+                let cand = math.abs(unsafe { raw_mem.raw_read(f64, plu.wrapping_add(r.wrapping_mul(n).wrapping_add(k).wrapping_shl(3u32))) });
                 if cand > max_abs {
                     max_abs = cand;
                     pivot_row = r;
@@ -291,14 +291,14 @@ where
                 unsafe { swap_rows_raw(row_k, row_p, n); }
                 sign = -sign;
             }
-            let pivot_val = unsafe { raw_mem.raw_read<f64>(plu.wrapping_add(k.wrapping_mul(n).wrapping_add(k).wrapping_shl(3u32))) };
+            let pivot_val = unsafe { raw_mem.raw_read(f64, plu.wrapping_add(k.wrapping_mul(n).wrapping_add(k).wrapping_shl(3u32))) };
             let tail_cols = n.wrapping_sub(k.wrapping_add(1usize));
             let u_tail_ptr = plu.wrapping_add(k.wrapping_mul(n).wrapping_add(k.wrapping_add(1usize)).wrapping_shl(3u32));
             var i = k.wrapping_add(1usize);
             while i < n {
                 let lik_off = i.wrapping_mul(n).wrapping_add(k).wrapping_shl(3u32);
-                let lik = unsafe { raw_mem.raw_read<f64>(plu.wrapping_add(lik_off)) } / pivot_val;
-                unsafe { raw_mem.raw_write<f64>(plu.wrapping_add(lik_off), lik); }
+                let lik = unsafe { raw_mem.raw_read(f64, plu.wrapping_add(lik_off)) } / pivot_val;
+                unsafe { raw_mem.raw_write(plu.wrapping_add(lik_off), lik); }
                 if tail_cols > 0usize {
                     let i_tail_ptr = plu.wrapping_add(i.wrapping_mul(n).wrapping_add(k.wrapping_add(1usize)).wrapping_shl(3u32));
                     unsafe { axpy_f64_raw(i_tail_ptr, u_tail_ptr, -lik, tail_cols); }
@@ -363,7 +363,7 @@ where
         var prod = self.sign.*;
         var i: usize = 0usize;
         while i < n {
-            let diag = unsafe { raw_mem.raw_read<f64>(plu.wrapping_add(i.wrapping_mul(n).wrapping_add(i).wrapping_shl(3u32))) };
+            let diag = unsafe { raw_mem.raw_read(f64, plu.wrapping_add(i.wrapping_mul(n).wrapping_add(i).wrapping_shl(3u32))) };
             prod = prod * diag;
             i = i.wrapping_add(1usize);
         }
@@ -410,11 +410,11 @@ where
                 let x_ptr = px.wrapping_add(r.wrapping_add(1usize).wrapping_shl(3u32));
                 sum = sum - unsafe { dot_f64_raw(u_ptr, x_ptr, tail) };
             }
-            let urr = unsafe { raw_mem.raw_read<f64>(plu.wrapping_add(r.wrapping_mul(n).wrapping_add(r).wrapping_shl(3u32))) };
+            let urr = unsafe { raw_mem.raw_read(f64, plu.wrapping_add(r.wrapping_mul(n).wrapping_add(r).wrapping_shl(3u32))) };
             if urr == 0.0f64 {
                 return error NumericErr.SingularMatrix;
             }
-            unsafe { raw_mem.raw_write<f64>(px.wrapping_add(r.wrapping_shl(3u32)), sum / urr); }
+            unsafe { raw_mem.raw_write(px.wrapping_add(r.wrapping_shl(3u32)), sum / urr); }
         }
         x
     }

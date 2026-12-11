@@ -24,7 +24,7 @@ const SWAR_HI: u64 = 9259542123273814144;    -- 0x8080_8080_8080_8080
 
 {- Extract 7-bit control fingerprint `h2` (`0..127`, high bit always 0). -}
 pub pure fn h2_tag(hash: u64) -> u8 {
-    builtin.math.wrapping_shr<u64>(hash, 57u32)'bitvec[0..8].as(u8)
+    builtin.math.wrapping_shr(hash, 57u32)'bitvec[0..8].as(u8)
 }
 
 {- Initial bucket index `h1(hash) & (cap - 1)`. -}
@@ -36,7 +36,7 @@ pub pure fn h1_index(hash: u64, cap: usize) -> usize {
             null => 0,
         },
     };
-    builtin.math.bit_and<usize>(low, cap - 1)
+    builtin.math.bit_and(low, cap - 1)
 }
 
 pub pure fn is_ctrl_full(ctrl: u8) -> bool {
@@ -48,17 +48,15 @@ pub pure fn max_load_for_cap(cap: usize) -> usize {
     if cap == 0 {
         return 0;
     }
-    cap - builtin.math.wrapping_shr<usize>(cap, 3)
+    cap - builtin.math.wrapping_shr(cap, 3)
 }
 
 {- Write control byte at `index` and mirror to `index + cap` when `index < GROUP_WIDTH`. -}
 pub unsafe fn set_ctrl(ctrl_base: usize, cap: usize, index: usize, tag: u8) {
-    builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(ctrl_base, index), tag);
+    builtin.mem.raw_write(builtin.math.wrapping_add(ctrl_base, index), tag);
     if index < GROUP_WIDTH {
-        builtin.mem.raw_write<u8>(
-            builtin.math.wrapping_add<usize>(ctrl_base, index + cap),
-            tag,
-        );
+        builtin.mem.raw_write(builtin.math.wrapping_add(ctrl_base, index + cap),
+            tag,);
     }
 }
 
@@ -72,12 +70,10 @@ pure fn swar_pack_8_high_bits(word_hi: u64) -> u32 {
     var mask: u32 = 0;
     var i: u32 = 0;
     while i < 8u32 {
-        let bit = builtin.math.bit_and<u64>(
-            builtin.math.wrapping_shr<u64>(word_hi, i * 8u32 + 7u32),
-            1u64,
-        );
+        let bit = builtin.math.bit_and(builtin.math.wrapping_shr(word_hi, i * 8u32 + 7u32),
+            1u64,);
         if bit != 0 {
-            mask = builtin.math.bit_or<u32>(mask, builtin.math.wrapping_shl<u32>(1u32, i));
+            mask = builtin.math.bit_or(mask, builtin.math.wrapping_shl(1u32, i));
         }
         i = i + 1u32;
     }
@@ -85,12 +81,12 @@ pure fn swar_pack_8_high_bits(word_hi: u64) -> u32 {
 }
 
 unsafe fn swar_match_byte_8(addr: usize, tag: u8) -> u32 {
-    let word = builtin.mem.raw_read_unaligned<u64>(addr);
-    let pat = builtin.math.wrapping_mul<u64>(tag.as(u64), SWAR_LO);
-    let x = builtin.math.bit_xor<u64>(word, pat);
-    let sub = builtin.math.wrapping_sub<u64>(x, SWAR_LO);
-    let inv = builtin.math.bit_xor<u64>(x, 18446744073709551615u64);
-    let hi = builtin.math.bit_and<u64>(builtin.math.bit_and<u64>(sub, inv), SWAR_HI);
+    let word = builtin.mem.raw_read_unaligned(u64, addr);
+    let pat = builtin.math.wrapping_mul(tag.as(u64), SWAR_LO);
+    let x = builtin.math.bit_xor(word, pat);
+    let sub = builtin.math.wrapping_sub(x, SWAR_LO);
+    let inv = builtin.math.bit_xor(x, 18446744073709551615u64);
+    let hi = builtin.math.bit_and(builtin.math.bit_and(sub, inv), SWAR_HI);
     if hi == 0 {
         return 0u32;
     }
@@ -98,8 +94,8 @@ unsafe fn swar_match_byte_8(addr: usize, tag: u8) -> u32 {
 }
 
 unsafe fn swar_match_high_bit_8(addr: usize) -> u32 {
-    let word = builtin.mem.raw_read_unaligned<u64>(addr);
-    let hi = builtin.math.bit_and<u64>(word, SWAR_HI);
+    let word = builtin.mem.raw_read_unaligned(u64, addr);
+    let hi = builtin.math.bit_and(word, SWAR_HI);
     if hi == 0 {
         return 0u32;
     }
@@ -108,7 +104,7 @@ unsafe fn swar_match_high_bit_8(addr: usize) -> u32 {
 
 {- Return 16-bit mask of lanes in `ctrl[pos..pos+16]` equal to `tag`. -}
 pub unsafe fn group_match_byte(ctrl_base: usize, pos: usize, tag: u8) -> u32 {
-    let addr = builtin.math.wrapping_add<usize>(ctrl_base, pos);
+    let addr = builtin.math.wrapping_add(ctrl_base, pos);
     inline if build.target.is_arch(.x86_64) and build.target.has_feature(.sse2) {
         let group = X86.sse2.loadu_128'intrinsic(addr).as(Array<u8, 16>);
         let needle = X86.sse2.splat_epi8'intrinsic(tag).as(Array<u8, 16>);
@@ -116,8 +112,8 @@ pub unsafe fn group_match_byte(ctrl_base: usize, pos: usize, tag: u8) -> u32 {
         X86.sse2.pmovmskb'intrinsic(eq).as(u32)
     } else {
         let lo = swar_match_byte_8(addr, tag);
-        let hi = swar_match_byte_8(builtin.math.wrapping_add<usize>(addr, 8), tag);
-        builtin.math.bit_or<u32>(lo, builtin.math.wrapping_shl<u32>(hi, 8u32))
+        let hi = swar_match_byte_8(builtin.math.wrapping_add(addr, 8), tag);
+        builtin.math.bit_or(lo, builtin.math.wrapping_shl(hi, 8u32))
     }
 }
 
@@ -128,14 +124,14 @@ pub unsafe fn group_match_empty(ctrl_base: usize, pos: usize) -> u32 {
 
 {- Return 16-bit mask of EMPTY or DELETED lanes (high bit == 1) in `ctrl[pos..pos+16]`. -}
 pub unsafe fn group_match_empty_or_deleted(ctrl_base: usize, pos: usize) -> u32 {
-    let addr = builtin.math.wrapping_add<usize>(ctrl_base, pos);
+    let addr = builtin.math.wrapping_add(ctrl_base, pos);
     inline if build.target.is_arch(.x86_64) and build.target.has_feature(.sse2) {
         let group = X86.sse2.loadu_128'intrinsic(addr).as(Array<u8, 16>);
         X86.sse2.pmovmskb'intrinsic(group).as(u32)
     } else {
         let lo = swar_match_high_bit_8(addr);
-        let hi = swar_match_high_bit_8(builtin.math.wrapping_add<usize>(addr, 8));
-        builtin.math.bit_or<u32>(lo, builtin.math.wrapping_shl<u32>(hi, 8u32))
+        let hi = swar_match_high_bit_8(builtin.math.wrapping_add(addr, 8));
+        builtin.math.bit_or(lo, builtin.math.wrapping_shl(hi, 8u32))
     }
 }
 
@@ -148,5 +144,5 @@ pub pure fn mask_lowest_bit_index(mask: u32) -> usize {
 }
 
 pub pure fn mask_clear_lowest_bit(mask: u32) -> u32 {
-    builtin.math.bit_and<u32>(mask, builtin.math.wrapping_sub<u32>(mask, 1u32))
+    builtin.math.bit_and(mask, builtin.math.wrapping_sub(mask, 1u32))
 }

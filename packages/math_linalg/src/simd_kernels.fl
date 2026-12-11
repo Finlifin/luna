@@ -15,7 +15,7 @@ use std.prelude.*;
 use std.simd.{NativeSimd, f64x4, native_lanes};
 
 typealias F64Vec = NativeSimd<f64>;
-const F64_LANES: usize = native_lanes<f64>();
+const F64_LANES: usize = native_lanes(f64);
 
 -- SIMD dot product over raw `f64` buffers `a[0..n]` and `b[0..n]`.
 pub unsafe fn dot_f64_raw(a: usize, b: usize, n: usize) -> f64 {
@@ -31,7 +31,7 @@ pub unsafe fn dot_f64_raw(a: usize, b: usize, n: usize) -> f64 {
     var total = acc.reduce_sum();
     while i < n {
         let off = i.wrapping_shl(3u32);
-        total = total + raw_mem.raw_read<f64>(a.wrapping_add(off)) * raw_mem.raw_read<f64>(b.wrapping_add(off));
+        total = total + raw_mem.raw_read(f64, a.wrapping_add(off)) * raw_mem.raw_read(f64, b.wrapping_add(off));
         i = i.wrapping_add(1usize);
     }
     total
@@ -67,9 +67,9 @@ pub unsafe fn axpy_f64_raw(y: usize, x: usize, alpha: f64, n: usize) {
     }
     while i < n {
         let off = i.wrapping_shl(3u32);
-        let cur = raw_mem.raw_read<f64>(y.wrapping_add(off));
-        let xv = raw_mem.raw_read<f64>(x.wrapping_add(off));
-        raw_mem.raw_write<f64>(y.wrapping_add(off), cur + alpha * xv);
+        let cur = raw_mem.raw_read(f64, y.wrapping_add(off));
+        let xv = raw_mem.raw_read(f64, x.wrapping_add(off));
+        raw_mem.raw_write(y.wrapping_add(off), cur + alpha * xv);
         i = i.wrapping_add(1usize);
     }
 }
@@ -85,10 +85,10 @@ pub unsafe fn matmul_4x4_simd(a: usize, b: usize, out: usize) {
     var r: usize = 0usize;
     while r < 4usize {
         let row_off = r.wrapping_shl(5u32); -- r * 4 * 8
-        let a0 = f64x4.splat(raw_mem.raw_read<f64>(a.wrapping_add(row_off)));
-        let a1 = f64x4.splat(raw_mem.raw_read<f64>(a.wrapping_add(row_off.wrapping_add(8usize))));
-        let a2 = f64x4.splat(raw_mem.raw_read<f64>(a.wrapping_add(row_off.wrapping_add(16usize))));
-        let a3 = f64x4.splat(raw_mem.raw_read<f64>(a.wrapping_add(row_off.wrapping_add(24usize))));
+        let a0 = f64x4.splat(raw_mem.raw_read(f64, a.wrapping_add(row_off)));
+        let a1 = f64x4.splat(raw_mem.raw_read(f64, a.wrapping_add(row_off.wrapping_add(8usize))));
+        let a2 = f64x4.splat(raw_mem.raw_read(f64, a.wrapping_add(row_off.wrapping_add(16usize))));
+        let a3 = f64x4.splat(raw_mem.raw_read(f64, a.wrapping_add(row_off.wrapping_add(24usize))));
         let c_row = (a0 * b0 + a1 * b1) + (a2 * b2 + a3 * b3);
         c_row.store_unaligned(out.wrapping_add(row_off));
         r = r.wrapping_add(1usize);
@@ -107,8 +107,8 @@ pub unsafe fn add_f64_raw(dst: usize, a: usize, b: usize, n: usize) {
     }
     while i < n {
         let off = i.wrapping_shl(3u32);
-        let v = raw_mem.raw_read<f64>(a.wrapping_add(off)) + raw_mem.raw_read<f64>(b.wrapping_add(off));
-        raw_mem.raw_write<f64>(dst.wrapping_add(off), v);
+        let v = raw_mem.raw_read(f64, a.wrapping_add(off)) + raw_mem.raw_read(f64, b.wrapping_add(off));
+        raw_mem.raw_write(dst.wrapping_add(off), v);
         i = i.wrapping_add(1usize);
     }
 }
@@ -124,7 +124,7 @@ pub unsafe fn scale_f64_raw(dst: usize, src: usize, factor: f64, n: usize) {
     }
     while i < n {
         let off = i.wrapping_shl(3u32);
-        raw_mem.raw_write<f64>(dst.wrapping_add(off), raw_mem.raw_read<f64>(src.wrapping_add(off)) * factor);
+        raw_mem.raw_write(dst.wrapping_add(off), raw_mem.raw_read(f64, src.wrapping_add(off)) * factor);
         i = i.wrapping_add(1usize);
     }
 }
@@ -139,7 +139,7 @@ pub unsafe fn sum_f64_raw(x: usize, n: usize) -> f64 {
     }
     var total = acc.reduce_sum();
     while i < n {
-        total = total + raw_mem.raw_read<f64>(x.wrapping_add(i.wrapping_shl(3u32)));
+        total = total + raw_mem.raw_read(f64, x.wrapping_add(i.wrapping_shl(3u32)));
         i = i.wrapping_add(1usize);
     }
     total
@@ -157,7 +157,7 @@ pub unsafe fn sum_sq_diff_f64_raw(x: usize, mu: f64, n: usize) -> f64 {
     }
     var total = acc.reduce_sum();
     while i < n {
-        let d = raw_mem.raw_read<f64>(x.wrapping_add(i.wrapping_shl(3u32))) - mu;
+        let d = raw_mem.raw_read(f64, x.wrapping_add(i.wrapping_shl(3u32))) - mu;
         total = total + d * d;
         i = i.wrapping_add(1usize);
     }
@@ -178,7 +178,7 @@ pub unsafe fn sum_sq_sub_f64_raw(a: usize, b: usize, n: usize) -> f64 {
     var total = acc.reduce_sum();
     while i < n {
         let off = i.wrapping_shl(3u32);
-        let d = raw_mem.raw_read<f64>(a.wrapping_add(off)) - raw_mem.raw_read<f64>(b.wrapping_add(off));
+        let d = raw_mem.raw_read(f64, a.wrapping_add(off)) - raw_mem.raw_read(f64, b.wrapping_add(off));
         total = total + d * d;
         i = i.wrapping_add(1usize);
     }

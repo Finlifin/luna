@@ -146,7 +146,7 @@ impl Iterator for BytesIter {
         var it = self;
         while true {
             it.as(StepIterator).next() match {
-                b? => emit_item<u8>(b)#,
+                b? => emit_item(b)#,
                 null => break,
             }
         }
@@ -233,7 +233,7 @@ impl Iterator for CharsIter {
         var it = self;
         while true {
             it.as(StepIterator).next() match {
-                ch? => emit_item<char>(ch)#,
+                ch? => emit_item(ch)#,
                 null => break,
             }
         }
@@ -323,7 +323,7 @@ impl Iterator for CharIndicesIter {
         var it = self;
         while true {
             it.as(StepIterator).next() match {
-                pair? => emit_item<Tuple<u64, char>>(pair)#,
+                pair? => emit_item(pair)#,
                 null => break,
             }
         }
@@ -410,7 +410,7 @@ impl Iterator for LinesIter {
         var it = self;
         while true {
             it.as(StepIterator).next() match {
-                line? => emit_item<str>(line)#,
+                line? => emit_item(line)#,
                 null => break,
             }
         }
@@ -498,7 +498,7 @@ impl Iterator for SplitWhitespaceIter {
         var it = self;
         while true {
             it.as(StepIterator).next() match {
-                word? => emit_item<str>(word)#,
+                word? => emit_item(word)#,
                 null => break,
             }
         }
@@ -587,7 +587,7 @@ impl Iterator for SplitAsciiWhitespaceIter {
         var it = self;
         while true {
             it.as(StepIterator).next() match {
-                word? => emit_item<str>(word)#,
+                word? => emit_item(word)#,
                 null => break,
             }
         }
@@ -682,7 +682,7 @@ impl Iterator for SplitIter {
         var it = self;
         while true {
             it.as(StepIterator).next() match {
-                part? => emit_item<str>(part)#,
+                part? => emit_item(part)#,
                 null => break,
             }
         }
@@ -790,7 +790,7 @@ impl Iterator for RSplitIter {
         var it = self;
         while true {
             it.as(StepIterator).next() match {
-                part? => emit_item<str>(part)#,
+                part? => emit_item(part)#,
                 null => break,
             }
         }
@@ -884,7 +884,7 @@ impl Iterator for SplitInclusiveIter {
         var it = self;
         while true {
             it.as(StepIterator).next() match {
-                part? => emit_item<str>(part)#,
+                part? => emit_item(part)#,
                 null => break,
             }
         }
@@ -981,7 +981,7 @@ impl Iterator for SplitNIter {
         var it = self;
         while true {
             it.as(StepIterator).next() match {
-                part? => emit_item<str>(part)#,
+                part? => emit_item(part)#,
                 null => break,
             }
         }
@@ -1083,7 +1083,7 @@ impl Iterator for RSplitNIter {
         var it = self;
         while true {
             it.as(StepIterator).next() match {
-                part? => emit_item<str>(part)#,
+                part? => emit_item(part)#,
                 null => break,
             }
         }
@@ -1183,7 +1183,7 @@ impl Iterator for SplitTerminatorIter {
         var it = self;
         while true {
             it.as(StepIterator).next() match {
-                part? => emit_item<str>(part)#,
+                part? => emit_item(part)#,
                 null => break,
             }
         }
@@ -1280,7 +1280,7 @@ impl Iterator for RSplitTerminatorIter {
         var it = self;
         while true {
             it.as(StepIterator).next() match {
-                part? => emit_item<str>(part)#,
+                part? => emit_item(part)#,
                 null => break,
             }
         }
@@ -1379,7 +1379,7 @@ impl Iterator for MatchIndicesIter {
         var it = self;
         while true {
             it.as(StepIterator).next() match {
-                item? => emit_item<Tuple<u64, str>>(item)#,
+                item? => emit_item(item)#,
                 null => break,
             }
         }
@@ -1473,7 +1473,7 @@ impl Iterator for RMatchIndicesIter {
         var it = self;
         while true {
             it.as(StepIterator).next() match {
-                item? => emit_item<Tuple<u64, str>>(item)#,
+                item? => emit_item(item)#,
                 null => break,
             }
         }
@@ -1553,7 +1553,7 @@ impl Iterator for MatchesIter {
         var it = self;
         while true {
             it.as(StepIterator).next() match {
-                s? => emit_item<str>(s)#,
+                s? => emit_item(s)#,
                 null => break,
             }
         }
@@ -1604,7 +1604,7 @@ impl Iterator for RMatchesIter {
         var it = self;
         while true {
             it.as(StepIterator).next() match {
-                s? => emit_item<str>(s)#,
+                s? => emit_item(s)#,
                 null => break,
             }
         }

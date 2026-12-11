@@ -115,7 +115,7 @@ unsafe fn parse_port_raw(base: usize, start: usize, end: usize) -> !WireErr u16 
     var acc: u32 = 0u32;
     var i = start;
     while i < end {
-        let d = raw_mem.raw_read<u8>(base.wrapping_add(i)).wrapping_sub(48u8);
+        let d = raw_mem.raw_read(u8, base.wrapping_add(i)).wrapping_sub(48u8);
         if d > 9u8 {
             return error WireErr.InvalidUri;
         }
@@ -135,7 +135,7 @@ unsafe fn validate_ipv6_raw(base: usize, start: usize, end: usize) -> bool {
     var has_colon = false;
     var i = start;
     while i < end {
-        let b = raw_mem.raw_read<u8>(base.wrapping_add(i));
+        let b = raw_mem.raw_read(u8, base.wrapping_add(i));
         if b == 58u8 {
             has_colon = true;
         } else if hex_val_lut(b) == 255u8 and b != 46u8 {
@@ -178,7 +178,7 @@ fn parse_ipv6_authority(
     if after == len {
         return AuthorityParts { userinfo: userinfo, host: host_slice, port: null, is_ipv6_host: true };
     }
-    if unsafe { raw_mem.raw_read<u8>(base.wrapping_add(after)) } != 58u8 {
+    if unsafe { raw_mem.raw_read(u8, base.wrapping_add(after)) } != 58u8 {
         return error WireErr.InvalidUri;
     }
     let port_val = unsafe { parse_port_raw(base, after.wrapping_add(1usize), len) }!;
@@ -201,7 +201,7 @@ fn parse_authority(auth: str) -> &auth !WireErr AuthorityParts {
         let empty = slice_checked(auth, host_start, len)!;
         return AuthorityParts { userinfo: userinfo, host: empty, port: null, is_ipv6_host: false };
     }
-    let first_b = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(host_start)) };
+    let first_b = unsafe { raw_mem.raw_read(u8, base.wrapping_add(host_start)) };
     if first_b == 91u8 {
         let v6 = parse_ipv6_authority(auth, base, host_start, len, userinfo)!;
         return v6;
@@ -222,12 +222,12 @@ fn parse_authority(auth: str) -> &auth !WireErr AuthorityParts {
 }
 
 unsafe fn find_scheme_end(base: usize, end: usize) -> ?usize {
-    if end == 0usize or not is_alpha(raw_mem.raw_read<u8>(base)) {
+    if end == 0usize or not is_alpha(raw_mem.raw_read(u8, base)) {
         return null;
     }
     var i: usize = 1usize;
     while i < end {
-        let b = raw_mem.raw_read<u8>(base.wrapping_add(i));
+        let b = raw_mem.raw_read(u8, base.wrapping_add(i));
         if b == 58u8 {
             return i;
         }
@@ -248,7 +248,7 @@ pub fn parse_uri(input: str) -> &input !WireErr ParsedUri {
     let base = str_raw_addr(input);
     var vi: usize = 0usize;
     while vi < len {
-        if not is_valid_uri_byte(unsafe { raw_mem.raw_read<u8>(base.wrapping_add(vi)) }) {
+        if not is_valid_uri_byte(unsafe { raw_mem.raw_read(u8, base.wrapping_add(vi)) }) {
             return error WireErr.InvalidUri;
         }
         vi = vi.wrapping_add(1usize);
@@ -289,8 +289,8 @@ pub fn parse_uri(input: str) -> &input !WireErr ParsedUri {
     var is_ipv6 = false;
 
     if pos.wrapping_add(1usize) < end
-        and unsafe { raw_mem.raw_read<u8>(base.wrapping_add(pos)) } == 47u8
-        and unsafe { raw_mem.raw_read<u8>(base.wrapping_add(pos.wrapping_add(1usize))) } == 47u8
+        and unsafe { raw_mem.raw_read(u8, base.wrapping_add(pos)) } == 47u8
+        and unsafe { raw_mem.raw_read(u8, base.wrapping_add(pos.wrapping_add(1usize))) } == 47u8
     {
         pos = pos.wrapping_add(2usize);
         let auth_end = unsafe { find_byte_range_raw(base, pos, end, 47u8) };
@@ -499,7 +499,7 @@ where
     var pos: usize = 0usize;
     while pos < len {
         let run_start = pos;
-        while pos < len and is_unreserved(unsafe { raw_mem.raw_read<u8>(base.wrapping_add(pos)) }) {
+        while pos < len and is_unreserved(unsafe { raw_mem.raw_read(u8, base.wrapping_add(pos)) }) {
             pos = pos.wrapping_add(1usize);
         }
         if pos > run_start {
@@ -509,7 +509,7 @@ where
         if pos >= len {
             break;
         }
-        let b = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(pos)) };
+        let b = unsafe { raw_mem.raw_read(u8, base.wrapping_add(pos)) };
         if space_as_plus and b == 32u8 {
             out.ref.push_str("+")!;
         } else {
@@ -550,7 +550,7 @@ where
         if hit >= len {
             break;
         }
-        let b = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(hit)) };
+        let b = unsafe { raw_mem.raw_read(u8, base.wrapping_add(hit)) };
         if b == 43u8 {
             out.ref.push(32u8)!;
             pos = hit.wrapping_add(1usize);
@@ -559,8 +559,8 @@ where
         if hit.wrapping_add(2usize) >= len {
             return error WireErr.InvalidUri;
         }
-        let hi = hex_val_lut(unsafe { raw_mem.raw_read<u8>(base.wrapping_add(hit.wrapping_add(1usize))) });
-        let lo = hex_val_lut(unsafe { raw_mem.raw_read<u8>(base.wrapping_add(hit.wrapping_add(2usize))) });
+        let hi = hex_val_lut(unsafe { raw_mem.raw_read(u8, base.wrapping_add(hit.wrapping_add(1usize))) });
+        let lo = hex_val_lut(unsafe { raw_mem.raw_read(u8, base.wrapping_add(hit.wrapping_add(2usize))) });
         if hi == 255u8 or lo == 255u8 {
             return error WireErr.InvalidUri;
         }

@@ -54,7 +54,7 @@ impl RawBlock {
     }
 
     pub unsafe fn ptr(self) -> *u8 {
-        builtin.mem.raw_ptr<u8>(self.raw_addr)
+        builtin.mem.raw_ptr(u8, self.raw_addr)
     }
 
     pub pure fn layout(self) -> Layout {

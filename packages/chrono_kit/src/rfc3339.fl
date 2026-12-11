@@ -59,7 +59,7 @@ where
     )!;
     var vec = Vec<u8, .A = A, .allocator = alloc>.with_capacity(written)!;
     unsafe {
-        let src_addr = builtin.mem.ptr_addr<u8>(stack_buf.as_ptr());
+        let src_addr = builtin.mem.ptr_addr(stack_buf.as_ptr());
         vec.ref.write_raw_bytes(src_addr, written)!;
     }
     String<.A = A, .allocator = alloc>.from_utf8(vec)! {
@@ -167,7 +167,7 @@ unsafe fn parse_utc_offset_raw(
     if start >= len {
         return error DateTimeErr.ParseFailed;
     }
-    let tz_b = builtin.mem.raw_read<u8>(base.wrapping_add(start));
+    let tz_b = builtin.mem.raw_read(u8, base.wrapping_add(start));
     if tz_b == 90u8 or tz_b == 122u8 {
         if start.wrapping_add(1usize) != len {
             return error DateTimeErr.ParseFailed;
@@ -181,7 +181,7 @@ unsafe fn parse_utc_offset_raw(
     let mut_pos = start.wrapping_add(1usize);
     let rem = len.wrapping_sub(mut_pos);
     let has_colon = rem == 5usize
-        and builtin.mem.raw_read<u8>(base.wrapping_add(mut_pos.wrapping_add(2usize))) == 58u8;
+        and builtin.mem.raw_read(u8, base.wrapping_add(mut_pos.wrapping_add(2usize))) == 58u8;
     let is_compact = rem == 4usize and allow_compact_offset;
     if not has_colon and not is_compact {
         return error DateTimeErr.ParseFailed;
@@ -207,11 +207,11 @@ fn parse_timestamp_core(
     }
     let base = str_raw_addr(input);
     unsafe {
-        let sep_d0 = builtin.mem.raw_read<u8>(base.wrapping_add(4usize));
-        let sep_d1 = builtin.mem.raw_read<u8>(base.wrapping_add(7usize));
-        let sep_dt = builtin.mem.raw_read<u8>(base.wrapping_add(10usize));
-        let sep_t0 = builtin.mem.raw_read<u8>(base.wrapping_add(13usize));
-        let sep_t1 = builtin.mem.raw_read<u8>(base.wrapping_add(16usize));
+        let sep_d0 = builtin.mem.raw_read(u8, base.wrapping_add(4usize));
+        let sep_d1 = builtin.mem.raw_read(u8, base.wrapping_add(7usize));
+        let sep_dt = builtin.mem.raw_read(u8, base.wrapping_add(10usize));
+        let sep_t0 = builtin.mem.raw_read(u8, base.wrapping_add(13usize));
+        let sep_t1 = builtin.mem.raw_read(u8, base.wrapping_add(16usize));
         if sep_d0 != 45u8 or sep_d1 != 45u8 or sep_t0 != 58u8 or sep_t1 != 58u8 {
             return error DateTimeErr.ParseFailed;
         }
@@ -228,7 +228,7 @@ fn parse_timestamp_core(
 
         var pos: usize = 19usize;
         var nanos: u32 = 0u32;
-        if builtin.mem.raw_read<u8>(base.wrapping_add(pos)) == 46u8 {
+        if builtin.mem.raw_read(u8, base.wrapping_add(pos)) == 46u8 {
             let (parsed_nanos, next_pos) = parse_frac_nanos_raw(base, pos.wrapping_add(1usize), len)!;
             nanos = parsed_nanos;
             pos = next_pos;
@@ -289,17 +289,17 @@ fn format_rfc3339_to_buf(
     };
 
     unsafe {
-        let dst = builtin.mem.ptr_addr<u8>(buf.*.as_ptr());
+        let dst = builtin.mem.ptr_addr(buf.*.as_ptr());
         write_4_digits_raw(dst, date.year()'bitvec.as(u32));
-        builtin.mem.raw_write<u8>(dst.wrapping_add(4usize), 45u8);
+        builtin.mem.raw_write(dst.wrapping_add(4usize), 45u8);
         write_2_digits_raw(dst.wrapping_add(5usize), date.month().as(u32));
-        builtin.mem.raw_write<u8>(dst.wrapping_add(7usize), 45u8);
+        builtin.mem.raw_write(dst.wrapping_add(7usize), 45u8);
         write_2_digits_raw(dst.wrapping_add(8usize), date.day().as(u32));
-        builtin.mem.raw_write<u8>(dst.wrapping_add(10usize), 84u8);
+        builtin.mem.raw_write(dst.wrapping_add(10usize), 84u8);
         write_2_digits_raw(dst.wrapping_add(11usize), time.hour().as(u32));
-        builtin.mem.raw_write<u8>(dst.wrapping_add(13usize), 58u8);
+        builtin.mem.raw_write(dst.wrapping_add(13usize), 58u8);
         write_2_digits_raw(dst.wrapping_add(14usize), time.minute().as(u32));
-        builtin.mem.raw_write<u8>(dst.wrapping_add(16usize), 58u8);
+        builtin.mem.raw_write(dst.wrapping_add(16usize), 58u8);
         write_2_digits_raw(dst.wrapping_add(17usize), time.second().as(u32));
 
         let frac_len = write_frac_nanos_raw(dst.wrapping_add(19usize), time.nanosecond(), digits);
@@ -307,16 +307,16 @@ fn format_rfc3339_to_buf(
 
         let off_secs = offset.total_seconds();
         if off_secs == 0i32 and use_z_for_utc {
-            builtin.mem.raw_write<u8>(dst.wrapping_add(pos), 90u8);
+            builtin.mem.raw_write(dst.wrapping_add(pos), 90u8);
             return pos.wrapping_add(1usize);
         }
         let sign_b: u8 = if off_secs < 0i32 { 45u8 } else { 43u8 };
         let abs_secs: u32 = (if off_secs < 0i32 { -off_secs } else { off_secs })'bitvec.as(u32);
         let off_h: u32 = abs_secs / 3600;
         let off_m: u32 = (abs_secs.wrapping_sub(off_h.wrapping_mul(3600u32))) / 60;
-        builtin.mem.raw_write<u8>(dst.wrapping_add(pos), sign_b);
+        builtin.mem.raw_write(dst.wrapping_add(pos), sign_b);
         write_2_digits_raw(dst.wrapping_add(pos.wrapping_add(1usize)), off_h);
-        builtin.mem.raw_write<u8>(dst.wrapping_add(pos.wrapping_add(3usize)), 58u8);
+        builtin.mem.raw_write(dst.wrapping_add(pos.wrapping_add(3usize)), 58u8);
         write_2_digits_raw(dst.wrapping_add(pos.wrapping_add(4usize)), off_m);
         pos.wrapping_add(6usize)
     }
@@ -338,7 +338,7 @@ pub fn format_rfc3339_parts(
         stack_buf.ref,
     )!;
     unsafe {
-        let src_addr = builtin.mem.ptr_addr<u8>(stack_buf.as_ptr());
+        let src_addr = builtin.mem.ptr_addr(stack_buf.as_ptr());
         out.write_raw_bytes(src_addr, written)
     }
 }

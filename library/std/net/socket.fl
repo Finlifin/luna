@@ -191,7 +191,7 @@ impl TcpListener {
         var peer = RawSockAddr.zeroed();
         var peer_len: u32 = 128;
         let peer_addr = unsafe { peer.ref.as_addr() };
-        let len_ptr = unsafe { builtin.mem.ptr_addr<u32>(peer_len.ref) };
+        let len_ptr = unsafe { builtin.mem.ptr_addr(peer_len.ref) };
         while true {
             peer_len = 128;
             let rc = unsafe { linux.accept4(fd, peer_addr, len_ptr, linux.SOCK_CLOEXEC) };
@@ -331,7 +331,7 @@ impl TcpStream {
             ms_u64'bitvec[0..32].as(i32)
         };
         var pfd = linux.PollFd.new(fd, linux.POLLOUT);
-        let pfd_addr = unsafe { builtin.mem.ptr_addr<linux.PollFd>(pfd.ref) };
+        let pfd_addr = unsafe { builtin.mem.ptr_addr(pfd.ref) };
         let ready = check_net(unsafe { linux.poll(pfd_addr, 1u64, timeout_ms) })!;
         if ready == 0 {
             return error NetErr.TimedOut;
@@ -658,7 +658,7 @@ impl UdpSocket {
         var peer = RawSockAddr.zeroed();
         var peer_len: u32 = 128;
         let peer_ptr = unsafe { peer.ref.as_addr() };
-        let len_ptr = unsafe { builtin.mem.ptr_addr<u32>(peer_len.ref) };
+        let len_ptr = unsafe { builtin.mem.ptr_addr(peer_len.ref) };
         while true {
             peer_len = 128;
             let rc = unsafe {
@@ -709,19 +709,19 @@ impl UdpSocket {
 
     pub fn join_multicast_v4(*self, multiaddr: Ipv4Addr, interface: Ipv4Addr) -> !NetErr void {
         let fd = net_fd_to_i32(self.raw_handle.*)!;
-        var mreq: Array<u8, 8> = unsafe { builtin.mem.zeroed<Array<u8, 8>>() };
+        var mreq: Array<u8, 8> = unsafe { builtin.mem.zeroed(Array<u8, 8>) };
         let mo = multiaddr.octets();
         let io = interface.octets();
-        let base = unsafe { builtin.mem.ptr_addr<Array<u8, 8>>(mreq.ref) };
+        let base = unsafe { builtin.mem.ptr_addr(mreq.ref) };
         unsafe {
-            builtin.mem.raw_write<u8>(base, mo[0].*);
-            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 1), mo[1].*);
-            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 2), mo[2].*);
-            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 3), mo[3].*);
-            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 4), io[0].*);
-            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 5), io[1].*);
-            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 6), io[2].*);
-            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 7), io[3].*);
+            builtin.mem.raw_write(base, mo[0].*);
+            builtin.mem.raw_write(builtin.math.wrapping_add(base, 1), mo[1].*);
+            builtin.mem.raw_write(builtin.math.wrapping_add(base, 2), mo[2].*);
+            builtin.mem.raw_write(builtin.math.wrapping_add(base, 3), mo[3].*);
+            builtin.mem.raw_write(builtin.math.wrapping_add(base, 4), io[0].*);
+            builtin.mem.raw_write(builtin.math.wrapping_add(base, 5), io[1].*);
+            builtin.mem.raw_write(builtin.math.wrapping_add(base, 6), io[2].*);
+            builtin.mem.raw_write(builtin.math.wrapping_add(base, 7), io[3].*);
         }
         -- IP_ADD_MEMBERSHIP = 35 on Linux
         let _ = check_net(unsafe { linux.setsockopt(fd, linux.IPPROTO_IP, 35, base, 8u32) })!;
@@ -729,19 +729,19 @@ impl UdpSocket {
 
     pub fn leave_multicast_v4(*self, multiaddr: Ipv4Addr, interface: Ipv4Addr) -> !NetErr void {
         let fd = net_fd_to_i32(self.raw_handle.*)!;
-        var mreq: Array<u8, 8> = unsafe { builtin.mem.zeroed<Array<u8, 8>>() };
+        var mreq: Array<u8, 8> = unsafe { builtin.mem.zeroed(Array<u8, 8>) };
         let mo = multiaddr.octets();
         let io = interface.octets();
-        let base = unsafe { builtin.mem.ptr_addr<Array<u8, 8>>(mreq.ref) };
+        let base = unsafe { builtin.mem.ptr_addr(mreq.ref) };
         unsafe {
-            builtin.mem.raw_write<u8>(base, mo[0].*);
-            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 1), mo[1].*);
-            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 2), mo[2].*);
-            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 3), mo[3].*);
-            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 4), io[0].*);
-            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 5), io[1].*);
-            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 6), io[2].*);
-            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(base, 7), io[3].*);
+            builtin.mem.raw_write(base, mo[0].*);
+            builtin.mem.raw_write(builtin.math.wrapping_add(base, 1), mo[1].*);
+            builtin.mem.raw_write(builtin.math.wrapping_add(base, 2), mo[2].*);
+            builtin.mem.raw_write(builtin.math.wrapping_add(base, 3), mo[3].*);
+            builtin.mem.raw_write(builtin.math.wrapping_add(base, 4), io[0].*);
+            builtin.mem.raw_write(builtin.math.wrapping_add(base, 5), io[1].*);
+            builtin.mem.raw_write(builtin.math.wrapping_add(base, 6), io[2].*);
+            builtin.mem.raw_write(builtin.math.wrapping_add(base, 7), io[3].*);
         }
         -- IP_DROP_MEMBERSHIP = 36 on Linux
         let _ = check_net(unsafe { linux.setsockopt(fd, linux.IPPROTO_IP, 36, base, 8u32) })!;
@@ -797,7 +797,7 @@ impl UnixListener {
         var peer = RawSockAddr.zeroed();
         var peer_len: u32 = 128;
         let peer_ptr = unsafe { peer.ref.as_addr() };
-        let len_ptr = unsafe { builtin.mem.ptr_addr<u32>(peer_len.ref) };
+        let len_ptr = unsafe { builtin.mem.ptr_addr(peer_len.ref) };
         while true {
             peer_len = 128;
             let rc = unsafe { linux.accept4(fd, peer_ptr, len_ptr, linux.SOCK_CLOEXEC) };
@@ -815,7 +815,7 @@ impl UnixListener {
                         null => break,
                     };
                     let b = unsafe {
-                        builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(peer_ptr, off))
+                        builtin.mem.raw_read(u8, builtin.math.wrapping_add(peer_ptr, off))
                     };
                     if b == 0 {
                         break;
@@ -866,7 +866,7 @@ impl UnixStream {
 
     pub fn pair() -> !NetErr Tuple<UnixStream, UnixStream> {
         var sv: Array<i32, 2> = [-1, -1];
-        let sv_addr = unsafe { builtin.mem.ptr_addr<Array<i32, 2>>(sv.ref) };
+        let sv_addr = unsafe { builtin.mem.ptr_addr(sv.ref) };
         let _ = check_net(unsafe {
             linux.socketpair(
                 linux.AF_UNIX.as(i32),

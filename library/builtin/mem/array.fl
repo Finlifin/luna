@@ -76,31 +76,31 @@ impl VariadicArrayBuffer<T, N> where T, N: usize {
 
     pub fn write_slot(*self, idx: usize, elem: T) {
         assumes idx < N;
-        let base = unsafe { raw.ptr_cast<Array<T, N>, T>(self.storage.as_mut_ptr()) };
-        unsafe { raw.write<T>(raw.ptr_add<T>(base, idx), elem) };
+        let base = unsafe { self.storage.as_mut_ptr().cast_ptr(T) };
+        unsafe { raw.write(raw.ptr_add(base, idx), elem) };
         self.initialized.* = idx + 1;
     }
 
     pub fn as_slice(*self) -> &self Slice<T> {
-        let base = unsafe { raw.ptr_cast<Array<T, N>, T>(self.storage.as_ptr()) };
-        let addr = unsafe { raw.ptr_addr<T>(base) };
+        let base = unsafe { self.storage.as_ptr().cast_ptr(T) };
+        let addr = unsafe { raw.ptr_addr(base) };
         unsafe { Slice<T>.from_raw_parts(addr, self.initialized.*) }
     }
 
     pub fn into_array(*self) -> Array<T, N> {
         assumes self.initialized.* == N;
         self.initialized.* = 0;
-        unsafe { raw.read<Array<T, N>>(self.storage.as_ptr()) }
+        unsafe { raw.read(self.storage.as_ptr()) }
     }
 }
 
 impl Drop for VariadicArrayBuffer<T, N> where T, N: usize {
     fn drop(*self) {
         let count = self.initialized.*;
-        let base = unsafe { raw.ptr_cast<Array<T, N>, T>(self.storage.as_mut_ptr()) };
+        let base = unsafe { self.storage.as_mut_ptr().cast_ptr(T) };
         var i: usize = 0;
         while i < count {
-            unsafe { raw.drop_in_place<T>(raw.ptr_add<T>(base, i)) };
+            unsafe { raw.drop_in_place(raw.ptr_add(base, i)) };
             i = i + 1;
         }
         self.initialized.* = 0;
@@ -128,9 +128,9 @@ impl Iterator for ArrayIter<T, N> where T, N: usize {
         while iter.index < N {
             let idx = iter.index;
             iter.index = idx + 1;
-            let base = unsafe { raw.ptr_cast<Array<T, N>, T>(iter.storage.as_ptr()) };
-            let elem = unsafe { raw.read<T>(raw.ptr_add<T>(base, idx)) };
-            emit_item<T>(elem)#;
+            let base = unsafe { iter.storage.as_ptr().cast_ptr(T) };
+            let elem = unsafe { raw.read(raw.ptr_add(base, idx)) };
+            emit_item(elem)#;
         }
     }
 }
@@ -139,9 +139,9 @@ impl Drop for ArrayIter<T, N> where T, N: usize {
     fn drop(*self) {
         var idx = self.index.*;
         self.index.* = N;
-        let base = unsafe { raw.ptr_cast<Array<T, N>, T>(self.storage.as_mut_ptr()) };
+        let base = unsafe { self.storage.as_mut_ptr().cast_ptr(T) };
         while idx < N {
-            unsafe { raw.drop_in_place<T>(raw.ptr_add<T>(base, idx)) };
+            unsafe { raw.drop_in_place(raw.ptr_add(base, idx)) };
             idx = idx + 1;
         }
         self.index.* = N;
@@ -158,22 +158,22 @@ impl Array<T, N> where T, N: usize {
     }
 
     pub unsafe fn as_ptr(*self) -> &self *T {
-        raw.ptr_cast<Array<T, N>, T>(self)
+        self.cast_ptr(T)
     }
 
     pub unsafe fn as_mut_ptr(*self) -> &self *T {
-        raw.ptr_cast<Array<T, N>, T>(self)
+        self.cast_ptr(T)
     }
 
     pub fn as_slice(*self) -> &self Slice<T> {
         let base = unsafe { self.as_ptr() };
-        let addr = unsafe { raw.ptr_addr<T>(base) };
+        let addr = unsafe { raw.ptr_addr(base) };
         unsafe { Slice<T>.from_raw_parts(addr, N) }
     }
 
     pub fn get(*self, index: usize) -> ?T where requires T :- Copy {
         if index < N {
-            unsafe { raw.read<T>(raw.ptr_add<T>(self.as_ptr(), index)) }
+            unsafe { raw.read(raw.ptr_add(self.as_ptr(), index)) }
         } else {
             null
         }
@@ -181,7 +181,7 @@ impl Array<T, N> where T, N: usize {
 
     pub fn get_ref(*self, index: usize) -> &self ?*T {
         if index < N {
-            unsafe { raw.ptr_add<T>(self.as_ptr(), index) }
+            unsafe { raw.ptr_add(self.as_ptr(), index) }
         } else {
             null
         }
@@ -241,7 +241,7 @@ impl Array<T, N> where T, N: usize {
         }
         if i != j {
             let base = unsafe { self.as_mut_ptr() };
-            unsafe { raw.swap<T>(raw.ptr_add<T>(base, i), raw.ptr_add<T>(base, j)); }
+            unsafe { raw.swap(raw.ptr_add(base, i), raw.ptr_add(base, j)); }
         }
         ()
     }
@@ -253,7 +253,7 @@ impl Array<T, N> where T, N: usize {
         while lo < hi {
             hi = hi - 1;
             if lo < hi {
-                unsafe { raw.swap<T>(raw.ptr_add<T>(base, lo), raw.ptr_add<T>(base, hi)); }
+                unsafe { raw.swap(raw.ptr_add(base, lo), raw.ptr_add(base, hi)); }
             }
             lo = lo + 1;
         }
@@ -263,11 +263,11 @@ impl Array<T, N> where T, N: usize {
         let base = unsafe { self.as_mut_ptr() };
         var i: usize = 0;
         while i < N {
-            let slot = unsafe { raw.ptr_add<T>(base, i) };
+            let slot = unsafe { raw.ptr_add(base, i) };
             let cloned = value.as(Clone).clone();
             unsafe {
-                raw.drop_in_place<T>(slot);
-                raw.write<T>(slot, cloned);
+                raw.drop_in_place(slot);
+                raw.write(slot, cloned);
             }
             i = i + 1;
         }
@@ -277,11 +277,11 @@ impl Array<T, N> where T, N: usize {
         let base = unsafe { self.as_mut_ptr() };
         var i: usize = 0;
         while i < N {
-            let slot = unsafe { raw.ptr_add<T>(base, i) };
+            let slot = unsafe { raw.ptr_add(base, i) };
             let next = f();
             unsafe {
-                raw.drop_in_place<T>(slot);
-                raw.write<T>(slot, next);
+                raw.drop_in_place(slot);
+                raw.write(slot, next);
             }
             i = i + 1;
         }
@@ -300,8 +300,8 @@ impl Array<T, N> where T, N: usize {
         while src.index < N {
             let idx = src.index;
             src.index = idx + 1;
-            let base = unsafe { raw.ptr_cast<Array<T, N>, T>(src.storage.as_ptr()) };
-            let elem = unsafe { raw.read<T>(raw.ptr_add<T>(base, idx)) };
+            let base = unsafe { src.storage.as_ptr().cast_ptr(T) };
+            let elem = unsafe { raw.read(raw.ptr_add(base, idx)) };
             out.write_slot(idx, f(elem));
         }
         out.into_array()
@@ -321,8 +321,8 @@ impl Array<T, N> where T, N: usize {
         while src.index < N {
             let idx = src.index;
             src.index = idx + 1;
-            let base = unsafe { raw.ptr_cast<Array<T, N>, T>(src.storage.as_ptr()) };
-            let elem = unsafe { raw.read<T>(raw.ptr_add<T>(base, idx)) };
+            let base = unsafe { src.storage.as_ptr().cast_ptr(T) };
+            let elem = unsafe { raw.read(raw.ptr_add(base, idx)) };
             let mapped = f(elem)!;
             out.write_slot(idx, mapped);
         }
@@ -343,10 +343,10 @@ impl Array<T, N> where T, N: usize {
             let idx = left.index;
             left.index = idx + 1;
             right.index = idx + 1;
-            let lbase = unsafe { raw.ptr_cast<Array<T, N>, T>(left.storage.as_ptr()) };
-            let rbase = unsafe { raw.ptr_cast<Array<U, N>, U>(right.storage.as_ptr()) };
-            let a = unsafe { raw.read<T>(raw.ptr_add<T>(lbase, idx)) };
-            let b = unsafe { raw.read<U>(raw.ptr_add<U>(rbase, idx)) };
+            let lbase = unsafe { left.storage.as_ptr().cast_ptr(T) };
+            let rbase = unsafe { right.storage.as_ptr().cast_ptr(U) };
+            let a = unsafe { raw.read(raw.ptr_add(lbase, idx)) };
+            let b = unsafe { raw.read(raw.ptr_add(rbase, idx)) };
             out.write_slot(idx, (a, b));
         }
         out.into_array()
@@ -357,7 +357,7 @@ impl Array<T, N> where T, N: usize {
         var out = VariadicArrayBuffer<*T, N>.uninit();
         var i: usize = 0;
         while i < N {
-            out.write_slot(i, unsafe { raw.ptr_add<T>(base, i) });
+            out.write_slot(i, unsafe { raw.ptr_add(base, i) });
             i = i + 1;
         }
         out.into_array()
@@ -377,18 +377,18 @@ impl Array<T, N> where T, N: usize {
         };
         var left = VariadicArrayBuffer<T, Left>.uninit();
         var right = VariadicArrayBuffer<T, Right>.uninit();
-        let base = unsafe { raw.ptr_cast<Array<T, N>, T>(src.storage.as_ptr()) };
+        let base = unsafe { src.storage.as_ptr().cast_ptr(T) };
         while src.index < Left {
             let idx = src.index;
             src.index = idx + 1;
-            let elem = unsafe { raw.read<T>(raw.ptr_add<T>(base, idx)) };
+            let elem = unsafe { raw.read(raw.ptr_add(base, idx)) };
             left.write_slot(idx, elem);
         }
         var r_idx: usize = 0;
         while src.index < N {
             let idx = src.index;
             src.index = idx + 1;
-            let elem = unsafe { raw.read<T>(raw.ptr_add<T>(base, idx)) };
+            let elem = unsafe { raw.read(raw.ptr_add(base, idx)) };
             right.write_slot(r_idx, elem);
             r_idx = r_idx + 1;
         }
@@ -405,7 +405,7 @@ impl ListPatternView for Array<T, N> where T :- Copy, N: usize {
     }
 
     fn list_pattern_view_get_element(*self, comptime index: usize) -> T {
-        unsafe { raw.read<T>(raw.ptr_add<T>(self.as_ptr(), index)) }
+        unsafe { raw.read(raw.ptr_add(self.as_ptr(), index)) }
     }
 
     fn list_pattern_view_rest(*self, comptime start: usize) -> Slice<T> {
@@ -424,14 +424,14 @@ impl Index<usize> for Array<T, N> where T, N: usize {
 
     fn index(*self, idx: usize) -> *T {
         assumes idx < N;
-        unsafe { raw.ptr_add<T>(self.as_ptr(), idx) }
+        unsafe { raw.ptr_add(self.as_ptr(), idx) }
     }
 }
 
 impl IndexMut<usize> for Array<T, N> where T, N: usize {
     fn index_mut(*self, idx: usize) -> *T {
         assumes idx < N;
-        unsafe { raw.ptr_add<T>(self.as_mut_ptr(), idx) }
+        unsafe { raw.ptr_add(self.as_mut_ptr(), idx) }
     }
 }
 
@@ -452,10 +452,10 @@ impl Clone for Array<T, N> where T :- Clone, N: usize {
         let base = unsafe { self.as_ptr() };
         var i: usize = 0;
         while i < N {
-            let slot = unsafe { raw.ptr_add<T>(base, i) };
-            var elem = unsafe { raw.read<T>(slot) };
+            let slot = unsafe { raw.ptr_add(base, i) };
+            var elem = unsafe { raw.read(slot) };
             let item = elem.as(Clone).clone();
-            unsafe { raw.write<T>(slot, elem) };
+            unsafe { raw.write(slot, elem) };
             buf.write_slot(i, item);
             i = i + 1;
         }
@@ -483,8 +483,8 @@ impl Eq for Array<T, N> where T :- Eq, N: usize {
         let rhs_base = unsafe { other.as_ptr() };
         var i: usize = 0;
         while i < N {
-            let lhs = unsafe { raw.ptr_add<T>(lhs_base, i) };
-            let rhs = unsafe { raw.ptr_add<T>(rhs_base, i) };
+            let lhs = unsafe { raw.ptr_add(lhs_base, i) };
+            let rhs = unsafe { raw.ptr_add(rhs_base, i) };
             if not lhs.as(Eq).eq(rhs) {
                 return false;
             }
@@ -500,8 +500,8 @@ impl Ord for Array<T, N> where T :- Ord, N: usize {
         let rhs_base = unsafe { other.as_ptr() };
         var i: usize = 0;
         while i < N {
-            let lhs = unsafe { raw.ptr_add<T>(lhs_base, i) };
-            let rhs = unsafe { raw.ptr_add<T>(rhs_base, i) };
+            let lhs = unsafe { raw.ptr_add(lhs_base, i) };
+            let rhs = unsafe { raw.ptr_add(rhs_base, i) };
             lhs.as(Ord).cmp(rhs) match {
                 .less => return .less,
                 .greater => return .greater,
@@ -520,7 +520,7 @@ impl Hash for Array<T, N> where T :- Hash, N: usize {
         let base = unsafe { self.as_ptr() };
         var i: usize = 0;
         while i < N {
-            let item = unsafe { raw.ptr_add<T>(base, i) };
+            let item = unsafe { raw.ptr_add(base, i) };
             item.as(Hash).hash(state);
             i = i + 1;
         }
@@ -537,7 +537,7 @@ impl Debug for Array<T, N> where T :- Debug, N: usize {
                 output.write_byte(44)!;
                 output.write_byte(32)!;
             }
-            let item = unsafe { raw.ptr_add<T>(base, i) };
+            let item = unsafe { raw.ptr_add(base, i) };
             item.as(Debug).write_debug(output)!;
             i = i + 1;
         }

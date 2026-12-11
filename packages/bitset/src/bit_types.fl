@@ -84,7 +84,7 @@ impl WordSpan {
         let base = self.words.ref.as_addr();
         var i: usize = 0usize;
         while i < n {
-            let w = unsafe { raw_mem.raw_read<u64>(base.wrapping_add(i.wrapping_shl(3))) };
+            let w = unsafe { raw_mem.raw_read(u64, base.wrapping_add(i.wrapping_shl(3))) };
             return false while w != 0u64;
             i = i + 1usize;
         }
@@ -100,7 +100,7 @@ impl WordSpan {
         return false while word_idx >= self.words.len();
         let bit_off = math.bit_and(bit, 63usize)'bitvec[0..32].as(u32);
         let w = unsafe {
-            raw_mem.raw_read<u64>(self.words.ref.as_addr().wrapping_add(word_idx.wrapping_shl(3)))
+            raw_mem.raw_read(u64, self.words.ref.as_addr().wrapping_add(word_idx.wrapping_shl(3)))
         };
         math.bit_and(w, 1u64.wrapping_shl(bit_off)) != 0u64
     }
@@ -111,7 +111,7 @@ impl WordSpan {
         var total: usize = 0usize;
         var i: usize = 0usize;
         while i < n {
-            let w = unsafe { raw_mem.raw_read<u64>(base.wrapping_add(i.wrapping_shl(3))) };
+            let w = unsafe { raw_mem.raw_read(u64, base.wrapping_add(i.wrapping_shl(3))) };
             total = total + w.count_ones().as(usize);
             i = i + 1usize;
         }
@@ -123,7 +123,7 @@ impl WordSpan {
         let base = self.words.ref.as_addr();
         var i: usize = 0usize;
         while i < n {
-            let w = unsafe { raw_mem.raw_read<u64>(base.wrapping_add(i.wrapping_shl(3))) };
+            let w = unsafe { raw_mem.raw_read(u64, base.wrapping_add(i.wrapping_shl(3))) };
             return i.wrapping_shl(6) + w.trailing_zeros().as(usize) while w != 0u64;
             i = i + 1usize;
         }
@@ -135,7 +135,7 @@ impl WordSpan {
         var i = self.words.len();
         while i > 0usize {
             i = i - 1usize;
-            let w = unsafe { raw_mem.raw_read<u64>(base.wrapping_add(i.wrapping_shl(3))) };
+            let w = unsafe { raw_mem.raw_read(u64, base.wrapping_add(i.wrapping_shl(3))) };
             return i.wrapping_shl(6) + (63u32 - w.leading_zeros()).as(usize) while w != 0u64;
         }
         null

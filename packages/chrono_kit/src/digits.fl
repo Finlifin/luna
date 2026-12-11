@@ -28,7 +28,7 @@ pub fn str_raw_addr(text: str) -> usize {
         return 0usize;
     }
     var local_s = text;
-    unsafe { builtin.mem.raw_read<usize>(builtin.mem.ptr_addr(local_s.ref)) }
+    unsafe { builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local_s.ref)) }
 }
 
 {-
@@ -36,8 +36,8 @@ pub fn str_raw_addr(text: str) -> usize {
     Safety: caller guarantees `offset + 2 <= len`.
 -}
 pub unsafe fn parse_2_digits_raw(base: usize, offset: usize) -> !DateTimeErr u32 {
-    let d0 = builtin.mem.raw_read<u8>(base.wrapping_add(offset)).wrapping_sub(48u8);
-    let d1 = builtin.mem.raw_read<u8>(base.wrapping_add(offset.wrapping_add(1usize))).wrapping_sub(48u8);
+    let d0 = builtin.mem.raw_read(u8, base.wrapping_add(offset)).wrapping_sub(48u8);
+    let d1 = builtin.mem.raw_read(u8, base.wrapping_add(offset.wrapping_add(1usize))).wrapping_sub(48u8);
     if d0 > 9u8 or d1 > 9u8 {
         return error DateTimeErr.ParseFailed;
     }
@@ -50,10 +50,10 @@ pub unsafe fn parse_2_digits_raw(base: usize, offset: usize) -> !DateTimeErr u32
 -}
 pub unsafe fn parse_4_digits_raw(base: usize, offset: usize) -> !DateTimeErr u32 {
     let p = base.wrapping_add(offset);
-    let d0 = builtin.mem.raw_read<u8>(p).wrapping_sub(48u8);
-    let d1 = builtin.mem.raw_read<u8>(p.wrapping_add(1usize)).wrapping_sub(48u8);
-    let d2 = builtin.mem.raw_read<u8>(p.wrapping_add(2usize)).wrapping_sub(48u8);
-    let d3 = builtin.mem.raw_read<u8>(p.wrapping_add(3usize)).wrapping_sub(48u8);
+    let d0 = builtin.mem.raw_read(u8, p).wrapping_sub(48u8);
+    let d1 = builtin.mem.raw_read(u8, p.wrapping_add(1usize)).wrapping_sub(48u8);
+    let d2 = builtin.mem.raw_read(u8, p.wrapping_add(2usize)).wrapping_sub(48u8);
+    let d3 = builtin.mem.raw_read(u8, p.wrapping_add(3usize)).wrapping_sub(48u8);
     if d0 > 9u8 or d1 > 9u8 or d2 > 9u8 or d3 > 9u8 {
         return error DateTimeErr.ParseFailed;
     }
@@ -77,7 +77,7 @@ pub unsafe fn parse_frac_nanos_raw(
     var acc: u32 = 0u32;
     var digits: usize = 0usize;
     while pos < len {
-        let d = builtin.mem.raw_read<u8>(base.wrapping_add(pos)).wrapping_sub(48u8);
+        let d = builtin.mem.raw_read(u8, base.wrapping_add(pos)).wrapping_sub(48u8);
         if d > 9u8 {
             break;
         }
@@ -92,8 +92,8 @@ pub unsafe fn parse_frac_nanos_raw(
         return error DateTimeErr.ParseFailed;
     }
     let scale_idx = 9usize.wrapping_sub(digits);
-    let pow_base = builtin.mem.ptr_addr<u32>(POW10_U32.as_ptr());
-    let scale = builtin.mem.raw_read<u32>(pow_base.wrapping_add(scale_idx.wrapping_shl(2u32)));
+    let pow_base = builtin.mem.ptr_addr(POW10_U32.as_ptr());
+    let scale = builtin.mem.raw_read(u32, pow_base.wrapping_add(scale_idx.wrapping_shl(2u32)));
     (acc.wrapping_mul(scale), pos)
 }
 
@@ -104,8 +104,8 @@ pub unsafe fn parse_frac_nanos_raw(
 -}
 pub unsafe fn write_2_digits_raw(dst: usize, val: u32) {
     let lut = str_raw_addr(DIGITS_200);
-    let pair = builtin.mem.raw_read_unaligned<u16>(lut.wrapping_add(val.as(usize).wrapping_shl(1u32)));
-    builtin.mem.raw_write_unaligned<u16>(dst, pair);
+    let pair = builtin.mem.raw_read_unaligned(u16, lut.wrapping_add(val.as(usize).wrapping_shl(1u32)));
+    builtin.mem.raw_write_unaligned(dst, pair);
 }
 
 {-
@@ -128,14 +128,14 @@ pub unsafe fn write_frac_nanos_raw(dst: usize, nanos: u32, digits: u8) -> usize 
     if digits == 0u8 {
         return 0usize;
     }
-    builtin.mem.raw_write<u8>(dst, 46u8); -- '.'
+    builtin.mem.raw_write(dst, 46u8); -- '.'
     -- Render all 9 digits into `dst + 1..dst + 10` using 4-digit/2-digit LUT writes,
     -- then return `1 + digits` so the caller slices the exact prefix without per-digit divisions.
     let top1 = nanos / 100000000;
     let rem8 = nanos.wrapping_sub(top1.wrapping_mul(100000000u32));
     let hi4 = rem8 / 10000;
     let lo4 = rem8.wrapping_sub(hi4.wrapping_mul(10000u32));
-    builtin.mem.raw_write<u8>(dst.wrapping_add(1usize), 48u8.wrapping_add(top1'bitvec[0..8].as(u8)));
+    builtin.mem.raw_write(dst.wrapping_add(1usize), 48u8.wrapping_add(top1'bitvec[0..8].as(u8)));
     write_4_digits_raw(dst.wrapping_add(2usize), hi4);
     write_4_digits_raw(dst.wrapping_add(6usize), lo4);
     1usize.wrapping_add(digits.as(usize))

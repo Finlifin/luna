@@ -96,7 +96,7 @@ pub unsafe fn free_pages(_addr: usize, _bytes: usize) {}
 pub unsafe fn heap_alloc(size: usize, align: usize) -> usize {
     let eff_size = if size == 0usize { 1usize } else { size };
     let eff_align = if align < 8usize { 8usize } else { align };
-    let base = builtin.mem.ptr_addr<?Array<u8, 262144>>(wasm_heap_slot.ref) +% 16usize;
+    let base = builtin.mem.ptr_addr(wasm_heap_slot.ref) +% 16usize;
     let cur = wasm_heap_cursor.load(AtomicOrdering.relaxed).as(usize);
     let abs_cur = base +% cur;
     let aligned = builtin.mem.align_up_usize(abs_cur, eff_align) match {

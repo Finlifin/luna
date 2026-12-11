@@ -31,7 +31,7 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    (scalar_math.sin<T>(value), scalar_math.cos<T>(value))
+    (scalar_math.sin(value), scalar_math.cos(value))
 }
 
 pub pure comptime fn lgamma(value: T) -> Tuple<T, i32>
@@ -39,7 +39,7 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    (scalar_math.lgamma_val<T>(value), scalar_math.lgamma_sign<T>(value))
+    (scalar_math.lgamma_val(value), scalar_math.lgamma_sign(value))
 }
 
 pub pure comptime fn remquo(x: T, y: T) -> Tuple<T, i32>
@@ -47,7 +47,7 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    (scalar_math.remquo_rem<T>(x, y), scalar_math.remquo_quo<T>(x, y))
+    (scalar_math.remquo_rem(x, y), scalar_math.remquo_quo(x, y))
 }
 
 pub pure comptime fn f16_to_bits(value: f16) -> u16 {
@@ -99,7 +99,7 @@ where
             or T == usize
             or T == isize,
 {
-    (scalar_math.wrapping_add<T>(a, b), scalar_math.add_overflow<T>(a, b))
+    (scalar_math.wrapping_add(a, b), scalar_math.add_overflow(a, b))
 }
 
 pub pure comptime fn overflowing_sub(a: T, b: T) -> Tuple<T, bool>
@@ -119,7 +119,7 @@ where
             or T == usize
             or T == isize,
 {
-    (scalar_math.wrapping_sub<T>(a, b), scalar_math.sub_overflow<T>(a, b))
+    (scalar_math.wrapping_sub(a, b), scalar_math.sub_overflow(a, b))
 }
 
 pub pure comptime fn overflowing_mul(a: T, b: T) -> Tuple<T, bool>
@@ -139,7 +139,7 @@ where
             or T == usize
             or T == isize,
 {
-    (scalar_math.wrapping_mul<T>(a, b), scalar_math.mul_overflow<T>(a, b))
+    (scalar_math.wrapping_mul(a, b), scalar_math.mul_overflow(a, b))
 }
 
 pub pure comptime fn uadd_with_overflow(a: T, b: T) -> Tuple<T, bool>
@@ -147,7 +147,7 @@ where
     T,
     requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
-    overflowing_add<T>(a, b)
+    overflowing_add(a, b)
 }
 
 pub pure comptime fn sadd_with_overflow(a: T, b: T) -> Tuple<T, bool>
@@ -155,7 +155,7 @@ where
     T,
     requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
 {
-    overflowing_add<T>(a, b)
+    overflowing_add(a, b)
 }
 
 pub pure comptime fn usub_with_overflow(a: T, b: T) -> Tuple<T, bool>
@@ -163,7 +163,7 @@ where
     T,
     requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
-    overflowing_sub<T>(a, b)
+    overflowing_sub(a, b)
 }
 
 pub pure comptime fn ssub_with_overflow(a: T, b: T) -> Tuple<T, bool>
@@ -171,7 +171,7 @@ where
     T,
     requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
 {
-    overflowing_sub<T>(a, b)
+    overflowing_sub(a, b)
 }
 
 pub pure comptime fn umul_with_overflow(a: T, b: T) -> Tuple<T, bool>
@@ -179,7 +179,7 @@ where
     T,
     requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
-    overflowing_mul<T>(a, b)
+    overflowing_mul(a, b)
 }
 
 pub pure comptime fn smul_with_overflow(a: T, b: T) -> Tuple<T, bool>
@@ -187,7 +187,7 @@ where
     T,
     requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
 {
-    overflowing_mul<T>(a, b)
+    overflowing_mul(a, b)
 }
 
 pub pure comptime fn uadd_sat(a: T, b: T) -> T
@@ -195,7 +195,7 @@ where
     T,
     requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
-    scalar_math.saturating_add<T>(a, b)
+    scalar_math.saturating_add(a, b)
 }
 
 pub pure comptime fn sadd_sat(a: T, b: T) -> T
@@ -203,7 +203,7 @@ where
     T,
     requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
 {
-    scalar_math.saturating_add<T>(a, b)
+    scalar_math.saturating_add(a, b)
 }
 
 pub pure comptime fn usub_sat(a: T, b: T) -> T
@@ -211,7 +211,7 @@ where
     T,
     requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
-    scalar_math.saturating_sub<T>(a, b)
+    scalar_math.saturating_sub(a, b)
 }
 
 pub pure comptime fn ssub_sat(a: T, b: T) -> T
@@ -219,7 +219,7 @@ where
     T,
     requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
 {
-    scalar_math.saturating_sub<T>(a, b)
+    scalar_math.saturating_sub(a, b)
 }
 
 pub pure comptime fn umin(a: T, b: T) -> T
@@ -227,7 +227,7 @@ where
     T,
     requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
-    scalar_math.min<T>(a, b)
+    scalar_math.min(a, b)
 }
 
 pub pure comptime fn umax(a: T, b: T) -> T
@@ -235,7 +235,7 @@ where
     T,
     requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
-    scalar_math.max<T>(a, b)
+    scalar_math.max(a, b)
 }
 
 pub pure comptime fn smin(a: T, b: T) -> T
@@ -243,7 +243,7 @@ where
     T,
     requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
 {
-    scalar_math.min<T>(a, b)
+    scalar_math.min(a, b)
 }
 
 pub pure comptime fn smax(a: T, b: T) -> T
@@ -251,7 +251,7 @@ where
     T,
     requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
 {
-    scalar_math.max<T>(a, b)
+    scalar_math.max(a, b)
 }
 
 pub pure comptime fn wrapping_lshr(a: T, rhs: u32) -> T
@@ -259,7 +259,7 @@ where
     T,
     requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
-    scalar_math.wrapping_shr<T>(a, rhs)
+    scalar_math.wrapping_shr(a, rhs)
 }
 
 pub pure comptime fn wrapping_ashr(a: T, rhs: u32) -> T
@@ -267,7 +267,7 @@ where
     T,
     requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
 {
-    scalar_math.wrapping_shr<T>(a, rhs)
+    scalar_math.wrapping_shr(a, rhs)
 }
 
 pub pure comptime fn uint_widening_mul(a: T, b: T) -> Tuple<T, T>
@@ -275,7 +275,7 @@ where
     T,
     requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
-    (scalar_math.wrapping_mul<T>(a, b), scalar_math.mul_high<T>(a, b))
+    (scalar_math.wrapping_mul(a, b), scalar_math.mul_high(a, b))
 }
 
 pub pure comptime fn sint_widening_mul(a: T, b: T) -> Tuple<T, T>
@@ -283,7 +283,7 @@ where
     T,
     requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
 {
-    (scalar_math.wrapping_mul<T>(a, b), scalar_math.mul_high<T>(a, b))
+    (scalar_math.wrapping_mul(a, b), scalar_math.mul_high(a, b))
 }
 
 pub pure comptime fn uint_carrying_add(a: T, b: T, carry: bool) -> Tuple<T, bool>
@@ -294,10 +294,10 @@ where
     let one: T = 1;
     let zero: T = 0;
     let c: T = if carry { one } else { zero };
-    let ab = scalar_math.wrapping_add<T>(a, b);
-    let o1 = scalar_math.add_overflow<T>(a, b);
-    let sum = scalar_math.wrapping_add<T>(ab, c);
-    let o2 = scalar_math.add_overflow<T>(ab, c);
+    let ab = scalar_math.wrapping_add(a, b);
+    let o1 = scalar_math.add_overflow(a, b);
+    let sum = scalar_math.wrapping_add(ab, c);
+    let o2 = scalar_math.add_overflow(ab, c);
     (sum, o1 or o2)
 }
 
@@ -309,9 +309,9 @@ where
     let one: T = 1;
     let zero: T = 0;
     let c: T = if borrow { one } else { zero };
-    let ab = scalar_math.wrapping_sub<T>(a, b);
-    let o1 = scalar_math.sub_overflow<T>(a, b);
-    let diff = scalar_math.wrapping_sub<T>(ab, c);
-    let o2 = scalar_math.sub_overflow<T>(ab, c);
+    let ab = scalar_math.wrapping_sub(a, b);
+    let o1 = scalar_math.sub_overflow(a, b);
+    let diff = scalar_math.wrapping_sub(ab, c);
+    let o2 = scalar_math.sub_overflow(ab, c);
     (diff, o1 or o2)
 }

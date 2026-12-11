@@ -17,7 +17,7 @@ pub fn encode_hex_nibble(nibble: u8, uppercase: bool) -> u8 {
     let idx = builtin.math.bit_and(nibble, 0x0Fu8).as(usize);
     let pair_lut = if uppercase { hex_upper_pair_lut_addr() } else { hex_lower_pair_lut_addr() };
     -- Byte `idx` has low nibble = `idx` at offset `idx * 2 + 1`
-    unsafe { builtin.mem.raw_read<u8>(pair_lut.wrapping_add(idx.wrapping_shl(1u32)).wrapping_add(1usize)) }
+    unsafe { builtin.mem.raw_read(u8, pair_lut.wrapping_add(idx.wrapping_shl(1u32)).wrapping_add(1usize)) }
 }
 
 pub pure fn decode_hex_nibble(ch: u8) -> ?u8 {
@@ -38,29 +38,29 @@ unsafe fn encode_hex_raw(src_base: usize, len: usize, dst_base: usize, pair_lut:
     var dst = dst_base;
 
     while src.wrapping_add(4usize) <= end {
-        let b0 = builtin.mem.raw_read<u8>(src).as(usize);
-        let b1 = builtin.mem.raw_read<u8>(src.wrapping_add(1usize)).as(usize);
-        let b2 = builtin.mem.raw_read<u8>(src.wrapping_add(2usize)).as(usize);
-        let b3 = builtin.mem.raw_read<u8>(src.wrapping_add(3usize)).as(usize);
+        let b0 = builtin.mem.raw_read(u8, src).as(usize);
+        let b1 = builtin.mem.raw_read(u8, src.wrapping_add(1usize)).as(usize);
+        let b2 = builtin.mem.raw_read(u8, src.wrapping_add(2usize)).as(usize);
+        let b3 = builtin.mem.raw_read(u8, src.wrapping_add(3usize)).as(usize);
 
-        let p0 = builtin.mem.raw_read_unaligned<u16>(pair_lut.wrapping_add(b0.wrapping_shl(1u32)));
-        let p1 = builtin.mem.raw_read_unaligned<u16>(pair_lut.wrapping_add(b1.wrapping_shl(1u32)));
-        let p2 = builtin.mem.raw_read_unaligned<u16>(pair_lut.wrapping_add(b2.wrapping_shl(1u32)));
-        let p3 = builtin.mem.raw_read_unaligned<u16>(pair_lut.wrapping_add(b3.wrapping_shl(1u32)));
+        let p0 = builtin.mem.raw_read_unaligned(u16, pair_lut.wrapping_add(b0.wrapping_shl(1u32)));
+        let p1 = builtin.mem.raw_read_unaligned(u16, pair_lut.wrapping_add(b1.wrapping_shl(1u32)));
+        let p2 = builtin.mem.raw_read_unaligned(u16, pair_lut.wrapping_add(b2.wrapping_shl(1u32)));
+        let p3 = builtin.mem.raw_read_unaligned(u16, pair_lut.wrapping_add(b3.wrapping_shl(1u32)));
 
-        builtin.mem.raw_write_unaligned<u16>(dst, p0);
-        builtin.mem.raw_write_unaligned<u16>(dst.wrapping_add(2usize), p1);
-        builtin.mem.raw_write_unaligned<u16>(dst.wrapping_add(4usize), p2);
-        builtin.mem.raw_write_unaligned<u16>(dst.wrapping_add(6usize), p3);
+        builtin.mem.raw_write_unaligned(dst, p0);
+        builtin.mem.raw_write_unaligned(dst.wrapping_add(2usize), p1);
+        builtin.mem.raw_write_unaligned(dst.wrapping_add(4usize), p2);
+        builtin.mem.raw_write_unaligned(dst.wrapping_add(6usize), p3);
 
         src = src.wrapping_add(4usize);
         dst = dst.wrapping_add(8usize);
     }
 
     while src < end {
-        let b = builtin.mem.raw_read<u8>(src).as(usize);
-        let p = builtin.mem.raw_read_unaligned<u16>(pair_lut.wrapping_add(b.wrapping_shl(1u32)));
-        builtin.mem.raw_write_unaligned<u16>(dst, p);
+        let b = builtin.mem.raw_read(u8, src).as(usize);
+        let p = builtin.mem.raw_read_unaligned(u16, pair_lut.wrapping_add(b.wrapping_shl(1u32)));
+        builtin.mem.raw_write_unaligned(dst, p);
         src = src.wrapping_add(1usize);
         dst = dst.wrapping_add(2usize);
     }
@@ -72,14 +72,14 @@ unsafe fn decode_hex_raw(src_base: usize, pair_count: usize, dst_base: usize, de
     var dst = dst_base;
 
     while src.wrapping_add(8usize) <= end {
-        let h0 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(src).as(usize)));
-        let l0 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(src.wrapping_add(1usize)).as(usize)));
-        let h1 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(src.wrapping_add(2usize)).as(usize)));
-        let l1 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(src.wrapping_add(3usize)).as(usize)));
-        let h2 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(src.wrapping_add(4usize)).as(usize)));
-        let l2 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(src.wrapping_add(5usize)).as(usize)));
-        let h3 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(src.wrapping_add(6usize)).as(usize)));
-        let l3 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(src.wrapping_add(7usize)).as(usize)));
+        let h0 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src).as(usize)));
+        let l0 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(1usize)).as(usize)));
+        let h1 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(2usize)).as(usize)));
+        let l1 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(3usize)).as(usize)));
+        let h2 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(4usize)).as(usize)));
+        let l2 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(5usize)).as(usize)));
+        let h3 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(6usize)).as(usize)));
+        let l3 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(7usize)).as(usize)));
 
         let err = builtin.math.bit_or(
             builtin.math.bit_or(builtin.math.bit_or(h0, l0), builtin.math.bit_or(h1, l1)),
@@ -89,22 +89,22 @@ unsafe fn decode_hex_raw(src_base: usize, pair_count: usize, dst_base: usize, de
             return error CodecErr.MalformedInput;
         }
 
-        builtin.mem.raw_write<u8>(dst, builtin.math.bit_or(h0.wrapping_shl(4u32), l0));
-        builtin.mem.raw_write<u8>(dst.wrapping_add(1usize), builtin.math.bit_or(h1.wrapping_shl(4u32), l1));
-        builtin.mem.raw_write<u8>(dst.wrapping_add(2usize), builtin.math.bit_or(h2.wrapping_shl(4u32), l2));
-        builtin.mem.raw_write<u8>(dst.wrapping_add(3usize), builtin.math.bit_or(h3.wrapping_shl(4u32), l3));
+        builtin.mem.raw_write(dst, builtin.math.bit_or(h0.wrapping_shl(4u32), l0));
+        builtin.mem.raw_write(dst.wrapping_add(1usize), builtin.math.bit_or(h1.wrapping_shl(4u32), l1));
+        builtin.mem.raw_write(dst.wrapping_add(2usize), builtin.math.bit_or(h2.wrapping_shl(4u32), l2));
+        builtin.mem.raw_write(dst.wrapping_add(3usize), builtin.math.bit_or(h3.wrapping_shl(4u32), l3));
 
         src = src.wrapping_add(8usize);
         dst = dst.wrapping_add(4usize);
     }
 
     while src < end {
-        let hi = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(src).as(usize)));
-        let lo = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(src.wrapping_add(1usize)).as(usize)));
+        let hi = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src).as(usize)));
+        let lo = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(1usize)).as(usize)));
         if builtin.math.bit_or(hi, lo) >= 16u8 {
             return error CodecErr.MalformedInput;
         }
-        builtin.mem.raw_write<u8>(dst, builtin.math.bit_or(hi.wrapping_shl(4u32), lo));
+        builtin.mem.raw_write(dst, builtin.math.bit_or(hi.wrapping_shl(4u32), lo));
         src = src.wrapping_add(2usize);
         dst = dst.wrapping_add(1usize);
     }
@@ -124,7 +124,7 @@ where
     let pair_lut = if uppercase { hex_upper_pair_lut_addr() } else { hex_lower_pair_lut_addr() };
     let src_base = input.ref.as_addr();
     var scratch = Array<u8, 256>.from_repeat(0u8);
-    let scratch_addr = unsafe { builtin.mem.ptr_addr<u8>(scratch.as_mut_ptr()) };
+    let scratch_addr = unsafe { builtin.mem.ptr_addr(scratch.as_mut_ptr()) };
 
     var pos: usize = 0usize;
     while pos < len {
@@ -154,7 +154,7 @@ where
     let dec_lut = hex_dec_lut_addr();
     let src_base = str_raw_addr(input);
     var scratch = Array<u8, 128>.from_repeat(0u8);
-    let scratch_addr = unsafe { builtin.mem.ptr_addr<u8>(scratch.as_mut_ptr()) };
+    let scratch_addr = unsafe { builtin.mem.ptr_addr(scratch.as_mut_ptr()) };
 
     let total_pairs = len.wrapping_shr(1u32);
     var done_pairs: usize = 0usize;

@@ -38,7 +38,7 @@ static CROCKFORD_DECODE_LUT: Array<u8, 256> = [
 fn str_data_addr(text: str) -> usize {
     return 0usize while text.byte_length() == 0u64;
     var local_s = text;
-    unsafe { raw_mem.raw_read<usize>(raw_mem.ptr_addr(local_s.ref)) }
+    unsafe { raw_mem.raw_read(usize, raw_mem.ptr_addr(local_s.ref)) }
 }
 
 {-
@@ -134,10 +134,10 @@ impl Ulid {
     pub fn parse(text: str) -> !IdErr Self {
         return error IdErr.InvalidLength while text.byte_length() != 26u64;
         let base = str_data_addr(text);
-        let lut = unsafe { raw_mem.ptr_addr<u8>(CROCKFORD_DECODE_LUT.as_ptr()) };
+        let lut = unsafe { raw_mem.ptr_addr(CROCKFORD_DECODE_LUT.as_ptr()) };
 
-        let first_ch = unsafe { raw_mem.raw_read<u8>(base) };
-        let first_val = unsafe { raw_mem.raw_read<u8>(lut.wrapping_add(first_ch.as(usize))) };
+        let first_ch = unsafe { raw_mem.raw_read(u8, base) };
+        let first_val = unsafe { raw_mem.raw_read(u8, lut.wrapping_add(first_ch.as(usize))) };
         return error IdErr.InvalidCharacter while first_val >= 32u8;
         return error IdErr.TimestampOverflow while first_val > 7u8;
 
@@ -145,8 +145,8 @@ impl Ulid {
         var invalid: u8 = 0u8;
         var i: usize = 1usize;
         while i < 26usize {
-            let ch = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(i)) };
-            let v = unsafe { raw_mem.raw_read<u8>(lut.wrapping_add(ch.as(usize))) };
+            let ch = unsafe { raw_mem.raw_read(u8, base.wrapping_add(i)) };
+            let v = unsafe { raw_mem.raw_read(u8, lut.wrapping_add(ch.as(usize))) };
             invalid = math.bit_or(invalid, v);
             acc = math.bit_or(acc.wrapping_shl(5u32), v.as(u128));
             i = i + 1usize;
@@ -165,14 +165,14 @@ impl Ulid {
     {
         var raw_chars = Vec<u8, .A = A, .allocator = allocator>.with_capacity(26usize)!;
         let dst = raw_chars.ref.as_addr();
-        let enc = unsafe { raw_mem.ptr_addr<u8>(CROCKFORD_ENCODE_LUT.as_ptr()) };
+        let enc = unsafe { raw_mem.ptr_addr(CROCKFORD_ENCODE_LUT.as_ptr()) };
         let val = self.raw.*;
         var i: usize = 0usize;
         var shift: u32 = 125u32;
         while i < 26usize {
             let idx = math.bit_and(val.wrapping_shr(shift)'bitvec[0..8].as(u8), 31u8).as(usize);
             unsafe {
-                raw_mem.raw_write<u8>(dst.wrapping_add(i), raw_mem.raw_read<u8>(enc.wrapping_add(idx)));
+                raw_mem.raw_write(dst.wrapping_add(i), raw_mem.raw_read(u8, enc.wrapping_add(idx)));
             }
             shift = shift.wrapping_sub(5u32);
             i = i + 1usize;

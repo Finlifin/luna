@@ -35,15 +35,15 @@ pub const CRC32_IEEE_COMPTIME_TABLE: meta.List<u32> = comptime_crc32_table(CRC32
 pub const CRC32C_COMPTIME_TABLE: meta.List<u32> = comptime_crc32_table(CRC32C_POLY);
 
 unsafe fn lut_u32(table_base: usize, idx: usize) -> u32 {
-    builtin.mem.raw_read<u32>(table_base.wrapping_add(idx.wrapping_shl(2u32)))
+    builtin.mem.raw_read(u32, table_base.wrapping_add(idx.wrapping_shl(2u32)))
 }
 
 fn ieee_table_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr<u32>(CRC32_IEEE_SLICE8.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(CRC32_IEEE_SLICE8.as_ptr()) }
 }
 
 fn crc32c_table_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr<u32>(CRC32C_SLICE8.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(CRC32C_SLICE8.as_ptr()) }
 }
 
 fn slice8_table_addr(variant: Crc32Variant) -> usize {
@@ -84,7 +84,7 @@ unsafe fn crc32_update_slice8(initial: u32, base: usize, len: usize, table_base:
     }
 
     while cur < end {
-        let byte = builtin.mem.raw_read<u8>(cur).as(u32);
+        let byte = builtin.mem.raw_read(u8, cur).as(u32);
         let idx = bit_and32(bit_xor32(crc, byte), 0xFFu32).as(usize);
         crc = bit_xor32(lut_u32(table_base, idx), crc.wrapping_shr(8u32));
         cur = cur.wrapping_add(1usize);

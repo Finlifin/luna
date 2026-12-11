@@ -75,33 +75,33 @@ pub fn str_as_bytes(text: str) -> &text Slice<u8> {
     return Slice<u8>.empty() while len == 0usize;
     var local_s = text;
     unsafe {
-        let addr = builtin.mem.raw_read<usize>(builtin.mem.ptr_addr(local_s.ref));
+        let addr = builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local_s.ref));
         Slice<u8>.from_raw_parts(addr, len)
     }
 }
 
 pub unsafe fn load_u32_be_raw(addr: usize) -> u32 {
-    u32.from_be(builtin.mem.raw_read_unaligned<u32>(addr))
+    u32.from_be(builtin.mem.raw_read_unaligned(u32, addr))
 }
 
 pub unsafe fn load_u32_le_raw(addr: usize) -> u32 {
-    u32.from_le(builtin.mem.raw_read_unaligned<u32>(addr))
+    u32.from_le(builtin.mem.raw_read_unaligned(u32, addr))
 }
 
 pub unsafe fn load_u64_be_raw(addr: usize) -> u64 {
-    u64.from_be(builtin.mem.raw_read_unaligned<u64>(addr))
+    u64.from_be(builtin.mem.raw_read_unaligned(u64, addr))
 }
 
 pub unsafe fn store_u32_be_raw(addr: usize, val: u32) {
-    builtin.mem.raw_write_unaligned<u32>(addr, val.to_be());
+    builtin.mem.raw_write_unaligned(addr, val.to_be());
 }
 
 pub unsafe fn store_u32_le_raw(addr: usize, val: u32) {
-    builtin.mem.raw_write_unaligned<u32>(addr, val.to_le());
+    builtin.mem.raw_write_unaligned(addr, val.to_le());
 }
 
 pub unsafe fn store_u64_be_raw(addr: usize, val: u64) {
-    builtin.mem.raw_write_unaligned<u64>(addr, val.to_be());
+    builtin.mem.raw_write_unaligned(addr, val.to_be());
 }
 
 pub fn load_u32_be(data: Slice<u8>, off: usize) -> u32 {
@@ -154,15 +154,15 @@ pub fn ct_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
 
     unsafe {
         while pa.wrapping_add(8usize) <= end_a {
-            let wa = builtin.mem.raw_read_unaligned<u64>(pa);
-            let wb = builtin.mem.raw_read_unaligned<u64>(pb);
+            let wa = builtin.mem.raw_read_unaligned(u64, pa);
+            let wb = builtin.mem.raw_read_unaligned(u64, pb);
             diff64 = or64(diff64, xor64(wa, wb));
             pa = pa.wrapping_add(8usize);
             pb = pb.wrapping_add(8usize);
         }
         while pa < end_a {
-            let ba = builtin.mem.raw_read<u8>(pa);
-            let bb = builtin.mem.raw_read<u8>(pb);
+            let ba = builtin.mem.raw_read(u8, pa);
+            let bb = builtin.mem.raw_read(u8, pb);
             diff8 = or8(diff8, xor8(ba, bb));
             pa = pa.wrapping_add(1usize);
             pb = pb.wrapping_add(1usize);
@@ -179,11 +179,11 @@ where
 }
 
 fn hex_lower_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr<u8>(HEX_LOWER_DIGITS.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(HEX_LOWER_DIGITS.as_ptr()) }
 }
 
 fn hex_dec_lut_addr() -> usize {
-    unsafe { builtin.mem.ptr_addr<u8>(HEX_DEC_LUT.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(HEX_DEC_LUT.as_ptr()) }
 }
 
 fn to_hex_inner(
@@ -204,11 +204,11 @@ where
         let lut = hex_lower_lut_addr();
         unsafe {
             while src < src_end {
-                let b = builtin.mem.raw_read<u8>(src);
-                let hi = builtin.mem.raw_read<u8>(lut.wrapping_add(b.wrapping_shr(4u32).as(usize)));
-                let lo = builtin.mem.raw_read<u8>(lut.wrapping_add(builtin.math.bit_and(b, 0x0Fu8).as(usize)));
-                builtin.mem.raw_write<u8>(dst, hi);
-                builtin.mem.raw_write<u8>(dst.wrapping_add(1usize), lo);
+                let b = builtin.mem.raw_read(u8, src);
+                let hi = builtin.mem.raw_read(u8, lut.wrapping_add(b.wrapping_shr(4u32).as(usize)));
+                let lo = builtin.mem.raw_read(u8, lut.wrapping_add(builtin.math.bit_and(b, 0x0Fu8).as(usize)));
+                builtin.mem.raw_write(dst, hi);
+                builtin.mem.raw_write(dst.wrapping_add(1usize), lo);
                 src = src.wrapping_add(1usize);
                 dst = dst.wrapping_add(2usize);
             }
@@ -252,12 +252,12 @@ where
     let lut = hex_dec_lut_addr();
     unsafe {
         while src < src_end {
-            let hi = builtin.mem.raw_read<u8>(lut.wrapping_add(builtin.mem.raw_read<u8>(src).as(usize)));
-            let lo = builtin.mem.raw_read<u8>(lut.wrapping_add(builtin.mem.raw_read<u8>(src.wrapping_add(1usize)).as(usize)));
+            let hi = builtin.mem.raw_read(u8, lut.wrapping_add(builtin.mem.raw_read(u8, src).as(usize)));
+            let lo = builtin.mem.raw_read(u8, lut.wrapping_add(builtin.mem.raw_read(u8, src.wrapping_add(1usize)).as(usize)));
             if or8(hi, lo) >= 16u8 {
                 return error CryptoHashErr.InvalidHexChar;
             }
-            builtin.mem.raw_write<u8>(dst, or8(hi.wrapping_shl(4u32), lo));
+            builtin.mem.raw_write(dst, or8(hi.wrapping_shl(4u32), lo));
             src = src.wrapping_add(2usize);
             dst = dst.wrapping_add(1usize);
         }

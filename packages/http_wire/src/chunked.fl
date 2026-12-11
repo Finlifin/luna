@@ -42,14 +42,14 @@ unsafe fn find_slice_crlf_raw(base: usize, start: usize, len: usize) -> !WireErr
     if hit >= len {
         return null;
     }
-    let b0 = raw_mem.raw_read<u8>(base.wrapping_add(hit));
+    let b0 = raw_mem.raw_read(u8, base.wrapping_add(hit));
     if b0 == 10u8 {
         return error WireErr.MalformedFrame;
     }
     if hit.wrapping_add(1usize) >= len {
         return null;
     }
-    if raw_mem.raw_read<u8>(base.wrapping_add(hit.wrapping_add(1usize))) != 10u8 {
+    if raw_mem.raw_read(u8, base.wrapping_add(hit.wrapping_add(1usize))) != 10u8 {
         return error WireErr.MalformedFrame;
     }
     hit
@@ -68,7 +68,7 @@ unsafe fn parse_chunk_size_raw(
     var digits: usize = 0usize;
     var acc: u64 = 0u64;
     while i < line_end {
-        let b = raw_mem.raw_read<u8>(base.wrapping_add(i));
+        let b = raw_mem.raw_read(u8, base.wrapping_add(i));
         if b == 59u8 or b == 32u8 or b == 9u8 {
             break;
         }
@@ -87,19 +87,19 @@ unsafe fn parse_chunk_size_raw(
         return error ChunkErr.InvalidChunkSize;
     }
     while i < line_end {
-        let b = raw_mem.raw_read<u8>(base.wrapping_add(i));
+        let b = raw_mem.raw_read(u8, base.wrapping_add(i));
         if b != 32u8 and b != 9u8 {
             break;
         }
         i = i.wrapping_add(1usize);
     }
     if i < line_end {
-        if raw_mem.raw_read<u8>(base.wrapping_add(i)) != 59u8 {
+        if raw_mem.raw_read(u8, base.wrapping_add(i)) != 59u8 {
             return error ChunkErr.InvalidChunkSize;
         }
         var ei = i.wrapping_add(1usize);
         while ei < line_end {
-            let eb = raw_mem.raw_read<u8>(base.wrapping_add(ei));
+            let eb = raw_mem.raw_read(u8, base.wrapping_add(ei));
             if eb == 0u8 or eb == 10u8 or eb == 13u8 {
                 return error WireErr.MalformedFrame;
             }
@@ -218,8 +218,8 @@ impl Codec<.http1_chunked> for ChunkedCodec {
         if after_data.wrapping_add(2usize) > len {
             return null;
         }
-        let cr = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(after_data)) };
-        let lf = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(after_data.wrapping_add(1usize))) };
+        let cr = unsafe { raw_mem.raw_read(u8, base.wrapping_add(after_data)) };
+        let lf = unsafe { raw_mem.raw_read(u8, base.wrapping_add(after_data.wrapping_add(1usize))) };
         if cr != 13u8 or lf != 10u8 {
             return error ChunkErr.MissingCrlf;
         }

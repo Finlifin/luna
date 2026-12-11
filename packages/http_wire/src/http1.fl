@@ -54,14 +54,14 @@ unsafe fn scan_crlf_line(base: usize, start: usize, len: usize) -> !WireErr usiz
     if hit >= len {
         return error WireErr.IncompleteFrame;
     }
-    let b0 = raw_mem.raw_read<u8>(base.wrapping_add(hit));
+    let b0 = raw_mem.raw_read(u8, base.wrapping_add(hit));
     if b0 == 10u8 {
         return error WireErr.ProtocolViolation;
     }
     if hit.wrapping_add(1usize) >= len {
         return error WireErr.ProtocolViolation;
     }
-    if raw_mem.raw_read<u8>(base.wrapping_add(hit.wrapping_add(1usize))) != 10u8 {
+    if raw_mem.raw_read(u8, base.wrapping_add(hit.wrapping_add(1usize))) != 10u8 {
         return error WireErr.ProtocolViolation;
     }
     hit
@@ -71,14 +71,14 @@ unsafe fn trim_ows_raw(base: usize, start: usize, end: usize) -> Tuple<usize, us
     var s = start;
     var e = end;
     while s < e {
-        let b = raw_mem.raw_read<u8>(base.wrapping_add(s));
+        let b = raw_mem.raw_read(u8, base.wrapping_add(s));
         if b != 32u8 and b != 9u8 {
             break;
         }
         s = s.wrapping_add(1usize);
     }
     while e > s {
-        let b = raw_mem.raw_read<u8>(base.wrapping_add(e.wrapping_sub(1usize)));
+        let b = raw_mem.raw_read(u8, base.wrapping_add(e.wrapping_sub(1usize)));
         if b != 32u8 and b != 9u8 {
             break;
         }
@@ -178,9 +178,9 @@ unsafe fn parse_status_code_raw(base: usize, start: usize, end: usize) -> !WireE
     if end.wrapping_sub(start) != 3usize {
         return error WireErr.ProtocolViolation;
     }
-    let d0 = raw_mem.raw_read<u8>(base.wrapping_add(start)).wrapping_sub(48u8);
-    let d1 = raw_mem.raw_read<u8>(base.wrapping_add(start.wrapping_add(1usize))).wrapping_sub(48u8);
-    let d2 = raw_mem.raw_read<u8>(base.wrapping_add(start.wrapping_add(2usize))).wrapping_sub(48u8);
+    let d0 = raw_mem.raw_read(u8, base.wrapping_add(start)).wrapping_sub(48u8);
+    let d1 = raw_mem.raw_read(u8, base.wrapping_add(start.wrapping_add(1usize))).wrapping_sub(48u8);
+    let d2 = raw_mem.raw_read(u8, base.wrapping_add(start.wrapping_add(2usize))).wrapping_sub(48u8);
     if d0 > 9u8 or d1 > 9u8 or d2 > 9u8 {
         return error WireErr.ProtocolViolation;
     }

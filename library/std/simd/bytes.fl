@@ -83,7 +83,7 @@ pub unsafe fn find_byte(addr: usize, len: usize, needle: u8) -> usize {
     }
 
     while i < len {
-        if raw_mem.raw_read<u8>(addr + i) == needle {
+        if raw_mem.raw_read(u8, addr + i) == needle {
             return i;
         }
         i = i + 1usize;
@@ -168,7 +168,7 @@ pub unsafe fn find_json_escape(addr: usize, len: usize) -> usize {
     }
 
     while i < len {
-        let b = raw_mem.raw_read<u8>(addr + i);
+        let b = raw_mem.raw_read(u8, addr + i);
         if b < 0x20u8 or b == 0x22u8 or b == 0x5Cu8 {
             return i;
         }
@@ -255,11 +255,11 @@ pub unsafe fn copy_until_json_escape(dst: usize, src: usize, len: usize) -> usiz
     }
 
     while i < len {
-        let b = raw_mem.raw_read<u8>(src + i);
+        let b = raw_mem.raw_read(u8, src + i);
         if b < 0x20u8 or b == 0x22u8 or b == 0x5Cu8 {
             return i;
         }
-        raw_mem.raw_write<u8>(dst + i, b);
+        raw_mem.raw_write(dst + i, b);
         i = i + 1usize;
     }
     len
@@ -292,43 +292,43 @@ pub unsafe fn write_escaped_copy_fast(dst: usize, src: usize, len: usize) -> usi
         if pos >= len {
             return out;
         }
-        let b = raw_mem.raw_read<u8>(src + pos);
+        let b = raw_mem.raw_read(u8, src + pos);
         pos = pos + 1usize;
         if b == 0x22u8 {
-            raw_mem.raw_write<u8>(dst + out, 0x5Cu8);
-            raw_mem.raw_write<u8>(dst + out + 1usize, 0x22u8);
+            raw_mem.raw_write(dst + out, 0x5Cu8);
+            raw_mem.raw_write(dst + out + 1usize, 0x22u8);
             out = out + 2usize;
         } else if b == 0x5Cu8 {
-            raw_mem.raw_write<u8>(dst + out, 0x5Cu8);
-            raw_mem.raw_write<u8>(dst + out + 1usize, 0x5Cu8);
+            raw_mem.raw_write(dst + out, 0x5Cu8);
+            raw_mem.raw_write(dst + out + 1usize, 0x5Cu8);
             out = out + 2usize;
         } else if b == 0x0Au8 {
-            raw_mem.raw_write<u8>(dst + out, 0x5Cu8);
-            raw_mem.raw_write<u8>(dst + out + 1usize, 110u8);
+            raw_mem.raw_write(dst + out, 0x5Cu8);
+            raw_mem.raw_write(dst + out + 1usize, 110u8);
             out = out + 2usize;
         } else if b == 0x0Du8 {
-            raw_mem.raw_write<u8>(dst + out, 0x5Cu8);
-            raw_mem.raw_write<u8>(dst + out + 1usize, 114u8);
+            raw_mem.raw_write(dst + out, 0x5Cu8);
+            raw_mem.raw_write(dst + out + 1usize, 114u8);
             out = out + 2usize;
         } else if b == 0x09u8 {
-            raw_mem.raw_write<u8>(dst + out, 0x5Cu8);
-            raw_mem.raw_write<u8>(dst + out + 1usize, 116u8);
+            raw_mem.raw_write(dst + out, 0x5Cu8);
+            raw_mem.raw_write(dst + out + 1usize, 116u8);
             out = out + 2usize;
         } else if b == 0x08u8 {
-            raw_mem.raw_write<u8>(dst + out, 0x5Cu8);
-            raw_mem.raw_write<u8>(dst + out + 1usize, 98u8);
+            raw_mem.raw_write(dst + out, 0x5Cu8);
+            raw_mem.raw_write(dst + out + 1usize, 98u8);
             out = out + 2usize;
         } else if b == 0x0Cu8 {
-            raw_mem.raw_write<u8>(dst + out, 0x5Cu8);
-            raw_mem.raw_write<u8>(dst + out + 1usize, 102u8);
+            raw_mem.raw_write(dst + out, 0x5Cu8);
+            raw_mem.raw_write(dst + out + 1usize, 102u8);
             out = out + 2usize;
         } else {
-            raw_mem.raw_write<u8>(dst + out, 0x5Cu8);
-            raw_mem.raw_write<u8>(dst + out + 1usize, 117u8);
-            raw_mem.raw_write<u8>(dst + out + 2usize, 48u8);
-            raw_mem.raw_write<u8>(dst + out + 3usize, 48u8);
-            raw_mem.raw_write<u8>(dst + out + 4usize, hex_digit_lower(b.wrapping_shr(4u32)));
-            raw_mem.raw_write<u8>(dst + out + 5usize, hex_digit_lower(b));
+            raw_mem.raw_write(dst + out, 0x5Cu8);
+            raw_mem.raw_write(dst + out + 1usize, 117u8);
+            raw_mem.raw_write(dst + out + 2usize, 48u8);
+            raw_mem.raw_write(dst + out + 3usize, 48u8);
+            raw_mem.raw_write(dst + out + 4usize, hex_digit_lower(b.wrapping_shr(4u32)));
+            raw_mem.raw_write(dst + out + 5usize, hex_digit_lower(b));
             out = out + 6usize;
         }
     }
@@ -346,7 +346,7 @@ pub unsafe fn skip_json_ws(addr: usize, pos: usize, len: usize) -> usize {
     if pos >= len {
         return pos;
     }
-    let b0 = raw_mem.raw_read<u8>(addr + pos);
+    let b0 = raw_mem.raw_read(u8, addr + pos);
     if b0 > 0x20u8 {
         return pos;
     }
@@ -357,7 +357,7 @@ pub unsafe fn skip_json_ws(addr: usize, pos: usize, len: usize) -> usize {
     if i >= len {
         return i;
     }
-    let b1 = raw_mem.raw_read<u8>(addr + i);
+    let b1 = raw_mem.raw_read(u8, addr + i);
     if b1 > 0x20u8 {
         return i;
     }
@@ -448,7 +448,7 @@ pub unsafe fn skip_json_ws(addr: usize, pos: usize, len: usize) -> usize {
     }
 
     while i < len {
-        let b = raw_mem.raw_read<u8>(addr + i);
+        let b = raw_mem.raw_read(u8, addr + i);
         if b != 0x20u8 and b != 0x09u8 and b != 0x0Au8 and b != 0x0Du8 {
             return i;
         }
@@ -683,7 +683,7 @@ pub unsafe fn classify_json_64(addr: usize) -> Tuple<u64, u64, u64, u64> {
             var backslash_mask: u64 = 0u64;
             var i: usize = 0usize;
             while i < 64usize {
-                let b = raw_mem.raw_read<u8>(addr + i);
+                let b = raw_mem.raw_read(u8, addr + i);
                 let bit = 1u64.wrapping_shl(i'bitvec[0..32].as(u32));
                 if b == 0x20u8 or b == 0x09u8 or b == 0x0Au8 or b == 0x0Du8 {
                     ws_mask = math.bit_or(ws_mask, bit);
@@ -768,7 +768,7 @@ pub unsafe fn find_json_escape_mask_64(addr: usize) -> u64 {
             var out: u64 = 0u64;
             var i: usize = 0usize;
             while i < 64usize {
-                let b = raw_mem.raw_read<u8>(addr + i);
+                let b = raw_mem.raw_read(u8, addr + i);
                 if b < 0x20u8 or b == 0x22u8 or b == 0x5Cu8 {
                     out = math.bit_or(out, 1u64.wrapping_shl(i'bitvec[0..32].as(u32)));
                 }
@@ -825,7 +825,7 @@ pub unsafe fn find_json_escape_mask_32(addr: usize) -> u32 {
             var out: u32 = 0u32;
             var i: usize = 0usize;
             while i < 32usize {
-                let b = raw_mem.raw_read<u8>(addr + i);
+                let b = raw_mem.raw_read(u8, addr + i);
                 if b < 0x20u8 or b == 0x22u8 or b == 0x5Cu8 {
                     out = math.bit_or(out, 1u32.wrapping_shl(i'bitvec[0..32].as(u32)));
                 }
@@ -858,7 +858,7 @@ pub unsafe fn find_json_escape_mask_16(addr: usize) -> u32 {
             var out: u32 = 0u32;
             var i: usize = 0usize;
             while i < 16usize {
-                let b = raw_mem.raw_read<u8>(addr + i);
+                let b = raw_mem.raw_read(u8, addr + i);
                 if b < 0x20u8 or b == 0x22u8 or b == 0x5Cu8 {
                     out = math.bit_or(out, 1u32.wrapping_shl(i'bitvec[0..32].as(u32)));
                 }
@@ -878,7 +878,7 @@ pure fn is_utf8_cont(b: u8) -> bool {
 }
 
 unsafe fn validate_utf8_multibyte_step(addr: usize, i: usize, len: usize) -> usize {
-    let b0 = raw_mem.raw_read<u8>(addr + i);
+    let b0 = raw_mem.raw_read(u8, addr + i);
     if b0 < 0x80u8 {
         return 1usize;
     }
@@ -887,15 +887,15 @@ unsafe fn validate_utf8_multibyte_step(addr: usize, i: usize, len: usize) -> usi
         if rem < 2usize {
             return 0usize;
         }
-        let b1 = raw_mem.raw_read<u8>(addr + i + 1usize);
+        let b1 = raw_mem.raw_read(u8, addr + i + 1usize);
         return if is_utf8_cont(b1) { 2usize } else { 0usize };
     }
     if b0 >= 0xE0u8 and b0 <= 0xEFu8 {
         if rem < 3usize {
             return 0usize;
         }
-        let b1 = raw_mem.raw_read<u8>(addr + i + 1usize);
-        let b2 = raw_mem.raw_read<u8>(addr + i + 2usize);
+        let b1 = raw_mem.raw_read(u8, addr + i + 1usize);
+        let b2 = raw_mem.raw_read(u8, addr + i + 2usize);
         if not is_utf8_cont(b2) {
             return 0usize;
         }
@@ -911,9 +911,9 @@ unsafe fn validate_utf8_multibyte_step(addr: usize, i: usize, len: usize) -> usi
         if rem < 4usize {
             return 0usize;
         }
-        let b1 = raw_mem.raw_read<u8>(addr + i + 1usize);
-        let b2 = raw_mem.raw_read<u8>(addr + i + 2usize);
-        let b3 = raw_mem.raw_read<u8>(addr + i + 3usize);
+        let b1 = raw_mem.raw_read(u8, addr + i + 1usize);
+        let b2 = raw_mem.raw_read(u8, addr + i + 2usize);
+        let b3 = raw_mem.raw_read(u8, addr + i + 3usize);
         if not is_utf8_cont(b2) or not is_utf8_cont(b3) {
             return 0usize;
         }
@@ -985,7 +985,7 @@ pub unsafe fn validate_utf8(addr: usize, len: usize) -> bool {
             }
         }
         while i + 8usize <= len {
-            let w = raw_mem.raw_read_unaligned<u64>(addr + i);
+            let w = raw_mem.raw_read_unaligned(u64, addr + i);
             if math.bit_and(w, 0x8080808080808080u64) != 0u64 {
                 break;
             }
@@ -1157,7 +1157,7 @@ pub unsafe fn count_json_structure(addr: usize, len: usize) -> Tuple<usize, usiz
     var in_str_tail = prev_in_string != 0u64;
     var esc_tail = prev_escaped != 0u64;
     while i < len {
-        let b = raw_mem.raw_read<u8>(addr + i);
+        let b = raw_mem.raw_read(u8, addr + i);
         if in_str_tail {
             if esc_tail {
                 esc_tail = false;
@@ -1244,42 +1244,42 @@ pub unsafe fn copy_bytes_short_64(dst: usize, src: usize, len: usize) {
             let _ = X86.sse2.storeu_128'intrinsic(dst, v0);
             let _ = X86.sse2.storeu_128'intrinsic(dst.wrapping_add(tail), v1);
         } else {
-            let a0 = raw_mem.raw_read_unaligned<u64>(src);
-            let a1 = raw_mem.raw_read_unaligned<u64>(src.wrapping_add(8usize));
-            let b0 = raw_mem.raw_read_unaligned<u64>(src.wrapping_add(tail));
-            let b1 = raw_mem.raw_read_unaligned<u64>(src.wrapping_add(tail.wrapping_add(8usize)));
-            raw_mem.raw_write_unaligned<u64>(dst, a0);
-            raw_mem.raw_write_unaligned<u64>(dst.wrapping_add(8usize), a1);
-            raw_mem.raw_write_unaligned<u64>(dst.wrapping_add(tail), b0);
-            raw_mem.raw_write_unaligned<u64>(dst.wrapping_add(tail.wrapping_add(8usize)), b1);
+            let a0 = raw_mem.raw_read_unaligned(u64, src);
+            let a1 = raw_mem.raw_read_unaligned(u64, src.wrapping_add(8usize));
+            let b0 = raw_mem.raw_read_unaligned(u64, src.wrapping_add(tail));
+            let b1 = raw_mem.raw_read_unaligned(u64, src.wrapping_add(tail.wrapping_add(8usize)));
+            raw_mem.raw_write_unaligned(dst, a0);
+            raw_mem.raw_write_unaligned(dst.wrapping_add(8usize), a1);
+            raw_mem.raw_write_unaligned(dst.wrapping_add(tail), b0);
+            raw_mem.raw_write_unaligned(dst.wrapping_add(tail.wrapping_add(8usize)), b1);
         }
         return;
     }
     if len >= 8usize {
         let tail = len.wrapping_sub(8usize);
-        let a0 = raw_mem.raw_read_unaligned<u64>(src);
-        let a1 = raw_mem.raw_read_unaligned<u64>(src.wrapping_add(tail));
-        raw_mem.raw_write_unaligned<u64>(dst, a0);
-        raw_mem.raw_write_unaligned<u64>(dst.wrapping_add(tail), a1);
+        let a0 = raw_mem.raw_read_unaligned(u64, src);
+        let a1 = raw_mem.raw_read_unaligned(u64, src.wrapping_add(tail));
+        raw_mem.raw_write_unaligned(dst, a0);
+        raw_mem.raw_write_unaligned(dst.wrapping_add(tail), a1);
         return;
     }
     if len >= 4usize {
         let tail = len.wrapping_sub(4usize);
-        let a0 = raw_mem.raw_read_unaligned<u32>(src);
-        let a1 = raw_mem.raw_read_unaligned<u32>(src.wrapping_add(tail));
-        raw_mem.raw_write_unaligned<u32>(dst, a0);
-        raw_mem.raw_write_unaligned<u32>(dst.wrapping_add(tail), a1);
+        let a0 = raw_mem.raw_read_unaligned(u32, src);
+        let a1 = raw_mem.raw_read_unaligned(u32, src.wrapping_add(tail));
+        raw_mem.raw_write_unaligned(dst, a0);
+        raw_mem.raw_write_unaligned(dst.wrapping_add(tail), a1);
         return;
     }
     if len >= 2usize {
         let tail = len.wrapping_sub(2usize);
-        let a0 = raw_mem.raw_read_unaligned<u16>(src);
-        let a1 = raw_mem.raw_read_unaligned<u16>(src.wrapping_add(tail));
-        raw_mem.raw_write_unaligned<u16>(dst, a0);
-        raw_mem.raw_write_unaligned<u16>(dst.wrapping_add(tail), a1);
+        let a0 = raw_mem.raw_read_unaligned(u16, src);
+        let a1 = raw_mem.raw_read_unaligned(u16, src.wrapping_add(tail));
+        raw_mem.raw_write_unaligned(dst, a0);
+        raw_mem.raw_write_unaligned(dst.wrapping_add(tail), a1);
         return;
     }
-    raw_mem.raw_write<u8>(dst, raw_mem.raw_read<u8>(src));
+    raw_mem.raw_write(dst, raw_mem.raw_read(u8, src));
 }
 
 -- ============================================================================
@@ -1402,7 +1402,7 @@ pub unsafe fn scan_int_array_64(addr: usize, out_delim: *u64, out_minus: *u64) -
 
 {- Pointer-based `memchr`: scans `ptr[0..len]` for `needle`, returning offset or `len`. -}
 pub unsafe fn find_byte_ptr(ptr: *u8, len: usize, needle: u8) -> usize {
-    find_byte(raw_mem.ptr_addr<u8>(ptr), len, needle)
+    find_byte(raw_mem.ptr_addr(ptr), len, needle)
 }
 
 {- Safe slice `memchr`: returns index of first occurrence of `needle`, or `null`. -}
@@ -1414,7 +1414,7 @@ pub fn find_byte_slice(haystack: Slice<u8>, needle: u8) -> ?usize {
 
 {- Pointer-based JSON escape scan (`< 0x20`, `'"'`, `'\\'`). -}
 pub unsafe fn find_json_escape_ptr(ptr: *u8, len: usize) -> usize {
-    find_json_escape(raw_mem.ptr_addr<u8>(ptr), len)
+    find_json_escape(raw_mem.ptr_addr(ptr), len)
 }
 
 {- Safe slice JSON escape scan: returns index of first byte needing escape, or `null`. -}
@@ -1431,7 +1431,7 @@ pub fn validate_utf8_slice(bytes: Slice<u8>) -> bool {
 
 {- Safe slice check: true if all bytes are ASCII (`< 0x80`), using native-width `NativeSimd<u8>`. -}
 pub fn all_ascii_slice(bytes: Slice<u8>) -> bool {
-    const LANES: usize = backend.native_lanes<u8>();
+    const LANES: usize = backend.native_lanes(u8);
     let len = bytes.len();
     let base = bytes.as_addr();
     var i: usize = 0usize;
@@ -1443,7 +1443,7 @@ pub fn all_ascii_slice(bytes: Slice<u8>) -> bool {
         i = i + LANES;
     }
     while i < len {
-        if unsafe { raw_mem.raw_read<u8>(base + i) } >= 0x80u8 {
+        if unsafe { raw_mem.raw_read(u8, base + i) } >= 0x80u8 {
             return false;
         }
         i = i + 1usize;
@@ -1453,7 +1453,7 @@ pub fn all_ascii_slice(bytes: Slice<u8>) -> bool {
 
 {- Safe slice byte count (`needle` occurrences) powered by `NativeSimd<u8>.eq_splat`. -}
 pub fn count_byte_slice(bytes: Slice<u8>, needle: u8) -> usize {
-    const LANES: usize = backend.native_lanes<u8>();
+    const LANES: usize = backend.native_lanes(u8);
     let len = bytes.len();
     let base = bytes.as_addr();
     let v_needle = NativeSimd<u8>.splat(needle);
@@ -1465,7 +1465,7 @@ pub fn count_byte_slice(bytes: Slice<u8>, needle: u8) -> usize {
         i = i + LANES;
     }
     while i < len {
-        if unsafe { raw_mem.raw_read<u8>(base + i) } == needle {
+        if unsafe { raw_mem.raw_read(u8, base + i) } == needle {
             total = total + 1usize;
         }
         i = i + 1usize;
@@ -1479,7 +1479,7 @@ pub fn eq_bytes_slice(a: Slice<u8>, b: Slice<u8>) -> bool {
     if len != b.len() {
         return false;
     }
-    const LANES: usize = backend.native_lanes<u8>();
+    const LANES: usize = backend.native_lanes(u8);
     let pa = a.as_addr();
     let pb = b.as_addr();
     var i: usize = 0usize;
@@ -1492,7 +1492,7 @@ pub fn eq_bytes_slice(a: Slice<u8>, b: Slice<u8>) -> bool {
         i = i + LANES;
     }
     while i < len {
-        if unsafe { raw_mem.raw_read<u8>(pa + i) } != unsafe { raw_mem.raw_read<u8>(pb + i) } {
+        if unsafe { raw_mem.raw_read(u8, pa + i) } != unsafe { raw_mem.raw_read(u8, pb + i) } {
             return false;
         }
         i = i + 1usize;

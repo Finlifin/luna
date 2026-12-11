@@ -16,23 +16,23 @@ const SIP_K2: u64 = 7816392313619706465; -- 0x6c7967656e657261
 const SIP_K3: u64 = 8387220255154660723; -- 0x7465646279746573
 
 pure fn add64(a: u64, b: u64) -> u64 {
-    builtin.math.wrapping_add<u64>(a, b)
+    builtin.math.wrapping_add(a, b)
 }
 
 pure fn xor64(a: u64, b: u64) -> u64 {
-    builtin.math.bit_xor<u64>(a, b)
+    builtin.math.bit_xor(a, b)
 }
 
 pure fn or64(a: u64, b: u64) -> u64 {
-    builtin.math.bit_or<u64>(a, b)
+    builtin.math.bit_or(a, b)
 }
 
 pure fn shl64(a: u64, bits: u32) -> u64 {
-    builtin.math.wrapping_shl<u64>(a, bits)
+    builtin.math.wrapping_shl(a, bits)
 }
 
 pure fn shr64(a: u64, bits: u32) -> u64 {
-    builtin.math.wrapping_shr<u64>(a, bits)
+    builtin.math.wrapping_shr(a, bits)
 }
 
 pure fn rotl64(a: u64, bits: u64) -> u64 {
@@ -111,7 +111,7 @@ impl DefaultHasher {
                 var shift: u32 = nt.as(u32) * 8;
                 var tail = self.tail.*;
                 while pos < len {
-                    let b = builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(base, pos));
+                    let b = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, pos));
                     tail = or64(tail, shl64(b.as(u64), shift));
                     shift = shift + 8;
                     pos = pos + 1;
@@ -124,7 +124,7 @@ impl DefaultHasher {
             var shift: u32 = nt.as(u32) * 8;
             var tail = self.tail.*;
             while pos < need {
-                let b = builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(base, pos));
+                let b = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, pos));
                 tail = or64(tail, shl64(b.as(u64), shift));
                 shift = shift + 8;
                 pos = pos + 1;
@@ -140,9 +140,7 @@ impl DefaultHasher {
         var v2 = self.v2.*;
         var v3 = self.v3.*;
         while pos + 8 <= len {
-            let m = builtin.mem.raw_read_unaligned<u64>(
-                builtin.math.wrapping_add<usize>(base, pos),
-            );
+            let m = builtin.mem.raw_read_unaligned(u64, builtin.math.wrapping_add(base, pos),);
             v3 = xor64(v3, m);
             v0 = add64(v0, v1);
             v1 = xor64(rotl64(v1, 13), v0);
@@ -168,7 +166,7 @@ impl DefaultHasher {
             var tail: u64 = 0;
             var shift: u32 = 0;
             while pos < len {
-                let b = builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(base, pos));
+                let b = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, pos));
                 tail = or64(tail, shl64(b.as(u64), shift));
                 shift = shift + 8;
                 pos = pos + 1;

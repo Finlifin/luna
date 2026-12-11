@@ -29,7 +29,7 @@ const MIX_SEP: u64 = 14029467366897019727u64;
 fn str_data_addr(text: str) -> usize {
     return 0usize while text.byte_length() == 0u64;
     var local_s = text;
-    unsafe { raw_mem.raw_read<usize>(raw_mem.ptr_addr(local_s.ref)) }
+    unsafe { raw_mem.raw_read(usize, raw_mem.ptr_addr(local_s.ref)) }
 }
 
 pure fn mix_step(state: u64, b: u8) -> u64 {
@@ -108,7 +108,7 @@ impl MixHasher {
         var s = self.state.*;
         var i: usize = 0usize;
         while i < n {
-            s = mix_step(s, unsafe { raw_mem.raw_read<u8>(base.wrapping_add(i)) });
+            s = mix_step(s, unsafe { raw_mem.raw_read(u8, base.wrapping_add(i)) });
             i = i + 1usize;
         }
         self.state.* = s;
@@ -127,7 +127,7 @@ impl MixHasher {
             let base = str_data_addr(s_text);
             var i: usize = 0usize;
             while i < n {
-                s = mix_step(s, unsafe { raw_mem.raw_read<u8>(base.wrapping_add(i)) });
+                s = mix_step(s, unsafe { raw_mem.raw_read(u8, base.wrapping_add(i)) });
                 i = i + 1usize;
             }
         }
@@ -153,7 +153,7 @@ unsafe fn double_hash_raw(base: usize, n: usize, seed1: u64, seed2: u64, with_se
     var s2 = seed2.wrapping_add(7046029254386353131u64);
     var i: usize = 0usize;
     while i < n {
-        let b = raw_mem.raw_read<u8>(base.wrapping_add(i));
+        let b = raw_mem.raw_read(u8, base.wrapping_add(i));
         s1 = mix_step(s1, b);
         s2 = mix_step(s2, b);
         i = i + 1usize;

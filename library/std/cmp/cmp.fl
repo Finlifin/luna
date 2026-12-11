@@ -152,5 +152,5 @@ where
     T: Type,
     requires T :- Default,
 {
-    builtin.mem.replace<T>(dest, T.default())
+    builtin.mem.replace(dest, T.default())
 }

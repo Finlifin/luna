@@ -38,11 +38,11 @@ where
         }
         let layout = self.raw_layout.*;
         self.raw_addr.* = 0usize;
-        let box_ptr = unsafe { builtin.mem.raw_ptr<RcBox<T>>(addr) };
+        let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, addr) };
         let count = box_ptr.strong.*;
         if count <= 1usize {
             box_ptr.strong.* = 0usize;
-            let inner = unsafe { builtin.mem.raw_read<RcBox<T>>(addr) };
+            let inner = unsafe { builtin.mem.raw_read(RcBox<T>, addr) };
             retire_value(inner.value);
             unsafe {
                 alloc
@@ -65,7 +65,7 @@ where
     fn clone(*self) -> Self {
         let addr = self.raw_addr.*;
         if addr != 0usize {
-            let box_ptr = unsafe { builtin.mem.raw_ptr<RcBox<T>>(addr) };
+            let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, addr) };
             let next = builtin.mem.checked_add_usize(box_ptr.strong.*, 1usize) match {
                 v? => v,
                 null => builtin.control.runtime_abort(),
@@ -91,19 +91,17 @@ where
     }
 
     pub fn try_new(value: T) -> !AllocErr Self {
-        let layout = Layout.of<RcBox<T>>() match {
+        let layout = Layout.of(RcBox<T>) match {
             found? => found,
             null => return error AllocErr.InvalidLayout,
         };
         let block = alloc.as(Allocator).allocate(layout)!;
         unsafe {
-            builtin.mem.raw_write<RcBox<T>>(
-                block.address(),
+            builtin.mem.raw_write(block.address(),
                 RcBox<T> {
                     strong: 1usize,
                     value: value,
-                },
-            );
+                },);
         }
         Rc<T, .A = A, .allocator = alloc> {
             raw_addr: block.address(),
@@ -120,17 +118,17 @@ where
         if addr == 0usize {
             return 0usize;
         }
-        let box_ptr = unsafe { builtin.mem.raw_ptr<RcBox<T>>(addr) };
+        let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, addr) };
         box_ptr.strong.*
     }
 
     pub fn as_ptr(*self) -> &self.pointee() *T {
-        let box_ptr = unsafe { builtin.mem.raw_ptr<RcBox<T>>(self.raw_addr.*) };
+        let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, self.raw_addr.*) };
         box_ptr.value
     }
 
     pub fn with_ref(*self, f: %c fn(*T) -> R) -> R where R, c: Type.vars.Closure {
-        let box_ptr = unsafe { builtin.mem.raw_ptr<RcBox<T>>(self.raw_addr.*) };
+        let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, self.raw_addr.*) };
         f(box_ptr.value)
     }
 
@@ -144,13 +142,13 @@ where
         if addr == 0usize {
             return error this;
         }
-        let box_ptr = unsafe { builtin.mem.raw_ptr<RcBox<T>>(addr) };
+        let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, addr) };
         if box_ptr.strong.* != 1usize {
             return error this;
         }
         let layout = this.raw_layout;
         this.raw_addr = 0usize;
-        let inner = unsafe { builtin.mem.raw_read<RcBox<T>>(addr) };
+        let inner = unsafe { builtin.mem.raw_read(RcBox<T>, addr) };
         unsafe {
             alloc
                 .as(Allocator)
@@ -168,7 +166,7 @@ where
     quote alloc: lift *A,
 {
     pub fn get(*self) -> T {
-        let box_ptr = unsafe { builtin.mem.raw_ptr<RcBox<T>>(self.raw_addr.*) };
+        let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, self.raw_addr.*) };
         box_ptr.value.*
     }
 }

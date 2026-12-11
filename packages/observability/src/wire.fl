@@ -17,7 +17,7 @@ fn str_raw_addr(text: str) -> usize {
         return 0usize;
     }
     var local_s = text;
-    unsafe { builtin.mem.raw_read<usize>(builtin.mem.ptr_addr(local_s.ref)) }
+    unsafe { builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local_s.ref)) }
 }
 
 pub struct InlineBytes32 {
@@ -44,18 +44,18 @@ impl InlineBytes32 {
         var buf = Array<u8, 32usize>.from_repeat(0u8);
         let src = str_raw_addr(text);
         unsafe {
-            let dst = builtin.mem.ptr_addr<u8>(buf.as_ptr());
+            let dst = builtin.mem.ptr_addr(buf.as_ptr());
             var i: usize = 0usize;
             while i < cap {
-                let b = builtin.mem.raw_read<u8>(src.wrapping_add(i));
-                builtin.mem.raw_write<u8>(dst.wrapping_add(i), b);
+                let b = builtin.mem.raw_read(u8, src.wrapping_add(i));
+                builtin.mem.raw_write(dst.wrapping_add(i), b);
                 i = i.wrapping_add(1usize);
             }
             InlineBytes32 {
-                w0: builtin.mem.raw_read_unaligned<u64>(dst),
-                w1: builtin.mem.raw_read_unaligned<u64>(dst.wrapping_add(8usize)),
-                w2: builtin.mem.raw_read_unaligned<u64>(dst.wrapping_add(16usize)),
-                w3: builtin.mem.raw_read_unaligned<u64>(dst.wrapping_add(24usize)),
+                w0: builtin.mem.raw_read_unaligned(u64, dst),
+                w1: builtin.mem.raw_read_unaligned(u64, dst.wrapping_add(8usize)),
+                w2: builtin.mem.raw_read_unaligned(u64, dst.wrapping_add(16usize)),
+                w3: builtin.mem.raw_read_unaligned(u64, dst.wrapping_add(24usize)),
                 len: cap'bitvec[0..8].as(u8),
             }
         }
@@ -97,11 +97,11 @@ impl InlineBytes32 {
         var stack_buf = Array<u8, 32usize>.from_repeat(0u8);
         var buf = Vec<u8, .A = A, .allocator = allocator>.with_capacity(n)!;
         unsafe {
-            let dst = builtin.mem.ptr_addr<u8>(stack_buf.as_ptr());
-            builtin.mem.raw_write_unaligned<u64>(dst, self.w0);
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(8usize), self.w1);
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(16usize), self.w2);
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(24usize), self.w3);
+            let dst = builtin.mem.ptr_addr(stack_buf.as_ptr());
+            builtin.mem.raw_write_unaligned(dst, self.w0);
+            builtin.mem.raw_write_unaligned(dst.wrapping_add(8usize), self.w1);
+            builtin.mem.raw_write_unaligned(dst.wrapping_add(16usize), self.w2);
+            builtin.mem.raw_write_unaligned(dst.wrapping_add(24usize), self.w3);
             buf.ref.write_raw_bytes(dst, n)!;
         }
         String<.A = A, .allocator = allocator>.from_utf8(buf)! {
@@ -128,15 +128,15 @@ impl InlineBytes32 {
         var stack_buf = Array<u8, 32usize>.from_repeat(0u8);
         let s_base = str_raw_addr(s.as_str());
         unsafe {
-            let dst = builtin.mem.ptr_addr<u8>(stack_buf.as_ptr());
-            builtin.mem.raw_write_unaligned<u64>(dst, self.w0);
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(8usize), self.w1);
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(16usize), self.w2);
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(24usize), self.w3);
+            let dst = builtin.mem.ptr_addr(stack_buf.as_ptr());
+            builtin.mem.raw_write_unaligned(dst, self.w0);
+            builtin.mem.raw_write_unaligned(dst.wrapping_add(8usize), self.w1);
+            builtin.mem.raw_write_unaligned(dst.wrapping_add(16usize), self.w2);
+            builtin.mem.raw_write_unaligned(dst.wrapping_add(24usize), self.w3);
             var i: usize = 0usize;
             while i < n {
-                let a = builtin.mem.raw_read<u8>(dst.wrapping_add(i));
-                let b = builtin.mem.raw_read<u8>(s_base.wrapping_add(i));
+                let a = builtin.mem.raw_read(u8, dst.wrapping_add(i));
+                let b = builtin.mem.raw_read(u8, s_base.wrapping_add(i));
                 if a != b {
                     return false;
                 }

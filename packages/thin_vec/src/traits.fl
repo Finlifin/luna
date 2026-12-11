@@ -42,14 +42,14 @@ where
         }
         var i: usize = 0usize;
         while i < len_a {
-            let slot_a = slot_address<T>(addr_a, i);
-            let slot_b = slot_address<T>(addr_b, i);
-            var left = unsafe { builtin.mem.raw_read<T>(slot_a) };
-            var right = unsafe { builtin.mem.raw_read<T>(slot_b) };
+            let slot_a = slot_address(addr_a, i);
+            let slot_b = slot_address(addr_b, i);
+            var left = unsafe { builtin.mem.raw_read(T, slot_a) };
+            var right = unsafe { builtin.mem.raw_read(T, slot_b) };
             let same = left.ref.eq(right.ref);
             unsafe {
-                builtin.mem.raw_write<T>(slot_a, left);
-                builtin.mem.raw_write<T>(slot_b, right);
+                builtin.mem.raw_write(slot_a, left);
+                builtin.mem.raw_write(slot_b, right);
             }
             if not same {
                 return false;
@@ -73,11 +73,11 @@ where
         state.write_length_prefix(len);
         var i: usize = 0usize;
         while i < len {
-            let slot = slot_address<T>(addr, i);
-            var item = unsafe { builtin.mem.raw_read<T>(slot) };
+            let slot = slot_address(addr, i);
+            var item = unsafe { builtin.mem.raw_read(T, slot) };
             item.ref.hash(state);
             unsafe {
-                builtin.mem.raw_write<T>(slot, item);
+                builtin.mem.raw_write(slot, item);
             }
             i = i + 1usize;
         }
@@ -119,7 +119,7 @@ where
         let addr = self.header_addr.*;
         let len = read_header(addr).len;
         assumes idx < len;
-        unsafe { builtin.mem.raw_ptr<T>(slot_address<T>(addr, idx)) }
+        unsafe { builtin.mem.raw_ptr(T, slot_address(addr, idx)) }
     }
 }
 
@@ -134,7 +134,7 @@ where
         let addr = self.header_addr.*;
         let len = read_header(addr).len;
         assumes idx < len;
-        unsafe { builtin.mem.raw_ptr<T>(slot_address<T>(addr, idx)) }
+        unsafe { builtin.mem.raw_ptr(T, slot_address(addr, idx)) }
     }
 }
 
@@ -187,8 +187,8 @@ where
         while iter.head < len {
             let idx = iter.head;
             iter.head = idx + 1usize;
-            let elem = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, idx)) };
-            emit_item<T>(elem)#;
+            let elem = unsafe { builtin.mem.raw_read(T, slot_address(addr, idx)) };
+            emit_item(elem)#;
         }
     }
 }

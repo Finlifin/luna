@@ -85,7 +85,7 @@ test simd_vec_u8_and_i8_lanes {
         i = i + 1usize;
     }
 
-    let addr = unsafe { raw_mem.ptr_addr<Array<u8, 64>>(src.ref) };
+    let addr = unsafe { raw_mem.ptr_addr(src.ref) };
     let v = unsafe { u8x64.load_unaligned(addr) };
     let c32 = u8x64.splat(32u8);
 
@@ -126,7 +126,7 @@ test simd_vec_u8_and_i8_lanes {
 
     -- store_unaligned round-trip
     var dst = Array<u8, 64>.from_repeat(0u8);
-    let dst_addr = unsafe { raw_mem.ptr_addr<Array<u8, 64>>(dst.ref) };
+    let dst_addr = unsafe { raw_mem.ptr_addr(dst.ref) };
     unsafe { added.store_unaligned(dst_addr) };
     check(dst[0usize].* == 1u8);
     check(dst[63usize].* == 253u8);
@@ -214,7 +214,7 @@ test simd_bytes_find_and_escape {
     check(width == 64usize or width == 32usize or width == 16usize or width == 1usize);
 
     var buf = Array<u8, 160>.from_repeat(97u8); -- 'a'
-    let addr = unsafe { raw_mem.ptr_addr<Array<u8, 160>>(buf.ref) };
+    let addr = unsafe { raw_mem.ptr_addr(buf.ref) };
 
     -- Clean buffer: find_json_escape returns len across all cascade sizes
     check(unsafe { bytes.find_json_escape(addr, 0usize) } == 0usize);
@@ -254,8 +254,8 @@ test simd_bytes_find_and_escape {
     var src2 = Array<u8, 140>.from_repeat(120u8); -- 'x'
     src2[95usize].* = 0x22u8;
     var dst2 = Array<u8, 200>.from_repeat(0u8);
-    let src2_addr = unsafe { raw_mem.ptr_addr<Array<u8, 140>>(src2.ref) };
-    let dst2_addr = unsafe { raw_mem.ptr_addr<Array<u8, 200>>(dst2.ref) };
+    let src2_addr = unsafe { raw_mem.ptr_addr(src2.ref) };
+    let dst2_addr = unsafe { raw_mem.ptr_addr(dst2.ref) };
     let copied = unsafe { bytes.copy_json_clean_prefix(dst2_addr, src2_addr, 140usize) };
     check(copied == 95usize);
     check(dst2[0usize].* == 120u8);
@@ -273,8 +273,8 @@ test simd_bytes_find_and_escape {
     raw_s[7usize].* = 1u8;   -- \u0001
     raw_s[8usize].* = 101u8; -- e
     var esc_out = Array<u8, 64>.from_repeat(0u8);
-    let raw_s_addr = unsafe { raw_mem.ptr_addr<Array<u8, 9>>(raw_s.ref) };
-    let esc_addr = unsafe { raw_mem.ptr_addr<Array<u8, 64>>(esc_out.ref) };
+    let raw_s_addr = unsafe { raw_mem.ptr_addr(raw_s.ref) };
+    let esc_addr = unsafe { raw_mem.ptr_addr(esc_out.ref) };
     let written = unsafe { bytes.write_escaped_copy_fast(esc_addr, raw_s_addr, 9usize) };
     -- a b \" c \\ d \n \u0001 e = 1+1+2+1+2+1+2+6+1 = 17 bytes
     check(written == 17usize);
@@ -293,7 +293,7 @@ test simd_bytes_ws_prefix_xor_and_classify {
     ws_buf[20usize].* = 0x0Au8;
     ws_buf[70usize].* = 0x0Du8;
     ws_buf[90usize].* = 0x7Bu8; -- '{'
-    let ws_addr = unsafe { raw_mem.ptr_addr<Array<u8, 128>>(ws_buf.ref) };
+    let ws_addr = unsafe { raw_mem.ptr_addr(ws_buf.ref) };
     check(unsafe { bytes.skip_json_ws(ws_addr, 0usize, 128usize) } == 90usize);
     check(unsafe { bytes.skip_json_ws(ws_addr, 90usize, 128usize) } == 90usize);
     check(unsafe { bytes.skip_json_ws(ws_addr, 89usize, 128usize) } == 90usize);
@@ -318,7 +318,7 @@ test simd_bytes_ws_prefix_xor_and_classify {
         all_bytes[b].* = b'bitvec[0..8].as(u8);
         b = b + 1usize;
     }
-    let all_addr = unsafe { raw_mem.ptr_addr<Array<u8, 256>>(all_bytes.ref) };
+    let all_addr = unsafe { raw_mem.ptr_addr(all_bytes.ref) };
 
     var chunk_idx: usize = 0usize;
     while chunk_idx < 4usize {
@@ -357,7 +357,7 @@ test simd_bytes_ws_prefix_xor_and_classify {
 test simd_validate_utf8_and_escape_masks {
     -- Valid ASCII across >128B (exercises AVX-512 128B unrolled path)
     var ascii_buf = Array<u8, 200>.from_repeat(65u8);
-    let ascii_addr = unsafe { raw_mem.ptr_addr<Array<u8, 200>>(ascii_buf.ref) };
+    let ascii_addr = unsafe { raw_mem.ptr_addr(ascii_buf.ref) };
     check(unsafe { bytes.validate_utf8(ascii_addr, 200usize) });
 
     -- Valid 2-byte, 3-byte, and 4-byte UTF-8 sequences embedded in ASCII
@@ -391,7 +391,7 @@ test simd_validate_utf8_and_escape_masks {
     esc_buf[3usize].* = 0x22u8;  -- '"'
     esc_buf[19usize].* = 0x5Cu8; -- '\\'
     esc_buf[50usize].* = 0x0Au8; -- '\n' (< 0x20)
-    let esc_addr = unsafe { raw_mem.ptr_addr<Array<u8, 64>>(esc_buf.ref) };
+    let esc_addr = unsafe { raw_mem.ptr_addr(esc_buf.ref) };
     let m16 = unsafe { bytes.find_json_escape_mask_16(esc_addr) };
     check(m16 == (1u32.wrapping_shl(3u32)));
     let m32 = unsafe { bytes.find_json_escape_mask_32(esc_addr) };
@@ -447,7 +447,7 @@ test simd_copy_bytes_short_64_exact_bounds {
         src[i].* = (i.wrapping_mul(37usize).wrapping_add(13usize))'bitvec[0..8].as(u8);
         i = i + 1usize;
     }
-    let src_addr = unsafe { raw_mem.ptr_addr<Array<u8, 128>>(src.ref) };
+    let src_addr = unsafe { raw_mem.ptr_addr(src.ref) };
 
     let lens: Array<usize, 19> = [
         0usize, 1usize, 2usize, 3usize, 4usize, 7usize, 8usize, 9usize, 15usize,
@@ -458,7 +458,7 @@ test simd_copy_bytes_short_64_exact_bounds {
     while li < 19usize {
         let len = lens[li].*;
         var dst = Array<u8, 128>.from_repeat(0xAAu8);
-        let dst_addr = unsafe { raw_mem.ptr_addr<Array<u8, 128>>(dst.ref) };
+        let dst_addr = unsafe { raw_mem.ptr_addr(dst.ref) };
         unsafe { bytes.copy_bytes_short_64(dst_addr, src_addr, len) };
         var j: usize = 0usize;
         while j < len {
@@ -481,7 +481,7 @@ fn scan_int_array_str(s: str, out_delim: *u64, out_minus: *u64) -> u64 {
         buf[i].* = s.byte(i.as(u64)) match { v? => v, null => 0u8 };
         i = i + 1usize;
     }
-    let addr = unsafe { raw_mem.ptr_addr<Array<u8, 64>>(buf.ref) };
+    let addr = unsafe { raw_mem.ptr_addr(buf.ref) };
     unsafe { bytes.scan_int_array_64(addr, out_delim, out_minus) }
 }
 
@@ -545,7 +545,7 @@ test simd_scan_int_array_64_validation {
 test simd_validate_utf8_256_unrolled {
     -- Pure ASCII > 256B exercises the 4x64B (256B) unrolled AVX-512 loop
     var buf = Array<u8, 320>.from_repeat(65u8);
-    let addr = unsafe { raw_mem.ptr_addr<Array<u8, 320>>(buf.ref) };
+    let addr = unsafe { raw_mem.ptr_addr(buf.ref) };
     check(unsafe { bytes.validate_utf8(addr, 320usize) });
 
     -- Valid 2-byte UTF-8 straddling the 256B boundary (offsets 255..256)

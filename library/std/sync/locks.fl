@@ -423,7 +423,7 @@ impl Condvar {
         m.unlock_raw();
         futex_wait(self.seq, seen_seq);
         let res = m.lock();
-        builtin.mem.forget<MutexGuard<T>>(guard);
+        builtin.mem.forget(guard);
         res
     }
 
@@ -459,7 +459,7 @@ impl Condvar {
         let timed_out = futex_wait_timeout(self.seq, seen_seq, dur);
         let wr = WaitTimeoutResult.new(timed_out);
         let g = m.lock();
-        builtin.mem.forget<MutexGuard<T>>(guard);
+        builtin.mem.forget(guard);
         (g, wr)
     }
 

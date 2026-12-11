@@ -73,11 +73,11 @@ pure fn sha256_step(
 }
 
 unsafe fn word_at_u32(base: usize, idx: usize) -> u32 {
-    builtin.mem.raw_read<u32>(base.wrapping_add(idx.wrapping_shl(2u32)))
+    builtin.mem.raw_read(u32, base.wrapping_add(idx.wrapping_shl(2u32)))
 }
 
 unsafe fn set_word_u32(base: usize, idx: usize, val: u32) {
-    builtin.mem.raw_write<u32>(base.wrapping_add(idx.wrapping_shl(2u32)), val);
+    builtin.mem.raw_write(base.wrapping_add(idx.wrapping_shl(2u32)), val);
 }
 
 pub struct Sha256 {
@@ -123,8 +123,8 @@ impl Sha256 {
 
     unsafe fn compress_block_raw(*self, block_addr: usize) {
         var w = Array<u32, 64>.from_repeat(0u32);
-        let w_base = builtin.mem.ptr_addr<u32>(w.as_mut_ptr());
-        let k_base = builtin.mem.ptr_addr<u32>(SHA256_K.as_ptr());
+        let w_base = builtin.mem.ptr_addr(w.as_mut_ptr());
+        let k_base = builtin.mem.ptr_addr(SHA256_K.as_ptr());
 
         var i: usize = 0usize;
         while i < 16usize {
@@ -195,7 +195,7 @@ impl Sha256 {
         if bl > 0usize {
             let need = 64usize - bl;
             unsafe {
-                let buf_addr = builtin.mem.ptr_addr<u8>(self.buffer.as_mut_ptr());
+                let buf_addr = builtin.mem.ptr_addr(self.buffer.as_mut_ptr());
                 if len < need {
                     builtin.mem.copy_bytes_nonoverlapping(buf_addr.wrapping_add(bl), base, len);
                     self.buf_len.* = bl + len;
@@ -218,7 +218,7 @@ impl Sha256 {
         let rem = end.wrapping_sub(cur);
         if rem > 0usize {
             unsafe {
-                let buf_addr = builtin.mem.ptr_addr<u8>(self.buffer.as_mut_ptr());
+                let buf_addr = builtin.mem.ptr_addr(self.buffer.as_mut_ptr());
                 builtin.mem.copy_bytes_nonoverlapping(buf_addr, cur, rem);
             }
             self.buf_len.* = rem;
@@ -234,8 +234,8 @@ impl Sha256 {
         let bit_len = copy.total_bytes.wrapping_mul(8u64);
         let bl = copy.buf_len;
         unsafe {
-            let buf_addr = builtin.mem.ptr_addr<u8>(copy.buffer.as_mut_ptr());
-            builtin.mem.raw_write<u8>(buf_addr.wrapping_add(bl), 0x80u8);
+            let buf_addr = builtin.mem.ptr_addr(copy.buffer.as_mut_ptr());
+            builtin.mem.raw_write(buf_addr.wrapping_add(bl), 0x80u8);
             var pos = bl.wrapping_add(1usize);
             if pos > 56usize {
                 builtin.mem.set_bytes(buf_addr.wrapping_add(pos), 0u8, 64usize - pos);
@@ -249,7 +249,7 @@ impl Sha256 {
 
         var out = Array<u8, 32>.from_repeat(0u8);
         unsafe {
-            let out_addr = builtin.mem.ptr_addr<u8>(out.as_mut_ptr());
+            let out_addr = builtin.mem.ptr_addr(out.as_mut_ptr());
             store_u32_be_raw(out_addr, copy.state[0].*);
             store_u32_be_raw(out_addr.wrapping_add(4usize), copy.state[1].*);
             store_u32_be_raw(out_addr.wrapping_add(8usize), copy.state[2].*);

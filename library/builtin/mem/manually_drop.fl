@@ -20,32 +20,32 @@ where
 impl ManuallyDrop<T> where T {
     pub fn new(value: T) -> ManuallyDrop<T> {
         ManuallyDrop<T> {
-            raw: wrap_manually_drop<T>(value),
+            raw: wrap_manually_drop(value),
         }
     }
 
     pub fn into_inner(slot: ManuallyDrop<T>) -> T {
-        unsafe { unwrap_manually_drop<T>(slot.raw) }
+        unsafe { unwrap_manually_drop(slot.raw) }
     }
 
     pub unsafe fn take(slot: *ManuallyDrop<T>) -> T {
-        read<T>(slot.get())
+        read(slot.get())
     }
 
     pub unsafe fn drop(slot: *ManuallyDrop<T>) {
-        drop_in_place<T>(slot.get_mut());
+        drop_in_place(slot.get_mut());
     }
 
     pub unsafe fn as_ptr(*self) -> &self *T {
-        ptr_cast<ManuallyDropStorage<T>, T>(self.raw)
+        self.raw.cast_ptr(T)
     }
 
     pub unsafe fn get(*self) -> &self *T {
-        ptr_cast<ManuallyDropStorage<T>, T>(self.raw)
+        self.raw.cast_ptr(T)
     }
 
     pub unsafe fn get_mut(*self) -> &self *T {
-        ptr_cast<ManuallyDropStorage<T>, T>(self.raw)
+        self.raw.cast_ptr(T)
     }
 }
 
@@ -62,7 +62,7 @@ impl Clone for ManuallyDrop<T> where T :- Clone {
 
 impl Clone for ManuallyDropStorage<T> where T :- Copy {
     fn clone(*self) -> Self {
-        unsafe { read<ManuallyDropStorage<T>>(self) }
+        unsafe { read(self) }
     }
 }
 

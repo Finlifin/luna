@@ -165,7 +165,7 @@ where
     quote alloc: lift *A,
 {
     pub fn try_new() -> !AllocErr Self {
-        let layout = Layout.of<CancelState>() match {
+        let layout = Layout.of(CancelState) match {
             l? => l,
             null => return error AllocErr.InvalidLayout,
         }
@@ -175,7 +175,7 @@ where
             refs: AtomicUsize.new(1),
         }
         unsafe {
-            builtin.mem.raw_write<CancelState>(block.address(), state);
+            builtin.mem.raw_write(block.address(), state);
         }
         CancelToken<.A = A, .allocator = alloc> {
             state_addr: block.address(),
@@ -191,7 +191,7 @@ where
         if addr == 0 {
             return false;
         }
-        let state = unsafe { builtin.mem.raw_ptr<CancelState>(addr) }
+        let state = unsafe { builtin.mem.raw_ptr(CancelState, addr) }
         state.cancelled.load(AtomicOrdering.acquire)
     }
 
@@ -200,14 +200,14 @@ where
         if addr == 0 {
             return;
         }
-        let state = unsafe { builtin.mem.raw_ptr<CancelState>(addr) }
+        let state = unsafe { builtin.mem.raw_ptr(CancelState, addr) }
         state.cancelled.store(true, AtomicOrdering.release);
     }
 
     pub fn clone_token(*self) -> Self {
         let addr = self.state_addr.*;
         if addr != 0 {
-            let state = unsafe { builtin.mem.raw_ptr<CancelState>(addr) }
+            let state = unsafe { builtin.mem.raw_ptr(CancelState, addr) }
             let _ = state.refs.fetch_add(1, AtomicOrdering.relaxed);
         }
         CancelToken<.A = A, .allocator = alloc> { state_addr: addr }
@@ -237,14 +237,14 @@ where
             return;
         }
         self.state_addr.* = 0;
-        let state = unsafe { builtin.mem.raw_ptr<CancelState>(addr) }
+        let state = unsafe { builtin.mem.raw_ptr(CancelState, addr) }
         let prev = state.refs.fetch_sub(1, AtomicOrdering.acq_rel);
         if prev == 1 {
-            let layout = Layout.of<CancelState>() match {
+            let layout = Layout.of(CancelState) match {
                 l? => l,
                 null => return,
             }
-            let _ = unsafe { builtin.mem.raw_read<CancelState>(addr) }
+            let _ = unsafe { builtin.mem.raw_read(CancelState, addr) }
             unsafe {
                 alloc
                     .as(Allocator)
@@ -296,7 +296,7 @@ where
     quote alloc: lift *A,
 {
     pub fn try_new_pending() -> !AllocErr Self {
-        let layout = Layout.of<FutureBox<T>>() match {
+        let layout = Layout.of(FutureBox<T>) match {
             l? => l,
             null => return error AllocErr.InvalidLayout,
         }
@@ -307,7 +307,7 @@ where
             result: unsafe { MaybeUninit<!TaskErr T>.uninit() },
         }
         unsafe {
-            builtin.mem.raw_write<FutureBox<T>>(block.address(), box_val);
+            builtin.mem.raw_write(block.address(), box_val);
         }
         Future<T, .A = A, .allocator = alloc> {
             state_addr: block.address(),
@@ -319,7 +319,7 @@ where
     }
 
     pub fn try_from_ready(outcome: !TaskErr T) -> !AllocErr Self {
-        let layout = Layout.of<FutureBox<T>>() match {
+        let layout = Layout.of(FutureBox<T>) match {
             l? => l,
             null => return error AllocErr.InvalidLayout,
         }
@@ -330,7 +330,7 @@ where
             result: MaybeUninit<!TaskErr T>.new(outcome),
         }
         unsafe {
-            builtin.mem.raw_write<FutureBox<T>>(block.address(), box_val);
+            builtin.mem.raw_write(block.address(), box_val);
         }
         Future<T, .A = A, .allocator = alloc> {
             state_addr: block.address(),
@@ -350,7 +350,7 @@ where
         if addr == 0 {
             return .cancelled;
         }
-        let box_ptr = unsafe { builtin.mem.raw_ptr<FutureBox<T>>(addr) }
+        let box_ptr = unsafe { builtin.mem.raw_ptr(FutureBox<T>, addr) }
         let tag = box_ptr.state_tag.load(AtomicOrdering.acquire);
         if tag == 0 {
             .pending
@@ -366,7 +366,7 @@ where
         if addr == 0 {
             return false;
         }
-        let box_ptr = unsafe { builtin.mem.raw_ptr<FutureBox<T>>(addr) }
+        let box_ptr = unsafe { builtin.mem.raw_ptr(FutureBox<T>, addr) }
         box_ptr.state_tag.load(AtomicOrdering.acquire) != 0
     }
 
@@ -375,7 +375,7 @@ where
         if addr == 0 {
             return;
         }
-        let box_ptr = unsafe { builtin.mem.raw_ptr<FutureBox<T>>(addr) }
+        let box_ptr = unsafe { builtin.mem.raw_ptr(FutureBox<T>, addr) }
         unsafe {
             let _ = box_ptr.result.write(outcome);
         }
@@ -387,7 +387,7 @@ where
         if addr == 0 {
             return;
         }
-        let box_ptr = unsafe { builtin.mem.raw_ptr<FutureBox<T>>(addr) }
+        let box_ptr = unsafe { builtin.mem.raw_ptr(FutureBox<T>, addr) }
         let _ = box_ptr.state_tag.compare_exchange(
             0,
             2,
@@ -401,7 +401,7 @@ where
         if addr == 0 {
             return null;
         }
-        let box_ptr = unsafe { builtin.mem.raw_ptr<FutureBox<T>>(addr) }
+        let box_ptr = unsafe { builtin.mem.raw_ptr(FutureBox<T>, addr) }
         let tag = box_ptr.state_tag.load(AtomicOrdering.acquire);
         if tag == 0 or tag == 3 {
             return null;
@@ -449,10 +449,10 @@ where
             return;
         }
         self.state_addr.* = 0;
-        let box_ptr = unsafe { builtin.mem.raw_ptr<FutureBox<T>>(addr) }
+        let box_ptr = unsafe { builtin.mem.raw_ptr(FutureBox<T>, addr) }
         let prev = box_ptr.refs.fetch_sub(1, AtomicOrdering.acq_rel);
         if prev == 1 {
-            let layout = Layout.of<FutureBox<T>>() match {
+            let layout = Layout.of(FutureBox<T>) match {
                 l? => l,
                 null => return,
             }
@@ -461,7 +461,7 @@ where
                     box_ptr.result.assume_init_drop();
                 }
             }
-            let _ = unsafe { builtin.mem.raw_read<FutureBox<T>>(addr) }
+            let _ = unsafe { builtin.mem.raw_read(FutureBox<T>, addr) }
             unsafe {
                 alloc
                     .as(Allocator)

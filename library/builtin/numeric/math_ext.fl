@@ -53,7 +53,7 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    (math_intrinsics.sin<T>(value), math_intrinsics.cos<T>(value))
+    (math_intrinsics.sin(value), math_intrinsics.cos(value))
 }
 
 pub pure fn sinh(value: T) -> T
@@ -197,7 +197,7 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    (lgamma_val<T>(value), lgamma_sign<T>(value))
+    (lgamma_val(value), lgamma_sign(value))
 }
 
 pub pure fn remquo_rem(x: T, y: T) -> T
@@ -221,7 +221,7 @@ where
     T,
     requires T == f16 or T == bf16 or T == f32 or T == f64,
 {
-    (remquo_rem<T>(x, y), remquo_quo<T>(x, y))
+    (remquo_rem(x, y), remquo_quo(x, y))
 }
 
 -- Bit-preserving IEEE floating-point bitcast helpers.
@@ -423,7 +423,7 @@ where
     T,
     requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
-    wrapping_shr<T>(a, rhs)
+    wrapping_shr(a, rhs)
 }
 
 pub pure fn wrapping_ashr(a: T, rhs: u32) -> T
@@ -431,7 +431,7 @@ where
     T,
     requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
 {
-    wrapping_shr<T>(a, rhs)
+    wrapping_shr(a, rhs)
 }
 
 pub pure fn mul_high(a: T, b: T) -> T
@@ -471,7 +471,7 @@ where
             or T == usize
             or T == isize,
 {
-    (wrapping_add<T>(a, b), add_overflow<T>(a, b))
+    (wrapping_add(a, b), add_overflow(a, b))
 }
 
 pub pure fn overflowing_sub(a: T, b: T) -> Tuple<T, bool>
@@ -491,7 +491,7 @@ where
             or T == usize
             or T == isize,
 {
-    (wrapping_sub<T>(a, b), sub_overflow<T>(a, b))
+    (wrapping_sub(a, b), sub_overflow(a, b))
 }
 
 pub pure fn overflowing_mul(a: T, b: T) -> Tuple<T, bool>
@@ -511,7 +511,7 @@ where
             or T == usize
             or T == isize,
 {
-    (wrapping_mul<T>(a, b), mul_overflow<T>(a, b))
+    (wrapping_mul(a, b), mul_overflow(a, b))
 }
 
 pub pure fn uadd_with_overflow(a: T, b: T) -> Tuple<T, bool>
@@ -519,7 +519,7 @@ where
     T,
     requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
-    overflowing_add<T>(a, b)
+    overflowing_add(a, b)
 }
 
 pub pure fn sadd_with_overflow(a: T, b: T) -> Tuple<T, bool>
@@ -527,7 +527,7 @@ where
     T,
     requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
 {
-    overflowing_add<T>(a, b)
+    overflowing_add(a, b)
 }
 
 pub pure fn usub_with_overflow(a: T, b: T) -> Tuple<T, bool>
@@ -535,7 +535,7 @@ where
     T,
     requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
-    overflowing_sub<T>(a, b)
+    overflowing_sub(a, b)
 }
 
 pub pure fn ssub_with_overflow(a: T, b: T) -> Tuple<T, bool>
@@ -543,7 +543,7 @@ where
     T,
     requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
 {
-    overflowing_sub<T>(a, b)
+    overflowing_sub(a, b)
 }
 
 pub pure fn umul_with_overflow(a: T, b: T) -> Tuple<T, bool>
@@ -551,7 +551,7 @@ where
     T,
     requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
-    overflowing_mul<T>(a, b)
+    overflowing_mul(a, b)
 }
 
 pub pure fn smul_with_overflow(a: T, b: T) -> Tuple<T, bool>
@@ -559,7 +559,7 @@ where
     T,
     requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
 {
-    overflowing_mul<T>(a, b)
+    overflowing_mul(a, b)
 }
 
 pub pure fn uadd_sat(a: T, b: T) -> T
@@ -567,7 +567,7 @@ where
     T,
     requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
-    math_intrinsics.saturating_add<T>(a, b)
+    math_intrinsics.saturating_add(a, b)
 }
 
 pub pure fn sadd_sat(a: T, b: T) -> T
@@ -575,7 +575,7 @@ where
     T,
     requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
 {
-    math_intrinsics.saturating_add<T>(a, b)
+    math_intrinsics.saturating_add(a, b)
 }
 
 pub pure fn usub_sat(a: T, b: T) -> T
@@ -583,7 +583,7 @@ where
     T,
     requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
-    math_intrinsics.saturating_sub<T>(a, b)
+    math_intrinsics.saturating_sub(a, b)
 }
 
 pub pure fn ssub_sat(a: T, b: T) -> T
@@ -591,7 +591,7 @@ where
     T,
     requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
 {
-    math_intrinsics.saturating_sub<T>(a, b)
+    math_intrinsics.saturating_sub(a, b)
 }
 
 pub pure fn umin(a: T, b: T) -> T
@@ -599,7 +599,7 @@ where
     T,
     requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
-    math_intrinsics.min<T>(a, b)
+    math_intrinsics.min(a, b)
 }
 
 pub pure fn umax(a: T, b: T) -> T
@@ -607,7 +607,7 @@ where
     T,
     requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
-    math_intrinsics.max<T>(a, b)
+    math_intrinsics.max(a, b)
 }
 
 pub pure fn smin(a: T, b: T) -> T
@@ -615,7 +615,7 @@ where
     T,
     requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
 {
-    math_intrinsics.min<T>(a, b)
+    math_intrinsics.min(a, b)
 }
 
 pub pure fn smax(a: T, b: T) -> T
@@ -623,7 +623,7 @@ where
     T,
     requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
 {
-    math_intrinsics.max<T>(a, b)
+    math_intrinsics.max(a, b)
 }
 
 pub pure fn uint_widening_mul(a: T, b: T) -> Tuple<T, T>
@@ -631,7 +631,7 @@ where
     T,
     requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
-    (wrapping_mul<T>(a, b), mul_high<T>(a, b))
+    (wrapping_mul(a, b), mul_high(a, b))
 }
 
 pub pure fn sint_widening_mul(a: T, b: T) -> Tuple<T, T>
@@ -639,7 +639,7 @@ where
     T,
     requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
 {
-    (wrapping_mul<T>(a, b), mul_high<T>(a, b))
+    (wrapping_mul(a, b), mul_high(a, b))
 }
 
 pub pure fn uint_carrying_add(a: T, b: T, carry: bool) -> Tuple<T, bool>
@@ -650,10 +650,10 @@ where
     let one: T = 1;
     let zero: T = 0;
     let c: T = if carry { one } else { zero };
-    let ab = wrapping_add<T>(a, b);
-    let o1 = add_overflow<T>(a, b);
-    let sum = wrapping_add<T>(ab, c);
-    let o2 = add_overflow<T>(ab, c);
+    let ab = wrapping_add(a, b);
+    let o1 = add_overflow(a, b);
+    let sum = wrapping_add(ab, c);
+    let o2 = add_overflow(ab, c);
     (sum, o1 or o2)
 }
 
@@ -665,9 +665,9 @@ where
     let one: T = 1;
     let zero: T = 0;
     let c: T = if borrow { one } else { zero };
-    let ab = wrapping_sub<T>(a, b);
-    let o1 = sub_overflow<T>(a, b);
-    let diff = wrapping_sub<T>(ab, c);
-    let o2 = sub_overflow<T>(ab, c);
+    let ab = wrapping_sub(a, b);
+    let o1 = sub_overflow(a, b);
+    let diff = wrapping_sub(ab, c);
+    let o2 = sub_overflow(ab, c);
     (diff, o1 or o2)
 }

@@ -70,7 +70,7 @@ pub fn cursor_set_batch_count(written: usize) where A: Type, quote alloc: lift *
     cur.batch_count.* = written;
 }
 
-fn is_cursor_alloc() -> bool where A: Type {
+fn is_cursor_alloc(comptime A: Type) -> bool {
     inline if A == JsonCursorAlloc { true } else { false }
 }
 
@@ -78,8 +78,8 @@ pub fn deserialize_init_reader(
     input: Slice<u8>,
     default_max_depth: usize,
 ) -> !DeserializeErr Tuple<JsonRawReader, usize, usize> where A: Type, quote alloc: lift *A {
-    if is_cursor_alloc<A>() {
-        let (d, md) = cursor_begin<A>(alloc);
+    if is_cursor_alloc(A) {
+        let (d, md) = cursor_begin(alloc);
         let reader = unsafe { JsonRawReader.from_raw_parts(input.as_addr(), input.len()) }
         return (reader, d, md);
     }
@@ -88,8 +88,8 @@ pub fn deserialize_init_reader(
 }
 
 pub fn deserialize_finish_reader(reader: *JsonRawReader) -> !DeserializeErr void where A: Type, quote alloc: lift *A {
-    if is_cursor_alloc<A>() {
-        cursor_finish<A>(alloc, reader.position());
+    if is_cursor_alloc(A) {
+        cursor_finish(alloc, reader.position());
         return;
     }
     reader.expect_eof()
@@ -156,7 +156,7 @@ fn cttz_usize(m: u64) -> usize {
 ^inline_always
 unsafe fn parse_hex4_fast(p: usize, end: usize) -> u32 {
     return 0xFFFFFFFF while end.wrapping_sub(p) < 4;
-    let bp = builtin.mem.raw_ptr<u8>(p);
+    let bp = builtin.mem.raw_ptr(u8, p);
     let lut = unsafe { HEX_VAL_LUT.as_ptr().as(*u8) }
     let d0 = lut.padding_add(bp.*.as(usize)).*;
     let d1 = lut.padding_add(bp.padding_add(1).*.as(usize)).*;
@@ -170,8 +170,8 @@ unsafe fn parse_hex4_fast(p: usize, end: usize) -> u32 {
 unsafe fn skip_ws_ptr_slow(p_in: usize, e: usize) -> usize {
     var cur = p_in;
     while e.wrapping_sub(cur) >= 8 {
-        let cp = builtin.mem.raw_ptr<u8>(cur);
-        if cp.read_padding<u64>(0, .aligned = false) == 0x2020202020202020 {
+        let cp = builtin.mem.raw_ptr(u8, cur);
+        if cp.read_padding(0, u64, .aligned = false) == 0x2020202020202020 {
             cur = cur.wrapping_add(8);
             continue;
         }
@@ -181,7 +181,7 @@ unsafe fn skip_ws_ptr_slow(p_in: usize, e: usize) -> usize {
         break;
     }
     while cur < e {
-        let b = builtin.mem.raw_ptr<u8>(cur).*;
+        let b = builtin.mem.raw_ptr(u8, cur).*;
         return cur while b > 32 or (b != 32 and b != 10 and b != 13 and b != 9);
         cur = cur.wrapping_add(1);
     }
@@ -190,7 +190,7 @@ unsafe fn skip_ws_ptr_slow(p_in: usize, e: usize) -> usize {
 
 ^cold
 unsafe fn skip_ws_ptr_rare(p: usize, e: usize) -> usize {
-    let b0 = builtin.mem.raw_ptr<u8>(p).*;
+    let b0 = builtin.mem.raw_ptr(u8, p).*;
     return skip_ws_ptr_slow(p.wrapping_add(1), e) while b0 == 13 or b0 == 9;
     p
 }
@@ -199,23 +199,23 @@ unsafe fn skip_ws_ptr_rare(p: usize, e: usize) -> usize {
 pub unsafe fn skip_ws_ptr(p_in: usize, e: usize) -> usize {
     var p = p_in;
     return p while p >= e;
-    let b0 = builtin.mem.raw_ptr<u8>(p).*;
+    let b0 = builtin.mem.raw_ptr(u8, p).*;
     return p while b0 > 32;
     return skip_ws_ptr_rare(p, e) while b0 != 32 and b0 != 10;
     p = p.wrapping_add(1);
-    return p while p >= e or builtin.mem.raw_ptr<u8>(p).* > 32;
+    return p while p >= e or builtin.mem.raw_ptr(u8, p).* > 32;
     if e.wrapping_sub(p) >= 8 {
-        let d0 = builtin.math.bit_xor(builtin.mem.raw_ptr<u8>(p).read_padding<u64>(0, .aligned = false), 0x2020202020202020);
+        let d0 = builtin.math.bit_xor(builtin.mem.raw_ptr(u8, p).read_padding(0, u64, .aligned = false), 0x2020202020202020);
         if d0 != 0 {
             p = p.wrapping_add(cttz_usize(d0).wrapping_shr(3));
-            return p while p >= e or builtin.mem.raw_ptr<u8>(p).* > 32;
+            return p while p >= e or builtin.mem.raw_ptr(u8, p).* > 32;
         } else {
             p = p.wrapping_add(8);
             if e.wrapping_sub(p) >= 8 {
-                let d1 = builtin.math.bit_xor(builtin.mem.raw_ptr<u8>(p).read_padding<u64>(0, .aligned = false), 0x2020202020202020);
+                let d1 = builtin.math.bit_xor(builtin.mem.raw_ptr(u8, p).read_padding(0, u64, .aligned = false), 0x2020202020202020);
                 if d1 != 0 {
                     p = p.wrapping_add(cttz_usize(d1).wrapping_shr(3));
-                    return p while p >= e or builtin.mem.raw_ptr<u8>(p).* > 32;
+                    return p while p >= e or builtin.mem.raw_ptr(u8, p).* > 32;
                 } else {
                     p = p.wrapping_add(8);
                 }
@@ -239,7 +239,7 @@ unsafe fn scan_string_clean_end_short(start: usize, e: usize) -> usize {
         cur = cur.wrapping_add(16);
     }
     while cur < e {
-        let tb = builtin.mem.raw_ptr<u8>(cur).*;
+        let tb = builtin.mem.raw_ptr(u8, cur).*;
         return cur while tb < 32 or tb == 34 or tb == 92;
         cur = cur.wrapping_add(1);
     }
@@ -252,14 +252,14 @@ unsafe fn skip_string_body_raw(start: usize, end: usize) -> !DeserializeErr usiz
     while p < end {
         p = JsonRawReader.scan_string_clean_end(p, end);
         return error DeserializeErr.UnexpectedEof while p >= end;
-        let b = builtin.mem.raw_ptr<u8>(p).*;
+        let b = builtin.mem.raw_ptr(u8, p).*;
         return p.wrapping_add(1) while b == 34;
         return error DeserializeErr.SyntaxError while b < 32;
 
         -- b == '\\' (92)
         p = p.wrapping_add(1);
         return error DeserializeErr.UnexpectedEof while p >= end;
-        let esc = builtin.mem.raw_ptr<u8>(p).*;
+        let esc = builtin.mem.raw_ptr(u8, p).*;
         if esc < 128 and unesc_lut.padding_add(esc.as(usize)).* != 0 {
             p = p.wrapping_add(1);
         } else if esc == 117 {
@@ -267,7 +267,7 @@ unsafe fn skip_string_body_raw(start: usize, end: usize) -> !DeserializeErr usiz
             return error DeserializeErr.SyntaxError while u1 == 0xFFFFFFFF;
             p = p.wrapping_add(5);
             if u1 >= 0xD800 and u1 <= 0xDBFF {
-                let np = builtin.mem.raw_ptr<u8>(p);
+                let np = builtin.mem.raw_ptr(u8, p);
                 return error DeserializeErr.InvalidUtf8 while end.wrapping_sub(p) < 6 or np.* != 92 or np.padding_add(1).* != 117;
                 let u2 = parse_hex4_fast(p.wrapping_add(2), end);
                 return error DeserializeErr.SyntaxError while u2 == 0xFFFFFFFF;
@@ -285,51 +285,51 @@ unsafe fn skip_string_body_raw(start: usize, end: usize) -> !DeserializeErr usiz
 
 unsafe fn skip_number_raw(start: usize, end: usize) -> !DeserializeErr usize {
     var p = start;
-    if p < end and builtin.mem.raw_ptr<u8>(p).* == 45 {
+    if p < end and builtin.mem.raw_ptr(u8, p).* == 45 {
         p = p.wrapping_add(1);
     }
     return error DeserializeErr.SyntaxError while p >= end;
-    let first = builtin.mem.raw_ptr<u8>(p).*;
+    let first = builtin.mem.raw_ptr(u8, p).*;
     if first == 48 {
         p = p.wrapping_add(1);
         if p < end {
-            let nx = builtin.mem.raw_ptr<u8>(p).*;
+            let nx = builtin.mem.raw_ptr(u8, p).*;
             return error DeserializeErr.SyntaxError while nx >= 48 and nx <= 57;
         }
     } else if first >= 49 and first <= 57 {
         p = p.wrapping_add(1);
         while p < end {
-            break while builtin.mem.raw_ptr<u8>(p).*.wrapping_sub(48) > 9;
+            break while builtin.mem.raw_ptr(u8, p).*.wrapping_sub(48) > 9;
             p = p.wrapping_add(1);
         }
     } else {
         return error DeserializeErr.SyntaxError;
     }
 
-    if p < end and builtin.mem.raw_ptr<u8>(p).* == 46 {
+    if p < end and builtin.mem.raw_ptr(u8, p).* == 46 {
         p = p.wrapping_add(1);
-        return error DeserializeErr.SyntaxError while p >= end or builtin.mem.raw_ptr<u8>(p).*.wrapping_sub(48) > 9;
+        return error DeserializeErr.SyntaxError while p >= end or builtin.mem.raw_ptr(u8, p).*.wrapping_sub(48) > 9;
         p = p.wrapping_add(1);
         while p < end {
-            break while builtin.mem.raw_ptr<u8>(p).*.wrapping_sub(48) > 9;
+            break while builtin.mem.raw_ptr(u8, p).*.wrapping_sub(48) > 9;
             p = p.wrapping_add(1);
         }
     }
 
     if p < end {
-        let eb = builtin.mem.raw_ptr<u8>(p).*;
+        let eb = builtin.mem.raw_ptr(u8, p).*;
         if eb == 101 or eb == 69 {
             p = p.wrapping_add(1);
             if p < end {
-                let sb = builtin.mem.raw_ptr<u8>(p).*;
+                let sb = builtin.mem.raw_ptr(u8, p).*;
                 if sb == 43 or sb == 45 {
                     p = p.wrapping_add(1);
                 }
             }
-            return error DeserializeErr.SyntaxError while p >= end or builtin.mem.raw_ptr<u8>(p).*.wrapping_sub(48) > 9;
+            return error DeserializeErr.SyntaxError while p >= end or builtin.mem.raw_ptr(u8, p).*.wrapping_sub(48) > 9;
             p = p.wrapping_add(1);
             while p < end {
-                break while builtin.mem.raw_ptr<u8>(p).*.wrapping_sub(48) > 9;
+                break while builtin.mem.raw_ptr(u8, p).*.wrapping_sub(48) > 9;
                 p = p.wrapping_add(1);
             }
         }
@@ -342,7 +342,7 @@ unsafe fn decode_unicode_escape_at(esc_p: usize, e: usize, dst: *u8, out_written
     return error DeserializeErr.SyntaxError while u1 == 0xFFFFFFFF;
     var next_abs = esc_p.wrapping_add(5);
     if u1 >= 55296 and u1 <= 56319 {
-        let np = builtin.mem.raw_ptr<u8>(next_abs);
+        let np = builtin.mem.raw_ptr(u8, next_abs);
         return error DeserializeErr.InvalidUtf8 while e.wrapping_sub(next_abs) < 6 or np.* != 92 or np.padding_add(1).* != 117;
         let u2 = parse_hex4_fast(next_abs.wrapping_add(2), e);
         return error DeserializeErr.SyntaxError while u2 == 0xFFFFFFFF;
@@ -376,7 +376,7 @@ where
     let unesc_lut = unsafe { UNESC_CHAR_LUT.as_ptr().as(*u8) }
     var p = p_in;
     while p < e {
-        var cur_b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
+        var cur_b = unsafe { builtin.mem.raw_ptr(u8, p).* }
         if cur_b != 92 {
             if cur_b == 34 {
                 unsafe {
@@ -423,7 +423,7 @@ where
                 }
                 return error DeserializeErr.UnexpectedEof;
             }
-            cur_b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
+            cur_b = unsafe { builtin.mem.raw_ptr(u8, p).* }
             if cur_b == 34 {
                 unsafe {
                     buf.set_len(out_len);
@@ -462,7 +462,7 @@ where
             base = buf.as_addr();
             cap = buf.capacity();
         }
-        let esc = unsafe { builtin.mem.raw_ptr<u8>(p).* }
+        let esc = unsafe { builtin.mem.raw_ptr(u8, p).* }
         let mapped = if esc < 128 {
             unsafe { unesc_lut.padding_add(esc.as(usize)).* }
         } else {
@@ -470,13 +470,13 @@ where
         }
         if mapped != 0 {
             unsafe {
-                builtin.mem.raw_ptr<u8>(base.wrapping_add(out_len)).* = mapped;
+                builtin.mem.raw_ptr(u8, base.wrapping_add(out_len)).* = mapped;
             }
             out_len = out_len.wrapping_add(1);
             p = p.wrapping_add(1);
         } else if esc == 117 {
             var nw: usize = 0;
-            p = unsafe { decode_unicode_escape_at(p, e, builtin.mem.raw_ptr<u8>(base.wrapping_add(out_len)), nw.ref) } match {
+            p = unsafe { decode_unicode_escape_at(p, e, builtin.mem.raw_ptr(u8, base.wrapping_add(out_len)), nw.ref) } match {
                 np! => np,
                 error err => {
                     unsafe {
@@ -516,14 +516,14 @@ unsafe fn unescape_chunk_64(p: usize, e: usize, base: *u8, out_len_ref: *usize, 
             let src_s = p.wrapping_add(cur_off);
             let dst_p = base.padding_add(out_len);
             if span <= 8 and cur_off <= 56 {
-                dst_p.write_padding<u64>(0, builtin.mem.raw_ptr<u8>(src_s).read_padding<u64>(0, .aligned = false), .aligned = false);
+                dst_p.write_padding(0, builtin.mem.raw_ptr(u8, src_s).read_padding(0, u64, .aligned = false), .aligned = false);
             } else {
                 simd.bytes.copy_bytes_short_64(builtin.mem.ptr_addr(dst_p), src_s, span);
             }
             out_len = out_len.wrapping_add(span);
         }
         let abs_p = p.wrapping_add(pos);
-        let b = builtin.mem.raw_ptr<u8>(abs_p).*;
+        let b = builtin.mem.raw_ptr(u8, abs_p).*;
         if b != 92 {
             if b == 34 {
                 out_len_ref.* = out_len;
@@ -538,7 +538,7 @@ unsafe fn unescape_chunk_64(p: usize, e: usize, base: *u8, out_len_ref: *usize, 
             out_len_ref.* = out_len;
             return error DeserializeErr.UnexpectedEof;
         }
-        let esc = builtin.mem.raw_ptr<u8>(esc_p).*;
+        let esc = builtin.mem.raw_ptr(u8, esc_p).*;
         let mapped = unesc_lut.padding_add(esc.as(usize)).*;
         if mapped != 0 {
             base.padding_add(out_len).* = mapped;
@@ -628,7 +628,7 @@ where
             base = buf.ref.as_addr();
             cap = buf.ref.capacity();
         }
-        let next_p = unsafe { unescape_chunk_64(p, e, builtin.mem.raw_ptr<u8>(base), out_len.ref, unesc_lut, done_pos.ref) } match {
+        let next_p = unsafe { unescape_chunk_64(p, e, builtin.mem.raw_ptr(u8, base), out_len.ref, unesc_lut, done_pos.ref) } match {
             np! => np,
             error err => {
                 unsafe {
@@ -748,7 +748,7 @@ impl JsonRawReader {
         let e = self.end.*;
         let p = unsafe { skip_ws_ptr(self.pos.*, e) }
         self.pos.* = p;
-        (unsafe { builtin.mem.raw_ptr<u8>(p) }, e.wrapping_sub(p))
+        (unsafe { builtin.mem.raw_ptr(u8, p) }, e.wrapping_sub(p))
     }
 
     pub fn peek_byte_ws(*self) -> ?u8 {
@@ -807,7 +807,7 @@ impl JsonRawReader {
     ^inline_always
     pub fn try_consume_null(*self) -> bool {
         let (p, rem) = self.skip_ws_cursor();
-        if rem >= 4 and unsafe { p.read_padding<u32>(0, .aligned = false) } == 0x6C6C756E {
+        if rem >= 4 and unsafe { p.read_padding(0, u32, .aligned = false) } == 0x6C6C756E {
             self.advance(4);
             return true;
         }
@@ -827,13 +827,13 @@ impl JsonRawReader {
         return error DeserializeErr.UnexpectedEof while rem == 0;
         when {
             p.* == 116 => {
-                return error DeserializeErr.SyntaxError while rem < 4 or unsafe { p.read_padding<u32>(0, .aligned = false) } != 0x65757274;
+                return error DeserializeErr.SyntaxError while rem < 4 or unsafe { p.read_padding(0, u32, .aligned = false) } != 0x65757274;
                 self.advance(4);
                 true
             },
             p.* == 102 => {
                 return error DeserializeErr.SyntaxError while rem < 5
-                    or unsafe { p.read_padding<u32>(0, .aligned = false) } != 0x736C6166
+                    or unsafe { p.read_padding(0, u32, .aligned = false) } != 0x736C6166
                     or unsafe { p.padding_add(4).* } != 101;
                 self.advance(5);
                 false
@@ -842,7 +842,7 @@ impl JsonRawReader {
         }
     }
 
-    pub fn read_num(*self) -> !DeserializeErr T where T: Type {
+    pub fn read_num(*self, comptime T: Type) -> !DeserializeErr T {
         let e = self.end.*;
         let p = unsafe { skip_ws_ptr(self.pos.*, e) }
         inline if T is do {
@@ -853,7 +853,7 @@ impl JsonRawReader {
                     self.pos.* = fast_p;
                     return out;
                 }
-                let (v, np) = unsafe { parse_int_raw<u64>(p, e) }.use(num_err_to_deserialize_err)!;
+                let (v, np) = unsafe { parse_int_raw(u64, p, e) }.use(num_err_to_deserialize_err)!;
                 self.pos.* = np;
                 v
             },
@@ -864,7 +864,7 @@ impl JsonRawReader {
                     self.pos.* = fast_p;
                     return out;
                 }
-                let (v, np) = unsafe { parse_int_raw<i64>(p, e) }.use(num_err_to_deserialize_err)!;
+                let (v, np) = unsafe { parse_int_raw(i64, p, e) }.use(num_err_to_deserialize_err)!;
                 self.pos.* = np;
                 v
             },
@@ -885,7 +885,7 @@ impl JsonRawReader {
                 v
             },
             _ => {
-                let (v, np) = unsafe { parse_int_raw<T>(p, e) }.use(num_err_to_deserialize_err)!;
+                let (v, np) = unsafe { parse_int_raw(T, p, e) }.use(num_err_to_deserialize_err)!;
                 self.pos.* = np;
                 v
             },
@@ -914,13 +914,13 @@ impl JsonRawReader {
         Expects `'"'` at `p`. Returns `0` on escapes, >= 64B strings, or near-EOF.
     -}
     pub unsafe fn try_scan_clean_string_inline(p: usize, e: usize, out_len: *usize) -> usize {
-        return 0 while e.wrapping_sub(p) < 65 or builtin.mem.raw_ptr<u8>(p).* != 34;
+        return 0 while e.wrapping_sub(p) < 65 or builtin.mem.raw_ptr(u8, p).* != 34;
         let start = p.wrapping_add(1);
         let m64 = simd.bytes.find_json_escape_mask_64(start);
         return 0 while m64 == 0;
         let tz = cttz_usize(m64);
         let hit = start.wrapping_add(tz);
-        return 0 while builtin.mem.raw_ptr<u8>(hit).* != 34;
+        return 0 while builtin.mem.raw_ptr(u8, hit).* != 34;
         out_len.* = tz;
         hit.wrapping_add(1)
     }
@@ -1032,7 +1032,7 @@ impl JsonRawReader {
         let start = p0.wrapping_add(1);
         let hit = JsonRawReader.scan_string_clean_end(start, e);
         return error DeserializeErr.UnexpectedEof while hit >= e;
-        let b = builtin.mem.raw_ptr<u8>(hit).*;
+        let b = builtin.mem.raw_ptr(u8, hit).*;
         var key_len: usize = 0;
         var has_esc = false;
         var p: usize = 0;
@@ -1047,14 +1047,14 @@ impl JsonRawReader {
             has_esc = true;
             p = after_quote;
         }
-        if p < e and builtin.mem.raw_ptr<u8>(p).* != 58 {
+        if p < e and builtin.mem.raw_ptr(u8, p).* != 58 {
             p = skip_ws_ptr(p, e);
         }
         if p >= e {
             self.pos.* = p;
             return error DeserializeErr.UnexpectedEof;
         }
-        if builtin.mem.raw_ptr<u8>(p).* != 58 {
+        if builtin.mem.raw_ptr(u8, p).* != 58 {
             self.pos.* = p;
             return error DeserializeErr.SyntaxError;
         }
@@ -1071,12 +1071,12 @@ impl JsonRawReader {
     unsafe fn try_scan_key_colon_fast(p0: usize, e: usize, out_start: *usize, out_len: *usize) -> usize {
         return 0 while e.wrapping_sub(p0) < 18;
         let start = p0.wrapping_add(1);
-        let sp = builtin.mem.raw_ptr<u8>(start);
-        let m0 = swar_escape_mask(sp.read_padding<u64>(0, .aligned = false));
+        let sp = builtin.mem.raw_ptr(u8, start);
+        let m0 = swar_escape_mask(sp.read_padding(0, u64, .aligned = false));
         let tz: usize = if m0 != 0 {
             cttz_usize(m0).wrapping_shr(3)
         } else {
-            let m1 = swar_escape_mask(sp.read_padding<u64>(8, .aligned = false));
+            let m1 = swar_escape_mask(sp.read_padding(8, u64, .aligned = false));
             if m1 != 0 {
                 8usize.wrapping_add(cttz_usize(m1).wrapping_shr(3))
             } else {
@@ -1087,11 +1087,11 @@ impl JsonRawReader {
             }
         }
         let hit = start.wrapping_add(tz);
-        return 0 while builtin.mem.raw_ptr<u8>(hit).* != 34;
+        return 0 while builtin.mem.raw_ptr(u8, hit).* != 34;
         var p = hit.wrapping_add(1);
-        if builtin.mem.raw_ptr<u8>(p).* != 58 {
+        if builtin.mem.raw_ptr(u8, p).* != 58 {
             p = skip_ws_ptr(p, e);
-            return 0 while p >= e or builtin.mem.raw_ptr<u8>(p).* != 58;
+            return 0 while p >= e or builtin.mem.raw_ptr(u8, p).* != 58;
         }
         p = skip_ws_ptr(p.wrapping_add(1), e);
         out_start.* = start;
@@ -1104,7 +1104,7 @@ impl JsonRawReader {
         let e = self.end.*;
         var p = unsafe { skip_ws_ptr(self.pos.*, e) }
         return -1 while p >= e;
-        let b = unsafe { builtin.mem.raw_ptr<u8>(p).* }
+        let b = unsafe { builtin.mem.raw_ptr(u8, p).* }
         if b == 125 {
             self.pos.* = p.wrapping_add(1);
             return 0;
@@ -1112,7 +1112,7 @@ impl JsonRawReader {
         inline if expect_comma {
             return -1 while b != 44;
             p = unsafe { skip_ws_ptr(p.wrapping_add(1), e) }
-            return -1 while p >= e or unsafe { builtin.mem.raw_ptr<u8>(p).* } != 34;
+            return -1 while p >= e or unsafe { builtin.mem.raw_ptr(u8, p).* } != 34;
         } else {
             return -1 while b != 34;
         }
@@ -1212,17 +1212,17 @@ impl JsonRawReader {
                     }
                 },
                 b == 116 => {
-                    return error DeserializeErr.SyntaxError while rem < 4 or unsafe { bp.read_padding<u32>(0, .aligned = false) } != 0x65757274;
+                    return error DeserializeErr.SyntaxError while rem < 4 or unsafe { bp.read_padding(0, u32, .aligned = false) } != 0x65757274;
                     self.advance(4);
                 },
                 b == 102 => {
                     return error DeserializeErr.SyntaxError while rem < 5
-                        or unsafe { bp.read_padding<u32>(0, .aligned = false) } != 0x736C6166
+                        or unsafe { bp.read_padding(0, u32, .aligned = false) } != 0x736C6166
                         or unsafe { bp.padding_add(4).* } != 101;
                     self.advance(5);
                 },
                 b == 110 => {
-                    return error DeserializeErr.SyntaxError while rem < 4 or unsafe { bp.read_padding<u32>(0, .aligned = false) } != 0x6C6C756E;
+                    return error DeserializeErr.SyntaxError while rem < 4 or unsafe { bp.read_padding(0, u32, .aligned = false) } != 0x6C6C756E;
                     self.advance(4);
                 },
                 else => return error DeserializeErr.SyntaxError,

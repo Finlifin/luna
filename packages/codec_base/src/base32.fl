@@ -105,11 +105,11 @@ pure fn encoded_base32_len(len: usize, emit_pad: bool) -> usize {
 }
 
 unsafe fn encode_b32_block5(src: usize, dst: usize, enc_lut: usize) {
-    let b0 = builtin.mem.raw_read<u8>(src);
-    let b1 = builtin.mem.raw_read<u8>(src.wrapping_add(1usize));
-    let b2 = builtin.mem.raw_read<u8>(src.wrapping_add(2usize));
-    let b3 = builtin.mem.raw_read<u8>(src.wrapping_add(3usize));
-    let b4 = builtin.mem.raw_read<u8>(src.wrapping_add(4usize));
+    let b0 = builtin.mem.raw_read(u8, src);
+    let b1 = builtin.mem.raw_read(u8, src.wrapping_add(1usize));
+    let b2 = builtin.mem.raw_read(u8, src.wrapping_add(2usize));
+    let b3 = builtin.mem.raw_read(u8, src.wrapping_add(3usize));
+    let b4 = builtin.mem.raw_read(u8, src.wrapping_add(4usize));
 
     let q0 = b0.wrapping_shr(3u32).as(usize);
     let q1 = builtin.math.bit_or(builtin.math.bit_and(b0, 7u8).wrapping_shl(2u32), b1.wrapping_shr(6u32)).as(usize);
@@ -120,14 +120,14 @@ unsafe fn encode_b32_block5(src: usize, dst: usize, enc_lut: usize) {
     let q6 = builtin.math.bit_or(builtin.math.bit_and(b3, 3u8).wrapping_shl(3u32), b4.wrapping_shr(5u32)).as(usize);
     let q7 = builtin.math.bit_and(b4, 31u8).as(usize);
 
-    builtin.mem.raw_write<u8>(dst, builtin.mem.raw_read<u8>(enc_lut.wrapping_add(q0)));
-    builtin.mem.raw_write<u8>(dst.wrapping_add(1usize), builtin.mem.raw_read<u8>(enc_lut.wrapping_add(q1)));
-    builtin.mem.raw_write<u8>(dst.wrapping_add(2usize), builtin.mem.raw_read<u8>(enc_lut.wrapping_add(q2)));
-    builtin.mem.raw_write<u8>(dst.wrapping_add(3usize), builtin.mem.raw_read<u8>(enc_lut.wrapping_add(q3)));
-    builtin.mem.raw_write<u8>(dst.wrapping_add(4usize), builtin.mem.raw_read<u8>(enc_lut.wrapping_add(q4)));
-    builtin.mem.raw_write<u8>(dst.wrapping_add(5usize), builtin.mem.raw_read<u8>(enc_lut.wrapping_add(q5)));
-    builtin.mem.raw_write<u8>(dst.wrapping_add(6usize), builtin.mem.raw_read<u8>(enc_lut.wrapping_add(q6)));
-    builtin.mem.raw_write<u8>(dst.wrapping_add(7usize), builtin.mem.raw_read<u8>(enc_lut.wrapping_add(q7)));
+    builtin.mem.raw_write(dst, builtin.mem.raw_read(u8, enc_lut.wrapping_add(q0)));
+    builtin.mem.raw_write(dst.wrapping_add(1usize), builtin.mem.raw_read(u8, enc_lut.wrapping_add(q1)));
+    builtin.mem.raw_write(dst.wrapping_add(2usize), builtin.mem.raw_read(u8, enc_lut.wrapping_add(q2)));
+    builtin.mem.raw_write(dst.wrapping_add(3usize), builtin.mem.raw_read(u8, enc_lut.wrapping_add(q3)));
+    builtin.mem.raw_write(dst.wrapping_add(4usize), builtin.mem.raw_read(u8, enc_lut.wrapping_add(q4)));
+    builtin.mem.raw_write(dst.wrapping_add(5usize), builtin.mem.raw_read(u8, enc_lut.wrapping_add(q5)));
+    builtin.mem.raw_write(dst.wrapping_add(6usize), builtin.mem.raw_read(u8, enc_lut.wrapping_add(q6)));
+    builtin.mem.raw_write(dst.wrapping_add(7usize), builtin.mem.raw_read(u8, enc_lut.wrapping_add(q7)));
 }
 
 unsafe fn encode_base32_raw(
@@ -151,11 +151,11 @@ unsafe fn encode_base32_raw(
     return dst.wrapping_sub(dst_base) while rem == 0usize;
 
     var tail_in = Array<u8, 5>.from_repeat(0u8);
-    let tin_addr = builtin.mem.ptr_addr<u8>(tail_in.as_mut_ptr());
+    let tin_addr = builtin.mem.ptr_addr(tail_in.as_mut_ptr());
     builtin.mem.copy_bytes_nonoverlapping(tin_addr, src, rem);
 
     var tail_out = Array<u8, 8>.from_repeat(61u8);
-    let tout_addr = builtin.mem.ptr_addr<u8>(tail_out.as_mut_ptr());
+    let tout_addr = builtin.mem.ptr_addr(tail_out.as_mut_ptr());
     encode_b32_block5(tin_addr, tout_addr, enc_lut);
 
     let chars: usize = if rem == 1usize {
@@ -193,11 +193,11 @@ unsafe fn write_b32_block5(
         q6.wrapping_shr(3u32),
     );
     let b4 = builtin.math.bit_or(q6.wrapping_shl(5u32), q7);
-    builtin.mem.raw_write<u8>(dst, b0);
-    builtin.mem.raw_write<u8>(dst.wrapping_add(1usize), b1);
-    builtin.mem.raw_write<u8>(dst.wrapping_add(2usize), b2);
-    builtin.mem.raw_write<u8>(dst.wrapping_add(3usize), b3);
-    builtin.mem.raw_write<u8>(dst.wrapping_add(4usize), b4);
+    builtin.mem.raw_write(dst, b0);
+    builtin.mem.raw_write(dst.wrapping_add(1usize), b1);
+    builtin.mem.raw_write(dst.wrapping_add(2usize), b2);
+    builtin.mem.raw_write(dst.wrapping_add(3usize), b3);
+    builtin.mem.raw_write(dst.wrapping_add(4usize), b4);
 }
 
 unsafe fn decode_b32_tail(
@@ -212,7 +212,7 @@ unsafe fn decode_b32_tail(
         if strict_trailing_bits and builtin.math.bit_and(q1, 3u8) != 0u8 {
             return error CodecErr.MalformedInput;
         }
-        builtin.mem.raw_write<u8>(out_buf, builtin.math.bit_or(q0.wrapping_shl(3u32), q1.wrapping_shr(2u32)));
+        builtin.mem.raw_write(out_buf, builtin.math.bit_or(q0.wrapping_shl(3u32), q1.wrapping_shr(2u32)));
         return 1usize;
     }
     let q2 = chunk[2].*;
@@ -256,7 +256,7 @@ where
     let emit_pad = should_emit_pad(config.padding);
     let src_base = input.ref.as_addr();
     var scratch = Array<u8, 256>.from_repeat(0u8);
-    let scratch_addr = unsafe { builtin.mem.ptr_addr<u8>(scratch.as_mut_ptr()) };
+    let scratch_addr = unsafe { builtin.mem.ptr_addr(scratch.as_mut_ptr()) };
 
     -- 160-byte input -> 256-byte output chunks (exact multiples of 5)
     var pos: usize = 0usize;
@@ -295,20 +295,20 @@ where
     var total_symbols: usize = 0usize;
 
     var out_buf = Array<u8, 160>.from_repeat(0u8);
-    let out_addr = unsafe { builtin.mem.ptr_addr<u8>(out_buf.as_mut_ptr()) };
+    let out_addr = unsafe { builtin.mem.ptr_addr(out_buf.as_mut_ptr()) };
     var out_pos: usize = 0usize;
 
     unsafe {
         -- Fast 8-char -> 5-byte bulk loop while clean data symbols align
         while cur.wrapping_add(8usize) <= src_end and chunk_len == 0usize and pad_seen == 0usize {
-            let q0 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(cur).as(usize)));
-            let q1 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(cur.wrapping_add(1usize)).as(usize)));
-            let q2 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(cur.wrapping_add(2usize)).as(usize)));
-            let q3 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(cur.wrapping_add(3usize)).as(usize)));
-            let q4 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(cur.wrapping_add(4usize)).as(usize)));
-            let q5 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(cur.wrapping_add(5usize)).as(usize)));
-            let q6 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(cur.wrapping_add(6usize)).as(usize)));
-            let q7 = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(cur.wrapping_add(7usize)).as(usize)));
+            let q0 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, cur).as(usize)));
+            let q1 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, cur.wrapping_add(1usize)).as(usize)));
+            let q2 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, cur.wrapping_add(2usize)).as(usize)));
+            let q3 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, cur.wrapping_add(3usize)).as(usize)));
+            let q4 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, cur.wrapping_add(4usize)).as(usize)));
+            let q5 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, cur.wrapping_add(5usize)).as(usize)));
+            let q6 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, cur.wrapping_add(6usize)).as(usize)));
+            let q7 = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, cur.wrapping_add(7usize)).as(usize)));
 
             let any_special = builtin.math.bit_or(
                 builtin.math.bit_or(builtin.math.bit_or(q0, q1), builtin.math.bit_or(q2, q3)),
@@ -329,7 +329,7 @@ where
 
         -- General loop for hyphens, padding, and tail bytes
         while cur < src_end {
-            let ch = builtin.mem.raw_read<u8>(cur);
+            let ch = builtin.mem.raw_read(u8, cur);
             cur = cur.wrapping_add(1usize);
 
             if config.allow_hyphens and ch == 45u8 {
@@ -343,7 +343,7 @@ where
             if pad_seen > 0usize {
                 return error CodecErr.InvalidPadding;
             }
-            let q = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(ch.as(usize)));
+            let q = builtin.mem.raw_read(u8, dec_lut.wrapping_add(ch.as(usize)));
             if q >= 32u8 {
                 return error CodecErr.MalformedInput;
             }
@@ -392,7 +392,7 @@ where
 
     var tail_bytes = Array<u8, 5>.from_repeat(0u8);
     unsafe {
-        let t_addr = builtin.mem.ptr_addr<u8>(tail_bytes.as_mut_ptr());
+        let t_addr = builtin.mem.ptr_addr(tail_bytes.as_mut_ptr());
         let tail_len = decode_b32_tail(chunk.ref, chunk_len, config.strict_trailing_bits, t_addr)!;
         out.write_raw_bytes(t_addr, tail_len)!;
     }

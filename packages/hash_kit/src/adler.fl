@@ -44,14 +44,14 @@ impl Adler32 {
                 let block_end = cur.wrapping_add(chunk);
 
                 while cur.wrapping_add(16usize) <= block_end {
-                    let b0 = builtin.mem.raw_read<u8>(cur).as(u32);
-                    let b1 = builtin.mem.raw_read<u8>(cur.wrapping_add(1usize)).as(u32);
-                    let b2 = builtin.mem.raw_read<u8>(cur.wrapping_add(2usize)).as(u32);
-                    let b3 = builtin.mem.raw_read<u8>(cur.wrapping_add(3usize)).as(u32);
-                    let b4 = builtin.mem.raw_read<u8>(cur.wrapping_add(4usize)).as(u32);
-                    let b5 = builtin.mem.raw_read<u8>(cur.wrapping_add(5usize)).as(u32);
-                    let b6 = builtin.mem.raw_read<u8>(cur.wrapping_add(6usize)).as(u32);
-                    let b7 = builtin.mem.raw_read<u8>(cur.wrapping_add(7usize)).as(u32);
+                    let b0 = builtin.mem.raw_read(u8, cur).as(u32);
+                    let b1 = builtin.mem.raw_read(u8, cur.wrapping_add(1usize)).as(u32);
+                    let b2 = builtin.mem.raw_read(u8, cur.wrapping_add(2usize)).as(u32);
+                    let b3 = builtin.mem.raw_read(u8, cur.wrapping_add(3usize)).as(u32);
+                    let b4 = builtin.mem.raw_read(u8, cur.wrapping_add(4usize)).as(u32);
+                    let b5 = builtin.mem.raw_read(u8, cur.wrapping_add(5usize)).as(u32);
+                    let b6 = builtin.mem.raw_read(u8, cur.wrapping_add(6usize)).as(u32);
+                    let b7 = builtin.mem.raw_read(u8, cur.wrapping_add(7usize)).as(u32);
                     s1 = s1.wrapping_add(b0); s2 = s2.wrapping_add(s1);
                     s1 = s1.wrapping_add(b1); s2 = s2.wrapping_add(s1);
                     s1 = s1.wrapping_add(b2); s2 = s2.wrapping_add(s1);
@@ -61,14 +61,14 @@ impl Adler32 {
                     s1 = s1.wrapping_add(b6); s2 = s2.wrapping_add(s1);
                     s1 = s1.wrapping_add(b7); s2 = s2.wrapping_add(s1);
 
-                    let b8 = builtin.mem.raw_read<u8>(cur.wrapping_add(8usize)).as(u32);
-                    let b9 = builtin.mem.raw_read<u8>(cur.wrapping_add(9usize)).as(u32);
-                    let b10 = builtin.mem.raw_read<u8>(cur.wrapping_add(10usize)).as(u32);
-                    let b11 = builtin.mem.raw_read<u8>(cur.wrapping_add(11usize)).as(u32);
-                    let b12 = builtin.mem.raw_read<u8>(cur.wrapping_add(12usize)).as(u32);
-                    let b13 = builtin.mem.raw_read<u8>(cur.wrapping_add(13usize)).as(u32);
-                    let b14 = builtin.mem.raw_read<u8>(cur.wrapping_add(14usize)).as(u32);
-                    let b15 = builtin.mem.raw_read<u8>(cur.wrapping_add(15usize)).as(u32);
+                    let b8 = builtin.mem.raw_read(u8, cur.wrapping_add(8usize)).as(u32);
+                    let b9 = builtin.mem.raw_read(u8, cur.wrapping_add(9usize)).as(u32);
+                    let b10 = builtin.mem.raw_read(u8, cur.wrapping_add(10usize)).as(u32);
+                    let b11 = builtin.mem.raw_read(u8, cur.wrapping_add(11usize)).as(u32);
+                    let b12 = builtin.mem.raw_read(u8, cur.wrapping_add(12usize)).as(u32);
+                    let b13 = builtin.mem.raw_read(u8, cur.wrapping_add(13usize)).as(u32);
+                    let b14 = builtin.mem.raw_read(u8, cur.wrapping_add(14usize)).as(u32);
+                    let b15 = builtin.mem.raw_read(u8, cur.wrapping_add(15usize)).as(u32);
                     s1 = s1.wrapping_add(b8); s2 = s2.wrapping_add(s1);
                     s1 = s1.wrapping_add(b9); s2 = s2.wrapping_add(s1);
                     s1 = s1.wrapping_add(b10); s2 = s2.wrapping_add(s1);
@@ -81,7 +81,7 @@ impl Adler32 {
                 }
 
                 while cur < block_end {
-                    s1 = s1.wrapping_add(builtin.mem.raw_read<u8>(cur).as(u32));
+                    s1 = s1.wrapping_add(builtin.mem.raw_read(u8, cur).as(u32));
                     s2 = s2.wrapping_add(s1);
                     cur = cur.wrapping_add(1usize);
                 }

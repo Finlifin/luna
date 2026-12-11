@@ -94,7 +94,7 @@ impl Layout {
         Layout.new(total'bitvec[0..64].as(u64), self.alignment)
     }
 
-    pub pure fn of() -> ?Self where T {
+    pub pure fn of(comptime T: Type) -> ?Self {
         let size = usize_to_u64(Type.size_of(T)) match {
             value? => value,
             null => return null,
@@ -106,8 +106,8 @@ impl Layout {
         Layout.new(size, alignment)
     }
 
-    pub pure fn array(count: u64) -> ?Self where T {
-        let element = Layout.of<T>() match {
+    pub pure fn array(comptime T: Type, count: u64) -> ?Self {
+        let element = Layout.of(T) match {
             value? => value,
             null => return null,
         }

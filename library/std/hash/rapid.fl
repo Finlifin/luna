@@ -19,45 +19,41 @@ const SECRET3: u64 = 12362646850211619753;  -- 0xab9063386b420ba9
 const DEFAULT_SEED: u64 = 13684210772503513961; -- 0xbdd89aa982704029
 
 pure fn xor64(a: u64, b: u64) -> u64 {
-    builtin.math.bit_xor<u64>(a, b)
+    builtin.math.bit_xor(a, b)
 }
 
 pure fn or64(a: u64, b: u64) -> u64 {
-    builtin.math.bit_or<u64>(a, b)
+    builtin.math.bit_or(a, b)
 }
 
 pure fn shl64(a: u64, bits: u32) -> u64 {
-    builtin.math.wrapping_shl<u64>(a, bits)
+    builtin.math.wrapping_shl(a, bits)
 }
 
 pure fn shr64(a: u64, bits: u32) -> u64 {
-    builtin.math.wrapping_shr<u64>(a, bits)
+    builtin.math.wrapping_shr(a, bits)
 }
 
 {- 128-bit widening multiply-xor-fold: `lo(a * b) ^ hi(a * b)`. -}
 pub pure fn rapid_mix(a: u64, b: u64) -> u64 {
-    let prod = builtin.math.wrapping_mul<u128>(a'bitvec.as(u128), b'bitvec.as(u128));
+    let prod = builtin.math.wrapping_mul(a'bitvec.as(u128), b'bitvec.as(u128));
     let lo = prod'bitvec[0..64].as(u64);
     let hi = prod'bitvec[64..128].as(u64);
     xor64(lo, hi)
 }
 
 unsafe fn read_u64_unaligned(addr: usize) -> u64 {
-    builtin.mem.raw_read_unaligned<u64>(addr)
+    builtin.mem.raw_read_unaligned(u64, addr)
 }
 
 unsafe fn read_u32_unaligned(addr: usize) -> u64 {
-    builtin.mem.raw_read_unaligned<u32>(addr).as(u64)
+    builtin.mem.raw_read_unaligned(u32, addr).as(u64)
 }
 
 unsafe fn read_small(base: usize, len: usize) -> u64 {
-    let b0 = builtin.mem.raw_read<u8>(base).as(u64);
-    let b_mid = builtin.mem.raw_read<u8>(
-        builtin.math.wrapping_add<usize>(base, builtin.math.wrapping_shr<usize>(len, 1)),
-    ).as(u64);
-    let b_last = builtin.mem.raw_read<u8>(
-        builtin.math.wrapping_add<usize>(base, len - 1),
-    ).as(u64);
+    let b0 = builtin.mem.raw_read(u8, base).as(u64);
+    let b_mid = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, builtin.math.wrapping_shr<usize>(len, 1)),).as(u64);
+    let b_last = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, len - 1),).as(u64);
     or64(or64(shl64(b0, 56u32), shl64(b_mid, 32u32)), b_last)
 }
 
@@ -73,10 +69,10 @@ pub unsafe fn rapid_hash_bytes(base: usize, len: usize, seed_in: u64) -> u64 {
 
     if len <= 16 {
         if len >= 4 {
-            let delta = builtin.math.wrapping_shr<usize>(len, 3);
-            let p_end = builtin.math.wrapping_add<usize>(base, len - 4);
-            let p_d = builtin.math.wrapping_add<usize>(base, delta);
-            let p_end_d = builtin.math.wrapping_add<usize>(base, len - 4 - delta);
+            let delta = builtin.math.wrapping_shr(len, 3);
+            let p_end = builtin.math.wrapping_add(base, len - 4);
+            let p_d = builtin.math.wrapping_add(base, delta);
+            let p_end_d = builtin.math.wrapping_add(base, len - 4 - delta);
             a = or64(shl64(read_u32_unaligned(base), 32u32), read_u32_unaligned(p_end));
             b = or64(shl64(read_u32_unaligned(p_d), 32u32), read_u32_unaligned(p_end_d));
         } else if len > 0 {
@@ -92,17 +88,17 @@ pub unsafe fn rapid_hash_bytes(base: usize, len: usize, seed_in: u64) -> u64 {
             while i >= 48 {
                 seed = rapid_mix(
                     xor64(read_u64_unaligned(p), SECRET0),
-                    xor64(read_u64_unaligned(builtin.math.wrapping_add<usize>(p, 8)), seed),
+                    xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 8)), seed),
                 );
                 see1 = rapid_mix(
-                    xor64(read_u64_unaligned(builtin.math.wrapping_add<usize>(p, 16)), SECRET1),
-                    xor64(read_u64_unaligned(builtin.math.wrapping_add<usize>(p, 24)), see1),
+                    xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 16)), SECRET1),
+                    xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 24)), see1),
                 );
                 see2 = rapid_mix(
-                    xor64(read_u64_unaligned(builtin.math.wrapping_add<usize>(p, 32)), SECRET2),
-                    xor64(read_u64_unaligned(builtin.math.wrapping_add<usize>(p, 40)), see2),
+                    xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 32)), SECRET2),
+                    xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 40)), see2),
                 );
-                p = builtin.math.wrapping_add<usize>(p, 48);
+                p = builtin.math.wrapping_add(p, 48);
                 i = i - 48;
             }
             seed = xor64(seed, xor64(see1, see2));
@@ -110,22 +106,22 @@ pub unsafe fn rapid_hash_bytes(base: usize, len: usize, seed_in: u64) -> u64 {
         if i > 16 {
             seed = rapid_mix(
                 xor64(read_u64_unaligned(p), SECRET2),
-                xor64(read_u64_unaligned(builtin.math.wrapping_add<usize>(p, 8)), seed),
+                xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 8)), seed),
             );
             if i > 32 {
                 seed = rapid_mix(
-                    xor64(read_u64_unaligned(builtin.math.wrapping_add<usize>(p, 16)), SECRET2),
-                    xor64(read_u64_unaligned(builtin.math.wrapping_add<usize>(p, 24)), seed),
+                    xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 16)), SECRET2),
+                    xor64(read_u64_unaligned(builtin.math.wrapping_add(p, 24)), seed),
                 );
             }
         }
-        a = read_u64_unaligned(builtin.math.wrapping_add<usize>(base, len - 16));
-        b = read_u64_unaligned(builtin.math.wrapping_add<usize>(base, len - 8));
+        a = read_u64_unaligned(builtin.math.wrapping_add(base, len - 16));
+        b = read_u64_unaligned(builtin.math.wrapping_add(base, len - 8));
     }
 
     a = xor64(a, SECRET1);
     b = xor64(b, seed);
-    let prod = builtin.math.wrapping_mul<u128>(a'bitvec.as(u128), b'bitvec.as(u128));
+    let prod = builtin.math.wrapping_mul(a'bitvec.as(u128), b'bitvec.as(u128));
     let lo = prod'bitvec[0..64].as(u64);
     let hi = prod'bitvec[64..128].as(u64);
     rapid_mix(xor64(lo, xor64(SECRET0, len_u64)), xor64(hi, SECRET1))

@@ -23,14 +23,14 @@ pub fn str_raw_addr(text: str) -> usize {
         return 0usize;
     }
     var local_s = text;
-    unsafe { builtin.mem.raw_read<usize>(builtin.mem.ptr_addr(local_s.ref)) }
+    unsafe { builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local_s.ref)) }
 }
 
 pub fn slice_raw_addr(slice: Slice<u8>) -> usize {
     if slice.len() == 0usize {
         return 0usize;
     }
-    unsafe { builtin.mem.ptr_addr<u8>(slice.as_ptr()) }
+    unsafe { builtin.mem.ptr_addr(slice.as_ptr()) }
 }
 
 pub fn bytes_eq_str(slice: Slice<u8>, literal: str) -> bool {
@@ -45,8 +45,8 @@ pub fn bytes_eq_str(slice: Slice<u8>, literal: str) -> bool {
     let b_base = str_raw_addr(literal);
     var i: usize = 0usize;
     while i < n {
-        let a = unsafe { builtin.mem.raw_read<u8>(a_base.wrapping_add(i)) };
-        let b = unsafe { builtin.mem.raw_read<u8>(b_base.wrapping_add(i)) };
+        let a = unsafe { builtin.mem.raw_read(u8, a_base.wrapping_add(i)) };
+        let b = unsafe { builtin.mem.raw_read(u8, b_base.wrapping_add(i)) };
         if a != b {
             return false;
         }
@@ -95,7 +95,7 @@ pub fn find_eq_in_bytes(slice: Slice<u8>) -> ?usize {
     let base = slice_raw_addr(slice);
     var i: usize = 0usize;
     while i < n {
-        if unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(i)) } == 61u8 {
+        if unsafe { builtin.mem.raw_read(u8, base.wrapping_add(i)) } == 61u8 {
             return i;
         }
         i = i.wrapping_add(1usize);
@@ -145,7 +145,7 @@ where
     var i = start;
     var quote_mode: u8 = 0u8; -- 0 = unquoted, 1 = single, 2 = double
     while i < len {
-        let b = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(i)) };
+        let b = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(i)) };
         if quote_mode == 1u8 {
             if b == 39u8 { quote_mode = 0u8; } else { storage.push(b)!; }
             i = i.wrapping_add(1usize);
@@ -158,7 +158,7 @@ where
                 continue;
             }
             if b == 92u8 and i.wrapping_add(1usize) < len {
-                let nb = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(i.wrapping_add(1usize))) };
+                let nb = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(i.wrapping_add(1usize))) };
                 storage.push(nb)!;
                 i = i.wrapping_add(2usize);
                 continue;
@@ -181,7 +181,7 @@ where
             continue;
         }
         if b == 92u8 and i.wrapping_add(1usize) < len {
-            let nb = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(i.wrapping_add(1usize))) };
+            let nb = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(i.wrapping_add(1usize))) };
             storage.push(nb)!;
             i = i.wrapping_add(2usize);
             continue;
@@ -249,7 +249,7 @@ where
         let base = str_raw_addr(cmdline);
         var i: usize = 0usize;
         while i < len {
-            while i < len and is_ascii_ws(unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(i)) }) {
+            while i < len and is_ascii_ws(unsafe { builtin.mem.raw_read(u8, base.wrapping_add(i)) }) {
                 i = i.wrapping_add(1usize);
             }
             if i >= len {

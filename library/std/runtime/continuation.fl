@@ -47,8 +47,8 @@ where
     pub fn resume_with(self, value: Y) -> B {
         var in_slot = MaybeUninit<Y>.new(value);
         var out_slot: MaybeUninit<B> = unsafe { MaybeUninit<B>.uninit() };
-        let in_addr = unsafe { builtin.mem.ptr_addr<Y>(in_slot.as_mut_ptr()) };
-        let out_addr = unsafe { builtin.mem.ptr_addr<B>(out_slot.as_mut_ptr()) };
+        let in_addr = unsafe { builtin.mem.ptr_addr(in_slot.as_mut_ptr()) };
+        let out_addr = unsafe { builtin.mem.ptr_addr(out_slot.as_mut_ptr()) };
         let k = self.into_raw();
         let ctrl = unsafe { k.resume_raw(in_addr, out_addr) };
         if ctrl != 0 {

@@ -70,8 +70,8 @@ static POW10_F64: Array<f64, 23usize> = [
 
 fn char_class(b: u8) -> u8 {
     unsafe {
-        let base = builtin.mem.ptr_addr<u8>(CHAR_CLASS.as_ptr());
-        builtin.mem.raw_read<u8>(base.wrapping_add(b.as(usize)))
+        let base = builtin.mem.ptr_addr(CHAR_CLASS.as_ptr());
+        builtin.mem.raw_read(u8, base.wrapping_add(b.as(usize)))
     }
 }
 
@@ -79,8 +79,8 @@ fn pow10_scale(exp: i32) -> f64 {
     if exp <= 22i32 {
         let idx = exp'bitvec.as(u32).as(usize);
         return unsafe {
-            let base = builtin.mem.ptr_addr<f64>(POW10_F64.as_ptr());
-            builtin.mem.raw_read<f64>(base.wrapping_add(idx.wrapping_shl(3u32)))
+            let base = builtin.mem.ptr_addr(POW10_F64.as_ptr());
+            builtin.mem.raw_read(f64, base.wrapping_add(idx.wrapping_shl(3u32)))
         };
     }
     var acc: f64 = 1.0;
@@ -130,7 +130,7 @@ fn scan_exponent(base: usize, start: usize, len: usize) -> Tuple<i32, bool, usiz
     var pos = start;
     var neg = false;
     if pos < len {
-        let sb = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) };
+        let sb = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) };
         if sb == 45u8 {
             neg = true;
             pos = pos.wrapping_add(1usize);
@@ -141,7 +141,7 @@ fn scan_exponent(base: usize, start: usize, len: usize) -> Tuple<i32, bool, usiz
     var exp_val: i32 = 0i32;
     var saw = false;
     while pos < len {
-        let d = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) }.wrapping_sub(48u8);
+        let d = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) }.wrapping_sub(48u8);
         if d > 9u8 {
             break;
         }
@@ -166,7 +166,7 @@ fn parse_number_token(cur: *SourceCursor) -> Token {
     var int_acc: i64 = 0i64;
     var int_digits: usize = 0usize;
     while pos < len {
-        let d = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) }.wrapping_sub(48u8);
+        let d = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) }.wrapping_sub(48u8);
         if d > 9u8 {
             break;
         }
@@ -176,7 +176,7 @@ fn parse_number_token(cur: *SourceCursor) -> Token {
     }
 
     let next_b = if pos < len {
-        unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) }
+        unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) }
     } else {
         0u8
     };
@@ -193,7 +193,7 @@ fn parse_number_token(cur: *SourceCursor) -> Token {
         var acc: f64 = 0.0;
         var k = start;
         while k < pos {
-            let d = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(k)) }.wrapping_sub(48u8);
+            let d = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(k)) }.wrapping_sub(48u8);
             acc = acc * 10.0 + d.as(u32).as(f64);
             k = k.wrapping_add(1usize);
         }
@@ -207,7 +207,7 @@ fn parse_number_token(cur: *SourceCursor) -> Token {
         pos = pos.wrapping_add(1usize);
         var frac_digits: usize = 0usize;
         while pos < len {
-            let d = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) }.wrapping_sub(48u8);
+            let d = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) }.wrapping_sub(48u8);
             if d > 9u8 {
                 break;
             }
@@ -220,10 +220,10 @@ fn parse_number_token(cur: *SourceCursor) -> Token {
             invalid = true;
         }
         -- Reject extra '.' like 1.2.3
-        if pos < len and unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) } == 46u8 {
+        if pos < len and unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) } == 46u8 {
             invalid = true;
             while pos < len {
-                let cb = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) };
+                let cb = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) };
                 if cb != 46u8 and (char_class(cb) != CC_DIGIT) {
                     break;
                 }
@@ -234,7 +234,7 @@ fn parse_number_token(cur: *SourceCursor) -> Token {
 
     var total_exp = frac_exp;
     if pos < len {
-        let eb = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) };
+        let eb = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) };
         if eb == 101u8 or eb == 69u8 {
             let (exp_val, saw_exp, next_pos) = scan_exponent(base, pos.wrapping_add(1usize), len);
             pos = next_pos;
@@ -306,7 +306,7 @@ pub fn next_token(cur: *SourceCursor) -> Token {
         return Token { kind: TokenKind.eof, span: cur.span_from(cp) };
     }
 
-    let b = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(start)) };
+    let b = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(start)) };
     let cls = char_class(b);
     if cls == CC_DIGIT {
         return parse_number_token(cur);
@@ -315,7 +315,7 @@ pub fn next_token(cur: *SourceCursor) -> Token {
     if cls == CC_IDENT_START {
         var pos = start.wrapping_add(1usize);
         while pos < len {
-            let cb = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) };
+            let cb = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) };
             if char_class(cb) < CC_DIGIT {
                 break;
             }
@@ -328,7 +328,7 @@ pub fn next_token(cur: *SourceCursor) -> Token {
     }
 
     if start.wrapping_add(1usize) < len {
-        let b1 = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(start.wrapping_add(1usize))) };
+        let b1 = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(start.wrapping_add(1usize))) };
         match_two_char_op(b, b1) match {
             tag? => {
                 cur.advance_no_newline(2usize);

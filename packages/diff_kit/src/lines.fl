@@ -8,19 +8,19 @@ pub fn str_raw_addr(text: str) -> usize {
         return 0usize;
     }
     var local_s = text;
-    unsafe { builtin.mem.raw_read<usize>(builtin.mem.ptr_addr(local_s.ref)) }
+    unsafe { builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local_s.ref)) }
 }
 
 pub unsafe fn read_byte_raw(addr: usize, idx: usize) -> u8 {
-    builtin.mem.raw_read<u8>(addr.wrapping_add(idx))
+    builtin.mem.raw_read(u8, addr.wrapping_add(idx))
 }
 
 -- SWAR 8-byte word comparison + scalar tail.
 pub unsafe fn bytes_eq_raw(a_addr: usize, b_addr: usize, len: usize) -> bool {
     var i: usize = 0;
     while i + 8 <= len {
-        let wa = builtin.mem.raw_read<u64>(a_addr.wrapping_add(i));
-        let wb = builtin.mem.raw_read<u64>(b_addr.wrapping_add(i));
+        let wa = builtin.mem.raw_read(u64, a_addr.wrapping_add(i));
+        let wb = builtin.mem.raw_read(u64, b_addr.wrapping_add(i));
         if wa != wb {
             return false;
         }
@@ -240,13 +240,13 @@ where
     var cnt: usize = 0;
     var n = value;
     while n > 0 {
-        unsafe { builtin.mem.write<u8>(builtin.mem.ptr_add<u8>(base, cnt), (n % 10)'bitvec[0..8].as(u8)); }
+        unsafe { builtin.mem.write(builtin.mem.ptr_add(base, cnt), (n % 10)'bitvec[0..8].as(u8)); }
         cnt = cnt + 1;
         n = n / 10;
     }
     while cnt > 0 {
         cnt = cnt - 1;
-        let d = unsafe { builtin.mem.read<u8>(builtin.mem.ptr_add<u8>(base, cnt)) }.as(u64);
+        let d = unsafe { builtin.mem.read(builtin.mem.ptr_add(base, cnt)) }.as(u64);
         let ch = DIGITS_10.slice(d, d + 1) match {
             s? => s,
             null => "0",

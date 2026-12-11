@@ -54,7 +54,7 @@ where
             const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
-                if builtin.mem.size_of<F>() > 0usize {
+                if builtin.mem.size_of(F) > 0usize {
                     any_nonzero = true;
                 }
             }
@@ -70,11 +70,11 @@ where
             const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
-                let a = builtin.mem.align_of<F>();
+                let a = builtin.mem.align_of(F);
                 if a > max_align {
                     max_align = a;
                 }
-                if builtin.mem.size_of<F>() > 0usize {
+                if builtin.mem.size_of(F) > 0usize {
                     off = align_up_checked(off, a) match {
                         v? => v,
                         null => return null,
@@ -105,15 +105,15 @@ where
             const fname: str = sym'tag_name;
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
-                if builtin.mem.size_of<F>() > 0usize {
-                    off = align_up_unchecked(off, builtin.mem.align_of<F>());
+                if builtin.mem.size_of(F) > 0usize {
+                    off = align_up_unchecked(off, builtin.mem.align_of(F));
                 }
                 if field_name == fname {
                     return off;
                 }
-                if builtin.mem.size_of<F>() > 0usize {
-                    let col_bytes = builtin.math.wrapping_mul<usize>(cap, elem_stride_fast<F>());
-                    off = builtin.math.wrapping_add<usize>(off, col_bytes);
+                if builtin.mem.size_of(F) > 0usize {
+                    let col_bytes = builtin.math.wrapping_mul(cap, elem_stride_fast<F>());
+                    off = builtin.math.wrapping_add(off, col_bytes);
                 }
             }
         }
@@ -137,25 +137,21 @@ where
             const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
-                if builtin.mem.size_of<F>() > 0usize {
-                    let a = builtin.mem.align_of<F>();
+                if builtin.mem.size_of(F) > 0usize {
+                    let a = builtin.mem.align_of(F);
                     old_off = align_up_unchecked(old_off, a);
                     new_off = align_up_unchecked(new_off, a);
-                    let src = builtin.math.wrapping_add<usize>(old_addr, old_off);
-                    let dst = builtin.math.wrapping_add<usize>(new_addr, new_off);
+                    let src = builtin.math.wrapping_add(old_addr, old_off);
+                    let dst = builtin.math.wrapping_add(new_addr, new_off);
                     let stride = elem_stride_fast<F>();
-                    let copy_bytes = builtin.math.wrapping_mul<usize>(len, stride);
+                    let copy_bytes = builtin.math.wrapping_mul(len, stride);
                     unsafe {
                         builtin.mem.copy_bytes_nonoverlapping(dst, src, copy_bytes);
                     }
-                    old_off = builtin.math.wrapping_add<usize>(
-                        old_off,
-                        builtin.math.wrapping_mul<usize>(old_cap, stride),
-                    );
-                    new_off = builtin.math.wrapping_add<usize>(
-                        new_off,
-                        builtin.math.wrapping_mul<usize>(new_cap, stride),
-                    );
+                    old_off = builtin.math.wrapping_add(old_off,
+                        builtin.math.wrapping_mul(old_cap, stride),);
+                    new_off = builtin.math.wrapping_add(new_off,
+                        builtin.math.wrapping_mul(new_cap, stride),);
                 }
             }
         }
@@ -171,13 +167,13 @@ where
             const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
-                let col_base = if builtin.mem.size_of<F>() == 0usize {
-                    builtin.mem.align_of<F>()
+                let col_base = if builtin.mem.size_of(F) == 0usize {
+                    builtin.mem.align_of(F)
                 } else {
-                    off = align_up_unchecked(off, builtin.mem.align_of<F>());
-                    let base = builtin.math.wrapping_add<usize>(base_addr, off);
-                    let col_bytes = builtin.math.wrapping_mul<usize>(cap, elem_stride_fast<F>());
-                    off = builtin.math.wrapping_add<usize>(off, col_bytes);
+                    off = align_up_unchecked(off, builtin.mem.align_of(F));
+                    let base = builtin.math.wrapping_add(base_addr, off);
+                    let col_bytes = builtin.math.wrapping_mul(cap, elem_stride_fast<F>());
+                    off = builtin.math.wrapping_add(off, col_bytes);
                     base
                 };
                 drop_column_range<F>(col_base, start, end);
@@ -194,19 +190,19 @@ where
             const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
-                let col_base = if builtin.mem.size_of<F>() == 0usize {
-                    builtin.mem.align_of<F>()
+                let col_base = if builtin.mem.size_of(F) == 0usize {
+                    builtin.mem.align_of(F)
                 } else {
-                    off = align_up_unchecked(off, builtin.mem.align_of<F>());
-                    let base = builtin.math.wrapping_add<usize>(base_addr, off);
-                    let col_bytes = builtin.math.wrapping_mul<usize>(cap, elem_stride_fast<F>());
-                    off = builtin.math.wrapping_add<usize>(off, col_bytes);
+                    off = align_up_unchecked(off, builtin.mem.align_of(F));
+                    let base = builtin.math.wrapping_add(base_addr, off);
+                    let col_bytes = builtin.math.wrapping_mul(cap, elem_stride_fast<F>());
+                    off = builtin.math.wrapping_add(off, col_bytes);
                     base
                 };
                 let fp = meta.structs.field_ptr(src_ptr, sym);
-                let fval = unsafe { builtin.mem.read<F>(fp) };
+                let fval = unsafe { builtin.mem.read(fp) };
                 unsafe {
-                    builtin.mem.raw_write<F>(col_slot_addr<F>(col_base, index), fval);
+                    builtin.mem.raw_write(col_slot_addr<F>(col_base, index), fval);
                 }
             }
         }
@@ -221,19 +217,19 @@ where
             const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
-                let col_base = if builtin.mem.size_of<F>() == 0usize {
-                    builtin.mem.align_of<F>()
+                let col_base = if builtin.mem.size_of(F) == 0usize {
+                    builtin.mem.align_of(F)
                 } else {
-                    off = align_up_unchecked(off, builtin.mem.align_of<F>());
-                    let base = builtin.math.wrapping_add<usize>(base_addr, off);
-                    let col_bytes = builtin.math.wrapping_mul<usize>(cap, elem_stride_fast<F>());
-                    off = builtin.math.wrapping_add<usize>(off, col_bytes);
+                    off = align_up_unchecked(off, builtin.mem.align_of(F));
+                    let base = builtin.math.wrapping_add(base_addr, off);
+                    let col_bytes = builtin.math.wrapping_mul(cap, elem_stride_fast<F>());
+                    off = builtin.math.wrapping_add(off, col_bytes);
                     base
                 };
                 let fp = meta.structs.field_ptr(dst_ptr, sym);
-                let fval = unsafe { builtin.mem.raw_read<F>(col_slot_addr<F>(col_base, index)) };
+                let fval = unsafe { builtin.mem.raw_read(F, col_slot_addr<F>(col_base, index)) };
                 unsafe {
-                    builtin.mem.write<F>(fp, fval);
+                    builtin.mem.write(fp, fval);
                 }
             }
         }
@@ -250,14 +246,14 @@ where
             const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
-                if builtin.mem.size_of<F>() > 0usize {
-                    off = align_up_unchecked(off, builtin.mem.align_of<F>());
-                    let col_base = builtin.math.wrapping_add<usize>(base_addr, off);
-                    let col_bytes = builtin.math.wrapping_mul<usize>(cap, elem_stride_fast<F>());
-                    off = builtin.math.wrapping_add<usize>(off, col_bytes);
-                    let val = unsafe { builtin.mem.raw_read<F>(col_slot_addr<F>(col_base, src_idx)) };
+                if builtin.mem.size_of(F) > 0usize {
+                    off = align_up_unchecked(off, builtin.mem.align_of(F));
+                    let col_base = builtin.math.wrapping_add(base_addr, off);
+                    let col_bytes = builtin.math.wrapping_mul(cap, elem_stride_fast<F>());
+                    off = builtin.math.wrapping_add(off, col_bytes);
+                    let val = unsafe { builtin.mem.raw_read(F, col_slot_addr<F>(col_base, src_idx)) };
                     unsafe {
-                        builtin.mem.raw_write<F>(col_slot_addr<F>(col_base, dst_idx), val);
+                        builtin.mem.raw_write(col_slot_addr<F>(col_base, dst_idx), val);
                     }
                 }
             }
@@ -274,18 +270,18 @@ where
             const sym: Symbol = names[i];
             inline if Type.predicates.has_field(Self, sym) {
                 const F = meta.structs.FieldType(Self, sym);
-                if builtin.mem.size_of<F>() > 0usize {
-                    off = align_up_unchecked(off, builtin.mem.align_of<F>());
-                    let col_base = builtin.math.wrapping_add<usize>(base_addr, off);
-                    let col_bytes = builtin.math.wrapping_mul<usize>(cap, elem_stride_fast<F>());
-                    off = builtin.math.wrapping_add<usize>(off, col_bytes);
+                if builtin.mem.size_of(F) > 0usize {
+                    off = align_up_unchecked(off, builtin.mem.align_of(F));
+                    let col_base = builtin.math.wrapping_add(base_addr, off);
+                    let col_bytes = builtin.math.wrapping_mul(cap, elem_stride_fast<F>());
+                    off = builtin.math.wrapping_add(off, col_bytes);
                     let addr_a = col_slot_addr<F>(col_base, a);
                     let addr_b = col_slot_addr<F>(col_base, b);
-                    let va = unsafe { builtin.mem.raw_read<F>(addr_a) };
-                    let vb = unsafe { builtin.mem.raw_read<F>(addr_b) };
+                    let va = unsafe { builtin.mem.raw_read(F, addr_a) };
+                    let vb = unsafe { builtin.mem.raw_read(F, addr_b) };
                     unsafe {
-                        builtin.mem.raw_write<F>(addr_a, vb);
-                        builtin.mem.raw_write<F>(addr_b, va);
+                        builtin.mem.raw_write(addr_a, vb);
+                        builtin.mem.raw_write(addr_b, va);
                     }
                 }
             }

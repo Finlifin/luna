@@ -76,11 +76,11 @@ pure fn sha512_step(
 }
 
 unsafe fn word_at_u64(base: usize, idx: usize) -> u64 {
-    builtin.mem.raw_read<u64>(base.wrapping_add(idx.wrapping_shl(3u32)))
+    builtin.mem.raw_read(u64, base.wrapping_add(idx.wrapping_shl(3u32)))
 }
 
 unsafe fn set_word_u64(base: usize, idx: usize, val: u64) {
-    builtin.mem.raw_write<u64>(base.wrapping_add(idx.wrapping_shl(3u32)), val);
+    builtin.mem.raw_write(base.wrapping_add(idx.wrapping_shl(3u32)), val);
 }
 
 pub struct Sha512 {
@@ -129,8 +129,8 @@ impl Sha512 {
 
     unsafe fn compress_block_raw(*self, block_addr: usize) {
         var w = Array<u64, 80>.from_repeat(0u64);
-        let w_base = builtin.mem.ptr_addr<u64>(w.as_mut_ptr());
-        let k_base = builtin.mem.ptr_addr<u64>(SHA512_K.as_ptr());
+        let w_base = builtin.mem.ptr_addr(w.as_mut_ptr());
+        let k_base = builtin.mem.ptr_addr(SHA512_K.as_ptr());
 
         var i: usize = 0usize;
         while i < 16usize {
@@ -206,7 +206,7 @@ impl Sha512 {
         if bl > 0usize {
             let need = 128usize - bl;
             unsafe {
-                let buf_addr = builtin.mem.ptr_addr<u8>(self.buffer.as_mut_ptr());
+                let buf_addr = builtin.mem.ptr_addr(self.buffer.as_mut_ptr());
                 if len < need {
                     builtin.mem.copy_bytes_nonoverlapping(buf_addr.wrapping_add(bl), base, len);
                     self.buf_len.* = bl + len;
@@ -229,7 +229,7 @@ impl Sha512 {
         let rem = end.wrapping_sub(cur);
         if rem > 0usize {
             unsafe {
-                let buf_addr = builtin.mem.ptr_addr<u8>(self.buffer.as_mut_ptr());
+                let buf_addr = builtin.mem.ptr_addr(self.buffer.as_mut_ptr());
                 builtin.mem.copy_bytes_nonoverlapping(buf_addr, cur, rem);
             }
             self.buf_len.* = rem;
@@ -246,8 +246,8 @@ impl Sha512 {
         let bit_hi = copy.total_hi.wrapping_shl(3u32).wrapping_add(copy.total_lo.wrapping_shr(61u32));
         let bl = copy.buf_len;
         unsafe {
-            let buf_addr = builtin.mem.ptr_addr<u8>(copy.buffer.as_mut_ptr());
-            builtin.mem.raw_write<u8>(buf_addr.wrapping_add(bl), 0x80u8);
+            let buf_addr = builtin.mem.ptr_addr(copy.buffer.as_mut_ptr());
+            builtin.mem.raw_write(buf_addr.wrapping_add(bl), 0x80u8);
             var pos = bl.wrapping_add(1usize);
             if pos > 112usize {
                 builtin.mem.set_bytes(buf_addr.wrapping_add(pos), 0u8, 128usize - pos);
@@ -262,7 +262,7 @@ impl Sha512 {
 
         var out = Array<u8, 64>.from_repeat(0u8);
         unsafe {
-            let out_addr = builtin.mem.ptr_addr<u8>(out.as_mut_ptr());
+            let out_addr = builtin.mem.ptr_addr(out.as_mut_ptr());
             store_u64_be_raw(out_addr, copy.state[0].*);
             store_u64_be_raw(out_addr.wrapping_add(8usize), copy.state[1].*);
             store_u64_be_raw(out_addr.wrapping_add(16usize), copy.state[2].*);

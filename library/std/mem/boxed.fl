@@ -33,7 +33,7 @@ where
         if addr != 0 {
             let layout = self.raw_layout.*;
             self.raw_addr.* = 0;
-            retire_value(unsafe { builtin.mem.raw_read<T>(addr) });
+            retire_value(unsafe { builtin.mem.raw_read(T, addr) });
             if layout.byte_size() != 0 {
                 unsafe {
                     alloc
@@ -64,13 +64,13 @@ where
     }
 
     pub fn try_new(value: T) -> !AllocErr Self {
-        let layout = Layout.of<T>() match {
+        let layout = Layout.of(T) match {
             found? => found,
             null => return error AllocErr.InvalidLayout,
         }
         let block = alloc.as(Allocator).allocate(layout)!;
         unsafe {
-            builtin.mem.raw_write<T>(block.address(), value);
+            builtin.mem.raw_write(block.address(), value);
         }
         Box<T, .A = A, .allocator = alloc> {
             raw_addr: block.address(),
@@ -85,12 +85,12 @@ where
     pub fn into_raw(self) -> *T {
         var this = self;
         let block = this.ref.take_raw();
-        unsafe { builtin.mem.raw_ptr<T>(block.address()) }
+        unsafe { builtin.mem.raw_ptr(T, block.address()) }
     }
 
     pub unsafe fn from_raw(ptr: *T) -> Self {
-        let addr = builtin.mem.ptr_addr<T>(ptr);
-        let layout = Layout.of<T>() match {
+        let addr = builtin.mem.ptr_addr(ptr);
+        let layout = Layout.of(T) match {
             found? => found,
             null => builtin.control.runtime_abort(),
         };
@@ -107,7 +107,7 @@ where
     pub fn into_inner(self) -> T {
         var this = self;
         let block = this.ref.take_raw();
-        let value = unsafe { builtin.mem.raw_read<T>(block.address()) }
+        let value = unsafe { builtin.mem.raw_read(T, block.address()) }
         if block.byte_size() != 0 {
             unsafe {
                 alloc.as(Allocator).deallocate(block);
@@ -118,18 +118,18 @@ where
 
     pub fn replace(*self, value: T) -> T {
         let addr = self.raw_addr.*;
-        let old = unsafe { builtin.mem.raw_read<T>(addr) }
+        let old = unsafe { builtin.mem.raw_read(T, addr) }
         unsafe {
-            builtin.mem.raw_write<T>(addr, value);
+            builtin.mem.raw_write(addr, value);
         }
         old
     }
 
     pub fn set(*self, value: T) {
         let addr = self.raw_addr.*;
-        let old = unsafe { builtin.mem.raw_read<T>(addr) }
+        let old = unsafe { builtin.mem.raw_read(T, addr) }
         unsafe {
-            builtin.mem.raw_write<T>(addr, value);
+            builtin.mem.raw_write(addr, value);
         }
         retire_value(old);
     }
@@ -143,11 +143,11 @@ where
     }
 
     pub fn as_ptr(*self) -> &self.pointee() *T {
-        unsafe { builtin.mem.raw_ptr<T>(self.raw_addr.*) }
+        unsafe { builtin.mem.raw_ptr(T, self.raw_addr.*) }
     }
 
     pub fn with_ref(*self, f: %c fn(*T) -> R) -> R where R, c: Type.vars.Closure {
-        let ptr = unsafe { builtin.mem.raw_ptr<T>(self.raw_addr.*) };
+        let ptr = unsafe { builtin.mem.raw_ptr(T, self.raw_addr.*) };
         f(ptr)
     }
 }
@@ -160,7 +160,7 @@ where
     quote alloc: lift *A,
 {
     pub fn get(*self) -> T {
-        unsafe { builtin.mem.raw_read<T>(self.raw_addr.*) }
+        unsafe { builtin.mem.raw_read(T, self.raw_addr.*) }
     }
 }
 

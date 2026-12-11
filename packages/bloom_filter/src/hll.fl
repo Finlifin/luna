@@ -49,11 +49,11 @@ static HLL_INV_POW2: Array<f64, 65> = [
 unsafe fn zero_bytes(dst: usize, len: usize) {
     var i: usize = 0usize;
     while i + 8usize <= len {
-        raw_mem.raw_write_unaligned<u64>(dst.wrapping_add(i), 0u64);
+        raw_mem.raw_write_unaligned(dst.wrapping_add(i), 0u64);
         i = i + 8usize;
     }
     while i < len {
-        raw_mem.raw_write<u8>(dst.wrapping_add(i), 0u8);
+        raw_mem.raw_write(dst.wrapping_add(i), 0u8);
         i = i + 1usize;
     }
 }
@@ -202,7 +202,7 @@ where
         var zeros: usize = 0usize;
         var i: usize = 0usize;
         while i < n {
-            if unsafe { raw_mem.raw_read<u8>(base.wrapping_add(i)) } == 0u8 {
+            if unsafe { raw_mem.raw_read(u8, base.wrapping_add(i)) } == 0u8 {
                 zeros = zeros + 1usize;
             }
             i = i + 1usize;
@@ -218,9 +218,9 @@ where
         let suffix = math.bit_or(h.wrapping_shl(p), 1u64.wrapping_shl(p - 1u32));
         let rho = (suffix.leading_zeros() + 1u32)'bitvec[0..8].as(u8);
         let slot = self.registers.as_addr().wrapping_add(idx);
-        let cur = unsafe { raw_mem.raw_read<u8>(slot) };
+        let cur = unsafe { raw_mem.raw_read(u8, slot) };
         if rho > cur {
-            unsafe { raw_mem.raw_write<u8>(slot, rho); }
+            unsafe { raw_mem.raw_write(slot, rho); }
         }
     }
 
@@ -248,16 +248,16 @@ where
         let n = self.registers.len();
         return 0.0 while n == 0usize;
         let base = self.registers.as_addr();
-        let lut = unsafe { raw_mem.ptr_addr<f64>(HLL_INV_POW2.as_ptr()) };
+        let lut = unsafe { raw_mem.ptr_addr(HLL_INV_POW2.as_ptr()) };
         var harmonic_sum: f64 = 0.0;
         var zeros: usize = 0usize;
         var i: usize = 0usize;
         while i < n {
-            let r = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(i)) };
+            let r = unsafe { raw_mem.raw_read(u8, base.wrapping_add(i)) };
             if r == 0u8 {
                 zeros = zeros + 1usize;
             }
-            let inv = unsafe { raw_mem.raw_read<f64>(lut.wrapping_add(r.as(usize).wrapping_shl(3))) };
+            let inv = unsafe { raw_mem.raw_read(f64, lut.wrapping_add(r.as(usize).wrapping_shl(3))) };
             harmonic_sum = harmonic_sum + inv;
             i = i + 1usize;
         }
@@ -299,10 +299,10 @@ where
         let src = other.registers.as_addr();
         var i: usize = 0usize;
         while i < n {
-            let a = unsafe { raw_mem.raw_read<u8>(dst.wrapping_add(i)) };
-            let b_val = unsafe { raw_mem.raw_read<u8>(src.wrapping_add(i)) };
+            let a = unsafe { raw_mem.raw_read(u8, dst.wrapping_add(i)) };
+            let b_val = unsafe { raw_mem.raw_read(u8, src.wrapping_add(i)) };
             if b_val > a {
-                unsafe { raw_mem.raw_write<u8>(dst.wrapping_add(i), b_val); }
+                unsafe { raw_mem.raw_write(dst.wrapping_add(i), b_val); }
             }
             i = i + 1usize;
         }

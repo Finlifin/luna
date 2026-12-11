@@ -87,7 +87,7 @@ where
         if capacity == 0usize {
             return Self.new();
         }
-        let alloc_cap = if builtin.mem.size_of<T>() == 0usize {
+        let alloc_cap = if builtin.mem.size_of(T) == 0usize {
             builtin.mem.usize_max()
         } else {
             capacity
@@ -127,7 +127,7 @@ where
     pub fn as_addr(*self) -> usize {
         let addr = self.header_addr.*;
         if addr == sentinel_addr() {
-            return builtin.mem.align_of<T>();
+            return builtin.mem.align_of(T);
         }
         data_addr_from_header<T>(addr)
     }
@@ -144,7 +144,7 @@ where
         if index >= hdr.len {
             return null;
         }
-        unsafe { builtin.mem.raw_ptr<T>(slot_address<T>(addr, index)) }
+        unsafe { builtin.mem.raw_ptr(T, slot_address(addr, index)) }
     }
 
     pub fn first_ref(*self) -> &self ?*T {
@@ -166,7 +166,7 @@ where
         if old_addr != sentinel and required <= hdr.cap {
             return;
         }
-        if builtin.mem.size_of<T>() == 0usize {
+        if builtin.mem.size_of(T) == 0usize {
             if old_addr != sentinel {
                 return;
             }
@@ -264,7 +264,7 @@ where
             dealloc_thin_block<T, A>(alloc, old_addr, hdr.cap);
             return;
         }
-        if builtin.mem.size_of<T>() == 0usize {
+        if builtin.mem.size_of(T) == 0usize {
             return;
         }
         if hdr.cap <= hdr.len {
@@ -314,7 +314,7 @@ where
         let addr = self.header_addr.*;
         let cur = read_header(addr);
         unsafe {
-            builtin.mem.raw_write<T>(slot_address<T>(addr, cur.len), value);
+            builtin.mem.raw_write(slot_address(addr, cur.len), value);
         }
         write_header(addr, ThinHeader { len: next_len, cap: cur.cap });
     }
@@ -335,7 +335,7 @@ where
         }
         let last = hdr.len - 1usize;
         write_header(addr, ThinHeader { len: last, cap: hdr.cap });
-        unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, last)) }
+        unsafe { builtin.mem.raw_read(T, slot_address(addr, last)) }
     }
 
     fn insert_raw(*self, index: usize, value: T) -> !AllocErr bool {
@@ -362,17 +362,17 @@ where
         }
         let addr = self.header_addr.*;
         let cur = read_header(addr);
-        if builtin.mem.size_of<T>() != 0usize and index < cur.len {
+        if builtin.mem.size_of(T) != 0usize and index < cur.len {
             let tail_count = cur.len - index;
-            let bytes = builtin.math.wrapping_mul<usize>(tail_count, elem_stride_fast<T>());
-            let src = slot_address<T>(addr, index);
-            let dst = slot_address<T>(addr, index + 1usize);
+            let bytes = builtin.math.wrapping_mul(tail_count, elem_stride_fast<T>());
+            let src = slot_address(addr, index);
+            let dst = slot_address(addr, index + 1usize);
             unsafe {
                 builtin.mem.copy_bytes(dst, src, bytes);
             }
         }
         unsafe {
-            builtin.mem.raw_write<T>(slot_address<T>(addr, index), value);
+            builtin.mem.raw_write(slot_address(addr, index), value);
         }
         write_header(addr, ThinHeader { len: next_len, cap: cur.cap });
         true
@@ -388,13 +388,13 @@ where
         if index >= hdr.len {
             return null;
         }
-        let value = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, index)) };
+        let value = unsafe { builtin.mem.raw_read(T, slot_address(addr, index)) };
         let new_len = hdr.len - 1usize;
-        if builtin.mem.size_of<T>() != 0usize and index < new_len {
+        if builtin.mem.size_of(T) != 0usize and index < new_len {
             let tail_count = new_len - index;
-            let bytes = builtin.math.wrapping_mul<usize>(tail_count, elem_stride_fast<T>());
-            let dst = slot_address<T>(addr, index);
-            let src = slot_address<T>(addr, index + 1usize);
+            let bytes = builtin.math.wrapping_mul(tail_count, elem_stride_fast<T>());
+            let dst = slot_address(addr, index);
+            let src = slot_address(addr, index + 1usize);
             unsafe {
                 builtin.mem.copy_bytes(dst, src, bytes);
             }
@@ -410,11 +410,11 @@ where
             return null;
         }
         let last = hdr.len - 1usize;
-        let removed = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, index)) };
-        if index != last and builtin.mem.size_of<T>() != 0usize {
-            let tail = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, last)) };
+        let removed = unsafe { builtin.mem.raw_read(T, slot_address(addr, index)) };
+        if index != last and builtin.mem.size_of(T) != 0usize {
+            let tail = unsafe { builtin.mem.raw_read(T, slot_address(addr, last)) };
             unsafe {
-                builtin.mem.raw_write<T>(slot_address<T>(addr, index), tail);
+                builtin.mem.raw_write(slot_address(addr, index), tail);
             }
         }
         write_header(addr, ThinHeader { len: last, cap: hdr.cap });
@@ -427,16 +427,16 @@ where
         if a >= hdr.len or b >= hdr.len {
             return false;
         }
-        if a == b or builtin.mem.size_of<T>() == 0usize {
+        if a == b or builtin.mem.size_of(T) == 0usize {
             return true;
         }
-        let addr_a = slot_address<T>(addr, a);
-        let addr_b = slot_address<T>(addr, b);
-        let va = unsafe { builtin.mem.raw_read<T>(addr_a) };
-        let vb = unsafe { builtin.mem.raw_read<T>(addr_b) };
+        let addr_a = slot_address(addr, a);
+        let addr_b = slot_address(addr, b);
+        let va = unsafe { builtin.mem.raw_read(T, addr_a) };
+        let vb = unsafe { builtin.mem.raw_read(T, addr_b) };
         unsafe {
-            builtin.mem.raw_write<T>(addr_a, vb);
-            builtin.mem.raw_write<T>(addr_b, va);
+            builtin.mem.raw_write(addr_a, vb);
+            builtin.mem.raw_write(addr_b, va);
         }
         true
     }
@@ -448,10 +448,10 @@ where
             retire_value(value);
             return null;
         }
-        let slot = slot_address<T>(addr, index);
-        let old = unsafe { builtin.mem.raw_read<T>(slot) };
+        let slot = slot_address(addr, index);
+        let old = unsafe { builtin.mem.raw_read(T, slot) };
         unsafe {
-            builtin.mem.raw_write<T>(slot, value);
+            builtin.mem.raw_write(slot, value);
         }
         old
     }
@@ -463,10 +463,10 @@ where
             retire_value(value);
             return false;
         }
-        let slot = slot_address<T>(addr, index);
-        let old = unsafe { builtin.mem.raw_read<T>(slot) };
+        let slot = slot_address(addr, index);
+        let old = unsafe { builtin.mem.raw_read(T, slot) };
         unsafe {
-            builtin.mem.raw_write<T>(slot, value);
+            builtin.mem.raw_write(slot, value);
         }
         retire_value(old);
         true
@@ -495,19 +495,19 @@ where
     pub fn reverse(*self) {
         let addr = self.header_addr.*;
         let hdr = read_header(addr);
-        if hdr.len <= 1usize or builtin.mem.size_of<T>() == 0usize {
+        if hdr.len <= 1usize or builtin.mem.size_of(T) == 0usize {
             return;
         }
         var lo: usize = 0usize;
         var hi: usize = hdr.len - 1usize;
         while lo < hi {
-            let addr_lo = slot_address<T>(addr, lo);
-            let addr_hi = slot_address<T>(addr, hi);
-            let left = unsafe { builtin.mem.raw_read<T>(addr_lo) };
-            let right = unsafe { builtin.mem.raw_read<T>(addr_hi) };
+            let addr_lo = slot_address(addr, lo);
+            let addr_hi = slot_address(addr, hi);
+            let left = unsafe { builtin.mem.raw_read(T, addr_lo) };
+            let right = unsafe { builtin.mem.raw_read(T, addr_hi) };
             unsafe {
-                builtin.mem.raw_write<T>(addr_lo, right);
-                builtin.mem.raw_write<T>(addr_hi, left);
+                builtin.mem.raw_write(addr_lo, right);
+                builtin.mem.raw_write(addr_hi, left);
             }
             lo = lo + 1usize;
             hi = hi - 1usize;
@@ -524,11 +524,11 @@ where
         if index >= hdr.len {
             return null;
         }
-        let slot = slot_address<T>(addr, index);
-        var elem = unsafe { builtin.mem.raw_read<T>(slot) };
+        let slot = slot_address(addr, index);
+        var elem = unsafe { builtin.mem.raw_read(T, slot) };
         let result = f(elem.ref);
         unsafe {
-            builtin.mem.raw_write<T>(slot, elem);
+            builtin.mem.raw_write(slot, elem);
         }
         result
     }
@@ -538,11 +538,11 @@ where
         let hdr = read_header(addr);
         var i: usize = 0usize;
         while i < hdr.len {
-            let slot = slot_address<T>(addr, i);
-            var elem = unsafe { builtin.mem.raw_read<T>(slot) };
+            let slot = slot_address(addr, i);
+            var elem = unsafe { builtin.mem.raw_read(T, slot) };
             f(elem.ref);
             unsafe {
-                builtin.mem.raw_write<T>(slot, elem);
+                builtin.mem.raw_write(slot, elem);
             }
             i = i + 1usize;
         }
@@ -556,11 +556,11 @@ where
         let hdr = read_header(addr);
         var i: usize = 0usize;
         while i < hdr.len {
-            let slot = slot_address<T>(addr, i);
-            var elem = unsafe { builtin.mem.raw_read<T>(slot) };
+            let slot = slot_address(addr, i);
+            var elem = unsafe { builtin.mem.raw_read(T, slot) };
             let res = f(elem.ref);
             unsafe {
-                builtin.mem.raw_write<T>(slot, elem);
+                builtin.mem.raw_write(slot, elem);
             }
             res!;
             i = i + 1usize;
@@ -579,7 +579,7 @@ where
         this.header_addr = sentinel;
         var i: usize = 0usize;
         while i < hdr.len {
-            let elem = unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, i)) };
+            let elem = unsafe { builtin.mem.raw_read(T, slot_address(addr, i)) };
             out.ref.push(elem)!;
             i = i + 1usize;
         }
@@ -605,7 +605,7 @@ where
         if index >= hdr.len {
             return null;
         }
-        unsafe { builtin.mem.raw_read<T>(slot_address<T>(addr, index)) }
+        unsafe { builtin.mem.raw_read(T, slot_address(addr, index)) }
     }
 
     pub fn first(*self) -> ?T {
@@ -635,9 +635,9 @@ where
         }
         let addr = self.header_addr.*;
         let cur = read_header(addr);
-        if builtin.mem.size_of<T>() != 0usize {
-            let bytes = builtin.math.wrapping_mul<usize>(count, elem_stride_fast<T>());
-            let dst = slot_address<T>(addr, cur.len);
+        if builtin.mem.size_of(T) != 0usize {
+            let bytes = builtin.math.wrapping_mul(count, elem_stride_fast<T>());
+            let dst = slot_address(addr, cur.len);
             unsafe {
                 builtin.mem.copy_bytes_nonoverlapping(dst, src.as_addr(), bytes);
             }
@@ -666,11 +666,11 @@ where
         var out = Self.with_capacity_raw(hdr.len)!;
         var i: usize = 0usize;
         while i < hdr.len {
-            let slot = slot_address<T>(addr, i);
-            var elem = unsafe { builtin.mem.raw_read<T>(slot) };
+            let slot = slot_address(addr, i);
+            var elem = unsafe { builtin.mem.raw_read(T, slot) };
             let copied = elem.clone();
             unsafe {
-                builtin.mem.raw_write<T>(slot, elem);
+                builtin.mem.raw_write(slot, elem);
             }
             out.ref.push_raw(copied)!;
             i = i + 1usize;

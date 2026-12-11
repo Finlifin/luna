@@ -95,14 +95,12 @@ pub fn benchmark_aos_vs_soa(count: usize, iters: usize) -> LocalityBenchResult {
     var iter: usize = 0usize;
     while iter < iters {
         let base = aos.ref.as_addr();
-        let stride = builtin.mem.size_of<HotColdRow>();
+        let stride = builtin.mem.size_of(HotColdRow);
         var idx: usize = 0usize;
         while idx < count {
-            let row_addr = builtin.math.wrapping_add<usize>(
-                base,
-                builtin.math.wrapping_mul<usize>(idx, stride),
-            );
-            let row = unsafe { builtin.mem.raw_read<HotColdRow>(row_addr) };
+            let row_addr = builtin.math.wrapping_add(base,
+                builtin.math.wrapping_mul(idx, stride),);
+            let row = unsafe { builtin.mem.raw_read(HotColdRow, row_addr) };
             aos_sum = aos_sum + row.x + row.vx;
             idx = idx + 1usize;
         }
@@ -121,9 +119,9 @@ pub fn benchmark_aos_vs_soa(count: usize, iters: usize) -> LocalityBenchResult {
     while iter < iters {
         var idx: usize = 0usize;
         while idx < count {
-            let off = builtin.math.wrapping_mul<usize>(idx, 8usize);
-            let x = unsafe { builtin.mem.raw_read<f64>(builtin.math.wrapping_add<usize>(x_base, off)) };
-            let vx = unsafe { builtin.mem.raw_read<f64>(builtin.math.wrapping_add<usize>(vx_base, off)) };
+            let off = builtin.math.wrapping_mul(idx, 8usize);
+            let x = unsafe { builtin.mem.raw_read(f64, builtin.math.wrapping_add(x_base, off)) };
+            let vx = unsafe { builtin.mem.raw_read(f64, builtin.math.wrapping_add(vx_base, off)) };
             soa_sum = soa_sum + x + vx;
             idx = idx + 1usize;
         }
@@ -136,7 +134,7 @@ pub fn benchmark_aos_vs_soa(count: usize, iters: usize) -> LocalityBenchResult {
         soa_nanos: soa_ns,
         aos_sum: aos_sum,
         soa_sum: soa_sum,
-        aos_stride: builtin.mem.size_of<HotColdRow>(),
-        soa_stride: builtin.mem.size_of<f64>(),
+        aos_stride: builtin.mem.size_of(HotColdRow),
+        soa_stride: builtin.mem.size_of(f64),
     }
 }

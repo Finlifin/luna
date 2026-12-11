@@ -142,7 +142,7 @@ pub unsafe fn parse_path_index_raw(base: usize, start: usize, end: usize) -> ?us
     var acc: usize = 0usize;
     var i = start;
     while i < end {
-        let d = raw_mem.raw_read<u8>(base.wrapping_add(i)).wrapping_sub(48u8);
+        let d = raw_mem.raw_read(u8, base.wrapping_add(i)).wrapping_sub(48u8);
         if d > 9u8 {
             return null;
         }

@@ -71,7 +71,7 @@ fn read_lz4_ext_len(
     var total = base_len;
     while true {
         return error CompressErr.UnexpectedEof while ip.* >= in_len;
-        let ext = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(ip.*)) };
+        let ext = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(ip.*)) };
         ip.* = ip.*.wrapping_add(1usize);
         total = total.checked_add(ext.as(usize)).ok_or(CompressErr.CorruptStream)!;
         return error CompressErr.BufferTooSmall while total > max_len;
@@ -93,10 +93,8 @@ where
     unsafe {
         var i: usize = 0usize;
         while i < LZ4_HASH_SLOTS {
-            builtin.mem.raw_write_unaligned<u64>(
-                base.wrapping_add(i.wrapping_shl(2u32)),
-                LZ4_NO_ENTRY_PAIR,
-            );
+            builtin.mem.raw_write_unaligned(base.wrapping_add(i.wrapping_shl(2u32)),
+                LZ4_NO_ENTRY_PAIR,);
             i = i.wrapping_add(2usize);
         }
         table.set_len(LZ4_HASH_SLOTS);
@@ -127,7 +125,7 @@ where
 
         unsafe {
             let h0 = lz4_hash4(raw_read_u32_le(in_addr, 0usize));
-            builtin.mem.raw_write<u32>(tbl_addr.wrapping_add(h0.wrapping_shl(2u32)), 0u32);
+            builtin.mem.raw_write(tbl_addr.wrapping_add(h0.wrapping_shl(2u32)), 0u32);
         }
 
         var pos: usize = 1usize;
@@ -135,9 +133,9 @@ where
             let seq = unsafe { raw_read_u32_le(in_addr, pos) };
             let h = lz4_hash4(seq);
             let slot_addr = tbl_addr.wrapping_add(h.wrapping_shl(2u32));
-            let cand_u32 = unsafe { builtin.mem.raw_read<u32>(slot_addr) };
+            let cand_u32 = unsafe { builtin.mem.raw_read(u32, slot_addr) };
             unsafe {
-                builtin.mem.raw_write<u32>(slot_addr, pos.as(u64)'bitvec[0..32].as(u32));
+                builtin.mem.raw_write(slot_addr, pos.as(u64)'bitvec[0..32].as(u32));
             }
 
             if cand_u32 == LZ4_NO_ENTRY {
@@ -184,10 +182,8 @@ where
                 let prev_p = pos.wrapping_sub(2usize);
                 unsafe {
                     let prev_h = lz4_hash4(raw_read_u32_le(in_addr, prev_p));
-                    builtin.mem.raw_write<u32>(
-                        tbl_addr.wrapping_add(prev_h.wrapping_shl(2u32)),
-                        prev_p.as(u64)'bitvec[0..32].as(u32),
-                    );
+                    builtin.mem.raw_write(tbl_addr.wrapping_add(prev_h.wrapping_shl(2u32)),
+                        prev_p.as(u64)'bitvec[0..32].as(u32),);
                 }
             }
         }
@@ -236,7 +232,7 @@ where
     var ip: usize = 0usize;
 
     while ip < in_len {
-        let token = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(ip)) };
+        let token = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(ip)) };
         ip = ip.wrapping_add(1usize);
 
         var lit_len = token'bitvec[4..8].as(u8).as(usize);
@@ -303,7 +299,7 @@ pub fn lz4_decompress_into_slice(
     var op: usize = 0usize;
 
     while ip < in_len {
-        let token = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(ip)) };
+        let token = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(ip)) };
         ip = ip.wrapping_add(1usize);
 
         var lit_len = token'bitvec[4..8].as(u8).as(usize);

@@ -192,7 +192,7 @@ impl CsvFieldEvent {
             }
             out.write_byte(quote_char)!;
             let next = hit.wrapping_add(1usize);
-            if next < end and unsafe { raw_mem.raw_read<u8>(base.wrapping_add(next)) } == quote_char {
+            if next < end and unsafe { raw_mem.raw_read(u8, base.wrapping_add(next)) } == quote_char {
                 pos = hit.wrapping_add(2usize);
             } else {
                 pos = next;
@@ -218,7 +218,7 @@ pure fn is_trim_ws(b: u8, delimiter: u8) -> bool {
 
 unsafe fn skip_ws_raw(base: usize, start: usize, len: usize, delimiter: u8) -> usize {
     var pos = start;
-    while pos < len and is_trim_ws(raw_mem.raw_read<u8>(base.wrapping_add(pos)), delimiter) {
+    while pos < len and is_trim_ws(raw_mem.raw_read(u8, base.wrapping_add(pos)), delimiter) {
         pos = pos.wrapping_add(1usize);
     }
     pos
@@ -227,7 +227,7 @@ unsafe fn skip_ws_raw(base: usize, start: usize, len: usize, delimiter: u8) -> u
 unsafe fn trim_span_raw(base: usize, start: usize, end: usize, delimiter: u8) -> Tuple<usize, usize> {
     let s = skip_ws_raw(base, start, end, delimiter);
     var e = end;
-    while e > s and is_trim_ws(raw_mem.raw_read<u8>(base.wrapping_add(e.wrapping_sub(1usize))), delimiter) {
+    while e > s and is_trim_ws(raw_mem.raw_read(u8, base.wrapping_add(e.wrapping_sub(1usize))), delimiter) {
         e = e.wrapping_sub(1usize);
     }
     (s, e)
@@ -305,7 +305,7 @@ impl CsvCursor {
             if pos >= len {
                 break;
             }
-            let b = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(pos)) };
+            let b = unsafe { raw_mem.raw_read(u8, base.wrapping_add(pos)) };
             if b == 10u8 {
                 line = line.wrapping_add(1usize);
                 pos = pos.wrapping_add(1usize);
@@ -313,7 +313,7 @@ impl CsvCursor {
             }
             -- `b == qch`: doubled quote is escaped; single quote closes the field.
             let next = pos.wrapping_add(1usize);
-            if next < len and unsafe { raw_mem.raw_read<u8>(base.wrapping_add(next)) } == qch {
+            if next < len and unsafe { raw_mem.raw_read(u8, base.wrapping_add(next)) } == qch {
                 has_escaped = true;
                 pos = pos.wrapping_add(2usize);
                 continue;
@@ -351,7 +351,7 @@ impl CsvCursor {
         let qch = self.quote_char.*;
         let end_pos = unsafe { find_csv_special(base, raw_start, len, delim, qch) };
 
-        if end_pos < len and unsafe { raw_mem.raw_read<u8>(base.wrapping_add(end_pos)) } == qch {
+        if end_pos < len and unsafe { raw_mem.raw_read(u8, base.wrapping_add(end_pos)) } == qch {
             return error CsvErr.InvalidQuote(self.line.*);
         }
 
@@ -398,7 +398,7 @@ impl CsvCursor {
             return;
         }
 
-        let after = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(pos)) };
+        let after = unsafe { raw_mem.raw_read(u8, base.wrapping_add(pos)) };
         if after == self.delimiter.* {
             self.pos.* = pos.wrapping_add(1usize);
             self.line.* = line;
@@ -411,7 +411,7 @@ impl CsvCursor {
         var next_pos = pos.wrapping_add(1usize);
         if after == 13u8
             and next_pos < len
-            and unsafe { raw_mem.raw_read<u8>(base.wrapping_add(next_pos)) } == 10u8
+            and unsafe { raw_mem.raw_read(u8, base.wrapping_add(next_pos)) } == 10u8
         {
             next_pos = next_pos.wrapping_add(1usize);
         }
@@ -460,7 +460,7 @@ impl CsvCursor {
             pos = unsafe { skip_ws_raw(self.base.*, pos, len, self.delimiter.*) };
         }
         let is_quoted = pos < len
-            and unsafe { raw_mem.raw_read<u8>(self.base.*.wrapping_add(pos)) } == self.quote_char.*;
+            and unsafe { raw_mem.raw_read(u8, self.base.*.wrapping_add(pos)) } == self.quote_char.*;
 
         let (field_ev, after_pos, next_line) = if is_quoted {
             self.scan_quoted(pos, record_idx, col, is_header)!

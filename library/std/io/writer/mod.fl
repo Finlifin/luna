@@ -36,13 +36,13 @@ pub fn write_all_str_handle(handle: i64, text: str) -> !IoErr void {
 
 pub fn write_byte_handle(handle: i64, byte: u8) -> !IoErr void {
     var b: u8 = byte;
-    let addr = unsafe { builtin.mem.ptr_addr<u8>(b.ref) };
+    let addr = unsafe { builtin.mem.ptr_addr(b.ref) };
     unsafe { write_all_raw_handle(handle, addr, 1usize) }
 }
 
 pub fn read_byte_handle(handle: i64) -> !IoErr ?u8 {
     var b: u8 = 0u8;
-    let addr = unsafe { builtin.mem.ptr_addr<u8>(b.ref) };
+    let addr = unsafe { builtin.mem.ptr_addr(b.ref) };
     let n = unsafe { sys.read_raw(handle, addr, 1usize) }!;
     if n == 0usize {
         return null;

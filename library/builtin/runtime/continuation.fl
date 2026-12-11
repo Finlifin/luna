@@ -50,7 +50,7 @@ impl Continuation {
 impl Drop for Continuation {
     fn drop(*self) {
         unsafe {
-            let k = raw.read<Continuation>(self);
+            let k = raw.read(self);
             k.abort_raw();
         }
     }

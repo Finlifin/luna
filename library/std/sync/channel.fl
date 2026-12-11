@@ -148,7 +148,7 @@ fn ring_layout(cap: usize) -> ?Layout where T {
         c? => c,
         null => return null,
     }
-    Layout.array<T>(count_u64)
+    Layout.array(T, count_u64)
 }
 
 fn alloc_ring_buffer(alloc: *A, cap: usize) -> !AllocErr usize
@@ -250,10 +250,10 @@ where
     if shared_addr == 0 {
         return;
     }
-    let shared = unsafe { builtin.mem.raw_ptr<MpscShared<T>>(shared_addr) }
+    let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, shared_addr) }
     let prev = shared.refs.fetch_sub(1, AtomicOrdering.acq_rel);
     if prev == 1 {
-        let owned_shared = unsafe { builtin.mem.raw_read<MpscShared<T>>(shared_addr) }
+        let owned_shared = unsafe { builtin.mem.raw_read(MpscShared<T>, shared_addr) }
         let st = owned_shared.queue.into_inner() match {
             q! => q,
             error poisoned => poisoned.into_inner(),
@@ -261,12 +261,12 @@ where
         var i: usize = 0;
         while i < st.len {
             let idx = chan_ring_index(st.head, i, st.cap);
-            let elem = unsafe { builtin.mem.raw_read<T>(slot_addr_at<T>(st.buf_addr, idx)) }
+            let elem = unsafe { builtin.mem.raw_read(T, slot_addr_at<T>(st.buf_addr, idx)) }
             retire_value(elem);
             i = i + 1;
         }
         dealloc_ring_buffer<T, A>(alloc, st.buf_addr, st.cap);
-        let layout = Layout.of<MpscShared<T>>() match {
+        let layout = Layout.of(MpscShared<T>) match {
             l? => l,
             null => return,
         }
@@ -312,7 +312,7 @@ where
 {
     let init_cap: usize = if bound == 0 { 8 } else { bound }
     let buf = alloc_ring_buffer<T, A>(allocator, init_cap)!;
-    let layout = Layout.of<MpscShared<T>>() match {
+    let layout = Layout.of(MpscShared<T>) match {
         l? => l,
         null => {
             dealloc_ring_buffer<T, A>(allocator, buf, init_cap);
@@ -339,7 +339,7 @@ where
         refs: AtomicUsize.new(2),
     }
     unsafe {
-        builtin.mem.raw_write<MpscShared<T>>(block.address(), shared);
+        builtin.mem.raw_write(block.address(), shared);
     }
     let tx = MpscSender<T, .A = A, .allocator = allocator> {
         shared_addr: block.address(),
@@ -402,9 +402,9 @@ where
         var i: usize = 0;
         while i < len {
             let src_idx = chan_ring_index(head, i, old_cap);
-            let elem = unsafe { builtin.mem.raw_read<T>(slot_addr_at<T>(old_buf, src_idx)) }
+            let elem = unsafe { builtin.mem.raw_read(T, slot_addr_at<T>(old_buf, src_idx)) }
             unsafe {
-                builtin.mem.raw_write<T>(slot_addr_at<T>(new_buf, i), elem);
+                builtin.mem.raw_write(slot_addr_at<T>(new_buf, i), elem);
             }
             i = i + 1;
         }
@@ -425,7 +425,7 @@ where
 {
     pub fn try_send(*self, value: T) -> ![TrySendErr<T>, AllocErr] void {
         let addr = self.shared_addr.*;
-        let shared = unsafe { builtin.mem.raw_ptr<MpscShared<T>>(addr) }
+        let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) }
         let guard = shared.queue.lock() match {
             g! => g,
             error poisoned => poisoned.into_inner(),
@@ -449,7 +449,7 @@ where
         let tail = chan_ring_index(st.head.*, st.len.*, st.cap.*);
         if Type.size_of(T) != 0 {
             unsafe {
-                builtin.mem.raw_write<T>(slot_addr_at<T>(st.buf_addr.*, tail), value);
+                builtin.mem.raw_write(slot_addr_at<T>(st.buf_addr.*, tail), value);
             }
         } else {
             retire_value(value);
@@ -482,7 +482,7 @@ where
     pub fn clone_sender(*self) -> Self {
         let addr = self.shared_addr.*;
         if addr != 0 {
-            let shared = unsafe { builtin.mem.raw_ptr<MpscShared<T>>(addr) }
+            let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) }
             let _ = shared.refs.fetch_add(1, AtomicOrdering.relaxed);
             let guard = shared.queue.lock() match {
                 g! => g,
@@ -508,7 +508,7 @@ where
 {
     pub fn try_recv(*self) -> !TryRecvErr T {
         let addr = self.shared_addr.*;
-        let shared = unsafe { builtin.mem.raw_ptr<MpscShared<T>>(addr) }
+        let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) }
         let guard = shared.queue.lock() match {
             g! => g,
             error p => p.into_inner(),
@@ -521,7 +521,7 @@ where
             return error TryRecvErr.Empty;
         }
         let head = st.head.*;
-        let item = unsafe { builtin.mem.raw_read<T>(slot_addr_at<T>(st.buf_addr.*, head)) }
+        let item = unsafe { builtin.mem.raw_read(T, slot_addr_at<T>(st.buf_addr.*, head)) }
         st.head.* = chan_ring_inc(head, st.cap.*);
         let cur_len = st.len.*;
         if cur_len > 0 {
@@ -583,7 +583,7 @@ where
             return;
         }
         self.shared_addr.* = 0;
-        let shared = unsafe { builtin.mem.raw_ptr<MpscShared<T>>(addr) };
+        let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) };
         do {
             let guard = shared.queue.lock() match {
                 g! => g,
@@ -613,7 +613,7 @@ where
             return;
         }
         self.shared_addr.* = 0;
-        let shared = unsafe { builtin.mem.raw_ptr<MpscShared<T>>(addr) };
+        let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) };
         do {
             let guard = shared.queue.lock() match {
                 g! => g,
@@ -686,10 +686,10 @@ where
     if shared_addr == 0 {
         return;
     }
-    let shared = unsafe { builtin.mem.raw_ptr<MpmcShared<T>>(shared_addr) }
+    let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, shared_addr) }
     let prev = shared.refs.fetch_sub(1, AtomicOrdering.acq_rel);
     if prev == 1 {
-        let owned_shared = unsafe { builtin.mem.raw_read<MpmcShared<T>>(shared_addr) }
+        let owned_shared = unsafe { builtin.mem.raw_read(MpmcShared<T>, shared_addr) }
         let st = owned_shared.queue.into_inner() match {
             q! => q,
             error p => p.into_inner(),
@@ -697,12 +697,12 @@ where
         var i: usize = 0;
         while i < st.len {
             let idx = chan_ring_index(st.head, i, st.cap);
-            let elem = unsafe { builtin.mem.raw_read<T>(slot_addr_at<T>(st.buf_addr, idx)) }
+            let elem = unsafe { builtin.mem.raw_read(T, slot_addr_at<T>(st.buf_addr, idx)) }
             retire_value(elem);
             i = i + 1;
         }
         dealloc_ring_buffer<T, A>(alloc, st.buf_addr, st.cap);
-        let layout = Layout.of<MpmcShared<T>>() match {
+        let layout = Layout.of(MpmcShared<T>) match {
             l? => l,
             null => return,
         }
@@ -748,7 +748,7 @@ where
 {
     let cap: usize = if capacity == 0 { 1 } else { capacity }
     let buf = alloc_ring_buffer<T, A>(allocator, cap)!;
-    let layout = Layout.of<MpmcShared<T>>() match {
+    let layout = Layout.of(MpmcShared<T>) match {
         l? => l,
         null => {
             dealloc_ring_buffer<T, A>(allocator, buf, cap);
@@ -774,7 +774,7 @@ where
         refs: AtomicUsize.new(2),
     }
     unsafe {
-        builtin.mem.raw_write<MpmcShared<T>>(block.address(), shared);
+        builtin.mem.raw_write(block.address(), shared);
     }
     let tx = MpmcSender<T, .A = A, .allocator = allocator> {
         shared_addr: block.address(),
@@ -795,7 +795,7 @@ where
 {
     pub fn try_send(*self, value: T) -> !TrySendErr<T> void {
         let addr = self.shared_addr.*;
-        let shared = unsafe { builtin.mem.raw_ptr<MpmcShared<T>>(addr) }
+        let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
         let guard = shared.queue.lock() match {
             g! => g,
             error p => p.into_inner(),
@@ -810,7 +810,7 @@ where
         let tail = chan_ring_index(st.head.*, st.len.*, st.cap.*);
         if Type.size_of(T) != 0 {
             unsafe {
-                builtin.mem.raw_write<T>(slot_addr_at<T>(st.buf_addr.*, tail), value);
+                builtin.mem.raw_write(slot_addr_at<T>(st.buf_addr.*, tail), value);
             }
         } else {
             retire_value(value);
@@ -838,7 +838,7 @@ where
     pub fn clone_sender(*self) -> Self {
         let addr = self.shared_addr.*;
         if addr != 0 {
-            let shared = unsafe { builtin.mem.raw_ptr<MpmcShared<T>>(addr) }
+            let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
             let _ = shared.refs.fetch_add(1, AtomicOrdering.relaxed);
             let guard = shared.queue.lock() match {
                 g! => g,
@@ -864,7 +864,7 @@ where
 {
     pub fn try_recv(*self) -> !TryRecvErr T {
         let addr = self.shared_addr.*;
-        let shared = unsafe { builtin.mem.raw_ptr<MpmcShared<T>>(addr) }
+        let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
         let guard = shared.queue.lock() match {
             g! => g,
             error p => p.into_inner(),
@@ -877,7 +877,7 @@ where
             return error TryRecvErr.Empty;
         }
         let head = st.head.*;
-        let item = unsafe { builtin.mem.raw_read<T>(slot_addr_at<T>(st.buf_addr.*, head)) }
+        let item = unsafe { builtin.mem.raw_read(T, slot_addr_at<T>(st.buf_addr.*, head)) }
         st.head.* = chan_ring_inc(head, st.cap.*);
         let cur_len = st.len.*;
         if cur_len > 0 {
@@ -900,7 +900,7 @@ where
     pub fn clone_receiver(*self) -> Self {
         let addr = self.shared_addr.*;
         if addr != 0 {
-            let shared = unsafe { builtin.mem.raw_ptr<MpmcShared<T>>(addr) }
+            let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
             let _ = shared.refs.fetch_add(1, AtomicOrdering.relaxed);
             let guard = shared.queue.lock() match {
                 g! => g,
@@ -946,7 +946,7 @@ where
             return;
         }
         self.shared_addr.* = 0;
-        let shared = unsafe { builtin.mem.raw_ptr<MpmcShared<T>>(addr) };
+        let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) };
         do {
             let guard = shared.queue.lock() match {
                 g! => g,
@@ -976,7 +976,7 @@ where
             return;
         }
         self.shared_addr.* = 0;
-        let shared = unsafe { builtin.mem.raw_ptr<MpmcShared<T>>(addr) };
+        let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) };
         do {
             let guard = shared.queue.lock() match {
                 g! => g,
@@ -1047,12 +1047,12 @@ where
     if shared_addr == 0 {
         return;
     }
-    let shared = unsafe { builtin.mem.raw_ptr<OneshotShared<T>>(shared_addr) }
+    let shared = unsafe { builtin.mem.raw_ptr(OneshotShared<T>, shared_addr) }
     let prev = shared.refs.fetch_sub(1, AtomicOrdering.acq_rel);
     if prev == 1 {
-        let owned = unsafe { builtin.mem.raw_read<OneshotShared<T>>(shared_addr) }
+        let owned = unsafe { builtin.mem.raw_read(OneshotShared<T>, shared_addr) }
         retire_opt(owned.value);
-        let layout = Layout.of<OneshotShared<T>>() match {
+        let layout = Layout.of(OneshotShared<T>) match {
             l? => l,
             null => return,
         }
@@ -1094,7 +1094,7 @@ where
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    let layout = Layout.of<OneshotShared<T>>() match {
+    let layout = Layout.of(OneshotShared<T>) match {
         l? => l,
         null => return error AllocErr.InvalidLayout,
     }
@@ -1105,7 +1105,7 @@ where
         value: null,
     }
     unsafe {
-        builtin.mem.raw_write<OneshotShared<T>>(block.address(), shared);
+        builtin.mem.raw_write(block.address(), shared);
     }
     let tx = OneshotSender<T, .A = A, .allocator = allocator> {
         shared_addr: block.address(),
@@ -1129,7 +1129,7 @@ where
         if addr == 0 {
             return true;
         }
-        let shared = unsafe { builtin.mem.raw_ptr<OneshotShared<T>>(addr) }
+        let shared = unsafe { builtin.mem.raw_ptr(OneshotShared<T>, addr) }
         shared.state_tag.load(AtomicOrdering.acquire) == 3
     }
 
@@ -1138,13 +1138,13 @@ where
         if addr == 0 {
             return error SendErr<T>.new(value);
         }
-        let shared = unsafe { builtin.mem.raw_ptr<OneshotShared<T>>(addr) }
+        let shared = unsafe { builtin.mem.raw_ptr(OneshotShared<T>, addr) }
         if shared.state_tag.load(AtomicOrdering.acquire) == 3 {
             return error SendErr<T>.new(value);
         }
         let wrapped: ?T = value;
         unsafe {
-            builtin.mem.raw_write<?T>(builtin.mem.ptr_addr(shared.value), wrapped);
+            builtin.mem.raw_write(builtin.mem.ptr_addr(shared.value), wrapped);
         }
         shared.state_tag.store(1, AtomicOrdering.release);
     }
@@ -1163,7 +1163,7 @@ where
         if addr == 0 {
             return error TryRecvErr.Disconnected;
         }
-        let shared = unsafe { builtin.mem.raw_ptr<OneshotShared<T>>(addr) }
+        let shared = unsafe { builtin.mem.raw_ptr(OneshotShared<T>, addr) }
         let tag = shared.state_tag.load(AtomicOrdering.acquire);
         if tag == 0 {
             return error TryRecvErr.Empty;
@@ -1172,10 +1172,10 @@ where
             return error TryRecvErr.Disconnected;
         }
         shared.state_tag.store(4, AtomicOrdering.release);
-        let taken = unsafe { builtin.mem.raw_read<?T>(builtin.mem.ptr_addr(shared.value)) }
+        let taken = unsafe { builtin.mem.raw_read(?T, builtin.mem.ptr_addr(shared.value)) }
         let empty: ?T = null;
         unsafe {
-            builtin.mem.raw_write<?T>(builtin.mem.ptr_addr(shared.value), empty);
+            builtin.mem.raw_write(builtin.mem.ptr_addr(shared.value), empty);
         }
         taken match {
             v? => v,
@@ -1225,7 +1225,7 @@ where
             return;
         }
         self.shared_addr.* = 0;
-        let shared = unsafe { builtin.mem.raw_ptr<OneshotShared<T>>(addr) }
+        let shared = unsafe { builtin.mem.raw_ptr(OneshotShared<T>, addr) }
         let _ = shared.state_tag.compare_exchange(
             0,
             2,
@@ -1250,7 +1250,7 @@ where
             return;
         }
         self.shared_addr.* = 0;
-        let shared = unsafe { builtin.mem.raw_ptr<OneshotShared<T>>(addr) }
+        let shared = unsafe { builtin.mem.raw_ptr(OneshotShared<T>, addr) }
         let _ = shared.state_tag.compare_exchange(
             0,
             3,
@@ -1322,10 +1322,10 @@ where
     if shared_addr == 0 {
         return;
     }
-    let shared = unsafe { builtin.mem.raw_ptr<BroadcastShared<T>>(shared_addr) }
+    let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, shared_addr) }
     let prev = shared.refs.fetch_sub(1, AtomicOrdering.acq_rel);
     if prev == 1 {
-        let owned = unsafe { builtin.mem.raw_read<BroadcastShared<T>>(shared_addr) }
+        let owned = unsafe { builtin.mem.raw_read(BroadcastShared<T>, shared_addr) }
         let st = owned.state.into_inner() match {
             q! => q,
             error p => p.into_inner(),
@@ -1333,13 +1333,13 @@ where
         var i: usize = 0;
         while i < st.cap {
             let slot = unsafe {
-                builtin.mem.raw_read<BroadcastSlot<T>>(slot_addr_at<BroadcastSlot<T>>(st.buf_addr, i))
+                builtin.mem.raw_read(BroadcastSlot<T>, slot_addr_at<BroadcastSlot<T>>(st.buf_addr, i))
             }
             retire_opt(slot.value);
             i = i + 1;
         }
         dealloc_ring_buffer<BroadcastSlot<T>, A>(alloc, st.buf_addr, st.cap);
-        let layout = Layout.of<BroadcastShared<T>>() match {
+        let layout = Layout.of(BroadcastShared<T>) match {
             l? => l,
             null => return,
         }
@@ -1390,14 +1390,12 @@ where
     while i < cap {
         let empty = BroadcastSlot<T> { seq: 0, value: null }
         unsafe {
-            builtin.mem.raw_write<BroadcastSlot<T>>(
-                slot_addr_at<BroadcastSlot<T>>(buf, i),
-                empty,
-            );
+            builtin.mem.raw_write(slot_addr_at<BroadcastSlot<T>>(buf, i),
+                empty,);
         }
         i = i + 1;
     }
-    let layout = Layout.of<BroadcastShared<T>>() match {
+    let layout = Layout.of(BroadcastShared<T>) match {
         l? => l,
         null => {
             dealloc_ring_buffer<BroadcastSlot<T>, A>(allocator, buf, cap);
@@ -1422,7 +1420,7 @@ where
         refs: AtomicUsize.new(2),
     }
     unsafe {
-        builtin.mem.raw_write<BroadcastShared<T>>(block.address(), shared);
+        builtin.mem.raw_write(block.address(), shared);
     }
     let tx = BroadcastSender<T, .A = A, .allocator = allocator> {
         shared_addr: block.address(),
@@ -1444,7 +1442,7 @@ where
 {
     pub fn send(*self, value: T) -> !SendErr<T> usize {
         let addr = self.shared_addr.*;
-        let shared = unsafe { builtin.mem.raw_ptr<BroadcastShared<T>>(addr) }
+        let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) }
         let guard = shared.state.lock() match {
             g! => g,
             error p => p.into_inner(),
@@ -1465,14 +1463,14 @@ where
             null => 0,
         }
         let slot_addr = slot_addr_at<BroadcastSlot<T>>(st.buf_addr.*, idx);
-        let old = unsafe { builtin.mem.raw_read<BroadcastSlot<T>>(slot_addr) }
+        let old = unsafe { builtin.mem.raw_read(BroadcastSlot<T>, slot_addr) }
         retire_opt(old.value);
         let next_slot = BroadcastSlot<T> {
             seq: if seq < 18446744073709551615 { seq + 1 } else { 0 },
             value: value,
         }
         unsafe {
-            builtin.mem.raw_write<BroadcastSlot<T>>(slot_addr, next_slot);
+            builtin.mem.raw_write(slot_addr, next_slot);
         }
         st.tail_seq.* = if seq < 18446744073709551615 { seq + 1 } else { 0 };
         receivers
@@ -1482,7 +1480,7 @@ where
         let addr = self.shared_addr.*;
         var start_cursor: u64 = 0;
         if addr != 0 {
-            let shared = unsafe { builtin.mem.raw_ptr<BroadcastShared<T>>(addr) }
+            let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) }
             let _ = shared.refs.fetch_add(1, AtomicOrdering.relaxed);
             let guard = shared.state.lock() match {
                 g! => g,
@@ -1512,7 +1510,7 @@ where
 {
     pub fn try_recv(*self) -> !TryRecvErr T {
         let addr = self.shared_addr.*;
-        let shared = unsafe { builtin.mem.raw_ptr<BroadcastShared<T>>(addr) }
+        let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) }
         let guard = shared.state.lock() match {
             g! => g,
             error p => p.into_inner(),
@@ -1538,21 +1536,21 @@ where
             null => 0,
         }
         let slot_addr = slot_addr_at<BroadcastSlot<T>>(st.buf_addr.*, idx);
-        let slot = unsafe { builtin.mem.raw_read<BroadcastSlot<T>>(slot_addr) }
+        let slot = unsafe { builtin.mem.raw_read(BroadcastSlot<T>, slot_addr) }
         let cloned_opt = slot.value match {
             v? => {
                 let slot_val = v;
                 let copy = T.as(Clone).clone(slot_val.ref);
                 let restored = BroadcastSlot<T> { seq: slot.seq, value: slot_val };
                 unsafe {
-                    builtin.mem.raw_write<BroadcastSlot<T>>(slot_addr, restored);
+                    builtin.mem.raw_write(slot_addr, restored);
                 }
                 copy
             },
             null => {
                 let restored = BroadcastSlot<T> { seq: slot.seq, value: null }
                 unsafe {
-                    builtin.mem.raw_write<BroadcastSlot<T>>(slot_addr, restored);
+                    builtin.mem.raw_write(slot_addr, restored);
                 }
                 return error TryRecvErr.Empty;
             },
@@ -1608,7 +1606,7 @@ where
             return;
         }
         self.shared_addr.* = 0;
-        let shared = unsafe { builtin.mem.raw_ptr<BroadcastShared<T>>(addr) };
+        let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) };
         do {
             let guard = shared.state.lock() match {
                 g! => g,
@@ -1638,7 +1636,7 @@ where
             return;
         }
         self.shared_addr.* = 0;
-        let shared = unsafe { builtin.mem.raw_ptr<BroadcastShared<T>>(addr) };
+        let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) };
         do {
             let guard = shared.state.lock() match {
                 g! => g,

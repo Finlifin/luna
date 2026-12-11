@@ -29,9 +29,9 @@ impl Drop for DropCounter {
     fn drop(*self) {
         let addr = self.counter_addr.*;
         if addr != 0usize {
-            let cur = unsafe { builtin.mem.raw_read<usize>(addr) };
+            let cur = unsafe { builtin.mem.raw_read(usize, addr) };
             unsafe {
-                builtin.mem.raw_write<usize>(addr, cur + 1usize);
+                builtin.mem.raw_write(addr, cur + 1usize);
             }
         }
     }
@@ -126,7 +126,7 @@ test small_vec_spill_grow_and_shrink_back_inline {
 
 test small_vec_non_copy_strings_and_drop_safety {
     var dropped: usize = 0usize;
-    let counter_addr = unsafe { builtin.mem.ptr_addr<usize>(dropped.ref) };
+    let counter_addr = unsafe { builtin.mem.ptr_addr(dropped.ref) };
 
     -- Inline drop test (no spill)
     do {
@@ -251,7 +251,7 @@ test small_vec_arena_allocator_and_fixed_buffer_oom {
     -- FixedBufferAllocator OOM test (returns AllocErr.OutOfMemory on spill)
     var backing: Array<u8, 16> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
     let raw_layout = Layout.new(16u64, 8u64) match { l? => l, null => fail() };
-    let block = RawBlock.from_raw_parts(unsafe { builtin.mem.ptr_addr<Array<u8, 16>>(backing.ref) }, raw_layout);
+    let block = RawBlock.from_raw_parts(unsafe { builtin.mem.ptr_addr(backing.ref) }, raw_layout);
     var fixed = FixedBufferAllocator.from_raw_block(block);
     var fv = SmallVec<u64, 2, .A = FixedBufferAllocator, .allocator = fixed.ref>.new();
     fv.ref.push(11u64)! { _ => fail() };
@@ -291,7 +291,7 @@ test small_vec_into_iter_and_into_vec {
 
     -- Early-break iterator Drop safety (both inline and spilled)
     var dropped: usize = 0usize;
-    let counter_addr = unsafe { builtin.mem.ptr_addr<usize>(dropped.ref) };
+    let counter_addr = unsafe { builtin.mem.ptr_addr(dropped.ref) };
     do {
         var it_inline = SmallVec<DropCounter, 4>.new();
         it_inline.ref.push(DropCounter { id: 1u64, counter_addr: counter_addr });

@@ -32,6 +32,14 @@ where
     raw_cap: usize,
 }
 
+unsafe fn col_slot_ptr(slot: usize) -> *F where F {
+    builtin.mem.raw_ptr(F, slot)
+}
+
+unsafe fn col_slot_read(slot: usize) -> F where F {
+    builtin.mem.raw_read(F, slot)
+}
+
 fn dealloc_soa_block(alloc: *A, addr: usize, cap: usize)
 where
     T,
@@ -284,11 +292,11 @@ where
     }
 
     fn col_base_for(*self, name: str) -> usize where F {
-        if builtin.mem.size_of<F>() == 0usize {
-            return builtin.mem.align_of<F>();
+        if builtin.mem.size_of(F) == 0usize {
+            return builtin.mem.align_of(F);
         }
         let off = T.soa_col_offset_by_name(self.raw_cap.*, name);
-        builtin.math.wrapping_add<usize>(self.raw_addr.*, off)
+        builtin.math.wrapping_add(self.raw_addr.*, off)
     }
 
     pub fn col_addr(*self, comptime field: Symbol) -> usize
@@ -320,7 +328,7 @@ where
         }
         let base = self.col_base_for<meta.structs.FieldType(T, field)>(field'tag_name);
         let slot = col_slot_addr<meta.structs.FieldType(T, field)>(base, index);
-        let ptr = unsafe { builtin.mem.raw_ptr<meta.structs.FieldType(T, field)>(slot) };
+        let ptr = unsafe { col_slot_ptr<meta.structs.FieldType(T, field)>(slot) };
         ptr
     }
 
@@ -339,9 +347,9 @@ where
         }
         let base = self.col_base_for<meta.structs.FieldType(T, field)>(field'tag_name);
         let slot = col_slot_addr<meta.structs.FieldType(T, field)>(base, index);
-        let old = unsafe { builtin.mem.raw_read<meta.structs.FieldType(T, field)>(slot) };
+        let old = unsafe { col_slot_read<meta.structs.FieldType(T, field)>(slot) };
         unsafe {
-            builtin.mem.raw_write<meta.structs.FieldType(T, field)>(slot, value);
+            builtin.mem.raw_write(slot, value);
         }
         retire_value(old);
         true
@@ -357,7 +365,7 @@ where
         }
         let base = self.col_base_for<meta.structs.FieldType(T, field)>(field'tag_name);
         let slot = col_slot_addr<meta.structs.FieldType(T, field)>(base, index);
-        let val = unsafe { builtin.mem.raw_read<meta.structs.FieldType(T, field)>(slot) };
+        let val = unsafe { col_slot_read<meta.structs.FieldType(T, field)>(slot) };
         val
     }
 }

@@ -41,7 +41,7 @@ static UUID_HEX_POS: Array<u8, 16> = [
 fn str_data_addr(text: str) -> usize {
     return 0usize while text.byte_length() == 0u64;
     var local_s = text;
-    unsafe { raw_mem.raw_read<usize>(raw_mem.ptr_addr(local_s.ref)) }
+    unsafe { raw_mem.raw_read(usize, raw_mem.ptr_addr(local_s.ref)) }
 }
 
 pub enum UuidVariant {
@@ -194,24 +194,24 @@ impl Uuid {
     pub fn parse(text: str) -> !IdErr Self {
         return error IdErr.InvalidLength while text.byte_length() != 36u64;
         let base = str_data_addr(text);
-        let h8 = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(8usize)) };
-        let h13 = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(13usize)) };
-        let h18 = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(18usize)) };
-        let h23 = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(23usize)) };
+        let h8 = unsafe { raw_mem.raw_read(u8, base.wrapping_add(8usize)) };
+        let h13 = unsafe { raw_mem.raw_read(u8, base.wrapping_add(13usize)) };
+        let h18 = unsafe { raw_mem.raw_read(u8, base.wrapping_add(18usize)) };
+        let h23 = unsafe { raw_mem.raw_read(u8, base.wrapping_add(23usize)) };
         let hyphen_ok = h8 == 45u8 and h13 == 45u8 and h18 == 45u8 and h23 == 45u8;
         return error IdErr.InvalidFormat while not hyphen_ok;
 
-        let lut = unsafe { raw_mem.ptr_addr<u8>(HEX_DECODE_LUT.as_ptr()) };
-        let pos_lut = unsafe { raw_mem.ptr_addr<u8>(UUID_HEX_POS.as_ptr()) };
+        let lut = unsafe { raw_mem.ptr_addr(HEX_DECODE_LUT.as_ptr()) };
+        let pos_lut = unsafe { raw_mem.ptr_addr(UUID_HEX_POS.as_ptr()) };
         var acc: u128 = 0;
         var invalid: u8 = 0u8;
         var i: usize = 0;
         while i < 16usize {
-            let off = unsafe { raw_mem.raw_read<u8>(pos_lut.wrapping_add(i)) }.as(usize);
-            let c0 = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(off)) };
-            let c1 = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(off.wrapping_add(1usize))) };
-            let hi = unsafe { raw_mem.raw_read<u8>(lut.wrapping_add(c0.as(usize))) };
-            let lo = unsafe { raw_mem.raw_read<u8>(lut.wrapping_add(c1.as(usize))) };
+            let off = unsafe { raw_mem.raw_read(u8, pos_lut.wrapping_add(i)) }.as(usize);
+            let c0 = unsafe { raw_mem.raw_read(u8, base.wrapping_add(off)) };
+            let c1 = unsafe { raw_mem.raw_read(u8, base.wrapping_add(off.wrapping_add(1usize))) };
+            let hi = unsafe { raw_mem.raw_read(u8, lut.wrapping_add(c0.as(usize))) };
+            let lo = unsafe { raw_mem.raw_read(u8, lut.wrapping_add(c1.as(usize))) };
             invalid = math.bit_or(invalid, math.bit_or(hi, lo));
             let byte = math.bit_or(hi.wrapping_shl(4u32), lo);
             acc = math.bit_or(acc.wrapping_shl(8u32), byte.as(u128));
@@ -231,25 +231,25 @@ impl Uuid {
     {
         var raw_chars = Vec<u8, .A = A, .allocator = allocator>.with_capacity(36usize)!;
         let dst = raw_chars.ref.as_addr();
-        let enc = unsafe { raw_mem.ptr_addr<u8>(HEX_LOWER_LUT.as_ptr()) };
-        let pos_lut = unsafe { raw_mem.ptr_addr<u8>(UUID_HEX_POS.as_ptr()) };
+        let enc = unsafe { raw_mem.ptr_addr(HEX_LOWER_LUT.as_ptr()) };
+        let pos_lut = unsafe { raw_mem.ptr_addr(UUID_HEX_POS.as_ptr()) };
         let val = self.raw.*;
         unsafe {
-            raw_mem.raw_write<u8>(dst.wrapping_add(8usize), 45u8);
-            raw_mem.raw_write<u8>(dst.wrapping_add(13usize), 45u8);
-            raw_mem.raw_write<u8>(dst.wrapping_add(18usize), 45u8);
-            raw_mem.raw_write<u8>(dst.wrapping_add(23usize), 45u8);
+            raw_mem.raw_write(dst.wrapping_add(8usize), 45u8);
+            raw_mem.raw_write(dst.wrapping_add(13usize), 45u8);
+            raw_mem.raw_write(dst.wrapping_add(18usize), 45u8);
+            raw_mem.raw_write(dst.wrapping_add(23usize), 45u8);
         }
         var i: usize = 0usize;
         var shift: u32 = 120u32;
         while i < 16usize {
             let b = val.wrapping_shr(shift)'bitvec[0..8].as(u8);
-            let off = unsafe { raw_mem.raw_read<u8>(pos_lut.wrapping_add(i)) }.as(usize);
+            let off = unsafe { raw_mem.raw_read(u8, pos_lut.wrapping_add(i)) }.as(usize);
             let hi = b.wrapping_shr(4u32).as(usize);
             let lo = math.bit_and(b, 0x0Fu8).as(usize);
             unsafe {
-                raw_mem.raw_write<u8>(dst.wrapping_add(off), raw_mem.raw_read<u8>(enc.wrapping_add(hi)));
-                raw_mem.raw_write<u8>(dst.wrapping_add(off.wrapping_add(1usize)), raw_mem.raw_read<u8>(enc.wrapping_add(lo)));
+                raw_mem.raw_write(dst.wrapping_add(off), raw_mem.raw_read(u8, enc.wrapping_add(hi)));
+                raw_mem.raw_write(dst.wrapping_add(off.wrapping_add(1usize)), raw_mem.raw_read(u8, enc.wrapping_add(lo)));
             }
             shift = shift.wrapping_sub(8u32);
             i = i + 1usize;

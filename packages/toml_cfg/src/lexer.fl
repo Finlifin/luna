@@ -73,7 +73,7 @@ unsafe fn parse_hex_raw(base: usize, pos: usize, len: usize, digits: usize) -> !
     var acc: u32 = 0u32;
     var i: usize = 0usize;
     while i < digits {
-        let d = hex_val_lut(raw_mem.raw_read<u8>(base.wrapping_add(pos.wrapping_add(i))));
+        let d = hex_val_lut(raw_mem.raw_read(u8, base.wrapping_add(pos.wrapping_add(i))));
         if d == 255u8 {
             return error TomlErr.InvalidEscape;
         }
@@ -87,13 +87,13 @@ unsafe fn trim_leading_newline(base: usize, pos: usize, len: usize) -> usize {
     if pos >= len {
         return pos;
     }
-    let b0 = raw_mem.raw_read<u8>(base.wrapping_add(pos));
+    let b0 = raw_mem.raw_read(u8, base.wrapping_add(pos));
     if b0 == 10u8 {
         return pos.wrapping_add(1usize);
     }
     if b0 == 13u8
         and pos.wrapping_add(1usize) < len
-        and raw_mem.raw_read<u8>(base.wrapping_add(pos.wrapping_add(1usize))) == 10u8
+        and raw_mem.raw_read(u8, base.wrapping_add(pos.wrapping_add(1usize))) == 10u8
     {
         return pos.wrapping_add(2usize);
     }
@@ -102,7 +102,7 @@ unsafe fn trim_leading_newline(base: usize, pos: usize, len: usize) -> usize {
 
 unsafe fn count_same_byte(base: usize, pos: usize, len: usize, needle: u8) -> usize {
     var k: usize = 0usize;
-    while pos.wrapping_add(k) < len and raw_mem.raw_read<u8>(base.wrapping_add(pos.wrapping_add(k))) == needle {
+    while pos.wrapping_add(k) < len and raw_mem.raw_read(u8, base.wrapping_add(pos.wrapping_add(k))) == needle {
         k = k.wrapping_add(1usize);
     }
     k
@@ -124,7 +124,7 @@ where
     if p >= len {
         return error TomlErr.UnexpectedEof;
     }
-    let esc = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(p)) };
+    let esc = unsafe { raw_mem.raw_read(u8, base.wrapping_add(p)) };
     esc match {
         98u8 => { buf.push(8u8)!; return p.wrapping_add(1usize); },
         116u8 => { buf.push(9u8)!; return p.wrapping_add(1usize); },
@@ -152,7 +152,7 @@ where
     var cur = p;
     var saw_nl = false;
     while cur < len {
-        let wb = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(cur)) };
+        let wb = unsafe { raw_mem.raw_read(u8, base.wrapping_add(cur)) };
         if wb == 10u8 or wb == 13u8 {
             saw_nl = true;
             cur = cur.wrapping_add(1usize);
@@ -172,7 +172,7 @@ where
 -- if the string contains zero escapes and zero control chars, else `null`.
 pub fn scan_clean_basic_string(base: usize, start: usize, len: usize) -> ?Tuple<usize, usize> {
     let hit = unsafe { find_basic_str_stop(base, start, len) };
-    if hit < len and unsafe { raw_mem.raw_read<u8>(base.wrapping_add(hit)) } == 34u8 {
+    if hit < len and unsafe { raw_mem.raw_read(u8, base.wrapping_add(hit)) } == 34u8 {
         return (hit, hit.wrapping_add(1usize));
     }
     null
@@ -184,7 +184,7 @@ pub fn scan_clean_literal_string(base: usize, start: usize, len: usize) -> !Toml
     if hit >= len {
         return error TomlErr.UnexpectedEof;
     }
-    let b = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(hit)) };
+    let b = unsafe { raw_mem.raw_read(u8, base.wrapping_add(hit)) };
     if b != 39u8 {
         return error TomlErr.InvalidString;
     }
@@ -214,7 +214,7 @@ where
             return error TomlErr.UnexpectedEof;
         }
         p = hit;
-        let b = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(p)) };
+        let b = unsafe { raw_mem.raw_read(u8, base.wrapping_add(p)) };
 
         if b == 34u8 {
             if not multiline {
@@ -306,7 +306,7 @@ pub fn parse_toml_prefixed_int(raw: str, radix: u64) -> !TomlErr i64 {
     var prev_us = true;
     var digits: usize = 0usize;
     while i < len {
-        let b = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(i)) };
+        let b = unsafe { raw_mem.raw_read(u8, base.wrapping_add(i)) };
         if b == 95u8 {
             if prev_us {
                 return error TomlErr.InvalidNumber;
@@ -339,7 +339,7 @@ pub fn parse_toml_decimal_int(raw: str) -> !TomlErr i64 {
     let base = str_raw_addr(raw);
     var i: usize = 0usize;
     var negative = false;
-    let first = unsafe { raw_mem.raw_read<u8>(base) };
+    let first = unsafe { raw_mem.raw_read(u8, base) };
     if first == 45u8 {
         negative = true;
         i = 1usize;
@@ -349,7 +349,7 @@ pub fn parse_toml_decimal_int(raw: str) -> !TomlErr i64 {
     if i >= len {
         return error TomlErr.InvalidNumber;
     }
-    if unsafe { raw_mem.raw_read<u8>(base.wrapping_add(i)) } == 48u8 and i.wrapping_add(1usize) < len {
+    if unsafe { raw_mem.raw_read(u8, base.wrapping_add(i)) } == 48u8 and i.wrapping_add(1usize) < len {
         return error TomlErr.InvalidNumber;
     }
 
@@ -357,7 +357,7 @@ pub fn parse_toml_decimal_int(raw: str) -> !TomlErr i64 {
     var prev_us = true;
     var digits: usize = 0usize;
     while i < len {
-        let b = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(i)) };
+        let b = unsafe { raw_mem.raw_read(u8, base.wrapping_add(i)) };
         if b == 95u8 {
             if prev_us {
                 return error TomlErr.InvalidNumber;
@@ -418,7 +418,7 @@ where
     var prev_is_digit = false;
     var prev_us = false;
     while i < len {
-        let b = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(i)) };
+        let b = unsafe { raw_mem.raw_read(u8, base.wrapping_add(i)) };
         if b == 95u8 {
             if not prev_is_digit or prev_us {
                 return error TomlErr.InvalidNumber;

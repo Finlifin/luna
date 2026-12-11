@@ -176,7 +176,7 @@ where
         j = 1;
         while j <= m {
             let cb = unsafe { read_byte_raw(b_addr, j - 1) };
-            let i1 = unsafe { builtin.mem.read<usize>(builtin.mem.ptr_add<usize>(da_base, cb.as(usize))) };
+            let i1 = unsafe { builtin.mem.read(builtin.mem.ptr_add(da_base, cb.as(usize))) };
             let j1 = db;
             var cost: usize = 1;
             if ca == cb {
@@ -191,7 +191,7 @@ where
             let _ = dp.ref.set((i + 1) * cols + (j + 1), min4(sub, ins, del, tr));
             j = j + 1;
         }
-        unsafe { builtin.mem.write<usize>(builtin.mem.ptr_add<usize>(da_base, ca.as(usize)), i); }
+        unsafe { builtin.mem.write(builtin.mem.ptr_add(da_base, ca.as(usize)), i); }
         i = i + 1;
     }
 

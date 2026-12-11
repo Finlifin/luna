@@ -87,7 +87,7 @@ pub fn hkdf_sha256_expand_into(
         let rem = total - written;
         let take = if rem < 32usize { rem } else { 32usize };
         unsafe {
-            let src = builtin.mem.ptr_addr<u8>(prev.as_ptr());
+            let src = builtin.mem.ptr_addr(prev.as_ptr());
             builtin.mem.copy_bytes_nonoverlapping(okm_base.wrapping_add(written), src, take);
         }
         written = written + take;

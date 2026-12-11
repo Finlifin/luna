@@ -23,11 +23,11 @@ pure fn xor8(a: u8, b: u8) -> u8 {
 }
 
 unsafe fn load_u32_le_raw(addr: usize) -> u32 {
-    u32.from_le(builtin.mem.raw_read_unaligned<u32>(addr))
+    u32.from_le(builtin.mem.raw_read_unaligned(u32, addr))
 }
 
 unsafe fn store_u32_le_raw(addr: usize, val: u32) {
-    builtin.mem.raw_write_unaligned<u32>(addr, val.to_le());
+    builtin.mem.raw_write_unaligned(addr, val.to_le());
 }
 
 fn qr(a: *u32, b: *u32, c: *u32, d: *u32) {
@@ -48,15 +48,15 @@ fn qr(a: *u32, b: *u32, c: *u32, d: *u32) {
 unsafe fn xor_bytes_raw(dst: usize, src: usize, len: usize) {
     var off: usize = 0usize;
     while off.wrapping_add(8usize) <= len {
-        let a = builtin.mem.raw_read_unaligned<u64>(dst.wrapping_add(off));
-        let b = builtin.mem.raw_read_unaligned<u64>(src.wrapping_add(off));
-        builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(off), xor64(a, b));
+        let a = builtin.mem.raw_read_unaligned(u64, dst.wrapping_add(off));
+        let b = builtin.mem.raw_read_unaligned(u64, src.wrapping_add(off));
+        builtin.mem.raw_write_unaligned(dst.wrapping_add(off), xor64(a, b));
         off = off.wrapping_add(8usize);
     }
     while off < len {
-        let a = builtin.mem.raw_read<u8>(dst.wrapping_add(off));
-        let b = builtin.mem.raw_read<u8>(src.wrapping_add(off));
-        builtin.mem.raw_write<u8>(dst.wrapping_add(off), xor8(a, b));
+        let a = builtin.mem.raw_read(u8, dst.wrapping_add(off));
+        let b = builtin.mem.raw_read(u8, src.wrapping_add(off));
+        builtin.mem.raw_write(dst.wrapping_add(off), xor8(a, b));
         off = off.wrapping_add(1usize);
     }
 }
@@ -65,8 +65,8 @@ unsafe fn xor_u32_pair_raw(dst: usize, w0: u32, w1: u32) {
     let ks_lo = w0.as(u64);
     let ks_hi = w1.as(u64).wrapping_shl(32u32);
     let ks = builtin.math.bit_or(ks_lo, ks_hi).to_le();
-    let cur = builtin.mem.raw_read_unaligned<u64>(dst);
-    builtin.mem.raw_write_unaligned<u64>(dst, xor64(cur, ks));
+    let cur = builtin.mem.raw_read_unaligned(u64, dst);
+    builtin.mem.raw_write_unaligned(dst, xor64(cur, ks));
 }
 
 fn chacha20_block_words(
@@ -105,7 +105,7 @@ fn chacha20_block_words(
 fn words_to_block_bytes(w: Array<u32, 16>) -> Array<u8, 64> {
     var out = Array<u8, 64>.from_repeat(0u8);
     unsafe {
-        let dst = builtin.mem.ptr_addr<u8>(out.as_mut_ptr());
+        let dst = builtin.mem.ptr_addr(out.as_mut_ptr());
         var i: usize = 0usize;
         while i < 16usize {
             store_u32_le_raw(dst.wrapping_add(i.wrapping_shl(2u32)), w[i].*);
@@ -119,7 +119,7 @@ fn words_to_block_bytes(w: Array<u32, 16>) -> Array<u8, 64> {
 pub fn chacha20_block(key: Slice<u8>, counter: u32, nonce: Array<u8, 12>) -> Array<u8, 64> {
     let k_addr = key.ref.as_addr();
     let w = unsafe {
-        let n_addr = builtin.mem.ptr_addr<u8>(nonce.as_ptr());
+        let n_addr = builtin.mem.ptr_addr(nonce.as_ptr());
         chacha20_block_words(
             load_u32_le_raw(k_addr),
             load_u32_le_raw(k_addr.wrapping_add(4usize)),
@@ -146,7 +146,7 @@ pub fn hchacha20(key: Slice<u8>, nonce16: Array<u8, 16>) -> Array<u8, 32> {
     var x8: u32 = 0u32; var x9: u32 = 0u32; var x10: u32 = 0u32; var x11: u32 = 0u32;
     var x12: u32 = 0u32; var x13: u32 = 0u32; var x14: u32 = 0u32; var x15: u32 = 0u32;
     unsafe {
-        let n_addr = builtin.mem.ptr_addr<u8>(nonce16.as_ptr());
+        let n_addr = builtin.mem.ptr_addr(nonce16.as_ptr());
         x4 = load_u32_le_raw(k_addr);
         x5 = load_u32_le_raw(k_addr.wrapping_add(4usize));
         x6 = load_u32_le_raw(k_addr.wrapping_add(8usize));
@@ -176,7 +176,7 @@ pub fn hchacha20(key: Slice<u8>, nonce16: Array<u8, 16>) -> Array<u8, 32> {
 
     var out = Array<u8, 32>.from_repeat(0u8);
     unsafe {
-        let dst = builtin.mem.ptr_addr<u8>(out.as_mut_ptr());
+        let dst = builtin.mem.ptr_addr(out.as_mut_ptr());
         store_u32_le_raw(dst, x0);
         store_u32_le_raw(dst.wrapping_add(4usize), x1);
         store_u32_le_raw(dst.wrapping_add(8usize), x2);
@@ -204,7 +204,7 @@ pub fn chacha20_apply_keystream(
     var k4: u32 = 0u32; var k5: u32 = 0u32; var k6: u32 = 0u32; var k7: u32 = 0u32;
     var n0: u32 = 0u32; var n1: u32 = 0u32; var n2: u32 = 0u32;
     unsafe {
-        let n_addr = builtin.mem.ptr_addr<u8>(nonce.as_ptr());
+        let n_addr = builtin.mem.ptr_addr(nonce.as_ptr());
         k0 = load_u32_le_raw(k_addr);
         k1 = load_u32_le_raw(k_addr.wrapping_add(4usize));
         k2 = load_u32_le_raw(k_addr.wrapping_add(8usize));
@@ -245,7 +245,7 @@ pub fn chacha20_apply_keystream(
             chacha20_block_words(k0, k1, k2, k3, k4, k5, k6, k7, counter, n0, n1, n2),
         );
         unsafe {
-            xor_bytes_raw(cur, builtin.mem.ptr_addr<u8>(block.as_ptr()), rem);
+            xor_bytes_raw(cur, builtin.mem.ptr_addr(block.as_ptr()), rem);
         }
         zeroize_array(block.ref);
     }
@@ -287,7 +287,7 @@ impl ChaCha20 {
             let rem = total - written;
             let take = if avail < rem { avail } else { rem };
             unsafe {
-                let ks_src = builtin.mem.ptr_addr<u8>(self.block_buf.as_ptr()).wrapping_add(pos);
+                let ks_src = builtin.mem.ptr_addr(self.block_buf.as_ptr()).wrapping_add(pos);
                 xor_bytes_raw(dst_base.wrapping_add(written), ks_src, take);
             }
             self.block_pos.* = pos + take;

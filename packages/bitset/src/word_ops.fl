@@ -9,7 +9,7 @@ use std.simd.{NativeSimd, native_lanes};
 pub const ALL_ONES: u64 = 0xFFFFFFFFFFFFFFFFu64;
 
 typealias WordVec = NativeSimd<u64>;
-const WORD_LANES: usize = native_lanes<u64>();
+const WORD_LANES: usize = native_lanes(u64);
 
 pub pure fn bit_not_u64(w: u64) -> u64 {
     w'bitvec.not_bits().to_uint()
@@ -33,11 +33,11 @@ pub pure fn words_for_bits(num_bits: usize) -> usize {
 
 -- Raw `u64` word load/store helpers at word index `idx`.
 pub unsafe fn load_word(base: usize, idx: usize) -> u64 {
-    raw_mem.raw_read<u64>(base.wrapping_add(idx.wrapping_shl(3)))
+    raw_mem.raw_read(u64, base.wrapping_add(idx.wrapping_shl(3)))
 }
 
 pub unsafe fn store_word(base: usize, idx: usize, val: u64) {
-    raw_mem.raw_write<u64>(base.wrapping_add(idx.wrapping_shl(3)), val);
+    raw_mem.raw_write(base.wrapping_add(idx.wrapping_shl(3)), val);
 }
 
 -- Bulk fill `words` 64-bit words starting at byte address `dst` with `val`.
@@ -143,10 +143,10 @@ pub unsafe fn bulk_count_ones(base: usize, words: usize) -> usize {
     var i: usize = 0usize;
     while i + 4usize <= words {
         let p = base.wrapping_add(i.wrapping_shl(3));
-        let c0 = raw_mem.raw_read<u64>(p).count_ones().as(usize);
-        let c1 = raw_mem.raw_read<u64>(p.wrapping_add(8usize)).count_ones().as(usize);
-        let c2 = raw_mem.raw_read<u64>(p.wrapping_add(16usize)).count_ones().as(usize);
-        let c3 = raw_mem.raw_read<u64>(p.wrapping_add(24usize)).count_ones().as(usize);
+        let c0 = raw_mem.raw_read(u64, p).count_ones().as(usize);
+        let c1 = raw_mem.raw_read(u64, p.wrapping_add(8usize)).count_ones().as(usize);
+        let c2 = raw_mem.raw_read(u64, p.wrapping_add(16usize)).count_ones().as(usize);
+        let c3 = raw_mem.raw_read(u64, p.wrapping_add(24usize)).count_ones().as(usize);
         total = total + c0 + c1 + c2 + c3;
         i = i + 4usize;
     }

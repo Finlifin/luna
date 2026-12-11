@@ -440,7 +440,7 @@ where
     }
     let slice = buf.ref.as_slice();
     unsafe {
-        let src = builtin.mem.ptr_addr<u8>(slice.as_ptr());
+        let src = builtin.mem.ptr_addr(slice.as_ptr());
         out.write_raw_bytes(src, len)
     }
 }

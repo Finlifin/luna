@@ -291,7 +291,7 @@ impl Mask<N> where N: usize {
     }
 
     pub fn to_array(self) -> Array<bool, N> {
-        var out: Array<bool, N> = unsafe { builtin.mem.zeroed<Array<bool, N>>() };
+        var out: Array<bool, N> = unsafe { builtin.mem.zeroed(Array<bool, N>) };
         var i: usize = 0usize;
         while i < N {
             out[i].* = self.is_set(i);

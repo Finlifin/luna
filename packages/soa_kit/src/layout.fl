@@ -8,31 +8,29 @@ use std.mem.{AllocErr, Layout};
 -}
 
 pub pure fn elem_stride_fast() -> usize where T {
-    let size = builtin.mem.size_of<T>();
+    let size = builtin.mem.size_of(T);
     if size == 0usize {
         return 0usize;
     }
     if size == 1usize {
         return 1usize;
     }
-    let align = builtin.mem.align_of<T>();
+    let align = builtin.mem.align_of(T);
     let mask = align - 1usize;
-    let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
-    builtin.math.bit_and<usize>(builtin.math.wrapping_add<usize>(size, mask), inv_mask)
+    let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
+    builtin.math.bit_and(builtin.math.wrapping_add(size, mask), inv_mask)
 }
 
 pub pure fn col_slot_addr(col_base: usize, index: usize) -> usize where T {
-    let size = builtin.mem.size_of<T>();
+    let size = builtin.mem.size_of(T);
     if size == 0usize {
-        return builtin.mem.align_of<T>();
+        return builtin.mem.align_of(T);
     }
     if size == 1usize {
-        return builtin.math.wrapping_add<usize>(col_base, index);
+        return builtin.math.wrapping_add(col_base, index);
     }
-    builtin.math.wrapping_add<usize>(
-        col_base,
-        builtin.math.wrapping_mul<usize>(index, elem_stride_fast<T>()),
-    )
+    builtin.math.wrapping_add(col_base,
+        builtin.math.wrapping_mul(index, elem_stride_fast<T>()),)
 }
 
 pub pure fn align_up_checked(value: usize, align: usize) -> ?usize {
@@ -47,8 +45,8 @@ pub pure fn align_up_unchecked(value: usize, align: usize) -> usize {
         return value;
     }
     let mask = align - 1usize;
-    let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
-    builtin.math.bit_and<usize>(builtin.math.wrapping_add<usize>(value, mask), inv_mask)
+    let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
+    builtin.math.bit_and(builtin.math.wrapping_add(value, mask), inv_mask)
 }
 
 pub fn make_layout(total_bytes: usize, max_align: usize) -> ?Layout {
@@ -97,7 +95,7 @@ pub fn retire_value(value: T) where T {}
 pub fn drop_column_range(col_base: usize, start: usize, end: usize) where T {
     var i = start;
     while i < end {
-        let elem = unsafe { builtin.mem.raw_read<T>(col_slot_addr<T>(col_base, i)) };
+        let elem = unsafe { builtin.mem.raw_read(T, col_slot_addr<T>(col_base, i)) };
         retire_value(elem);
         i = i + 1usize;
     }

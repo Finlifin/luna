@@ -26,7 +26,7 @@ impl AsCell for NonNull<T> where T {
 
 impl NonNull<T> where T {
     pub unsafe fn new(ptr: *T) -> &ptr ?NonNull<T> {
-        let addr = ptr_addr<T>(ptr);
+        let addr = ptr_addr(ptr);
         if addr == 0 {
             null
         } else {
@@ -36,7 +36,7 @@ impl NonNull<T> where T {
 
     pub unsafe fn new_unchecked(ptr: *T) -> &ptr NonNull<T> {
         NonNull<T> {
-            addr: ptr_addr<T>(ptr),
+            addr: ptr_addr(ptr),
         }
     }
 
@@ -56,11 +56,11 @@ impl NonNull<T> where T {
     }
 
     pub unsafe fn as_ptr(self) -> &self *T {
-        raw_ptr<T>(self.addr)
+        raw_ptr(T, self.addr)
     }
 
     pub unsafe fn as_ref(self) -> &self *T {
-        raw_ptr<T>(self.addr)
+        raw_ptr(T, self.addr)
     }
 
     pub pure fn addr(self) -> usize {
@@ -76,31 +76,31 @@ impl NonNull<T> where T {
     }
 
     pub unsafe fn read(self) -> T {
-        raw_read<T>(self.addr)
+        raw_read(T, self.addr)
     }
 
     pub unsafe fn write(self, value: T) {
-        raw_write<T>(self.addr, value);
+        raw_write(self.addr, value);
     }
 
     pub unsafe fn offset(self, count: isize) -> &self NonNull<T> {
-        let moved = ptr_offset<T>(self.as_ptr(), count);
+        let moved = ptr_offset(self.as_ptr(), count);
         NonNull<T> {
-            addr: ptr_addr<T>(moved),
+            addr: ptr_addr(moved),
         }
     }
 
     pub unsafe fn add(self, count: usize) -> &self NonNull<T> {
-        let moved = ptr_add<T>(self.as_ptr(), count);
+        let moved = ptr_add(self.as_ptr(), count);
         NonNull<T> {
-            addr: ptr_addr<T>(moved),
+            addr: ptr_addr(moved),
         }
     }
 
     pub unsafe fn sub(self, count: usize) -> &self NonNull<T> {
-        let moved = ptr_sub<T>(self.as_ptr(), count);
+        let moved = ptr_sub(self.as_ptr(), count);
         NonNull<T> {
-            addr: ptr_addr<T>(moved),
+            addr: ptr_addr(moved),
         }
     }
 }

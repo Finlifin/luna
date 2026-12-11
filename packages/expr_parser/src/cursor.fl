@@ -10,7 +10,7 @@ pub fn str_raw_addr(text: str) -> usize {
         return 0usize;
     }
     var local_s = text;
-    unsafe { builtin.mem.raw_read<usize>(builtin.mem.ptr_addr(local_s.ref)) }
+    unsafe { builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local_s.ref)) }
 }
 
 pub struct Span {
@@ -204,7 +204,7 @@ impl SourceCursor {
         if pos >= self.len.* {
             return null;
         }
-        unsafe { builtin.mem.raw_read<u8>(self.base_addr.*.wrapping_add(pos)) }
+        unsafe { builtin.mem.raw_read(u8, self.base_addr.*.wrapping_add(pos)) }
     }
 
     pub fn peek_at(*self, lookahead: usize) -> ?u8 {
@@ -212,7 +212,7 @@ impl SourceCursor {
         if pos >= self.len.* {
             return null;
         }
-        unsafe { builtin.mem.raw_read<u8>(self.base_addr.*.wrapping_add(pos)) }
+        unsafe { builtin.mem.raw_read(u8, self.base_addr.*.wrapping_add(pos)) }
     }
 
     pub fn bump(*self) -> ?u8 {
@@ -220,7 +220,7 @@ impl SourceCursor {
         if pos >= self.len.* {
             return null;
         }
-        let b = unsafe { builtin.mem.raw_read<u8>(self.base_addr.*.wrapping_add(pos)) };
+        let b = unsafe { builtin.mem.raw_read(u8, self.base_addr.*.wrapping_add(pos)) };
         self.offset.* = pos.wrapping_add(1usize);
         if b == 10u8 {
             self.line.* = self.line.*.wrapping_add(1usize);
@@ -238,7 +238,7 @@ impl SourceCursor {
         var ln = self.line.*;
         var cl = self.col.*;
         while pos < len {
-            let b = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) };
+            let b = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) };
             if b == 32u8 or b == 9u8 or b == 13u8 {
                 pos = pos.wrapping_add(1usize);
                 cl = cl.wrapping_add(1usize);
@@ -260,7 +260,7 @@ impl SourceCursor {
         if pos >= self.len.* {
             return false;
         }
-        let b = unsafe { builtin.mem.raw_read<u8>(self.base_addr.*.wrapping_add(pos)) };
+        let b = unsafe { builtin.mem.raw_read(u8, self.base_addr.*.wrapping_add(pos)) };
         if b != expected {
             return false;
         }
@@ -284,8 +284,8 @@ impl SourceCursor {
         let exp_base = str_raw_addr(expected);
         var i: usize = 0usize;
         while i < elen {
-            let eb = unsafe { builtin.mem.raw_read<u8>(exp_base.wrapping_add(i)) };
-            let ab = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos.wrapping_add(i))) };
+            let eb = unsafe { builtin.mem.raw_read(u8, exp_base.wrapping_add(i)) };
+            let ab = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos.wrapping_add(i))) };
             if eb != ab {
                 return false;
             }
@@ -295,7 +295,7 @@ impl SourceCursor {
         var cl = self.col.*;
         var k: usize = 0usize;
         while k < elen {
-            let b = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos.wrapping_add(k))) };
+            let b = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos.wrapping_add(k))) };
             if b == 10u8 {
                 ln = ln.wrapping_add(1usize);
                 cl = 1usize;
@@ -318,7 +318,7 @@ impl SourceCursor {
         var ln = self.line.*;
         var cl = self.col.*;
         while pos < len {
-            let b = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(pos)) };
+            let b = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(pos)) };
             if not pred(b) {
                 break;
             }

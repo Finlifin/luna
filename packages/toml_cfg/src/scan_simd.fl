@@ -12,7 +12,7 @@ pub fn str_raw_addr(text: str) -> usize {
         return 0usize;
     }
     var local_s = text;
-    unsafe { raw_mem.raw_read<usize>(raw_mem.ptr_addr(local_s.ref)) }
+    unsafe { raw_mem.raw_read(usize, raw_mem.ptr_addr(local_s.ref)) }
 }
 
 pub unsafe fn find_byte_from(base: usize, start: usize, len: usize, needle: u8) -> usize {
@@ -94,7 +94,7 @@ pub unsafe fn find_literal_str_stop(base: usize, start: usize, len: usize) -> us
     }
 
     while i.wrapping_add(8usize) <= len {
-        let w = raw_mem.raw_read_unaligned<u64>(base.wrapping_add(i));
+        let w = raw_mem.raw_read_unaligned(u64, base.wrapping_add(i));
         let m = math.bit_or(
             math.bit_or(swar_eq_mask(w, 39u8), swar_eq_mask(w, 10u8)),
             swar_eq_mask(w, 13u8),
@@ -106,7 +106,7 @@ pub unsafe fn find_literal_str_stop(base: usize, start: usize, len: usize) -> us
     }
 
     while i < len {
-        let b = raw_mem.raw_read<u8>(base.wrapping_add(i));
+        let b = raw_mem.raw_read(u8, base.wrapping_add(i));
         if b == 39u8 or b == 10u8 or b == 13u8 {
             return i;
         }
@@ -157,26 +157,26 @@ static HEX_LUT: Array<u8, 256> = [
 
 pub fn is_bare_key_lut(b: u8) -> bool {
     let lut = unsafe { raw_mem.ptr_addr(BARE_KEY_LUT.ref) };
-    unsafe { raw_mem.raw_read<u8>(lut.wrapping_add(b.as(usize))) != 0u8 }
+    unsafe { raw_mem.raw_read(u8, lut.wrapping_add(b.as(usize))) != 0u8 }
 }
 
 pub fn hex_val_lut(b: u8) -> u8 {
     let lut = unsafe { raw_mem.ptr_addr(HEX_LUT.ref) };
-    unsafe { raw_mem.raw_read<u8>(lut.wrapping_add(b.as(usize))) }
+    unsafe { raw_mem.raw_read(u8, lut.wrapping_add(b.as(usize))) }
 }
 
 pub unsafe fn bytes_equal_raw(a: usize, b: usize, len: usize) -> bool {
     var i: usize = 0usize;
     while i.wrapping_add(8usize) <= len {
-        if raw_mem.raw_read_unaligned<u64>(a.wrapping_add(i))
-            != raw_mem.raw_read_unaligned<u64>(b.wrapping_add(i))
+        if raw_mem.raw_read_unaligned(u64, a.wrapping_add(i))
+            != raw_mem.raw_read_unaligned(u64, b.wrapping_add(i))
         {
             return false;
         }
         i = i.wrapping_add(8usize);
     }
     while i < len {
-        if raw_mem.raw_read<u8>(a.wrapping_add(i)) != raw_mem.raw_read<u8>(b.wrapping_add(i)) {
+        if raw_mem.raw_read(u8, a.wrapping_add(i)) != raw_mem.raw_read(u8, b.wrapping_add(i)) {
             return false;
         }
         i = i.wrapping_add(1usize);

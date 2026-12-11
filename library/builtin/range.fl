@@ -606,8 +606,8 @@ impl Iterator for Range<I> where I :- RangeIntegerStep {
     inline fn iterate(self) -> #emit_item<I> void {
         var cur: I = self.start;
         let end: I = self.end;
-        while range_step_lt<I>(cur, end) {
-            emit_item<I>(cur)#;
+        while range_step_lt(cur, end) {
+            emit_item(cur)#;
             cur = cur.as(RangeIntegerStep).next_before(end);
         }
     }
@@ -617,16 +617,16 @@ impl Iterator for RangeInclusive<I> where I :- RangeIntegerStep {
     assoc Item: Type = I;
 
     inline fn iterate(self) -> #emit_item<I> void {
-        if self.exhausted or range_step_gt<I>(self.start, self.end) {
+        if self.exhausted or range_step_gt(self.start, self.end) {
             return;
         }
         var cur: I = self.start;
         let end: I = self.end;
-        while range_step_lt<I>(cur, end) {
-            emit_item<I>(cur)#;
+        while range_step_lt(cur, end) {
+            emit_item(cur)#;
             cur = cur.as(RangeIntegerStep).next_before(end);
         }
-        emit_item<I>(end)#;
+        emit_item(end)#;
     }
 }
 
@@ -636,7 +636,7 @@ impl Iterator for RangeFrom<I> where I :- RangeIntegerStep {
     inline fn iterate(self) -> #emit_item<I> void {
         var cur: I = self.start;
         while true {
-            emit_item<I>(cur)#;
+            emit_item(cur)#;
             cur = cur.as(RangeIntegerStep).checked_next() match {
                 next? => next,
                 null => break,

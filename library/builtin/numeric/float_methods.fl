@@ -114,27 +114,27 @@ impl f16 {
     pub const NEG_INFINITY: f16 = comptime_f16_from_bits(64512);
 
     pub pure fn is_nan(self) -> bool {
-        math_intrinsics.isnan<f16>(self)
+        math_intrinsics.isnan(self)
     }
 
     pub pure fn is_infinite(self) -> bool {
-        math_intrinsics.isinf<f16>(self)
+        math_intrinsics.isinf(self)
     }
 
     pub pure fn is_finite(self) -> bool {
-        math_intrinsics.isfinite<f16>(self)
+        math_intrinsics.isfinite(self)
     }
 
     pub pure fn is_normal(self) -> bool {
-        math_intrinsics.isnormal<f16>(self)
+        math_intrinsics.isnormal(self)
     }
 
     pub pure fn is_subnormal(self) -> bool {
-        math_intrinsics.issubnormal<f16>(self)
+        math_intrinsics.issubnormal(self)
     }
 
     pub pure fn is_sign_negative(self) -> bool {
-        math_intrinsics.signbit<f16>(self)
+        math_intrinsics.signbit(self)
     }
 
     pub pure fn is_sign_positive(self) -> bool {
@@ -195,27 +195,27 @@ impl f16 {
     }
 
     pub pure fn min(self, other: Self) -> Self {
-        math_intrinsics.minimumnum<f16>(self, other)
+        math_intrinsics.minimumnum(self, other)
     }
 
     pub pure fn max(self, other: Self) -> Self {
-        math_intrinsics.maximumnum<f16>(self, other)
+        math_intrinsics.maximumnum(self, other)
     }
 
     pub pure fn minimum(self, other: Self) -> Self {
-        math_intrinsics.minimum<f16>(self, other)
+        math_intrinsics.minimum(self, other)
     }
 
     pub pure fn maximum(self, other: Self) -> Self {
-        math_intrinsics.maximum<f16>(self, other)
+        math_intrinsics.maximum(self, other)
     }
 
     pub pure fn clamp(self, min_val: Self, max_val: Self) -> Self {
-        math_intrinsics.maximumnum<f16>(min_val, math_intrinsics.minimumnum<f16>(self, max_val))
+        math_intrinsics.maximumnum(min_val, math_intrinsics.minimumnum(self, max_val))
     }
 
     pub pure fn lerp(self, other: Self, t: Self) -> Self {
-        math_intrinsics.fma<f16>(t, other - self, self)
+        math_intrinsics.fma(t, other - self, self)
     }
 
     pub pure fn midpoint(self, other: Self) -> Self {
@@ -242,11 +242,11 @@ impl f16 {
     }
 
     pub pure fn abs(self) -> Self {
-        math_intrinsics.abs<f16>(self)
+        math_intrinsics.abs(self)
     }
 
     pub pure fn copysign(self, sign: Self) -> Self {
-        math_intrinsics.copysign<f16>(self, sign)
+        math_intrinsics.copysign(self, sign)
     }
 
     pub pure fn signum(self) -> Self {
@@ -255,7 +255,7 @@ impl f16 {
             return f16.from_bits(nan_bits);
         }
         let one: f16 = 1.0;
-        math_intrinsics.copysign<f16>(one, self)
+        math_intrinsics.copysign(one, self)
     }
 
     pub pure fn recip(self) -> Self {
@@ -264,19 +264,19 @@ impl f16 {
     }
 
     pub pure fn mul_add(self, b: Self, c: Self) -> Self {
-        math_intrinsics.fma<f16>(self, b, c)
+        math_intrinsics.fma(self, b, c)
     }
 
     pub pure fn floor(self) -> Self {
-        math_intrinsics.floor<f16>(self)
+        math_intrinsics.floor(self)
     }
 
     pub pure fn ceil(self) -> Self {
-        math_intrinsics.ceil<f16>(self)
+        math_intrinsics.ceil(self)
     }
 
     pub pure fn trunc(self) -> Self {
-        math_intrinsics.trunc<f16>(self)
+        math_intrinsics.trunc(self)
     }
 
     pub pure fn fract(self) -> Self {
@@ -284,161 +284,161 @@ impl f16 {
     }
 
     pub pure fn round(self) -> Self {
-        math_intrinsics.round<f16>(self)
+        math_intrinsics.round(self)
     }
 
     pub pure fn round_ties_even(self) -> Self {
-        math_intrinsics.roundeven<f16>(self)
+        math_intrinsics.roundeven(self)
     }
 
     pub pure fn sqrt(self) -> Self {
-        math_intrinsics.sqrt<f16>(self)
+        math_intrinsics.sqrt(self)
     }
 
     pub pure fn cbrt(self) -> Self {
-        math_ext.cbrt<f16>(self)
+        math_ext.cbrt(self)
     }
 
     pub pure fn hypot(self, other: Self) -> Self {
-        math_ext.hypot<f16>(self, other)
+        math_ext.hypot(self, other)
     }
 
     pub pure fn powi(self, n: i32) -> Self {
-        math_intrinsics.powi<f16>(self, n)
+        math_intrinsics.powi(self, n)
     }
 
     pub pure fn powf(self, n: Self) -> Self {
-        math_intrinsics.pow<f16>(self, n)
+        math_intrinsics.pow(self, n)
     }
 
     pub pure fn ldexp(self, exp: i32) -> Self {
-        math_intrinsics.ldexp<f16>(self, exp)
+        math_intrinsics.ldexp(self, exp)
     }
 
     pub pure fn exp(self) -> Self {
-        math_intrinsics.exp<f16>(self)
+        math_intrinsics.exp(self)
     }
 
     pub pure fn exp2(self) -> Self {
-        math_intrinsics.exp2<f16>(self)
+        math_intrinsics.exp2(self)
     }
 
     pub pure fn expm1(self) -> Self {
-        math_ext.expm1<f16>(self)
+        math_ext.expm1(self)
     }
 
     pub pure fn exp_m1(self) -> Self {
-        math_ext.expm1<f16>(self)
+        math_ext.expm1(self)
     }
 
     pub pure fn ln(self) -> Self {
-        math_intrinsics.log<f16>(self)
+        math_intrinsics.log(self)
     }
 
     pub pure fn log(self, base: Self) -> Self {
-        math_intrinsics.log<f16>(self) / math_intrinsics.log<f16>(base)
+        math_intrinsics.log(self) / math_intrinsics.log(base)
     }
 
     pub pure fn log2(self) -> Self {
-        math_intrinsics.log2<f16>(self)
+        math_intrinsics.log2(self)
     }
 
     pub pure fn log10(self) -> Self {
-        math_intrinsics.log10<f16>(self)
+        math_intrinsics.log10(self)
     }
 
     pub pure fn log1p(self) -> Self {
-        math_ext.log1p<f16>(self)
+        math_ext.log1p(self)
     }
 
     pub pure fn ln_1p(self) -> Self {
-        math_ext.log1p<f16>(self)
+        math_ext.log1p(self)
     }
 
     pub pure fn sin(self) -> Self {
-        math_intrinsics.sin<f16>(self)
+        math_intrinsics.sin(self)
     }
 
     pub pure fn cos(self) -> Self {
-        math_intrinsics.cos<f16>(self)
+        math_intrinsics.cos(self)
     }
 
     pub pure fn tan(self) -> Self {
-        math_ext.tan<f16>(self)
+        math_ext.tan(self)
     }
 
     pub pure fn sin_cos(self) -> Tuple<Self, Self> {
-        math_ext.sincos<f16>(self)
+        math_ext.sincos(self)
     }
 
     pub pure fn asin(self) -> Self {
-        math_ext.asin<f16>(self)
+        math_ext.asin(self)
     }
 
     pub pure fn acos(self) -> Self {
-        math_ext.acos<f16>(self)
+        math_ext.acos(self)
     }
 
     pub pure fn atan(self) -> Self {
-        math_ext.atan<f16>(self)
+        math_ext.atan(self)
     }
 
     pub pure fn atan2(self, other: Self) -> Self {
-        math_ext.atan2<f16>(self, other)
+        math_ext.atan2(self, other)
     }
 
     pub pure fn sinh(self) -> Self {
-        math_ext.sinh<f16>(self)
+        math_ext.sinh(self)
     }
 
     pub pure fn cosh(self) -> Self {
-        math_ext.cosh<f16>(self)
+        math_ext.cosh(self)
     }
 
     pub pure fn tanh(self) -> Self {
-        math_ext.tanh<f16>(self)
+        math_ext.tanh(self)
     }
 
     pub pure fn asinh(self) -> Self {
-        math_ext.asinh<f16>(self)
+        math_ext.asinh(self)
     }
 
     pub pure fn acosh(self) -> Self {
-        math_ext.acosh<f16>(self)
+        math_ext.acosh(self)
     }
 
     pub pure fn atanh(self) -> Self {
-        math_ext.atanh<f16>(self)
+        math_ext.atanh(self)
     }
 
     pub pure fn erf(self) -> Self {
-        math_ext.erf<f16>(self)
+        math_ext.erf(self)
     }
 
     pub pure fn erfc(self) -> Self {
-        math_ext.erfc<f16>(self)
+        math_ext.erfc(self)
     }
 
     pub pure fn tgamma(self) -> Self {
-        math_ext.tgamma<f16>(self)
+        math_ext.tgamma(self)
     }
 
     pub pure fn lgamma(self) -> Tuple<Self, i32> {
-        math_ext.lgamma<f16>(self)
+        math_ext.lgamma(self)
     }
 
     pub pure fn remquo(self, rhs: Self) -> Tuple<Self, i32> {
-        math_ext.remquo<f16>(self, rhs)
+        math_ext.remquo(self, rhs)
     }
 
     pub pure fn fdim(self, rhs: Self) -> Self {
-        math_ext.fdim<f16>(self, rhs)
+        math_ext.fdim(self, rhs)
     }
 
     pub pure fn div_euclid(self, rhs: Self) -> Self {
         let zero: f16 = 0.0;
         let one: f16 = 1.0;
-        let q = math_intrinsics.trunc<f16>(self / rhs);
+        let q = math_intrinsics.trunc(self / rhs);
         if (self % rhs) < zero {
             if rhs > zero {
                 return q - one;
@@ -452,7 +452,7 @@ impl f16 {
         let zero: f16 = 0.0;
         let r = self % rhs;
         if r < zero {
-            r + math_intrinsics.abs<f16>(rhs)
+            r + math_intrinsics.abs(rhs)
         } else {
             r
         }
@@ -460,12 +460,12 @@ impl f16 {
 
     pub pure fn next_up(self) -> Self {
         let inf_bits: u16 = 31744;
-        math_ext.nextafter<f16>(self, f16.from_bits(inf_bits))
+        math_ext.nextafter(self, f16.from_bits(inf_bits))
     }
 
     pub pure fn next_down(self) -> Self {
         let ninf_bits: u16 = 64512;
-        math_ext.nextafter<f16>(self, f16.from_bits(ninf_bits))
+        math_ext.nextafter(self, f16.from_bits(ninf_bits))
     }
 }
 
@@ -490,27 +490,27 @@ impl bf16 {
     pub const NEG_INFINITY: bf16 = comptime_bf16_from_bits(65408);
 
     pub pure fn is_nan(self) -> bool {
-        math_intrinsics.isnan<bf16>(self)
+        math_intrinsics.isnan(self)
     }
 
     pub pure fn is_infinite(self) -> bool {
-        math_intrinsics.isinf<bf16>(self)
+        math_intrinsics.isinf(self)
     }
 
     pub pure fn is_finite(self) -> bool {
-        math_intrinsics.isfinite<bf16>(self)
+        math_intrinsics.isfinite(self)
     }
 
     pub pure fn is_normal(self) -> bool {
-        math_intrinsics.isnormal<bf16>(self)
+        math_intrinsics.isnormal(self)
     }
 
     pub pure fn is_subnormal(self) -> bool {
-        math_intrinsics.issubnormal<bf16>(self)
+        math_intrinsics.issubnormal(self)
     }
 
     pub pure fn is_sign_negative(self) -> bool {
-        math_intrinsics.signbit<bf16>(self)
+        math_intrinsics.signbit(self)
     }
 
     pub pure fn is_sign_positive(self) -> bool {
@@ -571,27 +571,27 @@ impl bf16 {
     }
 
     pub pure fn min(self, other: Self) -> Self {
-        math_intrinsics.minimumnum<bf16>(self, other)
+        math_intrinsics.minimumnum(self, other)
     }
 
     pub pure fn max(self, other: Self) -> Self {
-        math_intrinsics.maximumnum<bf16>(self, other)
+        math_intrinsics.maximumnum(self, other)
     }
 
     pub pure fn minimum(self, other: Self) -> Self {
-        math_intrinsics.minimum<bf16>(self, other)
+        math_intrinsics.minimum(self, other)
     }
 
     pub pure fn maximum(self, other: Self) -> Self {
-        math_intrinsics.maximum<bf16>(self, other)
+        math_intrinsics.maximum(self, other)
     }
 
     pub pure fn clamp(self, min_val: Self, max_val: Self) -> Self {
-        math_intrinsics.maximumnum<bf16>(min_val, math_intrinsics.minimumnum<bf16>(self, max_val))
+        math_intrinsics.maximumnum(min_val, math_intrinsics.minimumnum(self, max_val))
     }
 
     pub pure fn lerp(self, other: Self, t: Self) -> Self {
-        math_intrinsics.fma<bf16>(t, other - self, self)
+        math_intrinsics.fma(t, other - self, self)
     }
 
     pub pure fn midpoint(self, other: Self) -> Self {
@@ -618,11 +618,11 @@ impl bf16 {
     }
 
     pub pure fn abs(self) -> Self {
-        math_intrinsics.abs<bf16>(self)
+        math_intrinsics.abs(self)
     }
 
     pub pure fn copysign(self, sign: Self) -> Self {
-        math_intrinsics.copysign<bf16>(self, sign)
+        math_intrinsics.copysign(self, sign)
     }
 
     pub pure fn signum(self) -> Self {
@@ -631,7 +631,7 @@ impl bf16 {
             return bf16.from_bits(nan_bits);
         }
         let one: bf16 = 1.0;
-        math_intrinsics.copysign<bf16>(one, self)
+        math_intrinsics.copysign(one, self)
     }
 
     pub pure fn recip(self) -> Self {
@@ -640,19 +640,19 @@ impl bf16 {
     }
 
     pub pure fn mul_add(self, b: Self, c: Self) -> Self {
-        math_intrinsics.fma<bf16>(self, b, c)
+        math_intrinsics.fma(self, b, c)
     }
 
     pub pure fn floor(self) -> Self {
-        math_intrinsics.floor<bf16>(self)
+        math_intrinsics.floor(self)
     }
 
     pub pure fn ceil(self) -> Self {
-        math_intrinsics.ceil<bf16>(self)
+        math_intrinsics.ceil(self)
     }
 
     pub pure fn trunc(self) -> Self {
-        math_intrinsics.trunc<bf16>(self)
+        math_intrinsics.trunc(self)
     }
 
     pub pure fn fract(self) -> Self {
@@ -660,161 +660,161 @@ impl bf16 {
     }
 
     pub pure fn round(self) -> Self {
-        math_intrinsics.round<bf16>(self)
+        math_intrinsics.round(self)
     }
 
     pub pure fn round_ties_even(self) -> Self {
-        math_intrinsics.roundeven<bf16>(self)
+        math_intrinsics.roundeven(self)
     }
 
     pub pure fn sqrt(self) -> Self {
-        math_intrinsics.sqrt<bf16>(self)
+        math_intrinsics.sqrt(self)
     }
 
     pub pure fn cbrt(self) -> Self {
-        math_ext.cbrt<bf16>(self)
+        math_ext.cbrt(self)
     }
 
     pub pure fn hypot(self, other: Self) -> Self {
-        math_ext.hypot<bf16>(self, other)
+        math_ext.hypot(self, other)
     }
 
     pub pure fn powi(self, n: i32) -> Self {
-        math_intrinsics.powi<bf16>(self, n)
+        math_intrinsics.powi(self, n)
     }
 
     pub pure fn powf(self, n: Self) -> Self {
-        math_intrinsics.pow<bf16>(self, n)
+        math_intrinsics.pow(self, n)
     }
 
     pub pure fn ldexp(self, exp: i32) -> Self {
-        math_intrinsics.ldexp<bf16>(self, exp)
+        math_intrinsics.ldexp(self, exp)
     }
 
     pub pure fn exp(self) -> Self {
-        math_intrinsics.exp<bf16>(self)
+        math_intrinsics.exp(self)
     }
 
     pub pure fn exp2(self) -> Self {
-        math_intrinsics.exp2<bf16>(self)
+        math_intrinsics.exp2(self)
     }
 
     pub pure fn expm1(self) -> Self {
-        math_ext.expm1<bf16>(self)
+        math_ext.expm1(self)
     }
 
     pub pure fn exp_m1(self) -> Self {
-        math_ext.expm1<bf16>(self)
+        math_ext.expm1(self)
     }
 
     pub pure fn ln(self) -> Self {
-        math_intrinsics.log<bf16>(self)
+        math_intrinsics.log(self)
     }
 
     pub pure fn log(self, base: Self) -> Self {
-        math_intrinsics.log<bf16>(self) / math_intrinsics.log<bf16>(base)
+        math_intrinsics.log(self) / math_intrinsics.log(base)
     }
 
     pub pure fn log2(self) -> Self {
-        math_intrinsics.log2<bf16>(self)
+        math_intrinsics.log2(self)
     }
 
     pub pure fn log10(self) -> Self {
-        math_intrinsics.log10<bf16>(self)
+        math_intrinsics.log10(self)
     }
 
     pub pure fn log1p(self) -> Self {
-        math_ext.log1p<bf16>(self)
+        math_ext.log1p(self)
     }
 
     pub pure fn ln_1p(self) -> Self {
-        math_ext.log1p<bf16>(self)
+        math_ext.log1p(self)
     }
 
     pub pure fn sin(self) -> Self {
-        math_intrinsics.sin<bf16>(self)
+        math_intrinsics.sin(self)
     }
 
     pub pure fn cos(self) -> Self {
-        math_intrinsics.cos<bf16>(self)
+        math_intrinsics.cos(self)
     }
 
     pub pure fn tan(self) -> Self {
-        math_ext.tan<bf16>(self)
+        math_ext.tan(self)
     }
 
     pub pure fn sin_cos(self) -> Tuple<Self, Self> {
-        math_ext.sincos<bf16>(self)
+        math_ext.sincos(self)
     }
 
     pub pure fn asin(self) -> Self {
-        math_ext.asin<bf16>(self)
+        math_ext.asin(self)
     }
 
     pub pure fn acos(self) -> Self {
-        math_ext.acos<bf16>(self)
+        math_ext.acos(self)
     }
 
     pub pure fn atan(self) -> Self {
-        math_ext.atan<bf16>(self)
+        math_ext.atan(self)
     }
 
     pub pure fn atan2(self, other: Self) -> Self {
-        math_ext.atan2<bf16>(self, other)
+        math_ext.atan2(self, other)
     }
 
     pub pure fn sinh(self) -> Self {
-        math_ext.sinh<bf16>(self)
+        math_ext.sinh(self)
     }
 
     pub pure fn cosh(self) -> Self {
-        math_ext.cosh<bf16>(self)
+        math_ext.cosh(self)
     }
 
     pub pure fn tanh(self) -> Self {
-        math_ext.tanh<bf16>(self)
+        math_ext.tanh(self)
     }
 
     pub pure fn asinh(self) -> Self {
-        math_ext.asinh<bf16>(self)
+        math_ext.asinh(self)
     }
 
     pub pure fn acosh(self) -> Self {
-        math_ext.acosh<bf16>(self)
+        math_ext.acosh(self)
     }
 
     pub pure fn atanh(self) -> Self {
-        math_ext.atanh<bf16>(self)
+        math_ext.atanh(self)
     }
 
     pub pure fn erf(self) -> Self {
-        math_ext.erf<bf16>(self)
+        math_ext.erf(self)
     }
 
     pub pure fn erfc(self) -> Self {
-        math_ext.erfc<bf16>(self)
+        math_ext.erfc(self)
     }
 
     pub pure fn tgamma(self) -> Self {
-        math_ext.tgamma<bf16>(self)
+        math_ext.tgamma(self)
     }
 
     pub pure fn lgamma(self) -> Tuple<Self, i32> {
-        math_ext.lgamma<bf16>(self)
+        math_ext.lgamma(self)
     }
 
     pub pure fn remquo(self, rhs: Self) -> Tuple<Self, i32> {
-        math_ext.remquo<bf16>(self, rhs)
+        math_ext.remquo(self, rhs)
     }
 
     pub pure fn fdim(self, rhs: Self) -> Self {
-        math_ext.fdim<bf16>(self, rhs)
+        math_ext.fdim(self, rhs)
     }
 
     pub pure fn div_euclid(self, rhs: Self) -> Self {
         let zero: bf16 = 0.0;
         let one: bf16 = 1.0;
-        let q = math_intrinsics.trunc<bf16>(self / rhs);
+        let q = math_intrinsics.trunc(self / rhs);
         if (self % rhs) < zero {
             if rhs > zero {
                 return q - one;
@@ -828,7 +828,7 @@ impl bf16 {
         let zero: bf16 = 0.0;
         let r = self % rhs;
         if r < zero {
-            r + math_intrinsics.abs<bf16>(rhs)
+            r + math_intrinsics.abs(rhs)
         } else {
             r
         }
@@ -836,12 +836,12 @@ impl bf16 {
 
     pub pure fn next_up(self) -> Self {
         let inf_bits: u16 = 32640;
-        math_ext.nextafter<bf16>(self, bf16.from_bits(inf_bits))
+        math_ext.nextafter(self, bf16.from_bits(inf_bits))
     }
 
     pub pure fn next_down(self) -> Self {
         let ninf_bits: u16 = 65408;
-        math_ext.nextafter<bf16>(self, bf16.from_bits(ninf_bits))
+        math_ext.nextafter(self, bf16.from_bits(ninf_bits))
     }
 }
 
@@ -866,27 +866,27 @@ impl f32 {
     pub const NEG_INFINITY: f32 = comptime_f32_from_bits(4286578688);
 
     pub pure fn is_nan(self) -> bool {
-        math_intrinsics.isnan<f32>(self)
+        math_intrinsics.isnan(self)
     }
 
     pub pure fn is_infinite(self) -> bool {
-        math_intrinsics.isinf<f32>(self)
+        math_intrinsics.isinf(self)
     }
 
     pub pure fn is_finite(self) -> bool {
-        math_intrinsics.isfinite<f32>(self)
+        math_intrinsics.isfinite(self)
     }
 
     pub pure fn is_normal(self) -> bool {
-        math_intrinsics.isnormal<f32>(self)
+        math_intrinsics.isnormal(self)
     }
 
     pub pure fn is_subnormal(self) -> bool {
-        math_intrinsics.issubnormal<f32>(self)
+        math_intrinsics.issubnormal(self)
     }
 
     pub pure fn is_sign_negative(self) -> bool {
-        math_intrinsics.signbit<f32>(self)
+        math_intrinsics.signbit(self)
     }
 
     pub pure fn is_sign_positive(self) -> bool {
@@ -947,27 +947,27 @@ impl f32 {
     }
 
     pub pure fn min(self, other: Self) -> Self {
-        math_intrinsics.minimumnum<f32>(self, other)
+        math_intrinsics.minimumnum(self, other)
     }
 
     pub pure fn max(self, other: Self) -> Self {
-        math_intrinsics.maximumnum<f32>(self, other)
+        math_intrinsics.maximumnum(self, other)
     }
 
     pub pure fn minimum(self, other: Self) -> Self {
-        math_intrinsics.minimum<f32>(self, other)
+        math_intrinsics.minimum(self, other)
     }
 
     pub pure fn maximum(self, other: Self) -> Self {
-        math_intrinsics.maximum<f32>(self, other)
+        math_intrinsics.maximum(self, other)
     }
 
     pub pure fn clamp(self, min_val: Self, max_val: Self) -> Self {
-        math_intrinsics.maximumnum<f32>(min_val, math_intrinsics.minimumnum<f32>(self, max_val))
+        math_intrinsics.maximumnum(min_val, math_intrinsics.minimumnum(self, max_val))
     }
 
     pub pure fn lerp(self, other: Self, t: Self) -> Self {
-        math_intrinsics.fma<f32>(t, other - self, self)
+        math_intrinsics.fma(t, other - self, self)
     }
 
     pub pure fn midpoint(self, other: Self) -> Self {
@@ -994,11 +994,11 @@ impl f32 {
     }
 
     pub pure fn abs(self) -> Self {
-        math_intrinsics.abs<f32>(self)
+        math_intrinsics.abs(self)
     }
 
     pub pure fn copysign(self, sign: Self) -> Self {
-        math_intrinsics.copysign<f32>(self, sign)
+        math_intrinsics.copysign(self, sign)
     }
 
     pub pure fn signum(self) -> Self {
@@ -1007,7 +1007,7 @@ impl f32 {
             return f32.from_bits(nan_bits);
         }
         let one: f32 = 1.0;
-        math_intrinsics.copysign<f32>(one, self)
+        math_intrinsics.copysign(one, self)
     }
 
     pub pure fn recip(self) -> Self {
@@ -1016,19 +1016,19 @@ impl f32 {
     }
 
     pub pure fn mul_add(self, b: Self, c: Self) -> Self {
-        math_intrinsics.fma<f32>(self, b, c)
+        math_intrinsics.fma(self, b, c)
     }
 
     pub pure fn floor(self) -> Self {
-        math_intrinsics.floor<f32>(self)
+        math_intrinsics.floor(self)
     }
 
     pub pure fn ceil(self) -> Self {
-        math_intrinsics.ceil<f32>(self)
+        math_intrinsics.ceil(self)
     }
 
     pub pure fn trunc(self) -> Self {
-        math_intrinsics.trunc<f32>(self)
+        math_intrinsics.trunc(self)
     }
 
     pub pure fn fract(self) -> Self {
@@ -1036,161 +1036,161 @@ impl f32 {
     }
 
     pub pure fn round(self) -> Self {
-        math_intrinsics.round<f32>(self)
+        math_intrinsics.round(self)
     }
 
     pub pure fn round_ties_even(self) -> Self {
-        math_intrinsics.roundeven<f32>(self)
+        math_intrinsics.roundeven(self)
     }
 
     pub pure fn sqrt(self) -> Self {
-        math_intrinsics.sqrt<f32>(self)
+        math_intrinsics.sqrt(self)
     }
 
     pub pure fn cbrt(self) -> Self {
-        math_ext.cbrt<f32>(self)
+        math_ext.cbrt(self)
     }
 
     pub pure fn hypot(self, other: Self) -> Self {
-        math_ext.hypot<f32>(self, other)
+        math_ext.hypot(self, other)
     }
 
     pub pure fn powi(self, n: i32) -> Self {
-        math_intrinsics.powi<f32>(self, n)
+        math_intrinsics.powi(self, n)
     }
 
     pub pure fn powf(self, n: Self) -> Self {
-        math_intrinsics.pow<f32>(self, n)
+        math_intrinsics.pow(self, n)
     }
 
     pub pure fn ldexp(self, exp: i32) -> Self {
-        math_intrinsics.ldexp<f32>(self, exp)
+        math_intrinsics.ldexp(self, exp)
     }
 
     pub pure fn exp(self) -> Self {
-        math_intrinsics.exp<f32>(self)
+        math_intrinsics.exp(self)
     }
 
     pub pure fn exp2(self) -> Self {
-        math_intrinsics.exp2<f32>(self)
+        math_intrinsics.exp2(self)
     }
 
     pub pure fn expm1(self) -> Self {
-        math_ext.expm1<f32>(self)
+        math_ext.expm1(self)
     }
 
     pub pure fn exp_m1(self) -> Self {
-        math_ext.expm1<f32>(self)
+        math_ext.expm1(self)
     }
 
     pub pure fn ln(self) -> Self {
-        math_intrinsics.log<f32>(self)
+        math_intrinsics.log(self)
     }
 
     pub pure fn log(self, base: Self) -> Self {
-        math_intrinsics.log<f32>(self) / math_intrinsics.log<f32>(base)
+        math_intrinsics.log(self) / math_intrinsics.log(base)
     }
 
     pub pure fn log2(self) -> Self {
-        math_intrinsics.log2<f32>(self)
+        math_intrinsics.log2(self)
     }
 
     pub pure fn log10(self) -> Self {
-        math_intrinsics.log10<f32>(self)
+        math_intrinsics.log10(self)
     }
 
     pub pure fn log1p(self) -> Self {
-        math_ext.log1p<f32>(self)
+        math_ext.log1p(self)
     }
 
     pub pure fn ln_1p(self) -> Self {
-        math_ext.log1p<f32>(self)
+        math_ext.log1p(self)
     }
 
     pub pure fn sin(self) -> Self {
-        math_intrinsics.sin<f32>(self)
+        math_intrinsics.sin(self)
     }
 
     pub pure fn cos(self) -> Self {
-        math_intrinsics.cos<f32>(self)
+        math_intrinsics.cos(self)
     }
 
     pub pure fn tan(self) -> Self {
-        math_ext.tan<f32>(self)
+        math_ext.tan(self)
     }
 
     pub pure fn sin_cos(self) -> Tuple<Self, Self> {
-        math_ext.sincos<f32>(self)
+        math_ext.sincos(self)
     }
 
     pub pure fn asin(self) -> Self {
-        math_ext.asin<f32>(self)
+        math_ext.asin(self)
     }
 
     pub pure fn acos(self) -> Self {
-        math_ext.acos<f32>(self)
+        math_ext.acos(self)
     }
 
     pub pure fn atan(self) -> Self {
-        math_ext.atan<f32>(self)
+        math_ext.atan(self)
     }
 
     pub pure fn atan2(self, other: Self) -> Self {
-        math_ext.atan2<f32>(self, other)
+        math_ext.atan2(self, other)
     }
 
     pub pure fn sinh(self) -> Self {
-        math_ext.sinh<f32>(self)
+        math_ext.sinh(self)
     }
 
     pub pure fn cosh(self) -> Self {
-        math_ext.cosh<f32>(self)
+        math_ext.cosh(self)
     }
 
     pub pure fn tanh(self) -> Self {
-        math_ext.tanh<f32>(self)
+        math_ext.tanh(self)
     }
 
     pub pure fn asinh(self) -> Self {
-        math_ext.asinh<f32>(self)
+        math_ext.asinh(self)
     }
 
     pub pure fn acosh(self) -> Self {
-        math_ext.acosh<f32>(self)
+        math_ext.acosh(self)
     }
 
     pub pure fn atanh(self) -> Self {
-        math_ext.atanh<f32>(self)
+        math_ext.atanh(self)
     }
 
     pub pure fn erf(self) -> Self {
-        math_ext.erf<f32>(self)
+        math_ext.erf(self)
     }
 
     pub pure fn erfc(self) -> Self {
-        math_ext.erfc<f32>(self)
+        math_ext.erfc(self)
     }
 
     pub pure fn tgamma(self) -> Self {
-        math_ext.tgamma<f32>(self)
+        math_ext.tgamma(self)
     }
 
     pub pure fn lgamma(self) -> Tuple<Self, i32> {
-        math_ext.lgamma<f32>(self)
+        math_ext.lgamma(self)
     }
 
     pub pure fn remquo(self, rhs: Self) -> Tuple<Self, i32> {
-        math_ext.remquo<f32>(self, rhs)
+        math_ext.remquo(self, rhs)
     }
 
     pub pure fn fdim(self, rhs: Self) -> Self {
-        math_ext.fdim<f32>(self, rhs)
+        math_ext.fdim(self, rhs)
     }
 
     pub pure fn div_euclid(self, rhs: Self) -> Self {
         let zero: f32 = 0.0;
         let one: f32 = 1.0;
-        let q = math_intrinsics.trunc<f32>(self / rhs);
+        let q = math_intrinsics.trunc(self / rhs);
         if (self % rhs) < zero {
             if rhs > zero {
                 return q - one;
@@ -1204,7 +1204,7 @@ impl f32 {
         let zero: f32 = 0.0;
         let r = self % rhs;
         if r < zero {
-            r + math_intrinsics.abs<f32>(rhs)
+            r + math_intrinsics.abs(rhs)
         } else {
             r
         }
@@ -1212,12 +1212,12 @@ impl f32 {
 
     pub pure fn next_up(self) -> Self {
         let inf_bits: u32 = 2139095040;
-        math_ext.nextafter<f32>(self, f32.from_bits(inf_bits))
+        math_ext.nextafter(self, f32.from_bits(inf_bits))
     }
 
     pub pure fn next_down(self) -> Self {
         let ninf_bits: u32 = 4286578688;
-        math_ext.nextafter<f32>(self, f32.from_bits(ninf_bits))
+        math_ext.nextafter(self, f32.from_bits(ninf_bits))
     }
 }
 
@@ -1242,27 +1242,27 @@ impl f64 {
     pub const NEG_INFINITY: f64 = comptime_f64_from_bits(18442240474082181120);
 
     pub pure fn is_nan(self) -> bool {
-        math_intrinsics.isnan<f64>(self)
+        math_intrinsics.isnan(self)
     }
 
     pub pure fn is_infinite(self) -> bool {
-        math_intrinsics.isinf<f64>(self)
+        math_intrinsics.isinf(self)
     }
 
     pub pure fn is_finite(self) -> bool {
-        math_intrinsics.isfinite<f64>(self)
+        math_intrinsics.isfinite(self)
     }
 
     pub pure fn is_normal(self) -> bool {
-        math_intrinsics.isnormal<f64>(self)
+        math_intrinsics.isnormal(self)
     }
 
     pub pure fn is_subnormal(self) -> bool {
-        math_intrinsics.issubnormal<f64>(self)
+        math_intrinsics.issubnormal(self)
     }
 
     pub pure fn is_sign_negative(self) -> bool {
-        math_intrinsics.signbit<f64>(self)
+        math_intrinsics.signbit(self)
     }
 
     pub pure fn is_sign_positive(self) -> bool {
@@ -1323,27 +1323,27 @@ impl f64 {
     }
 
     pub pure fn min(self, other: Self) -> Self {
-        math_intrinsics.minimumnum<f64>(self, other)
+        math_intrinsics.minimumnum(self, other)
     }
 
     pub pure fn max(self, other: Self) -> Self {
-        math_intrinsics.maximumnum<f64>(self, other)
+        math_intrinsics.maximumnum(self, other)
     }
 
     pub pure fn minimum(self, other: Self) -> Self {
-        math_intrinsics.minimum<f64>(self, other)
+        math_intrinsics.minimum(self, other)
     }
 
     pub pure fn maximum(self, other: Self) -> Self {
-        math_intrinsics.maximum<f64>(self, other)
+        math_intrinsics.maximum(self, other)
     }
 
     pub pure fn clamp(self, min_val: Self, max_val: Self) -> Self {
-        math_intrinsics.maximumnum<f64>(min_val, math_intrinsics.minimumnum<f64>(self, max_val))
+        math_intrinsics.maximumnum(min_val, math_intrinsics.minimumnum(self, max_val))
     }
 
     pub pure fn lerp(self, other: Self, t: Self) -> Self {
-        math_intrinsics.fma<f64>(t, other - self, self)
+        math_intrinsics.fma(t, other - self, self)
     }
 
     pub pure fn midpoint(self, other: Self) -> Self {
@@ -1370,11 +1370,11 @@ impl f64 {
     }
 
     pub pure fn abs(self) -> Self {
-        math_intrinsics.abs<f64>(self)
+        math_intrinsics.abs(self)
     }
 
     pub pure fn copysign(self, sign: Self) -> Self {
-        math_intrinsics.copysign<f64>(self, sign)
+        math_intrinsics.copysign(self, sign)
     }
 
     pub pure fn signum(self) -> Self {
@@ -1383,7 +1383,7 @@ impl f64 {
             return f64.from_bits(nan_bits);
         }
         let one: f64 = 1.0;
-        math_intrinsics.copysign<f64>(one, self)
+        math_intrinsics.copysign(one, self)
     }
 
     pub pure fn recip(self) -> Self {
@@ -1392,19 +1392,19 @@ impl f64 {
     }
 
     pub pure fn mul_add(self, b: Self, c: Self) -> Self {
-        math_intrinsics.fma<f64>(self, b, c)
+        math_intrinsics.fma(self, b, c)
     }
 
     pub pure fn floor(self) -> Self {
-        math_intrinsics.floor<f64>(self)
+        math_intrinsics.floor(self)
     }
 
     pub pure fn ceil(self) -> Self {
-        math_intrinsics.ceil<f64>(self)
+        math_intrinsics.ceil(self)
     }
 
     pub pure fn trunc(self) -> Self {
-        math_intrinsics.trunc<f64>(self)
+        math_intrinsics.trunc(self)
     }
 
     pub pure fn fract(self) -> Self {
@@ -1412,161 +1412,161 @@ impl f64 {
     }
 
     pub pure fn round(self) -> Self {
-        math_intrinsics.round<f64>(self)
+        math_intrinsics.round(self)
     }
 
     pub pure fn round_ties_even(self) -> Self {
-        math_intrinsics.roundeven<f64>(self)
+        math_intrinsics.roundeven(self)
     }
 
     pub pure fn sqrt(self) -> Self {
-        math_intrinsics.sqrt<f64>(self)
+        math_intrinsics.sqrt(self)
     }
 
     pub pure fn cbrt(self) -> Self {
-        math_ext.cbrt<f64>(self)
+        math_ext.cbrt(self)
     }
 
     pub pure fn hypot(self, other: Self) -> Self {
-        math_ext.hypot<f64>(self, other)
+        math_ext.hypot(self, other)
     }
 
     pub pure fn powi(self, n: i32) -> Self {
-        math_intrinsics.powi<f64>(self, n)
+        math_intrinsics.powi(self, n)
     }
 
     pub pure fn powf(self, n: Self) -> Self {
-        math_intrinsics.pow<f64>(self, n)
+        math_intrinsics.pow(self, n)
     }
 
     pub pure fn ldexp(self, exp: i32) -> Self {
-        math_intrinsics.ldexp<f64>(self, exp)
+        math_intrinsics.ldexp(self, exp)
     }
 
     pub pure fn exp(self) -> Self {
-        math_intrinsics.exp<f64>(self)
+        math_intrinsics.exp(self)
     }
 
     pub pure fn exp2(self) -> Self {
-        math_intrinsics.exp2<f64>(self)
+        math_intrinsics.exp2(self)
     }
 
     pub pure fn expm1(self) -> Self {
-        math_ext.expm1<f64>(self)
+        math_ext.expm1(self)
     }
 
     pub pure fn exp_m1(self) -> Self {
-        math_ext.expm1<f64>(self)
+        math_ext.expm1(self)
     }
 
     pub pure fn ln(self) -> Self {
-        math_intrinsics.log<f64>(self)
+        math_intrinsics.log(self)
     }
 
     pub pure fn log(self, base: Self) -> Self {
-        math_intrinsics.log<f64>(self) / math_intrinsics.log<f64>(base)
+        math_intrinsics.log(self) / math_intrinsics.log(base)
     }
 
     pub pure fn log2(self) -> Self {
-        math_intrinsics.log2<f64>(self)
+        math_intrinsics.log2(self)
     }
 
     pub pure fn log10(self) -> Self {
-        math_intrinsics.log10<f64>(self)
+        math_intrinsics.log10(self)
     }
 
     pub pure fn log1p(self) -> Self {
-        math_ext.log1p<f64>(self)
+        math_ext.log1p(self)
     }
 
     pub pure fn ln_1p(self) -> Self {
-        math_ext.log1p<f64>(self)
+        math_ext.log1p(self)
     }
 
     pub pure fn sin(self) -> Self {
-        math_intrinsics.sin<f64>(self)
+        math_intrinsics.sin(self)
     }
 
     pub pure fn cos(self) -> Self {
-        math_intrinsics.cos<f64>(self)
+        math_intrinsics.cos(self)
     }
 
     pub pure fn tan(self) -> Self {
-        math_ext.tan<f64>(self)
+        math_ext.tan(self)
     }
 
     pub pure fn sin_cos(self) -> Tuple<Self, Self> {
-        math_ext.sincos<f64>(self)
+        math_ext.sincos(self)
     }
 
     pub pure fn asin(self) -> Self {
-        math_ext.asin<f64>(self)
+        math_ext.asin(self)
     }
 
     pub pure fn acos(self) -> Self {
-        math_ext.acos<f64>(self)
+        math_ext.acos(self)
     }
 
     pub pure fn atan(self) -> Self {
-        math_ext.atan<f64>(self)
+        math_ext.atan(self)
     }
 
     pub pure fn atan2(self, other: Self) -> Self {
-        math_ext.atan2<f64>(self, other)
+        math_ext.atan2(self, other)
     }
 
     pub pure fn sinh(self) -> Self {
-        math_ext.sinh<f64>(self)
+        math_ext.sinh(self)
     }
 
     pub pure fn cosh(self) -> Self {
-        math_ext.cosh<f64>(self)
+        math_ext.cosh(self)
     }
 
     pub pure fn tanh(self) -> Self {
-        math_ext.tanh<f64>(self)
+        math_ext.tanh(self)
     }
 
     pub pure fn asinh(self) -> Self {
-        math_ext.asinh<f64>(self)
+        math_ext.asinh(self)
     }
 
     pub pure fn acosh(self) -> Self {
-        math_ext.acosh<f64>(self)
+        math_ext.acosh(self)
     }
 
     pub pure fn atanh(self) -> Self {
-        math_ext.atanh<f64>(self)
+        math_ext.atanh(self)
     }
 
     pub pure fn erf(self) -> Self {
-        math_ext.erf<f64>(self)
+        math_ext.erf(self)
     }
 
     pub pure fn erfc(self) -> Self {
-        math_ext.erfc<f64>(self)
+        math_ext.erfc(self)
     }
 
     pub pure fn tgamma(self) -> Self {
-        math_ext.tgamma<f64>(self)
+        math_ext.tgamma(self)
     }
 
     pub pure fn lgamma(self) -> Tuple<Self, i32> {
-        math_ext.lgamma<f64>(self)
+        math_ext.lgamma(self)
     }
 
     pub pure fn remquo(self, rhs: Self) -> Tuple<Self, i32> {
-        math_ext.remquo<f64>(self, rhs)
+        math_ext.remquo(self, rhs)
     }
 
     pub pure fn fdim(self, rhs: Self) -> Self {
-        math_ext.fdim<f64>(self, rhs)
+        math_ext.fdim(self, rhs)
     }
 
     pub pure fn div_euclid(self, rhs: Self) -> Self {
         let zero: f64 = 0.0;
         let one: f64 = 1.0;
-        let q = math_intrinsics.trunc<f64>(self / rhs);
+        let q = math_intrinsics.trunc(self / rhs);
         if (self % rhs) < zero {
             if rhs > zero {
                 return q - one;
@@ -1580,7 +1580,7 @@ impl f64 {
         let zero: f64 = 0.0;
         let r = self % rhs;
         if r < zero {
-            r + math_intrinsics.abs<f64>(rhs)
+            r + math_intrinsics.abs(rhs)
         } else {
             r
         }
@@ -1588,11 +1588,11 @@ impl f64 {
 
     pub pure fn next_up(self) -> Self {
         let inf_bits: u64 = 9218868437227405312;
-        math_ext.nextafter<f64>(self, f64.from_bits(inf_bits))
+        math_ext.nextafter(self, f64.from_bits(inf_bits))
     }
 
     pub pure fn next_down(self) -> Self {
         let ninf_bits: u64 = 18442240474082181120;
-        math_ext.nextafter<f64>(self, f64.from_bits(ninf_bits))
+        math_ext.nextafter(self, f64.from_bits(ninf_bits))
     }
 }

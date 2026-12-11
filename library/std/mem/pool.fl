@@ -24,17 +24,17 @@ struct PoolSlabHeader {
 const DEFAULT_POOL_INITIAL_SLOTS: usize = 64;
 const MAX_POOL_SLAB_SLOTS: usize = 4096;
 
-pure fn pool_slot_align() -> usize where T {
+pure fn pool_slot_align(comptime T: Type) -> usize {
     let t_align = Type.align_of(T);
     let ptr_align = Type.align_of(usize);
     if t_align >= ptr_align { t_align } else { ptr_align }
 }
 
-pure fn pool_slot_size() -> usize where T {
+pure fn pool_slot_size(comptime T: Type) -> usize {
     let t_size = Type.size_of(T);
     let ptr_size = Type.size_of(usize);
     let raw = if t_size >= ptr_size { t_size } else { ptr_size };
-    let align = pool_slot_align<T>();
+    let align = pool_slot_align(T);
     builtin.mem.align_up_usize(raw, align) match {
         v? => v,
         null => raw,
@@ -105,11 +105,11 @@ where
     }
 
     pub pure fn slot_size() -> usize {
-        pool_slot_size<T>()
+        pool_slot_size(T)
     }
 
     pub pure fn slot_align() -> usize {
-        pool_slot_align<T>()
+        pool_slot_align(T)
     }
 
     pub fn live_count(*self) -> usize {
@@ -130,10 +130,10 @@ where
             self.reset();
             return;
         }
-        let hdr_ptr = unsafe { builtin.mem.raw_ptr<PoolSlabHeader>(head) };
+        let hdr_ptr = unsafe { builtin.mem.raw_ptr(PoolSlabHeader, head) };
         var cur = hdr_ptr.prev_slab.*;
         hdr_ptr.prev_slab.* = 0;
-        let slot_align = pool_slot_align<T>();
+        let slot_align = pool_slot_align(T);
         let hdr_size = Type.size_of(PoolSlabHeader);
         let data_offset = builtin.mem.align_up_usize(hdr_size, slot_align) match {
             v? => v,
@@ -144,14 +144,14 @@ where
             null => data_offset,
         };
         let payload = if block_bytes > data_offset { block_bytes - data_offset } else { 0 };
-        let data_start = builtin.math.wrapping_add<usize>(head, data_offset);
+        let data_start = builtin.math.wrapping_add(head, data_offset);
         self.free_head.* = 0;
         self.bump_ptr.* = data_start;
-        self.bump_end.* = builtin.math.wrapping_add<usize>(data_start, payload);
+        self.bump_end.* = builtin.math.wrapping_add(data_start, payload);
         self.live_objects.* = 0;
         self.slabs.* = 1;
         while cur != 0 {
-            let hdr = unsafe { builtin.mem.raw_read<PoolSlabHeader>(cur) };
+            let hdr = unsafe { builtin.mem.raw_read(PoolSlabHeader, cur) };
             cur = hdr.prev_slab;
             let layout = Layout.new(hdr.block_size, hdr.block_align) match {
                 found? => found,
@@ -175,7 +175,7 @@ where
         self.live_objects.* = 0;
         self.slabs.* = 0;
         while cur != 0 {
-            let hdr = unsafe { builtin.mem.raw_read<PoolSlabHeader>(cur) };
+            let hdr = unsafe { builtin.mem.raw_read(PoolSlabHeader, cur) };
             cur = hdr.prev_slab;
             let layout = Layout.new(hdr.block_size, hdr.block_align) match {
                 found? => found,
@@ -190,9 +190,9 @@ where
     }
 
     fn grow_slab(*self) -> !AllocErr void {
-        let slot_bytes = pool_slot_size<T>();
-        let slot_align = pool_slot_align<T>();
-        let hdr_layout = Layout.of<PoolSlabHeader>() match {
+        let slot_bytes = pool_slot_size(T);
+        let slot_align = pool_slot_align(T);
+        let hdr_layout = Layout.of(PoolSlabHeader) match {
             found? => found,
             null => return error AllocErr.InvalidLayout,
         };
@@ -239,14 +239,14 @@ where
             block_align: align_u64,
         };
         unsafe {
-            builtin.mem.raw_write<PoolSlabHeader>(base, hdr);
+            builtin.mem.raw_write(base, hdr);
         }
-        let data_start = builtin.math.wrapping_add<usize>(base, data_offset);
-        let data_end = builtin.math.wrapping_add<usize>(data_start, payload_bytes);
+        let data_start = builtin.math.wrapping_add(base, data_offset);
+        let data_end = builtin.math.wrapping_add(data_start, payload_bytes);
         self.slab_head.* = base;
         self.bump_ptr.* = data_start;
         self.bump_end.* = data_end;
-        self.slabs.* = builtin.math.wrapping_add<usize>(self.slabs.*, 1);
+        self.slabs.* = builtin.math.wrapping_add(self.slabs.*, 1);
         let doubled = builtin.mem.checked_mul_usize(slots, 2) match {
             v? => v,
             null => MAX_POOL_SLAB_SLOTS,
@@ -262,30 +262,30 @@ where
         -- Fast path A: O(1) intrusive free-list pop with next-node prefetch
         let head = self.free_head.*;
         if head != 0 {
-            let next = unsafe { builtin.mem.raw_read<usize>(head) };
+            let next = unsafe { builtin.mem.raw_read(usize, head) };
             self.free_head.* = next;
             inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
                 if next != 0 {
                     unsafe { X86.prefetch_t0'intrinsic(next); }
                 }
             }
-            self.live_objects.* = builtin.math.wrapping_add<usize>(self.live_objects.*, 1);
+            self.live_objects.* = builtin.math.wrapping_add(self.live_objects.*, 1);
             return head;
         }
         -- Fast path B: linear bump inside active slab
-        let slot_bytes = pool_slot_size<T>();
+        let slot_bytes = pool_slot_size(T);
         let bump = self.bump_ptr.*;
         let end = self.bump_end.*;
         if bump < end {
-            self.bump_ptr.* = builtin.math.wrapping_add<usize>(bump, slot_bytes);
-            self.live_objects.* = builtin.math.wrapping_add<usize>(self.live_objects.*, 1);
+            self.bump_ptr.* = builtin.math.wrapping_add(bump, slot_bytes);
+            self.live_objects.* = builtin.math.wrapping_add(self.live_objects.*, 1);
             return bump;
         }
         -- Cold path: allocate next geometric slab
         self.grow_slab()!;
         let fresh = self.bump_ptr.*;
-        self.bump_ptr.* = builtin.math.wrapping_add<usize>(fresh, slot_bytes);
-        self.live_objects.* = builtin.math.wrapping_add<usize>(self.live_objects.*, 1);
+        self.bump_ptr.* = builtin.math.wrapping_add(fresh, slot_bytes);
+        self.live_objects.* = builtin.math.wrapping_add(self.live_objects.*, 1);
         fresh
     }
 
@@ -297,7 +297,7 @@ where
         if addr == 0 {
             return;
         }
-        builtin.mem.raw_write<usize>(addr, self.free_head.*);
+        builtin.mem.raw_write(addr, self.free_head.*);
         self.free_head.* = addr;
         let live = self.live_objects.*;
         if live > 0 {
@@ -318,7 +318,7 @@ where
             v? => v,
             null => return error AllocErr.InvalidLayout,
         };
-        if align == 0 or builtin.math.bit_and<usize>(align, align - 1) != 0 {
+        if align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
             return error AllocErr.InvalidLayout;
         }
         if size == 0 {
@@ -327,7 +327,7 @@ where
                 null => error AllocErr.InvalidLayout,
             };
         }
-        if size > pool_slot_size<T>() or align > pool_slot_align<T>() {
+        if size > pool_slot_size(T) or align > pool_slot_align(T) {
             return error AllocErr.InvalidLayout;
         }
         let addr = self.alloc_slot_raw()!;
@@ -344,7 +344,7 @@ where
     pub fn create(*self, value: T) -> !AllocErr usize {
         let addr = self.alloc_slot()!;
         unsafe {
-            builtin.mem.raw_write<T>(addr, value);
+            builtin.mem.raw_write(addr, value);
         }
         addr
     }
@@ -353,7 +353,7 @@ where
         if addr == 0 {
             return;
         }
-        let value = builtin.mem.raw_read<T>(addr);
+        let value = builtin.mem.raw_read(T, addr);
         let _ = value;
         self.free_slot(addr);
     }
@@ -399,7 +399,7 @@ where
             v? => v,
             null => return error AllocErr.InvalidLayout,
         };
-        if new_align == 0 or builtin.math.bit_and<usize>(new_align, new_align - 1) != 0 {
+        if new_align == 0 or builtin.math.bit_and(new_align, new_align - 1) != 0 {
             return error AllocErr.InvalidLayout;
         }
         if new_size == 0 {
@@ -409,7 +409,7 @@ where
                 null => error AllocErr.InvalidLayout,
             };
         }
-        if new_size > pool_slot_size<T>() or new_align > pool_slot_align<T>() {
+        if new_size > pool_slot_size(T) or new_align > pool_slot_align(T) {
             return error AllocErr.InvalidLayout;
         }
         if block.byte_size() == 0 {

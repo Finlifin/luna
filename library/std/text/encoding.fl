@@ -45,21 +45,21 @@ pub unsafe fn encode_utf8_raw(dst: *u8, cp: u32) -> usize {
             1
         },
         cp <= 0x7FF => {
-            dst.write_padding<u8>(0, 0xC0u8.wrapping_add(cp'bitvec[6..11].as(u8)));
-            dst.write_padding<u8>(1, 0x80u8.wrapping_add(cp'bitvec[0..6].as(u8)));
+            dst.write_padding(0, 0xC0u8.wrapping_add(cp'bitvec[6..11].as(u8)));
+            dst.write_padding(1, 0x80u8.wrapping_add(cp'bitvec[0..6].as(u8)));
             2
         },
         cp <= 0xFFFF => {
-            dst.write_padding<u8>(0, 0xE0u8.wrapping_add(cp'bitvec[12..16].as(u8)));
-            dst.write_padding<u8>(1, 0x80u8.wrapping_add(cp'bitvec[6..12].as(u8)));
-            dst.write_padding<u8>(2, 0x80u8.wrapping_add(cp'bitvec[0..6].as(u8)));
+            dst.write_padding(0, 0xE0u8.wrapping_add(cp'bitvec[12..16].as(u8)));
+            dst.write_padding(1, 0x80u8.wrapping_add(cp'bitvec[6..12].as(u8)));
+            dst.write_padding(2, 0x80u8.wrapping_add(cp'bitvec[0..6].as(u8)));
             3
         },
         else => {
-            dst.write_padding<u8>(0, 0xF0u8.wrapping_add(cp'bitvec[18..21].as(u8)));
-            dst.write_padding<u8>(1, 0x80u8.wrapping_add(cp'bitvec[12..18].as(u8)));
-            dst.write_padding<u8>(2, 0x80u8.wrapping_add(cp'bitvec[6..12].as(u8)));
-            dst.write_padding<u8>(3, 0x80u8.wrapping_add(cp'bitvec[0..6].as(u8)));
+            dst.write_padding(0, 0xF0u8.wrapping_add(cp'bitvec[18..21].as(u8)));
+            dst.write_padding(1, 0x80u8.wrapping_add(cp'bitvec[12..18].as(u8)));
+            dst.write_padding(2, 0x80u8.wrapping_add(cp'bitvec[6..12].as(u8)));
+            dst.write_padding(3, 0x80u8.wrapping_add(cp'bitvec[0..6].as(u8)));
             4
         },
     }

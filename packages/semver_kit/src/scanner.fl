@@ -310,13 +310,13 @@ where
     var cnt: usize = 0;
     var n = value;
     while n > 0 {
-        unsafe { builtin.mem.write<u8>(builtin.mem.ptr_add<u8>(base, cnt), (n % 10)'bitvec[0..8].as(u8)); }
+        unsafe { builtin.mem.write(builtin.mem.ptr_add(base, cnt), (n % 10)'bitvec[0..8].as(u8)); }
         cnt = cnt + 1;
         n = n / 10;
     }
     while cnt > 0 {
         cnt = cnt - 1;
-        let d = unsafe { builtin.mem.read<u8>(builtin.mem.ptr_add<u8>(base, cnt)) }.as(u64);
+        let d = unsafe { builtin.mem.read(builtin.mem.ptr_add(base, cnt)) }.as(u64);
         let ch = DIGITS_10.slice(d, d + 1) match {
             s? => s,
             null => "0",

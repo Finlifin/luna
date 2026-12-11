@@ -46,17 +46,17 @@ where
         return 1usize;
     }
     var buf = Array<u8, 10>.from_repeat(0u8);
-    let buf_addr = unsafe { builtin.mem.ptr_addr<u8>(buf.as_mut_ptr()) };
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) };
     var v = value;
     var n: usize = 0usize;
     unsafe {
         while v >= 128u64 {
             let low7 = builtin.math.bit_and(v, 0x7Fu64)'bitvec[0..8].as(u8);
-            builtin.mem.raw_write<u8>(buf_addr.wrapping_add(n), builtin.math.bit_or(low7, 0x80u8));
+            builtin.mem.raw_write(buf_addr.wrapping_add(n), builtin.math.bit_or(low7, 0x80u8));
             v = v.wrapping_shr(7u32);
             n = n.wrapping_add(1usize);
         }
-        builtin.mem.raw_write<u8>(buf_addr.wrapping_add(n), v'bitvec[0..8].as(u8));
+        builtin.mem.raw_write(buf_addr.wrapping_add(n), v'bitvec[0..8].as(u8));
         n = n.wrapping_add(1usize);
         out.write_raw_bytes(buf_addr, n)!;
     }
@@ -70,7 +70,7 @@ pub fn decode_varint_u64(input: Slice<u8>) -> !CodecErr Tuple<u64, usize> {
     }
 
     let base = input.ref.as_addr();
-    let b0 = unsafe { builtin.mem.raw_read<u8>(base) };
+    let b0 = unsafe { builtin.mem.raw_read(u8, base) };
     if b0 < 128u8 {
         return (b0.as(u64), 1usize);
     }
@@ -80,7 +80,7 @@ pub fn decode_varint_u64(input: Slice<u8>) -> !CodecErr Tuple<u64, usize> {
     var i: usize = 1usize;
     unsafe {
         while i < len {
-            let b = builtin.mem.raw_read<u8>(base.wrapping_add(i));
+            let b = builtin.mem.raw_read(u8, base.wrapping_add(i));
             let payload = builtin.math.bit_and(b, 0x7Fu8);
             if shift == 63u32 {
                 if b >= 2u8 {
@@ -126,7 +126,7 @@ where
     W :- ByteWriter,
 {
     var buf = Array<u8, 10>.from_repeat(0u8);
-    let buf_addr = unsafe { builtin.mem.ptr_addr<u8>(buf.as_mut_ptr()) };
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) };
     var v = value;
     var n: usize = 0usize;
     unsafe {
@@ -136,12 +136,12 @@ where
             v = builtin.math.wrapping_ashr<i64>(v, 7u32);
             let done = (v == 0i64 and not sign_bit) or (v == -1i64 and sign_bit);
             if done {
-                builtin.mem.raw_write<u8>(buf_addr.wrapping_add(n), low7);
+                builtin.mem.raw_write(buf_addr.wrapping_add(n), low7);
                 n = n.wrapping_add(1usize);
                 out.write_raw_bytes(buf_addr, n)!;
                 return n;
             }
-            builtin.mem.raw_write<u8>(buf_addr.wrapping_add(n), builtin.math.bit_or(low7, 0x80u8));
+            builtin.mem.raw_write(buf_addr.wrapping_add(n), builtin.math.bit_or(low7, 0x80u8));
             n = n.wrapping_add(1usize);
         }
     }
@@ -160,7 +160,7 @@ pub fn decode_sleb128_i64(input: Slice<u8>) -> !CodecErr Tuple<i64, usize> {
     var i: usize = 0usize;
     unsafe {
         while i < len {
-            let b = builtin.mem.raw_read<u8>(base.wrapping_add(i));
+            let b = builtin.mem.raw_read(u8, base.wrapping_add(i));
             let payload = builtin.math.bit_and(b, 0x7Fu8);
             let has_more = b >= 128u8;
             if shift == 63u32 {

@@ -109,7 +109,7 @@ struct SlabHeader {
 }
 
 fn slab_layout(slot_bytes: usize, slots_per_slab: usize) -> ?Tuple<Layout, usize> {
-    let hdr_layout = Layout.of<SlabHeader>() match {
+    let hdr_layout = Layout.of(SlabHeader) match {
         l? => l,
         null => return null,
     }
@@ -254,7 +254,7 @@ where
             slot_count: slots,
         }
         unsafe {
-            builtin.mem.raw_write<SlabHeader>(slab_addr, hdr);
+            builtin.mem.raw_write(slab_addr, hdr);
         }
         self.slab_head.* = slab_addr;
 
@@ -274,7 +274,7 @@ where
                 null => return error StackPoolErr.InvalidSlotAlignment,
             }
             unsafe {
-                builtin.mem.raw_write<usize>(slot_addr, self.free_list_head.*);
+                builtin.mem.raw_write(slot_addr, self.free_list_head.*);
             }
             self.free_list_head.* = slot_addr;
         }
@@ -319,7 +319,7 @@ where
         if slot_addr == 0 {
             return error StackPoolErr.PoolExhausted;
         }
-        let next = unsafe { builtin.mem.raw_read<usize>(slot_addr) }
+        let next = unsafe { builtin.mem.raw_read(usize, slot_addr) }
         self.free_list_head.* = next;
         self.active_count.* = builtin.mem.checked_add_usize(self.active_count.*, 1) match {
             v? => v,
@@ -343,7 +343,7 @@ where
             panic("StackSlot released to wrong BoundedStackPool");
         }
         let slot_addr = slot.token;
-        builtin.mem.raw_write<usize>(slot_addr, self.free_list_head.*);
+        builtin.mem.raw_write(slot_addr, self.free_list_head.*);
         self.free_list_head.* = slot_addr;
         let active = self.active_count.*;
         if active > 0 {
@@ -376,7 +376,7 @@ where
         self.free_list_head.* = 0;
         self.total_count.* = 0;
         while cur != 0 {
-            let hdr = unsafe { builtin.mem.raw_read<SlabHeader>(cur) }
+            let hdr = unsafe { builtin.mem.raw_read(SlabHeader, cur) }
             let next = hdr.prev_slab;
             let layout = Layout.new(hdr.total_bytes, 16) match {
                 l? => l,

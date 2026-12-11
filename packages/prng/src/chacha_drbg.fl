@@ -105,11 +105,11 @@ pub struct ChaCha20Drbg {
 
 impl ChaCha20Drbg {
     pub fn from_seed_bytes(seed: Array<u8, 32>, .stream: u64 = 0) -> Self {
-        let base = unsafe { raw_mem.ptr_addr<u8>(seed.as_ptr()) };
+        let base = unsafe { raw_mem.ptr_addr(seed.as_ptr()) };
         var key = Array<u32, 8>.from_repeat(0);
         var i: usize = 0;
         while i < 8 {
-            key[i].* = unsafe { raw_mem.raw_read_unaligned<u32>(base.wrapping_add(i.wrapping_shl(2))) };
+            key[i].* = unsafe { raw_mem.raw_read_unaligned(u32, base.wrapping_add(i.wrapping_shl(2))) };
             i = i + 1;
         }
         ChaCha20Drbg {
@@ -161,7 +161,7 @@ impl ChaCha20Drbg {
         var shift: u32 = 0;
         while pos < elen {
             let word_idx = math.bit_and(pos.wrapping_shr(2), 7usize);
-            let b = unsafe { raw_mem.raw_read<u8>(src.wrapping_add(pos)) }.as(u32);
+            let b = unsafe { raw_mem.raw_read(u8, src.wrapping_add(pos)) }.as(u32);
             next_key[word_idx].* = xor32(next_key[word_idx].*, b.wrapping_shl(shift));
             shift = math.bit_and(shift.wrapping_add(8), 24u32);
             pos = pos + 1;
@@ -218,13 +218,13 @@ impl Drop for ChaCha20Drbg {
         var i: usize = 0;
         while i < 8 {
             let p = self.key[i];
-            unsafe { raw_mem.volatile_write<u32>(p, 0); }
+            unsafe { raw_mem.volatile_write(p, 0); }
             i = i + 1;
         }
         var j: usize = 0;
         while j < 16 {
             let p = self.buffer[j];
-            unsafe { raw_mem.volatile_write<u32>(p, 0); }
+            unsafe { raw_mem.volatile_write(p, 0); }
             j = j + 1;
         }
         self.counter.* = 0;

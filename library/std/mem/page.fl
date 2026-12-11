@@ -26,7 +26,7 @@ pure fn is_aligned_usize(addr: usize, align: usize) -> bool {
     if align == 0 {
         return false;
     }
-    builtin.math.bit_and<usize>(addr, align - 1) == 0
+    builtin.math.bit_and(addr, align - 1) == 0
 }
 
 pure fn i64_to_usize_raw(v: i64) -> usize {
@@ -51,7 +51,7 @@ pub unsafe fn unmap_pages(addr: usize, bytes: usize) {
     allocates via aligned `sys.heap_alloc` on other platforms.
 -}
 pub unsafe fn map_aligned_region(bytes: usize, align: usize) -> !AllocErr usize {
-    if bytes == 0 or align == 0 or builtin.math.bit_and<usize>(align, align - 1) != 0 {
+    if bytes == 0 or align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
         return error AllocErr.InvalidLayout;
     }
     let aligned_bytes = align_up_page(bytes) match {
@@ -79,8 +79,8 @@ pub unsafe fn map_aligned_region(bytes: usize, align: usize) -> !AllocErr usize 
         if prefix > 0 {
             unmap_pages(raw, prefix);
         }
-        let tail_start = builtin.math.wrapping_add<usize>(aligned, aligned_bytes);
-        let raw_end = builtin.math.wrapping_add<usize>(raw, total);
+        let tail_start = builtin.math.wrapping_add(aligned, aligned_bytes);
+        let raw_end = builtin.math.wrapping_add(raw, total);
         if raw_end > tail_start {
             unmap_pages(tail_start, raw_end - tail_start);
         }
@@ -148,7 +148,7 @@ fn page_layout_parts(layout: Layout) -> ?Tuple<usize, usize> {
         v? => v,
         null => return null,
     };
-    if align == 0 or builtin.math.bit_and<usize>(align, align - 1) != 0 {
+    if align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
         return null;
     }
     (size, align)

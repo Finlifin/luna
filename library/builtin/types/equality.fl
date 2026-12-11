@@ -15,49 +15,49 @@ use types.tuple.Tuple;
 -}
 impl Eq for ?T where T :- Eq {
     fn eq(*self, other: *Self) -> bool {
-        let la = unsafe { raw.ptr_addr<?T>(self) };
-        let ra = unsafe { raw.ptr_addr<?T>(other) };
+        let la = unsafe { raw.ptr_addr(self) };
+        let ra = unsafe { raw.ptr_addr(other) };
         if la == ra {
-            let cur = unsafe { raw.read<?T>(self) };
+            let cur = unsafe { raw.read(self) };
             cur match {
                 val? => {
                     let result = T.as(Eq).eq(val.ref, val.ref);
-                    unsafe { raw.write<?T>(self, val) };
+                    unsafe { raw.write(self, val) };
                     result
                 },
                 null => {
-                    unsafe { raw.write<?T>(self, null) };
+                    unsafe { raw.write(self, null) };
                     true
                 },
             }
         } else {
-            let lhs = unsafe { raw.read<?T>(self) };
-            let rhs = unsafe { raw.read<?T>(other) };
+            let lhs = unsafe { raw.read(self) };
+            let rhs = unsafe { raw.read(other) };
             lhs match {
                 left? =>
                     rhs match {
                         right? => {
                             let result = T.as(Eq).eq(left.ref, right.ref);
-                            unsafe { raw.write<?T>(self, left) };
-                            unsafe { raw.write<?T>(other, right) };
+                            unsafe { raw.write(self, left) };
+                            unsafe { raw.write(other, right) };
                             result
                         },
                         null => {
-                            unsafe { raw.write<?T>(self, left) };
-                            unsafe { raw.write<?T>(other, null) };
+                            unsafe { raw.write(self, left) };
+                            unsafe { raw.write(other, null) };
                             false
                         },
                     },
                 null =>
                     rhs match {
                         right? => {
-                            unsafe { raw.write<?T>(self, null) };
-                            unsafe { raw.write<?T>(other, right) };
+                            unsafe { raw.write(self, null) };
+                            unsafe { raw.write(other, right) };
                             false
                         },
                         null => {
-                            unsafe { raw.write<?T>(self, null) };
-                            unsafe { raw.write<?T>(other, null) };
+                            unsafe { raw.write(self, null) };
+                            unsafe { raw.write(other, null) };
                             true
                         },
                     },
@@ -73,51 +73,51 @@ where
     requires not Type.predicates.is_error(T),
 {
     fn eq(*self, other: *Self) -> bool {
-        let la = unsafe { raw.ptr_addr<!E T>(self) };
-        let ra = unsafe { raw.ptr_addr<!E T>(other) };
+        let la = unsafe { raw.ptr_addr(self) };
+        let ra = unsafe { raw.ptr_addr(other) };
         if la == ra {
-            let cur = unsafe { raw.read<!E T>(self) };
+            let cur = unsafe { raw.read(self) };
             cur match {
                 val! => {
                     let result = T.as(Eq).eq(val.ref, val.ref);
-                    unsafe { raw.write<!E T>(self, val) };
+                    unsafe { raw.write(self, val) };
                     result
                 },
                 error failure => {
                     let result = E.as(Eq).eq(failure.ref, failure.ref);
-                    unsafe { raw.write<!E T>(self, error failure) };
+                    unsafe { raw.write(self, error failure) };
                     result
                 },
             }
         } else {
-            let lhs = unsafe { raw.read<!E T>(self) };
-            let rhs = unsafe { raw.read<!E T>(other) };
+            let lhs = unsafe { raw.read(self) };
+            let rhs = unsafe { raw.read(other) };
             lhs match {
                 left! =>
                     rhs match {
                         right! => {
                             let result = T.as(Eq).eq(left.ref, right.ref);
-                            unsafe { raw.write<!E T>(self, left) };
-                            unsafe { raw.write<!E T>(other, right) };
+                            unsafe { raw.write(self, left) };
+                            unsafe { raw.write(other, right) };
                             result
                         },
                         error right_err => {
-                            unsafe { raw.write<!E T>(self, left) };
-                            unsafe { raw.write<!E T>(other, error right_err) };
+                            unsafe { raw.write(self, left) };
+                            unsafe { raw.write(other, error right_err) };
                             false
                         },
                     },
                 error left_err =>
                     rhs match {
                         right! => {
-                            unsafe { raw.write<!E T>(self, error left_err) };
-                            unsafe { raw.write<!E T>(other, right) };
+                            unsafe { raw.write(self, error left_err) };
+                            unsafe { raw.write(other, right) };
                             false
                         },
                         error right_err => {
                             let result = E.as(Eq).eq(left_err.ref, right_err.ref);
-                            unsafe { raw.write<!E T>(self, error left_err) };
-                            unsafe { raw.write<!E T>(other, error right_err) };
+                            unsafe { raw.write(self, error left_err) };
+                            unsafe { raw.write(other, error right_err) };
                             result
                         },
                     },

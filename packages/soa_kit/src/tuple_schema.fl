@@ -132,11 +132,11 @@ where
 
 -- Helper layout accumulators & concrete column ops for tuple slots
 fn step_checked(off: usize, max_align: *usize, cap: usize) -> ?usize where T {
-    let a = builtin.mem.align_of<T>();
+    let a = builtin.mem.align_of(T);
     if a > max_align.* {
         max_align.* = a;
     }
-    if builtin.mem.size_of<T>() == 0usize {
+    if builtin.mem.size_of(T) == 0usize {
         return off;
     }
     let aligned = align_up_checked(off, a) match {
@@ -151,21 +151,19 @@ fn step_checked(off: usize, max_align: *usize, cap: usize) -> ?usize where T {
 }
 
 fn step_offset(off: usize, cap: usize) -> usize where T {
-    if builtin.mem.size_of<T>() == 0usize {
+    if builtin.mem.size_of(T) == 0usize {
         return off;
     }
-    let aligned = align_up_unchecked(off, builtin.mem.align_of<T>());
-    builtin.math.wrapping_add<usize>(
-        aligned,
-        builtin.math.wrapping_mul<usize>(cap, elem_stride_fast<T>()),
-    )
+    let aligned = align_up_unchecked(off, builtin.mem.align_of(T));
+    builtin.math.wrapping_add(aligned,
+        builtin.math.wrapping_mul(cap, elem_stride_fast<T>()),)
 }
 
 fn col_base_at(base_addr: usize, off: usize) -> usize where T {
-    if builtin.mem.size_of<T>() == 0usize {
-        return builtin.mem.align_of<T>();
+    if builtin.mem.size_of(T) == 0usize {
+        return builtin.mem.align_of(T);
     }
-    builtin.math.wrapping_add<usize>(base_addr, align_up_unchecked(off, builtin.mem.align_of<T>()))
+    builtin.math.wrapping_add(base_addr, align_up_unchecked(off, builtin.mem.align_of(T)))
 }
 
 fn col_slice_at(base_addr: usize, off: usize, len: usize) -> Slice<T> where T {
@@ -173,18 +171,18 @@ fn col_slice_at(base_addr: usize, off: usize, len: usize) -> Slice<T> where T {
 }
 
 fn col_ptr_at(base_addr: usize, off: usize, index: usize) -> *T where T {
-    unsafe { builtin.mem.raw_ptr<T>(col_slot_addr<T>(col_base_at<T>(base_addr, off), index)) }
+    unsafe { builtin.mem.raw_ptr(T, col_slot_addr<T>(col_base_at<T>(base_addr, off), index)) }
 }
 
 fn col_read_at(base_addr: usize, off: usize, index: usize) -> T where T {
-    unsafe { builtin.mem.raw_read<T>(col_slot_addr<T>(col_base_at<T>(base_addr, off), index)) }
+    unsafe { builtin.mem.raw_read(T, col_slot_addr<T>(col_base_at<T>(base_addr, off), index)) }
 }
 
 fn col_replace_at(base_addr: usize, off: usize, index: usize, value: T) where T {
     let slot = col_slot_addr<T>(col_base_at<T>(base_addr, off), index);
-    let old = unsafe { builtin.mem.raw_read<T>(slot) };
+    let old = unsafe { builtin.mem.raw_read(T, slot) };
     unsafe {
-        builtin.mem.raw_write<T>(slot, value);
+        builtin.mem.raw_write(slot, value);
     }
     retire_value(old);
 }
@@ -196,12 +194,12 @@ fn copy_one_col(
     old_off: usize,
     len: usize,
 ) where T {
-    if builtin.mem.size_of<T>() == 0usize or len == 0usize {
+    if builtin.mem.size_of(T) == 0usize or len == 0usize {
         return;
     }
     let src = col_base_at<T>(old_addr, old_off);
     let dst = col_base_at<T>(new_addr, new_off);
-    let bytes = builtin.math.wrapping_mul<usize>(len, elem_stride_fast<T>());
+    let bytes = builtin.math.wrapping_mul(len, elem_stride_fast<T>());
     unsafe {
         builtin.mem.copy_bytes_nonoverlapping(dst, src, bytes);
     }
@@ -210,33 +208,33 @@ fn copy_one_col(
 fn write_one_col(base_addr: usize, off: usize, index: usize, val: T) where T {
     let base = col_base_at<T>(base_addr, off);
     unsafe {
-        builtin.mem.raw_write<T>(col_slot_addr<T>(base, index), val);
+        builtin.mem.raw_write(col_slot_addr<T>(base, index), val);
     }
 }
 
 fn move_one_col(base_addr: usize, off: usize, dst_idx: usize, src_idx: usize) where T {
-    if builtin.mem.size_of<T>() == 0usize {
+    if builtin.mem.size_of(T) == 0usize {
         return;
     }
     let base = col_base_at<T>(base_addr, off);
-    let v = unsafe { builtin.mem.raw_read<T>(col_slot_addr<T>(base, src_idx)) };
+    let v = unsafe { builtin.mem.raw_read(T, col_slot_addr<T>(base, src_idx)) };
     unsafe {
-        builtin.mem.raw_write<T>(col_slot_addr<T>(base, dst_idx), v);
+        builtin.mem.raw_write(col_slot_addr<T>(base, dst_idx), v);
     }
 }
 
 fn swap_one_col(base_addr: usize, off: usize, a: usize, b: usize) where T {
-    if builtin.mem.size_of<T>() == 0usize {
+    if builtin.mem.size_of(T) == 0usize {
         return;
     }
     let base = col_base_at<T>(base_addr, off);
     let addr_a = col_slot_addr<T>(base, a);
     let addr_b = col_slot_addr<T>(base, b);
-    let va = unsafe { builtin.mem.raw_read<T>(addr_a) };
-    let vb = unsafe { builtin.mem.raw_read<T>(addr_b) };
+    let va = unsafe { builtin.mem.raw_read(T, addr_a) };
+    let vb = unsafe { builtin.mem.raw_read(T, addr_b) };
     unsafe {
-        builtin.mem.raw_write<T>(addr_a, vb);
-        builtin.mem.raw_write<T>(addr_b, va);
+        builtin.mem.raw_write(addr_a, vb);
+        builtin.mem.raw_write(addr_b, va);
     }
 }
 
@@ -257,7 +255,7 @@ impl SoaTupleCopy<1> for Tuple<T0> where T0 :- Copy {}
 
 impl SoaTupleRecord<1> for Tuple<T0> where T0 {
     fn tuple_arity() -> usize { 1usize }
-    fn tuple_is_all_zst() -> bool { builtin.mem.size_of<T0>() == 0usize }
+    fn tuple_is_all_zst() -> bool { builtin.mem.size_of(T0) == 0usize }
     fn tuple_block_layout(cap: usize) -> ?Layout {
         var max_a: usize = 1usize;
         let o0 = step_checked<T0>(0usize, max_a.ref, cap) match { v? => v, null => return null };
@@ -314,7 +312,7 @@ impl SoaTupleCopy<2> for Tuple<T0, T1> where T0 :- Copy, T1 :- Copy {}
 impl SoaTupleRecord<2> for Tuple<T0, T1> where T0, T1 {
     fn tuple_arity() -> usize { 2usize }
     fn tuple_is_all_zst() -> bool {
-        builtin.mem.size_of<T0>() == 0usize and builtin.mem.size_of<T1>() == 0usize
+        builtin.mem.size_of(T0) == 0usize and builtin.mem.size_of(T1) == 0usize
     }
     fn tuple_block_layout(cap: usize) -> ?Layout {
         var max_a: usize = 1usize;
@@ -395,9 +393,9 @@ impl SoaTupleCopy<3> for Tuple<T0, T1, T2> where T0 :- Copy, T1 :- Copy, T2 :- C
 impl SoaTupleRecord<3> for Tuple<T0, T1, T2> where T0, T1, T2 {
     fn tuple_arity() -> usize { 3usize }
     fn tuple_is_all_zst() -> bool {
-        builtin.mem.size_of<T0>() == 0usize
-            and builtin.mem.size_of<T1>() == 0usize
-            and builtin.mem.size_of<T2>() == 0usize
+        builtin.mem.size_of(T0) == 0usize
+            and builtin.mem.size_of(T1) == 0usize
+            and builtin.mem.size_of(T2) == 0usize
     }
     fn tuple_block_layout(cap: usize) -> ?Layout {
         var max_a: usize = 1usize;
@@ -524,10 +522,10 @@ where
 impl SoaTupleRecord<4> for Tuple<T0, T1, T2, T3> where T0, T1, T2, T3 {
     fn tuple_arity() -> usize { 4usize }
     fn tuple_is_all_zst() -> bool {
-        builtin.mem.size_of<T0>() == 0usize
-            and builtin.mem.size_of<T1>() == 0usize
-            and builtin.mem.size_of<T2>() == 0usize
-            and builtin.mem.size_of<T3>() == 0usize
+        builtin.mem.size_of(T0) == 0usize
+            and builtin.mem.size_of(T1) == 0usize
+            and builtin.mem.size_of(T2) == 0usize
+            and builtin.mem.size_of(T3) == 0usize
     }
     fn tuple_block_layout(cap: usize) -> ?Layout {
         var max_a: usize = 1usize;
@@ -693,11 +691,11 @@ where
 impl SoaTupleRecord<5> for Tuple<T0, T1, T2, T3, T4> where T0, T1, T2, T3, T4 {
     fn tuple_arity() -> usize { 5usize }
     fn tuple_is_all_zst() -> bool {
-        builtin.mem.size_of<T0>() == 0usize
-            and builtin.mem.size_of<T1>() == 0usize
-            and builtin.mem.size_of<T2>() == 0usize
-            and builtin.mem.size_of<T3>() == 0usize
-            and builtin.mem.size_of<T4>() == 0usize
+        builtin.mem.size_of(T0) == 0usize
+            and builtin.mem.size_of(T1) == 0usize
+            and builtin.mem.size_of(T2) == 0usize
+            and builtin.mem.size_of(T3) == 0usize
+            and builtin.mem.size_of(T4) == 0usize
     }
     fn tuple_block_layout(cap: usize) -> ?Layout {
         var max_a: usize = 1usize;

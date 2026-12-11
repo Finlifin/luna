@@ -5,31 +5,29 @@ use std.mem.{AllocErr, Allocator, Layout, RawBlock};
 -}
 
 pub pure fn elem_stride_fast() -> usize where T {
-    let size = builtin.mem.size_of<T>();
+    let size = builtin.mem.size_of(T);
     if size == 0usize {
         return 0usize;
     }
     if size == 1usize {
         return 1usize;
     }
-    let align = builtin.mem.align_of<T>();
+    let align = builtin.mem.align_of(T);
     let mask = align - 1usize;
-    let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), mask);
-    builtin.math.bit_and<usize>(builtin.math.wrapping_add<usize>(size, mask), inv_mask)
+    let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
+    builtin.math.bit_and(builtin.math.wrapping_add(size, mask), inv_mask)
 }
 
 pub pure fn slot_address(base: usize, index: usize) -> usize where T {
-    let size = builtin.mem.size_of<T>();
+    let size = builtin.mem.size_of(T);
     if size == 0usize {
-        return builtin.mem.align_of<T>();
+        return builtin.mem.align_of(T);
     }
     if size == 1usize {
-        return builtin.math.wrapping_add<usize>(base, index);
+        return builtin.math.wrapping_add(base, index);
     }
-    builtin.math.wrapping_add<usize>(
-        base,
-        builtin.math.wrapping_mul<usize>(index, elem_stride_fast<T>()),
-    )
+    builtin.math.wrapping_add(base,
+        builtin.math.wrapping_mul(index, elem_stride_fast<T>()),)
 }
 
 pub fn buffer_layout(cap: usize) -> ?Layout where T {
@@ -37,7 +35,7 @@ pub fn buffer_layout(cap: usize) -> ?Layout where T {
         value? => value,
         null => return null,
     };
-    let layout = Layout.array<T>(count_u64) match {
+    let layout = Layout.array(T, count_u64) match {
         value? => value,
         null => return null,
     };
@@ -60,7 +58,7 @@ where
     A: Type,
     requires A :- Allocator,
 {
-    if builtin.mem.size_of<T>() == 0usize or cap == 0usize or addr == 0usize {
+    if builtin.mem.size_of(T) == 0usize or cap == 0usize or addr == 0usize {
         return;
     }
     let layout = buffer_layout<T>(cap) match {
@@ -75,14 +73,14 @@ where
 pub fn drop_range(base: usize, start: usize, end: usize) where T {
     var i = start;
     while i < end {
-        let elem = unsafe { builtin.mem.raw_read<T>(slot_address<T>(base, i)) };
+        let elem = unsafe { builtin.mem.raw_read(T, slot_address(base, i)) };
         retire_value(elem);
         i = i + 1usize;
     }
 }
 
 pub fn compute_growth_cap(cur_cap: usize, required: usize, inline_n: usize) -> usize where T {
-    let min_cap: usize = if builtin.mem.size_of<T>() == 1usize { 32usize } else { 4usize };
+    let min_cap: usize = if builtin.mem.size_of(T) == 1usize { 32usize } else { 4usize };
     let doubled = if cur_cap == 0usize {
         min_cap
     } else {

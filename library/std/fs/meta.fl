@@ -21,7 +21,7 @@ derive Clone, Copy, Eq for FileType;
 impl FileType {
     pub pure fn from_mode(mode: u32) -> Self {
         FileType {
-            raw_mode: builtin.math.bit_and<u32>(mode, linux.S_IFMT),
+            raw_mode: builtin.math.bit_and(mode, linux.S_IFMT),
         }
     }
 
@@ -113,7 +113,7 @@ impl Metadata {
     }
 
     pub pure fn permissions(self) -> u32 {
-        builtin.math.bit_and<u32>(self.raw_mode, 4095)
+        builtin.math.bit_and(self.raw_mode, 4095)
     }
 
     pub pure fn uid(self) -> u32 {
@@ -366,7 +366,7 @@ where
     var dir_file = unsafe { File.from_raw_fd(raw_fd'bitvec[0..32].as(i32)) };
     var entries = Vec<DirEntry<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>.new();
     var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
 
     while true {
         let nread = check(unsafe { linux.getdents64(dir_file.as_raw_fd(), buf_addr, 4096) })!;
@@ -379,10 +379,10 @@ where
         };
         var pos: usize = 0;
         while pos + 19 <= limit {
-            let rec_addr = builtin.math.wrapping_add<usize>(buf_addr, pos);
-            let d_ino = unsafe { builtin.mem.raw_read_unaligned<u64>(rec_addr) };
+            let rec_addr = builtin.math.wrapping_add(buf_addr, pos);
+            let d_ino = unsafe { builtin.mem.raw_read_unaligned(u64, rec_addr) };
             let d_reclen_u16 = unsafe {
-                builtin.mem.raw_read_unaligned<u16>(builtin.math.wrapping_add<usize>(rec_addr, 16))
+                builtin.mem.raw_read_unaligned(u16, builtin.math.wrapping_add(rec_addr, 16))
             };
             let d_reclen = builtin.compiler.try_u64_to_usize(d_reclen_u16.as(u64)) match {
                 v? => v,
@@ -392,14 +392,14 @@ where
                 break;
             }
             let d_type = unsafe {
-                builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(rec_addr, 18))
+                builtin.mem.raw_read(u8, builtin.math.wrapping_add(rec_addr, 18))
             };
-            let name_start = builtin.math.wrapping_add<usize>(rec_addr, 19);
+            let name_start = builtin.math.wrapping_add(rec_addr, 19);
             let max_name = d_reclen - 19;
             var name_len: usize = 0;
             while name_len < max_name {
                 let b = unsafe {
-                    builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(name_start, name_len))
+                    builtin.mem.raw_read(u8, builtin.math.wrapping_add(name_start, name_len))
                 };
                 if b == 0 {
                     break;
@@ -408,11 +408,11 @@ where
             }
             -- Skip "." and ".." entries
             let is_dot = name_len == 1
-                and unsafe { builtin.mem.raw_read<u8>(name_start) } == 46;
+                and unsafe { builtin.mem.raw_read(u8, name_start) } == 46;
             let is_dotdot = name_len == 2
-                and unsafe { builtin.mem.raw_read<u8>(name_start) } == 46
+                and unsafe { builtin.mem.raw_read(u8, name_start) } == 46
                 and unsafe {
-                    builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(name_start, 1))
+                    builtin.mem.raw_read(u8, builtin.math.wrapping_add(name_start, 1))
                 } == 46;
             if not is_dot and not is_dotdot and name_len > 0 {
                 var raw_bytes = Vec<u8, .A = A, .allocator = allocator>.with_capacity(name_len)!;

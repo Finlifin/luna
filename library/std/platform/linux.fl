@@ -250,22 +250,22 @@ derive Clone, Copy for LinuxStat;
 
 impl LinuxStat {
     pub fn zeroed() -> Self {
-        LinuxStat { raw: unsafe { builtin.mem.zeroed<Array<u8, 144>>() } }
+        LinuxStat { raw: unsafe { builtin.mem.zeroed(Array<u8, 144>) } }
     }
 
     unsafe fn read_u32_at(*self, offset: usize) -> u32 {
-        let base = builtin.mem.ptr_addr<Array<u8, 144>>(self.raw);
-        builtin.mem.raw_read<u32>(builtin.math.wrapping_add<usize>(base, offset))
+        let base = builtin.mem.ptr_addr(self.raw);
+        builtin.mem.raw_read(u32, builtin.math.wrapping_add(base, offset))
     }
 
     unsafe fn read_u64_at(*self, offset: usize) -> u64 {
-        let base = builtin.mem.ptr_addr<Array<u8, 144>>(self.raw);
-        builtin.mem.raw_read<u64>(builtin.math.wrapping_add<usize>(base, offset))
+        let base = builtin.mem.ptr_addr(self.raw);
+        builtin.mem.raw_read(u64, builtin.math.wrapping_add(base, offset))
     }
 
     unsafe fn read_i64_at(*self, offset: usize) -> i64 {
-        let base = builtin.mem.ptr_addr<Array<u8, 144>>(self.raw);
-        builtin.mem.raw_read<i64>(builtin.math.wrapping_add<usize>(base, offset))
+        let base = builtin.mem.ptr_addr(self.raw);
+        builtin.mem.raw_read(i64, builtin.math.wrapping_add(base, offset))
     }
 
     pub fn dev(*self) -> u64 { unsafe { self.read_u64_at(0) } }
@@ -429,7 +429,7 @@ pub fn write_str(fd: i32, text: str, offset: u64) -> i64 {
             null => return EINVAL_ERR,
         };
         let base = unsafe { str_data_addr(text) };
-        let start = builtin.math.wrapping_add<usize>(base, off_usize);
+        let start = builtin.math.wrapping_add(base, off_usize);
         unsafe {
             X86
                 .syscall3'intrinsic(SYS_WRITE, i32_arg(fd), usize_arg(start), count)
@@ -447,7 +447,7 @@ pub fn write(fd: i32, offset: u64) -> i64 where text: str {
 pub fn write_byte(fd: i32, byte: u8) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         var slot: u8 = byte;
-        let addr = unsafe { builtin.mem.ptr_addr<u8>(slot.ref) };
+        let addr = unsafe { builtin.mem.ptr_addr(slot.ref) };
         unsafe {
             X86
                 .syscall3'intrinsic(SYS_WRITE, i32_arg(fd), usize_arg(addr), 1u64)
@@ -461,7 +461,7 @@ pub fn write_byte(fd: i32, byte: u8) -> i64 {
 pub fn read_byte(fd: i32) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         var slot: u8 = 0;
-        let addr = unsafe { builtin.mem.ptr_addr<u8>(slot.ref) };
+        let addr = unsafe { builtin.mem.ptr_addr(slot.ref) };
         let res = unsafe {
             X86
                 .syscall3'intrinsic(SYS_READ, i32_arg(fd), usize_arg(addr), 1u64)
@@ -575,7 +575,7 @@ pub unsafe fn poll(fds_addr: usize, nfds: u64, timeout_ms: i32) -> i64 {
 
 pub unsafe fn fstat(fd: i32, stat_buf: *LinuxStat) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        let addr = builtin.mem.ptr_addr<LinuxStat>(stat_buf);
+        let addr = builtin.mem.ptr_addr(stat_buf);
         X86
             .syscall2'intrinsic(SYS_FSTAT, i32_arg(fd), usize_arg(addr))
             .as(i64)
@@ -586,7 +586,7 @@ pub unsafe fn fstat(fd: i32, stat_buf: *LinuxStat) -> i64 {
 
 pub unsafe fn newfstatat(dirfd: i32, path_cstr: usize, stat_buf: *LinuxStat, flags: i32) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        let addr = builtin.mem.ptr_addr<LinuxStat>(stat_buf);
+        let addr = builtin.mem.ptr_addr(stat_buf);
         X86
             .syscall4'intrinsic(
                 SYS_NEWFSTATAT,
@@ -673,22 +673,22 @@ pub unsafe fn copy_path_to_cstr(path: str, buf_addr: usize) -> i64 {
         let src_addr = str_data_addr(path);
         var i: usize = 0;
         while i < len {
-            let b = builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(src_addr, i));
+            let b = builtin.mem.raw_read(u8, builtin.math.wrapping_add(src_addr, i));
             if b == 0 {
                 return EINVAL_ERR;
             }
-            builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(buf_addr, i), b);
+            builtin.mem.raw_write(builtin.math.wrapping_add(buf_addr, i), b);
             i = i + 1;
         }
     }
-    builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(buf_addr, len), 0);
+    builtin.mem.raw_write(builtin.math.wrapping_add(buf_addr, len), 0);
     len_u64'bitvec.as(i64)
 }
 
 pub fn stat_str(path: str, stat_buf: *LinuxStat, follow_symlinks: bool) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-        let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
         let copied = unsafe { copy_path_to_cstr(path, buf_addr) };
         if copied < 0 {
             return copied;
@@ -706,7 +706,7 @@ pub fn stat_str(path: str, stat_buf: *LinuxStat, follow_symlinks: bool) -> i64 {
 pub fn mkdir_str(path: str, mode: u32) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-        let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
         let copied = unsafe { copy_path_to_cstr(path, buf_addr) };
         if copied < 0 {
             return copied;
@@ -722,7 +722,7 @@ pub fn mkdir_str(path: str, mode: u32) -> i64 {
 pub fn rmdir_str(path: str) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-        let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
         let copied = unsafe { copy_path_to_cstr(path, buf_addr) };
         if copied < 0 {
             return copied;
@@ -738,8 +738,8 @@ pub fn rename_str(from: str, to: str) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         var buf_from = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
         var buf_to = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-        let addr_from = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf_from.ref.as_mut_ptr()) };
-        let addr_to = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf_to.ref.as_mut_ptr()) };
+        let addr_from = unsafe { builtin.mem.ptr_addr(buf_from.ref.as_mut_ptr()) };
+        let addr_to = unsafe { builtin.mem.ptr_addr(buf_to.ref.as_mut_ptr()) };
         let c1 = unsafe { copy_path_to_cstr(from, addr_from) };
         if c1 < 0 {
             return c1;
@@ -759,7 +759,7 @@ pub fn rename_str(from: str, to: str) -> i64 {
 pub fn chdir_str(path: str) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-        let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
         let copied = unsafe { copy_path_to_cstr(path, buf_addr) };
         if copied < 0 {
             return copied;
@@ -812,23 +812,23 @@ fn path_syscall(path: str, flags: i32, mode: u32, remove: bool) -> i64 {
         return ENAMETOOLONG_ERR;
     }
     var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() };
-    let buf_addr = unsafe { builtin.mem.ptr_addr<Array<u8, 4096>>(buf.ref.as_mut_ptr()) };
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.ref.as_mut_ptr()) };
     if len > 0 {
         let src_addr = unsafe { str_data_addr(path) };
         var i: usize = 0;
         while i < len {
-            let b = unsafe { builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(src_addr, i)) };
+            let b = unsafe { builtin.mem.raw_read(u8, builtin.math.wrapping_add(src_addr, i)) };
             if b == 0 {
                 return EINVAL_ERR;
             }
             unsafe {
-                builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(buf_addr, i), b);
+                builtin.mem.raw_write(builtin.math.wrapping_add(buf_addr, i), b);
             }
             i = i + 1;
         }
     }
     unsafe {
-        builtin.mem.raw_write<u8>(builtin.math.wrapping_add<usize>(buf_addr, len), 0);
+        builtin.mem.raw_write(builtin.math.wrapping_add(buf_addr, len), 0);
     }
     if remove {
         unsafe { unlinkat(AT_FDCWD, buf_addr, 0) }
@@ -894,7 +894,7 @@ pub fn gettid() -> i64 {
 
 pub unsafe fn clock_gettime(clock_id: i32, ts: *Timespec) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        let ts_addr = builtin.mem.ptr_addr<Timespec>(ts);
+        let ts_addr = builtin.mem.ptr_addr(ts);
         X86
             .syscall2'intrinsic(SYS_CLOCK_GETTIME, i32_arg(clock_id), usize_arg(ts_addr))
             .as(i64)
@@ -905,8 +905,8 @@ pub unsafe fn clock_gettime(clock_id: i32, ts: *Timespec) -> i64 {
 
 pub unsafe fn nanosleep(req: *Timespec, rem: *Timespec) -> i64 {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        let req_addr = builtin.mem.ptr_addr<Timespec>(req);
-        let rem_addr = builtin.mem.ptr_addr<Timespec>(rem);
+        let req_addr = builtin.mem.ptr_addr(req);
+        let rem_addr = builtin.mem.ptr_addr(rem);
         X86
             .syscall2'intrinsic(SYS_NANOSLEEP, usize_arg(req_addr), usize_arg(rem_addr))
             .as(i64)

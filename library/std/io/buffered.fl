@@ -120,7 +120,7 @@ where
         if pos >= filled {
             return Slice<u8>.empty();
         }
-        let start_addr = builtin.math.wrapping_add<usize>(self.buf.as_addr(), pos);
+        let start_addr = builtin.math.wrapping_add(self.buf.as_addr(), pos);
         unsafe { Slice<u8>.from_raw_parts(start_addr, filled - pos) }
     }
 
@@ -138,14 +138,14 @@ where
         let filled = self.buf.len();
         if pos < filled {
             return unsafe {
-                builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(self.buf.as_addr(), pos))
+                builtin.mem.raw_read(u8, builtin.math.wrapping_add(self.buf.as_addr(), pos))
             };
         }
         let avail = self.refill()!;
         if avail == 0 {
             return null;
         }
-        unsafe { builtin.mem.raw_read<u8>(self.buf.as_addr()) }
+        unsafe { builtin.mem.raw_read(u8, self.buf.as_addr()) }
     }
 
     pub fn read_byte(*self) -> !R.as(Reader).Err ?u8 {
@@ -154,7 +154,7 @@ where
         let filled = self.buf.len();
         if pos < filled {
             let b = unsafe {
-                builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(self.buf.as_addr(), pos))
+                builtin.mem.raw_read(u8, builtin.math.wrapping_add(self.buf.as_addr(), pos))
             };
             self.pos.* = pos + 1;
             return b;
@@ -163,7 +163,7 @@ where
         if avail == 0 {
             return null;
         }
-        let b = unsafe { builtin.mem.raw_read<u8>(self.buf.as_addr()) };
+        let b = unsafe { builtin.mem.raw_read(u8, self.buf.as_addr()) };
         self.pos.* = 1;
         b
     }
@@ -190,7 +190,7 @@ where
                 return total;
             }
             let rem = filled - start;
-            let src = builtin.math.wrapping_add<usize>(self.buf.as_addr(), start);
+            let src = builtin.math.wrapping_add(self.buf.as_addr(), start);
             -- SOTA SIMD (AVX-512BW / AVX2 / SSE2) + SWAR delimiter scan
             let rel = unsafe { find_byte_fast(src, rem, delim) };
             let found = rel < rem;
@@ -206,7 +206,7 @@ where
                     v? => v,
                     null => return error AllocErr.InvalidLayout,
                 };
-                let dst = builtin.math.wrapping_add<usize>(out.as_addr(), old_len);
+                let dst = builtin.math.wrapping_add(out.as_addr(), old_len);
                 unsafe {
                     builtin.mem.copy_bytes_nonoverlapping(dst, src, chunk_len);
                     out.set_len(next_out_len);
@@ -307,7 +307,7 @@ where
         let filled = self.buf.len();
         if pos < filled {
             let b = unsafe {
-                builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(self.buf.as_addr(), pos))
+                builtin.mem.raw_read(u8, builtin.math.wrapping_add(self.buf.as_addr(), pos))
             };
             self.pos.* = pos + 1;
             return b;
@@ -316,7 +316,7 @@ where
         if avail == 0 {
             return null;
         }
-        let b = unsafe { builtin.mem.raw_read<u8>(self.buf.as_addr()) };
+        let b = unsafe { builtin.mem.raw_read(u8, self.buf.as_addr()) };
         self.pos.* = 1;
         b
     }
@@ -413,7 +413,7 @@ where
             null => std.process.abort(),
         }
         unsafe {
-            builtin.mem.raw_write<u8>(dst, byte);
+            builtin.mem.raw_write(dst, byte);
             self.buf.set_len(next_len);
         }
     }

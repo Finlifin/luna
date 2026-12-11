@@ -32,7 +32,7 @@ impl Fnv1a64 {
         var h = self.state.*;
         unsafe {
             while cur.wrapping_add(4usize) <= end {
-                let w = u32.from_le(builtin.mem.raw_read_unaligned<u32>(cur));
+                let w = u32.from_le(builtin.mem.raw_read_unaligned(u32, cur));
                 h = bit_xor64(h, builtin.math.bit_and(w, 0xFFu32).as(u64)).wrapping_mul(FNV64_PRIME);
                 h = bit_xor64(h, builtin.math.bit_and(w.wrapping_shr(8u32), 0xFFu32).as(u64))
                     .wrapping_mul(FNV64_PRIME);
@@ -42,7 +42,7 @@ impl Fnv1a64 {
                 cur = cur.wrapping_add(4usize);
             }
             while cur < end {
-                let b = builtin.mem.raw_read<u8>(cur).as(u64);
+                let b = builtin.mem.raw_read(u8, cur).as(u64);
                 h = bit_xor64(h, b).wrapping_mul(FNV64_PRIME);
                 cur = cur.wrapping_add(1usize);
             }

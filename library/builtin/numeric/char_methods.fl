@@ -236,13 +236,13 @@ impl Iterator for ToLowercaseIter {
 
     inline fn iterate(self) -> #emit_item<char> void {
         if self.len >= 1 {
-            emit_item<char>(self.c0)#;
+            emit_item(self.c0)#;
         }
         if self.len >= 2 {
-            emit_item<char>(self.c1)#;
+            emit_item(self.c1)#;
         }
         if self.len >= 3 {
-            emit_item<char>(self.c2)#;
+            emit_item(self.c2)#;
         }
     }
 }
@@ -272,13 +272,13 @@ impl Iterator for ToUppercaseIter {
 
     inline fn iterate(self) -> #emit_item<char> void {
         if self.len >= 1 {
-            emit_item<char>(self.c0)#;
+            emit_item(self.c0)#;
         }
         if self.len >= 2 {
-            emit_item<char>(self.c1)#;
+            emit_item(self.c1)#;
         }
         if self.len >= 3 {
-            emit_item<char>(self.c2)#;
+            emit_item(self.c2)#;
         }
     }
 }
@@ -296,24 +296,24 @@ impl Clone for EscapeUnicodeIter {
 impl Copy for EscapeUnicodeIter {}
 
 inline fn emit_unicode_escape(code: u32) -> #emit_item<char> void {
-    emit_item<char>('\\')#;
-    emit_item<char>('u')#;
-    emit_item<char>('{')#;
+    emit_item('\\')#;
+    emit_item('u')#;
+    emit_item('{')#;
     var started = false;
     var shift: u32 = 20;
     var step: u32 = 0;
     while step < 6 {
-        let nib = math_intrinsics.bit_and<u32>(math_ext.wrapping_shr<u32>(code, shift), 15);
+        let nib = math_intrinsics.bit_and(math_ext.wrapping_shr(code, shift), 15);
         if nib != 0 or started or step == 5 {
             started = true;
-            emit_item<char>(hex_lower_char(nib))#;
+            emit_item(hex_lower_char(nib))#;
         }
         if shift >= 4 {
             shift = shift - 4;
         }
         step = step + 1;
     }
-    emit_item<char>('}')#;
+    emit_item('}')#;
 }
 
 impl Iterator for EscapeUnicodeIter {
@@ -342,25 +342,25 @@ impl Iterator for EscapeDefaultIter {
     inline fn iterate(self) -> #emit_item<char> void {
         let code = self.ch.as_u32();
         if code == 9 {
-            emit_item<char>('\\')#;
-            emit_item<char>('t')#;
+            emit_item('\\')#;
+            emit_item('t')#;
         } else if code == 13 {
-            emit_item<char>('\\')#;
-            emit_item<char>('r')#;
+            emit_item('\\')#;
+            emit_item('r')#;
         } else if code == 10 {
-            emit_item<char>('\\')#;
-            emit_item<char>('n')#;
+            emit_item('\\')#;
+            emit_item('n')#;
         } else if code == 92 {
-            emit_item<char>('\\')#;
-            emit_item<char>('\\')#;
+            emit_item('\\')#;
+            emit_item('\\')#;
         } else if code == 39 {
-            emit_item<char>('\\')#;
-            emit_item<char>('\'')#;
+            emit_item('\\')#;
+            emit_item('\'')#;
         } else if code == 34 {
-            emit_item<char>('\\')#;
-            emit_item<char>('"')#;
+            emit_item('\\')#;
+            emit_item('"')#;
         } else if code >= 32 and code <= 126 {
-            emit_item<char>(self.ch)#;
+            emit_item(self.ch)#;
         } else {
             emit_unicode_escape(code);
         }
@@ -385,28 +385,28 @@ impl Iterator for EscapeDebugIter {
     inline fn iterate(self) -> #emit_item<char> void {
         let code = self.ch.as_u32();
         if code == 0 {
-            emit_item<char>('\\')#;
-            emit_item<char>('0')#;
+            emit_item('\\')#;
+            emit_item('0')#;
         } else if code == 9 {
-            emit_item<char>('\\')#;
-            emit_item<char>('t')#;
+            emit_item('\\')#;
+            emit_item('t')#;
         } else if code == 13 {
-            emit_item<char>('\\')#;
-            emit_item<char>('r')#;
+            emit_item('\\')#;
+            emit_item('r')#;
         } else if code == 10 {
-            emit_item<char>('\\')#;
-            emit_item<char>('n')#;
+            emit_item('\\')#;
+            emit_item('n')#;
         } else if code == 92 {
-            emit_item<char>('\\')#;
-            emit_item<char>('\\')#;
+            emit_item('\\')#;
+            emit_item('\\')#;
         } else if code == 39 {
-            emit_item<char>('\\')#;
-            emit_item<char>('\'')#;
+            emit_item('\\')#;
+            emit_item('\'')#;
         } else if code == 34 {
-            emit_item<char>('\\')#;
-            emit_item<char>('"')#;
+            emit_item('\\')#;
+            emit_item('"')#;
         } else if (code >= 32 and code <= 126) or (not self.ch.is_control() and not self.ch.is_whitespace()) {
-            emit_item<char>(self.ch)#;
+            emit_item(self.ch)#;
         } else {
             emit_unicode_escape(code);
         }
@@ -597,33 +597,33 @@ impl char {
         }
         let base = dst.as_addr();
         if needed == 1 {
-            unsafe { raw.raw_write<u8>(base, code'bitvec[0..8].as(u8)); }
+            unsafe { raw.raw_write(base, code'bitvec[0..8].as(u8)); }
         } else if needed == 2 {
-            let b0 = (192 + math_ext.wrapping_shr<u32>(code, 6))'bitvec[0..8].as(u8);
-            let b1 = (128 + math_intrinsics.bit_and<u32>(code, 63))'bitvec[0..8].as(u8);
+            let b0 = (192 + math_ext.wrapping_shr(code, 6))'bitvec[0..8].as(u8);
+            let b1 = (128 + math_intrinsics.bit_and(code, 63))'bitvec[0..8].as(u8);
             unsafe {
-                raw.raw_write<u8>(base, b0);
-                raw.raw_write<u8>(base + 1, b1);
+                raw.raw_write(base, b0);
+                raw.raw_write(base + 1, b1);
             }
         } else if needed == 3 {
-            let b0 = (224 + math_ext.wrapping_shr<u32>(code, 12))'bitvec[0..8].as(u8);
-            let b1 = (128 + math_intrinsics.bit_and<u32>(math_ext.wrapping_shr<u32>(code, 6), 63))'bitvec[0..8].as(u8);
-            let b2 = (128 + math_intrinsics.bit_and<u32>(code, 63))'bitvec[0..8].as(u8);
+            let b0 = (224 + math_ext.wrapping_shr(code, 12))'bitvec[0..8].as(u8);
+            let b1 = (128 + math_intrinsics.bit_and(math_ext.wrapping_shr(code, 6), 63))'bitvec[0..8].as(u8);
+            let b2 = (128 + math_intrinsics.bit_and(code, 63))'bitvec[0..8].as(u8);
             unsafe {
-                raw.raw_write<u8>(base, b0);
-                raw.raw_write<u8>(base + 1, b1);
-                raw.raw_write<u8>(base + 2, b2);
+                raw.raw_write(base, b0);
+                raw.raw_write(base + 1, b1);
+                raw.raw_write(base + 2, b2);
             }
         } else {
-            let b0 = (240 + math_ext.wrapping_shr<u32>(code, 18))'bitvec[0..8].as(u8);
-            let b1 = (128 + math_intrinsics.bit_and<u32>(math_ext.wrapping_shr<u32>(code, 12), 63))'bitvec[0..8].as(u8);
-            let b2 = (128 + math_intrinsics.bit_and<u32>(math_ext.wrapping_shr<u32>(code, 6), 63))'bitvec[0..8].as(u8);
-            let b3 = (128 + math_intrinsics.bit_and<u32>(code, 63))'bitvec[0..8].as(u8);
+            let b0 = (240 + math_ext.wrapping_shr(code, 18))'bitvec[0..8].as(u8);
+            let b1 = (128 + math_intrinsics.bit_and(math_ext.wrapping_shr(code, 12), 63))'bitvec[0..8].as(u8);
+            let b2 = (128 + math_intrinsics.bit_and(math_ext.wrapping_shr(code, 6), 63))'bitvec[0..8].as(u8);
+            let b3 = (128 + math_intrinsics.bit_and(code, 63))'bitvec[0..8].as(u8);
             unsafe {
-                raw.raw_write<u8>(base, b0);
-                raw.raw_write<u8>(base + 1, b1);
-                raw.raw_write<u8>(base + 2, b2);
-                raw.raw_write<u8>(base + 3, b3);
+                raw.raw_write(base, b0);
+                raw.raw_write(base + 1, b1);
+                raw.raw_write(base + 2, b2);
+                raw.raw_write(base + 3, b3);
             }
         }
         unsafe { raw.borrow_str<u8>(dst.as_ptr(), base, needed) }
@@ -637,14 +637,14 @@ impl char {
         }
         let base = dst.as_addr();
         if needed == 1 {
-            unsafe { raw.raw_write<u16>(base, code'bitvec[0..16].as(u16)); }
+            unsafe { raw.raw_write(base, code'bitvec[0..16].as(u16)); }
         } else {
             let sub = code - 65536;
-            let hi = (55296 + math_ext.wrapping_shr<u32>(sub, 10))'bitvec[0..16].as(u16);
-            let lo = (56320 + math_intrinsics.bit_and<u32>(sub, 1023))'bitvec[0..16].as(u16);
+            let hi = (55296 + math_ext.wrapping_shr(sub, 10))'bitvec[0..16].as(u16);
+            let lo = (56320 + math_intrinsics.bit_and(sub, 1023))'bitvec[0..16].as(u16);
             unsafe {
-                raw.raw_write<u16>(base, hi);
-                raw.raw_write<u16>(base + 2, lo);
+                raw.raw_write(base, hi);
+                raw.raw_write(base + 2, lo);
             }
         }
         unsafe { Slice<u16>.from_raw_parts(base, needed) }

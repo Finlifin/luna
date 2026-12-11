@@ -57,14 +57,14 @@ impl Murmur3_32 {
         if tlen > 0usize {
             let need = 4usize - tlen;
             unsafe {
-                let tail_dst = builtin.mem.ptr_addr<u8>(self.tail.as_mut_ptr()).wrapping_add(tlen);
+                let tail_dst = builtin.mem.ptr_addr(self.tail.as_mut_ptr()).wrapping_add(tlen);
                 if len < need {
                     builtin.mem.copy_bytes_nonoverlapping(tail_dst, base, len);
                     self.tail_len.* = tlen + len;
                     return;
                 }
                 builtin.mem.copy_bytes_nonoverlapping(tail_dst, base, need);
-                let block = read_u32_le_raw(builtin.mem.ptr_addr<u8>(self.tail.as_ptr()));
+                let block = read_u32_le_raw(builtin.mem.ptr_addr(self.tail.as_ptr()));
                 h1 = mix_block(h1, block);
             }
             self.tail_len.* = 0usize;
@@ -84,7 +84,7 @@ impl Murmur3_32 {
         let rem = end.wrapping_sub(cur);
         if rem > 0usize {
             unsafe {
-                let tail_dst = builtin.mem.ptr_addr<u8>(self.tail.as_mut_ptr());
+                let tail_dst = builtin.mem.ptr_addr(self.tail.as_mut_ptr());
                 builtin.mem.copy_bytes_nonoverlapping(tail_dst, cur, rem);
             }
             self.tail_len.* = rem;

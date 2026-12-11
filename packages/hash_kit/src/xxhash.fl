@@ -57,7 +57,7 @@ unsafe fn xxh64_finalize_tail_raw(initial: u64, start: usize, end: usize) -> u64
         cur = cur.wrapping_add(4usize);
     }
     while cur < end {
-        let b = builtin.mem.raw_read<u8>(cur).as(u64);
+        let b = builtin.mem.raw_read(u8, cur).as(u64);
         h = bit_xor64(h, b.wrapping_mul(XXH_PRIME64_5))
             .rotate_left(11u32)
             .wrapping_mul(XXH_PRIME64_1);
@@ -131,7 +131,7 @@ impl XxHash64 {
         if msize > 0usize {
             let need = 32usize - msize;
             unsafe {
-                let mem_base = builtin.mem.ptr_addr<u8>(self.mem.as_mut_ptr());
+                let mem_base = builtin.mem.ptr_addr(self.mem.as_mut_ptr());
                 if len < need {
                     builtin.mem.copy_bytes_nonoverlapping(mem_base.wrapping_add(msize), base, len);
                     self.memsize.* = msize + len;
@@ -165,7 +165,7 @@ impl XxHash64 {
         let rem = end.wrapping_sub(cur);
         if rem > 0usize {
             unsafe {
-                let mem_base = builtin.mem.ptr_addr<u8>(self.mem.as_mut_ptr());
+                let mem_base = builtin.mem.ptr_addr(self.mem.as_mut_ptr());
                 builtin.mem.copy_bytes_nonoverlapping(mem_base, cur, rem);
             }
             self.memsize.* = rem;
@@ -189,7 +189,7 @@ impl XxHash64 {
         };
         let h = base_h.wrapping_add(self.total_len.*);
         unsafe {
-            let mem_base = builtin.mem.ptr_addr<u8>(self.mem.as_ptr());
+            let mem_base = builtin.mem.ptr_addr(self.mem.as_ptr());
             xxh64_finalize_tail_raw(h, mem_base, mem_base.wrapping_add(self.memsize.*))
         }
     }

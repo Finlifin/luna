@@ -48,8 +48,8 @@ where
     raw_len: usize,
 }
 
-fn slot_address(base: usize, index: usize) -> usize where T {
-    let stride = checked_stride_of<T>() match {
+fn slot_address(comptime T: Type, base: usize, index: usize) -> usize {
+    let stride = checked_stride_of(T) match {
         value? => value,
         null => runtime_abort(),
     };
@@ -189,7 +189,7 @@ impl Iterator for ChunksIter<T> where T {
             let rem = len - start;
             let take = if rem < self.chunk_size { rem } else { self.chunk_size };
             self.slice.slice(start, start + take) match {
-                chunk? => emit_item<Slice<T>>(chunk)#,
+                chunk? => emit_item(chunk)#,
                 null => return,
             }
             start = start + take;
@@ -239,7 +239,7 @@ impl Iterator for ChunksExactIter<T> where T {
         var start: usize = 0;
         while len - start >= self.chunk_size {
             self.slice.slice(start, start + self.chunk_size) match {
-                chunk? => emit_item<Slice<T>>(chunk)#,
+                chunk? => emit_item(chunk)#,
                 null => return,
             }
             start = start + self.chunk_size;
@@ -282,7 +282,7 @@ impl Iterator for RChunksIter<T> where T {
             let take = if end < self.chunk_size { end } else { self.chunk_size };
             let start = end - take;
             self.slice.slice(start, end) match {
-                chunk? => emit_item<Slice<T>>(chunk)#,
+                chunk? => emit_item(chunk)#,
                 null => return,
             }
             end = start;
@@ -332,7 +332,7 @@ impl Iterator for RChunksExactIter<T> where T {
         while end >= self.chunk_size {
             let start = end - self.chunk_size;
             self.slice.slice(start, end) match {
-                chunk? => emit_item<Slice<T>>(chunk)#,
+                chunk? => emit_item(chunk)#,
                 null => return,
             }
             end = start;
@@ -375,7 +375,7 @@ impl Iterator for WindowsIter<T> where T {
         var start: usize = 0;
         while start <= max_start {
             self.slice.slice(start, start + self.size) match {
-                win? => emit_item<Slice<T>>(win)#,
+                win? => emit_item(win)#,
                 null => return,
             }
             start = start + 1;
@@ -383,16 +383,16 @@ impl Iterator for WindowsIter<T> where T {
     }
 }
 
-fn reverse_range(base: usize, start: usize, end: usize) where T {
+fn reverse_range(comptime T: Type, base: usize, start: usize, end: usize) {
     var lo = start;
     var hi = end;
     while lo < hi {
         hi = hi - 1;
         if lo < hi {
             unsafe {
-                raw_swap<T>(
-                    raw_ptr<T>(slot_address<T>(base, lo)),
-                    raw_ptr<T>(slot_address<T>(base, hi)),
+                raw_swap(
+                    raw_ptr(T, slot_address(T, base, lo)),
+                    raw_ptr(T, slot_address(T, base, hi)),
                 );
             }
         }
@@ -400,13 +400,13 @@ fn reverse_range(base: usize, start: usize, end: usize) where T {
     }
 }
 
-fn rotate_range(base: usize, lo: usize, mid: usize, hi: usize) where T {
+fn rotate_range(comptime T: Type, base: usize, lo: usize, mid: usize, hi: usize) {
     if lo >= mid or mid >= hi {
         return;
     }
-    reverse_range<T>(base, lo, mid);
-    reverse_range<T>(base, mid, hi);
-    reverse_range<T>(base, lo, hi);
+    reverse_range(T, base, lo, mid);
+    reverse_range(T, base, mid, hi);
+    reverse_range(T, base, lo, hi);
 }
 
 impl Slice<T> where T {
@@ -429,7 +429,7 @@ impl Slice<T> where T {
     }
 
     pub fn ptr(*self) -> &self.* *T {
-        unsafe { raw_ptr<T>(self.as_addr()) }
+        unsafe { raw_ptr(T, self.as_addr()) }
     }
 
     pub fn is_empty(*self) -> bool {
@@ -449,7 +449,7 @@ impl Slice<T> where T {
         if index >= len {
             return null;
         }
-        unsafe { raw_ptr<T>(slot_address<T>(base, index)) }
+        unsafe { raw_ptr(T, slot_address(T, base, index)) }
     }
 
     pub fn slice(*self, start: usize, end: usize) -> &self.* ?Slice<T> {
@@ -465,7 +465,7 @@ impl Slice<T> where T {
         if sub_len == 0 {
             return Slice<T>.empty();
         }
-        unsafe { Slice<T>.from_raw_parts(slot_address<T>(base, start), sub_len) }
+        unsafe { Slice<T>.from_raw_parts(slot_address(T, base, start), sub_len) }
     }
 
     pub fn subslice_from(*self, start: usize) -> &self.* ?Slice<T> {
@@ -493,13 +493,13 @@ impl Slice<T> where T {
     }
 
     pub fn as_ptr(*self) -> &self.* *T {
-        unsafe { raw_ptr<T>(self.as_addr()) }
+        unsafe { raw_ptr(T, self.as_addr()) }
     }
 
     pub fn as_ptr_range(*self) -> &self.* Tuple<*T, *T> {
         let base = self.as_addr();
-        let start = unsafe { raw_ptr<T>(base) };
-        let end = unsafe { raw_ptr<T>(slot_address<T>(base, self.raw_len.*)) };
+        let start = unsafe { raw_ptr(T, base) };
+        let end = unsafe { raw_ptr(T, slot_address(T, base, self.raw_len.*)) };
         (start, end)
     }
 
@@ -553,7 +553,7 @@ impl Slice<T> where T {
     }
 
     pub fn iter(*self) -> &self.* SliceIter<T> {
-        slice_iter<T>(self.*)
+        slice_iter(self.*)
     }
 
     pub fn chunks(*self, chunk_size: usize) -> &self.* ?ChunksIter<T> {
@@ -641,8 +641,8 @@ impl Slice<T> where T {
         let nbase = needle.raw_addr;
         var i: usize = 0;
         while i < nlen {
-            let a = unsafe { raw_ptr<T>(slot_address<T>(sbase, i)) };
-            let b = unsafe { raw_ptr<T>(slot_address<T>(nbase, i)) };
+            let a = unsafe { raw_ptr(T, slot_address(T, sbase, i)) };
+            let b = unsafe { raw_ptr(T, slot_address(T, nbase, i)) };
             if not T.as(Eq).eq(a, b) {
                 return false;
             }
@@ -662,8 +662,8 @@ impl Slice<T> where T {
         let nbase = needle.raw_addr;
         var i: usize = 0;
         while i < nlen {
-            let a = unsafe { raw_ptr<T>(slot_address<T>(sbase, start + i)) };
-            let b = unsafe { raw_ptr<T>(slot_address<T>(nbase, i)) };
+            let a = unsafe { raw_ptr(T, slot_address(T, sbase, start + i)) };
+            let b = unsafe { raw_ptr(T, slot_address(T, nbase, i)) };
             if not T.as(Eq).eq(a, b) {
                 return false;
             }
@@ -677,7 +677,7 @@ impl Slice<T> where T {
         let base = self.raw_addr.*;
         var i: usize = 0;
         while i < len {
-            let elem = unsafe { raw_ptr<T>(slot_address<T>(base, i)) };
+            let elem = unsafe { raw_ptr(T, slot_address(T, base, i)) };
             if T.as(Eq).eq(elem, x) {
                 return true;
             }
@@ -695,7 +695,7 @@ impl Slice<T> where T {
         var hi: usize = self.raw_len.*;
         while lo < hi {
             let mid = lo + ((hi - lo) / 2);
-            let elem = unsafe { raw_ptr<T>(slot_address<T>(base, mid)) };
+            let elem = unsafe { raw_ptr(T, slot_address(T, base, mid)) };
             f(elem) match {
                 .less => lo = mid + 1,
                 .greater => hi = mid,
@@ -730,7 +730,7 @@ impl Slice<T> where T {
         var hi: usize = self.raw_len.*;
         while lo < hi {
             let mid = lo + ((hi - lo) / 2);
-            let elem = unsafe { raw_ptr<T>(slot_address<T>(base, mid)) };
+            let elem = unsafe { raw_ptr(T, slot_address(T, base, mid)) };
             if pred(elem) {
                 lo = mid + 1;
             } else {
@@ -748,9 +748,9 @@ impl Slice<T> where T {
         if i != j {
             let base = self.raw_addr.*;
             unsafe {
-                raw_swap<T>(
-                    raw_ptr<T>(slot_address<T>(base, i)),
-                    raw_ptr<T>(slot_address<T>(base, j)),
+                raw_swap(
+                    raw_ptr(T, slot_address(T, base, i)),
+                    raw_ptr(T, slot_address(T, base, j)),
                 );
             }
         }
@@ -762,7 +762,7 @@ impl Slice<T> where T {
         if len != other.raw_len.* {
             return null;
         }
-        let stride = checked_stride_of<T>() match {
+        let stride = checked_stride_of(T) match {
             v? => v,
             null => return null,
         };
@@ -778,9 +778,9 @@ impl Slice<T> where T {
         var i: usize = 0;
         while i < len {
             unsafe {
-                raw_swap<T>(
-                    raw_ptr<T>(slot_address<T>(a_base, i)),
-                    raw_ptr<T>(slot_address<T>(b_base, i)),
+                raw_swap(
+                    raw_ptr(T, slot_address(T, a_base, i)),
+                    raw_ptr(T, slot_address(T, b_base, i)),
                 );
             }
             i = i + 1;
@@ -789,7 +789,7 @@ impl Slice<T> where T {
     }
 
     pub fn reverse(*self) {
-        reverse_range<T>(self.raw_addr.*, 0, self.raw_len.*);
+        reverse_range(T, self.raw_addr.*, 0, self.raw_len.*);
     }
 
     pub fn rotate_left(*self, mid: usize) {
@@ -797,7 +797,7 @@ impl Slice<T> where T {
         if len <= 1 or mid == 0 or mid >= len {
             return;
         }
-        rotate_range<T>(self.raw_addr.*, 0, mid, len);
+        rotate_range(T, self.raw_addr.*, 0, mid, len);
     }
 
     pub fn rotate_right(*self, k: usize) {
@@ -813,11 +813,11 @@ impl Slice<T> where T {
         let base = self.raw_addr.*;
         var i: usize = 0;
         while i < len {
-            let slot = unsafe { raw_ptr<T>(slot_address<T>(base, i)) };
+            let slot = unsafe { raw_ptr(T, slot_address(T, base, i)) };
             let cloned = value.as(Clone).clone();
             unsafe {
-                drop_in_place<T>(slot);
-                raw_write<T>(slot_address<T>(base, i), cloned);
+                drop_in_place(slot);
+                raw_write(slot_address(T, base, i), cloned);
             }
             i = i + 1;
         }
@@ -828,11 +828,11 @@ impl Slice<T> where T {
         let base = self.raw_addr.*;
         var i: usize = 0;
         while i < len {
-            let slot = unsafe { raw_ptr<T>(slot_address<T>(base, i)) };
+            let slot = unsafe { raw_ptr(T, slot_address(T, base, i)) };
             let next = f();
             unsafe {
-                drop_in_place<T>(slot);
-                raw_write<T>(slot_address<T>(base, i), next);
+                drop_in_place(slot);
+                raw_write(slot_address(T, base, i), next);
             }
             i = i + 1;
         }
@@ -843,7 +843,7 @@ impl Slice<T> where T {
         if len != src.raw_len {
             return error SliceCopyLenErr.LengthMismatch;
         }
-        let stride = checked_stride_of<T>() match {
+        let stride = checked_stride_of(T) match {
             v? => v,
             null => return (),
         };
@@ -866,13 +866,13 @@ impl Slice<T> where T {
         let src_base = src.raw_addr;
         var i: usize = 0;
         while i < len {
-            let src_ptr = unsafe { raw_ptr<T>(slot_address<T>(src_base, i)) };
-            let dst_addr = slot_address<T>(dst_base, i);
-            let dst_ptr = unsafe { raw_ptr<T>(dst_addr) };
+            let src_ptr = unsafe { raw_ptr(T, slot_address(T, src_base, i)) };
+            let dst_addr = slot_address(T, dst_base, i);
+            let dst_ptr = unsafe { raw_ptr(T, dst_addr) };
             let cloned = T.as(Clone).clone(src_ptr);
             unsafe {
-                drop_in_place<T>(dst_ptr);
-                raw_write<T>(dst_addr, cloned);
+                drop_in_place(dst_ptr);
+                raw_write(dst_addr, cloned);
             }
             i = i + 1;
         }
@@ -899,15 +899,15 @@ impl Slice<T> where T {
                     break;
                 }
                 var largest = root;
-                let p_largest = unsafe { raw_ptr<T>(slot_address<T>(base, largest)) };
-                let p_left = unsafe { raw_ptr<T>(slot_address<T>(base, left)) };
+                let p_largest = unsafe { raw_ptr(T, slot_address(T, base, largest)) };
+                let p_left = unsafe { raw_ptr(T, slot_address(T, base, left)) };
                 if cmp(p_largest, p_left) matches .less {
                     largest = left;
                 }
                 let right = left + 1;
                 if right < len {
-                    let p_cur = unsafe { raw_ptr<T>(slot_address<T>(base, largest)) };
-                    let p_right = unsafe { raw_ptr<T>(slot_address<T>(base, right)) };
+                    let p_cur = unsafe { raw_ptr(T, slot_address(T, base, largest)) };
+                    let p_right = unsafe { raw_ptr(T, slot_address(T, base, right)) };
                     if cmp(p_cur, p_right) matches .less {
                         largest = right;
                     }
@@ -916,9 +916,9 @@ impl Slice<T> where T {
                     break;
                 }
                 unsafe {
-                    raw_swap<T>(
-                        raw_ptr<T>(slot_address<T>(base, root)),
-                        raw_ptr<T>(slot_address<T>(base, largest)),
+                    raw_swap(
+                        raw_ptr(T, slot_address(T, base, root)),
+                        raw_ptr(T, slot_address(T, base, largest)),
                     );
                 }
                 root = largest;
@@ -929,9 +929,9 @@ impl Slice<T> where T {
         while end > 1 {
             end = end - 1;
             unsafe {
-                raw_swap<T>(
-                    raw_ptr<T>(slot_address<T>(base, 0)),
-                    raw_ptr<T>(slot_address<T>(base, end)),
+                raw_swap(
+                    raw_ptr(T, slot_address(T, base, 0)),
+                    raw_ptr(T, slot_address(T, base, end)),
                 );
             }
             var root: usize = 0;
@@ -941,15 +941,15 @@ impl Slice<T> where T {
                     break;
                 }
                 var largest = root;
-                let p_largest = unsafe { raw_ptr<T>(slot_address<T>(base, largest)) };
-                let p_left = unsafe { raw_ptr<T>(slot_address<T>(base, left)) };
+                let p_largest = unsafe { raw_ptr(T, slot_address(T, base, largest)) };
+                let p_left = unsafe { raw_ptr(T, slot_address(T, base, left)) };
                 if cmp(p_largest, p_left) matches .less {
                     largest = left;
                 }
                 let right = left + 1;
                 if right < end {
-                    let p_cur = unsafe { raw_ptr<T>(slot_address<T>(base, largest)) };
-                    let p_right = unsafe { raw_ptr<T>(slot_address<T>(base, right)) };
+                    let p_cur = unsafe { raw_ptr(T, slot_address(T, base, largest)) };
+                    let p_right = unsafe { raw_ptr(T, slot_address(T, base, right)) };
                     if cmp(p_cur, p_right) matches .less {
                         largest = right;
                     }
@@ -958,9 +958,9 @@ impl Slice<T> where T {
                     break;
                 }
                 unsafe {
-                    raw_swap<T>(
-                        raw_ptr<T>(slot_address<T>(base, root)),
-                        raw_ptr<T>(slot_address<T>(base, largest)),
+                    raw_swap(
+                        raw_ptr(T, slot_address(T, base, root)),
+                        raw_ptr(T, slot_address(T, base, largest)),
                     );
                 }
                 root = largest;
@@ -1009,20 +1009,20 @@ impl Slice<T> where T {
                 var a = lo;
                 var m = mid;
                 while a < m and m < hi {
-                    let pa = unsafe { raw_ptr<T>(slot_address<T>(base, a)) };
-                    let pm = unsafe { raw_ptr<T>(slot_address<T>(base, m)) };
+                    let pa = unsafe { raw_ptr(T, slot_address(T, base, a)) };
+                    let pm = unsafe { raw_ptr(T, slot_address(T, base, m)) };
                     cmp(pa, pm) match {
                         .greater => {
                             var run_end = m + 1;
                             while run_end < hi {
-                                let pr = unsafe { raw_ptr<T>(slot_address<T>(base, run_end)) };
+                                let pr = unsafe { raw_ptr(T, slot_address(T, base, run_end)) };
                                 if cmp(pa, pr) matches .greater {
                                     run_end = run_end + 1;
                                 } else {
                                     break;
                                 }
                             }
-                            rotate_range<T>(base, a, m, run_end);
+                            rotate_range(T, base, a, m, run_end);
                             let moved = run_end - m;
                             a = a + moved + 1;
                             m = run_end;
@@ -1073,22 +1073,22 @@ impl Slice<T> where T {
             let mid = lo + ((hi - lo) / 2);
             let last = hi - 1;
             unsafe {
-                raw_swap<T>(
-                    raw_ptr<T>(slot_address<T>(base, mid)),
-                    raw_ptr<T>(slot_address<T>(base, last)),
+                raw_swap(
+                    raw_ptr(T, slot_address(T, base, mid)),
+                    raw_ptr(T, slot_address(T, base, last)),
                 );
             }
             var store = lo;
             var cur = lo;
-            let p_pivot = unsafe { raw_ptr<T>(slot_address<T>(base, last)) };
+            let p_pivot = unsafe { raw_ptr(T, slot_address(T, base, last)) };
             while cur < last {
-                let p_cur = unsafe { raw_ptr<T>(slot_address<T>(base, cur)) };
+                let p_cur = unsafe { raw_ptr(T, slot_address(T, base, cur)) };
                 if T.as(Ord).cmp(p_cur, p_pivot) matches .less {
                     if store != cur {
                         unsafe {
-                            raw_swap<T>(
-                                raw_ptr<T>(slot_address<T>(base, store)),
-                                raw_ptr<T>(slot_address<T>(base, cur)),
+                            raw_swap(
+                                raw_ptr(T, slot_address(T, base, store)),
+                                raw_ptr(T, slot_address(T, base, cur)),
                             );
                         }
                     }
@@ -1098,9 +1098,9 @@ impl Slice<T> where T {
             }
             if store != last {
                 unsafe {
-                    raw_swap<T>(
-                        raw_ptr<T>(slot_address<T>(base, store)),
-                        raw_ptr<T>(slot_address<T>(base, last)),
+                    raw_swap(
+                        raw_ptr(T, slot_address(T, base, store)),
+                        raw_ptr(T, slot_address(T, base, last)),
                     );
                 }
             }
@@ -1116,7 +1116,7 @@ impl Slice<T> where T {
             s? => s,
             null => Slice<T>.empty(),
         };
-        let pivot = unsafe { raw_ptr<T>(slot_address<T>(base, index)) };
+        let pivot = unsafe { raw_ptr(T, slot_address(T, base, index)) };
         let right = self.slice(index + 1, len) match {
             s? => s,
             null => Slice<T>.empty(),
@@ -1134,8 +1134,8 @@ impl Ord for Slice<T> where T :- Copy + Ord {
         let addr_b = other.raw_addr.*;
         var i: usize = 0;
         while i < common {
-            let left = unsafe { raw_ptr<T>(slot_address<T>(addr_a, i)) };
-            let right = unsafe { raw_ptr<T>(slot_address<T>(addr_b, i)) };
+            let left = unsafe { raw_ptr(T, slot_address(T, addr_a, i)) };
+            let right = unsafe { raw_ptr(T, slot_address(T, addr_b, i)) };
             T.as(Ord).cmp(left, right) match {
                 .less => return .less,
                 .greater => return .greater,
@@ -1157,7 +1157,7 @@ impl MemoryView for Slice<T> where T {
     assoc Element: Type = T;
 
     fn view_range(*self) -> Tuple<usize, usize> {
-        let stride = checked_stride_of<T>() match {
+        let stride = checked_stride_of(T) match {
             v? => v,
             null => return (self.as_addr(), 0),
         };
@@ -1186,7 +1186,7 @@ impl Slice<T> where T :- Copy {
         if index >= len {
             return null;
         }
-        unsafe { raw_read<T>(slot_address<T>(base, index)) }
+        unsafe { raw_read(T, slot_address(T, base, index)) }
     }
 
     pub fn first(*self) -> ?T {
@@ -1215,7 +1215,7 @@ impl ListPatternView for Slice<T> where T :- Copy {
     }
 
     fn list_pattern_view_get_element(*self, comptime index: usize) -> T {
-        unsafe { raw_read<T>(slot_address<T>(self.raw_addr.*, index)) }
+        unsafe { raw_read(T, slot_address(T, self.raw_addr.*, index)) }
     }
 
     fn list_pattern_view_rest(*self, comptime start: usize) -> Slice<T> {
@@ -1225,7 +1225,7 @@ impl ListPatternView for Slice<T> where T :- Copy {
             return Slice<T>.empty();
         }
         let remaining = len - start;
-        let addr = slot_address<T>(base, start);
+        let addr = slot_address(T, base, start);
         unsafe { Slice<T>.from_raw_parts(addr, remaining) }
     }
 }
@@ -1308,8 +1308,8 @@ impl Eq for Slice<T> where T :- Copy + Eq {
         }
         var i: usize = 0;
         while i < len_a {
-            let left = unsafe { raw_read<T>(slot_address<T>(addr_a, i)) }
-            let right = unsafe { raw_read<T>(slot_address<T>(addr_b, i)) }
+            let left = unsafe { raw_read(T, slot_address(T, addr_a, i)) }
+            let right = unsafe { raw_read(T, slot_address(T, addr_b, i)) }
             if not left.ref.as(Eq).eq(right.ref) {
                 return false;
             }
@@ -1330,7 +1330,7 @@ impl Debug for Slice<T> where T :- Copy + Debug {
                 output.write_byte(44)!;
                 output.write_byte(32)!;
             }
-            let elem = unsafe { raw_read<T>(slot_address<T>(base, i)) }
+            let elem = unsafe { raw_read(T, slot_address(T, base, i)) }
             elem.ref.as(Debug).write_debug(output)!;
             i = i + 1;
         }
@@ -1393,7 +1393,7 @@ impl VariadicCollector for SliceBounds {
                 end: end,
             }
         } else {
-            discard_bounds_arg<S>(args);
+            discard_bounds_arg(args);
             assumes false;
             SliceBounds { start: 0, end: 0 }
         }
@@ -1409,14 +1409,14 @@ impl Index<usize> for Slice<T> where T {
 
     fn index(*self, idx: usize) -> *T {
         assumes idx < self.len();
-        unsafe { raw_ptr<T>(slot_address<T>(self.as_addr(), idx)) }
+        unsafe { raw_ptr(T, slot_address(T, self.as_addr(), idx)) }
     }
 }
 
 impl IndexMut<usize> for Slice<T> where T {
     fn index_mut(*self, idx: usize) -> *T {
         assumes idx < self.len();
-        unsafe { raw_ptr<T>(slot_address<T>(self.as_addr(), idx)) }
+        unsafe { raw_ptr(T, slot_address(T, self.as_addr(), idx)) }
     }
 }
 
@@ -1469,7 +1469,7 @@ impl VariadicCollector for Slice<T> where T {
             };
             tmp.as_slice()
         } else {
-            discard_collector_arg<S>(args);
+            discard_collector_arg(args);
             assumes false;
             Slice<T>.empty()
         }

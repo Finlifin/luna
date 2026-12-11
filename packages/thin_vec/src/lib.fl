@@ -29,9 +29,9 @@ impl Drop for DropCounter {
     fn drop(*self) {
         let addr = self.counter_addr.*;
         if addr != 0usize {
-            let cur = unsafe { builtin.mem.raw_read<usize>(addr) };
+            let cur = unsafe { builtin.mem.raw_read(usize, addr) };
             unsafe {
-                builtin.mem.raw_write<usize>(addr, cur + 1usize);
+                builtin.mem.raw_write(addr, cur + 1usize);
             }
         }
     }
@@ -95,7 +95,7 @@ test thin_vec_push_pop_grow_slice_and_shrink {
 
 test thin_vec_non_copy_strings_and_drop_safety {
     var dropped: usize = 0usize;
-    let counter_addr = unsafe { builtin.mem.ptr_addr<usize>(dropped.ref) };
+    let counter_addr = unsafe { builtin.mem.ptr_addr(dropped.ref) };
 
     do {
         var tv = ThinVec<DropCounter>.new();
@@ -205,7 +205,7 @@ test thin_vec_arena_allocator_and_fixed_buffer_oom {
     -- FixedBufferAllocator OOM: 16 bytes is too small for header (16B) + 4*u64 (32B)
     var backing: Array<u8, 16usize> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
     let raw_layout = Layout.new(16u64, 8u64) match { l? => l, null => fail() };
-    let block = RawBlock.from_raw_parts(unsafe { builtin.mem.ptr_addr<Array<u8, 16usize>>(backing.ref) }, raw_layout);
+    let block = RawBlock.from_raw_parts(unsafe { builtin.mem.ptr_addr(backing.ref) }, raw_layout);
     var fixed = FixedBufferAllocator.from_raw_block(block);
     var fv = ThinVec<u64, .A = FixedBufferAllocator, .allocator = fixed.ref>.new();
     let oom_res = fv.ref.push(1u64);
@@ -228,9 +228,9 @@ test thin_vec_with_capacity_alignment_and_iter_drop {
     wide.ref.push(1u128);
     wide.ref.push(2u128);
     wide.ref.push(3u128);
-    let u128_align = builtin.mem.align_of<u128>();
+    let u128_align = builtin.mem.align_of(u128);
     expect(u128_align >= 8usize);
-    expect(builtin.math.bit_and<usize>(wide.ref.as_addr(), u128_align - 1usize) == 0usize);
+    expect(builtin.math.bit_and(wide.ref.as_addr(), u128_align - 1usize) == 0usize);
     expect(wide.ref.get(0usize) matches 1u128?);
     expect(wide.ref.get(2usize) matches 3u128?);
 
@@ -244,7 +244,7 @@ test thin_vec_with_capacity_alignment_and_iter_drop {
 
     -- Early-break iterator Drop safety
     var dropped: usize = 0usize;
-    let counter_addr = unsafe { builtin.mem.ptr_addr<usize>(dropped.ref) };
+    let counter_addr = unsafe { builtin.mem.ptr_addr(dropped.ref) };
     do {
         var tv = ThinVec<DropCounter>.new();
         tv.ref.push(DropCounter { id: 1u64, counter_addr: counter_addr });

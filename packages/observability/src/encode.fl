@@ -31,7 +31,7 @@ pub fn str_raw_addr(text: str) -> usize {
         return 0usize;
     }
     var local_s = text;
-    unsafe { builtin.mem.raw_read<usize>(builtin.mem.ptr_addr(local_s.ref)) }
+    unsafe { builtin.mem.raw_read(usize, builtin.mem.ptr_addr(local_s.ref)) }
 }
 
 pub fn flush_vec_to_writer(
@@ -50,7 +50,7 @@ where
     }
     let slice = buf.as_slice();
     unsafe {
-        let src = builtin.mem.ptr_addr<u8>(slice.as_ptr());
+        let src = builtin.mem.ptr_addr(slice.as_ptr());
         out.write_raw_bytes(src, len)
     }
 }
@@ -63,17 +63,17 @@ unsafe fn write_u64_to_stack_end(end_ptr: usize, val: u64) -> usize {
         let rem = (n % 100)'bitvec[0..32].as(u32);
         n = n / 100;
         p = p.wrapping_sub(2usize);
-        let pair = builtin.mem.raw_read_unaligned<u16>(lut.wrapping_add(rem.as(usize).wrapping_shl(1u32)));
-        builtin.mem.raw_write_unaligned<u16>(p, pair);
+        let pair = builtin.mem.raw_read_unaligned(u16, lut.wrapping_add(rem.as(usize).wrapping_shl(1u32)));
+        builtin.mem.raw_write_unaligned(p, pair);
     }
     if n >= 10u64 {
         let rem = n'bitvec[0..32].as(u32);
         p = p.wrapping_sub(2usize);
-        let pair = builtin.mem.raw_read_unaligned<u16>(lut.wrapping_add(rem.as(usize).wrapping_shl(1u32)));
-        builtin.mem.raw_write_unaligned<u16>(p, pair);
+        let pair = builtin.mem.raw_read_unaligned(u16, lut.wrapping_add(rem.as(usize).wrapping_shl(1u32)));
+        builtin.mem.raw_write_unaligned(p, pair);
     } else {
         p = p.wrapping_sub(1usize);
-        builtin.mem.raw_write<u8>(p, 48u8.wrapping_add(n'bitvec[0..8].as(u8)));
+        builtin.mem.raw_write(p, 48u8.wrapping_add(n'bitvec[0..8].as(u8)));
     }
     p
 }
@@ -81,7 +81,7 @@ unsafe fn write_u64_to_stack_end(end_ptr: usize, val: u64) -> usize {
 pub fn write_u64_dec(val: u64, out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
     var stack_buf = Array<u8, 24usize>.from_repeat(0u8);
     unsafe {
-        let end_ptr = builtin.mem.ptr_addr<u8>(stack_buf.as_ptr()).wrapping_add(24usize);
+        let end_ptr = builtin.mem.ptr_addr(stack_buf.as_ptr()).wrapping_add(24usize);
         let start_ptr = write_u64_to_stack_end(end_ptr, val);
         out.write_raw_bytes(start_ptr, end_ptr.wrapping_sub(start_ptr))
     }
@@ -90,7 +90,7 @@ pub fn write_u64_dec(val: u64, out: *W) -> !W.as(ByteWriter).Err void where W :-
 pub fn write_i64_dec(val: i64, out: *W) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
     var stack_buf = Array<u8, 24usize>.from_repeat(0u8);
     unsafe {
-        let end_ptr = builtin.mem.ptr_addr<u8>(stack_buf.as_ptr()).wrapping_add(24usize);
+        let end_ptr = builtin.mem.ptr_addr(stack_buf.as_ptr()).wrapping_add(24usize);
         let mag: u64 = if val < 0i64 {
             0u64.wrapping_sub(val'bitvec.as(u64))
         } else {
@@ -99,7 +99,7 @@ pub fn write_i64_dec(val: i64, out: *W) -> !W.as(ByteWriter).Err void where W :-
         var start_ptr = write_u64_to_stack_end(end_ptr, mag);
         if val < 0i64 {
             start_ptr = start_ptr.wrapping_sub(1usize);
-            builtin.mem.raw_write<u8>(start_ptr, 45u8);
+            builtin.mem.raw_write(start_ptr, 45u8);
         }
         out.write_raw_bytes(start_ptr, end_ptr.wrapping_sub(start_ptr))
     }
@@ -144,36 +144,30 @@ pub fn write_f64_clean(val: f64, out: *W) -> !W.as(ByteWriter).Err void where W 
 
     var stack_buf = Array<u8, 32usize>.from_repeat(0u8);
     unsafe {
-        let base = builtin.mem.ptr_addr<u8>(stack_buf.as_ptr());
+        let base = builtin.mem.ptr_addr(stack_buf.as_ptr());
         let int_end = base.wrapping_add(24usize);
         var start_ptr = write_u64_to_stack_end(int_end, int_part);
         if is_neg {
             start_ptr = start_ptr.wrapping_sub(1usize);
-            builtin.mem.raw_write<u8>(start_ptr, 45u8);
+            builtin.mem.raw_write(start_ptr, 45u8);
         }
         var end_ptr = int_end;
         if frac_part != 0u32 {
             let lut = str_raw_addr(DIGITS_200);
-            builtin.mem.raw_write<u8>(end_ptr, 46u8); -- '.'
+            builtin.mem.raw_write(end_ptr, 46u8); -- '.'
             let d01 = frac_part / 10000;
             let rem4 = frac_part.wrapping_sub(d01.wrapping_mul(10000u32));
             let d23 = rem4 / 100;
             let d45 = rem4.wrapping_sub(d23.wrapping_mul(100u32));
-            builtin.mem.raw_write_unaligned<u16>(
-                end_ptr.wrapping_add(1usize),
-                builtin.mem.raw_read_unaligned<u16>(lut.wrapping_add(d01.as(usize).wrapping_shl(1u32))),
-            );
-            builtin.mem.raw_write_unaligned<u16>(
-                end_ptr.wrapping_add(3usize),
-                builtin.mem.raw_read_unaligned<u16>(lut.wrapping_add(d23.as(usize).wrapping_shl(1u32))),
-            );
-            builtin.mem.raw_write_unaligned<u16>(
-                end_ptr.wrapping_add(5usize),
-                builtin.mem.raw_read_unaligned<u16>(lut.wrapping_add(d45.as(usize).wrapping_shl(1u32))),
-            );
+            builtin.mem.raw_write_unaligned(end_ptr.wrapping_add(1usize),
+                builtin.mem.raw_read_unaligned(u16, lut.wrapping_add(d01.as(usize).wrapping_shl(1u32))),);
+            builtin.mem.raw_write_unaligned(end_ptr.wrapping_add(3usize),
+                builtin.mem.raw_read_unaligned(u16, lut.wrapping_add(d23.as(usize).wrapping_shl(1u32))),);
+            builtin.mem.raw_write_unaligned(end_ptr.wrapping_add(5usize),
+                builtin.mem.raw_read_unaligned(u16, lut.wrapping_add(d45.as(usize).wrapping_shl(1u32))),);
             end_ptr = end_ptr.wrapping_add(7usize);
             while end_ptr > int_end.wrapping_add(2usize)
-                and builtin.mem.raw_read<u8>(end_ptr.wrapping_sub(1usize)) == 48u8
+                and builtin.mem.raw_read(u8, end_ptr.wrapping_sub(1usize)) == 48u8
             {
                 end_ptr = end_ptr.wrapping_sub(1usize);
             }
@@ -191,13 +185,13 @@ fn write_json_escape_byte(b: u8, out: *W) -> !W.as(ByteWriter).Err void where W 
     var hex_buf = Array<u8, 6usize>.from_repeat(48u8);
     let hex_base = str_raw_addr(HEX_LOWER);
     unsafe {
-        let dst = builtin.mem.ptr_addr<u8>(hex_buf.as_ptr());
-        builtin.mem.raw_write<u8>(dst, 92u8); -- '\\'
-        builtin.mem.raw_write<u8>(dst.wrapping_add(1usize), 117u8); -- 'u'
+        let dst = builtin.mem.ptr_addr(hex_buf.as_ptr());
+        builtin.mem.raw_write(dst, 92u8); -- '\\'
+        builtin.mem.raw_write(dst.wrapping_add(1usize), 117u8); -- 'u'
         let hi = b.wrapping_shr(4u32).as(usize);
         let lo = (b'bitvec and 15u8'bitvec).as(u8).as(usize);
-        builtin.mem.raw_write<u8>(dst.wrapping_add(4usize), builtin.mem.raw_read<u8>(hex_base.wrapping_add(hi)));
-        builtin.mem.raw_write<u8>(dst.wrapping_add(5usize), builtin.mem.raw_read<u8>(hex_base.wrapping_add(lo)));
+        builtin.mem.raw_write(dst.wrapping_add(4usize), builtin.mem.raw_read(u8, hex_base.wrapping_add(hi)));
+        builtin.mem.raw_write(dst.wrapping_add(5usize), builtin.mem.raw_read(u8, hex_base.wrapping_add(lo)));
         out.write_raw_bytes(dst, 6usize)
     }
 }
@@ -225,7 +219,7 @@ pub unsafe fn write_json_escaped_raw(
         if pos >= len {
             break;
         }
-        let esc_b = builtin.mem.raw_read<u8>(base.wrapping_add(pos));
+        let esc_b = builtin.mem.raw_read(u8, base.wrapping_add(pos));
         write_json_escape_byte(esc_b, out)!;
         pos = pos.wrapping_add(1usize);
     }
@@ -278,7 +272,7 @@ fn raw_logfmt_needs_quotes(base: usize, len: usize) -> bool {
     }
     var i: usize = 0usize;
     while i < len {
-        let b = unsafe { builtin.mem.raw_read<u8>(base.wrapping_add(i)) };
+        let b = unsafe { builtin.mem.raw_read(u8, base.wrapping_add(i)) };
         if b <= 32u8 or b == 34u8 or b == 61u8 or b == 92u8 {
             return true;
         }

@@ -14,7 +14,7 @@ use std.prelude.*;
 const RANGE_STRIDE: usize = Type.size_of(BitRange);
 
 unsafe fn load_run(base: usize, idx: usize) -> BitRange {
-    raw_mem.raw_read<BitRange>(base.wrapping_add(idx.wrapping_mul(RANGE_STRIDE)))
+    raw_mem.raw_read(BitRange, base.wrapping_add(idx.wrapping_mul(RANGE_STRIDE)))
 }
 
 pure fn min_usize(a: usize, b: usize) -> usize {

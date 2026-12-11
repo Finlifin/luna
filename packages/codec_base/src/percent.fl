@@ -53,15 +53,15 @@ where
     var cur = input.ref.as_addr();
     let end = cur.wrapping_add(len);
     var esc = Array<u8, 3>.from_repeat(37u8);
-    let esc_addr = unsafe { builtin.mem.ptr_addr<u8>(esc.as_mut_ptr()) };
+    let esc_addr = unsafe { builtin.mem.ptr_addr(esc.as_mut_ptr()) };
 
     unsafe {
         while cur < end {
             -- Scan clean unreserved run and flush in a single bulk write
             let run_start = cur;
             while cur < end {
-                let b = builtin.mem.raw_read<u8>(cur);
-                if builtin.mem.raw_read<u8>(unres_lut.wrapping_add(b.as(usize))) == 0u8 {
+                let b = builtin.mem.raw_read(u8, cur);
+                if builtin.mem.raw_read(u8, unres_lut.wrapping_add(b.as(usize))) == 0u8 {
                     break;
                 }
                 cur = cur.wrapping_add(1usize);
@@ -74,15 +74,13 @@ where
                 break;
             }
 
-            let b = builtin.mem.raw_read<u8>(cur);
+            let b = builtin.mem.raw_read(u8, cur);
             cur = cur.wrapping_add(1usize);
             if space_as_plus and b == 32u8 {
                 out.write_byte(43u8)!;
             } else {
-                let pair = builtin.mem.raw_read_unaligned<u16>(
-                    pair_lut.wrapping_add(b.as(usize).wrapping_shl(1u32)),
-                );
-                builtin.mem.raw_write_unaligned<u16>(esc_addr.wrapping_add(1usize), pair);
+                let pair = builtin.mem.raw_read_unaligned(u16, pair_lut.wrapping_add(b.as(usize).wrapping_shl(1u32)),);
+                builtin.mem.raw_write_unaligned(esc_addr.wrapping_add(1usize), pair);
                 out.write_raw_bytes(esc_addr, 3usize)!;
             }
         }
@@ -109,7 +107,7 @@ where
             -- Scan clean verbatim run and flush in a single bulk write
             let run_start = cur;
             while cur < end {
-                let b = builtin.mem.raw_read<u8>(cur);
+                let b = builtin.mem.raw_read(u8, cur);
                 if b == 37u8 or (plus_as_space and b == 43u8) {
                     break;
                 }
@@ -123,7 +121,7 @@ where
                 break;
             }
 
-            let b = builtin.mem.raw_read<u8>(cur);
+            let b = builtin.mem.raw_read(u8, cur);
             if b == 43u8 {
                 out.write_byte(32u8)!;
                 cur = cur.wrapping_add(1usize);
@@ -132,8 +130,8 @@ where
             if end.wrapping_sub(cur) < 3usize {
                 return error CodecErr.MalformedInput;
             }
-            let hi = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(cur.wrapping_add(1usize)).as(usize)));
-            let lo = builtin.mem.raw_read<u8>(dec_lut.wrapping_add(builtin.mem.raw_read<u8>(cur.wrapping_add(2usize)).as(usize)));
+            let hi = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, cur.wrapping_add(1usize)).as(usize)));
+            let lo = builtin.mem.raw_read(u8, dec_lut.wrapping_add(builtin.mem.raw_read(u8, cur.wrapping_add(2usize)).as(usize)));
             if builtin.math.bit_or(hi, lo) >= 16u8 {
                 return error CodecErr.MalformedInput;
             }

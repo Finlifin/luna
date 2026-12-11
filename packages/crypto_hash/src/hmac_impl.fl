@@ -18,10 +18,10 @@ impl HmacSha256 {
         var key_block = Array<u8, 64>.from_repeat(0u8);
         let klen = key.len();
         unsafe {
-            let kb_addr = builtin.mem.ptr_addr<u8>(key_block.as_mut_ptr());
+            let kb_addr = builtin.mem.ptr_addr(key_block.as_mut_ptr());
             if klen > SHA256_BLOCK_SIZE {
                 let hashed = sha256(key);
-                let h_addr = builtin.mem.ptr_addr<u8>(hashed.as_ptr());
+                let h_addr = builtin.mem.ptr_addr(hashed.as_ptr());
                 builtin.mem.copy_bytes_nonoverlapping(kb_addr, h_addr, 32usize);
             } else if klen > 0usize {
                 builtin.mem.copy_bytes_nonoverlapping(kb_addr, key.ref.as_addr(), klen);
@@ -31,14 +31,14 @@ impl HmacSha256 {
         var ipad = Array<u8, 64>.from_repeat(0u8);
         var opad = Array<u8, 64>.from_repeat(0u8);
         unsafe {
-            let kb_addr = builtin.mem.ptr_addr<u8>(key_block.as_ptr());
-            let ip_addr = builtin.mem.ptr_addr<u8>(ipad.as_mut_ptr());
-            let op_addr = builtin.mem.ptr_addr<u8>(opad.as_mut_ptr());
+            let kb_addr = builtin.mem.ptr_addr(key_block.as_ptr());
+            let ip_addr = builtin.mem.ptr_addr(ipad.as_mut_ptr());
+            let op_addr = builtin.mem.ptr_addr(opad.as_mut_ptr());
             var off: usize = 0usize;
             while off < 64usize {
-                let w = builtin.mem.raw_read_unaligned<u64>(kb_addr.wrapping_add(off));
-                builtin.mem.raw_write_unaligned<u64>(ip_addr.wrapping_add(off), xor64(w, IPAD_WORD));
-                builtin.mem.raw_write_unaligned<u64>(op_addr.wrapping_add(off), xor64(w, OPAD_WORD));
+                let w = builtin.mem.raw_read_unaligned(u64, kb_addr.wrapping_add(off));
+                builtin.mem.raw_write_unaligned(ip_addr.wrapping_add(off), xor64(w, IPAD_WORD));
+                builtin.mem.raw_write_unaligned(op_addr.wrapping_add(off), xor64(w, OPAD_WORD));
                 off = off.wrapping_add(8usize);
             }
         }

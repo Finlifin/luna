@@ -135,7 +135,7 @@ pure fn matches_bytes_at(
 
 pub unsafe fn str_data_addr(text: str) -> usize {
     var local = text;
-    raw_read<usize>(ptr_addr<str>(local.ref))
+    raw_read(usize, ptr_addr(local.ref))
 }
 
 impl TextBytes for str {
@@ -155,9 +155,9 @@ impl TextBytes for str {
             0
         } else {
             var local_s = self;
-            unsafe { raw_read<usize>(ptr_addr(local_s.ref)) }
+            unsafe { raw_read(usize, ptr_addr(local_s.ref)) }
         };
-        unsafe { raw_ptr<u8>(addr) }
+        unsafe { raw_ptr(u8, addr) }
     }
 
     pure fn byte(self, index: u64) -> ?u8 {

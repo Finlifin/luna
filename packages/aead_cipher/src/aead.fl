@@ -69,9 +69,9 @@ impl NonceCounter {
         }
         var nonce = Array<u8, 12>.from_repeat(0u8);
         unsafe {
-            let dst = builtin.mem.ptr_addr<u8>(nonce.as_mut_ptr());
-            builtin.mem.raw_write_unaligned<u32>(dst, self.prefix.*.to_le());
-            builtin.mem.raw_write_unaligned<u64>(dst.wrapping_add(4usize), seq.to_le());
+            let dst = builtin.mem.ptr_addr(nonce.as_mut_ptr());
+            builtin.mem.raw_write_unaligned(dst, self.prefix.*.to_le());
+            builtin.mem.raw_write_unaligned(dst.wrapping_add(4usize), seq.to_le());
         }
         NonceTicket { bytes: nonce }
     }
@@ -85,8 +85,8 @@ fn poly1305_key_gen(key: Slice<u8>, nonce: Array<u8, 12>) -> Array<u8, 32> {
     var block = chacha20_block(key, 0u32, nonce);
     var otk = Array<u8, 32>.from_repeat(0u8);
     unsafe {
-        let dst = builtin.mem.ptr_addr<u8>(otk.as_mut_ptr());
-        let src = builtin.mem.ptr_addr<u8>(block.as_ptr());
+        let dst = builtin.mem.ptr_addr(otk.as_mut_ptr());
+        let src = builtin.mem.ptr_addr(block.as_ptr());
         builtin.mem.copy_bytes_nonoverlapping(dst, src, 32usize);
     }
     zeroize_array(block.ref);
@@ -110,12 +110,10 @@ fn compute_aead_tag(
 
     var len_block = Array<u8, 16>.from_repeat(0u8);
     unsafe {
-        let dst = builtin.mem.ptr_addr<u8>(len_block.as_mut_ptr());
-        builtin.mem.raw_write_unaligned<u64>(dst, usize_to_u64(aad.len()).to_le());
-        builtin.mem.raw_write_unaligned<u64>(
-            dst.wrapping_add(8usize),
-            usize_to_u64(ciphertext.len()).to_le(),
-        );
+        let dst = builtin.mem.ptr_addr(len_block.as_mut_ptr());
+        builtin.mem.raw_write_unaligned(dst, usize_to_u64(aad.len()).to_le());
+        builtin.mem.raw_write_unaligned(dst.wrapping_add(8usize),
+            usize_to_u64(ciphertext.len()).to_le(),);
     }
     mac.ref.update(len_block.as_slice());
     mac.finalize()
@@ -190,7 +188,7 @@ impl ChaCha20Poly1305 {
         }
         let tag = self.seal_in_place(nonce, aad, out.ref.as_slice());
         unsafe {
-            let tag_src = builtin.mem.ptr_addr<u8>(tag.as_ptr());
+            let tag_src = builtin.mem.ptr_addr(tag.as_ptr());
             builtin.mem.copy_bytes_nonoverlapping(out_addr.wrapping_add(pt_len), tag_src, AEAD_TAG_LEN);
             out.ref.set_len(total);
         }
@@ -305,9 +303,9 @@ impl XChaCha20Poly1305 {
         var h_nonce = Array<u8, 16>.from_repeat(0u8);
         var sub_nonce = Array<u8, 12>.from_repeat(0u8);
         unsafe {
-            let src = builtin.mem.ptr_addr<u8>(nonce24.as_ptr());
-            let hn_dst = builtin.mem.ptr_addr<u8>(h_nonce.as_mut_ptr());
-            let sn_dst = builtin.mem.ptr_addr<u8>(sub_nonce.as_mut_ptr()).wrapping_add(4usize);
+            let src = builtin.mem.ptr_addr(nonce24.as_ptr());
+            let hn_dst = builtin.mem.ptr_addr(h_nonce.as_mut_ptr());
+            let sn_dst = builtin.mem.ptr_addr(sub_nonce.as_mut_ptr()).wrapping_add(4usize);
             builtin.mem.copy_bytes_nonoverlapping(hn_dst, src, 16usize);
             builtin.mem.copy_bytes_nonoverlapping(sn_dst, src.wrapping_add(16usize), 8usize);
         }

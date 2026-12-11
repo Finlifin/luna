@@ -45,7 +45,7 @@ pub trait RngExt :- RngCore {
     fn gen_bool(*self, probability: f64) -> !RngErr bool {
         return error RngErr.InvalidRange while probability < 0.0 or probability > 1.0;
         let mantissa = self.next_u64().wrapping_shr(12u32);
-        let bits = builtin.math.bit_or<u64>(0x3FF0000000000000u64, mantissa);
+        let bits = builtin.math.bit_or(0x3FF0000000000000u64, mantissa);
         let scale: f64 = bits'bitvec.as(f64) - 1.0;
         scale < probability
     }

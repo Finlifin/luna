@@ -40,11 +40,11 @@ where
         }
         let layout = self.raw_layout.*;
         self.raw_addr.* = 0usize;
-        let inner_ptr = unsafe { builtin.mem.raw_ptr<ArcInner<T>>(addr) };
+        let inner_ptr = unsafe { builtin.mem.raw_ptr(ArcInner<T>, addr) };
         let prev = inner_ptr.strong.fetch_sub(1usize, AtomicOrdering.release);
         if prev == 1usize {
             fence(AtomicOrdering.acquire);
-            let inner = unsafe { builtin.mem.raw_read<ArcInner<T>>(addr) };
+            let inner = unsafe { builtin.mem.raw_read(ArcInner<T>, addr) };
             retire_value(inner.value);
             unsafe {
                 alloc
@@ -65,7 +65,7 @@ where
     fn clone(*self) -> Self {
         let addr = self.raw_addr.*;
         if addr != 0usize {
-            let inner_ptr = unsafe { builtin.mem.raw_ptr<ArcInner<T>>(addr) };
+            let inner_ptr = unsafe { builtin.mem.raw_ptr(ArcInner<T>, addr) };
             let prev = inner_ptr.strong.fetch_add(1usize, AtomicOrdering.relaxed);
             if prev == 0usize or prev >= (0usize -% 2usize) {
                 builtin.control.runtime_abort();
@@ -90,19 +90,17 @@ where
     }
 
     pub fn try_new(value: T) -> !AllocErr Self {
-        let layout = Layout.of<ArcInner<T>>() match {
+        let layout = Layout.of(ArcInner<T>) match {
             found? => found,
             null => return error AllocErr.InvalidLayout,
         };
         let block = alloc.as(Allocator).allocate(layout)!;
         unsafe {
-            builtin.mem.raw_write<ArcInner<T>>(
-                block.address(),
+            builtin.mem.raw_write(block.address(),
                 ArcInner<T> {
                     strong: AtomicUsize.new(1usize),
                     value: value,
-                },
-            );
+                },);
         }
         Arc<T, .A = A, .allocator = alloc> {
             raw_addr: block.address(),
@@ -119,17 +117,17 @@ where
         if addr == 0usize {
             return 0usize;
         }
-        let inner_ptr = unsafe { builtin.mem.raw_ptr<ArcInner<T>>(addr) };
+        let inner_ptr = unsafe { builtin.mem.raw_ptr(ArcInner<T>, addr) };
         inner_ptr.strong.load(AtomicOrdering.acquire)
     }
 
     pub fn as_ptr(*self) -> &self.pointee() *T {
-        let inner_ptr = unsafe { builtin.mem.raw_ptr<ArcInner<T>>(self.raw_addr.*) };
+        let inner_ptr = unsafe { builtin.mem.raw_ptr(ArcInner<T>, self.raw_addr.*) };
         inner_ptr.value
     }
 
     pub fn with_ref(*self, f: %c fn(*T) -> R) -> R where R, c: Type.vars.Closure {
-        let inner_ptr = unsafe { builtin.mem.raw_ptr<ArcInner<T>>(self.raw_addr.*) };
+        let inner_ptr = unsafe { builtin.mem.raw_ptr(ArcInner<T>, self.raw_addr.*) };
         f(inner_ptr.value)
     }
 
@@ -143,7 +141,7 @@ where
         if addr == 0usize {
             return error this;
         }
-        let inner_ptr = unsafe { builtin.mem.raw_ptr<ArcInner<T>>(addr) };
+        let inner_ptr = unsafe { builtin.mem.raw_ptr(ArcInner<T>, addr) };
         inner_ptr
             .strong
             .compare_exchange(1usize, 0usize, AtomicOrdering.acq_rel, AtomicOrdering.relaxed) match {
@@ -152,7 +150,7 @@ where
             };
         let layout = this.raw_layout;
         this.raw_addr = 0usize;
-        let inner = unsafe { builtin.mem.raw_read<ArcInner<T>>(addr) };
+        let inner = unsafe { builtin.mem.raw_read(ArcInner<T>, addr) };
         unsafe {
             alloc
                 .as(Allocator)
@@ -170,7 +168,7 @@ where
     quote alloc: lift *A,
 {
     pub fn get(*self) -> T {
-        let inner_ptr = unsafe { builtin.mem.raw_ptr<ArcInner<T>>(self.raw_addr.*) };
+        let inner_ptr = unsafe { builtin.mem.raw_ptr(ArcInner<T>, self.raw_addr.*) };
         inner_ptr.value.*
     }
 }

@@ -141,26 +141,26 @@ pure fn u16_to_usize_raw(v: u16) -> usize {
 pub pure fn size_to_bin(size: usize) -> usize {
     if size <= 128 {
         let n: usize = if size == 0 { 0 } else { size - 1 };
-        return builtin.math.wrapping_shr<usize>(n, 4);
+        return builtin.math.wrapping_shr(n, 4);
     }
     let n = usize_to_u64_raw(size - 1);
     let lz = builtin.math.leading_zeros<u64>(n);
     let e = 63 - lz; -- 7 .. 14
     let shift = (e - 2)'bitvec[0..32].as(u32);
-    let sub = builtin.math.bit_and<u64>(builtin.math.wrapping_shr<u64>(n, shift), 3);
+    let sub = builtin.math.bit_and(builtin.math.wrapping_shr(n, shift), 3);
     let group = e - 7;
     u64_to_usize_raw(8 + group * 4 + sub)
 }
 
 pub pure fn bin_to_size(bin: usize) -> usize {
     if bin < 8 {
-        return builtin.math.wrapping_shl<usize>(bin + 1, 4);
+        return builtin.math.wrapping_shl(bin + 1, 4);
     }
     let rel = bin - 8;
-    let group = builtin.math.wrapping_shr<usize>(rel, 2);
-    let sub = builtin.math.bit_and<usize>(rel, 3);
+    let group = builtin.math.wrapping_shr(rel, 2);
+    let sub = builtin.math.bit_and(rel, 3);
     let shift = usize_to_u32_raw(group + 5);
-    builtin.math.wrapping_shl<usize>(5 + sub, shift)
+    builtin.math.wrapping_shl(5 + sub, shift)
 }
 
 pure fn next_pow2_usize(value: usize) -> usize {
@@ -170,7 +170,7 @@ pure fn next_pow2_usize(value: usize) -> usize {
     let n = usize_to_u64_raw(value - 1);
     let lz = builtin.math.leading_zeros<u64>(n);
     let shift = (64 - lz)'bitvec[0..32].as(u32);
-    u64_to_usize_raw(builtin.math.wrapping_shl<u64>(1, shift))
+    u64_to_usize_raw(builtin.math.wrapping_shl(1, shift))
 }
 
 {-
@@ -188,7 +188,7 @@ pub pure fn layout_to_bin(size: usize, align: usize) -> ?usize {
     let eff = if size > align { size } else { align };
     let b = size_to_bin(eff);
     let bs = bin_to_size(b);
-    if builtin.math.bit_and<usize>(bs, align - 1) == 0 {
+    if builtin.math.bit_and(bs, align - 1) == 0 {
         return b;
     }
     size_to_bin(next_pow2_usize(eff))
@@ -213,7 +213,7 @@ unsafe fn prefetch_addr(addr: usize) {
 }
 
 unsafe fn spin_lock_addr(lock_addr: usize) {
-    let ptr = builtin.mem.raw_ptr<u64>(lock_addr);
+    let ptr = builtin.mem.raw_ptr(u64, lock_addr);
     var expected: u64 = 0;
     if builtin.atomics.atomic_cmpxchg<u64>(ptr, expected.ref, 1, ORD_ACQUIRE, ORD_RELAXED) {
         return;
@@ -230,7 +230,7 @@ unsafe fn spin_lock_addr(lock_addr: usize) {
 }
 
 unsafe fn spin_unlock_addr(lock_addr: usize) {
-    let ptr = builtin.mem.raw_ptr<u64>(lock_addr);
+    let ptr = builtin.mem.raw_ptr(u64, lock_addr);
     builtin.atomics.atomic_store<u64>(ptr, 0, ORD_RELEASE);
 }
 
@@ -239,7 +239,7 @@ fn ensure_global_heap() -> !AllocErr usize {
     if existing != 0 {
         return u64_to_usize_raw(existing);
     }
-    let init_lock_addr = unsafe { builtin.mem.ptr_addr<u64>(mim_heap_init_lock.get_mut()) };
+    let init_lock_addr = unsafe { builtin.mem.ptr_addr(mim_heap_init_lock.get_mut()) };
     unsafe { spin_lock_addr(init_lock_addr); }
     let rechecked = mim_heap_addr.load(AtomicOrdering.acquire);
     if rechecked != 0 {
@@ -265,55 +265,51 @@ fn ensure_global_heap() -> !AllocErr usize {
 -- ── Segment & Page Address Math ──────────────────────────────────────────────
 
 pure fn segment_of(addr: usize) -> usize {
-    let inv_mask = builtin.math.bit_xor<usize>(builtin.mem.usize_max(), SEGMENT_MASK);
-    builtin.math.bit_and<usize>(addr, inv_mask)
+    let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), SEGMENT_MASK);
+    builtin.math.bit_and(addr, inv_mask)
 }
 
 pure fn page_index_of(addr: usize, seg_addr: usize) -> usize {
-    builtin.math.wrapping_shr<usize>(addr - seg_addr, SLAB_PAGE_SHIFT)
+    builtin.math.wrapping_shr(addr - seg_addr, SLAB_PAGE_SHIFT)
 }
 
 pure fn page_meta_addr_of(seg_addr: usize, page_idx: usize) -> usize {
-    builtin.math.wrapping_add<usize>(
-        seg_addr,
-        PAGE_META_BASE_OFFSET + page_idx * PAGE_META_STRIDE,
-    )
+    builtin.math.wrapping_add(seg_addr,
+        PAGE_META_BASE_OFFSET + page_idx * PAGE_META_STRIDE,)
 }
 
 pure fn page_data_addr_of(seg_addr: usize, page_idx: usize) -> usize {
-    builtin.math.wrapping_add<usize>(
-        seg_addr,
-        builtin.math.wrapping_shl<usize>(page_idx, SLAB_PAGE_SHIFT),
-    )
+    builtin.math.wrapping_add(seg_addr,
+        builtin.math.wrapping_shl(page_idx, SLAB_PAGE_SHIFT),)
 }
 
 -- ── Bin Doubly-Linked Page List Helpers (caller holds bin lock) ──────────────
 
 unsafe fn bin_link_page(bin_ptr: *BinState, meta_addr: usize) {
-    let pm = builtin.mem.raw_ptr<PageMeta>(meta_addr);
+    let pm = builtin.mem.raw_ptr(PageMeta, meta_addr);
     let old_head = bin_ptr.active_head.*;
     pm.prev_page.* = 0;
     pm.next_page.* = old_head;
     pm.in_bin_list.* = 1;
     if old_head != 0 {
-        let old_pm = builtin.mem.raw_ptr<PageMeta>(old_head);
+        let old_pm = builtin.mem.raw_ptr(PageMeta, old_head);
         old_pm.prev_page.* = meta_addr;
     }
     bin_ptr.active_head.* = meta_addr;
 }
 
 unsafe fn bin_unlink_page(bin_ptr: *BinState, meta_addr: usize) {
-    let pm = builtin.mem.raw_ptr<PageMeta>(meta_addr);
+    let pm = builtin.mem.raw_ptr(PageMeta, meta_addr);
     let prev = pm.prev_page.*;
     let next = pm.next_page.*;
     if prev != 0 {
-        let prev_pm = builtin.mem.raw_ptr<PageMeta>(prev);
+        let prev_pm = builtin.mem.raw_ptr(PageMeta, prev);
         prev_pm.next_page.* = next;
     } else if bin_ptr.active_head.* == meta_addr {
         bin_ptr.active_head.* = next;
     }
     if next != 0 {
-        let next_pm = builtin.mem.raw_ptr<PageMeta>(next);
+        let next_pm = builtin.mem.raw_ptr(PageMeta, next);
         next_pm.prev_page.* = prev;
     }
     pm.prev_page.* = 0;
@@ -324,17 +320,17 @@ unsafe fn bin_unlink_page(bin_ptr: *BinState, meta_addr: usize) {
 -- ── SegmentPool Management (caller must NOT hold SegmentPool lock) ───────────
 
 unsafe fn seg_pool_unlink_partial(pool: *SegmentPool, seg_addr: usize) {
-    let hdr = builtin.mem.raw_ptr<SegmentHeader>(seg_addr);
+    let hdr = builtin.mem.raw_ptr(SegmentHeader, seg_addr);
     let prev = hdr.prev_seg.*;
     let next = hdr.next_seg.*;
     if prev != 0 {
-        let prev_hdr = builtin.mem.raw_ptr<SegmentHeader>(prev);
+        let prev_hdr = builtin.mem.raw_ptr(SegmentHeader, prev);
         prev_hdr.next_seg.* = next;
     } else if pool.partial_head.* == seg_addr {
         pool.partial_head.* = next;
     }
     if next != 0 {
-        let next_hdr = builtin.mem.raw_ptr<SegmentHeader>(next);
+        let next_hdr = builtin.mem.raw_ptr(SegmentHeader, next);
         next_hdr.prev_seg.* = prev;
     }
     hdr.prev_seg.* = 0;
@@ -343,13 +339,13 @@ unsafe fn seg_pool_unlink_partial(pool: *SegmentPool, seg_addr: usize) {
 }
 
 unsafe fn seg_pool_link_partial(pool: *SegmentPool, seg_addr: usize) {
-    let hdr = builtin.mem.raw_ptr<SegmentHeader>(seg_addr);
+    let hdr = builtin.mem.raw_ptr(SegmentHeader, seg_addr);
     let old_head = pool.partial_head.*;
     hdr.prev_seg.* = 0;
     hdr.next_seg.* = old_head;
     hdr.in_partial_list.* = 1;
     if old_head != 0 {
-        let old_hdr = builtin.mem.raw_ptr<SegmentHeader>(old_head);
+        let old_hdr = builtin.mem.raw_ptr(SegmentHeader, old_head);
         old_hdr.prev_seg.* = seg_addr;
     }
     pool.partial_head.* = seg_addr;
@@ -357,15 +353,15 @@ unsafe fn seg_pool_link_partial(pool: *SegmentPool, seg_addr: usize) {
 
 -- Acquire one fresh 64 KiB page `(seg_addr, page_idx)` from SegmentPool.
 unsafe fn acquire_slab_page(heap_addr: usize) -> !AllocErr Tuple<usize, usize> {
-    let pool_addr = builtin.math.wrapping_add<usize>(heap_addr, SEG_POOL_OFFSET);
+    let pool_addr = builtin.math.wrapping_add(heap_addr, SEG_POOL_OFFSET);
     spin_lock_addr(pool_addr);
-    let pool = builtin.mem.raw_ptr<SegmentPool>(pool_addr);
+    let pool = builtin.mem.raw_ptr(SegmentPool, pool_addr);
 
     var seg_addr = pool.partial_head.*;
     if seg_addr == 0 {
         let cached = pool.empty_head.*;
         if cached != 0 {
-            let cached_hdr = builtin.mem.raw_ptr<SegmentHeader>(cached);
+            let cached_hdr = builtin.mem.raw_ptr(SegmentHeader, cached);
             pool.empty_head.* = cached_hdr.next_seg.*;
             if pool.empty_count.* > 0 {
                 pool.empty_count.* = pool.empty_count.* - 1;
@@ -379,7 +375,7 @@ unsafe fn acquire_slab_page(heap_addr: usize) -> !AllocErr Tuple<usize, usize> {
             -- Release SegmentPool lock during OS mmap syscall so other bins are not blocked.
             spin_unlock_addr(pool_addr);
             let fresh_seg = page.map_aligned_region(SEGMENT_SIZE, SEGMENT_SIZE)!;
-            let fresh_hdr = builtin.mem.raw_ptr<SegmentHeader>(fresh_seg);
+            let fresh_hdr = builtin.mem.raw_ptr(SegmentHeader, fresh_seg);
             fresh_hdr.next_seg.* = 0;
             fresh_hdr.prev_seg.* = 0;
             fresh_hdr.free_page_mask.* = ALL_DATA_PAGES_MASK;
@@ -387,7 +383,7 @@ unsafe fn acquire_slab_page(heap_addr: usize) -> !AllocErr Tuple<usize, usize> {
             fresh_hdr.in_partial_list.* = 0;
             fresh_hdr.magic.* = SEGMENT_MAGIC;
             -- Carve page 1 immediately (clear bit 1 from ALL_DATA_PAGES_MASK).
-            fresh_hdr.free_page_mask.* = builtin.math.bit_xor<u32>(ALL_DATA_PAGES_MASK, 2);
+            fresh_hdr.free_page_mask.* = builtin.math.bit_xor(ALL_DATA_PAGES_MASK, 2);
             spin_lock_addr(pool_addr);
             seg_pool_link_partial(pool, fresh_seg);
             spin_unlock_addr(pool_addr);
@@ -395,11 +391,11 @@ unsafe fn acquire_slab_page(heap_addr: usize) -> !AllocErr Tuple<usize, usize> {
         }
     }
 
-    let hdr = builtin.mem.raw_ptr<SegmentHeader>(seg_addr);
+    let hdr = builtin.mem.raw_ptr(SegmentHeader, seg_addr);
     let mask = hdr.free_page_mask.*;
     let idx_u32 = builtin.math.trailing_zeros<u32>(mask);
-    let bit = builtin.math.wrapping_shl<u32>(1, idx_u32);
-    let new_mask = builtin.math.bit_xor<u32>(mask, bit);
+    let bit = builtin.math.wrapping_shl(1u32, idx_u32);
+    let new_mask = builtin.math.bit_xor(mask, bit);
     hdr.free_page_mask.* = new_mask;
     hdr.used_pages.* = hdr.used_pages.* + 1;
     if new_mask == 0 {
@@ -411,14 +407,14 @@ unsafe fn acquire_slab_page(heap_addr: usize) -> !AllocErr Tuple<usize, usize> {
 
 -- Return an empty 64 KiB page to SegmentPool (caller must NOT hold bin lock).
 unsafe fn release_slab_page(heap_addr: usize, seg_addr: usize, page_idx: usize) {
-    let pool_addr = builtin.math.wrapping_add<usize>(heap_addr, SEG_POOL_OFFSET);
+    let pool_addr = builtin.math.wrapping_add(heap_addr, SEG_POOL_OFFSET);
     spin_lock_addr(pool_addr);
-    let pool = builtin.mem.raw_ptr<SegmentPool>(pool_addr);
-    let hdr = builtin.mem.raw_ptr<SegmentHeader>(seg_addr);
+    let pool = builtin.mem.raw_ptr(SegmentPool, pool_addr);
+    let hdr = builtin.mem.raw_ptr(SegmentHeader, seg_addr);
 
     let idx_u32 = usize_to_u32_raw(page_idx);
-    let bit = builtin.math.wrapping_shl<u32>(1, idx_u32);
-    hdr.free_page_mask.* = builtin.math.bit_or<u32>(hdr.free_page_mask.*, bit);
+    let bit = builtin.math.wrapping_shl(1u32, idx_u32);
+    hdr.free_page_mask.* = builtin.math.bit_or(hdr.free_page_mask.*, bit);
     let new_used = if hdr.used_pages.* > 0 { hdr.used_pages.* - 1 } else { 0 };
     hdr.used_pages.* = new_used;
 
@@ -448,17 +444,15 @@ unsafe fn release_slab_page(heap_addr: usize, seg_addr: usize, page_idx: usize) 
 -- ── Large-Block Reuse Cache (32 KiB .. 4 MiB, Coalescing + Splitting) ────────
 
 pure fn large_entry_addr(heap_addr: usize, idx: usize) -> usize {
-    builtin.math.wrapping_add<usize>(
-        heap_addr,
-        LARGE_CACHE_ENTRIES_OFFSET + idx * LARGE_CACHE_ENTRY_STRIDE,
-    )
+    builtin.math.wrapping_add(heap_addr,
+        LARGE_CACHE_ENTRIES_OFFSET + idx * LARGE_CACHE_ENTRY_STRIDE,)
 }
 
 unsafe fn large_cache_remove_at(heap_addr: usize, hdr: *LargeCacheHeader, idx: usize) {
     let last = hdr.count.* - 1;
     if idx != last {
-        let dst = builtin.mem.raw_ptr<LargeCacheEntry>(large_entry_addr(heap_addr, idx));
-        let src = builtin.mem.raw_ptr<LargeCacheEntry>(large_entry_addr(heap_addr, last));
+        let dst = builtin.mem.raw_ptr(LargeCacheEntry, large_entry_addr(heap_addr, idx));
+        let src = builtin.mem.raw_ptr(LargeCacheEntry, large_entry_addr(heap_addr, last));
         dst.addr.* = src.addr.*;
         dst.mapped_bytes.* = src.mapped_bytes.*;
     }
@@ -471,9 +465,9 @@ unsafe fn large_cache_pop(heap_addr: usize, needed_mapped: usize, align: usize) 
     if needed_mapped == 0 or needed_mapped > MAX_LARGE_CACHE_BLOCK {
         return null;
     }
-    let cache_addr = builtin.math.wrapping_add<usize>(heap_addr, LARGE_CACHE_OFFSET);
+    let cache_addr = builtin.math.wrapping_add(heap_addr, LARGE_CACHE_OFFSET);
     spin_lock_addr(cache_addr);
-    let hdr = builtin.mem.raw_ptr<LargeCacheHeader>(cache_addr);
+    let hdr = builtin.mem.raw_ptr(LargeCacheHeader, cache_addr);
     let count = hdr.count.*;
     let align_mask = align - 1;
 
@@ -481,10 +475,10 @@ unsafe fn large_cache_pop(heap_addr: usize, needed_mapped: usize, align: usize) 
     var best_split_size: usize = MAX_LARGE_CACHE_BLOCK + 1;
     var i: usize = 0;
     while i < count {
-        let entry = builtin.mem.raw_ptr<LargeCacheEntry>(large_entry_addr(heap_addr, i));
+        let entry = builtin.mem.raw_ptr(LargeCacheEntry, large_entry_addr(heap_addr, i));
         let e_addr = entry.addr.*;
         let e_bytes = entry.mapped_bytes.*;
-        if builtin.math.bit_and<usize>(e_addr, align_mask) == 0 {
+        if builtin.math.bit_and(e_addr, align_mask) == 0 {
             if e_bytes == needed_mapped {
                 large_cache_remove_at(heap_addr, hdr, i);
                 if hdr.total_cached_bytes.* >= needed_mapped {
@@ -502,9 +496,9 @@ unsafe fn large_cache_pop(heap_addr: usize, needed_mapped: usize, align: usize) 
     }
 
     if best_split_idx < count {
-        let entry = builtin.mem.raw_ptr<LargeCacheEntry>(large_entry_addr(heap_addr, best_split_idx));
+        let entry = builtin.mem.raw_ptr(LargeCacheEntry, large_entry_addr(heap_addr, best_split_idx));
         let e_addr = entry.addr.*;
-        entry.addr.* = builtin.math.wrapping_add<usize>(e_addr, needed_mapped);
+        entry.addr.* = builtin.math.wrapping_add(e_addr, needed_mapped);
         entry.mapped_bytes.* = entry.mapped_bytes.* - needed_mapped;
         if hdr.total_cached_bytes.* >= needed_mapped {
             hdr.total_cached_bytes.* = hdr.total_cached_bytes.* - needed_mapped;
@@ -527,9 +521,9 @@ unsafe fn large_cache_push(heap_addr: usize, addr: usize, mapped_bytes: usize) {
         page.unmap_pages(addr, mapped_bytes);
         return;
     }
-    let cache_addr = builtin.math.wrapping_add<usize>(heap_addr, LARGE_CACHE_OFFSET);
+    let cache_addr = builtin.math.wrapping_add(heap_addr, LARGE_CACHE_OFFSET);
     spin_lock_addr(cache_addr);
-    let hdr = builtin.mem.raw_ptr<LargeCacheHeader>(cache_addr);
+    let hdr = builtin.mem.raw_ptr(LargeCacheHeader, cache_addr);
 
     var cur_addr = addr;
     var cur_bytes = mapped_bytes;
@@ -542,10 +536,10 @@ unsafe fn large_cache_push(heap_addr: usize, addr: usize, mapped_bytes: usize) {
         let count = hdr.count.*;
         var i: usize = 0;
         while i < count {
-            let entry = builtin.mem.raw_ptr<LargeCacheEntry>(large_entry_addr(heap_addr, i));
+            let entry = builtin.mem.raw_ptr(LargeCacheEntry, large_entry_addr(heap_addr, i));
             let e_addr = entry.addr.*;
             let e_bytes = entry.mapped_bytes.*;
-            if builtin.math.wrapping_add<usize>(e_addr, e_bytes) == cur_addr
+            if builtin.math.wrapping_add(e_addr, e_bytes) == cur_addr
                 and e_bytes + cur_bytes <= MAX_LARGE_CACHE_BLOCK
             {
                 cur_addr = e_addr;
@@ -554,7 +548,7 @@ unsafe fn large_cache_push(heap_addr: usize, addr: usize, mapped_bytes: usize) {
                 merged = true;
                 break;
             }
-            if builtin.math.wrapping_add<usize>(cur_addr, cur_bytes) == e_addr
+            if builtin.math.wrapping_add(cur_addr, cur_bytes) == e_addr
                 and cur_bytes + e_bytes <= MAX_LARGE_CACHE_BLOCK
             {
                 cur_bytes = cur_bytes + e_bytes;
@@ -574,7 +568,7 @@ unsafe fn large_cache_push(heap_addr: usize, addr: usize, mapped_bytes: usize) {
         or hdr.total_cached_bytes.* + added_bytes > MAX_LARGE_CACHE_BYTES
     {
         if hdr.count.* > 0 {
-            let oldest = builtin.mem.raw_ptr<LargeCacheEntry>(large_entry_addr(heap_addr, 0));
+            let oldest = builtin.mem.raw_ptr(LargeCacheEntry, large_entry_addr(heap_addr, 0));
             let o_addr = oldest.addr.*;
             let o_bytes = oldest.mapped_bytes.*;
             if hdr.total_cached_bytes.* - o_bytes + added_bytes <= MAX_LARGE_CACHE_BYTES {
@@ -601,7 +595,7 @@ unsafe fn large_cache_push(heap_addr: usize, addr: usize, mapped_bytes: usize) {
     }
 
     let slot_idx = hdr.count.*;
-    let dst = builtin.mem.raw_ptr<LargeCacheEntry>(large_entry_addr(heap_addr, slot_idx));
+    let dst = builtin.mem.raw_ptr(LargeCacheEntry, large_entry_addr(heap_addr, slot_idx));
     dst.addr.* = cur_addr;
     dst.mapped_bytes.* = cur_bytes;
     hdr.count.* = slot_idx + 1;
@@ -625,20 +619,20 @@ unsafe fn large_cache_try_extend_in_place(
         return false;
     }
     let delta = new_mapped - old_mapped;
-    let expected_next = builtin.math.wrapping_add<usize>(addr, old_mapped);
-    let cache_addr = builtin.math.wrapping_add<usize>(heap_addr, LARGE_CACHE_OFFSET);
+    let expected_next = builtin.math.wrapping_add(addr, old_mapped);
+    let cache_addr = builtin.math.wrapping_add(heap_addr, LARGE_CACHE_OFFSET);
     spin_lock_addr(cache_addr);
-    let hdr = builtin.mem.raw_ptr<LargeCacheHeader>(cache_addr);
+    let hdr = builtin.mem.raw_ptr(LargeCacheHeader, cache_addr);
     let count = hdr.count.*;
 
     var i: usize = 0;
     while i < count {
-        let entry = builtin.mem.raw_ptr<LargeCacheEntry>(large_entry_addr(heap_addr, i));
+        let entry = builtin.mem.raw_ptr(LargeCacheEntry, large_entry_addr(heap_addr, i));
         if entry.addr.* == expected_next and entry.mapped_bytes.* >= delta {
             if entry.mapped_bytes.* == delta {
                 large_cache_remove_at(heap_addr, hdr, i);
             } else {
-                entry.addr.* = builtin.math.wrapping_add<usize>(expected_next, delta);
+                entry.addr.* = builtin.math.wrapping_add(expected_next, delta);
                 entry.mapped_bytes.* = entry.mapped_bytes.* - delta;
             }
             if hdr.total_cached_bytes.* >= delta {
@@ -714,7 +708,7 @@ unsafe fn mim_large_reallocate(
         null => return error AllocErr.InvalidLayout,
     };
     let addr = block.address();
-    let aligned = builtin.math.bit_and<usize>(addr, new_align - 1) == 0;
+    let aligned = builtin.math.bit_and(addr, new_align - 1) == 0;
     if old_mapped == new_mapped and aligned {
         return RawBlock.from_raw_parts(addr, new_layout);
     }
@@ -723,7 +717,7 @@ unsafe fn mim_large_reallocate(
         let heap_addr = u64_to_usize_raw(heap_u64);
         if aligned and new_mapped < old_mapped {
             -- In-place shrink: return freed tail pages to LargeCache (zero syscall, zero copy!)
-            let tail_addr = builtin.math.wrapping_add<usize>(addr, new_mapped);
+            let tail_addr = builtin.math.wrapping_add(addr, new_mapped);
             large_cache_push(heap_addr, tail_addr, old_mapped - new_mapped);
             return RawBlock.from_raw_parts(addr, new_layout);
         }
@@ -761,7 +755,7 @@ fn mim_layout_parts(layout: Layout) -> ?Tuple<usize, usize> {
         v? => v,
         null => return null,
     };
-    if align == 0 or builtin.math.bit_and<usize>(align, align - 1) != 0 {
+    if align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
         return null;
     }
     (size, align)
@@ -780,11 +774,11 @@ unsafe fn alloc_from_new_page(
     let capacity = SLAB_PAGE_SIZE / block_size;
     let page_start = page_data_addr_of(seg_addr, page_idx);
     let meta_addr = page_meta_addr_of(seg_addr, page_idx);
-    let pm = builtin.mem.raw_ptr<PageMeta>(meta_addr);
+    let pm = builtin.mem.raw_ptr(PageMeta, meta_addr);
 
     pm.free_list.* = 0;
-    pm.bump_ptr.* = builtin.math.wrapping_add<usize>(page_start, block_size);
-    pm.bump_end.* = builtin.math.wrapping_add<usize>(page_start, capacity * block_size);
+    pm.bump_ptr.* = builtin.math.wrapping_add(page_start, block_size);
+    pm.bump_end.* = builtin.math.wrapping_add(page_start, capacity * block_size);
     pm.next_page.* = 0;
     pm.prev_page.* = 0;
     pm.block_size.* = usize_to_u32_raw(block_size);
@@ -814,7 +808,7 @@ pub fn mim_allocate(layout: Layout) -> !AllocErr RawBlock {
     }
     -- Fast path bin resolution for common <= 128 B, <= 16 B aligned requests
     let bin: usize = if size <= 128 and align <= 16 {
-        builtin.math.wrapping_shr<usize>(size - 1, 4)
+        builtin.math.wrapping_shr(size - 1, 4)
     } else {
         layout_to_bin(size, align) match {
             b? => b,
@@ -822,16 +816,16 @@ pub fn mim_allocate(layout: Layout) -> !AllocErr RawBlock {
         }
     };
     let heap_addr = ensure_global_heap()!;
-    let bin_addr = builtin.math.wrapping_add<usize>(heap_addr, bin * BIN_STRIDE);
+    let bin_addr = builtin.math.wrapping_add(heap_addr, bin * BIN_STRIDE);
 
     unsafe {
         spin_lock_addr(bin_addr);
-        let bin_ptr = builtin.mem.raw_ptr<BinState>(bin_addr);
+        let bin_ptr = builtin.mem.raw_ptr(BinState, bin_addr);
 
         -- Ultra-fast path 0: per-bin L1-hot LIFO magazine pop (single cache line!)
         let mag_head = bin_ptr.mag_head.*;
         if mag_head != 0 {
-            let next_mag = builtin.mem.raw_read<usize>(mag_head);
+            let next_mag = builtin.mem.raw_read(usize, mag_head);
             bin_ptr.mag_head.* = next_mag;
             bin_ptr.mag_count.* = bin_ptr.mag_count.* - 1;
             prefetch_addr(next_mag);
@@ -841,11 +835,11 @@ pub fn mim_allocate(layout: Layout) -> !AllocErr RawBlock {
 
         let meta_addr = bin_ptr.active_head.*;
         if meta_addr != 0 {
-            let pm = builtin.mem.raw_ptr<PageMeta>(meta_addr);
+            let pm = builtin.mem.raw_ptr(PageMeta, meta_addr);
             -- Fast path A: intrusive free-list pop with prefetch
             let free_head = pm.free_list.*;
             if free_head != 0 {
-                let next_free = builtin.mem.raw_read<usize>(free_head);
+                let next_free = builtin.mem.raw_read(usize, free_head);
                 pm.free_list.* = next_free;
                 pm.used_count.* = pm.used_count.* + 1;
                 prefetch_addr(next_free);
@@ -860,7 +854,7 @@ pub fn mim_allocate(layout: Layout) -> !AllocErr RawBlock {
             let end = pm.bump_end.*;
             if bump < end {
                 let step = u32_to_usize_raw(pm.block_size.*);
-                let next_bump = builtin.math.wrapping_add<usize>(bump, step);
+                let next_bump = builtin.math.wrapping_add(bump, step);
                 pm.bump_ptr.* = next_bump;
                 pm.used_count.* = pm.used_count.* + 1;
                 if next_bump >= end and pm.free_list.* == 0 {
@@ -927,7 +921,7 @@ pub unsafe fn mim_deallocate(block: RawBlock) {
 
     -- Fast path 0: push into per-bin L1-hot LIFO magazine without touching PageMeta!
     let fast_bin: usize = if size <= 128 and align <= 16 {
-        builtin.math.wrapping_shr<usize>(size - 1, 4)
+        builtin.math.wrapping_shr(size - 1, 4)
     } else {
         layout_to_bin(size, align) match {
             b? => b,
@@ -937,12 +931,12 @@ pub unsafe fn mim_deallocate(block: RawBlock) {
             },
         }
     };
-    let fast_bin_addr = builtin.math.wrapping_add<usize>(heap_addr, fast_bin * BIN_STRIDE);
+    let fast_bin_addr = builtin.math.wrapping_add(heap_addr, fast_bin * BIN_STRIDE);
     spin_lock_addr(fast_bin_addr);
-    let fast_bin_ptr = builtin.mem.raw_ptr<BinState>(fast_bin_addr);
+    let fast_bin_ptr = builtin.mem.raw_ptr(BinState, fast_bin_addr);
     let mcount = fast_bin_ptr.mag_count.*;
     if mcount < BIN_MAGAZINE_CAP {
-        builtin.mem.raw_write<usize>(addr, fast_bin_ptr.mag_head.*);
+        builtin.mem.raw_write(addr, fast_bin_ptr.mag_head.*);
         fast_bin_ptr.mag_head.* = addr;
         fast_bin_ptr.mag_count.* = mcount + 1;
         spin_unlock_addr(fast_bin_addr);
@@ -953,15 +947,15 @@ pub unsafe fn mim_deallocate(block: RawBlock) {
     let seg_addr = segment_of(addr);
     let page_idx = page_index_of(addr, seg_addr);
     let meta_addr = page_meta_addr_of(seg_addr, page_idx);
-    let pm = builtin.mem.raw_ptr<PageMeta>(meta_addr);
+    let pm = builtin.mem.raw_ptr(PageMeta, meta_addr);
     let page_bin = u16_to_usize_raw(pm.bin_idx.*);
     if page_bin != fast_bin {
         spin_unlock_addr(fast_bin_addr);
-        let real_bin_addr = builtin.math.wrapping_add<usize>(heap_addr, page_bin * BIN_STRIDE);
+        let real_bin_addr = builtin.math.wrapping_add(heap_addr, page_bin * BIN_STRIDE);
         spin_lock_addr(real_bin_addr);
-        let real_bin_ptr = builtin.mem.raw_ptr<BinState>(real_bin_addr);
+        let real_bin_ptr = builtin.mem.raw_ptr(BinState, real_bin_addr);
         let old_free = pm.free_list.*;
-        builtin.mem.raw_write<usize>(addr, old_free);
+        builtin.mem.raw_write(addr, old_free);
         pm.free_list.* = addr;
         let new_used = if pm.used_count.* > 0 { pm.used_count.* - 1 } else { 0 };
         pm.used_count.* = new_used;
@@ -986,7 +980,7 @@ pub unsafe fn mim_deallocate(block: RawBlock) {
     }
 
     let old_free = pm.free_list.*;
-    builtin.mem.raw_write<usize>(addr, old_free);
+    builtin.mem.raw_write(addr, old_free);
     pm.free_list.* = addr;
     let new_used = if pm.used_count.* > 0 { pm.used_count.* - 1 } else { 0 };
     pm.used_count.* = new_used;
@@ -1047,7 +1041,7 @@ pub unsafe fn mim_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr R
             new_bin_opt match {
                 new_bin? => {
                     if old_bin == new_bin
-                        and builtin.math.bit_and<usize>(block.address(), new_align - 1) == 0
+                        and builtin.math.bit_and(block.address(), new_align - 1) == 0
                     {
                         return RawBlock.from_raw_parts(block.address(), new_layout);
                     }

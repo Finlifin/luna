@@ -46,12 +46,12 @@ impl TomlCursor {
 
     fn peek(*self) -> ?u8 {
         let p = self.pos.*;
-        if p >= self.len.* { null } else { unsafe { raw_mem.raw_read<u8>(self.base.*.wrapping_add(p)) } }
+        if p >= self.len.* { null } else { unsafe { raw_mem.raw_read(u8, self.base.*.wrapping_add(p)) } }
     }
 
     fn peek_at(*self, offset: usize) -> ?u8 {
         let p = self.pos.*.wrapping_add(offset);
-        if p >= self.len.* { null } else { unsafe { raw_mem.raw_read<u8>(self.base.*.wrapping_add(p)) } }
+        if p >= self.len.* { null } else { unsafe { raw_mem.raw_read(u8, self.base.*.wrapping_add(p)) } }
     }
 
     fn advance(*self, n: usize) {
@@ -62,7 +62,7 @@ impl TomlCursor {
         let base = self.base.*;
         let len = self.len.*;
         var p = self.pos.*;
-        while p < len and is_toml_ws(unsafe { raw_mem.raw_read<u8>(base.wrapping_add(p)) }) {
+        while p < len and is_toml_ws(unsafe { raw_mem.raw_read(u8, base.wrapping_add(p)) }) {
             p = p.wrapping_add(1usize);
         }
         self.pos.* = p;
@@ -181,7 +181,7 @@ where
     let base = cur.base.*;
     let len = cur.len.*;
     var p = start;
-    while p < len and is_bare_key_lut(unsafe { raw_mem.raw_read<u8>(base.wrapping_add(p)) }) {
+    while p < len and is_bare_key_lut(unsafe { raw_mem.raw_read(u8, base.wrapping_add(p)) }) {
         p = p.wrapping_add(1usize);
     }
     if p == start {
@@ -285,7 +285,7 @@ fn has_float_marker(raw: str) -> bool {
     let len = raw.len();
     var i: usize = 0usize;
     while i < len {
-        let b = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(i)) };
+        let b = unsafe { raw_mem.raw_read(u8, base.wrapping_add(i)) };
         if b == 46u8 or b == 101u8 or b == 69u8 {
             return true;
         }
@@ -307,7 +307,7 @@ where
     let base = cur.base.*;
     let len = cur.len.*;
     var p = start;
-    while p < len and not is_bare_value_delim(unsafe { raw_mem.raw_read<u8>(base.wrapping_add(p)) }) {
+    while p < len and not is_bare_value_delim(unsafe { raw_mem.raw_read(u8, base.wrapping_add(p)) }) {
         p = p.wrapping_add(1usize);
     }
     if p == start {
@@ -326,8 +326,8 @@ where
     }
 
     let rlen = raw.len();
-    if rlen >= 2usize and unsafe { raw_mem.raw_read<u8>(base.wrapping_add(start)) } == 48u8 {
-        let c1 = unsafe { raw_mem.raw_read<u8>(base.wrapping_add(start.wrapping_add(1usize))) };
+    if rlen >= 2usize and unsafe { raw_mem.raw_read(u8, base.wrapping_add(start)) } == 48u8 {
+        let c1 = unsafe { raw_mem.raw_read(u8, base.wrapping_add(start.wrapping_add(1usize))) };
         if c1 == 120u8 { return doc.push_node(TomlNode.int_val(parse_toml_prefixed_int(raw, 16u64)!)); }
         if c1 == 111u8 { return doc.push_node(TomlNode.int_val(parse_toml_prefixed_int(raw, 8u64)!)); }
         if c1 == 98u8 { return doc.push_node(TomlNode.int_val(parse_toml_prefixed_int(raw, 2u64)!)); }

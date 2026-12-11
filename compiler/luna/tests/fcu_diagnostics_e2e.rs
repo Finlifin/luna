@@ -606,7 +606,7 @@ where
     requires A :- Allocator,
     quote .alloc: lift *A = DefaultAllocator.default,
 {
-    let layout? = Layout.array<u8>(cap.as(u64)) else { return false; }
+    let layout? = Layout.array(u8, cap.as(u64)) else { return false; }
     let block = alloc.as(Allocator).allocate(layout) match {
         b! => b,
         error _ => {
@@ -771,7 +771,7 @@ pub fn main() -> i32 {
         cur.ref.set_end_via_write_ptr(base.padding_add(6));
         cur.ref.advance(1);
     }
-    let pad_u16 = unsafe { cur.cur.read_padding<u16>(0, .aligned = false) };
+    let pad_u16 = unsafe { cur.cur.read_padding(0, u16, .aligned = false) };
     let _ = pad_u16;
     unsafe {
         cur.ref.cur.*.write_padding<u16>(0, 0x6463u16, .aligned = false);

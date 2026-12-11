@@ -13,7 +13,7 @@ pub fn str_raw_addr(text: str) -> usize {
         return 0usize;
     }
     var local_s = text;
-    unsafe { raw_mem.raw_read<usize>(raw_mem.ptr_addr(local_s.ref)) }
+    unsafe { raw_mem.raw_read(usize, raw_mem.ptr_addr(local_s.ref)) }
 }
 
 pure fn swar_eq_mask(word: u64, byte: u8) -> u64 {
@@ -100,7 +100,7 @@ pub unsafe fn find_cr_or_lf(base: usize, start: usize, end: usize) -> usize {
     }
 
     while i.wrapping_add(8usize) <= end {
-        let w = raw_mem.raw_read_unaligned<u64>(base.wrapping_add(i));
+        let w = raw_mem.raw_read_unaligned(u64, base.wrapping_add(i));
         let m = math.bit_or(swar_eq_mask(w, 13u8), swar_eq_mask(w, 10u8));
         if m != 0u64 {
             return i.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32));
@@ -109,7 +109,7 @@ pub unsafe fn find_cr_or_lf(base: usize, start: usize, end: usize) -> usize {
     }
 
     while i < end {
-        let b = raw_mem.raw_read<u8>(base.wrapping_add(i));
+        let b = raw_mem.raw_read(u8, base.wrapping_add(i));
         if b == 13u8 or b == 10u8 {
             return i;
         }
@@ -122,7 +122,7 @@ pub unsafe fn find_cr_or_lf(base: usize, start: usize, end: usize) -> usize {
 pub unsafe fn find_either_byte(base: usize, start: usize, end: usize, b0: u8, b1: u8) -> usize {
     var i = start;
     while i.wrapping_add(8usize) <= end {
-        let w = raw_mem.raw_read_unaligned<u64>(base.wrapping_add(i));
+        let w = raw_mem.raw_read_unaligned(u64, base.wrapping_add(i));
         let m = math.bit_or(swar_eq_mask(w, b0), swar_eq_mask(w, b1));
         if m != 0u64 {
             return i.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32));
@@ -130,7 +130,7 @@ pub unsafe fn find_either_byte(base: usize, start: usize, end: usize, b0: u8, b1
         i = i.wrapping_add(8usize);
     }
     while i < end {
-        let b = raw_mem.raw_read<u8>(base.wrapping_add(i));
+        let b = raw_mem.raw_read(u8, base.wrapping_add(i));
         if b == b0 or b == b1 {
             return i;
         }
@@ -181,12 +181,12 @@ static HEX_VAL_LUT: Array<u8, 256> = [
 
 pub fn is_tchar_lut(b: u8) -> bool {
     let lut = unsafe { raw_mem.ptr_addr(TCHAR_LUT.ref) };
-    unsafe { raw_mem.raw_read<u8>(lut.wrapping_add(b.as(usize))) != 0u8 }
+    unsafe { raw_mem.raw_read(u8, lut.wrapping_add(b.as(usize))) != 0u8 }
 }
 
 pub fn hex_val_lut(b: u8) -> u8 {
     let lut = unsafe { raw_mem.ptr_addr(HEX_VAL_LUT.ref) };
-    unsafe { raw_mem.raw_read<u8>(lut.wrapping_add(b.as(usize))) }
+    unsafe { raw_mem.raw_read(u8, lut.wrapping_add(b.as(usize))) }
 }
 
 pub const HEX_UPPER: str = "0123456789ABCDEF";

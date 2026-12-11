@@ -58,7 +58,7 @@ pub trait ByteWriter {
                 found? => found,
                 null => src,
             }
-            let byte = raw_read<u8>(addr);
+            let byte = raw_read(u8, addr);
             self.write_byte(byte)!;
             index = index + 1;
         }

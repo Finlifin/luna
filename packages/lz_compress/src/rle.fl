@@ -35,10 +35,10 @@ where
     var i: usize = 0usize;
 
     while i < len {
-        let b0 = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(i)) };
+        let b0 = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i)) };
         var run_len: usize = 1usize;
         while i.wrapping_add(run_len) < len and run_len < 128usize {
-            let nb = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(i.wrapping_add(run_len))) };
+            let nb = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i.wrapping_add(run_len))) };
             if nb != b0 {
                 break;
             }
@@ -56,9 +56,9 @@ where
         var lit_len: usize = 0usize;
         while i < len and lit_len < 128usize {
             if len.wrapping_sub(i) >= 3usize {
-                let c0 = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(i)) };
-                let c1 = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(i.wrapping_add(1usize))) };
-                let c2 = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(i.wrapping_add(2usize))) };
+                let c0 = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i)) };
+                let c1 = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i.wrapping_add(1usize))) };
+                let c2 = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i.wrapping_add(2usize))) };
                 if c0 == c1 and c1 == c2 {
                     break;
                 }
@@ -107,7 +107,7 @@ where
     var i: usize = 0usize;
 
     while i < len {
-        let ctrl = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(i)) };
+        let ctrl = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i)) };
         i = i.wrapping_add(1usize);
         if ctrl == 128u8 {
             continue;
@@ -123,7 +123,7 @@ where
         }
 
         return error CompressErr.UnexpectedEof while i >= len;
-        let val = unsafe { builtin.mem.raw_read<u8>(in_addr.wrapping_add(i)) };
+        let val = unsafe { builtin.mem.raw_read(u8, in_addr.wrapping_add(i)) };
         i = i.wrapping_add(1usize);
         let repeat = 257usize.wrapping_sub(ctrl.as(usize));
         return error CompressErr.BufferTooSmall while max_output_len.wrapping_sub(out.ref.len()) < repeat;

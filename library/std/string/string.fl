@@ -14,7 +14,7 @@ unsafe fn validate_utf8_step_raw(base: usize, i: usize, len: usize) -> usize {
     if i >= len {
         return 0;
     }
-    let b0 = builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(base, i));
+    let b0 = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, i));
     if b0 <= 127 {
         return 1;
     }
@@ -23,15 +23,15 @@ unsafe fn validate_utf8_step_raw(base: usize, i: usize, len: usize) -> usize {
         if rem < 2 {
             return 0;
         }
-        let b1 = builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(base, i + 1));
+        let b1 = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, i + 1));
         return if is_cont(b1) { 2 } else { 0 };
     }
     if b0 >= 224 and b0 <= 239 {
         if rem < 3 {
             return 0;
         }
-        let b1 = builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(base, i + 1));
-        let b2 = builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(base, i + 2));
+        let b1 = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, i + 1));
+        let b2 = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, i + 2));
         if not is_cont(b2) {
             return 0;
         }
@@ -47,9 +47,9 @@ unsafe fn validate_utf8_step_raw(base: usize, i: usize, len: usize) -> usize {
         if rem < 4 {
             return 0;
         }
-        let b1 = builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(base, i + 1));
-        let b2 = builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(base, i + 2));
-        let b3 = builtin.mem.raw_read<u8>(builtin.math.wrapping_add<usize>(base, i + 3));
+        let b1 = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, i + 1));
+        let b2 = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, i + 2));
+        let b3 = builtin.mem.raw_read(u8, builtin.math.wrapping_add(base, i + 3));
         if not is_cont(b2) or not is_cont(b3) {
             return 0;
         }
@@ -100,9 +100,9 @@ where
             let word = unsafe {
                 builtin
                     .mem
-                    .raw_read_unaligned<u64>(builtin.math.wrapping_add<usize>(base, i))
+                    .raw_read_unaligned(u64, builtin.math.wrapping_add(base, i))
             };
-            if builtin.math.bit_and<u64>(word, ASCII_HIGH_BITS_U64) != 0 {
+            if builtin.math.bit_and(word, ASCII_HIGH_BITS_U64) != 0 {
                 break;
             }
             i = i + 8;
@@ -244,7 +244,7 @@ struct RawVecBytes {
 derive Clone, Copy for RawVecBytes;
 
 pub fn raw_slot_equals_str(slot_addr: usize, other: str) -> bool {
-    let header = unsafe { builtin.mem.raw_read<RawVecBytes>(slot_addr) }
+    let header = unsafe { builtin.mem.raw_read(RawVecBytes, slot_addr) }
     let other_u64 = builtin.compiler.str_byte_length(other);
     let other_len = builtin.compiler.try_u64_to_usize(other_u64) match {
         v? => v,
@@ -270,7 +270,7 @@ pub fn raw_slot_equals_str(slot_addr: usize, other: str) -> bool {
                 v? => v,
                 null => return false,
             }
-            let left = unsafe { builtin.mem.raw_read<u8>(addr) }
+            let left = unsafe { builtin.mem.raw_read(u8, addr) }
             let right = builtin.compiler.str_byte(other, j) match {
                 v? => v,
                 null => return false,
@@ -703,7 +703,7 @@ where
         }
         inline if build.target.is_64_bit() {
             let s_addr = unsafe { str_data_addr(suffix) };
-            let start = builtin.math.wrapping_add<usize>(self.as_bytes_addr(), len - s_len);
+            let start = builtin.math.wrapping_add(self.as_bytes_addr(), len - s_len);
             unsafe { builtin.mem.compare_bytes(start, s_addr, s_len) == 0 }
         } else {
             var pos: usize = len - s_len;

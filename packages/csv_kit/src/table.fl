@@ -154,7 +154,7 @@ where
             };
             self.text_slab.push_str(q_slice)!;
             let next = hit.wrapping_add(1usize);
-            if next < end and unsafe { raw_mem.raw_read<u8>(base.wrapping_add(next)) } == quote_char {
+            if next < end and unsafe { raw_mem.raw_read(u8, base.wrapping_add(next)) } == quote_char {
                 pos = hit.wrapping_add(2usize);
             } else {
                 pos = next;

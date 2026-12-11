@@ -47,14 +47,14 @@ where
         }
         var i: usize = 0usize;
         while i < len {
-            let slot_a = slot_address<T>(base_a, i);
-            let slot_b = slot_address<T>(base_b, i);
-            var left = unsafe { builtin.mem.raw_read<T>(slot_a) };
-            var right = unsafe { builtin.mem.raw_read<T>(slot_b) };
+            let slot_a = slot_address(base_a, i);
+            let slot_b = slot_address(base_b, i);
+            var left = unsafe { builtin.mem.raw_read(T, slot_a) };
+            var right = unsafe { builtin.mem.raw_read(T, slot_b) };
             let same = left.ref.eq(right.ref);
             unsafe {
-                builtin.mem.raw_write<T>(slot_a, left);
-                builtin.mem.raw_write<T>(slot_b, right);
+                builtin.mem.raw_write(slot_a, left);
+                builtin.mem.raw_write(slot_b, right);
             }
             if not same {
                 return false;
@@ -82,11 +82,11 @@ where
         let base = self.as_addr();
         var i: usize = 0usize;
         while i < len {
-            let slot = slot_address<T>(base, i);
-            var item = unsafe { builtin.mem.raw_read<T>(slot) };
+            let slot = slot_address(base, i);
+            var item = unsafe { builtin.mem.raw_read(T, slot) };
             item.ref.hash(state);
             unsafe {
-                builtin.mem.raw_write<T>(slot, item);
+                builtin.mem.raw_write(slot, item);
             }
             i = i + 1usize;
         }
@@ -129,7 +129,7 @@ where
     fn index(*self, idx: usize) -> *T {
         let len = self.len();
         assumes idx < len;
-        unsafe { builtin.mem.raw_ptr<T>(slot_address<T>(self.as_addr(), idx)) }
+        unsafe { builtin.mem.raw_ptr(T, slot_address(self.as_addr(), idx)) }
     }
 }
 
@@ -144,7 +144,7 @@ where
     fn index_mut(*self, idx: usize) -> *T {
         let len = self.len();
         assumes idx < len;
-        unsafe { builtin.mem.raw_ptr<T>(slot_address<T>(self.as_addr(), idx)) }
+        unsafe { builtin.mem.raw_ptr(T, slot_address(self.as_addr(), idx)) }
     }
 }
 
@@ -185,10 +185,10 @@ where
             dealloc_heap_buffer<T, A>(alloc, heap, cap);
             return;
         }
-        let base = if builtin.mem.size_of<T>() == 0usize {
-            builtin.mem.align_of<T>()
+        let base = if builtin.mem.size_of(T) == 0usize {
+            builtin.mem.align_of(T)
         } else {
-            unsafe { builtin.mem.ptr_addr<MaybeUninit<Array<T, N>>>(self.inline_buf) }
+            unsafe { builtin.mem.ptr_addr(self.inline_buf) }
         };
         drop_range<T>(base, head, len);
     }
@@ -211,15 +211,15 @@ where
         while iter.head < len {
             let idx = iter.head;
             iter.head = idx + 1usize;
-            let base = if builtin.mem.size_of<T>() == 0usize {
-                builtin.mem.align_of<T>()
+            let base = if builtin.mem.size_of(T) == 0usize {
+                builtin.mem.align_of(T)
             } else if heap != 0usize {
                 heap
             } else {
-                unsafe { builtin.mem.ptr_addr<MaybeUninit<Array<T, N>>>(iter.inline_buf.ref) }
+                unsafe { builtin.mem.ptr_addr(iter.inline_buf.ref) }
             };
-            let elem = unsafe { builtin.mem.raw_read<T>(slot_address<T>(base, idx)) };
-            emit_item<T>(elem)#;
+            let elem = unsafe { builtin.mem.raw_read(T, slot_address(base, idx)) };
+            emit_item(elem)#;
         }
     }
 }
@@ -240,9 +240,7 @@ where
         let cap = this.raw_cap;
         let heap = this.heap_addr;
         let buf = unsafe {
-            builtin.mem.raw_read<MaybeUninit<Array<T, N>>>(
-                builtin.mem.ptr_addr<MaybeUninit<Array<T, N>>>(this.inline_buf.ref),
-            )
+            builtin.mem.raw_read(MaybeUninit<Array<T, N>>, builtin.mem.ptr_addr(this.inline_buf.ref),)
         };
         this.raw_len = 0usize;
         this.raw_cap = N;
