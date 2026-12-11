@@ -1,0 +1,331 @@
+{-
+    Exact C-ABI (`^attrs.layout(.c)`) Vulkan 1.3+ structures for Instance/Device
+    creation, Dynamic Rendering (`VK_KHR_dynamic_rendering` core in 1.3), and
+    Synchronization2 (`VK_KHR_synchronization2` core in 1.3).
+-}
+use types.{
+    VK_API_VERSION_1_3,
+    VK_ATTACHMENT_LOAD_OP_CLEAR,
+    VK_ATTACHMENT_STORE_OP_STORE,
+    VK_FALSE,
+    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    VK_IMAGE_LAYOUT_UNDEFINED,
+    VK_QUEUE_FAMILY_IGNORED,
+    VK_STRUCTURE_TYPE_APPLICATION_INFO,
+    VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+    VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+    VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+    VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+    VK_STRUCTURE_TYPE_RENDERING_INFO,
+    VK_TRUE,
+    VkBool32,
+    VkDeviceSize,
+    VkFlags,
+    VkFlags64,
+    VkImage,
+    VkImageView,
+};
+
+pub struct VkExtent2D {
+    width: u32,
+    height: u32,
+}
+
+pub struct VkExtent3D {
+    width: u32,
+    height: u32,
+    depth: u32,
+}
+
+pub struct VkOffset2D {
+    x: i32,
+    y: i32,
+}
+
+pub struct VkRect2D {
+    offset: VkOffset2D,
+    extent: VkExtent2D,
+}
+
+pub struct VkViewport {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    min_depth: f32,
+    max_depth: f32,
+}
+
+pub struct VkClearColorValue {
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+}
+
+pub struct VkImageSubresourceRange {
+    aspect_mask: VkFlags,
+    base_mip_level: u32,
+    level_count: u32,
+    base_array_layer: u32,
+    layer_count: u32,
+}
+
+pub struct VkApplicationInfo {
+    s_type: u32,
+    p_next: usize,
+    p_application_name: usize,
+    application_version: u32,
+    p_engine_name: usize,
+    engine_version: u32,
+    api_version: u32,
+}
+
+impl VkApplicationInfo {
+    pub pure fn new(app_name_cstr: usize, engine_name_cstr: usize) -> Self {
+        VkApplicationInfo {
+            s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            p_next: 0usize,
+            p_application_name: app_name_cstr,
+            application_version: 1u32,
+            p_engine_name: engine_name_cstr,
+            engine_version: 1u32,
+            api_version: VK_API_VERSION_1_3,
+        }
+    }
+}
+
+pub struct VkInstanceCreateInfo {
+    s_type: u32,
+    p_next: usize,
+    flags: VkFlags,
+    p_application_info: usize,
+    enabled_layer_count: u32,
+    pp_enabled_layer_names: usize,
+    enabled_extension_count: u32,
+    pp_enabled_extension_names: usize,
+}
+
+impl VkInstanceCreateInfo {
+    pub pure fn new(app_info_ptr: usize) -> Self {
+        VkInstanceCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            p_next: 0usize,
+            flags: 0u32,
+            p_application_info: app_info_ptr,
+            enabled_layer_count: 0u32,
+            pp_enabled_layer_names: 0usize,
+            enabled_extension_count: 0u32,
+            pp_enabled_extension_names: 0usize,
+        }
+    }
+}
+
+pub struct VkPhysicalDeviceVulkan13Features {
+    s_type: u32,
+    p_next: usize,
+    robust_image_access: VkBool32,
+    inline_uniform_block: VkBool32,
+    descriptor_binding_inline_uniform_block_update_after_bind: VkBool32,
+    pipeline_creation_cache_control: VkBool32,
+    private_data: VkBool32,
+    shader_demote_to_helper_invocation: VkBool32,
+    shader_terminate_invocation: VkBool32,
+    subgroup_size_control: VkBool32,
+    compute_full_subgroups: VkBool32,
+    synchronization2: VkBool32,
+    texture_compression_astc_hdr: VkBool32,
+    shader_zero_initialize_workgroup_memory: VkBool32,
+    dynamic_rendering: VkBool32,
+    shader_integer_dot_product: VkBool32,
+    maintenance4: VkBool32,
+}
+
+impl VkPhysicalDeviceVulkan13Features {
+    pub pure fn modern_defaults() -> Self {
+        VkPhysicalDeviceVulkan13Features {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+            p_next: 0usize,
+            robust_image_access: VK_FALSE,
+            inline_uniform_block: VK_FALSE,
+            descriptor_binding_inline_uniform_block_update_after_bind: VK_FALSE,
+            pipeline_creation_cache_control: VK_TRUE,
+            private_data: VK_FALSE,
+            shader_demote_to_helper_invocation: VK_FALSE,
+            shader_terminate_invocation: VK_FALSE,
+            subgroup_size_control: VK_FALSE,
+            compute_full_subgroups: VK_FALSE,
+            synchronization2: VK_TRUE,
+            texture_compression_astc_hdr: VK_FALSE,
+            shader_zero_initialize_workgroup_memory: VK_FALSE,
+            dynamic_rendering: VK_TRUE,
+            shader_integer_dot_product: VK_FALSE,
+            maintenance4: VK_TRUE,
+        }
+    }
+}
+
+pub struct VkBufferCreateInfo {
+    s_type: u32,
+    p_next: usize,
+    flags: VkFlags,
+    size: VkDeviceSize,
+    usage: VkFlags,
+    sharing_mode: u32,
+    queue_family_index_count: u32,
+    p_queue_family_indices: usize,
+}
+
+impl VkBufferCreateInfo {
+    pub pure fn exclusive(size: VkDeviceSize, usage: VkFlags) -> Self {
+        VkBufferCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            p_next: 0usize,
+            flags: 0u32,
+            size: size,
+            usage: usage,
+            sharing_mode: 0u32,
+            queue_family_index_count: 0u32,
+            p_queue_family_indices: 0usize,
+        }
+    }
+}
+
+pub struct VkMemoryBarrier2 {
+    s_type: u32,
+    p_next: usize,
+    src_stage_mask: VkFlags64,
+    src_access_mask: VkFlags64,
+    dst_stage_mask: VkFlags64,
+    dst_access_mask: VkFlags64,
+}
+
+impl VkMemoryBarrier2 {
+    pub pure fn new(
+        src_stage: VkFlags64,
+        src_access: VkFlags64,
+        dst_stage: VkFlags64,
+        dst_access: VkFlags64,
+    ) -> Self
+    {
+        VkMemoryBarrier2 {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            p_next: 0usize,
+            src_stage_mask: src_stage,
+            src_access_mask: src_access,
+            dst_stage_mask: dst_stage,
+            dst_access_mask: dst_access,
+        }
+    }
+}
+
+pub struct VkImageMemoryBarrier2 {
+    s_type: u32,
+    p_next: usize,
+    src_stage_mask: VkFlags64,
+    src_access_mask: VkFlags64,
+    dst_stage_mask: VkFlags64,
+    dst_access_mask: VkFlags64,
+    old_layout: u32,
+    new_layout: u32,
+    src_queue_family_index: u32,
+    dst_queue_family_index: u32,
+    image: VkImage,
+    subresource_range: VkImageSubresourceRange,
+}
+
+impl VkImageMemoryBarrier2 {
+    pub pure fn transition(
+        image: VkImage,
+        src_stage: VkFlags64,
+        src_access: VkFlags64,
+        dst_stage: VkFlags64,
+        dst_access: VkFlags64,
+        old_layout: u32,
+        new_layout: u32,
+    ) -> Self
+    {
+        VkImageMemoryBarrier2 {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            p_next: 0usize,
+            src_stage_mask: src_stage,
+            src_access_mask: src_access,
+            dst_stage_mask: dst_stage,
+            dst_access_mask: dst_access,
+            old_layout: old_layout,
+            new_layout: new_layout,
+            src_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            dst_queue_family_index: VK_QUEUE_FAMILY_IGNORED,
+            image: image,
+            subresource_range: VkImageSubresourceRange {
+                aspect_mask: 1u32,
+                base_mip_level: 0u32,
+                level_count: 1u32,
+                base_array_layer: 0u32,
+                layer_count: 1u32,
+            },
+        }
+    }
+}
+
+pub struct VkRenderingAttachmentInfo {
+    s_type: u32,
+    p_next: usize,
+    image_view: VkImageView,
+    image_layout: u32,
+    resolve_mode: u32,
+    resolve_image_view: VkImageView,
+    resolve_image_layout: u32,
+    load_op: u32,
+    store_op: u32,
+    clear_value: VkClearColorValue,
+}
+
+impl VkRenderingAttachmentInfo {
+    pub pure fn color_clear(view: VkImageView, clear: VkClearColorValue) -> Self {
+        VkRenderingAttachmentInfo {
+            s_type: VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            p_next: 0usize,
+            image_view: view,
+            image_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            resolve_mode: 0u32,
+            resolve_image_view: VkImageView { raw: 0u64 },
+            resolve_image_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+            store_op: VK_ATTACHMENT_STORE_OP_STORE,
+            clear_value: clear,
+        }
+    }
+}
+
+pub struct VkRenderingInfo {
+    s_type: u32,
+    p_next: usize,
+    flags: VkFlags,
+    render_area: VkRect2D,
+    layer_count: u32,
+    view_mask: u32,
+    color_attachment_count: u32,
+    p_color_attachments: usize,
+    p_depth_attachment: usize,
+    p_stencil_attachment: usize,
+}
+
+impl VkRenderingInfo {
+    pub pure fn single_color(area: VkRect2D, attachment_ptr: usize) -> Self {
+        VkRenderingInfo {
+            s_type: VK_STRUCTURE_TYPE_RENDERING_INFO,
+            p_next: 0usize,
+            flags: 0u32,
+            render_area: area,
+            layer_count: 1u32,
+            view_mask: 0u32,
+            color_attachment_count: 1u32,
+            p_color_attachments: attachment_ptr,
+            p_depth_attachment: 0usize,
+            p_stencil_attachment: 0usize,
+        }
+    }
+}

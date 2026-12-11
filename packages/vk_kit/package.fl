@@ -1,0 +1,19 @@
+{-
+    Package manifest for `lang.flurry.packages.vk_kit`.
+    Modern Vulkan 1.3+ C-ABI bindings, Synchronization2 & Dynamic Rendering
+    descriptors, zero-overhead OptionCase niche handles, and dynamic `libvulkan`
+    entry-point loader.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "vk_kit",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Modern Vulkan 1.3+ C-ABI bindings, Dynamic Rendering & Synchronization2 structs, and dynamic libvulkan loader",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+    },
+}

@@ -1,0 +1,366 @@
+{-
+    Core Vulkan 1.3+ opaque handle types, error mapping, API version packing,
+    formats, image layouts, and Synchronization2 stage/access bitmasks.
+
+    All 64-bit Vulkan handles implement `OptionCase` with 0 as the null niche,
+    so `?VkDevice`, `?VkBuffer`, `?VkPipeline`, etc. occupy exactly 8 bytes.
+-}
+
+pub typealias VkBool32 = u32;
+pub typealias VkFlags = u32;
+pub typealias VkFlags64 = u64;
+pub typealias VkDeviceSize = u64;
+pub typealias VkDeviceAddress = u64;
+pub typealias VkResultRaw = i32;
+
+pub const VK_FALSE: VkBool32 = 0u32;
+pub const VK_TRUE: VkBool32 = 1u32;
+pub const VK_WHOLE_SIZE: VkDeviceSize = 18446744073709551615u64;
+pub const VK_QUEUE_FAMILY_IGNORED: u32 = 4294967295u32;
+pub const VK_REMAINING_MIP_LEVELS: u32 = 4294967295u32;
+pub const VK_REMAINING_ARRAY_LAYERS: u32 = 4294967295u32;
+
+-- ── Vulkan API Version Packing ───────────────────────────────────────────────
+
+pub pure fn vk_make_api_version(variant: u32, major: u32, minor: u32, patch: u32) -> u32 {
+    let v = (variant % 8u32) * 536870912u32;
+    let maj = (major % 128u32) * 4194304u32;
+    let min = (minor % 1024u32) * 4096u32;
+    let p = patch % 4096u32;
+    v + maj + min + p
+}
+
+pub pure fn vk_api_version_major(version: u32) -> u32 {
+    (version / 4194304u32) % 128u32
+}
+
+pub pure fn vk_api_version_minor(version: u32) -> u32 {
+    (version / 4096u32) % 1024u32
+}
+
+pub pure fn vk_api_version_patch(version: u32) -> u32 {
+    version % 4096u32
+}
+
+pub const VK_API_VERSION_1_0: u32 = 4194304u32;
+pub const VK_API_VERSION_1_3: u32 = 4206592u32;
+pub const VK_API_VERSION_1_4: u32 = 4210688u32;
+
+-- ── Structured Vulkan Error Enum ─────────────────────────────────────────────
+
+pub enum VkErr {
+    NotReady,
+    Timeout,
+    SuboptimalKhr,
+    OutOfHostMemory,
+    OutOfDeviceMemory,
+    InitializationFailed,
+    DeviceLost,
+    MemoryMapFailed,
+    LayerNotPresent,
+    ExtensionNotPresent,
+    FeatureNotPresent,
+    IncompatibleDriver,
+    TooManyObjects,
+    FormatNotSupported,
+    SurfaceLostKhr,
+    OutOfDateKhr,
+    LoaderUnavailable,
+    SymbolNotFound,
+    Unknown(i32),
+}
+
+derive Clone, Copy, Eq, Debug for VkErr;
+
+pub pure fn vk_check(raw: VkResultRaw) -> !VkErr void {
+    if raw == 0i32 {
+        return;
+    }
+    if raw == 1i32 {
+        return error VkErr.NotReady;
+    }
+    if raw == 2i32 {
+        return error VkErr.Timeout;
+    }
+    if raw == 1000001003i32 {
+        return error VkErr.SuboptimalKhr;
+    }
+    if raw == -1i32 {
+        return error VkErr.OutOfHostMemory;
+    }
+    if raw == -2i32 {
+        return error VkErr.OutOfDeviceMemory;
+    }
+    if raw == -3i32 {
+        return error VkErr.InitializationFailed;
+    }
+    if raw == -4i32 {
+        return error VkErr.DeviceLost;
+    }
+    if raw == -5i32 {
+        return error VkErr.MemoryMapFailed;
+    }
+    if raw == -6i32 {
+        return error VkErr.LayerNotPresent;
+    }
+    if raw == -7i32 {
+        return error VkErr.ExtensionNotPresent;
+    }
+    if raw == -8i32 {
+        return error VkErr.FeatureNotPresent;
+    }
+    if raw == -9i32 {
+        return error VkErr.IncompatibleDriver;
+    }
+    if raw == -10i32 {
+        return error VkErr.TooManyObjects;
+    }
+    if raw == -11i32 {
+        return error VkErr.FormatNotSupported;
+    }
+    if raw == -1000000000i32 {
+        return error VkErr.SurfaceLostKhr;
+    }
+    if raw == -1000001004i32 {
+        return error VkErr.OutOfDateKhr;
+    }
+    error VkErr.Unknown(raw)
+}
+
+-- ── Zero-Niche Opaque Vulkan Handles ─────────────────────────────────────────
+
+pub struct VkInstance {
+    raw: u64,
+}
+
+pub struct VkPhysicalDevice {
+    raw: u64,
+}
+
+pub struct VkDevice {
+    raw: u64,
+}
+
+pub struct VkQueue {
+    raw: u64,
+}
+
+pub struct VkCommandPool {
+    raw: u64,
+}
+
+pub struct VkCommandBuffer {
+    raw: u64,
+}
+
+pub struct VkBuffer {
+    raw: u64,
+}
+
+pub struct VkImage {
+    raw: u64,
+}
+
+pub struct VkImageView {
+    raw: u64,
+}
+
+pub struct VkSampler {
+    raw: u64,
+}
+
+pub struct VkShaderModule {
+    raw: u64,
+}
+
+pub struct VkPipelineLayout {
+    raw: u64,
+}
+
+pub struct VkPipeline {
+    raw: u64,
+}
+
+pub struct VkFence {
+    raw: u64,
+}
+
+pub struct VkSemaphore {
+    raw: u64,
+}
+
+pub struct VkSurfaceKHR {
+    raw: u64,
+}
+
+pub struct VkSwapchainKHR {
+    raw: u64,
+}
+
+derive Clone, Copy, Eq, Debug for VkInstance;
+derive Clone, Copy, Eq, Debug for VkPhysicalDevice;
+derive Clone, Copy, Eq, Debug for VkDevice;
+derive Clone, Copy, Eq, Debug for VkQueue;
+derive Clone, Copy, Eq, Debug for VkCommandPool;
+derive Clone, Copy, Eq, Debug for VkCommandBuffer;
+derive Clone, Copy, Eq, Debug for VkBuffer;
+derive Clone, Copy, Eq, Debug for VkImage;
+derive Clone, Copy, Eq, Debug for VkImageView;
+derive Clone, Copy, Eq, Debug for VkSampler;
+derive Clone, Copy, Eq, Debug for VkShaderModule;
+derive Clone, Copy, Eq, Debug for VkPipelineLayout;
+derive Clone, Copy, Eq, Debug for VkPipeline;
+derive Clone, Copy, Eq, Debug for VkFence;
+derive Clone, Copy, Eq, Debug for VkSemaphore;
+derive Clone, Copy, Eq, Debug for VkSurfaceKHR;
+derive Clone, Copy, Eq, Debug for VkSwapchainKHR;
+
+impl OptionCase for VkInstance {
+    fn option_case_is_some(*self) -> bool { self.raw.* != 0u64 }
+    unsafe fn option_case_null() -> Self { VkInstance { raw: 0u64 } }
+}
+
+impl OptionCase for VkPhysicalDevice {
+    fn option_case_is_some(*self) -> bool { self.raw.* != 0u64 }
+    unsafe fn option_case_null() -> Self { VkPhysicalDevice { raw: 0u64 } }
+}
+
+impl OptionCase for VkDevice {
+    fn option_case_is_some(*self) -> bool { self.raw.* != 0u64 }
+    unsafe fn option_case_null() -> Self { VkDevice { raw: 0u64 } }
+}
+
+impl OptionCase for VkQueue {
+    fn option_case_is_some(*self) -> bool { self.raw.* != 0u64 }
+    unsafe fn option_case_null() -> Self { VkQueue { raw: 0u64 } }
+}
+
+impl OptionCase for VkBuffer {
+    fn option_case_is_some(*self) -> bool { self.raw.* != 0u64 }
+    unsafe fn option_case_null() -> Self { VkBuffer { raw: 0u64 } }
+}
+
+impl OptionCase for VkImage {
+    fn option_case_is_some(*self) -> bool { self.raw.* != 0u64 }
+    unsafe fn option_case_null() -> Self { VkImage { raw: 0u64 } }
+}
+
+impl OptionCase for VkPipeline {
+    fn option_case_is_some(*self) -> bool { self.raw.* != 0u64 }
+    unsafe fn option_case_null() -> Self { VkPipeline { raw: 0u64 } }
+}
+
+impl VkInstance {
+    pub pure fn from_raw(raw: u64) -> Self { VkInstance { raw: raw } }
+    pub pure fn raw_handle(self) -> u64 { self.raw }
+}
+
+impl VkPhysicalDevice {
+    pub pure fn from_raw(raw: u64) -> Self { VkPhysicalDevice { raw: raw } }
+    pub pure fn raw_handle(self) -> u64 { self.raw }
+}
+
+impl VkDevice {
+    pub pure fn from_raw(raw: u64) -> Self { VkDevice { raw: raw } }
+    pub pure fn raw_handle(self) -> u64 { self.raw }
+}
+
+impl VkBuffer {
+    pub pure fn from_raw(raw: u64) -> Self { VkBuffer { raw: raw } }
+    pub pure fn raw_handle(self) -> u64 { self.raw }
+}
+
+impl VkImage {
+    pub pure fn from_raw(raw: u64) -> Self { VkImage { raw: raw } }
+    pub pure fn raw_handle(self) -> u64 { self.raw }
+}
+
+-- ── Structure Types (`VkStructureType`) ──────────────────────────────────────
+
+pub const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0u32;
+pub const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1u32;
+pub const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: u32 = 2u32;
+pub const VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: u32 = 3u32;
+pub const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12u32;
+pub const VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO: u32 = 14u32;
+pub const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: u32 = 16u32;
+pub const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29u32;
+pub const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39u32;
+pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40u32;
+pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42u32;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: u32 = 53u32;
+pub const VK_STRUCTURE_TYPE_RENDERING_INFO: u32 = 1000044000u32;
+pub const VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO: u32 = 1000044001u32;
+pub const VK_STRUCTURE_TYPE_MEMORY_BARRIER_2: u32 = 1000314000u32;
+pub const VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2: u32 = 1000314001u32;
+pub const VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2: u32 = 1000314002u32;
+pub const VK_STRUCTURE_TYPE_DEPENDENCY_INFO: u32 = 1000314003u32;
+pub const VK_STRUCTURE_TYPE_SUBMIT_INFO_2: u32 = 1000314004u32;
+
+-- ── Formats & Image Layouts ──────────────────────────────────────────────────
+
+pub const VK_FORMAT_UNDEFINED: u32 = 0u32;
+pub const VK_FORMAT_R8_UNORM: u32 = 9u32;
+pub const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37u32;
+pub const VK_FORMAT_R8G8B8A8_SRGB: u32 = 43u32;
+pub const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44u32;
+pub const VK_FORMAT_B8G8R8A8_SRGB: u32 = 50u32;
+pub const VK_FORMAT_R16G16B16A16_SFLOAT: u32 = 97u32;
+pub const VK_FORMAT_D32_SFLOAT: u32 = 126u32;
+
+pub const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0u32;
+pub const VK_IMAGE_LAYOUT_GENERAL: u32 = 1u32;
+pub const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2u32;
+pub const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: u32 = 5u32;
+pub const VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: u32 = 6u32;
+pub const VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: u32 = 7u32;
+pub const VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: u32 = 1000001002u32;
+
+-- ── Synchronization2 Stage & Access Flags (`VkPipelineStageFlags2`) ──────────
+
+pub const VK_PIPELINE_STAGE_2_NONE: VkFlags64 = 0u64;
+pub const VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT: VkFlags64 = 0x00000008u64;
+pub const VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT: VkFlags64 = 0x00000080u64;
+pub const VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT: VkFlags64 = 0x00000400u64;
+pub const VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT: VkFlags64 = 0x00000800u64;
+pub const VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT: VkFlags64 = 0x00001000u64;
+pub const VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT: VkFlags64 = 0x00010000u64;
+pub const VK_PIPELINE_STAGE_2_COPY_BIT: VkFlags64 = 0x0000000100000000u64;
+
+pub const VK_ACCESS_2_NONE: VkFlags64 = 0u64;
+pub const VK_ACCESS_2_SHADER_READ_BIT: VkFlags64 = 0x00000020u64;
+pub const VK_ACCESS_2_SHADER_WRITE_BIT: VkFlags64 = 0x00000040u64;
+pub const VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT: VkFlags64 = 0x00000080u64;
+pub const VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT: VkFlags64 = 0x00000100u64;
+pub const VK_ACCESS_2_TRANSFER_READ_BIT: VkFlags64 = 0x00000800u64;
+pub const VK_ACCESS_2_TRANSFER_WRITE_BIT: VkFlags64 = 0x00001000u64;
+pub const VK_ACCESS_2_SHADER_STORAGE_READ_BIT: VkFlags64 = 0x0000000200000000u64;
+pub const VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT: VkFlags64 = 0x0000000400000000u64;
+
+-- ── Usage & Queue Flags ──────────────────────────────────────────────────────
+
+pub const VK_QUEUE_GRAPHICS_BIT: VkFlags = 1u32;
+pub const VK_QUEUE_COMPUTE_BIT: VkFlags = 2u32;
+pub const VK_QUEUE_TRANSFER_BIT: VkFlags = 4u32;
+
+pub const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: VkFlags = 1u32;
+pub const VK_BUFFER_USAGE_TRANSFER_DST_BIT: VkFlags = 2u32;
+pub const VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT: VkFlags = 16u32;
+pub const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: VkFlags = 32u32;
+pub const VK_BUFFER_USAGE_INDEX_BUFFER_BIT: VkFlags = 64u32;
+pub const VK_BUFFER_USAGE_VERTEX_BUFFER_BIT: VkFlags = 128u32;
+pub const VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT: VkFlags = 256u32;
+pub const VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT: VkFlags = 131072u32;
+
+pub const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: VkFlags = 1u32;
+pub const VK_IMAGE_USAGE_TRANSFER_DST_BIT: VkFlags = 2u32;
+pub const VK_IMAGE_USAGE_SAMPLED_BIT: VkFlags = 4u32;
+pub const VK_IMAGE_USAGE_STORAGE_BIT: VkFlags = 8u32;
+pub const VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT: VkFlags = 16u32;
+
+pub const VK_ATTACHMENT_LOAD_OP_LOAD: u32 = 0u32;
+pub const VK_ATTACHMENT_LOAD_OP_CLEAR: u32 = 1u32;
+pub const VK_ATTACHMENT_LOAD_OP_DONT_CARE: u32 = 2u32;
+
+pub const VK_ATTACHMENT_STORE_OP_STORE: u32 = 0u32;
+pub const VK_ATTACHMENT_STORE_OP_DONT_CARE: u32 = 1u32;
