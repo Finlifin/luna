@@ -1,0 +1,329 @@
+{-
+    Modern Flexbox Layout Engine (Taffy-inspired two-pass intrinsic sizing +
+    flex grow/shrink distribution, padding, gap, justify-content, align-items).
+-}
+use geometry.{Insets, Rect, Size, f32_clamp, f32_max, f32_min};
+use std.collections.Vec;
+use std.prelude.*;
+
+pub enum FlexDirection {
+    row,
+    column,
+}
+
+derive Clone, Copy, Eq, Debug for FlexDirection;
+
+pub enum JustifyContent {
+    start,
+    center,
+    end,
+    space_between,
+}
+
+derive Clone, Copy, Eq, Debug for JustifyContent;
+
+pub enum AlignItems {
+    start,
+    center,
+    end,
+    stretch,
+}
+
+derive Clone, Copy, Eq, Debug for AlignItems;
+
+pub struct LayoutStyle {
+    direction: FlexDirection,
+    justify: JustifyContent,
+    align: AlignItems,
+    padding: Insets,
+    gap: f32,
+    width: f32,      -- < 0 means auto
+    height: f32,     -- < 0 means auto
+    min_width: f32,
+    min_height: f32,
+    max_width: f32,  -- < 0 means unbounded
+    max_height: f32, -- < 0 means unbounded
+    flex_grow: f32,
+    flex_shrink: f32,
+}
+
+derive Clone, Copy, Debug for LayoutStyle;
+
+impl LayoutStyle {
+    pub pure fn default_box() -> Self {
+        LayoutStyle {
+            direction: FlexDirection.column,
+            justify: JustifyContent.start,
+            align: AlignItems.stretch,
+            padding: Insets.zero(),
+            gap: 0.0f32,
+            width: -1.0f32,
+            height: -1.0f32,
+            min_width: 0.0f32,
+            min_height: 0.0f32,
+            max_width: -1.0f32,
+            max_height: -1.0f32,
+            flex_grow: 0.0f32,
+            flex_shrink: 1.0f32,
+        }
+    }
+
+    pub pure fn fixed(w: f32, h: f32) -> Self {
+        var s = Self.default_box();
+        s.width = f32_max(0.0f32, w);
+        s.height = f32_max(0.0f32, h);
+        s
+    }
+
+    pub pure fn row(gap: f32) -> Self {
+        var s = Self.default_box();
+        s.direction = FlexDirection.row;
+        s.gap = f32_max(0.0f32, gap);
+        s
+    }
+
+    pub pure fn column(gap: f32) -> Self {
+        var s = Self.default_box();
+        s.direction = FlexDirection.column;
+        s.gap = f32_max(0.0f32, gap);
+        s
+    }
+
+    pub pure fn with_padding(self, p: Insets) -> Self {
+        var s = self;
+        s.padding = p;
+        s
+    }
+
+    pub pure fn with_size(self, w: f32, h: f32) -> Self {
+        var s = self;
+        s.width = w;
+        s.height = h;
+        s
+    }
+
+    pub pure fn with_grow(self, grow: f32) -> Self {
+        var s = self;
+        s.flex_grow = f32_max(0.0f32, grow);
+        s
+    }
+
+    pub pure fn with_justify(self, j: JustifyContent) -> Self {
+        var s = self;
+        s.justify = j;
+        s
+    }
+
+    pub pure fn with_align(self, a: AlignItems) -> Self {
+        var s = self;
+        s.align = a;
+        s
+    }
+}
+
+struct LayoutNode {
+    style: LayoutStyle,
+    children: Vec<usize>,
+    computed: Rect,
+}
+
+pub struct LayoutTree {
+    nodes: Vec<LayoutNode>,
+}
+
+impl LayoutTree {
+    pub fn new() -> Self {
+        LayoutTree {
+            nodes: Vec<LayoutNode>.new(),
+        }
+    }
+
+    pub fn add_node(*self, style: LayoutStyle) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(LayoutNode {
+            style: style,
+            children: Vec<usize>.new(),
+            computed: Rect.new(0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        });
+        id
+    }
+
+    pub fn add_child(*self, parent: usize, child: usize) {
+        if parent < self.nodes.len() and child < self.nodes.len() and parent != child {
+            self.nodes[parent].children.push(child);
+        }
+    }
+
+    pub fn rect_of(*self, node_id: usize) -> Rect {
+        self.nodes[node_id].computed.*
+    }
+
+    fn measure_intrinsic(*self, id: usize) -> Size {
+        let st = self.nodes[id].style.*;
+        let child_count = self.nodes[id].children.len();
+        var content_w = 0.0f32;
+        var content_h = 0.0f32;
+        var i: usize = 0;
+        while i < child_count {
+            let cid = self.nodes[id].children[i].*;
+            let cs = self.measure_intrinsic(cid);
+            st.direction match {
+                FlexDirection.row => {
+                    content_w += cs.width;
+                    if i > 0usize {
+                        content_w += st.gap;
+                    }
+                    content_h = f32_max(content_h, cs.height);
+                },
+                FlexDirection.column => {
+                    content_h += cs.height;
+                    if i > 0usize {
+                        content_h += st.gap;
+                    }
+                    content_w = f32_max(content_w, cs.width);
+                },
+            }
+            i += 1;
+        }
+        var w = if st.width >= 0.0f32 {
+            st.width
+        } else {
+            content_w + st.padding.horizontal_sum()
+        };
+        var h = if st.height >= 0.0f32 {
+            st.height
+        } else {
+            content_h + st.padding.vertical_sum()
+        };
+        w = f32_max(w, st.min_width);
+        h = f32_max(h, st.min_height);
+        if st.max_width >= 0.0f32 {
+            w = f32_min(w, st.max_width);
+        }
+        if st.max_height >= 0.0f32 {
+            h = f32_min(h, st.max_height);
+        }
+        Size.new(w, h)
+    }
+
+    fn layout_node(*self, id: usize, box_rect: Rect) {
+        self.nodes[id].computed.* = box_rect;
+        let st = self.nodes[id].style.*;
+        let inner = box_rect.inset(st.padding);
+        let n = self.nodes[id].children.len();
+        if n == 0usize {
+            return;
+        }
+        let is_row = st.direction match {
+            FlexDirection.row => true,
+            FlexDirection.column => false,
+        };
+        let main_avail = if is_row { inner.width } else { inner.height };
+        let cross_avail = if is_row { inner.height } else { inner.width };
+        let total_gaps = if n > 1usize {
+            st.gap * (n - 1usize).as(f32)
+        } else {
+            0.0f32
+        };
+
+        var bases = Vec<f32>.with_capacity(n);
+        var crosses = Vec<f32>.with_capacity(n);
+        var total_base = total_gaps;
+        var total_grow = 0.0f32;
+        var total_shrink = 0.0f32;
+
+        var i: usize = 0;
+        while i < n {
+            let cid = self.nodes[id].children[i].*;
+            let cst = self.nodes[cid].style.*;
+            let intr = self.measure_intrinsic(cid);
+            let b = if is_row { intr.width } else { intr.height };
+            let c = if is_row { intr.height } else { intr.width };
+            bases.push(b);
+            crosses.push(c);
+            total_base += b;
+            total_grow += cst.flex_grow;
+            total_shrink += cst.flex_shrink;
+            i += 1;
+        }
+
+        let free_space = main_avail - total_base;
+        var final_mains = Vec<f32>.with_capacity(n);
+        var used_main = total_gaps;
+        var j: usize = 0;
+        while j < n {
+            let cid = self.nodes[id].children[j].*;
+            let cst = self.nodes[cid].style.*;
+            var m = bases[j].*;
+            if free_space > 0.0f32 and total_grow > 0.0f32 and cst.flex_grow > 0.0f32 {
+                m += free_space * (cst.flex_grow / total_grow);
+            } else if free_space < 0.0f32 and total_shrink > 0.0f32 and cst.flex_shrink > 0.0f32 {
+                m = f32_max(0.0f32, m + free_space * (cst.flex_shrink / total_shrink));
+            }
+            final_mains.push(m);
+            used_main += m;
+            j += 1;
+        }
+
+        let rem = f32_max(0.0f32, main_avail - used_main);
+        var cursor = st.justify match {
+            JustifyContent.start => 0.0f32,
+            JustifyContent.center => rem * 0.5f32,
+            JustifyContent.end => rem,
+            JustifyContent.space_between => 0.0f32,
+        };
+        let extra_gap = st.justify match {
+            JustifyContent.space_between => {
+                if n > 1usize {
+                    rem / (n - 1usize).as(f32)
+                } else {
+                    0.0f32
+                }
+            },
+            _ => 0.0f32,
+        };
+
+        var k: usize = 0;
+        while k < n {
+            let cid = self.nodes[id].children[k].*;
+            let cst = self.nodes[cid].style.*;
+            let m = final_mains[k].*;
+            let has_fixed_cross = if is_row {
+                cst.height >= 0.0f32
+            } else {
+                cst.width >= 0.0f32
+            };
+            let cross = st.align match {
+                AlignItems.stretch => {
+                    if has_fixed_cross {
+                        crosses[k].*
+                    } else {
+                        cross_avail
+                    }
+                },
+                _ => f32_min(crosses[k].*, cross_avail),
+            };
+            let cross_off = st.align match {
+                AlignItems.start => 0.0f32,
+                AlignItems.stretch => 0.0f32,
+                AlignItems.center => f32_max(0.0f32, (cross_avail - cross) * 0.5f32),
+                AlignItems.end => f32_max(0.0f32, cross_avail - cross),
+            };
+            let child_rect = if is_row {
+                Rect.new(inner.x + cursor, inner.y + cross_off, m, cross)
+            } else {
+                Rect.new(inner.x + cross_off, inner.y + cursor, cross, m)
+            };
+            self.layout_node(cid, child_rect);
+            cursor += m + st.gap + extra_gap;
+            k += 1;
+        }
+    }
+
+    pub fn compute(*self, root: usize, viewport: Size) {
+        if root >= self.nodes.len() {
+            return;
+        }
+        self.layout_node(root, Rect.new(0.0f32, 0.0f32, viewport.width, viewport.height));
+    }
+}

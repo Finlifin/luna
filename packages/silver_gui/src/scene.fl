@@ -1,0 +1,289 @@
+{-
+    Vello-inspired Analytic SDF 2D Scene Graph & Renderer:
+    - Exact rounded-rectangle SDF (`sd_rounded_box`) with 1px analytic AA.
+    - Soft analytic box shadow falloff & Oklab perceptual linear gradients.
+    - Nested clip-rect stack & alpha-composited `GlyphAtlas` text rendering.
+    - Renders deterministically into `wgpu_kit.Framebuffer`.
+-}
+use builtin.math.{exp, sqrt};
+use font.{GlyphAtlas, GlyphEntry, TextLayout};
+use geometry.{CornerRadii, Rect, Vec2, f32_abs, f32_clamp, f32_max, f32_min};
+use std.collections.Vec;
+use std.prelude.*;
+use wgpu_kit.{Framebuffer, LinearColor, ScissorRect};
+
+pub struct BoxShadow {
+    offset: Vec2,
+    blur_radius: f32,
+    spread: f32,
+    color: LinearColor,
+}
+
+derive Clone, Copy, Debug for BoxShadow;
+
+impl BoxShadow {
+    pub pure fn none() -> Self {
+        BoxShadow {
+            offset: Vec2.zero(),
+            blur_radius: 0.0f32,
+            spread: 0.0f32,
+            color: LinearColor.transparent(),
+        }
+    }
+
+    pub pure fn new(offset: Vec2, blur_radius: f32, spread: f32, color: LinearColor) -> Self {
+        BoxShadow {
+            offset: offset,
+            blur_radius: f32_max(0.0f32, blur_radius),
+            spread: spread,
+            color: color,
+        }
+    }
+}
+
+pub enum FillStyle {
+    solid(LinearColor),
+    linear_vertical(LinearColor, LinearColor),
+    linear_horizontal(LinearColor, LinearColor),
+}
+
+derive Clone, Copy, Debug for FillStyle;
+
+impl FillStyle {
+    pub pure fn sample(self, u: f32, v: f32) -> LinearColor {
+        self match {
+            .solid(c) => c,
+            .linear_vertical(top, bottom) => top.lerp_oklab(bottom, v),
+            .linear_horizontal(left, right) => left.lerp_oklab(right, u),
+        }
+    }
+}
+
+pub struct RoundedRectCmd {
+    rect: Rect,
+    radii: CornerRadii,
+    fill: FillStyle,
+    border_width: f32,
+    border_color: LinearColor,
+    shadow: BoxShadow,
+}
+
+derive Clone, Copy, Debug for RoundedRectCmd;
+
+pub struct GlyphQuadCmd {
+    entry: GlyphEntry,
+    x: f32,
+    y: f32,
+    color: LinearColor,
+}
+
+derive Clone, Copy, Debug for GlyphQuadCmd;
+
+pub enum SceneCmd {
+    rounded_rect(RoundedRectCmd),
+    glyph_quad(GlyphQuadCmd),
+    push_clip(Rect),
+    pop_clip,
+}
+
+derive Clone, Copy, Debug for SceneCmd;
+
+{- Exact signed distance to an axis-aligned rounded box centered at the origin. -}
+pub pure fn sd_rounded_box(p: Vec2, half_size: Vec2, radii: CornerRadii) -> f32 {
+    let r = if p.x >= 0.0f32 {
+        if p.y >= 0.0f32 { radii.bottom_right } else { radii.top_right }
+    } else {
+        if p.y >= 0.0f32 { radii.bottom_left } else { radii.top_left }
+    };
+    let max_r = f32_min(half_size.x, half_size.y);
+    let rc = f32_clamp(r, 0.0f32, max_r);
+    let qx = f32_abs(p.x) - half_size.x + rc;
+    let qy = f32_abs(p.y) - half_size.y + rc;
+    let ox = f32_max(qx, 0.0f32);
+    let oy = f32_max(qy, 0.0f32);
+    f32_min(f32_max(qx, qy), 0.0f32) + sqrt(ox * ox + oy * oy) - rc
+}
+
+pub struct Scene {
+    background: LinearColor,
+    commands: Vec<SceneCmd>,
+}
+
+impl Scene {
+    pub fn new(background: LinearColor) -> Self {
+        Scene {
+            background: background,
+            commands: Vec<SceneCmd>.new(),
+        }
+    }
+
+    pub fn command_count(*self) -> usize {
+        self.commands.len()
+    }
+
+    pub fn push_rounded_rect(*self, cmd: RoundedRectCmd) {
+        self.commands.push(SceneCmd.rounded_rect(cmd));
+    }
+
+    pub fn push_clip(*self, rect: Rect) {
+        self.commands.push(SceneCmd.push_clip(rect));
+    }
+
+    pub fn pop_clip(*self) {
+        self.commands.push(SceneCmd.pop_clip);
+    }
+
+    pub fn push_text_layout(*self, origin: Vec2, layout: *TextLayout, color: LinearColor) {
+        var i: usize = 0;
+        let n = layout.glyph_count();
+        while i < n {
+            let pg = layout.glyph_at(i);
+            self.commands.push(SceneCmd.glyph_quad(GlyphQuadCmd {
+                entry: pg.entry,
+                x: origin.x + pg.x,
+                y: origin.y + pg.y,
+                color: color,
+            }));
+            i += 1;
+        }
+    }
+
+    {- Rasterize the entire scene into `fb` using analytic SDF anti-aliasing and Oklab fills. -}
+    pub fn render_to(*self, fb: *Framebuffer, atlas: *GlyphAtlas) {
+        fb.reset_scissor();
+        fb.clear(self.background.*);
+        let full_clip = Rect.new(0.0f32, 0.0f32, fb.width().as(f32), fb.height().as(f32));
+        var clip_stack = Vec<Rect>.new();
+        clip_stack.push(full_clip);
+
+        var i: usize = 0;
+        while i < self.commands.len() {
+            let cmd = self.commands[i].*;
+            let cur_clip = clip_stack[clip_stack.len() - 1usize].*;
+            cmd match {
+                SceneCmd.push_clip(r) => {
+                    let next = cur_clip.intersect(r);
+                    clip_stack.push(next);
+                    fb.set_scissor(ScissorRect {
+                        x: next.x.as(i32),
+                        y: next.y.as(i32),
+                        width: next.width.as(u32),
+                        height: next.height.as(u32),
+                    });
+                },
+                SceneCmd.pop_clip => {
+                    if clip_stack.len() > 1usize {
+                        let _ = clip_stack.pop();
+                    }
+                    let top = clip_stack[clip_stack.len() - 1usize].*;
+                    fb.set_scissor(ScissorRect {
+                        x: top.x.as(i32),
+                        y: top.y.as(i32),
+                        width: top.width.as(u32),
+                        height: top.height.as(u32),
+                    });
+                },
+                SceneCmd.rounded_rect(rr) => {
+                    rasterize_rounded_rect(fb, rr, cur_clip);
+                },
+                SceneCmd.glyph_quad(gq) => {
+                    rasterize_glyph_quad(fb, atlas, gq);
+                },
+            }
+            i += 1;
+        }
+        fb.reset_scissor();
+    }
+}
+
+fn rasterize_rounded_rect(fb: *Framebuffer, rr: RoundedRectCmd, clip: Rect) {
+    let sh = rr.shadow;
+    let pad = if sh.color.a > 0.001f32 {
+        sh.blur_radius * 2.5f32 + f32_max(0.0f32, sh.spread) + 2.0f32
+    } else {
+        2.0f32
+    };
+    let bounds = Rect.new(
+        rr.rect.x - pad + f32_min(0.0f32, sh.offset.x),
+        rr.rect.y - pad + f32_min(0.0f32, sh.offset.y),
+        rr.rect.width + pad * 2.0f32 + f32_abs(sh.offset.x),
+        rr.rect.height + pad * 2.0f32 + f32_abs(sh.offset.y),
+    )
+    .intersect(clip);
+
+    let x0 = bounds.x.as(i32);
+    let y0 = bounds.y.as(i32);
+    let x1 = (bounds.right() + 1.0f32).as(i32);
+    let y1 = (bounds.bottom() + 1.0f32).as(i32);
+
+    let center = rr.rect.center();
+    let half = Vec2.new(rr.rect.width * 0.5f32, rr.rect.height * 0.5f32);
+    let sh_center = center.add(sh.offset);
+    let sh_half = Vec2.new(
+        f32_max(0.0f32, half.x + sh.spread),
+        f32_max(0.0f32, half.y + sh.spread),
+    );
+    let inv_w = if rr.rect.width > 0.0f32 { 1.0f32 / rr.rect.width } else { 0.0f32 };
+    let inv_h = if rr.rect.height > 0.0f32 { 1.0f32 / rr.rect.height } else { 0.0f32 };
+
+    var py: i32 = y0;
+    while py < y1 {
+        var px: i32 = x0;
+        while px < x1 {
+            let p = Vec2.new(px.as(f32) + 0.5f32, py.as(f32) + 0.5f32);
+            -- 1. Analytic soft drop shadow
+            if sh.color.a > 0.001f32 {
+                let sd_sh = sd_rounded_box(p.sub(sh_center), sh_half, rr.radii);
+                let sigma = f32_max(0.75f32, sh.blur_radius * 0.5f32);
+                let falloff = if sd_sh <= 0.0f32 {
+                    1.0f32
+                } else {
+                    let t = sd_sh / sigma;
+                    exp(-0.5f32 * t * t)
+                };
+                if falloff > 0.002f32 {
+                    fb.blend_pixel(px, py, sh.color.with_alpha(sh.color.a * falloff));
+                }
+            }
+            -- 2. Main rounded-rect body + analytic 1px AA + optional border
+            let d = sd_rounded_box(p.sub(center), half, rr.radii);
+            let cov = f32_clamp(0.5f32 - d, 0.0f32, 1.0f32);
+            if cov > 0.001f32 {
+                let u = f32_clamp((p.x - rr.rect.x) * inv_w, 0.0f32, 1.0f32);
+                let v = f32_clamp((p.y - rr.rect.y) * inv_h, 0.0f32, 1.0f32);
+                let base_c = rr.fill.sample(u, v);
+                if rr.border_width > 0.0f32 and d > -rr.border_width {
+                    let b_t = f32_clamp(d + rr.border_width + 0.5f32, 0.0f32, 1.0f32);
+                    let col = base_c.lerp_oklab(rr.border_color, b_t);
+                    fb.blend_pixel(px, py, col.with_alpha(col.a * cov));
+                } else {
+                    fb.blend_pixel(px, py, base_c.with_alpha(base_c.a * cov));
+                }
+            }
+            px += 1i32;
+        }
+        py += 1i32;
+    }
+}
+
+fn rasterize_glyph_quad(fb: *Framebuffer, atlas: *GlyphAtlas, gq: GlyphQuadCmd) {
+    let bx = gq.x.as(i32);
+    let by = gq.y.as(i32);
+    var dy: u32 = 0u32;
+    while dy < gq.entry.height {
+        var dx: u32 = 0u32;
+        while dx < gq.entry.width {
+            let a_u8 = atlas.sample_alpha(gq.entry.atlas_x + dx, gq.entry.atlas_y + dy);
+            if a_u8 > 0u8 {
+                let cov = a_u8.as(f32) / 255.0f32;
+                fb.blend_pixel(
+                    bx + dx.as(i32),
+                    by + dy.as(i32),
+                    gq.color.with_alpha(gq.color.a * cov),
+                );
+            }
+            dx += 1u32;
+        }
+        dy += 1u32;
+    }
+}

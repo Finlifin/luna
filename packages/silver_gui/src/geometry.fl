@@ -1,0 +1,288 @@
+{-
+    Zero-allocation 2D geometry primitives (`Vec2`, `Size`, `Rect`, `Insets`,
+    `CornerRadii`, `Affine2D`) for Silver GUI layout, hit-testing, and SDF
+    rendering.
+-}
+use builtin.math.sqrt;
+
+pub pure fn f32_min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+pub pure fn f32_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+pub pure fn f32_abs(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+pub pure fn f32_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    f32_min(f32_max(x, lo), hi)
+}
+
+pub struct Vec2 {
+    x: f32,
+    y: f32,
+}
+
+derive Clone, Copy, Debug for Vec2;
+
+impl Vec2 {
+    pub pure fn new(x: f32, y: f32) -> Self {
+        Vec2 { x: x, y: y }
+    }
+
+    pub pure fn zero() -> Self {
+        Vec2 { x: 0.0f32, y: 0.0f32 }
+    }
+
+    pub pure fn add(self, other: Self) -> Self {
+        Vec2 { x: self.x + other.x, y: self.y + other.y }
+    }
+
+    pub pure fn sub(self, other: Self) -> Self {
+        Vec2 { x: self.x - other.x, y: self.y - other.y }
+    }
+
+    pub pure fn scale(self, s: f32) -> Self {
+        Vec2 { x: self.x * s, y: self.y * s }
+    }
+
+    pub pure fn dot(self, other: Self) -> f32 {
+        self.x * other.x + self.y * other.y
+    }
+
+    pub pure fn length(self) -> f32 {
+        sqrt(self.x * self.x + self.y * self.y)
+    }
+}
+
+pub struct Size {
+    width: f32,
+    height: f32,
+}
+
+derive Clone, Copy, Debug for Size;
+
+impl Size {
+    pub pure fn new(width: f32, height: f32) -> Self {
+        Size {
+            width: f32_max(0.0f32, width),
+            height: f32_max(0.0f32, height),
+        }
+    }
+
+    pub pure fn zero() -> Self {
+        Size { width: 0.0f32, height: 0.0f32 }
+    }
+}
+
+pub struct Insets {
+    top: f32,
+    right: f32,
+    bottom: f32,
+    left: f32,
+}
+
+derive Clone, Copy, Debug for Insets;
+
+impl Insets {
+    pub pure fn zero() -> Self {
+        Insets { top: 0.0f32, right: 0.0f32, bottom: 0.0f32, left: 0.0f32 }
+    }
+
+    pub pure fn all(v: f32) -> Self {
+        let p = f32_max(0.0f32, v);
+        Insets { top: p, right: p, bottom: p, left: p }
+    }
+
+    pub pure fn symmetric(horizontal: f32, vertical: f32) -> Self {
+        let h = f32_max(0.0f32, horizontal);
+        let v = f32_max(0.0f32, vertical);
+        Insets { top: v, right: h, bottom: v, left: h }
+    }
+
+    pub pure fn horizontal_sum(self) -> f32 {
+        self.left + self.right
+    }
+
+    pub pure fn vertical_sum(self) -> f32 {
+        self.top + self.bottom
+    }
+}
+
+pub struct CornerRadii {
+    top_left: f32,
+    top_right: f32,
+    bottom_right: f32,
+    bottom_left: f32,
+}
+
+derive Clone, Copy, Debug for CornerRadii;
+
+impl CornerRadii {
+    pub pure fn zero() -> Self {
+        CornerRadii {
+            top_left: 0.0f32,
+            top_right: 0.0f32,
+            bottom_right: 0.0f32,
+            bottom_left: 0.0f32,
+        }
+    }
+
+    pub pure fn uniform(r: f32) -> Self {
+        let c = f32_max(0.0f32, r);
+        CornerRadii {
+            top_left: c,
+            top_right: c,
+            bottom_right: c,
+            bottom_left: c,
+        }
+    }
+}
+
+pub struct Rect {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+derive Clone, Copy, Debug for Rect;
+
+impl Rect {
+    pub pure fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Rect {
+            x: x,
+            y: y,
+            width: f32_max(0.0f32, width),
+            height: f32_max(0.0f32, height),
+        }
+    }
+
+    pub pure fn right(self) -> f32 {
+        self.x + self.width
+    }
+
+    pub pure fn bottom(self) -> f32 {
+        self.y + self.height
+    }
+
+    pub pure fn center(self) -> Vec2 {
+        Vec2 {
+            x: self.x + self.width * 0.5f32,
+            y: self.y + self.height * 0.5f32,
+        }
+    }
+
+    pub pure fn contains(self, p: Vec2) -> bool {
+        p.x >= self.x and p.x < self.x + self.width and p.y >= self.y and p.y < self.y + self.height
+    }
+
+    pub pure fn inset(self, insets: Insets) -> Self {
+        Rect.new(
+            self.x + insets.left,
+            self.y + insets.top,
+            self.width - insets.horizontal_sum(),
+            self.height - insets.vertical_sum(),
+        )
+    }
+
+    pub pure fn intersect(self, other: Self) -> Self {
+        let x0 = f32_max(self.x, other.x);
+        let y0 = f32_max(self.y, other.y);
+        let x1 = f32_min(self.right(), other.right());
+        let y1 = f32_min(self.bottom(), other.bottom());
+        Rect.new(x0, y0, f32_max(0.0f32, x1 - x0), f32_max(0.0f32, y1 - y0))
+    }
+}
+
+{- 2D affine transform matrix `[m00 m01 tx; m10 m11 ty]`. -}
+pub struct Affine2D {
+    m00: f32,
+    m01: f32,
+    m10: f32,
+    m11: f32,
+    tx: f32,
+    ty: f32,
+}
+
+derive Clone, Copy, Debug for Affine2D;
+
+impl Affine2D {
+    pub pure fn identity() -> Self {
+        Affine2D {
+            m00: 1.0f32,
+            m01: 0.0f32,
+            m10: 0.0f32,
+            m11: 1.0f32,
+            tx: 0.0f32,
+            ty: 0.0f32,
+        }
+    }
+
+    pub pure fn translate(dx: f32, dy: f32) -> Self {
+        Affine2D {
+            m00: 1.0f32,
+            m01: 0.0f32,
+            m10: 0.0f32,
+            m11: 1.0f32,
+            tx: dx,
+            ty: dy,
+        }
+    }
+
+    pub pure fn scale(sx: f32, sy: f32) -> Self {
+        Affine2D {
+            m00: sx,
+            m01: 0.0f32,
+            m10: 0.0f32,
+            m11: sy,
+            tx: 0.0f32,
+            ty: 0.0f32,
+        }
+    }
+
+    pub pure fn transform_point(self, p: Vec2) -> Vec2 {
+        Vec2 {
+            x: self.m00 * p.x + self.m01 * p.y + self.tx,
+            y: self.m10 * p.x + self.m11 * p.y + self.ty,
+        }
+    }
+
+    pub pure fn then(self, next: Self) -> Self {
+        Affine2D {
+            m00: next.m00 * self.m00 + next.m01 * self.m10,
+            m01: next.m00 * self.m01 + next.m01 * self.m11,
+            m10: next.m10 * self.m00 + next.m11 * self.m10,
+            m11: next.m10 * self.m01 + next.m11 * self.m11,
+            tx: next.m00 * self.tx + next.m01 * self.ty + next.tx,
+            ty: next.m10 * self.tx + next.m11 * self.ty + next.ty,
+        }
+    }
+
+    pub pure fn determinant(self) -> f32 {
+        self.m00 * self.m11 - self.m01 * self.m10
+    }
+
+    pub pure fn inverse(self) -> ?Self {
+        let det = self.determinant();
+        if f32_abs(det) < 0.000001f32 {
+            return null;
+        }
+        let inv = 1.0f32 / det;
+        let m00 = self.m11 * inv;
+        let m01 = -self.m01 * inv;
+        let m10 = -self.m10 * inv;
+        let m11 = self.m00 * inv;
+        Affine2D {
+            m00: m00,
+            m01: m01,
+            m10: m10,
+            m11: m11,
+            tx: -(m00 * self.tx + m01 * self.ty),
+            ty: -(m10 * self.tx + m11 * self.ty),
+        }
+    }
+}

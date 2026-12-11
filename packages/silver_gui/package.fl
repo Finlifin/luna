@@ -1,0 +1,29 @@
+{-
+    Package manifest for `lang.flurry.packages.silver_gui`.
+    Silver GUI First Edition: modern GPU-first 2D analytic-SDF scene renderer,
+    pure-Flurry SFNT/TrueType font parser + shelf-packed glyph atlas,
+    Flexbox layout engine, and algebraic-effect declarative UI framework.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "silver_gui",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Silver GUI First Edition: analytic SDF renderer, SFNT font & glyph atlas, Flexbox layout, and algebraic-effect declarative UI",
+    dependencies: {
+        std: {
+            namespace: "lang.flurry",
+        },
+        wgpu_kit: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../wgpu_kit",
+        },
+        async_rt: {
+            namespace: "lang.flurry.packages",
+            version: "^0.1.0",
+            path: "../async_rt",
+        },
+    },
+}

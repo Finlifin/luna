@@ -1,0 +1,340 @@
+{-
+    Silver GUI Algebraic-Effect Declarative UI, Theme Tokens, Hit-Testing,
+    and End-to-End Frame Pipeline.
+
+    Widgets read design tokens from the ambient `ui_theme()` algebraic effect
+    (zero prop-drilling!), lay out via `LayoutTree`, hit-test pointer events,
+    and emit analytic SDF primitives into `Scene`.
+-}
+use font.{GlyphAtlas, shape_text};
+use geometry.{CornerRadii, Insets, Rect, Size, Vec2};
+use layout.{AlignItems, FlexDirection, JustifyContent, LayoutStyle, LayoutTree};
+use scene.{BoxShadow, FillStyle, RoundedRectCmd, Scene};
+use std.collections.Vec;
+use std.prelude.*;
+use wgpu_kit.{Framebuffer, LinearColor};
+
+pub struct Theme {
+    canvas_bg: LinearColor,
+    panel_bg: LinearColor,
+    panel_border: LinearColor,
+    accent_start: LinearColor,
+    accent_end: LinearColor,
+    accent_hover: LinearColor,
+    text_primary: LinearColor,
+    text_muted: LinearColor,
+    shadow_color: LinearColor,
+    corner_radius: f32,
+}
+
+derive Clone, Copy, Debug for Theme;
+
+impl Theme {
+    pub pure fn silver_dark() -> Self {
+        Theme {
+            canvas_bg: LinearColor.from_hex(0x0F1117u32, 1.0f32),
+            panel_bg: LinearColor.from_hex(0x181C26u32, 1.0f32),
+            panel_border: LinearColor.from_hex(0x2A3142u32, 1.0f32),
+            accent_start: LinearColor.from_hex(0x3B82F6u32, 1.0f32),
+            accent_end: LinearColor.from_hex(0x8B5CF6u32, 1.0f32),
+            accent_hover: LinearColor.from_hex(0x60A5FAu32, 1.0f32),
+            text_primary: LinearColor.from_hex(0xF1F5F9u32, 1.0f32),
+            text_muted: LinearColor.from_hex(0x94A3B8u32, 1.0f32),
+            shadow_color: LinearColor.from_hex(0x000000u32, 0.45f32),
+            corner_radius: 10.0f32,
+        }
+    }
+
+    pub pure fn silver_light() -> Self {
+        Theme {
+            canvas_bg: LinearColor.from_hex(0xF8FAFCu32, 1.0f32),
+            panel_bg: LinearColor.from_hex(0xFFFFFFu32, 1.0f32),
+            panel_border: LinearColor.from_hex(0xE2E8F0u32, 1.0f32),
+            accent_start: LinearColor.from_hex(0x2563EBu32, 1.0f32),
+            accent_end: LinearColor.from_hex(0x7C3AEDu32, 1.0f32),
+            accent_hover: LinearColor.from_hex(0x3B82F6u32, 1.0f32),
+            text_primary: LinearColor.from_hex(0x0F172Au32, 1.0f32),
+            text_muted: LinearColor.from_hex(0x64748Bu32, 1.0f32),
+            shadow_color: LinearColor.from_hex(0x0F172Au32, 0.14f32),
+            corner_radius: 10.0f32,
+        }
+    }
+}
+
+{- Ambient UI theme algebraic effect: widgets read tokens without prop-drilling. -}
+pub effect ui_theme() -> Theme;
+
+pub enum WidgetKind {
+    container,
+    card,
+    label(str, u16),
+    button(u32, str),
+    progress_bar(f32),
+}
+
+derive Clone, Copy, Debug for WidgetKind;
+
+struct WidgetNode {
+    layout_id: usize,
+    kind: WidgetKind,
+    fill: FillStyle,
+    border_width: f32,
+    border_color: LinearColor,
+    radii: CornerRadii,
+    shadow: BoxShadow,
+    text_color: LinearColor,
+    interactive_id: u32, -- 0 = non-interactive
+}
+
+derive Clone, Copy for WidgetNode;
+
+pub struct UiTree {
+    layout: LayoutTree,
+    widgets: Vec<WidgetNode>,
+    hovered_id: u32,
+}
+
+impl UiTree {
+    pub fn new() -> Self {
+        UiTree {
+            layout: LayoutTree.new(),
+            widgets: Vec<WidgetNode>.new(),
+            hovered_id: 0u32,
+        }
+    }
+
+    pub fn set_hovered(*self, interactive_id: u32) {
+        self.hovered_id.* = interactive_id;
+    }
+
+    pub fn vstack(*self, gap: f32, padding: Insets) -> usize {
+        let lid = self
+            .layout
+            .add_node(LayoutStyle.column(gap).with_padding(padding));
+        let wid = self.widgets.len();
+        self.widgets.push(WidgetNode {
+            layout_id: lid,
+            kind: .container,
+            fill: .solid(LinearColor.transparent()),
+            border_width: 0.0f32,
+            border_color: LinearColor.transparent(),
+            radii: CornerRadii.zero(),
+            shadow: BoxShadow.none(),
+            text_color: LinearColor.transparent(),
+            interactive_id: 0u32,
+        });
+        wid
+    }
+
+    pub fn hstack(*self, gap: f32, padding: Insets) -> usize {
+        let lid = self
+            .layout
+            .add_node(LayoutStyle.row(gap).with_padding(padding));
+        let wid = self.widgets.len();
+        self.widgets.push(WidgetNode {
+            layout_id: lid,
+            kind: .container,
+            fill: .solid(LinearColor.transparent()),
+            border_width: 0.0f32,
+            border_color: LinearColor.transparent(),
+            radii: CornerRadii.zero(),
+            shadow: BoxShadow.none(),
+            text_color: LinearColor.transparent(),
+            interactive_id: 0u32,
+        });
+        wid
+    }
+
+    pub fn card(*self, gap: f32, padding: Insets) -> #ui_theme usize {
+        let theme = ui_theme()#;
+        let lid = self
+            .layout
+            .add_node(LayoutStyle.column(gap).with_padding(padding));
+        let wid = self.widgets.len();
+        self.widgets.push(WidgetNode {
+            layout_id: lid,
+            kind: .card,
+            fill: .solid(theme.panel_bg),
+            border_width: 1.0f32,
+            border_color: theme.panel_border,
+            radii: CornerRadii.uniform(theme.corner_radius),
+            shadow: BoxShadow.new(Vec2.new(0.0f32, 4.0f32), 8.0f32, 0.0f32, theme.shadow_color),
+            text_color: theme.text_primary,
+            interactive_id: 0u32,
+        });
+        wid
+    }
+
+    pub fn label(*self, text: str, px_size: u16) -> #ui_theme usize {
+        let theme = ui_theme()#;
+        let approx_w = text.len().as(f32) * (px_size.as(f32) * 0.65f32);
+        let approx_h = px_size.as(f32) * 1.25f32;
+        let lid = self.layout.add_node(LayoutStyle.fixed(approx_w, approx_h));
+        let wid = self.widgets.len();
+        self.widgets.push(WidgetNode {
+            layout_id: lid,
+            kind: .label(text, px_size),
+            fill: .solid(LinearColor.transparent()),
+            border_width: 0.0f32,
+            border_color: LinearColor.transparent(),
+            radii: CornerRadii.zero(),
+            shadow: BoxShadow.none(),
+            text_color: theme.text_primary,
+            interactive_id: 0u32,
+        });
+        wid
+    }
+
+    pub fn button(*self, action_id: u32, text: str, width: f32, height: f32) -> #ui_theme usize {
+        let theme = ui_theme()#;
+        let lid = self.layout.add_node(LayoutStyle.fixed(width, height));
+        let wid = self.widgets.len();
+        let fill = if self.hovered_id.* == action_id and action_id != 0u32 {
+            FillStyle.solid(theme.accent_hover)
+        } else {
+            FillStyle.linear_horizontal(theme.accent_start, theme.accent_end)
+        };
+        self.widgets.push(WidgetNode {
+            layout_id: lid,
+            kind: .button(action_id, text),
+            fill: fill,
+            border_width: 0.0f32,
+            border_color: LinearColor.transparent(),
+            radii: CornerRadii.uniform(6.0f32),
+            shadow: BoxShadow.none(),
+            text_color: theme.text_primary,
+            interactive_id: action_id,
+        });
+        wid
+    }
+
+    pub fn progress_bar(*self, ratio: f32, height: f32) -> #ui_theme usize {
+        let theme = ui_theme()#;
+        let lid = self.layout.add_node(LayoutStyle.default_box().with_size(-1.0f32, height));
+        let wid = self.widgets.len();
+        self.widgets.push(WidgetNode {
+            layout_id: lid,
+            kind: .progress_bar(ratio),
+            fill: .solid(theme.panel_border),
+            border_width: 0.0f32,
+            border_color: LinearColor.transparent(),
+            radii: CornerRadii.uniform(height * 0.5f32),
+            shadow: BoxShadow.none(),
+            text_color: theme.accent_start,
+            interactive_id: 0u32,
+        });
+        wid
+    }
+
+    pub fn append(*self, parent: usize, child: usize) {
+        let pl = self.widgets[parent].layout_id.*;
+        let cl = self.widgets[child].layout_id.*;
+        self.layout.add_child(pl, cl);
+    }
+
+    pub fn compute_layout(*self, root: usize, viewport: Size) {
+        let rl = self.widgets[root].layout_id.*;
+        self.layout.compute(rl, viewport);
+    }
+
+    pub fn widget_rect(*self, widget_id: usize) -> Rect {
+        let lid = self.widgets[widget_id].layout_id.*;
+        self.layout.rect_of(lid)
+    }
+
+    {- Topmost interactive widget hit-test for pointer events (`0` = miss). -}
+    pub fn hit_test(*self, point: Vec2) -> u32 {
+        var hit: u32 = 0u32;
+        var i: usize = 0;
+        while i < self.widgets.len() {
+            let iid = self.widgets[i].interactive_id.*;
+            if iid != 0u32 {
+                let r = self.widget_rect(i);
+                if r.contains(point) {
+                    hit = iid;
+                }
+            }
+            i += 1;
+        }
+        hit
+    }
+
+    {- Paint the entire widget tree into `Scene` and rasterize into `Framebuffer`. -}
+    pub fn render_to(*self, fb: *Framebuffer, atlas: *GlyphAtlas) -> #ui_theme void {
+        let theme = ui_theme()#;
+        var sc = Scene.new(theme.canvas_bg);
+        var i: usize = 0;
+        while i < self.widgets.len() {
+            let w = self.widgets[i].*;
+            let r = self.layout.rect_of(w.layout_id);
+            w.kind match {
+                .container => {},
+                .card => {
+                    sc.push_rounded_rect(RoundedRectCmd {
+                        rect: r,
+                        radii: w.radii,
+                        fill: w.fill,
+                        border_width: w.border_width,
+                        border_color: w.border_color,
+                        shadow: w.shadow,
+                    });
+                },
+                .label(text, px) => {
+                    shape_text(atlas, text, px, r.width) match {
+                        tl! => sc.push_text_layout(Vec2.new(r.x, r.y), tl.ref, w.text_color),
+                        error _ => {},
+                    }
+                },
+                .button(_, text) => {
+                    sc.push_rounded_rect(RoundedRectCmd {
+                        rect: r,
+                        radii: w.radii,
+                        fill: w.fill,
+                        border_width: w.border_width,
+                        border_color: w.border_color,
+                        shadow: w.shadow,
+                    });
+                    shape_text(atlas, text, 10u16, r.width) match {
+                        tl! => {
+                            let tb = tl.bounds();
+                            let tx = r.x + (r.width - tb.width) * 0.5f32;
+                            let ty = r.y + (r.height - tb.height) * 0.5f32;
+                            sc.push_text_layout(Vec2.new(tx, ty), tl.ref, w.text_color);
+                        },
+                        error _ => {},
+                    }
+                },
+                .progress_bar(ratio) => {
+                    sc.push_rounded_rect(RoundedRectCmd {
+                        rect: r,
+                        radii: w.radii,
+                        fill: w.fill,
+                        border_width: 0.0f32,
+                        border_color: LinearColor.transparent(),
+                        shadow: BoxShadow.none(),
+                    });
+                    let clamped = if ratio < 0.0f32 {
+                        0.0f32
+                    } else if ratio > 1.0f32 {
+                        1.0f32
+                    } else {
+                        ratio
+                    };
+                    if clamped > 0.0f32 {
+                        let fill_r = Rect.new(r.x, r.y, r.width * clamped, r.height);
+                        sc.push_rounded_rect(RoundedRectCmd {
+                            rect: fill_r,
+                            radii: w.radii,
+                            fill: .linear_horizontal(theme.accent_start, theme.accent_end),
+                            border_width: 0.0f32,
+                            border_color: LinearColor.transparent(),
+                            shadow: BoxShadow.none(),
+                        });
+                    }
+                },
+            }
+            i += 1;
+        }
+        sc.render_to(fb, atlas);
+    }
+}

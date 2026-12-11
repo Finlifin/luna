@@ -1,0 +1,29 @@
+{-
+    `silver_gui`: Silver GUI First Edition — GPU-first 2D analytic SDF scene
+    renderer, pure-Flurry SFNT/TrueType font parser & shelf-packed glyph atlas,
+    Flexbox layout engine, and algebraic-effect declarative UI framework.
+-}
+pub mod font;
+pub mod geometry;
+pub mod layout;
+pub mod scene;
+pub mod ui;
+mod tests;
+
+pub use font.{
+    FontErr,
+    GlyphAtlas,
+    GlyphEntry,
+    PositionedGlyph,
+    SFNT_OPENTYPE_CFF_MAGIC,
+    SFNT_TRUETYPE_MAGIC,
+    SfntDirectory,
+    SfntTableRecord,
+    TextLayout,
+    sfnt_tag,
+    shape_text,
+};
+pub use geometry.{Affine2D, CornerRadii, Insets, Rect, Size, Vec2};
+pub use layout.{AlignItems, FlexDirection, JustifyContent, LayoutStyle, LayoutTree};
+pub use scene.{BoxShadow, FillStyle, GlyphQuadCmd, RoundedRectCmd, Scene, SceneCmd, sd_rounded_box};
+pub use ui.{Theme, UiTree, WidgetKind, ui_theme};

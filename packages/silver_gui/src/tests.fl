@@ -1,0 +1,231 @@
+use font.{FontErr, GlyphAtlas, SfntDirectory, sfnt_tag, shape_text};
+use geometry.{Affine2D, CornerRadii, Insets, Rect, Size, Vec2, f32_abs};
+use layout.{AlignItems, JustifyContent, LayoutStyle, LayoutTree};
+use scene.{BoxShadow, FillStyle, RoundedRectCmd, Scene, sd_rounded_box};
+use std.collections.Vec;
+use std.prelude.*;
+use ui.{Theme, UiTree, ui_theme};
+use wgpu_kit.{Framebuffer, LinearColor};
+
+fn check(cond: bool) {
+    if not cond {
+        builtin.control.runtime_abort();
+    }
+}
+
+fn check_near(a: f32, b: f32, eps: f32) {
+    if f32_abs(a - b) > eps {
+        builtin.control.runtime_abort();
+    }
+}
+
+test silver_geometry_affine_composition_and_singular_inverse {
+    let t = Affine2D.translate(10.0f32, -4.0f32);
+    let s = Affine2D.scale(2.0f32, 3.0f32);
+    let m = t.then(s);
+    let p = m.transform_point(Vec2.new(5.0f32, 6.0f32));
+    check_near(p.x, 30.0f32, 0.001f32);
+    check_near(p.y, 6.0f32, 0.001f32);
+
+    let inv = m.inverse() match {
+        im? => im,
+        null => {
+            check(false);
+            return;
+        },
+    };
+    let back = inv.transform_point(p);
+    check_near(back.x, 5.0f32, 0.001f32);
+    check_near(back.y, 6.0f32, 0.001f32);
+
+    -- Adversarial singular matrix must return null (no NaN / division by zero)
+    let singular = Affine2D.scale(0.0f32, 1.0f32);
+    check(singular.inverse() match {
+        _? => false,
+        null => true,
+    });
+}
+
+test silver_sfnt_parser_valid_and_adversarial_rejection {
+    -- Minimal valid TrueType SFNT buffer with 1 table ("head" at offset 28, len 4)
+    var buf = Vec<u8>.new();
+    -- sfntVersion = 0x00010000
+    buf.push(0u8); buf.push(1u8); buf.push(0u8); buf.push(0u8);
+    -- numTables = 1
+    buf.push(0u8); buf.push(1u8);
+    -- searchRange, entrySelector, rangeShift
+    buf.push(0u8); buf.push(16u8); buf.push(0u8); buf.push(0u8); buf.push(0u8); buf.push(0u8);
+    -- table record: tag="head", checksum=0, offset=28, length=4
+    buf.push(104u8); buf.push(101u8); buf.push(97u8); buf.push(100u8);
+    buf.push(0u8); buf.push(0u8); buf.push(0u8); buf.push(0u8);
+    buf.push(0u8); buf.push(0u8); buf.push(0u8); buf.push(28u8);
+    buf.push(0u8); buf.push(0u8); buf.push(0u8); buf.push(4u8);
+    -- 4 bytes of table payload
+    buf.push(1u8); buf.push(2u8); buf.push(3u8); buf.push(4u8);
+
+    let dir = SfntDirectory.parse(buf.as_slice())! {
+        _ => {
+            check(false);
+            return;
+        },
+    };
+    check(dir.table_count() == 1usize);
+    let head_tag = sfnt_tag(104u8, 101u8, 97u8, 100u8);
+    let rec = dir.find_table(head_tag) match {
+        r? => r,
+        null => {
+            check(false);
+            return;
+        },
+    };
+    check(rec.offset == 28u32 and rec.length == 4u32);
+
+    -- Adversarial 1: corrupt magic header -> FontErr.InvalidHeader
+    buf[0].* = 0xFFu8;
+    let bad_hdr = SfntDirectory.parse(buf.as_slice()) match {
+        _! => false,
+        error FontErr.InvalidHeader => true,
+        error _ => false,
+    };
+    check(bad_hdr);
+
+    -- Adversarial 2: truncated payload -> FontErr.TruncatedTable
+    buf[0].* = 0u8;
+    let _ = buf.pop();
+    let trunc = SfntDirectory.parse(buf.as_slice()) match {
+        _! => false,
+        error FontErr.TruncatedTable => true,
+        error _ => false,
+    };
+    check(trunc);
+}
+
+test silver_glyph_atlas_shaping_wrapping_and_ink_coverage {
+    var atlas = GlyphAtlas.new(128u32, 128u32);
+    let tl = shape_text(atlas.ref, "Silver GUI\nFlurry", 12u16, 200.0f32)! {
+        _ => {
+            check(false);
+            return;
+        },
+    };
+    check(tl.line_count() == 2u32);
+    check(tl.glyph_count() == 15usize);
+    check(tl.bounds().width > 40.0f32);
+    check(tl.bounds().height > 20.0f32);
+    -- Verify rasterized glyph actually produced non-zero anti-aliased ink pixels
+    let g0 = tl.glyph_at(0usize).entry;
+    var ink_sum: u32 = 0u32;
+    var y: u32 = 0u32;
+    while y < g0.height {
+        var x: u32 = 0u32;
+        while x < g0.width {
+            ink_sum += atlas.sample_alpha(g0.atlas_x + x, g0.atlas_y + y).as(u32);
+            x += 1u32;
+        }
+        y += 1u32;
+    }
+    check(ink_sum > 200u32);
+}
+
+test silver_flexbox_layout_grow_gap_padding_and_alignment {
+    var tree = LayoutTree.new();
+    let root = tree.add_node(
+        LayoutStyle.row(10.0f32)
+            .with_padding(Insets.all(10.0f32))
+            .with_align(.center),
+    );
+    let left = tree.add_node(LayoutStyle.fixed(40.0f32, 20.0f32));
+    let flex_mid = tree.add_node(LayoutStyle.default_box().with_grow(1.0f32).with_size(0.0f32, 30.0f32));
+    let right = tree.add_node(LayoutStyle.fixed(50.0f32, 20.0f32));
+    tree.add_child(root, left);
+    tree.add_child(root, flex_mid);
+    tree.add_child(root, right);
+
+    -- Viewport 200x100: inner 180x80, gaps = 20, fixed = 90 -> flex_mid = 70!
+    tree.compute(root, Size.new(200.0f32, 100.0f32));
+    let rl = tree.rect_of(left);
+    let rm = tree.rect_of(flex_mid);
+    let rr = tree.rect_of(right);
+
+    check_near(rl.x, 10.0f32, 0.01f32);
+    check_near(rl.y, 40.0f32, 0.01f32); -- centered in 80px inner height + 10px top pad
+    check_near(rl.width, 40.0f32, 0.01f32);
+    check_near(rm.x, 60.0f32, 0.01f32);
+    check_near(rm.width, 70.0f32, 0.01f32);
+    check_near(rr.x, 140.0f32, 0.01f32);
+    check_near(rr.width, 50.0f32, 0.01f32);
+}
+
+test silver_analytic_sdf_rounded_rect_shadow_and_clip_rendering {
+    var fb = Framebuffer.new(64u32, 64u32);
+    var atlas = GlyphAtlas.new(64u32, 64u32);
+    var sc = Scene.new(LinearColor.from_hex(0x000000u32, 1.0f32));
+    sc.push_rounded_rect(RoundedRectCmd {
+        rect: Rect.new(12.0f32, 12.0f32, 40.0f32, 40.0f32),
+        radii: CornerRadii.uniform(10.0f32),
+        fill: .linear_horizontal(
+            LinearColor.from_hex(0x3B82F6u32, 1.0f32),
+            LinearColor.from_hex(0xA855F7u32, 1.0f32),
+        ),
+        border_width: 0.0f32,
+        border_color: LinearColor.transparent(),
+        shadow: BoxShadow.new(
+            Vec2.new(0.0f32, 3.0f32),
+            6.0f32,
+            0.0f32,
+            LinearColor.from_hex(0xFFFFFFu32, 0.4f32),
+        ),
+    });
+    sc.render_to(fb.ref, atlas.ref);
+
+    -- Interior center pixel has vibrant gradient color
+    let (cr, cg, cb, ca) = fb.pixel_rgba(32u32, 32u32);
+    check(ca == 255u8 and cb > 180u8);
+    -- Rounded corner outside SDF (12, 12) is NOT filled with solid body color
+    let (kr, kg, kb, _) = fb.pixel_rgba(12u32, 12u32);
+    check(kb < cb);
+    -- Soft shadow below rect (32, 55) is brighter than pure black background
+    let (sr, _, _, _) = fb.pixel_rgba(32u32, 55u32);
+    check(sr > 10u8);
+}
+
+fn build_and_render_demo(
+    ui_tree: *UiTree,
+    fb: *Framebuffer,
+    atlas: *GlyphAtlas,
+    btn_action: u32,
+) -> #ui_theme usize
+{
+    let r = ui_tree.vstack(8.0f32, Insets.all(8.0f32));
+    let card = ui_tree.card(6.0f32, Insets.all(8.0f32))#;
+    let title = ui_tree.label("Silver GUI", 10u16)#;
+    let btn = ui_tree.button(btn_action, "Launch", 80.0f32, 24.0f32)#;
+    let bar = ui_tree.progress_bar(0.65f32, 8.0f32)#;
+    ui_tree.append(card, title);
+    ui_tree.append(card, btn);
+    ui_tree.append(card, bar);
+    ui_tree.append(r, card);
+    ui_tree.compute_layout(r, Size.new(160.0f32, 100.0f32));
+    let btn_rect = ui_tree.widget_rect(btn);
+    check(ui_tree.hit_test(btn_rect.center()) == btn_action);
+    check(ui_tree.hit_test(Vec2.new(1.0f32, 1.0f32)) == 0u32);
+    ui_tree.render_to(fb, atlas)#;
+    r
+}
+
+test silver_gui_declarative_effect_theme_hit_test_and_full_frame_render {
+    var fb = Framebuffer.new(160u32, 100u32);
+    var atlas = GlyphAtlas.new(128u32, 128u32);
+    var ui_tree = UiTree.new();
+
+    let btn_action: u32 = 42u32;
+    let root = build_and_render_demo(ui_tree.ref, fb.ref, atlas.ref, btn_action)# {
+        ui_theme() => Theme.silver_dark(),
+    };
+
+    check(root == 0usize);
+    -- Verify frame actually rendered non-uniform pixels across canvas, card, button, and text
+    let (bg_r, bg_g, bg_b, _) = fb.pixel_rgba(2u32, 2u32);
+    let (mid_r, mid_g, mid_b, _) = fb.pixel_rgba(40u32, 48u32);
+    check(bg_r != mid_r or bg_g != mid_g or bg_b != mid_b);
+}
